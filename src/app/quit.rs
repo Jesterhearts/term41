@@ -123,6 +123,13 @@ mod windows {
 }
 
 #[derive(Default)]
+pub(super) struct ShutdownWork {
+    pub(super) recordings: bool,
+    pub(super) downloads: bool,
+    pub(super) children: bool,
+}
+
+#[derive(Default)]
 pub(super) struct ShutdownCleanup {
     recording_deadline: Option<Instant>,
     download_deadline: Option<Instant>,
@@ -133,7 +140,7 @@ impl ShutdownCleanup {
     pub(super) fn pending(
         &mut self,
         finishing_windows: bool,
-        children_pending: bool,
+        work: ShutdownWork,
         now: Instant,
     ) -> bool {
         if !finishing_windows {
@@ -142,14 +149,9 @@ impl ShutdownCleanup {
         }
 
         // A previously closed tab cannot present the finalization dialog.
-        let recording_pending = wait_with_grace(
-            &mut self.recording_deadline,
-            crate::output_recording::recordings_in_progress(),
-            now,
-        );
-        let download_pending =
-            crate::window_host::download_cleanup_pending(&mut self.download_deadline, now);
-        let child_pending = wait_with_grace(&mut self.child_deadline, children_pending, now);
+        let recording_pending = wait_with_grace(&mut self.recording_deadline, work.recordings, now);
+        let download_pending = wait_with_grace(&mut self.download_deadline, work.downloads, now);
+        let child_pending = wait_with_grace(&mut self.child_deadline, work.children, now);
         recording_pending || download_pending || child_pending
     }
 
@@ -214,11 +216,18 @@ mod tests {
             download_deadline: Some(now),
             child_deadline: Some(now),
         };
-        assert!(!cleanup.pending(false, true, now));
+        assert!(!cleanup.pending(false, ShutdownWork::default(), now));
         assert!(cleanup.recording_deadline.is_none());
         assert!(cleanup.download_deadline.is_none());
         assert!(cleanup.child_deadline.is_none());
-        assert!(cleanup.pending(true, true, now));
+        assert!(cleanup.pending(
+            true,
+            ShutdownWork {
+                children: true,
+                ..Default::default()
+            },
+            now
+        ));
         assert_eq!(cleanup.child_deadline, Some(now + Duration::from_secs(2)));
     }
 }

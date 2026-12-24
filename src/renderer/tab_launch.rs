@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+#[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -32,29 +32,19 @@ impl TabLaunches {
 const TAB_LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
 const TAB_SETUP_TIMED_OUT: &str = "tab setup timed out";
 const MAX_TAB_LAUNCH_WORKERS: usize = 8;
-static TAB_LAUNCH_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static TAB_LAUNCH_WORKERS: runtime41::BoundedSlots =
+    runtime41::BoundedSlots::new(MAX_TAB_LAUNCH_WORKERS);
 
 pub(crate) fn tab_launch_cleanup_pending() -> bool {
-    TAB_LAUNCH_WORKERS.load(Ordering::Acquire) != 0
+    TAB_LAUNCH_WORKERS.has_active()
 }
 
-struct TabLaunchWorker<'a>(&'a AtomicUsize);
-
-impl<'a> TabLaunchWorker<'a> {
-    fn acquire(workers: &'a AtomicUsize) -> std::io::Result<Self> {
-        workers
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < MAX_TAB_LAUNCH_WORKERS).then_some(count + 1)
-            })
-            .map_err(|_| std::io::Error::other("too many tab setups are still running"))?;
-        Ok(Self(workers))
-    }
-}
-
-impl Drop for TabLaunchWorker<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
+fn acquire_tab_launch_worker(
+    workers: &runtime41::BoundedSlots
+) -> std::io::Result<runtime41::SlotPermit<'_>> {
+    workers
+        .try_acquire()
+        .ok_or_else(|| std::io::Error::other("too many tab setups are still running"))
 }
 
 struct PendingTabLaunch {
@@ -71,7 +61,7 @@ impl Drop for PendingTabLaunch {
 }
 
 fn spawn_tab_launch_worker(
-    worker: TabLaunchWorker<'static>,
+    worker: runtime41::SlotPermit<'static>,
     focus_request: u64,
     deadline: Instant,
     wake: Arc<term41::RenderWake>,
@@ -205,7 +195,7 @@ impl RenderHost {
         launch: session::SessionLaunch,
         focus_request: u64,
     ) -> std::io::Result<PendingTabLaunch> {
-        let worker = TabLaunchWorker::acquire(&TAB_LAUNCH_WORKERS)?;
+        let worker = acquire_tab_launch_worker(&TAB_LAUNCH_WORKERS)?;
         let deadline = Instant::now() + TAB_LAUNCH_TIMEOUT;
         let id = session::next_tab_id();
         let (cols, rows) = self
@@ -374,10 +364,9 @@ mod tests {
                     Ok(session::Session {
                         tab,
                         endpoint,
-                        start_terminal: Box::new(move || {
-                            started.send(()).unwrap();
-                            Ok(())
-                        }),
+                        start_terminal: crate::session::PendingTerminalWorker::for_test(
+                            crate::session::TestTerminalStart::Notify(started),
+                        ),
                     }),
                 ))
                 .unwrap();
@@ -481,7 +470,9 @@ mod tests {
                             Ok(session::Session {
                                 tab,
                                 endpoint,
-                                start_terminal: Box::new(|| Ok(())),
+                                start_terminal: crate::session::PendingTerminalWorker::for_test(
+                                    crate::session::TestTerminalStart::Ready,
+                                ),
                             })
                         } else {
                             Err(LaunchFailure::NotStarted("test launch failure".into()))
@@ -610,7 +601,9 @@ mod tests {
                 Ok(session::Session {
                     tab,
                     endpoint,
-                    start_terminal: Box::new(|| Ok(())),
+                    start_terminal: crate::session::PendingTerminalWorker::for_test(
+                        crate::session::TestTerminalStart::Ready,
+                    ),
                 })
             } else {
                 Err(LaunchFailure::NotStarted("test launch failure".into()))
@@ -673,9 +666,9 @@ mod tests {
                     Ok(session::Session {
                         tab,
                         endpoint,
-                        start_terminal: Box::new(|| {
-                            Err(std::io::Error::other("worker unavailable"))
-                        }),
+                        start_terminal: crate::session::PendingTerminalWorker::for_test(
+                            crate::session::TestTerminalStart::Unavailable,
+                        ),
                     }),
                 ))
                 .unwrap();
@@ -711,7 +704,9 @@ mod tests {
                         Ok(session::Session {
                             tab,
                             endpoint,
-                            start_terminal: Box::new(|| Ok(())),
+                            start_terminal: crate::session::PendingTerminalWorker::for_test(
+                                crate::session::TestTerminalStart::Ready,
+                            ),
                         }),
                     ))
                     .unwrap();
@@ -736,7 +731,8 @@ mod tests {
         use crate::app::AppEvent;
         use crate::window_host::headless_host;
 
-        static WORKERS: AtomicUsize = AtomicUsize::new(0);
+        static WORKERS: runtime41::BoundedSlots =
+            runtime41::BoundedSlots::new(MAX_TAB_LAUNCH_WORKERS);
         let (window, messages) = headless_host();
         let mut renderer = RenderHost::new(
             mpsc::channel().1,
@@ -756,7 +752,7 @@ mod tests {
         let deadline = Instant::now() + TAB_LAUNCH_TIMEOUT;
         renderer.tab_launches.pending = Some(
             spawn_tab_launch_worker(
-                TabLaunchWorker::acquire(&WORKERS).unwrap(),
+                acquire_tab_launch_worker(&WORKERS).unwrap(),
                 7,
                 deadline,
                 Default::default(),
@@ -790,11 +786,11 @@ mod tests {
             }) if message == TAB_SETUP_TIMED_OUT
         ));
         let permits: Vec<_> = (1..MAX_TAB_LAUNCH_WORKERS)
-            .map(|_| TabLaunchWorker::acquire(&WORKERS).unwrap())
+            .map(|_| acquire_tab_launch_worker(&WORKERS).unwrap())
             .collect();
-        assert!(TabLaunchWorker::acquire(&WORKERS).is_err());
+        assert!(acquire_tab_launch_worker(&WORKERS).is_err());
         drop(permits);
-        assert_eq!(WORKERS.load(Ordering::Acquire), 1);
+        assert!(WORKERS.has_active());
         release.send(()).unwrap();
         assert_eq!(
             cancellation
@@ -815,7 +811,8 @@ mod tests {
         use crate::renderer::test_support::test_tab_pty;
         use crate::window_host::headless_host;
 
-        static WORKERS: AtomicUsize = AtomicUsize::new(0);
+        static WORKERS: runtime41::BoundedSlots =
+            runtime41::BoundedSlots::new(MAX_TAB_LAUNCH_WORKERS);
         let (mut window, messages) = headless_host();
         let id = TabId(1);
         let mut renderer = connect_renderer(&mut window, id);
@@ -824,7 +821,7 @@ mod tests {
         let (late, discarded) = mpsc::channel::<()>();
         let deadline = Instant::now() + TAB_LAUNCH_TIMEOUT;
         let mut pending = spawn_tab_launch_worker(
-            TabLaunchWorker::acquire(&WORKERS).unwrap(),
+            acquire_tab_launch_worker(&WORKERS).unwrap(),
             7,
             deadline,
             Default::default(),
@@ -836,10 +833,9 @@ mod tests {
                 Ok(session::Session {
                     tab,
                     endpoint,
-                    start_terminal: Box::new(move || {
-                        late.send(()).unwrap();
-                        Ok(())
-                    }),
+                    start_terminal: crate::session::PendingTerminalWorker::for_test(
+                        crate::session::TestTerminalStart::Notify(late),
+                    ),
                 })
             },
         )

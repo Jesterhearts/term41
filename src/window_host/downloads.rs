@@ -7,8 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
-use std::time::Instant;
 
 use terminal41::ItermDownload;
 use tokio::sync::oneshot;
@@ -31,17 +29,8 @@ use rfd::FileDialog as SavePicker;
 const PICKER_TITLE: &str = "Save incoming file";
 static FILE_WRITES: AtomicUsize = AtomicUsize::new(0);
 
-const DOWNLOAD_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
-
-pub(crate) fn download_cleanup_pending(
-    deadline: &mut Option<Instant>,
-    now: Instant,
-) -> bool {
-    if FILE_WRITES.load(Ordering::Acquire) == 0 {
-        *deadline = None;
-        return false;
-    }
-    now < *deadline.get_or_insert(now + DOWNLOAD_SHUTDOWN_GRACE)
+pub(crate) fn downloads_in_progress() -> bool {
+    FILE_WRITES.load(Ordering::Acquire) != 0
 }
 
 struct FileWrite;
@@ -347,6 +336,9 @@ pub(super) fn finish_save(
 mod tests {
     use std::fs;
     use std::sync::mpsc;
+    use std::time::Duration;
+    #[cfg(target_os = "linux")]
+    use std::time::Instant;
 
     use super::*;
 
@@ -647,13 +639,7 @@ mod tests {
         });
         writer_blocked.recv_timeout(Duration::from_secs(5)).unwrap();
         drop(host);
-        let now = Instant::now();
-        let mut deadline = None;
-        assert!(download_cleanup_pending(&mut deadline, now));
-        assert!(!download_cleanup_pending(
-            &mut deadline,
-            now + DOWNLOAD_SHUTDOWN_GRACE
-        ));
+        assert!(downloads_in_progress());
         resume.send(()).unwrap();
         assert!(matches!(
             receive_save_result(&events).1.unwrap(),

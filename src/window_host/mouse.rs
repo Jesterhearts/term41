@@ -782,8 +782,7 @@ fn search_bar_tab_at_pointer(host: &WindowHost) -> Option<TabId> {
     let target = host.input.endpoints.get(&tab_id)?;
     let presented_rows = target
         .route
-        .presented
-        .lock()
+        .presented_scene()
         .as_ref()
         .filter(|scene| scene.snapshot.search_active)
         .map(|scene| scene.snapshot.total_rows);
@@ -848,8 +847,7 @@ fn finish_mouse_selection(
         stop_selection_drag(&mut host.mouse);
         if let Some(target) = active_input_target(&mut host.input) {
             let mut terminal = target.terminal.lock();
-            let captured = {
-                let mut selection = target.route.captured_selection.lock();
+            let (presented, captured) = target.route.with_presentation(|presented, selection| {
                 let captured = selection.clone();
                 if captured
                     .as_ref()
@@ -857,12 +855,12 @@ fn finish_mouse_selection(
                 {
                     selection.take();
                 }
-                captured
-            };
+                (presented.cloned(), captured)
+            });
             let text = if let Some(selection) = captured.as_ref() {
                 selection.text().map(str::to_owned)
             } else {
-                super::selection::captured_or_live_text(target, &terminal)
+                super::selection::captured_or_live_text(target, &terminal, presented)
             };
             if let Some(text) = text {
                 terminal.clipboard.set_primary_selection(text);
@@ -1110,37 +1108,48 @@ pub(super) fn handle_terminal_mouse_input(
                 return;
             };
             let mut terminal = target.terminal.lock();
-            let frozen = terminal_scene_is_frozen(target, &terminal);
-            let presented = target.route.presented.lock();
-            if let Some(window) = &host.window
-                && (host.render.input_state.lock().last_presented_tab != Some(tab_id)
-                    || presented.is_none())
-            {
-                window.request_redraw();
-                return;
-            }
+            let frozen = terminal_output_is_synchronized(target, &terminal);
+            let last_presented_tab = host.render.input_state.lock().last_presented_tab;
             let modifiers = effective_mouse_modifiers(&host.keyboard);
             let shift = modifiers.shift_key();
-            if frozen
-                || presented
-                    .as_ref()
-                    .is_some_and(|scene| !terminal.matches_render_snapshot(&scene.snapshot))
-                || shift && target.route.captured_selection.lock().is_some()
-            {
-                let Some(gesture) = presented.as_ref().and_then(|scene| {
-                    capture_mouse_press(host, target, &terminal, &scene.snapshot, shift)
-                }) else {
+            let press = target.route.with_presentation(|presented, captured| {
+                if host.window.is_some()
+                    && (last_presented_tab != Some(tab_id) || presented.is_none())
+                {
+                    return SelectionPress::AwaitingFrame;
+                }
+                if frozen
+                    || presented.is_some_and(|scene| {
+                        scene.is_synchronized()
+                            || !terminal.matches_render_snapshot(&scene.snapshot)
+                    })
+                    || shift && captured.is_some()
+                {
+                    let gesture = presented.and_then(|scene| {
+                        capture_mouse_press(host, &terminal, &scene.snapshot, captured, shift)
+                    });
+                    return SelectionPress::Captured(gesture);
+                }
+                captured.take();
+                SelectionPress::Live(presented.map(|scene| scene.snapshot.clone()))
+            });
+            let snapshot = match press {
+                SelectionPress::AwaitingFrame => {
+                    if let Some(window) = &host.window {
+                        window.request_redraw();
+                    }
                     return;
-                };
-                terminal.clear_selection();
-                drop(presented);
-                drop(terminal);
-                begin_selection_drag(host, tab_id, gesture, SelectionSurface::Captured);
-                return;
-            }
-            let snapshot = presented.as_ref().map(|scene| scene.snapshot.clone());
-            drop(presented);
-            target.route.captured_selection.lock().take();
+                }
+                SelectionPress::Captured(gesture) => {
+                    if let Some(gesture) = gesture {
+                        terminal.clear_selection();
+                        drop(terminal);
+                        begin_selection_drag(host, tab_id, gesture, SelectionSurface::Captured);
+                    }
+                    return;
+                }
+                SelectionPress::Live(snapshot) => snapshot,
+            };
             let prompt = sticky_prompt_at_pointer(target, &terminal, viewport_row);
             if modifiers.control_key() {
                 let link = if let Some(prompt) = &prompt {
@@ -1249,17 +1258,29 @@ pub(super) fn handle_terminal_mouse_input(
     }
 }
 
+enum SelectionPress {
+    AwaitingFrame,
+    Captured(Option<SelectionGesture>),
+    Live(Option<Arc<terminal41::TermSnapshot>>),
+}
+
 pub(super) fn terminal_scene_is_frozen(
     target: &InputEndpoint,
     terminal: &terminal41::Terminal,
 ) -> bool {
+    target
+        .route
+        .presented_scene()
+        .as_ref()
+        .is_some_and(crate::session::PresentedTerminalScene::is_synchronized)
+        || terminal_output_is_synchronized(target, terminal)
+}
+
+pub(super) fn terminal_output_is_synchronized(
+    target: &InputEndpoint,
+    terminal: &terminal41::Terminal,
+) -> bool {
     terminal41::host::synchronized_update_active(terminal.modes.synchronized_update_since)
-        || target
-            .route
-            .presented
-            .lock()
-            .as_ref()
-            .is_some_and(|scene| scene.snapshot.synchronized_scene.is_some())
         || target
             .snapshot_output
             .lock()
@@ -1269,15 +1290,14 @@ pub(super) fn terminal_scene_is_frozen(
 
 fn capture_mouse_press(
     host: &WindowHost,
-    target: &InputEndpoint,
     terminal: &terminal41::Terminal,
     snapshot: &Arc<terminal41::TermSnapshot>,
+    captured: &mut Option<Arc<terminal41::selection::CapturedSelection>>,
     shift: bool,
 ) -> Option<SelectionGesture> {
     use terminal41::selection::CapturedSelection;
 
     let (col, display_row, row) = captured_selection_cell(host, snapshot)?;
-    let mut captured = target.route.captured_selection.lock();
     let extended = if shift {
         captured
             .as_ref()
@@ -1429,7 +1449,7 @@ pub(crate) fn close_gutter_popup(
     {
         let mut terminal = target.terminal.lock();
         terminal.clear_selection();
-        target.route.captured_selection.lock().take();
+        target.route.take_captured_selection();
     }
 }
 
@@ -1466,7 +1486,7 @@ fn open_gutter_popup(host: &mut WindowHost) -> bool {
     }
     // Command text is read from the live terminal, so only use a row that
     // belongs to the frame the user clicked.
-    let presented = target.route.presented.lock();
+    let presented = target.route.presented_scene();
     let state = host.render.input_state.lock();
     let frame_missing =
         host.window.is_some() && (state.last_presented_tab != Some(tab_id) || presented.is_none());
@@ -1492,7 +1512,7 @@ fn open_gutter_popup(host: &mut WindowHost) -> bool {
         return false;
     };
     drop(presented);
-    target.route.captured_selection.lock().take();
+    target.route.take_captured_selection();
     if previous_popup_tab == Some(tab_id) {
         terminal.clear_selection();
     }
@@ -1535,7 +1555,7 @@ fn prepare_popup_rerun(
     let mut terminal = target.terminal.lock();
     let state = PasteTerminalState::capture(&terminal, target);
     terminal.clear_selection();
-    target.route.captured_selection.lock().take();
+    target.route.take_captured_selection();
     Some(state)
 }
 
@@ -1899,7 +1919,7 @@ fn mouse_report_scene(
 ) -> MouseReportScene {
     // Tracking can change before a new frame is presented, even outside
     // synchronized output.
-    let presented = target.route.presented.lock();
+    let presented = target.route.presented_scene();
     let Some(scene) = presented.as_ref() else {
         drop(presented);
         return if terminal_scene_is_frozen(target, terminal) {
@@ -2301,7 +2321,7 @@ fn displayed_alt_screen(host: &WindowHost) -> bool {
     else {
         return false;
     };
-    if let Some(scene) = target.route.presented.lock().as_ref() {
+    if let Some(scene) = target.route.presented_scene().as_ref() {
         return scene.snapshot.on_alt_screen;
     }
     target.terminal.lock().on_alt_screen()
@@ -2325,7 +2345,7 @@ pub(super) fn status_line_at_pointer(
         0
     };
     let window_height = host.metrics.window_size.1;
-    if let Some(scene) = target.route.presented.lock().as_ref() {
+    if let Some(scene) = target.route.presented_scene().as_ref() {
         let snapshot = &scene.snapshot;
         let pitch = renderer41::layout::FrameLayout::snapshot_row_pitch(
             cell_h,
@@ -4215,7 +4235,7 @@ mod displayed_selection_tests {
                 snapshot: std::sync::Arc::new((*scene.snapshot).clone()),
                 ..scene.clone()
             });
-        assert!(endpoint.route.captured_selection.lock().is_some());
+        assert!(endpoint.route.captured_selection().is_some());
 
         let changed = {
             let (_, snapshot) = terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
@@ -4227,7 +4247,7 @@ mod displayed_selection_tests {
                 snapshot: changed,
                 ..scene
             });
-        assert!(endpoint.route.captured_selection.lock().is_none());
+        assert!(endpoint.route.captured_selection().is_none());
     }
 
     #[cfg(unix)]
@@ -4370,7 +4390,7 @@ mod displayed_selection_tests {
             }
             endpoint.route.commit_presentation(next_scene);
             assert_eq!(
-                endpoint.route.captured_selection.lock().is_some(),
+                endpoint.route.captured_selection().is_some(),
                 keep_highlight
             );
             if keep_highlight {
@@ -4432,7 +4452,7 @@ mod displayed_selection_tests {
 
         let endpoint = &host.input.endpoints[&tab];
         assert!(host.mouse.selection_drag_moved);
-        assert!(endpoint.route.captured_selection.lock().is_some());
+        assert!(endpoint.route.captured_selection().is_some());
         assert_eq!(view::viewport_offset(endpoint.terminal.lock().active()), 0);
         assert!(host.mouse.selection_autoscroll_next.is_some());
         endpoint.route.commit_presentation(current_scene);
@@ -4441,7 +4461,7 @@ mod displayed_selection_tests {
         host.tick();
         let endpoint = &host.input.endpoints[&tab];
         assert_eq!(view::viewport_offset(endpoint.terminal.lock().active()), 1);
-        assert!(endpoint.route.captured_selection.lock().is_none());
+        assert!(endpoint.route.captured_selection().is_none());
         handle_mouse_input(&mut host, false, MouseButton::Left, false);
         assert_eq!(
             host.input.endpoints[&tab]
@@ -4572,7 +4592,7 @@ mod displayed_selection_tests {
                 assert!(host.mouse.selection_drag_moved);
             }
             let endpoint = &host.input.endpoints[&tab];
-            assert!(endpoint.route.captured_selection.lock().is_none());
+            assert!(endpoint.route.captured_selection().is_none());
             {
                 let mut terminal = endpoint.terminal.lock();
                 let mut processor = terminal41::TerminalProcessor::new();

@@ -2118,8 +2118,10 @@ mod tests {
             .unwrap();
         }
         let (mut host, events) = headless_host();
-        *host.command.history_writer.borrow_mut() =
-            history_runtime::spawn_history_writer(path, || {});
+        *host.command.history_writer.borrow_mut() = history_runtime::spawn_history_writer(
+            path,
+            crate::app::WindowEventSender::discarded_for_test(),
+        );
         let load = |host: &mut WindowHost| {
             let AppEvent::Window(_, message @ WindowMessage::AllHistoryLoaded(..)) =
                 events.recv_timeout(Duration::from_secs(5)).unwrap()
@@ -2193,8 +2195,10 @@ mod tests {
             .unwrap();
         }
         let (mut host, events) = headless_host();
-        *host.command.history_writer.borrow_mut() =
-            history_runtime::spawn_history_writer(path, || {});
+        *host.command.history_writer.borrow_mut() = history_runtime::spawn_history_writer(
+            path,
+            crate::app::WindowEventSender::discarded_for_test(),
+        );
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
@@ -2374,7 +2378,7 @@ mod tests {
         }
         let proxy = host.render.event_proxy.clone();
         *host.command.history_writer.borrow_mut() =
-            history_runtime::spawn_history_writer(path, move || proxy.history_changed());
+            history_runtime::spawn_history_writer(path, proxy.event_sender());
         let id = TabId(1);
         let timeout = std::time::Duration::from_secs(5);
         let (_pty, mut reader) = attach_echo_pty(&mut host, id, TestTerm::new_80x24().inner);
@@ -3350,7 +3354,7 @@ mod tests {
             *host.command.history_writer.borrow_mut() = Some(
                 crate::history_runtime::spawn_history_writer(
                     root.path().join("history.sqlite3"),
-                    || {},
+                    crate::app::WindowEventSender::discarded_for_test(),
                 )
                 .unwrap(),
             );
@@ -3590,7 +3594,11 @@ mod tests {
         let history_path = root.path().join("history.sqlite3");
         let (mut host, _) = headless_host();
         *host.command.history_writer.borrow_mut() = Some(
-            crate::history_runtime::spawn_history_writer(history_path.clone(), || {}).unwrap(),
+            crate::history_runtime::spawn_history_writer(
+                history_path.clone(),
+                crate::app::WindowEventSender::discarded_for_test(),
+            )
+            .unwrap(),
         );
         host.render.input_state.lock().command_editor_config.enabled = true;
         let id = TabId(1);

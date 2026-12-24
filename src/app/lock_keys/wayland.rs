@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::ffi::c_void;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 use std::ptr::NonNull;
@@ -20,8 +19,6 @@ use winit::event::ElementState;
 use winit::event::WindowEvent;
 use winit::keyboard::PhysicalKey;
 use winit::platform::scancode::PhysicalKeyExtScancode;
-use winit::raw_window_handle::HasWindowHandle;
-use winit::raw_window_handle::RawWindowHandle;
 use winit::window::Window;
 use xkbcommon_dl as xkb;
 
@@ -33,7 +30,7 @@ pub(crate) struct WaylandLockKeys {
 #[derive(Default)]
 struct Seats {
     seats: HashMap<u32, Seat>,
-    key_inputs: HashMap<*mut c_void, VecDeque<KeyInput>>,
+    key_inputs: HashMap<usize, VecDeque<KeyInput>>,
 }
 
 struct KeyInput {
@@ -114,13 +111,9 @@ impl WaylandLockKeys {
         event: &WindowEvent,
     ) -> KittyKeys {
         self.dispatch();
-        let Ok(handle) = window.window_handle() else {
+        let Some(surface) = crate::app::linux_window::wayland_surface_id(window) else {
             return KittyKeys::empty();
         };
-        let RawWindowHandle::Wayland(handle) = handle.as_raw() else {
-            return KittyKeys::empty();
-        };
-        let surface = handle.surface.as_ptr();
         // Winit and the auxiliary keyboard have separate queues on the same
         // connection. Snapshot each key before later modifiers or focus changes
         // can be dispatched from the auxiliary queue.
@@ -143,7 +136,7 @@ impl WaylandLockKeys {
             .filter(|seat| {
                 seat.surface
                     .as_ref()
-                    .is_some_and(|focused| focused.id().as_ptr().cast() == surface)
+                    .is_some_and(|focused| focused.id().as_ptr() as usize == surface)
             })
             .reduce(|a, b| {
                 if (b.serial.wrapping_sub(a.serial) as i32) > 0 {
@@ -265,7 +258,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, u32> for Seats {
                 if let Some(surface) = &seat.surface {
                     state
                         .key_inputs
-                        .entry(surface.id().as_ptr().cast())
+                        .entry(surface.id().as_ptr() as usize)
                         .or_default()
                         .push_back(KeyInput {
                             key: PhysicalKey::from_scancode(key),

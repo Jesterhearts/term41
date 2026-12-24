@@ -503,8 +503,10 @@ fn relative_completion_uses_the_directory_captured_before_a_link_swap() {
     let id = TabId(1);
     let (mut endpoint, _pty, _reader) = super::test_support::test_pty(id, term.inner, "exec cat");
     endpoint.launch.environment = Some(vec![("PATH".into(), "bin".into())].into());
-    *host.command.history_writer.borrow_mut() =
-        crate::history_runtime::spawn_history_writer(root.path().join("history.sqlite3"), || {});
+    *host.command.history_writer.borrow_mut() = crate::history_runtime::spawn_history_writer(
+        root.path().join("history.sqlite3"),
+        crate::app::WindowEventSender::discarded_for_test(),
+    );
     commands41::apply_input(
         &mut endpoint.command_editor,
         commands41::EditorInput::Insert("cat ./file-".into()),

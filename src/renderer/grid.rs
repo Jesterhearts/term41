@@ -320,30 +320,15 @@ mod tests {
         .unwrap();
         let mut terminal = TestTerm::new_80x24().inner;
         let (publisher, snapshot_output) = terminal_snapshot_buffer(&mut terminal);
-        let tab = Tab {
+        let tab = Tab::new(
             id,
-            terminal: Arc::new(Mutex::new(terminal)),
-            snapshot_output: Arc::new(Mutex::new(snapshot_output)),
-            pty,
-            window_sync_epoch: 0,
-            startup_grid: None,
+            Arc::new(Mutex::new(terminal)),
+            Arc::new(Mutex::new(snapshot_output)),
             terminal_thread,
-            route: Arc::new(crate::session::SessionRoute {
-                background_header: Default::default(),
-                presented: Mutex::default(),
-                captured_selection: Default::default(),
-                view: Mutex::new(crate::session::SessionView {
-                    renderer: Arc::default(),
-                    startup_redraw: None,
-                }),
-                exited: Default::default(),
-                output_end: Default::default(),
-                retain_on_exit: false,
-                exit_status: Mutex::default(),
-                reported_exit: Default::default(),
-                pending_permissions: Mutex::default(),
-            }),
-        };
+            pty,
+            0,
+            Arc::new(crate::session::SessionRoute::new(Arc::default(), false)),
+        );
         let (effects_tx, effects_rx) = mpsc::channel();
         let (output_tx, output_rx) = mpsc::channel();
         tab.terminal_thread

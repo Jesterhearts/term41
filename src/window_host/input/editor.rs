@@ -127,8 +127,7 @@ pub(in crate::window_host) fn handle_command_editor_input(
         && (target.terminal.lock().has_selection()
             || target
                 .route
-                .captured_selection
-                .lock()
+                .captured_selection()
                 .as_ref()
                 .is_some_and(|selection| selection.text().is_some()))
     {

@@ -27,13 +27,12 @@ use winit::event::ElementState;
 use winit::event::WindowEvent;
 use winit::keyboard::Key;
 use winit::keyboard::NamedKey;
-use winit::raw_window_handle::HasWindowHandle;
-use winit::raw_window_handle::RawWindowHandle;
 use winit::window::Window;
 use winit::window::WindowId;
 
 use super::AppHost;
 use super::WindowAddress;
+use super::linux_window::wayland_surface_id;
 use super::tab_preview::DropTarget;
 use crate::window_host::TabId;
 use crate::window_host::finish_tab_drag;
@@ -99,10 +98,13 @@ struct CompletedDrag {
 }
 
 impl WaylandTabDrag {
-    pub(super) fn dispatch_deadline(&self) -> Option<Instant> {
+    pub(super) fn dispatch_deadline(
+        &self,
+        now: Instant,
+    ) -> Option<Instant> {
         // Events on the extra Wayland queue don't necessarily wake winit.
         // A GPU present can also read them from the shared socket.
-        self.state.dispatch_deadline(Instant::now())
+        self.state.dispatch_deadline(now)
     }
 
     pub(super) fn new(
@@ -145,12 +147,23 @@ impl WaylandTabDrag {
         self.state.remove_seat(name)
     }
 
+    pub(super) fn is_active(&self) -> bool {
+        self.state.active.is_some()
+    }
+
     fn dispatch(&mut self) -> Option<CompletedDrag> {
         if let Err(error) = self.queue.dispatch_pending(&mut self.state) {
             warn!("Wayland tab drag: {error}");
             self.state.cancel();
         }
-        self.state.expire_transfer(Instant::now());
+        if self
+            .state
+            .active
+            .as_ref()
+            .is_some_and(|drag| drag.transfer_deadline.is_some())
+        {
+            self.state.expire_transfer(Instant::now());
+        }
         let _ = self.connection.flush();
         self.state.completed.take()
     }
@@ -214,7 +227,7 @@ impl WaylandTabDrag {
         &self,
         window: &Window,
     ) -> Option<(u32, &Seat, &wl_surface::WlSurface, u32)> {
-        let key = surface_key(window)?;
+        let key = wayland_surface_id(window)?;
         self.state.seats.iter().find_map(|(&name, seat)| {
             let surface = seat.surface.as_ref()?;
             let serial = seat.press_serial?;
@@ -252,7 +265,7 @@ impl WaylandTabDrag {
 
 impl AppHost {
     pub(super) fn dispatch_wayland_tab_drag(&mut self) {
-        let Some(dnd) = &mut self.wayland_tab_drag else {
+        let Some(dnd) = &mut self.wayland.tab_drag else {
             return;
         };
         if let Some(drop) = dnd.dispatch() {
@@ -262,7 +275,8 @@ impl AppHost {
         } else if let Some((tab, surface)) = dnd.hovered_surface() {
             let target = self.wayland_drop_target(surface);
             let joining = self.update_tab_drop_slot(tab, target);
-            self.wayland_tab_drag
+            self.wayland
+                .tab_drag
                 .as_mut()
                 .unwrap()
                 .show_window_preview(!joining);
@@ -276,10 +290,11 @@ impl AppHost {
         target: Option<(usize, (f64, f64))>,
     ) -> Option<DropTarget> {
         target.and_then(|(surface, (x, y))| {
-            self.windows.iter().find_map(|(&id, host)| {
+            self.window_table.windows.iter().find_map(|(&id, host)| {
                 let window = host.window.as_ref()?;
                 let scale = window.scale_factor();
-                (surface_key(window) == Some(surface)).then_some((id, (x * scale, y * scale)))
+                (wayland_surface_id(window) == Some(surface))
+                    .then_some((id, (x * scale, y * scale)))
             })
         })
     }
@@ -288,10 +303,10 @@ impl AppHost {
         &mut self,
         id: WindowId,
     ) {
-        let Some(dnd) = &self.wayland_tab_drag else {
+        let Some(dnd) = &self.wayland.tab_drag else {
             return;
         };
-        let Some(host) = self.windows.get_mut(&id) else {
+        let Some(host) = self.window_table.by_id_mut(id) else {
             return;
         };
         let drag = host.render.input_state.lock().tab_drag;
@@ -303,12 +318,13 @@ impl AppHost {
             let source = host.render.event_proxy.address;
             let images = self.tab_drag_preview_images(source, drag.tab_id, false);
             if self
-                .wayland_tab_drag
+                .wayland
+                .tab_drag
                 .as_mut()
                 .unwrap()
                 .begin(source, drag.tab_id, &window, images)
             {
-                finish_tab_drag(self.windows.get_mut(&id).unwrap());
+                finish_tab_drag(self.window_table.by_id_mut(id).unwrap());
             }
         }
     }
@@ -318,7 +334,7 @@ impl AppHost {
         id: WindowId,
         event: &WindowEvent,
     ) -> bool {
-        let Some(dnd) = &mut self.wayland_tab_drag else {
+        let Some(dnd) = &mut self.wayland.tab_drag else {
             return false;
         };
         if !dnd.state.owns_input(id) {
@@ -337,13 +353,6 @@ impl AppHost {
             _ => false,
         }
     }
-}
-
-fn surface_key(window: &Window) -> Option<usize> {
-    let RawWindowHandle::Wayland(handle) = window.window_handle().ok()?.as_raw() else {
-        return None;
-    };
-    Some(handle.surface.as_ptr() as usize)
 }
 
 impl DragState {

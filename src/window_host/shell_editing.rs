@@ -555,7 +555,7 @@ pub(crate) fn sync_shell_input(
             let paste = matches!(policy, ShellEditPolicy::Paste);
             if paste {
                 terminal.clear_selection();
-                target.route.captured_selection.lock().take();
+                target.route.take_captured_selection();
             }
             if has_bytes || paste {
                 reset_viewport_and_invalidate(&mut terminal);
@@ -1633,8 +1633,10 @@ pub(super) mod tests {
         let timeout = Duration::from_secs(5);
         let terminal = endpoint.terminal.clone();
         let (mut host, _) = headless_host();
-        *host.command.history_writer.borrow_mut() =
-            crate::history_runtime::spawn_history_writer(path.clone(), || {});
+        *host.command.history_writer.borrow_mut() = crate::history_runtime::spawn_history_writer(
+            path.clone(),
+            crate::app::WindowEventSender::discarded_for_test(),
+        );
         assert!(host.command.history_writer.borrow().is_some());
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);

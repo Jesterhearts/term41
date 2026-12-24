@@ -38,7 +38,13 @@ const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub(crate) struct RecorderControl {
-    state: Arc<Mutex<RecorderState>>,
+    shared: Arc<RecorderShared>,
+}
+
+#[derive(Default)]
+struct RecorderShared {
+    capturing: AtomicBool,
+    state: Mutex<RecorderState>,
 }
 
 #[derive(Clone)]
@@ -53,7 +59,7 @@ impl ClosingRecording {
         worker: Option<&terminal41::TerminalThread>,
     ) {
         {
-            let mut state = self.recorder.state.lock();
+            let mut state = self.recorder.shared.state.lock();
             let Some(active) = state.active.as_mut().filter(|active| {
                 Arc::ptr_eq(&active.activity.0, &self.activity.0)
                     && active.sender.is_some()
@@ -80,10 +86,10 @@ impl ClosingRecording {
         &self,
         end: RecordingEnd,
     ) {
-        if let Some(active) = self.recorder.state.lock().active.as_mut()
+        if let Some(active) = self.recorder.shared.state.lock().active.as_mut()
             && Arc::ptr_eq(&active.activity.0, &self.activity.0)
         {
-            close_queue(active, end);
+            close_queue(active, end, &self.recorder.shared.capturing);
         }
     }
 
@@ -97,6 +103,7 @@ impl ClosingRecording {
     #[cfg(test)]
     pub(crate) fn is_busy(&self) -> bool {
         self.recorder
+            .shared
             .state
             .lock()
             .active
@@ -105,10 +112,10 @@ impl ClosingRecording {
     }
 
     pub(crate) fn abandon(&self) {
-        if let Some(active) = self.recorder.state.lock().active.as_mut()
+        if let Some(active) = self.recorder.shared.state.lock().active.as_mut()
             && Arc::ptr_eq(&active.activity.0, &self.activity.0)
         {
-            abandon_queue(active);
+            abandon_queue(active, &self.recorder.shared.capturing);
         }
     }
 }
@@ -133,7 +140,7 @@ struct RecordingJob {
     end: Arc<Mutex<RecordingEnd>>,
     finished: Box<dyn FnOnce(RecordingResult) + Send>,
     activity: RecordingActivity,
-    recorder: Weak<Mutex<RecorderState>>,
+    recorder: Weak<RecorderShared>,
 }
 
 pub(crate) struct PreparedRecording {
@@ -170,7 +177,7 @@ pub(crate) struct RecordingResult {
 }
 
 struct PendingRecordingResult {
-    recorder: Weak<Mutex<RecorderState>>,
+    recorder: Weak<RecorderShared>,
     activity: RecordingActivity,
 }
 
@@ -178,6 +185,7 @@ impl Drop for PendingRecordingResult {
     fn drop(&mut self) {
         if let Some(recorder) = self.recorder.upgrade() {
             recorder
+                .state
                 .lock()
                 .pending_results
                 .retain(|activity| !Arc::ptr_eq(&activity.0, &self.activity.0));
@@ -269,10 +277,11 @@ impl PreparedRecording {
                 Err(error) => RecordingEnd::StartFailed(error.into()),
             };
             if let Some(recorder) = job.recorder.upgrade() {
-                let mut state = recorder.lock();
+                let mut state = recorder.state.lock();
                 // A close request can arrive before the completion event.
                 state.pending_results.push(job.activity.clone());
                 state.active.take();
+                recorder.capturing.store(false, Ordering::Release);
             }
             (job.finished)(RecordingResult {
                 path,
@@ -305,13 +314,13 @@ impl PreparedRecording {
 impl RecorderControl {
     pub(crate) fn new() -> Self {
         Self {
-            state: Arc::default(),
+            shared: Arc::default(),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn is_busy(&self) -> bool {
-        self.state.lock().active.is_some()
+        self.shared.state.lock().active.is_some()
     }
 
     pub(crate) fn prepare(path: PathBuf) -> io::Result<PreparedRecording> {
@@ -324,7 +333,7 @@ impl RecorderControl {
         prepared: PreparedRecording,
         finished: impl FnOnce(RecordingResult) + Send + 'static,
     ) -> io::Result<()> {
-        let mut state = self.state.lock();
+        let mut state = self.shared.state.lock();
         if state.closed {
             return Err(io::Error::other("terminal output has closed"));
         }
@@ -344,7 +353,7 @@ impl RecorderControl {
             end: end.clone(),
             activity: activity.clone(),
             finished: Box::new(finished),
-            recorder: Arc::downgrade(&self.state),
+            recorder: Arc::downgrade(&self.shared),
         };
         if prepared.activate.send(job).is_err() {
             return Err(io::Error::other(
@@ -358,20 +367,22 @@ impl RecorderControl {
             draining: false,
             activity,
         });
+        self.shared.capturing.store(true, Ordering::Release);
         Ok(())
     }
 
     /// Close the queue. The worker writes the accepted prefix and flushes it.
     #[cfg(test)]
     pub(crate) fn stop(&self) {
-        if let Some(active) = self.state.lock().active.as_mut() {
-            close_queue(active, RecordingEnd::Complete);
+        if let Some(active) = self.shared.state.lock().active.as_mut() {
+            close_queue(active, RecordingEnd::Complete, &self.shared.capturing);
         }
     }
 
     #[cfg(test)]
     pub(crate) fn is_capturing(&self) -> bool {
-        self.state
+        self.shared
+            .state
             .lock()
             .active
             .as_ref()
@@ -380,7 +391,8 @@ impl RecorderControl {
 
     /// A drain still accepts buffered output, but cannot be canceled.
     pub(crate) fn can_keep_recording(&self) -> bool {
-        self.state
+        self.shared
+            .state
             .lock()
             .active
             .as_ref()
@@ -388,7 +400,7 @@ impl RecorderControl {
     }
 
     pub(crate) fn begin_finish(&self) -> Option<ClosingRecording> {
-        let state = self.state.lock();
+        let state = self.shared.state.lock();
         let active = state.active.as_ref()?;
         Some(ClosingRecording {
             recorder: self.clone(),
@@ -399,7 +411,7 @@ impl RecorderControl {
     /// Snapshot active recordings and recordings with a pending completion
     /// event.
     pub(crate) fn recordings_to_close(&self) -> Vec<ClosingRecording> {
-        let state = self.state.lock();
+        let state = self.shared.state.lock();
         state
             .pending_results
             .iter()
@@ -415,17 +427,24 @@ impl RecorderControl {
         &self,
         result: &RecordingResult,
     ) -> bool {
-        result.pending.recorder.ptr_eq(&Arc::downgrade(&self.state))
+        result
+            .pending
+            .recorder
+            .ptr_eq(&Arc::downgrade(&self.shared))
     }
 
     pub(crate) fn finish_session(
         &self,
         end: TerminalOutputEnd,
     ) {
-        let mut state = self.state.lock();
+        let mut state = self.shared.state.lock();
         state.closed = true;
         if let Some(active) = state.active.as_mut() {
-            close_queue(active, RecordingEnd::TerminalOutput(end));
+            close_queue(
+                active,
+                RecordingEnd::TerminalOutput(end),
+                &self.shared.capturing,
+            );
         }
     }
 
@@ -433,7 +452,10 @@ impl RecorderControl {
         &self,
         bytes: &[u8],
     ) {
-        let mut state = self.state.lock();
+        if !self.shared.capturing.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.shared.state.lock();
         let Some(active) = state.active.as_mut() else {
             return;
         };
@@ -443,19 +465,23 @@ impl RecorderControl {
             };
             let len = chunk.len().min(active.remaining);
             if sender.try_send(chunk[..len].into()).is_err() {
-                close_queue(active, RecordingEnd::WriterBehind);
+                close_queue(active, RecordingEnd::WriterBehind, &self.shared.capturing);
                 break;
             }
             active.remaining -= len;
             if active.remaining == 0 {
-                close_queue(active, RecordingEnd::SizeLimit);
+                close_queue(active, RecordingEnd::SizeLimit, &self.shared.capturing);
                 break;
             }
         }
     }
 }
 
-fn abandon_queue(active: &mut RecordingQueue) {
+fn abandon_queue(
+    active: &mut RecordingQueue,
+    capturing: &AtomicBool,
+) {
+    capturing.store(false, Ordering::Release);
     *active.end.lock() = RecordingEnd::Abandoned;
     active.sender.take();
     active.activity.finish();
@@ -464,7 +490,9 @@ fn abandon_queue(active: &mut RecordingQueue) {
 fn close_queue(
     queue: &mut RecordingQueue,
     end: RecordingEnd,
+    capturing: &AtomicBool,
 ) {
+    capturing.store(false, Ordering::Release);
     if let Some(sender) = queue.sender.take() {
         *queue.end.lock() = end;
         drop(sender);
@@ -1027,6 +1055,7 @@ mod tests {
         assert!(newcomer.is_busy());
         assert!(
             !recorder
+                .shared
                 .state
                 .lock()
                 .active
@@ -1075,7 +1104,14 @@ mod tests {
     fn size_limit_is_reported_separately_from_manual_stop() {
         let bytes = CapturedBytes::default();
         let (recorder, completed) = recording_with_writer(bytes.clone());
-        recorder.state.lock().active.as_mut().unwrap().remaining = 3;
+        recorder
+            .shared
+            .state
+            .lock()
+            .active
+            .as_mut()
+            .unwrap()
+            .remaining = 3;
         recorder.write_chunk(b"limited");
         assert!(matches!(
             completed.recv_timeout(TIMEOUT).unwrap().end,

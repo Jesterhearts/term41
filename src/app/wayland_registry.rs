@@ -69,14 +69,14 @@ impl AppHost {
         let Some(registry) = WaylandRegistry::new(event_loop) else {
             return;
         };
-        self.wayland_tab_drag = WaylandTabDrag::new(&registry.connection, &registry.globals);
-        self.wayland_lock_keys = Some(WaylandLockKeys::new(&registry.connection));
-        self.wayland_registry = Some(registry);
+        self.wayland.tab_drag = WaylandTabDrag::new(&registry.connection, &registry.globals);
+        self.wayland.lock_keys = Some(WaylandLockKeys::new(&registry.connection));
+        self.wayland.registry = Some(registry);
         self.dispatch_wayland_registry();
     }
 
     pub(super) fn dispatch_wayland_registry(&mut self) {
-        let Some(registry) = &mut self.wayland_registry else {
+        let Some(registry) = &mut self.wayland.registry else {
             return;
         };
         // Process hotplug after the input queues have drained the current
@@ -104,19 +104,19 @@ impl AppHost {
                         })
                     });
                     if present {
-                        if let Some(drag) = &mut self.wayland_tab_drag {
+                        if let Some(drag) = &mut self.wayland.tab_drag {
                             drag.add_seat(globals.registry(), name, version);
                         }
-                        if let Some(keyboard) = &mut self.wayland_lock_keys {
+                        if let Some(keyboard) = &mut self.wayland.lock_keys {
                             keyboard.add_seat(globals.registry(), name, version);
                         }
                     }
                 }
                 SeatChange::Removed { name } => {
-                    if let Some(drag) = &mut self.wayland_tab_drag {
+                    if let Some(drag) = &mut self.wayland.tab_drag {
                         drag_cancelled |= drag.remove_seat(name);
                     }
-                    if let Some(keyboard) = &mut self.wayland_lock_keys {
+                    if let Some(keyboard) = &mut self.wayland.lock_keys {
                         keyboard.remove_seat(name);
                     }
                 }

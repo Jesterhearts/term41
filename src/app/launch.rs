@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
@@ -44,7 +43,6 @@ use super::WindowAddress;
 use super::WindowEventSender;
 use super::WindowLifecycleEvent;
 use super::WindowProxy;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use super::tab_drop;
 use super::tab_drop::WindowPosition;
 use crate::instance::LaunchId;
@@ -128,7 +126,6 @@ impl WindowStart {
         matches!(self, Self::Shell | Self::Command(_))
     }
 
-    #[cfg(any(windows, target_os = "macos", all(test, unix)))]
     fn position(&self) -> Option<WindowPosition> {
         match self {
             Self::Transfer { position, .. } => *position,
@@ -214,6 +211,16 @@ struct PendingSurface {
     size: StartupSize,
     focus_serial: u64,
     input: StartupInput,
+    #[cfg(target_os = "linux")]
+    x11_watch: StartupX11Watch,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(PartialEq, Eq)]
+enum StartupX11Watch {
+    WaitingForPaint,
+    Painted,
+    Watching,
 }
 
 impl PendingSurface {
@@ -238,8 +245,16 @@ impl PendingSurface {
         {
             tracing::warn!("Could not replace the startup buffers: {error}");
         }
-        if let Err(error) = presenter.present_initial_surface(&self.window) {
-            tracing::warn!("Could not repaint the startup surface: {error}");
+        match presenter.present_initial_surface(&self.window) {
+            Ok(()) => {
+                #[cfg(target_os = "linux")]
+                if self.x11_watch == StartupX11Watch::WaitingForPaint
+                    && super::linux_window::x11_window_id(&self.window).is_some()
+                {
+                    self.x11_watch = StartupX11Watch::Painted;
+                }
+            }
+            Err(error) => tracing::warn!("Could not repaint the startup surface: {error}"),
         }
     }
 }
@@ -406,6 +421,17 @@ impl PendingWindow {
         &self.surface.window
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn watch_x11_lock_keys(
+        &mut self,
+        keys: &mut super::lock_keys::X11LockKeys,
+    ) {
+        if self.surface.x11_watch != StartupX11Watch::Watching {
+            keys.watch(&self.surface.window);
+            self.surface.x11_watch = StartupX11Watch::Watching;
+        }
+    }
+
     fn handle_event(
         &mut self,
         event: CapturedWindowEvent,
@@ -506,7 +532,6 @@ impl SessionSetup {
 pub(crate) struct SpawnedSession {
     prepared: WindowSetup,
     session: Option<session::Session>,
-    position: Option<WindowPosition>,
 }
 
 pub(super) fn presentation_failure(startup: &StartupState) -> Option<&'static str> {
@@ -731,14 +756,7 @@ fn create_pending_surface(
         std::mem::take(&mut prepared.window.activation).for_window(event_loop),
     )
     .map_err(|error| LaunchFailure::classify(error.to_string(), shell.is_some()))?;
-    #[cfg(target_os = "macos")]
-    if let Some(WindowPosition::AppKit(point)) = prepared.start.position() {
-        tab_drop::position_macos_window(&window, point);
-    }
-    #[cfg(windows)]
-    if let Some(WindowPosition::Physical(point)) = prepared.start.position() {
-        tab_drop::position_windows_window(&window, point);
-    }
+    tab_drop::position_transfer_window(&window, prepared.start.position());
     let native_scale = window.scale_factor();
     let wayland = WindowHost::uses_whole_logical_pixels(&window);
     let mut initial_pixels = requested.to_physical(native_scale);
@@ -788,6 +806,15 @@ fn create_pending_surface(
     // also send the tiled size after the first startup buffer maps the window.
     let expect_configure =
         needs_session && (scale_resize.is_some() || config.fullscreen || wayland);
+    #[cfg(target_os = "linux")]
+    let x11_watch = if needs_session
+        && ready.is_ok()
+        && super::linux_window::x11_window_id(&window).is_some()
+    {
+        StartupX11Watch::Painted
+    } else {
+        StartupX11Watch::WaitingForPaint
+    };
     check_launch_surface(
         ready,
         cfg!(feature = "hardware-accelerated"),
@@ -802,6 +829,8 @@ fn create_pending_surface(
         size,
         focus_serial,
         input: StartupInput::default(),
+        #[cfg(target_os = "linux")]
+        x11_watch,
     };
     let now = Instant::now();
     let mut configuration = WindowConfiguration::new(prepared, sizing, native_scale, now);
@@ -884,7 +913,6 @@ fn spawn_prepared_session(
     Ok(SpawnedSession {
         prepared,
         session: Some(session),
-        position: None,
     })
 }
 
@@ -1023,7 +1051,6 @@ fn start_shell_worker(
             Ok(Box::new(SpawnedSession {
                 prepared,
                 session: Some(session),
-                position: None,
             }))
         });
         if spawn.check_running(deadline).is_ok() {
@@ -1032,29 +1059,33 @@ fn start_shell_worker(
     })
 }
 
-struct WindowWorkerLifetime(Arc<AtomicUsize>);
+type WindowWorkerLifetime = runtime41::SlotPermit<'static>;
 
-impl WindowWorkerLifetime {
-    fn reserve_session(workers: &Arc<AtomicUsize>) -> Option<Self> {
-        Self::reserve(workers, MAX_SESSION_WORKERS_PER_ORIGIN)
-    }
-
-    fn reserve(
-        workers: &Arc<AtomicUsize>,
-        limit: usize,
-    ) -> Option<Self> {
-        workers
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < limit).then_some(count + 1)
-            })
-            .ok()?;
-        Some(Self(workers.clone()))
-    }
-}
-
-impl Drop for WindowWorkerLifetime {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+impl super::LaunchState {
+    pub(super) fn new(initial_launch: Option<super::InitialLaunch>) -> Self {
+        Self {
+            next_window_preparation: 0,
+            preparing_local_windows: HashMap::new(),
+            local_preparation_workers: Arc::new(runtime41::BoundedSlots::new(
+                MAX_LOCAL_PREPARATION_WORKERS,
+            )),
+            preparing_launches: HashMap::new(),
+            broker_preparation_workers: Arc::new(runtime41::BoundedSlots::new(
+                MAX_BROKER_PREPARATION_WORKERS,
+            )),
+            pending_windows: HashMap::new(),
+            pending_presentations: HashMap::new(),
+            local_session_workers: Arc::new(runtime41::BoundedSlots::new(
+                MAX_SESSION_WORKERS_PER_ORIGIN,
+            )),
+            forwarded_session_workers: Arc::new(runtime41::BoundedSlots::new(
+                MAX_SESSION_WORKERS_PER_ORIGIN,
+            )),
+            initial_command_requested: initial_launch
+                .as_ref()
+                .is_some_and(|launch| launch.command.is_some()),
+            initial_launch,
+        }
     }
 }
 
@@ -1125,11 +1156,112 @@ fn expired_launch(
         .filter(|id| now >= id.deadline)
 }
 
+fn reconcile_open_window_config(
+    surface: &mut PendingSurface,
+    spawned: &mut SpawnedSession,
+) {
+    // Apply configuration changes from PTY setup before interpreting child
+    // output.
+    let prepared = &mut spawned.prepared;
+    let fonts_changed =
+        prepared.reconcile_window_config(config41::config(), surface.window.scale_factor());
+    surface.size.can_fit_fonts &= !fonts_changed;
+    let changed = surface.wallpaper.reconcile(&prepared.config);
+    surface
+        .wallpaper
+        .update(surface.presenter.as_mut(), changed);
+    if let Some(session) = &spawned.session {
+        crate::renderer::grid::apply_tab_settings(&session.tab, &prepared.config);
+    }
+    if let Some(presenter) = &mut surface.presenter {
+        presenter
+            .painter_mut()
+            .set_layout(prepared.font_system.fork(), prepared.config.gutter);
+    }
+}
+
+fn spawn_render_thread(
+    prepared: WindowSetup,
+    render_settings: RenderRestartSettings,
+    window: Arc<Window>,
+    display: winit::event_loop::OwnedDisplayHandle,
+    render: &RenderRuntime,
+    event_rx: mpsc::Receiver<RenderEvent>,
+    transfer_rx: mpsc::Receiver<crate::window_host::TabTransfer>,
+    startup_release_rx: mpsc::Receiver<Vec<crate::window_host::Tab>>,
+    start_time: Instant,
+    app_started: Instant,
+    background: Option<crate::renderer::startup_background::StartupBackground>,
+    fit_initial_fonts: bool,
+) -> io::Result<()> {
+    let WindowSetup {
+        cwd,
+        config,
+        font_system,
+        render_thread_handle,
+        tab_id,
+        ..
+    } = prepared;
+    let proxy = render.event_proxy.clone();
+    let input_state = render.input_state.clone();
+    let config_reload = render.config_reload.clone();
+    thread::Builder::new()
+        .name("renderer".into())
+        .spawn(move || {
+            render_thread_handle
+                .set(thread::current())
+                .expect("set render thread handle");
+            // Teardown must complete before the event loop can exit, even
+            // if this window's renderer panics or its native surface is
+            // gone.
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let mut config = config;
+                render_settings.apply_to(&mut config);
+                config.script_permissions = config41::config().script_permissions;
+                let mut renderer = RenderHost::new(
+                    event_rx,
+                    transfer_rx,
+                    config_reload,
+                    proxy.clone(),
+                    font_system,
+                    config,
+                    input_state,
+                    render_thread_handle,
+                    tab_id,
+                    cwd,
+                );
+                renderer.run(
+                    window,
+                    display,
+                    startup_release_rx,
+                    start_time,
+                    app_started,
+                    background,
+                    fit_initial_fonts,
+                )
+            }))
+            .unwrap_or(Err("render thread panicked"));
+            proxy.send_lifecycle_event(WindowLifecycleEvent::RenderStopped(result));
+        })
+        .map(|_| ())
+}
+
 impl AppHost {
+    #[cfg(target_os = "linux")]
+    pub(super) fn watch_painted_x11_windows(&mut self) {
+        // Subscribe after the first software buffer but before PTY setup can
+        // delay the replay of lock-key snapshots.
+        for pending in self.launch.pending_windows.values_mut() {
+            if pending.surface.x11_watch == StartupX11Watch::Painted {
+                pending.watch_x11_lock_keys(&mut self.x11.lock_keys);
+            }
+        }
+    }
+
     pub(super) fn refresh_pending_wallpapers(&mut self) {
-        if !self.pending_windows.is_empty() {
+        if !self.launch.pending_windows.is_empty() {
             let config = config41::config();
-            for pending in self.pending_windows.values_mut() {
+            for pending in self.launch.pending_windows.values_mut() {
                 pending.surface.refresh_wallpaper(&config);
             }
         }
@@ -1139,7 +1271,7 @@ impl AppHost {
         &mut self,
         event_loop: &ActiveEventLoop,
     ) {
-        if let Some(launch) = self.initial_launch.take() {
+        if let Some(launch) = self.launch.initial_launch.take() {
             let prepared = prepare_initial_window(launch, self.proxy.clone());
             self.begin_window_launch(event_loop, prepared, None, self.start_time);
         }
@@ -1163,10 +1295,7 @@ impl AppHost {
             LaunchStage::Queued,
             LaunchStage::Preparing,
         ) {
-            let Some(lifetime) = WindowWorkerLifetime::reserve(
-                &self.broker_preparation_workers,
-                MAX_BROKER_PREPARATION_WORKERS,
-            ) else {
+            let Some(lifetime) = self.launch.broker_preparation_workers.try_acquire_owned() else {
                 self.finish_window_launch(
                     Some(&requester),
                     LaunchFailure::NotStarted(PREPARATION_WORKERS_BUSY.into()),
@@ -1184,7 +1313,7 @@ impl AppHost {
                 move |_| Ok(prepare_forwarded_window(launch, events)),
             ) {
                 Ok(()) => {
-                    self.preparing_launches.insert(id, task);
+                    self.launch.preparing_launches.insert(id, task);
                 }
                 Err(error) => {
                     self.finish_window_launch(
@@ -1205,7 +1334,9 @@ impl AppHost {
     ) {
         self.advance_quit();
         let requester = match preparation {
-            WindowPreparation::Broker(id) if self.preparing_launches.remove(&id).is_some() => {
+            WindowPreparation::Broker(id)
+                if self.launch.preparing_launches.remove(&id).is_some() =>
+            {
                 WindowRequester::Broker(id)
             }
             WindowPreparation::Local(id) => {
@@ -1236,10 +1367,11 @@ impl AppHost {
 
     fn close_failed_presentations(&mut self) {
         let failed: Vec<_> = self
+            .launch
             .pending_presentations
             .keys()
-            .filter_map(|address| {
-                let startup = &self.windows.get(&address.id)?.startup;
+            .filter_map(|&address| {
+                let startup = &self.window_table.get(address)?.startup;
                 presentation_failure(startup).map(|error| (address.id, error))
             })
             .collect();
@@ -1258,18 +1390,20 @@ impl AppHost {
             WindowEvent::CloseRequested | WindowEvent::Destroyed
         ) {
             let pending = self
+                .launch
                 .pending_windows
                 .remove(&id)
                 .expect("pending window event");
             self.cancel_window_launch(pending.requester.as_ref(), &pending.phase);
         } else {
             let pending = self
+                .launch
                 .pending_windows
                 .get_mut(&id)
                 .expect("pending window event");
             if matches!(event.event, WindowEvent::Focused(true)) {
-                self.focus_serial += 1;
-                pending.surface.focus_serial = self.focus_serial;
+                self.window_table.focus_serial += 1;
+                pending.surface.focus_serial = self.window_table.focus_serial;
             }
             pending.handle_event(event, Instant::now());
         }
@@ -1285,7 +1419,7 @@ impl AppHost {
         let Some(PendingWindow {
             phase: WindowLaunchPhase::StartingSession(setup),
             ..
-        }) = self.pending_windows.get(&address.id)
+        }) = self.launch.pending_windows.get(&address.id)
         else {
             return;
         };
@@ -1297,7 +1431,7 @@ impl AppHost {
             surface,
             requester,
             phase,
-        } = self.pending_windows.remove(&address.id).unwrap();
+        } = self.launch.pending_windows.remove(&address.id).unwrap();
         let WindowLaunchPhase::StartingSession(setup) = phase else {
             unreachable!("only session setups can report a session");
         };
@@ -1316,7 +1450,9 @@ impl AppHost {
                 Ok(address) => {
                     let presentation = requester
                         .map_or(PendingPresentation::Initial, PendingPresentation::Requested);
-                    self.pending_presentations.insert(address, presentation);
+                    self.launch
+                        .pending_presentations
+                        .insert(address, presentation);
                 }
                 Err(failure) => self.finish_window_launch(requester.as_ref(), failure),
             }
@@ -1331,6 +1467,7 @@ impl AppHost {
         self.expire_local_window_preparations(now);
         self.expire_window_sessions(now);
         let ready: Vec<_> = self
+            .launch
             .pending_windows
             .iter_mut()
             .filter_map(|(&id, pending)| {
@@ -1358,14 +1495,14 @@ impl AppHost {
     }
 
     pub(super) fn cancel_pending_windows_for_quit(&mut self) {
-        self.initial_launch = None;
-        self.preparing_local_windows.clear();
-        for (id, _) in self.preparing_launches.drain() {
+        self.launch.initial_launch = None;
+        self.launch.preparing_local_windows.clear();
+        for (id, _) in self.launch.preparing_launches.drain() {
             if let Some(server) = &self.server {
                 server.complete(id, LaunchReply::Retry);
             }
         }
-        let pending = std::mem::take(&mut self.pending_windows);
+        let pending = std::mem::take(&mut self.launch.pending_windows);
         for pending in pending.into_values() {
             self.cancel_window_launch(pending.requester.as_ref(), &pending.phase);
         }
@@ -1380,11 +1517,11 @@ impl AppHost {
         start_time: Instant,
         task: &PreparationDeadline,
     ) -> io::Result<()> {
-        let lifetime = WindowWorkerLifetime::reserve(
-            &self.local_preparation_workers,
-            MAX_LOCAL_PREPARATION_WORKERS,
-        )
-        .ok_or_else(|| io::Error::other(PREPARATION_WORKERS_BUSY))?;
+        let lifetime = self
+            .launch
+            .local_preparation_workers
+            .try_acquire_owned()
+            .ok_or_else(|| io::Error::other(PREPARATION_WORKERS_BUSY))?;
         let events = self.proxy.clone();
         start_window_preparation(
             WindowPreparation::Transfer { tab: id, request },
@@ -1417,16 +1554,14 @@ impl AppHost {
             None,
             start_time,
             self.start_time,
-            self.focus_serial,
+            self.window_table.focus_serial,
         )
         .and_then(|(mut surface, config)| {
-            #[cfg(target_os = "linux")]
-            self.x11_lock_keys.watch(surface.window.as_ref());
             let (prepared, _) = config.settle(&mut surface);
-            let WindowStart::Transfer { position, .. } = prepared.start else {
+            let WindowStart::Transfer { .. } = prepared.start else {
                 unreachable!("tab transfers already have a PTY");
             };
-            let address = self.allocate_window_address(surface.window.id());
+            let address = self.window_table.allocate_address(surface.window.id());
             self.open_prepared_window(
                 event_loop,
                 surface,
@@ -1434,7 +1569,6 @@ impl AppHost {
                 SpawnedSession {
                     prepared: prepared.window,
                     session: None,
-                    position,
                 },
             )
         })
@@ -1443,64 +1577,36 @@ impl AppHost {
     fn open_prepared_window(
         &mut self,
         event_loop: &ActiveEventLoop,
-        surface: PendingSurface,
+        mut surface: PendingSurface,
         address: WindowAddress,
-        spawned: SpawnedSession,
+        mut spawned: SpawnedSession,
     ) -> Result<WindowAddress, LaunchFailure> {
+        reconcile_open_window_config(&mut surface, &mut spawned);
         let PendingSurface {
             window,
-            mut presenter,
-            mut wallpaper,
+            presenter,
+            wallpaper,
             render_settings,
-            mut size,
+            size,
             focus_serial,
             input,
             start_time,
+            #[cfg(target_os = "linux")]
+            x11_watch,
         } = surface;
-        let SpawnedSession {
-            mut prepared,
-            session,
-            position: transfer_position,
-        } = spawned;
+        let SpawnedSession { prepared, session } = spawned;
         let child_started = session.is_some();
-        #[cfg(windows)]
-        let _ = transfer_position;
-        // Configuration can change while the worker is opening the PTY.
-        // Apply it before the terminal starts interpreting child output.
-        let fonts_changed =
-            prepared.reconcile_window_config(config41::config(), window.scale_factor());
-        size.can_fit_fonts &= !fonts_changed;
-        let changed = wallpaper.reconcile(&prepared.config);
-        wallpaper.update(presenter.as_mut(), changed);
         let background = wallpaper.into_background();
-        if let Some(session) = &session {
-            crate::renderer::grid::apply_tab_settings(&session.tab, &prepared.config);
-        }
-        let initial_size = (session.is_some() && size.can_fit_fonts).then_some(size.current.into());
+        let initial_size = (child_started && size.can_fit_fonts).then_some(size.current.into());
         let WindowSetup {
-            cwd,
-            environment,
-            umask,
             config,
             font_system,
             render_thread_handle,
             tab_id,
             ..
-        } = prepared;
+        } = &prepared;
+        let tab_id = *tab_id;
         let (cell_width, cell_height) = (font_system.cell_width(), font_system.cell_height());
-        if let Some(presenter) = &mut presenter {
-            presenter
-                .painter_mut()
-                .set_layout(font_system.fork(), config.gutter);
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(WindowPosition::Physical(position)) = transfer_position {
-            tab_drop::position_x11_window(&window, position);
-        }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        if let Some(WindowPosition::Physical(position)) = transfer_position {
-            window.set_outer_position(position);
-        }
         let id = window.id();
         let proxy = WindowProxy {
             address,
@@ -1515,7 +1621,7 @@ impl AppHost {
         let (tabs, endpoints, start_terminal) = match session {
             Some(session) => {
                 if presenter.is_some() {
-                    session.tab.route.view.lock().startup_redraw = Some(proxy.clone());
+                    session.tab.route.set_startup_redraw(Some(proxy.clone()));
                 }
                 (
                     vec![session.tab],
@@ -1572,19 +1678,19 @@ impl AppHost {
                 active_tab,
                 window_hidden: false,
                 window_focused: false,
-                launch_environment: environment.clone(),
-                launch_umask: umask,
+                launch_environment: prepared.environment.clone(),
+                launch_umask: prepared.umask,
             },
             command: CommandRuntime::new(self.history_writer.clone()),
             render: RenderRuntime {
                 #[cfg(feature = "hardware-accelerated")]
                 frame_ready: None,
-                input_state: input_state.clone(),
+                input_state,
                 event_tx,
                 transfer_tx,
                 thread_handle: render_thread_handle.clone(),
-                event_proxy: proxy.clone(),
-                config_reload: config_reload.clone(),
+                event_proxy: proxy,
+                config_reload,
             },
             keyboard: KeyboardRuntime::default(),
             mouse: MouseRuntime::default(),
@@ -1599,55 +1705,48 @@ impl AppHost {
         };
         host.update_monitor_size(true);
         if let Some(start_terminal) = start_terminal {
-            start_terminal().map_err(|error| LaunchFailure::PossiblyStarted(error.to_string()))?;
+            start_terminal
+                .start()
+                .map_err(|error| LaunchFailure::PossiblyStarted(error.to_string()))?;
         }
         if crate::window_host::present_startup_frame(&mut host, &window) {
             window.request_redraw();
         }
+        #[cfg(target_os = "linux")]
+        if x11_watch != StartupX11Watch::Watching {
+            self.x11.lock_keys.watch(&window);
+        }
         let focused = window.has_focus();
-        let display = event_loop.owned_display_handle();
-        let app_started = self.start_time;
-        thread::Builder::new()
-            .name("renderer".into())
-            .spawn(move || {
-                render_thread_handle
-                    .set(thread::current())
-                    .expect("set render thread handle");
-                // Teardown must complete before the event loop can exit, even
-                // if this window's renderer panics or its native surface is
-                // gone.
-                let result = catch_unwind(AssertUnwindSafe(|| {
-                    let mut config = config;
-                    render_settings.apply_to(&mut config);
-                    config.script_permissions = config41::config().script_permissions;
-                    let mut renderer = RenderHost::new(
-                        event_rx,
-                        transfer_rx,
-                        config_reload,
-                        proxy.clone(),
-                        font_system,
-                        config,
-                        input_state,
-                        render_thread_handle,
-                        tab_id,
-                        cwd,
-                    );
-                    renderer.run(
-                        window,
-                        display,
-                        startup_release_rx,
-                        start_time,
-                        app_started,
-                        background,
-                        initial_size.is_some(),
-                    )
-                }))
-                .unwrap_or(Err("render thread panicked"));
-                proxy.send_lifecycle_event(WindowLifecycleEvent::RenderStopped(result));
-            })
-            .map_err(|error| LaunchFailure::classify(error.to_string(), child_started))?;
-        self.running_renderers.insert(address);
-        self.windows.insert(id, host);
+        spawn_render_thread(
+            prepared,
+            render_settings,
+            window,
+            event_loop.owned_display_handle(),
+            &host.render,
+            event_rx,
+            transfer_rx,
+            startup_release_rx,
+            start_time,
+            self.start_time,
+            background,
+            initial_size.is_some(),
+        )
+        .map_err(|error| LaunchFailure::classify(error.to_string(), child_started))?;
+        self.window_table.running_renderers.insert(address);
+        self.window_table.windows.insert(id, host);
+        self.replay_startup_input(event_loop, address, focus_serial, focused, input);
+        Ok(address)
+    }
+
+    fn replay_startup_input(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        address: WindowAddress,
+        focus_serial: u64,
+        focused: bool,
+        input: StartupInput,
+    ) {
+        let id = address.id;
         if self.reconcile_startup_focus(id, focus_serial, focused, &input) {
             let event = self.capture_window_event(id, WindowEvent::Focused(true));
             self.dispatch_window_event(event_loop, id, event);
@@ -1655,8 +1754,9 @@ impl AppHost {
         for event in input.events {
             self.dispatch_window_event(event_loop, id, event);
         }
-        if input.canceled_input {
-            let host = self.windows.get_mut(&id).unwrap();
+        if input.canceled_input
+            && let Some(host) = self.window_table.get_mut(address)
+        {
             if let Some(active) = input.canceled_preedit_active {
                 host.keyboard.ime_owner = Some(ImeOwner::Canceled);
                 host.keyboard.ime_preedit_active = active;
@@ -1666,7 +1766,6 @@ impl AppHost {
                     .into(),
             ));
         }
-        Ok(address)
     }
 
     fn reconcile_startup_focus(
@@ -1683,8 +1782,10 @@ impl AppHost {
                 .any(|event| matches!(event.event, WindowEvent::Focused(_)));
         // Replay focus for the new host's input state, but keep app-wide focus
         // ordered by when the native events arrived.
-        if focus_serial == self.focus_serial && (synthesize_focus || input.received_focus) {
-            self.last_focused = Some(id);
+        if focus_serial == self.window_table.focus_serial
+            && (synthesize_focus || input.received_focus)
+        {
+            self.window_table.last_focused = Some(id);
         }
         synthesize_focus
     }
@@ -1693,12 +1794,16 @@ impl AppHost {
         &mut self,
         id: WindowId,
     ) {
-        let address = self.allocate_window_address(id);
+        let address = self.window_table.allocate_address(id);
         let PendingWindow {
             mut surface,
             requester,
             phase,
-        } = self.pending_windows.remove(&id).expect("settled window");
+        } = self
+            .launch
+            .pending_windows
+            .remove(&id)
+            .expect("settled window");
         let WindowLaunchPhase::Configuring(mut config) = phase else {
             unreachable!("only configuring windows can settle");
         };
@@ -1737,7 +1842,7 @@ impl AppHost {
         };
         match spawned {
             Ok(()) => {
-                self.pending_windows.insert(
+                self.launch.pending_windows.insert(
                     id,
                     PendingWindow {
                         surface,
@@ -1755,11 +1860,11 @@ impl AppHost {
         requester: Option<&WindowRequester>,
     ) -> Option<WindowWorkerLifetime> {
         let workers = if requester.and_then(WindowRequester::broker).is_some() {
-            &self.forwarded_session_workers
+            &self.launch.forwarded_session_workers
         } else {
-            &self.local_session_workers
+            &self.launch.local_session_workers
         };
-        let Some(lifetime) = WindowWorkerLifetime::reserve_session(workers) else {
+        let Some(lifetime) = workers.try_acquire_owned() else {
             self.finish_window_launch(
                 requester,
                 LaunchFailure::NotStarted(
@@ -1821,13 +1926,10 @@ impl AppHost {
             shell,
             start_time,
             self.start_time,
-            self.focus_serial,
+            self.window_table.focus_serial,
         ) {
             Ok((surface, config)) => {
-                // The initial software buffer is already submitted.
-                #[cfg(target_os = "linux")]
-                self.x11_lock_keys.watch(surface.window.as_ref());
-                self.pending_windows.insert(
+                self.launch.pending_windows.insert(
                     surface.window.id(),
                     PendingWindow {
                         surface,
@@ -1896,7 +1998,7 @@ impl AppHost {
                 setup.start.spawn.cancel(),
             ),
         };
-        if requester.is_some() || self.initial_command_requested {
+        if requester.is_some() || self.launch.initial_command_requested {
             self.finish_window_launch(requester, failure);
         }
     }
@@ -1907,7 +2009,7 @@ impl AppHost {
     ) {
         self.finish_presented_moves(address);
         if let Some(PendingPresentation::Requested(WindowRequester::Broker(id))) =
-            self.pending_presentations.remove(&address)
+            self.launch.pending_presentations.remove(&address)
             && let Some(server) = &self.server
         {
             server.complete(id, LaunchReply::Opened);
@@ -1919,7 +2021,7 @@ impl AppHost {
         address: WindowAddress,
         result: Result<(), &'static str>,
     ) -> bool {
-        let requester = match self.pending_presentations.remove(&address) {
+        let requester = match self.launch.pending_presentations.remove(&address) {
             Some(PendingPresentation::Initial) if result.is_err() => None,
             Some(PendingPresentation::Requested(requester)) => Some(requester),
             _ => return false,
@@ -1954,7 +2056,7 @@ impl AppHost {
         now: Instant,
     ) {
         let server = self.server.as_ref();
-        self.preparing_launches.retain(|&id, _| {
+        self.launch.preparing_launches.retain(|&id, _| {
             if now < id.deadline {
                 return true;
             }
@@ -1963,7 +2065,7 @@ impl AppHost {
             }
             false
         });
-        self.pending_windows.retain(|_, pending| {
+        self.launch.pending_windows.retain(|_, pending| {
             if matches!(pending.phase, WindowLaunchPhase::StartingSession(_)) {
                 return true;
             }
@@ -1975,7 +2077,7 @@ impl AppHost {
             }
             false
         });
-        for presentation in self.pending_presentations.values_mut() {
+        for presentation in self.launch.pending_presentations.values_mut() {
             if let Some(id) = presentation.broker().filter(|id| now >= id.deadline) {
                 *presentation = PendingPresentation::ExpiredBroker;
                 if let Some(server) = server {
@@ -1990,6 +2092,7 @@ impl AppHost {
         now: Instant,
     ) {
         let expired: Vec<_> = self
+            .launch
             .pending_windows
             .iter()
             .filter_map(|(&id, pending)| match &pending.phase {
@@ -1998,7 +2101,7 @@ impl AppHost {
             })
             .collect();
         for id in expired {
-            let pending = self.pending_windows.remove(&id).unwrap();
+            let pending = self.launch.pending_windows.remove(&id).unwrap();
             let WindowLaunchPhase::StartingSession(setup) = pending.phase else {
                 unreachable!("only session setups have a setup timeout");
             };
@@ -2027,18 +2130,21 @@ impl AppHost {
     }
 
     pub(super) fn next_window_launch_deadline(&self) -> Option<Instant> {
-        self.pending_presentations
+        self.launch
+            .pending_presentations
             .values()
             .filter_map(PendingPresentation::broker)
-            .chain(self.preparing_launches.keys().copied())
+            .chain(self.launch.preparing_launches.keys().copied())
             .map(|id| id.deadline)
             .chain(
-                self.preparing_local_windows
+                self.launch
+                    .preparing_local_windows
                     .values()
                     .map(|pending| pending.task.deadline),
             )
             .chain(
-                self.pending_windows
+                self.launch
+                    .pending_windows
                     .values()
                     .map(|pending| pending.phase.next_deadline(pending.requester.as_ref())),
             )
@@ -2053,18 +2159,15 @@ impl AppHost {
         if self.quit.committed() {
             return;
         }
-        let Some(lifetime) = WindowWorkerLifetime::reserve(
-            &self.local_preparation_workers,
-            MAX_LOCAL_PREPARATION_WORKERS,
-        ) else {
+        let Some(lifetime) = self.launch.local_preparation_workers.try_acquire_owned() else {
             self.finish_window_launch(
                 Some(&WindowRequester::Local(requester)),
                 LaunchFailure::NotStarted(PREPARATION_WORKERS_BUSY.into()),
             );
             return;
         };
-        let id = self.next_window_preparation;
-        self.next_window_preparation += 1;
+        let id = self.launch.next_window_preparation;
+        self.launch.next_window_preparation += 1;
         let start_time = Instant::now();
         let pending = LocalWindowPreparation {
             requester: requester.clone(),
@@ -2079,7 +2182,7 @@ impl AppHost {
             prepare,
         ) {
             Ok(()) => {
-                self.preparing_local_windows.insert(id, pending);
+                self.launch.preparing_local_windows.insert(id, pending);
             }
             Err(error) => self.finish_window_launch(
                 Some(&WindowRequester::Local(requester)),
@@ -2093,7 +2196,7 @@ impl AppHost {
         id: u64,
         now: Instant,
     ) -> Option<WindowRequester> {
-        let pending = self.preparing_local_windows.remove(&id)?;
+        let pending = self.launch.preparing_local_windows.remove(&id)?;
         let requester = WindowRequester::Local(pending.requester.clone());
         if now < pending.task.deadline {
             Some(requester)
@@ -2111,6 +2214,7 @@ impl AppHost {
         now: Instant,
     ) {
         let expired: Vec<_> = self
+            .launch
             .preparing_local_windows
             .iter()
             .filter_map(|(&id, pending)| (now >= pending.task.deadline).then_some(id))
@@ -2126,7 +2230,7 @@ impl AppHost {
         message: String,
         mut diagnostic: impl io::Write,
     ) {
-        if let Some(host) = self.live_window_mut(address) {
+        if let Some(host) = self.window_table.get_mut(address) {
             let _ = host.handle_message(WindowMessage::ShowToast(message));
         } else {
             let _ = writeln!(diagnostic, "term41: {message}");
@@ -2167,9 +2271,12 @@ mod tests {
         let now = Instant::now();
         let mut app = AppHost::new(WindowEventSender::Headless(events), None, None, now);
         let (source, _) = add_quit_test_window(&mut app, 1);
-        let requester = app.windows[&source.id].render.event_proxy.clone();
+        let requester = app.window_table.windows[&source.id]
+            .render
+            .event_proxy
+            .clone();
         let canceled = Arc::new(AtomicBool::new(false));
-        app.preparing_local_windows.insert(
+        app.launch.preparing_local_windows.insert(
             0,
             LocalWindowPreparation {
                 requester,
@@ -2198,9 +2305,12 @@ mod tests {
         let now = Instant::now();
         let mut app = AppHost::new(WindowEventSender::Headless(events.clone()), None, None, now);
         let (source, _) = add_quit_test_window(&mut app, 1);
-        let requester = app.windows[&source.id].render.event_proxy.clone();
+        let requester = app.window_table.windows[&source.id]
+            .render
+            .event_proxy
+            .clone();
         let canceled = Arc::new(AtomicBool::new(false));
-        app.preparing_local_windows.insert(
+        app.launch.preparing_local_windows.insert(
             0,
             LocalWindowPreparation {
                 requester,
@@ -2226,12 +2336,12 @@ mod tests {
         let now = Instant::now();
         let (events, _) = mpsc::channel();
         let mut app = AppHost::new(WindowEventSender::Headless(events), None, None, now);
-        let workers = app.broker_preparation_workers.clone();
+        let workers = app.launch.broker_preparation_workers.clone();
         let limit = MAX_BROKER_PREPARATION_WORKERS;
         let _other_workers: Vec<_> = (1..limit)
-            .map(|_| WindowWorkerLifetime::reserve(&workers, limit).unwrap())
+            .map(|_| workers.try_acquire_owned().unwrap())
             .collect();
-        let lifetime = WindowWorkerLifetime::reserve(&workers, limit).unwrap();
+        let lifetime = workers.try_acquire_owned().unwrap();
         let deadline = now + LOCAL_PREPARATION_TIMEOUT;
         let id = LaunchId::with_deadline(deadline);
         let task = PreparationDeadline::new(deadline);
@@ -2252,20 +2362,20 @@ mod tests {
             },
         )
         .unwrap();
-        app.preparing_launches.insert(id, task);
+        app.launch.preparing_launches.insert(id, task);
         running.recv_timeout(timeout).unwrap();
 
         app.expire_forwarded_windows(deadline);
-        assert!(app.preparing_launches.is_empty());
+        assert!(app.launch.preparing_launches.is_empty());
         assert_eq!(app.next_window_launch_deadline(), None);
-        assert!(WindowWorkerLifetime::reserve(&workers, limit).is_none());
+        assert!(workers.try_acquire_owned().is_none());
 
         release.send(()).unwrap();
         assert!(matches!(
             replies.recv_timeout(timeout),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
-        assert!(WindowWorkerLifetime::reserve(&workers, limit).is_some());
+        assert!(workers.try_acquire_owned().is_some());
     }
 
     #[test]
@@ -2278,8 +2388,8 @@ mod tests {
             generation: 2,
             ..source
         };
-        app.windows
-            .get_mut(&source.id)
+        app.window_table
+            .get_mut(source)
             .unwrap()
             .render
             .event_proxy
@@ -2295,7 +2405,7 @@ mod tests {
         assert_eq!(diagnostic, b"term41: Could not open window: test error\n");
         assert_eq!(app.exit_status, ExitCode::FAILURE);
         assert!(
-            app.windows[&address.id]
+            app.window_table.windows[&address.id]
                 .render
                 .input_state
                 .lock()
@@ -2315,8 +2425,8 @@ mod tests {
         );
         let pending = WindowId::from(1);
         let active = WindowId::from(2);
-        app.focus_serial = 2;
-        app.last_focused = Some(active);
+        app.window_table.focus_serial = 2;
+        app.window_table.last_focused = Some(active);
         let mut buffered = StartupInput::default();
         for focused in [true, false] {
             buffered.record(
@@ -2326,10 +2436,10 @@ mod tests {
         }
 
         assert!(!app.reconcile_startup_focus(pending, 1, false, &buffered));
-        assert_eq!(app.last_focused, Some(active));
+        assert_eq!(app.window_table.last_focused, Some(active));
 
         assert!(!app.reconcile_startup_focus(pending, 2, false, &buffered));
-        assert_eq!(app.last_focused, Some(pending));
+        assert_eq!(app.window_table.last_focused, Some(pending));
     }
 
     #[test]
@@ -2627,7 +2737,7 @@ mod tests {
         });
         running.recv_timeout(timeout).unwrap();
         let deadline = now + LOCAL_PREPARATION_TIMEOUT;
-        app.preparing_launches.insert(
+        app.launch.preparing_launches.insert(
             LaunchId::with_deadline(deadline),
             PreparationDeadline::new(deadline),
         );
@@ -2635,9 +2745,9 @@ mod tests {
         app.quit.request();
         app.advance_quit();
         assert!(matches!(app.quit, quit::Quit::Finishing));
-        assert!(app.preparing_launches.is_empty());
+        assert!(app.launch.preparing_launches.is_empty());
         assert!(app.windows_finished());
-        assert_eq!(app.local_preparation_workers.load(Ordering::Acquire), 1);
+        assert!(app.launch.local_preparation_workers.has_active());
         assert!(app.finish_local_preparation(0, now).is_none());
         drop(app);
         release.send(()).unwrap();
@@ -2671,18 +2781,21 @@ mod tests {
 
         let mut app = AppHost::new(window.render.event_proxy.event_sender(), None, None, now);
         let (source, _) = add_quit_test_window(&mut app, 1);
-        let requester = app.windows[&source.id].render.event_proxy.clone();
-        app.windows.insert(address.id, window);
-        app.pending_presentations.insert(
+        let requester = app.window_table.windows[&source.id]
+            .render
+            .event_proxy
+            .clone();
+        app.window_table.windows.insert(address.id, window);
+        app.launch.pending_presentations.insert(
             address,
             PendingPresentation::Requested(WindowRequester::Local(requester)),
         );
         app.window_presented(address);
         app.window_presented(address);
         app.close_window(address.id, Ok(()));
-        assert!(app.pending_presentations.is_empty());
+        assert!(app.launch.pending_presentations.is_empty());
         assert!(
-            app.windows[&source.id]
+            app.window_table.windows[&source.id]
                 .render
                 .input_state
                 .lock()
@@ -2702,14 +2815,15 @@ mod tests {
             None,
             Instant::now(),
         );
-        app.pending_presentations
+        app.launch
+            .pending_presentations
             .insert(address, PendingPresentation::Initial);
         window.startup.launch_presented = true;
         app.window_presented(address);
         let result = window.handle_message(WindowMessage::RestoreSoftwareRenderer(Box::new(
             FontSystem::new(None, 14.0, 1),
         )));
-        app.windows.insert(address.id, window);
+        app.window_table.windows.insert(address.id, window);
         app.close_window(address.id, result);
 
         assert_eq!(app.exit_status, ExitCode::FAILURE);
@@ -2726,9 +2840,12 @@ mod tests {
         let proxy = window.render.event_proxy.clone();
         let mut app = AppHost::new(proxy.event_sender(), None, None, Instant::now());
         let (source, _) = add_quit_test_window(&mut app, 1);
-        let requester = app.windows[&source.id].render.event_proxy.clone();
-        app.windows.insert(address.id, window);
-        app.pending_presentations.insert(
+        let requester = app.window_table.windows[&source.id]
+            .render
+            .event_proxy
+            .clone();
+        app.window_table.windows.insert(address.id, window);
+        app.launch.pending_presentations.insert(
             address,
             PendingPresentation::Requested(WindowRequester::Local(requester)),
         );
@@ -2740,7 +2857,7 @@ mod tests {
         assert_eq!(app.exit_status, ExitCode::FAILURE);
         assert!(app.window_failure_diagnostic.is_none());
         assert!(
-            app.windows[&source.id]
+            app.window_table.windows[&source.id]
                 .render
                 .input_state
                 .lock()
@@ -2761,8 +2878,8 @@ mod tests {
         let deadline = before + Duration::from_secs(1);
         let launch = LaunchId::with_deadline(deadline);
         let mut app = AppHost::new(proxy, None, None, before);
-        app.windows.insert(address.id, window);
-        app.pending_presentations.insert(
+        app.window_table.windows.insert(address.id, window);
+        app.launch.pending_presentations.insert(
             address,
             PendingPresentation::Requested(WindowRequester::Broker(launch)),
         );
@@ -2771,13 +2888,13 @@ mod tests {
         assert_eq!(app.next_window_launch_deadline(), Some(deadline));
         app.expire_forwarded_windows(deadline);
         assert!(matches!(
-            app.pending_presentations.get(&address),
+            app.launch.pending_presentations.get(&address),
             Some(PendingPresentation::ExpiredBroker)
         ));
         assert_eq!(app.next_window_launch_deadline(), None);
         app.window_presented(address);
-        assert!(app.windows.contains_key(&address.id));
-        assert!(app.pending_presentations.is_empty());
+        assert!(app.window_table.windows.contains_key(&address.id));
+        assert!(app.launch.pending_presentations.is_empty());
     }
 
     #[test]
@@ -2791,9 +2908,9 @@ mod tests {
             None,
             deadline,
         );
-        app.windows.insert(address.id, window);
-        app.running_renderers.insert(address);
-        app.pending_presentations.insert(
+        app.window_table.windows.insert(address.id, window);
+        app.window_table.running_renderers.insert(address);
+        app.launch.pending_presentations.insert(
             address,
             PendingPresentation::Requested(WindowRequester::Broker(LaunchId::with_deadline(
                 deadline,
@@ -2803,8 +2920,8 @@ mod tests {
         app.expire_forwarded_windows(deadline);
         app.renderer_stopped(address, Err("renderer stopped before its first frame"));
 
-        assert!(app.pending_presentations.is_empty());
-        assert!(!app.windows.contains_key(&address.id));
+        assert!(app.launch.pending_presentations.is_empty());
+        assert!(!app.window_table.windows.contains_key(&address.id));
         assert_eq!(app.exit_status, ExitCode::FAILURE);
         assert_eq!(
             app.window_failure_diagnostic,
@@ -2841,7 +2958,7 @@ mod tests {
                 let (events, _) = mpsc::channel();
                 let mut app =
                     AppHost::new(WindowEventSender::Headless(events), None, Some(launch), now);
-                assert!(app.initial_launch.take().is_some());
+                assert!(app.launch.initial_launch.take().is_some());
                 let setup = SessionSetup::new(address, None, now);
                 let spawn = setup.start.spawn.clone();
                 let phase = if spawning {
@@ -2956,14 +3073,20 @@ mod tests {
         let now = Instant::now();
         let mut app = AppHost::new(WindowEventSender::Headless(events), None, None, now);
         let (source, _) = add_quit_test_window(&mut app, 1);
-        let requester = app.windows[&source.id].render.event_proxy.clone();
+        let requester = app.window_table.windows[&source.id]
+            .render
+            .event_proxy
+            .clone();
         let setup = SessionSetup::new(requester.address, None, now);
         let deadline = setup.start.deadline;
         setup.start.spawn.begin(deadline).unwrap();
         app.finish_expired_session(&setup, Some(&WindowRequester::Local(requester)), deadline);
         assert!(setup.start.spawn.check_running(deadline).is_err());
         {
-            let input = app.windows[&source.id].render.input_state.lock();
+            let input = app.window_table.windows[&source.id]
+                .render
+                .input_state
+                .lock();
             let message = &input.toast.as_ref().unwrap().text;
             assert!(message.contains("shell may have started"));
             assert!(message.contains("Timed out during session setup"));
@@ -2987,7 +3110,9 @@ mod tests {
                 start: SessionStart::new(Instant::now()),
             },
             WindowEventSender::Headless(events),
-            WindowWorkerLifetime::reserve_session(&Arc::default()).unwrap(),
+            Arc::new(runtime41::BoundedSlots::new(1))
+                .try_acquire_owned()
+                .unwrap(),
             move |_, _| {
                 spawned.send(()).unwrap();
                 Err(LaunchFailure::NotStarted("test worker".into()))
@@ -3013,9 +3138,9 @@ mod tests {
         let now = Instant::now();
         let launch = LaunchId::with_deadline(now + timeout);
         let mut app = AppHost::new(WindowEventSender::Headless(events.clone()), None, None, now);
-        let workers = app.forwarded_session_workers.clone();
-        let other_slots: Vec<_> = (1..MAX_SESSION_WORKERS_PER_ORIGIN)
-            .map(|_| WindowWorkerLifetime::reserve_session(&workers).unwrap())
+        let workers = app.launch.forwarded_session_workers.clone();
+        let _other_slots: Vec<_> = (1..MAX_SESSION_WORKERS_PER_ORIGIN)
+            .map(|_| workers.try_acquire_owned().unwrap())
             .collect();
         let setup = SessionSetup::new(
             WindowAddress {
@@ -3028,7 +3153,7 @@ mod tests {
         start_session_worker(
             &setup,
             WindowEventSender::Headless(events),
-            WindowWorkerLifetime::reserve_session(&workers).unwrap(),
+            workers.try_acquire_owned().unwrap(),
             move |_, _| {
                 started.send(()).unwrap();
                 blocked.recv_timeout(timeout).unwrap();
@@ -3043,7 +3168,7 @@ mod tests {
             launch.deadline,
         );
         assert!(setup.start.spawn.check_running(launch.deadline).is_err());
-        assert!(WindowWorkerLifetime::reserve_session(&workers).is_none());
+        assert!(workers.try_acquire_owned().is_none());
         assert!(app.begin_session_setup(None).is_some());
         release.send(()).unwrap();
         drop(app);
@@ -3052,14 +3177,14 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
         let deadline = Instant::now() + timeout;
-        while workers.load(Ordering::Acquire) != other_slots.len() {
+        while workers.try_acquire_owned().is_none() {
             assert!(
                 Instant::now() < deadline,
                 "expired worker did not release its slot"
             );
             thread::yield_now();
         }
-        assert!(WindowWorkerLifetime::reserve_session(&workers).is_some());
+        assert!(workers.try_acquire_owned().is_some());
     }
 
     #[cfg(unix)]
@@ -3091,7 +3216,9 @@ mod tests {
         start_session_worker(
             &setup,
             WindowEventSender::Headless(events),
-            WindowWorkerLifetime::reserve_session(&Arc::default()).unwrap(),
+            Arc::new(runtime41::BoundedSlots::new(1))
+                .try_acquire_owned()
+                .unwrap(),
             move |_, _| {
                 started.send(()).unwrap();
                 blocked.recv_timeout(timeout).unwrap();
@@ -3135,11 +3262,18 @@ mod tests {
         let request = launch
             .broker_request()
             .expect("shell launches use election");
-        assert_eq!(request.cwd.as_deref(), Some(cwd.as_os_str()));
+        assert_eq!(request.cwd, Some(cwd.as_os_str()));
         assert_eq!(request.environment, environment);
         assert_eq!(request.umask, Some(0o077));
 
-        let forwarded = prepare_forwarded_window(request, wallpaper_test_events());
+        let forwarded = prepare_forwarded_window(
+            ShellLaunch {
+                cwd: request.cwd.map(OsString::from),
+                environment: request.environment.to_vec(),
+                umask: request.umask,
+            },
+            wallpaper_test_events(),
+        );
         assert_eq!(forwarded.window.cwd.as_deref(), Some(cwd.as_path()));
         assert_eq!(forwarded.window.umask, Some(0o077));
         assert!(matches!(forwarded.start, WindowStart::Shell));
@@ -3245,7 +3379,9 @@ mod tests {
         start_session_worker(
             &setup,
             events.clone(),
-            WindowWorkerLifetime::reserve_session(&Arc::default()).unwrap(),
+            Arc::new(runtime41::BoundedSlots::new(1))
+                .try_acquire_owned()
+                .unwrap(),
             move |spawn, deadline| {
                 entered.send(()).unwrap();
                 resume.recv_timeout(timeout).unwrap();
@@ -3288,7 +3424,9 @@ mod tests {
             &prepared.window,
             deadline,
             WindowEventSender::Headless(events),
-            WindowWorkerLifetime::reserve_session(&Arc::default()).unwrap(),
+            Arc::new(runtime41::BoundedSlots::new(1))
+                .try_acquire_owned()
+                .unwrap(),
         )
         .unwrap();
         while !dir.path().join("ready").exists() {
@@ -3310,11 +3448,16 @@ mod tests {
         let (events, _) = mpsc::channel();
         let mut app = AppHost::new(WindowEventSender::Headless(events), None, None, now);
         let (source, _) = add_quit_test_window(&mut app, 1);
-        let requester = WindowRequester::Local(app.windows[&source.id].render.event_proxy.clone());
+        let requester = WindowRequester::Local(
+            app.window_table.windows[&source.id]
+                .render
+                .event_proxy
+                .clone(),
+        );
         app.cancel_window_launch(Some(&requester), &phase);
         drop(phase);
         assert!(
-            app.windows[&source.id]
+            app.window_table.windows[&source.id]
                 .render
                 .input_state
                 .lock()
@@ -3402,7 +3545,9 @@ mod tests {
             &provisional.window,
             &setup.start,
             WindowEventSender::Headless(events),
-            WindowWorkerLifetime::reserve_session(&Arc::default()).unwrap(),
+            Arc::new(runtime41::BoundedSlots::new(1))
+                .try_acquire_owned()
+                .unwrap(),
             window,
         )
         .unwrap();
@@ -3480,7 +3625,7 @@ mod tests {
 
         let (mut host, _) = crate::window_host::headless_host();
         host.input.endpoints.insert(id, session.endpoint);
-        (session.start_terminal)().unwrap();
+        session.start_terminal.start().unwrap();
 
         assert!(matches!(
             events.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -3497,7 +3642,7 @@ mod tests {
         let id = session.tab.id;
         let (mut host, _) = crate::window_host::headless_host();
         host.input.endpoints.insert(id, session.endpoint);
-        (session.start_terminal)().unwrap();
+        session.start_terminal.start().unwrap();
         host.input
             .endpoints
             .get_mut(&id)
@@ -3693,7 +3838,9 @@ mod tests {
             &early.window,
             deadline,
             WindowEventSender::Headless(events),
-            WindowWorkerLifetime::reserve_session(&Arc::default()).unwrap(),
+            Arc::new(runtime41::BoundedSlots::new(1))
+                .try_acquire_owned()
+                .unwrap(),
         )
         .unwrap();
         wait_for_features(&early_dir);

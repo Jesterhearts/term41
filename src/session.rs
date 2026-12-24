@@ -17,7 +17,6 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use commands41::CommandEditor;
 use config41::Config;
 use font41::FontSystem;
 use parking_lot::Mutex;
@@ -31,6 +30,7 @@ use terminal41::TerminalEffects;
 use terminal41::TerminalOutputEnd;
 use terminal41::TerminalThread;
 use terminal41::io::clipboard::ClipboardApproval;
+use terminal41::selection::CapturedSelection;
 use terminal41::settings;
 
 use crate::app::AppEvent;
@@ -45,6 +45,10 @@ use crate::window_host::TabMessage;
 use crate::window_host::WindowMessage;
 
 pub(crate) type LaunchEnvironment = Arc<[(OsString, OsString)]>;
+
+pub(crate) fn unconfirmed_launch_message(error: impl std::fmt::Display) -> String {
+    format!("The requested process may have run. Check its effects before retrying: {error}")
+}
 
 #[derive(Debug)]
 pub(crate) enum LaunchFailure {
@@ -74,9 +78,7 @@ impl LaunchFailure {
     pub(crate) fn user_message(self) -> String {
         match self {
             Self::NotStarted(message) => message,
-            Self::PossiblyStarted(message) => format!(
-                "The requested process may have run. Check its effects before retrying: {message}"
-            ),
+            Self::PossiblyStarted(message) => unconfirmed_launch_message(message),
         }
     }
 }
@@ -196,14 +198,13 @@ impl LaunchDirectorySource {
         let Some(argument) = &self.argument else {
             return Ok(self.current_directory());
         };
-        let mut path =
-            crate::resolve_command_palette_working_directory(self.home.as_deref(), argument)
-                .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "No working directory for this argument",
-                    )
-                })?;
+        let mut path = resolve_command_palette_working_directory(self.home.as_deref(), argument)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "No working directory for this argument",
+                )
+            })?;
         if path.is_relative()
             && let Some(base) = self.current_directory()
         {
@@ -266,15 +267,20 @@ pub(crate) struct SessionRequest {
 pub(crate) struct SessionRoute {
     pub(crate) view: Mutex<SessionView>,
     pub(crate) background_header: Mutex<Option<TabHeader>>,
-    /// The last complete scene survives surface replacement and tab moves.
-    pub(crate) presented: Mutex<Option<PresentedTerminalScene>>,
-    pub(crate) captured_selection: Mutex<Option<Arc<terminal41::selection::CapturedSelection>>>,
+    presentation: Mutex<PresentationState>,
     pub(crate) exited: AtomicBool,
     pub(crate) output_end: OnceLock<TerminalOutputEnd>,
     pub(crate) retain_on_exit: bool,
     pub(crate) exit_status: Mutex<Option<String>>,
     pub(crate) reported_exit: AtomicBool,
     pub(crate) pending_permissions: Mutex<PendingPermissions>,
+}
+
+#[derive(Default)]
+struct PresentationState {
+    // The last complete scene survives surface replacement and tab moves.
+    scene: Option<PresentedTerminalScene>,
+    selection: Option<Arc<CapturedSelection>>,
 }
 
 #[derive(Clone)]
@@ -284,7 +290,75 @@ pub(crate) struct PresentedTerminalScene {
     pub(crate) blink_sampled_at: std::time::Instant,
 }
 
+impl PresentedTerminalScene {
+    pub(crate) fn is_synchronized(&self) -> bool {
+        self.snapshot.synchronized_scene.is_some()
+    }
+}
+
 impl SessionRoute {
+    pub(crate) fn new(
+        renderer: Arc<term41::RenderWake>,
+        retain_on_exit: bool,
+    ) -> Self {
+        Self {
+            view: Mutex::new(SessionView {
+                renderer,
+                startup_redraw: None,
+            }),
+            background_header: Mutex::default(),
+            presentation: Mutex::default(),
+            exited: AtomicBool::default(),
+            output_end: OnceLock::new(),
+            retain_on_exit,
+            exit_status: Mutex::default(),
+            reported_exit: AtomicBool::default(),
+            pending_permissions: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn presented_scene(&self) -> Option<PresentedTerminalScene> {
+        self.presentation.lock().scene.clone()
+    }
+
+    pub(crate) fn set_startup_redraw(
+        &self,
+        proxy: Option<WindowProxy>,
+    ) {
+        self.view.lock().startup_redraw = proxy;
+    }
+
+    pub(crate) fn captured_selection(&self) -> Option<Arc<CapturedSelection>> {
+        self.presentation.lock().selection.clone()
+    }
+
+    pub(crate) fn take_captured_selection(&self) -> Option<Arc<CapturedSelection>> {
+        self.presentation.lock().selection.take()
+    }
+
+    pub(crate) fn presentation_snapshot(
+        &self
+    ) -> (
+        Option<PresentedTerminalScene>,
+        Option<Arc<CapturedSelection>>,
+    ) {
+        self.with_presentation(|scene, selection| (scene.cloned(), selection.clone()))
+    }
+
+    pub(crate) fn with_presentation<T>(
+        &self,
+        update: impl FnOnce(Option<&PresentedTerminalScene>, &mut Option<Arc<CapturedSelection>>) -> T,
+    ) -> T {
+        let mut presentation = self.presentation.lock();
+        let PresentationState { scene, selection } = &mut *presentation;
+        update(scene.as_ref(), selection)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_presented_scene(&self) -> Option<PresentedTerminalScene> {
+        self.presentation.lock().scene.take()
+    }
+
     pub(crate) fn finish_output(
         &self,
         recorder: &RecorderControl,
@@ -334,26 +408,25 @@ impl SessionRoute {
         &self,
         scene: PresentedTerminalScene,
     ) {
-        let mut presented = self.presented.lock();
-        let mut selection = self.captured_selection.lock();
-        if selection
+        let mut presentation = self.presentation.lock();
+        if presentation
+            .selection
             .as_ref()
             .is_some_and(|selected| !selected.matches_scene(&scene.snapshot))
         {
-            selection.take();
+            presentation.selection.take();
         }
-        *presented = Some(scene);
+        presentation.scene = Some(scene);
     }
 }
 
+#[cfg(test)]
 pub(crate) fn captured_selection_for_scene(
     route: &SessionRoute,
     scene: &PresentedTerminalScene,
 ) -> Option<Arc<terminal41::selection::CapturedSelection>> {
     route
-        .captured_selection
-        .lock()
-        .clone()
+        .captured_selection()
         .filter(|selection| selection.matches_scene(&scene.snapshot))
 }
 
@@ -395,7 +468,7 @@ pub(crate) fn snapshot_for_tab_preview<'a>(
     if !incoming.synchronized_update_active {
         return Cow::Borrowed(incoming);
     }
-    let (scene, _) = scene_for_synchronized_update(incoming, route.presented.lock().clone());
+    let (scene, _) = scene_for_synchronized_update(incoming, route.presented_scene());
     let snapshot = match scene {
         Some(scene) => {
             renderer41::frame_state::suspended_terminal_snapshot(&scene.snapshot, incoming)
@@ -424,7 +497,7 @@ fn tab_preview_uses_the_latest_synchronized_capture_before_presentation() {
     let incoming = snapshot(&mut terminal.inner);
     let preview = snapshot_for_tab_preview(&incoming, &tab.route);
     assert_eq!(preview.rows[0].cells.concat().trim_end(), "new");
-    let presented = tab.route.presented.lock();
+    let presented = tab.route.presented_scene();
     let presented = presented.as_ref().unwrap();
     assert_eq!(presented.snapshot.rows[0].cells.concat().trim_end(), "old");
 }
@@ -615,7 +688,82 @@ pub(crate) struct Session {
     pub(crate) endpoint: InputEndpoint,
     /// Start processing once the window thread can route replies and the
     /// terminal has its initial view visibility.
-    pub(crate) start_terminal: Box<dyn FnOnce() -> std::io::Result<()> + Send>,
+    pub(crate) start_terminal: PendingTerminalWorker,
+}
+
+pub(crate) struct PendingTerminalWorker(PendingWorker);
+
+enum PendingWorker {
+    Terminal(Box<TerminalWorker>),
+    #[cfg(test)]
+    Test(TestTerminalStart),
+}
+
+struct TerminalWorker {
+    worker: std::sync::Weak<TerminalThread>,
+    task: terminal41::TerminalTaskSpec,
+    input: pty_pipe41::InputShutdown,
+    recorder: RecorderControl,
+    completion: Option<LaunchCommandCompletion>,
+}
+
+#[cfg(test)]
+pub(crate) enum TestTerminalStart {
+    Ready,
+    Unavailable,
+    Notify(std::sync::mpsc::Sender<()>),
+    OpenSearch(Arc<Mutex<Terminal>>),
+}
+
+impl PendingTerminalWorker {
+    #[cfg(test)]
+    pub(crate) fn for_test(start: TestTerminalStart) -> Self {
+        Self(PendingWorker::Test(start))
+    }
+
+    pub(crate) fn start(self) -> io::Result<()> {
+        match self.0 {
+            PendingWorker::Terminal(pending) => {
+                let TerminalWorker {
+                    worker,
+                    task,
+                    input,
+                    recorder,
+                    completion,
+                } = *pending;
+                let Some(worker) = worker.upgrade() else {
+                    input.stop();
+                    recorder.finish_session(TerminalOutputEnd::Closed);
+                    return Err(io::Error::other("terminal session was closed"));
+                };
+                if let Err(error) = worker.spawn(task) {
+                    input.stop();
+                    recorder.finish_session(TerminalOutputEnd::WorkerFailed);
+                    return Err(error);
+                }
+                if let Some(completion) = completion {
+                    completion.endpoint_ready();
+                }
+                Ok(())
+            }
+            #[cfg(test)]
+            PendingWorker::Test(start) => {
+                match start {
+                    TestTerminalStart::Ready => {}
+                    TestTerminalStart::Unavailable => {
+                        return Err(io::Error::other("worker unavailable"));
+                    }
+                    TestTerminalStart::Notify(sender) => sender.send(()).unwrap(),
+                    TestTerminalStart::OpenSearch(terminal) => {
+                        terminal
+                            .lock()
+                            .update_search(terminal41::view::SearchAction::Open);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 enum CompletionState {
@@ -798,21 +946,7 @@ fn spawn_session_inner(
     // A shell can produce output before the parser starts waiting.
     let terminal_thread = Arc::new(TerminalThread::new());
     let terminal_thread_handle = terminal_thread.wake.clone();
-    let route = Arc::new(SessionRoute {
-        background_header: Mutex::default(),
-        presented: Mutex::default(),
-        captured_selection: Default::default(),
-        view: Mutex::new(SessionView {
-            renderer: render_thread_handle,
-            startup_redraw: None,
-        }),
-        exited: AtomicBool::new(false),
-        output_end: OnceLock::new(),
-        retain_on_exit: command.is_some(),
-        exit_status: Mutex::default(),
-        reported_exit: AtomicBool::default(),
-        pending_permissions: Mutex::default(),
-    });
+    let route = Arc::new(SessionRoute::new(render_thread_handle, command.is_some()));
 
     let launch_directory = cwd.clone().or_else(|| {
         if environment.is_none() {
@@ -875,125 +1009,197 @@ fn spawn_session_inner(
     let terminal = Arc::new(Mutex::new(terminal));
     let recorder = RecorderControl::new();
 
-    let record_output = recorder.clone();
-    #[cfg(target_os = "linux")]
-    let output_events = events.clone();
-    let finish_recording = recorder.clone();
-    let start_failure = recorder.clone();
-    let worker = Arc::downgrade(&terminal_thread);
-    let worker_terminal = terminal.clone();
-    let resize_terminal = terminal.clone();
-    let resize_pty = pty.geometry_resize_handle();
-    let snapshot_route = route.clone();
-    let published_snapshots = snapshot_output.clone();
-    let effects_route = route.clone();
-    let drain_route = route.clone();
-    let foreground = pty.foreground();
-    let worker_foreground = foreground.clone();
-    let disable_input = writer.input_shutdown();
-    let replies = writer.reply_writer();
-    let pending_effects = PendingEffects::default();
-    let start_terminal = Box::new(move || {
-        let Some(worker) = worker.upgrade() else {
-            disable_input();
-            start_failure.finish_session(TerminalOutputEnd::Closed);
-            return Err(std::io::Error::other("terminal session was closed"));
-        };
-        let disable_finished_input = disable_input.clone();
-        let result = worker.spawn(terminal41::TerminalTaskSpec {
-            name: format!("terminal-{}", id.0),
-            terminal: worker_terminal,
-            pty_reader,
-            snapshot_publisher,
-            snapshot_ready: Box::new(move || {
-                snapshot_route.notify_published_snapshot(&published_snapshots);
-            }),
-            tee_read: Box::new(move |bytes| {
-                #[cfg(target_os = "linux")]
-                if bytes.len() >= 1024 {
-                    output_events.note_output();
-                }
-                crate::perf_ctrl_c::observe_pty_output(id, bytes);
-                record_output.write_chunk(bytes);
-            }),
-            deliver_effects: Box::new(move |mut effects| {
-                if std::mem::take(&mut effects.text_area_changed) {
-                    // Read under the same lock as window-driven resizes so an
-                    // older VT update cannot overwrite newer PTY dimensions.
-                    let mut terminal = resize_terminal.lock();
-                    match resize_pty(pty_geometry(&terminal)) {
-                        Ok(()) => terminal.queue_resize_report(),
-                        Err(error) => warn!("could not resize PTY for tab {}: {error}", id.0),
-                    }
-                }
-                let process_group = (!effects.clipboard_requests.is_empty())
-                    .then(|| worker_foreground.process_group())
-                    .flatten();
-                let notify_permissions = queue_permission_requests(
-                    &effects_route.pending_permissions,
-                    &resize_terminal,
-                    &mut effects,
-                    process_group,
-                );
-                if let Some(message) = pending_effects.publish(&replies, effects) {
-                    events.send(AppEvent::Tab(id, message));
-                }
-                if notify_permissions {
-                    events.send(AppEvent::Tab(id, TabMessage::PermissionRequestsReady));
-                }
-            }),
-            output_drained: Box::new(move |end| {
-                disable_finished_input();
-                crate::perf_ctrl_c::forget_tab(id);
-                drain_route.finish_output(&finish_recording, end);
-            }),
-        });
-        if result.is_err() {
-            disable_input();
-            start_failure.finish_session(TerminalOutputEnd::WorkerFailed);
-        } else if let Some(completion) = completion {
-            completion.endpoint_ready();
-        }
-        result
-    });
-
+    let endpoint = InputEndpoint::new(
+        terminal.clone(),
+        snapshot_output.clone(),
+        terminal_thread_handle.into(),
+        Arc::downgrade(&terminal_thread),
+        writer,
+        &pty,
+        recorder.clone(),
+        SessionLaunchData {
+            environment,
+            directory: launch_directory,
+            umask,
+        },
+        route.clone(),
+    );
+    let start_terminal = prepare_terminal_worker(
+        id,
+        events,
+        &endpoint,
+        &pty,
+        pty_reader,
+        snapshot_publisher,
+        completion,
+    );
+    let tab = Tab::new(
+        id,
+        terminal,
+        snapshot_output,
+        terminal_thread,
+        pty,
+        window_sync_epoch,
+        route,
+    );
     Ok(Session {
         start_terminal,
-        endpoint: InputEndpoint {
-            snapshot_output: snapshot_output.clone(),
-            terminal: terminal.clone(),
-            terminal_thread: terminal_thread_handle.into(),
-            terminal_worker: Arc::downgrade(&terminal_thread),
-            writer,
-            pending_focus_report: None,
-            foreground,
-            job_watch: (!route.retain_on_exit && pty.shell_prompt_token().is_none())
-                .then(Default::default),
-            recorder,
-            recording_start: Default::default(),
-            command_editor: CommandEditor::new(),
-            hooked_shell: pty.hooked_shell(),
-            shell_editing: Default::default(),
-            pending_local_paste: None,
-            shell_history: Default::default(),
-            launch: SessionLaunchData {
-                environment,
-                directory: launch_directory,
-                umask,
-            },
-            route: route.clone(),
-        },
-        tab: Tab {
-            id,
-            terminal,
-            snapshot_output,
-            pty,
-            window_sync_epoch,
-            startup_grid: None,
-            terminal_thread,
-            route,
-        },
+        endpoint,
+        tab,
     })
+}
+
+fn prepare_terminal_worker(
+    id: TabId,
+    events: WindowEventSender,
+    endpoint: &InputEndpoint,
+    pty: &Pty,
+    pty_reader: pty_pipe41::PtyReader,
+    snapshot_publisher: terminal41::TermSnapshotPublisher,
+    completion: Option<LaunchCommandCompletion>,
+) -> PendingTerminalWorker {
+    let snapshots = endpoint.snapshot_output.clone();
+    let snapshot_route = endpoint.route.clone();
+    let output = endpoint.recorder.clone();
+    #[cfg(target_os = "linux")]
+    let output_events = events.clone();
+    let resize = pty.resize_handle();
+    let effects = PtyEffects {
+        id,
+        events,
+        route: endpoint.route.clone(),
+        terminal: endpoint.terminal.clone(),
+        foreground: endpoint.foreground.clone(),
+        replies: endpoint.writer.reply_writer(),
+        pending: PendingEffects::default(),
+    };
+    let shutdown_input = endpoint.writer.input_shutdown_handle();
+    let drained_input = shutdown_input.clone();
+    let drain_route = endpoint.route.clone();
+    let drain_recorder = endpoint.recorder.clone();
+    let task = terminal41::TerminalTaskSpec {
+        name: format!("terminal-{}", id.0),
+        terminal: endpoint.terminal.clone(),
+        pty_reader,
+        snapshot_publisher,
+        snapshot_ready: Box::new(move || snapshot_route.notify_published_snapshot(&snapshots)),
+        tee_read: Box::new(move |bytes| {
+            handle_pty_output(
+                id,
+                bytes,
+                &output,
+                #[cfg(target_os = "linux")]
+                &output_events,
+            )
+        }),
+        deliver_effects: Box::new(move |batch| handle_terminal_effects(&effects, &resize, batch)),
+        output_drained: Box::new(move |end| {
+            handle_terminal_shutdown(id, &drained_input, &drain_route, &drain_recorder, end);
+        }),
+    };
+    PendingTerminalWorker(PendingWorker::Terminal(Box::new(TerminalWorker {
+        worker: endpoint.terminal_worker.clone(),
+        task,
+        input: shutdown_input,
+        recorder: endpoint.recorder.clone(),
+        completion,
+    })))
+}
+
+fn handle_pty_output(
+    id: TabId,
+    bytes: &[u8],
+    recorder: &RecorderControl,
+    #[cfg(target_os = "linux")] events: &WindowEventSender,
+) {
+    #[cfg(target_os = "linux")]
+    if bytes.len() >= 1024 {
+        events.note_output();
+    }
+    crate::perf_ctrl_c::observe_pty_output(id, bytes);
+    recorder.write_chunk(bytes);
+}
+
+struct PtyEffects {
+    id: TabId,
+    events: WindowEventSender,
+    route: Arc<SessionRoute>,
+    terminal: Arc<Mutex<Terminal>>,
+    foreground: pty_pipe41::PtyForeground,
+    replies: pty_pipe41::PtyReplyWriter,
+    pending: PendingEffects,
+}
+
+fn handle_terminal_effects(
+    state: &PtyEffects,
+    resize: &pty_pipe41::PtyResize,
+    mut effects: TerminalEffects,
+) {
+    if std::mem::take(&mut effects.text_area_changed) {
+        // Read under the same lock as window-driven resizes so an older VT
+        // update cannot overwrite newer PTY dimensions.
+        let mut terminal = state.terminal.lock();
+        match resize.resize_to(pty_geometry(&terminal)) {
+            Ok(()) => terminal.queue_resize_report(),
+            Err(error) => warn!("could not resize PTY for tab {}: {error}", state.id.0),
+        }
+    }
+    let process_group = (!effects.clipboard_requests.is_empty())
+        .then(|| state.foreground.process_group())
+        .flatten();
+    let notify_permissions = queue_permission_requests(
+        &state.route.pending_permissions,
+        &state.terminal,
+        &mut effects,
+        process_group,
+    );
+    if let Some(message) = state.pending.publish(&state.replies, effects) {
+        state.events.send(AppEvent::Tab(state.id, message));
+    }
+    if notify_permissions {
+        state
+            .events
+            .send(AppEvent::Tab(state.id, TabMessage::PermissionRequestsReady));
+    }
+}
+
+fn handle_terminal_shutdown(
+    id: TabId,
+    input: &pty_pipe41::InputShutdown,
+    route: &SessionRoute,
+    recorder: &RecorderControl,
+    end: TerminalOutputEnd,
+) {
+    input.stop();
+    crate::perf_ctrl_c::forget_tab(id);
+    route.finish_output(recorder, end);
+}
+
+fn resolve_command_palette_working_directory(
+    home: Option<&std::path::Path>,
+    argument: &str,
+) -> Option<PathBuf> {
+    if argument.is_empty() {
+        return None;
+    }
+    let path = if argument == "~" {
+        home?.to_owned()
+    } else if let Some(rest) = argument
+        .strip_prefix('~')
+        .filter(|rest| rest.starts_with(std::path::is_separator))
+    {
+        let rest = std::path::Path::new(rest.trim_start_matches(std::path::is_separator));
+        if matches!(
+            rest.components().next(),
+            Some(std::path::Component::Prefix(_))
+        ) {
+            return None;
+        }
+        home?.join(rest)
+    } else {
+        PathBuf::from(argument)
+    };
+    Some(path)
 }
 
 #[cfg(test)]
@@ -1130,5 +1336,41 @@ mod tests {
             released.host_bytes,
             b"\x1b[1;1R\x1b_Gi=5;EPERM\x1b\\\x1b[0n"
         );
+    }
+
+    #[test]
+    fn palette_tilde_paths_keep_the_home_directory() {
+        let home = std::path::Path::new(if cfg!(windows) {
+            r"C:\Users\term41"
+        } else {
+            "/home/term41"
+        });
+        assert_eq!(
+            resolve_command_palette_working_directory(Some(home), "~//tmp"),
+            Some(home.join("tmp"))
+        );
+        assert_eq!(
+            resolve_command_palette_working_directory(Some(home), "~///"),
+            Some(home.to_owned())
+        );
+        assert_eq!(
+            resolve_command_palette_working_directory(Some(home), "~/tmp  "),
+            Some(home.join("tmp  "))
+        );
+        assert_eq!(
+            resolve_command_palette_working_directory(Some(home), "~ "),
+            Some(PathBuf::from("~ "))
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                resolve_command_palette_working_directory(Some(home), r"~\/tmp"),
+                Some(home.join("tmp"))
+            );
+            assert_eq!(
+                resolve_command_palette_working_directory(Some(home), "~/D:/tmp"),
+                None
+            );
+        }
     }
 }

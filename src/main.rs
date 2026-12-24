@@ -14,10 +14,8 @@ mod session;
 mod window_host;
 
 use std::ffi::OsString;
-use std::fmt;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::OnceLock;
 #[cfg(feature = "deadlock-detection")]
 use std::thread;
 #[cfg(feature = "deadlock-detection")]
@@ -25,99 +23,11 @@ use std::time::Duration;
 use std::time::Instant;
 
 use pty_pipe41::LaunchCommand;
+use term41::cli::FirstArg;
 use term41::scripting;
-use winit::event_loop::EventLoopProxy;
-
-use crate::app::AppEvent;
 
 #[macro_use]
 extern crate log;
-
-static LOG_TOAST_PROXY: OnceLock<EventLoopProxy<AppEvent>> = OnceLock::new();
-static PENDING_LOG_TOAST: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
-
-#[derive(Default)]
-struct LogToastVisitor {
-    message: Option<String>,
-    fields: Vec<String>,
-}
-
-struct LogToastLayer;
-
-impl tracing::field::Visit for LogToastVisitor {
-    fn record_debug(
-        &mut self,
-        field: &tracing::field::Field,
-        value: &dyn fmt::Debug,
-    ) {
-        let value = clean_log_field_value(format!("{value:?}"));
-        if field.name() == "message" {
-            self.message = Some(value);
-        } else {
-            self.fields.push(format!("{}={value}", field.name()));
-        }
-    }
-}
-
-impl<S> tracing_subscriber::Layer<S> for LogToastLayer
-where
-    S: tracing::Subscriber,
-{
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
-    ) {
-        let level = *event.metadata().level();
-        if !event.metadata().target().eq("term41::user_notification") {
-            return;
-        }
-
-        let mut visitor = LogToastVisitor::default();
-        event.record(&mut visitor);
-        let message = log_toast_message(visitor, event.metadata().target());
-        enqueue_log_toast(format!("{level}: {message}"));
-    }
-}
-
-fn clean_log_field_value(value: String) -> String {
-    let Some(trimmed) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
-        return value;
-    };
-    trimmed.to_string()
-}
-
-fn log_toast_message(
-    visitor: LogToastVisitor,
-    target: &str,
-) -> String {
-    if let Some(message) = visitor.message {
-        return message;
-    }
-    if !visitor.fields.is_empty() {
-        return visitor.fields.join(" ");
-    }
-    target.to_string()
-}
-
-fn enqueue_log_toast(mut message: String) {
-    let Some(proxy) = LOG_TOAST_PROXY.get() else {
-        return;
-    };
-    message.truncate(message.floor_char_boundary(4096));
-    let notify = PENDING_LOG_TOAST.lock().replace(message).is_none();
-    if notify && proxy.send_event(AppEvent::LogToast).is_err() {
-        PENDING_LOG_TOAST.lock().take();
-    }
-}
-
-pub(crate) fn install_log_toast_forwarder(proxy: EventLoopProxy<AppEvent>) {
-    let _ = LOG_TOAST_PROXY.set(proxy);
-}
-
-pub(crate) fn take_log_toast() -> Option<String> {
-    PENDING_LOG_TOAST.lock().take()
-}
 
 enum LaunchTarget {
     Shell(Option<PathBuf>),
@@ -187,8 +97,8 @@ fn parse_launch_command(args: Vec<OsString>) -> Result<LaunchTarget, &'static st
         };
     }
     let mut args = args.into_iter().peekable();
-    match args.peek().and_then(|arg| arg.to_str()) {
-        Some("--cmd") => {
+    match args.peek() {
+        Some(first) if FirstArg::classify(Some(first)) == FirstArg::CommandString => {
             args.next();
             let command = args
                 .next()
@@ -200,7 +110,7 @@ fn parse_launch_command(args: Vec<OsString>) -> Result<LaunchTarget, &'static st
             let launch = LaunchCommand::Argv(vec!["/bin/sh".into(), "-c".into(), command]);
             return Ok(LaunchTarget::Command(launch));
         }
-        Some("--") => {
+        Some(first) if first == "--" => {
             args.next();
         }
         _ => {}
@@ -326,14 +236,16 @@ fn cmd_cli_preserves_exactly_one_quoted_command_string() {
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if let Some(result) = clip41::run_platform_worker(&args) {
-        return result;
-    }
-    if let Some(result) = scripting::run_script_worker(&args) {
-        return result;
-    }
-    match args.first().and_then(|arg| arg.to_str()) {
-        Some("--help" | "-h") => {
+    match FirstArg::classify(args.first().map(OsString::as_os_str)) {
+        FirstArg::ClipboardWorker => {
+            if let Some(result) = clip41::run_platform_worker(&args) {
+                return result;
+            }
+        }
+        FirstArg::ScriptWorker => {
+            return scripting::run_script_worker(&args).unwrap_or(ExitCode::FAILURE);
+        }
+        FirstArg::Help => {
             println!(
                 "Usage: term41 [--] [COMMAND [ARG ...]]\n       term41 [--terminal-uri] \
                  terminal://[localhost]/PATH\n\nOpen a local directory in the default \
@@ -353,7 +265,7 @@ fn main() -> ExitCode {
             );
             return ExitCode::SUCCESS;
         }
-        Some("--version" | "-V") => {
+        FirstArg::Version => {
             println!("term41 {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
@@ -392,27 +304,6 @@ fn remove_legacy_startup_background() {
             Err(error) => eprintln!("Could not remove the old startup background: {error}"),
         }
     }
-}
-
-fn start_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
-    use tracing_subscriber::fmt::format::FmtSpan;
-    use tracing_subscriber::layer::SubscriberExt;
-    use tracing_subscriber::util::SubscriberInitExt;
-
-    let (file_writer, log_guard) = file_log::open().unzip();
-    tracing_subscriber::registry()
-        .with(logging::filter_layer())
-        .with(file_writer.map(|writer| {
-            tracing_subscriber::fmt::layer()
-                .with_ansi(false)
-                .with_writer(writer)
-                .with_span_events(FmtSpan::CLOSE)
-        }))
-        .with(tracing_subscriber::fmt::layer().with_span_events(FmtSpan::CLOSE))
-        .with(LogToastLayer)
-        .init();
-
-    log_guard
 }
 
 fn run_launch(
@@ -454,7 +345,7 @@ fn run_launch(
         umask,
     };
     let election = match launch.broker_request() {
-        Some(request) => instance::elect(&request)?,
+        Some(request) => instance::elect(request)?,
         None => instance::Election::Independent { warning: None },
     };
     let (master, warning) = match election {
@@ -463,8 +354,10 @@ fn run_launch(
         instance::Election::Forwarded => return Ok(ExitCode::SUCCESS),
     };
 
-    remove_legacy_startup_background();
-    let _log_guard = start_logging();
+    let _log_guard = logging::start_logging();
+    if let Err(error) = runtime41::spawn_blocking(remove_legacy_startup_background) {
+        tracing::warn!("Could not schedule old startup background cleanup: {error}");
+    }
     if let Some(warning) = warning {
         tracing::warn!("Starting without launch forwarding: {warning}");
     }
@@ -503,72 +396,4 @@ fn run_launch(
     }
 
     app::run(launch, start_time, master)
-}
-
-fn resolve_command_palette_working_directory(
-    home: Option<&std::path::Path>,
-    argument: &str,
-) -> Option<PathBuf> {
-    if argument.is_empty() {
-        return None;
-    }
-    let path = if argument == "~" {
-        home?.to_owned()
-    } else if let Some(rest) = argument
-        .strip_prefix('~')
-        .filter(|rest| rest.starts_with(std::path::is_separator))
-    {
-        let rest = std::path::Path::new(rest.trim_start_matches(std::path::is_separator));
-        if matches!(
-            rest.components().next(),
-            Some(std::path::Component::Prefix(_))
-        ) {
-            return None;
-        }
-        home?.join(rest)
-    } else {
-        PathBuf::from(argument)
-    };
-    Some(path)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn palette_tilde_paths_keep_the_home_directory() {
-        let home = std::path::Path::new(if cfg!(windows) {
-            r"C:\Users\term41"
-        } else {
-            "/home/term41"
-        });
-        assert_eq!(
-            resolve_command_palette_working_directory(Some(home), "~//tmp"),
-            Some(home.join("tmp"))
-        );
-        assert_eq!(
-            resolve_command_palette_working_directory(Some(home), "~///"),
-            Some(home.to_owned())
-        );
-        assert_eq!(
-            resolve_command_palette_working_directory(Some(home), "~/tmp  "),
-            Some(home.join("tmp  "))
-        );
-        assert_eq!(
-            resolve_command_palette_working_directory(Some(home), "~ "),
-            Some(PathBuf::from("~ "))
-        );
-        #[cfg(windows)]
-        {
-            assert_eq!(
-                resolve_command_palette_working_directory(Some(home), r"~\/tmp"),
-                Some(home.join("tmp"))
-            );
-            assert_eq!(
-                resolve_command_palette_working_directory(Some(home), "~/D:/tmp"),
-                None
-            );
-        }
-    }
 }

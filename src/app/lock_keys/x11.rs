@@ -5,8 +5,6 @@ use terminal41::KittyKeys;
 use winit::event::ElementState;
 use winit::event::WindowEvent;
 use winit::platform::scancode::PhysicalKeyExtScancode;
-use winit::raw_window_handle::HasWindowHandle;
-use winit::raw_window_handle::RawWindowHandle;
 use winit::window::Window;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
@@ -15,6 +13,8 @@ use x11rb::protocol::xproto;
 use x11rb::rust_connection::RustConnection;
 use xkb::ConnectionExt as _;
 use xproto::ConnectionExt as _;
+
+use crate::app::linux_window::x11_window_id;
 
 #[derive(Default)]
 pub(crate) struct X11LockKeys {
@@ -26,7 +26,7 @@ impl X11LockKeys {
         &mut self,
         window: &Window,
     ) {
-        if let Some(window) = window_id(window)
+        if let Some(window) = x11_window_id(window)
             && let Some(indicators) = self.indicators.get_or_init(Indicators::connect)
         {
             // Key selection is nonexclusive and only covers our own windows.
@@ -50,7 +50,7 @@ impl X11LockKeys {
         window: &Window,
         event: &WindowEvent,
     ) -> KittyKeys {
-        let Some(window) = window_id(window) else {
+        let Some(window) = x11_window_id(window) else {
             return KittyKeys::empty();
         };
         self.indicators
@@ -59,14 +59,6 @@ impl X11LockKeys {
             .map_or(KittyKeys::empty(), |indicators| {
                 indicators.read(window, event)
             })
-    }
-}
-
-fn window_id(window: &Window) -> Option<xproto::Window> {
-    match window.window_handle().ok()?.as_raw() {
-        RawWindowHandle::Xlib(handle) => Some(handle.window as xproto::Window),
-        RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
-        _ => None,
     }
 }
 

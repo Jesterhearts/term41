@@ -14,7 +14,7 @@ use crate::WorkerInput;
 
 #[cfg(windows)]
 pub(super) const START_WORKER: u8 = b'\n';
-pub(super) const WORKER_ARG: &str = "--internal-lua-worker";
+pub const WORKER_ARG: &str = "--internal-lua-worker";
 pub(super) const MAX_MESSAGE_BYTES: usize = 128 * 1024;
 
 pub(super) struct InputFrame(pub(super) Vec<u8>);

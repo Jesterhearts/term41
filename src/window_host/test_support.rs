@@ -1,5 +1,4 @@
 #[cfg(unix)]
-use commands41::CommandEditor;
 #[cfg(unix)]
 use pty_pipe41::LaunchCommand;
 #[cfg(unix)]
@@ -384,40 +383,19 @@ fn test_pty_with_options(
     )
     .unwrap();
     let (_, snapshot_output) = terminal41::terminal_snapshot_buffer(&mut terminal);
-    let endpoint = InputEndpoint {
-        snapshot_output: Arc::new(snapshot_output.into()),
-        terminal: Arc::new(terminal.into()),
-        terminal_thread: thread,
-        terminal_worker: Default::default(),
+    let mut endpoint = InputEndpoint::new(
+        Arc::new(terminal.into()),
+        Arc::new(snapshot_output.into()),
+        thread,
+        Default::default(),
         writer,
-        pending_focus_report: None,
-        foreground: pty.foreground(),
-        job_watch: None,
-        recorder: crate::output_recording::RecorderControl::new(),
-        recording_start: Default::default(),
-        command_editor: CommandEditor::new(),
-        hooked_shell: None,
-        shell_editing: Default::default(),
-        pending_local_paste: None,
-        shell_history: Default::default(),
-        launch: Default::default(),
-        route: Arc::new(crate::session::SessionRoute {
-            background_header: Default::default(),
-            presented: Default::default(),
-            captured_selection: Default::default(),
-            view: crate::session::SessionView {
-                renderer: Default::default(),
-                startup_redraw: None,
-            }
-            .into(),
-            exited: Default::default(),
-            output_end: Default::default(),
-            retain_on_exit: false,
-            exit_status: Default::default(),
-            reported_exit: Default::default(),
-            pending_permissions: Default::default(),
-        }),
-    };
+        &pty,
+        crate::output_recording::RecorderControl::new(),
+        Default::default(),
+        Arc::new(crate::session::SessionRoute::new(Default::default(), false)),
+    );
+    endpoint.job_watch = None;
+    endpoint.hooked_shell = None;
     (endpoint, pty, reader)
 }
 

@@ -19,17 +19,24 @@ use super::active_input_target;
 use super::cell_at;
 use super::layout_snapshot;
 use super::mouse::extend_mouse_selection;
+use super::mouse::terminal_output_is_synchronized;
 use super::refresh_command_editor_view;
 use super::show_toast;
+use crate::session::PresentedTerminalScene;
 
 const SELECTION_AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(45);
 
 pub(super) fn captured_or_live_text(
     target: &super::InputEndpoint,
     terminal: &terminal41::Terminal,
+    presented: Option<PresentedTerminalScene>,
 ) -> Option<String> {
-    if super::mouse::terminal_scene_is_frozen(target, terminal) {
-        let scene = target.route.presented.lock().clone()?;
+    if presented
+        .as_ref()
+        .is_some_and(PresentedTerminalScene::is_synchronized)
+        || terminal_output_is_synchronized(target, terminal)
+    {
+        let scene = presented?;
         terminal41::selection::CapturedSelection::from_live(scene.snapshot, terminal)?
             .text()
             .map(str::to_owned)
@@ -46,7 +53,7 @@ pub(crate) fn clear_terminal_selection_for_tab(
         return false;
     };
     let mut terminal = target.terminal.lock();
-    let captured = target.route.captured_selection.lock().take().is_some();
+    let captured = target.route.take_captured_selection().is_some();
     terminal.clear_selection() || captured
 }
 
@@ -89,10 +96,10 @@ pub(crate) fn copy_active_selection_to_clipboard(
 ) -> Option<SelectionCopySource> {
     let target = host.input.endpoints.get_mut(&tab_id)?;
     let terminal = target.terminal.lock();
-    let captured = target.route.captured_selection.lock().clone();
+    let (presented, captured) = target.route.presentation_snapshot();
     let terminal_has_selection = captured.as_ref().is_some_and(|s| s.text().is_some())
         || terminal.has_selection()
-        || target.route.presented.lock().as_ref().is_some_and(|scene| {
+        || presented.as_ref().is_some_and(|scene| {
             // Output can clear the selection before its highlight disappears.
             // A copy with no recoverable text must still consume a right click.
             scene
@@ -118,7 +125,7 @@ pub(crate) fn copy_active_selection_to_clipboard(
                         .map(|text| (CopySelection::Captured(captured), text))
                 } else {
                     terminal.selection().cloned().and_then(|selection| {
-                        let text = captured_or_live_text(target, &terminal)?;
+                        let text = captured_or_live_text(target, &terminal, presented)?;
                         Some((
                             CopySelection::Terminal {
                                 selection,
@@ -200,8 +207,7 @@ pub(crate) fn finish_copy_selection(
         return;
     };
     let cleared = match selection {
-        CopySelection::Captured(copied) => {
-            let mut selected = target.route.captured_selection.lock();
+        CopySelection::Captured(copied) => target.route.with_presentation(|_, selected| {
             let same = selected
                 .as_ref()
                 .is_some_and(|selected| Arc::ptr_eq(selected, &copied));
@@ -209,7 +215,7 @@ pub(crate) fn finish_copy_selection(
                 selected.take();
             }
             same
-        }
+        }),
         CopySelection::Terminal {
             selection,
             revision,
@@ -249,40 +255,74 @@ pub(crate) fn extend_selection_to_mouse(host: &mut WindowHost) -> bool {
     if super::mouse::status_line_at_pointer(host, host.mouse.pos.1) {
         return false;
     }
-    if let Some(tab) = host.input.active_tab
-        && let Some(target) = host.input.endpoints.get(&tab)
-    {
-        let presented = target.route.presented.lock();
-        let mut captured = target.route.captured_selection.lock();
-        if let Some(selection) = captured.as_ref() {
-            let Some(scene) = presented.as_ref() else {
-                return false;
-            };
-            let Some(extended) = extend_presented_selection(host, selection, &scene.snapshot)
-            else {
-                return false;
-            };
-            *captured = Some(Arc::new(extended));
-            return true;
-        }
-    }
-    let cell = cell_at(host, host.mouse.pos.0, host.mouse.pos.1);
     let Some(tab_id) = host.input.active_tab else {
         return false;
     };
     let Some(target) = host.input.endpoints.get(&tab_id) else {
         return false;
     };
+    // A drag on a captured scene can extend without waiting for the parser.
+    let captured_changed = target.route.with_presentation(|scene, captured| {
+        let selection = captured.as_ref()?;
+        let extended =
+            scene.and_then(|scene| extend_presented_selection(host, selection, &scene.snapshot));
+        if let Some(extended) = extended {
+            *captured = Some(Arc::new(extended));
+            Some(true)
+        } else {
+            Some(false)
+        }
+    });
+    if let Some(changed) = captured_changed {
+        return changed;
+    }
+    let cell = cell_at(host, host.mouse.pos.0, host.mouse.pos.1);
+    let target = &host.input.endpoints[&tab_id];
     let mut guard = target.terminal.lock();
     let terminal = &mut *guard;
-    let frozen = super::mouse::terminal_scene_is_frozen(target, terminal);
+    let output_is_synchronized = terminal_output_is_synchronized(target, terminal);
+    let changed = target.route.with_presentation(|scene, captured| {
+        extend_live_selection(
+            host,
+            target,
+            terminal,
+            cell,
+            scene,
+            captured,
+            output_is_synchronized,
+        )
+    });
+    if !matches!(changed, SelectionExtension::Live) {
+        return matches!(changed, SelectionExtension::Captured);
+    }
+    drop(guard);
+    clear_command_editor_selection_for_tab(host, tab_id);
+    true
+}
+
+enum SelectionExtension {
+    Unchanged,
+    Captured,
+    Live,
+}
+
+fn extend_live_selection(
+    host: &WindowHost,
+    target: &super::InputEndpoint,
+    terminal: &mut terminal41::Terminal,
+    cell: (u32, u32),
+    scene: Option<&PresentedTerminalScene>,
+    captured: &mut Option<Arc<CapturedSelection>>,
+    output_is_synchronized: bool,
+) -> SelectionExtension {
+    let frozen =
+        output_is_synchronized || scene.is_some_and(PresentedTerminalScene::is_synchronized);
     let mut new_sel = if frozen {
         None
     } else {
         extend_mouse_selection(target, terminal, cell, false)
     };
-    let scene = target.route.presented.lock();
-    if let Some(scene) = scene.as_ref()
+    if let Some(scene) = scene
         && (frozen || !terminal.matches_render_snapshot(&scene.snapshot))
     {
         // Synchronized output can change or clear the live selection while
@@ -308,29 +348,22 @@ pub(crate) fn extend_selection_to_mouse(host: &mut WindowHost) -> bool {
             let live_text = selection_text(new_sel.as_ref(), terminal.active());
             if frozen || extended.text() != live_text.as_deref() {
                 terminal.clear_selection();
-                *target.route.captured_selection.lock() = Some(Arc::new(extended));
-                return true;
+                *captured = Some(Arc::new(extended));
+                return SelectionExtension::Captured;
             }
         } else if !frozen {
             let Some((col, _, row)) = super::mouse::captured_selection_cell(host, snapshot) else {
-                return false;
+                return SelectionExtension::Unchanged;
             };
-            let Some(extended) =
-                CapturedSelection::extend_live_from_offscreen_origin(snapshot, terminal, row, col)
-            else {
-                return false;
-            };
-            new_sel = Some(extended);
+            new_sel =
+                CapturedSelection::extend_live_from_offscreen_origin(snapshot, terminal, row, col);
         }
     }
     let Some(new_sel) = new_sel else {
-        return false;
+        return SelectionExtension::Unchanged;
     };
-    drop(scene);
     terminal.set_selection(Some(new_sel));
-    drop(guard);
-    clear_command_editor_selection_for_tab(host, tab_id);
-    true
+    SelectionExtension::Live
 }
 
 fn selection_autoscroll_direction(
@@ -373,10 +406,13 @@ pub(crate) fn current_selection_autoscroll_direction(
     let (_, cell_height, _, _) = layout_snapshot(&host.render);
     let target = active_input_target(&mut host.input)?;
     let terminal = target.terminal.lock();
-    let captured = target.route.captured_selection.lock().is_some();
-    if !captured
+    let (scene, captured) = target.route.presentation_snapshot();
+    if captured.is_none()
         && (terminal.selection().is_none()
-            || super::mouse::terminal_scene_is_frozen(target, &terminal))
+            || scene
+                .as_ref()
+                .is_some_and(PresentedTerminalScene::is_synchronized)
+            || terminal_output_is_synchronized(target, &terminal))
     {
         return None;
     }
@@ -427,37 +463,40 @@ fn apply_selection_autoscroll(
         return AutoscrollStep::Stopped;
     };
     let mut terminal = target.terminal.lock();
-    let frozen = super::mouse::terminal_scene_is_frozen(target, &terminal);
-    let presented = target.route.presented.lock();
-    let mut captured = target.route.captured_selection.lock();
-    let resumed = if let Some(selection) = captured.as_ref() {
-        let Some(selection) = presented
-            .as_ref()
-            .filter(|_| !frozen)
-            .and_then(|scene| selection.as_live_selection(&scene.snapshot, &terminal))
-        else {
-            return AutoscrollStep::WaitingForPresentation;
+    let output_is_synchronized = terminal_output_is_synchronized(target, &terminal);
+    let step = target.route.with_presentation(|presented, captured| {
+        let frozen = output_is_synchronized
+            || presented.is_some_and(PresentedTerminalScene::is_synchronized);
+        let resumed = if let Some(selection) = captured.as_ref() {
+            let Some(selection) = presented
+                .filter(|_| !frozen)
+                .and_then(|scene| selection.as_live_selection(&scene.snapshot, &terminal))
+            else {
+                return AutoscrollStep::WaitingForPresentation;
+            };
+            Some(selection.clone())
+        } else {
+            if frozen || terminal.selection().is_none() {
+                return AutoscrollStep::Stopped;
+            }
+            None
         };
-        Some(selection.clone())
-    } else {
-        if frozen || terminal.selection().is_none() {
+        let scrolled = match direction {
+            SelectionAutoscroll::Up => terminal.scroll_viewport_up(1),
+            SelectionAutoscroll::Down => terminal.scroll_viewport_down(1),
+        };
+        if scrolled == 0 {
             return AutoscrollStep::Stopped;
         }
-        None
-    };
-    let scrolled = match direction {
-        SelectionAutoscroll::Up => terminal.scroll_viewport_up(1),
-        SelectionAutoscroll::Down => terminal.scroll_viewport_down(1),
-    };
-    if scrolled == 0 {
-        return AutoscrollStep::Stopped;
+        if let Some(selection) = resumed {
+            terminal.set_selection(Some(selection));
+            captured.take();
+        }
+        AutoscrollStep::Scrolled
+    });
+    if !matches!(step, AutoscrollStep::Scrolled) {
+        return step;
     }
-    if let Some(selection) = resumed {
-        terminal.set_selection(Some(selection));
-        captured.take();
-    }
-    drop(captured);
-    drop(presented);
     if let Some(new_sel) = extend_mouse_selection(target, &terminal, cell, false) {
         terminal.set_selection(Some(new_sel));
     }

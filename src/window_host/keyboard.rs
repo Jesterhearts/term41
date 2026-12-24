@@ -692,7 +692,7 @@ mod tests {
         );
         host.input.endpoints.insert(id, session.endpoint);
         host.input.active_tab = Some(id);
-        (session.start_terminal)().unwrap();
+        session.start_terminal.start().unwrap();
         let wait_for_cell = |col: usize, expected: &str| {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {

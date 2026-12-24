@@ -21,13 +21,7 @@ fn directory() -> Option<PathBuf> {
 }
 
 fn appender(path: &Path) -> io::Result<RollingFileAppender> {
-    let mut directory = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        directory.mode(0o700);
-    }
-    directory.recursive(true).create(path)?;
+    utils41::ensure_private_dir(path, "term41 log directory")?;
     RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
         .filename_prefix("term41")

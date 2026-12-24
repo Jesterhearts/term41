@@ -16,8 +16,6 @@ use std::sync::Weak;
 #[cfg(any(feature = "hardware-accelerated", all(test, unix)))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
-#[cfg(feature = "hardware-accelerated")]
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 #[cfg(feature = "hardware-accelerated")]
@@ -365,16 +363,19 @@ pub struct RenderHost {
 }
 
 #[cfg(feature = "hardware-accelerated")]
-static GPU_PREPARATION_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static GPU_PREPARATION_WORKERS: runtime41::BoundedSlots = runtime41::BoundedSlots::new(8);
 
 #[cfg(feature = "hardware-accelerated")]
-struct GpuPreparationWorker(Thread);
+struct GpuPreparationWorker {
+    slot: Option<runtime41::SlotPermit<'static>>,
+    waiter: Thread,
+}
 
 #[cfg(feature = "hardware-accelerated")]
 impl Drop for GpuPreparationWorker {
     fn drop(&mut self) {
-        GPU_PREPARATION_WORKERS.fetch_sub(1, Ordering::AcqRel);
-        self.0.unpark();
+        drop(self.slot.take());
+        self.waiter.unpark();
     }
 }
 
@@ -382,15 +383,13 @@ impl Drop for GpuPreparationWorker {
 fn start_gpu_preparation<T: Send + 'static>(
     prepare: impl FnOnce() -> Option<T> + Send + 'static
 ) -> std::io::Result<mpsc::Receiver<Option<T>>> {
-    const MAX_GPU_PREPARATION_WORKERS: usize = 8;
-    let count = GPU_PREPARATION_WORKERS.fetch_add(1, Ordering::AcqRel);
-    if count >= MAX_GPU_PREPARATION_WORKERS {
-        GPU_PREPARATION_WORKERS.fetch_sub(1, Ordering::AcqRel);
-        return Err(std::io::Error::other(
-            "too many GPU preparations are still running",
-        ));
-    }
-    let worker = GpuPreparationWorker(std::thread::current());
+    let slot = GPU_PREPARATION_WORKERS
+        .try_acquire()
+        .ok_or_else(|| std::io::Error::other("too many GPU preparations are still running"))?;
+    let worker = GpuPreparationWorker {
+        slot: Some(slot),
+        waiter: std::thread::current(),
+    };
     let (finished, result) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("gpu-prepare".into())
@@ -441,11 +440,12 @@ pub(crate) fn frame_chrome<'a>(
 
 impl PreparedTerminalFrame {
     fn new(
-        route: &session::SessionRoute,
+        selection: Option<Arc<terminal41::selection::CapturedSelection>>,
         scene: session::PresentedTerminalScene,
         source: TerminalFrameSource,
     ) -> Self {
-        let captured_selection = session::captured_selection_for_scene(route, &scene);
+        let captured_selection =
+            selection.filter(|selection| selection.matches_scene(&scene.snapshot));
         Self {
             scene,
             source,
@@ -580,12 +580,12 @@ pub(crate) fn prepare_pending_terminal_frame(
     route: &session::SessionRoute,
     worker_failed: bool,
 ) -> PreparedTerminalFrame {
-    let previous = route.presented.lock().clone();
+    let (previous, selection) = route.presentation_snapshot();
     if worker_failed && let Some(scene) = previous {
         // A failed worker can never publish the resized rows. The last scene
         // is still safe to paint, including its images and frozen cursor.
         return PreparedTerminalFrame::new(
-            route,
+            selection,
             scene,
             TerminalFrameSource::RetainedAfterWorkerFailure,
         );
@@ -603,7 +603,7 @@ pub(crate) fn prepare_pending_terminal_frame(
         scene
     });
     PreparedTerminalFrame::new(
-        route,
+        selection,
         scene,
         TerminalFrameSource::PendingSnapshot { reuse_rows },
     )
@@ -617,9 +617,9 @@ pub(crate) fn prepare_terminal_frame(
     row_pitch: impl FnOnce(&terminal41::TermSnapshot) -> f32,
     script_status: Option<(&StatusText, u64)>,
 ) -> PreparedTerminalFrame {
-    let (mut scene, source) = if incoming.synchronized_update_active {
-        let (scene, is_new) =
-            session::scene_for_synchronized_update(incoming, route.presented.lock().clone());
+    let (mut scene, source, selection) = if incoming.synchronized_update_active {
+        let (previous, selection) = route.presentation_snapshot();
+        let (scene, is_new) = session::scene_for_synchronized_update(incoming, previous);
         if let Some(mut scene) = scene {
             scene.snapshot = Arc::new(renderer41::frame_state::suspended_terminal_snapshot(
                 &scene.snapshot,
@@ -630,9 +630,13 @@ pub(crate) fn prepare_terminal_frame(
             } else {
                 TerminalFrameSource::PreviousPresentation
             };
-            (scene, source)
+            (scene, source, selection)
         } else {
-            (chrome_only_scene(incoming), TerminalFrameSource::ChromeOnly)
+            (
+                chrome_only_scene(incoming),
+                TerminalFrameSource::ChromeOnly,
+                selection,
+            )
         }
     } else {
         if incoming.visuals.resized() {
@@ -671,6 +675,7 @@ pub(crate) fn prepare_terminal_frame(
                 blink_sampled_at: sampled_at,
             },
             TerminalFrameSource::Live,
+            route.captured_selection(),
         )
     };
     if let Some((status, generation)) = script_status
@@ -682,7 +687,7 @@ pub(crate) fn prepare_terminal_frame(
             generation,
         );
     }
-    PreparedTerminalFrame::new(route, scene, source)
+    PreparedTerminalFrame::new(selection, scene, source)
 }
 
 #[cfg(all(test, unix))]
@@ -788,7 +793,7 @@ fn newer_parser_output_cannot_starve_published_rows_or_mix_image_generations() {
     assert_eq!(frame.scene.images[0].id, painted.scene.images[0].id);
     frame.commit_if_presented(&tab.route, true);
     assert!(Arc::ptr_eq(
-        &tab.route.presented.lock().as_ref().unwrap().snapshot,
+        &tab.route.presented_scene().as_ref().unwrap().snapshot,
         &next
     ));
 
@@ -798,7 +803,7 @@ fn newer_parser_output_cannot_starve_published_rows_or_mix_image_generations() {
     assert!(resumed.scene.images.is_empty());
     resumed.commit_if_presented(&tab.route, true);
     assert!(Arc::ptr_eq(
-        &tab.route.presented.lock().as_ref().unwrap().snapshot,
+        &tab.route.presented_scene().as_ref().unwrap().snapshot,
         &latest,
     ));
 }
@@ -1354,7 +1359,7 @@ impl RenderHost {
         for tab in &startup_tabs {
             // The renderer now wakes for snapshots and requests redraws while
             // the software surface is still presenting.
-            tab.route.view.lock().startup_redraw = None;
+            tab.route.set_startup_redraw(None);
         }
         self.tabs = startup_tabs;
         self.startup_complete = true;
@@ -4592,7 +4597,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
         )
         .unwrap();
     if let Some(start_terminal) = start_terminal {
-        start_terminal().unwrap();
+        start_terminal.start().unwrap();
     } else {
         endpoint.recorder.write_chunk(b"accepted before close");
     }

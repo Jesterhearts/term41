@@ -443,7 +443,7 @@ impl WindowHost {
                 self.startup.presenter = None;
                 self.startup.next_redraw = None;
                 for endpoint in self.input.endpoints.values() {
-                    endpoint.route.view.lock().startup_redraw = None;
+                    endpoint.route.set_startup_redraw(None);
                 }
                 let _ = reply.send(());
             }
@@ -563,7 +563,7 @@ impl WindowHost {
                 self.update_monitor_size(true);
                 let input = self.finish_tab_focus(focus_request, Some(tab_id));
                 sync_tab_visibility(&self.input, tab_id);
-                if let Err(error) = start_terminal() {
+                if let Err(error) = start_terminal.start() {
                     self.handle_tab_launch_failure(
                         "Could not start terminal",
                         crate::session::LaunchFailure::PossiblyStarted(error.to_string()),
@@ -1597,7 +1597,9 @@ mod ime_tests {
             focus_request,
             tab_id: tab,
             endpoint: Box::new(endpoint),
-            start_terminal: Box::new(|| Ok(())),
+            start_terminal: crate::session::PendingTerminalWorker::for_test(
+                crate::session::TestTerminalStart::Ready,
+            ),
         })
         .unwrap();
         assert!(actions.try_iter().any(
@@ -1690,7 +1692,9 @@ mod ime_tests {
             focus_request: host.input.pending_tab_focus.unwrap(),
             tab_id: launched,
             endpoint: Box::new(launched_endpoint),
-            start_terminal: Box::new(|| Ok(())),
+            start_terminal: crate::session::PendingTerminalWorker::for_test(
+                crate::session::TestTerminalStart::Ready,
+            ),
         })
         .unwrap();
 
@@ -1954,7 +1958,9 @@ mod ime_tests {
             focus_request,
             tab_id: new,
             endpoint: Box::new(endpoint),
-            start_terminal: Box::new(|| Ok(())),
+            start_terminal: crate::session::PendingTerminalWorker::for_test(
+                crate::session::TestTerminalStart::Ready,
+            ),
         })
         .unwrap();
         assert_eq!(host.input.active_tab, Some(new));
@@ -2019,7 +2025,9 @@ mod ime_tests {
                 focus_request: host.input.pending_tab_focus.unwrap(),
                 tab_id,
                 endpoint: Box::new(endpoint),
-                start_terminal: Box::new(|| Ok(())),
+                start_terminal: crate::session::PendingTerminalWorker::for_test(
+                    crate::session::TestTerminalStart::Ready,
+                ),
             })
             .unwrap();
         }
@@ -2121,7 +2129,9 @@ mod ime_tests {
             focus_request: host.input.pending_tab_focus.unwrap(),
             tab_id: first,
             endpoint: Box::new(first_endpoint),
-            start_terminal: Box::new(|| Ok(())),
+            start_terminal: crate::session::PendingTerminalWorker::for_test(
+                crate::session::TestTerminalStart::Ready,
+            ),
         })
         .unwrap();
         assert_eq!(host.keyboard.ime_owner, Some(ImeOwner::PendingTab));
@@ -2130,12 +2140,9 @@ mod ime_tests {
             focus_request: host.input.pending_tab_focus.unwrap(),
             tab_id: second,
             endpoint: Box::new(second_endpoint),
-            start_terminal: Box::new(move || {
-                second_terminal
-                    .lock()
-                    .update_search(view::SearchAction::Open);
-                Ok(())
-            }),
+            start_terminal: crate::session::PendingTerminalWorker::for_test(
+                crate::session::TestTerminalStart::OpenSearch(second_terminal),
+            ),
         })
         .unwrap();
         let preedit = host.render.input_state.lock().overlays().preedit.unwrap();
@@ -2187,7 +2194,9 @@ mod ime_tests {
             focus_request,
             tab_id: failed,
             endpoint: Box::new(endpoint),
-            start_terminal: Box::new(|| Err(std::io::Error::other("worker unavailable"))),
+            start_terminal: crate::session::PendingTerminalWorker::for_test(
+                crate::session::TestTerminalStart::Unavailable,
+            ),
         })
         .unwrap();
 
@@ -2264,7 +2273,9 @@ mod ime_tests {
             focus_request: host.input.pending_tab_focus.unwrap(),
             tab_id,
             endpoint: Box::new(endpoint),
-            start_terminal: Box::new(|| Ok(())),
+            start_terminal: crate::session::PendingTerminalWorker::for_test(
+                crate::session::TestTerminalStart::Ready,
+            ),
         })
         .unwrap();
         host.handle_window_event(WindowEvent::Focused(true), false);

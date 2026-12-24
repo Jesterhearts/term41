@@ -33,6 +33,7 @@ mod worker_process;
 pub use worker_process::configure_platform_worker;
 
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+pub const WORKER_ARG: &str = "--internal-clipboard-worker";
 pub mod mime;
 #[cfg(feature = "system-clipboard")]
 pub use worker_process::run_platform_worker;

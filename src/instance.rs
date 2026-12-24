@@ -4,12 +4,11 @@
 mod windows;
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs;
 use std::fs::File;
 use std::fs::TryLockError;
-use std::hash::Hash;
-use std::hash::Hasher;
 use std::io;
 use std::io::Read;
 use std::io::Write;
@@ -38,6 +37,8 @@ use tokio::sync::Semaphore;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+use crate::session::unconfirmed_launch_message;
+
 const RETRY_INTERVAL: Duration = Duration::from_millis(25);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const PROOF_TIMEOUT: Duration = Duration::from_millis(500);
@@ -56,6 +57,13 @@ pub(crate) struct ShellLaunch {
     pub(crate) cwd: Option<OsString>,
     pub(crate) environment: Vec<(OsString, OsString)>,
     #[serde(default)]
+    pub(crate) umask: Option<u16>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub(crate) struct ShellLaunchRef<'a> {
+    pub(crate) cwd: Option<&'a OsStr>,
+    pub(crate) environment: &'a [(OsString, OsString)],
     pub(crate) umask: Option<u16>,
 }
 
@@ -79,12 +87,27 @@ impl RequestFrame {
     }
 }
 
-impl ShellLaunch {
-    fn wire_request(&self) -> WireLaunch<&Self> {
+impl<'a> ShellLaunchRef<'a> {
+    fn wire_request(self) -> WireLaunch<Self> {
         WireLaunch {
             shell: self,
             command: None,
         }
+    }
+}
+
+#[cfg(test)]
+impl ShellLaunch {
+    fn borrowed(&self) -> ShellLaunchRef<'_> {
+        ShellLaunchRef {
+            cwd: self.cwd.as_deref(),
+            environment: &self.environment,
+            umask: self.umask,
+        }
+    }
+
+    fn wire_request(&self) -> WireLaunch<ShellLaunchRef<'_>> {
+        self.borrowed().wire_request()
     }
 }
 
@@ -241,10 +264,6 @@ impl ClientWorker {
     }
 }
 
-fn unconfirmed_launch_message(error: impl std::fmt::Display) -> String {
-    format!("The requested process may have run. Check its effects before retrying: {error}")
-}
-
 #[cfg(any(windows, test))]
 fn windows_forwarding_scope(
     eligible: impl FnOnce() -> io::Result<bool>,
@@ -283,7 +302,7 @@ fn windows_scope_lookup_preserves_failures() {
     );
 }
 
-pub(crate) fn elect(launch: &ShellLaunch) -> io::Result<Election> {
+pub(crate) fn elect(launch: ShellLaunchRef<'_>) -> io::Result<Election> {
     match instance_dir() {
         Ok(Some(dir)) => elect_in(&dir, launch),
         Ok(None) => Ok(Election::Independent { warning: None }),
@@ -330,9 +349,24 @@ fn profile_scope(
 ) -> String {
     let Some(profile) = profile else { return scope };
     // Keep runtime paths short even when a profile path is long.
-    let mut hash = std::hash::DefaultHasher::new();
-    profile.hash(&mut hash);
-    format!("{scope}-{:016x}", hash.finish())
+    format!("{scope}-{:016x}", scope_hash([profile.as_os_str()]))
+}
+
+fn scope_hash<'a>(parts: impl IntoIterator<Item = &'a OsStr>) -> u64 {
+    // FNV-1a with a fixed little-endian length prefix for each OS string.
+    // This starts a stable namespace separate from older DefaultHasher builds.
+    let mut hash = 0xcbf29ce484222325u64;
+    for part in parts {
+        let bytes = part.as_encoded_bytes();
+        for byte in (bytes.len() as u64)
+            .to_le_bytes()
+            .into_iter()
+            .chain(bytes.iter().copied())
+        {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+    hash
 }
 
 #[cfg(unix)]
@@ -343,31 +377,27 @@ fn display_scope(get: impl Fn(&str) -> Option<OsString>) -> Option<String> {
     if get("WAYLAND_SOCKET").is_some() {
         return None;
     }
-    let mut hash = std::hash::DefaultHasher::new();
-    if let Some(display) = var("WAYLAND_DISPLAY") {
-        "wayland".hash(&mut hash);
-        display.hash(&mut hash);
+    let hash = if let Some(display) = var("WAYLAND_DISPLAY") {
+        scope_hash([OsStr::new("wayland"), display.as_os_str()])
     } else if let Some(display) = var("DISPLAY") {
-        "x11".hash(&mut hash);
-        display.hash(&mut hash);
+        scope_hash([OsStr::new("x11"), display.as_os_str()])
     } else {
-        var("SECURITYSESSIONID")
-            .or_else(|| var("XDG_SESSION_ID"))
-            .hash(&mut hash);
-    }
-    Some(format!("{:016x}", hash.finish()))
+        let session = var("SECURITYSESSIONID").or_else(|| var("XDG_SESSION_ID"));
+        scope_hash(std::iter::once(OsStr::new("session")).chain(session.as_deref()))
+    };
+    Some(format!("{hash:016x}"))
 }
 
 fn elect_in(
     dir: &Path,
-    launch: &ShellLaunch,
+    launch: ShellLaunchRef<'_>,
 ) -> io::Result<Election> {
     elect_before(dir, launch, Instant::now() + ELECTION_TIMEOUT)
 }
 
 fn elect_before(
     dir: &Path,
-    launch: &ShellLaunch,
+    launch: ShellLaunchRef<'_>,
     deadline: Instant,
 ) -> io::Result<Election> {
     let private_dir = match create_private_dir(dir) {
@@ -458,21 +488,7 @@ struct PrivateDir;
 
 #[cfg(unix)]
 fn create_private_dir(dir: &Path) -> io::Result<PrivateDir> {
-    use std::os::unix::fs::DirBuilderExt;
-    use std::os::unix::fs::MetadataExt;
-
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true).mode(0o700).create(dir)?;
-    let metadata = fs::symlink_metadata(dir)?;
-    if !metadata.is_dir()
-        || metadata.uid() != rustix::process::geteuid().as_raw()
-        || metadata.mode() & 0o077 != 0
-    {
-        return Err(io::Error::other(format!(
-            "term41 runtime directory is not private: {}",
-            dir.display()
-        )));
-    }
+    utils41::ensure_private_dir(dir, "term41 runtime directory")?;
     Ok(PrivateDir)
 }
 
@@ -962,11 +978,29 @@ mod tests {
         assert_eq!(decoded.shell, request);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn broker_scopes_hash_raw_bytes_and_field_boundaries() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let scope = display_scope(|name| (name == "WAYLAND_DISPLAY").then(|| "wayland-1".into()));
+        assert_eq!(scope.as_deref(), Some("38c4851058b745ab"));
+        let profile = Path::new(OsStr::from_bytes(b"profile\xff"));
+        assert_eq!(
+            profile_scope("display".into(), Some(profile)),
+            "display-df95255c9e7b166b"
+        );
+        assert_ne!(
+            scope_hash(["ab", "c"].map(OsStr::new)),
+            scope_hash(["a", "bc"].map(OsStr::new)),
+        );
+    }
+
     #[test]
     fn legacy_command_requests_receive_a_failure_without_admission() {
         let dir = TestDir::new();
         let request = launch(1);
-        let Election::Master(master) = elect_in(&dir.0, &request).unwrap() else {
+        let Election::Master(master) = elect_in(&dir.0, request.borrowed()).unwrap() else {
             panic!("expected a cold start");
         };
         let server = master
@@ -997,7 +1031,10 @@ mod tests {
         const CHILD: &str = "TERM41_TEST_FORWARDED_LAUNCH";
         if let Ok(expected) = std::env::var(CHILD) {
             if expected == "master" {
-                assert!(matches!(elect(&launch(1)).unwrap(), Election::Master(_)));
+                assert!(matches!(
+                    elect(launch(1).borrowed()).unwrap(),
+                    Election::Master(_)
+                ));
                 return;
             }
             let launch = crate::run_launch(Instant::now(), crate::LaunchTarget::Shell(None), None);
@@ -1016,7 +1053,7 @@ mod tests {
         let profile = root.0.join("profile");
         let scope = profile_scope(scope, Some(&profile));
         let socket_dir = root.0.join(format!("term41-instance-{scope}"));
-        let Election::Master(master) = elect_in(&socket_dir, &launch(0)).unwrap() else {
+        let Election::Master(master) = elect_in(&socket_dir, launch(0).borrowed()).unwrap() else {
             panic!("expected an initial master");
         };
         let (send, received) = mpsc::channel();
@@ -1092,8 +1129,8 @@ mod tests {
             })
             .unwrap()
         };
-        let first = elect_in(&dir.0.join(scope("wayland-1")), &launch(1)).unwrap();
-        let second = elect_in(&dir.0.join(scope("wayland-2")), &launch(2)).unwrap();
+        let first = elect_in(&dir.0.join(scope("wayland-1")), launch(1).borrowed()).unwrap();
+        let second = elect_in(&dir.0.join(scope("wayland-2")), launch(2).borrowed()).unwrap();
         assert!(matches!(first, Election::Master(_)));
         assert!(matches!(second, Election::Master(_)));
     }
@@ -1116,11 +1153,11 @@ mod tests {
     #[test]
     fn election_timeout_reports_the_invalid_endpoint() {
         let dir = TestDir::new();
-        let Election::Master(master) = elect_in(&dir.0, &launch(0)).unwrap() else {
+        let Election::Master(master) = elect_in(&dir.0, launch(0).borrowed()).unwrap() else {
             panic!("fresh election did not elect a master");
         };
         fs::write(&master.endpoint_path, b"short").unwrap();
-        let Err(error) = elect_before(&dir.0, &launch(1), Instant::now()) else {
+        let Err(error) = elect_before(&dir.0, launch(1).borrowed(), Instant::now()) else {
             panic!("invalid endpoint unexpectedly accepted");
         };
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
@@ -1133,7 +1170,7 @@ mod tests {
         let blocked = dir.0.join("instance");
         fs::write(&blocked, b"not a directory").unwrap();
         assert!(matches!(
-            elect_in(&blocked, &launch(0)).unwrap(),
+            elect_in(&blocked, launch(0).borrowed()).unwrap(),
             Election::Independent { warning: Some(warning) }
                 if warning.contains(&*blocked.to_string_lossy())
         ));
@@ -1143,7 +1180,7 @@ mod tests {
     #[test]
     fn a_publication_failure_releases_the_elected_lock() {
         let dir = TestDir::new();
-        let Election::Master(master) = elect_in(&dir.0, &launch(0)).unwrap() else {
+        let Election::Master(master) = elect_in(&dir.0, launch(0).borrowed()).unwrap() else {
             panic!("fresh election did not elect a master");
         };
         fs::create_dir(&master.endpoint_path).unwrap();
@@ -1153,7 +1190,7 @@ mod tests {
                 .is_none()
         );
         assert!(matches!(
-            elect_in(&dir.0, &launch(1)).unwrap(),
+            elect_in(&dir.0, launch(1).borrowed()).unwrap(),
             Election::Master(_)
         ));
     }
@@ -1161,7 +1198,7 @@ mod tests {
     #[test]
     fn fatal_listener_failure_allows_another_master_to_receive_a_launch() {
         let dir = TestDir::new();
-        let Election::Master(master) = elect_in(&dir.0, &launch(0)).unwrap() else {
+        let Election::Master(master) = elect_in(&dir.0, launch(0).borrowed()).unwrap() else {
             panic!("expected an initial master");
         };
         runtime41::io_runtime().unwrap().block_on(serve(
@@ -1172,7 +1209,7 @@ mod tests {
             |_, _| panic!("the failed listener accepted a launch"),
             move || drop(master),
         ));
-        let Election::Master(replacement) = elect_in(&dir.0, &launch(1)).unwrap() else {
+        let Election::Master(replacement) = elect_in(&dir.0, launch(1).borrowed()).unwrap() else {
             panic!("the failed listener still owns the election");
         };
         let (send, received) = mpsc::channel();
@@ -1180,7 +1217,7 @@ mod tests {
             .listen_or_release(move |id, launch| send.send((id, launch)).is_ok())
             .unwrap();
         thread::scope(|scope| {
-            let forwarded = scope.spawn(|| elect_in(&dir.0, &launch(2)));
+            let forwarded = scope.spawn(|| elect_in(&dir.0, launch(2).borrowed()));
             let (id, _) = received.recv_timeout(ELECTION_TIMEOUT).unwrap();
             server.complete(id, LaunchReply::Opened);
             assert!(matches!(
@@ -1197,7 +1234,7 @@ mod tests {
         let lock = dir.0.join("master.lock");
         fs::create_dir(&lock).unwrap();
         assert!(matches!(
-            elect_in(&dir.0, &launch(0)).unwrap(),
+            elect_in(&dir.0, launch(0).borrowed()).unwrap(),
             Election::Independent { warning: Some(_) }
         ));
         assert!(lock.is_dir());
@@ -1211,7 +1248,7 @@ mod tests {
         requested
             .environment
             .push(("WAYLAND_DISPLAY".into(), "wayland-2".into()));
-        let Election::Master(master) = elect_in(&dir.0, &requested).unwrap() else {
+        let Election::Master(master) = elect_in(&dir.0, requested.borrowed()).unwrap() else {
             panic!("expected a cold start");
         };
         let (send, received) = mpsc::channel();
@@ -1219,7 +1256,7 @@ mod tests {
             .listen(move |id, launch| send.send((id, launch)).is_ok())
             .unwrap();
         thread::scope(|scope| {
-            let forwarding = scope.spawn(|| elect_in(&dir.0, &requested));
+            let forwarding = scope.spawn(|| elect_in(&dir.0, requested.borrowed()));
             let (id, forwarded) = received.recv_timeout(ELECTION_TIMEOUT).unwrap();
             server.complete(id, LaunchReply::Opened);
             assert!(matches!(
@@ -1248,7 +1285,7 @@ mod tests {
     #[test]
     fn idle_server_shuts_down_without_a_client_connection() {
         let dir = TestDir::new();
-        let Election::Master(master) = elect_in(&dir.0, &launch(0)).unwrap() else {
+        let Election::Master(master) = elect_in(&dir.0, launch(0).borrowed()).unwrap() else {
             panic!("expected a cold start");
         };
         let server = master.listen(|_, _| panic!("unexpected launch")).unwrap();
@@ -1316,7 +1353,8 @@ mod tests {
                 let dir = &dir.0;
                 scope.spawn(move || {
                     barrier.wait();
-                    if let Election::Master(master) = elect_in(dir, &launch(id)).unwrap() {
+                    if let Election::Master(master) = elect_in(dir, launch(id).borrowed()).unwrap()
+                    {
                         assert!(master_tx.send((id, master)).is_ok());
                     }
                 });
@@ -1346,7 +1384,7 @@ mod tests {
     fn authenticated_launch_retries_when_last_window_shutdown_wins() {
         let dir = TestDir::new();
         let request = launch(0);
-        let Election::Master(master) = elect_in(&dir.0, &request).unwrap() else {
+        let Election::Master(master) = elect_in(&dir.0, request.borrowed()).unwrap() else {
             panic!("expected a cold start");
         };
         let server = master
@@ -1362,7 +1400,7 @@ mod tests {
         drop(server);
         drop(master);
         assert!(matches!(
-            elect_in(&dir.0, &request).unwrap(),
+            elect_in(&dir.0, request.borrowed()).unwrap(),
             Election::Master(_)
         ));
     }
@@ -1509,7 +1547,7 @@ mod tests {
     fn lost_reply_to_an_admitted_launch_does_not_retry() {
         let dir = TestDir::new();
         let request = launch(0);
-        let Election::Master(master) = elect_in(&dir.0, &request).unwrap() else {
+        let Election::Master(master) = elect_in(&dir.0, request.borrowed()).unwrap() else {
             panic!("expected a cold start");
         };
         let (launch_tx, launch_rx) = mpsc::channel();
@@ -1517,7 +1555,7 @@ mod tests {
             .listen(move |_, launch| launch_tx.send(launch).is_ok())
             .unwrap();
         thread::scope(|scope| {
-            let launcher = scope.spawn(|| elect_in(&dir.0, &request));
+            let launcher = scope.spawn(|| elect_in(&dir.0, request.borrowed()));
             launch_rx.recv_timeout(ELECTION_TIMEOUT).unwrap();
             drop(server);
             drop(master);
@@ -1637,7 +1675,7 @@ mod tests {
     #[test]
     fn a_silent_gui_releases_the_client_and_pending_admission() {
         let dir = TestDir::new();
-        let Election::Master(master) = elect_in(&dir.0, &launch(0)).unwrap() else {
+        let Election::Master(master) = elect_in(&dir.0, launch(0).borrowed()).unwrap() else {
             panic!("expected a cold start");
         };
         let (launch_tx, launch_rx) = mpsc::channel();
@@ -1661,7 +1699,7 @@ mod tests {
     #[test]
     fn stalled_client_and_pending_launch_do_not_block_new_requests() {
         let dir = TestDir::new();
-        let Election::Master(master) = elect_in(&dir.0, &launch(0)).unwrap() else {
+        let Election::Master(master) = elect_in(&dir.0, launch(0).borrowed()).unwrap() else {
             panic!("expected a cold start");
         };
         let (launch_tx, launch_rx) = mpsc::channel();

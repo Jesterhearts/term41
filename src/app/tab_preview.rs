@@ -1,6 +1,4 @@
 #[cfg(target_os = "linux")]
-use std::cell::OnceCell;
-#[cfg(target_os = "linux")]
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
@@ -95,13 +93,17 @@ impl AppHost {
         event: CapturedWindowEvent,
     ) -> Option<CapturedWindowEvent> {
         if matches!(event.event, WindowEvent::CursorMoved { .. })
-            && let Some(host) = self.windows.get(&id)
+            && let Some(host) = self.window_table.by_id(id)
             && let Some(drag) = host.render.input_state.lock().tab_drag
-            && super::tab_drop::x11_window_id(host).is_some()
+            && host
+                .window
+                .as_deref()
+                .and_then(super::linux_window::x11_window_id)
+                .is_some()
         {
             // Both overlap detection and the desktop preview can query the X
             // server.
-            self.x11_tab_motion.record(
+            self.drag.x11_tab_motion.record(
                 host.render.event_proxy.address,
                 drag.tab_id,
                 event,
@@ -112,7 +114,7 @@ impl AppHost {
         if !matches!(
             event.event,
             WindowEvent::RedrawRequested | WindowEvent::Destroyed
-        ) && let Some(pending) = self.x11_tab_motion.take_for_window(id)
+        ) && let Some(pending) = self.drag.x11_tab_motion.take_for_window(id)
         {
             // Release needs the latest pointer coordinates. It runs its own hit
             // test.
@@ -126,7 +128,7 @@ impl AppHost {
         event_loop: &ActiveEventLoop,
         now: Instant,
     ) {
-        if let Some(pending) = self.x11_tab_motion.take_due(now) {
+        if let Some(pending) = self.drag.x11_tab_motion.take_due(now) {
             self.deliver_x11_tab_motion(event_loop, pending);
         }
     }
@@ -137,14 +139,12 @@ impl AppHost {
         pending: PendingX11TabMotion,
     ) {
         let id = pending.source.id;
-        if self.windows.get(&id).is_some_and(|host| {
-            host.render.event_proxy.address == pending.source
-                && host
-                    .render
-                    .input_state
-                    .lock()
-                    .tab_drag
-                    .is_some_and(|drag| drag.tab_id == pending.tab)
+        if self.window_table.get(pending.source).is_some_and(|host| {
+            host.render
+                .input_state
+                .lock()
+                .tab_drag
+                .is_some_and(|drag| drag.tab_id == pending.tab)
         }) {
             self.dispatch_window_event(event_loop, id, pending.event);
         }
@@ -155,8 +155,6 @@ pub(super) struct DesktopTabDrag {
     pub(super) source: WindowAddress,
     tab: TabId,
     cursors: Option<DesktopTabDragCursors>,
-    #[cfg(target_os = "linux")]
-    pub(super) x11: OnceCell<Option<super::tab_drop::X11DropConnection>>,
 }
 
 struct DesktopTabDragCursors {
@@ -172,16 +170,15 @@ impl AppHost {
         tab: TabId,
     ) {
         if self
+            .drag
             .desktop_tab_drag
             .as_ref()
             .is_none_or(|drag| drag.source != source || drag.tab != tab)
         {
-            self.desktop_tab_drag = Some(DesktopTabDrag {
+            self.drag.desktop_tab_drag = Some(DesktopTabDrag {
                 source,
                 tab,
                 cursors: None,
-                #[cfg(target_os = "linux")]
-                x11: OnceCell::new(),
             });
         }
     }
@@ -192,9 +189,10 @@ impl AppHost {
         tab: TabId,
         include_pointer: bool,
     ) -> Option<DragPreviewImages> {
-        let host = self.windows.get(&source.id)?;
+        let host = self.window_table.get(source)?;
         let endpoint = host.input.endpoints.get(&tab)?;
         let fonts = self
+            .drag
             .drag_preview_fonts
             .get_or_insert_with(|| FontSystem::new(None, 12.0, 2));
         fonts.sync_loaded_fonts();
@@ -209,7 +207,7 @@ impl AppHost {
         id: WindowId,
         overlapping_bar: Option<DropTarget>,
     ) {
-        let Some(host) = self.windows.get(&id) else {
+        let Some(host) = self.window_table.by_id(id) else {
             return;
         };
         let Some(drag) = host.render.input_state.lock().tab_drag else {
@@ -219,6 +217,7 @@ impl AppHost {
         let source = host.render.event_proxy.address;
         if drag.in_bar {
             if let Some(cursors) = self
+                .drag
                 .desktop_tab_drag
                 .as_mut()
                 .filter(|current| current.source == source)
@@ -234,7 +233,14 @@ impl AppHost {
             return;
         };
         self.ensure_desktop_tab_drag(source, drag.tab_id);
-        if self.desktop_tab_drag.as_ref().unwrap().cursors.is_none() {
+        if self
+            .drag
+            .desktop_tab_drag
+            .as_ref()
+            .unwrap()
+            .cursors
+            .is_none()
+        {
             let Some(images) = self.tab_drag_preview_images(source, drag.tab_id, true) else {
                 return;
             };
@@ -244,7 +250,7 @@ impl AppHost {
             let Some(window_cursor) = create_cursor(event_loop, images.window) else {
                 return;
             };
-            self.desktop_tab_drag.as_mut().unwrap().cursors = Some(DesktopTabDragCursors {
+            self.drag.desktop_tab_drag.as_mut().unwrap().cursors = Some(DesktopTabDragCursors {
                 tab_cursor,
                 window_cursor,
                 showing_window: None,
@@ -254,6 +260,7 @@ impl AppHost {
         self.update_tab_drop_slot(drag.tab_id, target);
         let showing_window = target.is_none();
         let cursors = self
+            .drag
             .desktop_tab_drag
             .as_mut()
             .unwrap()
@@ -261,7 +268,7 @@ impl AppHost {
             .as_mut()
             .unwrap();
         if cursors.showing_window != Some(showing_window)
-            && let Some(window) = &self.windows[&id].window
+            && let Some(window) = &self.window_table.windows[&id].window
         {
             let cursor = if showing_window {
                 &cursors.window_cursor
@@ -278,13 +285,14 @@ impl AppHost {
         id: WindowId,
     ) {
         #[cfg(target_os = "linux")]
-        self.x11_tab_motion.take_for_window(id);
+        self.drag.x11_tab_motion.take_for_window(id);
         if self
+            .drag
             .desktop_tab_drag
             .as_ref()
             .is_some_and(|drag| drag.source.id == id)
         {
-            self.desktop_tab_drag = None;
+            self.drag.desktop_tab_drag = None;
             self.clear_tab_drop_slot();
         }
     }
@@ -295,7 +303,7 @@ impl AppHost {
         target: Option<DropTarget>,
     ) -> bool {
         let preview = target.and_then(|(id, position)| {
-            let host = self.windows.get(&id)?;
+            let host = self.window_table.by_id(id)?;
             tab_drop_in_bar(host, position).then(|| {
                 (
                     host.render.event_proxy.address,
@@ -306,23 +314,22 @@ impl AppHost {
                 )
             })
         });
-        if preview.map(|(window, _)| window) != self.drop_slot_window {
+        if preview.map(|(window, _)| window) != self.drag.drop_slot_window {
             self.clear_tab_drop_slot();
         }
         if let Some((window, slot)) = preview {
-            self.windows
-                .get_mut(&window.id)
+            self.window_table
+                .get_mut(window)
                 .unwrap()
                 .set_tab_drop_slot(Some(slot));
-            self.drop_slot_window = Some(window);
+            self.drag.drop_slot_window = Some(window);
         }
         preview.is_some()
     }
 
     pub(super) fn clear_tab_drop_slot(&mut self) {
-        if let Some(address) = self.drop_slot_window.take()
-            && let Some(host) = self.windows.get_mut(&address.id)
-            && host.render.event_proxy.address == address
+        if let Some(address) = self.drag.drop_slot_window.take()
+            && let Some(host) = self.window_table.get_mut(address)
         {
             host.set_tab_drop_slot(None);
         }

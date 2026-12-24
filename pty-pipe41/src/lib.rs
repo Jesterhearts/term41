@@ -70,6 +70,7 @@ use windows::shell_command;
 #[cfg(windows)]
 use windows::spawn_session;
 pub use writer::InputDelivery;
+pub use writer::InputShutdown;
 pub use writer::PtyReplyWriter;
 pub use writer::PtyWriter;
 pub use writer::WriteReservation;
@@ -142,6 +143,21 @@ pub struct Pty {
     #[cfg(unix)]
     cancel_discard: Arc<Notify>,
     _hooks: Option<hooks41::InstalledHooks>,
+}
+
+/// Resize a PTY without owning its child or reader.
+pub struct PtyResize {
+    master: Arc<parking_lot::Mutex<PlatformMaster>>,
+    sent_size: Arc<parking_lot::Mutex<PtySize>>,
+}
+
+impl PtyResize {
+    pub fn resize_to(
+        &self,
+        geometry: PtyGeometry,
+    ) -> io::Result<()> {
+        resize_master(&self.master, &self.sent_size, pty_size(geometry))
+    }
 }
 
 #[derive(Clone)]
@@ -321,9 +337,16 @@ impl Pty {
 
     /// Return a resize callback for the terminal worker.
     pub fn geometry_resize_handle(&self) -> impl Fn(PtyGeometry) -> io::Result<()> + Send + use<> {
-        let master = self.master.clone();
-        let sent_size = self.sent_size.clone();
-        move |geometry| resize_master(&master, &sent_size, pty_size(geometry))
+        let resize = self.resize_handle();
+        move |geometry| resize.resize_to(geometry)
+    }
+
+    /// Share native resize state with the terminal worker.
+    pub fn resize_handle(&self) -> PtyResize {
+        PtyResize {
+            master: self.master.clone(),
+            sent_size: self.sent_size.clone(),
+        }
     }
 
     /// Whether the PTY was opened or last resized to this native size.

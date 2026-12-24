@@ -73,14 +73,15 @@ fn enqueue_reply(
     Ok(())
 }
 
+/// Close the PTY writer queue without owning the writer.
 #[derive(Clone)]
-pub(super) struct InputShutdown {
+pub struct InputShutdown {
     queue: Arc<parking_lot::Mutex<WriterQueue>>,
     pump: Arc<Notify>,
 }
 
 impl InputShutdown {
-    pub(super) fn stop(&self) {
+    pub fn stop(&self) {
         self.queue.lock().close();
         self.pump.notify_one();
     }
@@ -658,7 +659,8 @@ impl PtyWriter {
         move || shutdown.stop()
     }
 
-    pub(super) fn input_shutdown_handle(&self) -> InputShutdown {
+    /// Share control of writer shutdown with the terminal worker.
+    pub fn input_shutdown_handle(&self) -> InputShutdown {
         InputShutdown {
             queue: self.queue.clone(),
             pump: self.pump.clone(),

@@ -16,6 +16,7 @@ pub use runtime::script_cleanup_pending;
 pub use runtime41::worker_executable;
 use serde::Deserialize;
 use serde::Serialize;
+pub use worker::WORKER_ARG;
 pub use worker::run_script_worker;
 pub use worker::supervise as supervise_script_worker;
 

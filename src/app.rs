@@ -8,8 +8,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 #[cfg(test)]
 use std::sync::mpsc;
 use std::time::Duration;
@@ -17,6 +15,7 @@ use std::time::Instant;
 
 use font41::FontSystem;
 use pty_pipe41::LaunchCommand;
+use runtime41::BoundedSlots;
 use terminal41::KittyKeys;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -32,6 +31,7 @@ use crate::instance::LaunchId;
 use crate::instance::Master;
 use crate::instance::Server;
 use crate::instance::ShellLaunch;
+use crate::instance::ShellLaunchRef;
 use crate::renderer::RenderEvent;
 use crate::session;
 use crate::window_host::DetachedTab;
@@ -42,6 +42,8 @@ use crate::window_host::WindowHost;
 use crate::window_host::WindowMessage;
 
 mod launch;
+#[cfg(target_os = "linux")]
+mod linux_window;
 mod lock_keys;
 #[cfg(target_os = "macos")]
 mod macos_quit;
@@ -272,6 +274,11 @@ impl WindowProxy {
 }
 
 impl WindowEventSender {
+    #[cfg(test)]
+    pub(crate) fn discarded_for_test() -> Self {
+        Self::Headless(mpsc::channel().0)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn note_output(&self) {
         if let Self::Native {
@@ -308,59 +315,134 @@ pub(crate) struct InitialLaunch {
 }
 
 impl InitialLaunch {
-    pub(crate) fn broker_request(&self) -> Option<ShellLaunch> {
+    pub(crate) fn broker_request(&self) -> Option<ShellLaunchRef<'_>> {
         // Supervisors expect an explicit command to run in the process they
         // started. That process must also avoid hosting unrelated launches.
         if self.command.is_some() {
             return None;
         }
-        Some(ShellLaunch {
-            cwd: self.cwd.clone().map(PathBuf::into_os_string),
-            environment: self.environment.clone(),
+        Some(ShellLaunchRef {
+            cwd: self.cwd.as_deref().map(std::path::Path::as_os_str),
+            environment: &self.environment,
             umask: self.umask,
         })
     }
 }
 
-struct AppHost {
-    next_window_preparation: u64,
-    preparing_local_windows: HashMap<u64, LocalWindowPreparation>,
-    local_preparation_workers: Arc<AtomicUsize>,
-    preparing_launches: HashMap<LaunchId, PreparationDeadline>,
-    broker_preparation_workers: Arc<AtomicUsize>,
-    pending_windows: HashMap<WindowId, PendingWindow>,
-    pending_presentations: HashMap<WindowAddress, PendingPresentation>,
-    server: Option<Server>,
-    proxy: WindowEventSender,
+#[derive(Default)]
+struct WindowTable {
     windows: HashMap<WindowId, WindowHost>,
     running_renderers: HashSet<WindowAddress>,
+    next_window_generation: u64,
+    last_focused: Option<WindowId>,
+    focus_serial: u64,
+}
+
+impl WindowTable {
+    fn get(
+        &self,
+        address: WindowAddress,
+    ) -> Option<&WindowHost> {
+        self.by_id(address.id)
+            .filter(|host| host.render.event_proxy.address == address)
+    }
+
+    fn get_mut(
+        &mut self,
+        address: WindowAddress,
+    ) -> Option<&mut WindowHost> {
+        self.by_id_mut(address.id)
+            .filter(|host| host.render.event_proxy.address == address)
+    }
+
+    fn by_id(
+        &self,
+        id: WindowId,
+    ) -> Option<&WindowHost> {
+        self.windows.get(&id)
+    }
+
+    fn by_id_mut(
+        &mut self,
+        id: WindowId,
+    ) -> Option<&mut WindowHost> {
+        self.windows.get_mut(&id)
+    }
+
+    fn allocate_address(
+        &mut self,
+        id: WindowId,
+    ) -> WindowAddress {
+        let address = WindowAddress {
+            id,
+            generation: self.next_window_generation,
+        };
+        self.next_window_generation += 1;
+        address
+    }
+}
+
+struct LaunchState {
+    next_window_preparation: u64,
+    preparing_local_windows: HashMap<u64, LocalWindowPreparation>,
+    local_preparation_workers: Arc<BoundedSlots>,
+    preparing_launches: HashMap<LaunchId, PreparationDeadline>,
+    broker_preparation_workers: Arc<BoundedSlots>,
+    pending_windows: HashMap<WindowId, PendingWindow>,
+    pending_presentations: HashMap<WindowAddress, PendingPresentation>,
+    local_session_workers: Arc<BoundedSlots>,
+    forwarded_session_workers: Arc<BoundedSlots>,
+    initial_launch: Option<InitialLaunch>,
+    initial_command_requested: bool,
+}
+
+#[derive(Default)]
+struct TabMoveState {
     pending_moves: HashMap<TabId, PendingMove>,
     #[cfg(target_os = "linux")]
     move_focus_checks: HashMap<WindowAddress, (WindowAddress, Instant)>,
+}
+
+#[derive(Default)]
+struct TabDragState {
     drag_preview_fonts: Option<FontSystem>,
     desktop_tab_drag: Option<tab_preview::DesktopTabDrag>,
     drop_slot_window: Option<WindowAddress>,
     #[cfg(target_os = "linux")]
     x11_tab_motion: tab_preview::X11TabMotion,
-    #[cfg(target_os = "linux")]
-    wayland_tab_drag: Option<wayland_tab_drag::WaylandTabDrag>,
-    #[cfg(target_os = "linux")]
-    wayland_lock_keys: Option<lock_keys::WaylandLockKeys>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct WaylandState {
+    tab_drag: Option<wayland_tab_drag::WaylandTabDrag>,
+    lock_keys: Option<lock_keys::WaylandLockKeys>,
     // The registry owns the display handle, so it must drop after both queues.
+    registry: Option<wayland_registry::WaylandRegistry>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct X11State {
+    lock_keys: lock_keys::X11LockKeys,
+    drop_connection: Option<tab_drop::X11DropConnection>,
+    drop_retry_at: Option<Instant>,
+}
+
+struct AppHost {
+    launch: LaunchState,
+    window_table: WindowTable,
+    moves: TabMoveState,
+    drag: TabDragState,
     #[cfg(target_os = "linux")]
-    wayland_registry: Option<wayland_registry::WaylandRegistry>,
+    wayland: WaylandState,
     #[cfg(target_os = "linux")]
-    x11_lock_keys: lock_keys::X11LockKeys,
-    next_window_generation: u64,
-    last_focused: Option<WindowId>,
-    focus_serial: u64,
+    x11: X11State,
+    server: Option<Server>,
+    proxy: WindowEventSender,
     quit: quit::Quit,
     recording_warnings: VecDeque<String>,
     shutdown_cleanup: quit::ShutdownCleanup,
-    local_session_workers: Arc<AtomicUsize>,
-    forwarded_session_workers: Arc<AtomicUsize>,
-    initial_launch: Option<InitialLaunch>,
-    initial_command_requested: bool,
     start_time: Instant,
     history_writer: Rc<RefCell<Option<HistoryWriter>>>,
     exit_status: ExitCode,
@@ -389,7 +471,7 @@ pub(crate) fn run(
                 .is_ok()
         })
     });
-    crate::install_log_toast_forwarder(proxy.clone());
+    crate::logging::install_log_toast_forwarder(proxy.clone());
     let config_proxy = proxy.clone();
     let (config, startup_change) = config41::init_config(move |change| {
         let _ = config_proxy.send_event(AppEvent::ConfigChanged(change));
@@ -427,45 +509,19 @@ impl AppHost {
         start_time: Instant,
     ) -> Self {
         Self {
-            next_window_preparation: 0,
-            preparing_local_windows: HashMap::new(),
-            local_preparation_workers: Arc::default(),
-            preparing_launches: HashMap::new(),
-            broker_preparation_workers: Arc::default(),
-            pending_windows: HashMap::new(),
-            pending_presentations: HashMap::new(),
+            launch: LaunchState::new(initial_launch),
+            window_table: WindowTable::default(),
+            moves: TabMoveState::default(),
+            drag: TabDragState::default(),
+            #[cfg(target_os = "linux")]
+            wayland: WaylandState::default(),
+            #[cfg(target_os = "linux")]
+            x11: X11State::default(),
             server,
             proxy,
-            windows: HashMap::new(),
-            running_renderers: HashSet::new(),
-            pending_moves: HashMap::new(),
-            #[cfg(target_os = "linux")]
-            move_focus_checks: HashMap::new(),
-            drag_preview_fonts: None,
-            desktop_tab_drag: None,
-            drop_slot_window: None,
-            #[cfg(target_os = "linux")]
-            x11_tab_motion: tab_preview::X11TabMotion::default(),
-            #[cfg(target_os = "linux")]
-            wayland_tab_drag: None,
-            #[cfg(target_os = "linux")]
-            wayland_lock_keys: None,
-            #[cfg(target_os = "linux")]
-            wayland_registry: None,
-            #[cfg(target_os = "linux")]
-            x11_lock_keys: lock_keys::X11LockKeys::default(),
-            next_window_generation: 0,
-            last_focused: None,
-            focus_serial: 0,
             quit: quit::Quit::default(),
             recording_warnings: VecDeque::new(),
             shutdown_cleanup: quit::ShutdownCleanup::default(),
-            local_session_workers: Arc::default(),
-            forwarded_session_workers: Arc::default(),
-            initial_command_requested: initial_launch
-                .as_ref()
-                .is_some_and(|launch| launch.command.is_some()),
-            initial_launch,
             start_time,
             history_writer: Rc::new(RefCell::new(None)),
             exit_status: ExitCode::SUCCESS,
@@ -480,14 +536,11 @@ impl AppHost {
         if let Some(limit) = change.persistent_history_trim
             && let Some(path) = history_runtime::history_db_path()
         {
-            let proxy = self.proxy.clone();
             history_runtime::schedule_retention_trim(
                 &mut self.history_writer.borrow_mut(),
                 path,
                 limit,
-                move || {
-                    proxy.send(AppEvent::HistoryChanged);
-                },
+                self.proxy.clone(),
             );
         }
     }
@@ -500,16 +553,13 @@ impl AppHost {
         }
         loop {
             let step = self.quit.next_step(
-                self.windows
+                self.window_table
+                    .windows
                     .values()
                     .map(|host| host.render.event_proxy.address),
-                |address| {
-                    self.windows
-                        .get(&address.id)
-                        .is_some_and(|host| host.render.event_proxy.address == address)
-                },
-                self.last_focused,
-                !self.pending_moves.is_empty(),
+                |address| self.window_table.get(address).is_some(),
+                self.window_table.last_focused,
+                !self.moves.pending_moves.is_empty(),
             );
             match step {
                 Some(QuitStep::Review(address)) => {
@@ -531,7 +581,7 @@ impl AppHost {
         address: WindowAddress,
         event: RenderEvent,
     ) {
-        let host = &mut self.windows.get_mut(&address.id).unwrap();
+        let host = self.window_table.get_mut(address).unwrap();
         if let Some(window) = &host.window {
             if window.is_minimized() == Some(true) {
                 window.set_minimized(false);
@@ -549,7 +599,7 @@ impl AppHost {
             return false;
         };
         for address in canceled {
-            if let Some(host) = self.live_window_mut(address) {
+            if let Some(host) = self.window_table.get_mut(address) {
                 host.modals.reset_quit_recording_review();
                 crate::window_host::send(&mut host.render, RenderEvent::CancelQuitWindow);
             }
@@ -559,31 +609,20 @@ impl AppHost {
 
     fn show_pending_toast(&mut self) -> Option<Instant> {
         show_pending_toast(
-            self.windows
+            self.window_table
+                .windows
                 .values_mut()
                 .filter(|host| host.window.is_some()),
-            self.last_focused,
+            self.window_table.last_focused,
             &mut self.recording_warnings,
         )
     }
 
-    fn allocate_window_address(
-        &mut self,
-        id: WindowId,
-    ) -> WindowAddress {
-        let address = WindowAddress {
-            id,
-            generation: self.next_window_generation,
-        };
-        self.next_window_generation += 1;
-        address
-    }
-
     fn windows_finished(&self) -> bool {
-        self.initial_launch.is_none()
-            && self.running_renderers.is_empty()
-            && self.pending_windows.is_empty()
-            && self.preparing_local_windows.is_empty()
+        self.launch.initial_launch.is_none()
+            && self.window_table.running_renderers.is_empty()
+            && self.launch.pending_windows.is_empty()
+            && self.launch.preparing_local_windows.is_empty()
     }
 
     fn close_window(
@@ -592,16 +631,16 @@ impl AppHost {
         result: Result<(), &'static str>,
     ) {
         let mut handled_by_launch = false;
-        if let Some(mut host) = self.windows.remove(&id) {
+        if let Some(mut host) = self.window_table.windows.remove(&id) {
             let address = host.render.event_proxy.address;
             handled_by_launch = self.finish_closed_presentation(address, result);
             #[cfg(target_os = "linux")]
-            if let Some(dnd) = &mut self.wayland_tab_drag {
+            if let Some(dnd) = &mut self.wayland.tab_drag {
                 dnd.cancel_from(address);
             }
             self.clear_desktop_tab_drag(id);
-            if self.drop_slot_window == Some(address) {
-                self.drop_slot_window = None;
+            if self.drag.drop_slot_window == Some(address) {
+                self.drag.drop_slot_window = None;
             }
             let thread_handle = host.render.thread_handle.clone();
             self.recover_transfer_endpoints(address, &mut host);
@@ -610,8 +649,8 @@ impl AppHost {
             self.recover_transfers_to(address);
             self.cancel_moves_from(address);
         }
-        if self.last_focused == Some(id) {
-            self.last_focused = None;
+        if self.window_table.last_focused == Some(id) {
+            self.window_table.last_focused = None;
         }
         if let Err(error) = result {
             warn!("window closed: {error}");
@@ -622,15 +661,6 @@ impl AppHost {
         }
     }
 
-    fn live_window_mut(
-        &mut self,
-        address: WindowAddress,
-    ) -> Option<&mut WindowHost> {
-        self.windows
-            .get_mut(&address.id)
-            .filter(|host| host.render.event_proxy.address == address)
-    }
-
     fn handle_window_lifecycle(
         &mut self,
         address: WindowAddress,
@@ -638,7 +668,7 @@ impl AppHost {
     ) {
         use WindowLifecycleEvent::*;
 
-        match (event, self.live_window_mut(address)) {
+        match (event, self.window_table.get_mut(address)) {
             (QuitApplication, Some(_)) => self.quit.request(),
             (QuitWindowApproved, _) => self.quit.approve(address),
             (QuitWindowCanceled, _) => {
@@ -675,16 +705,12 @@ impl AppHost {
         address: WindowAddress,
         result: Result<(), &'static str>,
     ) {
-        if !self.running_renderers.remove(&address) {
+        if !self.window_table.running_renderers.remove(&address) {
             return;
         }
         // A native ID can be reused while a destroyed window's renderer
         // is still finishing. Only close the host for this address.
-        if self
-            .windows
-            .get(&address.id)
-            .is_some_and(|host| host.render.event_proxy.address == address)
-        {
+        if self.window_table.get(address).is_some() {
             self.close_window(address.id, result);
         } else {
             self.recover_transfers_to(address);
@@ -702,21 +728,28 @@ impl AppHost {
         event: WindowEvent,
     ) -> CapturedWindowEvent {
         CapturedWindowEvent::capture(event, |event| {
+            #[cfg(target_os = "linux")]
+            if self.wayland.lock_keys.is_none()
+                && let Some(pending) = self.launch.pending_windows.get_mut(&id)
+            {
+                pending.watch_x11_lock_keys(&mut self.x11.lock_keys);
+            }
             let window = self
+                .launch
                 .pending_windows
                 .get(&id)
                 .map(PendingWindow::window)
-                .or_else(|| self.windows.get(&id)?.window.as_deref())?;
+                .or_else(|| self.window_table.by_id(id)?.window.as_deref())?;
             if matches!(event, WindowEvent::Focused(false)) {
                 #[cfg(target_os = "linux")]
-                if self.wayland_lock_keys.is_none() {
-                    self.x11_lock_keys.read(window, event);
+                if self.wayland.lock_keys.is_none() {
+                    self.x11.lock_keys.read(window, event);
                 }
                 return None;
             }
             #[cfg(target_os = "linux")]
-            let keys = self.wayland_lock_keys.as_mut().map_or_else(
-                || self.x11_lock_keys.read(window, event),
+            let keys = self.wayland.lock_keys.as_mut().map_or_else(
+                || self.x11.lock_keys.read(window, event),
                 |keyboard| keyboard.read(window, event),
             );
             #[cfg(not(target_os = "linux"))]
@@ -735,12 +768,22 @@ impl AppHost {
         event: CapturedWindowEvent,
     ) {
         #[cfg(target_os = "linux")]
-        self.dispatch_wayland_tab_drag();
+        if !matches!(
+            event.event,
+            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) | WindowEvent::RedrawRequested
+        ) || self
+            .wayland
+            .tab_drag
+            .as_ref()
+            .is_some_and(wayland_tab_drag::WaylandTabDrag::is_active)
+        {
+            self.dispatch_wayland_tab_drag();
+        }
         #[cfg(target_os = "linux")]
         if self.handle_wayland_drag_input(id, &event.event) {
             return;
         }
-        let Some(host) = self.windows.get(&id) else {
+        let Some(host) = self.window_table.by_id(id) else {
             return;
         };
         let overlapping_bar = match &event.event {
@@ -759,7 +802,7 @@ impl AppHost {
             return;
         }
         let moved = matches!(event.event, WindowEvent::CursorMoved { .. });
-        let host = self.windows.get_mut(&id).unwrap();
+        let host = self.window_table.by_id_mut(id).unwrap();
         event.deliver(host, overlapping_bar.is_some());
         #[cfg(target_os = "linux")]
         if moved {
@@ -768,10 +811,11 @@ impl AppHost {
         if moved {
             self.update_desktop_tab_drag(event_loop, id, overlapping_bar);
         } else if self
+            .drag
             .desktop_tab_drag
             .as_ref()
             .is_some_and(|drag| drag.source.id == id)
-            && self.windows[&id]
+            && self.window_table.windows[&id]
                 .render
                 .input_state
                 .lock()
@@ -796,7 +840,7 @@ fn show_pending_toast<'a>(
         })?;
     let message = recording_warnings
         .pop_front()
-        .or_else(crate::take_log_toast)?;
+        .or_else(crate::logging::take_log_toast)?;
     let _ = host.handle_message(WindowMessage::ShowToast(message));
     host.modals.toast_deadline
 }
@@ -807,10 +851,12 @@ impl ApplicationHandler<AppEvent> for AppHost {
         event_loop: &ActiveEventLoop,
     ) {
         #[cfg(target_os = "linux")]
-        if self.initial_launch.is_some() {
+        let starting = self.launch.initial_launch.is_some();
+        self.start_initial_window(event_loop);
+        #[cfg(target_os = "linux")]
+        if starting {
             self.connect_wayland_features(event_loop);
         }
-        self.start_initial_window(event_loop);
     }
 
     fn window_event(
@@ -820,7 +866,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
         event: WindowEvent,
     ) {
         let event = self.capture_window_event(id, event);
-        if self.pending_windows.contains_key(&id) {
+        if self.launch.pending_windows.contains_key(&id) {
             self.handle_pending_window_event(id, event);
             return;
         }
@@ -828,9 +874,11 @@ impl ApplicationHandler<AppEvent> for AppHost {
         let Some(event) = self.coalesce_x11_tab_motion(event_loop, id, event) else {
             return;
         };
-        if matches!(event.event, WindowEvent::Focused(true)) && self.windows.contains_key(&id) {
-            self.focus_serial += 1;
-            self.last_focused = Some(id);
+        if matches!(event.event, WindowEvent::Focused(true))
+            && self.window_table.windows.contains_key(&id)
+        {
+            self.window_table.focus_serial += 1;
+            self.window_table.last_focused = Some(id);
         }
         self.dispatch_window_event(event_loop, id, event);
     }
@@ -861,7 +909,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 self.handle_window_lifecycle(address, event);
             }
             AppEvent::Window(address, message) => {
-                if let Some(host) = self.live_window_mut(address)
+                if let Some(host) = self.window_table.get_mut(address)
                     && let Err(error) = host.handle_message(message)
                 {
                     self.close_window(address.id, Err(error));
@@ -869,7 +917,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
             }
             AppEvent::Tab(id, message) => {
                 if let TabMessage::RecordingFinished(result) = &message {
-                    for host in self.windows.values_mut() {
+                    for host in self.window_table.windows.values_mut() {
                         crate::window_host::settle_close_recording(host, result);
                     }
                     if !result.end.is_complete() {
@@ -877,6 +925,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     }
                 }
                 if let Some(host) = self
+                    .window_table
                     .windows
                     .values_mut()
                     .find(|host| host.input.endpoints.contains_key(&id))
@@ -899,7 +948,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     self.apply_history_config(change);
                     self.refresh_pending_wallpapers();
                 }
-                for host in self.windows.values() {
+                for host in self.window_table.windows.values() {
                     if host.render.config_reload.queue(change) {
                         host.render.thread_handle.notify();
                     }
@@ -909,12 +958,12 @@ impl ApplicationHandler<AppEvent> for AppHost {
             #[cfg(target_os = "linux")]
             AppEvent::X11OutputStarted => {}
             AppEvent::HistoryChanged => {
-                for host in self.windows.values_mut() {
+                for host in self.window_table.windows.values_mut() {
                     host.invalidate_persistent_history();
                 }
             }
             AppEvent::PastedBackgroundCleared(generation) => {
-                for host in self.windows.values_mut() {
+                for host in self.window_table.windows.values_mut() {
                     crate::window_host::send(
                         &mut host.render,
                         RenderEvent::RestoreConfiguredBackground(generation),
@@ -934,7 +983,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
         #[cfg(target_os = "linux")]
         self.dispatch_wayland_tab_drag();
         #[cfg(target_os = "linux")]
-        if let Some(keyboard) = &mut self.wayland_lock_keys {
+        if let Some(keyboard) = &mut self.wayland.lock_keys {
             keyboard.finish_batch();
         }
         #[cfg(target_os = "linux")]
@@ -943,21 +992,28 @@ impl ApplicationHandler<AppEvent> for AppHost {
         let now = Instant::now();
         #[cfg(target_os = "linux")]
         self.flush_due_x11_tab_motion(event_loop, now);
+        #[cfg(target_os = "linux")]
+        self.watch_painted_x11_windows();
         self.advance_pending_window_launches(now);
         self.expire_move_preparations(now);
         self.recover_unpresented_moves();
         let finishing_windows = self.windows_finished();
-        let clipboard_pending =
-            clip41::pending_write_deadline().is_some_and(|at| Instant::now() < at);
-        let children_pending = self.local_session_workers.load(Ordering::Acquire) != 0
-            || self.forwarded_session_workers.load(Ordering::Acquire) != 0
-            || crate::renderer::tab_launch::tab_launch_cleanup_pending()
-            || pty_pipe41::child_cleanup_pending()
-            || crate::scripting::script_cleanup_pending();
+        let clipboard_pending = clip41::pending_write_deadline().is_some_and(|at| now < at);
+        let work = if finishing_windows {
+            quit::ShutdownWork {
+                recordings: crate::output_recording::recordings_in_progress(),
+                downloads: crate::window_host::downloads_in_progress(),
+                children: self.launch.local_session_workers.has_active()
+                    || self.launch.forwarded_session_workers.has_active()
+                    || crate::renderer::tab_launch::tab_launch_cleanup_pending()
+                    || pty_pipe41::child_cleanup_pending()
+                    || crate::scripting::script_cleanup_pending(),
+            }
+        } else {
+            quit::ShutdownWork::default()
+        };
         let cleanup_pending =
-            self.shutdown_cleanup
-                .pending(finishing_windows, children_pending, now)
-                || clipboard_pending;
+            self.shutdown_cleanup.pending(finishing_windows, work, now) || clipboard_pending;
         if finishing_windows
             && !cleanup_pending
             && self.server.as_ref().is_none_or(Server::close_if_idle)
@@ -977,8 +1033,13 @@ impl ApplicationHandler<AppEvent> for AppHost {
             return;
         }
         #[cfg(target_os = "linux")]
-        let focus_deadline = self.check_move_focus(Instant::now());
-        let deadline = self.windows.values_mut().filter_map(WindowHost::tick).min();
+        let focus_deadline = self.check_move_focus(now);
+        let deadline = self
+            .window_table
+            .windows
+            .values_mut()
+            .filter_map(WindowHost::tick)
+            .min();
         #[cfg(target_os = "linux")]
         let deadline = deadline.into_iter().chain(focus_deadline).min();
         let deadline = deadline
@@ -990,18 +1051,18 @@ impl ApplicationHandler<AppEvent> for AppHost {
         let deadline = deadline
             .into_iter()
             .chain(
-                (finishing_windows && cleanup_pending)
-                    .then(|| Instant::now() + Duration::from_millis(20)),
+                (finishing_windows && cleanup_pending).then_some(now + Duration::from_millis(20)),
             )
             .min();
         #[cfg(target_os = "linux")]
         let deadline = deadline
             .into_iter()
-            .chain(self.x11_tab_motion.deadline())
+            .chain(self.drag.x11_tab_motion.deadline())
             .chain(
-                self.wayland_tab_drag
+                self.wayland
+                    .tab_drag
                     .as_ref()
-                    .and_then(wayland_tab_drag::WaylandTabDrag::dispatch_deadline),
+                    .and_then(|drag| drag.dispatch_deadline(now)),
             )
             .min();
         #[cfg(target_os = "linux")]
@@ -1009,10 +1070,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
             WindowEventSender::Native {
                 output: Some(output),
                 ..
-            } => deadline
-                .into_iter()
-                .chain(output.next_check(Instant::now()))
-                .min(),
+            } => deadline.into_iter().chain(output.next_check(now)).min(),
             _ => deadline,
         };
         event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
@@ -1034,7 +1092,7 @@ mod tests {
         );
         let (first, first_events) = add_quit_test_window(&mut app, 1);
         let (second, second_events) = add_quit_test_window(&mut app, 2);
-        app.last_focused = Some(first.id);
+        app.window_table.last_focused = Some(first.id);
 
         app.quit.request();
         app.advance_quit();
@@ -1056,7 +1114,7 @@ mod tests {
         assert!(first_events.try_recv().is_err());
         assert!(!app.cancel_quit(first));
         assert!(app.cancel_quit(second));
-        assert_eq!(app.windows.len(), 2);
+        assert_eq!(app.window_table.windows.len(), 2);
         assert!(matches!(
             first_events.try_recv(),
             Ok(RenderEvent::CancelQuitWindow)
@@ -1127,7 +1185,7 @@ mod tests {
         };
         host.render.event_proxy.address = address;
         host.render.event_tx = send;
-        app.windows.insert(address.id, host);
+        app.window_table.windows.insert(address.id, host);
         (address, receive)
     }
 
@@ -1144,19 +1202,23 @@ mod tests {
         let old = WindowAddress { id, generation: 0 };
         let replacement = WindowAddress { id, generation: 1 };
         let mut host = crate::window_host::headless_host().0;
-        app.running_renderers.insert(old);
-        app.windows
+        app.window_table.running_renderers.insert(old);
+        app.window_table
+            .windows
             .insert(id, crate::window_host::headless_host().0);
         app.close_window(id, Ok(()));
         host.render.event_proxy.address = replacement;
-        app.running_renderers.insert(replacement);
-        app.windows.insert(id, host);
+        app.window_table.running_renderers.insert(replacement);
+        app.window_table.windows.insert(id, host);
 
+        assert!(app.window_table.get(old).is_none());
+        assert!(app.window_table.get_mut(old).is_none());
+        assert!(app.window_table.get(replacement).is_some());
         app.renderer_stopped(old, Err("renderer failed"));
         assert_eq!(app.exit_status, ExitCode::FAILURE);
         assert_eq!(app.window_failure_diagnostic, Some("renderer failed"));
-        assert!(app.windows[&id].render.event_proxy.address == replacement);
-        assert!(app.running_renderers.contains(&replacement));
+        assert!(app.window_table.windows[&id].render.event_proxy.address == replacement);
+        assert!(app.window_table.running_renderers.contains(&replacement));
     }
 
     #[test]

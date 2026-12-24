@@ -380,7 +380,10 @@ fn history_loaders_leave_room_for_usable_and_shell_only_commands() {
 
     let (mut host, events) = super::test_support::headless_host();
     host.render.input_state.lock().command_editor_config = config.clone();
-    *host.command.history_writer.borrow_mut() = history_runtime::spawn_history_writer(path, || {});
+    *host.command.history_writer.borrow_mut() = history_runtime::spawn_history_writer(
+        path,
+        crate::app::WindowEventSender::discarded_for_test(),
+    );
     assert!(host.command.history_writer.borrow().is_some());
     let id = TabId(1);
     let mut term = TestTerm::new_80x24();
@@ -1166,8 +1169,10 @@ fn directory_history_loads_independently_and_failure_refreshes_the_active_editor
         ..Default::default()
     };
     host.render.input_state.lock().command_editor_config = config.clone();
-    *host.command.history_writer.borrow_mut() =
-        history_runtime::spawn_history_writer(root.path().join("history.sqlite3"), || {});
+    *host.command.history_writer.borrow_mut() = history_runtime::spawn_history_writer(
+        root.path().join("history.sqlite3"),
+        crate::app::WindowEventSender::discarded_for_test(),
+    );
     for cwd in [&first, &second] {
         let context = CommandEditorContext {
             current_dir: Some(cwd.clone()),
@@ -1354,8 +1359,7 @@ fn history_writer<'a>(
     writer: &'a mut Option<history_runtime::HistoryWriter>,
     proxy: &WindowProxy,
 ) -> Option<&'a mut history_runtime::HistoryWriter> {
-    let proxy = proxy.clone();
-    history_runtime::shared_history_writer(writer, move || proxy.history_changed())
+    history_runtime::shared_history_writer(writer, proxy.event_sender())
 }
 
 pub(crate) fn open_clear_all_history_confirmation(host: &mut WindowHost) {

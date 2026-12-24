@@ -80,7 +80,7 @@ pub(crate) enum WindowMessage {
         focus_request: u64,
         tab_id: TabId,
         endpoint: Box<InputEndpoint>,
-        start_terminal: Box<dyn FnOnce() -> std::io::Result<()> + Send>,
+        start_terminal: crate::session::PendingTerminalWorker,
     },
     RemoveInputEndpoint(TabId),
     RecentHistoryLoaded {
@@ -269,6 +269,29 @@ pub(crate) struct Tab {
     pub(crate) route: Arc<SessionRoute>,
 }
 
+impl Tab {
+    pub(crate) fn new(
+        id: TabId,
+        terminal: Arc<Mutex<Terminal>>,
+        snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
+        terminal_thread: Arc<TerminalThread>,
+        pty: Pty,
+        window_sync_epoch: u64,
+        route: Arc<SessionRoute>,
+    ) -> Self {
+        Self {
+            id,
+            terminal,
+            snapshot_output,
+            terminal_thread,
+            pty,
+            window_sync_epoch,
+            startup_grid: None,
+            route,
+        }
+    }
+}
+
 impl Drop for Tab {
     fn drop(&mut self) {
         crate::perf_ctrl_c::forget_tab(self.id);
@@ -301,6 +324,41 @@ pub(crate) struct InputEndpoint {
     pub(crate) shell_history: SessionShellHistory,
     pub(crate) launch: SessionLaunchData,
     pub(crate) route: Arc<SessionRoute>,
+}
+
+impl InputEndpoint {
+    pub(crate) fn new(
+        terminal: Arc<Mutex<Terminal>>,
+        snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
+        terminal_thread: pty_pipe41::ConsumerWake,
+        terminal_worker: std::sync::Weak<TerminalThread>,
+        writer: PtyWriter,
+        pty: &Pty,
+        recorder: RecorderControl,
+        launch: SessionLaunchData,
+        route: Arc<SessionRoute>,
+    ) -> Self {
+        Self {
+            snapshot_output,
+            terminal,
+            terminal_thread,
+            terminal_worker,
+            writer,
+            pending_focus_report: None,
+            foreground: pty.foreground(),
+            job_watch: (!route.retain_on_exit && pty.shell_prompt_token().is_none())
+                .then(Default::default),
+            recorder,
+            recording_start: RecordingStart::Idle,
+            command_editor: CommandEditor::new(),
+            hooked_shell: pty.hooked_shell(),
+            shell_editing: Default::default(),
+            pending_local_paste: None,
+            shell_history: Default::default(),
+            launch,
+            route,
+        }
+    }
 }
 
 #[derive(Clone, Default)]

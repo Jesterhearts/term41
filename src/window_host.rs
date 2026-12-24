@@ -29,7 +29,7 @@ pub(crate) use actions::*;
 pub(crate) use command_editor::*;
 pub(crate) use command_palette::*;
 use command_runtime::*;
-pub(crate) use downloads::download_cleanup_pending;
+pub(crate) use downloads::downloads_in_progress;
 #[cfg(test)]
 pub(crate) use events::activate_input_tab;
 pub(crate) use events::create_window;

@@ -50,24 +50,13 @@ pub(super) fn reserve_recording(path: &Path) -> io::Result<(File, RecordingReser
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("recording path has no parent"))?;
-    let mut directory = std::fs::DirBuilder::new();
-    directory.recursive(true);
+    utils41::ensure_private_dir(parent, "Recordings directory")?;
     let mut file = File::options();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
         use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::fs::PermissionsExt;
-        directory.mode(0o700);
         file.mode(0o600);
-        directory.create(parent)?;
-        let mode = parent.symlink_metadata()?.permissions().mode();
-        if mode & 0o077 != 0 || !parent.symlink_metadata()?.is_dir() {
-            return Err(io::Error::other("recordings directory must be private"));
-        }
     }
-    #[cfg(not(unix))]
-    directory.create(parent)?;
     let quota_lock = File::options()
         .create(true)
         .truncate(false)

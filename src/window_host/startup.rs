@@ -395,7 +395,7 @@ fn software_can_paint_controls_while_the_resized_grid_is_unpublished() {
         assert!(pending.scene.snapshot.rows.is_empty());
         assert!(pending.scene.snapshot.input_caret.is_none());
         pending.commit_if_presented(&tab.route, true);
-        assert!(tab.route.presented.lock().is_none());
+        assert!(tab.route.presented_scene().is_none());
     }
 
     let resized = publish();
@@ -449,12 +449,14 @@ fn software_presents_retained_rows_after_a_failed_worker_cannot_publish_the_new_
         assert!(Arc::ptr_eq(&frame.scene.images, &first.scene.images));
         assert!(frame.acknowledge_launch(&mut launch_presented));
 
-        let previous = tab.route.presented.lock().take();
+        let previous = tab.route.take_presented_scene();
         let frame = prepare_software_terminal_frame(&saved, grid, &endpoint, |_| 16.0, None);
         assert!(frame.scene.snapshot.rows.is_empty());
         let mut launch_presented = false;
         assert!(!frame.acknowledge_launch(&mut launch_presented));
-        *tab.route.presented.lock() = previous;
+        if let Some(scene) = previous {
+            tab.route.commit_presentation(scene);
+        }
     }
 }
 
@@ -498,7 +500,7 @@ fn synchronized_scene_survives_failed_presentation_handoff_and_resume() {
     assert_eq!(capture.scene.images.len(), 1);
     capture.commit_if_presented(&tab.route, false);
     assert!(Arc::ptr_eq(
-        &tab.route.presented.lock().as_ref().unwrap().snapshot,
+        &tab.route.presented_scene().as_ref().unwrap().snapshot,
         &live.scene.snapshot,
     ));
 
@@ -546,7 +548,7 @@ fn synchronized_scene_survives_failed_presentation_handoff_and_resume() {
     );
     resumed.commit_if_presented(&tab.route, true);
     assert!(Arc::ptr_eq(
-        &tab.route.presented.lock().as_ref().unwrap().snapshot,
+        &tab.route.presented_scene().as_ref().unwrap().snapshot,
         &resumed.scene.snapshot,
     ));
 }

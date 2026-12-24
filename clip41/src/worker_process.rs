@@ -48,7 +48,7 @@ mod windows;
 #[cfg(any(target_os = "linux", windows))]
 const NATIVE_WORKER_MEMORY_LIMIT: usize = 768 * 1024 * 1024;
 
-const WORKER_ARG: &str = "--internal-clipboard-worker";
+use crate::WORKER_ARG;
 const TEXT_FRAME_LIMIT: usize = mime::MAX_BYTES + 2;
 const IMAGE_REPLY_HEADER_BYTES: usize = 1 + 2 * size_of::<u32>();
 const FRAME_LIMIT: usize = crate::MAX_CLIPBOARD_IMAGE_BYTES + IMAGE_REPLY_HEADER_BYTES;

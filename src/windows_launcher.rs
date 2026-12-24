@@ -17,6 +17,7 @@ mod windows {
     use std::process::Stdio;
     use std::ptr;
 
+    use term41::cli::FirstArg;
     use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Foundation::WAIT_FAILED;
@@ -48,29 +49,16 @@ mod windows {
             && unsafe { GetFileType(stderr) } != FILE_TYPE_UNKNOWN
     }
 
-    fn is_non_window_invocation(first_arg: Option<&OsStr>) -> bool {
-        matches!(
-            first_arg.and_then(OsStr::to_str),
-            Some(
-                "--help"
-                    | "-h"
-                    | "--version"
-                    | "-V"
-                    | "--internal-lua-worker"
-                    | "--internal-clipboard-worker"
-            )
-        )
-    }
-
     fn should_show_dialog(
         has_output: bool,
         first_arg: Option<&OsStr>,
     ) -> bool {
-        !has_output && !is_non_window_invocation(first_arg)
+        !has_output && FirstArg::classify(first_arg).opens_window()
     }
 
     fn child_creation_flags(first_arg: Option<&OsStr>) -> u32 {
-        if is_non_window_invocation(first_arg) || first_arg == Some(OsStr::new("--cmd")) {
+        let flag = FirstArg::classify(first_arg);
+        if !flag.opens_window() || flag == FirstArg::CommandString {
             CREATE_NO_WINDOW
         } else {
             DETACHED_PROCESS
