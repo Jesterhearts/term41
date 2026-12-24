@@ -7,8 +7,8 @@ use std::io::{
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::SystemTime;
 
+use utils41::FileStamp;
 use utils41::regular_file::open_regular_file_with_metadata;
 use utils41::regular_file::read_regular_file_with_len;
 use utils41::regular_file::read_regular_text;
@@ -209,66 +209,13 @@ pub(super) fn install_config(
     InstalledConfig { deferred, change }
 }
 
-#[derive(PartialEq, Eq)]
-struct FileStamp {
-    len: u64,
-    modified: Option<SystemTime>,
-    #[cfg(unix)]
-    identity: (u64, u64),
-    #[cfg(unix)]
-    changed: (i64, i64),
-    #[cfg(windows)]
-    identity: (u32, u64),
-    #[cfg(not(unix))]
-    created: Option<SystemTime>,
-}
-
-impl FileStamp {
-    #[cfg(target_os = "linux")]
-    fn content_stamp(&self) -> ((u64, u64), u64, Option<SystemTime>) {
-        (self.identity, self.len, self.modified)
-    }
-
-    fn from_file(
-        _file: &File,
-        metadata: &Metadata,
-    ) -> io::Result<Self> {
-        Ok(Self::from_metadata(
-            metadata,
-            #[cfg(windows)]
-            windows_file_identity(_file)?,
-        ))
-    }
-
-    fn from_metadata(
-        metadata: &Metadata,
-        #[cfg(windows)] identity: (u32, u64),
-    ) -> Self {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt as _;
-
-        Self {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-            #[cfg(unix)]
-            identity: (metadata.dev(), metadata.ino()),
-            #[cfg(unix)]
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-            #[cfg(windows)]
-            identity,
-            #[cfg(not(unix))]
-            created: metadata.created().ok(),
-        }
-    }
-}
-
 #[cfg(not(windows))]
 fn config_stamp(path: &Path) -> Option<FileStamp> {
     path.metadata()
         .ok()
         .filter(Metadata::is_file)
         .as_ref()
-        .map(FileStamp::from_metadata)
+        .and_then(|metadata| FileStamp::from_metadata(metadata).ok())
 }
 
 #[cfg(windows)]
@@ -284,30 +231,6 @@ fn config_stamp(path: &Path) -> Option<FileStamp> {
         .ok()?;
     let metadata = file.metadata().ok().filter(Metadata::is_file)?;
     FileStamp::from_file(&file, &metadata).ok()
-}
-
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn windows_file_identity(file: &File) -> io::Result<(u32, u64)> {
-    use std::mem::MaybeUninit;
-    use std::os::windows::io::AsRawHandle as _;
-
-    use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
-    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
-
-    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-    // The file keeps the handle live, and info has space for the structure
-    // that the call initializes on success.
-    let info = unsafe {
-        if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        info.assume_init()
-    };
-    Ok((
-        info.dwVolumeSerialNumber,
-        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-    ))
 }
 
 pub(super) fn load_stable_config(path: &Path) -> Result<ParsedConfig, ConfigLoadError> {
@@ -365,7 +288,7 @@ impl ConfigObservation {
         let (Some(before), Some(after)) = (&self.stamp, config_stamp(path)) else {
             return false;
         };
-        before.content_stamp() != after.content_stamp()
+        !before.same_content_stamp(&after)
     }
 }
 
@@ -1024,7 +947,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.toml");
         let replacement = directory.path().join("replacement.toml");
-        let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        let time =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
         for (name, contents) in [(&path, "font_size = 20"), (&replacement, "font_size = 21")] {
             std::fs::write(name, contents).unwrap();
             File::options()
@@ -1042,10 +966,17 @@ mod tests {
         std::fs::rename(&path, directory.path().join("old.toml")).unwrap();
         std::fs::rename(replacement, &path).unwrap();
         let after = config_stamp(&path).unwrap();
-        assert_eq!(before.len, after.len);
-        assert_eq!(before.modified, after.modified);
-        assert_eq!(before.created, after.created);
-        assert_ne!(before.identity, after.identity);
+        let replacement_metadata = path.metadata().unwrap();
+        assert_eq!(metadata.len(), replacement_metadata.len());
+        assert_eq!(
+            metadata.modified().unwrap(),
+            replacement_metadata.modified().unwrap()
+        );
+        assert_eq!(
+            metadata.created().unwrap(),
+            replacement_metadata.created().unwrap()
+        );
+        assert_ne!(before, after);
         assert!(startup.observed.file_changed(&path));
     }
 

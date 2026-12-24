@@ -7,6 +7,7 @@ edition = "2024"
 command-data41.workspace       = true
 nucleo-matcher.workspace       = true
 unicode-segmentation.workspace = true
+utils41.workspace              = true
 
 [dev-dependencies]
 tempfile.workspace = true

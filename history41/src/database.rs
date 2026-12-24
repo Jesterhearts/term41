@@ -12,6 +12,8 @@ use rusqlite::ErrorCode;
 use rusqlite::OpenFlags;
 use rusqlite::Transaction;
 use rusqlite::TransactionBehavior;
+#[cfg(any(unix, windows))]
+use utils41::FileIdentity;
 
 use crate::HistoryError;
 use crate::HistoryStore;
@@ -21,16 +23,14 @@ const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 #[derive(Debug)]
 pub(super) struct DatabaseFile {
     path: PathBuf,
-    identity: FileIdentity,
+    target: DatabaseTarget,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct FileIdentity {
+struct DatabaseTarget {
     resolved_path: PathBuf,
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
+    #[cfg(any(unix, windows))]
+    identity: FileIdentity,
 }
 
 #[derive(Debug)]
@@ -164,9 +164,9 @@ fn prepare_database(
     create_private_database(resolved)?;
     let database = DatabaseFile {
         path: path.to_owned(),
-        identity: file_identity(path)?,
+        target: database_target(path)?,
     };
-    if database.identity.resolved_path != resolved {
+    if database.target.resolved_path != resolved {
         return Err(database_file_changed(&database));
     }
     Ok(database)
@@ -276,27 +276,17 @@ fn restrict_permissions(
     Ok(())
 }
 
-fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
+fn database_target(path: &Path) -> std::io::Result<DatabaseTarget> {
     let resolved_path = fs::canonicalize(path)?;
-    // The Windows VFS denies deletion while a connection has the file open.
-    // Unix permits replacement, so check the file's device and inode as well.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-
-        let metadata = fs::metadata(&resolved_path)?;
-        Ok(FileIdentity {
-            resolved_path,
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        })
-    }
-    #[cfg(not(unix))]
-    Ok(FileIdentity { resolved_path })
+    Ok(DatabaseTarget {
+        #[cfg(any(unix, windows))]
+        identity: FileIdentity::read(&resolved_path)?,
+        resolved_path,
+    })
 }
 
 fn verify_database_file(database: &DatabaseFile) -> Result<(), HistoryError> {
-    if file_identity(&database.path)? != database.identity {
+    if database_target(&database.path)? != database.target {
         return Err(database_file_changed(database));
     }
     Ok(())
@@ -316,7 +306,7 @@ fn open_database_connection(
 ) -> Result<Connection, HistoryError> {
     verify_database_file(database)?;
     let flags = access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let conn = Connection::open_with_flags(&database.identity.resolved_path, flags)?;
+    let conn = Connection::open_with_flags(&database.target.resolved_path, flags)?;
     // Check the connection as well as the path: a rename can race SQLite's
     // open.
     #[cfg(unix)]

@@ -150,7 +150,7 @@ fn parse_file_body(
     }
 
     let mut cmd = parse_args(args);
-    cmd.payload = decode_base64(b64)?;
+    cmd.payload = utils41::decode_base64_ignoring_whitespace(b64)?;
     Some(cmd)
 }
 
@@ -254,20 +254,6 @@ fn parse_dimension(s: &[u8]) -> Dimension {
     Dimension::Auto
 }
 
-fn decode_base64(s: &[u8]) -> Option<Vec<u8>> {
-    if !s.iter().any(u8::is_ascii_whitespace) {
-        return BASE64.decode(s).ok();
-    }
-    // Tolerate embedded whitespace - long payloads arriving under tmux
-    // pass-through are sometimes wrapped.
-    let filtered: Vec<u8> = s
-        .iter()
-        .copied()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    BASE64.decode(&filtered).ok()
-}
-
 /// Accumulator for a `MultipartFile` -> `FilePart*` -> `FileEnd` sequence.
 ///
 /// Base64 text is buffered as received and decoded once at `finish`: decoding
@@ -316,12 +302,10 @@ impl ChunkedTransmission {
         b64_chunk: &[u8],
         max_payload_bytes: usize,
     ) {
-        if self.header.is_some() {
-            if b64_chunk.len() > max_payload_bytes.saturating_sub(self.b64_buf.len()) {
-                self.cancel();
-            } else {
-                self.b64_buf.extend_from_slice(b64_chunk);
-            }
+        if self.header.is_some()
+            && !utils41::append_bounded(&mut self.b64_buf, b64_chunk, max_payload_bytes)
+        {
+            self.cancel();
         }
     }
 
@@ -337,7 +321,7 @@ impl ChunkedTransmission {
         if buf.len() > max_payload_bytes {
             return None;
         }
-        cmd.payload = decode_base64(&buf)?;
+        cmd.payload = utils41::decode_base64_ignoring_whitespace(&buf)?;
         Some(cmd)
     }
 }

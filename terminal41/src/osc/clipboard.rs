@@ -1,5 +1,3 @@
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use clip41::Clipboard;
 use clip41::ClipboardKind;
 use config41::ClipboardPermissions;
@@ -71,7 +69,7 @@ pub(super) fn parse_write(
         debug!("Clipboard write exceeds the OSC 52 payload limit");
         return None;
     }
-    let decoded = decode_osc52(pd)?;
+    let decoded = utils41::decode_base64_ignoring_whitespace(pd)?;
     let text = String::from_utf8(decoded).ok()?;
     if kinds.is_empty() {
         return None;
@@ -164,20 +162,6 @@ fn resolve_selectors(pc: &[u8]) -> Vec<ClipboardKind> {
     kinds
 }
 
-/// Base64 decode with whitespace stripping. Some apps fold long payloads
-/// with embedded newlines, and xterm tolerates that.
-fn decode_osc52(data: &[u8]) -> Option<Vec<u8>> {
-    if !data.iter().any(u8::is_ascii_whitespace) {
-        return BASE64.decode(data).ok();
-    }
-    let filtered: Vec<u8> = data
-        .iter()
-        .copied()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    BASE64.decode(&filtered).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,7 +181,10 @@ mod tests {
             assert!(parse(&payload, &permissions).is_none());
             payload.pop();
         }
-        assert_eq!(decode_osc52(b"YW\nJj").unwrap(), b"abc");
+        assert_eq!(
+            utils41::decode_base64_ignoring_whitespace(b"YW\nJj").unwrap(),
+            b"abc"
+        );
     }
 
     #[test]

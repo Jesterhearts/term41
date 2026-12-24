@@ -12,6 +12,7 @@ use arc_swap::ArcSwap;
 use discovery::Discovery;
 use discovery::DiscoveryUpdate;
 use discovery::ScriptSource;
+use runtime41::RenderWake;
 use tokio::sync::mpsc;
 use utils41::ScriptPermissions;
 
@@ -31,7 +32,7 @@ pub fn script_cleanup_pending() -> bool {
 
 struct SupervisorLifetime {
     live: Arc<AtomicBool>,
-    render_thread: Arc<dyn crate::ScriptWake>,
+    render_thread: Arc<RenderWake>,
 }
 
 impl Drop for SupervisorLifetime {
@@ -123,7 +124,7 @@ impl ScriptRuntime {
     pub fn discover(
         scripts_dir: Option<PathBuf>,
         permissions: &BTreeMap<String, ScriptPermissions>,
-        render_thread_handle: Arc<dyn crate::ScriptWake>,
+        render_thread_handle: Arc<RenderWake>,
     ) -> Self {
         let mut runtime = Self::default();
         runtime.reload(scripts_dir, permissions, render_thread_handle);
@@ -136,7 +137,7 @@ impl ScriptRuntime {
         &mut self,
         scripts_dir: Option<PathBuf>,
         permissions: &BTreeMap<String, ScriptPermissions>,
-        render_thread_handle: Arc<dyn crate::ScriptWake>,
+        render_thread_handle: Arc<RenderWake>,
     ) {
         if self.scripts_dir != scripts_dir {
             self.scripts.clear();
@@ -287,7 +288,7 @@ fn spawn_script(
     script: ScriptFile,
     worker_source: std::io::Result<String>,
     permissions: ScriptPermissions,
-    render_thread_handle: Arc<dyn crate::ScriptWake>,
+    render_thread_handle: Arc<RenderWake>,
 ) -> ScriptHandle {
     let (tx, rx) = mpsc::channel(1);
     let output = Arc::new(ArcSwap::from_pointee(ScriptOutput::default()));
@@ -321,7 +322,7 @@ fn spawn_script(
                     &script_path,
                     source,
                     permissions,
-                    rx,
+                    worker::UpdateReceiver::Tagged(rx),
                     &report,
                     &|| render_thread_handle.notify(),
                 )
@@ -376,12 +377,6 @@ fn publish_script_output_if_changed(
 }
 
 #[cfg(test)]
-struct NoopWake;
-#[cfg(test)]
-impl crate::ScriptWake for NoopWake {
-    fn notify(&self) {}
-}
-#[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::Path;
@@ -432,8 +427,7 @@ mod tests {
         };
         let directory = Some(root.path().to_owned());
         let permissions = BTreeMap::new();
-        let mut runtime =
-            ScriptRuntime::discover(directory.clone(), &permissions, Arc::new(NoopWake));
+        let mut runtime = ScriptRuntime::discover(directory.clone(), &permissions, Arc::default());
         let scripts = |runtime: &ScriptRuntime| {
             runtime
                 .scripts
@@ -449,7 +443,7 @@ mod tests {
 
         fs::remove_file(path(0)).unwrap();
         reads.lock().clear();
-        runtime.reload(directory, &permissions, Arc::new(NoopWake));
+        runtime.reload(directory, &permissions, Arc::default());
         let promoted: Vec<_> = (1..=MAX_ACTIVE_SCRIPTS).map(path).collect();
         poll_discovery_until(&mut runtime, read_source, settled);
         assert_eq!(scripts(&runtime), promoted);
@@ -464,7 +458,7 @@ mod tests {
         fs::write(scripts.join("example.lua"), "return 1").unwrap();
         let permissions = BTreeMap::new();
         let mut runtime =
-            ScriptRuntime::discover(Some(scripts.clone()), &permissions, Arc::new(NoopWake));
+            ScriptRuntime::discover(Some(scripts.clone()), &permissions, Arc::default());
         poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
             !runtime.discovery.is_pending()
         });
@@ -472,7 +466,7 @@ mod tests {
 
         fs::rename(&scripts, root.path().join("retired")).unwrap();
         fs::write(&scripts, "").unwrap();
-        runtime.reload(Some(scripts), &permissions, Arc::new(NoopWake));
+        runtime.reload(Some(scripts), &permissions, Arc::default());
         poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
             !runtime.discovery.is_pending()
         });
@@ -484,11 +478,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("example.lua"), "return 1").unwrap();
         let permissions = BTreeMap::new();
-        let mut runtime = ScriptRuntime::discover(
-            Some(root.path().to_owned()),
-            &permissions,
-            Arc::new(NoopWake),
-        );
+        let mut runtime =
+            ScriptRuntime::discover(Some(root.path().to_owned()), &permissions, Arc::default());
         poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
             !runtime.discovery.is_pending()
         });
@@ -499,7 +490,7 @@ mod tests {
             fs::read_dir(&unlistable).unwrap_err().kind(),
             std::io::ErrorKind::InvalidInput,
         );
-        runtime.reload(Some(unlistable), &permissions, Arc::new(NoopWake));
+        runtime.reload(Some(unlistable), &permissions, Arc::default());
         assert!(runtime.scripts.is_empty());
         poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
             !runtime.discovery.is_pending()
@@ -558,7 +549,7 @@ mod tests {
         let mut runtime = ScriptRuntime::discover(
             Some(root.path().to_owned()),
             &BTreeMap::new(),
-            Arc::new(NoopWake),
+            Arc::default(),
         );
         poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
             !runtime.discovery.is_pending()
@@ -570,7 +561,7 @@ mod tests {
         runtime.reload(
             Some(root.path().to_owned()),
             &BTreeMap::new(),
-            Arc::new(NoopWake),
+            Arc::default(),
         );
         poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
             !runtime.discovery.is_pending()
@@ -596,11 +587,8 @@ mod tests {
         );
         fs::write(&healthy, "return 1").unwrap();
         let permissions = BTreeMap::new();
-        let mut runtime = ScriptRuntime::discover(
-            Some(root.path().to_owned()),
-            &permissions,
-            Arc::new(NoopWake),
-        );
+        let mut runtime =
+            ScriptRuntime::discover(Some(root.path().to_owned()), &permissions, Arc::default());
         let assert_healthy = |runtime: &ScriptRuntime, source| {
             assert!(
                 runtime
@@ -617,11 +605,7 @@ mod tests {
             assert_healthy(runtime, "return 1")
         });
         fs::write(&healthy, "return 2").unwrap();
-        runtime.reload(
-            Some(root.path().to_owned()),
-            &permissions,
-            Arc::new(NoopWake),
-        );
+        runtime.reload(Some(root.path().to_owned()), &permissions, Arc::default());
         poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
             assert_healthy(runtime, "return 2")
         });
@@ -657,7 +641,7 @@ mod tests {
             let directory = Some(root.path().to_owned());
             let permissions = BTreeMap::new();
             let mut runtime =
-                ScriptRuntime::discover(directory.clone(), &permissions, Arc::new(NoopWake));
+                ScriptRuntime::discover(directory.clone(), &permissions, Arc::default());
             poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
                 !runtime.discovery.is_pending()
             });
@@ -670,7 +654,7 @@ mod tests {
                 std::io::ErrorKind::WouldBlock
             );
             fs::write(&healthy, "return 3").unwrap();
-            runtime.reload(directory, &permissions, Arc::new(NoopWake));
+            runtime.reload(directory, &permissions, Arc::default());
             poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
                 runtime
                     .scripts
@@ -724,11 +708,8 @@ mod tests {
             discovery::read_source(path)
         };
         let permissions = BTreeMap::new();
-        let mut runtime = ScriptRuntime::discover(
-            Some(root.path().to_owned()),
-            &permissions,
-            Arc::new(NoopWake),
-        );
+        let mut runtime =
+            ScriptRuntime::discover(Some(root.path().to_owned()), &permissions, Arc::default());
         poll_discovery_until(&mut runtime, read_source.clone(), |runtime| {
             runtime
                 .scripts
@@ -747,11 +728,7 @@ mod tests {
         for version in 2..=6 {
             let updated = format!("return {version}");
             fs::write(&healthy, &updated).unwrap();
-            runtime.reload(
-                Some(root.path().to_owned()),
-                &permissions,
-                Arc::new(NoopWake),
-            );
+            runtime.reload(Some(root.path().to_owned()), &permissions, Arc::default());
             poll_discovery_until(&mut runtime, read_source.clone(), |runtime| {
                 runtime.scripts.len() == 1
                     && runtime.scripts[0].source.as_deref() == Some(updated.as_str())
@@ -849,7 +826,7 @@ mod tests {
         runtime.reload(
             Some(root.path().to_owned()),
             &BTreeMap::new(),
-            Arc::new(NoopWake),
+            Arc::default(),
         );
         poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
             !runtime.discovery.is_pending()
@@ -890,10 +867,10 @@ mod tests {
         let mut runtime = ScriptRuntime::discover(
             Some(root.path().to_owned()),
             &BTreeMap::new(),
-            Arc::new(NoopWake),
+            Arc::default(),
         );
         assert!(!runtime.is_empty());
-        runtime.reload(None, &BTreeMap::new(), Arc::new(NoopWake));
+        runtime.reload(None, &BTreeMap::new(), Arc::default());
         runtime.update(ScriptInput::default());
         assert!(runtime.is_empty());
     }

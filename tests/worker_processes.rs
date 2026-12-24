@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use config41::ScriptPermissions;
 use term41::scripting;
+use tokio::sync::mpsc as script_channel;
 
 const TERM41: &str = env!("CARGO_BIN_EXE_term41");
 
@@ -18,7 +19,7 @@ fn supervise(
     executable: &Path,
     script: &Path,
     permissions: ScriptPermissions,
-    updates: &mpsc::Receiver<scripting::ScriptInput>,
+    updates: script_channel::Receiver<scripting::ScriptInput>,
     report: &impl Fn(scripting::ScriptOutput),
     input_consumed: &impl Fn(),
 ) -> io::Result<()> {
@@ -47,8 +48,8 @@ fn lua_worker_handles_input_and_reports_output_over_its_pipes() {
     ",
     )
     .unwrap();
-    let (send, updates) = mpsc::channel();
-    send.send(scripting::ScriptInput {
+    let (send, updates) = script_channel::channel(1);
+    send.try_send(scripting::ScriptInput {
         tab_title: Some("pipe round trip".to_owned()),
         ..Default::default()
     })
@@ -60,7 +61,7 @@ fn lua_worker_handles_input_and_reports_output_over_its_pipes() {
                 Path::new(TERM41),
                 &script,
                 ScriptPermissions::default(),
-                &updates,
+                updates,
                 &|output| {
                     let _ = report.send(output);
                 },
@@ -104,8 +105,8 @@ fn lua_windows_shell_command_preserves_quoted_paths() {
         ),
     )
     .unwrap();
-    let (send, updates) = mpsc::channel();
-    send.send(scripting::ScriptInput::default()).unwrap();
+    let (send, updates) = script_channel::channel(1);
+    send.try_send(scripting::ScriptInput::default()).unwrap();
     let send = RefCell::new(Some(send));
     supervise(
         Path::new(TERM41),
@@ -114,7 +115,7 @@ fn lua_windows_shell_command_preserves_quoted_paths() {
             shell: true,
             ..Default::default()
         },
-        &updates,
+        updates,
         &|report| {
             assert_eq!(report.error, None);
             send.borrow_mut().take();
@@ -222,8 +223,8 @@ fn lua_top_level_sees_the_first_real_tab_snapshot() {
             ),
         )
         .unwrap();
-        let (send, updates) = mpsc::channel();
-        send.send(scripting::ScriptInput {
+        let (send, updates) = script_channel::channel(1);
+        send.try_send(scripting::ScriptInput {
             active_tab_index: 2,
             tab_count: 3,
             ..Default::default()
@@ -234,7 +235,7 @@ fn lua_top_level_sees_the_first_real_tab_snapshot() {
             Path::new(TERM41),
             &script,
             ScriptPermissions::default(),
-            &updates,
+            updates,
             &|output| {
                 assert_eq!(output.error, None);
                 assert_eq!(output.title.as_deref(), Some("2"));
@@ -250,12 +251,12 @@ fn lua_top_level_sees_the_first_real_tab_snapshot() {
 #[cfg(unix)]
 #[test]
 fn lua_supervisor_reports_worker_exit_without_a_final_message() {
-    let (_send, updates) = mpsc::channel();
+    let (_send, updates) = script_channel::channel(1);
     let error = supervise(
         Path::new("/bin/false"),
         Path::new("unused.lua"),
         ScriptPermissions::default(),
-        &updates,
+        updates,
         &|_| panic!("unexpected reply"),
         &|| {},
     )
@@ -269,15 +270,15 @@ fn lua_worker_runs_the_discovered_source_even_if_the_file_changes() {
     let script = dir.path().join("changed.lua");
     let source = "require('terminal').set_current_tab_title('discovered')".to_owned();
     fs::write(&script, "error('different source')").unwrap();
-    let (send, updates) = mpsc::channel();
-    send.send(scripting::ScriptInput::default()).unwrap();
+    let (send, updates) = script_channel::channel(1);
+    send.try_send(scripting::ScriptInput::default()).unwrap();
     let send = RefCell::new(Some(send));
     scripting::supervise_script_worker(
         Path::new(TERM41),
         &script,
         source,
         ScriptPermissions::default(),
-        &updates,
+        updates,
         &|output| {
             assert_eq!(output.title.as_deref(), Some("discovered"));
             send.borrow_mut().take();
@@ -370,8 +371,8 @@ fn lua_timeout_terminates_the_workers_running_shell_command() {
         pid_file.display().to_string().replace('\'', "''"),
     );
     fs::write(&script, source).unwrap();
-    let (send, updates) = mpsc::channel();
-    send.send(scripting::ScriptInput::default()).unwrap();
+    let (send, updates) = script_channel::channel(1);
+    send.try_send(scripting::ScriptInput::default()).unwrap();
     let error = supervise(
         Path::new(TERM41),
         &script,
@@ -379,7 +380,7 @@ fn lua_timeout_terminates_the_workers_running_shell_command() {
             shell: true,
             ..Default::default()
         },
-        &updates,
+        updates,
         &|output| panic!("shell exited early: {output:?}"),
         &|| {},
     )

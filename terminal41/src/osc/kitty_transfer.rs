@@ -62,25 +62,6 @@ struct Incoming {
     stream_end: bool,
 }
 
-fn append_bytes(
-    bytes: &mut Vec<u8>,
-    chunk: &[u8],
-    max: usize,
-) -> Result<(), &'static str> {
-    let required = bytes.len().checked_add(chunk.len()).ok_or("EFBIG")?;
-    if required > max {
-        return Err("EFBIG");
-    }
-    if required > bytes.capacity() {
-        // Spare capacity also consumes the shared budget. Keep geometric
-        // growth, but never reserve past the space left by sibling files.
-        let target = bytes.capacity().saturating_mul(2).max(required).min(max);
-        bytes.reserve_exact(target - bytes.len());
-    }
-    bytes.extend_from_slice(chunk);
-    Ok(())
-}
-
 fn decode(value: &str) -> Result<Vec<u8>, &'static str> {
     osc41::decode_base64(value.as_bytes()).ok_or("EINVAL")
 }
@@ -188,10 +169,12 @@ impl Incoming {
                     return Err("EINVAL");
                 }
                 remaining = &remaining[consumed..];
-                append_bytes(&mut self.bytes, &buffer[..written], max)?;
+                if !utils41::append_bounded(&mut self.bytes, &buffer[..written], max) {
+                    return Err("EFBIG");
+                }
             }
-        } else {
-            append_bytes(&mut self.bytes, &chunk, max)?;
+        } else if !utils41::append_bounded(&mut self.bytes, &chunk, max) {
+            return Err("EFBIG");
         }
         if last && self.expected.is_some_and(|size| size != self.bytes.len()) {
             return Err("EINVAL");

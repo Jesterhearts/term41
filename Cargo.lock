@@ -671,6 +671,7 @@ dependencies = [
  "nucleo-matcher",
  "tempfile",
  "unicode-segmentation",
+ "utils41",
 ]
 
 [[package]]
@@ -1742,6 +1743,7 @@ dependencies = [
  "rustix 1.1.6",
  "tether-map",
  "thiserror 2.0.21",
+ "utils41",
 ]
 
 [[package]]
@@ -1750,9 +1752,10 @@ version = "0.3.1"
 dependencies = [
  "getrandom 0.4.4",
  "log",
- "sysinfo",
+ "rustix 1.1.6",
  "thiserror 2.0.21",
  "utils41",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2662,8 +2665,10 @@ dependencies = [
  "objc2-user-notifications 0.3.2",
  "percent-encoding",
  "png",
+ "runtime41",
  "tempfile",
  "tokio",
+ "utils41",
  "windows",
  "zbus",
  "zruntime",
@@ -4370,6 +4375,7 @@ version = "0.3.1"
 dependencies = [
  "libc",
  "tokio",
+ "utils41",
 ]
 
 [[package]]
@@ -5648,12 +5654,14 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 name = "utils41"
 version = "0.3.1"
 dependencies = [
+ "base64 0.23.1",
  "libc",
  "linux-raw-sys 0.12.1",
  "palette",
  "png",
  "tempfile",
  "web-time",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

@@ -18,7 +18,7 @@ mod deserialize;
 pub mod keybindings;
 mod palette;
 #[cfg(feature = "file-config")]
-pub mod runtime;
+mod runtime;
 mod schema;
 mod security;
 

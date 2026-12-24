@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Instant;
-use std::time::SystemTime;
+
+use utils41::FileStamp;
 
 use super::CompletionDirection;
 use crate::CommandEditor;
@@ -32,34 +33,10 @@ pub struct PathCompletionCache {
 
 struct DirectoryListing {
     directory: PathBuf,
-    stamp: DirectoryStamp,
+    stamp: FileStamp,
     // Two flat allocations keep eviction cheap on the input thread.
     names: String,
     entries: Vec<(usize, fs::FileType)>,
-}
-
-#[derive(PartialEq, Eq)]
-struct DirectoryStamp {
-    modified: SystemTime,
-    #[cfg(unix)]
-    identity: (u64, u64, i64, i64),
-}
-
-fn directory_stamp(directory: &Path) -> Option<DirectoryStamp> {
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
-
-    let metadata = fs::metadata(directory).ok()?;
-    Some(DirectoryStamp {
-        modified: metadata.modified().ok()?,
-        #[cfg(unix)]
-        identity: (
-            metadata.dev(),
-            metadata.ino(),
-            metadata.ctime(),
-            metadata.ctime_nsec(),
-        ),
-    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -679,7 +656,7 @@ fn path_completion_candidates(
         return None;
     }
     let mut candidates = BinaryHeap::new();
-    let stamp = cache.and_then(|_| directory_stamp(&request.directory));
+    let stamp = cache.and_then(|_| FileStamp::read(&request.directory).ok());
     if let Some(listing) = cache.and_then(|cache| cache.listing.get())
         && listing.directory == request.directory
         && Some(&listing.stamp) == stamp.as_ref()
@@ -747,7 +724,7 @@ fn path_completion_candidates(
     }
     if let (Some(cache), Some(listing)) = (cache, listing)
         && !expired()
-        && directory_stamp(&request.directory).as_ref() == Some(&listing.stamp)
+        && FileStamp::read(&request.directory).ok().as_ref() == Some(&listing.stamp)
         && !expired()
     {
         let _ = cache.listing.set(listing);

@@ -146,16 +146,14 @@ fn encode_png(
         return Err(image_too_large());
     }
     let mut data = Vec::new();
-    let mut encoder = png::Encoder::new(&mut data, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_compression(png::Compression::Fast);
-    let mut writer = encoder
-        .write_header()
-        .map_err(|_| Error::ConversionFailure)?;
-    writer
-        .write_image_data(&image.bytes)
-        .map_err(|_| Error::ConversionFailure)?;
-    writer.finish().map_err(|_| Error::ConversionFailure)?;
+    utils41::encode_png_rgba(
+        &mut data,
+        width,
+        height,
+        &image.bytes,
+        png::Compression::Fast,
+    )
+    .map_err(|_| Error::ConversionFailure)?;
     if data.len() > budget {
         return Err(Error::ConversionFailure);
     }

@@ -19,7 +19,9 @@ impl Write for Bounded {
         &mut self,
         buf: &[u8],
     ) -> std::io::Result<usize> {
-        super::append_bytes(&mut self.data, buf, self.limit).map_err(std::io::Error::other)?;
+        if !utils41::append_bounded(&mut self.data, buf, self.limit) {
+            return Err(std::io::Error::other("EFBIG"));
+        }
         Ok(buf.len())
     }
 

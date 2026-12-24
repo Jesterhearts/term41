@@ -99,22 +99,10 @@ impl HookAccumulator {
             return;
         }
         let limit = hook_payload_limit(last.action, last.intermediates.as_slice(), self.limits);
-        if chunk.len() > limit.saturating_sub(last.bytes.len()) || last.bytes.len() > limit {
+        if !utils41::append_bounded(&mut last.bytes, chunk, limit) {
             last.truncated = true;
             last.bytes = Vec::new();
-            return;
         }
-        let required = last.bytes.len() + chunk.len();
-        if required > last.bytes.capacity() {
-            let capacity = last
-                .bytes
-                .capacity()
-                .saturating_mul(2)
-                .max(required)
-                .min(limit);
-            last.bytes.reserve_exact(capacity - last.bytes.len());
-        }
-        last.bytes.extend_from_slice(chunk);
     }
 
     fn complete(&mut self) -> Option<HookState> {

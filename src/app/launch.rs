@@ -163,6 +163,7 @@ impl DesktopActivation {
         let mut tokens = Self::default();
         environment.retain(|(key, value)| {
             let slot = match key.to_str() {
+                Some("WAYLAND_SOCKET") => return false,
                 Some("XDG_ACTIVATION_TOKEN") => &mut tokens.wayland,
                 Some("DESKTOP_STARTUP_ID") => &mut tokens.x11,
                 _ => return true,
@@ -656,16 +657,11 @@ fn prepare_window_with_environment(
     #[cfg(target_os = "linux")]
     let mut environment = environment;
     #[cfg(target_os = "linux")]
-    let activation = {
-        environment.retain(|(key, _)| key != "WAYLAND_SOCKET");
-        DesktopActivation::take_from(&mut environment)
-    };
+    let activation = DesktopActivation::take_from(&mut environment);
     #[cfg(windows)]
     let cwd = cwd.or_else(|| {
-        environment
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case("USERPROFILE"))
-            .map(|(_, value)| PathBuf::from(value))
+        utils41::lookup_env(&environment, "USERPROFILE")
+            .map(PathBuf::from)
             .filter(|dir| dir.is_dir())
             .or_else(dirs::home_dir)
     });

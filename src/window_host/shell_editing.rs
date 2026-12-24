@@ -1031,7 +1031,7 @@ pub(super) mod tests {
         let (mut endpoint, _pty) =
             endpoint_with_pending_submission(TabId(1), TestTerm::new_80x24());
         let prompt = endpoint.terminal.lock().shell_prompt_id();
-        endpoint.writer.input_shutdown()();
+        endpoint.writer.shutdown();
         assert_eq!(
             interrupt_shell_editor(&mut endpoint, prompt, None),
             Err("Could not cancel: terminal input is full or closed")
@@ -1208,7 +1208,7 @@ pub(super) mod tests {
         assert_eq!((sent.as_str(), *cursor), ("abc", 2));
         assert_eq!(sent.as_ptr(), sent_buffer);
 
-        endpoint.writer.input_shutdown()();
+        endpoint.writer.shutdown();
         apply_input(&mut endpoint.command_editor, EditorInput::Redo, &settings);
         let mut view = endpoint.command_editor.displayed_view(&settings);
         assert_eq!(

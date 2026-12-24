@@ -9,6 +9,7 @@ parking_lot.workspace    = true
 rusqlite                 = { workspace = true, features = ["hooks"] }
 tether-map.workspace     = true
 thiserror.workspace      = true
+utils41.workspace        = true
 
 [target."cfg(unix)".dev-dependencies]
 rustix = { workspace = true, features = ["fs"] }

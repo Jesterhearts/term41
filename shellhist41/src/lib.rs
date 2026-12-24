@@ -29,7 +29,9 @@ use command_data41::replay_retention::RetentionCount;
 use command_data41::replay_retention::RetentionLimit;
 use file_records::strip_line_ending;
 use provider_process::run_command;
+use utils41::FileStamp;
 use utils41::executable_search_dirs;
+use utils41::lookup_env;
 
 const DEFAULT_MAX_ENTRIES: usize = 1000;
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(750);
@@ -39,40 +41,10 @@ static BASH_TAIL_STARTS: Mutex<VecDeque<BashTailStart>> = Mutex::new(VecDeque::n
 
 struct BashTailStart {
     path: PathBuf,
-    stamp: HistoryFileStamp,
+    stamp: FileStamp,
     marker: u8,
     format: BashHistoryFormat,
     tail_start: usize,
-}
-
-#[derive(PartialEq, Eq)]
-struct HistoryFileStamp {
-    len: u64,
-    modified: std::time::SystemTime,
-    #[cfg(unix)]
-    identity: (u64, u64, i64, i64),
-    #[cfg(not(unix))]
-    created: std::time::SystemTime,
-}
-
-impl HistoryFileStamp {
-    fn from_metadata(metadata: &fs::Metadata) -> Option<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Some(Self {
-            len: metadata.len(),
-            modified: metadata.modified().ok()?,
-            #[cfg(unix)]
-            identity: (
-                metadata.dev(),
-                metadata.ino(),
-                metadata.ctime(),
-                metadata.ctime_nsec(),
-            ),
-            #[cfg(not(unix))]
-            created: metadata.created().ok()?,
-        })
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,15 +118,7 @@ impl ShellHistoryContext<'_> {
         let Some(environment) = self.environment else {
             return env::var_os(name);
         };
-        let name = OsStr::new(name);
-        environment.iter().rev().find_map(|(key, value)| {
-            let matches = if cfg!(windows) {
-                key.eq_ignore_ascii_case(name)
-            } else {
-                key == name
-            };
-            matches.then(|| value.clone())
-        })
+        lookup_env(environment, name).map(OsStr::to_owned)
     }
 
     fn shell(self) -> Option<OsString> {
@@ -461,6 +425,11 @@ fn read_history_tail(
             ));
         }
         let start = metadata.len().saturating_sub(MAX_HISTORY_BYTES - 1);
+        let bash_stamp = if start != 0 && provider == ShellHistorySource::Bash {
+            bash_tail_stamp(&file, &metadata)
+        } else {
+            None
+        };
         // Keep enough lookbehind to check for a continuation even when
         // the cutoff lands just after its newline.
         let continuation = match provider {
@@ -484,7 +453,7 @@ fn read_history_tail(
                 } else {
                     first_complete += cached_bash_tail_start(
                         path,
-                        &metadata,
+                        bash_stamp,
                         &mut file,
                         complete_offset,
                         &bytes[first_complete..],
@@ -502,9 +471,19 @@ fn read_history_tail(
     })
 }
 
+fn bash_tail_stamp(
+    file: &fs::File,
+    metadata: &fs::Metadata,
+) -> Option<FileStamp> {
+    // Windows reads the length again when stamping the handle. An append can
+    // make that length differ from the one used to choose the cutoff.
+    let stamp = FileStamp::from_file(file, metadata).ok()?;
+    (stamp.byte_len() == metadata.len()).then_some(stamp)
+}
+
 fn cached_bash_tail_start(
     path: &Path,
-    metadata: &fs::Metadata,
+    stamp: Option<FileStamp>,
     file: &mut fs::File,
     offset: u64,
     tail: &[u8],
@@ -513,7 +492,7 @@ fn cached_bash_tail_start(
     let marker = options.bash_timestamp_marker;
     let format = options.bash_history_format;
     let mut scan = || bash::timestamped_tail_start(file, offset, tail, marker, format);
-    let Some(stamp) = HistoryFileStamp::from_metadata(metadata) else {
+    let Some(stamp) = stamp else {
         return scan();
     };
     if let Some(cached) = BASH_TAIL_STARTS
@@ -1100,18 +1079,44 @@ mod tests {
         let tail = b"fragment\n#1700000001\nnext\n";
         fs::write(&path, [prefix.as_slice(), tail].concat()).unwrap();
         let mut file = fs::File::open(&path).unwrap();
-        let metadata = file.metadata().unwrap();
+        let stamp = Some(FileStamp::from_file(&file, &file.metadata().unwrap()).unwrap());
         let options = ShellHistoryOptions::default();
         let offset = prefix.len() as u64;
         assert_eq!(
-            cached_bash_tail_start(&path, &metadata, &mut file, offset, tail, &options).unwrap(),
+            cached_bash_tail_start(&path, stamp, &mut file, offset, tail, &options).unwrap(),
             b"fragment\n".len()
         );
-        assert!(
-            cached_bash_tail_start(&path, &metadata, &mut file, offset, b"x", &options).is_err()
-        );
+        assert!(cached_bash_tail_start(&path, stamp, &mut file, offset, b"x", &options).is_err());
         drop(file);
         fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bash_tail_bypasses_cache_when_an_append_changes_the_stamped_length() {
+        use std::io::Write as _;
+
+        let path = env::temp_dir().join(format!("term41-bash-growing-tail-{}", std::process::id()));
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_HISTORY_BYTES)
+            .unwrap();
+        let file = fs::File::open(&path).unwrap();
+        let before_append = file.metadata().unwrap();
+
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"next\n")
+            .unwrap();
+        let stale_stamp = bash_tail_stamp(&file, &before_append);
+        let current_stamp = bash_tail_stamp(&file, &file.metadata().unwrap());
+        drop(file);
+        fs::remove_file(path).unwrap();
+
+        assert!(stale_stamp.is_none());
+        assert_eq!(current_stamp.unwrap().byte_len(), MAX_HISTORY_BYTES + 5);
     }
 
     #[test]

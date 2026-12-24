@@ -13,6 +13,11 @@ use super::InputRuntime;
 use super::TabId;
 use super::WindowHost;
 
+#[cfg(windows)]
+const JOB_ENDED: &str = "Shell child processes finished";
+#[cfg(not(windows))]
+const JOB_ENDED: &str = "Shell regained the foreground";
+
 type Key = (TabId, String);
 
 struct Recipient {
@@ -437,7 +442,7 @@ impl JobWatch {
         let became_idle = self.running && !running;
         self.running = running;
         // A job can stop or move to the background without exiting.
-        became_idle.then_some(pty_pipe41::JOB_ENDED)
+        became_idle.then_some(JOB_ENDED)
     }
 }
 
@@ -789,7 +794,7 @@ fn notify_once_when_the_shell_becomes_idle_while_away() {
     assert_eq!(poll(true, Some(false)), None);
     assert_eq!(poll(true, Some(true)), None);
     assert_eq!(poll(true, None), None);
-    assert_eq!(poll(true, Some(false)), Some(pty_pipe41::JOB_ENDED));
+    assert_eq!(poll(true, Some(false)), Some(JOB_ENDED));
     assert_eq!(poll(true, Some(false)), None);
     assert_eq!(poll(true, Some(true)), None);
     assert_eq!(poll(false, Some(false)), None);

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
+#[cfg(test)]
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -14,9 +15,9 @@ use std::sync::mpsc;
 #[cfg(test)]
 use std::thread;
 use std::time::Duration;
-#[cfg(unix)]
-use std::time::SystemTime;
 
+use runtime41::RenderWake;
+use utils41::FileStamp;
 use utils41::ScriptPermissions;
 
 use super::ScriptFile;
@@ -47,7 +48,7 @@ struct Scan {
     unread: VecDeque<ScriptFile>,
     busy: VecDeque<ScriptFile>,
     permissions: BTreeMap<String, ScriptPermissions>,
-    render_thread: Arc<dyn crate::ScriptWake>,
+    render_thread: Arc<RenderWake>,
 }
 
 struct Listing {
@@ -72,22 +73,9 @@ struct SourceRead {
 }
 
 struct SourceResult {
-    generation: Option<SourceGeneration>,
+    generation: Option<FileStamp>,
     source: io::Result<Option<String>>,
     committed_permissions: Option<ScriptPermissions>,
-}
-
-#[derive(PartialEq, Eq)]
-struct SourceGeneration {
-    len: u64,
-    #[cfg(unix)]
-    modified: SystemTime,
-    #[cfg(windows)]
-    modified: u64,
-    #[cfg(unix)]
-    identity: (u64, u64, i64, i64),
-    #[cfg(windows)]
-    identity: (u32, u64),
 }
 
 #[derive(Default)]
@@ -100,7 +88,7 @@ pub(super) struct ScriptSource {
     pub file: ScriptFile,
     pub source: io::Result<Option<String>>,
     pub permissions: ScriptPermissions,
-    pub render_thread: Arc<dyn crate::ScriptWake>,
+    pub render_thread: Arc<RenderWake>,
 }
 
 impl Discovery {
@@ -108,7 +96,7 @@ impl Discovery {
         &mut self,
         directory: Option<PathBuf>,
         permissions: &BTreeMap<String, ScriptPermissions>,
-        render_thread: Arc<dyn crate::ScriptWake>,
+        render_thread: Arc<RenderWake>,
     ) {
         if let Some(scan) = &self.current {
             scan.revision.fetch_add(1, Ordering::AcqRel);
@@ -523,59 +511,13 @@ fn read_script_source(
     .check(path)
 }
 
-#[cfg(unix)]
-fn source_generation(path: &Path) -> Option<SourceGeneration> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    #[cfg(test)]
+fn source_generation(path: &Path) -> Option<FileStamp> {
+    #[cfg(all(test, unix))]
     tests::wait_for_metadata_gate(path);
-    let metadata = fs::metadata(path).ok()?;
-    Some(SourceGeneration {
-        len: metadata.len(),
-        modified: metadata.modified().ok()?,
-        identity: (
-            metadata.dev(),
-            metadata.ino(),
-            metadata.ctime(),
-            metadata.ctime_nsec(),
-        ),
-    })
+    FileStamp::read(path).ok()
 }
 
-#[cfg(windows)]
-fn source_generation(path: &Path) -> Option<SourceGeneration> {
-    use std::mem::MaybeUninit;
-    use std::os::windows::fs::OpenOptionsExt as _;
-    use std::os::windows::io::AsRawHandle as _;
-
-    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
-    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
-
-    let file = fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .open(path)
-        .ok()?;
-    let mut info = MaybeUninit::uninit();
-    // The file handle remains open, and the function initializes info on
-    // success.
-    let info = unsafe {
-        if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0 {
-            return None;
-        }
-        info.assume_init()
-    };
-    Some(SourceGeneration {
-        len: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
-        modified: (u64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
-            | u64::from(info.ftLastWriteTime.dwLowDateTime),
-        identity: (
-            info.dwVolumeSerialNumber,
-            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        ),
-    })
-}
-
-fn retry_timer(render_thread: Arc<dyn crate::ScriptWake>) -> io::Result<mpsc::Receiver<()>> {
+fn retry_timer(render_thread: Arc<RenderWake>) -> io::Result<mpsc::Receiver<()>> {
     let (ready, receiver) = mpsc::channel();
     runtime41::io_runtime()?.spawn(async move {
         tokio::time::sleep(BUSY_READ_RETRY).await;
@@ -586,7 +528,7 @@ fn retry_timer(render_thread: Arc<dyn crate::ScriptWake>) -> io::Result<mpsc::Re
 }
 
 fn spawn_io<T: Send + 'static>(
-    render_thread: Arc<dyn crate::ScriptWake>,
+    render_thread: Arc<RenderWake>,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<mpsc::Receiver<T>> {
     let (ready, receiver) = mpsc::channel();
@@ -631,7 +573,6 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::runtime::NoopWake;
 
     #[test]
     fn source_read_ignores_missing_and_nonregular_paths() {
@@ -772,14 +713,14 @@ mod tests {
         let mut discovery = Discovery::default();
         let mut permissions = BTreeMap::new();
         let directory = Some(root.path().to_owned());
-        discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+        discovery.request(directory.clone(), &permissions, Arc::default());
         let (older, stale_files) = hold_listing(&mut discovery);
         fs::write(&path, "return 1").unwrap();
-        discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+        discovery.request(directory.clone(), &permissions, Arc::default());
         let (complete, files) = hold_listing(&mut discovery);
 
         for _ in 0..5 {
-            discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+            discovery.request(directory.clone(), &permissions, Arc::default());
             assert!(discovery.poll(read_source).files.is_none());
         }
         complete.send(Ok(files)).unwrap();
@@ -792,18 +733,18 @@ mod tests {
             ..ScriptPermissions::default()
         };
         permissions.insert("script".into(), latest_permissions);
-        discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+        discovery.request(directory.clone(), &permissions, Arc::default());
         complete.send(source).unwrap();
         assert!(discovery.poll(read_source).sources.is_empty());
 
         let (mut complete, mut result) = hold_read(&mut discovery);
-        discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+        discovery.request(directory.clone(), &permissions, Arc::default());
         follow_up.send(Ok(files)).unwrap();
         assert!(discovery.poll(read_source).files.is_some());
         let (newest, files) = hold_listing(&mut discovery);
         let unexpected_read = |_: &Path| panic!("unchanged source was read again");
         for _ in 0..5 {
-            discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+            discovery.request(directory.clone(), &permissions, Arc::default());
             complete.send(result).unwrap();
             let update = discovery.poll(unexpected_read);
             assert!(update.files.is_none());
@@ -812,7 +753,7 @@ mod tests {
         }
         // A check started after the newer listing reaches the startup path
         // even if another request overtakes it.
-        discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+        discovery.request(directory.clone(), &permissions, Arc::default());
         older.send(Ok(stale_files)).unwrap();
         newest.send(Ok(files)).unwrap();
         complete.send(result).unwrap();
@@ -826,7 +767,7 @@ mod tests {
             fs::write(&replacement, "return 2").unwrap();
             fs::rename(replacement, &path).unwrap();
         }
-        discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+        discovery.request(directory.clone(), &permissions, Arc::default());
         let (_latest, _) = hold_listing(&mut discovery);
         complete.send(checked).unwrap();
         let update = discovery.poll(unexpected_read);
@@ -853,7 +794,7 @@ mod tests {
             }
             // A reload with the same permissions can collect a startup
             // that committed with the source check.
-            discovery.request(directory, &permissions, Arc::new(NoopWake));
+            discovery.request(directory, &permissions, Arc::default());
             complete.send(checked).unwrap();
             let mut update = discovery.poll(unexpected_read);
             let mut expected_permissions = latest_permissions;
@@ -888,7 +829,7 @@ mod tests {
         let directory = Some(scripts.clone());
         let mut discovery = Discovery::default();
         let permissions = BTreeMap::new();
-        discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+        discovery.request(directory.clone(), &permissions, Arc::default());
         let (listed, files) = hold_listing(&mut discovery);
         listed.send(Ok(files)).unwrap();
         assert!(discovery.poll(read_source).files.is_some());
@@ -905,7 +846,7 @@ mod tests {
                 })
                 .is_ok()
         );
-        discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+        discovery.request(directory.clone(), &permissions, Arc::default());
         let (listed, files) = hold_listing(&mut discovery);
         listed.send(Ok(files)).unwrap();
         complete.send(source).unwrap();
@@ -914,9 +855,9 @@ mod tests {
 
         let healthy = scripts.join("b-healthy.lua");
         fs::write(&healthy, "return 2").unwrap();
-        discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+        discovery.request(directory.clone(), &permissions, Arc::default());
         fs::write(scripts.join("c-healthy.lua"), "return 3").unwrap();
-        discovery.request(directory, &permissions, Arc::new(NoopWake));
+        discovery.request(directory, &permissions, Arc::default());
         assert_eq!(discovery.listings.len(), MAX_LISTINGS);
         let older_files = discovery.listings[0]
             .entries
@@ -959,7 +900,7 @@ mod tests {
         let mut discovery = Discovery::default();
         let directory = Some(root.path().to_owned());
         let permissions = BTreeMap::new();
-        discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+        discovery.request(directory.clone(), &permissions, Arc::default());
         let (complete, files) = hold_listing(&mut discovery);
         complete.send(Ok(files)).unwrap();
         assert!(discovery.poll(read_source).files.is_some());
@@ -968,7 +909,7 @@ mod tests {
         let replacement = root.path().join("replacement");
         fs::write(&replacement, "return 2").unwrap();
         fs::rename(replacement, &path).unwrap();
-        discovery.request(directory, &permissions, Arc::new(NoopWake));
+        discovery.request(directory, &permissions, Arc::default());
         complete.send(source).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -991,25 +932,25 @@ mod tests {
         let mut discovery = Discovery::default();
         let directory = Some(root.path().to_owned());
         let permissions = BTreeMap::new();
-        discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+        discovery.request(directory.clone(), &permissions, Arc::default());
         let (listed, files) = hold_listing(&mut discovery);
         listed.send(Ok(files)).unwrap();
         assert!(discovery.poll(read_source).files.is_some());
         let (complete, source) = hold_read(&mut discovery);
 
-        discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+        discovery.request(directory.clone(), &permissions, Arc::default());
         let (listed, files) = hold_listing(&mut discovery);
         listed.send(Ok(files)).unwrap();
         complete.send(source).unwrap();
         assert!(discovery.poll(read_source).sources.is_empty());
         let (mut complete, mut checked) = hold_read(&mut discovery);
 
-        discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+        discovery.request(directory.clone(), &permissions, Arc::default());
         let (older, _) = hold_listing(&mut discovery);
-        discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+        discovery.request(directory.clone(), &permissions, Arc::default());
         let (held, _) = hold_listing(&mut discovery);
         for _ in 0..3 {
-            discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+            discovery.request(directory.clone(), &permissions, Arc::default());
             complete.send(checked).unwrap();
             assert!(discovery.poll(read_source).sources.is_empty());
             (complete, checked) = hold_read(&mut discovery);
@@ -1018,13 +959,13 @@ mod tests {
         let replacement = root.path().join("replacement");
         fs::write(&replacement, "return 2").unwrap();
         fs::rename(replacement, &path).unwrap();
-        discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+        discovery.request(directory.clone(), &permissions, Arc::default());
         // Neither older snapshot can prove the replacement was seen.
         drop(older);
         drop(held);
         assert!(discovery.poll(read_source).sources.is_empty());
         let (listed, files) = hold_listing(&mut discovery);
-        discovery.request(directory, &permissions, Arc::new(NoopWake));
+        discovery.request(directory, &permissions, Arc::default());
         let (_later, _) = hold_listing(&mut discovery);
         listed.send(Ok(files)).unwrap();
         complete.send(checked).unwrap();
@@ -1050,13 +991,13 @@ mod tests {
         let mut discovery = Discovery::default();
         let directory = Some(root.path().to_owned());
         let permissions = BTreeMap::new();
-        discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+        discovery.request(directory.clone(), &permissions, Arc::default());
         let (complete, files) = hold_listing(&mut discovery);
         complete.send(Ok(files)).unwrap();
         assert!(discovery.poll(read_source).files.is_some());
         let (complete, source) = hold_read(&mut discovery);
 
-        discovery.request(directory.clone(), &permissions, Arc::new(NoopWake));
+        discovery.request(directory.clone(), &permissions, Arc::default());
         let (listed, files) = hold_listing(&mut discovery);
         listed.send(Ok(files)).unwrap();
         complete.send(source).unwrap();
@@ -1064,7 +1005,7 @@ mod tests {
         let (complete, checked) = hold_read(&mut discovery);
 
         fs::remove_file(path).unwrap();
-        discovery.request(directory, &permissions, Arc::new(NoopWake));
+        discovery.request(directory, &permissions, Arc::default());
         let (listed, files) = hold_listing(&mut discovery);
         listed.send(Ok(files)).unwrap();
         complete.send(checked).unwrap();

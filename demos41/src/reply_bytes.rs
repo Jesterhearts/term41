@@ -2,7 +2,6 @@
 pub struct Utf8Boundary(vtepp::Utf8Boundary);
 
 impl Utf8Boundary {
-    #[cfg(unix)]
     pub fn advance(
         &mut self,
         bytes: &[u8],

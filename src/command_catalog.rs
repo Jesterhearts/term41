@@ -153,15 +153,7 @@ fn launch_var(
     let Some(environment) = environment else {
         return std::env::var_os(name);
     };
-    environment.iter().rev().find_map(|(key, value)| {
-        let matches = if cfg!(windows) {
-            key.to_str()
-                .is_some_and(|key| key.eq_ignore_ascii_case(name))
-        } else {
-            key == name
-        };
-        matches.then(|| value.clone())
-    })
+    utils41::lookup_env(environment, name).map(OsStr::to_owned)
 }
 
 impl CommandCatalog {

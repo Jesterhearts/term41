@@ -179,7 +179,6 @@ impl std::fmt::Debug for PtyForeground {
     }
 }
 
-pub use foreground41::JOB_ENDED;
 pub use foreground41::JobMonitor;
 
 impl PtyForeground {
@@ -335,12 +334,6 @@ impl Pty {
         resize_master(&self.master, &self.sent_size, pty_size(geometry))
     }
 
-    /// Return a resize callback for the terminal worker.
-    pub fn geometry_resize_handle(&self) -> impl Fn(PtyGeometry) -> io::Result<()> + Send + use<> {
-        let resize = self.resize_handle();
-        move |geometry| resize.resize_to(geometry)
-    }
-
     /// Share native resize state with the terminal worker.
     pub fn resize_handle(&self) -> PtyResize {
         PtyResize {
@@ -457,10 +450,27 @@ fn spawn_error(
     }
 }
 
-fn install_hooks(
+#[cfg(unix)]
+type HookLaunchEnv = std::collections::BTreeMap<OsString, OsString>;
+#[cfg(windows)]
+type HookLaunchEnv = windows::Command;
+
+fn install_hooks_from_env(
     shell: &OsStr,
-    environment: hooks41::HookEnvironment<'_>,
+    environment: &HookLaunchEnv,
 ) -> Option<hooks41::InstalledHooks> {
+    #[cfg(unix)]
+    let get = |name| environment.get(OsStr::new(name)).map(OsString::as_os_str);
+    #[cfg(windows)]
+    let get = |name| environment.get_env(name);
+
+    let environment = hooks41::HookEnvironment {
+        zdotdir: get("ZDOTDIR"),
+        bash_env: get("ENV"),
+        posixly_correct: get("POSIXLY_CORRECT"),
+        shellopts: get("SHELLOPTS"),
+        bashopts: get("BASHOPTS"),
+    };
     let detection = hooks41::detect_shell_path(Some(shell));
     match hooks41::install_shell_hooks_with_environment(detection, environment) {
         Ok(hooks) => hooks,
@@ -1791,7 +1801,7 @@ printf prefix
             cell_height: 18,
             ..resized
         };
-        pty.geometry_resize_handle()(new_cells).unwrap();
+        pty.resize_handle().resize_to(new_cells).unwrap();
         assert_eq!(native_size(&pty), (100, 30, 900, 540));
         pty.resize_to(PtyGeometry {
             cell_width: u32::MAX,

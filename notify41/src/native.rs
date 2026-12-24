@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
 use tempfile::NamedTempFile;
-use tokio::task::JoinHandle;
+use tokio::sync::oneshot;
 
 use super::Banner;
 use super::Event;
@@ -47,9 +47,9 @@ pub struct Service {
 }
 
 enum PendingIcon {
-    Encoding(JoinHandle<Option<NamedTempFile>>),
+    Encoding(oneshot::Receiver<Option<NamedTempFile>>),
     Ready(NamedTempFile),
-    Removing(JoinHandle<()>),
+    Removing(oneshot::Receiver<()>),
 }
 
 impl Service {
@@ -90,7 +90,7 @@ impl Service {
             return Ok(());
         }
         let tag = id.tag();
-        tokio::task::spawn_blocking(move || platform::close(&tag)).await?
+        runtime41::spawn_blocking_join(move || platform::close(&tag))?.await?
     }
 
     pub async fn show(
@@ -104,9 +104,9 @@ impl Service {
         if !matches!(crate::capabilities(), crate::Capabilities::Text)
             && let Some(icon) = icon
         {
-            self.pending_icon = Some(PendingIcon::Encoding(tokio::task::spawn_blocking(
+            self.pending_icon = Some(PendingIcon::Encoding(runtime41::spawn_blocking_join(
                 move || encode_icon(&icon).ok(),
-            )));
+            )?));
             self.finish_icon_encoding().await?;
         }
         let icon_path = match &self.pending_icon {
@@ -116,10 +116,13 @@ impl Service {
         let tag = id.tag();
         // The desktop call may outlive cancellation, so it receives only the
         // path. The service can still remove the file during shutdown.
-        let delivery = tokio::task::spawn_blocking(move || {
+        let delivery = runtime41::spawn_blocking_join(move || {
             platform::show(&tag, &banner, icon_path.as_deref())
-        })
-        .await;
+        });
+        let delivery = match delivery {
+            Ok(task) => task.await.map_err(io::Error::other),
+            Err(error) => Err(error),
+        };
         if matches!(&delivery, Ok(Ok(())))
             && let Some(PendingIcon::Ready(icon)) = self.pending_icon.take()
         {
@@ -128,7 +131,10 @@ impl Service {
                 self.pending_icon = self.icons.pop_front().map(PendingIcon::Ready);
             }
         }
-        self.discard_pending_icon().await?;
+        // If submission fails, dropping the cleanup job still drops its icon.
+        // The desktop delivery result determines whether the caller gets the
+        // ID.
+        let _ = self.discard_pending_icon().await;
         delivery??;
         Ok(id)
     }
@@ -148,9 +154,9 @@ impl Service {
             .pending_icon
             .take_if(|icon| matches!(icon, PendingIcon::Ready(_)))
         {
-            self.pending_icon = Some(PendingIcon::Removing(tokio::task::spawn_blocking(
+            self.pending_icon = Some(PendingIcon::Removing(runtime41::spawn_blocking_join(
                 move || drop(icon),
-            )));
+            )?));
         }
         if let Some(PendingIcon::Removing(task)) = &mut self.pending_icon {
             let result = task.await;
@@ -164,9 +170,10 @@ impl Service {
     pub async fn shutdown(mut self) -> Result<()> {
         let icons = std::mem::take(&mut self.icons);
         // Start removing retained icons even if in-flight encoding is stalled.
-        let cleanup = (!icons.is_empty()).then(|| tokio::task::spawn_blocking(move || drop(icons)));
+        let cleanup =
+            (!icons.is_empty()).then(|| runtime41::spawn_blocking_join(move || drop(icons)));
         let pending = self.discard_pending_icon().await;
-        if let Some(cleanup) = cleanup {
+        if let Some(cleanup) = cleanup.transpose()? {
             cleanup.await?;
         }
         pending
@@ -175,11 +182,13 @@ impl Service {
 
 fn encode_icon(icon: &Icon) -> Result<NamedTempFile> {
     let mut output = tempfile::Builder::new().suffix(".png").tempfile()?;
-    let mut encoder = png::Encoder::new(&mut output, icon.width, icon.height);
-    encoder.set_color(png::ColorType::Rgba);
-    let mut writer = encoder.write_header()?;
-    writer.write_image_data(&icon.rgba)?;
-    writer.finish()?;
+    utils41::encode_png_rgba(
+        &mut output,
+        icon.width,
+        icon.height,
+        &icon.rgba,
+        png::Compression::default(),
+    )?;
     Ok(output)
 }
 
@@ -218,13 +227,14 @@ fn shutdown_removes_retained_and_pending_notification_icons() {
     runtime.block_on(async {
         let mut service = Service::default();
         service.icons.push_back(file);
-        service.pending_icon = Some(PendingIcon::Encoding(tokio::task::spawn_blocking(
-            move || {
+        service.pending_icon = Some(PendingIcon::Encoding(
+            runtime41::spawn_blocking_join(move || {
                 let file = encode_icon(&icon).unwrap();
                 encoded.send(file.path().to_owned()).unwrap();
                 Some(file)
-            },
-        )));
+            })
+            .unwrap(),
+        ));
         service.shutdown().await.unwrap();
     });
     assert!(!path.exists());

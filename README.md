@@ -694,7 +694,9 @@ restores the configured background in all open windows.
 For a configured video wallpaper, term41 saves a preview of the first frame in the user cache. On
 later launches, it shows that frame while the video starts. If the file changes or the preview is
 missing, the window opens without waiting for the decoder. The last preview stays in the user cache
-until another video replaces it or you delete `term41/startup-v1.rgba`.
+until another video replaces it or you delete `term41/startup-v1.rgba` from the user cache. If you
+set `TERM41_PROFILE_DIR` to an absolute path, term41 saves the preview at
+`$TERM41_PROFILE_DIR/cache/startup-v1.rgba`.
 
 To check for video stalls, close existing term41 windows so the new process handles the launch. Run
 `RUST_LOG=term41_pacing=trace term41 > pacing.log` with a release build. `publish_late_us` shows how

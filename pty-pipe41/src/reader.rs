@@ -31,7 +31,6 @@ pub const MAX_BUFFER: usize = MAX_READ_CHUNK * 2; // 128 KB
 
 pub(super) const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const EXIT_DRAIN_LIMIT: Duration = Duration::from_secs(30);
-#[cfg(any(test, windows))]
 pub(super) const LEGACY_CLOSE_GRACE: Duration = Duration::from_secs(2);
 const STAGED_OUTPUT_WAIT: Duration = Duration::from_millis(250);
 
@@ -59,9 +58,9 @@ pub struct PtyReader {
     pending_read: Arc<AtomicBool>,
     output: Arc<parking_lot::Mutex<OutputBuffer>>,
     child_exited_at: Arc<OnceLock<Instant>>,
-    exit_drain: ExitDrain,
+    exit_drain: ExitDrainState,
     disable_input: Option<InputShutdown>,
-    #[cfg(any(test, windows))]
+    #[cfg(windows)]
     native: NativeReadControl,
 }
 
@@ -77,70 +76,100 @@ pub(super) struct ReaderSource {
     pub(super) legacy_console: Option<windows::CloseConsole>,
 }
 
-#[cfg(any(test, windows))]
+#[cfg(windows)]
 #[derive(Default)]
 struct NativeReadControl {
-    #[cfg(windows)]
     close: Option<windows::CloseConsole>,
-    #[cfg(windows)]
     cancel: Option<windows::StopRead>,
-    #[cfg(test)]
-    test_close: Option<std::sync::mpsc::Sender<()>>,
-    #[cfg(test)]
-    test_cancel: Option<std::sync::mpsc::Sender<()>>,
 }
 
-#[cfg(any(test, windows))]
+#[cfg(windows)]
 impl NativeReadControl {
-    fn needs_legacy_close(&self) -> bool {
-        #[cfg(windows)]
-        let legacy = self.close.is_some();
-        #[cfg(not(windows))]
-        let legacy = false;
-        #[cfg(test)]
-        let legacy = legacy || self.test_close.is_some();
-        legacy
-    }
-
     fn close_legacy(&mut self) {
-        #[cfg(windows)]
         if let Some(console) = self.close.take() {
             console.close();
-        }
-        #[cfg(test)]
-        if let Some(signal) = self.test_close.take() {
-            let _ = signal.send(());
         }
     }
 
     fn cancel(&mut self) {
-        #[cfg(windows)]
         if let Some(stop) = self.cancel.take() {
             stop.cancel();
-        }
-        #[cfg(test)]
-        if let Some(signal) = self.test_cancel.take() {
-            let _ = signal.send(());
         }
         self.close_legacy();
     }
 }
 
 #[derive(Default)]
-enum ExitDrain {
+enum ExitDrainState {
     #[default]
     Reading,
-    #[cfg(any(test, windows))]
     Closing(Instant),
     Cutoff,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum ExitDrainAction {
-    #[cfg(any(test, windows))]
-    CloseLegacyConsole {
-        hard_limit: Instant,
-    },
+    CloseLegacyConsole,
     Cutoff,
+}
+
+impl ExitDrainState {
+    fn next_step(
+        &self,
+        exited: Option<Instant>,
+        consumer_started: Instant,
+        last_output_or_start: Instant,
+        idle: bool,
+        legacy_console: bool,
+    ) -> Option<(Instant, ExitDrainAction)> {
+        match *self {
+            Self::Reading => {
+                let exited = exited?;
+                let hard_limit = hard_exit_drain_deadline(exited, consumer_started);
+                let idle_limit = exited.max(last_output_or_start) + EXIT_DRAIN_TIMEOUT;
+                if idle && idle_limit < hard_limit {
+                    let action = if legacy_console {
+                        ExitDrainAction::CloseLegacyConsole
+                    } else {
+                        ExitDrainAction::Cutoff
+                    };
+                    Some((idle_limit, action))
+                } else {
+                    Some((hard_limit, ExitDrainAction::Cutoff))
+                }
+            }
+            Self::Closing(deadline) => Some((deadline, ExitDrainAction::Cutoff)),
+            Self::Cutoff => None,
+        }
+    }
+
+    fn advance(
+        &mut self,
+        exited: Instant,
+        consumer_started: Instant,
+        last_output_or_start: Instant,
+        idle: bool,
+        legacy_console: bool,
+        now: Instant,
+    ) -> Option<ExitDrainAction> {
+        let (deadline, action) = self.next_step(
+            Some(exited),
+            consumer_started,
+            last_output_or_start,
+            idle,
+            legacy_console,
+        )?;
+        if now < deadline {
+            return None;
+        }
+        let hard_limit = hard_exit_drain_deadline(exited, consumer_started);
+        if action == ExitDrainAction::CloseLegacyConsole && now < hard_limit {
+            *self = Self::Closing((now + LEGACY_CLOSE_GRACE).min(hard_limit));
+            return Some(action);
+        }
+        *self = Self::Cutoff;
+        Some(ExitDrainAction::Cutoff)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,19 +302,13 @@ impl PtyReader {
             pending_read,
             output,
             child_exited_at,
-            exit_drain: ExitDrain::default(),
+            exit_drain: ExitDrainState::default(),
             disable_input: Some(disable_input),
             #[cfg(windows)]
             native: NativeReadControl {
                 close: legacy_console,
                 cancel: Some(cancel_output),
-                #[cfg(test)]
-                test_close: None,
-                #[cfg(test)]
-                test_cancel: None,
             },
-            #[cfg(all(test, unix))]
-            native: NativeReadControl::default(),
         })
     }
 
@@ -309,7 +332,7 @@ impl PtyReader {
             child_exited_at: Arc::default(),
             exit_drain: Default::default(),
             disable_input: None,
-            #[cfg(any(test, windows))]
+            #[cfg(windows)]
             native: NativeReadControl::default(),
         }
     }
@@ -348,38 +371,22 @@ impl PtyReader {
         consumer_started: Instant,
         last_output_or_start: Instant,
     ) -> Option<Instant> {
-        self.exit_drain_step(consumer_started, last_output_or_start, true)
+        self.exit_drain
+            .next_step(
+                self.child_exited_at.get().copied(),
+                consumer_started,
+                last_output_or_start,
+                true,
+                self.has_legacy_console(),
+            )
             .map(|(deadline, _)| deadline)
     }
 
-    fn exit_drain_step(
-        &self,
-        consumer_started: Instant,
-        last_output_or_start: Instant,
-        idle: bool,
-    ) -> Option<(Instant, ExitDrainAction)> {
-        match self.exit_drain {
-            ExitDrain::Reading => {
-                let exited = *self.child_exited_at.get()?;
-                let hard_limit = hard_exit_drain_deadline(exited, consumer_started);
-                let idle_limit = exited.max(last_output_or_start) + EXIT_DRAIN_TIMEOUT;
-                if idle && idle_limit < hard_limit {
-                    #[cfg(any(test, windows))]
-                    if self.native.needs_legacy_close() {
-                        return Some((
-                            idle_limit,
-                            ExitDrainAction::CloseLegacyConsole { hard_limit },
-                        ));
-                    }
-                    Some((idle_limit, ExitDrainAction::Cutoff))
-                } else {
-                    Some((hard_limit, ExitDrainAction::Cutoff))
-                }
-            }
-            #[cfg(any(test, windows))]
-            ExitDrain::Closing(deadline) => Some((deadline, ExitDrainAction::Cutoff)),
-            ExitDrain::Cutoff => None,
-        }
+    fn has_legacy_console(&self) -> bool {
+        #[cfg(windows)]
+        return self.native.close.is_some();
+        #[cfg(not(windows))]
+        false
     }
 
     /// Advance the exit drain. Returns true when new reads were cut off.
@@ -392,25 +399,26 @@ impl PtyReader {
         idle: bool,
         now: Instant,
     ) -> bool {
-        let Some((deadline, action)) =
-            self.exit_drain_step(consumer_started, last_output_or_start, idle)
-        else {
+        let Some(exited) = self.child_exited_at.get().copied() else {
             return false;
         };
-        if now < deadline {
-            return false;
+        let legacy_console = self.has_legacy_console();
+        match self.exit_drain.advance(
+            exited,
+            consumer_started,
+            last_output_or_start,
+            idle,
+            legacy_console,
+            now,
+        ) {
+            Some(ExitDrainAction::Cutoff) => self.stop_reading(),
+            Some(ExitDrainAction::CloseLegacyConsole) => {
+                #[cfg(windows)]
+                self.native.close_legacy();
+                false
+            }
+            None => false,
         }
-        #[cfg(any(test, windows))]
-        if let ExitDrainAction::CloseLegacyConsole { hard_limit } = action
-            && now < hard_limit
-        {
-            self.native.close_legacy();
-            self.exit_drain = ExitDrain::Closing((now + LEGACY_CLOSE_GRACE).min(hard_limit));
-            return false;
-        }
-        let _ = action;
-        self.exit_drain = ExitDrain::Cutoff;
-        self.stop_reading()
     }
 
     fn stop_reading(&mut self) -> bool {
@@ -426,7 +434,7 @@ impl PtyReader {
         output.state = state;
         drop(output);
         self.pump_wake.notify();
-        #[cfg(any(test, windows))]
+        #[cfg(windows)]
         self.native.cancel();
         true
     }
@@ -534,7 +542,7 @@ impl Drop for PtyReader {
         // read, even if other session handles still own the PTY.
         self.stop_pump.store(true, Ordering::Release);
         self.pump_wake.notify();
-        #[cfg(any(test, windows))]
+        #[cfg(windows)]
         self.native.cancel();
     }
 }
@@ -748,8 +756,9 @@ mod tests {
             pending_read: Arc::default(),
             output: Arc::default(),
             child_exited_at: Arc::default(),
-            exit_drain: ExitDrain::default(),
+            exit_drain: ExitDrainState::default(),
             disable_input: None,
+            #[cfg(windows)]
             native: NativeReadControl::default(),
         };
         let started = Instant::now();
@@ -765,7 +774,6 @@ mod tests {
     }
 
     fn console_drain_test_reader(
-        native: NativeReadControl,
         started: Instant,
         tail: &'static [u8],
     ) -> (PtyReader, mpsc::Sender<()>, thread::JoinHandle<()>) {
@@ -826,25 +834,25 @@ mod tests {
             pending_read,
             output,
             child_exited_at: Arc::new(OnceLock::from(started)),
-            exit_drain: ExitDrain::default(),
+            exit_drain: ExitDrainState::default(),
             disable_input: None,
-            native,
+            #[cfg(windows)]
+            native: NativeReadControl::default(),
         };
         (reader, release, pump)
     }
 
     #[test]
     fn legacy_exit_can_drain_an_in_flight_read_and_reach_eof() {
-        let (close, close_rx) = mpsc::channel();
         let started = Instant::now();
-        let native = NativeReadControl {
-            test_close: Some(close),
-            ..Default::default()
-        };
-        let (mut reader, release, pump) = console_drain_test_reader(native, started, b"tail");
+        let (mut reader, release, pump) = console_drain_test_reader(started, b"tail");
         let idle = started + EXIT_DRAIN_TIMEOUT;
-        assert!(!reader.advance_exit_drain(started, started, true, idle));
-        close_rx.try_recv().unwrap();
+        assert_eq!(
+            reader
+                .exit_drain
+                .advance(started, started, started, true, true, idle),
+            Some(ExitDrainAction::CloseLegacyConsole),
+        );
         assert_eq!(reader.output_end(), None);
         assert_eq!(
             reader.next_exit_drain_deadline(started, started),
@@ -861,8 +869,7 @@ mod tests {
     #[test]
     fn completed_output_is_drained_across_multiple_reads() {
         const TAIL: [u8; 1536] = [b'x'; 1536];
-        let (mut reader, release, pump) =
-            console_drain_test_reader(NativeReadControl::default(), Instant::now(), &TAIL);
+        let (mut reader, release, pump) = console_drain_test_reader(Instant::now(), &TAIL);
         release.send(()).unwrap();
         pump.join().unwrap();
         assert_eq!(reader.output_end(), Some(PtyOutputEnd::Eof));
@@ -884,18 +891,17 @@ mod tests {
 
     #[test]
     fn legacy_close_grace_cannot_extend_the_hard_drain_limit() {
-        let (close, close_rx) = mpsc::channel();
         let started = Instant::now();
-        let native = NativeReadControl {
-            test_close: Some(close),
-            ..Default::default()
-        };
-        let (mut reader, release, pump) = console_drain_test_reader(native, started, b"tail");
+        let (mut reader, release, pump) = console_drain_test_reader(started, b"tail");
         let hard_limit = started + EXIT_DRAIN_LIMIT;
         let idle = hard_limit - Duration::from_millis(20);
         let last_output = idle - EXIT_DRAIN_TIMEOUT;
-        assert!(!reader.advance_exit_drain(started, last_output, true, idle));
-        close_rx.try_recv().unwrap();
+        assert_eq!(
+            reader
+                .exit_drain
+                .advance(started, started, last_output, true, true, idle),
+            Some(ExitDrainAction::CloseLegacyConsole),
+        );
         assert_eq!(
             reader.next_exit_drain_deadline(started, last_output),
             Some(hard_limit)
@@ -910,17 +916,11 @@ mod tests {
     }
 
     #[test]
-    fn forced_cutoff_cancels_reads_for_a_released_console() {
-        let (cancel, cancel_rx) = mpsc::channel();
+    fn forced_cutoff_rejects_an_in_flight_read() {
         let started = Instant::now();
-        let native = NativeReadControl {
-            test_cancel: Some(cancel),
-            ..Default::default()
-        };
-        let (mut reader, release, pump) = console_drain_test_reader(native, started, b"tail");
+        let (mut reader, release, pump) = console_drain_test_reader(started, b"tail");
         let idle = started + EXIT_DRAIN_TIMEOUT;
         assert!(reader.advance_exit_drain(started, started, true, idle));
-        cancel_rx.try_recv().unwrap();
         release.send(()).unwrap();
         pump.join().unwrap();
         assert_eq!(reader.read(&mut [0; 8]), 0);
@@ -935,8 +935,7 @@ mod tests {
             (now, b"prefixtail".as_slice(), PtyOutputEnd::Eof),
             (exited, b"prefix".as_slice(), PtyOutputEnd::DrainTimeout),
         ] {
-            let (mut reader, release, pump) =
-                console_drain_test_reader(NativeReadControl::default(), exited, b"tail");
+            let (mut reader, release, pump) = console_drain_test_reader(exited, b"tail");
             reader.output.lock().bytes.extend(b"prefix");
             reader.begin_exit_drain_window(started);
             release.send(()).unwrap();
@@ -988,8 +987,9 @@ mod tests {
                 consumer_started: None,
             })),
             child_exited_at: Arc::new(OnceLock::from(started)),
-            exit_drain: ExitDrain::default(),
+            exit_drain: ExitDrainState::default(),
             disable_input: Some(writer.input_shutdown_handle()),
+            #[cfg(windows)]
             native: NativeReadControl::default(),
         };
 
@@ -1098,8 +1098,9 @@ mod tests {
             pump: None,
             stop_pump,
             pending_read,
-            exit_drain: ExitDrain::default(),
+            exit_drain: ExitDrainState::default(),
             disable_input: None,
+            #[cfg(windows)]
             native: NativeReadControl::default(),
         };
 

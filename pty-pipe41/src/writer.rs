@@ -82,8 +82,7 @@ pub struct InputShutdown {
 
 impl InputShutdown {
     pub fn stop(&self) {
-        self.queue.lock().close();
-        self.pump.notify_one();
+        shutdown_input(&self.queue, &self.pump);
     }
 }
 
@@ -428,14 +427,20 @@ impl WriterQueue {
             || self.chunks.iter().any(|chunk| chunk.paste.is_some())
     }
 
-    fn start_chunk(&mut self) -> Option<WriterChunk> {
-        let mut chunk = self.chunks.pop_front()?;
+    fn start_chunk(&mut self) -> NextChunk {
+        let Some(mut chunk) = self.chunks.pop_front() else {
+            return if self.closed {
+                NextChunk::Closed
+            } else {
+                NextChunk::Empty
+            };
+        };
         self.cancel_unwritten_reply = false;
         self.active_paste = chunk.paste.as_mut().map(|paste| ActivePaste {
             canceled: false,
             held: std::mem::take(&mut paste.held),
         });
-        Some(chunk)
+        NextChunk::Ready(chunk)
     }
 
     fn active_paste_canceled(&self) -> bool {
@@ -565,6 +570,12 @@ impl WriterQueue {
     }
 }
 
+enum NextChunk {
+    Ready(WriterChunk),
+    Empty,
+    Closed,
+}
+
 struct WriterChunk {
     bytes: Vec<u8>,
     reply: bool,
@@ -653,10 +664,9 @@ impl PtyWriter {
         }
     }
 
-    /// Returns a callback that rejects new input and stops the writer pump.
-    pub fn input_shutdown(&self) -> impl Fn() + Clone + Send + Sync + use<> {
-        let shutdown = self.input_shutdown_handle();
-        move || shutdown.stop()
+    /// Reject new input and stop the writer pump.
+    pub fn shutdown(&self) {
+        shutdown_input(&self.queue, &self.pump);
     }
 
     /// Share control of writer shutdown with the terminal worker.
@@ -1048,9 +1058,17 @@ impl PtyWriter {
     }
 }
 
+fn shutdown_input(
+    queue: &parking_lot::Mutex<WriterQueue>,
+    pump: &Notify,
+) {
+    queue.lock().close();
+    pump.notify_one();
+}
+
 impl Drop for PtyWriter {
     fn drop(&mut self) {
-        self.input_shutdown()();
+        self.shutdown();
     }
 }
 
@@ -1114,12 +1132,10 @@ async fn pump_writer<W: Output>(
     'pump: loop {
         wake.notified().await;
         loop {
-            let next = reader.0.lock().start_chunk();
-            let Some(chunk) = next else {
-                if reader.0.lock().closed {
-                    return;
-                }
-                break;
+            let chunk = match reader.0.lock().start_chunk() {
+                NextChunk::Ready(chunk) => chunk,
+                NextChunk::Empty => break,
+                NextChunk::Closed => return,
             };
             tokio::task::consume_budget().await;
 
@@ -1303,7 +1319,7 @@ pub(crate) mod tests {
             assert_eq!(attempts.recv_timeout(TEST_TIMEOUT).unwrap(), b'p');
             writer.write_interrupt(b"\x03", 0).unwrap();
             assert_eq!(attempts.recv_timeout(TEST_TIMEOUT).unwrap(), 3);
-            writer.input_shutdown()();
+            writer.shutdown();
             assert_eq!(
                 attempts.recv_timeout(TEST_TIMEOUT),
                 Err(mpsc::RecvTimeoutError::Disconnected)
@@ -1490,13 +1506,17 @@ pub(crate) mod tests {
         writer.finish_deferred_paste_owned(paste, false).unwrap();
 
         let mut queue = writer.queue.lock();
-        let chunk = queue.start_chunk().unwrap();
+        let NextChunk::Ready(chunk) = queue.start_chunk() else {
+            panic!("expected a paste chunk")
+        };
         assert_eq!(chunk.bytes.as_ptr(), allocation);
         let held_capacity = queue.active_paste.as_ref().unwrap().held.bytes.capacity();
         assert!(held_capacity > b"\rabcx".len());
         assert_eq!(queue.bytes, chunk.queue_bytes() + held_capacity);
         queue.finish_chunk(chunk.queue_bytes(), chunk.reply);
-        let held = queue.start_chunk().unwrap();
+        let NextChunk::Ready(held) = queue.start_chunk() else {
+            panic!("expected queued input")
+        };
         assert_eq!(held.bytes, b"\rabcx");
         assert_eq!(queue.bytes, held_capacity);
         queue.finish_chunk(held.queue_bytes(), held.reply);
@@ -2223,7 +2243,7 @@ pub(crate) mod tests {
             b"\x1b[200~paste\x1b[201~"
         );
         let reservation = writer.write_interrupt(b"\x03", 1).unwrap().unwrap();
-        writer.input_shutdown()();
+        writer.shutdown();
         assert_eq!(
             writer.write_interrupt(b"\x03", 0).err().unwrap().kind(),
             io::ErrorKind::BrokenPipe

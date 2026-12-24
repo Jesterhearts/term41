@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -346,7 +346,7 @@ fn prune_hook_directories(
             {
                 // Older versions did not create locks. Preserve their files
                 // for as long as the process named in the directory is alive.
-                lockless.push((sysinfo::Pid::from_u32(pid), path));
+                lockless.push((pid, path));
             }
             _ => {}
         }
@@ -354,34 +354,53 @@ fn prune_hook_directories(
     prune_lockless_hook_directories(lockless);
 }
 
-fn prune_lockless_hook_directories(directories: Vec<(sysinfo::Pid, PathBuf)>) {
-    if directories.is_empty() {
-        return;
-    }
-    let Ok(mut processes) = sysinfo::System::new() else {
-        return;
-    };
-    let current_pid = sysinfo::Pid::from_u32(std::process::id());
-    let pids: Vec<_> = directories
-        .iter()
-        .map(|(pid, _)| *pid)
-        .chain(std::iter::once(current_pid))
-        .collect();
-    processes.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::Some(&pids),
-        true,
-        sysinfo::ProcessRefreshKind::nothing(),
-    );
-    // If even this process is missing, the process list cannot establish
-    // that the owners of the directories have exited.
-    if processes.process(current_pid).is_none() {
-        return;
-    }
+fn prune_lockless_hook_directories(directories: Vec<(u32, PathBuf)>) {
     for (pid, path) in directories {
-        if processes.process(pid).is_none() {
+        if process_has_exited(pid) {
             let _ = fs::remove_dir_all(path);
         }
     }
+}
+
+#[cfg(unix)]
+fn process_has_exited(pid: u32) -> bool {
+    let Some(pid) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return true;
+    };
+    rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn process_has_exited(pid: u32) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::FromRawHandle;
+    use std::os::windows::io::OwnedHandle;
+
+    use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::OpenProcess;
+    use windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    // OpenProcess returns either a handle we own or null.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        // Access denied and other failures leave the owner's liveness unknown.
+        return io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32);
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    // The owned handle stays open during the wait. Only a signaled process
+    // confirms exit, regardless of its exit code.
+    unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn process_has_exited(_pid: u32) -> bool {
+    false
 }
 
 fn old_enough_to_prune(
@@ -491,6 +510,17 @@ mod tests {
         drop(active_lock);
         fs::remove_dir_all(root).unwrap();
         assert_eq!(remaining, [true, false, true, false]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_detects_exit_even_when_the_exit_code_is_still_active() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "exit", "259"])
+            .spawn()
+            .unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(259));
+        assert!(process_has_exited(child.id()));
     }
 
     #[test]

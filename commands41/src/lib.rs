@@ -15,10 +15,8 @@ pub use command_data41::CommandLineView;
 pub use command_data41::EditorSelection;
 pub use command_data41::HighlightKind;
 pub use command_data41::HighlightSpan;
-pub use command_data41::ReplayEligibility;
 pub use command_data41::SubcommandCompletion;
 pub use command_data41::has_unsupported_shell_controls;
-pub use command_data41::replay_eligibility;
 pub use command_data41::replay_retention;
 
 mod completion;

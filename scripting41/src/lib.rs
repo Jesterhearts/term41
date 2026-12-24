@@ -23,12 +23,6 @@ pub use worker::supervise as supervise_script_worker;
 const MAX_SCRIPT_TEXT_BYTES: usize = 4096;
 const MAX_SCRIPT_SOURCE_BYTES: usize = 1024 * 1024;
 
-/// Wake the host when a script publishes output or discovery makes progress.
-pub trait ScriptWake: Send + Sync {
-    /// Schedule a host update. Workers can call this from background threads.
-    fn notify(&self);
-}
-
 /// Snapshot of the active tab sent to a script.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptInput {

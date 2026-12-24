@@ -45,11 +45,6 @@ pub fn foreground_job_active(
     group.map(|pid| pid != shell)
 }
 
-#[cfg(windows)]
-pub const JOB_ENDED: &str = "Shell child processes finished";
-#[cfg(not(windows))]
-pub const JOB_ENDED: &str = "Shell regained the foreground";
-
 /// Return the process directory at the time of lookup. The process can
 /// exit or change directories at any time. Never use this for authorization.
 pub fn working_directory(pid: u32) -> io::Result<PathBuf> {

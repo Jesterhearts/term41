@@ -30,16 +30,7 @@ pub(crate) fn shell_command(
     let mut launch = Command::new(mode, environment, cwd.or(inherited_cwd.as_deref()));
     let hooks = if use_hooks {
         let shell = launch.default_shell_path()?;
-        crate::install_hooks(
-            &shell,
-            hooks41::HookEnvironment {
-                zdotdir: launch.get_env("ZDOTDIR"),
-                bash_env: launch.get_env("ENV"),
-                posixly_correct: launch.get_env("POSIXLY_CORRECT"),
-                shellopts: launch.get_env("SHELLOPTS"),
-                bashopts: launch.get_env("BASHOPTS"),
-            },
-        )
+        crate::install_hooks_from_env(&shell, &launch)
     } else {
         None
     };

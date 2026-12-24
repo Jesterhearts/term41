@@ -14,12 +14,31 @@ infer.workspace       = true
 log                   = { workspace = true, optional = true }
 oxideav-core          = { version = "0.1.43", optional = true }
 oxideav-image         = { version = "0.0.7", optional = true }
-oxideav-meta          = { version = "0.0.4", default-features = false, features = ["av1", "avi", "ffv1", "gif", "h264", "h265", "mjpeg", "mkv", "mov", "mp4", "mpeg4video", "prores", "vp8", "vp9"], optional = true }
+oxideav-meta          = { version = "0.0.4", default-features = false, features = [
+  "av1",
+  "avi",
+  "ffv1",
+  "gif",
+  "h264",
+  "h265",
+  "mjpeg",
+  "mkv",
+  "mov",
+  "mp4",
+  "mpeg4video",
+  "prores",
+  "vp8",
+  "vp9"
+], optional = true }
 oxideav-mov           = { version = "0.0.7", optional = true }
 oxideav-mp4           = { version = "0.0.11", optional = true }
 palette.workspace     = true
 parking_lot.workspace = true
-utils41               = { workspace = true, features = ["png", "web-time"] }
+utils41               = { workspace = true, features = [
+  "base64",
+  "png",
+  "web-time"
+] }
 vtepp.workspace       = true
 zune-jpeg             = "0.5.15"
 
@@ -34,8 +53,21 @@ rustix = { workspace = true, features = ["fs", "process", "shm"], optional = tru
 
 [features]
 default    = ["file-media", "oxideav"]
-file-media = ["dep:arrayvec", "dep:atomic_refcell", "dep:log", "dep:media-io41", "dep:rustix"]
-oxideav    = ["dep:log", "dep:oxideav-core", "dep:oxideav-image", "dep:oxideav-meta", "dep:oxideav-mov", "dep:oxideav-mp4"]
+file-media = [
+  "dep:arrayvec",
+  "dep:atomic_refcell",
+  "dep:log",
+  "dep:media-io41",
+  "dep:rustix"
+]
+oxideav    = [
+  "dep:log",
+  "dep:oxideav-core",
+  "dep:oxideav-image",
+  "dep:oxideav-meta",
+  "dep:oxideav-mov",
+  "dep:oxideav-mp4"
+]
 
 [lints]
 workspace = true

@@ -236,13 +236,7 @@ fn staging_entries(path: &Path) -> io::Result<Option<ReadDir>> {
         Err(error) => return Err(error),
     };
     #[cfg(windows)]
-    let is_reparse_point = {
-        use std::os::windows::fs::MetadataExt;
-
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    };
+    let is_reparse_point = utils41::is_reparse_point(&metadata);
     #[cfg(not(windows))]
     let is_reparse_point = false;
     if !metadata.is_dir() || is_reparse_point {

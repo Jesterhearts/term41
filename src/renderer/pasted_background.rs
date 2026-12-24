@@ -134,25 +134,6 @@ impl ResolvedBackground {
     }
 }
 
-/// Encode an RGBA byte buffer to PNG. Always RGBA8, since the
-/// clipboard hands us pixels in that layout and the renderer reads them
-/// back the same way, so there's no need for a more flexible encoder.
-fn encode_png_rgba(
-    output: impl std::io::Write,
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-) -> std::io::Result<()> {
-    let mut encoder = png::Encoder::new(output, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().map_err(std::io::Error::other)?;
-    writer
-        .write_image_data(rgba)
-        .map_err(std::io::Error::other)?;
-    Ok(())
-}
-
 pub(super) struct WallpaperPaste {
     generation: u64,
     staging: Arc<StagedWallpaper>,
@@ -281,7 +262,13 @@ fn read_wallpaper_paste(
         .read_image()
         .map_err(std::io::Error::other)?;
     let mut bytes = Vec::new();
-    encode_png_rgba(&mut bytes, image.width, image.height, &image.rgba)?;
+    utils41::encode_png_rgba(
+        &mut bytes,
+        image.width,
+        image.height,
+        &image.rgba,
+        png::Compression::default(),
+    )?;
     drop(image);
     prepare_wallpaper_bytes(generation, &destination, bytes, canceled)?
         .ok_or_else(|| std::io::Error::other("could not decode the pasted wallpaper"))
@@ -350,7 +337,7 @@ fn rejected_wallpaper_can_fall_back_and_reuse_the_prepared_decoder() {
     let canceled = AtomicBool::new(false);
     let mut bytes = Vec::new();
     let rgba = [1, 2, 3, 255];
-    encode_png_rgba(&mut bytes, 1, 1, &rgba).unwrap();
+    utils41::encode_png_rgba(&mut bytes, 1, 1, &rgba, png::Compression::default()).unwrap();
     let truncated = bytes[..8].to_vec();
     assert!(infer::get(&truncated).is_some());
     assert!(

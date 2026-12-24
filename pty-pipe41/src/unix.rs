@@ -417,17 +417,7 @@ pub(super) fn shell_command(
             })
             .unwrap_or_else(account_shell);
         let hooks = if shell_hooks {
-            let get = |key| env.get(OsStr::new(key)).map(OsString::as_os_str);
-            crate::install_hooks(
-                shell.as_os_str(),
-                hooks41::HookEnvironment {
-                    zdotdir: get("ZDOTDIR"),
-                    bash_env: get("ENV"),
-                    posixly_correct: get("POSIXLY_CORRECT"),
-                    shellopts: get("SHELLOPTS"),
-                    bashopts: get("BASHOPTS"),
-                },
-            )
+            crate::install_hooks_from_env(shell.as_os_str(), &env)
         } else {
             None
         };

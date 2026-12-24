@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
 use std::io;
-use std::panic;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::LazyLock;
@@ -10,6 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use tokio::runtime::Runtime;
+use tokio::sync::oneshot;
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -48,6 +48,20 @@ pub fn spawn_blocking_owned<T: Send + 'static>(
         Err(error) => return Err((error, input)),
     };
     BLOCKING.submit(runtime, input, job)
+}
+
+/// Submit a job to the shared blocking pool and receive its result
+/// asynchronously. A panicking job closes the channel. Dropping the receiver
+/// leaves the job running.
+pub fn spawn_blocking_join<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static
+) -> io::Result<oneshot::Receiver<T>> {
+    let (send, receive) = oneshot::channel();
+    spawn_blocking_owned(job, move |job| {
+        let _ = send.send(job());
+    })
+    .map_err(|(error, _)| error)?;
+    Ok(receive)
 }
 
 impl Pool {
@@ -120,12 +134,7 @@ impl Pool {
         while let Some(job) = self.next_job() {
             // The scheduling path does not unwind on a thread creation error.
             // Isolate job panics so this worker can keep draining the queue.
-            if let Err(payload) = panic::catch_unwind(panic::AssertUnwindSafe(job))
-                && let Err(payload) = panic::catch_unwind(panic::AssertUnwindSafe(|| drop(payload)))
-            {
-                // Even a panic payload can have a panicking destructor.
-                std::mem::forget(payload);
-            }
+            utils41::run_isolated(job);
         }
     }
 

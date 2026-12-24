@@ -1785,7 +1785,7 @@ mod tests {
         host.handle_window_event(WindowEvent::Focused(true), false);
         let endpoint = &host.input.endpoints[&tab];
         let retry_at = endpoint.pending_focus_report.unwrap().retry_at;
-        endpoint.writer.input_shutdown()();
+        endpoint.writer.shutdown();
 
         assert_eq!(retry_focus_reports(&mut host, retry_at), None);
         assert!(host.input.endpoints[&tab].pending_focus_report.is_none());
@@ -4073,7 +4073,7 @@ mod tests {
             let (mut host, _) = headless_host();
             let tab = TabId(1);
             let (endpoint, _pty, mut reader) = ready_echo_pty(tab, dec_modifier_test_terminal());
-            let shutdown = endpoint.writer.input_shutdown();
+            let shutdown = endpoint.writer.input_shutdown_handle();
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
             handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
@@ -4082,7 +4082,7 @@ mod tests {
                 read_pty_until(&mut reader, press, Duration::from_secs(5)),
                 press
             );
-            shutdown();
+            shutdown.stop();
 
             if cleanup {
                 release_tab_keys(&mut host, tab);

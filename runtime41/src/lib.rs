@@ -9,10 +9,14 @@ use tokio::runtime::Builder;
 use tokio::runtime::Runtime;
 
 mod blocking;
+mod render_wake;
 mod slots;
 
 pub use blocking::spawn_blocking;
+pub use blocking::spawn_blocking_join;
 pub use blocking::spawn_blocking_owned;
+pub use render_wake::Redraw;
+pub use render_wake::RenderWake;
 pub use slots::BoundedSlots;
 pub use slots::SlotPermit;
 

@@ -2,8 +2,6 @@
 //! forever.
 
 use std::cell::Cell;
-use std::panic::AssertUnwindSafe;
-use std::panic::catch_unwind;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -951,12 +949,8 @@ fn complete_callback<T>(
     callback: impl FnOnce(T),
     result: T,
 ) {
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| callback(result))) {
+    if !utils41::run_isolated(|| callback(result)) {
         log::warn!("clipboard completion callback panicked");
-        // A custom panic payload may itself panic when dropped.
-        if let Err(drop_panic) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
-            std::mem::forget(drop_panic);
-        }
     }
 }
 

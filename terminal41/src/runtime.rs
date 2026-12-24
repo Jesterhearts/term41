@@ -1230,7 +1230,7 @@ mod tests {
         let mut terminal = TestTerm::new_80x24().inner;
         let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
         let (done, end) = mpsc::channel();
-        let disable_input = writer.input_shutdown();
+        let disable_input = writer.input_shutdown_handle();
         worker
             .spawn(crate::TerminalTaskSpec {
                 name: "terminal-failure-test".into(),
@@ -1242,7 +1242,7 @@ mod tests {
                 deliver_effects: Box::new(|_| {}),
                 output_drained: Box::new(move |end| {
                     if end == crate::TerminalOutputEnd::WorkerFailed {
-                        disable_input();
+                        disable_input.stop();
                     }
                     done.send(end).unwrap();
                 }),

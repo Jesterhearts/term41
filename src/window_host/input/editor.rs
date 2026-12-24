@@ -438,7 +438,7 @@ mod tests {
             Ok(crate::window_host::paste::EditorPasteOutcome::Applied)
         );
         assert_eq!(read_pty_until(&mut reader, b"draft", timeout), b"draft");
-        host.input.endpoints[&tab].writer.input_shutdown()();
+        host.input.endpoints[&tab].writer.shutdown();
         assert_eq!(
             handle_command_editor_input(
                 &mut host,

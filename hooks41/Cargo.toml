@@ -6,9 +6,17 @@ edition = "2024"
 [dependencies]
 getrandom.workspace = true
 log.workspace       = true
-sysinfo             = { version = "0.40.5", default-features = false, features = ["system"] }
 thiserror.workspace = true
 utils41.workspace   = true
+
+[target."cfg(unix)".dependencies]
+rustix = { workspace = true, features = ["process"] }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_System_Threading"
+] }
 
 [lints]
 workspace = true

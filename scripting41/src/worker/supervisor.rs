@@ -8,7 +8,6 @@ use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::mpsc;
 use std::time::Duration;
 
 use tokio::process::ChildStdin;
@@ -35,61 +34,48 @@ const WORKER_DEADLINE: Duration = Duration::from_secs(3);
 const IDLE_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 type TimedReply = io::Result<(AsyncInstant, Option<ScriptOutput>)>;
 
-pub(crate) trait Updates {
-    async fn recv(&mut self) -> Option<WorkerInput>;
-    fn try_recv(&mut self) -> Result<WorkerInput, pipe::error::TryRecvError>;
+pub(crate) enum UpdateReceiver {
+    Snapshots {
+        receiver: pipe::Receiver<ScriptInput>,
+        next_generation: u64,
+    },
+    Tagged(pipe::Receiver<WorkerInput>),
 }
 
-impl Updates for pipe::Receiver<WorkerInput> {
+impl UpdateReceiver {
     async fn recv(&mut self) -> Option<WorkerInput> {
-        pipe::Receiver::recv(self).await
-    }
-
-    fn try_recv(&mut self) -> Result<WorkerInput, pipe::error::TryRecvError> {
-        pipe::Receiver::try_recv(self)
-    }
-}
-
-struct BlockingUpdates<'a> {
-    receiver: &'a mpsc::Receiver<ScriptInput>,
-    generation: u64,
-}
-
-impl BlockingUpdates<'_> {
-    fn stamp(
-        &mut self,
-        input: ScriptInput,
-    ) -> WorkerInput {
-        let generation = self.generation;
-        self.generation = generation.wrapping_add(1);
-        WorkerInput { generation, input }
-    }
-}
-
-impl Updates for BlockingUpdates<'_> {
-    async fn recv(&mut self) -> Option<WorkerInput> {
-        loop {
-            match self.receiver.try_recv() {
-                Ok(input) => return Some(self.stamp(input)),
-                Err(mpsc::TryRecvError::Disconnected) => return None,
-                Err(mpsc::TryRecvError::Empty) => {
-                    // The public blocking API borrows a std receiver, which
-                    // cannot wake an async task or move to a bridge thread.
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }
+        match self {
+            Self::Snapshots {
+                receiver,
+                next_generation,
+            } => receiver
+                .recv()
+                .await
+                .map(|input| stamp(input, next_generation)),
+            Self::Tagged(receiver) => receiver.recv().await,
         }
     }
 
     fn try_recv(&mut self) -> Result<WorkerInput, pipe::error::TryRecvError> {
-        self.receiver
-            .try_recv()
-            .map(|input| self.stamp(input))
-            .map_err(|error| match error {
-                mpsc::TryRecvError::Empty => pipe::error::TryRecvError::Empty,
-                mpsc::TryRecvError::Disconnected => pipe::error::TryRecvError::Disconnected,
-            })
+        match self {
+            Self::Snapshots {
+                receiver,
+                next_generation,
+            } => receiver
+                .try_recv()
+                .map(|input| stamp(input, next_generation)),
+            Self::Tagged(receiver) => receiver.try_recv(),
+        }
     }
+}
+
+fn stamp(
+    input: ScriptInput,
+    next_generation: &mut u64,
+) -> WorkerInput {
+    let generation = *next_generation;
+    *next_generation = generation.wrapping_add(1);
+    WorkerInput { generation, input }
 }
 
 /// Run one worker until its input closes or supervision fails.
@@ -99,7 +85,7 @@ pub fn supervise(
     script_path: &Path,
     source: String,
     permissions: ScriptPermissions,
-    updates: &mpsc::Receiver<ScriptInput>,
+    updates: pipe::Receiver<ScriptInput>,
     report: &impl Fn(ScriptOutput),
     input_consumed: &impl Fn(),
 ) -> io::Result<()> {
@@ -108,9 +94,9 @@ pub fn supervise(
         script_path,
         source,
         permissions,
-        BlockingUpdates {
+        UpdateReceiver::Snapshots {
             receiver: updates,
-            generation: 0,
+            next_generation: 0,
         },
         report,
         input_consumed,
@@ -122,7 +108,7 @@ pub(crate) async fn supervise_async(
     script_path: &Path,
     source: String,
     permissions: ScriptPermissions,
-    updates: impl Updates,
+    updates: UpdateReceiver,
     report: &impl Fn(ScriptOutput),
     input_consumed: &impl Fn(),
 ) -> io::Result<()> {
@@ -189,7 +175,7 @@ fn start_worker(
 async fn supervise_pipes(
     child: &mut ScriptChild,
     source: String,
-    updates: impl Updates,
+    updates: UpdateReceiver,
     report: &impl Fn(ScriptOutput),
     input_consumed: &impl Fn(),
 ) -> io::Result<()> {
@@ -265,7 +251,7 @@ async fn read_outputs(
 }
 
 async fn supervise_channels(
-    mut updates: impl Updates,
+    mut updates: UpdateReceiver,
     input_tx: &pipe::Sender<Arc<InputFrame>>,
     output_rx: &mut pipe::Receiver<TimedReply>,
     report: &impl Fn(ScriptOutput),
@@ -358,7 +344,7 @@ async fn supervise_channels(
 }
 
 fn drain_updates(
-    updates: &mut impl Updates,
+    updates: &mut UpdateReceiver,
     next: &mut Option<WorkerInput>,
     mut received: bool,
     input_consumed: &impl Fn(),
@@ -430,7 +416,7 @@ async fn lua_execution_budget_starts_with_the_first_forwarded_snapshot() {
     let consumed = std::cell::Cell::new(false);
     let input_consumed = || consumed.set(true);
     let supervisor = supervise_channels(
-        updates,
+        UpdateReceiver::Tagged(updates),
         &input_tx,
         &mut replies,
         &|_| panic!("unexpected script output"),
@@ -473,7 +459,13 @@ async fn periodic_lua_calls_get_a_full_budget_after_idle() {
     send_update.try_send(initial.clone()).unwrap();
     let report_count = std::cell::Cell::new(0);
     let report = |_| report_count.set(report_count.get() + 1);
-    let supervisor = supervise_channels(updates, &input_tx, &mut replies, &report, &|| {});
+    let supervisor = supervise_channels(
+        UpdateReceiver::Tagged(updates),
+        &input_tx,
+        &mut replies,
+        &report,
+        &|| {},
+    );
     let worker = async {
         let reply = || {
             send_reply
@@ -521,7 +513,13 @@ async fn an_oversized_snapshot_does_not_stop_the_worker_or_replay_stale_input() 
     let (send_reply, mut replies) = pipe::channel(1);
     let reported = RefCell::new(Vec::new());
     let report = |output| reported.borrow_mut().push(output);
-    let supervisor = supervise_channels(updates, &input_tx, &mut replies, &report, &|| {});
+    let supervisor = supervise_channels(
+        UpdateReceiver::Tagged(updates),
+        &input_tx,
+        &mut replies,
+        &report,
+        &|| {},
+    );
 
     let worker = async {
         let initial = WorkerInput::default();
@@ -589,7 +587,7 @@ async fn a_late_supervisor_distinguishes_on_time_output_from_a_missed_deadline()
         send_update.try_send(WorkerInput::default()).unwrap();
         let deadline = AsyncInstant::now() + WORKER_DEADLINE;
         let supervisor = supervise_channels(
-            updates,
+            UpdateReceiver::Tagged(updates),
             &input_tx,
             &mut replies,
             &|_| panic!("unexpected script output"),
@@ -631,7 +629,7 @@ fn a_closed_worker_input_channel_fails_supervision() {
             tokio::time::timeout(
                 Duration::from_secs(1),
                 supervise_channels(
-                    updates,
+                    UpdateReceiver::Tagged(updates),
                     &input_tx,
                     &mut replies,
                     &|_| panic!("unexpected script output"),
@@ -666,13 +664,13 @@ mod pipe_tests {
     #[test]
     fn supervision_rejects_oversized_source_before_starting_the_worker() {
         let directory = tempfile::tempdir().unwrap();
-        let (_send, updates) = mpsc::channel();
+        let (_send, updates) = pipe::channel(1);
         let error = supervise(
             &directory.path().join("missing-worker"),
             Path::new("test.lua"),
             " ".repeat(crate::MAX_SCRIPT_SOURCE_BYTES + 1),
             ScriptPermissions::default(),
-            &updates,
+            updates,
             &|_| panic!("unexpected script output"),
             &|| {},
         )
@@ -708,13 +706,13 @@ mod pipe_tests {
                 directory.path(),
                 &format!("{command}\nexec 1>&-\ncat >/dev/null"),
             );
-            let (_send, updates) = mpsc::channel();
+            let (_send, updates) = pipe::channel(1);
             let error = supervise(
                 &executable,
                 Path::new("test.lua"),
                 String::new(),
                 ScriptPermissions::default(),
-                &updates,
+                updates,
                 &|_| panic!("unexpected script output"),
                 &|| {},
             )
@@ -728,13 +726,13 @@ mod pipe_tests {
     fn supervision_reports_a_failed_write_while_worker_stdout_is_open() {
         let directory = tempfile::tempdir().unwrap();
         let executable = test_worker(directory.path(), "exec 0<&-\nsleep 1");
-        let (_send, updates) = mpsc::channel();
+        let (_send, updates) = pipe::channel(1);
         let error = supervise(
             &executable,
             Path::new("test.lua"),
             " ".repeat(crate::MAX_SCRIPT_SOURCE_BYTES),
             ScriptPermissions::default(),
-            &updates,
+            updates,
             &|_| panic!("unexpected script output"),
             &|| {},
         )
@@ -750,14 +748,14 @@ mod pipe_tests {
     fn supervision_enforces_the_deadline_while_a_write_is_blocked() {
         let directory = tempfile::tempdir().unwrap();
         let executable = test_worker(directory.path(), "sleep 10");
-        let (send, updates) = mpsc::channel();
-        send.send(ScriptInput::default()).unwrap();
+        let (send, updates) = pipe::channel(1);
+        send.try_send(ScriptInput::default()).unwrap();
         let error = supervise(
             &executable,
             Path::new("test.lua"),
             " ".repeat(crate::MAX_SCRIPT_SOURCE_BYTES),
             ScriptPermissions::default(),
-            &updates,
+            updates,
             &|_| panic!("unexpected script output"),
             &|| {},
         )
@@ -773,15 +771,15 @@ mod pipe_tests {
             "dd bs=4 count=1 >/dev/null 2>&1\nread -r update\nprintf \
              '{\"tab_id\":1,\"generation\":0,\"title\":\"last\"}\\nnull\\n'",
         );
-        let (send, updates) = mpsc::channel();
-        send.send(ScriptInput::default()).unwrap();
+        let (send, updates) = pipe::channel(1);
+        send.try_send(ScriptInput::default()).unwrap();
         let titles = RefCell::new(Vec::new());
         supervise(
             &executable,
             Path::new("test.lua"),
             String::new(),
             ScriptPermissions::default(),
-            &updates,
+            updates,
             &|output| titles.borrow_mut().push(output.title.unwrap()),
             &|| {},
         )

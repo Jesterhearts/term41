@@ -1,7 +1,10 @@
 #![deny(unsafe_code)]
 
-//! Shared helpers for executable lookup, file access, interpolation, PNG
-//! decoding, and timing.
+//! Shared helpers for environment lookup, file access, bounded buffers, images,
+//! and timing.
+
+mod environment;
+mod file_stamp;
 
 #[cfg(feature = "regular-file")]
 pub mod lua_scripts;
@@ -12,6 +15,12 @@ pub mod regular_file;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
+pub use environment::lookup_env;
+#[cfg(any(unix, windows))]
+pub use file_stamp::FileIdentity;
+pub use file_stamp::FileStamp;
+#[cfg(windows)]
+pub use file_stamp::is_reparse_point;
 #[cfg(feature = "palette")]
 use palette::Srgb;
 pub use paths::ShellKind;
@@ -36,6 +45,79 @@ pub struct ScriptPermissions {
 /// meaning.
 pub fn executable_search_dirs(path: &OsStr) -> impl Iterator<Item = PathBuf> + '_ {
     std::env::split_paths(path).filter(|dir| !cfg!(windows) || !dir.as_os_str().is_empty())
+}
+
+/// Append bytes with geometric growth capped at `max` and `isize::MAX`.
+/// Return false and leave the buffer unchanged if the append exceeds either
+/// limit or allocation fails.
+pub fn append_bounded(
+    buf: &mut Vec<u8>,
+    chunk: &[u8],
+    max: usize,
+) -> bool {
+    let max = max.min(isize::MAX as usize);
+    let Some(required) = buf.len().checked_add(chunk.len()).filter(|&len| len <= max) else {
+        return false;
+    };
+    if required > buf.capacity() {
+        let target = buf.capacity().saturating_mul(2).max(required).min(max);
+        if buf.try_reserve_exact(target - buf.len()).is_err() {
+            return false;
+        }
+    }
+    buf.extend_from_slice(chunk);
+    true
+}
+
+/// Decode standard padded base64, allowing embedded ASCII whitespace.
+#[cfg(feature = "base64")]
+pub fn decode_base64_ignoring_whitespace(data: &[u8]) -> Option<Vec<u8>> {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+
+    if !data.iter().any(u8::is_ascii_whitespace) {
+        return STANDARD.decode(data).ok();
+    }
+    let filtered: Vec<u8> = data
+        .iter()
+        .copied()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    STANDARD.decode(&filtered).ok()
+}
+
+/// Run one job and return whether it completed without unwinding.
+pub fn run_isolated(f: impl FnOnce()) -> bool {
+    use std::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
+
+    let Err(payload) = catch_unwind(AssertUnwindSafe(f)) else {
+        return true;
+    };
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+        // Dropping this payload could unwind again.
+        std::mem::forget(payload);
+    }
+    false
+}
+
+/// Write straight RGBA8 pixels as a complete PNG.
+#[cfg(feature = "png")]
+pub fn encode_png_rgba(
+    writer: impl std::io::Write,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    compression: png::Compression,
+) -> std::io::Result<()> {
+    let mut encoder = png::Encoder::new(writer, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(compression);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(rgba)?;
+    writer.finish()?;
+    Ok(())
 }
 
 /// Decode the first PNG frame as straight RGBA8. Bound the full canvas
@@ -138,3 +220,36 @@ pub fn blend_colors(
 /// Monotonic frame and protocol clock, also available in browsers.
 #[cfg(feature = "web-time")]
 pub use web_time::Instant;
+
+#[test]
+fn bounded_append_caps_growth_and_preserves_the_prefix_on_rejection() {
+    let mut bytes = Vec::with_capacity(8);
+    assert!(append_bounded(&mut bytes, b"12345678", 10));
+    assert!(append_bounded(&mut bytes, b"90", 10));
+    assert_eq!(bytes.capacity(), 10);
+    assert!(!append_bounded(&mut bytes, b"!", 10));
+    assert!(!append_bounded(&mut bytes, b"", 9));
+    assert_eq!(bytes, b"1234567890");
+}
+
+#[test]
+fn isolated_job_contains_a_panicking_payload_destructor() {
+    struct PanicsOnDrop;
+
+    impl Drop for PanicsOnDrop {
+        fn drop(&mut self) {
+            std::panic::panic_any(PanicsAgain);
+        }
+    }
+
+    struct PanicsAgain;
+
+    impl Drop for PanicsAgain {
+        fn drop(&mut self) {
+            panic!("dropping the second panic payload");
+        }
+    }
+
+    assert!(!run_isolated(|| std::panic::panic_any(PanicsOnDrop)));
+    assert!(run_isolated(|| {}));
+}
