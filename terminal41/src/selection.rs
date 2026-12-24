@@ -1030,7 +1030,7 @@ mod integration_tests {
             0,
         );
         copy_selection(
-            &mut term.inner.clipboard,
+            &term.inner.clipboard,
             term.inner.selection.as_ref(),
             &term.inner.active,
             ClipboardKind::Clipboard,

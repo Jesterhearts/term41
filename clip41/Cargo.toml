@@ -4,10 +4,10 @@ version = "0.3.1"
 edition = "2024"
 
 [dependencies]
-arboard           = { version = "3.7.0", default-features = false, features = ["image-data"], optional = true }
-log.workspace     = true
-png               = { workspace = true, optional = true }
-utils41.workspace = true
+arboard       = { version = "3.7.0", default-features = false, features = ["image-data"], optional = true }
+log.workspace = true
+png           = { workspace = true, optional = true }
+utils41       = { path = "../utils41", default-features = false, features = ["web-time"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 clipboard-rs = { version = "0.3.6", default-features = false, optional = true }

@@ -256,7 +256,7 @@ pub(crate) fn request_local_paste(
         );
         return;
     }
-    let mut terminal = endpoint.terminal.lock();
+    let terminal = endpoint.terminal.lock();
     let destination = if destination == LocalPasteDestination::Editor
         && endpoint.hooked_shell == Some(hooks41::Shell::Fish)
         && terminal.modes.bracketed_paste

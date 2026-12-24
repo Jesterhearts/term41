@@ -120,7 +120,7 @@ pub(super) fn append_selected_text(
 
 /// Copy selected text into the requested clipboard selection.
 pub fn copy_selection(
-    clipboard: &mut Clipboard,
+    clipboard: &Clipboard,
     selection: Option<&Selection>,
     screen: &Screen,
     kind: ClipboardKind,

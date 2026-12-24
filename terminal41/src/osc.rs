@@ -442,7 +442,7 @@ fn apply_parsed_osc(
         ),
         Clipboard(action) => clipboard::apply(
             action,
-            &mut terminal.clipboard,
+            &terminal.clipboard,
             &mut terminal.pending_clipboard_read,
             c1_mode,
             effects,

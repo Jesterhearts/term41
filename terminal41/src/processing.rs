@@ -37,7 +37,7 @@ pub(crate) fn drain_host_reports(
         .pending_clipboard_read
         .defer_host_replies(effects, reply_start);
     crate::io::clipboard::drain_clipboard_read(
-        &mut terminal.clipboard,
+        &terminal.clipboard,
         &mut terminal.pending_clipboard_read,
         &terminal.protocol.feature_permissions.clipboard,
         effects,

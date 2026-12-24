@@ -1,6 +1,10 @@
 //! MIME transfers use the same deadline and process isolation as text.
 
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::subprocess::RawClipboardRead;
+#[cfg(target_os = "linux")]
+use crate::subprocess::bounded_clipboard_output;
 
 const PNG: &str = "image/png";
 const HTML: &str = "text/html";
@@ -92,8 +96,8 @@ fn native_names(kind: ClipboardKind) -> Formats {
         } else {
             "clipboard"
         };
-        if let crate::RawClipboardRead::Bytes(bytes) =
-            crate::bounded_clipboard_output(Command::new("xclip").args([
+        if let RawClipboardRead::Bytes(bytes) =
+            bounded_clipboard_output(Command::new("xclip").args([
                 "-selection",
                 selection,
                 "-t",
@@ -109,22 +113,26 @@ fn native_names(kind: ClipboardKind) -> Formats {
     mime::list(std::iter::once(mime::TEXT.into()))
 }
 
-#[cfg(target_os = "linux")]
-fn x11_names<'a>(targets: impl Iterator<Item = &'a str>) -> Formats {
-    let mut names = Vec::new();
-    for target in targets {
-        let name = match target {
-            "UTF8_STRING" | "STRING" | "TEXT" | mime::TEXT | mime::UTF8 => mime::TEXT,
-            _ if transferable(target) => target,
-            _ => continue,
-        };
-        if !names.contains(&name) {
-            names.push(name);
-            if names.len() == mime::MAX_TYPES {
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn collect_mime_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut available = Vec::new();
+    for name in names.filter(|name| transferable(name)) {
+        if !available.contains(&name) {
+            available.push(name);
+            if available.len() == mime::MAX_TYPES {
                 break;
             }
         }
     }
+    available
+}
+
+#[cfg(target_os = "linux")]
+fn x11_names<'a>(targets: impl Iterator<Item = &'a str>) -> Formats {
+    let names = collect_mime_names(targets.map(|target| match target {
+        "UTF8_STRING" | "STRING" | "TEXT" | mime::TEXT | mime::UTF8 => mime::TEXT,
+        _ => target,
+    }));
     mime::list(names.into_iter().map(String::from))
 }
 
@@ -164,17 +172,20 @@ fn decode_png(bytes: &[u8]) -> Result<arboard::ImageData<'static>, Error> {
     })
 }
 
-fn native_get(
+pub(crate) fn native_get(
     cb: &mut ArboardClipboard,
     kind: ClipboardKind,
-) -> arboard::Get<'_> {
-    #[cfg(target_os = "linux")]
+) -> Result<arboard::Get<'_>, Error> {
     if kind == ClipboardKind::Primary {
-        use arboard::GetExtLinux;
-        return cb.get().clipboard(arboard::LinuxClipboardKind::Primary);
+        #[cfg(target_os = "linux")]
+        {
+            use arboard::GetExtLinux;
+            return Ok(cb.get().clipboard(arboard::LinuxClipboardKind::Primary));
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err(Error::ClipboardNotSupported);
     }
-    let _ = kind;
-    cb.get()
+    Ok(cb.get())
 }
 
 pub(crate) fn native_image(
@@ -190,10 +201,10 @@ pub(crate) fn native_image(
         pasteboard::image()
     }
     #[cfg(not(target_os = "macos"))]
-    native_get(cb, kind).image()
+    native_get(cb, kind)?.image()
 }
 
-fn native_set(
+pub(crate) fn native_set(
     cb: &mut ArboardClipboard,
     kind: ClipboardKind,
 ) -> Result<arboard::Set<'_>, Error> {
@@ -261,7 +272,7 @@ impl ProcessClipboard {
             }
         }
         let response = self.exchange_before(request, deadline)?;
-        decode(&response[1..])
+        decode(&response.payload)
     }
 }
 
@@ -354,9 +365,13 @@ pub(crate) fn native_formats(
             };
             for name in names {
                 let result = if mime::is_text(&name) {
-                    get_real(cb, kind).map(String::into_bytes)
+                    native_get(cb, kind)
+                        .and_then(arboard::Get::text)
+                        .map(String::into_bytes)
                 } else if name == HTML {
-                    native_get(cb, kind).html().map(String::into_bytes)
+                    native_get(cb, kind)
+                        .and_then(arboard::Get::html)
+                        .map(String::into_bytes)
                 } else if name == PNG {
                     native_image(cb, kind).and_then(|image| encode_png(image, remaining))
                 } else if transferable(&name) {
@@ -375,8 +390,8 @@ pub(crate) fn native_formats(
                         continue;
                     }
                     #[cfg(target_os = "linux")]
-                    if let crate::RawClipboardRead::Bytes(bytes) =
-                        crate::bounded_clipboard_output(Command::new("xclip").args([
+                    if let RawClipboardRead::Bytes(bytes) =
+                        bounded_clipboard_output(Command::new("xclip").args([
                             "-selection",
                             "primary",
                             "-t",
@@ -413,7 +428,7 @@ pub(crate) fn native_formats(
         }
         Operation::Write(parts) => {
             match native_write(&parts)? {
-                NativeWrite::Text(text) => set_real(cb, kind, text)?,
+                NativeWrite::Text(text) => native_set(cb, kind)?.text(text)?,
                 NativeWrite::Html(html, text) => native_set(cb, kind)?.html(html, text)?,
                 NativeWrite::Image(image) => native_set(cb, kind)?.image(image)?,
             }
@@ -510,7 +525,10 @@ fn mixed_x11_selection_round_trip() {
     ];
     if extended::fits_selection(&large) {
         native_formats(&mut cb, kind, Operation::Write(large.clone())).unwrap();
-        assert_eq!(get_real(&mut cb, kind).unwrap(), "fallback");
+        assert_eq!(
+            native_get(&mut cb, kind).unwrap().text().unwrap(),
+            "fallback"
+        );
         assert_eq!(
             extended::read("application/test").unwrap(),
             large[1].1.as_ref()
@@ -520,7 +538,7 @@ fn mixed_x11_selection_round_trip() {
             native_formats(&mut cb, kind, Operation::Write(large)),
             Err(Error::ClipboardNotSupported)
         ));
-        assert_eq!(get_real(&mut cb, kind).unwrap(), "text");
+        assert_eq!(native_get(&mut cb, kind).unwrap().text().unwrap(), "text");
     }
 }
 
@@ -632,19 +650,10 @@ fn wayland(
 
 #[cfg(all(target_os = "linux", feature = "wayland-data-control"))]
 fn wayland_names(offered: &[String]) -> Formats {
-    let mut names = Vec::new();
-    for name in offered {
-        let name = match name.as_str() {
-            "UTF8_STRING" => mime::TEXT,
-            name => name,
-        };
-        if mime::valid_name(name) && !names.contains(&name) {
-            names.push(name);
-            if names.len() == mime::MAX_TYPES {
-                break;
-            }
-        }
-    }
+    let names = collect_mime_names(offered.iter().map(|name| match name.as_str() {
+        "UTF8_STRING" => mime::TEXT,
+        name => name,
+    }));
     mime::list(names.into_iter().map(String::from))
 }
 

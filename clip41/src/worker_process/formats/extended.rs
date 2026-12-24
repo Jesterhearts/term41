@@ -10,7 +10,9 @@ use super::Formats;
 use super::HTML;
 use super::Operation;
 use super::PNG;
+use super::collect_mime_names;
 use super::mime;
+#[cfg(not(windows))]
 use super::transferable;
 
 // On X11 the selection owner must keep serving requests after set returns.
@@ -46,18 +48,17 @@ fn native_name(name: &str) -> &str {
     }
 }
 
-fn advertised(name: &str) -> Option<&str> {
+fn advertised(name: &str) -> &str {
     match name {
         "UTF8_STRING"
         | "TEXT"
         | "STRING"
         | "public.utf8-plain-text"
         | "CF_UNICODETEXT"
-        | mime::UTF8 => Some(mime::TEXT),
-        "public.html" | "HTML Format" => Some(HTML),
-        "public.png" | "PNG" | "CF_DIB" | "CF_DIBV5" => Some(PNG),
-        _ if transferable(name) => Some(name),
-        _ => None,
+        | mime::UTF8 => mime::TEXT,
+        "public.html" | "HTML Format" => HTML,
+        "public.png" | "PNG" | "CF_DIB" | "CF_DIBV5" => PNG,
+        _ => name,
     }
 }
 
@@ -118,15 +119,7 @@ pub(super) fn transfer(op: &Operation) -> Option<Result<Formats, Error>> {
         }
         Operation::List => {
             let names = offered();
-            let mut available = Vec::new();
-            for name in names.iter().filter_map(|name| advertised(name)) {
-                if !available.contains(&name) {
-                    available.push(name);
-                }
-                if available.len() == mime::MAX_TYPES {
-                    break;
-                }
-            }
+            let available = collect_mime_names(names.iter().map(|name| advertised(name)));
             (!available.is_empty()).then(|| Ok(mime::list(available.into_iter().map(String::from))))
         }
         #[cfg(windows)]
@@ -162,5 +155,5 @@ fn mixed_write_preserves_binary_and_rejects_selection_commands() {
     );
     parts[1].0 = "DELETE".into();
     assert!(representations(&parts).is_err());
-    assert!(advertised("DELETE").is_none());
+    assert!(!transferable(advertised("DELETE")));
 }

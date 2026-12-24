@@ -81,7 +81,7 @@ pub(super) fn parse_write(
 
 pub(super) fn apply(
     action: ClipboardAction,
-    clipboard: &mut Clipboard,
+    clipboard: &Clipboard,
     pending_read: &mut ClipboardReads,
     c1_mode: C1Mode,
     effects: &mut crate::TerminalEffects,

@@ -1634,7 +1634,7 @@ fn execute_popup_action(
                 return;
             };
             let accepted = {
-                let mut terminal = target.terminal.lock();
+                let terminal = target.terminal.lock();
                 let screen = terminal.active();
                 let text = match copy {
                     GutterCopyAction::Command => text.command.clone().map(popup_copy_command_text),

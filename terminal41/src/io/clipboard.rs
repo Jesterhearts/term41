@@ -435,7 +435,7 @@ impl ClipboardReply {
 }
 
 pub(crate) fn begin_clipboard_read(
-    clipboard: &mut Clipboard,
+    clipboard: &Clipboard,
     kind: ClipboardKind,
     selector: Vec<u8>,
     c1_mode: C1Mode,
@@ -458,7 +458,7 @@ pub(crate) fn begin_clipboard_read(
 }
 
 fn start_clipboard_read(
-    clipboard: &mut Clipboard,
+    clipboard: &Clipboard,
     reads: &mut ClipboardReads,
     mut request: QueuedClipboardRead,
     output: &mut crate::TerminalEffects,
@@ -492,7 +492,7 @@ fn start_clipboard_read(
 }
 
 pub(crate) fn begin_clipboard_write(
-    clipboard: &mut Clipboard,
+    clipboard: &Clipboard,
     reads: &mut ClipboardReads,
     kinds: Vec<ClipboardKind>,
     text: String,
@@ -539,7 +539,7 @@ fn retry_queued_write(
 }
 
 fn finish_queued_write(
-    clipboard: &mut Clipboard,
+    clipboard: &Clipboard,
     reads: &mut ClipboardReads,
     request: QueuedClipboardWrite,
     policy: PermissionPolicy,
@@ -605,7 +605,7 @@ pub(crate) fn submit_kitty(
         .waiting
         .push_back(QueuedClipboardRequest::Kitty(Box::new(job)));
     if !busy {
-        drain_clipboard_read(&mut terminal.clipboard, reads, permissions, output);
+        drain_clipboard_read(&terminal.clipboard, reads, permissions, output);
     }
 }
 
@@ -635,7 +635,7 @@ pub(crate) fn submit_paste(
         .waiting
         .push_back(QueuedClipboardRequest::Kitty(Box::new(job)));
     drain_clipboard_read(
-        &mut terminal.clipboard,
+        &terminal.clipboard,
         reads,
         &terminal.protocol.feature_permissions.clipboard,
         output,
@@ -643,7 +643,7 @@ pub(crate) fn submit_paste(
 }
 
 fn advance_kitty(
-    clipboard: &mut Clipboard,
+    clipboard: &Clipboard,
     reads: &mut ClipboardReads,
     mut job: Box<KittyJob>,
     permissions: &ClipboardPermissions,
@@ -738,7 +738,7 @@ fn advance_kitty(
 }
 
 pub(crate) fn drain_clipboard_read(
-    clipboard: &mut Clipboard,
+    clipboard: &Clipboard,
     reads: &mut ClipboardReads,
     permissions: &ClipboardPermissions,
     output: &mut crate::TerminalEffects,
@@ -1179,7 +1179,7 @@ pub fn paste(
 
 /// Queue a write to the ordinary system clipboard.
 pub fn copy_to_clipboard(
-    clipboard: &mut Clipboard,
+    clipboard: &Clipboard,
     text: String,
 ) -> bool {
     clipboard.begin_write(vec![ClipboardKind::Clipboard], text)
@@ -1260,7 +1260,7 @@ mod tests {
 
     #[test]
     fn shared_parser_stages_large_osc52_text_before_encoding() {
-        let mut term = clipboard_test_term(PermissionPolicy::Allow);
+        let term = clipboard_test_term(PermissionPolicy::Allow);
         let text = "snapshot".repeat(INLINE_REPLY_TEXT_BYTES) + "!";
         term.clipboard.set(ClipboardKind::Clipboard, &text);
         let terminal = Mutex::new(term.inner);
@@ -1308,7 +1308,7 @@ mod tests {
 
     #[test]
     fn queued_osc52_reads_reply_to_both_selections_in_order() {
-        let mut clipboard = Clipboard::in_memory();
+        let clipboard = Clipboard::in_memory();
         clipboard.set(ClipboardKind::Clipboard, "first");
         clipboard.set(ClipboardKind::Primary, "next");
         let mut reads = ClipboardReads {
@@ -1321,7 +1321,7 @@ mod tests {
         };
         let mut responses = crate::TerminalEffects::default();
         drain_clipboard_read(
-            &mut clipboard,
+            &clipboard,
             &mut reads,
             &ClipboardPermissions {
                 read: PermissionPolicy::Allow,
@@ -1695,7 +1695,7 @@ printf '\004\000\000\000\000end'
             (PermissionPolicy::Deny, now + Duration::from_secs(60), false),
             (PermissionPolicy::Allow, now, true),
         ] {
-            let mut clipboard = Clipboard::in_memory();
+            let clipboard = Clipboard::in_memory();
             let mut reads = ClipboardReads::default();
             assert!(
                 reads.enqueue(QueuedClipboardRequest::Write(QueuedClipboardWrite {
@@ -1709,7 +1709,7 @@ printf '\004\000\000\000\000end'
             );
             let mut output = crate::TerminalEffects::default();
             drain_clipboard_read(
-                &mut clipboard,
+                &clipboard,
                 &mut reads,
                 &ClipboardPermissions {
                     read: PermissionPolicy::Allow,

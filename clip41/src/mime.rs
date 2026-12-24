@@ -28,7 +28,7 @@ pub enum PasteScope {
 
 #[test]
 fn paste_captures_one_text_alias_and_only_explicitly_requested_binary_data() {
-    let mut clipboard = Clipboard::in_memory();
+    let clipboard = Clipboard::in_memory();
     let kind = ClipboardKind::Clipboard;
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     let parts: Formats = vec![
@@ -165,7 +165,7 @@ pub(super) fn read_selection(
 impl Clipboard {
     /// Capture the available names and the representations allowed by the host.
     pub fn paste_formats(
-        &mut self,
+        &self,
         kind: ClipboardKind,
         scope: PasteScope,
         deadline: Instant,
@@ -180,32 +180,7 @@ impl Clipboard {
                 super::worker::paste_formats(worker, kind, scope, deadline, Box::new(complete))
             }
             Backend::InMemory(selections) => {
-                let mut selections = selections.lock().unwrap();
-                let parts = &selections.formats[kind as usize];
-                let snapshot = if parts.is_empty() {
-                    let text = selections.slot(kind);
-                    PasteFormats {
-                        names: TEXT.as_bytes().into(),
-                        parts: (text.len() <= MAX_BYTES)
-                            .then(|| (TEXT.into(), Arc::from(text.as_bytes())))
-                            .into_iter()
-                            .collect(),
-                    }
-                } else {
-                    PasteFormats {
-                        names: parts
-                            .iter()
-                            .map(|(name, _)| name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            .into_bytes()
-                            .into(),
-                        parts: snapshot_formats(parts.iter(), |part| &part.0, scope)
-                            .cloned()
-                            .collect(),
-                    }
-                };
-                drop(selections);
+                let snapshot = selections.lock().unwrap().paste_formats(kind, scope);
                 complete(Some(snapshot));
                 true
             }
@@ -215,7 +190,7 @@ impl Clipboard {
     /// Submit an ordered MIME operation. A false return means the worker
     /// rejected it and will not call `complete`.
     pub fn submit_formats(
-        &mut self,
+        &self,
         kind: ClipboardKind,
         operation: Operation,
         deadline: Instant,
@@ -230,32 +205,7 @@ impl Clipboard {
                 super::worker::submit_formats(worker, kind, operation, deadline, Box::new(complete))
             }
             Backend::InMemory(selections) => {
-                let mut selections = selections.lock().unwrap();
-                let parts = &selections.formats[kind as usize];
-                let response = match operation {
-                    Operation::Write(parts) => {
-                        let text = parts
-                            .iter()
-                            .find(|(n, _)| is_text(n))
-                            .map(|(_, data)| std::str::from_utf8(data).expect("validated text"))
-                            .unwrap_or_default();
-                        *selections.slot(kind) = Arc::new(text.to_owned());
-                        selections.formats[kind as usize] = parts;
-                        Response::Written(WriteOutcome::LocalOnly)
-                    }
-                    Operation::List if parts.is_empty() => {
-                        Response::Data(list(std::iter::once(TEXT.into())))
-                    }
-                    Operation::List => Response::Data(list(parts.iter().map(|(n, _)| n.clone()))),
-                    Operation::Read(names) => {
-                        let text = match kind {
-                            ClipboardKind::Clipboard => &selections.clipboard,
-                            ClipboardKind::Primary => &selections.primary,
-                        };
-                        read_selection(names, parts, text)
-                    }
-                };
-                drop(selections);
+                let response = selections.lock().unwrap().submit_formats(kind, operation);
                 complete(response);
                 true
             }

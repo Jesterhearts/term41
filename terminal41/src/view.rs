@@ -293,12 +293,7 @@ impl crate::Terminal {
         &mut self,
         kind: clip41::ClipboardKind,
     ) {
-        selection::copy_selection(
-            &mut self.clipboard,
-            self.selection.as_ref(),
-            &self.active,
-            kind,
-        );
+        selection::copy_selection(&self.clipboard, self.selection.as_ref(), &self.active, kind);
     }
 
     pub fn select_command_for_prompt(

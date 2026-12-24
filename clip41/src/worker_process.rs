@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io::Read;
 use std::io::Write;
@@ -13,7 +14,6 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -25,16 +25,22 @@ use arboard::Error;
 
 use crate::ClipboardImage;
 use crate::ClipboardKind;
-use crate::get_real;
 use crate::mime::Formats;
 use crate::mime::Operation;
 use crate::mime::{
     self,
 };
-use crate::set_real;
+use crate::subprocess::ChildScope;
+use crate::subprocess::WorkerChildren;
+use crate::subprocess::close_clipboard_helpers;
+use crate::subprocess::kill_and_reap;
+use crate::subprocess::prepare_platform_worker;
+use crate::subprocess::stop_children;
 mod formats;
 pub(super) use formats::native_formats;
+pub(super) use formats::native_get;
 pub(super) use formats::native_image;
+pub(super) use formats::native_set;
 
 #[cfg(windows)]
 mod windows;
@@ -71,52 +77,13 @@ struct WorkerChild {
     exchanges: mpsc::SyncSender<Exchange>,
 }
 
-pub(super) struct WorkerChildren<T> {
-    children: Mutex<Option<Vec<Weak<T>>>>,
-}
-
-impl<T> WorkerChildren<T> {
-    pub(super) const fn new() -> Self {
-        Self {
-            children: Mutex::new(Some(Vec::new())),
-        }
-    }
-
-    pub(super) fn is_closed(&self) -> bool {
-        self.children.lock().unwrap().is_none()
-    }
-
-    // Spawn can stall before producing a child. The caller must reap a child
-    // if shutdown closed the registry while that spawn was in progress.
-    pub(super) fn register(
-        &self,
-        child: &Arc<T>,
-    ) -> bool {
-        let mut registry = self.children.lock().unwrap();
-        let Some(children) = registry.as_mut() else {
-            return false;
-        };
-        children.retain(|child| child.strong_count() != 0);
-        children.push(Arc::downgrade(child));
-        true
-    }
-
-    pub(super) fn close(&self) -> Vec<Arc<T>> {
-        let children = self.children.lock().unwrap().take().unwrap_or_default();
-        children.iter().filter_map(Weak::upgrade).collect()
-    }
-}
-
-pub(super) fn shutdown_platform_workers(
-    raw_children: Vec<Child>,
-    deadline: Instant,
-) {
-    shutdown_children(&CHILDREN, raw_children, deadline);
+pub(super) fn shutdown_platform_workers(deadline: Instant) {
+    shutdown_children(&CHILDREN, close_clipboard_helpers(), deadline);
 }
 
 fn shutdown_children(
     registry: &WorkerChildren<WorkerChild>,
-    mut raw_children: Vec<Child>,
+    raw_children: Vec<Child>,
     deadline: Instant,
 ) {
     let mut platform_children = Vec::new();
@@ -127,57 +94,14 @@ fn shutdown_children(
         let _ = worker.exchanges.try_send((vec![SHUTDOWN], reply, deadline));
         platform_children.push(child);
     }
-    for child in &mut raw_children {
-        let _ = child.kill();
-    }
-    loop {
-        platform_children.retain_mut(child_still_running);
-        raw_children.retain_mut(child_still_running);
-        if platform_children.is_empty() && raw_children.is_empty() {
-            return;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5).min(remaining));
-    }
-    for child in &mut platform_children {
-        let _ = child.kill();
-    }
-    raw_children.extend(platform_children);
-    reap_children(raw_children);
-}
-
-fn reap_children(mut children: Vec<Child>) {
-    children.retain_mut(child_still_running);
-    if !children.is_empty() {
-        // A child can take longer to exit after a kill, for example if it is
-        // waiting in the kernel. The application can exit while we reap it.
-        let _ = std::thread::Builder::new()
-            .name("clipboard-reaper".into())
-            .spawn(move || {
-                for mut child in children {
-                    let _ = child.wait();
-                }
-            });
-    }
-}
-
-fn child_still_running(child: &mut Child) -> bool {
-    !matches!(child.try_wait(), Ok(Some(_)))
+    stop_children(platform_children, raw_children, deadline);
 }
 
 fn stop_child(child: &WorkerChild) {
     let child = child.child.lock().unwrap().take();
     if let Some(child) = child {
-        kill_and_reap(child);
+        kill_and_reap(child, ChildScope::PlatformWorker);
     }
-}
-
-pub(super) fn kill_and_reap(mut child: Child) {
-    let _ = child.kill();
-    reap_children(vec![child]);
 }
 
 /// Use a subprocess of the application to enforce clipboard deadlines.
@@ -191,7 +115,39 @@ pub(crate) fn worker_executable() -> Option<&'static Path> {
     WORKER.get().map(PathBuf::as_path)
 }
 
-type Exchange = (Vec<u8>, mpsc::SyncSender<io::Result<Vec<u8>>>, Instant);
+type Exchange = (
+    Vec<u8>,
+    mpsc::SyncSender<io::Result<ReplyFrame<Vec<u8>>>>,
+    Instant,
+);
+
+struct ReplyFrame<Payload> {
+    status: u8,
+    dimensions: Option<(u32, u32)>,
+    payload: Payload,
+}
+
+type WorkerReply = ReplyFrame<Cow<'static, [u8]>>;
+
+impl WorkerReply {
+    fn status(status: u8) -> Self {
+        Self {
+            status,
+            dimensions: None,
+            payload: Cow::Borrowed(&[]),
+        }
+    }
+
+    fn with_payload(
+        status: u8,
+        payload: Vec<u8>,
+    ) -> Self {
+        Self {
+            payload: Cow::Owned(payload),
+            ..Self::status(status)
+        }
+    }
+}
 
 pub(crate) struct ProcessClipboard {
     child: Arc<WorkerChild>,
@@ -231,6 +187,7 @@ impl ProcessClipboard {
 
             command.creation_flags(CREATE_NO_WINDOW);
         }
+        prepare_platform_worker(command);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -263,9 +220,8 @@ impl ProcessClipboard {
         kind: ClipboardKind,
         deadline: Instant,
     ) -> Result<String, Error> {
-        let mut bytes = self.exchange_before(vec![READ_TEXT, encode_selection(kind)], deadline)?;
-        bytes.remove(0);
-        String::from_utf8(bytes).map_err(platform_error)
+        let frame = self.exchange_before(vec![READ_TEXT, encode_selection(kind)], deadline)?;
+        String::from_utf8(frame.payload).map_err(platform_error)
     }
 
     pub(crate) fn set(
@@ -288,29 +244,26 @@ impl ProcessClipboard {
         &mut self,
         deadline: Instant,
     ) -> Result<Vec<u8>, Error> {
-        let mut frame = self.exchange_before(vec![READ_ENCODED_IMAGE], deadline)?;
-        frame.remove(0);
-        Ok(frame)
+        self.exchange_before(vec![READ_ENCODED_IMAGE], deadline)
+            .map(|frame| frame.payload)
     }
 
     pub(crate) fn get_image(
         &mut self,
         deadline: Instant,
     ) -> Result<ClipboardImage, Error> {
-        let mut response = io::Cursor::new(self.exchange_before(vec![READ_IMAGE], deadline)?);
-        response.set_position(1); // The exchange already validated the status byte.
-        let width = read_u32(&mut response).map_err(platform_error)?;
-        let height = read_u32(&mut response).map_err(platform_error)?;
-        let mut rgba = response.into_inner();
-        let payload_len = rgba.len() - IMAGE_REPLY_HEADER_BYTES;
+        let frame = self.exchange_before(vec![READ_IMAGE], deadline)?;
+        let (width, height) = frame
+            .dimensions
+            .ok_or_else(|| platform_error("Missing clipboard image dimensions"))?;
+        let rgba = frame.payload;
         if (width as usize)
             .checked_mul(height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
-            != Some(payload_len)
+            != Some(rgba.len())
         {
             return Err(platform_error("Invalid clipboard image dimensions"));
         }
-        rgba.drain(..IMAGE_REPLY_HEADER_BYTES);
         Ok(ClipboardImage {
             width,
             height,
@@ -322,13 +275,11 @@ impl ProcessClipboard {
         self.failed
     }
 
-    // Keep the validated status byte so each caller can remove its entire
-    // header in one move, even for large image replies.
     fn exchange_before(
         &mut self,
         request: Vec<u8>,
         deadline: Instant,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<ReplyFrame<Vec<u8>>, Error> {
         check_deadline(deadline)?;
         let (reply, result) = mpsc::sync_channel(1);
         self.child
@@ -339,24 +290,22 @@ impl ProcessClipboard {
                 platform_error(error)
             })?;
         match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Ok(frame)) if frame.first() == Some(&OK) => Ok(frame),
-            Ok(Ok(frame)) if frame.first() == Some(&UNAVAILABLE) => Err(Error::ContentNotAvailable),
-            Ok(Ok(frame)) if frame.first() == Some(&IMAGE_TOO_LARGE) => Err(image_too_large()),
-            Ok(Ok(frame)) if frame.first() == Some(&OCCUPIED) => Err(Error::ClipboardOccupied),
-            Ok(Ok(frame)) if frame.first() == Some(&CONVERSION_FAILED) => {
-                Err(Error::ConversionFailure)
-            }
-            Ok(Ok(frame)) if frame.first() == Some(&UNSUPPORTED) => {
-                Err(Error::ClipboardNotSupported)
-            }
-            Ok(Ok(frame)) if frame.first() == Some(&BACKEND_FAILED) => {
-                self.failed = true;
-                Err(platform_error(String::from_utf8_lossy(&frame[1..])))
-            }
-            Ok(Ok(_)) => {
-                self.failed = true;
-                Err(platform_error("Invalid clipboard worker reply"))
-            }
+            Ok(Ok(frame)) => match frame.status {
+                OK => Ok(frame),
+                UNAVAILABLE => Err(Error::ContentNotAvailable),
+                IMAGE_TOO_LARGE => Err(image_too_large()),
+                OCCUPIED => Err(Error::ClipboardOccupied),
+                CONVERSION_FAILED => Err(Error::ConversionFailure),
+                UNSUPPORTED => Err(Error::ClipboardNotSupported),
+                BACKEND_FAILED => {
+                    self.failed = true;
+                    Err(platform_error(String::from_utf8_lossy(&frame.payload)))
+                }
+                _ => {
+                    self.failed = true;
+                    Err(platform_error("Invalid clipboard worker reply"))
+                }
+            },
             Ok(Err(error)) => {
                 self.failed = true;
                 Err(platform_error(error))
@@ -373,8 +322,12 @@ pub(crate) fn check_deadline(deadline: Instant) -> Result<(), Error> {
     if Instant::now() < deadline {
         Ok(())
     } else {
-        Err(platform_error("Clipboard request timed out"))
+        Err(request_timeout())
     }
+}
+
+pub(super) fn request_timeout() -> Error {
+    platform_error("Clipboard request timed out")
 }
 
 impl Drop for ProcessClipboard {
@@ -393,7 +346,8 @@ fn run_transport(
             let _ = reply.send(Err(io::ErrorKind::TimedOut.into()));
             continue;
         }
-        let result = write_frame(&mut input, &request).and_then(|()| read_frame(&mut output));
+        let result = write_frame(&mut input, &request)
+            .and_then(|()| read_reply(&mut output, request == [READ_IMAGE]));
         let failed = result.is_err();
         let _ = reply.send(result);
         if failed {
@@ -457,7 +411,7 @@ fn bound_native_clipboard_memory() -> rustix::io::Result<()> {
 
 fn run_worker<Backend>(
     open_backend: impl FnOnce() -> Result<Backend, Error>,
-    handle_request: impl Fn(&mut Backend, &[u8]) -> Result<Vec<u8>, Error>,
+    handle_request: impl Fn(&mut Backend, &[u8]) -> Result<WorkerReply, Error>,
 ) -> ExitCode {
     // Keep observing the owner pipe even while a native clipboard call
     // blocks. There is at most one request per exchange.
@@ -470,10 +424,10 @@ fn run_worker<Backend>(
             let mut input = io::stdin().lock();
             while let Ok(request) = read_frame(&mut input) {
                 if send.try_send(request).is_err() {
-                    std::process::exit(1);
+                    exit_for_owner(1);
                 }
             }
-            std::process::exit(i32::from(!owner_initialized.load(Ordering::Acquire)));
+            exit_for_owner(i32::from(!owner_initialized.load(Ordering::Acquire)));
         })
         .is_err()
     {
@@ -497,76 +451,80 @@ fn run_worker<Backend>(
             return ExitCode::SUCCESS;
         }
         let response = handle_request(&mut clipboard, &request).unwrap_or_else(error_reply);
-        if write_frame(&mut output, &response).is_err() {
+        if write_reply(&mut output, &response).is_err() {
             break;
         }
     }
     ExitCode::SUCCESS
 }
 
-fn error_reply(error: Error) -> Vec<u8> {
-    match error {
-        Error::ContentNotAvailable => vec![UNAVAILABLE],
-        Error::ClipboardOccupied => vec![OCCUPIED],
-        Error::ClipboardNotSupported => vec![UNSUPPORTED],
-        Error::ConversionFailure => vec![CONVERSION_FAILED],
+fn exit_for_owner(code: i32) -> ! {
+    // The native call can still be blocked on a helper when its owner exits.
+    let deadline = Instant::now() + Duration::from_millis(25);
+    stop_children(Vec::new(), close_clipboard_helpers(), deadline);
+    std::process::exit(code);
+}
+
+fn error_reply(error: Error) -> WorkerReply {
+    let status = match error {
+        Error::ContentNotAvailable => UNAVAILABLE,
+        Error::ClipboardOccupied => OCCUPIED,
+        Error::ClipboardNotSupported => UNSUPPORTED,
+        Error::ConversionFailure => CONVERSION_FAILED,
         error => {
-            let message = error.to_string();
-            let bytes = &message.as_bytes()[..message.floor_char_boundary(1024)];
-            let mut response = vec![BACKEND_FAILED];
-            response.extend_from_slice(bytes);
-            response
+            let mut message = error.to_string();
+            message.truncate(message.floor_char_boundary(1024));
+            return WorkerReply::with_payload(BACKEND_FAILED, message.into_bytes());
         }
-    }
+    };
+    WorkerReply::status(status)
 }
 
 fn run_request(
     clipboard: &mut ArboardClipboard,
     request: &[u8],
-) -> Result<Vec<u8>, Error> {
-    let mut response = vec![OK];
-    match request {
-        [PING] => {}
+) -> Result<WorkerReply, Error> {
+    let response = match request {
+        [PING] => WorkerReply::status(OK),
         [FORMATS, selection, action, body @ ..] => {
             let operation = formats::decode_operation(*action, body)?;
             let parts = native_formats(clipboard, decode_selection(*selection), operation)?;
-            formats::encode(&parts, &mut response);
+            let mut payload = Vec::new();
+            formats::encode(&parts, &mut payload);
+            WorkerReply::with_payload(OK, payload)
         }
         [READ_TEXT, selection] => {
-            let text = get_real(clipboard, decode_selection(*selection))?;
+            let text = native_get(clipboard, decode_selection(*selection))?.text()?;
             if text.len() > TEXT_FRAME_LIMIT - 1 {
                 return Err(Error::ConversionFailure);
             }
-            response.extend(text.into_bytes());
+            WorkerReply::with_payload(OK, text.into_bytes())
         }
         [WRITE_TEXT, selection, text @ ..] => {
             if text.len() > TEXT_FRAME_LIMIT - 2 {
                 return Err(Error::ConversionFailure);
             }
             let text = std::str::from_utf8(text).map_err(platform_error)?;
-            set_real(clipboard, decode_selection(*selection), text)?;
+            native_set(clipboard, decode_selection(*selection))?.text(text)?;
+            WorkerReply::status(OK)
         }
         #[cfg(any(target_os = "macos", windows))]
-        [READ_ENCODED_IMAGE] => response.extend(encoded_image()?),
+        [READ_ENCODED_IMAGE] => WorkerReply::with_payload(OK, encoded_image()?),
         [READ_IMAGE] => {
             let image = native_image(clipboard, ClipboardKind::Clipboard)?;
             if image.bytes.len() > crate::MAX_CLIPBOARD_IMAGE_BYTES {
-                return Ok(vec![IMAGE_TOO_LARGE]);
+                return Ok(WorkerReply::status(IMAGE_TOO_LARGE));
             }
-            response.extend(
-                u32::try_from(image.width)
-                    .map_err(platform_error)?
-                    .to_le_bytes(),
-            );
-            response.extend(
-                u32::try_from(image.height)
-                    .map_err(platform_error)?
-                    .to_le_bytes(),
-            );
-            response.extend(image.bytes.as_ref());
+            let width = u32::try_from(image.width).map_err(platform_error)?;
+            let height = u32::try_from(image.height).map_err(platform_error)?;
+            WorkerReply {
+                status: OK,
+                dimensions: Some((width, height)),
+                payload: image.bytes,
+            }
         }
         _ => return Err(platform_error("Unknown clipboard request")),
-    }
+    };
     Ok(response)
 }
 
@@ -594,6 +552,55 @@ fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn read_reply(
+    reader: &mut impl Read,
+    image: bool,
+) -> io::Result<ReplyFrame<Vec<u8>>> {
+    let len = read_frame_len(reader)?;
+    if len == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Missing clipboard reply status",
+        ));
+    }
+    let mut status = [0];
+    reader.read_exact(&mut status)?;
+    let (dimensions, payload_len) = if image && status[0] == OK && len >= IMAGE_REPLY_HEADER_BYTES {
+        (
+            Some((read_u32(reader)?, read_u32(reader)?)),
+            len - IMAGE_REPLY_HEADER_BYTES,
+        )
+    } else {
+        (None, len - 1)
+    };
+    let mut payload = vec![0; payload_len];
+    reader.read_exact(&mut payload)?;
+    Ok(ReplyFrame {
+        status: status[0],
+        dimensions,
+        payload,
+    })
+}
+
+fn write_reply(
+    writer: &mut impl Write,
+    reply: &WorkerReply,
+) -> io::Result<()> {
+    let mut header = [0; IMAGE_REPLY_HEADER_BYTES];
+    header[0] = reply.status;
+    let header = if let Some((width, height)) = reply.dimensions {
+        header[1..5].copy_from_slice(&width.to_le_bytes());
+        header[5..].copy_from_slice(&height.to_le_bytes());
+        &header[..]
+    } else {
+        &header[..1]
+    };
+    writer.write_all(&((header.len() + reply.payload.len()) as u32).to_le_bytes())?;
+    writer.write_all(header)?;
+    writer.write_all(&reply.payload)?;
+    writer.flush()
+}
+
 fn write_frame(
     writer: &mut impl Write,
     bytes: &[u8],
@@ -604,7 +611,7 @@ fn write_frame(
 }
 
 fn encode_selection(kind: ClipboardKind) -> u8 {
-    u8::from(kind == ClipboardKind::Primary)
+    kind.index() as u8
 }
 
 fn decode_selection(kind: u8) -> ClipboardKind {
@@ -634,6 +641,26 @@ fn image_frame_limit_includes_the_status_and_dimensions() {
     let mut oversized_header = io::Cursor::new((frame_len as u32 + 1).to_le_bytes());
     let error = read_frame(&mut oversized_header).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn image_reply_keeps_the_length_status_dimensions_and_pixels_in_wire_order() {
+    const PIXELS: [u8; 4] = [0, 7, 127, 255];
+    let reply = WorkerReply {
+        status: OK,
+        dimensions: Some((1, 1)),
+        payload: Cow::Borrowed(&PIXELS),
+    };
+    let mut wire = Vec::new();
+    write_reply(&mut wire, &reply).unwrap();
+    assert_eq!(
+        wire,
+        [13, 0, 0, 0, OK, 1, 0, 0, 0, 1, 0, 0, 0, 0, 7, 127, 255]
+    );
+    let frame = read_reply(&mut wire.as_slice(), true).unwrap();
+    assert_eq!(frame.status, OK);
+    assert_eq!(frame.dimensions, Some((1, 1)));
+    assert_eq!(frame.payload, PIXELS);
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -678,21 +705,9 @@ fn open_test_worker(script: &str) -> ProcessClipboard {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-pub(super) fn assert_child_reaped(pid: u32) {
-    let path = PathBuf::from(format!("/proc/{pid}"));
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while path.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "clipboard child {pid} was not reaped"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::subprocess::assert_child_reaped;
 
     #[test]
     fn shutdown_closes_the_registry_while_a_platform_worker_is_starting() {
@@ -736,8 +751,8 @@ mod tests {
 
     #[test]
     fn unsupported_and_missing_selections_have_distinct_worker_replies() {
-        assert_eq!(error_reply(Error::ClipboardNotSupported), vec![6]);
-        assert_eq!(error_reply(Error::ContentNotAvailable), vec![1]);
+        assert_eq!(error_reply(Error::ClipboardNotSupported).status, 6);
+        assert_eq!(error_reply(Error::ContentNotAvailable).status, 1);
     }
 
     #[test]
@@ -751,7 +766,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                run_worker(|| Ok(Ownership(path)), |_, _| Ok(vec![OK])),
+                run_worker(|| Ok(Ownership(path)), |_, _| Ok(WorkerReply::status(OK))),
                 ExitCode::SUCCESS
             );
             return;
@@ -785,6 +800,7 @@ mod tests {
 
     #[test]
     fn owner_loss_stops_a_worker_blocked_in_its_backend() {
+        #[cfg(all(test, target_os = "linux"))]
         use std::time::Duration;
         use std::time::Instant;
         use std::time::SystemTime;
@@ -861,9 +877,13 @@ mod tests {
         assert_eq!(request, [READ_IMAGE]);
         assert_eq!(transport_deadline, deadline);
         let pixels = [20, 40, 60, 255, 70, 80, 90, 128, 100, 110, 120, 0];
-        let mut frame = vec![OK, 3, 0, 0, 0, 1, 0, 0, 0];
-        frame.extend(pixels);
-        reply.send(Ok(frame)).unwrap();
+        reply
+            .send(Ok(ReplyFrame {
+                status: OK,
+                dimensions: Some((3, 1)),
+                payload: pixels.to_vec(),
+            }))
+            .unwrap();
         let image = read.join().unwrap().unwrap();
         assert_eq!((image.width, image.height), (3, 1));
         assert_eq!(image.rgba, pixels);

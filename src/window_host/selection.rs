@@ -88,7 +88,7 @@ pub(crate) fn copy_active_selection_to_clipboard(
     editor_open: bool,
 ) -> Option<SelectionCopySource> {
     let target = host.input.endpoints.get_mut(&tab_id)?;
-    let mut terminal = target.terminal.lock();
+    let terminal = target.terminal.lock();
     let captured = target.route.captured_selection.lock().clone();
     let terminal_has_selection = captured.as_ref().is_some_and(|s| s.text().is_some())
         || terminal.has_selection()
