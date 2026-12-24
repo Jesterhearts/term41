@@ -1217,6 +1217,7 @@ mod tests {
             tab_order: vec![TabId(0)],
             last_presented_tab: None,
             presented_tab_bar: None,
+            first_paint_started_at: None,
             tab_focus_generation: 0,
             tab_drag: None,
             tab_drop_slot: None,
