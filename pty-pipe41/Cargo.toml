@@ -14,6 +14,9 @@ tokio                  = { workspace = true, features = ["macros", "net", "rt-mu
 [dev-dependencies]
 tempfile.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
 [target."cfg(unix)".dependencies]
 libc.workspace = true
 pty-process    = "0.5.4"

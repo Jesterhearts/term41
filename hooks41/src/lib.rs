@@ -6,8 +6,6 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::SystemTime;
 
@@ -16,8 +14,6 @@ mod fish;
 mod nushell;
 mod powershell;
 mod zsh;
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shell {
@@ -139,14 +135,27 @@ pub fn detect_shell_path(shell: Option<&OsStr>) -> ShellDetection {
 pub fn install_shell_hooks(
     detection: ShellDetection
 ) -> Result<Option<InstalledHooks>, HookInstallError> {
+    install_shell_hooks_from_env(detection, |name| std::env::var_os(name))
+}
+
+/// Install hooks using values from the environment the shell will receive.
+pub fn install_shell_hooks_from_env<T: AsRef<OsStr>>(
+    detection: ShellDetection,
+    mut get: impl FnMut(&str) -> Option<T>,
+) -> Result<Option<InstalledHooks>, HookInstallError> {
+    let zdotdir = get("ZDOTDIR");
+    let bash_env = get("ENV");
+    let posixly_correct = get("POSIXLY_CORRECT");
+    let shellopts = get("SHELLOPTS");
+    let bashopts = get("BASHOPTS");
     install_shell_hooks_with_environment(
         detection,
         HookEnvironment {
-            zdotdir: std::env::var_os("ZDOTDIR").as_deref(),
-            bash_env: std::env::var_os("ENV").as_deref(),
-            posixly_correct: std::env::var_os("POSIXLY_CORRECT").as_deref(),
-            shellopts: std::env::var_os("SHELLOPTS").as_deref(),
-            bashopts: std::env::var_os("BASHOPTS").as_deref(),
+            zdotdir: zdotdir.as_ref().map(AsRef::as_ref),
+            bash_env: bash_env.as_ref().map(AsRef::as_ref),
+            posixly_correct: posixly_correct.as_ref().map(AsRef::as_ref),
+            shellopts: shellopts.as_ref().map(AsRef::as_ref),
+            bashopts: bashopts.as_ref().map(AsRef::as_ref),
         },
     )
 }
@@ -266,18 +275,24 @@ fn create_temp_dir() -> io::Result<PathBuf> {
             "shell hook temporary directory is not valid Unicode",
         ));
     }
+    create_temp_dir_in(&root)
+}
+
+fn create_temp_dir_in(root: &Path) -> io::Result<PathBuf> {
     let pid = std::process::id();
+    let builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = builder;
+        builder.mode(0o700);
+        builder
+    };
     for _ in 0..100 {
-        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        // Keep a decimal suffix so older versions can still prune this
+        // directory.
+        let id = getrandom::u64().map_err(|error| io::Error::other(error.to_string()))?;
         let path = root.join(format!("term41-hooks-{pid}-{id}"));
-        let builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        let builder = {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = builder;
-            builder.mode(0o700);
-            builder
-        };
         match builder.create(&path) {
             Ok(()) => return Ok(path),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -452,10 +467,30 @@ mod tests {
     }
 
     #[test]
+    fn creates_hook_directory_when_all_legacy_suffixes_are_taken() {
+        let root = create_temp_dir().unwrap();
+        let legacy: Vec<_> = (0..100)
+            .map(|id| root.join(format!("term41-hooks-{}-{id}", std::process::id())))
+            .collect();
+        for path in &legacy {
+            fs::create_dir(path).unwrap();
+        }
+
+        let result = create_temp_dir_in(&root);
+        let new_dir_is_distinct = result
+            .as_ref()
+            .is_ok_and(|path| path.is_dir() && !legacy.contains(path));
+        let legacy_preserved = legacy.iter().all(|path| path.is_dir());
+        fs::remove_dir_all(root).unwrap();
+        assert!(new_dir_is_distinct, "{result:?}");
+        assert!(legacy_preserved);
+    }
+
+    #[test]
     fn removes_unlocked_stale_hook_directories_and_preserves_active_ones() {
         let root = create_temp_dir().unwrap();
         let active = root.join("term41-hooks-1-0");
-        let stale = root.join("term41-hooks-2-0");
+        let stale = create_temp_dir_in(&root).unwrap();
         let current = root.join("current");
         fs::create_dir(&current).unwrap();
         let builder = fs::DirBuilder::new();
@@ -466,8 +501,8 @@ mod tests {
             builder.mode(0o700);
             builder
         };
+        builder.create(&active).unwrap();
         let write_old_lock = |path: &Path| {
-            builder.create(path).unwrap();
             let file = fs::File::create_new(path.join(".owner.lock")).unwrap();
             file.set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
                 .unwrap();

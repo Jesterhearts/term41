@@ -643,14 +643,7 @@ fn shell_command(
     let hooks = if use_hooks {
         let shell = launch.default_shell_path()?;
         let detection = hooks41::detect_shell_path(Some(&shell));
-        let hook_environment = hooks41::HookEnvironment {
-            zdotdir: launch.get_env("ZDOTDIR"),
-            bash_env: launch.get_env("ENV"),
-            posixly_correct: launch.get_env("POSIXLY_CORRECT"),
-            shellopts: launch.get_env("SHELLOPTS"),
-            bashopts: launch.get_env("BASHOPTS"),
-        };
-        match hooks41::install_shell_hooks_with_environment(detection, hook_environment) {
+        match hooks41::install_shell_hooks_from_env(detection, |name| launch.get_env(name)) {
             Ok(hooks) => hooks,
             Err(error) => {
                 warn!("{error}; starting the shell without hooks");
@@ -1015,6 +1008,62 @@ mod tests {
             .get_envs()
             .find(|(key, _)| *key == name)
             .and_then(|(_, value)| value)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_hooks_use_the_inherited_environment_only_when_requested() {
+        const CHILD: &str = "TERM41_TEST_INHERITED_HOOK_ENV";
+        const VALUE: &str = "inherited startup";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::bash_hooks_use_the_inherited_environment_only_when_requested",
+                ])
+                .env(CHILD, "1")
+                .env("SHELL", "/bin/bash")
+                .env("ENV", VALUE)
+                .env_remove("POSIXLY_CORRECT")
+                .env_remove("SHELLOPTS")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let detection = hooks41::detect_current_shell();
+        let direct = hooks41::install_shell_hooks(detection).unwrap().unwrap();
+        let (inherited, hooks) = shell_command(None, true, None, None).unwrap();
+        assert_eq!(hooks.unwrap().shell(), hooks41::Shell::Bash);
+        assert_eq!(
+            command_env(&inherited, "__TERM41_BASH_ENV_VALUE"),
+            Some(OsStr::new(VALUE))
+        );
+        assert!(
+            direct
+                .command()
+                .env
+                .iter()
+                .any(|(key, value)| { key == "__TERM41_BASH_ENV_VALUE" && value == VALUE })
+        );
+
+        let environment = [("SHELL".into(), "/bin/bash".into())];
+        let (forwarded, hooks) = shell_command(None, true, Some(&environment), None).unwrap();
+        assert_eq!(hooks.unwrap().shell(), hooks41::Shell::Bash);
+        assert_eq!(
+            command_env(&forwarded, "__TERM41_BASH_ENV_SET"),
+            Some(OsStr::new("0"))
+        );
+        assert_eq!(
+            command_env(&forwarded, "__TERM41_BASH_ENV_VALUE"),
+            Some(OsStr::new(""))
+        );
     }
 
     #[cfg(unix)]

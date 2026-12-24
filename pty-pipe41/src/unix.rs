@@ -338,15 +338,7 @@ pub(super) fn shell_command(
             .unwrap_or_else(account_shell);
         let hooks = if shell_hooks {
             let detection = hooks41::detect_shell_path(Some(shell.as_os_str()));
-            let get = |key| env.get(OsStr::new(key)).map(OsString::as_os_str);
-            let environment = hooks41::HookEnvironment {
-                zdotdir: get("ZDOTDIR"),
-                bash_env: get("ENV"),
-                posixly_correct: get("POSIXLY_CORRECT"),
-                shellopts: get("SHELLOPTS"),
-                bashopts: get("BASHOPTS"),
-            };
-            match hooks41::install_shell_hooks_with_environment(detection, environment) {
+            match hooks41::install_shell_hooks_from_env(detection, |key| env.get(OsStr::new(key))) {
                 Ok(hooks) => hooks,
                 Err(error) => {
                     warn!("{error}; starting the shell without hooks");

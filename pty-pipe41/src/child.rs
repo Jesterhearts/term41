@@ -276,17 +276,13 @@ async fn finish_child_cleanup(
 
 #[cfg(target_os = "linux")]
 fn child_exit_poll(child: &ChildGuard) -> Option<AsyncFd<std::os::fd::OwnedFd>> {
-    use std::os::fd::FromRawFd;
-    let pid = libc::pid_t::try_from(child.child.id()).ok()?;
-    // SAFETY: pidfd_open takes a PID and flags. The unreaped child prevents
-    // PID reuse before the syscall.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
-    if fd < 0 {
-        // Older kernels and restricted environments use the timed wait.
-        return None;
-    }
-    // SAFETY: A successful pidfd_open returns a new, owned descriptor.
-    let exit = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as libc::c_int) };
+    use rustix::process::Pid;
+    use rustix::process::PidfdFlags;
+    use rustix::process::pidfd_open;
+
+    // The child has not been reaped. Older kernels and restricted environments
+    // may reject pidfd_open, in which case the watcher uses timed waits.
+    let exit = pidfd_open(Pid::from_child(&child.child), PidfdFlags::empty()).ok()?;
     // SAFETY: The owned pidfd stays open and unchanged until deregistration.
     unsafe { AsyncFd::register_with_interest(exit, tokio::io::Interest::READABLE) }.ok()
 }
@@ -328,6 +324,58 @@ mod tests {
         assert_eq!(status.exit_code(), 1);
         assert_eq!(status.signal(), Some("Terminated"));
         assert_eq!(status.to_string(), "Terminated by Terminated");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watcher_reports_exit_without_a_pidfd() {
+        use std::io::Write;
+
+        use rustix::process::Resource;
+        use rustix::process::getrlimit;
+        use rustix::process::setrlimit;
+
+        const CHILD: &str = "TERM41_TEST_PTY_NO_PIDFD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "child::tests::watcher_reports_exit_without_a_pidfd",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let runtime = runtime41::io_runtime().unwrap();
+        let (mut master, slave) = unix::open(pty_size(TEST_GEOMETRY)).unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "read -r line; exit 37"]);
+        let child = ChildGuard::new(unix::spawn(command, slave, None).unwrap());
+        // Existing descriptors keep working, but pidfd_open cannot allocate
+        // one.
+        let mut limit = getrlimit(Resource::Nofile);
+        limit.current = Some(0);
+        setrlimit(Resource::Nofile, limit).unwrap();
+
+        runtime.block_on(async {
+            assert!(child_exit_poll(&child).is_none());
+            let stop = AtomicBool::new(false);
+            let cancel = Notify::new();
+            let (status, ()) = tokio::join!(
+                biased;
+                tokio::time::timeout(TEST_TIMEOUT, watch_child(child, &stop, &cancel)),
+                async { master.write_all(b"go\n").unwrap() },
+            );
+            assert_eq!(status.unwrap().unwrap().exit_code(), 37);
+        });
     }
 
     #[cfg(target_os = "linux")]
