@@ -3,6 +3,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use crate::capabilities::CapabilityReport;
+use crate::terminal_io::Query;
 use crate::termination;
 
 mod extended;
@@ -62,7 +63,7 @@ use demos41::SIXEL_SAMPLE;
 use demos41::STEP_PAUSE as DEMO_STEP_PAUSE;
 use demos41::run_sgr_demo;
 
-type ReadReplyFn<'a> = dyn FnMut(&[u8], Duration) -> io::Result<Vec<u8>> + 'a;
+type ReadReplyFn<'a> = dyn FnMut(&Query, Duration) -> io::Result<Vec<u8>> + 'a;
 pub(crate) const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Return the demos in menu navigation order.
@@ -520,12 +521,11 @@ fn query_and_print(
     out: &mut impl Write,
     read_reply: &mut ReadReplyFn<'_>,
     label: &str,
-    request: &[u8],
+    query: &Query,
     timeout: Duration,
 ) -> io::Result<()> {
-    out.write_all(request)?;
-    out.flush()?;
-    print_query_reply(out, label, read_reply(request, timeout))
+    query.send(out)?;
+    print_query_reply(out, label, read_reply(query, timeout))
 }
 
 fn print_query_reply(
@@ -566,55 +566,53 @@ fn run_identity_demo(
         out,
         read_reply,
         "  DA1",
-        b"\x1b[c",
+        &Query::DA1,
         Duration::from_millis(200),
     )?;
     query_and_print(
         out,
         read_reply,
         "  DSR 5n",
-        b"\x1b[5n",
+        &Query::DEVICE_STATUS,
         Duration::from_millis(200),
     )?;
-    let cpr = b"\x1b[6n";
+    let cpr = Query::CURSOR_POSITION;
     write!(out, "\x1b7\x1b[6;11H")?;
-    out.write_all(cpr)?;
-    out.flush()?;
-    let reply = read_reply(cpr, Duration::from_millis(200));
+    cpr.send(out)?;
+    let reply = read_reply(&cpr, Duration::from_millis(200));
     out.write_all(b"\x1b8")?;
     print_query_reply(out, "  CPR 6n", reply)?;
     query_and_print(
         out,
         read_reply,
         "  DECRQM ?6",
-        b"\x1b[?6$p",
+        &Query::private_mode(6),
         Duration::from_millis(200),
     )?;
     query_and_print(
         out,
         read_reply,
         "  DECRQSS DECSCL",
-        b"\x1bP$q\"p\x1b\\",
+        &Query::CONFORMANCE_LEVEL,
         Duration::from_millis(200),
     )?;
     query_and_print(
         out,
         read_reply,
         "  DECRQPSR DECCIR",
-        b"\x1b[1$w",
+        &Query::CURSOR_INFORMATION,
         Duration::from_millis(200),
     )?;
     query_and_print(
         out,
         read_reply,
         "  DECRQTSR",
-        b"\x1b[1$u",
+        &Query::TERMINAL_STATE,
         Duration::from_millis(200),
     )?;
-    let request = b"\x1b[2;2$u";
-    out.write_all(request)?;
-    out.flush()?;
-    let reply = read_reply(request, Duration::from_millis(200));
+    let query = Query::RGB_COLOR_TABLE;
+    query.send(out)?;
+    let reply = read_reply(&query, Duration::from_millis(200));
     if let Ok(bytes) = &reply
         && !bytes.is_empty()
     {
@@ -664,8 +662,8 @@ fn identity_demo_fits_a_full_color_table_report_on_an_80_by_24_screen() {
             render,
             &capabilities,
             (80, 24),
-            &mut |request, _| {
-                Ok(match request {
+            &mut |query, _| {
+                Ok(match query.request() {
                     b"\x1b[c" => b"\x1b[?65;4;7c".to_vec(),
                     b"\x1b[5n" => b"\x1b[0n".to_vec(),
                     b"\x1b[6n" => b"\x1b[6;11R".to_vec(),
@@ -702,10 +700,10 @@ fn run_reset_reports_demo(
     present_step(out)?;
     blank(out)?;
     line(out, "Now issuing DECSR with confirmation parameter 41.")?;
-    let request = b"\x1b[41+p";
-    write_reset(out, request)?;
+    let query = Query::SECURE_RESET;
+    write_reset(out, query.request())?;
     present_step(out)?;
-    let reply = read_reply(request, Duration::from_millis(200));
+    let reply = read_reply(&query, Duration::from_millis(200));
     clear_screen(out)?;
     heading(out, "Reset & State Restore")?;
     print_query_reply(out, "DECSR reply (reset state was not verified)", reply)?;
@@ -1091,21 +1089,27 @@ fn run_mode_matrix_demo(
         "Querying DECRQM for a representative set of DEC private modes.",
     )?;
     let mode_queries = [
-        ("  ?1 DECCKM", b"\x1b[?1$p".as_slice()),
-        ("  ?3 DECCOLM", b"\x1b[?3$p".as_slice()),
-        ("  ?6 DECOM", b"\x1b[?6$p".as_slice()),
-        ("  ?7 DECAWM", b"\x1b[?7$p".as_slice()),
-        ("  ?25 DECTCEM", b"\x1b[?25$p".as_slice()),
-        ("  ?42 DECNRCM", b"\x1b[?42$p".as_slice()),
-        ("  ?66 DECNKM", b"\x1b[?66$p".as_slice()),
-        ("  ?69 DECLRMM", b"\x1b[?69$p".as_slice()),
-        ("  ?1004 Focus", b"\x1b[?1004$p".as_slice()),
-        ("  ?1049 Alt Screen", b"\x1b[?1049$p".as_slice()),
-        ("  ?2004 Bracketed Paste", b"\x1b[?2004$p".as_slice()),
-        ("  ?2026 Sync Update", b"\x1b[?2026$p".as_slice()),
+        (1, "DECCKM"),
+        (3, "DECCOLM"),
+        (6, "DECOM"),
+        (7, "DECAWM"),
+        (25, "DECTCEM"),
+        (42, "DECNRCM"),
+        (66, "DECNKM"),
+        (69, "DECLRMM"),
+        (1004, "Focus"),
+        (1049, "Alt Screen"),
+        (2004, "Bracketed Paste"),
+        (2026, "Sync Update"),
     ];
-    for (label, request) in mode_queries {
-        query_and_print(out, read_reply, label, request, Duration::from_millis(200))?;
+    for (mode, name) in mode_queries {
+        query_and_print(
+            out,
+            read_reply,
+            &format!("  ?{mode} {name}"),
+            &Query::private_mode(mode),
+            Duration::from_millis(200),
+        )?;
     }
     blank(out)?;
     line(
@@ -1130,35 +1134,35 @@ fn run_status_cursor_reports_demo(
         out,
         read_reply,
         "  CPR 6n",
-        b"\x1b[6n",
+        &Query::CURSOR_POSITION,
         Duration::from_millis(200),
     )?;
     query_and_print(
         out,
         read_reply,
         "  DECXCPR ?6n",
-        b"\x1b[?6n",
+        &Query::EXTENDED_CURSOR_POSITION,
         Duration::from_millis(200),
     )?;
     query_and_print(
         out,
         read_reply,
         "  DECCIR 1$w",
-        b"\x1b[1$w",
+        &Query::CURSOR_INFORMATION,
         Duration::from_millis(200),
     )?;
     query_and_print(
         out,
         read_reply,
         "  DECTABSR 2$w",
-        b"\x1b[2$w",
+        &Query::TAB_STOPS,
         Duration::from_millis(200),
     )?;
     query_and_print(
         out,
         read_reply,
         "  DECRQTSR 1$u",
-        b"\x1b[1$u",
+        &Query::TERMINAL_STATE,
         Duration::from_millis(200),
     )?;
     blank(out)?;
@@ -1369,7 +1373,7 @@ fn run_osc_shell_demo(
         out,
         read_reply,
         "  OSC 52 ?",
-        b"\x1b]52;c;?\x07",
+        &Query::CLIPBOARD,
         CLIPBOARD_REPLY_TIMEOUT,
     )?;
     Ok(())
@@ -1472,7 +1476,7 @@ fn run_page_demo(
         out,
         read_reply,
         "  DECXCPR",
-        b"\x1b[?6n",
+        &Query::EXTENDED_CURSOR_POSITION,
         Duration::from_millis(200),
     )?;
     Ok(())

@@ -1,6 +1,7 @@
 #[cfg(unix)]
 mod unix_input;
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io;
 use std::io::Stdout;
@@ -260,11 +261,10 @@ impl TerminalSession {
     }
 
     pub fn probe_capabilities(&mut self) -> io::Result<CapabilityReport> {
-        let out = self.terminal.backend_mut();
-        write!(out, "\x1b[c")?;
-        out.flush()?;
+        let query = Query::DA1;
+        query.send(self.terminal.backend_mut())?;
         let deadline = Instant::now() + Duration::from_millis(250);
-        let reply = self.input.read_reply(&Reply::Da1, deadline)?;
+        let reply = self.input.read_reply(&query.reply, deadline)?;
         Ok(capabilities::parse_da1_reply(&reply).unwrap_or_else(capabilities::fallback_report))
     }
 
@@ -296,9 +296,9 @@ impl TerminalSession {
             match plan.action {
                 DemoAction::Sample(render) => {
                     let size = terminal::size()?;
-                    let mut read_reply = |request: &[u8], timeout| {
+                    let mut read_reply = |query: &Query, timeout| {
                         self.input
-                            .read_reply(&Reply::for_request(request)?, Instant::now() + timeout)
+                            .read_reply(&query.reply, Instant::now() + timeout)
                     };
                     restore.reset = plan.restore;
                     demo::render_sample(out, render, capabilities, size, &mut read_reply)?;
@@ -368,11 +368,77 @@ impl TerminalSession {
     }
 }
 
+pub(crate) struct Query {
+    request: Cow<'static, [u8]>,
+    reply: Reply,
+}
+
+impl Query {
+    pub(crate) const CLIPBOARD: Self = Self::new(b"\x1b]52;c;?\x07", Reply::Osc52);
+    pub(crate) const CONFORMANCE_LEVEL: Self =
+        Self::new(b"\x1bP$q\"p\x1b\\", Reply::Dcs(DECRQSS_REPLIES));
+    pub(crate) const CURSOR_INFORMATION: Self = Self::new(b"\x1b[1$w", Reply::Dcs(&[b"1$u"]));
+    pub(crate) const CURSOR_POSITION: Self = Self::new(b"\x1b[6n", Reply::CursorPosition);
+    pub(crate) const DA1: Self = Self::new(demos41::DA1, Reply::Da1);
+    pub(crate) const DEVICE_STATUS: Self = Self::csi(b"\x1b[5n", b"", b"n");
+    pub(crate) const EXTENDED_CURSOR_POSITION: Self = Self::csi(b"\x1b[?6n", b"?", b"R");
+    pub(crate) const RGB_COLOR_TABLE: Self = Self::new(b"\x1b[2;2$u", Reply::Dcs(&[b"2$s"]));
+    pub(crate) const SECURE_RESET: Self = Self::csi(b"\x1b[41+p", b"41", b"*q");
+    pub(crate) const TAB_STOPS: Self = Self::new(b"\x1b[2$w", Reply::Dcs(&[b"2$u"]));
+    pub(crate) const TERMINAL_STATE: Self = Self::new(b"\x1b[1$u", Reply::Dcs(&[b"1$s"]));
+
+    const fn new(
+        request: &'static [u8],
+        reply: Reply,
+    ) -> Self {
+        Self {
+            request: Cow::Borrowed(request),
+            reply,
+        }
+    }
+
+    const fn csi(
+        request: &'static [u8],
+        prefix: &'static [u8],
+        suffix: &'static [u8],
+    ) -> Self {
+        Self::new(
+            request,
+            Reply::Csi {
+                prefix: Cow::Borrowed(prefix),
+                suffix,
+            },
+        )
+    }
+
+    pub(crate) fn private_mode(mode: u16) -> Self {
+        Self {
+            request: Cow::Owned(format!("\x1b[?{mode}$p").into_bytes()),
+            reply: Reply::Csi {
+                prefix: Cow::Owned(format!("?{mode};").into_bytes()),
+                suffix: b"$y",
+            },
+        }
+    }
+
+    pub(crate) fn request(&self) -> &[u8] {
+        &self.request
+    }
+
+    pub(crate) fn send(
+        &self,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        out.write_all(self.request())?;
+        out.flush()
+    }
+}
+
 enum Reply {
     Da1,
     CursorPosition,
     Csi {
-        prefix: Vec<u8>,
+        prefix: Cow<'static, [u8]>,
         suffix: &'static [u8],
     },
     Dcs(&'static [&'static [u8]]),
@@ -825,40 +891,6 @@ impl Reply {
         }
     }
 
-    fn for_request(request: &[u8]) -> io::Result<Self> {
-        let csi = |prefix: &[u8], suffix| Self::Csi {
-            prefix: prefix.to_vec(),
-            suffix,
-        };
-        Ok(match request {
-            demos41::DA1 => Self::Da1,
-            b"\x1b[5n" => csi(b"", b"n"),
-            b"\x1b[6n" => Self::CursorPosition,
-            b"\x1b[?6n" => csi(b"?", b"R"),
-            b"\x1b[41+p" => csi(b"41", b"*q"),
-            b"\x1bP$q\"p\x1b\\" => Self::Dcs(DECRQSS_REPLIES),
-            b"\x1b[1$w" => Self::Dcs(&[b"1$u"]),
-            b"\x1b[2$w" => Self::Dcs(&[b"2$u"]),
-            b"\x1b[1$u" => Self::Dcs(&[b"1$s"]),
-            b"\x1b[2;2$u" => Self::Dcs(&[b"2$s"]),
-            b"\x1b]52;c;?\x07" => Self::Osc52,
-            request if request.starts_with(b"\x1b[?") && request.ends_with(b"$p") => {
-                let mut prefix = request[2..request.len() - 2].to_vec();
-                prefix.push(b';');
-                Self::Csi {
-                    prefix,
-                    suffix: b"$y",
-                }
-            }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Unknown terminal query",
-                ));
-            }
-        })
-    }
-
     fn range(
         &self,
         bytes: &[u8],
@@ -900,7 +932,7 @@ impl Reply {
         match self {
             Self::Da1 | Self::CursorPosition => unreachable!(),
             Self::Csi { prefix, suffix } => {
-                let rest = payload.strip_prefix(prefix.as_slice())?;
+                let rest = payload.strip_prefix(prefix.as_ref())?;
                 let params = rest
                     .iter()
                     .take_while(|b| b.is_ascii_digit() || **b == b';')
@@ -966,12 +998,12 @@ impl CsiReplyScan {
 #[test]
 fn terminal_replies_leave_unrelated_keys_outside_the_matched_range() {
     let utf8 = Utf8Boundary::default();
-    let reply = Reply::for_request(b"\x1b[?1004$p").unwrap();
+    let reply = Query::private_mode(1004).reply;
     let data = b"a\x1b[A\x1b[?2004;1$y\x1b[?1004;2$yq";
     assert_eq!(reply.range(&data[..data.len() - 2], utf8), None);
     assert_eq!(&data[reply.range(data, utf8).unwrap()], b"\x1b[?1004;2$y");
 
-    let reply = Reply::for_request(b"\x1b[1$u").unwrap();
+    let reply = Query::TERMINAL_STATE.reply;
     let data = b"a\x1bP1$s\x1b)B\x1b(B\x1b\\q";
     assert_eq!(reply.range(&data[..data.len() - 2], utf8), None);
     assert_eq!(
@@ -984,12 +1016,12 @@ fn terminal_replies_leave_unrelated_keys_outside_the_matched_range() {
 fn csi_and_dcs_matchers_distinguish_utf8_from_standalone_c1() {
     let utf8 = Utf8Boundary::default();
     let csi = b"\x9b?1004;2$y";
-    let reply = Reply::for_request(b"\x1b[?1004$p").unwrap();
+    let reply = Query::private_mode(1004).reply;
     let bytes = [&b"\xc3\x9b?1004;1$y"[..], csi].concat();
     assert_eq!(&bytes[reply.range(&bytes, utf8).unwrap()], csi);
 
     let dcs = b"\x901$s\xc3\x9cA\x9c";
-    let reply = Reply::for_request(b"\x1b[1$u").unwrap();
+    let reply = Query::TERMINAL_STATE.reply;
     let bytes = [&b"\xc3\x901$s"[..], dcs].concat();
     assert_eq!(&bytes[reply.range(&bytes, utf8).unwrap()], dcs);
 }
@@ -997,8 +1029,8 @@ fn csi_and_dcs_matchers_distinguish_utf8_from_standalone_c1() {
 #[test]
 fn cursor_report_matchers_distinguish_plain_and_private_replies() {
     let utf8 = Utf8Boundary::default();
-    let plain = Reply::for_request(b"\x1b[6n").unwrap();
-    let private = Reply::for_request(b"\x1b[?6n").unwrap();
+    let plain = Query::CURSOR_POSITION.reply;
+    let private = Query::EXTENDED_CURSOR_POSITION.reply;
     let bytes = b"\x1b[1;R\x1b[;2R\x1b[1;2;3R\x1b[?1;2;3R\x1b[1;2R";
     assert_eq!(&bytes[plain.range(bytes, utf8).unwrap()], b"\x1b[1;2R");
     assert_eq!(&bytes[private.range(bytes, utf8).unwrap()], b"\x1b[?1;2;3R");
@@ -1159,7 +1191,7 @@ fn reading_a_complete_reply_leaves_following_keys_in_the_input_stream() {
     let mut stream = TtyStream::default();
     let reply = read_terminal_reply_from_fd(
         input.as_fd(),
-        &Reply::for_request(b"\x1b[6n").unwrap(),
+        &Query::CURSOR_POSITION.reply,
         Instant::now() + Duration::from_secs(1),
         &mut pending,
         &mut ReplyTail::default(),
@@ -1174,6 +1206,41 @@ fn reading_a_complete_reply_leaves_following_keys_in_the_input_stream() {
 
 #[cfg(all(test, unix))]
 #[test]
+fn a_private_mode_query_matches_only_the_requested_mode_and_preserves_keys() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    let (mut terminal, mut input) = UnixStream::pair().unwrap();
+    let wait = Duration::from_secs(1);
+    terminal.set_read_timeout(Some(wait)).unwrap();
+    let query = Query::private_mode(1004);
+    query.send(&mut input).unwrap();
+
+    let mut request = [0; b"\x1b[?1004$p".len()];
+    terminal.read_exact(&mut request).unwrap();
+    assert_eq!(&request, b"\x1b[?1004$p");
+    terminal
+        .write_all(b"\x1b[A\x1b[?2004;1$y\x1b[?1004;2$y")
+        .unwrap();
+
+    let mut pending = VecDeque::new();
+    let reply = read_terminal_reply_from_fd(
+        input.as_fd(),
+        &query.reply,
+        Instant::now() + wait,
+        &mut pending,
+        &mut ReplyTail::default(),
+        &mut TtyStream::default(),
+        &mut None,
+    )
+    .unwrap();
+
+    assert_eq!(reply, b"\x1b[?1004;2$y");
+    assert_eq!(pending, *b"\x1b[A\x1b[?2004;1$y");
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn raw_probe_accepts_a_row_one_report_when_no_other_report_arrives() {
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
@@ -1184,7 +1251,7 @@ fn raw_probe_accepts_a_row_one_report_when_no_other_report_arrives() {
     let mut pending = VecDeque::new();
     let reply = read_terminal_reply_from_fd(
         input.as_fd(),
-        &Reply::for_request(b"\x1b[6n").unwrap(),
+        &Query::CURSOR_POSITION.reply,
         Instant::now() + Duration::from_secs(1),
         &mut pending,
         &mut ReplyTail::default(),
@@ -1236,7 +1303,7 @@ fn a_dcs_reply_can_finish_during_the_next_query_without_leaking_its_tail() {
     output.write_all(b"x\x1bP1$r63;1\"p\x1b").unwrap();
     let first = read_terminal_reply_from_fd(
         input.as_fd(),
-        &Reply::for_request(b"\x1bP$q\"p\x1b\\").unwrap(),
+        &Query::CONFORMANCE_LEVEL.reply,
         Instant::now() + Duration::from_millis(100),
         &mut unread,
         &mut tail,
@@ -1269,7 +1336,7 @@ fn clipboard_probe_accepts_a_delayed_reply_and_supports_cancellation() {
     use std::os::unix::net::UnixStream;
 
     let (mut output, input) = UnixStream::pair().unwrap();
-    let clipboard = Reply::for_request(b"\x1b]52;c;?\x07").unwrap();
+    let clipboard = Query::CLIPBOARD.reply;
     let reply = b"\x1b]52;c;dGVzdA==\x07";
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -1315,7 +1382,7 @@ fn an_oversize_clipboard_reply_is_drained_without_decoding_keys() {
     output
         .set_write_timeout(Some(Duration::from_secs(3)))
         .unwrap();
-    let clipboard = Reply::for_request(b"\x1b]52;c;?\x07").unwrap();
+    let clipboard = Query::CLIPBOARD.reply;
     let mut pending = VecDeque::new();
     let mut stream = TtyStream::default();
     std::thread::scope(|scope| {
@@ -1540,7 +1607,7 @@ fn oversized_clipboard_event_reply_leaves_only_the_next_key() {
         .chain(tail)
         .map(|key| Event::Key(key.into()));
     let mut pending = VecDeque::new();
-    let reply = Reply::for_request(b"\x1b]52;c;?\x07").unwrap();
+    let reply = Query::CLIPBOARD.reply;
     let error = read_terminal_reply_from_events(
         &reply,
         Instant::now() + Duration::from_secs(3),
@@ -1769,7 +1836,7 @@ fn console_discards_dcs_replies_that_start_or_finish_after_query_timeout() {
         for split in 0..header.len() {
             let early = header[..split].iter().cloned();
             let (result, mut pending, mut tail) =
-                probe_console(Reply::for_request(b"\x1bP$q\"p\x1b\\").unwrap(), early);
+                probe_console(Query::CONFORMANCE_LEVEL.reply, early);
             assert!(result.is_empty());
             assert!(pending.is_empty());
 
@@ -1880,8 +1947,7 @@ fn console_replays_ordinary_keys_that_start_like_a_dcs_header() {
 #[test]
 fn console_dcs_timeout_keeps_the_unfinished_reply_out_of_later_events() {
     let events = "\x1bP1$r63;1\"p\x1b".chars().map(console_key);
-    let (result, _, mut tail) =
-        probe_console(Reply::for_request(b"\x1bP$q\"p\x1b\\").unwrap(), events);
+    let (result, _, mut tail) = probe_console(Query::CONFORMANCE_LEVEL.reply, events);
     assert!(result.is_empty());
     assert!(tail.is_pending());
 

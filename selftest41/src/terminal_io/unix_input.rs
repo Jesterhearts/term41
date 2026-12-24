@@ -725,6 +725,7 @@ mod tests {
 
     use super::super::CLIPBOARD_HEADER;
     use super::super::MAX_PROBE_BYTES;
+    use super::super::Query;
     use super::*;
 
     fn input_pair() -> (UnixStream, Input) {
@@ -740,7 +741,7 @@ mod tests {
             terminal.write_all(report).unwrap();
             terminal.write_all(b"q").unwrap();
             let wait = Duration::from_secs(1);
-            let reply = Reply::for_request(b"\x1b[6n").unwrap();
+            let reply = Query::CURSOR_POSITION.reply;
 
             assert_eq!(
                 input.read_reply(&reply, Instant::now() + wait).unwrap(),
