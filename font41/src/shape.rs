@@ -90,6 +90,21 @@ pub(crate) fn shape_row(
     drcs: Option<drcs::Context<'_>>,
     fit_oversized: bool,
 ) -> Vec<ShapedGlyph> {
+    const MAX_CELLS: usize = u16::MAX as usize + 1;
+    if cells.len() > MAX_CELLS
+        || attrs.len() != cells.len()
+        || foregrounds.is_some_and(|colors| colors.len() != cells.len())
+    {
+        warn!(
+            "invalid row for shaping: {} cells (max {MAX_CELLS}), {} attributes, foreground count \
+             {:?}",
+            cells.len(),
+            attrs.len(),
+            foregrounds.map(<[u32]>::len),
+        );
+        return Vec::new();
+    }
+
     if cells.iter().all(|cell| cell.is_empty() || cell == " ") {
         return vec![];
     }
@@ -1469,6 +1484,45 @@ mod tests {
         assert_eq!(glyphs[0].col, 1);
         assert_eq!(glyphs[0].font_index, legacy::FONT_INDEX);
         assert_eq!(glyphs[0].glyph_id, 0x2588);
+    }
+
+    #[test]
+    fn shaping_rejects_nonparallel_attributes_and_foregrounds() {
+        let mut fonts = FontSystem::embedded(16.0, 1);
+        let cells = ["H".into(), "i".into()];
+        let attrs = [CellAttrs::empty(); 3];
+        let foregrounds = [0; 3];
+
+        for len in [1, 3] {
+            assert!(fonts.shape_row(&cells, &attrs[..len]).is_empty());
+            assert!(
+                fonts
+                    .shape_styled_row(&cells, &attrs[..2], Some(&foregrounds[..len]), None)
+                    .is_empty()
+            );
+        }
+        assert!(
+            !fonts
+                .shape_styled_row(&cells, &attrs[..2], Some(&foregrounds[..2]), None)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn shaping_accepts_the_last_u16_column_and_rejects_the_next() {
+        let mut fonts = FontSystem::embedded(16.0, 1);
+        let last_col = usize::from(u16::MAX);
+        let mut cells = vec![SmolStr::default(); last_col + 1];
+        let mut attrs = vec![CellAttrs::empty(); cells.len()];
+        cells[last_col] = "H".into();
+
+        let glyphs = fonts.shape_row(&cells, &attrs);
+        assert_eq!(glyphs.len(), 1);
+        assert_eq!(glyphs[0].col, u16::MAX);
+
+        cells.push("i".into());
+        attrs.push(CellAttrs::empty());
+        assert!(fonts.shape_row_with_drcs(&cells, &attrs, None).is_empty());
     }
 
     #[test]

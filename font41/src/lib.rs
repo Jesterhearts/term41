@@ -674,6 +674,8 @@ impl FontSystem {
     /// Takes `&[SmolStr]` directly from the terminal's SoA storage, plus
     /// parallel `&[CellAttrs]` so each cell can pick the bold/italic variant
     /// of the primary family.
+    /// Returns no glyphs and logs a warning for invalid row inputs.
+    /// See [`Self::shape_styled_row`] for the input requirements.
     pub fn shape_row(
         &mut self,
         cells: &[SmolStr],
@@ -683,6 +685,7 @@ impl FontSystem {
     }
 
     /// Shape with the session's explicit downloadable-font context.
+    /// See [`Self::shape_styled_row`] for the input requirements.
     pub fn shape_row_with_drcs(
         &mut self,
         cells: &[SmolStr],
@@ -693,6 +696,11 @@ impl FontSystem {
     }
 
     /// Shape while keeping glyphs within runs of the same foreground style.
+    ///
+    /// `attrs` and `foregrounds`, when provided, must have one entry per cell.
+    /// A row may contain at most 65,536 cells, since glyph columns are `u16`
+    /// indices starting at zero. Invalid input logs a warning and returns no
+    /// glyphs.
     pub fn shape_styled_row(
         &mut self,
         cells: &[SmolStr],
