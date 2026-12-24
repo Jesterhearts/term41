@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { cases } from "./vt_cases.mjs";
+import { cases, replayCapabilityNames } from "./vt_cases.mjs";
 
 const [directory, output, baseline] = process.argv.slice(2);
 const replay = directory === "--replay";
@@ -235,13 +235,22 @@ function ghostty(probe, split) {
       result.history = rows.slice(0, count);
       result.screen = rows.slice(count);
     }
-    if (probe.group === "osc") {
-      result.title = term.title();
-      if (probe.name.startsWith("pointer")) result.pointer = term.pointer();
-      if (probe.name.startsWith("prompt"))
-        result.atPrompt = term.get("CURSOR_AT_PROMPT", 1, (v, p) =>
-          Boolean(v.getUint8(p)),
-        );
+    for (const field of probe.observations ?? []) {
+      switch (field) {
+        case "title":
+          result.title = term.title();
+          break;
+        case "pointer":
+          result.pointer = term.pointer();
+          break;
+        case "atPrompt":
+          result.atPrompt = term.get("CURSOR_AT_PROMPT", 1, (v, p) =>
+            Boolean(v.getUint8(p)),
+          );
+          break;
+        default:
+          throw Error(`unknown probe observation: ${field}`);
+      }
     }
     return result;
   } finally {
@@ -280,6 +289,15 @@ function capabilityNames() {
     "766e7aa0b9ae55aa6ae01cee4d29652a27dceffcadc9e306b7c17eb0343a39b3",
   ).toString();
   return [...table.matchAll(/^\s*\.\{ \.name = "([^"]+)"/gm)].map((m) => m[1]);
+}
+
+function validateObservations(probe, result, adapter) {
+  for (const field of probe.observations ?? []) {
+    assert.ok(
+      Object.hasOwn(result, field) && result[field] !== undefined,
+      `${probe.group}/${probe.name}: ${adapter} missing observation ${field}`,
+    );
+  }
 }
 
 // Check representative effects on both sides. Equal empty observations would
@@ -338,11 +356,13 @@ if (!replay && expected) {
   );
 }
 const probes = cases(
-  replay ? expected.slice(0, 270).map((r) => r.probe.name) : capabilityNames(),
+  replay ? replayCapabilityNames(expected) : capabilityNames(),
 );
+// Observations are adapter instructions. Keep the external transcript schema.
+const recordedProbes = probes.map(({ observations, ...probe }) => probe);
 if (expected)
   assert.deepEqual(
-    probes,
+    recordedProbes,
     expected.map((r) => r.probe),
     "baseline cases changed",
   );
@@ -367,15 +387,17 @@ const records = probes.map((probe, i) => {
   const reference = replay
     ? structuredClone(expected[i].reference)
     : ghostty(probe, false);
+  validateObservations(probe, term41, "term41 whole");
+  validateObservations(probe, local[i * 2 + 1], "term41 byte");
+  validateObservations(probe, reference, replay ? "baseline" : "Ghostty whole");
   assert.deepEqual(local[i * 2 + 1], term41, `${id}: term41 chunking`);
-  if (!replay)
-    assert.deepEqual(
-      ghostty(probe, true),
-      reference,
-      `${id}: Ghostty chunking`,
-    );
+  if (!replay) {
+    const split = ghostty(probe, true);
+    validateObservations(probe, split, "Ghostty byte");
+    assert.deepEqual(split, reference, `${id}: Ghostty chunking`);
+  }
   const differences = compare(probe, term41, reference);
-  const record = { probe, differences, term41, reference };
+  const record = { probe: recordedProbes[i], differences, term41, reference };
   if (probe.group === "graphics")
     record.nativeSha256 = replay ? expected[i].nativeSha256 : nativeSha256;
   return record;

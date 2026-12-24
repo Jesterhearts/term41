@@ -206,17 +206,19 @@ fn probe(case: &Value) -> Value {
         }
         result["history"] = json!(history);
     }
-    if case["group"] == "osc" {
-        result["title"] = json!(term.metadata.current_title.as_deref().unwrap_or(""));
-        if case["name"].as_str().unwrap().starts_with("pointer") {
-            result["pointer"] = json!(term.modes.pointer.to_string());
-        }
-        if case["name"].as_str().unwrap().starts_with("prompt") {
-            result["atPrompt"] = json!(matches!(
-                term.metadata.shell_integration_phase,
-                terminal41::ShellIntegrationPhase::Prompt
-                    | terminal41::ShellIntegrationPhase::Command
-            ));
+    if let Some(observations) = case.get("observations") {
+        for field in observations.as_array().expect("observation list") {
+            let field = field.as_str().expect("observation name");
+            result[field] = match field {
+                "title" => json!(term.metadata.current_title.as_deref().unwrap_or("")),
+                "pointer" => json!(term.modes.pointer.to_string()),
+                "atPrompt" => json!(matches!(
+                    term.metadata.shell_integration_phase,
+                    terminal41::ShellIntegrationPhase::Prompt
+                        | terminal41::ShellIntegrationPhase::Command
+                )),
+                _ => panic!("unknown probe observation: {field}"),
+            };
         }
     }
     if case["group"] == "graphics" {
@@ -246,4 +248,32 @@ fn main() -> io::Result<()> {
         println!("{}", probe(&case));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osc_observations_follow_requested_fields() {
+        let mut case = json!({
+            "group": "osc",
+            "name": "renamed",
+            "cols": 12,
+            "rows": 6,
+            "steps": ["\x1b]2;alpha\x1b\\\x1b]22;crosshair\x1b\\\x1b]133;A\x1b\\$ "],
+            "observations": ["title", "pointer", "atPrompt"],
+        });
+        let result = probe(&case);
+        assert_eq!(result["title"], "alpha");
+        assert_eq!(result["pointer"], "crosshair");
+        assert_eq!(result["atPrompt"], true);
+
+        case["name"] = json!("pointer");
+        case["observations"] = json!(["title"]);
+        let result = probe(&case);
+        assert_eq!(result["title"], "alpha");
+        assert!(result.get("pointer").is_none());
+        assert!(result.get("atPrompt").is_none());
+    }
 }

@@ -87,7 +87,9 @@ is no desktop shortcut handling or event coalescing.
 To test a different policy, send a probe object directly to `cargo run --example vt_probe` as one
 line of JSON. Add a `compatibility` object with `emoji`, `sgr_pixel_origin` or
 `kitty_cursor_movement` using the same values as the desktop settings. The replay runner uses the
-defaults so results stay comparable across machines.
+defaults so results stay comparable across machines. To include OSC observations in a direct
+request, add `observations` with any of `title`, `pointer` and `atPrompt`. The runner supplies these
+fields from its case definitions; the recorded probe objects keep their existing format.
 
 - `reply` and `events` contain bytes. For XTGETTCAP, compare the decoded `value`: `true` is a flag,
   `false` means a negative reply, `null` means silence and a string preserves the decoded bytes one

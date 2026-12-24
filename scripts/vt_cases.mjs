@@ -3,6 +3,15 @@ const csi = `${esc}[`;
 const st = `${esc}\\`;
 const osc = (body) => `${esc}]${body}${st}`;
 const kitty = (body) => `${esc}_G${body}${st}`;
+export const terminfoTableSize = 270;
+
+export function replayCapabilityNames(records) {
+  // The suite appends supplemental queries after the pinned table entries.
+  return records
+    .filter(({ probe }) => probe.group === "cap")
+    .slice(0, terminfoTableSize)
+    .map(({ probe }) => probe.name);
+}
 
 export function cases(names) {
   const probes = [];
@@ -10,7 +19,7 @@ export function cases(names) {
     const grid = !["cap", "key", "mouse", "graphics"].includes(group);
     probes.push({ group, name, steps, cols, rows, grid, ...options });
   }
-  if (new Set(names).size !== 270)
+  if (new Set(names).size !== terminfoTableSize)
     throw Error("unexpected Ghostty terminfo table");
   // Source.zig adds Co, RGB and TN outside the main terminfo table.
   for (const name of new Set([
@@ -118,31 +127,35 @@ export function cases(names) {
       3,
     );
   }
-  for (const [name, steps] of Object.entries({
-    title: [osc("2;alpha")],
-    icon: [osc("1;beta")],
-    stack: [osc("0;old"), `${csi}22;0t`, osc("2;new"), `${csi}23;0t`],
-    pointer: [osc("22;crosshair")],
-    pointerReset: [osc("22;pointer"), osc("22;")],
-    link: [osc("8;id=x;https://example.org"), "A", osc("8;;"), "B"],
-    palette: [osc("4;42;#123456"), osc("4;42;?"), `${csi}38;5;42mX`],
-    foreground: [osc("10;#123456"), osc("10;?")],
-    background: [osc("11;#abcdef"), osc("11;?")],
-    kittyColor: [osc("21;foreground=#abcdef"), osc("21;foreground=?")],
-    promptStart: [osc("133;A"), "$ "],
-    promptInput: [osc("133;A"), "$ ", osc("133;B"), "ls"],
-    prompt: [
-      osc("133;A"),
-      "$ ",
-      osc("133;B"),
-      "ls",
-      osc("133;C"),
-      "ab",
-      osc("133;D;0"),
+  for (const [name, steps, ...fields] of [
+    ["title", [osc("2;alpha")]],
+    ["icon", [osc("1;beta")]],
+    ["stack", [osc("0;old"), `${csi}22;0t`, osc("2;new"), `${csi}23;0t`]],
+    ["pointer", [osc("22;crosshair")], "pointer"],
+    ["pointerReset", [osc("22;pointer"), osc("22;")], "pointer"],
+    ["link", [osc("8;id=x;https://example.org"), "A", osc("8;;"), "B"]],
+    ["palette", [osc("4;42;#123456"), osc("4;42;?"), `${csi}38;5;42mX`]],
+    ["foreground", [osc("10;#123456"), osc("10;?")]],
+    ["background", [osc("11;#abcdef"), osc("11;?")]],
+    ["kittyColor", [osc("21;foreground=#abcdef"), osc("21;foreground=?")]],
+    ["promptStart", [osc("133;A"), "$ "], "atPrompt"],
+    ["promptInput", [osc("133;A"), "$ ", osc("133;B"), "ls"], "atPrompt"],
+    [
+      "prompt",
+      [
+        osc("133;A"),
+        "$ ",
+        osc("133;B"),
+        "ls",
+        osc("133;C"),
+        "ab",
+        osc("133;D;0"),
+      ],
+      "atPrompt",
     ],
-    program: [osc("7501;?")],
-  }))
-    add("osc", name, steps);
+    ["program", [osc("7501;?")]],
+  ])
+    add("osc", name, steps, 12, 6, { observations: ["title", ...fields] });
   const data = "i=1,s=1,v=1,f=32;/wAA/w==";
   const upload = kitty(`a=t,${data}`),
     display = kitty(`a=T,${data}`);
