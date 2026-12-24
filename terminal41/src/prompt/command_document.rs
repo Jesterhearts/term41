@@ -4,12 +4,15 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use super::PromptRef;
-use super::command_and_output_text_for_prompt;
+use super::active_command_text_fallback;
+use super::command_and_output_text_at;
 use super::command_duration_for_prompt;
 use super::command_text_for_prompt;
+use super::extract_rendered_ranges;
 use super::find_prompt_ref_for_screen_row;
-use super::output_text_for_prompt;
+use super::output_text_at;
 use super::prompts_in_rows;
+use super::rendered_command_block_ranges;
 use super::rendered_row_info;
 use super::rendered_row_matches_prompt;
 use super::untrusted_command_line_at;
@@ -86,9 +89,14 @@ pub fn command_block_view_for_prompt(
     let meta = prompt
         .active_abs_row
         .and_then(|prompt_abs| command_metas.get(&prompt_abs));
-    let command = command_block_command_for_prompt(prompt, command_metas, screen);
-    let output = output_text_for_prompt(prompt, command_metas, screen);
-    let command_and_output = command_and_output_text_for_prompt(prompt, command_metas, screen);
+    let ranges = rendered_command_block_ranges(prompt, meta, screen, &info);
+    let [combined, command, output] =
+        extract_rendered_ranges(screen, ranges).map(|text| (!text.is_empty()).then_some(text));
+    let command = command.or_else(|| active_command_text_fallback(prompt, command_metas, screen));
+    let command = command_with_source(command, prompt, command_metas);
+    let output = output.or_else(|| output_text_at(prompt.active_abs_row?, command_metas, screen));
+    let command_and_output = combined
+        .or_else(|| command_and_output_text_at(prompt.active_abs_row?, command_metas, screen));
     let archived = prompt.active_abs_row.is_none();
     let duration = info
         .archived_duration
@@ -115,7 +123,16 @@ pub fn command_block_command_for_prompt(
     if !rendered_row_matches_prompt(screen, prompt) {
         return None;
     }
-    if let Some(text) = command_text_for_prompt(prompt, command_metas, screen) {
+    let observed = command_text_for_prompt(prompt, command_metas, screen);
+    command_with_source(observed, prompt, command_metas)
+}
+
+fn command_with_source(
+    observed: Option<String>,
+    prompt: PromptRef,
+    command_metas: &HashMap<u64, CommandMeta>,
+) -> Option<CommandBlockCommand> {
+    if let Some(text) = observed {
         return Some(CommandBlockCommand {
             text,
             source: CommandTextSource::Observed,
@@ -482,6 +499,30 @@ mod tests {
         assert_eq!(view.exit_status, Some(1));
         assert_eq!(view.state, CommandBlockState::Failed);
         assert!(view.duration.is_some());
+    }
+
+    #[test]
+    fn shared_command_block_text_keeps_copy_boundaries_after_archive_reflow() {
+        let mut term = TestTerm::new(20, 8, 100, 16, 8);
+        term.process(
+            "\x1b]133;A\x07$ \x1b]133;B\x07abcdef\x1b]133;C\x07output\r\n界 \
+             tail\r\n\x1b]133;D;0\x07"
+                .as_bytes(),
+        );
+        term.process(b"\x1b]133;A\x07$ next");
+
+        for width in [20, 8] {
+            term.resize(width, 8);
+            let document = command_block_document(&term.active, &term.metadata.command_metas);
+            let archived = &document.blocks[0];
+            assert_eq!(archived.prompt.active_abs_row, None);
+            assert_eq!(archived.command.as_ref().unwrap().text, "abcdef");
+            assert_eq!(archived.output.as_deref(), Some("output\n界 tail"));
+            assert_eq!(
+                archived.command_and_output.as_deref(),
+                Some("abcdefoutput\n界 tail")
+            );
+        }
     }
 
     #[test]
