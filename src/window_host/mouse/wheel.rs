@@ -330,6 +330,7 @@ fn alternate_scroll_bytes(
     let key = Key::Named(named);
     let c1_mode = terminal.modes.c1_mode;
     let vt52_mode = terminal.modes.vt52_mode;
+    let kitty_flags = terminal.kitty_keyboard.current();
     let modifiers = ModifiersState::empty();
     let lock_keys = terminal41::KittyKeys::empty();
     let count = lines.unsigned_abs().min(MAX_WHEEL_REPORTS_PER_AXIS) as usize;
@@ -345,12 +346,12 @@ fn alternate_scroll_bytes(
                 lock_keys,
                 event_type: KittyKeyEventType::Press,
             },
-            terminal.kitty_keyboard.current(),
+            kitty_flags,
             c1_mode,
         )
     {
         if let Some(release) = release {
-            bytes.extend(release.release(modifiers, lock_keys, c1_mode));
+            bytes.extend(release.release(modifiers, lock_keys, kitty_flags, c1_mode));
         }
         return bytes.repeat(count);
     }

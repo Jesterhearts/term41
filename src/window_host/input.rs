@@ -332,9 +332,7 @@ fn handle_platform_key_press(
     {
         return;
     }
-    let text = if host
-        .keyboard
-        .modifiers
+    let text = if effective_keyboard_modifiers(&host.keyboard)
         .intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER)
     {
         modified_text
@@ -475,7 +473,7 @@ fn handle_key_press_with_preedit(
         return;
     }
     let owner = target.local_key_owner();
-    let modifiers = host.keyboard.modifiers;
+    let modifiers = effective_keyboard_modifiers(&host.keyboard);
     let kitty_modifiers = kitty_event_modifiers(&key, &host.keyboard);
     let native_text = native_option_text(
         &key,
@@ -486,12 +484,8 @@ fn handle_key_press_with_preedit(
     let latin_key =
         latin_shortcut_letter(&key, physical).map(|ch| Key::Character(ch.to_string().into()));
     let control_key = latin_key.as_ref().unwrap_or(&key);
-    let interrupt_key = plain_control_character_key(
-        control_key,
-        effective_keyboard_modifiers(&host.keyboard),
-        "c",
-    )
-    .then_some(control_key);
+    let interrupt_key =
+        plain_control_character_key(control_key, modifiers, "c").then_some(control_key);
     let local_key = if modifiers.control_key() && !modifiers.alt_key() {
         control_key
     } else {
@@ -826,8 +820,8 @@ impl InputSource {
         keyboard: &KeyboardRuntime,
     ) -> ModifiersState {
         match self {
-            Self::Keyboard => keyboard.modifiers,
-            Self::NativeOption => keyboard.modifiers - ModifiersState::ALT,
+            Self::Keyboard => effective_keyboard_modifiers(keyboard),
+            Self::NativeOption => effective_keyboard_modifiers(keyboard) - ModifiersState::ALT,
             Self::Ime => ModifiersState::empty(),
         }
     }
@@ -1819,6 +1813,39 @@ mod tests {
         handle_key_release(&mut host, PhysicalKey::Code(KeyCode::ArrowUp));
         up(&mut host, false);
         assert_eq!(draft(&host), "older command");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shift_enter_before_modifiers_changed_inserts_a_newline_without_submitting() {
+        let tab = TabId(1);
+        let (mut host, _events, _pty, mut reader) = echo_editor_pty(tab);
+        handle_ime_commit(&mut host, "draft");
+        sync_modifier_key_from_keyboard_event(
+            &mut host.keyboard,
+            PhysicalKey::Code(KeyCode::ShiftLeft),
+            &Key::Named(NamedKey::Shift),
+            ElementState::Pressed,
+        );
+        assert!(!host.keyboard.modifiers.shift_key());
+
+        press_test_key(
+            &mut host,
+            Key::Named(NamedKey::Enter),
+            KeyCode::Enter,
+            false,
+        );
+
+        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+        assert_eq!(
+            endpoint
+                .command_editor
+                .view(&commands41::EditorSettings::default())
+                .text,
+            "draft\n"
+        );
+        let input = capture_pty_input(&mut endpoint.writer, &mut reader, Duration::from_secs(5));
+        assert!(!input.contains(&b'\r'), "unexpected submit: {input:?}");
     }
 
     #[cfg(unix)]

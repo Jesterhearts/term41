@@ -269,23 +269,19 @@ pub(crate) fn handle_key_release(
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return;
     };
-    let c1_mode = {
-        let terminal = target.terminal.lock();
-        if terminal.modes.vt52_mode
-            || !terminal
-                .kitty_keyboard
-                .current()
-                .contains(terminal41::KittyFlags::REPORT_EVENT_TYPES)
-        {
-            return;
-        }
-        terminal.modes.c1_mode
-    };
+    let modes = target.terminal.lock().keyboard_modes();
+    if modes.vt52
+        || !modes
+            .kitty
+            .contains(terminal41::KittyFlags::REPORT_EVENT_TYPES)
+    {
+        return;
+    }
     let mut modifiers = kitty_event_modifiers(&key, &host.keyboard);
     if native_option {
         modifiers.remove(ModifiersState::ALT);
     }
-    let bytes = identity.release(modifiers, host.keyboard.lock_keys, c1_mode);
+    let bytes = identity.release(modifiers, host.keyboard.lock_keys, modes.kitty, modes.c1);
     if let Err(error) =
         target
             .writer
@@ -440,8 +436,7 @@ pub(super) fn kitty_event_modifiers(
     key: &Key,
     keyboard: &KeyboardRuntime,
 ) -> ModifiersState {
-    let physical = keyboard.physical_modifiers.modifiers();
-    let mut modifiers = keyboard.modifiers | physical;
+    let mut modifiers = effective_keyboard_modifiers(keyboard);
     let Key::Named(named) = key else {
         return modifiers;
     };
@@ -453,7 +448,10 @@ pub(super) fn kitty_event_modifiers(
         _ => None,
     };
     if let Some(family) = family {
-        modifiers.set(family, physical.contains(family));
+        modifiers.set(
+            family,
+            keyboard.physical_modifiers.modifiers().contains(family),
+        );
     }
     modifiers
 }
