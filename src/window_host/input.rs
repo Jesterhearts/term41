@@ -92,13 +92,20 @@ pub(super) fn emit_popup_rerun_paste(
     if !expected.matches(&terminal, target) {
         return Err(PASTE_TARGET_CHANGED);
     }
+    let bracketed = match mode {
+        PasteMode::Bracketed => true,
+        PasteMode::Terminal => expected.bracketed(),
+        PasteMode::Clipboard(_) => expected.bracketed() && !terminal.paste_events_enabled(),
+    };
     let bytes = apply_host_input(&mut terminal, HostInput::PasteText { text, mode }).host_bytes;
     if bytes.is_empty() {
         return Ok(());
     }
+    let len = bytes.len();
+    // Queue an independent paste without taking over a deferred clipboard read.
     target
         .writer
-        .write(&bytes)
+        .write_edit_paste(bytes, 0..len, bracketed)
         .map_err(|_| "Could not paste: terminal input is full or closed")?;
     super::shell_editing::invalidate_shell_submission(&mut target.shell_editing, &terminal);
     let prompt = terminal.shell_prompt_id();
@@ -1198,6 +1205,70 @@ mod tests {
         assert_eq!(
             capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
             b"\x1b[200~first\nsecond\x1b[201~|"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_c_interrupts_a_rerun_paste_and_closes_its_bracketed_frame() {
+        let gate = tempfile::tempdir().unwrap();
+        let resume = gate.path().join("resume");
+        let script = format!(
+            "stty raw -echo; printf ready; dd bs=1 count=1 2>/dev/null; printf paused; while [ ! \
+             -f '{}' ]; do sleep 0.01; done; exec cat",
+            resume.display(),
+        );
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?2004h");
+        let (mut endpoint, _pty, mut reader) = test_pty(tab, term.inner, &script);
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+
+        let text = "p".repeat(1024 * 1024);
+        let expected = PasteTerminalState::capture(&endpoint.terminal.lock(), &endpoint);
+        emit_popup_rerun_paste(&mut endpoint, expected, &text, PasteMode::Bracketed).unwrap();
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        assert_eq!(
+            read_pty_until(&mut reader, b"paused", timeout),
+            b"\x1bpaused"
+        );
+        press_ctrl_c(&mut host);
+        std::fs::write(resume, b"").unwrap();
+
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        let output = capture_pty_input(writer, &mut reader, timeout);
+        let delivered = output
+            .strip_prefix(b"[200~")
+            .unwrap()
+            .strip_suffix(b"\x1b[201~\x03|")
+            .unwrap();
+        assert!(delivered.len() < text.len());
+        assert!(delivered.iter().all(|&byte| byte == b'p'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rerun_does_not_consume_a_deferred_clipboard_paste() {
+        let (mut endpoint, _pty, mut reader) =
+            ready_echo_pty(TabId(1), TestTerm::new_80x24().inner);
+        let expected = PasteTerminalState::capture(&endpoint.terminal.lock(), &endpoint);
+        endpoint.writer.begin_deferred_write().unwrap();
+        endpoint.writer.write(b"held").unwrap();
+
+        assert!(
+            emit_popup_rerun_paste(&mut endpoint, expected, "rerun", PasteMode::Terminal).is_err()
+        );
+        endpoint
+            .writer
+            .finish_deferred_paste_owned(b"clipboard".to_vec(), false)
+            .unwrap();
+
+        assert_eq!(
+            capture_pty_input(&mut endpoint.writer, &mut reader, Duration::from_secs(5)),
+            b"clipboardheld|"
         );
     }
 

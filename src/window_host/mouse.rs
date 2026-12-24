@@ -736,16 +736,14 @@ fn handle_popup_mouse_input(
     };
     let in_gutter = left_press && matches!(hit, PointerHit::Gutter);
     let opened = in_gutter && open_gutter_popup(host);
-    if left_press && gutter_open && !opened {
+    let dismiss_gutter = gutter_open && (left_press || button == MouseButton::Middle) && !opened;
+    if dismiss_gutter {
         close_gutter_popup(&host.render, &mut host.input);
     }
-    if tab_open || (left_press && gutter_open) || opened {
+    if tab_open || dismiss_gutter || opened {
         host.notify_interaction_changed();
     }
-    if in_gutter
-        || left_press && gutter_open
-        || tab_open && (left_press || button == MouseButton::Right)
-    {
+    if in_gutter || dismiss_gutter || tab_open {
         MouseHandling::Handled
     } else {
         MouseHandling::Unhandled

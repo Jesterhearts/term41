@@ -920,7 +920,7 @@ fn terminal_mouse_protocol_ignores_chrome_and_unmatched_releases() {
 
 #[cfg(unix)]
 #[test]
-fn outside_middle_press_dismisses_tab_menu_before_reporting_both_clicks() {
+fn outside_middle_press_dismisses_tab_menu_without_reporting_the_click() {
     use std::time::Duration;
 
     let (mut host, _) = headless_host();
@@ -957,7 +957,60 @@ fn outside_middle_press_dismisses_tab_menu_before_reporting_both_clicks() {
         .unwrap();
     assert_eq!(
         read_pty_until(&mut reader, b"!", timeout),
-        b"\x1b[<1;3;1M\x1b[<1;3;1m\x1b[<0;3;1M\x1b[<0;3;1m!"
+        b"\x1b[<0;3;1M\x1b[<0;3;1m!"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn outside_middle_press_dismisses_menus_without_pasting_primary_selection() {
+    use std::time::Duration;
+
+    let (mut host, _) = headless_host();
+    let tab = TabId(1);
+    let mut term = TestTerm::new_80x24();
+    term.clipboard = clip41::Clipboard::in_memory();
+    term.clipboard.set(ClipboardKind::Primary, "primary text");
+    let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+    host.input.endpoints.insert(tab, endpoint);
+    host.input.active_tab = Some(tab);
+    {
+        let mut state = host.render.input_state.lock();
+        state.tab_order = vec![tab];
+        state.cell_width = 8;
+        state.cell_height = 16;
+        state.gutter_width = 12;
+        state.tab_context_menu = Some(crate::renderer::TabContextMenu {
+            tab_id: tab,
+            x: 32.0,
+            hovered_item: None,
+        });
+    }
+    host.mouse.pos = (16.0, 32.0);
+
+    handle_mouse_input(&mut host, true, MouseButton::Middle, false);
+    handle_mouse_input(&mut host, false, MouseButton::Middle, false);
+    assert!(host.render.input_state.lock().tab_context_menu.is_none());
+    assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
+
+    host.render.input_state.lock().gutter_popup = Some(crate::renderer::GutterPopup {
+        tab_id: tab,
+        text: Default::default(),
+        anchor_x: 32.0,
+        anchor_y: 48.0,
+        duration_text: None,
+        hovered_item: None,
+    });
+
+    handle_mouse_input(&mut host, true, MouseButton::Middle, false);
+    handle_mouse_input(&mut host, false, MouseButton::Middle, false);
+    assert!(host.render.input_state.lock().gutter_popup.is_none());
+    assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
+
+    let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+    assert_eq!(
+        capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
+        b"|"
     );
 }
 
