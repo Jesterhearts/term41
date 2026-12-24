@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 log.workspace       = true
 thiserror.workspace = true
-utils41.workspace   = true
+utils41             = { path = "../utils41", default-features = false }
 
 [target."cfg(unix)".dependencies]
 rustix = { workspace = true, features = ["fs"] }

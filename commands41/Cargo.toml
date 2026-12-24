@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 nucleo-matcher.workspace       = true
 unicode-segmentation.workspace = true
-utils41.workspace              = true
+utils41                        = { path = "../utils41", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true

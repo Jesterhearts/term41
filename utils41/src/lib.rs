@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! The epnonymous "utils" module. This is a grab-bag for small helper functions
-//! and types that don't fit anywhere else. Is any project really complete
-//! without one of these?
+//! Shared helpers for command replay, interpolation, PNG decoding, and timing.
+//!
+//! The `palette` and `web-time` features are enabled by default and provide
+//! `blend_colors` and `Instant`, respectively. Command replay and numeric
+//! interpolation are available without any features. PNG decoding requires
+//! `png`.
 
+#[cfg(feature = "palette")]
 use palette::Srgb;
 
 /// Decode the first PNG frame as straight RGBA8. Bound the full canvas
@@ -105,6 +109,7 @@ pub fn lerp_u8(
     lerp(start as f32, end as f32, t).round().clamp(0.0, 255.0) as u8
 }
 
+#[cfg(feature = "palette")]
 pub fn blend_colors(
     a: Srgb<u8>,
     b: Srgb<u8>,
@@ -118,4 +123,5 @@ pub fn blend_colors(
 }
 
 /// Monotonic frame and protocol clock, also available in browsers.
+#[cfg(feature = "web-time")]
 pub use web_time::Instant;

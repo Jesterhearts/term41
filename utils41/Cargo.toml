@@ -4,12 +4,15 @@ version = "0.3.1"
 edition = "2024"
 
 [dependencies]
-palette.workspace = true
-png               = { workspace = true, optional = true }
-web-time          = "1"
+palette  = { workspace = true, optional = true }
+png      = { workspace = true, optional = true }
+web-time = { version = "1", optional = true }
 
 [features]
-png = ["dep:png"]
+default  = ["palette", "web-time"]
+palette  = ["dep:palette"]
+png      = ["dep:png"]
+web-time = ["dep:web-time"]
 
 [lints]
 workspace = true
