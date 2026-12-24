@@ -561,6 +561,7 @@ impl TerminalProcessor {
             let mut actions = 0_u8;
             let mut yielded = false;
             let mut pending_columns = None;
+            let mut requested_different_width = false;
             let mut check_deadline = false;
 
             loop {
@@ -594,12 +595,18 @@ impl TerminalProcessor {
                         terminal.modes.deccolm_saved_cols = Some(80);
                     }
                     pending_columns = Some(cols);
+                    requested_different_width |= u32::from(cols) != terminal.viewport.cols;
                     continue;
                 }
                 // The next action may observe the width. It has already been
                 // parsed, so finish it before yielding to the runtime.
                 if let Some(cols) = pending_columns.take() {
-                    check_deadline = apply::apply_columns(&mut access, cols, &mut effects);
+                    check_deadline = apply::apply_columns(
+                        &mut access,
+                        cols,
+                        std::mem::take(&mut requested_different_width),
+                        &mut effects,
+                    );
                 }
                 let reply_start = effects.host_bytes.len();
                 match frame.dcs.consume(action) {
@@ -683,7 +690,7 @@ impl TerminalProcessor {
                 }
             }
             if let Some(cols) = pending_columns {
-                apply::apply_columns(&mut access, cols, &mut effects);
+                apply::apply_columns(&mut access, cols, requested_different_width, &mut effects);
             }
             let consumed = parser.tell();
             *offset += consumed;
@@ -1153,7 +1160,36 @@ mod tests {
         assert!(!snapshot.visuals.resized());
         assert_eq!(term.take_pending_host_resize(), None);
         assert_eq!(term.viewport.cols, 80);
-        assert_eq!((term.active.scroll_top, term.active.scroll_bottom), (4, 19));
+    }
+
+    #[test]
+    fn adjacent_and_split_column_requests_reset_the_same_margins() {
+        for (start_cols, first, second, wide) in [
+            (80, b"\x1b[132$|".as_slice(), b"\x1b[80$|".as_slice(), false),
+            (132, b"\x1b[80$|".as_slice(), b"\x1b[132$|".as_slice(), true),
+        ] {
+            for split in [false, true] {
+                let mut term = TestTerm::new(start_cols, 24, 100, 16, 8);
+                term.allow_host_resize();
+                term.process(b"\x1b[?40h\x1b[5;20r\x1b[?69h\x1b[5;60s");
+                assert_eq!((term.active.scroll_top, term.active.scroll_bottom), (4, 19));
+                assert_eq!((term.active.left_margin, term.active.right_margin), (4, 59));
+                if split {
+                    term.process(first);
+                    term.process(second);
+                } else {
+                    term.process(&[first, second].concat());
+                    assert_eq!(term.take_pending_host_resize(), None);
+                }
+                assert_eq!(term.viewport.cols, start_cols);
+                assert_eq!((term.active.scroll_top, term.active.scroll_bottom), (0, 23));
+                assert_eq!(
+                    (term.active.left_margin, term.active.right_margin),
+                    (0, start_cols - 1)
+                );
+                assert_eq!(term.modes.deccolm_saved_cols, wide.then_some(80));
+            }
+        }
     }
 
     #[test]

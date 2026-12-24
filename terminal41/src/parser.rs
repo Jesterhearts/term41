@@ -57,9 +57,10 @@ pub(crate) fn requested_columns(
         return None;
     }
     match csi_parse(screen, modes, params, b"$", '|') {
-        ParsedCsiAction::Resize(csi::resize::ResizeCsiAction::Columns(cols @ (80 | 132))) => {
-            Some(cols)
-        }
+        ParsedCsiAction::Resize(csi::resize::ResizeCsiAction::Columns {
+            cols: cols @ (80 | 132),
+            ..
+        }) => Some(cols),
         _ => None,
     }
 }

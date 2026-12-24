@@ -51,16 +51,7 @@ pub(crate) fn resize_screen(
         cols: new_cols,
         top: 0,
     };
-    let margin_end = screen.right_margin.saturating_add(1);
-    if screen.cursor.col == margin_end
-        && screen.last_char.is_some()
-        && margin_end < current_row_display_cols(screen, &old_viewport)
-    {
-        // The one-past-margin position becomes usable when resize resets
-        // margins.
-        screen.cursor.col = screen.right_margin;
-    }
-    cancel_saved_interior_margin_wrap(screen, &old_viewport);
+    prepare_margin_reset(screen, &old_viewport);
     let top = reading_position(screen, &old_viewport).map(|position| position.top as usize);
     let completed_rows = screen.archive.rendered_rows();
     let mut active_top = top.and_then(|row| row.checked_sub(completed_rows));
@@ -88,15 +79,51 @@ pub(crate) fn resize_screen(
             rendered_scrollback_len(screen, &new_viewport).saturating_sub(mapped_top as u32);
     }
 
-    screen.scroll_top = 0;
-    screen.scroll_bottom = new_rows.saturating_sub(1);
-    screen.left_margin = 0;
-    screen.right_margin = new_cols.saturating_sub(1);
+    reset_margins(screen, new_cols, new_rows);
     let first_new_col = screen.tab_stops.len();
     screen.tab_stops.resize(new_cols as usize, false);
     for (col, stop) in screen.tab_stops.iter_mut().enumerate().skip(first_new_col) {
         *stop = col.is_multiple_of(8);
     }
+}
+
+impl Screen {
+    /// Reset resize-related margins without changing the grid dimensions.
+    pub(crate) fn reset_resize_margins(
+        &mut self,
+        viewport: &Viewport,
+    ) {
+        self.grapheme_continuation = false;
+        prepare_margin_reset(self, viewport);
+        reset_margins(self, viewport.cols, viewport.rows);
+    }
+}
+
+fn prepare_margin_reset(
+    screen: &mut Screen,
+    viewport: &Viewport,
+) {
+    let margin_end = screen.right_margin.saturating_add(1);
+    if screen.cursor.col == margin_end
+        && screen.last_char.is_some()
+        && margin_end < current_row_display_cols(screen, viewport)
+    {
+        // The one-past-margin position becomes usable when resize resets
+        // margins.
+        screen.cursor.col = screen.right_margin;
+    }
+    cancel_saved_interior_margin_wrap(screen, viewport);
+}
+
+fn reset_margins(
+    screen: &mut Screen,
+    cols: u32,
+    rows: u32,
+) {
+    screen.scroll_top = 0;
+    screen.scroll_bottom = rows.saturating_sub(1);
+    screen.left_margin = 0;
+    screen.right_margin = cols.saturating_sub(1);
 }
 
 fn resize_scrolling_grid(

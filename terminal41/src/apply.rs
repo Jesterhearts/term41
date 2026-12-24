@@ -386,12 +386,16 @@ fn synchronized_update_index(modes: BorrowedParams<'_>) -> Option<usize> {
 pub(crate) fn apply_columns(
     access: &mut TerminalAccess<'_, '_>,
     cols: u16,
+    skipped_width_change: bool,
     effects: &mut TerminalEffects,
 ) -> bool {
     let terminal = access.terminal();
     let old_cols = terminal.viewport.cols;
     let trusted_prompt = terminal.trusted_shell_prompt();
-    let action = ParsedCsiAction::Resize(crate::parser::ResizeCsiAction::Columns(cols));
+    let action = ParsedCsiAction::Resize(crate::parser::ResizeCsiAction::Columns {
+        cols,
+        skipped_width_change,
+    });
     apply_classified(
         access,
         dispatch::TerminalAction::Csi(dispatch::CsiAction::Parsed(action)),
