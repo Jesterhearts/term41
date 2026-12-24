@@ -342,6 +342,16 @@ fn notify_dropped_downloads(
     }
 }
 
+fn permission_modal_blocked(modals: &super::ModalRuntime) -> bool {
+    modals.permission_modal.is_some()
+        || modals.pending_download.is_some()
+        || modals.recording_close_pending()
+        || matches!(
+            modals.confirmation,
+            Some(super::Confirmation::CloseWindow(_))
+        )
+}
+
 /// Returns true if a download was dropped because the approval queue was full.
 fn queue_permission_request(
     host: &mut WindowHost,
@@ -359,21 +369,8 @@ fn queue_permission_request(
         show_toast(host, UNVERIFIED_CLIPBOARD_READ);
         return false;
     }
-    let modal = host.modals.permission_modal.as_ref();
-    if modal.is_some()
-        || host.modals.pending_download.is_some()
-        || matches!(
-            host.modals.recording_popup,
-            Some(
-                super::RecordingPopupState::PendingClose { .. }
-                    | super::RecordingPopupState::FinishingWindow { .. }
-            )
-        )
-        || matches!(
-            host.modals.confirmation,
-            Some(super::Confirmation::CloseWindow(_))
-        )
-    {
+    if permission_modal_blocked(&host.modals) {
+        let modal = host.modals.permission_modal.as_ref();
         let pending = &mut host.modals.queued_permission_requests;
         let duplicate = pending
             .iter()
@@ -481,24 +478,10 @@ fn finish_permission_modal(host: &mut WindowHost) {
 }
 
 pub(crate) fn show_next_permission(host: &mut WindowHost) {
-    if host.modals.permission_modal.is_none()
-        && host.modals.pending_download.is_none()
-        && !matches!(
-            host.modals.recording_popup,
-            Some(
-                super::RecordingPopupState::PendingClose { .. }
-                    | super::RecordingPopupState::FinishingWindow { .. }
-            )
-        )
-        && !matches!(
-            host.modals.confirmation,
-            Some(super::Confirmation::CloseWindow(_))
-        )
+    if !permission_modal_blocked(&host.modals)
+        && let Some((tab_id, next)) = host.modals.queued_permission_requests.pop_front()
     {
-        let queue = &mut host.modals.queued_permission_requests;
-        if let Some((tab_id, next)) = queue.pop_front() {
-            show_permission_modal(host, tab_id, next);
-        }
+        show_permission_modal(host, tab_id, next);
     }
 }
 
@@ -623,6 +606,7 @@ mod tests {
             );
         }
         for is_read in [true, true, false, true] {
+            show_next_permission(&mut host);
             assert!(matches!(
                 &host.modals.permission_modal.as_ref().unwrap().request,
                 PermissionRequest::Clipboard(approval, Some(3)) if approval.is_read() == is_read
@@ -630,6 +614,51 @@ mod tests {
             settle_permission_modal(&mut host, PermissionDecision::Deny);
         }
         assert!(host.modals.permission_modal.is_none());
+    }
+
+    #[test]
+    fn close_prompts_block_new_and_queued_permissions() {
+        use super::super::Confirmation;
+        use super::super::RecordingPopupState;
+
+        let id = TabId(1);
+        for (recording, confirmation) in [
+            (
+                Some(RecordingPopupState::PendingClose { tabs: vec![id] }),
+                None,
+            ),
+            (
+                Some(RecordingPopupState::FinishingWindow {
+                    tabs: vec![id],
+                    recordings: Vec::new(),
+                    confirmed_failures: 0,
+                }),
+                None,
+            ),
+            (None, Some(Confirmation::CloseWindow(vec![id]))),
+        ] {
+            let (mut host, _) = headless_host();
+            host.input.active_tab = Some(id);
+            host.modals.recording_popup = recording;
+            host.modals.confirmation = confirmation;
+            request_permission(
+                &mut host,
+                id,
+                PermissionRequest::OpenLink("https://example.com".into()),
+            );
+            assert!(host.modals.permission_modal.is_none());
+            assert_eq!(host.modals.queued_permission_requests.len(), 1);
+
+            show_next_permission(&mut host);
+            assert!(host.modals.permission_modal.is_none());
+            assert_eq!(host.modals.queued_permission_requests.len(), 1);
+
+            host.modals.recording_popup = None;
+            host.modals.confirmation = None;
+            show_next_permission(&mut host);
+            assert!(host.modals.permission_modal.is_some());
+            assert!(host.modals.queued_permission_requests.is_empty());
+        }
     }
 
     #[test]

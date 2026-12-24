@@ -1,7 +1,10 @@
-use std::sync::LazyLock;
+use std::sync::OnceLock;
 use std::time::Instant;
 
+use parking_lot::Mutex;
+use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use super::InputRuntime;
 use super::TabId;
@@ -35,18 +38,46 @@ enum Request {
     Close(Key),
 }
 
-// Desktop services can block. Bound the backlog if the service stops
-// responding.
-static NOTIFICATIONS: LazyLock<mpsc::Sender<Request>> = LazyLock::new(|| {
-    let (sender, receiver) = mpsc::channel::<Request>(8);
-    match runtime41::io_runtime() {
-        Ok(runtime) => {
-            runtime.spawn(deliver_notifications(receiver));
-        }
-        Err(error) => log::warn!("Could not start notification worker: {error}"),
+struct NotificationWorker {
+    runtime: &'static Runtime,
+    sender: mpsc::Sender<Request>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl NotificationWorker {
+    fn start() -> std::io::Result<Self> {
+        let runtime = runtime41::io_runtime()?;
+        // Bound the backlog if the desktop service stops responding.
+        let (sender, receiver) = mpsc::channel(8);
+        let task = runtime.spawn(deliver_notifications(receiver));
+        Ok(Self {
+            runtime,
+            sender,
+            task: Mutex::new(Some(task)),
+        })
     }
-    sender
-});
+
+    fn stop(&self) {
+        if let Some(task) = self.task.lock().take() {
+            task.abort();
+            // Wait for the worker to drop the notification service and its
+            // icons.
+            if let Err(error) = self.runtime.block_on(task)
+                && !error.is_cancelled()
+            {
+                log::warn!("Notification worker failed: {error}");
+            }
+        }
+    }
+}
+
+static NOTIFICATIONS: OnceLock<Option<NotificationWorker>> = OnceLock::new();
+
+pub(crate) fn shutdown_notifications() {
+    if let Some(worker) = NOTIFICATIONS.get_or_init(|| None) {
+        worker.stop();
+    }
+}
 
 async fn deliver_notifications(mut receiver: mpsc::Receiver<Request>) {
     let mut service = notify41::Service::default();
@@ -288,9 +319,26 @@ fn send(message: String) {
 }
 
 fn enqueue(request: Request) {
-    if let Err(error) = NOTIFICATIONS.try_send(request) {
+    let worker = NOTIFICATIONS.get_or_init(|| match NotificationWorker::start() {
+        Ok(worker) => Some(worker),
+        Err(error) => {
+            log::warn!("Could not start notification worker: {error}");
+            None
+        }
+    });
+    if let Some(worker) = worker
+        && let Err(error) = worker.sender.try_send(request)
+    {
         log::debug!("Dropped command notification: {error}");
     }
+}
+
+#[test]
+fn stopping_notifications_closes_the_request_channel() {
+    let worker = NotificationWorker::start().unwrap();
+    worker.stop();
+    assert!(worker.sender.is_closed());
+    worker.stop();
 }
 
 #[derive(Default)]

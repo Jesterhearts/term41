@@ -442,7 +442,9 @@ mod tests {
             id,
             PermissionRequest::OpenLink("https://example.org".to_owned()),
         );
+        super::super::permissions::show_next_permission(&mut host);
         assert!(host.modals.permission_modal.is_none());
+        assert_eq!(host.modals.queued_permission_requests.len(), 1);
 
         let (approval, result) = receive_save_result(&events);
         assert!(result.is_err());
