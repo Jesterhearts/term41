@@ -297,29 +297,42 @@ where
             break;
         }
         if seen.insert(dir.to_owned()) {
-            complete &= collect_commands(dir, discovery, &mut commands, budget);
+            complete &= scan_command_directory(dir, discovery, &mut commands, budget);
         }
     }
     CommandScan { commands, complete }
 }
 
-fn collect_commands(
+fn scan_command_directory(
     dir: &Path,
     discovery: &CommandDiscovery,
     commands: &mut BTreeMap<String, (String, PathBuf)>,
     budget: &mut ScanBudget,
 ) -> bool {
-    let mut entries = match fs::read_dir(dir) {
+    let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) => {
             return matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
         }
     };
+    collect_commands(entries, discovery, commands, budget)
+}
+
+fn collect_commands(
+    mut entries: impl Iterator<Item = std::io::Result<fs::DirEntry>>,
+    discovery: &CommandDiscovery,
+    commands: &mut BTreeMap<String, (String, PathBuf)>,
+    budget: &mut ScanBudget,
+) -> bool {
     let mut local = BTreeMap::new();
+    let mut complete = true;
     while !budget.exhausted() {
         let Some(entry) = entries.next() else { break };
         budget.entries -= 1;
-        let Ok(entry) = entry else { return false };
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
         if !is_executable_file(&entry) {
             continue;
         }
@@ -342,15 +355,15 @@ fn collect_commands(
             }
         }
     }
-    // Only publish complete directories. In particular, a later file in
-    // this directory may have higher PATHEXT priority on Windows.
+    // If the budget ends the scan, an unvisited file could have higher
+    // PATHEXT priority on Windows.
     if budget.exhausted() {
         return false;
     }
     for (key, (_, path, command)) in local {
         commands.entry(key).or_insert((command, path));
     }
-    true
+    complete
 }
 
 fn command_comparison_key(command: &str) -> String {
@@ -465,6 +478,46 @@ mod tests {
         });
         assert_eq!(&*catalog.names(), ["tool"]);
         assert!(catalog.paths().contains_key("tool"));
+    }
+
+    #[test]
+    fn command_entries_before_and_after_a_read_error_keep_directory_precedence() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let later = root.path().join("later");
+        for dir in [&first, &later] {
+            fs::create_dir(dir).unwrap();
+            write_executable(dir.join("one"));
+            write_executable(dir.join("two"));
+        }
+        let discovery = CommandDiscovery {
+            #[cfg(windows)]
+            extensions: Some(".EXE".into()),
+            #[cfg(windows)]
+            extensionless: false,
+        };
+        let mut entries = fs::read_dir(&first).unwrap();
+        let first_entry = entries.next().unwrap();
+        let error = std::io::Error::from(ErrorKind::PermissionDenied);
+        let entries = [first_entry, Err(error)].into_iter().chain(entries);
+        let mut commands = BTreeMap::new();
+        let mut budget = ScanBudget::new();
+        assert!(!collect_commands(
+            entries,
+            &discovery,
+            &mut commands,
+            &mut budget
+        ));
+        assert!(scan_command_directory(
+            &later,
+            &discovery,
+            &mut commands,
+            &mut budget
+        ));
+        for name in ["one", "two"] {
+            let (_, path) = &commands[&command_comparison_key(name)];
+            assert_eq!(path.parent(), Some(first.as_path()));
+        }
     }
 
     #[test]
