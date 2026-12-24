@@ -530,13 +530,15 @@ fn handle_key_press_with_preedit(
                 || search_query_key(local_key, modifiers).is_none())
     });
     if repeat {
+        let suppress_command_repeat =
+            interrupt_key.is_some() || plain_control_character_key(local_key, modifiers, "m");
         if !handle_key_repeat(
             host,
             owner,
             shortcut,
             physical,
             &key,
-            local_key,
+            suppress_command_repeat,
             text_with_all_modifiers.as_deref(),
         ) {
             return;
@@ -630,7 +632,7 @@ fn handle_key_repeat(
     shortcut: Option<Action>,
     physical: PhysicalKey,
     key: &Key,
-    local_key: &Key,
+    suppress_command_repeat: bool,
     text: Option<&str>,
 ) -> bool {
     if let Some(forwarded) = host.keyboard.forwarded_keys.get(&physical) {
@@ -657,8 +659,7 @@ fn handle_key_repeat(
         LocalKeyOwner::Modal(ModalInput::HistoryDeletion) => *key != Key::Named(NamedKey::Enter),
         LocalKeyOwner::Editor(_) | LocalKeyOwner::Terminal(_) => {
             !matches!(key, Key::Named(NamedKey::Enter | NamedKey::Escape))
-                && !plain_control_character_key(local_key, host.keyboard.modifiers, "c")
-                && !plain_control_character_key(local_key, host.keyboard.modifiers, "m")
+                && !suppress_command_repeat
         }
         _ => true,
     }
@@ -1226,24 +1227,25 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn sync_physical_control(
+        host: &mut WindowHost,
+        state: ElementState,
+    ) {
+        sync_modifier_key_from_keyboard_event(
+            &mut host.keyboard,
+            PhysicalKey::Code(KeyCode::ControlLeft),
+            &Key::Named(NamedKey::Control),
+            state,
+        );
+    }
+
+    #[cfg(unix)]
     fn press_physical_ctrl_c(host: &mut WindowHost) {
         assert!(host.keyboard.modifiers.is_empty());
-        let control = PhysicalKey::Code(KeyCode::ControlLeft);
-        let control_key = Key::Named(NamedKey::Control);
-        sync_modifier_key_from_keyboard_event(
-            &mut host.keyboard,
-            control,
-            &control_key,
-            ElementState::Pressed,
-        );
+        sync_physical_control(host, ElementState::Pressed);
         press_test_key(host, Key::Character("c".into()), KeyCode::KeyC, false);
         handle_key_release(host, PhysicalKey::Code(KeyCode::KeyC));
-        sync_modifier_key_from_keyboard_event(
-            &mut host.keyboard,
-            control,
-            &control_key,
-            ElementState::Released,
-        );
+        sync_physical_control(host, ElementState::Released);
     }
 
     #[cfg(unix)]
@@ -1681,7 +1683,11 @@ mod tests {
         handle_ime_commit(&mut host, "draft");
         press_c(&mut host, false);
         press_c(&mut host, true);
+        sync_physical_control(&mut host, ElementState::Pressed);
+        assert!(host.keyboard.modifiers.is_empty());
+        press_c(&mut host, true);
         handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+        sync_physical_control(&mut host, ElementState::Released);
         press_c(&mut host, true);
 
         let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
