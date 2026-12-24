@@ -544,11 +544,7 @@ async fn write_recording(
 }
 
 pub(crate) fn next_recording_path() -> Option<PathBuf> {
-    let directory = if let Some(profile) = config41::profile_dir() {
-        profile.join("data").join("recordings")
-    } else {
-        dirs::cache_dir()?.join("term41").join("recordings")
-    };
+    let directory = config41::recordings_dir_path()?;
     let ts = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
     let stamp = ts
         .format(RECORDING_FILENAME_FORMAT)

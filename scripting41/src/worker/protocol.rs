@@ -6,9 +6,9 @@ use std::io::{
     self,
 };
 
-use config41::ScriptPermissions;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use utils41::ScriptPermissions;
 
 use crate::WorkerInput;
 

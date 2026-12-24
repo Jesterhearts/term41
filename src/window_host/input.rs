@@ -3894,7 +3894,7 @@ mod tests {
             std::sync::Arc::make_mut(&mut state.command_editor_config).vim_mode = false;
             state.keybindings = Keybindings::from_config(vec![Keybinding {
                 key: KeySpec::Char('k'),
-                mods: ModifiersState::CONTROL,
+                mods: ModifiersState::CONTROL.into(),
                 action: Action::OpenSearch,
             }]);
         }

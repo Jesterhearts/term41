@@ -297,10 +297,10 @@ mod tests {
         snap.input_caret = Some((0, 0));
         let mut fonts = FontSystem::embedded(16.0, 1);
         let mut cache = GlyphCache::new();
-        let editor = commands41::CommandLineView {
+        let editor = command_data41::CommandLineView {
             text: String::new(),
             cursor: 0,
-            cursor_style: commands41::CommandEditorCursorStyle::Beam,
+            cursor_style: command_data41::CommandEditorCursorStyle::Beam,
             spans: Vec::new(),
             selection: None,
             completion: Some("H".into()),

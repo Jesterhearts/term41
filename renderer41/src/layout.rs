@@ -650,9 +650,9 @@ pub fn terminal_block_y_offset_rows(
 }
 
 pub fn visible_command_editor<'a>(
-    command_editor: Option<&'a commands41::CommandLineView>,
+    command_editor: Option<&'a command_data41::CommandLineView>,
     snap: &TermSnapshot,
-) -> Option<&'a commands41::CommandLineView> {
+) -> Option<&'a command_data41::CommandLineView> {
     command_editor.filter(|_| {
         !snap.command_editor_hidden
             && !snap.on_alt_screen
@@ -723,11 +723,11 @@ pub(crate) fn command_completion_popup(
 
 pub fn command_cursor_shape(
     default: config41::CursorShape,
-    editor: Option<&commands41::CommandLineView>,
+    editor: Option<&command_data41::CommandLineView>,
 ) -> config41::CursorShape {
     editor.map_or(default, |editor| match editor.cursor_style {
-        commands41::CommandEditorCursorStyle::Block => config41::CursorShape::Block,
-        commands41::CommandEditorCursorStyle::Beam => config41::CursorShape::Beam,
+        command_data41::CommandEditorCursorStyle::Block => config41::CursorShape::Block,
+        command_data41::CommandEditorCursorStyle::Beam => config41::CursorShape::Beam,
     })
 }
 
@@ -1381,10 +1381,10 @@ mod row_tests {
     #[test]
     fn command_editor_is_hidden_while_scrolled_back() {
         let mut snap = snapshot(80, 24);
-        let view = commands41::CommandLineView {
+        let view = command_data41::CommandLineView {
             text: String::new(),
             cursor: 0,
-            cursor_style: commands41::CommandEditorCursorStyle::Beam,
+            cursor_style: command_data41::CommandEditorCursorStyle::Beam,
             spans: Vec::new(),
             selection: None,
             completion: None,

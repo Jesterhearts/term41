@@ -9,6 +9,7 @@ default-run  = "term41"
 [workspace]
 members = [
   "clip41",
+  "command-data41",
   "commands41",
   "config41",
   "demos41",
@@ -43,6 +44,7 @@ atomic_refcell       = "0.1.14"
 base64               = "0.23.1"
 bitflags             = "2.13.2"
 clip41               = { path = "clip41", default-features = false }
+command-data41       = { path = "command-data41" }
 commands41           = { path = "commands41" }
 config41             = { path = "config41", default-features = false }
 demos41              = { path = "demos41" }
@@ -61,6 +63,7 @@ infer                = { version = "0.22.0", default-features = false }
 input-encoding41     = { path = "input-encoding41" }
 libc                 = "0.2.191"
 log                  = "0.4.35"
+lru                  = "0.19.2"
 notify41             = { path = "notify41" }
 nucleo-matcher       = "0.3.1"
 osc41                = { path = "osc41" }
@@ -92,12 +95,12 @@ tempfile             = "3.27.0"
 terminal41           = { path = "terminal41", default-features = false }
 tether-map           = "0.2.1"
 thiserror            = "2.0.21"
-tokio                = "1.54.2"
+tokio                = "1.55.0"
 tracing              = "0.1.44"
 triple_buffer        = "9.0.1"
 unicode-segmentation = "1.14.0"
 unicode-width        = "0.2.3"
-utils41              = { path = "utils41" }
+utils41              = { path = "utils41", default-features = false }
 vte-mode41           = { path = "vte-mode41" }
 vtepp                = { path = "vtepp" }
 windows-sys          = "0.101.0"
@@ -129,7 +132,10 @@ bitflags.workspace             = true
 cfg-if                         = "1.0.5"
 clip41                         = { workspace = true, features = ["system-clipboard"] }
 commands41.workspace           = true
-config41                       = { workspace = true, features = ["file-config"] }
+config41                       = { workspace = true, features = [
+  "file-config",
+  "winit"
+] }
 dirs.workspace                 = true
 flate2.workspace               = true
 font41                         = { workspace = true, features = ["system-fonts"] }

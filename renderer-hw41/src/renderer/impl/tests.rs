@@ -1084,8 +1084,8 @@ fn wayland_renderer(
 fn open_menus_emit_no_completion_foreground_or_background_geometry(
     event_loop: &winit::event_loop::EventLoop<()>
 ) {
-    use commands41::CommandEditorCursorStyle;
-    use commands41::CommandLineView;
+    use command_data41::CommandEditorCursorStyle;
+    use command_data41::CommandLineView;
     use renderer41::GUTTER_MENU_ITEMS;
     use renderer41::POPUP_WIDTH_CELLS;
     use renderer41::TabInfo;

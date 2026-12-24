@@ -11,8 +11,8 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 
-use config41::ScriptPermissions;
 use mlua::chunk::ChunkMode;
+use utils41::ScriptPermissions;
 
 #[cfg(windows)]
 use super::protocol::START_WORKER;

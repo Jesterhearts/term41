@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use commands41::CommandLineView;
+use command_data41::CommandLineView;
 use config41::CursorShape;
 use font41::attrs::CellAttrs;
 use terminal41::RowSnapshot;
@@ -236,7 +236,7 @@ pub fn apply_sticky_prompt(
 
 #[cfg(test)]
 mod tests {
-    use commands41::CommandEditorCursorStyle;
+    use command_data41::CommandEditorCursorStyle;
     use terminal41::selection::SelectionMode;
     use terminal41::test_support::TestTerm;
 

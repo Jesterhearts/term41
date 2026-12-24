@@ -24,12 +24,12 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
+use command_data41::replay_retention::RetainedCommand;
+use command_data41::replay_retention::RetentionCount;
+use command_data41::replay_retention::RetentionLimit;
 use file_records::strip_line_ending;
 use provider_process::run_command;
 use utils41::executable_search_dirs;
-use utils41::replay_retention::RetainedCommand;
-use utils41::replay_retention::RetentionCount;
-use utils41::replay_retention::RetentionLimit;
 
 const DEFAULT_MAX_ENTRIES: usize = 1000;
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(750);

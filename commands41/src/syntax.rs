@@ -1,27 +1,10 @@
+use crate::HighlightKind;
+use crate::HighlightSpan;
 use crate::ShellSyntax;
 use crate::shell_lexer::MAX_SUBSTITUTION_DEPTH;
 use crate::shell_lexer::ShellLexer;
 use crate::shell_lexer::SpanKind;
 use crate::shell_lexer::shell_assignment_value;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HighlightKind {
-    Plain,
-    Command,
-    Keyword,
-    Builtin,
-    String,
-    Variable,
-    Operator,
-    Comment,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HighlightSpan {
-    pub start: usize,
-    pub end: usize,
-    pub kind: HighlightKind,
-}
 
 pub fn highlight_shell(text: &str) -> Vec<HighlightSpan> {
     highlight_shell_with_syntax(text, ShellSyntax::Posix)

@@ -31,6 +31,7 @@ use config41::ConfigChange;
 use config41::PowerPreference;
 use config41::VSync;
 use config41::config;
+use config41::config_snapshot;
 #[cfg(test)]
 use config41::keybindings::Action;
 use font41::FontSystem;
@@ -573,8 +574,8 @@ impl RenderHost {
                     let attached = &self.tabs[idx];
                     // The source can already have adopted a higher scrollback
                     // limit before this renderer receives its reload event.
-                    let latest = config();
-                    grid::apply_tab_settings(attached, &latest);
+                    let latest = config_snapshot();
+                    grid::apply_tab_settings(attached, &latest, latest.allows_scrollback_trim());
                     let activated_at = {
                         let state = self.input_state.lock();
                         let generation = state.tab_focus_generation;
@@ -1056,7 +1057,11 @@ impl RenderHost {
         if reloads.contains(ConfigReloads::SETTINGS) {
             // The full snapshot includes the latest catalog and reloads scripts
             // once.
-            self.apply_config(Arc::unwrap_or_clone(config()));
+            let snapshot = config_snapshot();
+            self.apply_config(
+                (*snapshot.settings).clone(),
+                snapshot.allows_scrollback_trim(),
+            );
         } else {
             if reloads.contains(ConfigReloads::SCRIPTS) {
                 self.reload_scripts();
@@ -1097,6 +1102,7 @@ impl RenderHost {
     fn apply_config(
         &mut self,
         mut next: Config,
+        allow_scrollback_trim: bool,
     ) {
         let editor_sync = if self.config.command_editor.enabled != next.command_editor.enabled {
             CommandEditorConfigSync::ApplyConfiguredEnabled
@@ -1120,7 +1126,7 @@ impl RenderHost {
         self.config = next;
 
         for tab in &self.tabs {
-            grid::apply_tab_settings(tab, &self.config);
+            grid::apply_tab_settings(tab, &self.config, allow_scrollback_trim);
         }
         self.reload_scripts();
         self.sync_input_state_with_editor_config(editor_sync);
@@ -1825,7 +1831,7 @@ pub(crate) mod test_support {
         renderer: &mut RenderHost,
         config: Config,
     ) {
-        renderer.apply_config(config);
+        renderer.apply_config(config, false);
     }
 
     /// Deliver queued window messages and consume other app events.
@@ -2191,7 +2197,7 @@ fn reloading_after_script_removal_restores_the_default_window_title() {
     );
     assert_eq!(titles(), ["Script title"]);
 
-    renderer.apply_config(Config::default());
+    renderer.apply_config(Config::default(), false);
     renderer.script_presentation.sync_window_title(
         0,
         &renderer.tabs,
@@ -2341,10 +2347,13 @@ fn font_reload_cancels_a_pending_initial_fit() {
     ));
     let config = renderer.config.clone();
     let width = renderer.font_system.cell_width();
-    renderer.apply_config(Config {
-        font_size: 8.0,
-        ..config
-    });
+    renderer.apply_config(
+        Config {
+            font_size: 8.0,
+            ..config
+        },
+        false,
+    );
 
     assert!(renderer.font_system.cell_width() < width);
     assert_eq!(renderer.initial_font_pitch, None);
@@ -2374,7 +2383,7 @@ fn consent_requires_repaint_after_font_gutter_or_window_geometry_round_trip() {
         gutter: true,
         ..Config::default()
     };
-    renderer.apply_config(config.clone());
+    renderer.apply_config(config.clone(), false);
     let size = window.metrics.window_size;
 
     for change in [
@@ -2403,20 +2412,26 @@ fn consent_requires_repaint_after_font_gutter_or_window_geometry_round_trip() {
 
         match change {
             LayoutChange::FontSize => {
-                renderer.apply_config(Config {
-                    font_size: 8.0,
-                    ..config.clone()
-                });
+                renderer.apply_config(
+                    Config {
+                        font_size: 8.0,
+                        ..config.clone()
+                    },
+                    false,
+                );
                 assert!(consent_geometry(&renderer.input_state.lock(), size) != geometry);
-                renderer.apply_config(config.clone());
+                renderer.apply_config(config.clone(), false);
             }
             LayoutChange::Gutter => {
-                renderer.apply_config(Config {
-                    gutter: false,
-                    ..config.clone()
-                });
+                renderer.apply_config(
+                    Config {
+                        gutter: false,
+                        ..config.clone()
+                    },
+                    false,
+                );
                 assert_eq!(renderer.input_state.lock().gutter_width, 0);
-                renderer.apply_config(config.clone());
+                renderer.apply_config(config.clone(), false);
             }
             LayoutChange::WindowSize => {
                 for width in [size.0 + 1, size.0] {
@@ -2465,7 +2480,7 @@ fn combined_gutter_and_font_reload_keeps_scrollback() {
     };
     renderer.config = config.clone();
     let (tab, _endpoint, _reader) = test_tab_pty(id, "exec cat");
-    grid::apply_tab_settings(&tab, &config);
+    grid::apply_tab_settings(&tab, &config, false);
     renderer.accept_startup_tabs(vec![tab]);
 
     let old_cell_width = renderer.font_system.cell_width();
@@ -2485,11 +2500,14 @@ fn combined_gutter_and_font_reload_keeps_scrollback() {
         assert_eq!(retained_rows(&terminal), document_rows);
     }
 
-    renderer.apply_config(Config {
-        font_size: 8.0,
-        gutter: true,
-        ..config
-    });
+    renderer.apply_config(
+        Config {
+            font_size: 8.0,
+            gutter: true,
+            ..config
+        },
+        false,
+    );
 
     let terminal = renderer.tabs[0].terminal.lock();
     assert!(terminal.viewport().cols >= 10);
@@ -2506,10 +2524,13 @@ fn config_reload_updates_allow_shift_escape() {
     renderer.accept_startup_tabs(vec![tab]);
     let mut processor = TerminalProcessor::new();
     for allow_shift_escape in [false, true] {
-        renderer.apply_config(Config {
-            allow_shift_escape,
-            ..renderer.config.clone()
-        });
+        renderer.apply_config(
+            Config {
+                allow_shift_escape,
+                ..renderer.config.clone()
+            },
+            false,
+        );
         assert_eq!(renderer.config.allow_shift_escape, allow_shift_escape);
         let mut terminal = endpoint.terminal.lock();
         processor.process_bytes(&mut terminal, b"\x1b[?1000h\x1b[>1s");
@@ -2562,7 +2583,8 @@ fn attaching_opening_and_closing_tabs_preserve_the_window_grid_epoch() {
 
     let (mut tab, opened_endpoint, _opened_reader) = test_tab_pty(opened, "exec cat");
     let (cols, rows) = renderer.current_window_grid_size().unwrap();
-    grid::apply_tab_settings(&tab, &config());
+    let snapshot = config_snapshot();
+    grid::apply_tab_settings(&tab, &snapshot, snapshot.allows_scrollback_trim());
     resize_tab_to_grid(&tab, cols, rows, &renderer.font_system);
     tab.window_sync_epoch = Some(epoch);
     let opened_terminal = opened_endpoint.terminal.clone();

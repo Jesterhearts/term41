@@ -1,24 +1,10 @@
 use std::io;
 use std::path::Path;
-use std::path::PathBuf;
 
 use tracing_appender::non_blocking::NonBlocking;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::RollingFileAppender;
 use tracing_appender::rolling::Rotation;
-
-fn directory() -> Option<PathBuf> {
-    if let Some(profile) = config41::profile_dir() {
-        return Some(profile.join("logs"));
-    }
-    #[cfg(target_os = "macos")]
-    let path = dirs::home_dir()?.join("Library/Logs/term41");
-    #[cfg(windows)]
-    let path = dirs::data_local_dir()?.join("term41/logs");
-    #[cfg(not(any(target_os = "macos", windows)))]
-    let path = dirs::state_dir()?.join("term41/logs");
-    Some(path)
-}
 
 fn appender(path: &Path) -> io::Result<RollingFileAppender> {
     utils41::ensure_private_dir(path, "term41 log directory")?;
@@ -32,7 +18,7 @@ fn appender(path: &Path) -> io::Result<RollingFileAppender> {
 }
 
 pub(crate) fn open() -> Option<(NonBlocking, WorkerGuard)> {
-    let Some(path) = directory() else {
+    let Some(path) = config41::logs_dir_path() else {
         eprintln!("term41: could not locate the log directory");
         return None;
     };
@@ -47,6 +33,7 @@ pub(crate) fn open() -> Option<(NonBlocking, WorkerGuard)> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::process::Command;
 
     use super::*;
@@ -60,7 +47,12 @@ mod tests {
                 config41::scripts_dir_path(),
                 Some(root.join("config/scripts"))
             );
-            assert_eq!(directory(), Some(root.join("logs")));
+            assert_eq!(config41::logs_dir_path(), Some(root.join("logs")));
+            assert_eq!(config41::cache_dir_path(), Some(root.join("cache")));
+            assert_eq!(
+                config41::history_db_path(),
+                Some(root.join("data/history.sqlite3"))
+            );
             drop(open().expect("open the isolated log"));
             return;
         }

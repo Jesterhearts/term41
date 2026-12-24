@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::ops::Deref;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -78,13 +79,58 @@ use watch_paths::collect_link_paths;
 use watch_paths::completion_watch_paths;
 use watch_paths::discard_directory_watches;
 
+/// Explicit limits from the last successfully parsed file. Missing and
+/// invalid values never authorize deletion through the manual action.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryLimits {
+    pub scrollback: Option<u32>,
+    pub commands: Option<usize>,
+    pub per_directory: Option<usize>,
+}
+
+/// One publication of file settings and their reload and approval state.
+#[derive(Debug, Clone, Default)]
+pub struct ConfigSnapshot {
+    pub settings: Arc<Config>,
+    pub pending_limits: HistoryLimits,
+    pub approved_limits: HistoryLimits,
+    pub reload: ConfigReload,
+}
+
+impl ConfigSnapshot {
+    /// Whether these settings may discard existing scrollback.
+    pub fn allows_scrollback_trim(&self) -> bool {
+        self.reload == ConfigReload::Confirmed
+            || self.approved_limits.scrollback == Some(self.scrollback_lines)
+    }
+}
+
+impl From<Config> for ConfigSnapshot {
+    fn from(settings: Config) -> Self {
+        Self {
+            settings: Arc::new(settings),
+            pending_limits: HistoryLimits::default(),
+            approved_limits: HistoryLimits::default(),
+            reload: ConfigReload::default(),
+        }
+    }
+}
+
+impl Deref for ConfigSnapshot {
+    type Target = Config;
+
+    fn deref(&self) -> &Config {
+        &self.settings
+    }
+}
+
 struct LiveConfig {
-    config: Arc<Config>,
+    config: Arc<ConfigSnapshot>,
     confirmed_history_limit: usize,
 }
 
 impl LiveConfig {
-    fn new(config: Config) -> Self {
+    fn new(config: ConfigSnapshot) -> Self {
         let confirmed_history_limit = config.command_editor.max_persistent_history_per_dir;
         Self {
             config: Arc::new(config),
@@ -96,12 +142,17 @@ impl LiveConfig {
 #[derive(Default)]
 struct ConfigRuntime {
     live: Mutex<Option<LiveConfig>>,
-    published: ArcSwap<Config>,
+    published: ArcSwap<ConfigSnapshot>,
 }
 
 impl ConfigRuntime {
     #[cfg(test)]
     fn with_config(config: Config) -> Self {
+        Self::with_snapshot(config.into())
+    }
+
+    #[cfg(test)]
+    fn with_snapshot(config: ConfigSnapshot) -> Self {
         let runtime = Self::default();
         runtime.publish(&mut runtime.lock(), LiveConfig::new(config));
         runtime
@@ -140,7 +191,8 @@ fn approve_limits(
     if reviewed == crate::HistoryLimits::default() || live.config.pending_limits != reviewed {
         return None;
     }
-    let config = Arc::make_mut(&mut live.config);
+    let snapshot = Arc::make_mut(&mut live.config);
+    let config = Arc::make_mut(&mut snapshot.settings);
     if let Some(lines) = reviewed.scrollback {
         config.scrollback_lines = lines;
     }
@@ -151,8 +203,8 @@ fn approve_limits(
         config.command_editor.max_persistent_history_per_dir = count;
         live.confirmed_history_limit = count;
     }
-    config.pending_limits = Default::default();
-    config.approved_limits = reviewed;
+    snapshot.pending_limits = Default::default();
+    snapshot.approved_limits = reviewed;
     Some(ConfigChange {
         persistent_history_trim: reviewed.per_directory,
         ..ConfigChange::SETTINGS
@@ -221,8 +273,44 @@ fn config_dir_path() -> Option<PathBuf> {
         .or_else(|| dirs::config_dir().map(|dir| dir.join("term41")))
 }
 
+/// Directory for Lua scripts.
 pub fn scripts_dir_path() -> Option<PathBuf> {
     config_dir_path().map(|dir| dir.join("scripts"))
+}
+
+/// Directory for file logs.
+pub fn logs_dir_path() -> Option<PathBuf> {
+    if let Some(profile) = profile_dir() {
+        return Some(profile.join("logs"));
+    }
+    #[cfg(target_os = "macos")]
+    let path = dirs::home_dir()?.join("Library/Logs/term41");
+    #[cfg(windows)]
+    let path = dirs::data_local_dir()?.join("term41/logs");
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let path = dirs::state_dir()?.join("term41/logs");
+    Some(path)
+}
+
+/// Directory for cached data.
+pub fn cache_dir_path() -> Option<PathBuf> {
+    profile_dir()
+        .map(|dir| dir.join("cache"))
+        .or_else(|| dirs::cache_dir().map(|dir| dir.join("term41")))
+}
+
+/// Directory for output recordings. Profiles keep recordings with their data.
+pub fn recordings_dir_path() -> Option<PathBuf> {
+    let directory = match profile_dir() {
+        Some(profile) => profile.join("data"),
+        None => dirs::cache_dir()?.join("term41"),
+    };
+    Some(directory.join("recordings"))
+}
+
+/// Path to the persistent command history database.
+pub fn history_db_path() -> Option<PathBuf> {
+    data_dir_path().map(|dir| dir.join("history.sqlite3"))
 }
 
 /// Load configuration and notify the caller when config or scripts change.
@@ -232,18 +320,18 @@ pub fn init_config(
     let mut current = CONFIG.lock();
     if let Some(live) = current.as_ref() {
         warn!("Init config called twice");
-        return (Arc::clone(&live.config), ConfigChange::default());
+        return (Arc::clone(&live.config.settings), ConfigChange::default());
     }
 
     let Some(config_path) = config_path() else {
         error!("Failed to initialize config watcher");
-        CONFIG.publish(&mut current, LiveConfig::new(Config::default()));
+        CONFIG.publish(&mut current, LiveConfig::new(ConfigSnapshot::default()));
         return (config(), ConfigChange::default());
     };
 
     let startup = load_startup_config(&config_path);
     let live = LiveConfig::new(startup.config);
-    let config = Arc::clone(&live.config);
+    let config = Arc::clone(&live.config.settings);
     CONFIG.publish(&mut current, live);
     drop(current);
 
@@ -338,15 +426,22 @@ fn publish_catalogs(
     let mut state = current.lock();
     if let Some(live) = state.as_mut() {
         let merged = catalogs.merge(&live.config.command_editor.completion_files);
-        Arc::make_mut(&mut live.config)
+        let snapshot = Arc::make_mut(&mut live.config);
+        Arc::make_mut(&mut snapshot.settings)
             .command_editor
             .command_completions = merged.into();
         current.published.store(Arc::clone(&live.config));
     }
 }
 
-/// Return the current settings. A snapshot stays valid across reloads.
+/// Return the current settings. The returned settings stay valid across
+/// reloads.
 pub fn config() -> Arc<Config> {
+    Arc::clone(&CONFIG.published.load().settings)
+}
+
+/// Return the current settings and their matching reload and approval state.
+pub fn config_snapshot() -> Arc<ConfigSnapshot> {
     CONFIG.published.load_full()
 }
 
@@ -1918,7 +2013,7 @@ mod tests {
         std::fs::write(&path, "opacity = 0.5").unwrap();
         for replace in [false, true] {
             let startup = load_startup_config(&path);
-            let current = ConfigRuntime::with_config(startup.config);
+            let current = ConfigRuntime::with_snapshot(startup.config);
             let initial = current.published.load_full();
             assert_eq!(initial.opacity, 0.5);
             if replace {
@@ -1958,7 +2053,7 @@ mod tests {
         fs::write(&path, "font_size = 20").unwrap();
         fs::hard_link(&path, &alias).unwrap();
         let startup = load_startup_config(&path);
-        let current = ConfigRuntime::with_config(startup.config);
+        let current = ConfigRuntime::with_snapshot(startup.config);
 
         std::thread::scope(|scope| {
             let (sender, events) = watch_event_channel();
@@ -2013,7 +2108,7 @@ mod tests {
         fs::create_dir(&aliases).unwrap();
         fs::write(&path, "font_size = 20").unwrap();
         let startup = load_startup_config(&path);
-        let current = ConfigRuntime::with_config(startup.config);
+        let current = ConfigRuntime::with_snapshot(startup.config);
         let watcher = watch_config_dir(&path, |_| {}).unwrap();
         let (_sender, events) = watch_event_channel();
         let mut state = initialize_watcher(watcher, events, WatchPaths::default(), &current, false);
@@ -2382,7 +2477,7 @@ mod tests {
         std::fs::write(&path, "opacity = 0.5").unwrap();
 
         let startup = load_startup_config(&path);
-        let current = ConfigRuntime::with_config(startup.config);
+        let current = ConfigRuntime::with_snapshot(startup.config);
         let initial = current.published.load_full();
 
         // Lose both events in the gap between the startup load and attachment.
@@ -2411,7 +2506,7 @@ mod tests {
             let (input, changes) = watcher.start(scope, &current);
             assert_eq!(receive(&changes), ConfigChange::SCRIPTS);
             assert!(
-                crate::lua_scripts::list_lua_scripts(&scripts)
+                utils41::lua_scripts::list_lua_scripts(&scripts)
                     .unwrap()
                     .files
                     .is_empty()
@@ -2535,7 +2630,7 @@ mod tests {
             catalog.display(),
         );
         fs::write(&path, original).unwrap();
-        let current = ConfigRuntime::with_config(load_startup_config(&path).config);
+        let current = ConfigRuntime::with_snapshot(load_startup_config(&path).config);
         let watcher = watch_config_dir(&path, |_| {}).unwrap();
         let (_sender, events) = watch_event_channel();
         let mut state = initialize_watcher(watcher, events, WatchPaths::default(), &current, false);
@@ -4246,7 +4341,7 @@ mod tests {
         current: &ConfigRuntime,
         changes: &mpsc::Receiver<()>,
         expected: &str,
-        matches: impl Fn(&Config) -> bool,
+        matches: impl Fn(&ConfigSnapshot) -> bool,
     ) {
         let deadline = Instant::now() + TEST_TIMEOUT;
         loop {
@@ -4305,15 +4400,15 @@ mod tests {
 
     #[test]
     fn reloading_an_invalid_replacement_does_not_enable_default_shortcuts() {
-        use winit::keyboard::Key;
-        use winit::keyboard::ModifiersState;
+        use crate::keybindings::KeyModifiers;
+        use crate::keybindings::KeySpec;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "").unwrap();
-        let current = ConfigRuntime::with_config(load_startup_config(&path).config);
-        let key = Key::Character("w".into());
-        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let current = ConfigRuntime::with_snapshot(load_startup_config(&path).config);
+        let key = KeySpec::Char('w');
+        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
         let binding = || {
             current
                 .lock()
@@ -4321,7 +4416,7 @@ mod tests {
                 .unwrap()
                 .config
                 .keybindings
-                .lookup(&key, mods)
+                .lookup_key(&key, mods)
         };
         assert_eq!(binding(), Some(crate::keybindings::Action::CloseActiveTab));
 
@@ -4361,7 +4456,7 @@ mod tests {
         }
         std::os::unix::fs::symlink(external.join("old"), routing.join("current")).unwrap();
         std::os::unix::fs::symlink(routing.join("current/config.toml"), &path).unwrap();
-        let current = ConfigRuntime::with_config(load_startup_config(&path).config);
+        let current = ConfigRuntime::with_snapshot(load_startup_config(&path).config);
         assert_eq!(current.lock().as_ref().unwrap().config.font_size, 12.0);
         with_native_watcher(
             &path,
@@ -4462,7 +4557,7 @@ mod tests {
         } else {
             std::os::unix::fs::symlink(&target, &path).unwrap();
         }
-        let current = ConfigRuntime::with_config(load_startup_config(&path).config);
+        let current = ConfigRuntime::with_snapshot(load_startup_config(&path).config);
         with_native_watcher(
             &path,
             &current,

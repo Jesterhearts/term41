@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::sync::Weak;
 
 use atomic_refcell::AtomicRefCell;
-use evictor::Lru;
 use image41::DecodedImage;
 use image41::Frame;
+use lru::LruCache;
 use renderer41::TabId;
 use renderer41::image::ImageSourceId;
 use renderer41::image::needs_area_filter;
@@ -162,7 +162,7 @@ pub struct ImageAtlas {
     sampler: wgpu::Sampler,
     pages: Vec<ImageAtlasPage>,
     page_limit: usize,
-    cache: Lru<ImageKey, CachedTile>,
+    cache: LruCache<ImageKey, CachedTile>,
     frame_pins: HashSet<ImageKey>,
     frame_tiles: HashMap<ImageKey, CachedTile>,
     overflow_page: Option<ImageAtlasPage>,
@@ -205,7 +205,7 @@ impl ImageAtlas {
             sampler: resources.sampler,
             pages: Vec::new(),
             page_limit: MAX_ATLAS_PAGES,
-            cache: Lru::new(NonZeroUsize::new(CACHE_CAPACITY).unwrap()),
+            cache: LruCache::new(NonZeroUsize::new(CACHE_CAPACITY).unwrap()),
             frame_pins: HashSet::new(),
             frame_tiles: HashMap::new(),
             overflow_page: None,
@@ -392,13 +392,13 @@ impl ImageAtlas {
         );
 
         let cached = CachedTile::new(tile, pixels);
-        if self.cache.len() >= self.cache.capacity()
+        if self.cache.len() >= self.cache.cap().get()
             && !evict_one_unpinned(&mut self.cache, &mut self.pages, &self.frame_pins)
         {
             self.frame_tiles.insert(key, cached);
         } else {
-            debug_assert!(self.cache.len() < self.cache.capacity());
-            self.cache.insert(key, cached);
+            debug_assert!(self.cache.len() < self.cache.cap().get());
+            self.cache.put(key, cached);
             self.frame_pins.insert(key);
         }
         tile
@@ -596,23 +596,27 @@ fn tile_regions(
 }
 
 fn evict_one_unpinned(
-    cache: &mut Lru<ImageKey, CachedTile>,
+    cache: &mut LruCache<ImageKey, CachedTile>,
     pages: &mut [ImageAtlasPage],
     pinned: &HashSet<ImageKey>,
 ) -> bool {
     let Some(key) = least_recent_unpinned_key(cache, pinned) else {
         return false;
     };
-    let CachedTile { tile, .. } = cache.remove(&key).unwrap();
+    let CachedTile { tile, .. } = cache.pop(&key).unwrap();
     pages[tile.page_index].packer.free(&tile.alloc);
     true
 }
 
 fn least_recent_unpinned_key(
-    cache: &Lru<ImageKey, CachedTile>,
+    cache: &LruCache<ImageKey, CachedTile>,
     pinned: &HashSet<ImageKey>,
 ) -> Option<ImageKey> {
-    cache.keys().find(|key| !pinned.contains(key)).copied()
+    cache
+        .iter()
+        .rev()
+        .find(|(key, _)| !pinned.contains(key))
+        .map(|(key, _)| *key)
 }
 
 fn tile_rgba(
@@ -1163,7 +1167,7 @@ mod tests {
 
     #[test]
     fn unpinned_eviction_skips_entries_used_by_current_frame() {
-        let mut cache = Lru::new(NonZeroUsize::new(4).unwrap());
+        let mut cache = LruCache::new(NonZeroUsize::new(4).unwrap());
         let keys = [
             atlas_key(TabId(1), 0, 0),
             atlas_key(TabId(1), 1, 0),
@@ -1177,7 +1181,7 @@ mod tests {
             alloc: overflow_allocation(&pixels.regions().next().unwrap()),
         };
         for key in keys {
-            cache.insert(key, CachedTile::new(tile, &pixels));
+            cache.put(key, CachedTile::new(tile, &pixels));
         }
 
         let pinned = HashSet::from([keys[0], keys[1]]);

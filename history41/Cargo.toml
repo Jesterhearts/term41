@@ -4,11 +4,11 @@ version = "0.3.1"
 edition = "2024"
 
 [dependencies]
-parking_lot.workspace = true
-rusqlite              = { workspace = true, features = ["hooks"] }
-tether-map.workspace  = true
-thiserror.workspace   = true
-utils41               = { path = "../utils41", default-features = false }
+command-data41.workspace = true
+parking_lot.workspace    = true
+rusqlite                 = { workspace = true, features = ["hooks"] }
+tether-map.workspace     = true
+thiserror.workspace      = true
 
 [target."cfg(unix)".dev-dependencies]
 rustix = { workspace = true, features = ["fs"] }

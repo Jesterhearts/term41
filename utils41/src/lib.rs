@@ -1,16 +1,13 @@
 #![deny(unsafe_code)]
 
-//! Shared helpers for command replay, executable lookup, interpolation, PNG
+//! Shared helpers for executable lookup, file access, interpolation, PNG
 //! decoding, and timing.
-//!
-//! The `palette` and `web-time` features are enabled by default and provide
-//! `blend_colors` and `Instant`, respectively. Command replay and numeric
-//! interpolation are available without any features. PNG decoding requires
-//! `png`.
 
-pub mod command;
+#[cfg(feature = "regular-file")]
+pub mod lua_scripts;
 mod paths;
-pub mod replay_retention;
+#[cfg(feature = "regular-file")]
+pub mod regular_file;
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -22,6 +19,15 @@ pub use paths::default_shell_path;
 pub use paths::detect_shell_kind;
 pub use paths::ensure_private_dir;
 pub use paths::home_directory;
+
+/// Permissions granted to one script by the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScriptPermissions {
+    pub filesystem: bool,
+    pub shell: bool,
+    pub process_info: bool,
+    pub resource_usage: bool,
+}
 
 /// Split an executable search path into directories.
 ///
@@ -96,51 +102,6 @@ pub fn try_decode_png_rgba(
         _ => return Err(PngDecodeError::InvalidData),
     };
     Ok((frame.width, frame.height, rgba))
-}
-
-/// Whether command text can be replayed by the command editor.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ReplayEligibility {
-    Blank,
-    SingleLine,
-    Multiline,
-    UnsupportedControl,
-}
-
-/// Tabs require the same replay support as newlines. Other control characters
-/// cannot be replayed, even if the text consists entirely of whitespace.
-pub fn replay_eligibility(command: &str) -> ReplayEligibility {
-    let mut single_line = true;
-    let mut has_text = false;
-    for ch in command.chars() {
-        match ch {
-            '\n' | '\t' => single_line = false,
-            ch if ch.is_control() => return ReplayEligibility::UnsupportedControl,
-            _ => has_text = has_text || !ch.is_whitespace(),
-        }
-    }
-    match (has_text, single_line) {
-        (false, _) => ReplayEligibility::Blank,
-        (true, true) => ReplayEligibility::SingleLine,
-        (true, false) => ReplayEligibility::Multiline,
-    }
-}
-
-#[test]
-fn replay_eligibility_distinguishes_blank_text_from_unsupported_controls() {
-    use ReplayEligibility::*;
-
-    for (text, eligibility) in [
-        (" \t\n\u{00a0}", Blank),
-        ("écho 世界", SingleLine),
-        ("echo\tone", Multiline),
-        ("echo\none", Multiline),
-        ("echo\n\x1b", UnsupportedControl),
-        ("\r", UnsupportedControl),
-        ("\u{009b}", UnsupportedControl),
-    ] {
-        assert_eq!(replay_eligibility(text), eligibility, "text: {text:?}");
-    }
 }
 
 /// Linear interpolation between two `f32` values.

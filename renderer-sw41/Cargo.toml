@@ -5,22 +5,24 @@ edition = "2024"
 license = "Unlicense"
 
 [dependencies]
-commands41.workspace = true
-config41.workspace   = true
-font41.workspace     = true
-image41.workspace    = true
-log.workspace        = true
-lru                  = "0.19.2"
-palette.workspace    = true
-renderer41.workspace = true
-smol_str.workspace   = true
-softbuffer           = { version = "0.4.8", optional = true }
-terminal41.workspace = true
-utils41.workspace    = true
-winit                = { workspace = true, optional = true }
+command-data41.workspace = true
+config41.workspace       = true
+font41.workspace         = true
+image41.workspace        = true
+log.workspace            = true
+lru.workspace            = true
+palette.workspace        = true
+renderer41.workspace     = true
+smol_str.workspace       = true
+softbuffer               = { version = "0.4.8", optional = true }
+terminal41.workspace     = true
+utils41                  = { workspace = true, features = [
+  "palette",
+  "web-time"
+] }
+winit                    = { workspace = true, optional = true }
 
 [features]
-default = ["window"]
 oxideav = ["image41/oxideav"]
 window  = ["dep:softbuffer", "dep:winit", "terminal41/native-session"]
 

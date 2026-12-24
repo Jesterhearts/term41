@@ -115,7 +115,7 @@ pub(super) fn render_terminal_rows(
     snap: &TermSnapshot,
     layout: &FrameLayout,
     deep_image_coverage: &ImageCoverage,
-    command_editor: Option<&commands41::CommandLineView>,
+    command_editor: Option<&command_data41::CommandLineView>,
     suspend_terminal_area: bool,
     frame_time: Instant,
     geometry: &mut RenderGeometry,

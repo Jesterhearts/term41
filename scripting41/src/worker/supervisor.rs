@@ -11,11 +11,11 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use config41::ScriptPermissions;
 use tokio::process::ChildStdin;
 use tokio::process::ChildStdout;
 use tokio::sync::mpsc as pipe;
 use tokio::time::Instant as AsyncInstant;
+use utils41::ScriptPermissions;
 
 use super::protocol::InputFrame;
 use super::protocol::MAX_MESSAGE_BYTES;

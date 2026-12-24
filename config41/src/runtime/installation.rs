@@ -9,13 +9,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use utils41::regular_file::open_regular_file_with_metadata;
+use utils41::regular_file::read_regular_file_with_len;
+use utils41::regular_file::read_regular_text;
+
 use super::ConfigRuntime;
+use super::ConfigSnapshot;
 use super::LiveConfig;
 use crate::Config;
 use crate::command_editor::KEEP_ALL_PERSISTENT_HISTORY;
-use crate::regular_file::open_regular_file_with_metadata;
-use crate::regular_file::read_regular_file_with_len;
-use crate::regular_file::read_regular_text;
 use crate::schema::ParsedConfig;
 use crate::schema::parse_config;
 
@@ -119,7 +121,7 @@ pub(super) fn install_config(
     let previous = current.as_ref().map(|live| live.config.as_ref());
     let configured_limits = replacement.configured_limits;
     let valid_history_limit = replacement.valid_persistent_history_limit();
-    let mut replacement = replacement.resolve(previous);
+    let mut replacement = replacement.resolve(previous.map(|old| old.settings.as_ref()));
     let mut deferred = Vec::new();
     let mut change = ConfigChange::SETTINGS;
     if previous.is_some_and(|old| old.log_level != replacement.log_level) {
@@ -170,9 +172,11 @@ pub(super) fn install_config(
         }
         confirmed_history_limit = limit;
     }
-    if reload != ConfigReload::Confirmed {
+    let pending_limits = if reload == ConfigReload::Confirmed {
+        crate::HistoryLimits::default()
+    } else {
         let editor = &replacement.command_editor;
-        replacement.pending_limits = crate::HistoryLimits {
+        crate::HistoryLimits {
             // Existing tabs keep their rows after a debounced save. Keep the
             // reduction reviewable through repeated watcher events.
             scrollback: configured_limits.scrollback.filter(|&lines| {
@@ -188,13 +192,17 @@ pub(super) fn install_config(
             per_directory: configured_limits
                 .per_directory
                 .filter(|&count| count < editor.max_persistent_history_per_dir),
-        };
-    }
-    replacement.reload = reload;
+        }
+    };
     runtime.publish(
         &mut current,
         LiveConfig {
-            config: Arc::new(replacement),
+            config: Arc::new(ConfigSnapshot {
+                settings: Arc::new(replacement),
+                pending_limits,
+                approved_limits: crate::HistoryLimits::default(),
+                reload,
+            }),
             confirmed_history_limit,
         },
     );
@@ -313,7 +321,7 @@ pub(super) fn load_stable_config(path: &Path) -> Result<ParsedConfig, ConfigLoad
 fn read_stable_config(path: &Path) -> io::Result<String> {
     let (file, metadata) = open_regular_file_with_metadata(path)?;
     #[cfg(target_os = "linux")]
-    crate::regular_file::read_lease::acquire(&file)?;
+    utils41::regular_file::read_lease::acquire(&file)?;
 
     // A replacement can leave the opened file readable. Compare both the
     // handle and the current path while the writer exclusion is still held.
@@ -362,7 +370,7 @@ impl ConfigObservation {
 }
 
 pub(super) struct StartupConfig {
-    pub(super) config: Config,
+    pub(super) config: ConfigSnapshot,
     pub(super) change: ConfigChange,
     pub(super) observed: ConfigObservation,
 }
@@ -413,7 +421,7 @@ fn read_startup_file(path: &Path) -> StartupRead {
 
 fn confirm_startup_file(_file: &File) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    return crate::regular_file::read_lease::acquire(_file);
+    return utils41::regular_file::read_lease::acquire(_file);
     #[cfg(target_os = "windows")]
     return Ok(());
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -462,11 +470,12 @@ fn resolve_startup_config(
             (Config::default(), ConfigChange::default())
         }
     };
+    let mut pending_limits = crate::HistoryLimits::default();
     if unreadable || (!confirmed && (!missing || retry)) {
         // Command writes enforce the live limit too, including against history
         // saved under a higher limit in an earlier session.
         config.command_editor.max_persistent_history_per_dir = KEEP_ALL_PERSISTENT_HISTORY;
-        config.pending_limits.per_directory =
+        pending_limits.per_directory =
             configured_limit.filter(|&limit| limit < KEEP_ALL_PERSISTENT_HISTORY);
         if let Err(error) = confirmation
             && configured_limit.is_some()
@@ -479,7 +488,12 @@ fn resolve_startup_config(
         }
     }
     StartupConfig {
-        config,
+        config: ConfigSnapshot {
+            settings: Arc::new(config),
+            pending_limits,
+            approved_limits: crate::HistoryLimits::default(),
+            reload: ConfigReload::default(),
+        },
         change,
         observed: ConfigObservation { stamp, retry },
     }
@@ -744,7 +758,7 @@ mod tests {
             KEEP_ALL_PERSISTENT_HISTORY
         );
 
-        let current = ConfigRuntime::with_config(config);
+        let current = ConfigRuntime::with_snapshot(config);
         for (text, confidence, expected_limit, expected_trim) in [
             (
                 valid,
@@ -810,7 +824,7 @@ mod tests {
             usize::MAX
         );
 
-        let current = ConfigRuntime::with_config(config);
+        let current = ConfigRuntime::with_snapshot(config);
         let mut publication = ConfigPublication::new(retry);
         assert!(
             publication
@@ -857,7 +871,7 @@ mod tests {
             config.command_editor.max_persistent_history_per_dir,
             KEEP_ALL_PERSISTENT_HISTORY
         );
-        let current = ConfigRuntime::with_config(config);
+        let current = ConfigRuntime::with_snapshot(config);
         writeln!(writer, "opacity = 0.5").unwrap();
         drop(writer);
 
@@ -1060,7 +1074,7 @@ mod tests {
                 let retry = observed.retry;
                 assert_eq!(config.opacity, 0.5);
                 assert!(!retry);
-                let current = ConfigRuntime::with_config(config);
+                let current = ConfigRuntime::with_snapshot(config);
                 let mut writer = options.open(&path).unwrap();
                 write!(writer, "opacity = 0.7").unwrap();
                 let mut publication = ConfigPublication::default();

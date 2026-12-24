@@ -28,7 +28,10 @@ tracing.workspace              = true
 triple_buffer.workspace        = true
 unicode-segmentation.workspace = true
 unicode-width.workspace        = true
-utils41.workspace              = true
+utils41                        = { workspace = true, features = [
+  "palette",
+  "web-time"
+] }
 vte-mode41.workspace           = true
 vtepp.workspace                = true
 
@@ -40,7 +43,14 @@ pty-pipe41 = { workspace = true, features = ["test-support"] }
 
 [features]
 default        = ["native-session"]
-native-session = ["clip41/system-clipboard", "config41/file-config", "dep:futures-util", "dep:pty-pipe41", "dep:tokio", "font41/system-fonts", "image41/file-media"]
+native-session = [
+  "clip41/system-clipboard",
+  "dep:futures-util",
+  "dep:pty-pipe41",
+  "dep:tokio",
+  "font41/system-fonts",
+  "image41/file-media"
+]
 
 [lints]
 workspace = true

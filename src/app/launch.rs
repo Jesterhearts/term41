@@ -1173,15 +1173,20 @@ fn reconcile_open_window_config(
     // Apply configuration changes from PTY setup before interpreting child
     // output.
     let prepared = &mut spawned.prepared;
+    let snapshot = config41::config_snapshot();
     let fonts_changed =
-        prepared.reconcile_window_config(config41::config(), surface.window.scale_factor());
+        prepared.reconcile_window_config(snapshot.settings.clone(), surface.window.scale_factor());
     surface.size.can_fit_fonts &= !fonts_changed;
     let changed = surface.wallpaper.reconcile(&prepared.config);
     surface
         .wallpaper
         .update(surface.presenter.as_mut(), changed);
     if let Some(session) = &spawned.session {
-        crate::renderer::grid::apply_tab_settings(&session.tab, &prepared.config);
+        crate::renderer::grid::apply_tab_settings(
+            &session.tab,
+            &prepared.config,
+            snapshot.allows_scrollback_trim(),
+        );
     }
     if let Some(presenter) = &mut surface.presenter {
         presenter

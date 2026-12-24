@@ -8,11 +8,21 @@ palette  = { workspace = true, optional = true }
 png      = { workspace = true, optional = true }
 web-time = { version = "1", optional = true }
 
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+linux-raw-sys = { version = "0.12", optional = true }
+
+[target."cfg(unix)".dependencies]
+libc = { workspace = true, optional = true }
+
 [features]
-default  = ["palette", "web-time"]
-palette  = ["dep:palette"]
-png      = ["dep:png"]
-web-time = ["dep:web-time"]
+default      = ["palette", "web-time"]
+palette      = ["dep:palette"]
+png          = ["dep:png"]
+regular-file = ["dep:libc", "dep:linux-raw-sys"]
+web-time     = ["dep:web-time"]
 
 [lints]
 workspace = true

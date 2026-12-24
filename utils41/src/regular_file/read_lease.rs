@@ -7,7 +7,8 @@ use std::os::fd::AsRawFd as _;
 use linux_raw_sys::general as linux;
 
 // The file must be freshly opened. Its read lease lasts until close.
-pub(crate) fn acquire(file: &File) -> io::Result<()> {
+/// Acquire a Linux read lease that lasts until the file is closed.
+pub fn acquire(file: &File) -> io::Result<()> {
     let fd = file.as_raw_fd();
     let owner = linux::f_owner_ex {
         type_: linux::F_OWNER_TID as libc::c_int,

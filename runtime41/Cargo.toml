@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 # Older releases can panic if reactor worker creation fails.
-tokio = { version = "1.55.0", features = ["net", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "time"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc.workspace = true

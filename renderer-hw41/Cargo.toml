@@ -8,28 +8,31 @@ license = "Unlicense"
 atomic_refcell.workspace = true
 atomic-write-file        = { version = "0.3.1", optional = true }
 bytemuck                 = { version = "1.25.2", features = ["derive", "extern_crate_alloc"] }
-commands41.workspace     = true
-config41                 = { workspace = true, features = ["file-config"] }
-dirs.workspace           = true
-evictor                  = "0.7.2"
+command-data41.workspace = true
+config41.workspace       = true
+dirs                     = { workspace = true, optional = true }
 font41                   = { workspace = true, features = ["system-fonts"] }
 image41                  = { workspace = true, features = ["file-media"] }
 log.workspace            = true
+lru.workspace            = true
 palette.workspace        = true
 pollster                 = "1.0.3"
 renderer41.workspace     = true
 smol_str.workspace       = true
-terminal41               = { workspace = true, features = ["native-session"] }
+terminal41.workspace     = true
 tracing.workspace        = true
 wgpu                     = { version = "31.0.1", default-features = false, features = ["gles", "serde", "wgsl"] }
 winit.workspace          = true
+
+[dev-dependencies]
+terminal41 = { workspace = true, features = ["native-session"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "31.0.1", default-features = false, features = ["metal"] }
 
 [features]
 oxideav = ["image41/oxideav"]
-vulkan  = ["dep:atomic-write-file", "wgpu/vulkan"]
+vulkan  = ["dep:atomic-write-file", "dep:dirs", "wgpu/vulkan"]
 
 [lints]
 workspace = true

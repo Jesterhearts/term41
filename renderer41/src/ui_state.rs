@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use commands41::CommandLineView;
+use command_data41::CommandLineView;
 use terminal41::TermSnapshot;
 
 use crate::GutterPopup;
@@ -349,7 +349,7 @@ impl ResolvedOverlays<'_> {
 mod tests {
     use std::time::Duration;
 
-    use commands41::CommandEditorCursorStyle;
+    use command_data41::CommandEditorCursorStyle;
     use terminal41::terminal_snapshot_buffer;
     use terminal41::test_support::TestTerm;
     use utils41::Instant;

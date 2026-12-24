@@ -7,6 +7,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use notify::Event;
+#[cfg(target_os = "linux")]
+use utils41::regular_file::open_regular_file;
+#[cfg(target_os = "linux")]
+use utils41::regular_file::read_lease;
 
 #[cfg(target_os = "linux")]
 use super::RetryBackoff;
@@ -19,10 +23,6 @@ use super::inode_watches::FileIdentity;
 #[cfg(target_os = "linux")]
 use super::inode_watches::InodeFile;
 use super::watch_event::WatchEventImpact;
-#[cfg(target_os = "linux")]
-use crate::regular_file::open_regular_file;
-#[cfg(target_os = "linux")]
-use crate::regular_file::read_lease;
 
 #[cfg(target_os = "linux")]
 struct PendingCreation {

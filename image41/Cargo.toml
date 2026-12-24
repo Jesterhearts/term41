@@ -19,7 +19,7 @@ oxideav-mov           = { version = "0.0.7", optional = true }
 oxideav-mp4           = { version = "0.0.11", optional = true }
 palette.workspace     = true
 parking_lot.workspace = true
-utils41               = { workspace = true, features = ["png"] }
+utils41               = { workspace = true, features = ["png", "web-time"] }
 vtepp.workspace       = true
 zune-jpeg             = "0.5.15"
 

@@ -10,14 +10,14 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub use command_data41::CommandCompletion as CommandCompletionConfig;
+pub use command_data41::SubcommandCompletion as SubcommandCompletionConfig;
+use command_data41::has_unsupported_shell_controls;
 #[cfg(feature = "file-config")]
 use indexmap::IndexMap;
 use serde::Deserialize;
 #[cfg(feature = "file-config")]
 use serde::Deserializer;
-pub use utils41::command::CommandCompletion as CommandCompletionConfig;
-pub use utils41::command::SubcommandCompletion as SubcommandCompletionConfig;
-use utils41::command::has_unsupported_shell_controls;
 
 use crate::dedupe_paths;
 use crate::deserialize::HistoryLimit;
@@ -276,7 +276,7 @@ fn load_command_completion_file(
     path: &Path
 ) -> Result<CommandCompletionFile, CommandCompletionLoadError> {
     const MAX_CATALOG_BYTES: u64 = 8 * 1024 * 1024;
-    let contents = crate::read_completed_text(path, MAX_CATALOG_BYTES)
+    let contents = utils41::regular_file::read_completed_text(path, MAX_CATALOG_BYTES)
         .map_err(CommandCompletionLoadError::Io)?;
     serde_json::from_str(&contents).map_err(CommandCompletionLoadError::Json)
 }

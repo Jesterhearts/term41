@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use commands41::CommandLineView;
+use command_data41::CommandLineView;
 use palette::Srgb;
 use palette::color_difference::Wcag21RelativeContrast;
 use terminal41::RowSnapshot;
@@ -248,8 +248,8 @@ fn inline_preview_background(
 
 #[cfg(test)]
 mod tests {
+    use command_data41::CommandEditorCursorStyle;
     use commands41::CommandEditor;
-    use commands41::CommandEditorCursorStyle;
     use commands41::EditOutcome;
     use commands41::EditorInput;
     use commands41::EditorSettings;

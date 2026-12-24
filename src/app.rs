@@ -577,7 +577,7 @@ impl AppHost {
         change: config41::ConfigChange,
     ) {
         if let Some(limit) = change.persistent_history_trim
-            && let Some(path) = history_runtime::history_db_path()
+            && let Some(path) = config41::history_db_path()
         {
             history_runtime::schedule_retention_trim(
                 &mut self.history_writer.borrow_mut(),

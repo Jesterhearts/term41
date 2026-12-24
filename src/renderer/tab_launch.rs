@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
-use config41::config;
+use config41::config_snapshot;
 
 use super::RenderHost;
 use super::grid;
@@ -249,8 +249,8 @@ impl RenderHost {
         focus_request: u64,
     ) {
         let id = session.tab.id;
-        let latest = config();
-        grid::apply_tab_settings(&session.tab, &latest);
+        let latest = config_snapshot();
+        grid::apply_tab_settings(&session.tab, &latest, latest.allows_scrollback_trim());
         let first_tab = self.tabs.is_empty();
         let requested_focus = {
             let state = self.input_state.lock();

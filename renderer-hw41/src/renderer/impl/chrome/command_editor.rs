@@ -20,7 +20,7 @@ pub(in crate::renderer::r#impl) fn render_command_editor(
     font_system: &mut FontSystem,
     snap: &TermSnapshot,
     rows: &[Arc<RowSnapshot>],
-    editor: &commands41::CommandLineView,
+    editor: &command_data41::CommandLineView,
     layout: &FrameLayout,
     bg_vertices: &mut Vec<BgVertex>,
     bg_indices: &mut Vec<u32>,

@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use utils41::ReplayEligibility;
-use utils41::replay_eligibility;
-use utils41::replay_retention::RetentionLimit;
+use command_data41::ReplayEligibility;
+use command_data41::replay_eligibility;
+use command_data41::replay_retention::RetentionLimit;
 
 use crate::TextBuffer;
 use crate::undo::UndoHistory;

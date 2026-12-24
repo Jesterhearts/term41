@@ -35,7 +35,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
- "const-random",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -661,13 +660,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "command-data41"
+version = "0.3.1"
+
+[[package]]
 name = "commands41"
 version = "0.3.1"
 dependencies = [
+ "command-data41",
  "nucleo-matcher",
  "tempfile",
  "unicode-segmentation",
- "utils41",
 ]
 
 [[package]]
@@ -704,11 +707,12 @@ name = "config41"
 version = "0.3.1"
 dependencies = [
  "arc-swap",
+ "bitflags 2.13.2",
+ "command-data41",
  "cursor-icon",
  "dirs 7.0.0",
  "indexmap",
  "libc",
- "linux-raw-sys 0.12.1",
  "log",
  "notify",
  "palette",
@@ -737,25 +741,6 @@ checksum = "a06aeb73f470f66dcdbf7223caeebb85984942f22f1adb2a088cf9668146bbbc"
 dependencies = [
  "cfg-if",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "const-random"
-version = "0.1.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d38d4bb3e79c716fd0330d8da84171b0135e59e01076e99f22b75a64c56e952c"
-dependencies = [
- "const-random-macro",
-]
-
-[[package]]
-name = "const-random-macro"
-version = "0.1.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d66bb491e9fc48cb3fed9d57df886880a751d540d645ebc86b6d9d35b8fa8457"
-dependencies = [
- "getrandom 0.4.4",
- "tiny-keccak",
 ]
 
 [[package]]
@@ -1246,19 +1231,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1a05365e3b1c6d1650318537c7460c6923f1abdd272ad6842baa2b509957a06"
 dependencies = [
  "num-traits",
-]
-
-[[package]]
-name = "evictor"
-version = "0.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5028ae9a01ec339aa2e3808c1371ce886683bb2fe770ae8bdfd2aad04328cd6"
-dependencies = [
- "ahash",
- "indexmap",
- "rand 0.10.4",
- "rustc_version",
- "tether-map",
 ]
 
 [[package]]
@@ -1764,12 +1736,12 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 name = "history41"
 version = "0.3.1"
 dependencies = [
+ "command-data41",
  "parking_lot 0.13.0",
  "rusqlite",
  "rustix 1.1.6",
  "tether-map",
  "thiserror 2.0.21",
- "utils41",
 ]
 
 [[package]]
@@ -4271,13 +4243,13 @@ dependencies = [
  "atomic-write-file",
  "atomic_refcell",
  "bytemuck",
- "commands41",
+ "command-data41",
  "config41",
  "dirs 7.0.0",
- "evictor",
  "font41",
  "image41",
  "log",
+ "lru 0.19.2",
  "palette",
  "pollster",
  "renderer41",
@@ -4292,7 +4264,7 @@ dependencies = [
 name = "renderer-sw41"
 version = "0.3.1"
 dependencies = [
- "commands41",
+ "command-data41",
  "config41",
  "font41",
  "image41",
@@ -4311,6 +4283,7 @@ dependencies = [
 name = "renderer41"
 version = "0.3.1"
 dependencies = [
+ "command-data41",
  "commands41",
  "config41",
  "font41",
@@ -4504,7 +4477,6 @@ name = "scripting41"
 version = "0.3.1"
 dependencies = [
  "arc-swap",
- "config41",
  "log",
  "mlua",
  "parking_lot 0.13.0",
@@ -4515,6 +4487,7 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "tokio",
+ "utils41",
  "windows-sys 0.101.0",
 ]
 
@@ -4649,6 +4622,7 @@ dependencies = [
 name = "shellhist41"
 version = "0.3.1"
 dependencies = [
+ "command-data41",
  "log",
  "rustix 1.1.6",
  "thiserror 2.0.21",
@@ -5341,15 +5315,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tiny-keccak"
-version = "2.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c9d3793400a45f954c52e73d068316d76b6f4e36977e3fcebb13a2721e80237"
-dependencies = [
- "crunchy",
-]
-
-[[package]]
 name = "tiny-skia"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5683,8 +5648,11 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 name = "utils41"
 version = "0.3.1"
 dependencies = [
+ "libc",
+ "linux-raw-sys 0.12.1",
  "palette",
  "png",
+ "tempfile",
  "web-time",
 ]
 

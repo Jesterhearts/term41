@@ -343,7 +343,7 @@ pub(crate) fn shared_history_writer(
     events: WindowEventSender,
 ) -> Option<&mut HistoryWriter> {
     if writer.is_none() {
-        *writer = history_db_path().and_then(|path| spawn_history_writer(path, events));
+        *writer = config41::history_db_path().and_then(|path| spawn_history_writer(path, events));
     }
     writer.as_mut()
 }
@@ -560,10 +560,6 @@ async fn complete_history_job(
     {
         error!("A persistent history operation stopped unexpectedly: {error}");
     }
-}
-
-pub(crate) fn history_db_path() -> Option<PathBuf> {
-    config41::data_dir_path().map(|dir| dir.join("history.sqlite3"))
 }
 
 pub(crate) fn store_request(

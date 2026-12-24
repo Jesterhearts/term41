@@ -1052,17 +1052,17 @@ fn a_queued_key_bound_to_new_tab_can_edit_find_after_launch() {
     host.render.input_state.lock().keybindings = Keybindings::from_config(vec![
         Keybinding {
             key: KeySpec::Char('t'),
-            mods: ModifiersState::empty(),
+            mods: ModifiersState::empty().into(),
             action: Action::NewTab,
         },
         Keybinding {
             key: KeySpec::Char('t'),
-            mods: ModifiersState::CONTROL,
+            mods: ModifiersState::CONTROL.into(),
             action: Action::NewTab,
         },
         Keybinding {
             key: KeySpec::Char('f'),
-            mods: ModifiersState::CONTROL,
+            mods: ModifiersState::CONTROL.into(),
             action: Action::OpenSearch,
         },
     ]);

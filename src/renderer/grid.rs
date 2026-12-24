@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use config41::Config;
+#[cfg(test)]
 use config41::ConfigReload;
+#[cfg(test)]
+use config41::ConfigSnapshot;
 use font41::FontSystem;
 use pty_pipe41::PtyGeometry;
 use renderer_sw41::StartupPresenter;
@@ -151,10 +154,11 @@ pub(super) fn retry_tab_pty_size(
 pub(crate) fn apply_tab_settings(
     tab: &Tab,
     config: &Config,
+    allow_scrollback_trim: bool,
 ) {
     let mut terminal = tab.terminal.lock();
     let before = (terminal.viewport().cols, terminal.viewport().rows);
-    apply_terminal_settings(&mut terminal, config);
+    apply_terminal_settings(&mut terminal, config, allow_scrollback_trim);
     if before != (terminal.viewport().cols, terminal.viewport().rows) {
         finish_tab_resize(tab, &mut terminal);
     } else {
@@ -165,11 +169,10 @@ pub(crate) fn apply_tab_settings(
 fn apply_terminal_settings(
     terminal: &mut Terminal,
     config: &Config,
+    allow_scrollback_trim: bool,
 ) {
     let settings = RuntimeSettings::from(config);
-    if config.reload == ConfigReload::Confirmed
-        || config.approved_limits.scrollback == Some(config.scrollback_lines)
-    {
+    if allow_scrollback_trim {
         terminal.apply_settings(settings);
     } else {
         terminal.apply_settings_preserving_scrollback(settings);
@@ -189,24 +192,24 @@ fn only_confirmed_or_explicitly_approved_limits_trim_existing_scrollback() {
     let rows = |term: &TestTerm| rendered_rows_len(term.active(), term.viewport());
     let initial_rows = rows(&term);
     assert!(initial_rows > 7);
-    let mut config = Config {
+    let mut config = ConfigSnapshot::from(Config {
         scrollback_lines: 5,
         ..Config::default()
-    };
+    });
     for reload in [ConfigReload::Unconfirmed, ConfigReload::Debounced] {
         config.reload = reload;
-        apply_terminal_settings(&mut term.inner, &config);
+        apply_terminal_settings(&mut term.inner, &config, config.allows_scrollback_trim());
         assert_eq!(rows(&term), initial_rows);
     }
     config.approved_limits.scrollback = Some(6);
-    apply_terminal_settings(&mut term.inner, &config);
+    apply_terminal_settings(&mut term.inner, &config, config.allows_scrollback_trim());
     assert_eq!(rows(&term), initial_rows);
     config.approved_limits.scrollback = Some(5);
-    apply_terminal_settings(&mut term.inner, &config);
+    apply_terminal_settings(&mut term.inner, &config, config.allows_scrollback_trim());
     assert_eq!(rows(&term), 7);
     config.reload = ConfigReload::Confirmed;
-    config.scrollback_lines = 3;
-    apply_terminal_settings(&mut term.inner, &config);
+    Arc::make_mut(&mut config.settings).scrollback_lines = 3;
+    apply_terminal_settings(&mut term.inner, &config, config.allows_scrollback_trim());
     assert_eq!(rows(&term), 5);
 }
 
@@ -387,7 +390,7 @@ mod tests {
             status_line: config41::StatusLineMode::Indicator,
             ..config41::Config::default()
         };
-        super::apply_tab_settings(&tab, &config);
+        super::apply_tab_settings(&tab, &config, false);
         assert_eq!(
             effects_rx.recv_timeout(timeout).unwrap(),
             b"\x1b[48;29;100;522;900t"

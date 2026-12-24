@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use notify::EventKind;
+use utils41::regular_file::open_regular_file;
+use utils41::regular_file::read_lease;
+use utils41::regular_file::read_regular_file;
 
 use super::super::installation::ConfigLoadError;
 use super::super::installation::ConfigObservation;
@@ -18,9 +21,6 @@ use super::PendingConfig;
 use super::PendingCreate;
 use super::ReloadStatus;
 use super::renamed_into_place;
-use crate::regular_file::open_regular_file;
-use crate::regular_file::read_lease;
-use crate::regular_file::read_regular_file;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::runtime) struct ConfigGeneration {

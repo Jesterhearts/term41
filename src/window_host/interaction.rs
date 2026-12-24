@@ -107,7 +107,7 @@ fn show_close_window_confirmation(
 }
 
 pub(super) fn review_limits(host: &mut WindowHost) {
-    let limits = config41::config().pending_limits;
+    let limits = config41::config_snapshot().pending_limits;
     let mut fields = Vec::new();
     if let Some(lines) = limits.scrollback {
         fields.push(format!("{lines} scrollback lines per tab"));

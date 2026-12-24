@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
+use utils41::ScriptPermissions;
 
 use crate::MAX_DECUDK_PAYLOAD_BYTES;
 use crate::MAX_DRCS_PAYLOAD_BYTES;
@@ -138,8 +139,8 @@ pub enum PermissionPolicy {
     Deny,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
-pub struct ScriptPermissions {
+#[derive(Deserialize)]
+struct ScriptPermissionSettings {
     #[serde(deserialize_with = "crate::deserialize::bool_default")]
     #[serde(default)]
     pub filesystem: bool,
@@ -165,7 +166,7 @@ pub(crate) struct SecuritySettings {
     #[serde(default)]
     limits: Option<LimitSettings>,
     #[serde(default)]
-    scripts: Option<BTreeMap<String, ScriptPermissions>>,
+    scripts: Option<BTreeMap<String, ScriptPermissionSettings>>,
 }
 
 #[derive(Debug)]
@@ -277,7 +278,25 @@ pub(crate) fn build_security(raw: Option<SecuritySettings>) -> BuiltSecurity {
             screen_checksums: features.screen_checksums,
         },
         limits: build_limits(limits),
-        script_permissions: scripts.unwrap_or_default(),
+        script_permissions: scripts
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, settings)| {
+                let ScriptPermissionSettings {
+                    filesystem,
+                    shell,
+                    process_info,
+                    resource_usage,
+                } = settings;
+                let permissions = ScriptPermissions {
+                    filesystem,
+                    shell,
+                    process_info,
+                    resource_usage,
+                };
+                (name, permissions)
+            })
+            .collect(),
     }
 }
 

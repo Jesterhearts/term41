@@ -39,7 +39,7 @@ fn set_latest_script_input(
 pub(super) fn install_terminal_module(
     lua: &Lua,
     context: Rc<RefCell<ScriptContext>>,
-    permissions: config41::ScriptPermissions,
+    permissions: utils41::ScriptPermissions,
 ) -> mlua::Result<()> {
     let terminal = lua.create_table()?;
     if permissions.resource_usage {
@@ -232,7 +232,7 @@ pub(super) fn context_output(
 
 #[cfg(test)]
 mod tests {
-    use config41::ScriptPermissions;
+    use utils41::ScriptPermissions;
 
     use super::*;
     use crate::ScriptInput;

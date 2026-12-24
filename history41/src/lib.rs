@@ -17,6 +17,8 @@ use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use command_data41::replay_retention::RetentionCount;
+use command_data41::replay_retention::RetentionLimit;
 pub use database::open;
 pub use database::open_recovering;
 pub use deletion::DeletionOutcome;
@@ -36,8 +38,6 @@ use rusqlite::Transaction;
 use rusqlite::TransactionBehavior;
 use rusqlite::params;
 use tether_map::LinkedHashMap;
-use utils41::replay_retention::RetentionCount;
-use utils41::replay_retention::RetentionLimit;
 
 const MILLIS_PER_SEC: u64 = 1_000;
 const DEFAULT_MAX_ENTRIES_PER_CWD: usize = 200;

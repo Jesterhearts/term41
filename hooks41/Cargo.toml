@@ -8,7 +8,7 @@ getrandom.workspace = true
 log.workspace       = true
 sysinfo             = { version = "0.40.5", default-features = false, features = ["system"] }
 thiserror.workspace = true
-utils41 = { workspace = true, default-features = false }
+utils41.workspace   = true
 
 [lints]
 workspace = true

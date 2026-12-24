@@ -341,12 +341,6 @@ fn parse_settings(
             .then_some(command_editor.max_persistent_history_per_dir),
     };
     let config = Config {
-        #[cfg(feature = "file-config")]
-        approved_limits: crate::HistoryLimits::default(),
-        #[cfg(feature = "file-config")]
-        pending_limits: crate::HistoryLimits::default(),
-        #[cfg(feature = "file-config")]
-        reload: crate::ConfigReload::default(),
         log_level: file.log_level.unwrap_or(log::LevelFilter::Warn),
         fullscreen: file.fullscreen.unwrap_or_default(),
         dimensions: file.dimensions.unwrap_or_default(),
@@ -482,15 +476,16 @@ mod numeric_tests {
         }
     }
 
-    #[cfg(feature = "file-config")]
     #[test]
-    fn embedded_limits_do_not_request_approval() {
+    fn embedded_limits_apply_to_settings() {
         let config = Config::parse_embedded(
             "scrollback_lines = 1\n[command_editor]\nmax_history = \
              2\nmax_persistent_history_per_dir = 3",
             Vec::new(),
         )
         .unwrap();
-        assert_eq!(config.pending_limits, crate::HistoryLimits::default());
+        assert_eq!(config.scrollback_lines, 1);
+        assert_eq!(config.command_editor.max_history, 2);
+        assert_eq!(config.command_editor.max_persistent_history_per_dir, 3);
     }
 }

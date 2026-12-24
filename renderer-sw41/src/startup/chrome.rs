@@ -33,7 +33,7 @@ pub(super) fn paint_command_editor(
     painter: &mut OverlayPainter<'_>,
     snap: &TermSnapshot,
     rows: &[Arc<RowSnapshot>],
-    editor: &commands41::CommandLineView,
+    editor: &command_data41::CommandLineView,
     layout: &FrameLayout,
 ) {
     let style = CardStyle::new(&snap.palette, painter.font_system.cell_height() as f32);

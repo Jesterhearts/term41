@@ -23,7 +23,7 @@ pty-process    = "0.5.4"
 
 [target."cfg(windows)".dependencies]
 getrandom.workspace = true
-utils41             = { path = "../utils41", default-features = false }
+utils41.workspace   = true
 windows-sys         = {
   workspace = true,
   features  = [

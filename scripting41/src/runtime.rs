@@ -9,11 +9,11 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use arc_swap::ArcSwap;
-use config41::ScriptPermissions;
 use discovery::Discovery;
 use discovery::DiscoveryUpdate;
 use discovery::ScriptSource;
 use tokio::sync::mpsc;
+use utils41::ScriptPermissions;
 
 use crate::ScriptFile;
 use crate::ScriptInput;

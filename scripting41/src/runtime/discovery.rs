@@ -17,7 +17,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::time::SystemTime;
 
-use config41::ScriptPermissions;
+use utils41::ScriptPermissions;
 
 use super::ScriptFile;
 use crate::MAX_SCRIPT_SOURCE_BYTES;
@@ -26,7 +26,7 @@ use crate::MAX_SCRIPT_SOURCE_BYTES;
 // filesystem call keeps its slot even after the scan that started it is gone.
 const MAX_LISTINGS: usize = 2;
 const MAX_READS: usize = 4;
-pub(super) use config41::lua_scripts::MAX_ACTIVE_SCRIPTS;
+pub(super) use utils41::lua_scripts::MAX_ACTIVE_SCRIPTS;
 const BUSY_READ_RETRY: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
@@ -598,7 +598,7 @@ fn spawn_io<T: Send + 'static>(
 }
 
 fn list_script_files(directory: &Path) -> io::Result<ListedScripts> {
-    let selected = config41::lua_scripts::list_lua_scripts(directory)?;
+    let selected = utils41::lua_scripts::list_lua_scripts(directory)?;
     let files = selected
         .files
         .into_iter()
@@ -611,9 +611,12 @@ fn list_script_files(directory: &Path) -> io::Result<ListedScripts> {
 }
 
 pub(super) fn read_source(path: &Path) -> io::Result<Option<String>> {
-    use config41::CompletedTextError;
+    use utils41::regular_file::CompletedTextError;
 
-    match config41::read_completed_text_if_regular(path, MAX_SCRIPT_SOURCE_BYTES as u64) {
+    match utils41::regular_file::read_completed_text_if_regular(
+        path,
+        MAX_SCRIPT_SOURCE_BYTES as u64,
+    ) {
         Ok(source) => Ok(source),
         Err(CompletedTextError::Inspect(error)) if error.kind() != io::ErrorKind::WouldBlock => {
             log::warn!("could not inspect Lua script {}: {error}", path.display());

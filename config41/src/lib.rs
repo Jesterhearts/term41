@@ -16,13 +16,9 @@ mod command_editor;
 mod compatibility;
 mod deserialize;
 pub mod keybindings;
-#[cfg(feature = "regular-file")]
-pub mod lua_scripts;
 mod palette;
-#[cfg(feature = "regular-file")]
-mod regular_file;
 #[cfg(feature = "file-config")]
-mod runtime;
+pub mod runtime;
 mod schema;
 mod security;
 
@@ -38,36 +34,44 @@ pub use compatibility::ShellIntegrationConfig;
 pub use palette::ColorPalette;
 pub use palette::default_bg;
 pub use palette::default_fg;
-#[cfg(feature = "regular-file")]
-pub use regular_file::CompletedTextError;
-#[cfg(feature = "regular-file")]
-pub use regular_file::read_completed_text;
-#[cfg(feature = "regular-file")]
-pub use regular_file::read_completed_text_if_regular;
 #[cfg(feature = "file-config")]
 pub use runtime::ConfigChange;
 #[cfg(feature = "file-config")]
 pub use runtime::ConfigReload;
 #[cfg(feature = "file-config")]
+pub use runtime::ConfigSnapshot;
+#[cfg(feature = "file-config")]
+pub use runtime::HistoryLimits;
+#[cfg(feature = "file-config")]
 pub use runtime::apply_history_limits;
 #[cfg(feature = "file-config")]
+pub use runtime::cache_dir_path;
+#[cfg(feature = "file-config")]
 pub use runtime::config;
+#[cfg(feature = "file-config")]
+pub use runtime::config_snapshot;
 #[cfg(feature = "file-config")]
 pub use runtime::data_dir_path;
 #[cfg(feature = "file-config")]
 pub(crate) use runtime::expand_path;
 #[cfg(feature = "file-config")]
+pub use runtime::history_db_path;
+#[cfg(feature = "file-config")]
 pub use runtime::init_config;
 #[cfg(feature = "file-config")]
+pub use runtime::logs_dir_path;
+#[cfg(feature = "file-config")]
 pub use runtime::profile_dir;
+#[cfg(feature = "file-config")]
+pub use runtime::recordings_dir_path;
 #[cfg(feature = "file-config")]
 pub use runtime::scripts_dir_path;
 pub use security::ClipboardPermissions;
 pub use security::FeaturePermissions;
 pub use security::PermissionPolicy;
 pub use security::ProgramAllowlist;
-pub use security::ScriptPermissions;
 pub use security::TerminalLimits;
+pub use utils41::ScriptPermissions;
 
 pub(crate) fn dedupe_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
@@ -232,24 +236,8 @@ impl TryFrom<String> for WindowDimensions {
     }
 }
 
-/// Explicit limits from the last successfully parsed file. Missing and
-/// invalid values never authorize deletion through the manual action.
-#[cfg(feature = "file-config")]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct HistoryLimits {
-    pub scrollback: Option<u32>,
-    pub commands: Option<usize>,
-    pub per_directory: Option<usize>,
-}
-
 #[derive(Debug, Clone)]
 pub struct Config {
-    #[cfg(feature = "file-config")]
-    pub pending_limits: HistoryLimits,
-    #[cfg(feature = "file-config")]
-    pub approved_limits: HistoryLimits,
-    #[cfg(feature = "file-config")]
-    pub reload: ConfigReload,
     pub log_level: log::LevelFilter,
     /// Start maximized. Keep the `fullscreen` key for compatibility.
     pub fullscreen: bool,
@@ -293,12 +281,6 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            #[cfg(feature = "file-config")]
-            reload: ConfigReload::default(),
-            #[cfg(feature = "file-config")]
-            pending_limits: HistoryLimits::default(),
-            #[cfg(feature = "file-config")]
-            approved_limits: HistoryLimits::default(),
             log_level: log::LevelFilter::Warn,
             fullscreen: false,
             dimensions: WindowDimensions::default(),
@@ -391,27 +373,29 @@ mod tests {
 
     #[test]
     fn keybinding_lists_distinguish_empty_invalid_and_mixed_entries() {
-        use winit::keyboard::Key;
-        use winit::keyboard::ModifiersState;
+        use crate::keybindings::KeyModifiers;
+        use crate::keybindings::KeySpec;
 
-        let key = Key::Character("w".into());
-        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let key = KeySpec::Char('w');
+        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
         assert_eq!(
-            parse("").keybindings.lookup(&key, mods),
+            parse("").keybindings.lookup_key(&key, mods),
             Some(keybindings::Action::CloseActiveTab)
         );
         assert_eq!(
-            parse("keybindings = []").keybindings.lookup(&key, mods),
+            parse("keybindings = []").keybindings.lookup_key(&key, mods),
             None
         );
         assert_eq!(
             parse(r#"keybindings = [{ keys = "Ctrl+Shift+W", action = "unknown" }]"#)
                 .keybindings
-                .lookup(&key, mods),
+                .lookup_key(&key, mods),
             None
         );
         assert_eq!(
-            parse("keybindings = false").keybindings.lookup(&key, mods),
+            parse("keybindings = false")
+                .keybindings
+                .lookup_key(&key, mods),
             None
         );
         assert_eq!(
@@ -423,15 +407,15 @@ mod tests {
                 ]"#
             )
             .keybindings
-            .lookup(&key, mods),
+            .lookup_key(&key, mods),
             Some(keybindings::Action::Copy)
         );
     }
 
     #[test]
     fn keybindings_accept_a_literal_plus_as_the_key() {
-        use winit::keyboard::Key;
-        use winit::keyboard::ModifiersState;
+        use crate::keybindings::KeyModifiers;
+        use crate::keybindings::KeySpec;
 
         let config = parse(
             r#"keybindings = [
@@ -440,19 +424,19 @@ mod tests {
                 { keys = "Ctrl + Shift + +", action = "ScrollPageUp" },
             ]"#,
         );
-        let plus = Key::Character("+".into());
+        let plus = KeySpec::Char('+');
         assert_eq!(
-            config.keybindings.lookup(&plus, ModifiersState::empty()),
+            config.keybindings.lookup_key(&plus, KeyModifiers::empty()),
             Some(keybindings::Action::Copy)
         );
         assert_eq!(
-            config.keybindings.lookup(&plus, ModifiersState::CONTROL),
+            config.keybindings.lookup_key(&plus, KeyModifiers::CONTROL),
             Some(keybindings::Action::Paste)
         );
         assert_eq!(
             config
                 .keybindings
-                .lookup(&plus, ModifiersState::CONTROL | ModifiersState::SHIFT),
+                .lookup_key(&plus, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
             Some(keybindings::Action::ScrollPageUp)
         );
     }
@@ -481,31 +465,33 @@ mod tests {
 
     #[test]
     fn configuration_example_applies_the_keybindings_at_the_root() {
-        use winit::keyboard::Key;
-        use winit::keyboard::ModifiersState;
+        use crate::keybindings::KeyModifiers;
+        use crate::keybindings::KeySpec;
 
         let example = configuration_examples()
             .find(|example| example.contains("keybindings ="))
             .expect("keybindings example");
         let config = parse(example);
-        let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
         assert_eq!(
-            config.keybindings.lookup(
-                &Key::Character("f".into()),
-                ModifiersState::CONTROL | ModifiersState::ALT,
+            config.keybindings.lookup_key(
+                &KeySpec::Char('f'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
             ),
             Some(keybindings::Action::JumpToPreviousFailed)
         );
         assert_eq!(
             config
                 .keybindings
-                .lookup(&Key::Character("p".into()), ctrl_shift),
+                .lookup_key(&KeySpec::Char('p'), ctrl_shift),
             Some(keybindings::Action::OpenCommandPalette)
         );
-        let close_tab = Key::Character("w".into());
-        assert_eq!(config.keybindings.lookup(&close_tab, ctrl_shift), None);
+        let close_tab = KeySpec::Char('w');
+        assert_eq!(config.keybindings.lookup_key(&close_tab, ctrl_shift), None);
         assert_eq!(
-            Config::default().keybindings.lookup(&close_tab, ctrl_shift),
+            Config::default()
+                .keybindings
+                .lookup_key(&close_tab, ctrl_shift),
             Some(keybindings::Action::CloseActiveTab)
         );
     }
@@ -947,8 +933,8 @@ max_persistent_history_per_dir = 75
 
     #[test]
     fn keybindings_report_unknown_fields_and_keep_valid_entries() {
-        use winit::keyboard::Key;
-        use winit::keyboard::ModifiersState;
+        use crate::keybindings::KeyModifiers;
+        use crate::keybindings::KeySpec;
 
         let source = r#"keybindings = [
             { keys = "Ctrl+X", action = "unknown" },
@@ -958,7 +944,7 @@ max_persistent_history_per_dir = 75
         assert_eq!(
             parse(source)
                 .keybindings
-                .lookup(&Key::Character("w".into()), ModifiersState::CONTROL),
+                .lookup_key(&KeySpec::Char('w'), KeyModifiers::CONTROL),
             Some(keybindings::Action::Copy)
         );
     }

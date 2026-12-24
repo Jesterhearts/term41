@@ -199,7 +199,7 @@ fn prepare_queued_previews() {
         {
             continue;
         }
-        let cache = dirs::cache_dir().map(|dir| dir.join("term41/startup-v1.rgba"));
+        let cache = config41::cache_dir_path().map(|dir| dir.join("startup-v1.rgba"));
         if let Err(error) = prepare_preview(path, cache.as_deref(), &canceled, |background| {
             !canceled.load(Ordering::Acquire) && publish_preview(&sender, &events, background)
         }) {

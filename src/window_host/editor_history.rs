@@ -153,7 +153,7 @@ fn shell_history_entries(
             .as_ref()
             .filter(|(max, _)| *max == limit)
             .map(|(_, entries)| Arc::clone(entries));
-        let replay_headroom = utils41::replay_retention::shell_replay_headroom(
+        let replay_headroom = commands41::replay_retention::shell_replay_headroom(
             limit,
             endpoint.command_editor.retained_history_len(),
         );
@@ -1115,7 +1115,7 @@ mod tests {
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::write(&config_path, invalid).unwrap();
 
-        let db_path = history_runtime::history_db_path().unwrap();
+        let db_path = config41::history_db_path().unwrap();
         std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         let cwd = root.canonicalize().unwrap();
         let key = history41::DirectoryKey::from_physical_path(&cwd);

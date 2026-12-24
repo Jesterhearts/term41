@@ -9,9 +9,17 @@
 
 use std::path::PathBuf;
 
-pub use utils41::command::CommandCompletion;
-pub use utils41::command::SubcommandCompletion;
-pub use utils41::command::has_unsupported_shell_controls;
+pub use command_data41::CommandCompletion;
+pub use command_data41::CommandEditorCursorStyle;
+pub use command_data41::CommandLineView;
+pub use command_data41::EditorSelection;
+pub use command_data41::HighlightKind;
+pub use command_data41::HighlightSpan;
+pub use command_data41::ReplayEligibility;
+pub use command_data41::SubcommandCompletion;
+pub use command_data41::has_unsupported_shell_controls;
+pub use command_data41::replay_eligibility;
+pub use command_data41::replay_retention;
 
 mod completion;
 mod editing;
@@ -30,8 +38,6 @@ pub use editing::set_cursor;
 pub use history::HistoryEntry;
 pub use history::HistorySource;
 pub use shell_lexer::ShellSyntax;
-pub use syntax::HighlightKind;
-pub use syntax::HighlightSpan;
 pub use syntax::highlight_shell;
 pub use syntax::highlight_shell_with_syntax;
 pub use vim::VimKey;
@@ -88,44 +94,6 @@ impl Default for EditorSettings {
             path_completion: PathCompletionSource::Inline,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EditorSelection {
-    pub anchor: usize,
-    pub head: usize,
-}
-
-impl EditorSelection {
-    pub fn ordered(self) -> (usize, usize) {
-        if self.anchor <= self.head {
-            (self.anchor, self.head)
-        } else {
-            (self.head, self.anchor)
-        }
-    }
-
-    pub fn is_empty(self) -> bool {
-        self.anchor == self.head
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandLineView {
-    pub text: String,
-    pub cursor: usize,
-    pub cursor_style: CommandEditorCursorStyle,
-    pub spans: Vec<HighlightSpan>,
-    pub selection: Option<EditorSelection>,
-    pub completion: Option<String>,
-    pub candidates: Vec<String>,
-    pub candidate_index: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandEditorCursorStyle {
-    Beam,
-    Block,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

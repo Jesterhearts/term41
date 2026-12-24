@@ -4,10 +4,10 @@ use std::io::Read;
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
-pub(crate) mod read_lease;
+pub mod read_lease;
 
-#[cfg(feature = "file-config")]
-pub(super) fn read_regular_text(
+/// Read bounded UTF-8 text without acquiring a read lease.
+pub fn read_regular_text(
     path: &Path,
     max_bytes: u64,
 ) -> io::Result<String> {
@@ -64,11 +64,13 @@ fn read_completed_file(
     read_regular_file(file, max_bytes)
 }
 
-pub(super) fn open_regular_file(path: &Path) -> io::Result<fs::File> {
+/// Open a regular file for reading. The path may be a symlink.
+pub fn open_regular_file(path: &Path) -> io::Result<fs::File> {
     open_regular_file_with_metadata(path).map(|(file, _)| file)
 }
 
-pub(super) fn open_regular_file_with_metadata(path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
+/// Open a regular file and return metadata from the same handle.
+pub fn open_regular_file_with_metadata(path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
     try_open_regular_file(path).map_err(|error| match error {
         RegularOpenError::NonRegular => {
             io::Error::new(io::ErrorKind::InvalidData, "expected a regular file")
@@ -127,14 +129,16 @@ fn file_open_error(error: io::Error) -> io::Error {
     error
 }
 
-pub(super) fn read_regular_file(
+/// Read bounded UTF-8 text from an open regular file.
+pub fn read_regular_file(
     file: &fs::File,
     max_bytes: u64,
 ) -> io::Result<String> {
     read_regular_file_with_len(file, file.metadata()?.len(), max_bytes)
 }
 
-pub(super) fn read_regular_file_with_len(
+/// Read bounded UTF-8 text using the size already read from the file.
+pub fn read_regular_file_with_len(
     file: &fs::File,
     len: u64,
     max_bytes: u64,

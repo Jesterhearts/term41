@@ -74,7 +74,7 @@ impl ScriptWatchPaths {
         let mut paths = Self::default();
         collect_link_paths(scripts_dir, &mut paths.links);
         paths.directory = scripts_dir.canonicalize().ok();
-        match crate::lua_scripts::list_lua_scripts(scripts_dir) {
+        match utils41::lua_scripts::list_lua_scripts(scripts_dir) {
             Ok(selected) => {
                 for path in selected.files.into_values() {
                     collect_link_paths(&path, &mut paths.links);

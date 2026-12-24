@@ -1,7 +1,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use config41::ScriptPermissions;
 use mlua::HookTriggers;
 use mlua::Lua;
 use mlua::LuaOptions;
@@ -9,6 +8,7 @@ use mlua::StdLib;
 use mlua::Table;
 use mlua::Value;
 use mlua::VmState;
+use utils41::ScriptPermissions;
 const MAX_LUA_BYTES: usize = 16 * 1024 * 1024;
 const INSTRUCTION_CHECK_INTERVAL: u32 = 1000;
 pub(super) const INSTRUCTION_CHECKS_PER_CALL: u32 = 1000;

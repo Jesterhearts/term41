@@ -11,9 +11,6 @@ use std::str::FromStr;
 
 use serde::Deserialize;
 use strum::IntoEnumIterator;
-use winit::keyboard::Key;
-use winit::keyboard::ModifiersState;
-use winit::keyboard::NamedKey;
 
 /// Things a keybinding can do. Renamed only with care - the names appear
 /// verbatim in `config.toml` (`action = "ScrollPageUp"`), so changing one
@@ -182,10 +179,67 @@ impl Action {
     }
 }
 
-/// One key, identified either by its winit `NamedKey` (Enter, F1, ...) or by
-/// the printable character it produces. Character matching is
-/// case-insensitive so `Ctrl+V` and `Ctrl+v` resolve identically.
-#[derive(Debug, Clone, PartialEq, Eq)]
+bitflags::bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct KeyModifiers: u8 {
+        const SHIFT = 1 << 0;
+        const CONTROL = 1 << 1;
+        const ALT = 1 << 2;
+        const SUPER = 1 << 3;
+    }
+}
+
+#[cfg(feature = "winit")]
+impl From<winit::keyboard::ModifiersState> for KeyModifiers {
+    fn from(mods: winit::keyboard::ModifiersState) -> Self {
+        let mut result = Self::empty();
+        result.set(Self::SHIFT, mods.shift_key());
+        result.set(Self::CONTROL, mods.control_key());
+        result.set(Self::ALT, mods.alt_key());
+        result.set(Self::SUPER, mods.super_key());
+        result
+    }
+}
+
+macro_rules! named_keys {
+    ($($key:ident),+; $($function:ident),+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum NamedKey {
+            $($key,)+
+            $($function,)+
+        }
+
+        impl NamedKey {
+            fn function(number: u32) -> Option<Self> {
+                const KEYS: &[NamedKey] = &[$(NamedKey::$function),+];
+                KEYS.get(number.checked_sub(1)? as usize).copied()
+            }
+
+            #[cfg(feature = "winit")]
+            fn from_winit(key: winit::keyboard::NamedKey) -> Option<Self> {
+                use winit::keyboard::NamedKey as WinitKey;
+
+                match key {
+                    $(WinitKey::$key => Some(Self::$key),)+
+                    $(WinitKey::$function => Some(Self::$function),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+named_keys!(
+    PageUp, PageDown, Home, End, Enter, Tab, Escape, Backspace, Space,
+    ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Delete, Insert;
+    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F13, F14, F15, F16, F17,
+    F18, F19, F20, F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32,
+    F33, F34, F35
+);
+
+/// A named key or the single character it produces. Character matching
+/// ignores case, so `Ctrl+V` and `Ctrl+v` resolve identically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeySpec {
     Named(NamedKey),
     Char(char),
@@ -194,7 +248,7 @@ pub enum KeySpec {
 #[derive(Debug, Clone)]
 pub struct Keybinding {
     pub key: KeySpec,
-    pub mods: ModifiersState,
+    pub mods: KeyModifiers,
     pub action: Action,
 }
 
@@ -209,10 +263,10 @@ impl Keybindings {
         use KeySpec::Char;
         use KeySpec::Named;
 
-        let shift = ModifiersState::SHIFT;
-        let ctrl = ModifiersState::CONTROL;
+        let shift = KeyModifiers::SHIFT;
+        let ctrl = KeyModifiers::CONTROL;
         let ctrl_shift = ctrl | shift;
-        let alt_shift = ModifiersState::ALT | shift;
+        let alt_shift = KeyModifiers::ALT | shift;
         let bindings = [
             (shift, Named(NamedKey::PageUp), Action::ScrollPageUp),
             (shift, Named(NamedKey::PageDown), Action::ScrollPageDown),
@@ -258,46 +312,52 @@ impl Keybindings {
         Self { bindings: parsed }
     }
 
-    /// Resolve a key event to the first matching binding in the configured
-    /// list.
+    /// Return the first matching binding for a desktop key event.
+    #[cfg(feature = "winit")]
     pub fn lookup(
         &self,
-        key: &Key,
-        mods: ModifiersState,
+        key: &winit::keyboard::Key,
+        mods: winit::keyboard::ModifiersState,
+    ) -> Option<Action> {
+        use winit::keyboard::Key;
+
+        let key = match key {
+            Key::Named(key) => KeySpec::Named(NamedKey::from_winit(*key)?),
+            Key::Character(text) => {
+                let mut chars = text.chars();
+                let first = chars.next()?;
+                if chars.next().is_some() {
+                    return None;
+                }
+                KeySpec::Char(first)
+            }
+            _ => return None,
+        };
+        self.lookup_key(&key, mods.into())
+    }
+
+    /// Return the first matching binding for a key and modifier set.
+    pub fn lookup_key(
+        &self,
+        key: &KeySpec,
+        mods: KeyModifiers,
     ) -> Option<Action> {
         self.bindings
             .iter()
-            .find(|b| b.matches(key, mods))
-            .map(|b| b.action)
+            .find(|binding| binding.mods == mods && keys_match(&binding.key, key))
+            .map(|binding| binding.action)
     }
 }
 
-impl Keybinding {
-    fn matches(
-        &self,
-        key: &Key,
-        mods: ModifiersState,
-    ) -> bool {
-        if self.mods != mods {
-            return false;
+fn keys_match(
+    want: &KeySpec,
+    got: &KeySpec,
+) -> bool {
+    match (want, got) {
+        (KeySpec::Char(want), KeySpec::Char(got)) => {
+            got.to_lowercase().eq(want.to_lowercase()) || got.to_uppercase().eq(want.to_uppercase())
         }
-        match (&self.key, key) {
-            (KeySpec::Named(want), Key::Named(got)) => want == got,
-            (KeySpec::Char(want), Key::Character(got)) => {
-                // Case-insensitive single-char compare - Shift is encoded in
-                // the modifier set, not in the character casing.
-                let mut chars = got.chars();
-                let Some(first) = chars.next() else {
-                    return false;
-                };
-                if chars.next().is_some() {
-                    return false;
-                }
-                first.to_lowercase().eq(want.to_lowercase())
-                    || first.to_uppercase().eq(want.to_uppercase())
-            }
-            _ => false,
-        }
+        _ => want == got,
     }
 }
 
@@ -327,7 +387,7 @@ impl Keybinding {
 /// names are case-insensitive; the trailing token is the key. Use `+` or
 /// `Ctrl++` for a literal plus as the key. Empty input and unknown tokens
 /// return `Err`.
-fn parse_key_combo(s: &str) -> Result<(KeySpec, ModifiersState), String> {
+fn parse_key_combo(s: &str) -> Result<(KeySpec, KeyModifiers), String> {
     let parts: Vec<&str> = s.split('+').map(str::trim).collect();
     let (key_part, mod_parts) = match parts.as_slice() {
         [mod_parts @ .., "", ""] => ("+", mod_parts),
@@ -339,7 +399,7 @@ fn parse_key_combo(s: &str) -> Result<(KeySpec, ModifiersState), String> {
     if key_part.is_empty() || mod_parts.iter().any(|part| part.is_empty()) {
         return Err(format!("empty token in keybinding {s:?}"));
     }
-    let mut mods = ModifiersState::empty();
+    let mut mods = KeyModifiers::empty();
     for part in mod_parts {
         mods |= parse_modifier(part)?;
     }
@@ -347,12 +407,12 @@ fn parse_key_combo(s: &str) -> Result<(KeySpec, ModifiersState), String> {
     Ok((key, mods))
 }
 
-fn parse_modifier(s: &str) -> Result<ModifiersState, String> {
+fn parse_modifier(s: &str) -> Result<KeyModifiers, String> {
     Ok(match s.to_ascii_lowercase().as_str() {
-        "ctrl" | "control" => ModifiersState::CONTROL,
-        "shift" => ModifiersState::SHIFT,
-        "alt" | "option" => ModifiersState::ALT,
-        "super" | "cmd" | "command" | "meta" | "win" => ModifiersState::SUPER,
+        "ctrl" | "control" => KeyModifiers::CONTROL,
+        "shift" => KeyModifiers::SHIFT,
+        "alt" | "option" => KeyModifiers::ALT,
+        "super" | "cmd" | "command" | "meta" | "win" => KeyModifiers::SUPER,
         other => return Err(format!("unknown modifier {other:?}")),
     })
 }
@@ -378,9 +438,6 @@ impl FromStr for KeySpec {
             "down" | "arrowdown" => KeySpec::Named(NamedKey::ArrowDown),
             "delete" | "del" => KeySpec::Named(NamedKey::Delete),
             "insert" | "ins" => KeySpec::Named(NamedKey::Insert),
-            // Function keys: F1..F35 (winit's full range). We accept any
-            // F<n> token and rely on `f_named` to map it; out-of-range or
-            // malformed tokens fall through to the unknown-key error.
             f if f.starts_with('f')
                 && f[1..].chars().all(|c| c.is_ascii_digit())
                 && !f[1..].is_empty() =>
@@ -388,7 +445,10 @@ impl FromStr for KeySpec {
                 let n: u32 = f[1..]
                     .parse()
                     .map_err(|e| format!("invalid F-key number in {s:?}: {e}"))?;
-                KeySpec::Named(f_named(n).ok_or_else(|| format!("unsupported function key {s:?}"))?)
+                KeySpec::Named(
+                    NamedKey::function(n)
+                        .ok_or_else(|| format!("unsupported function key {s:?}"))?,
+                )
             }
             other if other.chars().count() == 1 => {
                 // Retain the configured character. Case is handled at lookup.
@@ -399,56 +459,8 @@ impl FromStr for KeySpec {
     }
 }
 
-/// Map an `F<n>` integer onto its `NamedKey`. `winit`'s `NamedKey` doesn't
-/// expose a uniform `Fn(u8)` constructor so we spell out the supported
-/// range explicitly. Returns `None` for values outside 1..=35 (the spec
-/// cap) so callers can surface a useful error.
-fn f_named(n: u32) -> Option<NamedKey> {
-    Some(match n {
-        1 => NamedKey::F1,
-        2 => NamedKey::F2,
-        3 => NamedKey::F3,
-        4 => NamedKey::F4,
-        5 => NamedKey::F5,
-        6 => NamedKey::F6,
-        7 => NamedKey::F7,
-        8 => NamedKey::F8,
-        9 => NamedKey::F9,
-        10 => NamedKey::F10,
-        11 => NamedKey::F11,
-        12 => NamedKey::F12,
-        13 => NamedKey::F13,
-        14 => NamedKey::F14,
-        15 => NamedKey::F15,
-        16 => NamedKey::F16,
-        17 => NamedKey::F17,
-        18 => NamedKey::F18,
-        19 => NamedKey::F19,
-        20 => NamedKey::F20,
-        21 => NamedKey::F21,
-        22 => NamedKey::F22,
-        23 => NamedKey::F23,
-        24 => NamedKey::F24,
-        25 => NamedKey::F25,
-        26 => NamedKey::F26,
-        27 => NamedKey::F27,
-        28 => NamedKey::F28,
-        29 => NamedKey::F29,
-        30 => NamedKey::F30,
-        31 => NamedKey::F31,
-        32 => NamedKey::F32,
-        33 => NamedKey::F33,
-        34 => NamedKey::F34,
-        35 => NamedKey::F35,
-        _ => return None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use winit::keyboard::Key;
-    use winit::keyboard::SmolStr;
-
     use super::*;
 
     fn cfg(
@@ -465,47 +477,81 @@ mod tests {
     #[test]
     fn parse_ctrl_shift_v() {
         let b = cfg("Ctrl+Shift+V", Action::Paste);
-        assert_eq!(b.mods, ModifiersState::CONTROL | ModifiersState::SHIFT);
+        assert_eq!(b.mods, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
         assert!(matches!(b.key, KeySpec::Char('V')));
     }
 
     #[test]
     fn parse_named_key() {
         let b = cfg("Shift+PageUp", Action::ScrollPageUp);
-        assert_eq!(b.mods, ModifiersState::SHIFT);
+        assert_eq!(b.mods, KeyModifiers::SHIFT);
         assert!(matches!(b.key, KeySpec::Named(NamedKey::PageUp)));
     }
 
     #[test]
     fn parse_no_modifier() {
         let b = cfg("F1", Action::Copy);
-        assert_eq!(b.mods, ModifiersState::empty());
+        assert_eq!(b.mods, KeyModifiers::empty());
     }
 
     #[test]
     fn parse_modifier_aliases() {
         let b = cfg("Control+a", Action::Copy);
-        assert!(b.mods.contains(ModifiersState::CONTROL));
+        assert!(b.mods.contains(KeyModifiers::CONTROL));
         let b = cfg("Cmd+a", Action::Copy);
-        assert!(b.mods.contains(ModifiersState::SUPER));
+        assert!(b.mods.contains(KeyModifiers::SUPER));
     }
 
     #[test]
     fn paste_as_background_default_binding() {
         let defaults = Keybindings::defaults();
-        let key = Key::Character(SmolStr::new_inline("b"));
-        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
-        assert_eq!(defaults.lookup(&key, mods), Some(Action::PasteAsBackground));
+        let key = KeySpec::Char('b');
+        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        assert_eq!(
+            defaults.lookup_key(&key, mods),
+            Some(Action::PasteAsBackground)
+        );
     }
 
     #[test]
     fn clear_pasted_background_default_binding() {
         let defaults = Keybindings::defaults();
-        let key = Key::Named(NamedKey::Backspace);
-        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let key = KeySpec::Named(NamedKey::Backspace);
+        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
         assert_eq!(
-            defaults.lookup(&key, mods),
+            defaults.lookup_key(&key, mods),
             Some(Action::ClearPastedBackground)
+        );
+    }
+
+    #[cfg(feature = "winit")]
+    #[test]
+    fn desktop_lookup_converts_supported_keys_and_modifiers() {
+        use winit::keyboard::Key;
+        use winit::keyboard::ModifiersState;
+        use winit::keyboard::NamedKey as WinitKey;
+
+        let bindings = Keybindings::from_config(vec![
+            cfg("Ctrl+Alt+Shift+Super+F35", Action::Copy),
+            cfg("Shift+V", Action::Paste),
+        ]);
+        let mods = ModifiersState::CONTROL
+            | ModifiersState::ALT
+            | ModifiersState::SHIFT
+            | ModifiersState::SUPER;
+        assert_eq!(
+            bindings.lookup(&Key::Named(WinitKey::F35), mods),
+            Some(Action::Copy)
+        );
+        assert_eq!(bindings.lookup(&Key::Named(WinitKey::F34), mods), None);
+        assert_eq!(bindings.lookup(&Key::Named(WinitKey::CapsLock), mods), None);
+        assert_eq!(
+            bindings.lookup(&Key::Character("V".into()), ModifiersState::SHIFT),
+            Some(Action::Paste)
+        );
+        assert_eq!(
+            bindings.lookup(&Key::Character("vv".into()), ModifiersState::SHIFT),
+            None
         );
     }
 
@@ -530,25 +576,25 @@ mod tests {
     #[test]
     fn lookup_matches_case_insensitive_char() {
         let bindings = Keybindings::from_config(vec![cfg("Ctrl+Shift+V", Action::Paste)]);
-        let key_lower = Key::Character(SmolStr::new_inline("v"));
-        let key_upper = Key::Character(SmolStr::new_inline("V"));
-        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
-        assert_eq!(bindings.lookup(&key_lower, mods), Some(Action::Paste));
-        assert_eq!(bindings.lookup(&key_upper, mods), Some(Action::Paste));
+        let key_lower = KeySpec::Char('v');
+        let key_upper = KeySpec::Char('V');
+        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        assert_eq!(bindings.lookup_key(&key_lower, mods), Some(Action::Paste));
+        assert_eq!(bindings.lookup_key(&key_upper, mods), Some(Action::Paste));
     }
 
     #[test]
     fn lookup_matches_shifted_unicode_letters() {
         for (configured, shifted) in [
-            ('\u{e9}', "\u{c9}"),
-            ('\u{3c2}', "\u{3a3}"),
-            ('\u{df}', "\u{1e9e}"),
+            ('\u{e9}', '\u{c9}'),
+            ('\u{3c2}', '\u{3a3}'),
+            ('\u{df}', '\u{1e9e}'),
         ] {
             let bindings =
                 Keybindings::from_config(vec![cfg(&format!("Shift+{configured}"), Action::Paste)]);
-            let key = Key::Character(shifted.into());
+            let key = KeySpec::Char(shifted);
             assert_eq!(
-                bindings.lookup(&key, ModifiersState::SHIFT),
+                bindings.lookup_key(&key, KeyModifiers::SHIFT),
                 Some(Action::Paste)
             );
         }
@@ -557,9 +603,9 @@ mod tests {
     #[test]
     fn lookup_misses_when_modifiers_differ() {
         let bindings = Keybindings::from_config(vec![cfg("Ctrl+Shift+V", Action::Paste)]);
-        let key = Key::Character(SmolStr::new_inline("v"));
+        let key = KeySpec::Char('v');
         // Plain Ctrl+V should still produce the legacy 0x16 byte.
-        assert_eq!(bindings.lookup(&key, ModifiersState::CONTROL), None);
+        assert_eq!(bindings.lookup_key(&key, KeyModifiers::CONTROL), None);
     }
 
     #[test]
@@ -568,21 +614,21 @@ mod tests {
             cfg("Ctrl+Shift+V", Action::Copy),
             cfg("Ctrl+Shift+V", Action::Paste),
         ]);
-        let key = Key::Character(SmolStr::new_inline("v"));
-        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
-        assert_eq!(bindings.lookup(&key, mods), Some(Action::Copy));
+        let key = KeySpec::Char('v');
+        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        assert_eq!(bindings.lookup_key(&key, mods), Some(Action::Copy));
     }
 
     #[test]
     fn defaults_cover_legacy_shortcuts() {
         let bindings = Keybindings::defaults();
-        let key = Key::Character(SmolStr::new_inline("c"));
-        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
-        assert_eq!(bindings.lookup(&key, mods), Some(Action::Copy));
+        let key = KeySpec::Char('c');
+        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        assert_eq!(bindings.lookup_key(&key, mods), Some(Action::Copy));
 
-        let pgup = Key::Named(NamedKey::PageUp);
+        let pgup = KeySpec::Named(NamedKey::PageUp);
         assert_eq!(
-            bindings.lookup(&pgup, ModifiersState::SHIFT),
+            bindings.lookup_key(&pgup, KeyModifiers::SHIFT),
             Some(Action::ScrollPageUp)
         );
     }
@@ -590,9 +636,9 @@ mod tests {
     #[test]
     fn defaults_bind_ctrl_shift_n_to_open_new_window() {
         let bindings = Keybindings::defaults();
-        let key = Key::Character(SmolStr::new_inline("n"));
-        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
-        assert_eq!(bindings.lookup(&key, mods), Some(Action::OpenWindow));
+        let key = KeySpec::Char('n');
+        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        assert_eq!(bindings.lookup_key(&key, mods), Some(Action::OpenWindow));
     }
 
     #[test]
@@ -607,10 +653,10 @@ mod tests {
     #[test]
     fn defaults_bind_alt_shift_l_to_emoji_compatibility_cycle() {
         let bindings = Keybindings::defaults();
-        let key = Key::Character(SmolStr::new_inline("l"));
-        let mods = ModifiersState::ALT | ModifiersState::SHIFT;
+        let key = KeySpec::Char('l');
+        let mods = KeyModifiers::ALT | KeyModifiers::SHIFT;
         assert_eq!(
-            bindings.lookup(&key, mods),
+            bindings.lookup_key(&key, mods),
             Some(Action::CycleEmojiCompatibility)
         );
     }
@@ -618,10 +664,10 @@ mod tests {
     #[test]
     fn defaults_bind_ctrl_shift_d_to_command_editor_toggle() {
         let bindings = Keybindings::defaults();
-        let key = Key::Character(SmolStr::new_inline("d"));
-        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let key = KeySpec::Char('d');
+        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
         assert_eq!(
-            bindings.lookup(&key, mods),
+            bindings.lookup_key(&key, mods),
             Some(Action::ToggleCommandEditor)
         );
     }
@@ -629,10 +675,10 @@ mod tests {
     #[test]
     fn defaults_bind_ctrl_shift_p_to_command_palette() {
         let bindings = Keybindings::defaults();
-        let key = Key::Character(SmolStr::new_inline("p"));
-        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let key = KeySpec::Char('p');
+        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
         assert_eq!(
-            bindings.lookup(&key, mods),
+            bindings.lookup_key(&key, mods),
             Some(Action::OpenCommandPalette)
         );
     }
@@ -662,7 +708,7 @@ mod tests {
     #[test]
     fn unbound_jump_actions_can_be_configured() {
         let b = cfg("Ctrl+Alt+F", Action::JumpToPreviousFailed);
-        assert_eq!(b.mods, ModifiersState::CONTROL | ModifiersState::ALT);
+        assert_eq!(b.mods, KeyModifiers::CONTROL | KeyModifiers::ALT);
         assert!(matches!(b.key, KeySpec::Char('F')));
         assert_eq!(b.action, Action::JumpToPreviousFailed);
     }
