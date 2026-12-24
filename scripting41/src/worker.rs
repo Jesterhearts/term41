@@ -49,6 +49,8 @@ const IDLE_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 const CHECK_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_MESSAGE_BYTES: u64 = 128 * 1024;
 
+type TimedReply = io::Result<(Instant, Option<ScriptOutput>)>;
+
 /// Run one worker until its input closes or supervision fails.
 /// This blocks the calling thread and must run outside a Tokio runtime.
 pub fn supervise(
@@ -148,44 +150,56 @@ async fn supervise_pipes(
 ) -> io::Result<()> {
     let input = ChildStdin::from_std(child.child.stdin.take().expect("piped worker input"))?;
     let output = ChildStdout::from_std(child.child.stdout.take().expect("piped worker output"))?;
-    let (input_tx, input_rx) = pipe::channel(1);
-    let (output_tx, mut output_rx) = pipe::channel(1);
-    let writer = tokio::spawn(write_inputs(input, source, input_rx));
-    let reader = tokio::spawn(read_outputs(output, output_tx));
-    let result = supervise_channels(
+    let (input_tx, mut input_rx) = pipe::channel(1);
+    // A worker can report its last update and completion before exiting.
+    let (output_tx, mut output_rx) = pipe::channel(2);
+    let reader = async move {
+        if let Err(error) = read_outputs(output, &output_tx).await {
+            let _ = output_tx.send(Err(error)).await;
+        }
+    };
+    let supervisor = supervise_channels(
         updates,
         &input_tx,
         &mut output_rx,
         report,
         input_consumed,
         Instant::now,
-    )
-    .await;
-    writer.abort();
-    reader.abort();
-    result
+    );
+    tokio::pin!(supervisor);
+    tokio::select! {
+        biased;
+        // Read any final replies before reacting to a write against an exiting worker.
+        () = reader => supervisor.await,
+        result = &mut supervisor => result,
+        result = write_inputs(input, source, &mut input_rx) => result.map_err(|error| {
+            io::Error::new(error.kind(), format!("failed to write to Lua worker: {error}"))
+        }),
+    }
 }
 
 async fn write_inputs(
     mut input: ChildStdin,
     source: String,
-    mut requests: pipe::Receiver<ScriptInput>,
+    requests: &mut pipe::Receiver<ScriptInput>,
 ) -> io::Result<()> {
     use tokio::io::AsyncWriteExt;
     let length = u32::try_from(source.len()).map_err(io::Error::other)?;
     input.write_u32_le(length).await?;
     input.write_all(source.as_bytes()).await?;
+    input.flush().await?;
     while let Some(message) = requests.recv().await {
         let mut bytes = serde_json::to_vec(&message)?;
         bytes.push(b'\n');
         input.write_all(&bytes).await?;
+        input.flush().await?;
     }
     Ok(())
 }
 
 async fn read_outputs(
     output: ChildStdout,
-    replies: pipe::Sender<(Instant, Option<ScriptOutput>)>,
+    replies: &pipe::Sender<TimedReply>,
 ) -> io::Result<()> {
     use tokio::io::AsyncBufReadExt;
     use tokio::io::AsyncReadExt;
@@ -198,15 +212,17 @@ async fn read_outputs(
             .read_until(b'\n', &mut line)
             .await?;
         if count == 0 {
-            return Ok(());
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Lua worker stopped without reporting completion",
+            ));
         }
         validate_frame(&line)?;
         let received = Instant::now();
-        if replies
-            .send((received, serde_json::from_slice(&line)?))
-            .await
-            .is_err()
-        {
+        let output: Option<ScriptOutput> = serde_json::from_slice(&line)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let finished = output.is_none();
+        if replies.send(Ok((received, output))).await.is_err() || finished {
             return Ok(());
         }
     }
@@ -215,7 +231,7 @@ async fn read_outputs(
 async fn supervise_channels(
     mut updates: impl FnMut() -> Result<ScriptInput, mpsc::TryRecvError>,
     input_tx: &pipe::Sender<ScriptInput>,
-    output_rx: &mut pipe::Receiver<(Instant, Option<ScriptOutput>)>,
+    output_rx: &mut pipe::Receiver<TimedReply>,
     report: &impl Fn(ScriptOutput),
     input_consumed: &impl Fn(),
     mut now: impl FnMut() -> Instant,
@@ -260,7 +276,12 @@ async fn supervise_channels(
                         deadline = Some(now + WORKER_DEADLINE);
                     }
                     Err(pipe::error::TrySendError::Full(_)) => next = Some(input),
-                    Err(pipe::error::TrySendError::Closed(_)) => {}
+                    Err(pipe::error::TrySendError::Closed(_)) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "Lua worker input channel closed",
+                        ));
+                    }
                 }
             }
         }
@@ -283,7 +304,7 @@ enum WorkerReply {
 }
 
 async fn receive_worker_output(
-    output: &mut pipe::Receiver<(Instant, Option<ScriptOutput>)>,
+    output: &mut pipe::Receiver<TimedReply>,
     deadline: Option<Instant>,
     now: Instant,
 ) -> io::Result<WorkerReply> {
@@ -291,16 +312,17 @@ async fn receive_worker_output(
     // A zero-duration receive still checks for replies that arrived while
     // the supervisor was not scheduled.
     match tokio::time::timeout(remaining.min(CHECK_INTERVAL), output.recv()).await {
-        Ok(Some((received_at, _))) if deadline.is_some_and(|at| received_at > at) => {
+        Ok(Some(Ok((received_at, _)))) if deadline.is_some_and(|at| received_at > at) => {
             Err(worker_timeout())
         }
-        Ok(Some((_, Some(output)))) => Ok(WorkerReply::Update(output)),
-        Ok(Some((_, None))) => Ok(WorkerReply::Finished),
+        Ok(Some(Ok((_, Some(output))))) => Ok(WorkerReply::Update(output)),
+        Ok(Some(Ok((_, None)))) => Ok(WorkerReply::Finished),
+        Ok(Some(Err(error))) => Err(error),
         Err(_) if remaining.is_zero() => Err(worker_timeout()),
         Err(_) => Ok(WorkerReply::Pending),
         Ok(None) => Err(io::Error::new(
             io::ErrorKind::BrokenPipe,
-            "Lua worker stopped without reporting completion",
+            "Lua worker reply channel closed",
         )),
     }
 }
@@ -340,7 +362,7 @@ fn lua_execution_budget_starts_with_the_first_forwarded_snapshot() {
                     }
                     if now == received_at {
                         worker_inputs.try_recv().unwrap();
-                        send_reply.try_send((received_at, None)).unwrap();
+                        send_reply.try_send(Ok((received_at, None))).unwrap();
                     }
                     now
                 },
@@ -386,7 +408,7 @@ fn periodic_lua_calls_get_a_full_budget_after_idle() {
                     poll += 1;
                     let reply = |at| {
                         send_reply
-                            .try_send((at, Some(ScriptOutput::default())))
+                            .try_send(Ok((at, Some(ScriptOutput::default()))))
                             .unwrap();
                         at
                     };
@@ -426,7 +448,7 @@ fn periodic_lua_calls_get_a_full_budget_after_idle() {
                         11 => {
                             assert_eq!(worker_inputs.try_recv().unwrap(), changed);
                             let finished = periodic_update + duration + Duration::from_millis(10);
-                            send_reply.try_send((finished, None)).unwrap();
+                            send_reply.try_send(Ok((finished, None))).unwrap();
                             finished
                         }
                         _ => panic!("worker should have finished"),
@@ -449,7 +471,7 @@ fn a_late_supervisor_distinguishes_on_time_output_from_a_missed_deadline() {
     let (send, mut replies) = pipe::channel(1);
     let now = Instant::now();
     let deadline = now - Duration::from_millis(10);
-    send.try_send((deadline, Some(ScriptOutput::default())))
+    send.try_send(Ok((deadline, Some(ScriptOutput::default()))))
         .unwrap();
     assert!(matches!(
         runtime41::io_runtime()
@@ -457,7 +479,8 @@ fn a_late_supervisor_distinguishes_on_time_output_from_a_missed_deadline() {
             .block_on(receive_worker_output(&mut replies, Some(deadline), now)),
         Ok(WorkerReply::Update(_))
     ));
-    send.try_send((now, Some(ScriptOutput::default()))).unwrap();
+    send.try_send(Ok((now, Some(ScriptOutput::default()))))
+        .unwrap();
     assert_eq!(
         runtime41::io_runtime()
             .unwrap()
@@ -474,6 +497,168 @@ fn a_late_supervisor_distinguishes_on_time_output_from_a_missed_deadline() {
             .kind(),
         io::ErrorKind::TimedOut
     );
+    drop(send);
+    assert_eq!(
+        runtime41::io_runtime()
+            .unwrap()
+            .block_on(receive_worker_output(&mut replies, None, now))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn a_closed_worker_input_channel_fails_supervision() {
+    let (input_tx, worker_inputs) = pipe::channel(1);
+    drop(worker_inputs);
+    let (_send_reply, mut replies) = pipe::channel(1);
+    let (send_update, updates) = mpsc::channel();
+    send_update.send(ScriptInput::default()).unwrap();
+    let error = runtime41::io_runtime()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                supervise_channels(
+                    || updates.try_recv(),
+                    &input_tx,
+                    &mut replies,
+                    &|_| panic!("unexpected script output"),
+                    &|| {},
+                    Instant::now,
+                ),
+            )
+            .await
+        })
+        .expect("supervision stalled after the worker input channel closed")
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+}
+
+#[cfg(all(test, unix))]
+mod pipe_tests {
+    use std::cell::RefCell;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    fn test_worker(
+        directory: &Path,
+        body: &str,
+    ) -> PathBuf {
+        let executable = directory.join("worker");
+        fs::write(&executable, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        executable
+    }
+
+    #[test]
+    fn supervision_reports_invalid_replies_and_unexpected_eof() {
+        let directory = tempfile::tempdir().unwrap();
+        for (command, kind, message) in [
+            (
+                "printf '{bad}\\n'",
+                io::ErrorKind::InvalidData,
+                "key must be a string",
+            ),
+            (
+                "printf 'null'",
+                io::ErrorKind::InvalidData,
+                "invalid Lua worker frame length",
+            ),
+            (
+                ":",
+                io::ErrorKind::BrokenPipe,
+                "stopped without reporting completion",
+            ),
+        ] {
+            let executable = test_worker(
+                directory.path(),
+                &format!("{command}\nexec 1>&-\ncat >/dev/null"),
+            );
+            let (_send, updates) = mpsc::channel();
+            let error = supervise(
+                &executable,
+                Path::new("test.lua"),
+                String::new(),
+                ScriptPermissions::default(),
+                &updates,
+                &|_| panic!("unexpected script output"),
+                &|| {},
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn supervision_reports_a_failed_write_while_worker_stdout_is_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = test_worker(directory.path(), "exec 0<&-\nsleep 1");
+        let (_send, updates) = mpsc::channel();
+        let error = supervise(
+            &executable,
+            Path::new("test.lua"),
+            " ".repeat(super::super::MAX_SCRIPT_SOURCE_BYTES),
+            ScriptPermissions::default(),
+            &updates,
+            &|_| panic!("unexpected script output"),
+            &|| {},
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(
+            error.to_string().contains("failed to write to Lua worker"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn supervision_enforces_the_deadline_while_a_write_is_blocked() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = test_worker(directory.path(), "sleep 10");
+        let (send, updates) = mpsc::channel();
+        send.send(ScriptInput::default()).unwrap();
+        let error = supervise(
+            &executable,
+            Path::new("test.lua"),
+            " ".repeat(super::super::MAX_SCRIPT_SOURCE_BYTES),
+            ScriptPermissions::default(),
+            &updates,
+            &|_| panic!("unexpected script output"),
+            &|| {},
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn supervision_reports_the_last_update_before_explicit_completion() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = test_worker(
+            directory.path(),
+            "dd bs=4 count=1 >/dev/null 2>&1\nread -r update\nprintf \
+             '{\"tab_id\":1,\"generation\":0,\"title\":\"last\"}\\nnull\\n'",
+        );
+        let (send, updates) = mpsc::channel();
+        send.send(ScriptInput::default()).unwrap();
+        let titles = RefCell::new(Vec::new());
+        supervise(
+            &executable,
+            Path::new("test.lua"),
+            String::new(),
+            ScriptPermissions::default(),
+            &updates,
+            &|output| titles.borrow_mut().push(output.title.unwrap()),
+            &|| {},
+        )
+        .unwrap();
+        assert_eq!(titles.into_inner(), ["last"]);
+    }
 }
 
 struct ScriptChild {

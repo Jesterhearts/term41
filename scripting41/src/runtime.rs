@@ -49,7 +49,7 @@ struct ScriptHandle {
     permissions: ScriptPermissions,
     tx: mpsc::SyncSender<ScriptInput>,
     output: Arc<ArcSwap<ScriptOutput>>,
-    delivered: std::cell::RefCell<Option<ScriptInput>>,
+    delivered: Option<ScriptInput>,
     tab_status: BTreeMap<u64, (ScriptInput, StatusText)>,
     last_error: Option<String>,
 }
@@ -225,30 +225,24 @@ impl ScriptRuntime {
                 input.generation = input.generation.wrapping_add(1);
             }
         }
-        self.send_input(input.clone());
+        self.send_input(&input);
         let output = self.output_for(&input);
         self.latest_input = Some(input);
         output
     }
 
     fn send_input(
-        &self,
-        input: ScriptInput,
-    ) -> bool {
-        let mut delivered = true;
-        for script in &self.scripts {
-            if script.delivered.borrow().as_ref() == Some(&input) {
+        &mut self,
+        input: &ScriptInput,
+    ) {
+        for script in &mut self.scripts {
+            if script.delivered.as_ref() == Some(input) {
                 continue;
             }
-            match script.tx.try_send(input.clone()) {
-                Ok(()) => *script.delivered.borrow_mut() = Some(input.clone()),
-                Err(mpsc::TrySendError::Full(_)) => {
-                    delivered = false;
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => {}
+            if script.tx.try_send(input.clone()).is_ok() {
+                script.delivered = Some(input.clone());
             }
         }
-        delivered
     }
 
     /// Return true when there are no script handles or pending discovery tasks.
@@ -803,34 +797,35 @@ mod tests {
     }
 
     #[test]
-    fn send_input_reports_full_script_mailboxes() {
-        let (tx, _rx) = mpsc::sync_channel(1);
-        tx.try_send(ScriptInput::default()).unwrap();
-        let runtime = ScriptRuntime {
-            scripts: vec![ScriptHandle {
-                script: ScriptFile {
-                    name: "status".to_owned(),
-                    ..ScriptFile::default()
-                },
-                source: None,
-                live: Arc::new(AtomicBool::new(true)),
-                permissions: ScriptPermissions::default(),
-                last_error: None,
-                tx,
-                output: Arc::new(ArcSwap::from_pointee(ScriptOutput::default())),
-                delivered: Default::default(),
-                tab_status: BTreeMap::new(),
-            }],
-            ..ScriptRuntime::default()
+    fn a_full_mailbox_retries_only_the_latest_snapshot_after_draining() {
+        let (mut runtime, rx, _) = status_runtime();
+        let first = ScriptInput {
+            tab_id: 1,
+            ..Default::default()
         };
+        let latest = ScriptInput {
+            tab_id: 3,
+            ..Default::default()
+        };
+        runtime.update(first.clone());
+        runtime.update(ScriptInput {
+            tab_id: 2,
+            ..Default::default()
+        });
+        runtime.update(latest.clone());
+        assert_eq!(rx.try_recv().unwrap(), first);
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
 
-        assert!(!runtime.send_input(ScriptInput {
-            tab_title: Some("build".to_owned()),
-            cwd: None,
-            tab_count: 1,
-            active_tab_index: 1,
-            ..ScriptInput::default()
-        }));
+        runtime.update(latest.clone());
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ScriptInput {
+                generation: first.generation + 2,
+                ..latest.clone()
+            }
+        );
+        runtime.update(latest);
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
     }
 
     fn status_runtime() -> (

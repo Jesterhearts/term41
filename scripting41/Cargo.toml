@@ -13,7 +13,7 @@ runtime41.workspace   = true
 serde.workspace       = true
 serde_json.workspace  = true
 sysinfo               = { version = "0.40.5", default-features = false, features = ["system"] }
-tokio                 = { workspace = true, features = ["io-util", "process", "rt", "sync", "time"] }
+tokio                 = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 
 [dev-dependencies]
 tempfile.workspace = true
