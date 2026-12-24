@@ -15,6 +15,7 @@ clipboard-rs = { version = "0.3.6", default-features = false, optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix          = { workspace = true, features = ["event", "fs", "process"], optional = true }
 wl-clipboard-rs = { version = "0.9.5", optional = true }
+x11rb           = { version = "0.13.2", default-features = false, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 image            = { version = "0.25.10", default-features = false, features = ["tiff"], optional = true }
@@ -28,7 +29,7 @@ windows-sys   = { workspace = true, features = ["Win32_Foundation", "Win32_Secur
 
 [features]
 default              = ["system-clipboard"]
-system-clipboard     = ["dep:arboard", "dep:clipboard-rs", "dep:clipboard-win", "dep:image", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:png", "dep:rustix", "dep:windows-sys", "utils41/png"]
+system-clipboard     = ["dep:arboard", "dep:clipboard-rs", "dep:clipboard-win", "dep:image", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:png", "dep:rustix", "dep:windows-sys", "dep:x11rb", "utils41/png"]
 wayland-data-control = ["arboard?/wayland-data-control", "dep:wl-clipboard-rs", "system-clipboard"]
 
 [lints]

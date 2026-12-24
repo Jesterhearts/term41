@@ -616,6 +616,7 @@ dependencies = [
  "utils41",
  "windows-sys 0.101.0",
  "wl-clipboard-rs",
+ "x11rb 0.13.2",
 ]
 
 [[package]]

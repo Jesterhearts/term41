@@ -17,6 +17,25 @@ thread_local! {
     static CONTEXT: Option<ClipboardContext> = ClipboardContext::new().ok();
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn fits_selection(parts: &Formats) -> bool {
+    use x11rb::connection::RequestConnection;
+    let largest = parts
+        .iter()
+        .map(|(_, bytes)| bytes.len())
+        .max()
+        .unwrap_or(0);
+    if largest <= 240 * 1024 {
+        return true;
+    }
+    // The selection owner sends each property in one ChangeProperty.
+    // Ask the same display for its BIG-REQUESTS limit before taking ownership.
+    let Ok((connection, _)) = x11rb::connect(None) else {
+        return false;
+    };
+    largest.next_multiple_of(4) + 24 + 4 <= connection.maximum_request_bytes()
+}
+
 fn native_name(name: &str) -> &str {
     match name {
         #[cfg(target_os = "macos")]
@@ -116,9 +135,8 @@ pub(super) fn transfer(op: &Operation) -> Option<Result<Formats, Error>> {
                 Some(Ok(mime::list(available.into_iter().map(String::from))))
             }
             Operation::Write(parts) => {
-                // This X11 provider sends each property in one request.
                 #[cfg(target_os = "linux")]
-                if parts.iter().any(|(_, bytes)| bytes.len() > 240 * 1024) {
+                if !fits_selection(parts) {
                     // Arboard supports incremental X11 image transfers.
                     return None;
                 }

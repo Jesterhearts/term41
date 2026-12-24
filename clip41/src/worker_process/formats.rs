@@ -445,10 +445,17 @@ fn mixed_x11_selection_round_trip() {
     assert!(extended::read("application/unavailable").is_none());
     let large = vec![
         (mime::TEXT.into(), b"fallback".as_slice().into()),
-        ("application/test".into(), vec![0; 241 * 1024].into()),
+        ("application/test".into(), vec![42; 512 * 1024].into()),
     ];
-    native_formats(&mut cb, kind, Operation::Write(large)).unwrap();
+    let fits = extended::fits_selection(&large);
+    native_formats(&mut cb, kind, Operation::Write(large.clone())).unwrap();
     assert_eq!(get_real(&mut cb, kind).unwrap(), "fallback");
+    if fits {
+        assert_eq!(
+            extended::read("application/test").unwrap(),
+            large[1].1.as_ref()
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
