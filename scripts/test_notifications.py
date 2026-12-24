@@ -24,6 +24,11 @@ class Notifications(dbus.service.Object):
         assert title == "term41: Build" and body == "A &lt; B &amp; C"
         assert hints["urgency"] == 2
         self.calls.append(("notify", int(replace)))
+        if expiry == 123:
+            raise dbus.exceptions.DBusException(
+                "mock replacement rejected",
+                name="org.freedesktop.DBus.Error.ServiceUnknown",
+            )
         if actions:
             assert list(actions) == ["default", "Open", "1", "Details"]
             assert icon == "dialog-information"
@@ -74,6 +79,7 @@ def run_test():
     assert server.calls == [
         ("notify", 0),
         ("notify", 0),
+        ("notify", 1),
         ("notify", 1),
         ("close", 1),
         ("close", 2),

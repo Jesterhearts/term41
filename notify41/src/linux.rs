@@ -4,7 +4,7 @@ use super::Banner;
 use super::Event;
 use super::Result;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Id {
     generation: u64,
     owner: String,
@@ -156,7 +156,10 @@ impl Service {
                 owner, number: id, ..
             }) => match notify(&owner, id).await {
                 Ok(reply) => reply,
-                Err(_) => notify(SERVICE, 0).await?,
+                Err(error) if replacement_owner_gone(bus, &owner, &error).await => {
+                    notify(SERVICE, 0).await?
+                }
+                Err(error) => return Err(error.into()),
             },
             None => notify(SERVICE, 0).await?,
         };
@@ -176,6 +179,34 @@ impl Service {
 
 const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
+
+async fn replacement_owner_gone(
+    bus: &zbus::Connection,
+    owner: &str,
+    error: &zbus::Error,
+) -> bool {
+    if !matches!(
+        error,
+        zbus::Error::FDO(error)
+            if matches!(
+                error.as_ref(),
+                zbus::fdo::Error::NameHasNoOwner(_) | zbus::fdo::Error::ServiceUnknown(_)
+            )
+    ) {
+        return false;
+    }
+    // A daemon can also return these errors about one of its own dependencies.
+    let reply = bus
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "NameHasOwner",
+            &(owner,),
+        )
+        .await;
+    reply.is_ok_and(|reply| matches!(reply.body().deserialize::<bool>(), Ok(false)))
+}
 
 #[test]
 fn a_reused_notification_number_cannot_target_an_earlier_session() {

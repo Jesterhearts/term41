@@ -16,7 +16,7 @@ pub(crate) use platform::bundled;
 #[path = "windows.rs"]
 mod platform;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Id(String);
 
 #[derive(Default)]

@@ -117,8 +117,7 @@ async fn show_notification(
     let previous = key
         .as_ref()
         .filter(|key| !key.1.is_empty())
-        .and_then(|key| ids.iter().position(|item| &item.key == key))
-        .and_then(|index| ids.remove(index));
+        .and_then(|key| ids.iter().position(|item| &item.key == key));
     let mut options = banner.options;
     let icon = std::mem::take(&mut options.icon);
     let image = if options.icon_name.is_none()
@@ -136,7 +135,7 @@ async fn show_notification(
     };
     let id = service
         .show(
-            previous.map(|entry| entry.id),
+            previous.map(|index| ids[index].id.clone()),
             notify41::Banner {
                 title: banner.title,
                 body: banner.body,
@@ -150,6 +149,9 @@ async fn show_notification(
         )
         .await?;
     if let Some(key) = key {
+        if let Some(index) = previous {
+            ids.remove(index);
+        }
         if ids.len() == 128 {
             ids.pop_front();
         }
@@ -379,20 +381,30 @@ mod tests {
             let mut bus = notify41::Service::default();
             let mut ids = std::collections::VecDeque::new();
             let key = |tab| (TabId(tab), "build".to_owned());
-            for tab in [1, 2, 1] {
+            for (tab, rejected) in [(1, false), (2, false), (1, false), (1, true)] {
                 let request = Request::Show(
                     Some(key(tab)),
                     Banner {
                         title: "term41: Build".into(),
                         body: "A < B & C".into(),
                         urgency: 2,
-                        options: Default::default(),
+                        options: terminal41::NotificationOptions {
+                            timeout_ms: rejected.then_some(123),
+                            ..Default::default()
+                        },
                         recipient: None,
                     },
                 );
-                show_notification(&mut bus, &mut ids, request)
-                    .await
-                    .unwrap();
+                let result = show_notification(&mut bus, &mut ids, request).await;
+                if rejected {
+                    let error = result.unwrap_err();
+                    assert!(
+                        error.to_string().contains("mock replacement rejected"),
+                        "{error}"
+                    );
+                } else {
+                    result.unwrap();
+                }
             }
             assert_eq!(ids.len(), 2);
             for tab in [1, 1, 2] {
