@@ -394,6 +394,13 @@ pub(crate) fn native_formats(
                     continue;
                 };
                 let bytes = match result {
+                    Err(Error::ClipboardNotSupported)
+                        if kind == ClipboardKind::Primary && mime::is_text(&name) =>
+                    {
+                        // The application worker owns the local primary
+                        // selection.
+                        return Err(Error::ClipboardNotSupported);
+                    }
                     Err(Error::ContentNotAvailable | Error::ClipboardNotSupported) => continue,
                     result => result?,
                 };

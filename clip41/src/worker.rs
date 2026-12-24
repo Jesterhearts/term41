@@ -323,6 +323,7 @@ impl WorkerBackend {
             return self.local_formats(kind, operation);
         }
         let reading = matches!(operation, Operation::Read(_));
+        let local_read = (reading && kind == ClipboardKind::Primary).then(|| operation.clone());
         let result = match &mut self.clipboard {
             Some(PlatformClipboard::Process(cb)) => cb.formats(kind, operation, deadline),
             Some(PlatformClipboard::Direct(cb)) => {
@@ -341,7 +342,10 @@ impl WorkerBackend {
         match result {
             Ok(_) if writing => Response::Written(WriteOutcome::System),
             Ok(data) => Response::Data(data),
-            Err(arboard::Error::ClipboardNotSupported) => Response::Unsupported,
+            Err(arboard::Error::ClipboardNotSupported) => match local_read {
+                Some(operation) => self.local_formats(kind, operation),
+                None => Response::Unsupported,
+            },
             Err(_) => Response::Failed,
         }
     }
@@ -1204,6 +1208,43 @@ mod tests {
             Instant::now() + REQUEST_TIMEOUT,
         );
         assert!(snapshot.is_none());
+        peer.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unsupported_primary_reads_use_local_text_for_both_text_and_mime() {
+        let (clipboard, peer) = scripted_test_worker(&[
+            (b"\x01\x01", b"\x06"),
+            (
+                b"\x05\x01\x01text/plain;charset=utf-8\x00text/html\x00",
+                b"\x06",
+            ),
+            (b"\x05\x01\x01text/plain\x00", b"\x00"),
+        ]);
+        let kind = ClipboardKind::Primary;
+        let mut backend = WorkerBackend {
+            clipboard: Some(PlatformClipboard::Process(clipboard)),
+            ..Default::default()
+        };
+        backend.fallback[selection_index(kind)] = FallbackText::Local("primary".into());
+        assert_eq!(backend.get(kind, false).unwrap(), "primary");
+
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let read = Operation::Read(vec![crate::mime::UTF8.into(), "text/html".into()]);
+        let Response::Data(parts) = backend.formats(kind, read, false, deadline) else {
+            panic!("expected local primary text");
+        };
+        assert_eq!(
+            parts,
+            [(crate::mime::UTF8.into(), b"primary".as_slice().into())]
+        );
+
+        let read = Operation::Read(vec![crate::mime::TEXT.into()]);
+        let Response::Data(parts) = backend.formats(kind, read, false, deadline) else {
+            panic!("expected an empty system selection");
+        };
+        assert!(parts.is_empty());
         peer.join().unwrap();
     }
 
