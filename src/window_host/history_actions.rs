@@ -21,8 +21,12 @@ use super::WindowHost;
 use super::WindowMessage;
 use super::history_deletion::HistoryDeletionLoad;
 use super::history_deletion::HistoryDeletionView;
+use super::history_deletion::apply_pending_history_deletion_query;
+use super::history_deletion::history_deletion_preview;
+#[cfg(test)]
 use super::history_deletion_view;
 use super::scroll_history_deletion_view;
+#[cfg(test)]
 use super::set_history_deletion_query;
 use super::show_toast;
 use super::update_history_confirmation_view;
@@ -718,8 +722,10 @@ fn start_history_deletion_filter(host: &mut WindowHost) {
     drop(state);
     let proxy = host.render.event_proxy.clone();
     match runtime41::spawn_blocking(move || {
-        let query = snapshot.query().to_owned();
-        set_history_deletion_query(&mut snapshot, query);
+        if let Err(error) = apply_pending_history_deletion_query(&mut snapshot) {
+            debug!("persistent command history query failed: {error}");
+            snapshot.load = HistoryDeletionLoad::Stale;
+        }
         proxy.send_event(WindowMessage::HistoryDeletionFiltered(generation, snapshot));
     }) {
         Ok(_) => host.modals.history_filter_in_flight = Some(generation),
@@ -752,10 +758,21 @@ pub(super) fn finish_history_deletion_filter(
         start_history_deletion_filter(host);
         return;
     }
+    let failed = filtered.load == HistoryDeletionLoad::Stale;
+    let truncated = filtered.truncated_matches;
     let previous = state.history_deletion.replace(filtered);
     drop(state);
     drop(previous);
-    host.notify_interaction_changed();
+    if failed {
+        show_toast(host, "Could not load persistent history");
+    } else if truncated {
+        show_toast(
+            host,
+            "Showing the best 4,000 matches. Narrow the filter to find others.",
+        );
+    } else {
+        host.notify_interaction_changed();
+    }
 }
 
 pub(crate) enum HistoryDeletionScroll {
@@ -1422,18 +1439,15 @@ fn queue_history_deletion_load(
     let mut writer = host.command.history_writer.borrow_mut();
     history_writer(&mut writer, &proxy).is_some_and(|writer| {
         writer.submit(move |store| {
-            let entries = store
+            let preview = store
                 .map_err(|error| format!("Persistent history is not available: {error}"))
                 .and_then(|store| {
-                    history41::all_commands(store).map_err(|error| {
+                    history_deletion_preview(store).map_err(|error| {
                         debug!("persistent command history query failed: {error}");
                         "Could not load persistent history".to_owned()
                     })
                 });
-            proxy.send_event(WindowMessage::AllHistoryLoaded(
-                generation,
-                entries.map(history_deletion_view),
-            ));
+            proxy.send_event(WindowMessage::AllHistoryLoaded(generation, preview));
         })
     })
 }
@@ -1513,8 +1527,16 @@ pub(crate) fn show_history_deletion(
         Ok(view) if view.entries.is_empty() => show_toast(host, "Persistent history is empty"),
         Ok(view) => {
             super::stop_selection_drag(&mut host.mouse);
+            let has_older_entries = view.has_older_entries();
             host.render.input_state.lock().history_deletion = Some(view);
-            host.notify_interaction_changed();
+            if has_older_entries {
+                show_toast(
+                    host,
+                    "Showing the newest 4,000 entries. Type to search all history.",
+                );
+            } else {
+                host.notify_interaction_changed();
+            }
         }
         Err(message) => show_toast(host, message),
     }
@@ -1624,6 +1646,7 @@ pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
         return;
     }
     let selection = view.displayed_selection();
+    let truncated = view.truncated_matches;
     drop(state);
     let count = selection.len();
     host.modals.confirmation = Some(Confirmation::History(HistoryConfirmation::DeleteEntries(
@@ -1633,7 +1656,12 @@ pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
         host,
         Some(HistoryConfirmationView::new(
             format!("Delete {count} history entries?"),
-            "Enter deletes the matching entries. Escape cancels.".to_owned(),
+            if truncated {
+                "Enter deletes only the listed matches. More matches remain. Escape cancels."
+            } else {
+                "Enter deletes the listed matches. Escape cancels."
+            }
+            .to_owned(),
         )),
     );
 }

@@ -7,7 +7,9 @@
 
 mod database;
 mod deletion;
+mod listing;
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -25,6 +27,7 @@ pub use deletion::clear_all_with_cleanup_cancel;
 pub use deletion::clear_cwd;
 pub use deletion::clear_directory;
 pub use deletion::delete_entries;
+pub use listing::visit_command_pages;
 use parking_lot::Mutex;
 use rusqlite::Connection;
 use rusqlite::ErrorCode;
@@ -47,6 +50,7 @@ type HistoryEntryMap = LinkedHashMap<String, HistoryEntry>;
 pub struct HistoryStore {
     reader: Arc<Mutex<Connection>>,
     writer: Arc<Mutex<Connection>>,
+    database_path: Arc<PathBuf>,
     _live_lock: Arc<database::HeldLock>,
 }
 
@@ -186,8 +190,8 @@ fn parse_native_path_units<T>(
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HistoryEntryKey {
-    cwd_key: String,
-    command: String,
+    cwd_key: Arc<str>,
+    command: Arc<str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +206,8 @@ pub enum HistoryError {
     Io(std::io::Error),
     #[error("history database error: {0}")]
     Database(rusqlite::Error),
+    #[error("history writer is busy")]
+    WriterBusy,
     #[error("history timestamp out of SQLite INTEGER range: {0}")]
     TimestampOutOfRange(u64),
     #[error("unsupported history schema version {0}")]
@@ -210,7 +216,8 @@ pub enum HistoryError {
 
 impl HistoryError {
     pub fn is_busy(&self) -> bool {
-        matches!(self, Self::Database(error)
+        matches!(self, Self::WriterBusy)
+            || matches!(self, Self::Database(error)
             if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy))
     }
 }
@@ -260,7 +267,8 @@ pub fn store_command_if_allowed(
     store_command_attempt(store, &request, &key, true)
 }
 
-/// Try to store a command without waiting for SQLite write contention to clear.
+/// Try to store a command without waiting for the writer lock or SQLite
+/// write contention to clear.
 /// Returns `Ok(false)` if the command is excluded by the history settings.
 pub fn try_store_command_if_allowed(
     store: &HistoryStore,
@@ -274,7 +282,7 @@ fn store_command_attempt(
     store: &HistoryStore,
     request: &StoreCommandRequest,
     key: &DirectoryKey,
-    wait_for_sqlite: bool,
+    wait_for_contention: bool,
 ) -> Result<bool, HistoryError> {
     if should_skip_command(request) {
         return Ok(false);
@@ -286,10 +294,11 @@ fn store_command_attempt(
     };
     let submitted_at_millis = system_time_to_millis(request.submitted_at);
     let submitted_at_sql = millis_to_sql(submitted_at_millis)?;
-    let mut conn = store.writer.lock();
-    if wait_for_sqlite {
+    if wait_for_contention {
+        let mut conn = store.writer.lock();
         store_command_once(&mut conn, request, &cwd, submitted_at_sql)?;
     } else {
+        let mut conn = store.writer.try_lock().ok_or(HistoryError::WriterBusy)?;
         // Other operations on this connection still use its configured timeout.
         let timeout: u32 = conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
         conn.busy_timeout(Duration::ZERO)?;
@@ -431,26 +440,62 @@ pub fn external_data_version(store: &HistoryStore) -> Result<i64, HistoryError> 
 }
 
 pub fn all_commands(store: &HistoryStore) -> Result<Vec<StoredHistoryEntry>, HistoryError> {
+    list_commands(store, usize::MAX)
+}
+
+const COMMAND_LIST_SQL: &str = "\
+    SELECT cwd_key, display_cwd, command, submitted_millis, submission_order, id,
+           0 AS source_order
+    FROM commands_global
+    UNION ALL
+    SELECT cwd_key, display_cwd, command, submitted_millis, submission_order, id,
+           1 AS source_order
+    FROM commands_by_cwd
+    ORDER BY submission_order DESC, id DESC, source_order";
+
+/// List up to `limit` distinct directory and command pairs, newest first.
+pub fn list_commands(
+    store: &HistoryStore,
+    limit: usize,
+) -> Result<Vec<StoredHistoryEntry>, HistoryError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+
     let conn = store.reader.lock();
-    let mut stmt = conn.prepare(
-        "\
-        SELECT cwd_key, display_cwd, command, submitted_millis, submission_order, id,
-               0 AS source_order
-        FROM commands_global
-        UNION ALL
-        SELECT cwd_key, display_cwd, command, submitted_millis, submission_order, id,
-               1 AS source_order
-        FROM commands_by_cwd
-        ORDER BY submission_order DESC, id DESC, source_order
-        ",
-    )?;
-    let rows = stmt.query_map([], stored_history_entry_from_row)?;
-    let mut seen = HashSet::new();
+    // SQLite merges the listing-order indexes so a limited query can stop
+    // without sorting or reading the remaining entries.
+    let mut stmt = conn.prepare(COMMAND_LIST_SQL)?;
+    let mut rows = stmt.query([])?;
+    let mut seen = HashMap::<Arc<str>, HashSet<Arc<str>>>::new();
     let mut out = Vec::new();
-    for row in rows {
-        let entry = row?;
-        if seen.insert(entry.key.clone()) {
-            out.push(entry);
+    // Read keys from SQLite's row buffer so duplicate rows need no allocations.
+    while let Some(row) = rows.next()? {
+        let cwd_key = stored_text(row, 0)?;
+        let command = stored_text(row, 2)?;
+        let cwd_key = if let Some((key, commands)) = seen.get_key_value(cwd_key) {
+            if commands.contains(command) {
+                continue;
+            }
+            Arc::clone(key)
+        } else {
+            Arc::from(cwd_key)
+        };
+        let command_key = Arc::<str>::from(command);
+        seen.entry(Arc::clone(&cwd_key))
+            .or_default()
+            .insert(Arc::clone(&command_key));
+
+        out.push(stored_history_entry(
+            row,
+            command,
+            HistoryEntryKey {
+                cwd_key,
+                command: command_key,
+            },
+        )?);
+        if out.len() == limit {
+            break;
         }
     }
     Ok(out)
@@ -691,16 +736,28 @@ fn history_entry_from_row(
     })
 }
 
-fn stored_history_entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredHistoryEntry> {
-    let cwd_key: String = row.get(0)?;
+fn stored_text<'row>(
+    row: &'row rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<&'row str> {
+    let value = row.get_ref(column)?;
+    value.as_str().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(column, value.data_type(), Box::new(error))
+    })
+}
+
+fn stored_history_entry(
+    row: &rusqlite::Row<'_>,
+    command: &str,
+    key: HistoryEntryKey,
+) -> rusqlite::Result<StoredHistoryEntry> {
     let display_cwd: String = row.get(1)?;
-    let command: String = row.get(2)?;
     let submitted_millis: i64 = row.get(3)?;
     Ok(StoredHistoryEntry {
-        command: command.clone(),
+        command: command.to_owned(),
         cwd: PathBuf::from(display_cwd),
         submitted_at: sql_millis_to_system_time(submitted_millis),
-        key: HistoryEntryKey { cwd_key, command },
+        key,
     })
 }
 
@@ -1302,6 +1359,80 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn limited_listing_stops_after_distinct_entries_across_many_directories() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        const DIRECTORIES: i64 = 1_024;
+        let root = temp_root("limited_listing_many_directories");
+        let store = open(&root.join("history.sqlite3")).unwrap();
+        {
+            let mut conn = store.writer.lock();
+            let tx = conn.transaction().unwrap();
+            for directory in 0..DIRECTORIES {
+                let cwd = resolve_cwd(&root.join(directory.to_string()));
+                insert_command_records(&tx, &cwd, "pwd", directory, directory * 2 + 1).unwrap();
+                insert_command_records(&tx, &cwd, "pwd", directory, directory * 2 + 2).unwrap();
+            }
+            tx.execute(
+                "DELETE FROM commands_global WHERE id < ?1",
+                [DIRECTORIES * 2],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&callbacks);
+        store
+            .reader
+            .lock()
+            .progress_handler(
+                100,
+                Some(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+        assert!(list_commands(&store, 0).unwrap().is_empty());
+        let preview = list_commands(&store, 10).unwrap();
+        // A query that sorts the entire directory table exceeds this budget.
+        let callbacks = callbacks.load(Ordering::Relaxed);
+        assert!(callbacks < 20, "{callbacks} SQLite progress callbacks");
+        assert_eq!(preview.len(), 10);
+        for (entry, directory) in preview.iter().zip((0..DIRECTORIES).rev()) {
+            assert_eq!(entry.cwd, root.join(directory.to_string()));
+            assert_eq!(entry.command, "pwd");
+        }
+        let all = all_commands(&store).unwrap();
+        assert_eq!(all.len(), DIRECTORIES as usize);
+        assert_eq!(preview, all[..10]);
+        let (send, receive) = std::sync::mpsc::channel();
+        let reader = store.reader.lock();
+        let scanned = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut entries = Vec::new();
+                visit_command_pages(&store, |page| {
+                    assert!(page.len() <= 256);
+                    entries.extend(page);
+                })
+                .unwrap();
+                send.send(entries).unwrap();
+            });
+            let scanned = receive.recv_timeout(Duration::from_secs(5));
+            drop(reader);
+            scanned
+        });
+        assert_eq!(scanned.unwrap(), all);
+        let outcome = delete_entries(&store, std::slice::from_ref(&preview[0].key)).unwrap();
+        assert_eq!(outcome.deleted_rows, 3);
+        assert_eq!(list_commands(&store, 9).unwrap(), preview[1..]);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn deletion_list_keeps_the_latest_directory_spelling_after_global_trimming() {
@@ -1371,6 +1502,43 @@ mod tests {
 
         other.execute_batch("COMMIT").unwrap();
         assert!(try_store_command_if_allowed(&store, &request, &key).unwrap());
+        assert_eq!(stored_commands(&all_commands(&store).unwrap()), ["visible"]);
+        drop(other);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn single_attempt_write_reports_contention_from_a_cloned_store() {
+        let root = temp_root("single_attempt_writer_lock");
+        let store = open(&root.join("history.sqlite3")).unwrap();
+        let other = store.clone();
+        let mut request = StoreCommandRequest {
+            command: "visible".into(),
+            cwd: root.clone(),
+            ..Default::default()
+        };
+        let key = DirectoryKey::resolve(&root);
+        let (send, receive) = std::sync::mpsc::channel();
+        let writer = store.writer.lock();
+        let busy = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                send.send(try_store_command_if_allowed(&other, &request, &key))
+                    .unwrap();
+            });
+            let busy = receive.recv_timeout(Duration::from_secs(5));
+            drop(writer);
+            busy
+        });
+        assert!(busy.unwrap().unwrap_err().is_busy());
+        assert!(all_commands(&store).unwrap().is_empty());
+        {
+            let _writer = store.writer.lock();
+            request.command = " private".into();
+            assert!(!try_store_command_if_allowed(&other, &request, &key).unwrap());
+        }
+        request.command = "visible".into();
+        assert!(try_store_command_if_allowed(&other, &request, &key).unwrap());
         assert_eq!(stored_commands(&all_commands(&store).unwrap()), ["visible"]);
         drop(other);
         drop(store);

@@ -311,7 +311,9 @@ mod tests {
             let mut conn = store.writer.lock();
             conn.execute_batch(
                 "DROP INDEX IF EXISTS commands_by_cwd_entry_key;
-                 DROP INDEX IF EXISTS commands_global_entry_key;",
+                 DROP INDEX IF EXISTS commands_global_entry_key;
+                 DROP INDEX IF EXISTS commands_by_cwd_entry_listing_order;
+                 DROP INDEX IF EXISTS commands_global_entry_listing_order;",
             )
             .unwrap();
             let tx = conn.transaction().unwrap();

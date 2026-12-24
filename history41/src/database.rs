@@ -119,6 +119,7 @@ fn open_with(
     Ok(HistoryStore {
         reader: Arc::new(Mutex::new(reader)),
         writer: Arc::new(Mutex::new(writer)),
+        database_path: Arc::new(std::path::absolute(path)?),
         _live_lock: Arc::new(live_lock),
     })
 }
@@ -242,6 +243,13 @@ fn open_connection(path: &Path) -> Result<Connection, HistoryError> {
     Ok(conn)
 }
 
+pub(super) fn open_scan_reader(path: &Path) -> Result<Connection, HistoryError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    Ok(conn)
+}
+
 fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
     const SCHEMA_VERSION: u32 = 3;
     let version = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -301,10 +309,16 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
     // These indexes also apply to existing version 3 databases. Older builds
     // can still use the same tables and schema version.
     transaction.execute_batch(
-        "CREATE INDEX IF NOT EXISTS commands_by_cwd_entry_key
-             ON commands_by_cwd (cwd_key, command);
-         CREATE INDEX IF NOT EXISTS commands_global_entry_key
-             ON commands_global (cwd_key, command);",
+        "CREATE INDEX IF NOT EXISTS commands_by_cwd_entry_listing_order
+             ON commands_by_cwd (cwd_key, command, submission_order DESC, id DESC);
+         CREATE INDEX IF NOT EXISTS commands_global_entry_listing_order
+             ON commands_global (cwd_key, command, submission_order DESC, id DESC);
+         DROP INDEX IF EXISTS commands_by_cwd_entry_key;
+         DROP INDEX IF EXISTS commands_global_entry_key;
+         CREATE INDEX IF NOT EXISTS commands_by_cwd_listing_order
+             ON commands_by_cwd (submission_order DESC, id DESC);
+         CREATE INDEX IF NOT EXISTS commands_global_listing_order
+             ON commands_global (submission_order DESC, id DESC);",
     )?;
     transaction.commit()?;
     conn.execute_batch("PRAGMA journal_mode = WAL;")?;
@@ -542,6 +556,10 @@ mod tests {
             .lock()
             .execute_batch(
                 "DROP INDEX commands_global_submission_order;
+                 DROP INDEX commands_global_listing_order;
+                 DROP INDEX commands_by_cwd_listing_order;
+                 DROP INDEX commands_global_entry_listing_order;
+                 DROP INDEX commands_by_cwd_entry_listing_order;
                  ALTER TABLE commands_by_cwd DROP COLUMN submission_order;
                  ALTER TABLE commands_global DROP COLUMN submission_order;
                  PRAGMA user_version = 1;",

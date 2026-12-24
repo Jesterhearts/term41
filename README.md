@@ -778,6 +778,13 @@ command palette. Review the values from the last successfully loaded file. Enter
 history and Escape cancels. Approval applies to this process and can trim the shared history
 database. On macOS you may need to repeat this after restarting.
 
+Choose `Clear history entries...` in the command palette to delete individual commands from
+persistent history. The picker starts with the 4,000 newest distinct command and directory pairs.
+Type a filter to search all retained entries, including older ones. The picker shows up to 4,000 of
+the best matches. Narrow the filter or repeat the deletion if more matches remain. Enter opens a
+confirmation for the listed results. Confirming removes all saved occurrences of each listed command
+in its exact directory. Matches outside the list and the shell's own history remain unchanged.
+
 Relative `background_image` and `command_editor.completion_files` paths are resolved from the first
 launcher's working directory. Use absolute or home-relative paths to make them work from desktop
 shortcuts as well.
