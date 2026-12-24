@@ -152,7 +152,6 @@ pty-pipe41.workspace           = true
 renderer-hw41                  = { workspace = true, optional = true }
 renderer-sw41                  = { workspace = true, features = ["window"] }
 renderer41.workspace           = true
-rfd                            = "0.18.0"
 runtime41.workspace            = true
 scripting41.workspace          = true
 serde.workspace                = true
@@ -180,10 +179,15 @@ rusqlite.workspace = true
 embed-resource = "3.0.12"
 ico            = "0.6.0"
 
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = "0.18.0"
+
 [target.'cfg(target_os = "linux")'.dependencies]
-wayland-client = { version = "0.31.15", features = ["system"] }
-x11rb          = { version = "0.14.0", features = ["xkb"] }
-xkbcommon-dl   = "0.4.2"
+ashpd            = { version = "0.14.3", default-features = false, features = ["async-io", "file_chooser", "raw_handle", "wayland"] }
+percent-encoding = "2.3.2"
+wayland-client   = { version = "0.31.15", features = ["system"] }
+x11rb            = { version = "0.14.0", features = ["xkb"] }
+xkbcommon-dl     = "0.4.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2            = { version = "0.6.5", default-features = false, features = ["std"] }

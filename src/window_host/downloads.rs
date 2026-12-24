@@ -18,6 +18,16 @@ use super::WindowHost;
 use super::WindowMessage;
 use super::show_toast;
 
+#[cfg(target_os = "linux")]
+mod linux_picker;
+#[cfg(target_os = "linux")]
+use linux_picker::SavePicker;
+#[cfg(target_os = "linux")]
+use linux_picker::pick_destination;
+#[cfg(not(target_os = "linux"))]
+use rfd::FileDialog as SavePicker;
+
+const PICKER_TITLE: &str = "Save incoming file";
 static FILE_WRITES: AtomicUsize = AtomicUsize::new(0);
 
 const DOWNLOAD_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -122,14 +132,21 @@ pub(super) fn start_save(
         return;
     };
     let name = suggested_name(download.suggested_name.as_deref());
+    #[cfg(target_os = "linux")]
+    let picker = SavePicker {
+        parent: Some(window),
+        name,
+    };
     // AppKit window handles are only available on the window thread.
-    let picker = rfd::FileDialog::new()
+    #[cfg(not(target_os = "linux"))]
+    let picker = SavePicker::new()
         .set_parent(window.as_ref())
-        .set_title("Save incoming file")
+        .set_title(PICKER_TITLE)
         .set_file_name(name);
     run_save_worker(host, tab_id, move |approval| {
         let result = choose_destination_and_save(picker, download.bytes, approval);
         // The picker holds raw parent handles until it returns.
+        #[cfg(not(target_os = "linux"))]
         drop(window);
         result
     });
@@ -170,7 +187,7 @@ fn run_save_worker(
 }
 
 fn choose_destination_and_save(
-    picker: rfd::FileDialog,
+    picker: SavePicker,
     bytes: Vec<u8>,
     approval: &AtomicBool,
 ) -> io::Result<SaveOutcome> {
@@ -188,70 +205,8 @@ fn choose_destination_and_save(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn pick_destination(picker: rfd::FileDialog) -> io::Result<Option<PathBuf>> {
+fn pick_destination(picker: SavePicker) -> io::Result<Option<PathBuf>> {
     Ok(picker.save_file())
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn enable_download_picker_diagnostics() {
-    log::set_max_level(log::max_level().max(log::LevelFilter::Error));
-}
-
-#[cfg(target_os = "linux")]
-fn pick_destination(picker: rfd::FileDialog) -> io::Result<Option<PathBuf>> {
-    use tracing_subscriber::layer::SubscriberExt;
-
-    let failed = Arc::new(AtomicBool::new(false));
-    let subscriber = tracing_subscriber::registry().with(PickerFailure(failed.clone()));
-    let path = tracing::subscriber::with_default(subscriber, || picker.save_file());
-    if path.is_none() && failed.load(Ordering::Relaxed) {
-        return Err(io::Error::other(
-            "Save dialog unavailable. Install Zenity or enable the file chooser portal.",
-        ));
-    }
-    Ok(path)
-}
-
-#[cfg(target_os = "linux")]
-struct PickerFailure(Arc<AtomicBool>);
-
-#[cfg(target_os = "linux")]
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PickerFailure {
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _: tracing_subscriber::layer::Context<'_, S>,
-    ) {
-        if *event.metadata().level() != tracing::Level::ERROR {
-            return;
-        }
-
-        struct LogTarget(bool);
-        impl tracing::field::Visit for LogTarget {
-            fn record_debug(
-                &mut self,
-                _: &tracing::field::Field,
-                _: &dyn std::fmt::Debug,
-            ) {
-            }
-
-            fn record_str(
-                &mut self,
-                field: &tracing::field::Field,
-                value: &str,
-            ) {
-                if field.name() == "log.target" && value == "rfd::backend::xdg_desktop_portal" {
-                    self.0 = true;
-                }
-            }
-        }
-
-        let mut target = LogTarget(false);
-        event.record(&mut target);
-        if target.0 {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
 }
 
 fn save_download(
@@ -385,7 +340,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_picker_failure_is_not_a_cancel() {
+    fn linux_picker_distinguishes_failure_cancellation_and_selection() {
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 
@@ -397,44 +352,65 @@ mod tests {
                 .with_max_level(tracing_subscriber::filter::LevelFilter::OFF)
                 .finish()
                 .init();
-            enable_download_picker_diagnostics();
 
             let (mut host, events) = super::super::headless_host();
             let id = TabId(1);
             host.input.active_tab = Some(id);
             run_save_worker(&mut host, id, |approval| {
                 choose_destination_and_save(
-                    rfd::FileDialog::new().set_file_name("download"),
+                    SavePicker {
+                        parent: None,
+                        name: "download".to_owned(),
+                    },
                     b"incoming".to_vec(),
                     approval,
                 )
             });
             let (approval, result) = receive_save_result(&events);
-            if mode == "missing" {
-                assert!(result.is_err());
-                finish_save(&mut host, &approval, result);
-                let state = host.render.input_state.lock();
-                assert!(state.toast.as_ref().unwrap().text.contains("Zenity"));
-            } else {
-                assert!(matches!(result, Ok(SaveOutcome::Canceled)));
-                finish_save(&mut host, &approval, result);
-                assert!(host.render.input_state.lock().toast.is_none());
+            match mode.to_str().unwrap() {
+                "missing" | "failed" => {
+                    assert!(result.is_err());
+                    finish_save(&mut host, &approval, result);
+                    let state = host.render.input_state.lock();
+                    assert!(state.toast.as_ref().unwrap().text.contains("Zenity"));
+                }
+                "cancel" => {
+                    assert!(matches!(result, Ok(SaveOutcome::Canceled)));
+                    finish_save(&mut host, &approval, result);
+                    assert!(host.render.input_state.lock().toast.is_none());
+                }
+                "saved" => {
+                    let path = std::env::current_dir().unwrap().join("download");
+                    assert!(matches!(&result, Ok(SaveOutcome::Saved(saved)) if saved == &path));
+                    finish_save(&mut host, &approval, result);
+                    assert_eq!(fs::read(path).unwrap(), b"incoming");
+                }
+                _ => panic!("unexpected picker test mode: {mode:?}"),
             }
             assert!(host.modals.pending_download.is_none());
             return;
         }
 
-        let directory = tempfile::tempdir().unwrap();
-        let zenity = directory.path().join("zenity");
-        for mode in ["missing", "cancel"] {
-            if mode == "cancel" {
-                fs::write(&zenity, b"#!/bin/sh\nexit 1\n").unwrap();
+        for (mode, script, expected_files) in [
+            ("missing", None, 0),
+            ("cancel", Some("#!/bin/sh\nexit 1\n"), 1),
+            ("failed", Some("#!/bin/sh\nexit 255\n"), 1),
+            (
+                "saved",
+                Some("#!/bin/sh\nprintf '%s/download\\n' \"$PWD\"\n"),
+                2,
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let zenity = directory.path().join("zenity");
+            if let Some(script) = script {
+                fs::write(&zenity, script).unwrap();
                 fs::set_permissions(&zenity, fs::Permissions::from_mode(0o700)).unwrap();
             }
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "window_host::downloads::tests::linux_picker_failure_is_not_a_cancel",
+                    "window_host::downloads::tests::linux_picker_distinguishes_failure_cancellation_and_selection",
                 ])
                 .env(CHILD_MODE, mode)
                 .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
@@ -450,7 +426,7 @@ mod tests {
             );
             assert_eq!(
                 fs::read_dir(directory.path()).unwrap().count(),
-                usize::from(mode == "cancel")
+                expected_files
             );
         }
     }

@@ -411,8 +411,6 @@ fn start_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
         .with(tracing_subscriber::fmt::layer().with_span_events(FmtSpan::CLOSE))
         .with(LogToastLayer)
         .init();
-    #[cfg(target_os = "linux")]
-    window_host::enable_download_picker_diagnostics();
 
     log_guard
 }

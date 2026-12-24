@@ -40,10 +40,5 @@ fn replace_filter(filter: EnvFilter) -> Result<(), String> {
     let handle = FILTER.get().ok_or("Logging is not initialized")?;
     handle
         .reload(filter)
-        .map_err(|error| format!("Could not change log level: {error}"))?;
-    // Reload resets the log facade's maximum. The picker uses its own
-    // subscriber to distinguish failure from cancellation even at level off.
-    #[cfg(target_os = "linux")]
-    crate::window_host::enable_download_picker_diagnostics();
-    Ok(())
+        .map_err(|error| format!("Could not change log level: {error}"))
 }
