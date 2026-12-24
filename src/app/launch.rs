@@ -1,7 +1,7 @@
 mod sizing;
 
 use std::collections::HashMap;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 use std::ffi::OsString;
 use std::io;
 use std::panic::AssertUnwindSafe;
@@ -47,10 +47,10 @@ use super::WindowProxy;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use super::tab_drop;
 use super::tab_drop::WindowPosition;
-use crate::instance::Launch;
 use crate::instance::LaunchId;
 use crate::instance::LaunchReply;
 use crate::instance::LaunchStage;
+use crate::instance::ShellLaunch;
 use crate::renderer::RenderEvent;
 use crate::renderer::RenderHost;
 use crate::renderer::RenderRestartSettings;
@@ -478,51 +478,42 @@ fn prepare_window(
 }
 
 fn prepare_forwarded_window(
-    launch: Launch,
+    launch: ShellLaunch,
     events: WindowEventSender,
 ) -> PreparedWindow {
     prepare_window_with_environment(
-        InitialLaunch {
-            cwd: launch.cwd.map(PathBuf::from),
-            command: launch.command.map(LaunchCommand::Argv),
-            environment: launch.environment,
-            umask: launch.umask,
-        },
+        launch.cwd.map(PathBuf::from),
+        WindowStart::Shell,
+        launch.environment,
+        launch.umask,
         events,
     )
 }
 
 fn prepare_window_with_environment(
-    launch: InitialLaunch,
+    cwd: Option<PathBuf>,
+    start: WindowStart,
+    environment: Vec<(OsString, OsString)>,
+    umask: Option<u16>,
     events: WindowEventSender,
 ) -> PreparedWindow {
     #[cfg(target_os = "linux")]
-    let mut launch = launch;
+    let mut environment = environment;
     #[cfg(target_os = "linux")]
     let activation = {
-        launch
-            .environment
-            .retain(|(key, _)| key != "WAYLAND_SOCKET");
-        DesktopActivation::take_from(&mut launch.environment)
+        environment.retain(|(key, _)| key != "WAYLAND_SOCKET");
+        DesktopActivation::take_from(&mut environment)
     };
-    let cwd = launch.cwd;
     #[cfg(windows)]
     let cwd = cwd.or_else(|| {
-        launch
-            .environment
+        environment
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case("USERPROFILE"))
             .map(|(_, value)| PathBuf::from(value))
             .filter(|dir| dir.is_dir())
             .or_else(dirs::home_dir)
     });
-    let prepared = prepare_window(
-        cwd,
-        WindowStart::from_command(launch.command),
-        Some(launch.environment.into()),
-        launch.umask,
-        events,
-    );
+    let prepared = prepare_window(cwd, start, Some(environment.into()), umask, events);
     #[cfg(target_os = "linux")]
     let prepared = {
         let mut prepared = prepared;
@@ -538,7 +529,13 @@ fn prepare_initial_window(
 ) -> PreparedWindow {
     #[cfg(any(windows, target_os = "linux"))]
     {
-        prepare_window_with_environment(launch, events)
+        prepare_window_with_environment(
+            launch.cwd,
+            WindowStart::from_command(launch.command),
+            launch.environment,
+            launch.umask,
+            events,
+        )
     }
 
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -1010,7 +1007,7 @@ impl AppHost {
     pub(super) fn prepare_broker_window_async(
         &mut self,
         id: LaunchId,
-        launch: Launch,
+        launch: ShellLaunch,
     ) {
         self.advance_quit();
         if self.quit.committed() {
@@ -2910,33 +2907,6 @@ mod tests {
         assert!(check_launch_surface(fail(), true, false).is_ok());
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn preparing_a_forwarded_window_does_not_start_its_command() {
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("started");
-        let prepared = prepare_forwarded_window(
-            Launch {
-                cwd: Some(dir.path().as_os_str().to_owned()),
-                command: Some(vec![
-                    "/bin/sh".into(),
-                    "-c".into(),
-                    "printf started > started".into(),
-                ]),
-                environment: Vec::new(),
-                umask: Some(0o077),
-            },
-            wallpaper_test_events(),
-        );
-        assert_eq!(prepared.window.umask, Some(0o077));
-        assert!(matches!(
-            prepared.start,
-            WindowStart::Command(LaunchCommand::Argv(argv))
-                if argv == ["/bin/sh", "-c", "printf started > started"]
-        ));
-        assert!(!marker.exists());
-    }
-
     #[test]
     fn initial_shell_launch_can_be_forwarded_with_its_launch_context() {
         let cwd = PathBuf::from("two words");
@@ -2951,9 +2921,13 @@ mod tests {
             .broker_request()
             .expect("shell launches use election");
         assert_eq!(request.cwd.as_deref(), Some(cwd.as_os_str()));
-        assert!(request.command.is_none());
         assert_eq!(request.environment, environment);
         assert_eq!(request.umask, Some(0o077));
+
+        let forwarded = prepare_forwarded_window(request, wallpaper_test_events());
+        assert_eq!(forwarded.window.cwd.as_deref(), Some(cwd.as_path()));
+        assert_eq!(forwarded.window.umask, Some(0o077));
+        assert!(matches!(forwarded.start, WindowStart::Shell));
 
         let prepared = prepare_initial_window(launch, wallpaper_test_events());
         assert_eq!(prepared.window.cwd.as_deref(), Some(cwd.as_path()));
@@ -2997,9 +2971,8 @@ mod tests {
     #[test]
     fn child_environment_keeps_the_wayland_display_but_not_the_inherited_socket() {
         let prepared = prepare_forwarded_window(
-            Launch {
+            ShellLaunch {
                 cwd: None,
-                command: None,
                 environment: vec![
                     ("WAYLAND_SOCKET".into(), "42".into()),
                     ("WAYLAND_DISPLAY".into(), "wayland-2".into()),
@@ -3031,9 +3004,8 @@ mod tests {
         std::fs::write(&script, "#!/bin/sh\n: > ready\nexec /bin/cat\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let prepared = prepare_forwarded_window(
-            Launch {
+            ShellLaunch {
                 cwd: Some(dir.path().as_os_str().to_owned()),
-                command: None,
                 environment: vec![("SHELL".into(), script.into_os_string())],
                 umask: None,
             },
@@ -3223,16 +3195,20 @@ mod tests {
                     path.as_os_str().to_owned(),
                 ]
             };
-            let forwarded_path = dir.path().join(format!("forwarded-{umask:o}"));
+            let forwarded_name = format!("forwarded-{umask:o}");
+            let forwarded_path = dir.path().join(&forwarded_name);
+            let shell = dir.path().join("test-shell");
+            std::fs::write(&shell, format!("#!/bin/sh\nprintf ok > {forwarded_name}\n")).unwrap();
+            std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
             let prepared = prepare_forwarded_window(
-                Launch {
+                ShellLaunch {
                     cwd: Some(dir.path().as_os_str().to_owned()),
-                    command: Some(command(&forwarded_path)),
-                    environment: Vec::new(),
+                    environment: vec![("SHELL".into(), shell.into_os_string())],
                     umask: Some(umask),
                 },
                 wallpaper_test_events(),
             );
+            assert!(!forwarded_path.exists());
             prepared
                 .window
                 .render_thread_handle

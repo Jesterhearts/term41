@@ -50,13 +50,30 @@ const MAX_CONNECTIONS: usize = 128;
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REPLY_BYTES: usize = 64 * 1024;
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Launch {
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ShellLaunch {
     pub(crate) cwd: Option<OsString>,
-    pub(crate) command: Option<Vec<OsString>>,
     pub(crate) environment: Vec<(OsString, OsString)>,
     #[serde(default)]
     pub(crate) umask: Option<u16>,
+}
+
+// Keep the old request shape for interoperability. Only the wire type can
+// carry a command, so it cannot reach the app's forwarded window path.
+#[derive(Serialize, Deserialize)]
+struct WireLaunch<Shell> {
+    #[serde(flatten)]
+    shell: Shell,
+    command: Option<Vec<OsString>>,
+}
+
+impl ShellLaunch {
+    fn wire_request(&self) -> WireLaunch<&Self> {
+        WireLaunch {
+            shell: self,
+            command: None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -243,20 +260,8 @@ fn windows_scope_lookup_preserves_failures() {
     );
 }
 
-pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
-    elect_with(launch, instance_dir)
-}
-
-fn elect_with(
-    launch: &Launch,
-    directory: impl FnOnce() -> io::Result<Option<PathBuf>>,
-) -> io::Result<Election> {
-    // Supervisors such as timeout need the process they started to own the
-    // command window. It must also avoid hosting unrelated launches.
-    if launch.command.is_some() {
-        return Ok(Election::Independent { warning: None });
-    }
-    match directory() {
+pub(crate) fn elect(launch: &ShellLaunch) -> io::Result<Election> {
+    match instance_dir() {
         Ok(Some(dir)) => elect_in(&dir, launch),
         Ok(None) => Ok(Election::Independent { warning: None }),
         Err(error) => Ok(Election::Independent {
@@ -319,14 +324,14 @@ fn display_scope(get: impl Fn(&str) -> Option<OsString>) -> Option<String> {
 
 fn elect_in(
     dir: &Path,
-    launch: &Launch,
+    launch: &ShellLaunch,
 ) -> io::Result<Election> {
     elect_before(dir, launch, Instant::now() + ELECTION_TIMEOUT)
 }
 
 fn elect_before(
     dir: &Path,
-    launch: &Launch,
+    launch: &ShellLaunch,
     deadline: Instant,
 ) -> io::Result<Election> {
     let private_dir = match create_private_dir(dir) {
@@ -361,7 +366,7 @@ fn elect_before(
         }
         let connection_error = match connect(&endpoint_path) {
             Ok(mut stream) => {
-                write_frame(&mut stream, launch, MAX_REQUEST_BYTES)?;
+                write_frame(&mut stream, &launch.wire_request(), MAX_REQUEST_BYTES)?;
                 // After authentication, only an explicit rejection is safe to
                 // retry. A lost reply could mean the requested command already
                 // ran.
@@ -438,7 +443,7 @@ fn create_private_dir(dir: &Path) -> io::Result<PrivateDir> {
 impl Master {
     pub(crate) fn listen_or_release(
         self,
-        notify: impl Fn(LaunchId, Launch) -> bool + Send + Sync + 'static,
+        notify: impl Fn(LaunchId, ShellLaunch) -> bool + Send + Sync + 'static,
     ) -> Option<Server> {
         let endpoint_path = self.endpoint_path.clone();
         match listen_at(&endpoint_path, notify, move || drop(self)) {
@@ -453,7 +458,7 @@ impl Master {
     #[cfg(test)]
     fn listen(
         &self,
-        notify: impl Fn(LaunchId, Launch) -> bool + Send + Sync + 'static,
+        notify: impl Fn(LaunchId, ShellLaunch) -> bool + Send + Sync + 'static,
     ) -> io::Result<Server> {
         listen_at(&self.endpoint_path, notify, || {})
     }
@@ -461,7 +466,7 @@ impl Master {
 
 fn listen_at(
     endpoint_path: &Path,
-    notify: impl Fn(LaunchId, Launch) -> bool + Send + Sync + 'static,
+    notify: impl Fn(LaunchId, ShellLaunch) -> bool + Send + Sync + 'static,
     listener_stopped: impl FnOnce() + Send + 'static,
 ) -> io::Result<Server> {
     let runtime = runtime41::io_runtime()?;
@@ -533,7 +538,7 @@ async fn serve(
     client_token: [u8; TOKEN_BYTES],
     server_token: [u8; TOKEN_BYTES],
     admission: Arc<Mutex<Admission>>,
-    notify: impl Fn(LaunchId, Launch) -> bool + Send + Sync + 'static,
+    notify: impl Fn(LaunchId, ShellLaunch) -> bool + Send + Sync + 'static,
     listener_stopped: impl FnOnce(),
 ) {
     let notify = Arc::new(notify);
@@ -621,7 +626,7 @@ async fn serve_launch(
     server_token: &[u8; TOKEN_BYTES],
     unverified: &Mutex<bool>,
     admission: &Mutex<Admission>,
-    notify: &impl Fn(LaunchId, Launch) -> bool,
+    notify: &impl Fn(LaunchId, ShellLaunch) -> bool,
 ) -> io::Result<()> {
     let mut proof = [0; TOKEN_BYTES];
     timeout(PROOF_TIMEOUT, stream.read_exact(&mut proof)).await??;
@@ -655,7 +660,7 @@ async fn serve_launch(
 async fn launch_request(
     bytes: Vec<u8>,
     admission: &Mutex<Admission>,
-    notify: &impl Fn(LaunchId, Launch) -> bool,
+    notify: &impl Fn(LaunchId, ShellLaunch) -> bool,
 ) -> io::Result<LaunchReply> {
     let received_at = Instant::now();
     let (deadline, shutdown) = {
@@ -668,7 +673,9 @@ async fn launch_request(
             state.shutdown.clone().notified_owned(),
         )
     };
-    let mut decoding = tokio::task::spawn_blocking(move || serde_json::from_slice(&bytes));
+    let mut decoding = tokio::task::spawn_blocking(move || {
+        serde_json::from_slice::<WireLaunch<ShellLaunch>>(&bytes)
+    });
     let launch = tokio::select! {
         biased;
         _ = shutdown => {
@@ -683,7 +690,13 @@ async fn launch_request(
             }
         },
     };
-    let (id, mut receiver) = match admit(launch, deadline, admission, notify) {
+    if launch.command.is_some() {
+        return Ok(LaunchReply::Failed(
+            "Only shell launches can be forwarded. Run the command in a separate term41 instance."
+                .into(),
+        ));
+    }
+    let (id, mut receiver) = match admit(launch.shell, deadline, admission, notify) {
         Ok(pending) => pending,
         Err(reply) => return Ok(reply),
     };
@@ -698,10 +711,10 @@ async fn launch_request(
 }
 
 fn admit(
-    launch: Launch,
+    launch: ShellLaunch,
     deadline: Instant,
     admission: &Mutex<Admission>,
-    notify: &impl Fn(LaunchId, Launch) -> bool,
+    notify: &impl Fn(LaunchId, ShellLaunch) -> bool,
 ) -> Result<(LaunchId, oneshot::Receiver<LaunchReply>), LaunchReply> {
     // Shutdown and admission must have a single order. The event loop
     // stays alive until it handles every queued launch.
@@ -883,15 +896,46 @@ mod tests {
     }
 
     #[test]
-    fn only_default_shells_participate_in_host_election() {
-        let dir = TestDir::new();
-        let mut request = launch(1);
-        let command = elect_with(&request, || panic!("unexpected broker lookup")).unwrap();
-        assert!(matches!(command, Election::Independent { warning: None }));
+    fn shell_requests_keep_the_legacy_wire_format() {
+        let request = launch(1);
+        let legacy = serde_json::json!({
+            "cwd": request.cwd,
+            "command": null,
+            "environment": request.environment,
+            "umask": request.umask,
+        });
+        assert_eq!(
+            serde_json::to_value(request.wire_request()).unwrap(),
+            legacy
+        );
+        let decoded: WireLaunch<ShellLaunch> = serde_json::from_value(legacy).unwrap();
+        assert!(decoded.command.is_none());
+        assert_eq!(decoded.shell, request);
+    }
 
-        request.command = None;
-        let shell = elect_with(&request, || Ok(Some(dir.0.clone()))).unwrap();
-        assert!(matches!(shell, Election::Master(_)));
+    #[test]
+    fn legacy_command_requests_receive_a_failure_without_admission() {
+        let dir = TestDir::new();
+        let request = launch(1);
+        let Election::Master(master) = elect_in(&dir.0, &request).unwrap() else {
+            panic!("expected a cold start");
+        };
+        let server = master
+            .listen(|_, _| panic!("legacy command was admitted"))
+            .unwrap();
+        for command in [vec!["legacy command".into(), OsString::new()], Vec::new()] {
+            let mut stream = connect(&master.endpoint_path).unwrap();
+            let legacy_request = WireLaunch {
+                shell: &request,
+                command: Some(command),
+            };
+            write_frame(&mut stream, &legacy_request, MAX_REQUEST_BYTES).unwrap();
+            assert!(matches!(
+                read_frame(&mut stream, MAX_REPLY_BYTES, HANDSHAKE_TIMEOUT).unwrap(),
+                LaunchReply::Failed(message) if message.contains("Only shell launches")
+            ));
+        }
+        assert_eq!(server.admission.lock().next_id, 0);
     }
 
     #[cfg(target_os = "linux")]
@@ -967,11 +1011,13 @@ mod tests {
         }
     }
 
-    pub(super) fn launch(id: usize) -> Launch {
-        Launch {
+    pub(super) fn launch(id: usize) -> ShellLaunch {
+        ShellLaunch {
             cwd: Some(OsString::from(format!("directory {id}"))),
-            command: Some(vec![format!("command {id}").into(), OsString::new()]),
-            environment: vec![("TERM41_TEST".into(), id.to_string().into())],
+            environment: vec![
+                ("TERM41_TEST".into(), id.to_string().into()),
+                ("TERM41_TEST_EMPTY".into(), OsString::new()),
+            ],
             umask: Some(0o077),
         }
     }
@@ -1184,8 +1230,7 @@ mod tests {
                 let (launch_id, request) = launch_rx.recv_timeout(ELECTION_TIMEOUT).unwrap();
                 let id = request.environment[0].1.to_str().unwrap().parse().unwrap();
                 assert!(received.insert(id));
-                assert_eq!(request.cwd, launch(id).cwd);
-                assert_eq!(request.command, launch(id).command);
+                assert_eq!(request, launch(id));
                 assert!(!server.close_if_idle());
                 server.complete(launch_id, LaunchReply::Opened);
             }
@@ -1209,7 +1254,7 @@ mod tests {
             .unwrap();
         let mut stream = connect(&master.endpoint_path).unwrap();
         assert!(server.close_if_idle());
-        write_frame(&mut stream, &request, MAX_REQUEST_BYTES).unwrap();
+        write_frame(&mut stream, &request.wire_request(), MAX_REQUEST_BYTES).unwrap();
         assert!(matches!(
             read_frame(&mut stream, MAX_REPLY_BYTES, HANDSHAKE_TIMEOUT).unwrap(),
             LaunchReply::Retry
@@ -1251,7 +1296,7 @@ mod tests {
                     admission: Arc::new(Mutex::new(admission)),
                     worker: None,
                 };
-                let bytes = serde_json::to_vec(&launch(1)).unwrap();
+                let bytes = serde_json::to_vec(&launch(1).wire_request()).unwrap();
                 let notify = |_, _| panic!("delayed request was admitted");
                 let request = launch_request(bytes, &server.admission, &notify);
                 tokio::pin!(request);
@@ -1430,7 +1475,7 @@ mod tests {
         server.admission.lock().launch_timeout = Duration::from_millis(50);
 
         let mut stream = connect(&master.endpoint_path).unwrap();
-        write_frame(&mut stream, &launch(1), MAX_REQUEST_BYTES).unwrap();
+        write_frame(&mut stream, &launch(1).wire_request(), MAX_REQUEST_BYTES).unwrap();
         let id = launch_rx.recv_timeout(HANDSHAKE_TIMEOUT).unwrap();
         assert!(matches!(
             read_frame(&mut stream, MAX_REPLY_BYTES, HANDSHAKE_TIMEOUT).unwrap(),
@@ -1452,14 +1497,14 @@ mod tests {
             .listen(move |id, _| launch_tx.send(id).is_ok())
             .unwrap();
         let mut first = connect(&master.endpoint_path).unwrap();
-        write_frame(&mut first, &launch(1), MAX_REQUEST_BYTES).unwrap();
+        write_frame(&mut first, &launch(1).wire_request(), MAX_REQUEST_BYTES).unwrap();
         let first_id = launch_rx.recv_timeout(HANDSHAKE_TIMEOUT).unwrap();
 
         // Complete this handshake without sending a request, as if the client
         // stalled.
         let stalled = connect(&master.endpoint_path).unwrap();
         let mut second = connect(&master.endpoint_path).unwrap();
-        write_frame(&mut second, &launch(2), MAX_REQUEST_BYTES).unwrap();
+        write_frame(&mut second, &launch(2).wire_request(), MAX_REQUEST_BYTES).unwrap();
         let second_id = launch_rx.recv_timeout(HANDSHAKE_TIMEOUT / 2).unwrap();
         assert_ne!(first_id, second_id);
         server.complete(second_id, LaunchReply::Opened);

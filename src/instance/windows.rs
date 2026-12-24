@@ -615,7 +615,7 @@ mod tests {
                 let client = scope.spawn(|| probe(client, root, flags).output().unwrap());
                 let (id, forwarded) = received.recv_timeout(Duration::from_secs(5)).unwrap();
                 server.complete(id, LaunchReply::Opened);
-                assert_eq!(forwarded.command, launch(1).command);
+                assert_eq!(forwarded, launch(1));
                 let output = client.join().unwrap();
                 assert!(output.status.success(), "{output:?}");
             });
