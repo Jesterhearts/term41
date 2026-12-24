@@ -397,8 +397,7 @@ mod tests {
         choose(Action::SetLogLevel(LevelFilter::Off));
         assert!(!info_enabled());
         assert!(!tracing::enabled!(tracing::Level::ERROR));
-        #[cfg(target_os = "linux")]
-        assert!(log::max_level() >= LevelFilter::Error);
+        assert_eq!(log::max_level(), LevelFilter::Off);
         choose(Action::SetLogLevel(LevelFilter::Debug));
         assert!(log::log_enabled!(log::Level::Debug));
         assert!(!tracing::enabled!(tracing::Level::TRACE));
