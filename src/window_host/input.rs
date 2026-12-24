@@ -3900,7 +3900,7 @@ mod tests {
         let labels = palette.render_view().labels;
         let history_matches = history.displayed.clone();
         assert!(!labels.is_empty());
-        assert_eq!(history_matches, [0]);
+        assert_eq!(history_matches.as_slice(), [0]);
 
         let backspace = Key::Named(NamedKey::Backspace);
         for combined in ["copy\u{1f1e8}\u{1f1e6}", "copye\u{301}"] {
