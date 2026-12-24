@@ -206,7 +206,11 @@ pub fn history_deletion(
     let panel_w = panel.width as f32 * layout.cell_w;
     let panel_x = ((surface_w - panel_w) * 0.5).floor();
     let panel_y = panel.top;
-    let visible_rows = history_view.rows.len().min(panel.result_rows);
+    let visible_rows = if history_view.ready {
+        history_view.rows.len().min(panel.result_rows)
+    } else {
+        0
+    };
     let first_row = history_view
         .scroll
         .min(history_view.rows.len().saturating_sub(visible_rows));
@@ -268,17 +272,20 @@ pub fn history_deletion(
         } else if history_view.ready {
             format!("{pan_hint}Enter reviews deletion. Escape cancels.")
         } else {
-            "History changed. Escape cancels.".to_owned()
+            "Results unavailable. Escape cancels.".to_owned()
         };
         label(&mut overlay, fonts, &instructions, 2);
-        let status = if max_text_scroll > 0 {
-            format!(
-                "{count} matches · Pan {text_scroll}/{max_text_scroll} · Shift: page · Home/End"
-            )
-        } else {
-            format!("{count} matches")
-        };
-        label(&mut overlay, fonts, &status, 3);
+        if history_view.ready {
+            let status = if max_text_scroll > 0 {
+                format!(
+                    "{count} matches · Pan {text_scroll}/{max_text_scroll} · Shift: page · \
+                     Home/End"
+                )
+            } else {
+                format!("{count} matches")
+            };
+            label(&mut overlay, fonts, &status, 3);
+        }
         overlay.rect(
             (
                 panel_x + 1.0,
@@ -294,7 +301,7 @@ pub fn history_deletion(
         } else if history_view.ready {
             format!("{pan_hint}{count} matches. Enter reviews. Esc cancels.")
         } else {
-            "History changed. Esc cancels.".to_owned()
+            "Results unavailable. Esc cancels.".to_owned()
         };
         label(&mut overlay, fonts, &instructions, 2);
     }

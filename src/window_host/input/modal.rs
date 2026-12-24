@@ -222,13 +222,7 @@ pub(super) fn handle_history_deletion_key(
         }
         _ => {
             if let Some(edit) = query_edit(key, modifiers) {
-                update_history_deletion_query(
-                    &host.input,
-                    &mut host.render,
-                    &host.startup,
-                    host.window.as_ref(),
-                    |query| edit.apply(query),
-                );
+                update_history_deletion_query(host, |query| edit.apply(query));
             }
         }
     }

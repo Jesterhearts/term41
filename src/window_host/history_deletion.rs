@@ -38,6 +38,7 @@ pub(crate) struct HistoryDeletionView {
 pub(crate) enum HistoryDeletionLoad {
     Ready,
     Pending(u64),
+    Filtering(u64),
     Stale,
 }
 
@@ -50,6 +51,14 @@ impl HistoryDeletionView {
 
     pub(crate) fn query(&self) -> &str {
         &self.render.query
+    }
+
+    pub(super) fn set_pending_query(
+        &mut self,
+        query: String,
+    ) {
+        self.render.query = query;
+        self.invalidate_presentation();
     }
 
     pub(crate) fn was_presented_at(
@@ -118,6 +127,7 @@ pub(crate) fn set_history_deletion_query(
         .collect();
     view.displayed = Arc::new(displayed);
     view.render = renderer41::HistoryDeletionView::new(query, rows);
+    view.load = HistoryDeletionLoad::Ready;
 }
 
 fn history_deletion_displayed_entries(
@@ -195,6 +205,25 @@ pub(crate) fn scroll_history_deletion_view(
             .scroll
             .saturating_add(delta as usize)
             .min(max_scroll);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn finish_pending_history_filters(
+    host: &mut super::WindowHost,
+    events: &std::sync::mpsc::Receiver<crate::app::AppEvent>,
+) {
+    while host.modals.history_filter_in_flight.is_some() {
+        let crate::app::AppEvent::Window(
+            _,
+            message @ super::WindowMessage::HistoryDeletionFiltered(..),
+        ) = events
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+        else {
+            panic!("expected a history filter reply");
+        };
+        host.handle_message(message).unwrap();
     }
 }
 
@@ -279,20 +308,15 @@ mod tests {
         assert_eq!(view.entries[view.displayed[4_999]].command, "cargo build");
         assert_eq!(view.entries[view.displayed[5_000]].command, "cargo test");
 
-        let (mut host, _) = super::super::test_support::headless_host();
+        let (mut host, events) = super::super::test_support::headless_host();
         let input_state = Arc::clone(&host.render.input_state);
         let entries = Arc::clone(&view.entries);
         input_state.lock().history_deletion = Some(view);
-        super::super::history_actions::update_history_deletion_query(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            None,
-            |query| {
-                assert!(input_state.try_lock().is_some());
-                *query = "build".into();
-            },
-        );
+        super::super::history_actions::update_history_deletion_query(&mut host, |query| {
+            assert!(input_state.try_lock().is_some());
+            *query = "build".into();
+        });
+        finish_pending_history_filters(&mut host, &events);
 
         let state = input_state.lock();
         let view = state.history_deletion.as_ref().unwrap();

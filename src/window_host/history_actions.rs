@@ -5,19 +5,16 @@ use std::time::Instant;
 
 use commands41::HistoryEntry;
 use config41::CommandEditorConfig;
-use winit::window::Window;
 
 use super::CommandEditorContext;
 use super::Confirmation;
 use super::HistoryConfirmation;
 use super::HistoryConfirmationView;
 use super::InputEndpoint;
-use super::InputRuntime;
 use super::RecentHistoryKey;
 use super::RecentHistoryLoad;
 use super::RenderRuntime;
 use super::ShellHistoryProvider;
-use super::StartupState;
 use super::TabId;
 use super::TabMessage;
 use super::WindowHost;
@@ -25,7 +22,6 @@ use super::WindowMessage;
 use super::history_deletion::HistoryDeletionLoad;
 use super::history_deletion::HistoryDeletionView;
 use super::history_deletion_view;
-use super::notify_interaction_changed;
 use super::scroll_history_deletion_view;
 use super::set_history_deletion_query;
 use super::show_toast;
@@ -397,20 +393,39 @@ fn history_loaders_leave_room_for_usable_and_shell_only_commands() {
     endpoint.launch.environment = Some(Arc::default());
     host.input.endpoints.insert(id, endpoint);
 
-    assert!(test_history_entries(&mut host, id, &config, Some(&cwd)).is_empty());
-    for _ in 0..2 {
-        match events.recv_timeout(Duration::from_secs(5)).unwrap() {
-            AppEvent::Tab(tab, reply @ TabMessage::ShellHistoryLoaded { .. }) => {
-                host.handle_tab_message(tab, reply);
+    let receive_history = |host: &mut WindowHost| {
+        for _ in 0..2 {
+            match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                AppEvent::Tab(tab, reply @ TabMessage::ShellHistoryLoaded { .. }) => {
+                    host.handle_tab_message(tab, reply);
+                }
+                AppEvent::Window(_, reply @ WindowMessage::RecentHistoryLoaded { .. }) => {
+                    host.handle_message(reply).unwrap();
+                }
+                _ => panic!("expected a history reply"),
             }
-            AppEvent::Window(_, reply @ WindowMessage::RecentHistoryLoaded { .. }) => {
-                host.handle_message(reply).unwrap();
-            }
-            _ => panic!("expected a history reply"),
         }
-    }
+    };
 
+    assert!(test_history_entries(&mut host, id, &config, Some(&cwd)).is_empty());
+    receive_history(&mut host);
     let entries = test_history_entries(&mut host, id, &config, Some(&cwd));
+    host.input
+        .endpoints
+        .get_mut(&id)
+        .unwrap()
+        .shell_history
+        .next_load = None;
+    for recent in host.command.recent_history.values_mut() {
+        recent.next_load = None;
+    }
+    test_history_entries(&mut host, id, &config, Some(&cwd));
+    receive_history(&mut host);
+    assert!(Arc::ptr_eq(
+        &entries,
+        &test_history_entries(&mut host, id, &config, Some(&cwd))
+    ));
+
     let completion_settings = EditorSettings {
         history_entries: entries.clone(),
         max_history: config.max_history,
@@ -653,27 +668,94 @@ pub(crate) fn history_deletion_is_open(render: &RenderRuntime) -> bool {
 }
 
 pub(crate) fn update_history_deletion_query(
-    input: &InputRuntime,
-    render: &mut RenderRuntime,
-    startup: &StartupState,
-    window: Option<&Arc<Window>>,
+    host: &mut WindowHost,
     update: impl FnOnce(&mut String),
 ) {
-    let snapshot = render.input_state.lock().history_deletion.clone();
-    let Some(mut view) = snapshot else {
+    let Some(mut query) = host
+        .render
+        .input_state
+        .lock()
+        .history_deletion
+        .as_ref()
+        .map(|view| view.query().to_owned())
+    else {
         return;
     };
-    let mut query = view.query().to_owned();
     update(&mut query);
+    let mut state = host.render.input_state.lock();
+    let Some(view) = state.history_deletion.as_mut() else {
+        return;
+    };
     if query == view.query() {
         return;
     }
-    // Window events own the dialog. The renderer can still read the old
-    // results while filtering, and the new results need a fresh presentation.
-    set_history_deletion_query(&mut view, query);
-    let previous = render.input_state.lock().history_deletion.replace(view);
+    view.set_pending_query(query);
+    if matches!(
+        view.load,
+        HistoryDeletionLoad::Ready | HistoryDeletionLoad::Filtering(_)
+    ) {
+        view.load = HistoryDeletionLoad::Filtering(host.modals.invalidate_history_lookup());
+    }
+    drop(state);
+    start_history_deletion_filter(host);
+    host.notify_interaction_changed();
+}
+
+fn start_history_deletion_filter(host: &mut WindowHost) {
+    // Keep just the latest requested query in the view while a job is running.
+    // Closing or refreshing the dialog does not free the slot until the reply.
+    if host.modals.history_filter_in_flight.is_some() {
+        return;
+    }
+    let state = host.render.input_state.lock();
+    let Some(view) = state.history_deletion.as_ref() else {
+        return;
+    };
+    let HistoryDeletionLoad::Filtering(generation) = view.load else {
+        return;
+    };
+    let mut snapshot = view.clone();
+    drop(state);
+    let proxy = host.render.event_proxy.clone();
+    match runtime41::spawn_blocking(move || {
+        let query = snapshot.query().to_owned();
+        set_history_deletion_query(&mut snapshot, query);
+        proxy.send_event(WindowMessage::HistoryDeletionFiltered(generation, snapshot));
+    }) {
+        Ok(_) => host.modals.history_filter_in_flight = Some(generation),
+        Err(error) => {
+            debug!("could not start history filter: {error}");
+            if let Some(view) = host.render.input_state.lock().history_deletion.as_mut() {
+                view.load = HistoryDeletionLoad::Stale;
+            }
+            show_toast(host, "Could not schedule persistent history filtering");
+        }
+    }
+}
+
+pub(super) fn finish_history_deletion_filter(
+    host: &mut WindowHost,
+    generation: u64,
+    filtered: HistoryDeletionView,
+) {
+    if host.modals.history_filter_in_flight != Some(generation) {
+        return;
+    }
+    host.modals.history_filter_in_flight = None;
+    let mut state = host.render.input_state.lock();
+    if !state
+        .history_deletion
+        .as_ref()
+        .is_some_and(|view| view.load == HistoryDeletionLoad::Filtering(generation))
+    {
+        drop(state);
+        start_history_deletion_filter(host);
+        return;
+    }
+    let previous = state.history_deletion.replace(filtered);
+    drop(state);
     drop(previous);
-    notify_interaction_changed(input, render, startup, window);
+    host.notify_interaction_changed();
 }
 
 pub(crate) enum HistoryDeletionScroll {
@@ -691,6 +773,9 @@ pub(crate) fn scroll_host_history_deletion(
     let Some(view) = state.history_deletion.as_mut() else {
         return;
     };
+    if view.load != HistoryDeletionLoad::Ready {
+        return;
+    }
     let visible_rows = renderer41::overlay::history_deletion_visible_rows(geometry);
     match scroll {
         HistoryDeletionScroll::Text(pan) => {
@@ -867,6 +952,11 @@ fn shell_history_entries(
         let environment = endpoint.launch.environment.clone();
         let executable = endpoint.foreground.executable().to_owned();
         let provider = history.provider.clone();
+        let previous = history
+            .loaded
+            .as_ref()
+            .filter(|(max, _)| *max == limit)
+            .map(|(_, entries)| Arc::clone(entries));
         let replay_headroom = utils41::replay_retention::shell_replay_headroom(
             limit,
             endpoint.command_editor.retained_history_len(),
@@ -948,10 +1038,11 @@ fn shell_history_entries(
                 None => shellhist41::load_shell_history_for_shell(context, &options, executable),
             }
             .map(|entries| {
-                entries
+                let entries = entries
                     .into_iter()
                     .map(|entry| HistoryEntry::shell(entry.command))
-                    .collect()
+                    .collect();
+                reuse_history_entries(previous, entries)
             })
             .inspect_err(|error| debug!("command editor deep history unavailable: {error}"))
             .ok();
@@ -1004,6 +1095,7 @@ fn persistent_history_entries(
     let recent = host.command.recent_history.entry(key.clone()).or_default();
     if recent.load == RecentHistoryLoad::Idle && recent.next_load.is_none_or(|at| at <= now) {
         let proxy = host.render.event_proxy.clone();
+        let previous = Arc::clone(&recent.entries);
         let writer = &mut *host.command.history_writer.borrow_mut();
         let submitted = history_writer(writer, &proxy).is_some_and(|writer| {
             writer.submit(move |store| {
@@ -1023,11 +1115,12 @@ fn persistent_history_entries(
                             .ok()
                     })
                     .map(|entries| {
-                        entries
+                        let entries = entries
                             .into_iter()
                             .rev()
                             .map(|entry| HistoryEntry::external(entry.command))
-                            .collect()
+                            .collect();
+                        reuse_history_entries(Some(previous), entries)
                     });
                 proxy.send_event(WindowMessage::RecentHistoryLoaded { key, entries });
             })
@@ -1039,6 +1132,16 @@ fn persistent_history_entries(
         }
     }
     recent.entries.clone()
+}
+
+fn reuse_history_entries(
+    previous: Option<Arc<[HistoryEntry]>>,
+    entries: Vec<HistoryEntry>,
+) -> Arc<[HistoryEntry]> {
+    match previous {
+        Some(previous) if previous.as_ref() == entries.as_slice() => previous,
+        _ => entries.into(),
+    }
 }
 
 pub(super) const RECENT_HISTORY_REFRESH: Duration = Duration::from_secs(1);
@@ -1378,17 +1481,15 @@ pub(crate) fn show_history_deletion(
         match loaded {
             Ok(mut refreshed) => {
                 let query = view.query().to_owned();
-                drop(state);
                 if !query.is_empty() {
-                    set_history_deletion_query(&mut refreshed, query);
+                    refreshed.set_pending_query(query);
+                    refreshed.load =
+                        HistoryDeletionLoad::Filtering(host.modals.invalidate_history_lookup());
                 }
-                let previous = host
-                    .render
-                    .input_state
-                    .lock()
-                    .history_deletion
-                    .replace(refreshed);
+                let previous = state.history_deletion.replace(refreshed);
+                drop(state);
                 drop(previous);
+                start_history_deletion_filter(host);
                 host.notify_interaction_changed();
             }
             Err(message) => {
@@ -1492,7 +1593,7 @@ pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
     };
     match view.load {
         HistoryDeletionLoad::Ready => {}
-        HistoryDeletionLoad::Pending(_) => return,
+        HistoryDeletionLoad::Pending(_) | HistoryDeletionLoad::Filtering(_) => return,
         HistoryDeletionLoad::Stale => {
             drop(state);
             refresh_history_deletion(host);

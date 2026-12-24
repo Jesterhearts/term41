@@ -1119,6 +1119,7 @@ mod tests {
     #[cfg(unix)]
     use super::super::TabMessage;
     use super::super::WindowMessage;
+    use super::super::history_deletion::finish_pending_history_filters;
     use super::super::mouse::effective_mouse_modifiers;
     #[cfg(unix)]
     use super::super::paste::request_editor_paste;
@@ -2110,6 +2111,7 @@ mod tests {
                 None
             );
         }
+        finish_pending_history_filters(&mut host, &events);
         {
             let state = host.render.input_state.lock();
             let view = state.history_deletion.as_ref().unwrap();
@@ -2119,7 +2121,10 @@ mod tests {
             };
             assert_eq!(view.entries[*index].command, "echo caf\u{e9}");
         }
+        handle_ime_commit(&mut host, " pending");
         close_history_deletion(&mut host);
+        finish_pending_history_filters(&mut host, &events);
+        assert!(!history_deletion_is_open(&host.render));
         super::super::history_actions::open_history_deletion(&mut host);
         assert!(handle_history_deletion_key(
             &mut host,
@@ -2206,6 +2211,7 @@ mod tests {
         };
 
         handle_ime_commit(&mut host, "build");
+        finish_pending_history_filters(&mut host, &events);
         resize(&mut host, 72);
         acknowledge(&host);
         press(&mut host);
@@ -2238,6 +2244,19 @@ mod tests {
         }
         handle_ime_commit(&mut host, "test");
         old_filter.acknowledge_if_reviewable(geometry(&host), Instant::now());
+        press(&mut host);
+        assert!(host.modals.confirmation.is_none());
+
+        let AppEvent::Window(_, obsolete @ WindowMessage::HistoryDeletionFiltered(..)) =
+            events.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected the first filter reply");
+        };
+        assert!(events.try_recv().is_err());
+        host.handle_message(obsolete).unwrap();
+        press(&mut host);
+        assert!(host.modals.confirmation.is_none());
+        finish_pending_history_filters(&mut host, &events);
         press(&mut host);
         assert!(host.modals.confirmation.is_none());
 
@@ -2344,6 +2363,7 @@ mod tests {
         super::super::history_actions::open_history_deletion(&mut host);
         load_history(&mut host);
         handle_ime_commit(&mut host, "cargo");
+        finish_pending_history_filters(&mut host, &events);
         store("cargo test");
         assert!(matches!(
             events.recv_timeout(timeout).unwrap(),
@@ -2371,6 +2391,7 @@ mod tests {
         // cancel reconciliation of a dialog that already has focus.
         host.modals.invalidate_history_lookup();
         load_history(&mut host);
+        finish_pending_history_filters(&mut host, &events);
         {
             let state = host.render.input_state.lock();
             let view = state.history_deletion.as_ref().unwrap();
@@ -2402,6 +2423,7 @@ mod tests {
         host.invalidate_persistent_history();
         assert!(host.modals.confirmation.is_none());
         load_history(&mut host);
+        finish_pending_history_filters(&mut host, &events);
         assert_eq!(
             host.render
                 .input_state
@@ -3884,7 +3906,7 @@ mod tests {
 
     #[test]
     fn backspace_removes_a_whole_grapheme_from_both_dialog_searches() {
-        let (mut host, _) = headless_host();
+        let (mut host, events) = headless_host();
         let root = tempfile::tempdir().unwrap();
         let store = history41::open(&root.path().join("history.sqlite3")).unwrap();
         history41::store_command(
@@ -3919,6 +3941,7 @@ mod tests {
             }
             handle_command_palette_key(&mut host, TabId(1), &backspace, ModifiersState::empty());
             handle_history_deletion_key(&mut host, &backspace, ModifiersState::empty());
+            finish_pending_history_filters(&mut host, &events);
 
             let mut state = host.render.input_state.lock();
             palette = state.command_palette.take().unwrap();

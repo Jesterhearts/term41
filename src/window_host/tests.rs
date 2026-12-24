@@ -346,7 +346,7 @@ fn a_failed_history_read_keeps_cached_entries_and_delays_retries() {
     assert!(recent.next_load.unwrap() > std::time::Instant::now());
 
     for entries in [
-        Some(vec![commands41::HistoryEntry::external("retained")]),
+        Some([commands41::HistoryEntry::external("retained")].into()),
         None,
     ] {
         host.handle_message(WindowMessage::RecentHistoryLoaded {
@@ -361,7 +361,7 @@ fn a_failed_history_read_keeps_cached_entries_and_delays_retries() {
     );
     host.handle_message(WindowMessage::RecentHistoryLoaded {
         key: key.clone(),
-        entries: Some(Vec::new()),
+        entries: Some(Default::default()),
     })
     .unwrap();
     assert!(host.command.recent_history[&key].entries.is_empty());
@@ -370,7 +370,7 @@ fn a_failed_history_read_keeps_cached_entries_and_delays_retries() {
     host.invalidate_persistent_history();
     host.handle_message(WindowMessage::RecentHistoryLoaded {
         key: key.clone(),
-        entries: Some(vec![commands41::HistoryEntry::external("stale")]),
+        entries: Some([commands41::HistoryEntry::external("stale")].into()),
     })
     .unwrap();
     let recent = &host.command.recent_history[&key];

@@ -84,9 +84,10 @@ pub(crate) enum WindowMessage {
     RemoveInputEndpoint(TabId),
     RecentHistoryLoaded {
         key: RecentHistoryKey,
-        entries: Option<Vec<HistoryEntry>>,
+        entries: Option<Arc<[HistoryEntry]>>,
     },
     AllHistoryLoaded(u64, Result<super::HistoryDeletionView, String>),
+    HistoryDeletionFiltered(u64, super::HistoryDeletionView),
     HistoryMutationFinished(Result<String, String>),
     CommandCatalogLoaded(CommandCatalog),
     CommandEditorConfigChanged,
@@ -159,7 +160,7 @@ pub(crate) enum TabMessage {
     ShellHistoryLoaded {
         limit: usize,
         provider: ShellHistoryProvider,
-        entries: Option<Vec<HistoryEntry>>,
+        entries: Option<Arc<[HistoryEntry]>>,
     },
     LocalPasteReady {
         requested_at: Instant,
@@ -878,6 +879,7 @@ pub(crate) struct WindowMetrics {
 pub(crate) struct ModalRuntime {
     pub(crate) history_lookup_generation: u64,
     pub(crate) history_deletion_opening: bool,
+    pub(super) history_filter_in_flight: Option<u64>,
     pub(crate) recording_popup: Option<RecordingPopupState>,
     pub(crate) permission_modal: Option<PermissionModalState>,
     pub(crate) pending_download: Option<super::downloads::PendingDownload>,

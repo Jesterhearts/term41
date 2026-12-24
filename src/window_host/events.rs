@@ -331,7 +331,7 @@ impl WindowHost {
                                 Duration::from_secs(5)
                             },
                     ));
-                    endpoint.shell_history.loaded = entries.map(|entries| (limit, entries.into()));
+                    endpoint.shell_history.loaded = entries.map(|entries| (limit, entries));
                     if self.input.active_tab == Some(id) {
                         refresh_command_editor_view(self);
                     }
@@ -584,13 +584,16 @@ impl WindowHost {
                     recent.next_load =
                         Some(Instant::now() + super::history_actions::RECENT_HISTORY_REFRESH);
                     if let Some(entries) = entries {
-                        recent.entries = entries.into();
+                        recent.entries = entries;
                     }
                 }
                 refresh_command_editor_view(self);
             }
             WindowMessage::AllHistoryLoaded(generation, entries) => {
                 super::show_history_deletion(self, generation, entries);
+            }
+            WindowMessage::HistoryDeletionFiltered(generation, view) => {
+                super::history_actions::finish_history_deletion_filter(self, generation, view);
             }
             WindowMessage::HistoryMutationFinished(result) => {
                 let message = result.unwrap_or_else(|message| message);
