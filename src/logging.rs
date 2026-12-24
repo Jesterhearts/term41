@@ -1,5 +1,7 @@
 use std::fmt;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use log::LevelFilter;
 use tracing_subscriber::EnvFilter;
@@ -48,6 +50,7 @@ fn replace_filter(filter: EnvFilter) -> Result<(), String> {
 }
 
 static LOG_TOAST_PROXY: OnceLock<EventLoopProxy<AppEvent>> = OnceLock::new();
+static HAS_PENDING_LOG_TOAST: AtomicBool = AtomicBool::new(false);
 static PENDING_LOG_TOAST: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
 #[derive(Default)]
@@ -119,9 +122,14 @@ fn enqueue_log_toast(mut message: String) {
         return;
     };
     message.truncate(message.floor_char_boundary(4096));
-    let notify = PENDING_LOG_TOAST.lock().replace(message).is_none();
+    let notify = {
+        let mut pending = PENDING_LOG_TOAST.lock();
+        let notify = pending.replace(message).is_none();
+        HAS_PENDING_LOG_TOAST.store(true, Ordering::Relaxed);
+        notify
+    };
     if notify && proxy.send_event(AppEvent::LogToast).is_err() {
-        PENDING_LOG_TOAST.lock().take();
+        take_log_toast();
     }
 }
 
@@ -129,8 +137,14 @@ pub(crate) fn install_log_toast_forwarder(proxy: EventLoopProxy<AppEvent>) {
     let _ = LOG_TOAST_PROXY.set(proxy);
 }
 
+pub(crate) fn has_pending_log_toast() -> bool {
+    HAS_PENDING_LOG_TOAST.load(Ordering::Relaxed)
+}
+
 pub(crate) fn take_log_toast() -> Option<String> {
-    PENDING_LOG_TOAST.lock().take()
+    let mut pending = PENDING_LOG_TOAST.lock();
+    HAS_PENDING_LOG_TOAST.store(false, Ordering::Relaxed);
+    pending.take()
 }
 
 pub(crate) fn start_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {

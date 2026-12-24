@@ -30,6 +30,8 @@ mod enabled {
     use std::collections::VecDeque;
     use std::collections::hash_map::Entry;
     use std::sync::LazyLock;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -97,8 +99,41 @@ mod enabled {
         }
     }
 
-    static CTRL_C_HITS: LazyLock<Mutex<HashMap<TabId, TabCtrlCPerf>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
+    #[derive(Default)]
+    struct CtrlCPerf {
+        tabs: HashMap<TabId, TabCtrlCPerf>,
+        // Removing a hit can leave an earlier deadline. A stale deadline only
+        // triggers an extra sweep, and active output avoids sweeping each tab.
+        next_expiry: Option<Instant>,
+    }
+
+    impl CtrlCPerf {
+        fn expire_tabs(
+            &mut self,
+            now: Instant,
+        ) -> usize {
+            if self.next_expiry.take_if(|at| *at <= now).is_none() {
+                return 0;
+            }
+
+            let before = self.tabs.len();
+            self.tabs.retain(|_, tab| {
+                tab.expire_hits(now);
+                !tab.pending_hits.is_empty()
+            });
+            self.next_expiry = self
+                .tabs
+                .values()
+                .flat_map(|tab| &tab.pending_hits)
+                .min()
+                .map(|start| *start + ECHO_TIMEOUT);
+            before - self.tabs.len()
+        }
+    }
+
+    static ACTIVE_TABS: AtomicUsize = AtomicUsize::new(0);
+    static CTRL_C_HITS: LazyLock<Mutex<CtrlCPerf>> =
+        LazyLock::new(|| Mutex::new(CtrlCPerf::default()));
 
     pub(crate) fn record_ctrl_c_write<T, E>(
         tab_id: TabId,
@@ -108,16 +143,31 @@ mod enabled {
         let Some(start) = start else {
             return write();
         };
-        // The PTY can echo immediately after the write is enqueued.
-        // Publish the hit before the output observer can acquire this lock.
-        let mut tabs = CTRL_C_HITS.lock();
-        let result = write()?;
-        let tab = tabs.entry(tab_id).or_default();
+        let mut perf = CTRL_C_HITS.lock();
+        let entry = perf.tabs.entry(tab_id);
+        let new_tab = matches!(entry, Entry::Vacant(_));
+        if new_tab {
+            // A PTY echo can reach the reader as soon as the write is queued.
+            // Enable the observer before writing so it waits for this lock.
+            ACTIVE_TABS.fetch_add(1, Ordering::Relaxed);
+        }
+        let result = match write() {
+            Ok(result) => result,
+            Err(error) => {
+                if new_tab {
+                    ACTIVE_TABS.fetch_sub(1, Ordering::Relaxed);
+                }
+                return Err(error);
+            }
+        };
+        let tab = entry.or_default();
         tab.expire_hits(Instant::now());
         if tab.pending_hits.len() == MAX_PENDING_HITS {
             tab.pending_hits.pop_front();
         }
         tab.pending_hits.push_back(start);
+        let expires = start + ECHO_TIMEOUT;
+        perf.next_expiry = Some(perf.next_expiry.map_or(expires, |at| at.min(expires)));
         Ok(result)
     }
 
@@ -125,17 +175,25 @@ mod enabled {
         tab_id: TabId,
         bytes: &[u8],
     ) {
-        let mut tabs = CTRL_C_HITS.lock();
-        let Entry::Occupied(mut tab_entry) = tabs.entry(tab_id) else {
+        if ACTIVE_TABS.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut perf = CTRL_C_HITS.lock();
+        let now = Instant::now();
+        let expired = perf.expire_tabs(now);
+        if expired != 0 {
+            ACTIVE_TABS.fetch_sub(expired, Ordering::Relaxed);
+        }
+        let Entry::Occupied(mut tab_entry) = perf.tabs.entry(tab_id) else {
             return;
         };
         let tab = tab_entry.get_mut();
-        let now = Instant::now();
         let observation = tab.take_observation(now, bytes);
         if tab.pending_hits.is_empty() {
             tab_entry.remove();
+            ACTIVE_TABS.fetch_sub(1, Ordering::Relaxed);
         }
-        drop(tabs);
+        drop(perf);
         if let Some(elapsed) = observation {
             log::info!(
                 target: "term41::perf",
@@ -147,7 +205,10 @@ mod enabled {
     }
 
     pub(crate) fn forget_tab(tab_id: TabId) {
-        CTRL_C_HITS.lock().remove(&tab_id);
+        let mut perf = CTRL_C_HITS.lock();
+        if perf.tabs.remove(&tab_id).is_some() {
+            ACTIVE_TABS.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     fn ctrl_c_markers_in_output(
@@ -182,10 +243,10 @@ mod enabled {
                 record_ctrl_c_write(id, Some(start), || Err::<(), _>("queue full")),
                 Err("queue full")
             );
-            assert!(!CTRL_C_HITS.lock().contains_key(&id));
+            assert!(!CTRL_C_HITS.lock().tabs.contains_key(&id));
             record_ctrl_c_write(id, Some(start), || Ok::<_, ()>(())).unwrap();
-            let tab = CTRL_C_HITS.lock().remove(&id).unwrap();
-            assert_eq!(tab.pending_hits, [start]);
+            assert_eq!(CTRL_C_HITS.lock().tabs[&id].pending_hits, [start]);
+            forget_tab(id);
         }
 
         #[test]
@@ -194,15 +255,27 @@ mod enabled {
             let press = |start| record_ctrl_c_write(id, Some(start), || Ok::<_, ()>(())).unwrap();
             press(Instant::now());
             observe_pty_output(id, b"^C");
-            assert!(!CTRL_C_HITS.lock().contains_key(&id));
+            assert!(!CTRL_C_HITS.lock().tabs.contains_key(&id));
             press(Instant::now() - ECHO_TIMEOUT);
             observe_pty_output(id, b"^");
-            assert!(!CTRL_C_HITS.lock().contains_key(&id));
+            assert!(!CTRL_C_HITS.lock().tabs.contains_key(&id));
             press(Instant::now());
             observe_pty_output(id, b"C");
-            assert!(CTRL_C_HITS.lock().contains_key(&id));
+            assert!(CTRL_C_HITS.lock().tabs.contains_key(&id));
             forget_tab(id);
-            assert!(!CTRL_C_HITS.lock().contains_key(&id));
+            assert!(!CTRL_C_HITS.lock().tabs.contains_key(&id));
+        }
+
+        #[test]
+        fn output_from_another_tab_expires_a_silent_tabs_observation() {
+            let silent = TabId(u64::MAX - 4);
+            let other = TabId(u64::MAX - 5);
+            let expired = Instant::now() - ECHO_TIMEOUT;
+            record_ctrl_c_write(silent, Some(expired), || Ok::<_, ()>(())).unwrap();
+
+            observe_pty_output(other, b"unrelated output");
+
+            assert!(!CTRL_C_HITS.lock().tabs.contains_key(&silent));
         }
 
         #[test]
@@ -318,11 +391,11 @@ mod enabled {
             record_ctrl_c_write(id, Some(unanswered), || endpoint.writer.write(b"\x03")).unwrap();
             let next = Instant::now();
             record_ctrl_c_write(id, Some(next), || endpoint.writer.write(b"\x03")).unwrap();
-            assert_eq!(CTRL_C_HITS.lock()[&id].pending_hits, [next]);
+            assert_eq!(CTRL_C_HITS.lock().tabs[&id].pending_hits, [next]);
             let reply = read_pty_until(&mut reader, b"press-2:\x03", wait);
             assert_eq!(reply, b"press-2:\x03");
             observe_pty_output(id, &reply);
-            assert!(!CTRL_C_HITS.lock().contains_key(&id));
+            assert!(!CTRL_C_HITS.lock().tabs.contains_key(&id));
         }
     }
 }

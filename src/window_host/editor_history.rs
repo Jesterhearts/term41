@@ -1172,7 +1172,16 @@ mod tests {
             let staged = config_dir.join("staged.toml");
             std::fs::write(&staged, contents).unwrap();
             std::fs::rename(staged, &config_path).unwrap();
-            changes.recv_timeout(Duration::from_secs(5)).unwrap()
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .expect("timed out waiting for a settings reload");
+                let change = changes.recv_timeout(remaining).unwrap();
+                if change.settings_changed {
+                    break change;
+                }
+            }
         };
         let change = reload(format!("opacity = 0.5\n{invalid}"));
         assert_eq!(change.persistent_history_trim, None);

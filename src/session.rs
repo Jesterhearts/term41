@@ -1117,6 +1117,7 @@ fn handle_pty_output(
 ) {
     #[cfg(target_os = "linux")]
     if bytes.len() >= 1024 {
+        // Only larger writes need the X11 event loop to poll during drawing.
         events.note_output();
     }
     crate::perf_ctrl_c::observe_pty_output(id, bytes);

@@ -7,9 +7,12 @@ use std::sync::Weak;
 use std::sync::mpsc;
 use std::time::Instant;
 
-use super::SpawnBackoff;
-use super::WATCH_DEBOUNCE;
+use super::RetryBackoff;
 use super::WatchMessage;
+#[cfg(target_os = "linux")]
+use super::inode_watches::FileIdentity;
+#[cfg(target_os = "linux")]
+use super::inode_watches::InodeFile;
 use super::watch_paths::CompletionWatchPaths;
 use super::watch_paths::completion_watch_paths;
 use crate::command_editor::CommandCompletionConfig;
@@ -20,6 +23,10 @@ pub(super) type CatalogResult = (PathBuf, u64, CatalogLoad);
 pub(super) enum CatalogLoad {
     Resolved(CompletionWatchPaths),
     Loaded(std::io::Result<Option<Vec<CommandCompletionConfig>>>),
+    #[cfg(target_os = "linux")]
+    Busy(Option<InodeFile>),
+    #[cfg(target_os = "linux")]
+    InodeChanged,
 }
 
 enum CatalogWork {
@@ -31,7 +38,9 @@ struct PendingCatalog {
     revision: u64,
     work: CatalogWork,
     ready_at: Instant,
-    backoff: SpawnBackoff,
+    backoff: RetryBackoff,
+    #[cfg(target_os = "linux")]
+    expected_inode: Option<FileIdentity>,
 }
 
 impl PendingCatalog {
@@ -44,15 +53,22 @@ impl PendingCatalog {
             revision,
             work,
             ready_at,
-            backoff: SpawnBackoff::default(),
+            backoff: RetryBackoff::default(),
+            #[cfg(target_os = "linux")]
+            expected_inode: None,
         }
     }
 
-    fn defer_spawn(
+    fn defer(
         &mut self,
         now: Instant,
-    ) {
-        self.ready_at = self.backoff.retry_at(now);
+    ) -> bool {
+        if let Some(at) = self.backoff.retry_at(now) {
+            self.ready_at = at;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -85,6 +101,10 @@ pub(super) enum CatalogOutcome {
     Resolved(PathBuf, CompletionWatchPaths),
     Loaded(PathBuf, Option<Vec<CommandCompletionConfig>>),
     RetryScheduled,
+    #[cfg(target_os = "linux")]
+    Busy(PathBuf, Option<InodeFile>),
+    #[cfg(target_os = "linux")]
+    Failed(PathBuf),
 }
 
 pub(super) struct CatalogLoads {
@@ -92,7 +112,8 @@ pub(super) struct CatalogLoads {
     pending: BTreeMap<PathBuf, PendingCatalog>,
     configured: BTreeMap<PathBuf, u64>,
     next_revision: u64,
-    running: BTreeSet<PathBuf>,
+    running: BTreeMap<PathBuf, PendingCatalog>,
+    awaiting_directories: BTreeSet<PathBuf>,
 }
 
 impl CatalogLoads {
@@ -104,7 +125,8 @@ impl CatalogLoads {
             pending: BTreeMap::new(),
             configured: BTreeMap::new(),
             next_revision: 0,
-            running: BTreeSet::new(),
+            running: BTreeMap::new(),
+            awaiting_directories: BTreeSet::new(),
         }
     }
 
@@ -144,6 +166,13 @@ impl CatalogLoads {
         self.retry_deadline()
     }
 
+    pub(super) fn set_awaiting_directories(
+        &mut self,
+        paths: BTreeSet<PathBuf>,
+    ) {
+        self.awaiting_directories = paths;
+    }
+
     #[cfg(test)]
     pub(super) fn take_pending_paths(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.pending).into_keys().collect()
@@ -155,7 +184,7 @@ impl CatalogLoads {
         }
         self.pending
             .iter()
-            .filter(|(path, _)| !self.running.contains(*path))
+            .filter(|(path, pending)| self.can_start(path, pending))
             .map(|(_, pending)| pending.ready_at)
             .min()
     }
@@ -165,13 +194,26 @@ impl CatalogLoads {
         now: Instant,
     ) -> Option<PathBuf> {
         self.pending.iter().find_map(|(path, pending)| {
-            (!self.running.contains(path) && pending.ready_at <= now).then(|| path.clone())
+            (self.can_start(path, pending) && pending.ready_at <= now).then(|| path.clone())
         })
+    }
+
+    fn can_start(
+        &self,
+        path: &Path,
+        pending: &PendingCatalog,
+    ) -> bool {
+        // Resolve paths independently. Once resolved, wait for their watch
+        // attempts before reading so the first read covers earlier edits.
+        !self.running.contains_key(path)
+            && (matches!(pending.work, CatalogWork::Resolve)
+                || !self.awaiting_directories.contains(path))
     }
 
     pub(super) fn start_pending(
         &mut self,
         watched_paths: &BTreeMap<PathBuf, CompletionWatchPaths>,
+        now: Instant,
         read: impl Fn(&Path) -> std::io::Result<Option<Vec<CommandCompletionConfig>>>
         + Clone
         + Send
@@ -180,13 +222,14 @@ impl CatalogLoads {
         // Separate reads so one blocked path does not hold other catalogs
         // or the watcher. Bound the number of threads if storage never
         // responds.
-        let now = Instant::now();
         while self.running.len() < Self::MAX_RUNNING {
             let Some(path) = self.next_ready_path(now) else {
                 break;
             };
-            let pending = self.pending.get_mut(&path).unwrap();
+            let mut pending = self.pending.remove(&path).unwrap();
             let revision = pending.revision;
+            #[cfg(target_os = "linux")]
+            let expected_inode = pending.expected_inode;
             let sink = self.sink.clone();
             let read = read.clone();
             let worker_path = path.clone();
@@ -194,33 +237,127 @@ impl CatalogLoads {
                 CatalogWork::Resolve => None,
                 CatalogWork::Read => watched_paths.get(&path).cloned(),
             };
-            match std::thread::Builder::new()
-                .name("completion-catalog".into())
-                .spawn(move || {
-                    let result = if matches!(sink, CatalogSink::Watched(_)) {
-                        load_watched_catalog(&worker_path, watched.as_ref(), read)
-                    } else {
-                        CatalogLoad::Loaded(read(&worker_path))
-                    };
-                    sink.send((worker_path, revision, result));
-                }) {
-                Ok(_) => {
-                    self.pending.remove(&path);
-                    self.running.insert(path);
+            match runtime41::spawn_blocking(move || {
+                let result = if matches!(sink, CatalogSink::Watched(_)) {
+                    load_watched_catalog(
+                        &worker_path,
+                        watched.as_ref(),
+                        #[cfg(target_os = "linux")]
+                        expected_inode,
+                        read,
+                    )
+                } else {
+                    CatalogLoad::Loaded(read(&worker_path))
+                };
+                sink.send((worker_path, revision, result));
+            }) {
+                Ok(()) => {
+                    self.running.insert(path, pending);
                 }
                 Err(error) => {
-                    pending.defer_spawn(Instant::now());
                     warn!("failed to start completion catalog reader: {error}");
+                    if pending.defer(Instant::now()) {
+                        self.pending.insert(path, pending);
+                    }
                 }
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn revise(
+        &mut self,
+        path: &Path,
+    ) -> Option<u64> {
+        let revision = self.configured.get_mut(path)?;
+        self.next_revision += 1;
+        *revision = self.next_revision;
+        Some(*revision)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn invalidate(
+        &mut self,
+        path: &Path,
+    ) {
+        self.revise(path);
+        self.pending.remove(path);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn recheck(
+        &mut self,
+        path: PathBuf,
+        ready_at: Instant,
+        expected_inode: Option<FileIdentity>,
+    ) {
+        let running_revision = if expected_inode.is_some() {
+            // A close on the retiring inode can arrive after a handoff has
+            // requested a reload of whatever file is now at this path.
+            if let Some(pending) = self.pending.get_mut(&path)
+                && pending.expected_inode.is_none()
+            {
+                pending.ready_at = pending.ready_at.min(ready_at);
+                return;
+            }
+            // Let the unconditional load finish, then check the inode that
+            // reported the close. The running load can still find a writer.
+            self.running
+                .get(&path)
+                .filter(|running| {
+                    running.expected_inode.is_none()
+                        && self.configured.get(&path) == Some(&running.revision)
+                })
+                .map(|running| running.revision)
+        } else {
+            None
+        };
+        let Some(revision) = running_revision.or_else(|| self.revise(&path)) else {
+            return;
+        };
+        let mut pending = PendingCatalog::new(revision, CatalogWork::Read, ready_at);
+        pending.expected_inode = expected_inode;
+        self.pending.insert(path, pending);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn recheck_after_attach(
+        &mut self,
+        path: PathBuf,
+    ) {
+        let now = Instant::now();
+        if let Some(pending) = self.pending.get_mut(&path) {
+            pending.ready_at = now;
+        } else {
+            self.recheck(path, now, None);
+        }
+    }
+
+    fn schedule_read_retry(
+        &mut self,
+        path: &Path,
+        mut retry: PendingCatalog,
+    ) -> bool {
+        if !retry.defer(Instant::now()) {
+            return false;
+        }
+        retry.work = CatalogWork::Read;
+        if let Some(queued) = self.pending.get(path) {
+            // Use the earlier deadline and keep the retry's scope so it can
+            // still read a replacement inode.
+            retry.ready_at = retry.ready_at.min(queued.ready_at);
+        }
+        self.pending.insert(path.to_owned(), retry);
+        true
     }
 
     pub(super) fn apply_result(
         &mut self,
         (path, revision, result): CatalogResult,
     ) -> CatalogOutcome {
-        self.running.remove(&path);
+        let Some(pending) = self.running.remove(&path) else {
+            return CatalogOutcome::Ignored;
+        };
         if self.configured.get(&path) != Some(&revision) {
             return CatalogOutcome::Ignored;
         }
@@ -233,15 +370,28 @@ impl CatalogLoads {
                 CatalogOutcome::Resolved(path, watched)
             }
             CatalogLoad::Loaded(Ok(entries)) => CatalogOutcome::Loaded(path, entries),
-            CatalogLoad::Loaded(Err(_)) => {
-                // A writer using another hard link might never generate a
-                // close event at the configured path.
-                let retry_at = Instant::now() + WATCH_DEBOUNCE;
-                self.pending.insert(
-                    path,
-                    PendingCatalog::new(revision, CatalogWork::Read, retry_at),
+            #[cfg(target_os = "linux")]
+            CatalogLoad::Busy(inode) => {
+                self.schedule_read_retry(&path, pending);
+                CatalogOutcome::Busy(path, inode)
+            }
+            #[cfg(target_os = "linux")]
+            CatalogLoad::InodeChanged => CatalogOutcome::Failed(path),
+            CatalogLoad::Loaded(Err(error)) => {
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    && self.schedule_read_retry(&path, pending)
+                {
+                    return CatalogOutcome::RetryScheduled;
+                }
+                warn!(
+                    "could not load completion catalog {}: {error}",
+                    path.display()
                 );
-                CatalogOutcome::RetryScheduled
+                #[cfg(target_os = "linux")]
+                if matches!(self.sink, CatalogSink::Watched(_)) {
+                    return CatalogOutcome::Failed(path);
+                }
+                CatalogOutcome::Ignored
             }
         }
     }
@@ -267,8 +417,13 @@ pub(super) fn has_work(loads: &CatalogLoads) -> bool {
 fn load_watched_catalog(
     path: &Path,
     watched: Option<&CompletionWatchPaths>,
+    #[cfg(target_os = "linux")] expected_inode: Option<FileIdentity>,
     read: impl Fn(&Path) -> std::io::Result<Option<Vec<CommandCompletionConfig>>>,
 ) -> CatalogLoad {
+    #[cfg(target_os = "linux")]
+    if expected_inode.is_some_and(|identity| !identity.matches_path(path)) {
+        return CatalogLoad::InodeChanged;
+    }
     // A link can change before its directory watch is installed. Return the
     // new watch paths first so the next read covers edits at the new target.
     let resolved = completion_watch_paths(path);
@@ -278,17 +433,29 @@ fn load_watched_catalog(
 
     // Read the resolved target so a later retarget cannot send the open
     // through the configured link to a different catalog.
-    if let Some(target) = &resolved.target {
-        return CatalogLoad::Loaded(read(target));
-    }
+    let read_path = resolved.target.as_deref().unwrap_or(path);
+    let result = read(read_path);
 
     // Still report read failures for paths that could not be resolved. If
     // the path became accessible, install its watches before publishing it.
-    let result = read(path);
-    if matches!(result, Ok(Some(_))) {
+    if resolved.target.is_none() && matches!(result, Ok(Some(_))) {
         let refreshed = completion_watch_paths(path);
         if refreshed != resolved {
             return CatalogLoad::Resolved(refreshed);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if expected_inode.is_some_and(|identity| !identity.matches_path(path)) {
+            return CatalogLoad::InodeChanged;
+        }
+        if result
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+        {
+            let inode = InodeFile::open(read_path)
+                .filter(|inode| read_path == path || inode.matches_path(path));
+            return CatalogLoad::Busy(inode);
         }
     }
     CatalogLoad::Loaded(result)
@@ -305,6 +472,7 @@ mod tests {
     use crate::command_editor::CompletionCatalogs;
     #[cfg(unix)]
     use crate::command_editor::read_catalog;
+    use crate::runtime::WATCH_DEBOUNCE;
     use crate::runtime::watch_event_channel;
     use crate::runtime::watch_paths::WatchPaths;
 
@@ -331,6 +499,8 @@ mod tests {
                 (false, true)
             }
             CatalogOutcome::Ignored | CatalogOutcome::RetryScheduled => (false, false),
+            #[cfg(target_os = "linux")]
+            CatalogOutcome::Busy(..) | CatalogOutcome::Failed(_) => (false, false),
         }
     }
 
@@ -351,7 +521,7 @@ mod tests {
 
         for delay_ms in [100, 200, 400, 800, 1000, 1000] {
             let pending = loads.pending.get_mut(&path).unwrap();
-            pending.defer_spawn(now);
+            assert!(pending.defer(now));
             let deadline = now + Duration::from_millis(delay_ms);
             assert_eq!(loads.retry_deadline(), Some(deadline));
             assert_eq!(loads.next_ready_path(now), None);
@@ -360,25 +530,61 @@ mod tests {
         }
         loads.request(&[path.clone(), healthy.clone()], |_| false);
         let now = Instant::now();
-        loads.pending.get_mut(&path).unwrap().defer_spawn(now);
+        assert!(loads.pending.get_mut(&path).unwrap().defer(now));
         assert_eq!(loads.next_ready_path(now), Some(healthy.clone()));
         let pending = &loads.pending[&path];
         assert_eq!(pending.revision, revision);
         assert!(matches!(pending.work, CatalogWork::Resolve));
 
         let resolved = completion_watch_paths(&path);
+        let pending = loads.pending.remove(&path).unwrap();
+        loads.running.insert(path.clone(), pending);
         assert!(matches!(
             loads.apply_result((path.clone(), revision, CatalogLoad::Resolved(resolved))),
             CatalogOutcome::Resolved(resolved_path, _) if resolved_path == path
         ));
         let pending = loads.pending.get_mut(&path).unwrap();
-        pending.defer_spawn(now);
+        assert!(pending.defer(now));
         assert_eq!(pending.revision, revision);
         assert!(matches!(pending.work, CatalogWork::Read));
         assert_eq!(pending.ready_at, now + WATCH_DEBOUNCE);
 
         loads.request(std::slice::from_ref(&healthy), |_| false);
         assert!(!loads.pending.contains_key(&path));
+    }
+
+    #[test]
+    fn busy_catalog_retries_keep_their_backoff_and_stop_until_a_new_request() {
+        use std::io::ErrorKind;
+
+        let path = PathBuf::from("busy.json");
+        let paths = std::slice::from_ref(&path);
+        let (mut loads, _) = CatalogLoads::direct();
+        loads.request(paths, |_| false);
+        let revision = loads.configured[&path];
+        for delay_ms in [100, 200, 400, 800, 1000, 1000, 1000, 1000] {
+            let pending = loads.pending.remove(&path).unwrap();
+            loads.running.insert(path.clone(), pending);
+            let started = Instant::now();
+            let busy = CatalogLoad::Loaded(Err(ErrorKind::WouldBlock.into()));
+            assert!(matches!(
+                loads.apply_result((path.clone(), revision, busy)),
+                CatalogOutcome::RetryScheduled
+            ));
+            let delay = Duration::from_millis(delay_ms);
+            let next = loads.retry_deadline().unwrap();
+            assert!(next >= started + delay && next <= Instant::now() + delay);
+        }
+        let pending = loads.pending.remove(&path).unwrap();
+        loads.running.insert(path.clone(), pending);
+        let busy = CatalogLoad::Loaded(Err(ErrorKind::WouldBlock.into()));
+        assert!(matches!(
+            loads.apply_result((path.clone(), revision, busy)),
+            CatalogOutcome::Ignored
+        ));
+        assert!(!has_work(&loads));
+        loads.request(paths, |_| true);
+        assert!(has_work(&loads));
     }
 
     #[test]
@@ -393,7 +599,7 @@ mod tests {
         let (release, wait) = mpsc::channel();
         let wait = std::sync::Arc::new(Mutex::new(wait));
         loads.request(&files, |_| false);
-        loads.start_pending(&paths.completions, move |path| {
+        loads.start_pending(&paths.completions, Instant::now(), move |path| {
             let command = if path == stalled {
                 started.send(()).unwrap();
                 receive(&wait.lock());
@@ -453,7 +659,7 @@ mod tests {
         let next = || receive_watched(&events);
 
         loads.request(&files, |_| false);
-        loads.start_pending(&paths.completions, |_| {
+        loads.start_pending(&paths.completions, Instant::now(), |_| {
             panic!("must resolve before reading")
         });
         let initial = next();
@@ -465,10 +671,11 @@ mod tests {
             (true, false)
         );
         paths.refresh(&mut watcher, &config_path, Some(&files));
-        assert!(paths.external_dirs.contains(&old.canonicalize().unwrap()));
-        assert!(!paths.external_dirs.contains(&new.canonicalize().unwrap()));
+        let directories = paths.external_file_directories(&config_path);
+        assert!(directories.contains(&old.canonicalize().unwrap()));
+        assert!(!directories.contains(&new.canonicalize().unwrap()));
 
-        loads.start_pending(&paths.completions, |_| {
+        loads.start_pending(&paths.completions, Instant::now(), |_| {
             panic!("must watch the new target before reading")
         });
         assert_eq!(
@@ -476,11 +683,15 @@ mod tests {
             (true, false)
         );
         paths.refresh(&mut watcher, &config_path, Some(&files));
-        assert!(paths.external_dirs.contains(&new.canonicalize().unwrap()));
+        assert!(
+            paths
+                .external_file_directories(&config_path)
+                .contains(&new.canonicalize().unwrap())
+        );
         assert!(catalogs.merge(&files).is_empty());
 
         let new_target = new_target.canonicalize().unwrap();
-        loads.start_pending(&paths.completions, move |path| {
+        loads.start_pending(&paths.completions, Instant::now(), move |path| {
             assert_eq!(path, new_target);
             read_catalog(path)
         });
@@ -503,11 +714,17 @@ mod tests {
         symlink(&old, &catalog).unwrap();
         let watched = completion_watch_paths(&catalog);
 
-        let result = load_watched_catalog(&catalog, Some(&watched), |path| {
-            std::fs::remove_file(&catalog).unwrap();
-            symlink(&new, &catalog).unwrap();
-            read_catalog(path)
-        });
+        let result = load_watched_catalog(
+            &catalog,
+            Some(&watched),
+            #[cfg(target_os = "linux")]
+            None,
+            |path| {
+                std::fs::remove_file(&catalog).unwrap();
+                symlink(&new, &catalog).unwrap();
+                read_catalog(path)
+            },
+        );
 
         assert!(matches!(
             result,
@@ -531,7 +748,7 @@ mod tests {
         };
         let next = || receive_watched(&events);
         loads.request(std::slice::from_ref(&path), |_| true);
-        loads.start_pending(&watches.completions, |_| {
+        loads.start_pending(&watches.completions, Instant::now(), |_| {
             panic!("must register watches before reading")
         });
         let resolved = next();
@@ -539,20 +756,20 @@ mod tests {
             apply(&mut loads, resolved, &mut catalogs, &mut watches),
             (true, false)
         );
-        loads.start_pending(&watches.completions, move |_| {
+        loads.start_pending(&watches.completions, Instant::now(), move |_| {
             receive(&wait.lock());
             Ok(Some(vec![config("old")]))
         });
         for _ in 0..CatalogLoads::MAX_RUNNING {
             loads.request(std::slice::from_ref(&path), |_| true);
-            loads.start_pending(&watches.completions, |_| {
+            loads.start_pending(&watches.completions, Instant::now(), |_| {
                 panic!("replacement must wait for the existing worker")
             });
             assert_eq!(loads.running.len(), 1);
             assert_eq!(loads.pending.len(), 1);
         }
         loads.request(&[path.clone(), healthy.clone()], |_| false);
-        loads.start_pending(&watches.completions, |_| {
+        loads.start_pending(&watches.completions, Instant::now(), |_| {
             panic!("must register watches before reading")
         });
         let resolved = next();
@@ -561,7 +778,7 @@ mod tests {
             apply(&mut loads, resolved, &mut catalogs, &mut watches),
             (true, false)
         );
-        loads.start_pending(&watches.completions, move |_| {
+        loads.start_pending(&watches.completions, Instant::now(), move |_| {
             Ok(Some(vec![config("healthy")]))
         });
         assert_eq!(
@@ -576,14 +793,14 @@ mod tests {
             (false, false)
         );
         assert!(loads.running.is_empty());
-        loads.start_pending(&watches.completions, |_| {
+        loads.start_pending(&watches.completions, Instant::now(), |_| {
             panic!("must register watches before reading")
         });
         assert_eq!(
             apply(&mut loads, next(), &mut catalogs, &mut watches),
             (true, false)
         );
-        loads.start_pending(&watches.completions, move |_| {
+        loads.start_pending(&watches.completions, Instant::now(), move |_| {
             Ok(Some(vec![config("latest")]))
         });
         assert_eq!(

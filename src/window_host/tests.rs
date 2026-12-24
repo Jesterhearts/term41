@@ -297,12 +297,12 @@ fn a_late_history_reply_cannot_open_over_the_palette() {
     .unwrap();
     let entries = history41::all_commands(&store).unwrap();
     assert_eq!(entries.len(), 1);
-    let view = history_deletion_view(entries);
+    let preview = super::history_deletion::history_deletion_preview(&store).unwrap();
     let stale = host.modals.invalidate_history_lookup();
     host.render.input_state.lock().history_deletion =
         Some(crate::window_host::state::HistoryDeletionSlot::Opening);
     open_command_palette(&mut host);
-    host.handle_message(WindowMessage::AllHistoryLoaded(stale, Ok(view.clone())))
+    host.handle_message(WindowMessage::AllHistoryLoaded(stale, Ok(preview.clone())))
         .unwrap();
     {
         let state = host.render.input_state.lock();
@@ -318,7 +318,7 @@ fn a_late_history_reply_cannot_open_over_the_palette() {
     let current = host.modals.invalidate_history_lookup();
     host.render.input_state.lock().history_deletion =
         Some(crate::window_host::state::HistoryDeletionSlot::Opening);
-    host.handle_message(WindowMessage::AllHistoryLoaded(current, Ok(view)))
+    host.handle_message(WindowMessage::AllHistoryLoaded(current, Ok(preview)))
         .unwrap();
     assert!(matches!(
         host.render.input_state.lock().overlays().dialog,

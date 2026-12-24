@@ -413,7 +413,10 @@ pub(super) fn is_paste_submit_key(
             Key::Character(text) => {
                 matches!(text.as_str(), "\r" | "\n")
                     || matches!(ctrl_byte(text), Some(b'\r' | b'\n'))
-                    || matches!(latin_shortcut_letter(key, physical), Some('m' | 'j'))
+                    || matches!(
+                        latin_shortcut_letter(key.into(), physical.into()),
+                        Some('m' | 'j')
+                    )
             }
             _ => false,
         }

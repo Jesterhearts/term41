@@ -1,8 +1,10 @@
 use std::time::Instant;
 
+use input_encoding41::EncodedKey;
 use input_encoding41::KittyInput;
 use input_encoding41::KittyKeyEventType;
 use input_encoding41::KittyKeyIdentity;
+use input_encoding41::Modifiers;
 use input_encoding41::kitty_encode_press;
 use input_encoding41::kitty_encode_release;
 use input_encoding41::kitty_encode_repeat;
@@ -12,6 +14,7 @@ use pty_pipe41::InputDelivery;
 use pty_pipe41::WriteReservation;
 use terminal41::Terminal;
 use winit::keyboard::Key;
+use winit::keyboard::KeyLocation;
 use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
 use winit::keyboard::PhysicalKey;
@@ -43,7 +46,7 @@ fn dec_udk_selector(
         return None;
     }
     match key {
-        Key::Named(named) => input_encoding41::function_key_tilde_code(*named),
+        Key::Named(named) => input_encoding41::function_key_tilde_code((*named).into()),
         _ => None,
     }
 }
@@ -81,10 +84,38 @@ fn dec_udk_selectors_require_shift_and_exclude_f5() {
     }
 }
 
+pub(super) struct DesktopKeyEvent<'a> {
+    pub(super) key: &'a Key,
+    pub(super) key_without_modifiers: &'a Key,
+    pub(super) text: Option<&'a str>,
+    pub(super) location: KeyLocation,
+    pub(super) physical: PhysicalKey,
+    pub(super) modifiers: ModifiersState,
+}
+
+impl<'a> DesktopKeyEvent<'a> {
+    fn terminal_input(
+        self,
+        lock_keys: terminal41::KittyKeys,
+        event_type: KittyKeyEventType,
+    ) -> KittyInput<'a> {
+        KittyInput {
+            key: self.key.into(),
+            key_without_modifiers: self.key_without_modifiers.into(),
+            text: self.text,
+            location: self.location.into(),
+            physical: self.physical.into(),
+            modifiers: self.modifiers.into(),
+            lock_keys,
+            event_type,
+        }
+    }
+}
+
 pub(super) fn forward_key_press(
     host: &mut WindowHost,
     tab_id: TabId,
-    event: KittyInput<'_>,
+    event: DesktopKeyEvent<'_>,
     native_text: Option<&str>,
     interrupt: bool,
     reject_paste_submit: bool,
@@ -97,7 +128,7 @@ pub(super) fn forward_key_press(
     if let Some(selector) = dec_udk_selector(event.key, modifiers) {
         let bytes = target.terminal.lock().user_defined_key(selector);
         if let Some(bytes) = bytes {
-            deliver_press(host, tab_id, physical, bytes, None);
+            deliver_press(host, tab_id, physical, bytes.into(), None);
             return;
         }
     }
@@ -117,16 +148,15 @@ pub(super) fn forward_key_press(
     }
 
     let modes = target.terminal.lock().keyboard_modes();
-    let native_key = native_text.map(|text| Key::Character(text.into()));
-    let key = event.key;
     let encoding = ForwardedKeyEncoding::Terminal {
-        key: key.clone(),
+        key: event.key.clone(),
         key_without_modifiers: event.key_without_modifiers.clone(),
         location: event.location,
-        native_option: native_key.is_some(),
+        native_option: native_text.is_some(),
     };
-    let kitty_input = if let Some(native_key) = &native_key {
-        event.with_native_option(native_key)
+    let event = event.terminal_input(host.keyboard.lock_keys, KittyKeyEventType::Press);
+    let kitty_input = if let Some(text) = native_text {
+        event.with_native_option(text)
     } else {
         event
     };
@@ -141,11 +171,11 @@ pub(super) fn forward_key_press(
         return;
     }
 
-    let legacy_input = desktop_legacy_input(event, native_key.as_ref(), &host.keyboard);
+    let legacy_input = desktop_legacy_input(event, native_text, &host.keyboard);
     let ctrl_c_started = (cfg!(feature = "testonly-perf-ctrl-c")
         && target.route.output_end.get().is_none()
         && legacy_input.modifiers.control_key()
-        && legacy_control_byte(key, physical) == Some(0x03))
+        && legacy_control_byte(event.key, event.physical) == Some(0x03))
     .then(Instant::now);
     if let Some(bytes) = legacy_encode_key(legacy_input, &modes) {
         // Legacy encoding can discard modifiers and leave a bare return.
@@ -167,7 +197,7 @@ fn deliver_press(
     host: &mut WindowHost,
     tab_id: TabId,
     physical: PhysicalKey,
-    bytes: Vec<u8>,
+    bytes: EncodedKey,
     terminal: Option<TerminalPress>,
 ) {
     let target = host.input.endpoints.get_mut(&tab_id).unwrap();
@@ -306,7 +336,8 @@ pub(crate) fn handle_key_release(
     if native_option {
         modifiers.remove(ModifiersState::ALT);
     }
-    let Some(bytes) = kitty_encode_release(identity, modifiers, host.keyboard.lock_keys, &modes)
+    let Some(bytes) =
+        kitty_encode_release(identity, modifiers.into(), host.keyboard.lock_keys, &modes)
     else {
         return;
     };
@@ -353,19 +384,17 @@ pub(super) fn forward_recorded_repeat(
             let modifiers = kitty_event_modifiers(key, &host.keyboard);
             let native_text =
                 native_option_text(key, key_without_modifiers, current_text, modifiers);
-            let native_key = native_text.map(|text| Key::Character(text.into()));
-            let event = KittyInput {
+            let event = DesktopKeyEvent {
                 key,
                 key_without_modifiers,
                 text: current_text,
                 location: *location,
                 physical,
                 modifiers,
-                lock_keys: host.keyboard.lock_keys,
-                event_type: KittyKeyEventType::Repeat,
-            };
-            let mut kitty_input = if let Some(native_key) = &native_key {
-                event.with_native_option(native_key)
+            }
+            .terminal_input(host.keyboard.lock_keys, KittyKeyEventType::Repeat);
+            let mut kitty_input = if let Some(text) = native_text {
+                event.with_native_option(text)
             } else {
                 event
             };
@@ -376,7 +405,7 @@ pub(super) fn forward_recorded_repeat(
                     .kitty
                     .contains(terminal41::KittyFlags::REPORT_EVENT_TYPES)
             {
-                kitty_input.modifiers.remove(ModifiersState::ALT);
+                kitty_input.modifiers.remove(Modifiers::ALT);
             }
             let encoded = match kitty_encode_repeat(kitty_input, identity, &modes) {
                 Some((bytes, Some(identity))) => {
@@ -385,7 +414,7 @@ pub(super) fn forward_recorded_repeat(
                             key: press_key.clone(),
                             key_without_modifiers: key_without_modifiers.clone(),
                             location: *location,
-                            native_option: native_key.is_some(),
+                            native_option: native_text.is_some(),
                         },
                         release: Some(identity),
                         interrupt: false,
@@ -399,7 +428,7 @@ pub(super) fn forward_recorded_repeat(
             };
             encoded.or_else(|| {
                 legacy_encode_key(
-                    desktop_legacy_input(event, native_key.as_ref(), &host.keyboard),
+                    desktop_legacy_input(event, native_text, &host.keyboard),
                     &modes,
                 )
             })
@@ -432,16 +461,18 @@ fn forwarded_logical_key<'a>(
 
 fn desktop_legacy_input<'a>(
     mut input: KittyInput<'a>,
-    native_key: Option<&'a Key>,
+    native_text: Option<&'a str>,
     keyboard: &KeyboardRuntime,
 ) -> KittyInput<'a> {
-    input.modifiers = keyboard.effective_modifiers();
-    if let Some(native_key) = native_key {
-        input.key = native_key;
-        input.modifiers.remove(ModifiersState::ALT);
+    input.modifiers = keyboard.effective_modifiers().into();
+    if let Some(text) = native_text {
+        input.key = input_encoding41::Key::Character(text);
+        input.modifiers.remove(Modifiers::ALT);
     }
     // On Linux a compose sequence may commit text on a named Space event.
-    if !cfg!(target_os = "linux") && *input.key == Key::Named(NamedKey::Space) {
+    if !cfg!(target_os = "linux")
+        && input.key == input_encoding41::Key::Named(input_encoding41::NamedKey::Space)
+    {
         input.text = None;
     }
     input
@@ -511,7 +542,6 @@ mod tests {
     use terminal41::test_support::TestTerm;
     use terminal41::view;
     use winit::keyboard::KeyCode;
-    use winit::keyboard::KeyLocation;
 
     #[cfg(unix)]
     use super::super::actions::run_local_action;
@@ -551,21 +581,20 @@ mod tests {
         physical: KeyCode,
         modifiers: ModifiersState,
         modes: &KeyboardModes,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<EncodedKey> {
         let keyboard = KeyboardRuntime {
             modifiers,
             ..Default::default()
         };
-        let input = KittyInput {
+        let input = DesktopKeyEvent {
             key,
             key_without_modifiers: key,
             text,
             location: KeyLocation::Standard,
             physical: PhysicalKey::Code(physical),
             modifiers: ModifiersState::empty(),
-            lock_keys: terminal41::KittyKeys::empty(),
-            event_type: KittyKeyEventType::Press,
-        };
+        }
+        .terminal_input(terminal41::KittyKeys::empty(), KittyKeyEventType::Press);
         legacy_encode_key(desktop_legacy_input(input, None, &keyboard), modes)
     }
 

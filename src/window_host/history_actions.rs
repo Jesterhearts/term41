@@ -6,8 +6,12 @@ use super::TabId;
 use super::WindowHost;
 use super::WindowMessage;
 use super::history_deletion::HistoryDeletionLoad;
+use super::history_deletion::HistoryDeletionPreview;
 use super::history_deletion::HistoryDeletionState;
-use super::history_deletion::apply_pending_history_deletion_query;
+use super::history_deletion::HistoryFilterJob;
+use super::history_deletion::HistoryFilterResult;
+use super::history_deletion::apply_history_filter_matches;
+use super::history_deletion::filter_history_deletion;
 use super::history_deletion::history_deletion_preview;
 use super::history_deletion::scroll_history_deletion_rows;
 use super::show_toast;
@@ -86,18 +90,17 @@ fn start_history_deletion_filter(host: &mut WindowHost) {
     let HistoryDeletionLoad::Filtering(generation) = history.load else {
         return;
     };
-    let mut snapshot = history.clone();
+    let job = HistoryFilterJob::new(history);
+    let scorer = host.modals.history_filter_scorer.take();
     let proxy = host.render.event_proxy.clone();
-    match runtime41::spawn_blocking(move || {
-        if let Err(error) = apply_pending_history_deletion_query(&mut snapshot) {
-            debug!("persistent command history query failed: {error}");
-            snapshot.load = HistoryDeletionLoad::Stale;
-        }
-        proxy.send_event(WindowMessage::HistoryDeletionFiltered(generation, snapshot));
+    match runtime41::spawn_blocking_owned((job, scorer), move |(job, scorer)| {
+        let result = filter_history_deletion(job, scorer);
+        proxy.send_event(WindowMessage::HistoryDeletionFiltered(generation, result));
     }) {
         Ok(_) => host.modals.history_filter_in_flight = Some(generation),
-        Err(error) => {
+        Err((error, (_, scorer))) => {
             debug!("could not start history filter: {error}");
+            host.modals.history_filter_scorer = scorer;
             history.load = HistoryDeletionLoad::Stale;
             publish_history_deletion(host);
             show_toast(host, "Could not schedule persistent history filtering");
@@ -108,12 +111,13 @@ fn start_history_deletion_filter(host: &mut WindowHost) {
 pub(super) fn finish_history_deletion_filter(
     host: &mut WindowHost,
     generation: u64,
-    filtered: HistoryDeletionState,
+    filtered: HistoryFilterResult,
 ) {
     if host.modals.history_filter_in_flight != Some(generation) {
         return;
     }
     host.modals.history_filter_in_flight = None;
+    host.modals.history_filter_scorer = filtered.scorer;
     if !host
         .modals
         .history_deletion
@@ -123,19 +127,27 @@ pub(super) fn finish_history_deletion_filter(
         start_history_deletion_filter(host);
         return;
     }
-    let failed = filtered.load == HistoryDeletionLoad::Stale;
-    let truncated = filtered.truncated_matches;
-    host.modals.history_deletion = Some(filtered);
-    publish_history_deletion(host);
-    if failed {
-        show_toast(host, "Could not load persistent history");
-    } else if truncated {
-        show_toast(
-            host,
-            "Showing the best 4,000 matches. Narrow the filter to find others.",
-        );
-    } else {
-        host.notify_interaction_changed();
+    let history = host.modals.history_deletion.as_mut().unwrap();
+    match filtered.matches {
+        Ok(matches) => {
+            let truncated = matches.truncated;
+            apply_history_filter_matches(history, matches);
+            publish_history_deletion(host);
+            if truncated {
+                show_toast(
+                    host,
+                    "Showing the best 4,000 matches. Narrow the filter to find others.",
+                );
+            } else {
+                host.notify_interaction_changed();
+            }
+        }
+        Err(error) => {
+            debug!("persistent command history query failed: {error}");
+            history.load = HistoryDeletionLoad::Stale;
+            publish_history_deletion(host);
+            show_toast(host, "Could not load persistent history");
+        }
     }
 }
 
@@ -295,14 +307,14 @@ pub(crate) fn refresh_history_deletion(host: &mut WindowHost) {
 pub(crate) fn show_history_deletion(
     host: &mut WindowHost,
     generation: u64,
-    loaded: Result<HistoryDeletionState, String>,
+    loaded: Result<HistoryDeletionPreview, String>,
 ) {
     if let Some(history) = host.modals.history_deletion.as_mut() {
         if history.load != HistoryDeletionLoad::Pending(generation) {
             return;
         }
         let mut refreshed = match loaded {
-            Ok(refreshed) => refreshed,
+            Ok(refreshed) => HistoryDeletionState::from(refreshed),
             Err(message) => {
                 history.load = HistoryDeletionLoad::Stale;
                 publish_history_deletion(host);
@@ -326,7 +338,8 @@ pub(crate) fn show_history_deletion(
     }
     super::cancel_overlay_mouse_press(&mut host.mouse);
     match loaded {
-        Ok(history) if !history.entries.is_empty() => {
+        Ok(preview) if !preview.is_empty() => {
+            let history = HistoryDeletionState::from(preview);
             let has_older_entries = history.has_older_entries();
             host.modals.history_deletion = Some(history);
             publish_history_deletion(host);
@@ -473,6 +486,23 @@ pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
             .to_owned(),
         )),
     );
+}
+
+#[cfg(test)]
+pub(super) fn finish_pending_history_filters(
+    host: &mut WindowHost,
+    events: &std::sync::mpsc::Receiver<crate::app::AppEvent>,
+) {
+    while host.modals.history_filter_in_flight.is_some() {
+        let crate::app::AppEvent::Window(_, message @ WindowMessage::HistoryDeletionFiltered(..)) =
+            events
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        else {
+            panic!("expected a history filter reply");
+        };
+        host.handle_message(message).unwrap();
+    }
 }
 
 #[cfg(test)]

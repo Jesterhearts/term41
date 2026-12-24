@@ -882,12 +882,20 @@ impl From<&EditorSettings> for CompletionSources {
     }
 }
 
+fn arc_eq<T: ?Sized + PartialEq>(
+    a: &Arc<T>,
+    b: &Arc<T>,
+) -> bool {
+    Arc::ptr_eq(a, b) || a == b
+}
+
 impl CompletionSources {
     fn matches_configured_words(
         &self,
         settings: &EditorSettings,
     ) -> bool {
-        self.words == settings.completion_words && self.commands == settings.command_completions
+        arc_eq(&self.words, &settings.completion_words)
+            && arc_eq(&self.commands, &settings.command_completions)
     }
 
     fn matches_ranked_words(
@@ -895,8 +903,8 @@ impl CompletionSources {
         settings: &EditorSettings,
     ) -> bool {
         self.syntax == settings.syntax
-            && self.executable_names == settings.command_words
-            && self.executable_paths == settings.command_paths
+            && arc_eq(&self.executable_names, &settings.command_words)
+            && arc_eq(&self.executable_paths, &settings.command_paths)
             && self.matches_configured_words(settings)
     }
 }

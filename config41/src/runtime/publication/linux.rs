@@ -7,6 +7,7 @@ use std::time::Instant;
 use notify::EventKind;
 
 use super::super::installation::ConfigLoadError;
+use super::super::installation::ConfigObservation;
 use super::super::installation::MAX_CONFIG_BYTES;
 use super::super::installation::load_from;
 use super::super::installation::parse_loaded_config;
@@ -67,14 +68,12 @@ impl ConfigGeneration {
         self.target == other.target && self.device == other.device && self.inode == other.inode
     }
 
-    pub(in crate::runtime) fn matches_file(
+    pub(in crate::runtime) fn matches_identity(
         &self,
-        file: &std::fs::File,
+        device: u64,
+        inode: u64,
     ) -> bool {
-        use std::os::unix::fs::MetadataExt as _;
-
-        file.metadata()
-            .is_ok_and(|metadata| self.device == metadata.dev() && self.inode == metadata.ino())
+        self.device == device && self.inode == inode
     }
 
     fn same_content_stamp(
@@ -111,17 +110,20 @@ impl ConfigGeneration {
         snapshot: &Self,
         source: PublicationSource,
     ) -> bool {
-        // An alias writer can change the size and timestamps without causing
-        // a new event at the config path.
-        let contents_changed = !self.same_content_stamp(snapshot);
         // A publisher may remove the staging name after linking the config.
         // Its link count and ctime change even if the contents are untouched.
         let staging_link_removed = !matches!(
             source,
             PublicationSource::Save | PublicationSource::InodeClose
         ) && snapshot.links < self.links;
+        // A write through another name can advance ctime along with the
+        // content stamp. A ctime change on its own is not evidence of a save.
+        let metadata_stamp_changed =
+            self.changed != snapshot.changed || self.links != snapshot.links;
         self.mode != snapshot.mode
-            || (!contents_changed && self != snapshot && !staging_link_removed)
+            || (self.same_content_stamp(snapshot)
+                && metadata_stamp_changed
+                && !staging_link_removed)
     }
 
     fn load_with_lease(
@@ -281,11 +283,53 @@ pub(super) struct PendingConfigCreate {
 }
 
 impl ConfigPublication {
+    pub(in crate::runtime) fn catch_up_after_attachment(
+        &mut self,
+        path: &Path,
+        observed: Option<&ConfigObservation>,
+        deadline: Instant,
+    ) {
+        let saved = match &self.pending {
+            Some(PendingConfig::Confirmed(Some(generation), source)) => Some((generation, *source)),
+            Some(PendingConfig::Create(PendingConfigCreate {
+                generation: Some(generation),
+                ..
+            })) => Some((generation, PublicationSource::Create)),
+            // Attachment cannot supply a generation for an earlier event.
+            Some(
+                PendingConfig::CatchUp
+                | PendingConfig::Reload(_)
+                | PendingConfig::Confirmed(None, _)
+                | PendingConfig::Create(PendingConfigCreate {
+                    generation: None, ..
+                }),
+            ) => return,
+            None if self.from_rescan => return,
+            None => None,
+        };
+        // Keep the saved generation when it can validate the attached inode.
+        // A fresh snapshot would lose evidence of intervening metadata changes.
+        if let Some((saved, source)) = saved
+            && ConfigGeneration::read(path).is_some_and(|snapshot| {
+                source.can_probe(saved, &snapshot)
+                    || (saved.same_file(&snapshot) && saved.metadata_changed(&snapshot, source))
+            })
+        {
+            return;
+        }
+        // Once a reload has finished, a metadata change on that same file
+        // cannot confirm settings that were deferred during the reload.
+        if observed.is_none_or(|observed| observed.retry || observed.content_changed(path)) {
+            self.catch_up(deadline);
+        }
+    }
+
     pub(in crate::runtime) fn created(
         &mut self,
         generation: Option<ConfigGeneration>,
         deadline: Instant,
     ) {
+        self.save_backoff = Default::default();
         self.deadline = Some(deadline);
         self.pending = Some(PendingConfig::Create(PendingConfigCreate {
             access: PendingCreate::default(),
@@ -308,6 +352,7 @@ impl ConfigPublication {
         ) {
             return;
         }
+        self.save_backoff = Default::default();
         self.deadline = Some(deadline);
         self.pending = Some(PendingConfig::Confirmed(
             Some(generation),
@@ -351,6 +396,7 @@ impl ConfigPublication {
         } else {
             PublicationSource::Save
         };
+        self.save_backoff = Default::default();
         self.deadline = Some(deadline);
         self.pending = Some(PendingConfig::Confirmed(generation, source));
     }
@@ -389,7 +435,9 @@ impl ConfigPublication {
                     ReloadStatus::Confidence(ConfigReload::Unconfirmed),
                 ));
             }
-            PendingConfig::Reload(_) => unreachable!("ordinary reload handled by flush_save"),
+            PendingConfig::Reload(_) | PendingConfig::CatchUp => {
+                unreachable!("reload handled by flush_save")
+            }
         };
         match load(generation, path, source) {
             PublicationLoad::Ready((text, status)) => Some((
@@ -431,20 +479,16 @@ impl ConfigPublication {
         queued_at: Instant,
         load: impl FnOnce(&ConfigGeneration, &Path, PublicationSource) -> PublicationLoad,
     ) -> Option<ConfigReplacement> {
-        let replacement = self
-            .take_pending(queued_at)
-            .and_then(|pending| self.load_pending(path, pending, load));
-        self.finish_flush(path, queued_at, replacement)
+        self.take_pending(queued_at)
+            .and_then(|pending| self.load_pending(path, pending, load))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use parking_lot::Mutex;
-
     use super::*;
     use crate::Config;
-    use crate::runtime::LiveConfig;
+    use crate::runtime::ConfigRuntime;
     use crate::runtime::WATCH_DEBOUNCE;
     use crate::runtime::install_config;
 
@@ -482,7 +526,7 @@ mod tests {
              1000\n[command_editor]\nmax_history = 250\nmax_persistent_history_per_dir = 50",
         )
         .unwrap();
-        let current = Mutex::new(Some(LiveConfig::new(Config::default())));
+        let current = ConfigRuntime::with_config(Config::default());
 
         let generation = ConfigGeneration::read(&path).unwrap();
         let deny_lease = |_: &std::fs::File| Err(io::Error::from_raw_os_error(libc::EACCES));

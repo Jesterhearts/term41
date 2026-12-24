@@ -41,22 +41,21 @@ impl CatalogEvents {
         event: &Event,
         watched_catalogs: &BTreeMap<PathBuf, CompletionWatchPaths>,
         path_tree_changed: bool,
-        removed: bool,
         activity: LinuxFileEvent,
         deadline: Instant,
-    ) -> bool {
-        let mut paths_changed = false;
+    ) -> BTreeSet<PathBuf> {
+        let mut paths_changed = BTreeSet::new();
         for (catalog, watched) in watched_catalogs {
             let touches_file = event.paths.iter().any(|path| watched.files.contains(path));
             let touches_parent = path_tree_changed
                 && event.paths.iter().any(|path| {
                     touches_link_or_ancestor(path, watched.files.iter(), &watched.links)
                 });
-            paths_changed |= touches_parent || (touches_file && path_tree_changed);
-            if (touches_file
-                && (write_complete(event.kind) || removed || activity == LinuxFileEvent::Create))
-                || (touches_parent && !touches_file)
-            {
+            let topology_changed = touches_parent || (touches_file && path_tree_changed);
+            if topology_changed {
+                paths_changed.insert(catalog.clone());
+            }
+            if topology_changed || (touches_file && write_complete(event.kind)) {
                 self.pending.insert(catalog.clone(), deadline);
             } else if touches_file && activity == LinuxFileEvent::Write {
                 self.pending.remove(catalog);
@@ -138,7 +137,6 @@ mod tests {
                 &Event::new(saved).add_path(path.clone()),
                 &watches,
                 true,
-                false,
                 LinuxFileEvent::Other,
                 deadline,
             );

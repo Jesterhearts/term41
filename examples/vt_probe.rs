@@ -4,8 +4,13 @@ use std::io;
 use std::io::BufRead;
 
 use font41::attrs::CellAttrs;
+use input_encoding41::Key;
+use input_encoding41::KeyLocation;
 use input_encoding41::KittyInput;
 use input_encoding41::KittyKeyEventType;
+use input_encoding41::Modifiers;
+use input_encoding41::NamedKey;
+use input_encoding41::PhysicalKey;
 use input_encoding41::encode_key_event;
 use serde_json::Value;
 use serde_json::json;
@@ -20,11 +25,6 @@ use terminal41::Row;
 use terminal41::apply_host_input;
 use terminal41::test_support::TestTerm;
 use terminal41::view;
-use winit::keyboard::Key;
-use winit::keyboard::KeyCode;
-use winit::keyboard::KeyLocation;
-use winit::keyboard::ModifiersState;
-use winit::keyboard::NamedKey;
 
 fn key_bytes(
     term: &TestTerm,
@@ -32,29 +32,31 @@ fn key_bytes(
     bits: u64,
 ) -> Vec<u8> {
     let (named, code) = match name {
-        "ARROW_UP" => (NamedKey::ArrowUp, KeyCode::ArrowUp),
-        "HOME" => (NamedKey::Home, KeyCode::Home),
-        "F1" => (NamedKey::F1, KeyCode::F1),
-        "F6" => (NamedKey::F6, KeyCode::F6),
-        "DELETE" => (NamedKey::Delete, KeyCode::Delete),
+        "ARROW_UP" => (NamedKey::ArrowUp, PhysicalKey::ArrowUp),
+        "HOME" => (NamedKey::Home, PhysicalKey::Home),
+        "F1" => (NamedKey::F1, PhysicalKey::F1),
+        "F6" => (NamedKey::F6, PhysicalKey::F6),
+        "DELETE" => (NamedKey::Delete, PhysicalKey::Delete),
         _ => panic!("unknown probe key {name}"),
     };
-    let mut modifiers = ModifiersState::empty();
-    modifiers.set(ModifiersState::SHIFT, bits & 1 != 0);
-    modifiers.set(ModifiersState::CONTROL, bits & 2 != 0);
-    modifiers.set(ModifiersState::ALT, bits & 4 != 0);
+    let mut modifiers = Modifiers::empty();
+    modifiers.set(Modifiers::SHIFT, bits & 1 != 0);
+    modifiers.set(Modifiers::CONTROL, bits & 2 != 0);
+    modifiers.set(Modifiers::ALT, bits & 4 != 0);
     let key = Key::Named(named);
     let input = KittyInput {
-        key: &key,
-        key_without_modifiers: &key,
+        key,
+        key_without_modifiers: key,
         text: None,
         location: KeyLocation::Standard,
-        physical: code.into(),
+        physical: code,
         modifiers,
         lock_keys: KittyKeys::empty(),
         event_type: KittyKeyEventType::Press,
     };
-    encode_key_event(input, &term.keyboard_modes()).unwrap_or_default()
+    encode_key_event(input, &term.keyboard_modes())
+        .unwrap_or_default()
+        .to_vec()
 }
 
 fn mouse_bytes(

@@ -1,5 +1,10 @@
+use input_encoding41::Key;
+use input_encoding41::KeyLocation;
 use input_encoding41::KittyInput;
 use input_encoding41::KittyKeyEventType;
+use input_encoding41::Modifiers;
+use input_encoding41::NamedKey;
+use input_encoding41::PhysicalKey;
 use input_encoding41::kitty_encode_press;
 use input_encoding41::kitty_encode_release;
 use input_encoding41::legacy_encode_named;
@@ -11,12 +16,6 @@ use terminal41::MouseEventKind;
 use terminal41::apply_host_input;
 use terminal41::host;
 use terminal41::view;
-use winit::keyboard::Key;
-use winit::keyboard::KeyCode;
-use winit::keyboard::KeyLocation;
-use winit::keyboard::ModifiersState;
-use winit::keyboard::NamedKey;
-use winit::keyboard::PhysicalKey;
 
 use super::PointerHit;
 use super::active_mouse_tab_is_presented;
@@ -333,22 +332,22 @@ fn alternate_scroll_bytes(
         return Vec::new();
     }
     let (named, code) = if lines < 0 {
-        (NamedKey::ArrowUp, KeyCode::ArrowUp)
+        (NamedKey::ArrowUp, PhysicalKey::ArrowUp)
     } else {
-        (NamedKey::ArrowDown, KeyCode::ArrowDown)
+        (NamedKey::ArrowDown, PhysicalKey::ArrowDown)
     };
     let key = Key::Named(named);
     let modes = terminal.keyboard_modes();
-    let modifiers = ModifiersState::empty();
+    let modifiers = Modifiers::empty();
     let lock_keys = terminal41::KittyKeys::empty();
     let count = lines.unsigned_abs().min(MAX_WHEEL_REPORTS_PER_AXIS) as usize;
     if let Some((mut bytes, release)) = kitty_encode_press(
         KittyInput {
-            key: &key,
-            key_without_modifiers: &key,
+            key,
+            key_without_modifiers: key,
             text: None,
             location: KeyLocation::Standard,
-            physical: PhysicalKey::Code(code),
+            physical: code,
             modifiers,
             lock_keys,
             event_type: KittyKeyEventType::Press,
@@ -358,7 +357,7 @@ fn alternate_scroll_bytes(
         if let Some(bytes_to_release) = release
             .and_then(|identity| kitty_encode_release(identity, modifiers, lock_keys, &modes))
         {
-            bytes.extend(bytes_to_release);
+            bytes.extend_from_slice(&bytes_to_release);
         }
         return bytes.repeat(count);
     }

@@ -7,16 +7,12 @@ use super::fuzzy::FuzzyScorer;
 const HISTORY_DELETION_PREVIEW_LIMIT: usize = 4_000;
 const HISTORY_DELETION_MATCH_LIMIT: usize = 4_000;
 
-struct HistoryDeletionMatch {
-    idx: usize,
+fn history_deletion_rank<S: AsRef<str>>(
     score: u32,
-}
-
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct HistoryDeletionRank {
-    score: Reverse<u32>,
-    sort_key: String,
+    sort_key: S,
     index: usize,
+) -> (Reverse<u32>, S, usize) {
+    (Reverse(score), sort_key, index)
 }
 
 #[derive(Clone)]
@@ -38,7 +34,6 @@ pub(crate) struct HistoryDeletionEntry {
     pub(crate) key: history41::HistoryEntryKey,
 }
 
-#[derive(Clone)]
 pub(crate) struct HistoryDeletionState {
     pub(crate) load: HistoryDeletionLoad,
     pub(crate) entries: Arc<[HistoryDeletionEntry]>,
@@ -107,43 +102,113 @@ impl HistoryDeletionState {
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
+pub(crate) struct HistoryDeletionPreview {
+    matches: HistoryFilterMatches,
+    source: Option<HistoryDeletionSource>,
+}
+
+impl HistoryDeletionPreview {
+    pub(super) fn is_empty(&self) -> bool {
+        self.matches.entries.is_empty()
+    }
+}
+
 pub(super) fn history_deletion_preview(
     store: &history41::HistoryStore
-) -> Result<HistoryDeletionState, history41::HistoryError> {
+) -> Result<HistoryDeletionPreview, history41::HistoryError> {
     let mut entries = history41::list_commands(store, HISTORY_DELETION_PREVIEW_LIMIT + 1)?;
     let has_older_entries = entries.len() > HISTORY_DELETION_PREVIEW_LIMIT;
     entries.truncate(HISTORY_DELETION_PREVIEW_LIMIT);
-    let mut view = history_deletion_view(entries);
-    view.source = has_older_entries.then(|| HistoryDeletionSource {
+    let entries = collect_history_entries(entries);
+    let source = has_older_entries.then(|| HistoryDeletionSource {
         store: store.clone(),
-        preview: Arc::clone(&view.entries),
+        preview: Arc::clone(&entries),
     });
-    Ok(view)
+    Ok(HistoryDeletionPreview {
+        matches: HistoryFilterMatches::all(entries, false),
+        source,
+    })
 }
 
+impl From<HistoryDeletionPreview> for HistoryDeletionState {
+    fn from(preview: HistoryDeletionPreview) -> Self {
+        let HistoryFilterMatches {
+            entries,
+            displayed,
+            rows,
+            ..
+        } = preview.matches;
+        Self {
+            load: HistoryDeletionLoad::Ready,
+            entries,
+            displayed,
+            source: preview.source,
+            truncated_matches: false,
+            render: renderer41::HistoryDeletionView::new(String::new(), rows),
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn history_deletion_view(
     entries: Vec<history41::StoredHistoryEntry>
 ) -> HistoryDeletionState {
-    let mut view = HistoryDeletionState {
-        load: HistoryDeletionLoad::Ready,
-        entries: entries.into_iter().map(history_deletion_entry).collect(),
-        displayed: Arc::default(),
+    HistoryDeletionPreview {
+        matches: HistoryFilterMatches::all(collect_history_entries(entries), false),
         source: None,
-        truncated_matches: false,
-        render: renderer41::HistoryDeletionView::new(String::new(), Arc::default()),
-    };
-    set_history_deletion_query(&mut view, String::new());
-    view
+    }
+    .into()
 }
 
-fn history_deletion_entry(entry: history41::StoredHistoryEntry) -> HistoryDeletionEntry {
+fn collect_history_entries(
+    entries: Vec<history41::StoredHistoryEntry>
+) -> Arc<[HistoryDeletionEntry]> {
+    entries
+        .into_iter()
+        .map(|entry| {
+            let sort_key = entry.command.to_ascii_lowercase();
+            history_deletion_entry(history_deletion_text(entry), sort_key)
+        })
+        .collect()
+}
+
+struct HistoryDeletionText {
+    entry: history41::StoredHistoryEntry,
+    cwd: String,
+    search_text: String,
+    logical_search_text: Option<String>,
+}
+
+fn history_deletion_text(entry: history41::StoredHistoryEntry) -> HistoryDeletionText {
     let cwd = entry.directory_label();
-    let (search_text, logical_search_text) = history_deletion_search_text(&entry, &cwd);
+    let logical_cwd = entry.cwd.to_string_lossy();
+    let search_text = format!("{} {cwd}", entry.command);
+    let logical_search_text =
+        (logical_cwd != cwd).then(|| format!("{} {logical_cwd}", entry.command));
+    HistoryDeletionText {
+        entry,
+        cwd,
+        search_text,
+        logical_search_text,
+    }
+}
+
+fn history_deletion_entry(
+    text: HistoryDeletionText,
+    sort_key: String,
+) -> HistoryDeletionEntry {
+    let HistoryDeletionText {
+        entry,
+        cwd,
+        search_text,
+        logical_search_text,
+    } = text;
     let row = Arc::new(renderer41::HistoryDeletionRow::new(&entry.command, &cwd));
     HistoryDeletionEntry {
         search_text,
         logical_search_text,
-        sort_key: entry.command.to_ascii_lowercase(),
+        sort_key,
         row,
         #[cfg(test)]
         command: entry.command,
@@ -153,59 +218,103 @@ fn history_deletion_entry(entry: history41::StoredHistoryEntry) -> HistoryDeleti
     }
 }
 
-fn history_deletion_search_text(
-    entry: &history41::StoredHistoryEntry,
-    cwd: &str,
-) -> (String, Option<String>) {
-    let logical_cwd = entry.cwd.to_string_lossy();
-    (
-        format!("{} {cwd}", entry.command),
-        (logical_cwd != cwd).then(|| format!("{} {logical_cwd}", entry.command)),
-    )
+pub(super) struct HistoryFilterJob {
+    query: String,
+    entries: Arc<[HistoryDeletionEntry]>,
+    store: Option<history41::HistoryStore>,
 }
 
-pub(super) fn apply_pending_history_deletion_query(
-    view: &mut HistoryDeletionState
-) -> Result<(), history41::HistoryError> {
-    let query = view.query().to_owned();
-    let Some(source) = &view.source else {
-        set_history_deletion_query(view, query);
-        return Ok(());
-    };
-    if query.trim().is_empty() {
-        view.entries = Arc::clone(&source.preview);
-        view.truncated_matches = false;
-        set_history_deletion_query(view, query);
-        return Ok(());
+pub(crate) struct HistoryFilterResult {
+    pub(super) scorer: Option<FuzzyScorer>,
+    pub(super) matches: Result<HistoryFilterMatches, history41::HistoryError>,
+}
+
+#[cfg_attr(test, derive(Clone))]
+pub(super) struct HistoryFilterMatches {
+    entries: Arc<[HistoryDeletionEntry]>,
+    displayed: Arc<Vec<usize>>,
+    rows: Arc<[Arc<renderer41::HistoryDeletionRow>]>,
+    pub(super) truncated: bool,
+}
+
+impl HistoryFilterMatches {
+    fn new(
+        entries: Arc<[HistoryDeletionEntry]>,
+        displayed: Vec<usize>,
+        truncated: bool,
+    ) -> Self {
+        let rows = displayed
+            .iter()
+            .map(|&index| Arc::clone(&entries[index].row))
+            .collect();
+        Self {
+            entries,
+            displayed: Arc::new(displayed),
+            rows,
+            truncated,
+        }
     }
 
-    let (entries, truncated) = scan_history_deletion_matches(&source.store, &query)?;
-    view.entries = entries;
-    view.truncated_matches = truncated;
-    let displayed = (0..view.entries.len()).collect();
-    set_history_deletion_results(view, query, displayed);
-    Ok(())
+    fn all(
+        entries: Arc<[HistoryDeletionEntry]>,
+        truncated: bool,
+    ) -> Self {
+        let displayed = (0..entries.len()).collect();
+        Self::new(entries, displayed, truncated)
+    }
+}
+
+impl HistoryFilterJob {
+    pub(super) fn new(view: &HistoryDeletionState) -> Self {
+        let (entries, store) = match &view.source {
+            Some(source) => (Arc::clone(&source.preview), Some(source.store.clone())),
+            None => (Arc::clone(&view.entries), None),
+        };
+        Self {
+            query: view.query().to_owned(),
+            entries,
+            store,
+        }
+    }
+}
+
+pub(super) fn filter_history_deletion(
+    job: HistoryFilterJob,
+    mut scorer: Option<FuzzyScorer>,
+) -> HistoryFilterResult {
+    let matches = if job.query.trim().is_empty() {
+        Ok(HistoryFilterMatches::all(job.entries, false))
+    } else {
+        let scorer = scorer.get_or_insert_with(FuzzyScorer::new);
+        scorer.set_query(&job.query);
+        if let Some(store) = job.store {
+            scan_history_deletion_matches(&store, scorer)
+        } else {
+            let displayed = fuzzy_history_deletion_entries(scorer, &job.entries);
+            Ok(HistoryFilterMatches::new(job.entries, displayed, false))
+        }
+    };
+    HistoryFilterResult { scorer, matches }
 }
 
 fn scan_history_deletion_matches(
     store: &history41::HistoryStore,
-    query: &str,
-) -> Result<(Arc<[HistoryDeletionEntry]>, bool), history41::HistoryError> {
-    let mut scorer = FuzzyScorer::new(query);
+    scorer: &mut FuzzyScorer,
+) -> Result<HistoryFilterMatches, history41::HistoryError> {
     let mut best = BTreeMap::new();
     let mut index = 0;
     let mut truncated = false;
     history41::visit_command_pages(store, |page| {
         for entry in page {
-            let (text, logical_text) =
-                history_deletion_search_text(&entry, &entry.directory_label());
-            if let Some(score) = score_history_text(&mut scorer, &text, logical_text.as_deref()) {
-                let rank = HistoryDeletionRank {
-                    score: Reverse(score),
-                    sort_key: entry.command.to_ascii_lowercase(),
-                    index,
-                };
-                best.insert(rank, entry);
+            let text = history_deletion_text(entry);
+            if let Some(score) = score_history_text(
+                scorer,
+                &text.search_text,
+                text.logical_search_text.as_deref(),
+            ) {
+                let rank =
+                    history_deletion_rank(score, text.entry.command.to_ascii_lowercase(), index);
+                best.insert(rank, text);
                 if best.len() > HISTORY_DELETION_MATCH_LIMIT {
                     truncated = true;
                     best.pop_last();
@@ -214,63 +323,53 @@ fn scan_history_deletion_matches(
             index += 1;
         }
     })?;
-    Ok((
-        best.into_values().map(history_deletion_entry).collect(),
-        truncated,
-    ))
+    let entries = best
+        .into_iter()
+        .map(|((_, sort_key, _), text)| history_deletion_entry(text, sort_key))
+        .collect();
+    Ok(HistoryFilterMatches::all(entries, truncated))
 }
 
+pub(super) fn apply_history_filter_matches(
+    view: &mut HistoryDeletionState,
+    matches: HistoryFilterMatches,
+) {
+    let query = view.query().to_owned();
+    view.entries = matches.entries;
+    view.truncated_matches = matches.truncated;
+    view.displayed = matches.displayed;
+    view.render = renderer41::HistoryDeletionView::new(query, matches.rows);
+    view.load = HistoryDeletionLoad::Ready;
+}
+
+#[cfg(test)]
 pub(crate) fn set_history_deletion_query(
     view: &mut HistoryDeletionState,
     query: String,
 ) {
-    let displayed = history_deletion_displayed_entries(&query, &view.entries);
-    set_history_deletion_results(view, query, displayed);
-}
-
-fn set_history_deletion_results(
-    view: &mut HistoryDeletionState,
-    query: String,
-    displayed: Vec<usize>,
-) {
-    let rows = displayed
-        .iter()
-        .map(|&idx| Arc::clone(&view.entries[idx].row))
-        .collect();
-    view.displayed = Arc::new(displayed);
-    view.render = renderer41::HistoryDeletionView::new(query, rows);
-    view.load = HistoryDeletionLoad::Ready;
-}
-
-fn history_deletion_displayed_entries(
-    query: &str,
-    entries: &[HistoryDeletionEntry],
-) -> Vec<usize> {
-    if query.trim().is_empty() {
-        return (0..entries.len()).collect();
-    }
-    fuzzy_history_deletion_entries(query, entries)
+    view.set_pending_query(query);
+    let job = HistoryFilterJob::new(view);
+    apply_history_filter_matches(view, filter_history_deletion(job, None).matches.unwrap());
 }
 
 fn fuzzy_history_deletion_entries(
-    query: &str,
+    scorer: &mut FuzzyScorer,
     entries: &[HistoryDeletionEntry],
 ) -> Vec<usize> {
-    let mut scorer = FuzzyScorer::new(query);
     let mut matches: Vec<_> = entries
         .iter()
         .enumerate()
-        .filter_map(|(idx, entry)| {
+        .filter_map(|(index, entry)| {
             score_history_text(
-                &mut scorer,
+                scorer,
                 &entry.search_text,
                 entry.logical_search_text.as_deref(),
             )
-            .map(|score| HistoryDeletionMatch { idx, score })
+            .map(|score| history_deletion_rank(score, entry.sort_key.as_str(), index))
         })
         .collect();
-    matches.sort_by(|left, right| history_deletion_match_order(left, right, entries));
-    matches.into_iter().map(|matched| matched.idx).collect()
+    matches.sort_unstable();
+    matches.into_iter().map(|(_, _, index)| index).collect()
 }
 
 fn score_history_text(
@@ -281,17 +380,6 @@ fn score_history_text(
     // Match the full query against one spelling at a time.
     let score = scorer.score(text);
     score.max(logical_text.and_then(|text| scorer.score(text)))
-}
-
-fn history_deletion_match_order(
-    left: &HistoryDeletionMatch,
-    right: &HistoryDeletionMatch,
-    entries: &[HistoryDeletionEntry],
-) -> std::cmp::Ordering {
-    right
-        .score
-        .cmp(&left.score)
-        .then_with(|| entries[left.idx].sort_key.cmp(&entries[right.idx].sort_key))
 }
 
 #[cfg(test)]
@@ -317,25 +405,6 @@ pub(super) fn scroll_history_deletion_rows(
         view.scroll = view.scroll.saturating_sub(delta.unsigned_abs());
     } else {
         view.scroll = view.scroll.saturating_add(delta as usize).min(max_scroll);
-    }
-}
-
-#[cfg(test)]
-pub(super) fn finish_pending_history_filters(
-    host: &mut super::WindowHost,
-    events: &std::sync::mpsc::Receiver<crate::app::AppEvent>,
-) {
-    while host.modals.history_filter_in_flight.is_some() {
-        let crate::app::AppEvent::Window(
-            _,
-            message @ super::WindowMessage::HistoryDeletionFiltered(..),
-        ) = events
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap()
-        else {
-            panic!("expected a history filter reply");
-        };
-        host.handle_message(message).unwrap();
     }
 }
 
@@ -398,27 +467,24 @@ mod tests {
             )
             .unwrap();
         }
-        let mut view = history_deletion_preview(&store).unwrap();
+        let mut view = HistoryDeletionState::from(history_deletion_preview(&store).unwrap());
         assert_eq!(view.displayed.len(), HISTORY_DELETION_PREVIEW_LIMIT);
         assert!(view.entries.iter().all(|entry| entry.command != command));
 
         let mut reference = history_deletion_view(history41::all_commands(&store).unwrap());
         set_history_deletion_query(&mut reference, "marker".into());
-        view.set_pending_query("marker".into());
-        apply_pending_history_deletion_query(&mut view).unwrap();
+        set_history_deletion_query(&mut view, "marker".into());
         assert!(view.truncated_matches);
         assert_eq!(
             view.displayed_selection().into_keys(),
             reference.displayed_selection().into_keys()[..HISTORY_DELETION_MATCH_LIMIT],
         );
 
-        view.set_pending_query(String::new());
-        apply_pending_history_deletion_query(&mut view).unwrap();
+        set_history_deletion_query(&mut view, String::new());
         assert!(!view.truncated_matches);
         assert!(view.entries.iter().all(|entry| entry.command != command));
 
-        view.set_pending_query(command.to_owned());
-        apply_pending_history_deletion_query(&mut view).unwrap();
+        set_history_deletion_query(&mut view, command.to_owned());
         assert_eq!(view.displayed.len(), 1);
         assert_eq!(view.entries[view.displayed[0]].command, command);
         let outcome =
@@ -489,7 +555,7 @@ mod tests {
             assert!(input_state.try_lock().is_some());
             *query = "build".into();
         });
-        finish_pending_history_filters(&mut host, &events);
+        super::super::history_actions::finish_pending_history_filters(&mut host, &events);
 
         let state = input_state.lock();
         let view = host.modals.history_deletion.as_ref().unwrap();

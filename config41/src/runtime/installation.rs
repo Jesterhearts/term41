@@ -1,13 +1,21 @@
+use std::fs::File;
+use std::fs::Metadata;
+use std::io::ErrorKind;
+use std::io::{
+    self,
+};
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::SystemTime;
 
-use parking_lot::Mutex;
-
+use super::ConfigRuntime;
 use super::LiveConfig;
 use crate::Config;
 use crate::command_editor::KEEP_ALL_PERSISTENT_HISTORY;
+use crate::regular_file::open_regular_file_with_metadata;
+use crate::regular_file::read_regular_file_with_len;
 use crate::regular_file::read_regular_text;
-use crate::regular_file::read_strictly_completed_text;
 use crate::schema::ParsedConfig;
 use crate::schema::parse_config;
 
@@ -98,17 +106,17 @@ pub(super) struct InstalledConfig {
 }
 
 pub(super) fn install_config(
-    current: &Mutex<Option<LiveConfig>>,
+    runtime: &ConfigRuntime,
     replacement: ParsedConfig,
     reload: ConfigReload,
 ) -> InstalledConfig {
-    let mut current = current.lock();
+    let mut current = runtime.lock();
     let mut confirmed_history_limit = current
         .as_ref()
         .map_or(KEEP_ALL_PERSISTENT_HISTORY, |live| {
             live.confirmed_history_limit
         });
-    let previous = current.as_ref().map(|live| &live.config);
+    let previous = current.as_ref().map(|live| live.config.as_ref());
     let configured_limits = replacement.configured_limits;
     let valid_history_limit = replacement.valid_persistent_history_limit();
     let mut replacement = replacement.resolve(previous);
@@ -183,34 +191,258 @@ pub(super) fn install_config(
         };
     }
     replacement.reload = reload;
-    *current = Some(LiveConfig {
-        config: replacement,
-        confirmed_history_limit,
-    });
+    runtime.publish(
+        &mut current,
+        LiveConfig {
+            config: Arc::new(replacement),
+            confirmed_history_limit,
+        },
+    );
     InstalledConfig { deferred, change }
 }
 
-pub(super) fn load_startup_config(path: &Path) -> (Config, ConfigChange, bool) {
-    resolve_startup_config(path, read_strictly_completed_text(path, MAX_CONFIG_BYTES))
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(unix)]
+    changed: (i64, i64),
+    #[cfg(windows)]
+    identity: (u32, u64),
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
+}
+
+impl FileStamp {
+    #[cfg(target_os = "linux")]
+    fn content_stamp(&self) -> ((u64, u64), u64, Option<SystemTime>) {
+        (self.identity, self.len, self.modified)
+    }
+
+    fn from_file(
+        _file: &File,
+        metadata: &Metadata,
+    ) -> io::Result<Self> {
+        Ok(Self::from_metadata(
+            metadata,
+            #[cfg(windows)]
+            windows_file_identity(_file)?,
+        ))
+    }
+
+    fn from_metadata(
+        metadata: &Metadata,
+        #[cfg(windows)] identity: (u32, u64),
+    ) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino()),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            #[cfg(windows)]
+            identity,
+            #[cfg(not(unix))]
+            created: metadata.created().ok(),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn config_stamp(path: &Path) -> Option<FileStamp> {
+    path.metadata()
+        .ok()
+        .filter(Metadata::is_file)
+        .as_ref()
+        .map(FileStamp::from_metadata)
+}
+
+#[cfg(windows)]
+fn config_stamp(path: &Path) -> Option<FileStamp> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+    // Observation must also work while a writer holds the file open.
+    let file = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok().filter(Metadata::is_file)?;
+    FileStamp::from_file(&file, &metadata).ok()
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn windows_file_identity(file: &File) -> io::Result<(u32, u64)> {
+    use std::mem::MaybeUninit;
+    use std::os::windows::io::AsRawHandle as _;
+
+    use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
+    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
+
+    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // The file keeps the handle live, and info has space for the structure
+    // that the call initializes on success.
+    let info = unsafe {
+        if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        info.assume_init()
+    };
+    Ok((
+        info.dwVolumeSerialNumber,
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+
+pub(super) fn load_stable_config(path: &Path) -> Result<ParsedConfig, ConfigLoadError> {
+    let text = read_stable_config(path).map_err(|source| ConfigLoadError::Read {
+        path: path.to_owned(),
+        source,
+    })?;
+    parse_loaded_config(path, &text)
+}
+
+fn read_stable_config(path: &Path) -> io::Result<String> {
+    let (file, metadata) = open_regular_file_with_metadata(path)?;
+    #[cfg(target_os = "linux")]
+    crate::regular_file::read_lease::acquire(&file)?;
+
+    // A replacement can leave the opened file readable. Compare both the
+    // handle and the current path while the writer exclusion is still held.
+    let before = FileStamp::from_file(&file, &metadata)?;
+    let text = read_regular_file_with_len(&file, metadata.len(), MAX_CONFIG_BYTES);
+    if before != FileStamp::from_file(&file, &file.metadata()?)?
+        || Some(before) != config_stamp(path)
+    {
+        return Err(ErrorKind::WouldBlock.into());
+    }
+    text
+}
+
+pub(super) struct ConfigObservation {
+    stamp: Option<FileStamp>,
+    pub(super) retry: bool,
+}
+
+impl ConfigObservation {
+    #[cfg(target_os = "linux")]
+    pub(super) fn before_read(path: &Path) -> Self {
+        Self {
+            stamp: config_stamp(path),
+            retry: false,
+        }
+    }
+
+    pub(super) fn file_changed(
+        &self,
+        path: &Path,
+    ) -> bool {
+        self.stamp != config_stamp(path)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn content_changed(
+        &self,
+        path: &Path,
+    ) -> bool {
+        // Losing or regaining access to the path can leave one stamp missing.
+        let (Some(before), Some(after)) = (&self.stamp, config_stamp(path)) else {
+            return false;
+        };
+        before.content_stamp() != after.content_stamp()
+    }
+}
+
+pub(super) struct StartupConfig {
+    pub(super) config: Config,
+    pub(super) change: ConfigChange,
+    pub(super) observed: ConfigObservation,
+}
+
+struct StartupRead {
+    parsed: Result<ParsedConfig, ConfigLoadError>,
+    confirmation: io::Result<()>,
+    stamp: Option<FileStamp>,
+}
+
+fn read_startup_file(path: &Path) -> StartupRead {
+    let read_error = |source| ConfigLoadError::Read {
+        path: path.to_owned(),
+        source,
+    };
+    let (file, metadata) = match open_regular_file_with_metadata(path) {
+        Ok(opened) => opened,
+        Err(error) => {
+            // Keep a stamp even if an exclusive writer denied the open.
+            // For other failures, treat a file that becomes readable as new.
+            let kind = error.kind();
+            let stamp = (kind == ErrorKind::WouldBlock)
+                .then(|| config_stamp(path))
+                .flatten();
+            return StartupRead {
+                parsed: Err(read_error(error)),
+                confirmation: Err(kind.into()),
+                stamp,
+            };
+        }
+    };
+    let (stamp, confirmation) = match FileStamp::from_file(&file, &metadata) {
+        Ok(stamp) => (Some(stamp), confirm_startup_file(&file)),
+        Err(error) => (None, Err(error)),
+    };
+    let text = read_regular_file_with_len(&file, metadata.len(), MAX_CONFIG_BYTES);
+    // On Linux the lease only needs to cover the read.
+    drop(file);
+    let parsed = text
+        .map_err(read_error)
+        .and_then(|text| parse_loaded_config(path, &text));
+    StartupRead {
+        parsed,
+        confirmation,
+        stamp,
+    }
+}
+
+fn confirm_startup_file(_file: &File) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return crate::regular_file::read_lease::acquire(_file);
+    #[cfg(target_os = "windows")]
+    return Ok(());
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    Err(io::Error::new(
+        ErrorKind::Unsupported,
+        "cannot exclude an active config writer on this platform",
+    ))
+}
+
+pub(super) fn load_startup_config(path: &Path) -> StartupConfig {
+    resolve_startup_config(path, read_startup_file(path))
 }
 
 fn resolve_startup_config(
     path: &Path,
-    read: std::io::Result<String>,
-) -> (Config, ConfigChange, bool) {
-    use std::io::ErrorKind;
-
-    let retry = read
+    read: StartupRead,
+) -> StartupConfig {
+    let StartupRead {
+        parsed,
+        confirmation,
+        stamp,
+    } = read;
+    let retry = confirmation
         .as_ref()
-        .is_err_and(|e| e.kind() == ErrorKind::WouldBlock);
-    let confirmed = read.is_ok();
-    let parsed = match &read {
-        Ok(contents) => parse_loaded_config(path, contents),
-        Err(_) => load_from(path),
-    };
+        .is_err_and(|error| error.kind() == ErrorKind::WouldBlock);
+    let confirmed = confirmation.is_ok();
     let missing = matches!(&parsed, Err(ConfigLoadError::Read { source, .. })
         if source.kind() == ErrorKind::NotFound);
-    let unparseable = matches!(&parsed, Err(ConfigLoadError::Parse { .. }));
+    let unreadable = parsed.is_err() && !missing;
     let configured_limit = parsed
         .as_ref()
         .ok()
@@ -230,13 +462,14 @@ fn resolve_startup_config(
             (Config::default(), ConfigChange::default())
         }
     };
-    if unparseable || (!confirmed && (!missing || retry)) {
+    if unreadable || (!confirmed && (!missing || retry)) {
         // Command writes enforce the live limit too, including against history
         // saved under a higher limit in an earlier session.
         config.command_editor.max_persistent_history_per_dir = KEEP_ALL_PERSISTENT_HISTORY;
         config.pending_limits.per_directory =
             configured_limit.filter(|&limit| limit < KEEP_ALL_PERSISTENT_HISTORY);
-        if let Err(error) = read
+        if let Err(error) = confirmation
+            && configured_limit.is_some()
             && !retry
         {
             warn!(
@@ -245,14 +478,18 @@ fn resolve_startup_config(
             );
         }
     }
-    (config, change, retry)
+    StartupConfig {
+        config,
+        change,
+        observed: ConfigObservation { stamp, retry },
+    }
 }
 
 #[cfg(test)]
 mod tests {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     use std::io::Write as _;
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     use std::time::Instant;
 
     use notify::EventKind;
@@ -263,7 +500,7 @@ mod tests {
     use notify::event::RenameMode;
 
     use super::*;
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     use crate::runtime::ConfigPublication;
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     use crate::runtime::WATCH_DEBOUNCE;
@@ -279,7 +516,7 @@ mod tests {
 
     #[test]
     fn config_snapshot_keeps_the_confidence_of_its_save_event() {
-        let current = Mutex::new(Some(LiveConfig::new(Config::default())));
+        let current = ConfigRuntime::with_config(Config::default());
         let replacement =
             || parse_loaded_config(Path::new("config.toml"), "scrollback_lines = 5").unwrap();
         let data = EventKind::Modify(ModifyKind::Data(DataChange::Content));
@@ -307,10 +544,10 @@ mod tests {
 
     #[test]
     fn repeated_saves_keep_only_pending_scrollback_reductions() {
-        let current = Mutex::new(Some(LiveConfig::new(Config {
+        let current = ConfigRuntime::with_config(Config {
             scrollback_lines: 100,
             ..Default::default()
-        })));
+        });
 
         for (lines, pending) in [(100, None), (150, None), (50, Some(50)), (50, Some(50))] {
             let parsed = parse_loaded_config(
@@ -335,7 +572,7 @@ mod tests {
     #[test]
     fn manual_review_applies_only_explicit_limits_once() {
         use crate::runtime::approve_limits;
-        let current = Mutex::new(Some(LiveConfig::new(Config::default())));
+        let current = ConfigRuntime::with_config(Config::default());
 
         let parsed = parse_loaded_config(
             Path::new("config.toml"),
@@ -392,7 +629,12 @@ mod tests {
             .command_editor
             .max_persistent_history_per_dir;
         let check = |limit, trim| {
-            let (config, change, retry) = load_startup_config(&path);
+            let StartupConfig {
+                config,
+                change,
+                observed,
+            } = load_startup_config(&path);
+            let retry = observed.retry;
             assert_eq!(config.command_editor.max_persistent_history_per_dir, limit);
             assert_eq!(change.persistent_history_trim, trim);
             assert!(!retry);
@@ -444,7 +686,19 @@ mod tests {
         )
         .unwrap();
         let unavailable = Err(std::io::ErrorKind::PermissionDenied.into());
-        let (config, change, retry) = resolve_startup_config(&path, unavailable);
+        let StartupConfig {
+            config,
+            change,
+            observed,
+        } = resolve_startup_config(
+            &path,
+            StartupRead {
+                parsed: load_from(&path),
+                confirmation: unavailable,
+                stamp: None,
+            },
+        );
+        let retry = observed.retry;
 
         assert_eq!(config.opacity, 0.5);
         assert_eq!(
@@ -472,14 +726,25 @@ mod tests {
         let path = Path::new("config.toml");
         let invalid = "[command_editor]\nmax_persistent_history_per_dir = '5'";
         let valid = "[command_editor]\nmax_persistent_history_per_dir = 5";
-        let (config, startup, _) = resolve_startup_config(path, Ok(invalid.into()));
+        let StartupConfig {
+            config,
+            change: startup,
+            ..
+        } = resolve_startup_config(
+            path,
+            StartupRead {
+                parsed: parse_loaded_config(path, invalid),
+                confirmation: Ok(()),
+                stamp: None,
+            },
+        );
         assert_eq!(startup.persistent_history_trim, None);
         assert_eq!(
             config.command_editor.max_persistent_history_per_dir,
             KEEP_ALL_PERSISTENT_HISTORY
         );
 
-        let current = Mutex::new(Some(LiveConfig::new(config)));
+        let current = ConfigRuntime::with_config(config);
         for (text, confidence, expected_limit, expected_trim) in [
             (
                 valid,
@@ -528,7 +793,12 @@ mod tests {
             "opacity = 0.5\n[command_editor]\nmax_persistent_history_per_dir = 1"
         )
         .unwrap();
-        let (config, change, retry) = load_startup_config(&path);
+        let StartupConfig {
+            config,
+            change,
+            observed,
+        } = load_startup_config(&path);
+        let retry = observed.retry;
         assert!(retry);
         #[cfg(target_os = "linux")]
         assert_eq!(config.opacity, 0.5);
@@ -540,7 +810,7 @@ mod tests {
             usize::MAX
         );
 
-        let current = Mutex::new(Some(LiveConfig::new(config)));
+        let current = ConfigRuntime::with_config(config);
         let mut publication = ConfigPublication::new(retry);
         assert!(
             publication
@@ -575,14 +845,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let mut writer = std::fs::File::create(&path).unwrap();
-        let (config, change, retry) = load_startup_config(&path);
+        let StartupConfig {
+            config,
+            change,
+            observed,
+        } = load_startup_config(&path);
+        let retry = observed.retry;
         assert!(retry);
         assert_eq!(change.persistent_history_trim, None);
         assert_eq!(
             config.command_editor.max_persistent_history_per_dir,
             KEEP_ALL_PERSISTENT_HISTORY
         );
-        let current = Mutex::new(Some(LiveConfig::new(config)));
+        let current = ConfigRuntime::with_config(config);
         writeln!(writer, "opacity = 0.5").unwrap();
         drop(writer);
 
@@ -612,7 +887,7 @@ mod tests {
 
     #[test]
     fn log_level_reload_reports_edits_and_removal_only() {
-        let current = Mutex::new(Some(LiveConfig::new(Config::default())));
+        let current = ConfigRuntime::with_config(Config::default());
 
         let reload = |text| {
             let parsed = parse_loaded_config(Path::new("config.toml"), text).unwrap();
@@ -630,7 +905,7 @@ mod tests {
         let previous_limit = Config::default()
             .command_editor
             .max_persistent_history_per_dir;
-        let current = Mutex::new(Some(LiveConfig::new(Config::default())));
+        let current = ConfigRuntime::with_config(Config::default());
 
         let reload = |value, confidence| {
             let text = format!("[command_editor]\nmax_persistent_history_per_dir = {value}");
@@ -684,7 +959,7 @@ mod tests {
             let initial = Config::default();
             let default_limit = initial.command_editor.max_persistent_history_per_dir;
 
-            let current = Mutex::new(Some(LiveConfig::new(initial)));
+            let current = ConfigRuntime::with_config(initial);
             let expect_reload = |setting: &str, confidence, live_limit, trim| {
                 let parsed = parse_loaded_config(Path::new("config.toml"), setting).unwrap();
                 let installed = install_config(&current, parsed, confidence);
@@ -728,6 +1003,40 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    fn windows_detects_config_replacement_with_unchanged_size_and_times() {
+        use std::fs::FileTimes;
+        use std::os::windows::fs::FileTimesExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let replacement = directory.path().join("replacement.toml");
+        let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        for (name, contents) in [(&path, "font_size = 20"), (&replacement, "font_size = 21")] {
+            std::fs::write(name, contents).unwrap();
+            File::options()
+                .write(true)
+                .open(name)
+                .unwrap()
+                .set_times(FileTimes::new().set_created(time).set_modified(time))
+                .unwrap();
+        }
+        let startup = load_startup_config(&path);
+        let (file, metadata) = open_regular_file_with_metadata(&path).unwrap();
+        let before = FileStamp::from_file(&file, &metadata).unwrap();
+        assert!(!startup.observed.file_changed(&path));
+
+        std::fs::rename(&path, directory.path().join("old.toml")).unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        let after = config_stamp(&path).unwrap();
+        assert_eq!(before.len, after.len);
+        assert_eq!(before.modified, after.modified);
+        assert_eq!(before.created, after.created);
+        assert_ne!(before.identity, after.identity);
+        assert!(startup.observed.file_changed(&path));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
     fn windows_keeps_the_active_config_while_shared_or_exclusive_writers_are_open() {
         use std::os::windows::fs::OpenOptionsExt as _;
 
@@ -743,10 +1052,15 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("config.toml");
                 std::fs::write(&path, "opacity = 0.5").unwrap();
-                let (config, _, retry) = load_startup_config(&path);
+                let StartupConfig {
+                    config,
+                    change: _,
+                    observed,
+                } = load_startup_config(&path);
+                let retry = observed.retry;
                 assert_eq!(config.opacity, 0.5);
                 assert!(!retry);
-                let current = Mutex::new(Some(LiveConfig::new(config)));
+                let current = ConfigRuntime::with_config(config);
                 let mut writer = options.open(&path).unwrap();
                 write!(writer, "opacity = 0.7").unwrap();
                 let mut publication = ConfigPublication::default();
@@ -786,7 +1100,7 @@ mod tests {
             let status = ReloadStatus::Confidence(save_confidence(kind));
             assert_eq!(status.confidence(), ConfigReload::Debounced);
             for value in ["5", "0", "'5'", "-1", "[5]", "true", "2.5", "500"] {
-                let current = Mutex::new(Some(LiveConfig::new(previous.clone())));
+                let current = ConfigRuntime::with_config(previous.clone());
                 let text = format!(
                     "opacity = 0.7\n[command_editor]\nmax_persistent_history_per_dir = {value}"
                 );
@@ -827,7 +1141,7 @@ mod tests {
             assert!(status.deferred_settings_warning(path, &[]).is_none());
         }
 
-        let current = Mutex::new(Some(LiveConfig::new(previous)));
+        let current = ConfigRuntime::with_config(previous);
 
         for value in ["", "[command_editor]\nenabled = true"] {
             let parsed = parse_loaded_config(path, value).unwrap();
@@ -864,12 +1178,50 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn macos_catch_up_applies_layout_without_pruning_persistent_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let current = ConfigRuntime::with_config(Config::default());
+        let text = "fonts = 'monospace'\nfont_size = 28\nfont_supersampling = 2\ngutter = \
+                    false\nstatus_line = \
+                    'indicator'\n[command_editor]\nmax_persistent_history_per_dir = 1";
+        let expected = parse_loaded_config(&path, text).unwrap().resolve(None);
+        std::fs::write(&path, text).unwrap();
+
+        let mut publication = ConfigPublication::default();
+        let due = Instant::now();
+        publication.catch_up(due);
+        let (replacement, status) = publication.flush(&path, due).unwrap();
+        assert_eq!(status.confidence(), ConfigReload::Debounced);
+        let installed = install_config(&current, replacement.unwrap(), status.confidence());
+        assert_eq!(
+            installed.deferred,
+            ["command_editor.max_persistent_history_per_dir"]
+        );
+        assert_eq!(installed.change.persistent_history_trim, None);
+
+        let config = current.published.load();
+        assert_eq!(config.fonts, expected.fonts);
+        assert_eq!(config.font_size, expected.font_size);
+        assert_eq!(config.font_supersampling, expected.font_supersampling);
+        assert_eq!(config.gutter, expected.gutter);
+        assert_eq!(config.status_line, expected.status_line);
+        assert_eq!(
+            config.command_editor.max_persistent_history_per_dir,
+            Config::default()
+                .command_editor
+                .max_persistent_history_per_dir
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn macos_rename_does_not_confirm_persistent_history_reductions() {
         let path = Path::new("config.toml");
 
         let initial = Config::default();
 
-        let current = Mutex::new(Some(LiveConfig::new(initial)));
+        let current = ConfigRuntime::with_config(initial);
         let install = |contents, confidence| {
             let parsed = parse_loaded_config(path, contents).unwrap();
             install_config(&current, parsed, confidence)
@@ -930,7 +1282,7 @@ mod tests {
              3000\nmax_persistent_history_per_dir = 4000",
         )
         .unwrap();
-        let current = Mutex::new(Some(LiveConfig::new(original.resolve(None))));
+        let current = ConfigRuntime::with_config(original.resolve(None));
 
         let reload = |contents| {
             let parsed = parse_loaded_config(path, contents).unwrap();

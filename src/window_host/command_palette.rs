@@ -21,12 +21,12 @@ struct CommandPaletteMatch {
     score: u32,
 }
 
-#[derive(Clone)]
 pub(crate) struct CommandPaletteState {
     pub(crate) query: String,
     pub(crate) items: Vec<CommandPaletteItem>,
     pub(crate) selected: usize,
     rows_version: Arc<()>,
+    scorer: FuzzyScorer,
 }
 
 impl CommandPaletteState {
@@ -107,15 +107,25 @@ struct CommandPaletteInput<'a> {
 }
 
 pub(crate) fn command_palette_view() -> CommandPaletteState {
+    let mut scorer = FuzzyScorer::new();
     CommandPaletteState {
         query: String::new(),
-        items: command_palette_items(""),
+        items: ranked_palette_items("", &mut scorer),
         selected: 0,
         rows_version: Arc::new(()),
+        scorer,
     }
 }
 
-pub(crate) fn command_palette_items(query: &str) -> Vec<CommandPaletteItem> {
+#[cfg(test)]
+fn command_palette_items(query: &str) -> Vec<CommandPaletteItem> {
+    ranked_palette_items(query, &mut FuzzyScorer::new())
+}
+
+fn ranked_palette_items(
+    query: &str,
+    scorer: &mut FuzzyScorer,
+) -> Vec<CommandPaletteItem> {
     let input = parse_command_palette_input(query);
     let items = Action::command_palette_actions()
         .into_iter()
@@ -125,7 +135,7 @@ pub(crate) fn command_palette_items(query: &str) -> Vec<CommandPaletteItem> {
         return sorted_command_palette_items(items);
     }
 
-    fuzzy_command_palette_items(input.command, items)
+    fuzzy_command_palette_items(input.command, items, scorer)
 }
 
 fn parse_command_palette_input(query: &str) -> CommandPaletteInput<'_> {
@@ -180,9 +190,10 @@ fn sorted_command_palette_items(
 fn fuzzy_command_palette_items(
     query: &str,
     items: impl IntoIterator<Item = CommandPaletteItem>,
+    scorer: &mut FuzzyScorer,
 ) -> Vec<CommandPaletteItem> {
     let exact_query = query.trim();
-    let mut scorer = FuzzyScorer::new(query);
+    scorer.set_query(query);
     let mut matches: Vec<_> = items
         .into_iter()
         .filter_map(|item| {
@@ -221,7 +232,7 @@ pub(crate) fn set_command_palette_query(
 ) {
     if view.query != query {
         view.query = query;
-        view.items = command_palette_items(&view.query);
+        view.items = ranked_palette_items(&view.query, &mut view.scorer);
         view.rows_version = Arc::new(());
     }
     view.selected = 0;
@@ -430,6 +441,7 @@ mod tests {
                     argument: None,
                 },
             ],
+            &mut FuzzyScorer::new(),
         );
         assert_eq!(items.first().map(|item| item.action), Some(Action::Paste));
     }

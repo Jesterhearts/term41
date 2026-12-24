@@ -26,7 +26,7 @@ use crate::MAX_SCRIPT_SOURCE_BYTES;
 // filesystem call keeps its slot even after the scan that started it is gone.
 const MAX_LISTINGS: usize = 2;
 const MAX_READS: usize = 4;
-pub(super) const MAX_ACTIVE_SCRIPTS: usize = 8;
+pub(super) use config41::lua_scripts::MAX_ACTIVE_SCRIPTS;
 const BUSY_READ_RETRY: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
@@ -598,39 +598,16 @@ fn spawn_io<T: Send + 'static>(
 }
 
 fn list_script_files(directory: &Path) -> io::Result<ListedScripts> {
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(ListedScripts::default());
-        }
-        Err(error) => return Err(error),
-    };
-    // Directory iteration order is unspecified. Keep only the earliest names
-    // while scanning so even a large directory uses bounded listing storage.
-    let mut selected = BTreeMap::new();
-    let mut skipped = 0;
-    for entry in entries {
-        let path = entry?.path();
-        if path.extension().and_then(|ext| ext.to_str()) == Some("lua")
-            && let Some(name) = path.file_stem().and_then(|stem| stem.to_str())
-        {
-            selected.insert(name.to_owned(), path);
-            if selected.len() > MAX_ACTIVE_SCRIPTS {
-                selected.pop_last();
-                skipped += 1;
-            }
-        }
-    }
+    let selected = config41::lua_scripts::list_lua_scripts(directory)?;
     let files = selected
+        .files
         .into_iter()
         .map(|(name, path)| ScriptFile { name, path })
         .collect();
-    Ok(ListedScripts { files, skipped })
+    Ok(ListedScripts {
+        files,
+        skipped: selected.skipped,
+    })
 }
 
 pub(super) fn read_source(path: &Path) -> io::Result<Option<String>> {

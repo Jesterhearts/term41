@@ -3,18 +3,21 @@ use vte_mode41::KeyboardModes;
 use vte_mode41::KittyKeys;
 use vte_mode41::ModifyOtherKeys;
 use vte_mode41::udk_selector;
-use winit::keyboard::Key;
-use winit::keyboard::KeyCode;
-use winit::keyboard::KeyLocation;
-use winit::keyboard::ModifiersState;
-use winit::keyboard::NamedKey;
-use winit::keyboard::PhysicalKey;
 
+use crate::BaseNamedKeyForm;
+use crate::EncodedKey;
+use crate::Key;
+use crate::KeyLocation;
 use crate::KittyInput;
 use crate::KittyKeyEventType;
+use crate::Modifiers;
+use crate::NamedKey;
+use crate::PhysicalKey;
+use crate::base_named_key_form;
+use crate::csi_prefix;
 use crate::ctrl_byte;
 use crate::direct_named_code;
-use crate::encode_csi_bytes;
+use crate::encode_csi_final;
 use crate::encode_ss3_bytes;
 use crate::format_csi_function_key;
 use crate::format_csi_tilde_key;
@@ -27,7 +30,7 @@ use crate::xterm_modifier_bits;
 pub fn legacy_encode_key(
     input: KittyInput<'_>,
     modes: &KeyboardModes,
-) -> Option<Vec<u8>> {
+) -> Option<EncodedKey> {
     if input.event_type == KittyKeyEventType::Release {
         return None;
     }
@@ -58,12 +61,12 @@ pub fn legacy_encode_key(
     let alt_escape = legacy.alt_escape.unwrap_or(legacy.meta_escape);
     if !modes.vt52 && modes.kitty.is_empty() {
         if legacy.modify_other_keys == ModifyOtherKeys::ExceptLegacy
-            && modifiers.contains(ModifiersState::ALT | ModifiersState::SHIFT)
+            && modifiers.contains(Modifiers::ALT | Modifiers::SHIFT)
             && alt_escape
             && matches!(key, Key::Character(_))
         {
             // Level one preserves an ESC-prefixed shifted character.
-            modifiers.remove(ModifiersState::CONTROL);
+            modifiers.remove(Modifiers::CONTROL);
         }
         if location != KeyLocation::Numpad
             && let Some(bytes) = modify_other_key(
@@ -90,75 +93,72 @@ pub fn legacy_encode_key(
                 )
         )
     {
-        modifiers.remove(ModifiersState::ALT);
+        modifiers.remove(Modifiers::ALT);
     }
     if modifiers.control_key()
         && let Some(byte) = legacy_control_byte(key, physical)
     {
         return Some(if modifiers.alt_key() {
-            vec![0x1b, byte]
+            EncodedKey::from([0x1b, byte])
         } else {
-            vec![byte]
+            EncodedKey::from([byte])
         });
     }
 
     match key {
         Key::Character(c) => {
             if modifiers.alt_key() {
-                let mut bytes = vec![0x1b];
+                let mut bytes = EncodedKey::from([0x1b]);
                 bytes.extend_from_slice(c.as_bytes());
                 Some(bytes)
             } else {
-                let text = if modifiers.intersects(ModifiersState::CONTROL | ModifiersState::SUPER)
+                let text = if modifiers.intersects(Modifiers::CONTROL | Modifiers::SUPER)
                     || location == KeyLocation::Numpad
                 {
-                    c.as_str()
+                    c
                 } else {
                     text.unwrap_or(c)
                 };
-                Some(text.as_bytes().to_vec())
+                Some(text.as_bytes().into())
             }
         }
         Key::Named(named) => {
-            if *named == NamedKey::Space
-                && !modifiers.intersects(
-                    ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER,
-                )
+            if named == NamedKey::Space
+                && !modifiers.intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER)
                 && let Some(composed) = text.filter(|text| {
                     !text.is_empty() && *text != " " && !text.chars().any(char::is_control)
                 })
             {
-                return Some(composed.as_bytes().to_vec());
+                return Some(composed.as_bytes().into());
             }
             let mut bytes = legacy_encode_named(
-                *named,
+                named,
                 modifiers,
                 modes.app_cursor_keys,
                 modes.c1,
                 modes.vt52,
             )?;
-            if *named == NamedKey::Backspace
+            if named == NamedKey::Backspace
                 && legacy.backspace_sends_bs
                 && let Some(last) = bytes.last_mut()
             {
                 *last = if modifiers.control_key() { 127 } else { 8 };
             }
             if modes.newline
-                && *named == NamedKey::Enter
+                && named == NamedKey::Enter
                 && location != KeyLocation::Numpad
-                && physical != PhysicalKey::Code(KeyCode::NumpadEnter)
+                && physical != PhysicalKey::NumpadEnter
             {
                 bytes.push(b'\n');
             }
             Some(bytes)
         }
-        Key::Unidentified(_)
-            if !modifiers.intersects(
-                ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER,
-            ) && location != KeyLocation::Numpad =>
+        Key::Unidentified
+            if !modifiers.intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER)
+                && location != KeyLocation::Numpad =>
         {
             text.filter(|text| !text.is_empty())
-                .map(|text| text.as_bytes().to_vec())
+                .map(|text| text.as_bytes().into())
         }
         _ => None,
     }
@@ -166,7 +166,7 @@ pub fn legacy_encode_key(
 
 /// Return a key's legacy control byte, including the physical Latin fallback.
 pub fn legacy_control_byte(
-    key: &Key,
+    key: Key<'_>,
     physical: PhysicalKey,
 ) -> Option<u8> {
     match key {
@@ -182,12 +182,12 @@ pub fn legacy_control_byte(
 /// Encode xterm's non-function keys. Preserve composed text and ordinary
 /// shifted letters, which already carry their Shift in the text itself.
 pub(crate) fn modify_other_key(
-    key: &Key,
-    mods: ModifiersState,
+    key: Key<'_>,
+    mods: Modifiers,
     level: ModifyOtherKeys,
     has_control_byte: bool,
     c1: C1Mode,
-) -> Option<Vec<u8>> {
+) -> Option<EncodedKey> {
     let parameter = legacy_modifier_param(mods);
     if parameter == 0 || level == ModifyOtherKeys::Off {
         return None;
@@ -196,7 +196,7 @@ pub(crate) fn modify_other_key(
         Key::Character(text) if parameter != 2 && text.chars().count() == 1 => {
             text.chars().next()? as u32
         }
-        Key::Named(key) => direct_named_code(*key)?,
+        Key::Named(key) => direct_named_code(key)?,
         _ => return None,
     };
     if level == ModifyOtherKeys::ExceptLegacy {
@@ -211,7 +211,13 @@ pub(crate) fn modify_other_key(
             return None;
         }
     }
-    Some(encode_csi_bytes(format_args!("27;{parameter};{code}~"), c1))
+    let mut out = csi_prefix(c1);
+    out.extend_from_slice(b"27;");
+    out.push_u32(u32::from(parameter));
+    out.push(b';');
+    out.push_u32(code);
+    out.push(b'~');
+    Some(out)
 }
 
 /// Encode a named key for legacy (non-Kitty) mode, using xterm-style
@@ -221,11 +227,11 @@ pub(crate) fn modify_other_key(
 /// mod = 1 + Shift(1) + Alt(2) + Ctrl(4).
 pub fn legacy_encode_named(
     key: NamedKey,
-    mods: ModifiersState,
+    mods: Modifiers,
     app_cursor_keys: bool,
     c1_mode: C1Mode,
     vt52_mode: bool,
-) -> Option<Vec<u8>> {
+) -> Option<EncodedKey> {
     let shifted_function_key = match (key, vt52_mode) {
         (NamedKey::F13, false) => Some(NamedKey::F1),
         (NamedKey::F14, false) => Some(NamedKey::F2),
@@ -238,54 +244,42 @@ pub fn legacy_encode_named(
         _ => None,
     };
     let (key, mods) =
-        shifted_function_key.map_or((key, mods), |key| (key, mods | ModifiersState::SHIFT));
+        shifted_function_key.map_or((key, mods), |key| (key, mods | Modifiers::SHIFT));
     let mod_bits = xterm_modifier_bits(mods);
 
     if let Some(mut bytes) = legacy_direct_key(key, mods, c1_mode) {
         if mods.alt_key() {
-            bytes.insert(0, 0x1b);
+            let mut escaped = EncodedKey::from([0x1b]);
+            escaped.extend_from_slice(&bytes);
+            bytes = escaped;
         }
         return Some(bytes);
     }
 
-    // Unmodified F1-F4 always use SS3 in ANSI mode. Cursor keys use SS3 only in
-    // DECCKM.
-    let letter = match key {
-        NamedKey::ArrowUp => Some(('A', app_cursor_keys)),
-        NamedKey::ArrowDown => Some(('B', app_cursor_keys)),
-        NamedKey::ArrowRight => Some(('C', app_cursor_keys)),
-        NamedKey::ArrowLeft => Some(('D', app_cursor_keys)),
-        NamedKey::Home => Some(('H', app_cursor_keys)),
-        NamedKey::End => Some(('F', app_cursor_keys)),
-        NamedKey::F1 => Some(('P', true)),
-        NamedKey::F2 => Some(('Q', true)),
-        NamedKey::F3 => Some(('R', true)),
-        NamedKey::F4 => Some(('S', true)),
-        _ => None,
-    };
-    if let Some((ch, use_ss3)) = letter {
-        return if vt52_mode {
-            Some(vec![0x1b, ch as u8])
-        } else if mod_bits != 0 {
-            Some(format_csi_function_key(1, mod_bits, None, ch, c1_mode))
-        } else if use_ss3 {
-            Some(encode_ss3_bytes(ch, c1_mode))
+    let form = base_named_key_form(key).or_else(|| {
+        let code = if key == NamedKey::ContextMenu {
+            29
         } else {
-            Some(encode_csi_bytes(format_args!("{ch}"), c1_mode))
+            function_key_tilde_code(key)?
         };
-    }
-
-    // Tilde-style keys: CSI code [;mod] ~
-    let tilde_code = match key {
-        NamedKey::Insert => Some(2),
-        NamedKey::Delete => Some(3),
-        NamedKey::PageUp => Some(5),
-        NamedKey::PageDown => Some(6),
-        NamedKey::ContextMenu => Some(29),
-        NamedKey::F5 => Some(15),
-        _ => function_key_tilde_code(key),
+        Some(BaseNamedKeyForm::Tilde(u32::from(code)))
+    })?;
+    let bytes = match form {
+        BaseNamedKeyForm::Tilde(code) => format_csi_tilde_key(code, mod_bits, None, c1_mode),
+        BaseNamedKeyForm::Cursor(final_byte) | BaseNamedKeyForm::Function(final_byte) => {
+            // F1-F4 use SS3 in ANSI mode. Cursor keys use SS3 only in DECCKM.
+            if vt52_mode {
+                [0x1b, final_byte].into()
+            } else if mod_bits != 0 {
+                format_csi_function_key(1, mod_bits, None, final_byte, c1_mode)
+            } else if app_cursor_keys || matches!(form, BaseNamedKeyForm::Function(_)) {
+                encode_ss3_bytes(final_byte, c1_mode)
+            } else {
+                encode_csi_final(final_byte, c1_mode)
+            }
+        }
     };
-    tilde_code.map(|code| format_csi_tilde_key(u32::from(code), mod_bits, None, c1_mode))
+    Some(bytes)
 }
 
 /// Return the F6-F20 tilde codes, which also serve as DEC UDK selectors.
@@ -313,21 +307,21 @@ pub fn function_key_tilde_code(key: NamedKey) -> Option<u16> {
 
 fn legacy_direct_key(
     key: NamedKey,
-    mods: ModifiersState,
+    mods: Modifiers,
     c1_mode: C1Mode,
-) -> Option<Vec<u8>> {
+) -> Option<EncodedKey> {
     match key {
-        NamedKey::Backspace if mods.control_key() => Some(vec![8]),
-        NamedKey::Tab if mods.shift_key() => Some(encode_csi_bytes(format_args!("Z"), c1_mode)),
-        NamedKey::Space if mods.control_key() => Some(vec![0]),
-        _ => Some(vec![direct_named_code(key)? as u8]),
+        NamedKey::Backspace if mods.control_key() => Some(EncodedKey::from([8])),
+        NamedKey::Tab if mods.shift_key() => Some(encode_csi_final(b'Z', c1_mode)),
+        NamedKey::Space if mods.control_key() => Some(EncodedKey::from([0])),
+        _ => Some(EncodedKey::from([direct_named_code(key)? as u8])),
     }
 }
 
 /// Compute the xterm modifier parameter: 1 + (shift | alt | ctrl).
 /// Returns 0 when no modifiers are held, meaning the plain (unmodified)
 /// sequence should be used.
-pub(super) fn legacy_modifier_param(mods: ModifiersState) -> u8 {
+pub(super) fn legacy_modifier_param(mods: Modifiers) -> u8 {
     let bits = xterm_modifier_bits(mods);
     if bits == 0 { 0 } else { bits + 1 }
 }
@@ -340,19 +334,20 @@ mod tests {
     fn modified_named_keys_keep_legacy_exceptions_at_level_one() {
         use ModifyOtherKeys::All;
         use ModifyOtherKeys::ExceptLegacy;
-        use winit::keyboard::Key;
+
+        use crate::Key;
         let encode = |key, mods, level| {
             modify_other_key(
-                &Key::Named(key),
+                Key::Named(key),
                 mods,
                 level,
                 key == NamedKey::Space,
                 C1Mode::EightBit,
             )
         };
-        let alt = ModifiersState::ALT;
-        let shift = ModifiersState::SHIFT;
-        let ctrl = ModifiersState::CONTROL;
+        let alt = Modifiers::ALT;
+        let shift = Modifiers::SHIFT;
+        let ctrl = Modifiers::CONTROL;
         for level in [ExceptLegacy, All] {
             assert_eq!(encode(NamedKey::Tab, alt, level).unwrap(), b"\x9b27;3;9~");
             assert_eq!(
@@ -385,8 +380,7 @@ mod tests {
             (NamedKey::F3, b"\x1bR"),
             (NamedKey::F4, b"\x1bS"),
         ] {
-            let bytes =
-                legacy_encode_named(key, ModifiersState::SHIFT, true, C1Mode::EightBit, true);
+            let bytes = legacy_encode_named(key, Modifiers::SHIFT, true, C1Mode::EightBit, true);
             assert_eq!(bytes.as_deref(), Some(expected.as_slice()));
         }
     }
@@ -395,7 +389,7 @@ mod tests {
     fn legacy_app_cursor_keys_use_8bit_ss3_when_requested() {
         let bytes = legacy_encode_named(
             NamedKey::ArrowUp,
-            ModifiersState::empty(),
+            Modifiers::empty(),
             true,
             C1Mode::EightBit,
             false,
@@ -414,7 +408,7 @@ mod tests {
                 assert_eq!(
                     legacy_encode_named(
                         key,
-                        ModifiersState::CONTROL,
+                        Modifiers::CONTROL,
                         app_cursor_keys,
                         C1Mode::EightBit,
                         false,
@@ -456,14 +450,8 @@ mod tests {
                 .strip_suffix(b"\x1b\\")
                 .unwrap();
             let encode = |app_cursor| {
-                legacy_encode_named(
-                    key,
-                    ModifiersState::empty(),
-                    app_cursor,
-                    C1Mode::SevenBit,
-                    false,
-                )
-                .unwrap()
+                legacy_encode_named(key, Modifiers::empty(), app_cursor, C1Mode::SevenBit, false)
+                    .unwrap()
             };
             assert!(value.eq_ignore_ascii_case(hex(&encode(app_cursor)).as_bytes()));
             assert_eq!(encode(false), normal);
@@ -529,14 +517,8 @@ mod tests {
                     (C1Mode::EightBit, eight_bit_sequence.as_slice()),
                 ] {
                     assert_eq!(
-                        legacy_encode_named(
-                            key,
-                            ModifiersState::empty(),
-                            app_cursor,
-                            c1_mode,
-                            false
-                        )
-                        .as_deref(),
+                        legacy_encode_named(key, Modifiers::empty(), app_cursor, c1_mode, false)
+                            .as_deref(),
                         Some(expected),
                         "{key:?}"
                     );
@@ -547,7 +529,7 @@ mod tests {
 
     #[test]
     fn legacy_f13_through_f20_merge_implicit_shift_with_held_modifiers() {
-        use ModifiersState as M;
+        use Modifiers as M;
 
         for (mods, f15, f20) in [
             (M::SHIFT, b"\x1b[1;2R", b"\x1b[19;2~"),
@@ -572,7 +554,7 @@ mod tests {
 
     #[test]
     fn legacy_f3_matches_xterm_terminfo_modifier_sequences() {
-        use ModifiersState as M;
+        use Modifiers as M;
 
         for (modifiers, sequence) in [
             (M::empty(), b"\x1bOR".as_slice()),
@@ -604,10 +586,10 @@ mod tests {
 
     #[test]
     fn legacy_modified_direct_keys_follow_kitty_compatibility_table() {
-        let alt_shift = ModifiersState::ALT | ModifiersState::SHIFT;
+        let alt_shift = Modifiers::ALT | Modifiers::SHIFT;
         for (key, mods, expected) in [
             (NamedKey::Enter, alt_shift, b"\x1b\r".as_slice()),
-            (NamedKey::Backspace, ModifiersState::CONTROL, b"\x08"),
+            (NamedKey::Backspace, Modifiers::CONTROL, b"\x08"),
             (NamedKey::Tab, alt_shift, b"\x1b\x1b[Z"),
         ] {
             let bytes = legacy_encode_named(key, mods, false, C1Mode::SevenBit, false);

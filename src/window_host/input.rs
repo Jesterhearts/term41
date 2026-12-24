@@ -8,8 +8,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use config41::keybindings::Action;
-use input_encoding41::KittyInput;
-use input_encoding41::KittyKeyEventType;
 use input_encoding41::kitty_encode_ime_commit;
 use input_encoding41::latin_shortcut_letter;
 use terminal41::HostInput;
@@ -53,6 +51,7 @@ use super::enqueue_persistent_command_history;
 #[cfg(test)]
 use super::history_deletion_is_open;
 use super::input_overlay;
+use super::keyboard::DesktopKeyEvent;
 use super::keyboard::forward_key_press;
 use super::keyboard::forward_recorded_repeat;
 use super::keyboard::handle_key_release;
@@ -373,8 +372,8 @@ pub(super) fn is_dedicated_new_tab_shortcut(
     if search_query_key(key, modifiers).is_some() {
         return false;
     }
-    let latin_key =
-        latin_shortcut_letter(key, physical).map(|ch| Key::Character(ch.to_string().into()));
+    let latin_key = latin_shortcut_letter(key.into(), physical.into())
+        .map(|ch| Key::Character(ch.to_string().into()));
     lookup_binding(
         host,
         key,
@@ -455,8 +454,8 @@ fn handle_key_press_with_preedit(
         text_with_all_modifiers.as_deref(),
         kitty_modifiers,
     );
-    let latin_key =
-        latin_shortcut_letter(&key, physical).map(|ch| Key::Character(ch.to_string().into()));
+    let latin_key = latin_shortcut_letter((&key).into(), physical.into())
+        .map(|ch| Key::Character(ch.to_string().into()));
     let control_key = latin_key.as_ref().unwrap_or(&key);
     let interrupt_key =
         plain_control_character_key(control_key, modifiers, "c").then_some(control_key);
@@ -545,15 +544,13 @@ fn handle_key_press_with_preedit(
     forward_key_press(
         host,
         active_tab_id,
-        KittyInput {
+        DesktopKeyEvent {
             key: &key,
             key_without_modifiers: &key_without_modifiers,
             text: text_with_all_modifiers.as_deref(),
             location,
             physical,
             modifiers: kitty_modifiers,
-            lock_keys: host.keyboard.lock_keys,
-            event_type: KittyKeyEventType::Press,
         },
         native_text,
         interrupt_key.is_some(),
@@ -1103,13 +1100,10 @@ pub(super) fn handle_ime_commit_for_target(
             terminal.modes.c1_mode,
         )
     };
-    let bytes = if reports_ime_text {
-        kitty_encode_ime_commit(text, c1_mode)
-    } else {
-        text.as_bytes().to_vec()
-    };
-    let written = super::shell_editing::write_forwarded_shell_input(target, &bytes, |writer| {
-        writer.write(&bytes)
+    let encoded = reports_ime_text.then(|| kitty_encode_ime_commit(text, c1_mode));
+    let bytes = encoded.as_deref().unwrap_or(text.as_bytes());
+    let written = super::shell_editing::write_forwarded_shell_input(target, bytes, |writer| {
+        writer.write(bytes)
     });
     if let Err(error) = written {
         show_pty_write_error(host, error, PtyWriteKind::Input);
@@ -1117,7 +1111,7 @@ pub(super) fn handle_ime_commit_for_target(
     }
     {
         let mut terminal = target.terminal.lock();
-        terminal.echo_keyboard_input(&bytes);
+        terminal.echo_keyboard_input(bytes);
         reset_viewport_and_invalidate(&mut terminal);
     }
     target.terminal_thread.notify();
@@ -1143,7 +1137,7 @@ mod tests {
     #[cfg(unix)]
     use super::super::TabMessage;
     use super::super::WindowMessage;
-    use super::super::history_deletion::finish_pending_history_filters;
+    use super::super::history_actions::finish_pending_history_filters;
     #[cfg(unix)]
     use super::super::paste::request_editor_paste;
     use super::super::send;

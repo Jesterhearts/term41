@@ -8,6 +8,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU8;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::Ordering;
 #[cfg(test)]
 use std::sync::mpsc;
 use std::time::Duration;
@@ -170,28 +174,63 @@ pub(crate) enum WindowEventSender {
 // until winit runs again. Bound that wait only during output bursts.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
-pub(crate) struct X11Output(parking_lot::Mutex<Option<Instant>>);
+pub(crate) struct X11Output(AtomicU8);
 
 #[cfg(target_os = "linux")]
 impl X11Output {
-    fn started(
-        &self,
-        now: Instant,
-    ) -> bool {
-        self.0.lock().replace(now).is_none()
+    const ARMED: u8 = 1;
+    const DIRTY: u8 = 2;
+    const IDLE: u8 = 0;
+
+    fn note_output(&self) -> bool {
+        let mut state = self.0.load(Ordering::Relaxed);
+        while state != Self::DIRTY {
+            match self
+                .0
+                .compare_exchange(state, Self::DIRTY, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return state == Self::IDLE,
+                Err(current) => state = current,
+            }
+        }
+        false
     }
 
     fn next_check(
         &self,
+        deadline: &mut Option<Instant>,
         now: Instant,
     ) -> Option<Instant> {
-        let mut last = self.0.lock();
-        let end = (*last)? + Duration::from_millis(16);
-        if now >= end {
-            *last = None;
-            return None;
+        loop {
+            match self.0.load(Ordering::Relaxed) {
+                Self::IDLE => return None,
+                Self::DIRTY => {
+                    self.0.store(Self::ARMED, Ordering::Relaxed);
+                    *deadline = Some(now + Duration::from_millis(16));
+                }
+                _ => {}
+            }
+            if let Some(end) = *deadline
+                && now < end
+            {
+                return Some(end.min(now + Duration::from_millis(3)));
+            }
+            // A chunk can arrive just as the deadline expires. Check again
+            // if the reader marked it dirty while we tried to go idle.
+            if self
+                .0
+                .compare_exchange(
+                    Self::ARMED,
+                    Self::IDLE,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                *deadline = None;
+                return None;
+            }
         }
-        Some(end.min(now + Duration::from_millis(3)))
     }
 }
 
@@ -199,14 +238,17 @@ impl X11Output {
 #[test]
 fn x11_output_wakes_once_per_burst_and_stops_when_idle() {
     let output = X11Output::default();
+    let mut deadline = None;
     let now = Instant::now();
-    assert_eq!(output.next_check(now), None);
-    assert!(output.started(now));
-    assert_eq!(output.next_check(now), Some(now + Duration::from_millis(3)));
-    assert!(!output.started(now + Duration::from_millis(12)));
-    assert!(output.next_check(now + Duration::from_millis(17)).is_some());
-    assert_eq!(output.next_check(now + Duration::from_millis(28)), None);
-    assert!(output.started(now + Duration::from_millis(30)));
+    let at = |ms| now + Duration::from_millis(ms);
+    assert_eq!(output.next_check(&mut deadline, now), None);
+    assert!(output.note_output());
+    assert!(!output.note_output());
+    assert_eq!(output.next_check(&mut deadline, now), Some(at(3)));
+    assert!(!output.note_output());
+    assert_eq!(output.next_check(&mut deadline, at(17)), Some(at(20)));
+    assert_eq!(output.next_check(&mut deadline, at(33)), None);
+    assert!(output.note_output());
 }
 
 impl WindowProxy {
@@ -285,7 +327,7 @@ impl WindowEventSender {
             output: Some(output),
             ..
         } = self
-            && output.started(Instant::now())
+            && output.note_output()
         {
             self.send(AppEvent::X11OutputStarted);
         }
@@ -424,6 +466,7 @@ struct WaylandState {
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct X11State {
+    output_deadline: Option<Instant>,
     lock_keys: lock_keys::X11LockKeys,
     drop_connection: Option<tab_drop::X11DropConnection>,
     drop_retry_at: Option<Instant>,
@@ -608,6 +651,9 @@ impl AppHost {
     }
 
     fn show_pending_toast(&mut self) -> Option<Instant> {
+        if self.recording_warnings.is_empty() && !crate::logging::has_pending_log_toast() {
+            return None;
+        }
         show_pending_toast(
             self.window_table
                 .windows
@@ -1070,7 +1116,10 @@ impl ApplicationHandler<AppEvent> for AppHost {
             WindowEventSender::Native {
                 output: Some(output),
                 ..
-            } => deadline.into_iter().chain(output.next_check(now)).min(),
+            } => deadline
+                .into_iter()
+                .chain(output.next_check(&mut self.x11.output_deadline, now))
+                .min(),
             _ => deadline,
         };
         event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));

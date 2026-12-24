@@ -1,10 +1,20 @@
 //! Encode keyboard events and IME commits for terminal applications.
 
+mod encoded;
 mod keypad;
+mod keys;
 mod kitty;
 mod legacy;
 mod shortcuts;
+#[cfg(feature = "winit")]
+mod winit;
 
+pub use encoded::EncodedKey;
+pub use keys::Key;
+pub use keys::KeyLocation;
+pub use keys::Modifiers;
+pub use keys::NamedKey;
+pub use keys::PhysicalKey;
 pub use kitty::KittyInput;
 pub use kitty::KittyKeyEventType;
 pub use kitty::KittyKeyIdentity;
@@ -21,15 +31,13 @@ pub use shortcuts::ctrl_byte;
 pub use shortcuts::latin_shortcut_letter;
 use vte_mode41::C1Mode;
 use vte_mode41::KeyboardModes;
-use winit::keyboard::ModifiersState;
-use winit::keyboard::NamedKey;
 
 /// Encode an isolated event using the active keyboard protocol.
 /// Use [`encode_tracked_key_event`] for a stream of key presses and releases.
 pub fn encode_key_event(
     input: KittyInput<'_>,
     modes: &KeyboardModes,
-) -> Option<Vec<u8>> {
+) -> Option<EncodedKey> {
     if !modes.vt52
         && let Some(bytes) = kitty_encode_input(input, modes.kitty, modes.c1)
     {
@@ -45,7 +53,7 @@ pub fn encode_tracked_key_event(
     input: KittyInput<'_>,
     modes: &KeyboardModes,
     press: &mut Option<KittyKeyIdentity>,
-) -> Option<Vec<u8>> {
+) -> Option<EncodedKey> {
     let encoded = match input.event_type {
         KittyKeyEventType::Press => {
             *press = None;
@@ -63,33 +71,32 @@ pub fn encode_tracked_key_event(
     legacy_encode_key(input, modes)
 }
 
-fn encode_csi_bytes(
-    args: std::fmt::Arguments<'_>,
-    c1_mode: C1Mode,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16);
+fn csi_prefix(c1_mode: C1Mode) -> EncodedKey {
     if c1_mode == C1Mode::EightBit {
-        out.push(0x9B);
+        [0x9b].into()
     } else {
-        out.extend_from_slice(b"\x1b[");
+        (*b"\x1b[").into()
     }
-    use std::io::Write as _;
-    out.write_fmt(args).expect("write to Vec is infallible");
-    out
+}
+
+fn encode_csi_final(
+    final_byte: u8,
+    c1_mode: C1Mode,
+) -> EncodedKey {
+    let mut result = csi_prefix(c1_mode);
+    result.push(final_byte);
+    result
 }
 
 fn encode_ss3_bytes(
-    final_byte: char,
+    final_byte: u8,
     c1_mode: C1Mode,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(3);
+) -> EncodedKey {
     if c1_mode == C1Mode::EightBit {
-        out.push(0x8F);
+        [0x8f, final_byte].into()
     } else {
-        out.extend_from_slice(b"\x1bO");
+        [0x1b, b'O', final_byte].into()
     }
-    out.push(final_byte as u8);
-    out
 }
 
 fn direct_named_code(key: NamedKey) -> Option<u32> {
@@ -103,27 +110,66 @@ fn direct_named_code(key: NamedKey) -> Option<u32> {
     })
 }
 
-fn xterm_modifier_bits(modifiers: ModifiersState) -> u8 {
-    u8::from(modifiers.shift_key())
-        | (u8::from(modifiers.alt_key()) << 1)
-        | (u8::from(modifiers.control_key()) << 2)
+fn xterm_modifier_bits(modifiers: Modifiers) -> u8 {
+    (modifiers & (Modifiers::SHIFT | Modifiers::ALT | Modifiers::CONTROL)).bits()
+}
+
+#[derive(Clone, Copy)]
+enum BaseNamedKeyForm {
+    Cursor(u8),
+    Function(u8),
+    Tilde(u32),
+}
+
+fn base_named_key_form(key: NamedKey) -> Option<BaseNamedKeyForm> {
+    use BaseNamedKeyForm::Cursor;
+    use BaseNamedKeyForm::Function;
+    use BaseNamedKeyForm::Tilde;
+
+    Some(match key {
+        NamedKey::ArrowUp => Cursor(b'A'),
+        NamedKey::ArrowDown => Cursor(b'B'),
+        NamedKey::ArrowRight => Cursor(b'C'),
+        NamedKey::ArrowLeft => Cursor(b'D'),
+        NamedKey::Home => Cursor(b'H'),
+        NamedKey::End => Cursor(b'F'),
+        NamedKey::Insert => Tilde(2),
+        NamedKey::Delete => Tilde(3),
+        NamedKey::PageUp => Tilde(5),
+        NamedKey::PageDown => Tilde(6),
+        NamedKey::F1 => Function(b'P'),
+        NamedKey::F2 => Function(b'Q'),
+        NamedKey::F3 => Function(b'R'),
+        NamedKey::F4 => Function(b'S'),
+        NamedKey::F5 => Tilde(15),
+        NamedKey::F6
+        | NamedKey::F7
+        | NamedKey::F8
+        | NamedKey::F9
+        | NamedKey::F10
+        | NamedKey::F11
+        | NamedKey::F12 => Tilde(u32::from(function_key_tilde_code(key)?)),
+        _ => return None,
+    })
 }
 
 fn format_csi_function_key(
     first_param: u32,
     mod_bits: u8,
     event_type: Option<KittyKeyEventType>,
-    action: char,
+    action: u8,
     c1_mode: C1Mode,
-) -> Vec<u8> {
-    let mod_param = u16::from(mod_bits) + 1;
-    match event_type {
-        Some(event_type) => encode_csi_bytes(
-            format_args!("{first_param};{mod_param}:{}{action}", event_type as u8),
-            c1_mode,
-        ),
-        None => encode_csi_bytes(format_args!("{first_param};{mod_param}{action}"), c1_mode),
+) -> EncodedKey {
+    let mut out = csi_prefix(c1_mode);
+    out.push_u32(first_param);
+    out.push(b';');
+    out.push_u32(u32::from(mod_bits) + 1);
+    if let Some(event_type) = event_type {
+        out.push(b':');
+        out.push_u32(event_type as u32);
     }
+    out.push(action);
+    out
 }
 
 fn format_csi_tilde_key(
@@ -131,36 +177,38 @@ fn format_csi_tilde_key(
     mod_bits: u8,
     event_type: Option<KittyKeyEventType>,
     c1_mode: C1Mode,
-) -> Vec<u8> {
+) -> EncodedKey {
     if mod_bits == 0 && event_type.is_none() {
-        return encode_csi_bytes(format_args!("{code}~"), c1_mode);
+        let mut out = csi_prefix(c1_mode);
+        out.push_u32(code);
+        out.push(b'~');
+        return out;
     }
-    format_csi_function_key(code, mod_bits, event_type, '~', c1_mode)
+    format_csi_function_key(code, mod_bits, event_type, b'~', c1_mode)
 }
 
 #[cfg(test)]
 mod tests {
     use terminal41::test_support::TestTerm;
     use vte_mode41::KittyKeys;
-    use winit::keyboard::Key;
-    use winit::keyboard::KeyCode;
-    use winit::keyboard::KeyLocation;
-    use winit::keyboard::ModifiersState;
-    use winit::keyboard::PhysicalKey;
 
     use super::*;
+    use crate::Key;
+    use crate::KeyLocation;
+    use crate::Modifiers;
+    use crate::PhysicalKey;
 
     #[test]
     fn ctrl_i_follows_the_active_keyboard_protocol() {
         let mut terminal = TestTerm::new_80x24();
-        let key = Key::Character("i".into());
+        let key = Key::Character("i");
         let press = KittyInput {
-            key: &key,
-            key_without_modifiers: &key,
+            key,
+            key_without_modifiers: key,
             text: key.to_text(),
-            physical: PhysicalKey::Code(KeyCode::KeyI),
+            physical: PhysicalKey::KeyI,
             location: KeyLocation::Standard,
-            modifiers: ModifiersState::CONTROL,
+            modifiers: Modifiers::CONTROL,
             lock_keys: KittyKeys::empty(),
             event_type: KittyKeyEventType::Press,
         };
@@ -196,20 +244,20 @@ mod tests {
         let mut terminal = TestTerm::new_80x24();
         terminal.process(b"\x1b[>3u");
         let modes = terminal.inner.keyboard_modes();
-        let key = Key::Character("a".into());
+        let key = Key::Character("a");
         let input = KittyInput {
-            key: &key,
-            key_without_modifiers: &key,
+            key,
+            key_without_modifiers: key,
             text: Some("a"),
-            physical: PhysicalKey::Code(KeyCode::KeyA),
+            physical: PhysicalKey::KeyA,
             location: KeyLocation::Standard,
-            modifiers: ModifiersState::CONTROL,
+            modifiers: Modifiers::CONTROL,
             lock_keys: KittyKeys::empty(),
             event_type: KittyKeyEventType::Press,
         };
         for (modifiers, expected) in [
-            (ModifiersState::empty(), b"\x1b[97;1:3u"),
-            (ModifiersState::CONTROL, b"\x1b[97;5:3u"),
+            (Modifiers::empty(), b"\x1b[97;1:3u"),
+            (Modifiers::CONTROL, b"\x1b[97;5:3u"),
         ] {
             let mut press = None;
             assert_eq!(
@@ -230,7 +278,7 @@ mod tests {
 
         let mut press = None;
         let plain = KittyInput {
-            modifiers: ModifiersState::empty(),
+            modifiers: Modifiers::empty(),
             ..input
         };
         assert_eq!(

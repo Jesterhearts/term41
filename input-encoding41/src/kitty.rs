@@ -2,18 +2,20 @@ use vte_mode41::C1Mode;
 use vte_mode41::KeyboardModes;
 use vte_mode41::KittyFlags;
 use vte_mode41::KittyKeys;
-use winit::keyboard::Key;
-use winit::keyboard::KeyCode;
-use winit::keyboard::KeyLocation;
-use winit::keyboard::ModifiersState;
-use winit::keyboard::NamedKey;
-use winit::keyboard::PhysicalKey;
 
+use crate::BaseNamedKeyForm;
+use crate::EncodedKey;
+use crate::Key;
+use crate::KeyLocation;
+use crate::Modifiers;
+use crate::NamedKey;
+use crate::PhysicalKey;
+use crate::base_named_key_form;
+use crate::csi_prefix;
 use crate::direct_named_code;
-use crate::encode_csi_bytes;
+use crate::encode_csi_final;
 use crate::format_csi_function_key;
 use crate::format_csi_tilde_key;
-use crate::function_key_tilde_code;
 use crate::keypad::KittyKeypadForm;
 use crate::keypad::KittyKeypadKey;
 use crate::keypad::kitty_named_numpad_form;
@@ -24,7 +26,7 @@ use crate::xterm_modifier_bits;
 const LOCK_MODIFIERS: u8 = KittyKeys::CAPS_LOCK.bits() | KittyKeys::NUM_LOCK.bits();
 
 fn kitty_modifier_bits(
-    mods: ModifiersState,
+    mods: Modifiers,
     lock_keys: KittyKeys,
 ) -> u8 {
     xterm_modifier_bits(mods)
@@ -43,12 +45,12 @@ pub enum KittyKeyEventType {
 /// A keyboard event with both the logical key and the physical key position.
 #[derive(Clone, Copy)]
 pub struct KittyInput<'a> {
-    pub key: &'a Key,
-    pub key_without_modifiers: &'a Key,
+    pub key: Key<'a>,
+    pub key_without_modifiers: Key<'a>,
     pub text: Option<&'a str>,
     pub location: KeyLocation,
     pub physical: PhysicalKey,
-    pub modifiers: ModifiersState,
+    pub modifiers: Modifiers,
     pub lock_keys: KittyKeys,
     pub event_type: KittyKeyEventType,
 }
@@ -58,12 +60,12 @@ impl<'a> KittyInput<'a> {
     /// modifier.
     pub fn with_native_option(
         mut self,
-        key: &'a Key,
+        text: &'a str,
     ) -> Self {
-        self.modifiers.remove(ModifiersState::ALT);
-        self.key = key;
-        self.key_without_modifiers = key;
-        self.text = key.to_text();
+        self.modifiers.remove(Modifiers::ALT);
+        self.key = Key::Character(text);
+        self.key_without_modifiers = self.key;
+        self.text = Some(text);
         self
     }
 }
@@ -73,7 +75,7 @@ pub(crate) fn kitty_encode_input(
     input: KittyInput<'_>,
     flags: KittyFlags,
     c1_mode: C1Mode,
-) -> Option<Vec<u8>> {
+) -> Option<EncodedKey> {
     kitty_encode_event(input, flags, c1_mode).map(|(bytes, _)| bytes)
 }
 
@@ -82,7 +84,7 @@ pub(crate) fn kitty_encode_input(
 pub fn kitty_encode_press(
     input: KittyInput<'_>,
     modes: &KeyboardModes,
-) -> Option<(Vec<u8>, Option<KittyKeyIdentity>)> {
+) -> Option<(EncodedKey, Option<KittyKeyIdentity>)> {
     if modes.vt52 {
         return None;
     }
@@ -102,7 +104,7 @@ pub fn kitty_encode_repeat(
     mut input: KittyInput<'_>,
     press: Option<KittyKeyIdentity>,
     modes: &KeyboardModes,
-) -> Option<(Vec<u8>, Option<KittyKeyIdentity>)> {
+) -> Option<(EncodedKey, Option<KittyKeyIdentity>)> {
     if modes.vt52 {
         return None;
     }
@@ -118,10 +120,10 @@ pub fn kitty_encode_repeat(
 /// Release a previously reported key if the current mode still reports events.
 pub fn kitty_encode_release(
     press: KittyKeyIdentity,
-    modifiers: ModifiersState,
+    modifiers: Modifiers,
     lock_keys: KittyKeys,
     modes: &KeyboardModes,
-) -> Option<Vec<u8>> {
+) -> Option<EncodedKey> {
     if modes.vt52 || !modes.kitty.contains(KittyFlags::REPORT_EVENT_TYPES) {
         return None;
     }
@@ -149,7 +151,7 @@ fn kitty_encode_event(
     input: KittyInput<'_>,
     flags: KittyFlags,
     c1_mode: C1Mode,
-) -> Option<(Vec<u8>, KittyKeyIdentity)> {
+) -> Option<(EncodedKey, KittyKeyIdentity)> {
     if flags.is_empty()
         || (input.event_type == KittyKeyEventType::Release
             && !flags.contains(KittyFlags::REPORT_EVENT_TYPES))
@@ -166,8 +168,8 @@ fn kitty_encode_event(
             shifted: shifted_key_code(input.key, input.modifiers),
             base: base_layout_code(input.physical),
         },
-        Key::Named(named) => ProtocolKey::Named(*named, input.location),
-        Key::Unidentified(_) if input.physical == PhysicalKey::Code(KeyCode::Numpad5) => {
+        Key::Named(named) => ProtocolKey::Named(named, input.location),
+        Key::Unidentified if input.physical == PhysicalKey::Numpad5 => {
             ProtocolKey::UnidentifiedFive
         }
         _ => return None,
@@ -185,7 +187,7 @@ fn encode_protocol_event(
     input: ProtocolEvent<'_>,
     flags: KittyFlags,
     c1_mode: C1Mode,
-) -> Option<(Vec<u8>, KittyKeyIdentity)> {
+) -> Option<(EncodedKey, KittyKeyIdentity)> {
     let mod_bits = input.mod_bits;
     let all_as_escape = flags.contains(KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES);
     let disambiguate = all_as_escape || flags.contains(KittyFlags::DISAMBIGUATE_ESCAPE_CODES);
@@ -241,7 +243,7 @@ fn encode_protocol_event(
             flags,
         )?,
         ProtocolKey::UnidentifiedFive if disambiguate => {
-            KittyKeyIdentity::new(KittyKeyForm::Letter('E'), false)
+            KittyKeyIdentity::new(KittyKeyForm::Letter(b'E'), false)
         }
         _ => return None,
     };
@@ -273,7 +275,7 @@ pub struct KittyKeyIdentity {
 enum KittyKeyForm {
     Character(KittyKeyCodes),
     CsiU(u32),
-    Letter(char),
+    Letter(u8),
     Tilde(u32),
 }
 
@@ -292,12 +294,12 @@ impl KittyKeyIdentity {
         text: Option<&str>,
         flags: KittyFlags,
         c1_mode: C1Mode,
-    ) -> Vec<u8> {
+    ) -> EncodedKey {
         let mut codes = match self.form {
             KittyKeyForm::Character(codes) => codes,
             KittyKeyForm::CsiU(code) => KittyKeyCodes::new(code),
             KittyKeyForm::Letter(action) if mod_bits == 0 && event.is_none() => {
-                return encode_csi_bytes(format_args!("{action}"), c1_mode);
+                return encode_csi_final(action, c1_mode);
             }
             KittyKeyForm::Letter(action) => {
                 return format_csi_function_key(1, mod_bits, event, action, c1_mode);
@@ -325,7 +327,7 @@ impl KittyKeyIdentity {
         input: KittyInput<'_>,
         flags: KittyFlags,
         c1_mode: C1Mode,
-    ) -> Vec<u8> {
+    ) -> EncodedKey {
         if let KittyKeyForm::Character(codes) = &mut self.form {
             codes.shifted = shifted_key_code(input.key, input.modifiers);
         }
@@ -345,11 +347,11 @@ impl KittyKeyIdentity {
     /// text.
     pub(crate) fn release(
         self,
-        modifiers: ModifiersState,
+        modifiers: Modifiers,
         lock_keys: KittyKeys,
         flags: KittyFlags,
         c1_mode: C1Mode,
-    ) -> Vec<u8> {
+    ) -> EncodedKey {
         self.encode(
             kitty_modifier_bits(modifiers, lock_keys),
             Some(KittyKeyEventType::Release),
@@ -385,27 +387,25 @@ fn format_csi_u(
     event_type: Option<KittyKeyEventType>,
     text: Option<&str>,
     c1_mode: C1Mode,
-) -> Vec<u8> {
-    use std::io::Write as _;
-
-    let mut out = encode_csi_bytes(format_args!("{}", codes.primary), c1_mode);
+) -> EncodedKey {
+    let mut out = csi_prefix(c1_mode);
+    out.push_u32(codes.primary);
     if codes.shifted.is_some() || codes.base.is_some() {
         out.push(b':');
         if let Some(shifted) = codes.shifted {
-            out.write_fmt(format_args!("{shifted}"))
-                .expect("write to Vec is infallible");
+            out.push_u32(shifted);
         }
         if let Some(base) = codes.base {
-            out.write_fmt(format_args!(":{base}"))
-                .expect("write to Vec is infallible");
+            out.push(b':');
+            out.push_u32(base);
         }
     }
 
-    out.write_fmt(format_args!(";{}", u16::from(mod_bits) + 1))
-        .expect("write to Vec is infallible");
+    out.push(b';');
+    out.push_u32(u32::from(mod_bits) + 1);
     if let Some(event_type) = event_type {
-        out.write_fmt(format_args!(":{}", event_type as u8))
-            .expect("write to Vec is infallible");
+        out.push(b':');
+        out.push_u32(event_type as u32);
     }
 
     let mut separator = b';';
@@ -416,8 +416,7 @@ fn format_csi_u(
     {
         out.push(separator);
         separator = b':';
-        out.write_fmt(format_args!("{}", ch as u32))
-            .expect("write to Vec is infallible");
+        out.push_u32(ch as u32);
     }
     out.push(b'u');
     out
@@ -436,7 +435,7 @@ fn is_associated_text_codepoint(ch: char) -> bool {
 pub fn kitty_encode_ime_commit(
     text: &str,
     c1_mode: C1Mode,
-) -> Vec<u8> {
+) -> EncodedKey {
     format_csi_u(KittyKeyCodes::new(0), 0, None, Some(text), c1_mode)
 }
 
@@ -453,7 +452,7 @@ fn kitty_named_identity(
     let report_events = flags.contains(KittyFlags::REPORT_EVENT_TYPES);
     let numpad_form = kitty_named_numpad_form(named, location, physical).map(|key| match key {
         KittyKeypadForm::CsiU(code) => KittyKeyForm::CsiU(code),
-        KittyKeypadForm::Begin => KittyKeyForm::Letter('E'),
+        KittyKeypadForm::Begin => KittyKeyForm::Letter(b'E'),
     });
 
     if disambiguate && let Some(form) = numpad_form {
@@ -478,33 +477,13 @@ fn kitty_named_identity(
         return Some(KittyKeyIdentity::new(KittyKeyForm::CsiU(cp), true));
     }
 
-    let legacy_form = match named {
-        NamedKey::ArrowUp => Some(KittyKeyForm::Letter('A')),
-        NamedKey::ArrowDown => Some(KittyKeyForm::Letter('B')),
-        NamedKey::ArrowRight => Some(KittyKeyForm::Letter('C')),
-        NamedKey::ArrowLeft => Some(KittyKeyForm::Letter('D')),
-        NamedKey::Home => Some(KittyKeyForm::Letter('H')),
-        NamedKey::End => Some(KittyKeyForm::Letter('F')),
-        NamedKey::Insert => Some(KittyKeyForm::Tilde(2)),
-        NamedKey::Delete => Some(KittyKeyForm::Tilde(3)),
-        NamedKey::PageUp => Some(KittyKeyForm::Tilde(5)),
-        NamedKey::PageDown => Some(KittyKeyForm::Tilde(6)),
-        NamedKey::F1 => Some(KittyKeyForm::Letter('P')),
-        NamedKey::F2 => Some(KittyKeyForm::Letter('Q')),
-        NamedKey::F3 => Some(KittyKeyForm::Tilde(13)),
-        NamedKey::F4 => Some(KittyKeyForm::Letter('S')),
-        NamedKey::F5 => Some(KittyKeyForm::Tilde(15)),
-        NamedKey::F6
-        | NamedKey::F7
-        | NamedKey::F8
-        | NamedKey::F9
-        | NamedKey::F10
-        | NamedKey::F11
-        | NamedKey::F12 => function_key_tilde_code(named)
-            .map(u32::from)
-            .map(KittyKeyForm::Tilde),
-        _ => None,
-    };
+    let legacy_form = base_named_key_form(named).map(|form| match form {
+        BaseNamedKeyForm::Function(b'R') => KittyKeyForm::Tilde(13),
+        BaseNamedKeyForm::Cursor(final_byte) | BaseNamedKeyForm::Function(final_byte) => {
+            KittyKeyForm::Letter(final_byte)
+        }
+        BaseNamedKeyForm::Tilde(code) => KittyKeyForm::Tilde(code),
+    });
     if let Some(form) = legacy_form {
         // Legacy cursor keys and F1-F4 can use SS3 instead of CSI.
         let needs_csi = matches!(form, KittyKeyForm::Letter(_) | KittyKeyForm::Tilde(13));
@@ -532,7 +511,7 @@ fn is_modifier_key(named: NamedKey) -> bool {
     )
 }
 
-fn key_character(key: &Key) -> Option<char> {
+fn key_character(key: Key<'_>) -> Option<char> {
     match key {
         Key::Character(text) => text.chars().next(),
         Key::Named(NamedKey::Space) => Some(' '),
@@ -541,8 +520,8 @@ fn key_character(key: &Key) -> Option<char> {
 }
 
 fn shifted_key_code(
-    key: &Key,
-    modifiers: ModifiersState,
+    key: Key<'_>,
+    modifiers: Modifiers,
 ) -> Option<u32> {
     if !modifiers.shift_key() {
         return None;
@@ -627,9 +606,6 @@ fn kitty_named_code(
 
 #[cfg(test)]
 mod tests {
-    use winit::keyboard::NativeKeyCode;
-    use winit::keyboard::SmolStr;
-
     use super::*;
 
     fn keyboard_modes(
@@ -657,12 +633,12 @@ mod tests {
         );
         let key = Key::Named(NamedKey::F13);
         let press = KittyInput {
-            key: &key,
-            key_without_modifiers: &key,
+            key,
+            key_without_modifiers: key,
             text: Some("a"),
             location: KeyLocation::Standard,
-            physical: PhysicalKey::Code(KeyCode::F13),
-            modifiers: ModifiersState::empty(),
+            physical: PhysicalKey::F13,
+            modifiers: Modifiers::empty(),
             lock_keys: KittyKeys::empty(),
             event_type: KittyKeyEventType::Press,
         };
@@ -688,21 +664,21 @@ mod tests {
     use crate::ctrl_byte;
     use crate::legacy_encode_named;
 
-    fn char_key(s: &str) -> Key {
-        Key::Character(SmolStr::new(s))
+    fn char_key(s: &str) -> Key<'_> {
+        Key::Character(s)
     }
 
     fn encode_named_press(
         named: NamedKey,
-        physical: KeyCode,
-        modifiers: ModifiersState,
+        physical: PhysicalKey,
+        modifiers: Modifiers,
         flags: KittyFlags,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<EncodedKey> {
         let key = Key::Named(named);
         encode(
-            &key,
-            &key,
-            PhysicalKey::Code(physical),
+            key,
+            key,
+            physical,
             modifiers,
             flags,
             KittyKeyEventType::Press,
@@ -710,13 +686,13 @@ mod tests {
     }
 
     fn encode(
-        key: &Key,
-        key_without_modifiers: &Key,
+        key: Key<'_>,
+        key_without_modifiers: Key<'_>,
         physical: PhysicalKey,
-        mods: ModifiersState,
+        mods: Modifiers,
         flags: KittyFlags,
         event_type: KittyKeyEventType,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<EncodedKey> {
         let produced_text = match key {
             Key::Character(text) if mods.control_key() => {
                 ctrl_byte(text).map(char::from).map(|ch| ch.to_string())
@@ -749,12 +725,12 @@ mod tests {
         let base = char_key("a");
         let produced = char_key("å");
         let input = |event_type| KittyInput {
-            key: &produced,
-            key_without_modifiers: &base,
+            key: produced,
+            key_without_modifiers: base,
             text: Some("å"),
             location: KeyLocation::Standard,
-            physical: PhysicalKey::Code(KeyCode::KeyA),
-            modifiers: ModifiersState::ALT,
+            physical: PhysicalKey::KeyA,
+            modifiers: Modifiers::ALT,
             lock_keys: KittyKeys::empty(),
             event_type,
         };
@@ -762,8 +738,12 @@ mod tests {
         let mode = C1Mode::SevenBit;
         for event in [KittyKeyEventType::Press, KittyKeyEventType::Repeat] {
             assert!(
-                kitty_encode_input(input(event).with_native_option(&produced), flags, mode)
-                    .is_none()
+                kitty_encode_input(
+                    input(event).with_native_option(produced.to_text().unwrap()),
+                    flags,
+                    mode
+                )
+                .is_none()
             );
         }
         assert_eq!(
@@ -773,7 +753,7 @@ mod tests {
         let all_keys = flags | KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
         assert_eq!(
             kitty_encode_input(
-                input(KittyKeyEventType::Press).with_native_option(&produced),
+                input(KittyKeyEventType::Press).with_native_option(produced.to_text().unwrap()),
                 all_keys,
                 mode,
             )
@@ -783,7 +763,7 @@ mod tests {
         let flags =
             all_keys | KittyFlags::REPORT_ALTERNATE_KEYS | KittyFlags::REPORT_ASSOCIATED_TEXT;
         let (press, identity) = kitty_encode_press(
-            input(KittyKeyEventType::Press).with_native_option(&produced),
+            input(KittyKeyEventType::Press).with_native_option(produced.to_text().unwrap()),
             &keyboard_modes(flags, mode),
         )
         .unwrap();
@@ -792,8 +772,8 @@ mod tests {
         assert_eq!(
             identity.repeat(
                 KittyInput {
-                    key: &base,
-                    modifiers: ModifiersState::empty(),
+                    key: base,
+                    modifiers: Modifiers::empty(),
                     text: Some("a"),
                     ..input(KittyKeyEventType::Repeat)
                 },
@@ -803,7 +783,7 @@ mod tests {
             b"\x1b[229::97;1:2;97u"
         );
         assert_eq!(
-            identity.release(ModifiersState::empty(), KittyKeys::empty(), flags, mode),
+            identity.release(Modifiers::empty(), KittyKeys::empty(), flags, mode),
             b"\x1b[229::97;1:3u"
         );
     }
@@ -814,10 +794,10 @@ mod tests {
         let shifted = char_key("!");
         let input = |key, modifiers, event_type| KittyInput {
             key,
-            key_without_modifiers: &base,
+            key_without_modifiers: base,
             text: None,
             location: KeyLocation::Standard,
-            physical: PhysicalKey::Code(KeyCode::Digit1),
+            physical: PhysicalKey::Digit1,
             modifiers,
             lock_keys: KittyKeys::empty(),
             event_type,
@@ -827,19 +807,15 @@ mod tests {
             | KittyFlags::REPORT_ALTERNATE_KEYS;
         let mode = C1Mode::SevenBit;
         let (press, identity) = kitty_encode_press(
-            input(&base, ModifiersState::empty(), KittyKeyEventType::Press),
+            input(base, Modifiers::empty(), KittyKeyEventType::Press),
             &keyboard_modes(flags, mode),
         )
         .unwrap();
         assert_eq!(press, b"\x1b[49;1:1u");
         let identity = identity.unwrap();
         for (key, modifiers, expected) in [
-            (
-                &shifted,
-                ModifiersState::SHIFT,
-                b"\x1b[49:33;2:2u".as_slice(),
-            ),
-            (&base, ModifiersState::empty(), b"\x1b[49;1:2u".as_slice()),
+            (shifted, Modifiers::SHIFT, b"\x1b[49:33;2:2u".as_slice()),
+            (base, Modifiers::empty(), b"\x1b[49;1:2u".as_slice()),
         ] {
             assert_eq!(
                 identity.repeat(
@@ -851,7 +827,7 @@ mod tests {
             );
         }
         assert_eq!(
-            identity.release(ModifiersState::empty(), KittyKeys::empty(), flags, mode),
+            identity.release(Modifiers::empty(), KittyKeys::empty(), flags, mode),
             b"\x1b[49;1:3u"
         );
     }
@@ -861,18 +837,18 @@ mod tests {
         let key = char_key("?");
         let unmodified = char_key("ß");
         let press = KittyInput {
-            key: &key,
-            key_without_modifiers: &unmodified,
+            key,
+            key_without_modifiers: unmodified,
             text: Some("?"),
             location: KeyLocation::Standard,
-            physical: PhysicalKey::Code(KeyCode::Minus),
-            modifiers: ModifiersState::SHIFT,
+            physical: PhysicalKey::Minus,
+            modifiers: Modifiers::SHIFT,
             lock_keys: KittyKeys::empty(),
             event_type: KittyKeyEventType::Press,
         };
         let repeat_key = char_key("_");
         let repeat = KittyInput {
-            key: &repeat_key,
+            key: repeat_key,
             event_type: KittyKeyEventType::Repeat,
             ..press
         };
@@ -908,10 +884,10 @@ mod tests {
     fn ctrl_letter_without_text_flag() {
         let key = char_key("a");
         let bytes = encode(
-            &key,
-            &key,
-            PhysicalKey::Code(KeyCode::KeyA),
-            ModifiersState::CONTROL,
+            key,
+            key,
+            PhysicalKey::KeyA,
+            Modifiers::CONTROL,
             KittyFlags::DISAMBIGUATE_ESCAPE_CODES,
             KittyKeyEventType::Press,
         )
@@ -923,10 +899,10 @@ mod tests {
     fn ctrl_letter_with_text_flag_omits_control_text() {
         let key = char_key("a");
         let bytes = encode(
-            &key,
-            &key,
-            PhysicalKey::Code(KeyCode::KeyA),
-            ModifiersState::CONTROL,
+            key,
+            key,
+            PhysicalKey::KeyA,
+            Modifiers::CONTROL,
             KittyFlags::DISAMBIGUATE_ESCAPE_CODES
                 | KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
                 | KittyFlags::REPORT_ASSOCIATED_TEXT,
@@ -945,10 +921,10 @@ mod tests {
         let key = char_key("A");
         let unmodified = char_key("a");
         let bytes = encode(
-            &key,
-            &unmodified,
-            PhysicalKey::Code(KeyCode::KeyA),
-            ModifiersState::SHIFT,
+            key,
+            unmodified,
+            PhysicalKey::KeyA,
+            Modifiers::SHIFT,
             KittyFlags::DISAMBIGUATE_ESCAPE_CODES
                 | KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
                 | KittyFlags::REPORT_ASSOCIATED_TEXT,
@@ -964,10 +940,10 @@ mod tests {
         // the raw byte path still handles it.
         assert!(
             encode(
-                &char_key("a"),
-                &char_key("a"),
-                PhysicalKey::Code(KeyCode::KeyA),
-                ModifiersState::empty(),
+                char_key("a"),
+                char_key("a"),
+                PhysicalKey::KeyA,
+                Modifiers::empty(),
                 KittyFlags::DISAMBIGUATE_ESCAPE_CODES | KittyFlags::REPORT_ASSOCIATED_TEXT,
                 KittyKeyEventType::Press,
             )
@@ -978,10 +954,10 @@ mod tests {
     #[test]
     fn enter_associated_text_omits_control_code() {
         let bytes = encode(
-            &Key::Named(NamedKey::Enter),
-            &Key::Named(NamedKey::Enter),
-            PhysicalKey::Code(KeyCode::Enter),
-            ModifiersState::empty(),
+            Key::Named(NamedKey::Enter),
+            Key::Named(NamedKey::Enter),
+            PhysicalKey::Enter,
+            Modifiers::empty(),
             KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES | KittyFlags::REPORT_ASSOCIATED_TEXT,
             KittyKeyEventType::Press,
         )
@@ -993,10 +969,10 @@ mod tests {
     fn escape_with_text_flag_has_no_text_param() {
         // Escape is a control action, not a text-producing key.
         let bytes = encode(
-            &Key::Named(NamedKey::Escape),
-            &Key::Named(NamedKey::Escape),
-            PhysicalKey::Code(KeyCode::Escape),
-            ModifiersState::CONTROL,
+            Key::Named(NamedKey::Escape),
+            Key::Named(NamedKey::Escape),
+            PhysicalKey::Escape,
+            Modifiers::CONTROL,
             KittyFlags::DISAMBIGUATE_ESCAPE_CODES | KittyFlags::REPORT_ASSOCIATED_TEXT,
             KittyKeyEventType::Press,
         )
@@ -1026,12 +1002,12 @@ mod tests {
         let key = char_key("a");
         let bytes = kitty_encode_input(
             KittyInput {
-                key: &key,
-                key_without_modifiers: &key,
+                key,
+                key_without_modifiers: key,
                 text: Some("a"),
                 location: KeyLocation::Standard,
-                physical: PhysicalKey::Code(KeyCode::KeyA),
-                modifiers: ModifiersState::CONTROL,
+                physical: PhysicalKey::KeyA,
+                modifiers: Modifiers::CONTROL,
                 lock_keys: KittyKeys::empty(),
                 event_type: KittyKeyEventType::Press,
             },
@@ -1049,12 +1025,12 @@ mod tests {
         let encode = |flags| {
             kitty_encode_input(
                 KittyInput {
-                    key: &key,
-                    key_without_modifiers: &base,
+                    key,
+                    key_without_modifiers: base,
                     text: Some("A"),
                     location: KeyLocation::Standard,
-                    physical: PhysicalKey::Code(KeyCode::KeyA),
-                    modifiers: ModifiersState::empty(),
+                    physical: PhysicalKey::KeyA,
+                    modifiers: Modifiers::empty(),
                     lock_keys: KittyKeys::CAPS_LOCK | KittyKeys::NUM_LOCK,
                     event_type: KittyKeyEventType::Press,
                 },
@@ -1075,11 +1051,11 @@ mod tests {
         let encode = |flags, modifiers| {
             kitty_encode_input(
                 KittyInput {
-                    key: &key,
-                    key_without_modifiers: &key,
+                    key,
+                    key_without_modifiers: key,
                     text: None,
                     location: KeyLocation::Standard,
-                    physical: PhysicalKey::Code(KeyCode::ArrowUp),
+                    physical: PhysicalKey::ArrowUp,
                     modifiers,
                     lock_keys: KittyKeys::CAPS_LOCK,
                     event_type: KittyKeyEventType::Press,
@@ -1088,13 +1064,10 @@ mod tests {
                 C1Mode::SevenBit,
             )
         };
-        assert!(encode(KittyFlags::empty(), ModifiersState::empty()).is_none());
+        assert!(encode(KittyFlags::empty(), Modifiers::empty()).is_none());
         let flags = KittyFlags::DISAMBIGUATE_ESCAPE_CODES;
-        assert_eq!(
-            encode(flags, ModifiersState::empty()).unwrap(),
-            b"\x1b[1;65A"
-        );
-        assert_eq!(encode(flags, ModifiersState::SHIFT).unwrap(), b"\x1b[1;66A");
+        assert_eq!(encode(flags, Modifiers::empty()).unwrap(), b"\x1b[1;65A");
+        assert_eq!(encode(flags, Modifiers::SHIFT).unwrap(), b"\x1b[1;66A");
     }
 
     #[test]
@@ -1102,19 +1075,19 @@ mod tests {
         let key = Key::Named(NamedKey::ArrowUp);
         let flags = KittyFlags::REPORT_EVENT_TYPES;
         let repeat = encode(
-            &key,
-            &key,
-            PhysicalKey::Code(KeyCode::ArrowUp),
-            ModifiersState::empty(),
+            key,
+            key,
+            PhysicalKey::ArrowUp,
+            Modifiers::empty(),
             flags,
             KittyKeyEventType::Repeat,
         )
         .expect("repeat encoded");
         let release = encode(
-            &key,
-            &key,
-            PhysicalKey::Code(KeyCode::ArrowUp),
-            ModifiersState::empty(),
+            key,
+            key,
+            PhysicalKey::ArrowUp,
+            Modifiers::empty(),
             flags,
             KittyKeyEventType::Release,
         )
@@ -1127,10 +1100,10 @@ mod tests {
     fn report_events_encodes_non_text_control_character_keys() {
         let key = char_key("a");
         let bytes = encode(
-            &key,
-            &key,
-            PhysicalKey::Code(KeyCode::KeyA),
-            ModifiersState::CONTROL,
+            key,
+            key,
+            PhysicalKey::KeyA,
+            Modifiers::CONTROL,
             KittyFlags::REPORT_EVENT_TYPES,
             KittyKeyEventType::Repeat,
         )
@@ -1142,13 +1115,13 @@ mod tests {
     fn disambiguation_uses_csi_and_tilde_presses_omit_the_default_event() {
         let flags = KittyFlags::DISAMBIGUATE_ESCAPE_CODES;
         for (named, physical, expected) in [
-            (NamedKey::F1, KeyCode::F1, b"\x1b[P".as_slice()),
-            (NamedKey::F2, KeyCode::F2, b"\x1b[Q"),
-            (NamedKey::F3, KeyCode::F3, b"\x1b[13~"),
-            (NamedKey::F4, KeyCode::F4, b"\x1b[S"),
+            (NamedKey::F1, PhysicalKey::F1, b"\x1b[P".as_slice()),
+            (NamedKey::F2, PhysicalKey::F2, b"\x1b[Q"),
+            (NamedKey::F3, PhysicalKey::F3, b"\x1b[13~"),
+            (NamedKey::F4, PhysicalKey::F4, b"\x1b[S"),
         ] {
             assert_eq!(
-                encode_named_press(named, physical, ModifiersState::empty(), flags).as_deref(),
+                encode_named_press(named, physical, Modifiers::empty(), flags).as_deref(),
                 Some(expected)
             );
         }
@@ -1160,10 +1133,10 @@ mod tests {
         ] {
             assert_eq!(
                 encode(
-                    &key,
-                    &key,
-                    PhysicalKey::Code(KeyCode::Delete),
-                    ModifiersState::CONTROL,
+                    key,
+                    key,
+                    PhysicalKey::Delete,
+                    Modifiers::CONTROL,
                     flags | KittyFlags::REPORT_EVENT_TYPES,
                     event
                 )
@@ -1176,13 +1149,13 @@ mod tests {
     #[test]
     fn enhanced_unmodified_function_keys_use_csi() {
         for (named, physical, expected) in [
-            (NamedKey::ArrowUp, KeyCode::ArrowUp, b"\x1b[A"),
-            (NamedKey::F1, KeyCode::F1, b"\x1b[P"),
+            (NamedKey::ArrowUp, PhysicalKey::ArrowUp, b"\x1b[A"),
+            (NamedKey::F1, PhysicalKey::F1, b"\x1b[P"),
         ] {
             let bytes = encode_named_press(
                 named,
                 physical,
-                ModifiersState::empty(),
+                Modifiers::empty(),
                 KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES,
             );
             assert_eq!(bytes.as_deref(), Some(expected.as_slice()), "{named:?}");
@@ -1194,25 +1167,25 @@ mod tests {
         let flags = KittyFlags::DISAMBIGUATE_ESCAPE_CODES;
         let mode = C1Mode::SevenBit;
         for (digit, numpad, row, code) in [
-            ("0", KeyCode::Numpad0, KeyCode::Digit0, 57399),
-            ("1", KeyCode::Numpad1, KeyCode::Digit1, 57400),
-            ("2", KeyCode::Numpad2, KeyCode::Digit2, 57401),
-            ("3", KeyCode::Numpad3, KeyCode::Digit3, 57402),
-            ("4", KeyCode::Numpad4, KeyCode::Digit4, 57403),
-            ("5", KeyCode::Numpad5, KeyCode::Digit5, 57404),
-            ("6", KeyCode::Numpad6, KeyCode::Digit6, 57405),
-            ("7", KeyCode::Numpad7, KeyCode::Digit7, 57406),
-            ("8", KeyCode::Numpad8, KeyCode::Digit8, 57407),
-            ("9", KeyCode::Numpad9, KeyCode::Digit9, 57408),
+            ("0", PhysicalKey::Numpad0, PhysicalKey::Digit0, 57399),
+            ("1", PhysicalKey::Numpad1, PhysicalKey::Digit1, 57400),
+            ("2", PhysicalKey::Numpad2, PhysicalKey::Digit2, 57401),
+            ("3", PhysicalKey::Numpad3, PhysicalKey::Digit3, 57402),
+            ("4", PhysicalKey::Numpad4, PhysicalKey::Digit4, 57403),
+            ("5", PhysicalKey::Numpad5, PhysicalKey::Digit5, 57404),
+            ("6", PhysicalKey::Numpad6, PhysicalKey::Digit6, 57405),
+            ("7", PhysicalKey::Numpad7, PhysicalKey::Digit7, 57406),
+            ("8", PhysicalKey::Numpad8, PhysicalKey::Digit8, 57407),
+            ("9", PhysicalKey::Numpad9, PhysicalKey::Digit9, 57408),
         ] {
             let key = char_key(digit);
             let input = |physical, event_type| KittyInput {
-                key: &key,
-                key_without_modifiers: &key,
+                key,
+                key_without_modifiers: key,
                 text: Some(digit),
                 location: KeyLocation::Standard,
-                physical: PhysicalKey::Code(physical),
-                modifiers: ModifiersState::empty(),
+                physical,
+                modifiers: Modifiers::empty(),
                 lock_keys: KittyKeys::NUM_LOCK,
                 event_type,
             };
@@ -1246,12 +1219,12 @@ mod tests {
     fn printable_numpad_event_types_preserve_identity_and_gate_associated_text() {
         let key = char_key("7");
         let input = |event_type| KittyInput {
-            key: &key,
-            key_without_modifiers: &key,
+            key,
+            key_without_modifiers: key,
             text: Some("7"),
             location: KeyLocation::Numpad,
-            physical: PhysicalKey::Code(KeyCode::Numpad7),
-            modifiers: ModifiersState::empty(),
+            physical: PhysicalKey::Numpad7,
+            modifiers: Modifiers::empty(),
             lock_keys: KittyKeys::empty(),
             event_type,
         };
@@ -1287,7 +1260,7 @@ mod tests {
                 expected_repeat
             );
             assert_eq!(
-                identity.release(ModifiersState::empty(), KittyKeys::NUM_LOCK, flags, mode),
+                identity.release(Modifiers::empty(), KittyKeys::NUM_LOCK, flags, mode),
                 b"\x1b[57406;129:3u"
             );
         }
@@ -1298,22 +1271,22 @@ mod tests {
         let flags = KittyFlags::DISAMBIGUATE_ESCAPE_CODES | KittyFlags::REPORT_EVENT_TYPES;
         let mode = C1Mode::SevenBit;
         for (text, physical, code) in [
-            (".", KeyCode::NumpadDecimal, 57409),
-            ("/", KeyCode::NumpadDivide, 57410),
-            ("*", KeyCode::NumpadMultiply, 57411),
-            ("-", KeyCode::NumpadSubtract, 57412),
-            ("+", KeyCode::NumpadAdd, 57413),
-            ("=", KeyCode::NumpadEqual, 57415),
-            (",", KeyCode::NumpadComma, 57416),
+            (".", PhysicalKey::NumpadDecimal, 57409),
+            ("/", PhysicalKey::NumpadDivide, 57410),
+            ("*", PhysicalKey::NumpadMultiply, 57411),
+            ("-", PhysicalKey::NumpadSubtract, 57412),
+            ("+", PhysicalKey::NumpadAdd, 57413),
+            ("=", PhysicalKey::NumpadEqual, 57415),
+            (",", PhysicalKey::NumpadComma, 57416),
         ] {
             let key = char_key(text);
             let input = |event_type| KittyInput {
-                key: &key,
-                key_without_modifiers: &key,
+                key,
+                key_without_modifiers: key,
                 text: Some(text),
                 location: KeyLocation::Numpad,
-                physical: PhysicalKey::Code(physical),
-                modifiers: ModifiersState::empty(),
+                physical,
+                modifiers: Modifiers::empty(),
                 lock_keys: KittyKeys::empty(),
                 event_type,
             };
@@ -1337,7 +1310,7 @@ mod tests {
                 format!("\x1b[{code};1:2u").as_bytes()
             );
             assert_eq!(
-                identity.release(ModifiersState::empty(), KittyKeys::empty(), flags, mode),
+                identity.release(Modifiers::empty(), KittyKeys::empty(), flags, mode),
                 format!("\x1b[{code};1:3u").as_bytes()
             );
         }
@@ -1348,12 +1321,12 @@ mod tests {
         let key = char_key("+");
         for text in [None, Some("+")] {
             let input = KittyInput {
-                key: &key,
-                key_without_modifiers: &key,
+                key,
+                key_without_modifiers: key,
                 text,
                 location: KeyLocation::Numpad,
-                physical: PhysicalKey::Code(KeyCode::NumpadAdd),
-                modifiers: ModifiersState::CONTROL,
+                physical: PhysicalKey::NumpadAdd,
+                modifiers: Modifiers::CONTROL,
                 lock_keys: KittyKeys::empty(),
                 event_type: KittyKeyEventType::Press,
             };
@@ -1373,12 +1346,12 @@ mod tests {
     fn numpad_enter_without_physical_code_keeps_its_event_identity() {
         let enter = Key::Named(NamedKey::Enter);
         let press = KittyInput {
-            key: &enter,
-            key_without_modifiers: &enter,
+            key: enter,
+            key_without_modifiers: enter,
             text: Some("\r"),
             location: KeyLocation::Numpad,
-            physical: PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
-            modifiers: ModifiersState::empty(),
+            physical: PhysicalKey::Unidentified,
+            modifiers: Modifiers::empty(),
             lock_keys: KittyKeys::empty(),
             event_type: KittyKeyEventType::Press,
         };
@@ -1414,12 +1387,12 @@ mod tests {
         let key = Key::Named(NamedKey::ArrowLeft);
         let bytes = kitty_encode_input(
             KittyInput {
-                key: &key,
-                key_without_modifiers: &key,
+                key,
+                key_without_modifiers: key,
                 text: None,
                 location: KeyLocation::Numpad,
-                physical: PhysicalKey::Code(KeyCode::Numpad4),
-                modifiers: ModifiersState::empty(),
+                physical: PhysicalKey::Numpad4,
+                modifiers: Modifiers::empty(),
                 lock_keys: KittyKeys::empty(),
                 event_type: KittyKeyEventType::Press,
             },
@@ -1437,25 +1410,22 @@ mod tests {
         let mode = C1Mode::SevenBit;
         for (key, flags) in [
             (Key::Named(NamedKey::Clear), disambiguate | report_events),
-            (
-                Key::Unidentified(winit::keyboard::NativeKey::Unidentified),
-                disambiguate | report_events,
-            ),
+            (Key::Unidentified, disambiguate | report_events),
             (Key::Named(NamedKey::Clear), report_events),
         ] {
             let input = |event_type, modifiers| KittyInput {
-                key: &key,
-                key_without_modifiers: &key,
+                key,
+                key_without_modifiers: key,
                 text: None,
                 location: KeyLocation::Numpad,
-                physical: PhysicalKey::Code(KeyCode::Numpad5),
+                physical: PhysicalKey::Numpad5,
                 modifiers,
                 lock_keys: KittyKeys::empty(),
                 event_type,
             };
             assert_eq!(
                 kitty_encode_input(
-                    input(KittyKeyEventType::Press, ModifiersState::empty()),
+                    input(KittyKeyEventType::Press, Modifiers::empty()),
                     disambiguate,
                     mode,
                 )
@@ -1463,7 +1433,7 @@ mod tests {
                 Some(b"\x1b[E".as_slice())
             );
             let (press, identity) = kitty_encode_press(
-                input(KittyKeyEventType::Press, ModifiersState::SHIFT),
+                input(KittyKeyEventType::Press, Modifiers::SHIFT),
                 &keyboard_modes(flags, mode),
             )
             .unwrap();
@@ -1471,14 +1441,14 @@ mod tests {
             assert_eq!(press, b"\x1b[1;2:1E");
             assert_eq!(
                 identity.repeat(
-                    input(KittyKeyEventType::Repeat, ModifiersState::SHIFT),
+                    input(KittyKeyEventType::Repeat, Modifiers::SHIFT),
                     flags,
                     mode,
                 ),
                 b"\x1b[1;2:2E"
             );
             assert_eq!(
-                identity.release(ModifiersState::empty(), KittyKeys::empty(), flags, mode),
+                identity.release(Modifiers::empty(), KittyKeys::empty(), flags, mode),
                 b"\x1b[1;1:3E"
             );
         }
@@ -1489,10 +1459,10 @@ mod tests {
         let shifted = char_key("A");
         let unmodified = char_key("a");
         let bytes = encode(
-            &shifted,
-            &unmodified,
-            PhysicalKey::Code(KeyCode::KeyA),
-            ModifiersState::SHIFT,
+            shifted,
+            unmodified,
+            PhysicalKey::KeyA,
+            Modifiers::SHIFT,
             KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES | KittyFlags::REPORT_ALTERNATE_KEYS,
             KittyKeyEventType::Press,
         )
@@ -1502,10 +1472,10 @@ mod tests {
         let shifted = char_key("?");
         let unmodified = char_key("ß");
         let bytes = encode(
-            &shifted,
-            &unmodified,
-            PhysicalKey::Code(KeyCode::Minus),
-            ModifiersState::SHIFT,
+            shifted,
+            unmodified,
+            PhysicalKey::Minus,
+            Modifiers::SHIFT,
             KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES | KittyFlags::REPORT_ALTERNATE_KEYS,
             KittyKeyEventType::Press,
         )
@@ -1514,10 +1484,10 @@ mod tests {
 
         let cyrillic = char_key("с");
         let bytes = encode(
-            &cyrillic,
-            &cyrillic,
-            PhysicalKey::Code(KeyCode::KeyC),
-            ModifiersState::CONTROL,
+            cyrillic,
+            cyrillic,
+            PhysicalKey::KeyC,
+            Modifiers::CONTROL,
             KittyFlags::DISAMBIGUATE_ESCAPE_CODES | KittyFlags::REPORT_ALTERNATE_KEYS,
             KittyKeyEventType::Press,
         )
@@ -1528,10 +1498,10 @@ mod tests {
     #[test]
     fn alt_shift_reports_the_shifted_layout_character() {
         let bytes = encode(
-            &char_key("?"),
-            &char_key("ß"),
-            PhysicalKey::Code(KeyCode::Minus),
-            ModifiersState::ALT | ModifiersState::SHIFT,
+            char_key("?"),
+            char_key("ß"),
+            PhysicalKey::Minus,
+            Modifiers::ALT | Modifiers::SHIFT,
             KittyFlags::DISAMBIGUATE_ESCAPE_CODES | KittyFlags::REPORT_ALTERNATE_KEYS,
             KittyKeyEventType::Press,
         )
@@ -1544,20 +1514,20 @@ mod tests {
         let key = char_key("a");
         assert!(
             encode(
-                &key,
-                &key,
-                PhysicalKey::Code(KeyCode::KeyA),
-                ModifiersState::empty(),
+                key,
+                key,
+                PhysicalKey::KeyA,
+                Modifiers::empty(),
                 KittyFlags::REPORT_EVENT_TYPES,
                 KittyKeyEventType::Release,
             )
             .is_none()
         );
         let bytes = encode(
-            &key,
-            &key,
-            PhysicalKey::Code(KeyCode::KeyA),
-            ModifiersState::empty(),
+            key,
+            key,
+            PhysicalKey::KeyA,
+            Modifiers::empty(),
             KittyFlags::REPORT_EVENT_TYPES | KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES,
             KittyKeyEventType::Release,
         )
@@ -1570,12 +1540,12 @@ mod tests {
         let key = char_key("a");
         let bytes = kitty_encode_input(
             KittyInput {
-                key: &key,
-                key_without_modifiers: &key,
+                key,
+                key_without_modifiers: key,
                 text: None,
                 location: KeyLocation::Standard,
-                physical: PhysicalKey::Code(KeyCode::KeyA),
-                modifiers: ModifiersState::empty(),
+                physical: PhysicalKey::KeyA,
+                modifiers: Modifiers::empty(),
                 lock_keys: KittyKeys::empty(),
                 event_type: KittyKeyEventType::Release,
             },
@@ -1596,12 +1566,12 @@ mod tests {
             | KittyFlags::REPORT_ASSOCIATED_TEXT;
         let (press, release) = kitty_encode_press(
             KittyInput {
-                key: &key,
-                key_without_modifiers: &unmodified,
+                key,
+                key_without_modifiers: unmodified,
                 text: Some("?"),
                 location: KeyLocation::Standard,
-                physical: PhysicalKey::Code(KeyCode::Minus),
-                modifiers: ModifiersState::SHIFT,
+                physical: PhysicalKey::Minus,
+                modifiers: Modifiers::SHIFT,
                 lock_keys: KittyKeys::empty(),
                 event_type: KittyKeyEventType::Press,
             },
@@ -1611,7 +1581,7 @@ mod tests {
         assert_eq!(press, b"\x1b[223:63:45;2:1;63u");
         assert_eq!(
             release.unwrap().release(
-                ModifiersState::empty(),
+                Modifiers::empty(),
                 KittyKeys::CAPS_LOCK,
                 flags,
                 C1Mode::SevenBit
@@ -1623,41 +1593,35 @@ mod tests {
     #[test]
     fn extended_function_key_boundaries_in_legacy_vt52_and_kitty_modes() {
         for (named, physical, unmodified, modified) in [
-            (NamedKey::F5, KeyCode::F5, b"\x1b[15~", b"\x1b[15;5~"),
-            (NamedKey::F6, KeyCode::F6, b"\x1b[17~", b"\x1b[17;5~"),
-            (NamedKey::F12, KeyCode::F12, b"\x1b[24~", b"\x1b[24;5~"),
+            (NamedKey::F5, PhysicalKey::F5, b"\x1b[15~", b"\x1b[15;5~"),
+            (NamedKey::F6, PhysicalKey::F6, b"\x1b[17~", b"\x1b[17;5~"),
+            (NamedKey::F12, PhysicalKey::F12, b"\x1b[24~", b"\x1b[24;5~"),
         ] {
             let kitty_press = |mods| {
                 encode_named_press(named, physical, mods, KittyFlags::DISAMBIGUATE_ESCAPE_CODES)
             };
-            assert_eq!(kitty_press(ModifiersState::empty()), None);
+            assert_eq!(kitty_press(Modifiers::empty()), None);
             assert_eq!(
-                kitty_press(ModifiersState::CONTROL).as_deref(),
+                kitty_press(Modifiers::CONTROL).as_deref(),
                 Some(modified.as_slice())
             );
             assert_eq!(
-                legacy_encode_named(
-                    named,
-                    ModifiersState::empty(),
-                    false,
-                    C1Mode::SevenBit,
-                    false,
-                )
-                .as_deref(),
+                legacy_encode_named(named, Modifiers::empty(), false, C1Mode::SevenBit, false,)
+                    .as_deref(),
                 Some(unmodified.as_slice())
             );
         }
 
         for (key, expected) in [(NamedKey::F13, b"\x1b[25~"), (NamedKey::F20, b"\x1b[34~")] {
             assert_eq!(
-                legacy_encode_named(key, ModifiersState::empty(), false, C1Mode::SevenBit, true)
+                legacy_encode_named(key, Modifiers::empty(), false, C1Mode::SevenBit, true)
                     .as_deref(),
                 Some(expected.as_slice())
             );
         }
 
         for key in [NamedKey::F21, NamedKey::F24, NamedKey::F25, NamedKey::F35] {
-            for mods in [ModifiersState::empty(), ModifiersState::all()] {
+            for mods in [Modifiers::empty(), Modifiers::all()] {
                 assert_eq!(
                     legacy_encode_named(key, mods, false, C1Mode::SevenBit, false),
                     None
@@ -1666,15 +1630,15 @@ mod tests {
         }
 
         for (key, physical, expected) in [
-            (NamedKey::F13, KeyCode::F13, b"\x1b[57376;5u"),
-            (NamedKey::F20, KeyCode::F20, b"\x1b[57383;5u"),
-            (NamedKey::F21, KeyCode::F21, b"\x1b[57384;5u"),
-            (NamedKey::F35, KeyCode::F35, b"\x1b[57398;5u"),
+            (NamedKey::F13, PhysicalKey::F13, b"\x1b[57376;5u"),
+            (NamedKey::F20, PhysicalKey::F20, b"\x1b[57383;5u"),
+            (NamedKey::F21, PhysicalKey::F21, b"\x1b[57384;5u"),
+            (NamedKey::F35, PhysicalKey::F35, b"\x1b[57398;5u"),
         ] {
             let bytes = encode_named_press(
                 key,
                 physical,
-                ModifiersState::CONTROL,
+                Modifiers::CONTROL,
                 KittyFlags::DISAMBIGUATE_ESCAPE_CODES,
             );
             assert_eq!(bytes.as_deref(), Some(expected.as_slice()), "{key:?}");
@@ -1685,8 +1649,8 @@ mod tests {
     fn enhanced_f3_keeps_the_kitty_cursor_report_disambiguation() {
         let bytes = encode_named_press(
             NamedKey::F3,
-            KeyCode::F3,
-            ModifiersState::SHIFT,
+            PhysicalKey::F3,
+            Modifiers::SHIFT,
             KittyFlags::DISAMBIGUATE_ESCAPE_CODES,
         );
         assert_eq!(bytes.unwrap(), b"\x1b[13;2~");
@@ -1694,19 +1658,19 @@ mod tests {
 
     #[test]
     fn kitty_disambiguates_modified_enter_tab_and_backspace() {
-        use ModifiersState as M;
+        use Modifiers as M;
 
         for (named, physical, modifiers, expected) in [
             (
                 NamedKey::Enter,
-                KeyCode::Enter,
+                PhysicalKey::Enter,
                 M::SHIFT,
                 b"\x1b[13;2u".as_slice(),
             ),
-            (NamedKey::Tab, KeyCode::Tab, M::CONTROL, b"\x1b[9;5u"),
+            (NamedKey::Tab, PhysicalKey::Tab, M::CONTROL, b"\x1b[9;5u"),
             (
                 NamedKey::Backspace,
-                KeyCode::Backspace,
+                PhysicalKey::Backspace,
                 M::ALT,
                 b"\x1b[127;3u",
             ),

@@ -18,7 +18,6 @@ console_error_panic_hook   = "0.1.7"
 input-encoding41.workspace = true
 wasm-bindgen               = "0.2.130"
 web-sys                    = { version = "0.3.107", features = ["CanvasRenderingContext2d", "HtmlCanvasElement", "ImageData", "KeyboardEvent"] }
-winit.workspace            = true
 
 [lints]
 workspace = true

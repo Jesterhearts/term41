@@ -142,7 +142,7 @@ struct WindowSetup {
     cwd: Option<PathBuf>,
     environment: Option<LaunchEnvironment>,
     umask: Option<u16>,
-    config: config41::Config,
+    config: Arc<config41::Config>,
     font_system: FontSystem,
     render_thread_handle: Arc<term41::RenderWake>,
     tab_id: TabId,
@@ -558,7 +558,7 @@ impl PreparedWindow {
 impl WindowSetup {
     fn reconcile_config(
         &mut self,
-        current: config41::Config,
+        current: Arc<config41::Config>,
     ) -> bool {
         let fonts_changed = current.fonts != self.config.fonts
             || current.font_size != self.config.font_size
@@ -576,13 +576,18 @@ impl WindowSetup {
 
     fn reconcile_window_config(
         &mut self,
-        mut current: config41::Config,
+        mut current: Arc<config41::Config>,
         native_scale: f64,
     ) -> bool {
         // A reload during font discovery must not change an existing window's
         // target.
-        current.dimensions = self.config.dimensions;
-        current.fullscreen = self.config.fullscreen;
+        if current.dimensions.grid() != self.config.dimensions.grid()
+            || current.fullscreen != self.config.fullscreen
+        {
+            let current = Arc::make_mut(&mut current);
+            current.dimensions = self.config.dimensions;
+            current.fullscreen = self.config.fullscreen;
+        }
         let fonts_changed = self.reconcile_config(current);
         let scale = self.config.dpi_scale.unwrap_or(native_scale as f32);
         self.font_system.set_scale_factor(scale);
@@ -876,11 +881,18 @@ fn session_request(
     }
 }
 
-fn reconcile_session_config(config: &mut config41::Config) {
+fn reconcile_session_config(config: &mut Arc<config41::Config>) {
     // The worker can start after a reload. Refresh the settings that affect
     // the child environment without changing the grid chosen for this launch.
     let current = config41::config();
-    config.feature_permissions = current.feature_permissions;
+    if config.feature_permissions == current.feature_permissions
+        && config.shell_integration.hooks == current.shell_integration.hooks
+        && config.command_editor.enabled == current.command_editor.enabled
+    {
+        return;
+    }
+    let config = Arc::make_mut(config);
+    config.feature_permissions = current.feature_permissions.clone();
     config.shell_integration.hooks = current.shell_integration.hooks;
     config.command_editor.enabled = current.command_editor.enabled;
 }
@@ -1213,9 +1225,9 @@ fn spawn_render_thread(
             // if this window's renderer panics or its native surface is
             // gone.
             let result = catch_unwind(AssertUnwindSafe(|| {
-                let mut config = config;
+                let mut config = Arc::unwrap_or_clone(config);
                 render_settings.apply_to(&mut config);
-                config.script_permissions = config41::config().script_permissions;
+                config.script_permissions = config41::config().script_permissions.clone();
                 let mut renderer = RenderHost::new(
                     event_rx,
                     transfer_rx,
@@ -2986,14 +2998,14 @@ mod tests {
     fn reconciling_session_config_resets_the_previous_fixed_dpi() {
         let mut prepared = test_configuration(Instant::now()).prepared.window;
         let mut config = prepared.config.clone();
-        config.dpi_scale = Some(1.0);
+        Arc::make_mut(&mut config).dpi_scale = Some(1.0);
         prepared.reconcile_window_config(config.clone(), 1.25);
         let base_pitch = (
             prepared.font_system.cell_width(),
             prepared.font_system.cell_height(),
         );
 
-        config.dpi_scale = Some(2.0);
+        Arc::make_mut(&mut config).dpi_scale = Some(2.0);
         prepared.reconcile_window_config(config.clone(), 1.25);
         assert_ne!(
             (
@@ -3003,7 +3015,7 @@ mod tests {
             base_pitch,
         );
 
-        config.dpi_scale = Some(1.0);
+        Arc::make_mut(&mut config).dpi_scale = Some(1.0);
         prepared.reconcile_window_config(config, 1.25);
         assert_eq!(
             (
@@ -3504,10 +3516,12 @@ mod tests {
     fn shell_starts_on_the_settled_grid_when_it_is_already_available() {
         let dir = tempfile::tempdir().unwrap();
         let mut provisional = prepare_test_shell(dir.path());
-        provisional.window.config.dimensions = config41::WindowDimensions::default();
-        provisional.window.config.status_line = config41::StatusLineMode::Off;
+        Arc::make_mut(&mut provisional.window.config).dimensions =
+            config41::WindowDimensions::default();
+        Arc::make_mut(&mut provisional.window.config).status_line = config41::StatusLineMode::Off;
         let mut prepared = prepare_test_shell(dir.path());
-        prepared.window.config.status_line = config41::StatusLineMode::Indicator;
+        Arc::make_mut(&mut prepared.window.config).status_line =
+            config41::StatusLineMode::Indicator;
         let (cols, rows) = (103, 37);
         let now = Instant::now();
         let setup = SessionSetup::new(
@@ -3802,7 +3816,16 @@ mod tests {
         )
         .unwrap();
         std::fs::rename(staged, &config_path).unwrap();
-        changes.recv_timeout(Duration::from_secs(5)).unwrap();
+        let reload_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = reload_deadline
+                .checked_duration_since(Instant::now())
+                .expect("timed out waiting for a settings reload");
+            let change = changes.recv_timeout(remaining).unwrap();
+            if change.settings_changed {
+                break;
+            }
+        }
         let current = config41::config();
         assert!(current.shell_integration.hooks);
         let features = terminal41::iterm_features::term_features(&current.feature_permissions);

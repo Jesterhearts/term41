@@ -1,6 +1,5 @@
-use winit::keyboard::Key;
-use winit::keyboard::KeyCode;
-use winit::keyboard::PhysicalKey;
+use crate::Key;
+use crate::PhysicalKey;
 
 /// Return the control byte for a single supported ASCII character.
 pub fn ctrl_byte(c: &str) -> Option<u8> {
@@ -21,7 +20,7 @@ pub fn ctrl_byte(c: &str) -> Option<u8> {
 /// Map a single non-ASCII letter to its physical US layout letter for
 /// shortcuts.
 pub fn latin_shortcut_letter(
-    key: &Key,
+    key: Key<'_>,
     physical: PhysicalKey,
 ) -> Option<char> {
     let Key::Character(text) = key else {
@@ -36,57 +35,54 @@ pub fn latin_shortcut_letter(
 }
 
 pub(super) fn base_layout_code(physical: PhysicalKey) -> Option<u32> {
-    let PhysicalKey::Code(code) = physical else {
-        return None;
-    };
-    let ch = match code {
-        KeyCode::KeyA => 'a',
-        KeyCode::KeyB => 'b',
-        KeyCode::KeyC => 'c',
-        KeyCode::KeyD => 'd',
-        KeyCode::KeyE => 'e',
-        KeyCode::KeyF => 'f',
-        KeyCode::KeyG => 'g',
-        KeyCode::KeyH => 'h',
-        KeyCode::KeyI => 'i',
-        KeyCode::KeyJ => 'j',
-        KeyCode::KeyK => 'k',
-        KeyCode::KeyL => 'l',
-        KeyCode::KeyM => 'm',
-        KeyCode::KeyN => 'n',
-        KeyCode::KeyO => 'o',
-        KeyCode::KeyP => 'p',
-        KeyCode::KeyQ => 'q',
-        KeyCode::KeyR => 'r',
-        KeyCode::KeyS => 's',
-        KeyCode::KeyT => 't',
-        KeyCode::KeyU => 'u',
-        KeyCode::KeyV => 'v',
-        KeyCode::KeyW => 'w',
-        KeyCode::KeyX => 'x',
-        KeyCode::KeyY => 'y',
-        KeyCode::KeyZ => 'z',
-        KeyCode::Digit0 => '0',
-        KeyCode::Digit1 => '1',
-        KeyCode::Digit2 => '2',
-        KeyCode::Digit3 => '3',
-        KeyCode::Digit4 => '4',
-        KeyCode::Digit5 => '5',
-        KeyCode::Digit6 => '6',
-        KeyCode::Digit7 => '7',
-        KeyCode::Digit8 => '8',
-        KeyCode::Digit9 => '9',
-        KeyCode::Backquote => '`',
-        KeyCode::Backslash => '\\',
-        KeyCode::BracketLeft => '[',
-        KeyCode::BracketRight => ']',
-        KeyCode::Comma => ',',
-        KeyCode::Equal => '=',
-        KeyCode::Minus => '-',
-        KeyCode::Period => '.',
-        KeyCode::Quote => '\'',
-        KeyCode::Semicolon => ';',
-        KeyCode::Slash => '/',
+    let ch = match physical {
+        PhysicalKey::KeyA => 'a',
+        PhysicalKey::KeyB => 'b',
+        PhysicalKey::KeyC => 'c',
+        PhysicalKey::KeyD => 'd',
+        PhysicalKey::KeyE => 'e',
+        PhysicalKey::KeyF => 'f',
+        PhysicalKey::KeyG => 'g',
+        PhysicalKey::KeyH => 'h',
+        PhysicalKey::KeyI => 'i',
+        PhysicalKey::KeyJ => 'j',
+        PhysicalKey::KeyK => 'k',
+        PhysicalKey::KeyL => 'l',
+        PhysicalKey::KeyM => 'm',
+        PhysicalKey::KeyN => 'n',
+        PhysicalKey::KeyO => 'o',
+        PhysicalKey::KeyP => 'p',
+        PhysicalKey::KeyQ => 'q',
+        PhysicalKey::KeyR => 'r',
+        PhysicalKey::KeyS => 's',
+        PhysicalKey::KeyT => 't',
+        PhysicalKey::KeyU => 'u',
+        PhysicalKey::KeyV => 'v',
+        PhysicalKey::KeyW => 'w',
+        PhysicalKey::KeyX => 'x',
+        PhysicalKey::KeyY => 'y',
+        PhysicalKey::KeyZ => 'z',
+        PhysicalKey::Digit0 => '0',
+        PhysicalKey::Digit1 => '1',
+        PhysicalKey::Digit2 => '2',
+        PhysicalKey::Digit3 => '3',
+        PhysicalKey::Digit4 => '4',
+        PhysicalKey::Digit5 => '5',
+        PhysicalKey::Digit6 => '6',
+        PhysicalKey::Digit7 => '7',
+        PhysicalKey::Digit8 => '8',
+        PhysicalKey::Digit9 => '9',
+        PhysicalKey::Backquote => '`',
+        PhysicalKey::Backslash => '\\',
+        PhysicalKey::BracketLeft => '[',
+        PhysicalKey::BracketRight => ']',
+        PhysicalKey::Comma => ',',
+        PhysicalKey::Equal => '=',
+        PhysicalKey::Minus => '-',
+        PhysicalKey::Period => '.',
+        PhysicalKey::Quote => '\'',
+        PhysicalKey::Semicolon => ';',
+        PhysicalKey::Slash => '/',
         _ => return None,
     };
     Some(ch as u32)
@@ -108,18 +104,12 @@ mod tests {
 
     #[test]
     fn only_single_non_ascii_letters_use_the_physical_latin_letter() {
-        let key = Key::Character("\u{430}".into());
-        let physical = PhysicalKey::Code(KeyCode::KeyF);
-        assert_eq!(latin_shortcut_letter(&key, physical), Some('f'));
-        assert_eq!(
-            latin_shortcut_letter(&key, PhysicalKey::Code(KeyCode::Digit1)),
-            None
-        );
+        let key = Key::Character("\u{430}");
+        let physical = PhysicalKey::KeyF;
+        assert_eq!(latin_shortcut_letter(key, physical), Some('f'));
+        assert_eq!(latin_shortcut_letter(key, PhysicalKey::Digit1), None);
         for text in ["a", "\u{430}\u{431}", "\u{20ac}"] {
-            assert_eq!(
-                latin_shortcut_letter(&Key::Character(text.into()), physical),
-                None
-            );
+            assert_eq!(latin_shortcut_letter(Key::Character(text), physical), None);
         }
     }
 }

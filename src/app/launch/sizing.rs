@@ -204,7 +204,7 @@ impl WindowConfiguration {
     fn settle_fonts(
         &mut self,
         size: &mut StartupSize,
-        config: config41::Config,
+        config: std::sync::Arc<config41::Config>,
     ) {
         let prepared = &mut self.prepared;
         let fonts_changed = prepared
@@ -295,10 +295,10 @@ mod tests {
     #[test]
     fn fractional_dpi_rounds_cells_before_sizing_the_configured_grid() {
         let mut prepared = test_configuration(Instant::now()).prepared;
-        prepared.window.config.dimensions =
+        std::sync::Arc::make_mut(&mut prepared.window.config).dimensions =
             config41::WindowDimensions::try_from("103x37".to_owned()).unwrap();
-        prepared.window.config.dpi_scale = None;
-        prepared.window.config.gutter = true;
+        std::sync::Arc::make_mut(&mut prepared.window.config).dpi_scale = None;
+        std::sync::Arc::make_mut(&mut prepared.window.config).gutter = true;
         prepared.window.font_system = FontSystem::new(None, 20.0, 1);
         let scale = 1.25;
         let mut fonts = prepared.window.font_system.fork();
@@ -310,7 +310,7 @@ mod tests {
 
         assert_ne!(grid(logical), expected);
         assert_eq!(grid(fitted), expected);
-        prepared.window.config.dpi_scale = Some(1.25);
+        std::sync::Arc::make_mut(&mut prepared.window.config).dpi_scale = Some(1.25);
         assert_eq!(
             requested_window_size(&prepared, Some(2.0)).to_physical::<u32>(2.0),
             fitted
@@ -367,8 +367,9 @@ mod tests {
             &mut size,
             config41::Config {
                 font_size: config.font_size + 1.0,
-                ..config
-            },
+                ..(*config).clone()
+            }
+            .into(),
         );
         assert!(!size.can_fit_fonts);
     }

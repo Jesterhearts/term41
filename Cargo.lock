@@ -703,6 +703,7 @@ dependencies = [
 name = "config41"
 version = "0.3.1"
 dependencies = [
+ "arc-swap",
  "cursor-icon",
  "dirs 7.0.0",
  "indexmap",
@@ -712,6 +713,7 @@ dependencies = [
  "notify",
  "palette",
  "parking_lot 0.13.0",
+ "runtime41",
  "serde",
  "serde_ignored",
  "serde_json",
@@ -723,6 +725,7 @@ dependencies = [
  "toml",
  "tracing",
  "utils41",
+ "windows-sys 0.101.0",
  "winit",
 ]
 
@@ -1967,6 +1970,7 @@ dependencies = [
 name = "input-encoding41"
 version = "0.3.1"
 dependencies = [
+ "bitflags 2.13.2",
  "terminal41",
  "vte-mode41",
  "winit",
@@ -5983,7 +5987,6 @@ dependencies = [
  "utils41",
  "wasm-bindgen",
  "web-sys",
- "winit",
 ]
 
 [[package]]

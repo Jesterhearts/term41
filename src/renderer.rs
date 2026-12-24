@@ -1056,13 +1056,13 @@ impl RenderHost {
         if reloads.contains(ConfigReloads::SETTINGS) {
             // The full snapshot includes the latest catalog and reloads scripts
             // once.
-            self.apply_config(config());
+            self.apply_config(Arc::unwrap_or_clone(config()));
         } else {
             if reloads.contains(ConfigReloads::SCRIPTS) {
                 self.reload_scripts();
             }
             if reloads.contains(ConfigReloads::CATALOGS) {
-                self.apply_completion_catalog(config41::command_completions());
+                self.apply_completion_catalog(config().command_editor.command_completions.clone());
             }
         }
     }
@@ -1699,7 +1699,7 @@ fn reload_preserves_startup_settings_while_gpu_preparation_is_blocked() {
             VSync::Off
         },
         gutter: !reloaded.gutter,
-        ..reloaded.clone()
+        ..(*reloaded).clone()
     };
     let (window, messages) = headless_host();
     let (start_tabs, startup_tabs) = mpsc::sync_channel(1);

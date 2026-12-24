@@ -87,8 +87,11 @@ pub(crate) enum WindowMessage {
         key: RecentHistoryKey,
         entries: Option<Arc<[HistoryEntry]>>,
     },
-    AllHistoryLoaded(u64, Result<super::HistoryDeletionState, String>),
-    HistoryDeletionFiltered(u64, super::HistoryDeletionState),
+    AllHistoryLoaded(
+        u64,
+        Result<super::history_deletion::HistoryDeletionPreview, String>,
+    ),
+    HistoryDeletionFiltered(u64, super::history_deletion::HistoryFilterResult),
     HistoryMutationFinished(Result<String, String>),
     CommandCatalogLoaded(CommandCatalog),
     CommandEditorConfigChanged,
@@ -999,7 +1002,7 @@ pub(crate) struct ForwardedKey {
 
 #[derive(Clone)]
 pub(crate) enum ForwardedKeyEncoding {
-    Sequence(Vec<u8>),
+    Sequence(input_encoding41::EncodedKey),
     Terminal {
         key: Key,
         key_without_modifiers: Key,
@@ -1075,6 +1078,7 @@ pub(crate) struct ModalRuntime {
     pub(crate) command_palette: Option<super::command_palette::CommandPaletteState>,
     pub(super) window_picker: Option<super::WindowPicker>,
     pub(super) history_filter_in_flight: Option<u64>,
+    pub(super) history_filter_scorer: Option<super::fuzzy::FuzzyScorer>,
     pub(crate) recording: super::recording::RecordingModalState,
     pub(crate) permission_modal: Option<PermissionModalState>,
     pub(crate) pending_download: Option<super::downloads::PendingDownload>,

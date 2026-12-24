@@ -140,7 +140,7 @@ history41.workspace            = true
 hooks41.workspace              = true
 image41                        = { workspace = true, features = ["file-media"] }
 infer.workspace                = true
-input-encoding41.workspace     = true
+input-encoding41               = { workspace = true, features = ["winit"] }
 log.workspace                  = true
 notify41.workspace             = true
 nucleo-matcher.workspace       = true

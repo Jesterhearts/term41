@@ -7,6 +7,7 @@ use winit::event::WindowEvent;
 use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::window::Window;
 use x11rb::connection::Connection;
+use x11rb::connection::RequestConnection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xkb;
 use x11rb::protocol::xproto;
@@ -134,15 +135,17 @@ impl KeySnapshots {
 impl Indicators {
     fn connect() -> Option<Self> {
         let (connection, _) = x11rb::connect(None).ok()?;
-        if !connection
-            .xkb_use_extension(1, 0)
-            .ok()?
-            .reply()
-            .ok()?
-            .supported
-        {
-            return None;
-        }
+        connection
+            .prefetch_extension_information(xkb::X11_EXTENSION_NAME)
+            .ok()?;
+        let caps = connection.intern_atom(false, b"Caps Lock").ok()?;
+        let num = connection.intern_atom(false, b"Num Lock").ok()?;
+        let caps_atom = caps.reply().ok()?.atom;
+        let num_atom = num.reply().ok()?.atom;
+
+        // The server handles UseExtension before the following XKB requests
+        // on this connection. They can all share one trip.
+        let extension = connection.xkb_use_extension(1, 0).ok()?;
         let device = xkb::ID::USE_CORE_KBD.into();
         let repeat = xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT;
         connection
@@ -166,8 +169,6 @@ impl Indicators {
                 &xkb::SelectEventsAux::default(),
             )
             .ok()?;
-        let caps = connection.intern_atom(false, b"Caps Lock").ok()?;
-        let num = connection.intern_atom(false, b"Num Lock").ok()?;
         let request = |atom| {
             connection.xkb_get_named_indicator(
                 device,
@@ -176,10 +177,13 @@ impl Indicators {
                 atom,
             )
         };
-        let caps = request(caps.reply().ok()?.atom).ok()?;
-        let num = request(num.reply().ok()?.atom).ok()?;
+        let caps = request(caps_atom).ok()?;
+        let num = request(num_atom).ok()?;
         let initial = connection.xkb_get_indicator_state(device).ok()?;
         let initial_sequence = initial.sequence_number();
+        if !extension.reply().ok()?.supported {
+            return None;
+        }
         let caps_mask = indicator_mask(caps.reply().ok()?);
         let num_mask = indicator_mask(num.reply().ok()?);
         let initial = initial.reply().ok()?;

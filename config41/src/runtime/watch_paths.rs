@@ -4,14 +4,14 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 
-#[cfg(target_os = "linux")]
-use notify::EventKind;
 use notify::RecommendedWatcher;
 use notify::RecursiveMode;
 use notify::Watcher;
 
 #[cfg(target_os = "linux")]
-use super::publication::ConfigGeneration;
+use super::inode_watches::InodeListener;
+#[cfg(target_os = "linux")]
+use super::inode_watches::InodeWatches;
 
 #[derive(Default)]
 pub(super) struct WatchPaths {
@@ -20,14 +20,16 @@ pub(super) struct WatchPaths {
     pub(super) config_target: Option<PathBuf>,
     pub(super) config_links: BTreeSet<PathBuf>,
     #[cfg(target_os = "linux")]
-    pub(super) config_file: ConfigFileWatch,
+    pub(super) inodes: InodeWatches,
     pub(super) completions: BTreeMap<PathBuf, CompletionWatchPaths>,
     pub(super) scripts: ScriptWatchPaths,
-    pub(super) external_dirs: BTreeSet<PathBuf>,
+    pub(super) external_config_dirs: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct ScriptWatchPaths {
+    #[cfg(target_os = "linux")]
+    entries: BTreeSet<PathBuf>,
     pub(super) files: BTreeSet<PathBuf>,
     pub(super) links: BTreeSet<PathBuf>,
     pub(super) directory: Option<PathBuf>,
@@ -38,10 +40,20 @@ pub(super) fn is_script_file_in(
     path: &Path,
     directory: &Path,
 ) -> bool {
-    path.parent() == Some(directory) && path.extension().is_some_and(|ext| ext == "lua")
+    path.parent() == Some(directory)
+        && path.extension().is_some_and(|ext| ext == "lua")
+        && path.file_stem().and_then(|stem| stem.to_str()).is_some()
 }
 
 impl ScriptWatchPaths {
+    #[cfg(target_os = "linux")]
+    pub(super) fn contains(
+        &self,
+        path: &Path,
+    ) -> bool {
+        self.entries.contains(path) || self.files.contains(path) || self.links.contains(path)
+    }
+
     pub(super) fn adds_external_paths(
         &self,
         previous: &Self,
@@ -62,13 +74,19 @@ impl ScriptWatchPaths {
         let mut paths = Self::default();
         collect_link_paths(scripts_dir, &mut paths.links);
         paths.directory = scripts_dir.canonicalize().ok();
-        if let Ok(entries) = scripts_dir.read_dir() {
-            for path in entries.flatten().map(|entry| entry.path()) {
-                if path.extension().is_some_and(|ext| ext == "lua") {
+        match crate::lua_scripts::list_lua_scripts(scripts_dir) {
+            Ok(selected) => {
+                for path in selected.files.into_values() {
                     collect_link_paths(&path, &mut paths.links);
                     paths.files.extend(watched_file_target(&path));
+                    #[cfg(target_os = "linux")]
+                    paths.entries.insert(path);
                 }
             }
+            Err(error) => warn!(
+                "could not list Lua watch paths in {}: {error}",
+                scripts_dir.display()
+            ),
         }
         paths.directories = watch_directories(
             paths
@@ -246,12 +264,17 @@ impl WatchPaths {
                     ..Default::default()
                 });
         }
-        self.refresh_external_dirs(watcher, config_path);
+        self.refresh_config_dirs(watcher, config_path);
         #[cfg(target_os = "linux")]
-        self.config_file.refresh(watcher, config_path);
+        {
+            self.inodes.retain(|listener| match listener {
+                InodeListener::Catalog(path) => membership.contains(path.as_path()),
+                _ => true,
+            });
+        }
     }
 
-    pub(super) fn refresh_external_dirs(
+    fn refresh_config_dirs(
         &mut self,
         watcher: &mut RecommendedWatcher,
         config_path: &Path,
@@ -260,136 +283,85 @@ impl WatchPaths {
         // the original inode is gone. The config directory is already watched
         // recursively.
         let base = config_path.parent();
-        let parent = base.and_then(Path::parent);
-        let dirs: BTreeSet<_> = watch_directories(
+        let dirs = watch_directories(
             self.config_target
                 .iter()
                 .chain(&self.config_links)
                 .filter_map(|path| path.parent())
                 .chain(base),
         )
-        .chain(self.scripts.directories.iter().cloned())
-        .chain(
-            self.completions
-                .values()
-                .flat_map(|watched| watched.directories.iter().cloned()),
-        )
-        .filter(|dir| {
-            self.base_target
-                .as_ref()
-                .is_none_or(|base| !dir.starts_with(base))
-                && parent != Some(dir.as_path())
-        })
+        .filter(|dir| !self.config_tree_covers(dir, config_path))
         .collect();
-        for dir in self.external_dirs.difference(&dirs) {
-            let _ = watcher.unwatch(dir);
-        }
-        self.external_dirs.retain(|dir| dirs.contains(dir));
-        for dir in dirs {
-            if self.external_dirs.contains(&dir) {
-                continue;
-            }
-            match watcher.watch(&dir, RecursiveMode::NonRecursive) {
-                Ok(()) => {
-                    self.external_dirs.insert(dir);
-                }
-                Err(error) => warn!(
-                    "failed to watch configuration files in {}: {error}",
-                    dir.display()
-                ),
-            }
-        }
+        sync_directory_watches(watcher, &mut self.external_config_dirs, &dirs);
+    }
+
+    fn config_tree_covers(
+        &self,
+        dir: &Path,
+        config_path: &Path,
+    ) -> bool {
+        self.base_target
+            .as_ref()
+            .is_some_and(|base| dir.starts_with(base))
+            || config_path.parent().and_then(Path::parent) == Some(dir)
+    }
+
+    pub(super) fn external_file_directories(
+        &self,
+        config_path: &Path,
+    ) -> BTreeSet<PathBuf> {
+        self.scripts
+            .directories
+            .iter()
+            .chain(
+                self.completions
+                    .values()
+                    .flat_map(|watched| &watched.directories),
+            )
+            .filter(|dir| {
+                !self.config_tree_covers(dir, config_path)
+                    && !self.external_config_dirs.contains(*dir)
+            })
+            .cloned()
+            .collect()
     }
 }
 
-#[cfg(target_os = "linux")]
-#[derive(Default)]
-pub(super) struct ConfigFileWatch {
-    next_id: u64,
-    active: Option<(u64, ConfigGeneration, std::fs::File)>,
-}
-
-#[cfg(target_os = "linux")]
-impl ConfigFileWatch {
-    pub(super) fn refresh(
-        &mut self,
-        watcher: &mut notify::RecommendedWatcher,
-        config_path: &Path,
-    ) {
-        use std::os::unix::fs::OpenOptionsExt as _;
-
-        use notify::Watcher as _;
-
-        let generation = ConfigGeneration::read(config_path);
-        if let Some((_, watched, _)) = &self.active
-            && generation
-                .as_ref()
-                .is_some_and(|file| watched.same_file(file))
-        {
-            return;
-        }
-        self.clear(watcher);
-        let Some(generation) = generation else {
-            return;
-        };
-        // Pin the inode while registering the watch. O_PATH does not count
-        // as a reader or writer, so it does not interfere with read leases.
-        let Ok(file) = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH)
-            .open(config_path)
-        else {
-            return;
-        };
-        if !generation.matches_file(&file) {
-            return;
-        }
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        let options = notify::WatchPathConfig::new(notify::RecursiveMode::NonRecursive)
-            .with_dereference_symlinks(true)
-            .with_user_data(id);
-        match watcher.watch_with(&fd_path(&file), options) {
-            Ok(()) => self.active = Some((id, generation, file)),
+pub(super) fn sync_directory_watches(
+    watcher: &mut RecommendedWatcher,
+    watched: &mut BTreeSet<PathBuf>,
+    desired: &BTreeSet<PathBuf>,
+) -> BTreeSet<PathBuf> {
+    discard_directory_watches(watcher, watched, |dir| !desired.contains(dir));
+    let mut added = BTreeSet::new();
+    for dir in desired.difference(watched) {
+        match watcher.watch(dir, RecursiveMode::NonRecursive) {
+            Ok(()) => {
+                added.insert(dir.clone());
+            }
             Err(error) => warn!(
-                "failed to watch config inode at {}: {error}",
-                config_path.display()
+                "failed to watch configuration files in {}: {error}",
+                dir.display()
             ),
         }
     }
-
-    pub(super) fn clear(
-        &mut self,
-        watcher: &mut notify::RecommendedWatcher,
-    ) {
-        use notify::Watcher as _;
-
-        if let Some((_, _, file)) = self.active.take() {
-            let _ = watcher.unwatch(&fd_path(&file));
-        }
-    }
-
-    pub(super) fn matches_close(
-        &self,
-        id: u64,
-        kind: EventKind,
-        generation: &ConfigGeneration,
-    ) -> bool {
-        use notify::event::AccessKind;
-        use notify::event::AccessMode;
-
-        kind == EventKind::Access(AccessKind::Close(AccessMode::Write))
-            && self.active.as_ref().is_some_and(|(active_id, watched, _)| {
-                *active_id == id && watched.same_file(generation)
-            })
-    }
+    watched.extend(added.iter().cloned());
+    added
 }
 
-#[cfg(target_os = "linux")]
-fn fd_path(file: &std::fs::File) -> PathBuf {
-    use std::os::fd::AsRawFd as _;
-
-    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+pub(super) fn discard_directory_watches(
+    watcher: &mut RecommendedWatcher,
+    watched: &mut BTreeSet<PathBuf>,
+    discard: impl Fn(&Path) -> bool,
+) {
+    watched.retain(|dir| {
+        if discard(dir) {
+            let _ = watcher.unwatch(dir);
+            false
+        } else {
+            true
+        }
+    });
 }
 
 pub(super) fn touches_strict_ancestor<'a>(

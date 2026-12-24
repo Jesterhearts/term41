@@ -4,12 +4,10 @@ use std::time::Instant;
 use notify::EventKind;
 
 use super::ConfigReload;
-use super::WATCH_DEBOUNCE;
+use super::RetryBackoff;
 use super::installation::ConfigLoadError;
-use super::installation::MAX_CONFIG_BYTES;
 use super::installation::load_from;
-use super::installation::parse_loaded_config;
-use crate::regular_file::read_strictly_completed_text;
+use super::installation::load_stable_config;
 use crate::schema::ParsedConfig;
 
 #[cfg(target_os = "linux")]
@@ -23,6 +21,7 @@ enum PendingConfig {
     #[cfg(target_os = "linux")]
     Confirmed(Option<ConfigGeneration>, linux::PublicationSource),
     Reload(ConfigReload),
+    CatchUp,
     #[cfg(target_os = "linux")]
     Create(linux::PendingConfigCreate),
 }
@@ -142,22 +141,29 @@ pub(super) struct ConfigPublication {
     pending: Option<PendingConfig>,
     deadline: Option<Instant>,
     from_rescan: bool,
-    confirmation_retry: Option<Instant>,
+    save_backoff: RetryBackoff,
 }
 
 impl ConfigPublication {
     pub(super) fn new(startup_retry: bool) -> Self {
-        Self {
-            confirmation_retry: startup_retry.then(|| Instant::now() + WATCH_DEBOUNCE),
-            ..Self::default()
+        let mut publication = Self::default();
+        if startup_retry {
+            publication.catch_up(Instant::now() + super::WATCH_DEBOUNCE);
         }
+        publication
+    }
+
+    pub(super) fn catch_up(
+        &mut self,
+        deadline: Instant,
+    ) {
+        self.pending = Some(PendingConfig::CatchUp);
+        self.deadline = Some(deadline);
+        self.save_backoff = RetryBackoff::default();
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.deadline
-            .into_iter()
-            .chain(self.confirmation_retry)
-            .min()
     }
 
     pub(super) fn cancel(&mut self) {
@@ -172,12 +178,10 @@ impl ConfigPublication {
         &mut self,
         deadline: Instant,
     ) {
-        *self = Self {
-            pending: None,
-            deadline: Some(deadline),
-            from_rescan: true,
-            confirmation_retry: self.confirmation_retry,
-        };
+        self.pending = None;
+        self.deadline = Some(deadline);
+        self.from_rescan = true;
+        self.save_backoff = RetryBackoff::default();
     }
 
     pub(super) fn saved(
@@ -196,15 +200,15 @@ impl ConfigPublication {
         let _ = generation;
         self.deadline = Some(deadline);
         self.pending = Some(PendingConfig::Reload(reload));
+        self.save_backoff = RetryBackoff::default();
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn retry(
         &mut self,
         pending: PendingConfig,
     ) {
-        self.pending = Some(pending);
-        self.deadline = Some(Instant::now() + WATCH_DEBOUNCE);
+        self.deadline = self.save_backoff.retry_at(Instant::now());
+        self.pending = self.deadline.map(|_| pending);
     }
 
     pub(super) fn flush(
@@ -212,49 +216,8 @@ impl ConfigPublication {
         path: &Path,
         queued_at: Instant,
     ) -> Option<ConfigReplacement> {
-        let replacement = self
-            .take_pending(queued_at)
-            .and_then(|pending| self.flush_save(path, pending));
-        self.finish_flush(path, queued_at, replacement)
-    }
-
-    fn finish_flush(
-        &mut self,
-        path: &Path,
-        queued_at: Instant,
-        replacement: Option<ConfigReplacement>,
-    ) -> Option<ConfigReplacement> {
-        if let Some(replacement) = replacement {
-            if replacement.1.confidence() == ConfigReload::Confirmed {
-                self.confirmation_retry = None;
-            }
-            return Some(replacement);
-        }
-        self.confirmation_retry.take_if(|at| *at <= queued_at)?;
-        self.confirm_current_file(path)
-    }
-
-    fn confirm_current_file(
-        &mut self,
-        path: &Path,
-    ) -> Option<ConfigReplacement> {
-        match read_strictly_completed_text(path, MAX_CONFIG_BYTES) {
-            Ok(text) => Some((
-                parse_loaded_config(path, &text),
-                ReloadStatus::Confidence(ConfigReload::Confirmed),
-            )),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                self.confirmation_retry = Some(Instant::now() + WATCH_DEBOUNCE);
-                None
-            }
-            Err(source) => Some((
-                Err(ConfigLoadError::Read {
-                    path: path.to_owned(),
-                    source,
-                }),
-                ReloadStatus::Confidence(ConfigReload::Unconfirmed),
-            )),
-        }
+        self.take_pending(queued_at)
+            .and_then(|pending| self.flush_save(path, pending))
     }
 
     fn take_pending(
@@ -284,18 +247,13 @@ impl ConfigPublication {
             PendingConfig::Confirmed(..) | PendingConfig::Create(_) => {
                 self.flush_linux(path, pending)
             }
+            PendingConfig::CatchUp => self.flush_stable(path, pending),
             #[cfg(target_os = "windows")]
-            PendingConfig::Reload(ConfigReload::Confirmed) => {
-                // The publisher can rename a file while its writer is still
-                // open. Require the same writer exclusion as at startup.
-                self.confirm_current_file(path)
-            }
+            PendingConfig::Reload(ConfigReload::Confirmed) => self.flush_stable(path, pending),
             PendingConfig::Reload(reload) => {
                 let replacement = load_from(path);
                 #[cfg(target_os = "windows")]
-                if matches!(&replacement, Err(ConfigLoadError::Read { source, .. })
-                    if source.kind() == std::io::ErrorKind::WouldBlock)
-                {
+                if read_would_block(&replacement) {
                     self.retry(pending);
                     return None;
                 }
@@ -303,6 +261,32 @@ impl ConfigPublication {
             }
         }
     }
+
+    fn flush_stable(
+        &mut self,
+        path: &Path,
+        pending: PendingConfig,
+    ) -> Option<ConfigReplacement> {
+        // A rename can publish a file whose writer is still open. Catch-up
+        // can also miss the start of a write before the watch was attached.
+        let replacement = load_stable_config(path);
+        if read_would_block(&replacement) {
+            self.retry(pending);
+            return None;
+        }
+        self.save_backoff = RetryBackoff::default();
+        let confidence = if cfg!(any(target_os = "linux", target_os = "windows")) {
+            ConfigReload::Confirmed
+        } else {
+            ConfigReload::Debounced
+        };
+        Some((replacement, ReloadStatus::Confidence(confidence)))
+    }
+}
+
+fn read_would_block(replacement: &Result<ParsedConfig, ConfigLoadError>) -> bool {
+    matches!(replacement, Err(ConfigLoadError::Read { source, .. })
+        if source.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 pub(super) fn save_confidence(kind: EventKind) -> ConfigReload {

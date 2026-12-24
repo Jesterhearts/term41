@@ -1,8 +1,14 @@
 use std::collections::HashMap;
 
+use input_encoding41::EncodedKey;
+use input_encoding41::Key;
+use input_encoding41::KeyLocation;
 use input_encoding41::KittyInput;
 use input_encoding41::KittyKeyEventType;
 use input_encoding41::KittyKeyIdentity;
+use input_encoding41::Modifiers;
+use input_encoding41::NamedKey;
+use input_encoding41::PhysicalKey;
 use input_encoding41::encode_tracked_key_event;
 use input_encoding41::kitty_encode_release;
 use input_encoding41::legacy_control_byte;
@@ -18,11 +24,6 @@ use web_sys::CanvasRenderingContext2d;
 use web_sys::HtmlCanvasElement;
 use web_sys::ImageData;
 use web_sys::KeyboardEvent;
-use winit::keyboard::Key;
-use winit::keyboard::KeyLocation;
-use winit::keyboard::ModifiersState;
-use winit::keyboard::NamedKey;
-use winit::keyboard::PhysicalKey;
 
 use crate::app::App;
 use crate::canvas_pixels::CanvasPixels;
@@ -114,7 +115,7 @@ impl BrowserTerminal {
             let modes = self.app.keyboard_modes();
             for (_, press) in self.kitty_presses.drain() {
                 if let Some(bytes) =
-                    kitty_encode_release(press, ModifiersState::empty(), self.lock_keys, &modes)
+                    kitty_encode_release(press, Modifiers::empty(), self.lock_keys, &modes)
                 {
                     self.app.input(&bytes, now);
                 }
@@ -135,7 +136,7 @@ impl BrowserTerminal {
         event: KeyboardEvent,
     ) -> bool {
         let code = event.code();
-        let physical = PhysicalKey::from_key_code_attribute_value(&code);
+        let physical = PhysicalKey::from_name(&code);
         self.lock_keys
             .set(KittyKeys::CAPS_LOCK, event.get_modifier_state("CapsLock"));
         self.lock_keys
@@ -162,11 +163,9 @@ impl BrowserTerminal {
         &self,
         event: &KeyboardEvent,
     ) -> Option<u8> {
-        let key = character_key(&event.key())?;
-        legacy_control_byte(
-            &key,
-            PhysicalKey::from_key_code_attribute_value(&event.code()),
-        )
+        let text = event.key();
+        let key = character_key(&text)?;
+        legacy_control_byte(key, PhysicalKey::from_name(&event.code()))
     }
 
     pub fn pointer(
@@ -234,16 +233,17 @@ fn encode(
     physical: PhysicalKey,
     lock_keys: KittyKeys,
     press: &mut Option<KittyKeyIdentity>,
-) -> Option<Vec<u8>> {
-    let mut modifiers = ModifiersState::empty();
-    modifiers.set(ModifiersState::SHIFT, e.shift_key());
-    modifiers.set(ModifiersState::ALT, e.alt_key());
-    modifiers.set(ModifiersState::CONTROL, e.ctrl_key());
-    modifiers.set(ModifiersState::SUPER, e.meta_key());
+) -> Option<EncodedKey> {
+    let mut modifiers = Modifiers::empty();
+    modifiers.set(Modifiers::SHIFT, e.shift_key());
+    modifiers.set(Modifiers::ALT, e.alt_key());
+    modifiers.set(Modifiers::CONTROL, e.ctrl_key());
+    modifiers.set(Modifiers::SUPER, e.meta_key());
     if e.type_() == "keyup" {
         return kitty_encode_release(press.take()?, modifiers, lock_keys, modes);
     }
-    let (key, base) = logical_keys(e)?;
+    let text = e.key();
+    let key = logical_key(&text)?;
     let location = match e.location() {
         1 => KeyLocation::Left,
         2 => KeyLocation::Right,
@@ -256,8 +256,10 @@ fn encode(
         KittyKeyEventType::Press
     };
     let input = KittyInput {
-        key: &key,
-        key_without_modifiers: &base,
+        key,
+        // DOM events only expose the resolved key. Kitty folds its case when
+        // deriving the primary code.
+        key_without_modifiers: key,
         text: key.to_text(),
         physical,
         location,
@@ -268,47 +270,13 @@ fn encode(
     encode_tracked_key_event(input, modes, press)
 }
 
-fn logical_keys(e: &KeyboardEvent) -> Option<(Key, Key)> {
-    let key = e.key();
-    let named = match key.as_str() {
-        "Enter" => NamedKey::Enter,
-        "Insert" => NamedKey::Insert,
-        "Clear" => NamedKey::Clear,
-        "Shift" => NamedKey::Shift,
-        "Control" => NamedKey::Control,
-        "Alt" => NamedKey::Alt,
-        "Meta" => NamedKey::Meta,
-        "F1" => NamedKey::F1,
-        "F2" => NamedKey::F2,
-        "F3" => NamedKey::F3,
-        "F4" => NamedKey::F4,
-        "F5" => NamedKey::F5,
-        "F6" => NamedKey::F6,
-        "F7" => NamedKey::F7,
-        "F8" => NamedKey::F8,
-        "F9" => NamedKey::F9,
-        "F10" => NamedKey::F10,
-        "F11" => NamedKey::F11,
-        "F12" => NamedKey::F12,
-        "Escape" => NamedKey::Escape,
-        "Tab" => NamedKey::Tab,
-        "Backspace" => NamedKey::Backspace,
-        "Delete" => NamedKey::Delete,
-        "ArrowUp" => NamedKey::ArrowUp,
-        "ArrowDown" => NamedKey::ArrowDown,
-        "ArrowLeft" => NamedKey::ArrowLeft,
-        "ArrowRight" => NamedKey::ArrowRight,
-        "Home" => NamedKey::Home,
-        "End" => NamedKey::End,
-        "PageUp" => NamedKey::PageUp,
-        "PageDown" => NamedKey::PageDown,
-        _ => {
-            let character = character_key(&key)?;
-            return Some((character, Key::Character(key.to_lowercase().into())));
-        }
-    };
-    Some((Key::Named(named), Key::Named(named)))
+fn logical_key(text: &str) -> Option<Key<'_>> {
+    match NamedKey::from_name(text) {
+        NamedKey::Other => character_key(text),
+        named => Some(Key::Named(named)),
+    }
 }
-fn character_key(text: &str) -> Option<Key> {
-    (text.chars().count() == 1).then(|| Key::Character(text.into()))
+
+fn character_key(text: &str) -> Option<Key<'_>> {
+    (text.chars().count() == 1).then_some(Key::Character(text))
 }

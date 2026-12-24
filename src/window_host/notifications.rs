@@ -251,7 +251,7 @@ pub(super) fn command_finished(
         &host.input,
         id,
         host.window.as_ref().map(|window| window.has_focus()),
-        config41::shell_integration().notify_on_finish,
+        config41::config().shell_integration.notify_on_finish,
         exit,
     ) {
         send(message);
@@ -448,7 +448,7 @@ pub(super) fn tick(
     let enabled = window_allows_notifications(
         &host.input,
         host.window.as_ref().map(|window| window.has_focus()),
-        config41::shell_integration().notify_on_finish,
+        config41::config().shell_integration.notify_on_finish,
     );
     let mut deadline = None;
     for (id, endpoint) in &mut host.input.endpoints {

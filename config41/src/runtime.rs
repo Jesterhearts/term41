@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::Weak;
 use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
+use arc_swap::ArcSwap;
 use notify::Event;
 use notify::RecommendedWatcher;
 use notify::RecursiveMode;
@@ -20,6 +23,9 @@ use crate::schema::ParsedConfig;
 
 mod catalog_events;
 mod catalog_loads;
+mod external_watches;
+#[cfg(target_os = "linux")]
+mod inode_watches;
 mod installation;
 pub(super) mod publication;
 mod script_events;
@@ -33,8 +39,19 @@ use catalog_loads::CatalogResult;
 use catalog_loads::CatalogSink;
 use catalog_loads::has_work;
 use catalog_loads::next_direct_result;
+use external_watches::DirectoryUpdateResult;
+use external_watches::ExternalWatches;
+#[cfg(target_os = "linux")]
+use inode_watches::ConfigInodeProbe;
+#[cfg(target_os = "linux")]
+use inode_watches::InodeFile;
+#[cfg(target_os = "linux")]
+use inode_watches::InodeListener;
+#[cfg(target_os = "linux")]
+use inode_watches::WatchResult;
 pub use installation::ConfigChange;
 use installation::ConfigLoadError;
+use installation::ConfigObservation;
 pub use installation::ConfigReload;
 use installation::install_config;
 use installation::load_startup_config;
@@ -43,9 +60,14 @@ use publication::ConfigPublication;
 use publication::ReloadStatus;
 #[cfg(target_os = "linux")]
 use publication::confirmed_save;
+#[cfg(target_os = "linux")]
+use script_events::CreationCheck;
+#[cfg(target_os = "linux")]
+use script_events::ScriptCreationResult;
 use script_events::ScriptEvents;
 #[cfg(target_os = "linux")]
 use script_events::confirm_creation;
+use watch_event::WatchEventImpact;
 use watch_event::classify_watch_event;
 use watch_event::record_config_publication;
 use watch_paths::ScriptWatchPaths;
@@ -54,9 +76,10 @@ use watch_paths::WatchPaths;
 use watch_paths::collect_link_paths;
 #[cfg(test)]
 use watch_paths::completion_watch_paths;
+use watch_paths::discard_directory_watches;
 
 struct LiveConfig {
-    config: Config,
+    config: Arc<Config>,
     confirmed_history_limit: usize,
 }
 
@@ -64,28 +87,60 @@ impl LiveConfig {
     fn new(config: Config) -> Self {
         let confirmed_history_limit = config.command_editor.max_persistent_history_per_dir;
         Self {
-            config,
+            config: Arc::new(config),
             confirmed_history_limit,
         }
     }
 }
 
-static CONFIG: Mutex<Option<LiveConfig>> = Mutex::new(None);
+#[derive(Default)]
+struct ConfigRuntime {
+    live: Mutex<Option<LiveConfig>>,
+    published: ArcSwap<Config>,
+}
+
+impl ConfigRuntime {
+    #[cfg(test)]
+    fn with_config(config: Config) -> Self {
+        let runtime = Self::default();
+        runtime.publish(&mut runtime.lock(), LiveConfig::new(config));
+        runtime
+    }
+
+    fn lock(&self) -> parking_lot::MutexGuard<'_, Option<LiveConfig>> {
+        self.live.lock()
+    }
+
+    fn publish(
+        &self,
+        current: &mut Option<LiveConfig>,
+        live: LiveConfig,
+    ) {
+        self.published.store(Arc::clone(&live.config));
+        *current = Some(live);
+    }
+}
+
+static CONFIG: LazyLock<ConfigRuntime> = LazyLock::new(ConfigRuntime::default);
 
 /// Apply only the values shown in the confirmation. Reject stale or
 /// repeated approvals. The caller must publish the returned change.
 pub fn apply_history_limits(reviewed: crate::HistoryLimits) -> Option<ConfigChange> {
-    approve_limits(CONFIG.lock().as_mut()?, reviewed)
+    let mut current = CONFIG.lock();
+    let live = current.as_mut()?;
+    let change = approve_limits(live, reviewed)?;
+    CONFIG.published.store(Arc::clone(&live.config));
+    Some(change)
 }
 
 fn approve_limits(
     live: &mut LiveConfig,
     reviewed: crate::HistoryLimits,
 ) -> Option<ConfigChange> {
-    let config = &mut live.config;
-    if reviewed == crate::HistoryLimits::default() || config.pending_limits != reviewed {
+    if reviewed == crate::HistoryLimits::default() || live.config.pending_limits != reviewed {
         return None;
     }
+    let config = Arc::make_mut(&mut live.config);
     if let Some(lines) = reviewed.scrollback {
         config.scrollback_lines = lines;
     }
@@ -105,22 +160,23 @@ fn approve_limits(
 }
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(100);
 
-struct SpawnBackoff(Duration);
-
-impl Default for SpawnBackoff {
-    fn default() -> Self {
-        Self(WATCH_DEBOUNCE)
-    }
+#[derive(Default)]
+struct RetryBackoff {
+    attempts: u32,
 }
 
-impl SpawnBackoff {
+impl RetryBackoff {
     fn retry_at(
         &mut self,
         now: Instant,
-    ) -> Instant {
-        let retry_at = now + self.0;
-        self.0 = (self.0 * 2).min(Duration::from_secs(1));
-        retry_at
+    ) -> Option<Instant> {
+        const MAX_RETRIES: u32 = 8;
+        if self.attempts == MAX_RETRIES {
+            return None;
+        }
+        let delay = (WATCH_DEBOUNCE * (1 << self.attempts)).min(Duration::from_secs(1));
+        self.attempts += 1;
+        Some(now + delay)
     }
 }
 
@@ -170,68 +226,78 @@ pub fn scripts_dir_path() -> Option<PathBuf> {
 }
 
 /// Load configuration and notify the caller when config or scripts change.
-pub fn init_config(on_change: impl Fn(ConfigChange) + Send + 'static) -> (Config, ConfigChange) {
+pub fn init_config(
+    on_change: impl Fn(ConfigChange) + Send + 'static
+) -> (Arc<Config>, ConfigChange) {
     let mut current = CONFIG.lock();
-    if let Some(config) = current.as_ref() {
+    if let Some(live) = current.as_ref() {
         warn!("Init config called twice");
-        return (config.config.clone(), ConfigChange::default());
+        return (Arc::clone(&live.config), ConfigChange::default());
     }
 
     let Some(config_path) = config_path() else {
         error!("Failed to initialize config watcher");
-        let defaults = Config::default();
-        *current = Some(LiveConfig::new(defaults.clone()));
-        return (defaults, ConfigChange::default());
+        CONFIG.publish(&mut current, LiveConfig::new(Config::default()));
+        return (config(), ConfigChange::default());
     };
 
-    // Queue events before reading the file so changes during startup are not
-    // missed.
-    let (sender, events) = watch_event_channel();
-    let mut watcher = watch_config_dir(&config_path, move |message| {
-        let _ = sender.send(message);
-    });
-    let mut paths = WatchPaths::default();
-    if let Some(watcher) = &mut watcher {
-        paths.refresh(watcher, &config_path, None);
-    }
-    let (config, startup_change, startup_retry) = load_startup_config(&config_path);
-    *current = Some(LiveConfig::new(config.clone()));
+    let startup = load_startup_config(&config_path);
+    let live = LiveConfig::new(startup.config);
+    let config = Arc::clone(&live.config);
+    CONFIG.publish(&mut current, live);
     drop(current);
 
-    // Keep the callback available for catalog loading if the watcher thread
-    // cannot start. The public callback only needs to be Send.
     let on_change = Arc::new(Mutex::new(on_change));
-    if let Some(watcher) = watcher {
-        let notify = on_change.clone();
-        match spawn_config_watcher(
+    let notify = on_change.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("config-watcher".into())
+        .spawn(move || {
+            run_config_watcher(config_path, startup.observed, |change| {
+                notify.lock()(change)
+            });
+        })
+    {
+        warn!("failed to start config watcher: {error}");
+        if !config.command_editor.completion_files.is_empty() {
+            let files = config.command_editor.completion_files.clone();
+            if let Err(error) = runtime41::spawn_blocking(move || {
+                load_catalogs_without_watcher(&files, &CONFIG, |change| on_change.lock()(change));
+            }) {
+                warn!("failed to schedule completion catalog loading: {error}");
+            }
+        }
+    }
+    (config, startup.change)
+}
+
+fn run_config_watcher(
+    config_path: PathBuf,
+    startup: ConfigObservation,
+    on_change: impl Fn(ConfigChange),
+) {
+    let (sender, events) = watch_event_channel();
+    if let Some(watcher) = watch_config_dir(&config_path, move |message| {
+        let _ = sender.send(message);
+    }) {
+        watch_config_events(
             watcher,
             events,
-            config_path,
-            paths,
-            startup_retry,
-            move |change| notify.lock()(change),
-        ) {
-            Ok(()) => return (config, startup_change),
-            Err(error) => warn!("failed to start config watcher: {error}"),
-        }
+            &config_path,
+            &CONFIG,
+            WatchPaths::default(),
+            Some(startup),
+            ScriptWatchPaths::resolve,
+            on_change,
+        );
+    } else {
+        let config = config();
+        load_catalogs_without_watcher(&config.command_editor.completion_files, &CONFIG, on_change);
     }
-    if !config.command_editor.completion_files.is_empty() {
-        let files = config.command_editor.completion_files.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name("completion-catalogs".into())
-            .spawn(move || {
-                load_catalogs_without_watcher(&files, &CONFIG, |change| on_change.lock()(change));
-            })
-        {
-            warn!("failed to start completion catalog loading: {error}");
-        }
-    }
-    (config, startup_change)
 }
 
 fn load_catalogs_without_watcher(
     files: &[PathBuf],
-    current: &Mutex<Option<LiveConfig>>,
+    current: &ConfigRuntime,
     on_change: impl Fn(ConfigChange),
 ) {
     load_unwatched_catalogs(files, |catalogs| {
@@ -249,7 +315,7 @@ fn load_unwatched_catalogs(
     let mut catalogs = CompletionCatalogs::default();
     let watches = BTreeMap::new();
     while has_work(&loads) {
-        loads.start_pending(&watches, read_catalog);
+        loads.start_pending(&watches, Instant::now(), read_catalog);
         if let Some(result) = next_direct_result(&loads, &results) {
             let mut updated = false;
             for result in std::iter::once(result).chain(results.try_iter()) {
@@ -266,46 +332,22 @@ fn load_unwatched_catalogs(
 }
 
 fn publish_catalogs(
-    current: &Mutex<Option<LiveConfig>>,
+    current: &ConfigRuntime,
     catalogs: &mut CompletionCatalogs,
 ) {
-    let files = current
-        .lock()
-        .as_ref()
-        .map(|live| live.config.command_editor.completion_files.clone());
-    if let Some(files) = files {
-        let merged = catalogs.merge(&files);
-        if let Some(config) = current.lock().as_mut() {
-            config.config.command_editor.command_completions = merged.into();
-        }
+    let mut state = current.lock();
+    if let Some(live) = state.as_mut() {
+        let merged = catalogs.merge(&live.config.command_editor.completion_files);
+        Arc::make_mut(&mut live.config)
+            .command_editor
+            .command_completions = merged.into();
+        current.published.store(Arc::clone(&live.config));
     }
 }
 
-pub fn config() -> Config {
-    CONFIG
-        .lock()
-        .as_ref()
-        .map(|live| live.config.clone())
-        .unwrap_or_default()
-}
-
-/// Read the live catalog without cloning unrelated settings.
-pub fn command_completions() -> Arc<[crate::CommandCompletionConfig]> {
-    CONFIG
-        .lock()
-        .as_ref()
-        .map(|live| live.config.command_editor.command_completions.clone())
-        .unwrap_or_default()
-}
-
-/// Read the live shell settings without cloning the full config on each window
-/// tick.
-pub fn shell_integration() -> crate::ShellIntegrationConfig {
-    CONFIG
-        .lock()
-        .as_ref()
-        .map(|live| live.config.shell_integration)
-        .unwrap_or_default()
+/// Return the current settings. A snapshot stays valid across reloads.
+pub fn config() -> Arc<Config> {
+    CONFIG.published.load_full()
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -359,19 +401,28 @@ fn watch_config_dir(
 #[derive(Debug)]
 enum WatchMessage {
     Event(notify::Result<Event>, Option<ConfigGeneration>),
+    ExternalDirectoryEvent(notify::Result<Event>),
+    ExternalDirectoriesUpdated(DirectoryUpdateResult),
     Flush(Instant),
     ScriptPaths(ScriptWatchPaths),
     CatalogLoaded(CatalogResult),
     #[cfg(target_os = "linux")]
-    ScriptCreationChecked(PathBuf, std::io::Result<()>),
+    ScriptCreationChecked(PathBuf, ScriptCreationResult),
+    #[cfg(target_os = "linux")]
+    ConfigInodeProbed(u64, Option<InodeFile>),
+    #[cfg(target_os = "linux")]
+    BusyInodeEvent(notify::Result<Event>),
+    #[cfg(target_os = "linux")]
+    BusyInodeWatchFinished(WatchResult),
 }
 
 #[derive(Default)]
 struct ScriptPathScan {
     running: bool,
     requested: bool,
+    catch_up: bool,
     retry_at: Option<Instant>,
-    backoff: SpawnBackoff,
+    backoff: RetryBackoff,
 }
 
 impl ScriptPathScan {
@@ -386,7 +437,11 @@ impl ScriptPathScan {
         &mut self,
         now: Instant,
     ) {
-        self.retry_at = Some(self.backoff.retry_at(now));
+        self.retry_at = self.backoff.retry_at(now);
+        if self.retry_at.is_none() {
+            self.requested = false;
+            self.backoff = RetryBackoff::default();
+        }
     }
 
     fn start(
@@ -400,19 +455,17 @@ impl ScriptPathScan {
         }
         let scripts_dir = scripts_dir.to_owned();
         let sender = events.sender.clone();
-        match std::thread::Builder::new()
-            .name("script-watch-paths".into())
-            .spawn(move || {
-                let paths = resolve(&scripts_dir);
-                if let Some(sender) = sender.upgrade() {
-                    let _ = sender.send(WatchMessage::ScriptPaths(paths));
-                }
-            }) {
+        match runtime41::spawn_blocking(move || {
+            let paths = resolve(&scripts_dir);
+            if let Some(sender) = sender.upgrade() {
+                let _ = sender.send(WatchMessage::ScriptPaths(paths));
+            }
+        }) {
             Ok(_) => {
                 self.running = true;
                 self.requested = false;
                 self.retry_at = None;
-                self.backoff = SpawnBackoff::default();
+                self.backoff = RetryBackoff::default();
             }
             Err(error) => {
                 self.defer_start(Instant::now());
@@ -488,57 +541,18 @@ impl WatchEvents {
     }
 }
 
-fn spawn_config_watcher(
-    watcher: RecommendedWatcher,
-    events: WatchEvents,
-    config_path: PathBuf,
-    paths: WatchPaths,
-    startup_retry: bool,
-    on_change: impl Fn(ConfigChange) + Send + 'static,
-) -> std::io::Result<()> {
-    std::thread::Builder::new()
-        .name("config-watcher".into())
-        .spawn(move || {
-            watch_config_events(
-                watcher,
-                events,
-                &config_path,
-                &CONFIG,
-                paths,
-                startup_retry,
-                ScriptWatchPaths::resolve,
-                on_change,
-            );
-        })
-        .map(|_| ())
-}
-
 fn refresh_watches(
     paths: &mut WatchPaths,
     watcher: &mut RecommendedWatcher,
     config_path: &Path,
-    current: &Mutex<Option<LiveConfig>>,
+    current: &ConfigRuntime,
 ) {
-    let files = current
-        .lock()
-        .as_ref()
-        .map(|live| live.config.command_editor.completion_files.clone());
-    paths.refresh(watcher, config_path, files.as_deref());
-}
-
-fn discard_external_watches(
-    paths: &mut WatchPaths,
-    watcher: &mut RecommendedWatcher,
-    discard: impl Fn(&Path) -> bool,
-) {
-    paths.external_dirs.retain(|dir| {
-        if discard(dir) {
-            let _ = watcher.unwatch(dir);
-            false
-        } else {
-            true
-        }
-    });
+    let config = current.published.load();
+    paths.refresh(
+        watcher,
+        config_path,
+        Some(&config.command_editor.completion_files),
+    );
 }
 
 fn restore_dir_watch(
@@ -558,7 +572,7 @@ fn restore_dir_watch(
 }
 
 fn publish_config(
-    current: &Mutex<Option<LiveConfig>>,
+    current: &ConfigRuntime,
     _config_path: &Path,
     catalogs: &mut CompletionCatalogs,
     replacement: Result<ParsedConfig, ConfigLoadError>,
@@ -593,36 +607,42 @@ struct WatcherState {
     watcher: RecommendedWatcher,
     events: WatchEvents,
     paths: WatchPaths,
+    external_watches: ExternalWatches,
     loads: CatalogLoads,
     publication: ConfigPublication,
     catalogs: CompletionCatalogs,
     catalog_events: CatalogEvents,
     script_events: ScriptEvents,
     script_scan: ScriptPathScan,
+    #[cfg(target_os = "linux")]
+    config_inode: ConfigInodeProbe,
+    #[cfg(target_os = "linux")]
+    config_observation: Option<ConfigObservation>,
 }
 
-fn watch_config_events(
+fn initialize_watcher(
     watcher: RecommendedWatcher,
     events: WatchEvents,
-    config_path: &Path,
-    current: &Mutex<Option<LiveConfig>>,
     paths: WatchPaths,
+    current: &ConfigRuntime,
     startup_retry: bool,
-    resolve_script_paths: impl Fn(&Path) -> ScriptWatchPaths + Clone + Send + 'static,
-    on_change: impl Fn(ConfigChange),
-) {
-    let scripts_dir = config_path.with_file_name("scripts");
-    let base = config_path
-        .parent()
-        .expect("configuration file has a parent");
+) -> WatcherState {
     let mut loads = CatalogLoads::new(CatalogSink::Watched(events.sender.clone()));
-    if let Some(live) = current.lock().as_ref() {
-        loads.request(&live.config.command_editor.completion_files, |_| false);
-    }
-    let mut state = WatcherState {
+    loads.request(
+        &current.published.load().command_editor.completion_files,
+        |_| false,
+    );
+    #[cfg(target_os = "linux")]
+    let config_inode = {
+        let mut probe = ConfigInodeProbe::default();
+        probe.request();
+        probe
+    };
+    WatcherState {
         watcher,
         events,
         paths,
+        external_watches: ExternalWatches::default(),
         loads,
         publication: ConfigPublication::new(startup_retry),
         catalogs: CompletionCatalogs::default(),
@@ -632,15 +652,76 @@ fn watch_config_events(
             requested: true,
             ..Default::default()
         },
-    };
+        #[cfg(target_os = "linux")]
+        config_inode,
+        #[cfg(target_os = "linux")]
+        config_observation: None,
+    }
+}
+
+fn watch_config_events(
+    watcher: RecommendedWatcher,
+    events: WatchEvents,
+    config_path: &Path,
+    current: &ConfigRuntime,
+    paths: WatchPaths,
+    startup: Option<ConfigObservation>,
+    resolve_script_paths: impl Fn(&Path) -> ScriptWatchPaths + Clone + Send + 'static,
+    on_change: impl Fn(ConfigChange),
+) {
+    let scripts_dir = config_path.with_file_name("scripts");
+    let base = config_path
+        .parent()
+        .expect("configuration file has a parent");
+    let startup_retry = startup.as_ref().is_some_and(|startup| startup.retry);
+    let mut state = initialize_watcher(watcher, events, paths, current, startup_retry);
     refresh_watches(&mut state.paths, &mut state.watcher, config_path, current);
+    update_external_watches(&mut state, config_path, current);
+    if let Some(startup) = &startup {
+        if startup.file_changed(config_path) {
+            state.publication.catch_up(Instant::now() + WATCH_DEBOUNCE);
+        }
+        // Lua may already have been loaded before the directory watch began.
+        // Refresh even when all of the local scripts were removed.
+        on_change(ConfigChange::SCRIPTS);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        state.config_observation =
+            Some(startup.unwrap_or_else(|| ConfigObservation::before_read(config_path)));
+    }
     loop {
+        state.external_watches.start_pending(&state.events);
+        state.loads.set_awaiting_directories(
+            state
+                .paths
+                .completions
+                .iter()
+                .filter(|(_, watched)| state.external_watches.awaiting(&watched.directories))
+                .map(|(path, _)| path.clone())
+                .collect(),
+        );
+        if state.script_scan.catch_up
+            && !state.script_scan.requested
+            && !state.script_scan.running
+            && !state
+                .external_watches
+                .awaiting(&state.paths.scripts.directories)
+        {
+            state.script_scan.catch_up = false;
+            on_change(ConfigChange::SCRIPTS);
+        }
         state
             .script_scan
             .start(&scripts_dir, &state.events, resolve_script_paths.clone());
         state
             .loads
-            .start_pending(&state.paths.completions, read_catalog);
+            .start_pending(&state.paths.completions, Instant::now(), read_catalog);
+        #[cfg(target_os = "linux")]
+        {
+            state.config_inode.start(config_path, &state.events);
+            state.paths.inodes.start_pending(&state.events);
+        }
         let due = [
             state.publication.deadline(),
             state.catalog_events.deadline(),
@@ -649,11 +730,13 @@ fn watch_config_events(
         .into_iter()
         .flatten()
         .min();
-        let wait_until = due
+        let waits = due
             .into_iter()
             .chain(state.loads.next_check_at())
-            .chain(state.script_scan.retry_at)
-            .min();
+            .chain(state.script_scan.retry_at);
+        #[cfg(target_os = "linux")]
+        let waits = waits.chain(state.config_inode.deadline());
+        let wait_until = waits.min();
         match state.events.recv(Instant::now(), due, wait_until) {
             Ok(WatchMessage::Event(Ok(event), generation)) => handle_fs_event(
                 &mut state,
@@ -665,40 +748,41 @@ fn watch_config_events(
                 generation,
             ),
             Ok(WatchMessage::Event(Err(error), _)) => warn!("config watcher error: {error}"),
+            Ok(WatchMessage::ExternalDirectoryEvent(Ok(event))) => {
+                handle_external_directory_event(&mut state, config_path, base, &scripts_dir, event);
+            }
+            Ok(WatchMessage::ExternalDirectoryEvent(Err(error))) => {
+                warn!("external directory watcher error: {error}");
+            }
+            Ok(WatchMessage::ExternalDirectoriesUpdated(result)) => {
+                finish_external_directory_update(&mut state, current, result);
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(WatchMessage::ScriptPaths(resolved)) => {
-                state.script_scan.running = false;
-                if !state.script_scan.requested {
-                    let catch_up = resolved.adds_external_paths(&state.paths.scripts, &scripts_dir);
-                    state.paths.scripts = resolved;
-                    state
-                        .paths
-                        .refresh_external_dirs(&mut state.watcher, config_path);
-                    if catch_up {
-                        // Catch up on changes that arrived before the new
-                        // watches.
-                        on_change(ConfigChange::SCRIPTS);
-                    }
-                }
+                state.script_scan.catch_up |=
+                    apply_script_paths(&mut state, config_path, &scripts_dir, current, resolved);
             }
-            Ok(WatchMessage::CatalogLoaded(result)) => match state.loads.apply_result(result) {
-                CatalogOutcome::Resolved(path, watched) => {
-                    state.paths.completions.insert(path, watched);
-                    refresh_watches(&mut state.paths, &mut state.watcher, config_path, current);
-                }
-                CatalogOutcome::Loaded(path, entries) => {
-                    state.catalogs.apply(path, entries);
-                    publish_catalogs(current, &mut state.catalogs);
+            Ok(WatchMessage::CatalogLoaded(result)) => {
+                if handle_catalog_result(&mut state, config_path, current, result) {
                     on_change(ConfigChange::CATALOGS);
                 }
-                CatalogOutcome::Ignored | CatalogOutcome::RetryScheduled => {}
-            },
+            }
             #[cfg(target_os = "linux")]
             Ok(WatchMessage::ScriptCreationChecked(path, result)) => {
-                if state.script_events.finish_creation_check(path, result) {
+                if handle_script_check_result(&mut state, path, result) {
                     on_change(ConfigChange::SCRIPTS);
                 }
+            }
+            #[cfg(target_os = "linux")]
+            Ok(WatchMessage::ConfigInodeProbed(revision, inode)) => {
+                finish_config_inode_probe(&mut state, config_path, revision, inode);
+            }
+            #[cfg(target_os = "linux")]
+            Ok(WatchMessage::BusyInodeEvent(event)) => handle_busy_inode_event(&mut state, event),
+            #[cfg(target_os = "linux")]
+            Ok(WatchMessage::BusyInodeWatchFinished(result)) => {
+                finish_busy_inode_watch(&mut state, result)
             }
             Ok(WatchMessage::Flush(queued_at)) => {
                 if let Some(change) = handle_flush(&mut state, config_path, current, queued_at) {
@@ -709,12 +793,253 @@ fn watch_config_events(
     }
 }
 
+fn update_external_watches(
+    state: &mut WatcherState,
+    config_path: &Path,
+    current: &ConfigRuntime,
+) {
+    let handoffs = state
+        .external_watches
+        .update(state.paths.external_file_directories(config_path));
+    // The receiving watch may miss a save that the retiring watch queued.
+    reload_catalogs_in_directories(state, current, &handoffs);
+}
+
+fn finish_external_directory_update(
+    state: &mut WatcherState,
+    current: &ConfigRuntime,
+    result: DirectoryUpdateResult,
+) {
+    let added = state.external_watches.finish(result);
+    // Re-resolve after attachment so replacements before registration are
+    // visible even if the original read or scan has already finished.
+    if !added.is_disjoint(&state.paths.scripts.directories) {
+        state.script_scan.requested = true;
+        state.script_scan.catch_up = true;
+    }
+    reload_catalogs_in_directories(state, current, &added);
+}
+
+fn reload_catalogs_in_directories(
+    state: &mut WatcherState,
+    current: &ConfigRuntime,
+    directories: &BTreeSet<PathBuf>,
+) {
+    if directories.is_empty() {
+        return;
+    }
+    let config = current.published.load();
+    state
+        .loads
+        .request(&config.command_editor.completion_files, |path| {
+            state
+                .paths
+                .completions
+                .get(path)
+                .is_some_and(|watched| !directories.is_disjoint(&watched.directories))
+        });
+}
+
+#[cfg(target_os = "linux")]
+fn finish_config_inode_probe(
+    state: &mut WatcherState,
+    config_path: &Path,
+    revision: u64,
+    inode: Option<InodeFile>,
+) {
+    if state
+        .config_inode
+        .finish(&mut state.watcher, config_path, revision, inode)
+    {
+        // The directory watches cannot see writes through an untracked hard
+        // link.
+        state.publication.catch_up_after_attachment(
+            config_path,
+            state.config_observation.as_ref(),
+            Instant::now() + WATCH_DEBOUNCE,
+        );
+    }
+}
+
+fn apply_script_paths(
+    state: &mut WatcherState,
+    config_path: &Path,
+    scripts_dir: &Path,
+    current: &ConfigRuntime,
+    resolved: ScriptWatchPaths,
+) -> bool {
+    state.script_scan.running = false;
+    if state.script_scan.requested {
+        return false;
+    }
+    let catch_up = resolved.adds_external_paths(&state.paths.scripts, scripts_dir);
+    #[cfg(target_os = "linux")]
+    {
+        state.paths.inodes.retain(
+            |listener| !matches!(listener, InodeListener::Script(path) if !resolved.contains(path)),
+        );
+        state
+            .script_events
+            .retain_creations(|path| resolved.contains(path));
+    }
+    state.paths.scripts = resolved;
+    update_external_watches(state, config_path, current);
+    catch_up
+}
+
+fn handle_catalog_result(
+    state: &mut WatcherState,
+    config_path: &Path,
+    current: &ConfigRuntime,
+    result: CatalogResult,
+) -> bool {
+    match state.loads.apply_result(result) {
+        CatalogOutcome::Resolved(path, watched) => {
+            state.paths.completions.insert(path, watched);
+            update_external_watches(state, config_path, current);
+        }
+        CatalogOutcome::Loaded(path, entries) => {
+            #[cfg(target_os = "linux")]
+            state
+                .paths
+                .inodes
+                .remove(&InodeListener::Catalog(path.clone()));
+            state.catalogs.apply(path, entries);
+            publish_catalogs(current, &mut state.catalogs);
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        CatalogOutcome::Busy(path, inode) => {
+            if state
+                .paths
+                .inodes
+                .request(InodeListener::Catalog(path.clone()), inode)
+            {
+                state.loads.recheck_after_attach(path);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        CatalogOutcome::Failed(path) => {
+            state.paths.inodes.remove(&InodeListener::Catalog(path));
+        }
+        CatalogOutcome::Ignored | CatalogOutcome::RetryScheduled => {}
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn handle_script_check_result(
+    state: &mut WatcherState,
+    path: PathBuf,
+    result: ScriptCreationResult,
+) -> bool {
+    match state.script_events.finish_creation_check(&path, result) {
+        CreationCheck::Ready => {
+            state.paths.inodes.remove(&InodeListener::Script(path));
+            true
+        }
+        CreationCheck::Busy(inode) => {
+            if state
+                .paths
+                .inodes
+                .request(InodeListener::Script(path.clone()), inode)
+            {
+                state.script_events.recheck_after_attach(path);
+            }
+            false
+        }
+        CreationCheck::Failed => {
+            state.paths.inodes.remove(&InodeListener::Script(path));
+            false
+        }
+        CreationCheck::Stale => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn finish_busy_inode_watch(
+    state: &mut WatcherState,
+    result: WatchResult,
+) {
+    // A writer could have closed before attachment. Recheck even when the
+    // new watch has no close event to report.
+    for listener in state.paths.inodes.finish(result) {
+        match listener {
+            InodeListener::Catalog(path) => state.loads.recheck_after_attach(path),
+            InodeListener::Script(path) => state.script_events.recheck_after_attach(path),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn handle_busy_inode_event(
+    state: &mut WatcherState,
+    event: notify::Result<Event>,
+) {
+    let event = match event {
+        Ok(event) => event,
+        Err(error) => {
+            warn!("busy inode watcher error: {error}");
+            return;
+        }
+    };
+    let id = if event.need_rescan() {
+        None
+    } else if confirmed_save(event.kind)
+        && let Some(id) = event.user_data()
+    {
+        Some(id)
+    } else {
+        return;
+    };
+    let deadline = Instant::now() + WATCH_DEBOUNCE;
+    for (listener, identity) in state.paths.inodes.listeners(id) {
+        match listener {
+            InodeListener::Catalog(path) => state.loads.recheck(path, deadline, Some(identity)),
+            InodeListener::Script(path) => {
+                state
+                    .script_events
+                    .recheck_creation(path, deadline, Some(identity))
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn handle_config_inode_event(
+    state: &mut WatcherState,
+    id: u64,
+    event: &Event,
+    generation: Option<ConfigGeneration>,
+    deadline: Instant,
+) {
+    use notify::event::AccessKind;
+    use notify::event::AccessMode;
+
+    if event.kind != notify::EventKind::Access(AccessKind::Close(AccessMode::Write)) {
+        return;
+    }
+    if let Some(generation) = generation
+        && state.config_inode.matches_watch(id, &generation)
+    {
+        state.publication.saved_by_inode(generation, deadline);
+    }
+}
+
 fn handle_flush(
     state: &mut WatcherState,
     config_path: &Path,
-    current: &Mutex<Option<LiveConfig>>,
+    current: &ConfigRuntime,
     queued_at: Instant,
 ) -> Option<ConfigChange> {
+    // Keep the stamp from before this flush, even if publication fails.
+    // Inode attachment uses it to distinguish a later save from chmod.
+    #[cfg(target_os = "linux")]
+    let observed = state
+        .publication
+        .deadline()
+        .filter(|deadline| *deadline <= queued_at)
+        .map(|_| ConfigObservation::before_read(config_path));
     let change =
         state
             .publication
@@ -729,6 +1054,10 @@ fn handle_flush(
                 )
             });
     let config_changed = change.is_some();
+    #[cfg(target_os = "linux")]
+    if let Some(observed) = observed {
+        state.config_observation = Some(observed);
+    }
     let scripts_changed = state.script_events.flush(queued_at);
     #[cfg(target_os = "linux")]
     state
@@ -736,13 +1065,12 @@ fn handle_flush(
         .start_creation_checks(queued_at, &state.events, confirm_creation);
     if config_changed {
         refresh_watches(&mut state.paths, &mut state.watcher, config_path, current);
+        update_external_watches(state, config_path, current);
     }
+    let config = current.published.load();
     state.catalog_events.flush(
         &mut state.loads,
-        current
-            .lock()
-            .as_ref()
-            .map(|live| live.config.command_editor.completion_files.as_slice()),
+        Some(&config.command_editor.completion_files),
         queued_at,
         config_changed,
     );
@@ -756,20 +1084,54 @@ fn handle_rescan(
     state: &mut WatcherState,
     config_path: &Path,
     base: &Path,
-    current: &Mutex<Option<LiveConfig>>,
+    current: &ConfigRuntime,
 ) {
     #[cfg(target_os = "linux")]
-    state.paths.config_file.clear(&mut state.watcher);
-    discard_external_watches(&mut state.paths, &mut state.watcher, |_| true);
+    {
+        state.config_inode.request();
+        state.config_inode.clear_watch(&mut state.watcher);
+    }
+    discard_directory_watches(
+        &mut state.watcher,
+        &mut state.paths.external_config_dirs,
+        |_| true,
+    );
     if let Some(parent) = base.parent() {
         restore_dir_watch(&mut state.watcher, parent, RecursiveMode::NonRecursive);
     }
     restore_dir_watch(&mut state.watcher, base, RecursiveMode::Recursive);
     refresh_watches(&mut state.paths, &mut state.watcher, config_path, current);
+    update_external_watches(state, config_path, current);
     let deadline = Instant::now() + WATCH_DEBOUNCE;
     state.publication.rescan(deadline);
+    rescan_scripts_and_catalogs(state, deadline);
+}
+
+fn rescan_scripts_and_catalogs(
+    state: &mut WatcherState,
+    deadline: Instant,
+) {
+    state.external_watches.invalidate(|_| true);
+    #[cfg(target_os = "linux")]
+    {
+        state
+            .paths
+            .inodes
+            .retain(|listener| matches!(listener, InodeListener::Script(_)));
+        for path in state.paths.completions.keys() {
+            state.loads.invalidate(path);
+        }
+    }
     state.catalog_events.rescan(deadline);
     state.script_events.rescan(deadline);
+    #[cfg(target_os = "linux")]
+    {
+        for (path, identity) in state.paths.inodes.script_paths() {
+            state
+                .script_events
+                .recheck_creation(path, deadline, Some(identity));
+        }
+    }
     state.script_scan.requested = true;
 }
 
@@ -778,7 +1140,7 @@ fn handle_fs_event(
     config_path: &Path,
     base: &Path,
     scripts_dir: &Path,
-    current: &Mutex<Option<LiveConfig>>,
+    current: &ConfigRuntime,
     event: Event,
     event_generation: Option<ConfigGeneration>,
 ) {
@@ -789,25 +1151,20 @@ fn handle_fs_event(
     let deadline = Instant::now() + WATCH_DEBOUNCE;
     #[cfg(target_os = "linux")]
     if let Some(id) = event.user_data() {
-        if let Some(generation) = event_generation
-            && state
-                .paths
-                .config_file
-                .matches_close(id, event.kind, &generation)
-        {
-            state.publication.saved_by_inode(generation, deadline);
-        }
+        handle_config_inode_event(state, id, &event, event_generation, deadline);
         return;
     }
     // A replacement can remove paths from the next watch set. Classify
     // relevance and moves against the paths that were already watched.
     let impact = classify_watch_event(&event, &state.paths, config_path, base, scripts_dir);
-    state.script_scan.requested |= impact.refresh_script_paths;
     if impact.path_tree_changed {
-        discard_external_watches(&mut state.paths, &mut state.watcher, |dir| {
-            event.paths.iter().any(|path| dir.starts_with(path))
-        });
+        discard_directory_watches(
+            &mut state.watcher,
+            &mut state.paths.external_config_dirs,
+            |dir| event.paths.iter().any(|path| dir.starts_with(path)),
+        );
     }
+    record_script_and_catalog_events(state, &event, &impact, deadline);
     // A watch can remain attached to a renamed inode. Restore the parent
     // first so it can report another replacement of the config directory.
     if impact.base_ancestor_changed
@@ -818,16 +1175,11 @@ fn handle_fs_event(
     if impact.base_changed {
         restore_dir_watch(&mut state.watcher, base, RecursiveMode::Recursive);
     }
-    let catalog_paths_changed = state.catalog_events.record(
-        &event,
-        &state.paths.completions,
-        impact.path_tree_changed,
-        impact.removed,
-        impact.activity,
-        deadline,
-    );
-    if impact.refresh_config_paths || catalog_paths_changed {
+    if impact.refresh_config_paths {
+        #[cfg(target_os = "linux")]
+        state.config_inode.request();
         refresh_watches(&mut state.paths, &mut state.watcher, config_path, current);
+        update_external_watches(state, config_path, current);
     }
 
     record_config_publication(
@@ -839,7 +1191,64 @@ fn handle_fs_event(
         config_path,
         &state.paths,
     );
-    state.script_events.record(&event, &impact, deadline);
+}
+
+fn handle_external_directory_event(
+    state: &mut WatcherState,
+    config_path: &Path,
+    base: &Path,
+    scripts_dir: &Path,
+    event: Event,
+) {
+    let deadline = Instant::now() + WATCH_DEBOUNCE;
+    if event.need_rescan() {
+        rescan_scripts_and_catalogs(state, deadline);
+    } else if state.external_watches.covers_event(&event) {
+        let impact = classify_watch_event(&event, &state.paths, config_path, base, scripts_dir);
+        record_script_and_catalog_events(state, &event, &impact, deadline);
+    }
+}
+
+fn record_script_and_catalog_events(
+    state: &mut WatcherState,
+    event: &Event,
+    impact: &WatchEventImpact,
+    deadline: Instant,
+) {
+    state.script_scan.requested |= impact.refresh_script_paths;
+    if impact.path_tree_changed {
+        state
+            .external_watches
+            .invalidate(|dir| event.paths.iter().any(|path| dir.starts_with(path)));
+    }
+    let catalog_paths_changed = state.catalog_events.record(
+        event,
+        &state.paths.completions,
+        impact.path_tree_changed,
+        impact.activity,
+        deadline,
+    );
+    #[cfg(target_os = "linux")]
+    if !catalog_paths_changed.is_empty() {
+        for path in &catalog_paths_changed {
+            state.loads.invalidate(path);
+        }
+        state.paths.inodes.retain(|listener| {
+            !matches!(listener, InodeListener::Catalog(path) if catalog_paths_changed.contains(path))
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = catalog_paths_changed;
+    state.script_events.record(event, impact, deadline);
+    #[cfg(target_os = "linux")]
+    if impact.scripts_changed || impact.path_tree_changed {
+        state.paths.inodes.retain(|listener| match listener {
+            InodeListener::Script(script) => {
+                !event.paths.iter().any(|path| script.starts_with(path))
+            }
+            _ => true,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -922,7 +1331,7 @@ mod tests {
         let files = [busy.clone(), ready];
         let mut config = Config::default();
         config.command_editor.completion_files = files.to_vec();
-        let current = Mutex::new(Some(LiveConfig::new(config)));
+        let current = ConfigRuntime::with_config(config);
         let (changed, changes) = mpsc::channel();
 
         std::thread::scope(|scope| {
@@ -944,37 +1353,42 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn windows_rename_does_not_confirm_a_config_with_an_open_writer() {
+    fn each_windows_rename_can_retry_after_its_writer_closes() {
         let dir = tempfile::tempdir().unwrap();
         let staging = dir.path().join("staging.toml");
         let path = dir.path().join("config.toml");
-        let mut writer = std::fs::File::create(&staging).unwrap();
-        write!(
-            writer,
-            "[command_editor]\nmax_persistent_history_per_dir = 1"
-        )
-        .unwrap();
-        std::fs::rename(staging, &path).unwrap();
-
         let mut publication = ConfigPublication::default();
-        let now = Instant::now();
-        publication.saved(
-            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
-            None,
-            now,
-        );
-        assert!(publication.flush(&path, now).is_none());
 
-        write!(writer, "00").unwrap();
-        drop(writer);
-        let (replacement, status) = publication
-            .flush(&path, publication.deadline().unwrap())
+        for save in 1..=10 {
+            let mut writer = std::fs::File::create(&staging).unwrap();
+            write!(
+                writer,
+                "[command_editor]\nmax_persistent_history_per_dir = {save}"
+            )
             .unwrap();
-        assert_eq!(status.confidence(), ConfigReload::Confirmed);
-        assert_eq!(
-            replacement.unwrap().configured_limits.per_directory,
-            Some(100)
-        );
+            std::fs::rename(&staging, &path).unwrap();
+
+            let now = Instant::now();
+            publication.saved(
+                EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+                None,
+                now,
+            );
+            assert!(publication.flush(&path, now).is_none());
+            let retry_at = publication.deadline().unwrap();
+            assert!(retry_at >= now + WATCH_DEBOUNCE);
+            assert!(retry_at <= Instant::now() + WATCH_DEBOUNCE);
+
+            write!(writer, "00").unwrap();
+            drop(writer);
+            let (replacement, status) = publication.flush(&path, retry_at).unwrap();
+            assert_eq!(status.confidence(), ConfigReload::Confirmed);
+            assert_eq!(
+                replacement.unwrap().configured_limits.per_directory,
+                Some(save * 100)
+            );
+            assert_eq!(publication.deadline(), None);
+        }
     }
 
     #[test]
@@ -1430,6 +1844,7 @@ mod tests {
         watcher: RecommendedWatcher,
         events: WatchEvents,
         input: SyntheticEvents<'a>,
+        startup: Option<ConfigObservation>,
     }
 
     #[cfg(target_os = "linux")]
@@ -1445,13 +1860,14 @@ mod tests {
                 watcher,
                 events,
                 input,
+                startup: None,
             }
         }
 
         fn start<'scope>(
             self,
             scope: &'scope std::thread::Scope<'scope, '_>,
-            current: &'scope Mutex<Option<LiveConfig>>,
+            current: &'scope ConfigRuntime,
         ) -> (SyntheticEvents<'a>, mpsc::Receiver<ConfigChange>)
         where
             'a: 'scope,
@@ -1462,7 +1878,7 @@ mod tests {
         fn start_with_script_resolver<'scope>(
             self,
             scope: &'scope std::thread::Scope<'scope, '_>,
-            current: &'scope Mutex<Option<LiveConfig>>,
+            current: &'scope ConfigRuntime,
             resolve: impl Fn(&Path) -> ScriptWatchPaths + Clone + Send + 'static,
         ) -> (SyntheticEvents<'a>, mpsc::Receiver<ConfigChange>)
         where
@@ -1472,6 +1888,7 @@ mod tests {
                 watcher,
                 events,
                 input,
+                startup,
             } = self;
             let config_path = input.config_path;
             let (changed, changes) = mpsc::channel();
@@ -1482,7 +1899,7 @@ mod tests {
                     config_path,
                     current,
                     WatchPaths::default(),
-                    false,
+                    startup,
                     resolve,
                     |change| {
                         let _ = changed.send(change);
@@ -1495,12 +1912,539 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn watcher_catches_up_only_when_startup_config_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "opacity = 0.5").unwrap();
+        for replace in [false, true] {
+            let startup = load_startup_config(&path);
+            let current = ConfigRuntime::with_config(startup.config);
+            let initial = current.published.load_full();
+            assert_eq!(initial.opacity, 0.5);
+            if replace {
+                let staged = dir.path().join("staged.toml");
+                std::fs::write(&staged, "opacity = 0.7").unwrap();
+                std::fs::rename(staged, &path).unwrap();
+            }
+            let mut watcher = SyntheticWatcher::new(&path);
+            watcher.startup = Some(startup.observed);
+            std::thread::scope(|scope| {
+                let (_input, changes) = watcher.start(scope, &current);
+                assert_eq!(receive(&changes), ConfigChange::SCRIPTS);
+                if replace {
+                    assert!(receive(&changes).settings_changed);
+                    assert_eq!(current.published.load().opacity, 0.7);
+                    assert_eq!(initial.opacity, 0.5);
+                } else {
+                    assert_eq!(
+                        changes.recv_timeout(QUIET_PERIOD),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    );
+                    assert!(Arc::ptr_eq(&initial, &current.published.load_full()));
+                }
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_inode_attachment_catches_a_save_after_the_startup_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config/config.toml");
+        let aliases = dir.path().join("aliases");
+        let alias = aliases.join("draft");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        fs::create_dir(aliases).unwrap();
+        fs::write(&path, "font_size = 20").unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+        let startup = load_startup_config(&path);
+        let current = ConfigRuntime::with_config(startup.config);
+
+        std::thread::scope(|scope| {
+            let (sender, events) = watch_event_channel();
+            let weak = Arc::downgrade(&sender);
+            let watcher = watch_config_dir(&path, move |message| {
+                if let Some(sender) = weak.upgrade() {
+                    let _ = sender.send(message);
+                }
+            })
+            .unwrap();
+            let (changed, changes) = mpsc::channel();
+            let current = &current;
+            scope.spawn(move || {
+                watch_config_events(
+                    watcher,
+                    events,
+                    &path,
+                    current,
+                    WatchPaths::default(),
+                    Some(startup.observed),
+                    ScriptWatchPaths::resolve,
+                    |change| {
+                        if change == ConfigChange::SCRIPTS {
+                            // The startup notification follows the generation
+                            // check and precedes the first inode probe.
+                            assert_eq!(current.published.load().font_size, 20.0);
+                            fs::write(&alias, "font_size = 24\nopacity = 0.7").unwrap();
+                        }
+                        let _ = changed.send(change);
+                    },
+                );
+            });
+            assert_eq!(receive(&changes), ConfigChange::SCRIPTS);
+            assert!(receive(&changes).settings_changed);
+            let config = current.published.load();
+            assert_eq!(config.font_size, 24.0);
+            assert_eq!(config.opacity, 0.7);
+            assert_eq!(config.reload, ConfigReload::Confirmed);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replacement_config_inode_attachment_catches_a_hard_link_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("config");
+        let path = base.join("config.toml");
+        let aliases = dir.path().join("aliases");
+        let staged = aliases.join("staged.toml");
+        let alias = aliases.join("alias.toml");
+        fs::create_dir(&base).unwrap();
+        fs::create_dir(&aliases).unwrap();
+        fs::write(&path, "font_size = 20").unwrap();
+        let startup = load_startup_config(&path);
+        let current = ConfigRuntime::with_config(startup.config);
+        let watcher = watch_config_dir(&path, |_| {}).unwrap();
+        let (_sender, events) = watch_event_channel();
+        let mut state = initialize_watcher(watcher, events, WatchPaths::default(), &current, false);
+        state.config_observation = Some(startup.observed);
+        let finish_probe = |state: &mut WatcherState| {
+            let WatchMessage::ConfigInodeProbed(revision, inode) = receive(&state.events.receiver)
+            else {
+                panic!("expected config inode probe");
+            };
+            finish_config_inode_probe(state, &path, revision, inode);
+        };
+        state.config_inode.start(&path, &state.events);
+        finish_probe(&mut state);
+        assert_eq!(state.publication.deadline(), None);
+
+        fs::write(&staged, "font_size = 22").unwrap();
+        fs::hard_link(&staged, &alias).unwrap();
+        fs::rename(&staged, &path).unwrap();
+        let renamed =
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To))).add_path(path.clone());
+        handle_fs_event(
+            &mut state,
+            &path,
+            &base,
+            &base.join("scripts"),
+            &current,
+            renamed,
+            ConfigGeneration::read(&path),
+        );
+        let due = state.publication.deadline().unwrap();
+        assert_eq!(
+            handle_flush(&mut state, &path, &current, due),
+            Some(ConfigChange::SETTINGS)
+        );
+        assert_eq!(current.published.load().font_size, 22.0);
+
+        // The replacement is already live. Only handling the probe attaches
+        // its inode watch, so the alias write produces no watched save event.
+        state.config_inode.start(&path, &state.events);
+        fs::write(&alias, "font_size = 24\nopacity = 0.7").unwrap();
+        finish_probe(&mut state);
+        let due = state
+            .publication
+            .deadline()
+            .expect("catch up on the alias save");
+        assert_eq!(
+            handle_flush(&mut state, &path, &current, due),
+            Some(ConfigChange::SETTINGS)
+        );
+        let config = current.published.load();
+        assert_eq!(config.font_size, 24.0);
+        assert_eq!(config.opacity, 0.7);
+        assert_eq!(config.reload, ConfigReload::Confirmed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chmod_between_rename_and_inode_attachment_defers_history_pruning() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let path = base.join("config.toml");
+        let staged = base.join("staged.toml");
+        let current = ConfigRuntime::with_config(Config {
+            command_editor: crate::CommandEditorConfig {
+                max_persistent_history_per_dir: 2_000,
+                ..Default::default()
+            },
+            ..Config::default()
+        });
+        let watcher = watch_config_dir(&path, |_| {}).unwrap();
+        let (_sender, events) = watch_event_channel();
+        let mut state = initialize_watcher(watcher, events, WatchPaths::default(), &current, false);
+        state.config_observation = Some(ConfigObservation::before_read(&path));
+
+        fs::write(
+            &staged,
+            "opacity = 0.5\n[command_editor]\nmax_persistent_history_per_dir = 20",
+        )
+        .unwrap();
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(&staged, &path).unwrap();
+        let renamed =
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To))).add_path(path.clone());
+        handle_fs_event(
+            &mut state,
+            &path,
+            base,
+            &base.join("scripts"),
+            &current,
+            renamed,
+            ConfigGeneration::read(&path),
+        );
+        state.config_inode.start(&path, &state.events);
+        let WatchMessage::ConfigInodeProbed(revision, inode) = receive(&state.events.receiver)
+        else {
+            panic!("expected config inode probe");
+        };
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        finish_config_inode_probe(&mut state, &path, revision, inode);
+        let due = state.publication.deadline().unwrap();
+        let change = handle_flush(&mut state, &path, &current, due).unwrap();
+        assert_eq!(change.persistent_history_trim, None);
+        let config = current.published.load();
+        assert_eq!(config.reload, ConfigReload::Unconfirmed);
+        assert_eq!(config.opacity, 0.5);
+        assert_eq!(config.command_editor.max_persistent_history_per_dir, 2_000);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn config_history_attachment_test(
+        path: &Path
+    ) -> (SyntheticEvents<'_>, WatcherState, ConfigRuntime) {
+        let current = ConfigRuntime::with_config(Config {
+            command_editor: crate::CommandEditorConfig {
+                max_persistent_history_per_dir: 2_000,
+                ..Default::default()
+            },
+            ..Config::default()
+        });
+        let SyntheticWatcher {
+            watcher,
+            events,
+            input,
+            ..
+        } = SyntheticWatcher::new(path);
+        let mut state = initialize_watcher(watcher, events, WatchPaths::default(), &current, false);
+        state.config_observation = Some(ConfigObservation::before_read(path));
+        (input, state, current)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_config_history_reduction(path: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fs::write(
+            path,
+            "opacity = 0.5\n[command_editor]\nmax_persistent_history_per_dir = 20",
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn chmod_before_config_inode_attachment(
+        state: &mut WatcherState,
+        path: &Path,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        state.config_inode.start(path, &state.events);
+        let WatchMessage::ConfigInodeProbed(revision, inode) = receive(&state.events.receiver)
+        else {
+            panic!("expected config inode probe");
+        };
+        assert!(inode.is_some());
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        finish_config_inode_probe(state, path, revision, inode);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chmod_before_inode_attachment_preserves_unconfirmed_rescan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let (_input, mut state, current) = config_history_attachment_test(&path);
+        write_config_history_reduction(&path);
+        handle_rescan(&mut state, &path, dir.path(), &current);
+
+        chmod_before_config_inode_attachment(&mut state, &path);
+        let due = state.publication.deadline().unwrap();
+        let change = handle_flush(&mut state, &path, &current, due).unwrap();
+        assert_eq!(change.persistent_history_trim, None);
+        let config = current.published.load();
+        assert_eq!(config.reload, ConfigReload::Unconfirmed);
+        assert_eq!(config.opacity, 0.5);
+        assert_eq!(config.command_editor.max_persistent_history_per_dir, 2_000);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inaccessible_config_path_during_inode_attachment_preserves_unconfirmed_rescan() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("config");
+        let hidden = dir.path().join("hidden");
+        let path = base.join("config.toml");
+        let (_input, mut state, current) = config_history_attachment_test(&path);
+        write_config_history_reduction(&path);
+        handle_rescan(&mut state, &path, &base, &current);
+        let due = state.publication.deadline().unwrap();
+        let change = handle_flush(&mut state, &path, &current, due).unwrap();
+        assert_eq!(change.persistent_history_trim, None);
+        assert_eq!(current.published.load().reload, ConfigReload::Unconfirmed);
+
+        state.config_inode.start(&path, &state.events);
+        let WatchMessage::ConfigInodeProbed(revision, inode) = receive(&state.events.receiver)
+        else {
+            panic!("expected config inode probe");
+        };
+        // Moving the directory blocks lookup even for users who can bypass
+        // file permissions. The probe already holds the file open.
+        fs::rename(&base, &hidden).unwrap();
+        finish_config_inode_probe(&mut state, &path, revision, inode);
+        fs::rename(&hidden, &base).unwrap();
+        let generation = ConfigGeneration::read(&path).unwrap();
+        assert!(state.config_inode.matches_watch(revision, &generation));
+
+        let change = state
+            .publication
+            .deadline()
+            .and_then(|due| handle_flush(&mut state, &path, &current, due));
+        assert_eq!(
+            change.and_then(|change| change.persistent_history_trim),
+            None
+        );
+        let config = current.published.load();
+        assert_eq!(config.reload, ConfigReload::Unconfirmed);
+        assert_eq!(config.opacity, 0.5);
+        assert_eq!(config.command_editor.max_persistent_history_per_dir, 2_000);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chmod_before_inode_attachment_does_not_confirm_a_failed_flush() {
+        for visible_during_flush in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let staged = dir.path().join("staged.toml");
+            fs::write(&path, "opacity = 0.7").unwrap();
+            let (_input, mut state, current) = config_history_attachment_test(&path);
+            let due = Instant::now();
+            state.publication.saved(
+                EventKind::Access(AccessKind::Close(AccessMode::Write)),
+                ConfigGeneration::read(&path),
+                due,
+            );
+            write_config_history_reduction(&staged);
+            if visible_during_flush {
+                // The queued close belongs to the previous inode.
+                fs::rename(&staged, &path).unwrap();
+            } else {
+                // The path cannot supply a stamp when the rescan read fails.
+                fs::remove_file(&path).unwrap();
+                state.publication.rescan(due);
+            }
+            assert_eq!(handle_flush(&mut state, &path, &current, due), None);
+            assert_eq!(state.publication.deadline(), None);
+            if !visible_during_flush {
+                fs::rename(&staged, &path).unwrap();
+            }
+
+            chmod_before_config_inode_attachment(&mut state, &path);
+            let change = state
+                .publication
+                .deadline()
+                .and_then(|due| handle_flush(&mut state, &path, &current, due));
+            assert_eq!(
+                change.and_then(|change| change.persistent_history_trim),
+                None
+            );
+            assert_eq!(
+                current
+                    .published
+                    .load()
+                    .command_editor
+                    .max_persistent_history_per_dir,
+                2_000
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chmod_before_inode_attachment_does_not_confirm_an_unreadable_rename() {
+        for rename_link in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("config");
+            let hidden = dir.path().join("hidden");
+            let path = base.join("config.toml");
+            let staged = base.join("staged.toml");
+            let target = base.join("target.toml");
+            let (_input, mut state, current) = config_history_attachment_test(&path);
+            write_config_history_reduction(&staged);
+            if rename_link {
+                let staged_link = base.join("staged-link");
+                symlink(&target, &staged_link).unwrap();
+                fs::rename(staged_link, &path).unwrap();
+            } else {
+                fs::rename(&staged, &path).unwrap();
+                fs::rename(&base, &hidden).unwrap();
+            }
+            // Sample the event while its target cannot be resolved. The
+            // rename can reach the watcher after the target is visible.
+            let generation = ConfigGeneration::read(&path);
+            assert!(generation.is_none());
+            if rename_link {
+                fs::rename(staged, target).unwrap();
+            } else {
+                fs::rename(hidden, &base).unwrap();
+            }
+            let renamed = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+                .add_path(path.clone());
+            handle_fs_event(
+                &mut state,
+                &path,
+                &base,
+                &base.join("scripts"),
+                &current,
+                renamed,
+                generation,
+            );
+
+            chmod_before_config_inode_attachment(&mut state, &path);
+            let due = state.publication.deadline().unwrap();
+            let change = handle_flush(&mut state, &path, &current, due);
+            assert_eq!(
+                change.and_then(|change| change.persistent_history_trim),
+                None
+            );
+            assert_eq!(
+                current
+                    .published
+                    .load()
+                    .command_editor
+                    .max_persistent_history_per_dir,
+                2_000
+            );
+            if rename_link {
+                assert!(change.unwrap().settings_changed);
+                let config = current.published.load();
+                assert_eq!(config.reload, ConfigReload::Unconfirmed);
+                assert_eq!(config.opacity, 0.5);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_write_invalidates_a_queued_startup_catch_up() {
+        let base = Path::new("config");
+        let path = base.join("config.toml");
+        let paths = WatchPaths::default();
+        let event = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+            .add_path(path.clone());
+        let impact = classify_watch_event(&event, &paths, &path, base, &base.join("scripts"));
+        let due = Instant::now();
+        let mut publication = ConfigPublication::default();
+        publication.catch_up(due);
+
+        record_config_publication(&mut publication, due, &event, None, &impact, &path, &paths);
+
+        assert_eq!(publication.deadline(), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watcher_attaches_after_startup_and_waits_for_the_split_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config/config.toml");
+        let scripts = path.with_file_name("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let script = scripts.join("local.lua");
+        std::fs::write(&script, "return 'startup'").unwrap();
+        std::fs::write(&path, "opacity = 0.5").unwrap();
+
+        let startup = load_startup_config(&path);
+        let current = ConfigRuntime::with_config(startup.config);
+        let initial = current.published.load_full();
+
+        // Lose both events in the gap between the startup load and attachment.
+        let mut writer = std::fs::File::create(&path).unwrap();
+        write!(writer, "opacity = 0.7").unwrap();
+        std::fs::remove_file(&script).unwrap();
+
+        std::thread::scope(|scope| {
+            let (sender, events) = watch_event_channel();
+            let weak = Arc::downgrade(&sender);
+            let watcher = watch_config_dir(&path, move |message| {
+                if let Some(sender) = weak.upgrade() {
+                    let _ = sender.send(message);
+                }
+            })
+            .unwrap();
+            let watcher = SyntheticWatcher {
+                watcher,
+                events,
+                input: SyntheticEvents {
+                    config_path: &path,
+                    sender,
+                },
+                startup: Some(startup.observed),
+            };
+            let (input, changes) = watcher.start(scope, &current);
+            assert_eq!(receive(&changes), ConfigChange::SCRIPTS);
+            assert!(
+                crate::lua_scripts::list_lua_scripts(&scripts)
+                    .unwrap()
+                    .files
+                    .is_empty()
+            );
+
+            // The script event gives the forced flush a notification even if
+            // the catch-up read correctly declines to publish.
+            input.report(
+                EventKind::Access(AccessKind::Close(AccessMode::Write)),
+                &script,
+            );
+            input.flush();
+            assert_eq!(receive(&changes), ConfigChange::SCRIPTS);
+            assert!(Arc::ptr_eq(&initial, &current.published.load_full()));
+
+            write!(writer, "\nfont_size = 29").unwrap();
+            drop(writer);
+            let change = receive(&changes);
+            assert!(change.settings_changed);
+            let updated = current.published.load();
+            assert_eq!(updated.opacity, 0.7);
+            assert_eq!(updated.font_size, 29.0);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn watcher_combines_settings_and_script_changes_but_identifies_catalog_results() {
         let base = tempfile::tempdir().unwrap();
         let path = base.path().join("config.toml");
         let script = base.path().join("scripts/command.lua");
         let catalog = base.path().join("catalog.json");
-        let current = Mutex::new(Some(LiveConfig::new(Config::default())));
+        let current = ConfigRuntime::with_config(Config::default());
         let watcher = SyntheticWatcher::new(&path);
         std::fs::write(&catalog, r#"{"command":"example"}"#).unwrap();
         std::fs::write(
@@ -1543,7 +2487,7 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let path = base.path().join("config.toml");
         let script = base.path().join("scripts").join("script.lua");
-        let current = Mutex::new(Some(LiveConfig::new(Config::default())));
+        let current = ConfigRuntime::with_config(Config::default());
         std::thread::scope(|scope| {
             let (release, wait) = mpsc::channel::<()>();
             let wait = Arc::new(Mutex::new(wait));
@@ -1569,6 +2513,409 @@ mod tests {
             }
             drop(release);
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_reloads_while_an_external_directory_update_is_pending() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let base = root.join("config");
+        let path = base.join("config.toml");
+        let scripts = base.join("scripts");
+        let external = root.join("external");
+        let catalog = external.join("commands.json");
+        let script = external.join("example.lua");
+        fs::create_dir_all(&scripts).unwrap();
+        fs::create_dir(&external).unwrap();
+        fs::write(&script, "return true").unwrap();
+        symlink(&script, scripts.join("example.lua")).unwrap();
+        let original = format!(
+            "opacity = 0.5\n[command_editor]\ncompletion_files = ['{}']",
+            catalog.display(),
+        );
+        fs::write(&path, original).unwrap();
+        let current = ConfigRuntime::with_config(load_startup_config(&path).config);
+        let watcher = watch_config_dir(&path, |_| {}).unwrap();
+        let (_sender, events) = watch_event_channel();
+        let mut state = initialize_watcher(watcher, events, WatchPaths::default(), &current, false);
+        refresh_watches(&mut state.paths, &mut state.watcher, &path, &current);
+        state
+            .paths
+            .completions
+            .insert(catalog.clone(), completion_watch_paths(&catalog));
+        state.script_scan.requested = false;
+        assert!(apply_script_paths(
+            &mut state,
+            &path,
+            &scripts,
+            &current,
+            ScriptWatchPaths::resolve(&scripts)
+        ));
+
+        let receive_update = |events: &WatchEvents| loop {
+            if let WatchMessage::ExternalDirectoriesUpdated(result) = receive(&events.receiver) {
+                break result;
+            }
+        };
+        state.external_watches.start_pending(&state.events);
+        let directories = BTreeSet::from([external.clone()]);
+        assert!(state.external_watches.awaiting(&directories));
+
+        fs::write(&path, "opacity = 0.7").unwrap();
+        let saved = Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write)))
+            .add_path(path.clone());
+        handle_fs_event(
+            &mut state,
+            &path,
+            &base,
+            &scripts,
+            &current,
+            saved,
+            ConfigGeneration::read(&path),
+        );
+        let due = state.publication.deadline().unwrap();
+        assert_eq!(
+            handle_flush(&mut state, &path, &current, due),
+            Some(ConfigChange::SETTINGS)
+        );
+        assert_eq!(current.published.load().opacity, 0.7);
+        assert!(!state.paths.completions.contains_key(&catalog));
+
+        let pending = receive_update(&state.events);
+        fs::rename(&external, root.join("retired")).unwrap();
+        fs::create_dir(&external).unwrap();
+        let replaced = Event::new(EventKind::Create(CreateKind::Folder)).add_path(external);
+        handle_fs_event(&mut state, &path, &base, &scripts, &current, replaced, None);
+        finish_external_directory_update(&mut state, &current, pending);
+        assert!(state.external_watches.awaiting(&directories));
+
+        state.external_watches.start_pending(&state.events);
+        let replacement = receive_update(&state.events);
+        finish_external_directory_update(&mut state, &current, replacement);
+        assert!(!state.external_watches.awaiting(&directories));
+        fs::write(&script, "return false").unwrap();
+        loop {
+            if let WatchMessage::ExternalDirectoryEvent(Ok(event)) = receive(&state.events.receiver)
+                && event.paths == [script.clone()]
+            {
+                break;
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn catalog_saves_reload_across_directory_watch_handoffs() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let base = root.join("config");
+        let path = base.join("config.toml");
+        let scripts = base.join("scripts");
+        let external = root.join("external");
+        let target = external.join("config.toml");
+        let catalog = external.join("commands.json");
+        let staged = base.join("staged.toml");
+        fs::create_dir(&external).unwrap();
+        fs::write(&target, "").unwrap();
+        fs::write(&catalog, r#"{"command":"initial"}"#).unwrap();
+
+        let current = ConfigRuntime::with_config(Config {
+            command_editor: crate::CommandEditorConfig {
+                completion_files: vec![catalog.clone()],
+                ..Default::default()
+            },
+            ..Config::default()
+        });
+        let watcher = watch_config_dir(&path, |_| {}).unwrap();
+        fs::write(&path, "").unwrap();
+        let (_sender, events) = watch_event_channel();
+        let mut state = initialize_watcher(watcher, events, WatchPaths::default(), &current, false);
+        refresh_watches(&mut state.paths, &mut state.watcher, &path, &current);
+        state
+            .paths
+            .completions
+            .insert(catalog.clone(), completion_watch_paths(&catalog));
+        update_external_watches(&mut state, &path, &current);
+
+        let update_directories = |state: &mut WatcherState| {
+            state.external_watches.start_pending(&state.events);
+            loop {
+                if let WatchMessage::ExternalDirectoriesUpdated(result) =
+                    receive(&state.events.receiver)
+                {
+                    finish_external_directory_update(state, &current, result);
+                    break;
+                }
+            }
+        };
+        let check_catalog = |state: &mut WatcherState, command: &str| {
+            while has_work(&state.loads) {
+                state.loads.start_pending(
+                    &state.paths.completions,
+                    Instant::now() + TEST_TIMEOUT,
+                    read_catalog,
+                );
+                loop {
+                    if let WatchMessage::CatalogLoaded(result) = receive(&state.events.receiver) {
+                        handle_catalog_result(state, &path, &current, result);
+                        break;
+                    }
+                }
+            }
+            assert_eq!(
+                current.published.load().command_editor.command_completions[0].command,
+                command
+            );
+        };
+        let report_config_rename = |state: &mut WatcherState| {
+            let renamed = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+                .add_path(path.clone());
+            handle_fs_event(
+                state,
+                &path,
+                &base,
+                &scripts,
+                &current,
+                renamed,
+                ConfigGeneration::read(&path),
+            );
+        };
+        update_directories(&mut state);
+        check_catalog(&mut state, "initial");
+
+        // Hold the external save notification until the config watch takes
+        // over.
+        symlink(&target, &staged).unwrap();
+        fs::rename(&staged, &path).unwrap();
+        fs::write(&catalog, r#"{"command":"main"}"#).unwrap();
+        let queued_save = loop {
+            if let WatchMessage::ExternalDirectoryEvent(Ok(event)) = receive(&state.events.receiver)
+                && event.kind == EventKind::Access(AccessKind::Close(AccessMode::Write))
+                && event.paths == [catalog.clone()]
+            {
+                break event;
+            }
+        };
+        report_config_rename(&mut state);
+        assert!(state.paths.external_config_dirs.contains(&external));
+        handle_external_directory_event(&mut state, &path, &base, &scripts, queued_save);
+        assert_eq!(state.catalog_events.deadline(), None);
+        update_directories(&mut state);
+        check_catalog(&mut state, "main");
+
+        // Save after the config watch detaches and before the worker attaches.
+        fs::write(&staged, "").unwrap();
+        fs::rename(&staged, &path).unwrap();
+        report_config_rename(&mut state);
+        assert!(!state.paths.external_config_dirs.contains(&external));
+        fs::write(&catalog, r#"{"command":"worker"}"#).unwrap();
+        update_directories(&mut state);
+        check_catalog(&mut state, "worker");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn late_close_on_replaced_catalog_preserves_the_directory_handoff_reload() {
+        for load_started in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("config");
+            let path = base.join("config.toml");
+            let external = dir.path().join("external");
+            let target = external.join("config.toml");
+            let catalog = external.join("commands.json");
+            fs::create_dir(&external).unwrap();
+            fs::write(&target, "").unwrap();
+            fs::write(&catalog, r#"{"command":"old"}"#).unwrap();
+            let watcher = watch_config_dir(&path, |_| {}).unwrap();
+            symlink(&target, &path).unwrap();
+            let current = ConfigRuntime::with_config(Config {
+                command_editor: crate::CommandEditorConfig {
+                    completion_files: vec![catalog.clone()],
+                    ..Default::default()
+                },
+                ..Config::default()
+            });
+            let (_sender, events) = watch_event_channel();
+            let mut state =
+                initialize_watcher(watcher, events, WatchPaths::default(), &current, false);
+            refresh_watches(&mut state.paths, &mut state.watcher, &path, &current);
+            state
+                .paths
+                .completions
+                .insert(catalog.clone(), completion_watch_paths(&catalog));
+            update_external_watches(&mut state, &path, &current);
+            assert!(state.paths.external_config_dirs.contains(&external));
+
+            let writer = fs::OpenOptions::new().write(true).open(&catalog).unwrap();
+            let listener = InodeListener::Catalog(catalog.clone());
+            state
+                .paths
+                .inodes
+                .request(listener.clone(), InodeFile::open(&catalog));
+            finish_inode_watch_jobs(&mut state);
+
+            let staged_config = base.join("staged.toml");
+            fs::write(&staged_config, "").unwrap();
+            fs::rename(staged_config, &path).unwrap();
+            let renamed = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+                .add_path(path.clone());
+            handle_fs_event(
+                &mut state,
+                &path,
+                &base,
+                &base.join("scripts"),
+                &current,
+                renamed,
+                ConfigGeneration::read(&path),
+            );
+            let directories = BTreeSet::from([external.clone()]);
+            assert!(!state.paths.external_config_dirs.contains(&external));
+            assert!(state.external_watches.awaiting(&directories));
+            let staged_catalog = external.join("staged.json");
+            fs::write(&staged_catalog, r#"{"command":"replacement"}"#).unwrap();
+            fs::rename(staged_catalog, &catalog).unwrap();
+            drop(writer);
+            let late_close = loop {
+                if let WatchMessage::BusyInodeEvent(Ok(event)) = receive(&state.events.receiver)
+                    && event.kind == EventKind::Access(AccessKind::Close(AccessMode::Write))
+                {
+                    break event;
+                }
+            };
+            let listeners = state
+                .paths
+                .inodes
+                .listeners(Some(late_close.user_data().unwrap()));
+            let [(watched, identity)] = listeners.as_slice() else {
+                panic!("expected a close for the old catalog inode");
+            };
+            assert_eq!(watched, &listener);
+            assert!(!identity.matches_path(&catalog));
+
+            state.external_watches.start_pending(&state.events);
+            let WatchMessage::ExternalDirectoriesUpdated(result) = receive(&state.events.receiver)
+            else {
+                panic!("expected the catalog directory handoff");
+            };
+            finish_external_directory_update(&mut state, &current, result);
+            assert!(!state.external_watches.awaiting(&directories));
+            if load_started {
+                state
+                    .loads
+                    .start_pending(&state.paths.completions, Instant::now(), read_catalog);
+                let WatchMessage::CatalogLoaded(result) = receive(&state.events.receiver) else {
+                    panic!("expected the handoff to resolve the catalog path");
+                };
+                assert!(!handle_catalog_result(&mut state, &path, &current, result));
+                // Leave the read result queued until after handling the close.
+                state
+                    .loads
+                    .start_pending(&state.paths.completions, Instant::now(), read_catalog);
+            }
+            handle_busy_inode_event(&mut state, Ok(late_close));
+            while has_work(&state.loads) {
+                state.loads.start_pending(
+                    &state.paths.completions,
+                    Instant::now() + TEST_TIMEOUT,
+                    read_catalog,
+                );
+                if let WatchMessage::CatalogLoaded(result) = receive(&state.events.receiver) {
+                    handle_catalog_result(&mut state, &path, &current, result);
+                }
+            }
+            let config = current.published.load();
+            let command = config
+                .command_editor
+                .command_completions
+                .first()
+                .map(|entry| entry.command.as_str());
+            assert_eq!(command, Some("replacement"), "load started: {load_started}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn current_inode_close_during_unconditional_catalog_retry_publishes_the_catalog() {
+        use super::catalog_loads::CatalogLoad;
+
+        fn load_at_deadline(state: &mut WatcherState) -> CatalogResult {
+            let due = state
+                .loads
+                .next_check_at()
+                .expect("expected a catalog read");
+            state
+                .loads
+                .start_pending(&state.paths.completions, due, read_catalog);
+            loop {
+                if let WatchMessage::CatalogLoaded(result) = receive(&state.events.receiver) {
+                    return result;
+                }
+            }
+        }
+
+        // Eight retries exhaust the backoff. Also cover a retry that would
+        // otherwise defer the read beyond the close's debounce deadline.
+        for retries in [8, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config/config.toml");
+            let catalog = path.with_file_name("commands.json");
+            let alias = dir.path().join("draft.json");
+            let watcher = watch_config_dir(&path, |_| {}).unwrap();
+            let mut writer = fs::File::create(&alias).unwrap();
+            write!(writer, r#"{{"command":"completed"}}"#).unwrap();
+            fs::hard_link(&alias, &catalog).unwrap();
+
+            let mut config = Config::default();
+            config.command_editor.completion_files.push(catalog.clone());
+            let current = ConfigRuntime::with_config(config);
+            let (_sender, events) = watch_event_channel();
+            let mut state =
+                initialize_watcher(watcher, events, WatchPaths::default(), &current, false);
+
+            let resolved = load_at_deadline(&mut state);
+            assert!(matches!(&resolved.2, CatalogLoad::Resolved(_)));
+            assert!(!handle_catalog_result(
+                &mut state, &path, &current, resolved
+            ));
+            for attempt in 0..retries {
+                let busy = load_at_deadline(&mut state);
+                assert!(matches!(&busy.2, CatalogLoad::Busy(Some(_))));
+                assert!(!handle_catalog_result(&mut state, &path, &current, busy));
+                if attempt == 0 {
+                    finish_inode_watch_jobs(&mut state);
+                }
+            }
+
+            // Handle the close while the busy result is still in flight.
+            let busy = load_at_deadline(&mut state);
+            assert!(matches!(&busy.2, CatalogLoad::Busy(Some(_))));
+            drop(writer);
+            let closed = loop {
+                if let WatchMessage::BusyInodeEvent(Ok(event)) = receive(&state.events.receiver)
+                    && event.kind == EventKind::Access(AccessKind::Close(AccessMode::Write))
+                {
+                    break event;
+                }
+            };
+            handle_busy_inode_event(&mut state, Ok(closed));
+            let latest_close_deadline = Instant::now() + WATCH_DEBOUNCE;
+            assert_eq!(state.loads.next_check_at(), None);
+            assert!(!handle_catalog_result(&mut state, &path, &current, busy));
+            let due = state
+                .loads
+                .next_check_at()
+                .expect("close must leave a follow-up read");
+            assert!(due <= latest_close_deadline);
+
+            let ready = load_at_deadline(&mut state);
+            assert!(handle_catalog_result(&mut state, &path, &current, ready));
+            assert_eq!(
+                current.published.load().command_editor.command_completions[0].command,
+                "completed"
+            );
+            assert!(!has_work(&state.loads));
+        }
     }
 
     #[test]
@@ -1630,8 +2977,257 @@ mod tests {
         let WatchMessage::ScriptCreationChecked(path, result) = receive(&channel.receiver) else {
             panic!("expected script creation result");
         };
-        assert!(events.finish_creation_check(path, result));
+        assert!(matches!(
+            events.finish_creation_check(&path, result),
+            CreationCheck::Ready
+        ));
         assert_eq!(events.deadline(), Some(deadline + WATCH_DEBOUNCE));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn finish_inode_watch_jobs(state: &mut WatcherState) {
+        while state.paths.inodes.start_pending(&state.events) {
+            if let WatchMessage::BusyInodeWatchFinished(result) = receive(&state.events.receiver) {
+                finish_busy_inode_watch(state, result);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn removing_a_busy_script_symlink_retires_its_target_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("config");
+        let config = base.join("config.toml");
+        let scripts = base.join("scripts");
+        let link = scripts.join("example.lua");
+        let external = dir.path().join("external");
+        let target = external.join("target.lua");
+        let drafts = dir.path().join("drafts");
+        let draft = drafts.join("writer");
+        fs::create_dir_all(&scripts).unwrap();
+        fs::create_dir(&external).unwrap();
+        fs::create_dir(&drafts).unwrap();
+        symlink(&target, &link).unwrap();
+
+        let current = ConfigRuntime::default();
+        let (sender, events) = watch_event_channel();
+        let watch_sender = Arc::downgrade(&sender);
+        let watcher = watch_config_dir(&config, move |message| {
+            if let Some(sender) = watch_sender.upgrade() {
+                let _ = sender.send(message);
+            }
+        })
+        .unwrap();
+        let mut state = initialize_watcher(watcher, events, WatchPaths::default(), &current, false);
+        let apply_scan = |state: &mut WatcherState| {
+            state.script_scan.requested = false;
+            apply_script_paths(
+                state,
+                &config,
+                &scripts,
+                &current,
+                ScriptWatchPaths::resolve(&scripts),
+            )
+        };
+        assert!(apply_scan(&mut state));
+
+        let mut writer = fs::File::create(&draft).unwrap();
+        writeln!(writer, "return true").unwrap();
+        fs::hard_link(draft, &target).unwrap();
+        let creation = Event::new(EventKind::Create(CreateKind::File)).add_path(target.clone());
+        handle_fs_event(
+            &mut state, &config, &base, &scripts, &current, creation, None,
+        );
+        let due = Instant::now() + Duration::from_secs(60);
+        let receive_check = |events: &WatchEvents| {
+            loop {
+                if let WatchMessage::ScriptCreationChecked(path, result) = receive(&events.receiver)
+                {
+                    break (path, result);
+                }
+            }
+        };
+        state
+            .script_events
+            .start_creation_checks(due, &state.events, confirm_creation);
+        let (path, result) = receive_check(&state.events);
+        assert_eq!(path, target);
+        assert!(!handle_script_check_result(&mut state, path, result));
+        finish_inode_watch_jobs(&mut state);
+        let [(watched, _)] = state.paths.inodes.script_paths().try_into().unwrap();
+        assert_eq!(watched, target);
+        state
+            .script_events
+            .start_creation_checks(due, &state.events, confirm_creation);
+        // Hold a completed check until the scan has retired this target.
+        let (checked_path, checked_result) = receive_check(&state.events);
+
+        fs::remove_file(&link).unwrap();
+        let removal = loop {
+            if let WatchMessage::Event(Ok(event), _) = receive(&state.events.receiver)
+                && matches!(event.kind, EventKind::Remove(_))
+                && event.paths == [link.clone()]
+            {
+                break event;
+            }
+        };
+        handle_fs_event(
+            &mut state, &config, &base, &scripts, &current, removal, None,
+        );
+        assert!(!apply_scan(&mut state));
+        assert!(state.paths.inodes.script_paths().is_empty());
+        finish_inode_watch_jobs(&mut state);
+        assert_eq!(
+            handle_flush(&mut state, &config, &current, due),
+            Some(ConfigChange::SCRIPTS)
+        );
+
+        drop(writer);
+        assert!(!handle_script_check_result(
+            &mut state,
+            checked_path,
+            checked_result
+        ));
+        assert!(state.paths.inodes.script_paths().is_empty());
+        let deadline = Instant::now() + QUIET_PERIOD;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            let Ok(message) = state.events.receiver.recv_timeout(remaining) else {
+                break;
+            };
+            match message {
+                WatchMessage::Event(Ok(event), generation) => {
+                    handle_fs_event(
+                        &mut state, &config, &base, &scripts, &current, event, generation,
+                    );
+                }
+                WatchMessage::BusyInodeEvent(Ok(event)) => {
+                    assert_ne!(
+                        event.kind,
+                        EventKind::Access(AccessKind::Close(AccessMode::Write))
+                    );
+                }
+                WatchMessage::ScriptCreationChecked(path, result) => {
+                    assert!(!handle_script_check_result(&mut state, path, result));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(handle_flush(&mut state, &config, &current, due), None);
+        assert_eq!(state.script_events.deadline(), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alias_closes_wake_busy_catalogs_and_scripts_after_timed_retries_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("config");
+        let path = base.join("config.toml");
+        let scripts = base.join("scripts");
+        let script = scripts.join("busy.lua");
+        let catalog = base.join("busy.json");
+        let aliases = dir.path().join("aliases");
+        let script_alias = aliases.join("script-draft");
+        let catalog_alias = aliases.join("catalog-draft");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::create_dir(&aliases).unwrap();
+        let mut script_writer = std::fs::File::create(&script_alias).unwrap();
+        let mut catalog_writer = std::fs::File::create(&catalog_alias).unwrap();
+        std::fs::hard_link(&script_alias, &script).unwrap();
+        std::fs::hard_link(&catalog_alias, &catalog).unwrap();
+
+        let mut config = Config::default();
+        config.command_editor.completion_files.push(catalog.clone());
+        let current = ConfigRuntime::with_config(config);
+        let (sender, events) = watch_event_channel();
+        let weak = Arc::downgrade(&sender);
+        let watcher = watch_config_dir(&path, move |message| {
+            if let Some(sender) = weak.upgrade() {
+                let _ = sender.send(message);
+            }
+        })
+        .unwrap();
+        let mut state = initialize_watcher(watcher, events, WatchPaths::default(), &current, false);
+        let creation = Event::new(EventKind::Create(CreateKind::File)).add_path(script);
+        handle_fs_event(&mut state, &path, &base, &scripts, &current, creation, None);
+
+        // Advance through the actual retry decisions without sleeping.
+        let due = Instant::now() + Duration::from_secs(60);
+        for _ in 0..16 {
+            let catalog_due = state.loads.next_check_at().is_some();
+            let script_due = state.script_events.deadline().is_some();
+            if !catalog_due && !script_due {
+                break;
+            }
+            state
+                .loads
+                .start_pending(&state.paths.completions, due, read_catalog);
+            state
+                .script_events
+                .start_creation_checks(due, &state.events, confirm_creation);
+            let mut received_catalog = !catalog_due;
+            let mut received_script = !script_due;
+            while !received_catalog || !received_script {
+                match receive(&state.events.receiver) {
+                    WatchMessage::CatalogLoaded(result) => {
+                        assert!(!handle_catalog_result(&mut state, &path, &current, result));
+                        received_catalog = true;
+                    }
+                    WatchMessage::ScriptCreationChecked(path, result) => {
+                        assert!(!handle_script_check_result(&mut state, path, result));
+                        received_script = true;
+                    }
+                    _ => {}
+                }
+            }
+            finish_inode_watch_jobs(&mut state);
+        }
+        assert!(!has_work(&state.loads));
+        assert_eq!(state.script_events.deadline(), None);
+
+        write!(script_writer, "return 'ready'").unwrap();
+        write!(catalog_writer, r#"{{"command":"completed"}}"#).unwrap();
+        drop(script_writer);
+        drop(catalog_writer);
+
+        let mut close_ids = BTreeSet::new();
+        while close_ids.len() < 2 {
+            let WatchMessage::BusyInodeEvent(Ok(event)) = receive(&state.events.receiver) else {
+                continue;
+            };
+            if event.kind == EventKind::Access(AccessKind::Close(AccessMode::Write))
+                && let Some(id) = event.user_data()
+            {
+                close_ids.insert(id);
+                handle_busy_inode_event(&mut state, Ok(event));
+            }
+        }
+        state
+            .loads
+            .start_pending(&state.paths.completions, due, read_catalog);
+        state
+            .script_events
+            .start_creation_checks(due, &state.events, confirm_creation);
+        let mut catalog_published = false;
+        let mut script_changed = false;
+        while !catalog_published || !script_changed {
+            match receive(&state.events.receiver) {
+                WatchMessage::CatalogLoaded(result) => {
+                    catalog_published = handle_catalog_result(&mut state, &path, &current, result);
+                }
+                WatchMessage::ScriptCreationChecked(path, result) => {
+                    script_changed = handle_script_check_result(&mut state, path, result);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            current.published.load().command_editor.command_completions[0].command,
+            "completed"
+        );
+        for id in close_ids {
+            assert!(state.paths.inodes.listeners(Some(id)).is_empty());
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1673,7 +3269,10 @@ mod tests {
         };
         let (path, result) = next_result();
         assert_eq!(path, ready);
-        assert!(events.finish_creation_check(path, result));
+        assert!(matches!(
+            events.finish_creation_check(&path, result),
+            CreationCheck::Ready
+        ));
         record(&mut events, &blocked, EventKind::Remove(RemoveKind::File));
         assert!(events.flush(deadline));
         record(&mut events, &blocked, EventKind::Create(CreateKind::File));
@@ -1682,12 +3281,18 @@ mod tests {
         drop(release);
         let (path, result) = next_result();
         assert_eq!(path, blocked);
-        assert!(!events.finish_creation_check(path, result));
+        assert!(matches!(
+            events.finish_creation_check(&path, result),
+            CreationCheck::Stale
+        ));
         assert_eq!(events.deadline(), Some(deadline));
         events.start_creation_checks(deadline, &channel, |_| Ok(()));
         let (path, result) = next_result();
         assert_eq!(path, blocked);
-        assert!(events.finish_creation_check(path, result));
+        assert!(matches!(
+            events.finish_creation_check(&path, result),
+            CreationCheck::Ready
+        ));
     }
 
     #[cfg(target_os = "linux")]
@@ -1696,7 +3301,7 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let path = base.path().join("config.toml");
         let script = base.path().join("scripts").join("command.lua");
-        let current = Mutex::new(Some(LiveConfig::new(Config::default())));
+        let current = ConfigRuntime::with_config(Config::default());
         let watcher = SyntheticWatcher::new(&path);
         let saved = EventKind::Access(AccessKind::Close(AccessMode::Write));
         std::fs::write(
@@ -1731,7 +3336,7 @@ mod tests {
 
         let base = tempfile::tempdir().unwrap();
         let path = base.path().join("config.toml");
-        let current = Mutex::new(Some(LiveConfig::new(Config {
+        let current = ConfigRuntime::with_config(Config {
             opacity: 0.7,
             font_size: 31.0,
             scrollback_lines: 50_000,
@@ -1741,7 +3346,7 @@ mod tests {
                 ..Default::default()
             },
             ..Config::default()
-        })));
+        });
         std::thread::scope(|scope| {
             // Feed the events Linux can deliver when two opens collapse into
             // one. A real writer remains open until the confirmed-save step.
@@ -1810,9 +3415,7 @@ mod tests {
                      1000\nmax_persistent_history_per_dir = 2000",
                 )
                 .unwrap();
-                let current = Mutex::new(Some(LiveConfig::new(
-                    load_from(&path).unwrap().resolve(None),
-                )));
+                let current = ConfigRuntime::with_config(load_from(&path).unwrap().resolve(None));
                 std::thread::scope(|scope| {
                     if !writer_open {
                         watcher.input.report(save, &path);
@@ -1885,7 +3488,7 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let path = base.path().join("config.toml");
         let watcher = SyntheticWatcher::new(&path);
-        let current = Mutex::new(Some(LiveConfig::new(Config {
+        let current = ConfigRuntime::with_config(Config {
             opacity: 0.7,
             scrollback_lines: 50_000,
             command_editor: crate::CommandEditorConfig {
@@ -1893,7 +3496,7 @@ mod tests {
                 ..Default::default()
             },
             ..Config::default()
-        })));
+        });
         std::thread::scope(|scope| {
             let save = EventKind::Access(AccessKind::Close(AccessMode::Write));
             std::fs::write(
@@ -1945,10 +3548,10 @@ mod tests {
 
         let base = tempfile::tempdir().unwrap();
         let path = base.path().join("config.toml");
-        let current = Mutex::new(Some(LiveConfig::new(Config {
+        let current = ConfigRuntime::with_config(Config {
             scrollback_lines: 50_000,
             ..Config::default()
-        })));
+        });
         let watcher = SyntheticWatcher::new(&path);
         std::thread::scope(|scope| {
             let save = EventKind::Access(AccessKind::Close(AccessMode::Write));
@@ -2557,7 +4160,7 @@ mod tests {
 
     fn with_watched_config(
         name: &str,
-        exercise: impl FnOnce(&Path, &Mutex<Option<LiveConfig>>, &mpsc::Receiver<()>),
+        exercise: impl FnOnce(&Path, &ConfigRuntime, &mpsc::Receiver<()>),
     ) {
         with_watched_config_events(name, |path, current, changes, _| {
             exercise(path, current, changes);
@@ -2566,7 +4169,7 @@ mod tests {
 
     fn with_watched_config_events(
         name: &str,
-        exercise: impl FnOnce(&Path, &Mutex<Option<LiveConfig>>, &mpsc::Receiver<()>, &Mutex<()>),
+        exercise: impl FnOnce(&Path, &ConfigRuntime, &mpsc::Receiver<()>, &Mutex<()>),
     ) {
         with_watched_config_setup(name, |_| {}, exercise);
     }
@@ -2574,7 +4177,7 @@ mod tests {
     fn with_watched_config_setup(
         name: &str,
         setup: impl FnOnce(&Path),
-        exercise: impl FnOnce(&Path, &Mutex<Option<LiveConfig>>, &mpsc::Receiver<()>, &Mutex<()>),
+        exercise: impl FnOnce(&Path, &ConfigRuntime, &mpsc::Receiver<()>, &Mutex<()>),
     ) {
         let root = tempfile::Builder::new()
             .prefix(&format!("term41-{name}-"))
@@ -2583,13 +4186,16 @@ mod tests {
         let base = root.path().join("config");
         let path = base.join("config.toml");
         setup(&path);
-        let current = Mutex::new(None);
+        let current = ConfigRuntime::default();
         with_native_watcher(
             &path,
             &current,
             |paths, watcher| {
                 paths.refresh(watcher, &path, None);
-                *current.lock() = Some(LiveConfig::new(load_startup_config(&path).0));
+                current.publish(
+                    &mut current.lock(),
+                    LiveConfig::new(load_startup_config(&path).config),
+                );
             },
             |changes, delivery| exercise(&path, &current, &changes, delivery),
         );
@@ -2597,7 +4203,7 @@ mod tests {
 
     fn with_native_watcher(
         path: &Path,
-        current: &Mutex<Option<LiveConfig>>,
+        current: &ConfigRuntime,
         setup: impl FnOnce(&mut WatchPaths, &mut RecommendedWatcher),
         exercise: impl FnOnce(mpsc::Receiver<()>, &Mutex<()>),
     ) {
@@ -2624,7 +4230,7 @@ mod tests {
                     path,
                     current,
                     paths,
-                    false,
+                    None,
                     ScriptWatchPaths::resolve,
                     |_| {
                         let _ = changed.send(());
@@ -2637,7 +4243,7 @@ mod tests {
 
     #[track_caller]
     fn wait_for_config(
-        current: &Mutex<Option<LiveConfig>>,
+        current: &ConfigRuntime,
         changes: &mpsc::Receiver<()>,
         expected: &str,
         matches: impl Fn(&Config) -> bool,
@@ -2659,7 +4265,7 @@ mod tests {
     #[cfg(unix)]
     #[track_caller]
     fn wait_for_catalog_command(
-        current: &Mutex<Option<LiveConfig>>,
+        current: &ConfigRuntime,
         changes: &mpsc::Receiver<()>,
         command: &str,
     ) {
@@ -2679,7 +4285,7 @@ mod tests {
 
     #[track_caller]
     fn wait_for_first_catalog_command(
-        current: &Mutex<Option<LiveConfig>>,
+        current: &ConfigRuntime,
         changes: &mpsc::Receiver<()>,
         command: &str,
     ) {
@@ -2705,7 +4311,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "").unwrap();
-        let current = Mutex::new(Some(LiveConfig::new(load_startup_config(&path).0)));
+        let current = ConfigRuntime::with_config(load_startup_config(&path).config);
         let key = Key::Character("w".into());
         let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
         let binding = || {
@@ -2755,7 +4361,7 @@ mod tests {
         }
         std::os::unix::fs::symlink(external.join("old"), routing.join("current")).unwrap();
         std::os::unix::fs::symlink(routing.join("current/config.toml"), &path).unwrap();
-        let current = Mutex::new(Some(LiveConfig::new(load_startup_config(&path).0)));
+        let current = ConfigRuntime::with_config(load_startup_config(&path).config);
         assert_eq!(current.lock().as_ref().unwrap().config.font_size, 12.0);
         with_native_watcher(
             &path,
@@ -2856,7 +4462,7 @@ mod tests {
         } else {
             std::os::unix::fs::symlink(&target, &path).unwrap();
         }
-        let current = Mutex::new(Some(LiveConfig::new(load_startup_config(&path).0)));
+        let current = ConfigRuntime::with_config(load_startup_config(&path).config);
         with_native_watcher(
             &path,
             &current,
@@ -2865,7 +4471,7 @@ mod tests {
                 assert_eq!(
                     replace,
                     !paths
-                        .external_dirs
+                        .external_config_dirs
                         .contains(&external.canonicalize().unwrap())
                 );
             },
@@ -2906,7 +4512,7 @@ mod tests {
         let dir = root.path().join("term41");
         assert!(!dir.exists());
         let path = dir.join("config.toml");
-        let current = Mutex::new(Some(LiveConfig::new(Config::default())));
+        let current = ConfigRuntime::with_config(Config::default());
 
         with_native_watcher(
             &path,
@@ -3002,7 +4608,7 @@ mod tests {
         let parent = root.path().join("external");
         let completion = parent.join("missing").join("commands.json");
         std::fs::create_dir_all(&parent).unwrap();
-        let current = Mutex::new(None);
+        let current = ConfigRuntime::default();
         with_native_watcher(
             &path,
             &current,
@@ -3027,7 +4633,10 @@ mod tests {
                     ),
                 )
                 .unwrap();
-                *current.lock() = Some(LiveConfig::new(load_startup_config(&path).0));
+                current.publish(
+                    &mut current.lock(),
+                    LiveConfig::new(load_startup_config(&path).config),
+                );
                 assert!(
                     current
                         .lock()
@@ -3045,7 +4654,7 @@ mod tests {
                 refresh_watches(paths, watcher, &path, &current);
                 assert!(
                     paths
-                        .external_dirs
+                        .external_file_directories(&path)
                         .contains(&parent.canonicalize().unwrap())
                 );
             },
@@ -3076,12 +4685,12 @@ mod tests {
             max_persistent_history_per_dir: 50,
             ..Default::default()
         };
-        let current = Mutex::new(Some(LiveConfig::new(Config {
+        let current = ConfigRuntime::with_config(Config {
             font_size: 37.0,
             gutter: false,
             command_editor: previous_editor.clone(),
             ..Config::default()
-        })));
+        });
 
         let mut publish = |replacement| {
             publish_config(

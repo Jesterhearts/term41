@@ -9,13 +9,15 @@ use std::time::Instant;
 use notify::Event;
 
 #[cfg(target_os = "linux")]
-use super::SpawnBackoff;
-#[cfg(target_os = "linux")]
-use super::WATCH_DEBOUNCE;
+use super::RetryBackoff;
 #[cfg(target_os = "linux")]
 use super::WatchEvents;
 #[cfg(target_os = "linux")]
 use super::WatchMessage;
+#[cfg(target_os = "linux")]
+use super::inode_watches::FileIdentity;
+#[cfg(target_os = "linux")]
+use super::inode_watches::InodeFile;
 use super::watch_event::WatchEventImpact;
 #[cfg(target_os = "linux")]
 use crate::regular_file::open_regular_file;
@@ -25,7 +27,8 @@ use crate::regular_file::read_lease;
 #[cfg(target_os = "linux")]
 struct PendingCreation {
     ready_at: Instant,
-    backoff: SpawnBackoff,
+    backoff: RetryBackoff,
+    expected_inode: Option<FileIdentity>,
 }
 
 #[cfg(target_os = "linux")]
@@ -33,9 +36,26 @@ impl PendingCreation {
     fn new(ready_at: Instant) -> Self {
         Self {
             ready_at,
-            backoff: SpawnBackoff::default(),
+            backoff: RetryBackoff::default(),
+            expected_inode: None,
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(super) enum CreationCheck {
+    Stale,
+    Ready,
+    Busy(Option<InodeFile>),
+    Failed,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(super) struct ScriptCreationResult {
+    confirmation: io::Result<()>,
+    inode: Option<InodeFile>,
 }
 
 #[derive(Default)]
@@ -45,7 +65,7 @@ pub(super) struct ScriptEvents {
     #[cfg(target_os = "linux")]
     creations: BTreeMap<PathBuf, PendingCreation>,
     #[cfg(target_os = "linux")]
-    checking: BTreeMap<PathBuf, bool>,
+    checking: BTreeMap<PathBuf, Option<PendingCreation>>,
 }
 
 impl ScriptEvents {
@@ -83,7 +103,7 @@ impl ScriptEvents {
             // Invalidated checks still occupy a slot until they return.
             self.checking
                 .values_mut()
-                .for_each(|current| *current = false);
+                .for_each(|current| *current = None);
         }
     }
 
@@ -108,10 +128,7 @@ impl ScriptEvents {
             if impact.scripts_changed || impact.path_tree_changed {
                 let affected =
                     |entry: &Path| event.paths.iter().any(|path| entry.starts_with(path));
-                self.creations.retain(|pending, _| !affected(pending));
-                for (path, current) in &mut self.checking {
-                    *current &= !affected(path);
-                }
+                self.retain_creations(|path| !affected(path));
             }
             self.creations.extend(
                 impact
@@ -120,6 +137,20 @@ impl ScriptEvents {
                     .cloned()
                     .map(|path| (path, PendingCreation::new(deadline))),
             );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn retain_creations(
+        &mut self,
+        keep: impl Fn(&Path) -> bool,
+    ) {
+        self.creations.retain(|path, _| keep(path));
+        for (path, current) in &mut self.checking {
+            if !keep(path) {
+                // The job still owns a slot, but its result is obsolete.
+                *current = None;
+            }
         }
     }
 
@@ -155,45 +186,95 @@ impl ScriptEvents {
             let sender = events.sender.clone();
             let worker_path = path.clone();
             let confirm = confirm.clone();
-            match std::thread::Builder::new()
-                .name("script-creation-check".into())
-                .spawn(move || {
-                    let result = confirm(&worker_path);
-                    if let Some(sender) = sender.upgrade() {
-                        let _ =
-                            sender.send(WatchMessage::ScriptCreationChecked(worker_path, result));
-                    }
-                }) {
+            let expected_inode = pending.expected_inode;
+            match runtime41::spawn_blocking(move || {
+                let still_current =
+                    || expected_inode.is_none_or(|id| id.matches_path(&worker_path));
+                let confirmation = if still_current() {
+                    confirm(&worker_path)
+                } else {
+                    Err(io::ErrorKind::NotFound.into())
+                };
+                let confirmation = confirmation.and_then(|()| {
+                    still_current()
+                        .then_some(())
+                        .ok_or_else(|| io::ErrorKind::NotFound.into())
+                });
+                let inode = confirmation
+                    .as_ref()
+                    .err()
+                    .filter(|error| error.kind() == io::ErrorKind::WouldBlock)
+                    .and_then(|_| InodeFile::open(&worker_path));
+                let result = ScriptCreationResult {
+                    confirmation,
+                    inode,
+                };
+                if let Some(sender) = sender.upgrade() {
+                    let _ = sender.send(WatchMessage::ScriptCreationChecked(worker_path, result));
+                }
+            }) {
                 Ok(_) => {
-                    self.checking.insert(path, true);
+                    self.checking.insert(path, Some(pending));
                 }
                 Err(error) => {
                     warn!("failed to start script creation check: {error}");
-                    pending.ready_at = pending.backoff.retry_at(Instant::now());
-                    self.creations.insert(path, pending);
+                    if let Some(at) = pending.backoff.retry_at(Instant::now()) {
+                        pending.ready_at = at;
+                        self.creations.insert(path, pending);
+                    }
                 }
             }
         }
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn finish_creation_check(
+    pub(super) fn recheck_creation(
         &mut self,
         path: PathBuf,
-        result: io::Result<()>,
-    ) -> bool {
-        if self.checking.remove(&path) != Some(true) {
-            return false;
+        ready_at: Instant,
+        expected_inode: Option<FileIdentity>,
+    ) {
+        if let Some(running) = self.checking.get_mut(&path) {
+            *running = None;
         }
-        match result {
-            Ok(()) => true,
+        let mut pending = PendingCreation::new(ready_at);
+        pending.expected_inode = expected_inode;
+        self.creations.insert(path, pending);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn recheck_after_attach(
+        &mut self,
+        path: PathBuf,
+    ) {
+        let now = Instant::now();
+        if let Some(pending) = self.creations.get_mut(&path) {
+            pending.ready_at = now;
+        } else {
+            self.recheck_creation(path, now, None);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn finish_creation_check(
+        &mut self,
+        path: &Path,
+        result: ScriptCreationResult,
+    ) -> CreationCheck {
+        let Some(Some(mut pending)) = self.checking.remove(path) else {
+            return CreationCheck::Stale;
+        };
+        match result.confirmation {
+            Ok(()) => CreationCheck::Ready,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                self.creations
-                    .insert(path, PendingCreation::new(Instant::now() + WATCH_DEBOUNCE));
-                false
+                if let Some(at) = pending.backoff.retry_at(Instant::now()) {
+                    pending.ready_at = at;
+                    self.creations.insert(path.to_owned(), pending);
+                }
+                CreationCheck::Busy(result.inode)
             }
             // Without a lease, wait for the normal close-write or rename event.
-            Err(_) => false,
+            Err(_) => CreationCheck::Failed,
         }
     }
 }

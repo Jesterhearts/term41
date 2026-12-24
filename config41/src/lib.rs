@@ -16,6 +16,8 @@ mod command_editor;
 mod compatibility;
 mod deserialize;
 pub mod keybindings;
+#[cfg(feature = "regular-file")]
+pub mod lua_scripts;
 mod palette;
 #[cfg(feature = "regular-file")]
 mod regular_file;
@@ -49,8 +51,6 @@ pub use runtime::ConfigReload;
 #[cfg(feature = "file-config")]
 pub use runtime::apply_history_limits;
 #[cfg(feature = "file-config")]
-pub use runtime::command_completions;
-#[cfg(feature = "file-config")]
 pub use runtime::config;
 #[cfg(feature = "file-config")]
 pub use runtime::data_dir_path;
@@ -62,8 +62,6 @@ pub use runtime::init_config;
 pub use runtime::profile_dir;
 #[cfg(feature = "file-config")]
 pub use runtime::scripts_dir_path;
-#[cfg(feature = "file-config")]
-pub use runtime::shell_integration;
 pub use security::ClipboardPermissions;
 pub use security::FeaturePermissions;
 pub use security::PermissionPolicy;

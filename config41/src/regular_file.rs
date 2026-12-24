@@ -37,7 +37,7 @@ pub fn read_completed_text_if_regular(
     max_bytes: u64,
 ) -> Result<Option<String>, CompletedTextError> {
     match try_open_regular_file(path) {
-        Ok(file) => read_completed_file(&file, max_bytes)
+        Ok((file, _)) => read_completed_file(&file, max_bytes)
             .map(Some)
             .map_err(CompletedTextError::Read),
         Err(RegularOpenError::NonRegular) => Ok(None),
@@ -65,6 +65,10 @@ fn read_completed_file(
 }
 
 pub(super) fn open_regular_file(path: &Path) -> io::Result<fs::File> {
+    open_regular_file_with_metadata(path).map(|(file, _)| file)
+}
+
+pub(super) fn open_regular_file_with_metadata(path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
     try_open_regular_file(path).map_err(|error| match error {
         RegularOpenError::NonRegular => {
             io::Error::new(io::ErrorKind::InvalidData, "expected a regular file")
@@ -79,7 +83,7 @@ enum RegularOpenError {
     Open(io::Error),
 }
 
-fn try_open_regular_file(path: &Path) -> Result<fs::File, RegularOpenError> {
+fn try_open_regular_file(path: &Path) -> Result<(fs::File, fs::Metadata), RegularOpenError> {
     let metadata =
         fs::metadata(path).map_err(|error| RegularOpenError::Inspect(file_open_error(error)))?;
     if !metadata.is_file() {
@@ -105,10 +109,11 @@ fn try_open_regular_file(path: &Path) -> Result<fs::File, RegularOpenError> {
     }
     let open_error = |error| RegularOpenError::Open(file_open_error(error));
     let file = options.open(path).map_err(open_error)?;
-    if !file.metadata().map_err(open_error)?.is_file() {
+    let metadata = file.metadata().map_err(open_error)?;
+    if !metadata.is_file() {
         return Err(RegularOpenError::NonRegular);
     }
-    Ok(file)
+    Ok((file, metadata))
 }
 
 fn file_open_error(error: io::Error) -> io::Error {
@@ -126,13 +131,21 @@ pub(super) fn read_regular_file(
     file: &fs::File,
     max_bytes: u64,
 ) -> io::Result<String> {
+    read_regular_file_with_len(file, file.metadata()?.len(), max_bytes)
+}
+
+pub(super) fn read_regular_file_with_len(
+    file: &fs::File,
+    len: u64,
+    max_bytes: u64,
+) -> io::Result<String> {
     let too_large = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("file exceeds the {max_bytes}-byte limit"),
         )
     };
-    if file.metadata()?.len() > max_bytes {
+    if len > max_bytes {
         return Err(too_large());
     }
     let mut contents = String::new();
@@ -142,32 +155,6 @@ pub(super) fn read_regular_file(
         return Err(too_large());
     }
     Ok(contents)
-}
-
-/// Read a completed file without waiting for an open writer.
-#[cfg(feature = "file-config")]
-pub(crate) fn read_strictly_completed_text(
-    path: &Path,
-    max_bytes: u64,
-) -> io::Result<String> {
-    #[cfg(target_os = "linux")]
-    {
-        let file = open_regular_file(path)?;
-        read_lease::acquire(&file)?;
-        read_regular_file(&file, max_bytes)
-    }
-    #[cfg(target_os = "windows")]
-    {
-        read_completed_text(path, max_bytes)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    {
-        let _ = (path, max_bytes);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "cannot exclude an active config writer on this platform",
-        ))
-    }
 }
 
 #[cfg(test)]

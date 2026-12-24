@@ -1,16 +1,16 @@
 use vte_mode41::C1Mode;
-use winit::keyboard::Key;
-use winit::keyboard::KeyCode;
-use winit::keyboard::KeyLocation;
-use winit::keyboard::ModifiersState;
-use winit::keyboard::NamedKey;
-use winit::keyboard::PhysicalKey;
 
+use crate::EncodedKey;
+use crate::Key;
+use crate::KeyLocation;
+use crate::Modifiers;
+use crate::NamedKey;
+use crate::PhysicalKey;
 use crate::encode_ss3_bytes;
 use crate::legacy::legacy_modifier_param;
 
 pub(super) fn kitty_numpad_key(
-    key: &Key,
+    key: Key<'_>,
     location: KeyLocation,
     physical: PhysicalKey,
 ) -> Option<KittyKeypadKey> {
@@ -58,43 +58,44 @@ pub(super) fn kitty_named_numpad_form(
 }
 
 struct KeypadKey {
-    code: KeyCode,
+    code: PhysicalKey,
     kitty_code: u32,
-    application_final: char,
+    application_final: u8,
     numeric: u8,
 }
 
 fn keypad_key(
-    key: &Key,
+    key: Key<'_>,
     location: KeyLocation,
     physical: PhysicalKey,
 ) -> Option<KeypadKey> {
-    let code = match physical {
-        PhysicalKey::Code(code) => code,
-        _ if location == KeyLocation::Numpad && *key == Key::Named(NamedKey::Enter) => {
-            KeyCode::NumpadEnter
-        }
-        _ => return None,
+    let code = if physical == PhysicalKey::Unidentified
+        && location == KeyLocation::Numpad
+        && key == Key::Named(NamedKey::Enter)
+    {
+        PhysicalKey::NumpadEnter
+    } else {
+        physical
     };
     let (kitty_code, application_final, numeric) = match code {
-        KeyCode::Numpad0 => (57399, 'p', b'0'),
-        KeyCode::Numpad1 => (57400, 'q', b'1'),
-        KeyCode::Numpad2 => (57401, 'r', b'2'),
-        KeyCode::Numpad3 => (57402, 's', b'3'),
-        KeyCode::Numpad4 => (57403, 't', b'4'),
-        KeyCode::Numpad5 => (57404, 'u', b'5'),
-        KeyCode::Numpad6 => (57405, 'v', b'6'),
-        KeyCode::Numpad7 => (57406, 'w', b'7'),
-        KeyCode::Numpad8 => (57407, 'x', b'8'),
-        KeyCode::Numpad9 => (57408, 'y', b'9'),
-        KeyCode::NumpadDecimal => (57409, 'n', b'.'),
-        KeyCode::NumpadDivide => (57410, 'o', b'/'),
-        KeyCode::NumpadMultiply => (57411, 'j', b'*'),
-        KeyCode::NumpadSubtract => (57412, 'm', b'-'),
-        KeyCode::NumpadAdd => (57413, 'k', b'+'),
-        KeyCode::NumpadEnter => (57414, 'M', b'\r'),
-        KeyCode::NumpadEqual => (57415, 'X', b'='),
-        KeyCode::NumpadComma => (57416, 'l', b','),
+        PhysicalKey::Numpad0 => (57399, b'p', b'0'),
+        PhysicalKey::Numpad1 => (57400, b'q', b'1'),
+        PhysicalKey::Numpad2 => (57401, b'r', b'2'),
+        PhysicalKey::Numpad3 => (57402, b's', b'3'),
+        PhysicalKey::Numpad4 => (57403, b't', b'4'),
+        PhysicalKey::Numpad5 => (57404, b'u', b'5'),
+        PhysicalKey::Numpad6 => (57405, b'v', b'6'),
+        PhysicalKey::Numpad7 => (57406, b'w', b'7'),
+        PhysicalKey::Numpad8 => (57407, b'x', b'8'),
+        PhysicalKey::Numpad9 => (57408, b'y', b'9'),
+        PhysicalKey::NumpadDecimal => (57409, b'n', b'.'),
+        PhysicalKey::NumpadDivide => (57410, b'o', b'/'),
+        PhysicalKey::NumpadMultiply => (57411, b'j', b'*'),
+        PhysicalKey::NumpadSubtract => (57412, b'm', b'-'),
+        PhysicalKey::NumpadAdd => (57413, b'k', b'+'),
+        PhysicalKey::NumpadEnter => (57414, b'M', b'\r'),
+        PhysicalKey::NumpadEqual => (57415, b'X', b'='),
+        PhysicalKey::NumpadComma => (57416, b'l', b','),
         _ => return None,
     };
     Some(KeypadKey {
@@ -107,15 +108,15 @@ fn keypad_key(
 
 /// Encode a keypad key, or return `None` to continue normal key handling.
 pub(crate) fn legacy_encode_keypad(
-    key: &Key,
+    key: Key<'_>,
     location: KeyLocation,
     physical: PhysicalKey,
-    mods: ModifiersState,
+    mods: Modifiers,
     app_keypad: bool,
     num_lock: bool,
     c1_mode: C1Mode,
     vt52_mode: bool,
-) -> Option<Vec<u8>> {
+) -> Option<EncodedKey> {
     if !vt52_mode && legacy_modifier_param(mods) != 0 {
         return None;
     }
@@ -124,28 +125,28 @@ pub(crate) fn legacy_encode_keypad(
     let code = keypad.code;
     if app_keypad
         && (!num_lock
-            || code == KeyCode::NumpadEnter
+            || code == PhysicalKey::NumpadEnter
             || vt52_mode && !matches!(key, Key::Character(_)))
     {
         return Some(if vt52_mode {
-            vec![0x1b, b'?', keypad.application_final as u8]
+            EncodedKey::from([0x1b, b'?', keypad.application_final])
         } else {
             encode_ss3_bytes(keypad.application_final, c1_mode)
         });
     }
 
     let text = match key {
-        Key::Character(text) => text.as_str(),
-        _ if vt52_mode || code == KeyCode::NumpadEnter => "",
+        Key::Character(text) => text,
+        _ if vt52_mode || code == PhysicalKey::NumpadEnter => "",
         _ => return None,
     };
-    if matches!(code, KeyCode::NumpadDecimal | KeyCode::NumpadComma)
+    if matches!(code, PhysicalKey::NumpadDecimal | PhysicalKey::NumpadComma)
         && text.chars().count() == 1
         && !text.chars().any(|ch| ch.is_control() || ch.is_whitespace())
     {
-        return Some(text.as_bytes().to_vec());
+        return Some(text.as_bytes().into());
     }
-    Some(vec![keypad.numeric])
+    Some(EncodedKey::from([keypad.numeric]))
 }
 
 #[cfg(test)]
@@ -155,10 +156,10 @@ mod tests {
     #[test]
     fn legacy_app_keypad_encodes_numpad_named_keys_as_ss3() {
         let bytes = legacy_encode_keypad(
-            &Key::Named(NamedKey::Enter),
+            Key::Named(NamedKey::Enter),
             KeyLocation::Numpad,
-            PhysicalKey::Code(KeyCode::NumpadEnter),
-            ModifiersState::empty(),
+            PhysicalKey::NumpadEnter,
+            Modifiers::empty(),
             true,
             true,
             C1Mode::SevenBit,
@@ -171,10 +172,10 @@ mod tests {
     #[test]
     fn legacy_app_keypad_encodes_numpad_digits_as_ss3() {
         let bytes = legacy_encode_keypad(
-            &Key::Character("7".into()),
+            Key::Character("7"),
             KeyLocation::Numpad,
-            PhysicalKey::Code(KeyCode::Numpad7),
-            ModifiersState::empty(),
+            PhysicalKey::Numpad7,
+            Modifiers::empty(),
             true,
             false,
             C1Mode::SevenBit,
@@ -187,18 +188,18 @@ mod tests {
     #[test]
     fn numeric_keypad_accepts_one_printable_separator_or_uses_the_physical_default() {
         for (code, text, expected) in [
-            (KeyCode::NumpadDecimal, ",", ","),
-            (KeyCode::NumpadComma, "\u{66b}", "\u{66b}"),
-            (KeyCode::NumpadDecimal, "\t", "."),
-            (KeyCode::NumpadComma, " ", ","),
-            (KeyCode::NumpadDecimal, "..", "."),
-            (KeyCode::NumpadComma, "\x07", ","),
+            (PhysicalKey::NumpadDecimal, ",", ","),
+            (PhysicalKey::NumpadComma, "\u{66b}", "\u{66b}"),
+            (PhysicalKey::NumpadDecimal, "\t", "."),
+            (PhysicalKey::NumpadComma, " ", ","),
+            (PhysicalKey::NumpadDecimal, "..", "."),
+            (PhysicalKey::NumpadComma, "\x07", ","),
         ] {
             let bytes = legacy_encode_keypad(
-                &Key::Character(text.into()),
+                Key::Character(text),
                 KeyLocation::Numpad,
-                PhysicalKey::Code(code),
-                ModifiersState::empty(),
+                code,
+                Modifiers::empty(),
                 false,
                 true,
                 C1Mode::SevenBit,
@@ -215,10 +216,10 @@ mod tests {
     #[test]
     fn legacy_numeric_keypad_uses_physical_numpad_digit_even_if_logical_key_varies() {
         let bytes = legacy_encode_keypad(
-            &Key::Character("Home".into()),
+            Key::Character("Home"),
             KeyLocation::Numpad,
-            PhysicalKey::Code(KeyCode::Numpad7),
-            ModifiersState::empty(),
+            PhysicalKey::Numpad7,
+            Modifiers::empty(),
             true,
             true,
             C1Mode::SevenBit,

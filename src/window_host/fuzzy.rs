@@ -13,18 +13,32 @@ pub(super) struct FuzzyScorer {
 }
 
 impl FuzzyScorer {
-    pub(super) fn new(query: &str) -> Self {
+    pub(super) fn new() -> Self {
         let mut config = Config::DEFAULT;
         config.prefer_prefix = true;
         Self {
-            pattern: Pattern::new(
+            pattern: Pattern::default(),
+            matcher: Matcher::new(config),
+            buf: Vec::new(),
+        }
+    }
+
+    pub(super) fn set_query(
+        &mut self,
+        query: &str,
+    ) {
+        // Shell commands can contain punctuation that reparse treats as
+        // search operators. Keep matching those queries as literal words.
+        if query.contains(['!', '^', '\'', '$']) {
+            self.pattern = Pattern::new(
                 query,
                 CaseMatching::Ignore,
                 Normalization::Smart,
                 AtomKind::Fuzzy,
-            ),
-            matcher: Matcher::new(config),
-            buf: Vec::new(),
+            );
+        } else {
+            self.pattern
+                .reparse(query, CaseMatching::Ignore, Normalization::Smart);
         }
     }
 
@@ -35,4 +49,15 @@ impl FuzzyScorer {
         self.pattern
             .score(Utf32Str::new(text, &mut self.buf), &mut self.matcher)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reparsing_keeps_shell_punctuation_literal() {
+    let mut scorer = FuzzyScorer::new();
+    scorer.set_query("!echo");
+    assert!(scorer.score("!echo /work").is_some());
+    assert!(scorer.score("echo /work").is_none());
+    scorer.set_query("echo");
+    assert!(scorer.score("echo /work").is_some());
 }
