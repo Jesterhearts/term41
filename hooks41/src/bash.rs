@@ -99,7 +99,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
       if [[ $OSTYPE == msys* ]]; then
         __term41_physical="/$(/usr/bin/cygpath -m -- "$__term41_physical")"
       fi
-      if [[ $__term41_physical != "$__term41_logical" ]]; then
+      if [ "$__term41_physical" != "$__term41_logical" ]; then
         __term41_percent_encode_path "$__term41_physical"
       fi
       printf '\033]133;P;file://localhost%s\007' "$__term41_encoded"
@@ -1259,6 +1259,13 @@ type -t __term41_prompt_command"#,
             HISTFILE='history %' HISTSIZE=100 HISTFILESIZE=100 HISTTIMEFORMAT=
             __term41_emit_cwd
             [[ $calls == 4 ]]
+
+            # Use a case-only alias for PWD even on case-insensitive filesystems.
+            PWD=${PWD%/*}/'Work %'
+            shopt -s nocasematch
+            HISTFILE=/dev/null
+            __term41_emit_cwd
+            [[ $calls == 6 ]]
             unset HISTFILE
         "#;
         let output = std::process::Command::new("bash")
@@ -1277,7 +1284,7 @@ type -t __term41_prompt_command"#,
 
         let stdout = String::from_utf8(output.stdout).unwrap();
         let markers: Vec<_> = stdout.split_terminator('\x07').collect();
-        assert_eq!(markers.len(), 6, "{stdout:?}");
+        assert_eq!(markers.len(), 9, "{stdout:?}");
         let logical = markers[0].strip_prefix("\x1b]7;file://localhost").unwrap();
         assert!(logical.ends_with("/work%20%25"));
         assert_eq!(markers[1], "\x1b]133;H;term41=local;disabled");
@@ -1291,6 +1298,15 @@ type -t __term41_prompt_command"#,
             format!("\x1b]133;H;term41=local;bash;file://localhost{logical}/history%20%25")
         );
         assert_eq!(markers[5], markers[2]);
+        assert_eq!(
+            markers[6],
+            format!(
+                "\x1b]7;file://localhost{}/Work%20%25",
+                logical.strip_suffix("/work%20%25").unwrap()
+            )
+        );
+        assert_eq!(markers[7], markers[1]);
+        assert_eq!(markers[8], markers[2]);
     }
 
     #[cfg(unix)]
