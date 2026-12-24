@@ -217,6 +217,11 @@ async function test(type) {
       el.dispatchEvent(
         new InputEvent("input", { data: "x", isComposing: true }),
       );
+      el.value = "\n";
+      el.dispatchEvent(
+        new InputEvent("input", { inputType: "insertLineBreak" }),
+      );
+      if (el.value !== "\n") throw Error("composition input was consumed");
       el.dispatchEvent(
         new CompositionEvent("compositionend", { data: "query" }),
       );
@@ -235,6 +240,37 @@ async function test(type) {
     await page.keyboard.press("Enter");
     await wait("DA1");
     await page.keyboard.press("Escape");
+    await enter("clear");
+    const bitmap = () => canvas.evaluate((c) => c.toDataURL());
+    await enter("help");
+    const help = await bitmap();
+    for (const inputType of ["insertLineBreak", "insertParagraph"]) {
+      await enter("clear");
+      const proxyCleared = await page
+        .locator("textarea")
+        .evaluate((el, inputType) => {
+          for (const text of ["help", "\n"]) {
+            el.value = text;
+            el.dispatchEvent(
+              new InputEvent("input", { inputType: "insertFromPaste" }),
+            );
+          }
+          const unhandled = el.dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key: "Enter",
+              keyCode: 229,
+              cancelable: true,
+            }),
+          );
+          el.value = "\n";
+          el.dispatchEvent(new InputEvent("input", { inputType }));
+          el.dispatchEvent(new InputEvent("input", { inputType }));
+          return unhandled && el.value === "";
+        }, inputType);
+      assert(proxyCleared);
+      await frame();
+      assert((await bitmap()) === help, `${inputType} should submit help once`);
+    }
     await enter("clear");
     await page.keyboard.insertText("界".repeat(42));
     await page.keyboard.press("Control+u");

@@ -109,7 +109,16 @@ function mount({ BrowserTerminal }) {
     const text = input.value;
     input.value = "";
     if (!text || e.inputType === "insertFromComposition") return;
-    app.text(text);
+    // A virtual keyboard can commit Enter without a usable keydown.
+    // A handled physical keydown prevents this input event.
+    if (
+      text === "\n" &&
+      (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph")
+    ) {
+      app.key(new KeyboardEvent("keydown", { key: "Enter", code: "Enter" }));
+    } else {
+      app.text(text);
+    }
     request();
   });
   for (const type of ["keydown", "keyup"])
