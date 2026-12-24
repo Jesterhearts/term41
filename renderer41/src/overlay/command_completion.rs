@@ -1,6 +1,9 @@
+use std::sync::Arc;
+
 use commands41::CommandLineView;
 use palette::Srgb;
 use palette::color_difference::Wcag21RelativeContrast;
+use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -28,21 +31,29 @@ pub enum CompletionPaint {
 
 /// Paint operations in order: ghost text, popup card, then each candidate.
 /// The order preserves how the software painter composites overlapping layers.
+/// `rows` is the screen-indexed render cache, including captured highlights.
 pub fn command_completion(
     snap: &TermSnapshot,
+    rows: &[Arc<RowSnapshot>],
     editor: &CommandLineView,
     layout: &FrameLayout,
     style: &CardStyle,
     fonts: &mut font41::FontSystem,
 ) -> Vec<CompletionPaint> {
-    let Some(completion) = command_completion_layout(snap, layout) else {
+    let Some((row, col)) = snap.input_caret else {
         return Vec::new();
     };
+    let caret_row = rows
+        .get(row as usize)
+        .filter(|cached| cached.screen_row == row)
+        .or_else(|| snap.rows.iter().find(|incoming| incoming.screen_row == row))
+        .map(Arc::as_ref);
+    let completion = command_completion_layout(snap, layout, (row, col), caret_row);
     let mut paint = Vec::new();
     let preview = editor.completion.as_ref().filter(|text| !text.is_empty());
     if let Some(text) = preview.filter(|_| editor.cursor == editor.text.len()) {
         let cells = super::truncated_cells(fonts, text, completion.cols);
-        if let Some(background) = inline_preview_background(snap, cells.len()) {
+        if let Some(background) = inline_preview_background(snap, caret_row, col, cells.len()) {
             paint.push(CompletionPaint::Label {
                 label: Label::new(
                     cells,
@@ -168,14 +179,15 @@ fn inline_preview_color(background: Srgb<u8>) -> Srgb<u8> {
 
 fn inline_preview_background(
     snap: &TermSnapshot,
+    row: Option<&RowSnapshot>,
+    col: u32,
     cells: usize,
 ) -> Option<Srgb<u8>> {
     if cells == 0 {
         return None;
     }
-    let (row, col) = snap.input_caret?;
     let base = terminal_base_background(snap);
-    let Some(row) = snap.rows.iter().find(|item| item.screen_row == row) else {
+    let Some(row) = row else {
         return Some(base);
     };
     let start = col as usize;
@@ -209,6 +221,8 @@ mod tests {
     use commands41::EditorSettings;
     use commands41::apply_input;
     use commands41::set_cursor;
+    use terminal41::selection::CapturedSelection;
+    use terminal41::selection::SelectionMode;
     use terminal41::terminal_snapshot_buffer;
     use terminal41::test_support::TestTerm;
 
@@ -217,7 +231,18 @@ mod tests {
     use crate::PreeditField;
     use crate::PreeditState;
     use crate::RecordingPopup;
+    use crate::TabId;
     use crate::overlay::test_fonts;
+    use crate::row_cache::SnapshotRows;
+
+    fn paint_snapshot_completion(
+        snap: &TermSnapshot,
+        editor: &CommandLineView,
+        layout: &FrameLayout,
+        style: &CardStyle,
+    ) -> Vec<CompletionPaint> {
+        command_completion(snap, &[], editor, layout, style, &mut test_fonts())
+    }
 
     fn completion_fixture() -> (TermSnapshot, FrameLayout, CommandLineView) {
         let mut term = TestTerm::new(4, 4, 0, 16, 8);
@@ -256,7 +281,7 @@ mod tests {
                 .resolve_chrome(&snap, false, menu_open.then_some(()), None, Some(&editor))
                 .completion_editor;
             let paint = visible
-                .map(|editor| command_completion(&snap, editor, &layout, &style, &mut test_fonts()))
+                .map(|editor| paint_snapshot_completion(&snap, editor, &layout, &style))
                 .unwrap_or_default();
             if menu_open {
                 assert!(paint.is_empty());
@@ -310,7 +335,7 @@ mod tests {
                 .resolve()
                 .resolve_chrome(&snap, false, None::<()>, None, Some(&editor))
                 .completion_editor
-                .map(|editor| command_completion(&snap, editor, &layout, &style, &mut test_fonts()))
+                .map(|editor| paint_snapshot_completion(&snap, editor, &layout, &style))
                 .unwrap_or_default();
             if active {
                 assert!(paint.is_empty());
@@ -372,7 +397,7 @@ mod tests {
                 .resolve()
                 .resolve_chrome(&snap, false, None::<()>, None, Some(&editor))
                 .completion_editor
-                .map(|editor| command_completion(&snap, editor, &layout, &style, &mut test_fonts()))
+                .map(|editor| paint_snapshot_completion(&snap, editor, &layout, &style))
                 .unwrap_or_default();
             if hidden {
                 assert!(paint.is_empty());
@@ -400,7 +425,7 @@ mod tests {
         let (mut snap, layout, editor) = completion_fixture();
         snap.input_caret = Some((3, 3));
         let style = CardStyle::new(&snap.palette, layout.cell_h);
-        let paint = command_completion(&snap, &editor, &layout, &style, &mut test_fonts());
+        let paint = paint_snapshot_completion(&snap, &editor, &layout, &style);
         let [
             CompletionPaint::Label { label: ghost, .. },
             CompletionPaint::Rects(card),
@@ -442,7 +467,7 @@ mod tests {
 
         for (block_offset, cursor_y, list_y) in [(0.0, 24.0, 40.0), (16.0, 40.0, 24.0)] {
             layout.block_y_offset = block_offset;
-            let paint = command_completion(&snap, &editor, &layout, &style, &mut test_fonts());
+            let paint = paint_snapshot_completion(&snap, &editor, &layout, &style);
             let [
                 CompletionPaint::Label {
                     label: ghost,
@@ -496,7 +521,7 @@ mod tests {
         set_cursor(&mut editor, "cat rep".len());
         let view = editor.displayed_view(&settings);
         assert!(view.candidates.is_empty());
-        let paint = command_completion(snap, &view, &layout, &style, &mut test_fonts());
+        let paint = paint_snapshot_completion(snap, &view, &layout, &style);
         let [
             CompletionPaint::Rects(card),
             CompletionPaint::Rects(highlight),
@@ -541,7 +566,7 @@ mod tests {
         assert_eq!(snap.palette.bg, Srgb::new(125, 136, 155));
         let style = CardStyle::new(&snap.palette, layout.cell_h);
 
-        let paint = command_completion(snap, &editor, &layout, &style, &mut test_fonts());
+        let paint = paint_snapshot_completion(snap, &editor, &layout, &style);
         let [
             CompletionPaint::Label {
                 label,
@@ -568,7 +593,7 @@ mod tests {
         let snap = snapshots.read();
         let style = CardStyle::new(&snap.palette, layout.cell_h);
 
-        let paint = command_completion(snap, &editor, &layout, &style, &mut test_fonts());
+        let paint = paint_snapshot_completion(snap, &editor, &layout, &style);
         let [
             CompletionPaint::Label {
                 label,
@@ -595,7 +620,7 @@ mod tests {
         let snap = snapshots.read();
         let style = CardStyle::new(&snap.palette, layout.cell_h);
 
-        let paint = command_completion(snap, &editor, &layout, &style, &mut test_fonts());
+        let paint = paint_snapshot_completion(snap, &editor, &layout, &style);
         assert!(matches!(
             paint.as_slice(),
             [CompletionPaint::Rects(_), CompletionPaint::Rects(_), CompletionPaint::Label {
@@ -605,13 +630,57 @@ mod tests {
     }
 
     #[test]
+    fn captured_highlight_moves_inline_completion_to_popup_until_cleared() {
+        let (_, layout, mut editor) = completion_fixture();
+        editor.completion = Some("ort".into());
+        editor.candidates.clear();
+        let mut term = TestTerm::new(16, 4, 0, 16, 8);
+        term.process(b"$ cat rep   tail\x1b[1;10H");
+        let (_, mut snapshots) = terminal_snapshot_buffer(&mut term.inner);
+        let snap = snapshots.read();
+        assert_eq!(snap.input_caret, Some((0, 9)));
+        assert!(!snap.rows[0].selected[9]);
+        let selection = Arc::new(
+            CapturedSelection::start(snap.clone(), 0, 8, SelectionMode::Char)
+                .unwrap()
+                .extend(snap.clone(), 0, 9, false)
+                .unwrap(),
+        );
+        let style = CardStyle::new(&snap.palette, layout.cell_h);
+        let mut rows = SnapshotRows::default();
+        let mut fonts = test_fonts();
+
+        for selection in [None, Some(&selection), None] {
+            rows.update_with_selection(TabId(1), snap, selection);
+            assert_eq!(rows.rows()[0].selected[9], selection.is_some());
+            let paint = command_completion(snap, rows.rows(), &editor, &layout, &style, &mut fonts);
+            if selection.is_some() {
+                assert!(matches!(
+                    paint.as_slice(),
+                    [
+                        CompletionPaint::Rects(_),
+                        CompletionPaint::Rects(_),
+                        CompletionPaint::Label { label, ghost: false, .. },
+                    ] if label.cells.concat() == "ort"
+                ));
+            } else {
+                assert!(matches!(
+                    paint.as_slice(),
+                    [CompletionPaint::Label { label, ghost: true, .. }]
+                        if label.cells.concat() == "ort"
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn existing_popup_keeps_the_active_candidate_without_painting_inline() {
         let (mut snap, layout, mut editor) = completion_fixture();
         snap.input_caret = Some((0, 1));
         editor.text = "foo  later".into();
         editor.cursor = "foo".len();
         let style = CardStyle::new(&snap.palette, layout.cell_h);
-        let paint = command_completion(&snap, &editor, &layout, &style, &mut test_fonts());
+        let paint = paint_snapshot_completion(&snap, &editor, &layout, &style);
         assert!(matches!(
             paint.as_slice(),
             [
@@ -623,7 +692,7 @@ mod tests {
         ));
 
         snap.viewport_rows = 1;
-        assert!(command_completion(&snap, &editor, &layout, &style, &mut test_fonts()).is_empty());
+        assert!(paint_snapshot_completion(&snap, &editor, &layout, &style).is_empty());
     }
 
     #[test]
@@ -640,13 +709,13 @@ mod tests {
         assert_eq!(snap.cursor, None);
         assert_eq!(snap.input_caret, Some((0, 9)));
         let style = CardStyle::new(&snap.palette, layout.cell_h);
-        let paint = command_completion(snap, &editor, &layout, &style, &mut test_fonts());
+        let paint = paint_snapshot_completion(snap, &editor, &layout, &style);
         assert!(
             matches!(paint.as_slice(), [CompletionPaint::Label { label, ghost: true, .. }] if label.cells.concat() == "ort")
         );
 
         editor.completion = Some("ort.txt".into());
-        let paint = command_completion(snap, &editor, &layout, &style, &mut test_fonts());
+        let paint = paint_snapshot_completion(snap, &editor, &layout, &style);
         assert!(
             matches!(paint.as_slice(), [CompletionPaint::Rects(_), CompletionPaint::Rects(_), CompletionPaint::Label { label, ghost: false, .. }] if label.cells.concat() == "ort.txt")
         );
@@ -660,7 +729,7 @@ mod tests {
         editor.text = " later".into();
         editor.candidates.clear();
         let style = CardStyle::new(&snap.palette, layout.cell_h);
-        let paint = command_completion(&snap, &editor, &layout, &style, &mut test_fonts());
+        let paint = paint_snapshot_completion(&snap, &editor, &layout, &style);
         assert!(matches!(
             paint.last(),
             Some(CompletionPaint::Label { label, ghost: false, .. })
@@ -674,7 +743,7 @@ mod tests {
         snap.viewport_rows = 1;
         snap.input_caret = Some((0, 3));
         let style = CardStyle::new(&snap.palette, layout.cell_h);
-        let paint = command_completion(&snap, &editor, &layout, &style, &mut test_fonts());
+        let paint = paint_snapshot_completion(&snap, &editor, &layout, &style);
         let [
             CompletionPaint::Label {
                 label, ghost: true, ..
@@ -687,6 +756,6 @@ mod tests {
         assert_eq!(label.cells.concat(), "\u{2026}");
 
         editor.completion = None;
-        assert!(command_completion(&snap, &editor, &layout, &style, &mut test_fonts()).is_empty());
+        assert!(paint_snapshot_completion(&snap, &editor, &layout, &style).is_empty());
     }
 }

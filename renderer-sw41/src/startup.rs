@@ -1311,32 +1311,8 @@ fn paint_command_editor(
     width: usize,
     height: usize,
 ) {
-    // The shared completion painter checks the caret row's selection colors.
-    // A captured selection can change those colors even while the snapshot
-    // itself stays the same.
-    let adjusted = editor
-        .completion
-        .as_ref()
-        .filter(|text| !text.is_empty())
-        .filter(|_| editor.cursor == editor.text.len())
-        .and(snap.input_caret)
-        .and_then(|(row, _)| {
-            let cached = rows
-                .get(row as usize)
-                .filter(|cached| cached.screen_row == row)?;
-            let incoming = snap.rows.iter().find(|incoming| incoming.screen_row == row);
-            if incoming.is_some_and(|incoming| Arc::ptr_eq(incoming, cached) || incoming == cached)
-            {
-                return None;
-            }
-            let mut adjusted = snap.clone();
-            adjusted.rows.clear();
-            adjusted.rows.push(cached.clone());
-            Some(adjusted)
-        });
-    let snap = adjusted.as_ref().unwrap_or(snap);
     let style = CardStyle::new(&snap.palette, font_system.cell_height as f32);
-    for paint in command_completion(snap, editor, layout, &style, font_system) {
+    for paint in command_completion(snap, rows, editor, layout, &style, font_system) {
         match paint {
             CompletionPaint::Rects(rects) => paint_card_spans(buffer, width, height, rects),
             CompletionPaint::Label { label, .. } => {

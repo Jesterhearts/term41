@@ -1,6 +1,7 @@
 use renderer41::card::CardStyle;
 use renderer41::overlay::CompletionPaint;
 use renderer41::overlay::command_completion;
+use terminal41::RowSnapshot;
 
 use super::super::*;
 use super::popup::push_card_paint;
@@ -11,6 +12,7 @@ pub(in crate::renderer::r#impl) fn render_command_editor(
     renderer: &mut Renderer,
     font_system: &mut FontSystem,
     snap: &TermSnapshot,
+    rows: &[Arc<RowSnapshot>],
     editor: &commands41::CommandLineView,
     layout: &FrameLayout,
     bg_vertices: &mut Vec<BgVertex>,
@@ -19,7 +21,7 @@ pub(in crate::renderer::r#impl) fn render_command_editor(
     ghost_fg: &mut FgGeometry,
 ) {
     let style = CardStyle::new(&snap.palette, font_system.cell_height as f32);
-    for paint in command_completion(snap, editor, layout, &style, font_system) {
+    for paint in command_completion(snap, rows, editor, layout, &style, font_system) {
         match paint {
             CompletionPaint::Rects(rects) => push_card_paint(rects, bg_vertices, bg_indices),
             CompletionPaint::Label { label, ghost, .. } => {

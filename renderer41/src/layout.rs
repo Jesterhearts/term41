@@ -379,8 +379,17 @@ pub fn cursor_cell_rect(
     cursor: (u32, u32),
     layout: &FrameLayout,
 ) -> (f32, f32, f32, f32) {
+    let row_snapshot = snap.rows.iter().find(|item| item.screen_row == cursor.0);
+    cursor_cell_rect_with_row(snap, cursor, row_snapshot.map(AsRef::as_ref), layout)
+}
+
+fn cursor_cell_rect_with_row(
+    snap: &TermSnapshot,
+    cursor: (u32, u32),
+    row_snapshot: Option<&RowSnapshot>,
+    layout: &FrameLayout,
+) -> (f32, f32, f32, f32) {
     let (row, col) = cursor;
-    let row_snapshot = snap.rows.iter().find(|item| item.screen_row == row);
     let cell_w = row_snapshot.map_or(layout.cell_w, |row| physical_cell_width(row, layout));
     (
         col as f32 * cell_w + layout.gutter_px,
@@ -545,18 +554,19 @@ pub fn apply_terminal_layout_offsets(
     block_y_offset_rows
 }
 
-pub fn command_completion_layout(
+pub(crate) fn command_completion_layout(
     snap: &TermSnapshot,
     layout: &FrameLayout,
-) -> Option<CommandCompletionLayout> {
-    let (cursor_row, cursor_col) = snap.input_caret?;
-    let (x, y, _, _) = cursor_cell_rect(snap, (cursor_row, cursor_col), layout);
+    cursor: (u32, u32),
+    row_snapshot: Option<&RowSnapshot>,
+) -> CommandCompletionLayout {
+    let (x, y, _, _) = cursor_cell_rect_with_row(snap, cursor, row_snapshot, layout);
     let block_offset_rows = (layout.block_y_offset / layout.cell_h).round().max(0.0) as u32;
-    Some(CommandCompletionLayout {
+    CommandCompletionLayout {
         x,
         y,
         cursor_row: display_row(
-            cursor_row,
+            cursor.0,
             snap.status_line_row,
             layout.sticky_prompt_at_top,
             block_offset_rows,
@@ -565,7 +575,7 @@ pub fn command_completion_layout(
             .viewport_cols
             .saturating_sub(((x - layout.gutter_px) / layout.cell_w).round() as u32)
             as usize,
-    })
+    }
 }
 
 pub fn status_border_thickness(cell_height: f32) -> f32 {
@@ -1180,8 +1190,8 @@ mod row_tests {
 
     #[test]
     fn command_completion_starts_at_shell_cursor_without_reserved_rows() {
-        let mut snap = snapshot(80, 24);
-        snap.input_caret = Some((23, 7));
+        let snap = snapshot(80, 24);
+        let caret = (23, 7);
         let layout = FrameLayout {
             cell_w: 10.0,
             cell_h: 20.0,
@@ -1192,7 +1202,7 @@ mod row_tests {
             sticky_prompt_at_top: false,
         };
 
-        let completion = command_completion_layout(&snap, &layout).expect("layout");
+        let completion = command_completion_layout(&snap, &layout, caret, None);
         assert_eq!(completion.x, 78.0);
         assert_eq!(completion.y, 460.0);
         assert_eq!(completion.cols, 73);

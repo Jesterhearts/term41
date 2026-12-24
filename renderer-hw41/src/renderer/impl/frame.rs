@@ -361,6 +361,7 @@ pub(super) fn build_render_geometry(
             renderer,
             font_system,
             snap,
+            rows,
             command_editor,
             layout,
             &mut geometry.overlay_bg_vertices,
