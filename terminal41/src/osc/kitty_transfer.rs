@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -12,12 +13,23 @@ use crate::ItermDownload;
 use crate::MAX_PERMISSION_REQUESTS;
 use crate::TerminalEffects;
 use crate::processing::PAYLOAD_IDLE_TIMEOUT;
+use crate::processing::TerminalAccess;
 
 mod archive;
 
 #[derive(Debug, Default)]
 pub(crate) struct Transfers {
     sessions: HashMap<String, Session>,
+    // Replacing the transfer state on reset invalidates detached archives.
+    reset_token: Option<Arc<()>>,
+}
+
+struct ArchiveJob<'a> {
+    session: Session,
+    id: &'a str,
+    fid: &'a str,
+    quiet: u8,
+    reset_token: Arc<()>,
 }
 
 #[derive(Debug)]
@@ -209,16 +221,18 @@ impl Transfers {
         });
     }
 
-    pub(crate) fn apply(
+    fn apply<'a>(
         &mut self,
-        payload: &[u8],
+        payload: &'a [u8],
         limit: usize,
         mode: crate::C1Mode,
         effects: &mut TerminalEffects,
-    ) {
+    ) -> Option<ArchiveJob<'a>> {
         let Some(fields) = parse(payload) else {
-            self.sessions.clear();
-            return;
+            if let Some(id) = identifiable_session(payload) {
+                self.sessions.remove(id);
+            }
+            return None;
         };
         let id = fields["id"];
         let action = fields["ac"];
@@ -231,12 +245,9 @@ impl Transfers {
                 None | Some(&"0") => 0,
                 Some(&"1") => 1,
                 Some(&"2") => 2,
-                _ => return,
+                _ => return None,
             },
-            _ => match self.sessions.get(id) {
-                Some(session) => session.quiet,
-                None => return,
-            },
+            _ => self.sessions.get(id)?.quiet,
         };
         let result = match action {
             "receive" => Err("EPERM"),
@@ -262,15 +273,17 @@ impl Transfers {
                 let session = self.sessions.remove(id).unwrap();
                 if action == "finish" {
                     if !session.archive {
-                        return;
+                        return None;
                     }
-                    match archive::offer(session, limit, effects) {
-                        Ok(()) => return,
-                        Err(error) => Err(error),
-                    }
-                } else {
-                    Ok(("CANCELED", None))
+                    return Some(ArchiveJob {
+                        session,
+                        id,
+                        fid,
+                        quiet,
+                        reset_token: self.reset_token.get_or_insert_with(Arc::default).clone(),
+                    });
                 }
+                Ok(("CANCELED", None))
             }
             "file" | "data" | "end_data" if !fid.is_empty() => {
                 // Include completed archive entries in the shared budget.
@@ -348,7 +361,7 @@ impl Transfers {
                     Err("ENOENT")
                 }
             }
-            "status" => return,
+            "status" => return None,
             _ => {
                 self.sessions.remove(id);
                 Err("EINVAL")
@@ -359,20 +372,95 @@ impl Transfers {
         {
             session.failed = true;
         }
-        if quiet == 2 || (quiet == 1 && result.is_ok()) {
-            return;
-        }
-        let (status, size) = result.unwrap_or_else(|error| (error, None));
-        let mut reply = format!("5113;ac=status;id={id}");
-        if !fid.is_empty() {
-            reply.push_str(&format!(";fid={fid}"));
-        }
-        reply.push_str(&format!(";st={}", STANDARD.encode(status)));
-        if let Some(size) = size {
-            reply.push_str(&format!(";sz={size}"));
-        }
-        crate::conformance::write_osc(&mut effects.host_bytes, mode, format_args!("{reply}"));
+        reply(effects, mode, quiet, id, fid, result);
+        None
     }
+}
+
+pub(super) fn apply(
+    payload: &[u8],
+    access: &mut TerminalAccess<'_, '_>,
+    effects: &mut TerminalEffects,
+) {
+    let terminal = access.terminal();
+    let limit = terminal.protocol.limits.inline_graphics_payload_bytes;
+    let mode = terminal.modes.c1_mode;
+    let Some(ArchiveJob {
+        session,
+        id,
+        fid,
+        quiet,
+        reset_token,
+    }) = terminal
+        .protocol
+        .kitty_transfers
+        .apply(payload, limit, mode, effects)
+    else {
+        return;
+    };
+
+    let download = access.without_lock(move || archive::build(session, limit));
+    let terminal = access.terminal();
+    let Some(error) = offer_archive(&terminal.protocol, &reset_token, effects, download) else {
+        return;
+    };
+    reply(effects, mode, quiet, id, fid, Err(error));
+}
+
+fn offer_archive(
+    protocol: &crate::TerminalProtocolState,
+    reset_token: &Arc<()>,
+    effects: &mut TerminalEffects,
+    download: Result<ItermDownload, &'static str>,
+) -> Option<&'static str> {
+    let current = protocol.kitty_transfers.reset_token.as_ref()?;
+    if !Arc::ptr_eq(current, reset_token) {
+        return None;
+    }
+    match download {
+        Ok(download) if download.bytes.len() > protocol.limits.inline_graphics_payload_bytes => {
+            Some("EFBIG")
+        }
+        Ok(download) => (!effects.offer_download(download)).then_some("EBUSY"),
+        Err(error) => Some(error),
+    }
+}
+
+fn reply(
+    effects: &mut TerminalEffects,
+    mode: crate::C1Mode,
+    quiet: u8,
+    id: &str,
+    fid: &str,
+    result: Result<(&'static str, Option<usize>), &'static str>,
+) {
+    if quiet == 2 || (quiet == 1 && result.is_ok()) {
+        return;
+    }
+    let (status, size) = result.unwrap_or_else(|error| (error, None));
+    let mut reply = format!("5113;ac=status;id={id}");
+    if !fid.is_empty() {
+        reply.push_str(&format!(";fid={fid}"));
+    }
+    reply.push_str(&format!(";st={}", STANDARD.encode(status)));
+    if let Some(size) = size {
+        reply.push_str(&format!(";sz={size}"));
+    }
+    crate::conformance::write_osc(&mut effects.host_bytes, mode, format_args!("{reply}"));
+}
+
+fn identifiable_session(payload: &[u8]) -> Option<&str> {
+    let mut ids = payload
+        .split(|&byte| byte == b';')
+        .filter_map(|field| field.strip_prefix(b"id="));
+    let candidate = ids.next()?;
+    // A malformed field can precede the ID. Inspect all ID fields so a
+    // conflicting ID cannot cancel an unrelated transfer.
+    if !ids.all(|id| id == candidate) {
+        return None;
+    }
+    let id = std::str::from_utf8(candidate).ok()?;
+    valid_id(id).then_some(id)
 }
 
 fn parse(payload: &[u8]) -> Option<Fields<'_>> {
@@ -429,6 +517,40 @@ mod tests {
                 t.effects.iterm_downloads.first().map(|d| d.bytes.len()),
                 (limit == 2560).then_some(2560)
             );
+        }
+    }
+
+    #[test]
+    fn detached_archives_respect_limit_changes_and_reset() {
+        for reset in [false, true] {
+            let mut t = TestTerm::new_80x24();
+            send(&mut t, "send;q=1");
+            directory(&mut t, 0, "d");
+            let limit = t.protocol.limits.inline_graphics_payload_bytes;
+            let mode = t.modes.c1_mode;
+            let mut effects = crate::TerminalEffects::default();
+            let job = t
+                .protocol
+                .kitty_transfers
+                .apply(b"id=test;ac=finish", limit, mode, &mut effects)
+                .unwrap();
+            let download = super::archive::build(job.session, limit).unwrap();
+            if reset {
+                t.process(b"\x1bc");
+            } else {
+                crate::settings::set_terminal_limits(
+                    &mut t.protocol,
+                    crate::TerminalLimits {
+                        inline_graphics_payload_bytes: download.bytes.len() - 1,
+                        ..crate::TerminalLimits::default()
+                    },
+                );
+            }
+            assert_eq!(
+                super::offer_archive(&t.protocol, &job.reset_token, &mut effects, Ok(download)),
+                (!reset).then_some("EFBIG")
+            );
+            assert!(effects.iterm_downloads.is_empty());
         }
     }
 
@@ -717,6 +839,37 @@ mod tests {
         assert_eq!(term.effects.iterm_downloads[0].bytes, b"abcdef");
         term.process(b"\x1b]5113;id=other;ac=file;fid=2;n=Yg==\x07\x1b]5113;id=other;ac=end_data;fid=2;d=YWJj\x07");
         assert_eq!(term.effects.iterm_downloads[1].bytes, b"abc");
+    }
+
+    #[test]
+    fn malformed_fields_cancel_only_an_identifiable_session() {
+        for (malformed, cancels_test) in [
+            (&b"bad;id=test;ac=data"[..], true),
+            (b"ac=data;fid=!;id=test", true),
+            (b"ac=data;d=\xff;id=test", true),
+            (b"ac=data;d=YQ==;d=Yg==;id=test", true),
+            (b"id=test;ac=data;id=test", true),
+            (b"id=test;ac=data;id=other", false),
+            (b"id=!;ac=data", false),
+            (b"ac=data", false),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            send(&mut term, "send;q=2");
+            send(&mut term, "file;fid=1;n=YQ==");
+            term.process(
+                b"\x1b]5113;id=other;ac=send;q=2\x07\x1b]5113;id=other;ac=file;fid=1;n=Yg==\x07",
+            );
+            term.process(&[b"\x1b]5113;", malformed, b"\x1b\\"].concat());
+            term.process(b"\x1b]5113;id=other;ac=end_data;fid=1;d=Yg==\x07");
+            send(&mut term, "end_data;fid=1;d=YQ==");
+            let downloads = &term.effects.iterm_downloads;
+            assert_eq!(downloads.len(), if cancels_test { 1 } else { 2 });
+            assert_eq!(downloads[0].bytes, b"b");
+            if !cancels_test {
+                assert_eq!(downloads[1].bytes, b"a");
+            }
+            assert!(term.take_pending_output().is_empty());
+        }
     }
 
     #[test]

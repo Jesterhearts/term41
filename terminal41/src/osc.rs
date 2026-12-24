@@ -181,7 +181,7 @@ pub(super) fn handle_osc(
     } else {
         parse_osc_with_permissions(payload, permissions)
     };
-    apply_parsed_osc(action, terminator, access.terminal(), effects);
+    apply_parsed_osc(action, terminator, access, effects);
 }
 
 #[cfg(test)]
@@ -364,13 +364,14 @@ fn apply_hyperlink(
 fn apply_parsed_osc(
     action: ParsedOscAction<'_>,
     terminator: vtepp::OscTerminator,
-    terminal: &mut Terminal,
+    access: &mut crate::processing::TerminalAccess<'_, '_>,
     effects: &mut TerminalEffects,
 ) {
     use ParsedOscAction::*;
     use VscodeShellIntegrationAction::Lifecycle;
     use VscodeShellIntegrationAction::SetCommandLine;
 
+    let terminal = access.terminal();
     let metadata = &mut terminal.metadata;
     let permissions = &terminal.protocol.feature_permissions;
     let c1_mode = terminal.modes.c1_mode;
@@ -479,12 +480,7 @@ fn apply_parsed_osc(
             terminal.cell_width,
             terminal.cell_height,
         ),
-        KittyTransfer(payload) => terminal.protocol.kitty_transfers.apply(
-            payload,
-            terminal.protocol.limits.inline_graphics_payload_bytes,
-            c1_mode,
-            effects,
-        ),
+        KittyTransfer(payload) => kitty_transfer::apply(payload, access, effects),
         Progress(report) => terminal.activity.apply_progress(report),
         Pointer(request) => pointer::apply(
             request,

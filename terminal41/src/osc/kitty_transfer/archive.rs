@@ -8,7 +8,6 @@ use super::Incoming;
 use super::ItermDownload;
 use super::Kind;
 use super::Session;
-use super::TerminalEffects;
 
 struct Bounded {
     data: Vec<u8>,
@@ -102,11 +101,10 @@ fn link_target<'a>(
     Ok(name)
 }
 
-pub(super) fn offer(
+pub(super) fn build(
     session: Session,
     limit: usize,
-    effects: &mut TerminalEffects,
-) -> Result<(), &'static str> {
+) -> Result<ItermDownload, &'static str> {
     if session.failed {
         return Err("EINVAL");
     }
@@ -156,11 +154,8 @@ pub(super) fn offer(
         }
     }
     let bytes = builder.into_inner().map_err(|_| "EFBIG")?.data;
-    if !effects.offer_download(ItermDownload {
+    Ok(ItermDownload {
         suggested_name: Some(format!("{root}.tar")),
         bytes,
-    }) {
-        return Err("EBUSY");
-    }
-    Ok(())
+    })
 }
