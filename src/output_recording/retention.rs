@@ -1,4 +1,6 @@
+use std::fs::DirEntry;
 use std::fs::File;
+use std::fs::ReadDir;
 use std::fs::TryLockError;
 use std::io;
 use std::path::Path;
@@ -56,9 +58,14 @@ pub(super) fn prune_recordings(
             "could not clean up evicted recordings {}: {error}",
             committed.display()
         );
-        for entry in committed.read_dir()? {
-            total = total.saturating_add(entry?.metadata()?.len());
-            count += 1;
+        if let Some(entries) = staging_entries(&committed)? {
+            for entry in entries {
+                let entry = entry?;
+                if is_recording_entry(&entry)? {
+                    total = total.saturating_add(entry.metadata()?.len());
+                    count += 1;
+                }
+            }
         }
     }
     let mut reserved = total;
@@ -69,7 +76,7 @@ pub(super) fn prune_recordings(
         if path == destination {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists));
         }
-        if path.extension().is_none_or(|ext| ext != "rec") || !entry.file_type()?.is_file() {
+        if !is_recording_entry(&entry)? {
             continue;
         }
         count += 1;
@@ -210,23 +217,64 @@ fn stage_evictions(
 }
 
 fn remove_evicted_recordings(directory: &Path) -> io::Result<()> {
-    match std::fs::remove_dir_all(directory) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
+    let Some(entries) = staging_entries(directory)? else {
+        return Ok(());
+    };
+    for entry in entries {
+        let entry = entry?;
+        if is_recording_entry(&entry)? {
+            std::fs::remove_file(entry.path())?;
+        }
     }
+    std::fs::remove_dir(directory)
+}
+
+fn staging_entries(path: &Path) -> io::Result<Option<ReadDir>> {
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    #[cfg(windows)]
+    let is_reparse_point = {
+        use std::os::windows::fs::MetadataExt;
+
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    };
+    #[cfg(not(windows))]
+    let is_reparse_point = false;
+    if !metadata.is_dir() || is_reparse_point {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "recording staging path is not a directory: {}",
+                path.display()
+            ),
+        ));
+    }
+    path.read_dir().map(Some)
+}
+
+fn is_recording_entry(entry: &DirEntry) -> io::Result<bool> {
+    Ok(entry.path().extension().is_some_and(|ext| ext == "rec") && entry.file_type()?.is_file())
 }
 
 fn restore_recordings(
     staging: &Path,
     directory: &Path,
 ) -> io::Result<()> {
-    let entries = match staging.read_dir() {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
+    let Some(entries) = staging_entries(staging)? else {
+        return Ok(());
     };
+    let mut has_unrelated_entries = false;
     for entry in entries {
         let entry = entry?;
+        if !is_recording_entry(&entry)? {
+            has_unrelated_entries = true;
+            continue;
+        }
         let original = directory.join(entry.file_name());
         let mut saved = tempfile::TempPath::try_from_path(entry.path())?;
         // If recovery fails, leave the original in staging for the next try.
@@ -248,7 +296,10 @@ fn restore_recordings(
             }
         }
     }
-    std::fs::remove_dir(staging)
+    if !has_unrelated_entries {
+        std::fs::remove_dir(staging)?;
+    }
+    Ok(())
 }
 
 fn completed_recording(path: &Path) -> io::Result<Option<(std::time::SystemTime, u64)>> {
@@ -306,6 +357,53 @@ mod tests {
         assert_eq!(std::fs::read(old).unwrap(), b"keep");
         for path in [destination, pending_path, staging, committed] {
             assert!(!path.exists(), "{} still exists", path.display());
+        }
+    }
+
+    #[test]
+    fn recovery_moves_only_regular_recordings() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let staging = directory.join(STAGED_EVICTIONS);
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join("saved.rec"), b"saved").unwrap();
+        std::fs::write(staging.join("note.txt"), b"unrelated").unwrap();
+        std::fs::create_dir(staging.join("nested.rec")).unwrap();
+        std::fs::write(staging.join("nested.rec/file.rec"), b"nested").unwrap();
+        #[cfg(unix)]
+        {
+            let target = directory.join("target");
+            std::fs::write(&target, b"target").unwrap();
+            std::os::unix::fs::symlink(&target, staging.join("link.rec")).unwrap();
+        }
+
+        restore_recordings(&staging, directory).unwrap();
+        assert_eq!(
+            std::fs::read(directory.join("saved.rec")).unwrap(),
+            b"saved"
+        );
+        assert!(!staging.join("saved.rec").exists());
+        assert!(!directory.join("note.txt").exists());
+        assert!(!directory.join("nested.rec").exists());
+        assert_eq!(
+            std::fs::read(staging.join("note.txt")).unwrap(),
+            b"unrelated"
+        );
+        assert_eq!(
+            std::fs::read(staging.join("nested.rec/file.rec")).unwrap(),
+            b"nested"
+        );
+        #[cfg(unix)]
+        {
+            assert!(!directory.join("link.rec").exists());
+            assert!(
+                staging
+                    .join("link.rec")
+                    .symlink_metadata()
+                    .unwrap()
+                    .is_symlink()
+            );
+            assert_eq!(std::fs::read(directory.join("target")).unwrap(), b"target");
         }
     }
 

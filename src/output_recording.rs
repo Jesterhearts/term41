@@ -521,18 +521,18 @@ async fn write_recording(
 }
 
 pub(crate) fn next_recording_path() -> Option<PathBuf> {
+    let directory = if let Some(profile) = config41::profile_dir() {
+        profile.join("data").join("recordings")
+    } else {
+        dirs::cache_dir()?.join("term41").join("recordings")
+    };
     let ts = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
     let stamp = ts
         .format(RECORDING_FILENAME_FORMAT)
         .expect("static recording timestamp format must be valid");
     let id = NEXT_RECORDING.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    Some(
-        dirs::cache_dir()?
-            .join("term41")
-            .join("recordings")
-            .join(format!("{stamp}-{pid}-{id}.rec")),
-    )
+    Some(directory.join(format!("{stamp}-{pid}-{id}.rec")))
 }
 
 #[cfg(test)]
@@ -681,6 +681,112 @@ mod tests {
         assert!(!legacy.exists());
         assert!(!committed.exists());
         assert!(!directory.join("evicted.rec").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn activation_rejects_linked_eviction_directories_without_touching_targets() {
+        use std::os::unix::fs::symlink;
+
+        for name in [STAGED_EVICTIONS, LEGACY_EVICTIONS, COMMITTED_EVICTIONS] {
+            let temp = tempfile::tempdir().unwrap();
+            let directory = temp.path().join("recordings");
+            let destination = directory.join("new.rec");
+            let prepared = RecorderControl::prepare(destination.clone()).unwrap();
+            let target = temp.path().join("unrelated");
+            std::fs::create_dir(&target).unwrap();
+            std::fs::write(target.join("outside.rec"), b"external").unwrap();
+            let staging = directory.join(name);
+            symlink(&target, &staging).unwrap();
+
+            let recorder = RecorderControl::new();
+            let (finished, result) = mpsc::channel();
+            recorder
+                .start(prepared, move |result| finished.send(result).unwrap())
+                .unwrap();
+            assert!(matches!(
+                result.recv_timeout(TIMEOUT).unwrap().end,
+                RecordingEnd::StartFailed(error) if error.kind() == io::ErrorKind::InvalidData
+            ));
+            assert_eq!(std::fs::read_link(staging).unwrap(), target);
+            assert_eq!(
+                std::fs::read(target.join("outside.rec")).unwrap(),
+                b"external"
+            );
+            assert!(!directory.join("outside.rec").exists());
+            assert!(!destination.exists());
+        }
+    }
+
+    #[test]
+    fn explicit_profiles_keep_separate_recording_quotas() {
+        use std::path::Path;
+        use std::process::Command;
+
+        const CHILD: &str = "TERM41_TEST_PROFILE_RECORDING";
+        const PROFILE: &str = "TERM41_PROFILE_DIR";
+        if std::env::var_os(CHILD).is_some() {
+            let path = next_recording_path();
+            let Some(profile) = config41::profile_dir() else {
+                let legacy = dirs::cache_dir().map(|dir| dir.join("term41/recordings"));
+                assert_eq!(path.as_deref().and_then(Path::parent), legacy.as_deref());
+                return;
+            };
+            let path = path.unwrap();
+            assert_eq!(path.parent().unwrap(), profile.join("data/recordings"));
+            let recorder = RecorderControl::new();
+            let (finished, result) = mpsc::channel();
+            recorder
+                .start(
+                    RecorderControl::prepare(path.clone()).unwrap(),
+                    move |result| finished.send(result).unwrap(),
+                )
+                .unwrap();
+            recorder.write_chunk(b"recorded");
+            recorder.stop();
+            assert!(matches!(
+                result.recv_timeout(TIMEOUT).unwrap().end,
+                RecordingEnd::Complete
+            ));
+            assert_eq!(std::fs::read(path).unwrap(), b"recorded");
+            return;
+        }
+
+        let run = |profile: Option<&Path>| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "output_recording::tests::explicit_profiles_keep_separate_recording_quotas",
+                ])
+                .env(CHILD, "1");
+            if let Some(profile) = profile {
+                command.env(PROFILE, profile);
+            } else {
+                command.env_remove(PROFILE);
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        run(Some(&first));
+        let full = first.join("data/recordings");
+        for index in 1..MAX_RECORDINGS {
+            std::fs::write(full.join(format!("{index}.rec")), b"keep").unwrap();
+        }
+        let count = || full.read_dir().unwrap().count();
+        assert_eq!(count(), MAX_RECORDINGS + 1); // Includes the quota lock.
+        let second = temp.path().join("second");
+        run(Some(&second));
+        assert_eq!(count(), MAX_RECORDINGS + 1);
+        for index in 1..MAX_RECORDINGS {
+            assert_eq!(
+                std::fs::read(full.join(format!("{index}.rec"))).unwrap(),
+                b"keep"
+            );
+        }
+        run(None);
     }
 
     fn recording_with_writer(
