@@ -291,10 +291,10 @@ fn store_command_attempt(
         store_command_once(&mut conn, request, &cwd, submitted_at_sql)?;
     } else {
         // Other operations on this connection still use its configured timeout.
-        let timeout = conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+        let timeout: u32 = conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
         conn.busy_timeout(Duration::ZERO)?;
         let result = store_command_once(&mut conn, request, &cwd, submitted_at_sql);
-        conn.busy_timeout(Duration::from_millis(timeout))?;
+        conn.busy_timeout(Duration::from_millis(u64::from(timeout)))?;
         result?;
     }
     Ok(true)
@@ -1361,7 +1361,7 @@ mod tests {
                 .is_busy()
         );
         assert!(started.elapsed() < Duration::from_secs(5));
-        let timeout: u64 = store
+        let timeout: u32 = store
             .writer
             .lock()
             .pragma_query_value(None, "busy_timeout", |row| row.get(0))
