@@ -1,6 +1,6 @@
-use terminal41::C1Mode;
-use terminal41::KittyFlags;
-use terminal41::KittyKeys;
+use vte_mode41::C1Mode;
+use vte_mode41::KittyFlags;
+use vte_mode41::KittyKeys;
 use winit::keyboard::Key;
 use winit::keyboard::KeyCode;
 use winit::keyboard::KeyLocation;
@@ -44,6 +44,7 @@ pub enum KittyKeyEventType {
 }
 
 /// A keyboard event with both the logical key and the physical key position.
+#[derive(Clone, Copy)]
 pub struct KittyInput<'a> {
     pub key: &'a Key,
     pub key_without_modifiers: &'a Key,

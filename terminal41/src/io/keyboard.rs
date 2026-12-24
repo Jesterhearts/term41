@@ -12,7 +12,11 @@
 use vtepp::Params;
 
 use crate::C1Mode;
+use crate::KeyboardModes;
+use crate::KittyFlags;
+use crate::Terminal;
 use crate::conformance;
+use crate::view;
 
 /// Cap on stack depth. Apps push/pop in pairs around things like inner shells
 /// and TUI panes; a single misbehaving program could otherwise grow this
@@ -20,43 +24,18 @@ use crate::conformance;
 /// realistic nesting and matches kitty's own cap.
 const MAX_STACK: usize = 16;
 
-bitflags::bitflags! {
-    /// Modifier bits carried by Kitty keyboard protocol reports.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-    pub struct KittyKeys: u8 {
-        /// Shift key.
-        const SHIFT = 0b0000_0001;
-        /// Alt/Meta key.
-        const ALT   = 0b0000_0010;
-        /// Control key.
-        const CTRL  = 0b0000_0100;
-        /// Super/Command/Windows key.
-        const SUPER = 0b0000_1000;
-        /// Caps Lock is active.
-        const CAPS_LOCK = 0b0100_0000;
-        /// Num Lock is active.
-        const NUM_LOCK = 0b1000_0000;
-    }
-}
-
-bitflags::bitflags! {
-    /// Flags advertised by the kitty keyboard protocol. Each bit toggles a
-    /// distinct extension; apps OR together what they want.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-    pub struct KittyFlags: u8 {
-        /// Disambiguate keys whose legacy xterm encoding clashes (Ctrl+I vs
-        /// Tab, Ctrl+M vs Enter, Esc, Ctrl+letter outside a-z, ...) by emitting
-        /// `CSI codepoint ; modifiers u` for the modified form.
-        const DISAMBIGUATE_ESCAPE_CODES = 0b0000_0001;
-        /// Report key release and repeat as well as press.
-        const REPORT_EVENT_TYPES        = 0b0000_0010;
-        /// Include the shifted/base layout key codes alongside the primary one.
-        const REPORT_ALTERNATE_KEYS     = 0b0000_0100;
-        /// Report every key - including pure-text input - as a CSI sequence
-        /// instead of the bare codepoint.
-        const REPORT_ALL_KEYS_AS_ESCAPE_CODES = 0b0000_1000;
-        /// Echo the text the key would produce as extra params.
-        const REPORT_ASSOCIATED_TEXT    = 0b0001_0000;
+impl Terminal {
+    /// Capture the keyboard encoding modes for the active screen.
+    pub fn keyboard_modes(&self) -> KeyboardModes {
+        KeyboardModes {
+            legacy: self.modes.legacy_keys,
+            kitty: self.kitty_keyboard.current(),
+            app_cursor_keys: view::app_cursor_keys(self.active()),
+            app_keypad: view::app_keypad(self.active()),
+            c1: self.modes.c1_mode,
+            newline: self.modes.newline_mode,
+            vt52: self.modes.vt52_mode,
+        }
     }
 }
 

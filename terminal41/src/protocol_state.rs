@@ -6,6 +6,7 @@ use utils41::Instant;
 
 use crate::C1Mode;
 use crate::ConformanceLevel;
+use crate::LegacyKeys;
 use crate::MouseEncoding;
 use crate::MouseTracking;
 use crate::dec::r#macro::MacroStore;
@@ -173,34 +174,6 @@ pub struct TerminalModes {
     /// VT52 compatibility mode. Enter with `CSI ? 2 l` (reset DECANM).
     /// CSI sequences are ignored in VT52 mode. Leave with `ESC <` or RIS.
     pub vt52_mode: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct LegacyKeys {
-    pub backspace_sends_bs: bool,
-    pub num_lock: bool,
-    pub meta_escape: bool,
-    /// Winit exposes Alt as the traditional Meta key. An explicit Alt
-    /// setting overrides that fallback until the terminal resets.
-    pub alt_escape: Option<bool>,
-    pub modify_other_keys: ModifyOtherKeys,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModifyOtherKeys {
-    Off = 0,
-    ExceptLegacy = 1,
-    All = 2,
-}
-
-impl LegacyKeys {
-    pub const DEFAULT: Self = Self {
-        backspace_sends_bs: false,
-        num_lock: true,
-        meta_escape: true,
-        alt_escape: None,
-        modify_other_keys: ModifyOtherKeys::Off,
-    };
 }
 
 impl TerminalModes {

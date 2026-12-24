@@ -1,8 +1,6 @@
 use input_encoding41::KittyInput;
 use input_encoding41::KittyKeyEventType;
-use input_encoding41::kitty_encode_input;
-use input_encoding41::legacy_encode_keypad;
-use input_encoding41::legacy_encode_named;
+use input_encoding41::encode_key_event;
 use terminal41::HostInput;
 use terminal41::HostMouse;
 use terminal41::KittyKeys;
@@ -310,39 +308,5 @@ fn encode_event(
         lock_keys,
         event_type,
     };
-    let c1 = term.modes.c1_mode;
-    if let Some(bytes) = kitty_encode_input(input, term.kitty_keyboard.current(), c1) {
-        return Some(bytes);
-    }
-    if event_type == KittyKeyEventType::Release {
-        return None;
-    }
-    if let Some(bytes) = legacy_encode_keypad(
-        &key,
-        location,
-        physical,
-        modifiers,
-        terminal41::view::app_keypad(term.active()),
-        lock_keys.contains(KittyKeys::NUM_LOCK),
-        c1,
-        term.modes.vt52_mode,
-    ) {
-        return Some(bytes);
-    }
-    match key {
-        Key::Named(named) => legacy_encode_named(
-            named,
-            modifiers,
-            terminal41::view::app_cursor_keys(term.active()),
-            c1,
-            term.modes.vt52_mode,
-        ),
-        Key::Character(ref text) if e.ctrl_key() => {
-            let latin =
-                input_encoding41::latin_shortcut_letter(&key, physical).map(|ch| ch.to_string());
-            input_encoding41::ctrl_byte(latin.as_deref().unwrap_or(text)).map(|b| vec![b])
-        }
-        Key::Character(text) => Some(text.as_bytes().to_vec()),
-        _ => None,
-    }
+    encode_key_event(input, &term.keyboard_modes())
 }

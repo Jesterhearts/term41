@@ -1,4 +1,4 @@
-use terminal41::C1Mode;
+use vte_mode41::C1Mode;
 use winit::keyboard::Key;
 use winit::keyboard::KeyCode;
 use winit::keyboard::KeyLocation;

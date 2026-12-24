@@ -2,9 +2,16 @@
 
 //! Shared terminal mode enums used by the parser and emulator.
 //!
-//! This crate keeps DEC conformance level, C1 encoding mode, and high-byte
-//! text interpretation in one place so `vtepp` can parse byte streams without
-//! depending on the full terminal state machine.
+//! The parser and keyboard encoder use these types without depending on the
+//! terminal state machine.
+
+mod keyboard;
+
+pub use keyboard::KeyboardModes;
+pub use keyboard::KittyFlags;
+pub use keyboard::KittyKeys;
+pub use keyboard::LegacyKeys;
+pub use keyboard::ModifyOtherKeys;
 
 /// DEC operating level selected by DECSCL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

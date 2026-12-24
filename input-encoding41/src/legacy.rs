@@ -1,21 +1,188 @@
-use terminal41::C1Mode;
+use vte_mode41::C1Mode;
+use vte_mode41::KeyboardModes;
+use vte_mode41::KittyKeys;
+use vte_mode41::ModifyOtherKeys;
+use winit::keyboard::Key;
+use winit::keyboard::KeyCode;
+use winit::keyboard::KeyLocation;
 use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
+use winit::keyboard::PhysicalKey;
 
+use crate::KittyInput;
+use crate::KittyKeyEventType;
+use crate::ctrl_byte;
 use crate::encode_csi_bytes;
 use crate::encode_ss3_bytes;
+use crate::latin_shortcut_letter;
+use crate::legacy_encode_keypad;
+
+/// Encode a legacy key press or repeat after the host has normalized its event.
+/// For a named Space, nonliteral text can carry a platform compose result.
+pub fn legacy_encode_key(
+    input: KittyInput<'_>,
+    modes: &KeyboardModes,
+) -> Option<Vec<u8>> {
+    if input.event_type == KittyKeyEventType::Release {
+        return None;
+    }
+    let KittyInput {
+        key,
+        text,
+        location,
+        physical,
+        mut modifiers,
+        lock_keys,
+        ..
+    } = input;
+    let legacy = modes.legacy;
+    let num_lock = legacy.num_lock && lock_keys.contains(KittyKeys::NUM_LOCK);
+    if let Some(bytes) = legacy_encode_keypad(
+        key,
+        location,
+        physical,
+        modifiers,
+        modes.app_keypad,
+        num_lock,
+        modes.c1,
+        modes.vt52,
+    ) {
+        return Some(bytes);
+    }
+
+    let alt_escape = legacy.alt_escape.unwrap_or(legacy.meta_escape);
+    if !modes.vt52 && modes.kitty.is_empty() {
+        if legacy.modify_other_keys == ModifyOtherKeys::ExceptLegacy
+            && modifiers.contains(ModifiersState::ALT | ModifiersState::SHIFT)
+            && alt_escape
+            && matches!(key, Key::Character(_))
+        {
+            // Level one preserves an ESC-prefixed shifted character.
+            modifiers.remove(ModifiersState::CONTROL);
+        }
+        if location != KeyLocation::Numpad
+            && let Some(bytes) = modify_other_key(
+                key,
+                modifiers,
+                legacy.modify_other_keys,
+                modifiers.control_key() && legacy_control_byte(key, physical).is_some(),
+                modes.c1,
+            )
+        {
+            return Some(bytes);
+        }
+    }
+    if !alt_escape
+        && matches!(
+            key,
+            Key::Character(_)
+                | Key::Named(
+                    NamedKey::Space
+                        | NamedKey::Enter
+                        | NamedKey::Tab
+                        | NamedKey::Backspace
+                        | NamedKey::Escape
+                )
+        )
+    {
+        modifiers.remove(ModifiersState::ALT);
+    }
+    if modifiers.control_key()
+        && let Some(byte) = legacy_control_byte(key, physical)
+    {
+        return Some(if modifiers.alt_key() {
+            vec![0x1b, byte]
+        } else {
+            vec![byte]
+        });
+    }
+
+    match key {
+        Key::Character(c) => {
+            if modifiers.alt_key() {
+                let mut bytes = vec![0x1b];
+                bytes.extend_from_slice(c.as_bytes());
+                Some(bytes)
+            } else {
+                let text = if modifiers.intersects(ModifiersState::CONTROL | ModifiersState::SUPER)
+                    || location == KeyLocation::Numpad
+                {
+                    c.as_str()
+                } else {
+                    text.unwrap_or(c)
+                };
+                Some(text.as_bytes().to_vec())
+            }
+        }
+        Key::Named(named) => {
+            if *named == NamedKey::Space
+                && !modifiers.intersects(
+                    ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER,
+                )
+                && let Some(composed) = text.filter(|text| {
+                    !text.is_empty() && *text != " " && !text.chars().any(char::is_control)
+                })
+            {
+                return Some(composed.as_bytes().to_vec());
+            }
+            let mut bytes = legacy_encode_named(
+                *named,
+                modifiers,
+                modes.app_cursor_keys,
+                modes.c1,
+                modes.vt52,
+            )?;
+            if *named == NamedKey::Backspace
+                && legacy.backspace_sends_bs
+                && let Some(last) = bytes.last_mut()
+            {
+                *last = if modifiers.control_key() { 127 } else { 8 };
+            }
+            if modes.newline
+                && *named == NamedKey::Enter
+                && location != KeyLocation::Numpad
+                && physical != PhysicalKey::Code(KeyCode::NumpadEnter)
+            {
+                bytes.push(b'\n');
+            }
+            Some(bytes)
+        }
+        Key::Unidentified(_)
+            if !modifiers.intersects(
+                ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER,
+            ) && location != KeyLocation::Numpad =>
+        {
+            text.filter(|text| !text.is_empty())
+                .map(|text| text.as_bytes().to_vec())
+        }
+        _ => None,
+    }
+}
+
+/// Return a key's legacy control byte, including the physical Latin fallback.
+pub fn legacy_control_byte(
+    key: &Key,
+    physical: PhysicalKey,
+) -> Option<u8> {
+    match key {
+        Key::Character(c) => ctrl_byte(c).or_else(|| {
+            let letter = latin_shortcut_letter(key, physical)?;
+            Some(letter as u8 - b'a' + 1)
+        }),
+        Key::Named(NamedKey::Space) => Some(0x00),
+        _ => None,
+    }
+}
 
 /// Encode xterm's non-function keys. Preserve composed text and ordinary
 /// shifted letters, which already carry their Shift in the text itself.
 pub fn modify_other_key(
-    key: &winit::keyboard::Key,
+    key: &Key,
     mods: ModifiersState,
-    level: terminal41::ModifyOtherKeys,
+    level: ModifyOtherKeys,
     has_control_byte: bool,
     c1: C1Mode,
 ) -> Option<Vec<u8>> {
-    use terminal41::ModifyOtherKeys;
-    use winit::keyboard::Key;
     let parameter = legacy_modifier_param(mods);
     if parameter == 0 || level == ModifyOtherKeys::Off {
         return None;
@@ -189,8 +356,8 @@ mod tests {
 
     #[test]
     fn modified_named_keys_keep_legacy_exceptions_at_level_one() {
-        use terminal41::ModifyOtherKeys::All;
-        use terminal41::ModifyOtherKeys::ExceptLegacy;
+        use ModifyOtherKeys::All;
+        use ModifyOtherKeys::ExceptLegacy;
         use winit::keyboard::Key;
         let encode = |key, mods, level| {
             modify_other_key(

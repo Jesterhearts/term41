@@ -1950,6 +1950,7 @@ name = "input-encoding41"
 version = "0.3.1"
 dependencies = [
  "terminal41",
+ "vte-mode41",
  "winit",
 ]
 
@@ -5133,7 +5134,6 @@ name = "terminal41"
 version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
- "bitflags 2.13.2",
  "bon",
  "clip41",
  "config41",
@@ -5758,6 +5758,9 @@ dependencies = [
 [[package]]
 name = "vte-mode41"
 version = "0.3.1"
+dependencies = [
+ "bitflags 2.13.2",
+]
 
 [[package]]
 name = "vtepp"
