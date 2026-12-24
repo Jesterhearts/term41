@@ -137,11 +137,12 @@ impl WaylandTabDrag {
             .add_seat(registry, name, version, &self.queue.handle());
     }
 
+    /// Returns whether removing the seat cancelled the active drag.
     pub(super) fn remove_seat(
         &mut self,
         name: u32,
-    ) {
-        self.state.remove_seat(name);
+    ) -> bool {
+        self.state.remove_seat(name)
     }
 
     fn dispatch(&mut self) -> Option<CompletedDrag> {
@@ -428,8 +429,9 @@ impl DragState {
     fn remove_seat(
         &mut self,
         name: u32,
-    ) {
-        if self.owner().is_some_and(|(_, seat)| seat == name) {
+    ) -> bool {
+        let cancelled_drag = self.owner().is_some_and(|(_, seat)| seat == name);
+        if cancelled_drag {
             self.cancel();
         }
         if let Some(seat) = self.seats.remove(&name) {
@@ -444,6 +446,7 @@ impl DragState {
                 seat.seat.release();
             }
         }
+        cancelled_drag
     }
 
     fn complete(
@@ -802,4 +805,19 @@ fn wayland_drag_releases_input_on_confirmation_and_stops_polling_after_completio
         assert!(!state.owns_input(source.id));
         assert_eq!(state.dispatch_deadline(deadline), None);
     }
+
+    state.active = Some(ActiveDrag {
+        source,
+        tab: TabId(1),
+        seat: seat_name,
+        data,
+        icon: None,
+        transfer_deadline: None,
+    });
+    assert!(!state.remove_seat(seat_name + 1));
+    assert!(state.owns_input(source.id));
+    assert!(state.remove_seat(seat_name));
+    assert!(!state.owns_input(source.id));
+    assert_eq!(state.dispatch_deadline(Instant::now()), None);
+    assert!(state.completed.is_none());
 }

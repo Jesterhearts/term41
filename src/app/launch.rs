@@ -26,6 +26,8 @@ use winit::dpi::PhysicalSize;
 use winit::dpi::Size;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
+#[cfg(target_os = "linux")]
+use winit::platform::wayland::ActiveEventLoopExtWayland;
 use winit::window::Window;
 use winit::window::WindowId;
 
@@ -180,7 +182,6 @@ impl DesktopActivation {
         self,
         event_loop: &ActiveEventLoop,
     ) -> Option<winit::window::ActivationToken> {
-        use winit::platform::wayland::ActiveEventLoopExtWayland;
         let token = if event_loop.is_wayland() {
             self.wayland
         } else {
@@ -661,8 +662,8 @@ fn create_pending_surface(
     };
     // A maximization or async size request can still be pending. Wayland can
     // also send the tiled size after the first startup buffer maps the window.
-    let expect_configure = needs_session
-        && (scale_resize.is_some() || config.fullscreen || (wayland && ready.is_ok()));
+    let expect_configure =
+        needs_session && (scale_resize.is_some() || config.fullscreen || wayland);
     check_launch_surface(
         ready,
         cfg!(feature = "hardware-accelerated"),
@@ -742,17 +743,19 @@ fn session_request(
     }
 }
 
-fn spawn_prepared_command(
+fn spawn_prepared_session(
     prepared: PreparedWindow,
     grid: (u32, u32),
     events: WindowEventSender,
 ) -> io::Result<SpawnedSession> {
-    let WindowStart::Command(command) = prepared.start else {
-        unreachable!("only explicit commands wait for the settled grid before spawning");
+    let command = match prepared.start {
+        WindowStart::Shell => None,
+        WindowStart::Command(command) => Some(command),
+        WindowStart::Transfer { .. } => unreachable!("tab transfers already have a PTY"),
     };
     let prepared = prepared.window;
     let session = session::spawn_session(
-        session_request(&prepared, grid, Some(command)),
+        session_request(&prepared, grid, command),
         &prepared.config,
         &prepared.font_system,
         prepared.render_thread_handle.clone(),
@@ -1571,7 +1574,7 @@ impl AppHost {
             };
             let proxy = self.proxy.clone();
             start_session_worker(setup.clone(), self.proxy.clone(), lifetime, move || {
-                spawn_prepared_command(prepared, grid, proxy)
+                spawn_prepared_session(prepared, grid, proxy)
                     .map(Box::new)
                     .map_err(pty_launch_error)
             })
@@ -1625,9 +1628,12 @@ impl AppHost {
         requester: Option<WindowRequester>,
         start_time: Instant,
     ) {
-        // Explicit commands can inspect the PTY size once and exit. Only the
-        // interactive shell can start with a provisional grid.
-        let shell = if matches!(prepared.start, WindowStart::Shell) {
+        // Wayland tiling can change the grid after the initial buffer maps.
+        // Wait for that configure before the child can read its PTY size.
+        let start_shell_early = matches!(prepared.start, WindowStart::Shell);
+        #[cfg(target_os = "linux")]
+        let start_shell_early = start_shell_early && !event_loop.is_wayland();
+        let shell = if start_shell_early {
             let Some(lifetime) = self.begin_session_setup(requester.as_ref()) else {
                 return;
             };
@@ -2695,6 +2701,7 @@ mod tests {
     fn configure_settle_time_is_capped_and_a_forwarded_deadline_can_wake_it_earlier() {
         let now = Instant::now();
         let mut config = test_configuration(now);
+        config.extend_settle_time(now);
         assert_eq!(config.settle_at, now + CONFIGURE_SETTLE_TIME);
 
         config.extend_settle_time(now + Duration::from_millis(25));
@@ -3148,7 +3155,7 @@ mod tests {
             .set(thread::current())
             .unwrap();
         let (send, events) = mpsc::channel();
-        let session = spawn_prepared_command(prepared, (80, 24), WindowEventSender::Headless(send))
+        let session = spawn_prepared_session(prepared, (80, 24), WindowEventSender::Headless(send))
             .unwrap()
             .session
             .unwrap();
@@ -3233,7 +3240,7 @@ mod tests {
                 .unwrap();
             let (send, _events) = mpsc::channel();
             let send = WindowEventSender::Headless(send);
-            let session = spawn_prepared_command(prepared, (80, 24), send.clone())
+            let session = spawn_prepared_session(prepared, (80, 24), send.clone())
                 .unwrap()
                 .session
                 .unwrap();
@@ -3267,7 +3274,7 @@ mod tests {
                 .render_thread_handle
                 .set(thread::current())
                 .unwrap();
-            let follow_up = spawn_prepared_command(follow_up, (80, 24), send)
+            let follow_up = spawn_prepared_session(follow_up, (80, 24), send)
                 .unwrap()
                 .session
                 .unwrap();
@@ -3310,7 +3317,7 @@ mod tests {
             mut prepared,
             session,
             ..
-        } = spawn_prepared_command(prepared, (80, 24), WindowEventSender::Headless(send)).unwrap();
+        } = spawn_prepared_session(prepared, (80, 24), WindowEventSender::Headless(send)).unwrap();
         let session = session.unwrap();
         assert!(session.tab.terminal.lock().macro_feature_enabled());
 

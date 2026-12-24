@@ -91,6 +91,7 @@ impl AppHost {
             return;
         }
         let globals = &registry.globals;
+        let mut drag_cancelled = false;
         for change in changes {
             match change {
                 SeatChange::Added { name, version } => {
@@ -113,7 +114,7 @@ impl AppHost {
                 }
                 SeatChange::Removed { name } => {
                     if let Some(drag) = &mut self.wayland_tab_drag {
-                        drag.remove_seat(name);
+                        drag_cancelled |= drag.remove_seat(name);
                     }
                     if let Some(keyboard) = &mut self.wayland_lock_keys {
                         keyboard.remove_seat(name);
@@ -122,6 +123,11 @@ impl AppHost {
             }
         }
         let _ = registry.connection.flush();
+        // The drag queue already ran this batch, and cancellation stops
+        // polling.
+        if drag_cancelled {
+            self.clear_tab_drop_slot();
+        }
     }
 }
 
