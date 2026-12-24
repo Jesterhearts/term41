@@ -2,9 +2,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-#[cfg(windows)]
 use std::ffi::OsString;
 use std::io;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -16,6 +16,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use font41::FontSystem;
+use pty_pipe41::LaunchCommand;
 use terminal41::KittyKeys;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -309,6 +310,29 @@ struct PendingMove {
     presentation: tab_move::MovePresentation,
 }
 
+pub(crate) struct InitialLaunch {
+    pub(crate) cwd: Option<PathBuf>,
+    pub(crate) command: Option<LaunchCommand>,
+    pub(crate) environment: Vec<(OsString, OsString)>,
+    pub(crate) umask: Option<u16>,
+}
+
+impl InitialLaunch {
+    pub(crate) fn broker_request(&self) -> Option<Launch> {
+        // Supervisors expect an explicit command to run in the process they
+        // started. That process must also avoid hosting unrelated launches.
+        if self.command.is_some() {
+            return None;
+        }
+        Some(Launch {
+            cwd: self.cwd.clone().map(PathBuf::into_os_string),
+            command: None,
+            environment: self.environment.clone(),
+            umask: self.umask,
+        })
+    }
+}
+
 struct AppHost {
     next_window_preparation: u64,
     preparing_local_windows: HashMap<u64, LocalWindowPreparation>,
@@ -343,9 +367,7 @@ struct AppHost {
     shutdown_cleanup: quit::ShutdownCleanup,
     local_session_workers: Arc<AtomicUsize>,
     forwarded_session_workers: Arc<AtomicUsize>,
-    initial_launch: Option<Launch>,
-    #[cfg(windows)]
-    initial_cmd: Option<OsString>,
+    initial_launch: Option<InitialLaunch>,
     initial_command_requested: bool,
     start_time: Instant,
     history_writer: Rc<RefCell<Option<HistoryWriter>>>,
@@ -354,10 +376,9 @@ struct AppHost {
 }
 
 pub(crate) fn run(
-    launch: Launch,
+    launch: InitialLaunch,
     start_time: Instant,
     master: Option<Master>,
-    #[cfg(windows)] initial_cmd: Option<OsString>,
 ) -> io::Result<ExitCode> {
     let event_loop = tracing::debug_span!("create_event_loop")
         .in_scope(|| EventLoop::with_user_event().build())
@@ -397,11 +418,6 @@ pub(crate) fn run(
         start_time,
     );
     host.apply_history_config(startup_change);
-    #[cfg(windows)]
-    if initial_cmd.is_some() {
-        host.initial_cmd = initial_cmd;
-        host.initial_command_requested = true;
-    }
     event_loop.run_app(&mut host).map_err(io::Error::other)?;
     #[cfg(windows)]
     if let Some(error) = host.window_failure_diagnostic {
@@ -415,7 +431,7 @@ impl AppHost {
     fn new(
         proxy: WindowEventSender,
         server: Option<Server>,
-        initial_launch: Option<Launch>,
+        initial_launch: Option<InitialLaunch>,
         start_time: Instant,
     ) -> Self {
         Self {
@@ -456,8 +472,6 @@ impl AppHost {
                 .as_ref()
                 .is_some_and(|launch| launch.command.is_some()),
             initial_launch,
-            #[cfg(windows)]
-            initial_cmd: None,
             start_time,
             history_writer: Rc::new(RefCell::new(None)),
             exit_status: ExitCode::SUCCESS,

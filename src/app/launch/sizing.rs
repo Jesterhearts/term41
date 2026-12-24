@@ -162,7 +162,7 @@ impl WindowConfiguration {
         };
         // Only slow scans need another wakeup. Keep processing window events
         // and share the configuration deadline rather than starting a new wait.
-        let fonts = &mut self.prepared.font_system;
+        let fonts = &mut self.prepared.window.font_system;
         fonts.sync_loaded_fonts();
         if !fonts.has_loaded_fonts() {
             self.settle_at = (now + Duration::from_millis(5)).min(self.settle_by);
@@ -196,8 +196,8 @@ impl WindowConfiguration {
     ) -> (PreparedWindow, (u32, u32)) {
         self.settle_fonts(&mut surface.size, config41::config());
         let grid = renderer_sw41::startup_grid_dimensions(
-            &self.prepared.font_system,
-            self.prepared.config.gutter,
+            &self.prepared.window.font_system,
+            self.prepared.window.config.gutter,
             surface.size.current,
         );
         (self.prepared, grid)
@@ -209,15 +209,17 @@ impl WindowConfiguration {
         config: config41::Config,
     ) {
         let prepared = &mut self.prepared;
-        let fonts_changed = prepared.reconcile_window_config(config, self.scale_factor);
+        let fonts_changed = prepared
+            .window
+            .reconcile_window_config(config, self.scale_factor);
         // A cached set can settle the initial window while discovery continues.
-        size.can_fit_fonts &= prepared.command.is_some()
-            && prepared.font_system.font_discovery_pending()
+        size.can_fit_fonts &= prepared.start.needs_session()
+            && prepared.window.font_system.font_discovery_pending()
             && !fonts_changed;
         // If discovery can still fit the window, leave the result for the
         // renderer to install so it can observe the pitch change.
         if !size.can_fit_fonts {
-            prepared.font_system.sync_loaded_fonts();
+            prepared.window.font_system.sync_loaded_fonts();
         }
     }
 }
@@ -226,8 +228,8 @@ pub(super) fn requested_window_size(
     prepared: &PreparedWindow,
     native_scale: Option<f64>,
 ) -> Size {
-    let config = &prepared.config;
-    let fonts = &prepared.font_system;
+    let config = &prepared.window.config;
+    let fonts = &prepared.window.font_system;
     let pixel_scale = config.dpi_scale.or(native_scale.map(|scale| scale as f32));
     let fixed_metrics = pixel_scale.map(|scale| {
         let mut fonts = fonts.fork();
@@ -257,19 +259,20 @@ pub(super) fn fitted_window_size(
 mod tests {
     use font41::FontSystem;
 
+    use super::super::WindowStart;
     use super::super::tests::test_configuration;
     use super::*;
 
     #[test]
     fn fractional_dpi_rounds_cells_before_sizing_the_configured_grid() {
         let mut prepared = test_configuration(Instant::now()).prepared;
-        prepared.config.dimensions =
+        prepared.window.config.dimensions =
             config41::WindowDimensions::try_from("103x37".to_owned()).unwrap();
-        prepared.config.dpi_scale = None;
-        prepared.config.gutter = true;
-        prepared.font_system = FontSystem::new(None, 20.0, 1);
+        prepared.window.config.dpi_scale = None;
+        prepared.window.config.gutter = true;
+        prepared.window.font_system = FontSystem::new(None, 20.0, 1);
         let scale = 1.25;
-        let mut fonts = prepared.font_system.fork();
+        let mut fonts = prepared.window.font_system.fork();
         fonts.set_scale_factor(scale as f32);
         let logical = requested_window_size(&prepared, None).to_physical(scale);
         let fitted = requested_window_size(&prepared, Some(scale)).to_physical(scale);
@@ -278,7 +281,7 @@ mod tests {
 
         assert_ne!(grid(logical), expected);
         assert_eq!(grid(fitted), expected);
-        prepared.config.dpi_scale = Some(1.25);
+        prepared.window.config.dpi_scale = Some(1.25);
         assert_eq!(
             requested_window_size(&prepared, Some(2.0)).to_physical::<u32>(2.0),
             fitted
@@ -318,7 +321,7 @@ mod tests {
     #[test]
     fn only_pending_initial_discovery_can_fit_the_open_window() {
         let mut configuration = test_configuration(Instant::now());
-        let config = configuration.prepared.config.clone();
+        let config = configuration.prepared.window.config.clone();
         let dimensions = PhysicalSize::new(800, 480);
         let mut size = StartupSize::new(dimensions, dimensions);
         configuration.settle_fonts(&mut size, config.clone());
@@ -326,7 +329,7 @@ mod tests {
 
         // A new PTY window can still fit the final metrics after it settles.
         let mut configuration = test_configuration(Instant::now());
-        configuration.prepared.command = Some(None);
+        configuration.prepared.start = WindowStart::Shell;
         let mut size = StartupSize::new(dimensions, dimensions);
         configuration.settle_fonts(&mut size, config.clone());
         assert!(size.can_fit_fonts);

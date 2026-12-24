@@ -1166,7 +1166,7 @@ mod tests {
                 read_pty_until(&mut reader, b"ready", Duration::from_secs(5)),
                 b"ready"
             );
-            source.input.endpoints.get_mut(&MOVED).unwrap().launch_umask = Some(0o077);
+            source.input.endpoints.get_mut(&MOVED).unwrap().launch.umask = Some(0o077);
             let route = moved.route.clone();
             route.view.lock().renderer = source.render.thread_handle.clone();
             let moved_index = source_order.iter().position(|&id| id == MOVED).unwrap();
@@ -1252,7 +1252,7 @@ mod tests {
                 .app
                 .resolve_move_preparation(MOVED, request, Instant::now(), prepared)
                 .expect("prepared window");
-            assert_eq!(prepared.position, position);
+            assert_eq!(prepared.position(), position);
             self.app
                 .attach_moved_tab(MOVED, pending, tab, self.destination, None, None);
         }

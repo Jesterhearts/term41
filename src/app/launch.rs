@@ -37,6 +37,7 @@ use self::sizing::requested_window_size;
 use super::AppEvent;
 use super::AppHost;
 use super::CapturedWindowEvent;
+use super::InitialLaunch;
 use super::WindowAddress;
 use super::WindowEventSender;
 use super::WindowLifecycleEvent;
@@ -104,15 +105,38 @@ impl PendingPresentation {
     }
 }
 
-pub(super) enum WindowStart {
-    Session(Option<LaunchCommand>),
+enum WindowStart {
+    Shell,
+    Command(LaunchCommand),
     Transfer {
         id: TabId,
         position: Option<WindowPosition>,
     },
 }
 
+impl WindowStart {
+    fn from_command(command: Option<LaunchCommand>) -> Self {
+        command.map_or(Self::Shell, Self::Command)
+    }
+
+    fn needs_session(&self) -> bool {
+        matches!(self, Self::Shell | Self::Command(_))
+    }
+
+    fn position(&self) -> Option<WindowPosition> {
+        match self {
+            Self::Transfer { position, .. } => *position,
+            Self::Shell | Self::Command(_) => None,
+        }
+    }
+}
+
 pub(crate) struct PreparedWindow {
+    window: WindowSetup,
+    start: WindowStart,
+}
+
+struct WindowSetup {
     wallpaper: Option<StartupWallpaper>,
     cwd: Option<PathBuf>,
     environment: Option<LaunchEnvironment>,
@@ -121,8 +145,6 @@ pub(crate) struct PreparedWindow {
     font_system: FontSystem,
     render_thread_handle: Arc<term41::RenderWake>,
     tab_id: TabId,
-    pub(super) position: Option<WindowPosition>,
-    command: Option<Option<LaunchCommand>>,
     #[cfg(target_os = "linux")]
     activation: DesktopActivation,
 }
@@ -361,8 +383,9 @@ impl SessionSetup {
 }
 
 pub(crate) struct SpawnedSession {
-    prepared: PreparedWindow,
+    prepared: WindowSetup,
     session: Option<session::Session>,
+    position: Option<WindowPosition>,
 }
 
 pub(super) fn presentation_failure(startup: &StartupState) -> Option<&'static str> {
@@ -373,6 +396,13 @@ pub(super) fn presentation_failure(startup: &StartupState) -> Option<&'static st
 }
 
 impl PreparedWindow {
+    #[cfg(test)]
+    pub(super) fn position(&self) -> Option<WindowPosition> {
+        self.start.position()
+    }
+}
+
+impl WindowSetup {
     fn reconcile_config(
         &mut self,
         current: config41::Config,
@@ -424,28 +454,44 @@ fn prepare_window(
         )
     });
     let render_thread_handle = Arc::default();
-    let (tab_id, position, command) = match start {
-        WindowStart::Transfer { id, position } => (id, position, None),
-        WindowStart::Session(command) => (session::next_tab_id(), None, Some(command)),
+    let tab_id = match &start {
+        WindowStart::Transfer { id, .. } => *id,
+        WindowStart::Shell | WindowStart::Command(_) => session::next_tab_id(),
     };
     PreparedWindow {
-        wallpaper: Some(wallpaper),
-        cwd,
-        environment,
-        umask,
-        config,
-        font_system,
-        render_thread_handle,
-        tab_id,
-        position,
-        command,
-        #[cfg(target_os = "linux")]
-        activation: DesktopActivation::default(),
+        window: WindowSetup {
+            wallpaper: Some(wallpaper),
+            cwd,
+            environment,
+            umask,
+            config,
+            font_system,
+            render_thread_handle,
+            tab_id,
+            #[cfg(target_os = "linux")]
+            activation: DesktopActivation::default(),
+        },
+        start,
     }
 }
 
 fn prepare_forwarded_window(
     launch: Launch,
+    events: WindowEventSender,
+) -> PreparedWindow {
+    prepare_window_with_environment(
+        InitialLaunch {
+            cwd: launch.cwd.map(PathBuf::from),
+            command: launch.command.map(LaunchCommand::Argv),
+            environment: launch.environment,
+            umask: launch.umask,
+        },
+        events,
+    )
+}
+
+fn prepare_window_with_environment(
+    launch: InitialLaunch,
     events: WindowEventSender,
 ) -> PreparedWindow {
     #[cfg(target_os = "linux")]
@@ -457,7 +503,7 @@ fn prepare_forwarded_window(
             .retain(|(key, _)| key != "WAYLAND_SOCKET");
         DesktopActivation::take_from(&mut launch.environment)
     };
-    let cwd = launch.cwd.map(PathBuf::from);
+    let cwd = launch.cwd;
     #[cfg(windows)]
     let cwd = cwd.or_else(|| {
         launch
@@ -470,17 +516,39 @@ fn prepare_forwarded_window(
     });
     let prepared = prepare_window(
         cwd,
-        WindowStart::Session(launch.command.map(LaunchCommand::Argv)),
+        WindowStart::from_command(launch.command),
         Some(launch.environment.into()),
         launch.umask,
         events,
     );
     #[cfg(target_os = "linux")]
-    let prepared = PreparedWindow {
-        activation,
-        ..prepared
+    let prepared = {
+        let mut prepared = prepared;
+        prepared.window.activation = activation;
+        prepared
     };
     prepared
+}
+
+fn prepare_initial_window(
+    launch: InitialLaunch,
+    events: WindowEventSender,
+) -> PreparedWindow {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        prepare_window_with_environment(launch, events)
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        prepare_window(
+            launch.cwd,
+            WindowStart::from_command(launch.command),
+            None,
+            launch.umask,
+            events,
+        )
+    }
 }
 
 fn prepare_local_window(
@@ -517,12 +585,13 @@ fn create_pending_surface(
     app_started: Instant,
     focus_serial: u64,
 ) -> Result<(PendingSurface, WindowConfiguration), LaunchReply> {
-    prepared.reconcile_config(config41::config());
-    let config = &prepared.config;
+    let needs_session = prepared.start.needs_session();
+    prepared.window.reconcile_config(config41::config());
+    let config = &prepared.window.config;
     let render_settings = RenderRestartSettings::from_config(config);
-    prepared.font_system.sync_loaded_fonts();
+    prepared.window.font_system.sync_loaded_fonts();
     let requested = requested_window_size(&prepared, None);
-    let sizing = if !prepared.font_system.has_loaded_fonts() && prepared.command.is_some() {
+    let sizing = if !prepared.window.font_system.has_loaded_fonts() && needs_session {
         InitialSizing::WaitingForFonts
     } else {
         InitialSizing::Complete
@@ -533,15 +602,15 @@ fn create_pending_surface(
         config.fullscreen,
         render_settings.opacity,
         #[cfg(target_os = "linux")]
-        std::mem::take(&mut prepared.activation).for_window(event_loop),
+        std::mem::take(&mut prepared.window.activation).for_window(event_loop),
     )
     .map_err(|error| surface_failure(error.to_string(), shell.is_some()))?;
     #[cfg(target_os = "macos")]
-    if let Some(WindowPosition::AppKit(point)) = prepared.position {
+    if let Some(WindowPosition::AppKit(point)) = prepared.start.position() {
         tab_drop::position_macos_window(&window, point);
     }
     #[cfg(windows)]
-    if let Some(WindowPosition::Physical(point)) = prepared.position {
+    if let Some(WindowPosition::Physical(point)) = prepared.start.position() {
         tab_drop::position_windows_window(&window, point);
     }
     let native_scale = window.scale_factor();
@@ -554,7 +623,7 @@ fn create_pending_surface(
     let mut size = StartupSize::new(window.inner_size(), initial_pixels);
     size.can_fit_fonts &= !config.fullscreen;
     let mut scale_resize = None;
-    if prepared.command.is_some() && size.can_fit_fonts {
+    if needs_session && size.can_fit_fonts {
         // Round each scaled cell before calculating the window extent, and
         // do it before the first startup buffer when the DPI is already known.
         let target = fitted_window_size(&prepared, &window, native_scale);
@@ -569,17 +638,21 @@ fn create_pending_surface(
     let scale = config.dpi_scale.map_or(native_scale, f64::from);
     let mut presenter = StartupPresenter::new(
         window.clone(),
-        prepared.font_system.fork(),
+        prepared.window.font_system.fork(),
         scale,
         config.gutter,
         app_started,
     );
-    let mut wallpaper = prepared.wallpaper.take().expect("initial wallpaper setup");
+    let mut wallpaper = prepared
+        .window
+        .wallpaper
+        .take()
+        .expect("initial wallpaper setup");
     let changed = wallpaper.reconcile(config);
     wallpaper.update(presenter.as_mut(), changed);
     let ready = match &mut presenter {
         None => Err("software: cannot create a drawing surface".into()),
-        Some(presenter) if prepared.command.is_some() => presenter
+        Some(presenter) if needs_session => presenter
             .present_initial_surface(&window)
             .map_err(|error| format!("software: cannot present the initial surface: {error}")),
         Some(_) => Ok(()),
@@ -644,7 +717,7 @@ fn check_launch_surface(
 }
 
 fn session_request(
-    prepared: &PreparedWindow,
+    prepared: &WindowSetup,
     (cols, rows): (u32, u32),
     command: Option<LaunchCommand>,
 ) -> session::SessionRequest {
@@ -660,24 +733,27 @@ fn session_request(
     }
 }
 
-fn spawn_prepared_session(
-    prepared: &mut PreparedWindow,
+fn spawn_prepared_command(
+    prepared: PreparedWindow,
     grid: (u32, u32),
     events: WindowEventSender,
-) -> io::Result<Option<session::Session>> {
-    prepared
-        .command
-        .take()
-        .map(|command| {
-            session::spawn_session(
-                session_request(prepared, grid, command),
-                &prepared.config,
-                &prepared.font_system,
-                prepared.render_thread_handle.clone(),
-                events,
-            )
-        })
-        .transpose()
+) -> io::Result<SpawnedSession> {
+    let WindowStart::Command(command) = prepared.start else {
+        unreachable!("only explicit commands wait for the settled grid before spawning");
+    };
+    let prepared = prepared.window;
+    let session = session::spawn_session(
+        session_request(&prepared, grid, Some(command)),
+        &prepared.config,
+        &prepared.font_system,
+        prepared.render_thread_handle.clone(),
+        events,
+    )?;
+    Ok(SpawnedSession {
+        prepared,
+        session: Some(session),
+        position: None,
+    })
 }
 
 fn pty_launch_error(error: io::Error) -> LaunchReply {
@@ -729,7 +805,7 @@ fn start_session_worker(
 
 struct SettledWindow {
     setup: SessionSetup,
-    prepared: PreparedWindow,
+    prepared: WindowSetup,
     grid: (u32, u32),
 }
 
@@ -741,7 +817,7 @@ struct StartingShell {
 // Only the worker waits. Dropping the sender on a failed or canceled window
 // releases the session even if the window never acquired an address.
 fn start_shell(
-    prepared: &PreparedWindow,
+    prepared: &WindowSetup,
     deadline: Instant,
     events: WindowEventSender,
     lifetime: WindowWorkerLifetime,
@@ -798,6 +874,7 @@ fn start_shell(
             Ok(Box::new(SpawnedSession {
                 prepared,
                 session: Some(session),
+                position: None,
             }))
         });
         if !setup.stopped() {
@@ -913,25 +990,7 @@ impl AppHost {
         event_loop: &ActiveEventLoop,
     ) {
         if let Some(launch) = self.initial_launch.take() {
-            #[cfg(any(windows, target_os = "linux"))]
-            let prepared = prepare_forwarded_window(launch, self.proxy.clone());
-            #[cfg(windows)]
-            let prepared = if let Some(command) = self.initial_cmd.take() {
-                PreparedWindow {
-                    command: Some(Some(LaunchCommand::Cmd(command))),
-                    ..prepared
-                }
-            } else {
-                prepared
-            };
-            #[cfg(not(any(windows, target_os = "linux")))]
-            let prepared = prepare_window(
-                launch.cwd.map(PathBuf::from),
-                WindowStart::Session(launch.command.map(LaunchCommand::Argv)),
-                None,
-                launch.umask,
-                self.proxy.clone(),
-            );
+            let prepared = prepare_initial_window(launch, self.proxy.clone());
             self.begin_window_launch(event_loop, prepared, None, self.start_time);
         }
     }
@@ -1135,7 +1194,7 @@ impl AppHost {
     ) {
         let events = self.proxy.clone();
         self.prepare_local_window_async(requester, move |stopped| {
-            prepare_local_window(launch, WindowStart::Session(None), stopped, events)
+            prepare_local_window(launch, WindowStart::Shell, stopped, events)
         });
     }
 
@@ -1203,18 +1262,18 @@ impl AppHost {
             #[cfg(target_os = "linux")]
             self.x11_lock_keys.watch(surface.window.as_ref());
             let (prepared, _) = config.settle(&mut surface);
-            debug_assert!(
-                prepared.command.is_none(),
-                "tab transfers already have a PTY"
-            );
+            let WindowStart::Transfer { position, .. } = prepared.start else {
+                unreachable!("tab transfers already have a PTY");
+            };
             let address = self.allocate_window_address(surface.window.id());
             self.open_prepared_window(
                 event_loop,
                 surface,
                 address,
                 SpawnedSession {
-                    prepared,
+                    prepared: prepared.window,
                     session: None,
+                    position,
                 },
             )
         })
@@ -1250,7 +1309,10 @@ impl AppHost {
         let SpawnedSession {
             mut prepared,
             session,
+            position: transfer_position,
         } = spawned;
+        #[cfg(windows)]
+        let _ = transfer_position;
         // Configuration can change while the worker is opening the PTY.
         // Apply it before the terminal starts interpreting child output.
         let fonts_changed =
@@ -1263,7 +1325,7 @@ impl AppHost {
             crate::renderer::grid::apply_tab_settings(&session.tab, &prepared.config);
         }
         let initial_size = (session.is_some() && size.can_fit_fonts).then_some(size.current.into());
-        let PreparedWindow {
+        let WindowSetup {
             cwd,
             environment,
             umask,
@@ -1278,11 +1340,11 @@ impl AppHost {
             presenter.set_layout(font_system.fork(), config.gutter);
         }
         #[cfg(target_os = "linux")]
-        if let Some(WindowPosition::Physical(position)) = prepared.position {
+        if let Some(WindowPosition::Physical(position)) = transfer_position {
             tab_drop::position_x11_window(&window, position);
         }
         #[cfg(not(any(windows, target_os = "linux")))]
-        if let Some(WindowPosition::Physical(position)) = prepared.position {
+        if let Some(WindowPosition::Physical(position)) = transfer_position {
             window.set_outer_position(position);
         }
         let id = window.id();
@@ -1480,7 +1542,7 @@ impl AppHost {
         };
         let launch = requester.as_ref().and_then(WindowRequester::broker);
         let shell = config.shell.take();
-        let (mut prepared, grid) = config.settle(&mut surface);
+        let (prepared, grid) = config.settle(&mut surface);
         let mut setup = SessionSetup::new(address, launch, Instant::now());
         let spawned = if let Some(shell) = shell {
             // The worker's setup budget started before window creation.
@@ -1489,7 +1551,7 @@ impl AppHost {
                 .settled
                 .send(SettledWindow {
                     setup: setup.clone(),
-                    prepared,
+                    prepared: prepared.window,
                     grid,
                 })
                 .map_err(|_| LaunchReply::PossiblyStarted("Shell setup worker stopped".into()))
@@ -1499,9 +1561,9 @@ impl AppHost {
             };
             let proxy = self.proxy.clone();
             start_session_worker(setup.clone(), self.proxy.clone(), lifetime, move || {
-                let session =
-                    spawn_prepared_session(&mut prepared, grid, proxy).map_err(pty_launch_error)?;
-                Ok(Box::new(SpawnedSession { prepared, session }))
+                spawn_prepared_command(prepared, grid, proxy)
+                    .map(Box::new)
+                    .map_err(pty_launch_error)
             })
             .map_err(|error| LaunchReply::Failed(error.to_string()))
         };
@@ -1555,7 +1617,7 @@ impl AppHost {
     ) {
         // Explicit commands can inspect the PTY size once and exit. Only the
         // interactive shell can start with a provisional grid.
-        let shell = if matches!(prepared.command, Some(None)) {
+        let shell = if matches!(prepared.start, WindowStart::Shell) {
             let Some(lifetime) = self.begin_session_setup(requester.as_ref()) else {
                 return;
             };
@@ -1566,7 +1628,7 @@ impl AppHost {
                     || Instant::now() + LOCAL_SESSION_SETUP_TIMEOUT,
                     |id| id.deadline,
                 );
-            match start_shell(&prepared, deadline, self.proxy.clone(), lifetime) {
+            match start_shell(&prepared.window, deadline, self.proxy.clone(), lifetime) {
                 Ok(shell) => Some(shell),
                 Err(error) => {
                     self.finish_window_launch(
@@ -2533,24 +2595,28 @@ mod tests {
             id: WindowId::dummy(),
             generation: 0,
         };
-        for (command, expected) in [
-            (None, ExitCode::SUCCESS),
-            (Some(vec![OsString::from("command")]), ExitCode::FAILURE),
-        ] {
-            let launch = Launch {
-                cwd: None,
-                command,
-                environment: vec![],
-                umask: None,
-            };
-            for spawning in [false, true] {
+        for spawning in [false, true] {
+            for (command, expected) in [
+                (None, ExitCode::SUCCESS),
+                (
+                    Some(LaunchCommand::Argv(vec!["command".into()])),
+                    ExitCode::FAILURE,
+                ),
+                #[cfg(windows)]
+                (
+                    Some(LaunchCommand::Cmd("echo dedicated".into())),
+                    ExitCode::FAILURE,
+                ),
+            ] {
+                let launch = InitialLaunch {
+                    cwd: None,
+                    command,
+                    environment: vec![],
+                    umask: None,
+                };
                 let (events, _) = mpsc::channel();
-                let mut app = AppHost::new(
-                    WindowEventSender::Headless(events),
-                    None,
-                    Some(launch.clone()),
-                    now,
-                );
+                let mut app =
+                    AppHost::new(WindowEventSender::Headless(events), None, Some(launch), now);
                 assert!(app.initial_launch.take().is_some());
                 let setup = SessionSetup::new(address, None, now);
                 let phase = if spawning {
@@ -2585,7 +2651,7 @@ mod tests {
 
     #[test]
     fn reconciling_session_config_resets_the_previous_fixed_dpi() {
-        let mut prepared = test_configuration(Instant::now()).prepared;
+        let mut prepared = test_configuration(Instant::now()).prepared.window;
         let mut config = prepared.config.clone();
         config.dpi_scale = Some(1.0);
         prepared.reconcile_window_config(config.clone(), 1.25);
@@ -2845,9 +2911,69 @@ mod tests {
             },
             wallpaper_test_events(),
         );
-        assert_eq!(prepared.umask, Some(0o077));
-        assert!(prepared.command.flatten().is_some());
+        assert_eq!(prepared.window.umask, Some(0o077));
+        assert!(matches!(
+            prepared.start,
+            WindowStart::Command(LaunchCommand::Argv(argv))
+                if argv == ["/bin/sh", "-c", "printf started > started"]
+        ));
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn initial_shell_launch_can_be_forwarded_with_its_launch_context() {
+        let cwd = PathBuf::from("two words");
+        let environment = vec![("LAUNCH_TEST".into(), "value".into())];
+        let launch = InitialLaunch {
+            cwd: Some(cwd.clone()),
+            command: None,
+            environment: environment.clone(),
+            umask: Some(0o077),
+        };
+        let request = launch
+            .broker_request()
+            .expect("shell launches use election");
+        assert_eq!(request.cwd.as_deref(), Some(cwd.as_os_str()));
+        assert!(request.command.is_none());
+        assert_eq!(request.environment, environment);
+        assert_eq!(request.umask, Some(0o077));
+
+        let prepared = prepare_initial_window(launch, wallpaper_test_events());
+        assert_eq!(prepared.window.cwd.as_deref(), Some(cwd.as_path()));
+        assert!(matches!(prepared.start, WindowStart::Shell));
+    }
+
+    #[test]
+    fn explicit_argv_skips_election_and_preserves_empty_and_quoted_arguments() {
+        let argv = ["cmd.exe", "/C", r#"type "two words""#, ""].map(OsString::from);
+        let launch = InitialLaunch {
+            cwd: None,
+            command: Some(LaunchCommand::Argv(argv.to_vec())),
+            environment: Vec::new(),
+            umask: None,
+        };
+        assert!(launch.broker_request().is_none());
+        let prepared = prepare_initial_window(launch, wallpaper_test_events());
+        assert!(
+            matches!(prepared.start, WindowStart::Command(LaunchCommand::Argv(initial)) if initial == argv)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dedicated_cmd_skips_election_and_preserves_its_command_string() {
+        let command = r#"".\copy file.cmd" "source file.txt""#;
+        let launch = InitialLaunch {
+            cwd: None,
+            command: Some(LaunchCommand::Cmd(command.into())),
+            environment: Vec::new(),
+            umask: None,
+        };
+        assert!(launch.broker_request().is_none());
+        let prepared = prepare_initial_window(launch, wallpaper_test_events());
+        assert!(
+            matches!(prepared.start, WindowStart::Command(LaunchCommand::Cmd(raw)) if raw == command)
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -2866,7 +2992,7 @@ mod tests {
             wallpaper_test_events(),
         );
         assert_eq!(
-            prepared.environment.unwrap().as_ref(),
+            prepared.window.environment.unwrap().as_ref(),
             &[(
                 OsString::from("WAYLAND_DISPLAY"),
                 OsString::from("wayland-2")
@@ -2899,7 +3025,7 @@ mod tests {
         let (events, replies) = mpsc::channel();
         let deadline = Instant::now() + Duration::from_secs(5);
         let shell = start_shell(
-            &prepared,
+            &prepared.window,
             deadline,
             WindowEventSender::Headless(events),
             WindowWorkerLifetime::reserve_session(&Arc::default()).unwrap(),
@@ -2960,7 +3086,7 @@ mod tests {
             .settled
             .send(SettledWindow {
                 setup: setup.clone(),
-                prepared,
+                prepared: prepared.window,
                 grid: (103, 37),
             })
             .unwrap();
@@ -2995,26 +3121,27 @@ mod tests {
 
     #[cfg(unix)]
     fn spawn_test_command(script: &str) -> (session::Session, mpsc::Receiver<AppEvent>) {
-        let mut prepared = prepare_window(
+        let prepared = prepare_window(
             None,
-            WindowStart::Session(Some(LaunchCommand::Argv(vec![
+            WindowStart::Command(LaunchCommand::Argv(vec![
                 "/bin/sh".into(),
                 "-c".into(),
                 script.into(),
-            ]))),
+            ])),
             None,
             None,
             wallpaper_test_events(),
         );
         prepared
+            .window
             .render_thread_handle
             .set(thread::current())
             .unwrap();
         let (send, events) = mpsc::channel();
-        let session =
-            spawn_prepared_session(&mut prepared, (80, 24), WindowEventSender::Headless(send))
-                .unwrap()
-                .unwrap();
+        let session = spawn_prepared_command(prepared, (80, 24), WindowEventSender::Headless(send))
+            .unwrap()
+            .session
+            .unwrap();
         (session, events)
     }
 
@@ -3080,7 +3207,7 @@ mod tests {
                 ]
             };
             let forwarded_path = dir.path().join(format!("forwarded-{umask:o}"));
-            let mut prepared = prepare_forwarded_window(
+            let prepared = prepare_forwarded_window(
                 Launch {
                     cwd: Some(dir.path().as_os_str().to_owned()),
                     command: Some(command(&forwarded_path)),
@@ -3090,13 +3217,15 @@ mod tests {
                 wallpaper_test_events(),
             );
             prepared
+                .window
                 .render_thread_handle
                 .set(thread::current())
                 .unwrap();
             let (send, _events) = mpsc::channel();
             let send = WindowEventSender::Headless(send);
-            let session = spawn_prepared_session(&mut prepared, (80, 24), send.clone())
+            let session = spawn_prepared_command(prepared, (80, 24), send.clone())
                 .unwrap()
+                .session
                 .unwrap();
             wait_for_child_exit(&session.tab.route);
             let (mut host, requests) = crate::window_host::headless_host();
@@ -3113,23 +3242,24 @@ mod tests {
             else {
                 panic!("expected follow-up window launch");
             };
-            let mut follow_up = prepare_local_window(
+            // Use a one-shot shell to check the file mode without sending
+            // interactive input.
+            let follow_up_path = dir.path().join(format!("follow-up-{umask:o}"));
+            let follow_up = prepare_local_window(
                 launch,
-                WindowStart::Session(None),
+                WindowStart::Command(LaunchCommand::Argv(command(&follow_up_path))),
                 &|| false,
                 wallpaper_test_events(),
             )
             .unwrap();
             follow_up
+                .window
                 .render_thread_handle
                 .set(thread::current())
                 .unwrap();
-            // Use a one-shot shell to check the file mode without sending
-            // interactive input.
-            let follow_up_path = dir.path().join(format!("follow-up-{umask:o}"));
-            follow_up.command = Some(Some(LaunchCommand::Argv(command(&follow_up_path))));
-            let follow_up = spawn_prepared_session(&mut follow_up, (80, 24), send)
+            let follow_up = spawn_prepared_command(follow_up, (80, 24), send)
                 .unwrap()
+                .session
                 .unwrap();
             wait_for_child_exit(&follow_up.tab.route);
             for path in [forwarded_path, follow_up_path] {
@@ -3146,7 +3276,7 @@ mod tests {
     fn prepared_sessions_apply_current_permissions_before_processing_output() {
         let mut prepared = prepare_window(
             None,
-            WindowStart::Session(Some(LaunchCommand::Argv(vec!["/bin/cat".into()]))),
+            WindowStart::Command(LaunchCommand::Argv(vec!["/bin/cat".into()])),
             None,
             None,
             wallpaper_test_events(),
@@ -3160,16 +3290,18 @@ mod tests {
                 ..Default::default()
             },
         );
-        prepared.reconcile_config(permitted);
+        prepared.window.reconcile_config(permitted);
         assert_eq!(
-            prepared.config.feature_permissions.macros,
+            prepared.window.config.feature_permissions.macros,
             config41::ProgramAllowlist::AllowAll
         );
         let (send, _events) = mpsc::channel();
-        let session =
-            spawn_prepared_session(&mut prepared, (80, 24), WindowEventSender::Headless(send))
-                .unwrap()
-                .unwrap();
+        let SpawnedSession {
+            mut prepared,
+            session,
+            ..
+        } = spawn_prepared_command(prepared, (80, 24), WindowEventSender::Headless(send)).unwrap();
+        let session = session.unwrap();
         assert!(session.tab.terminal.lock().macro_feature_enabled());
 
         prepared.reconcile_config(config41::Config::default());

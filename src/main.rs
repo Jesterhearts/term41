@@ -605,7 +605,7 @@ fn run_launch(
         LaunchTarget::Command(command) => (None, Some(command)),
     };
     let cwd = match directory.map_or_else(std::env::current_dir, Ok) {
-        Ok(path) => Some(path.into_os_string()),
+        Ok(path) => Some(path),
         Err(error) if command.is_some() => {
             return Err(std::io::Error::new(
                 error.kind(),
@@ -614,22 +614,15 @@ fn run_launch(
         }
         Err(_) => None,
     };
-    let (argv, cmd): (_, Option<OsString>) = match command {
-        Some(LaunchCommand::Argv(argv)) => (Some(argv), None),
-        #[cfg(windows)]
-        Some(LaunchCommand::Cmd(command)) => (None, Some(command)),
-        None => (None, None),
-    };
-    let launch = instance::Launch {
+    let launch = app::InitialLaunch {
         cwd,
-        command: argv,
+        command,
         environment: std::env::vars_os().collect(),
         umask,
     };
-    let election = if cmd.is_some() {
-        instance::Election::Independent
-    } else {
-        instance::elect(&launch)?
+    let election = match launch.broker_request() {
+        Some(request) => instance::elect(&request)?,
+        None => instance::Election::Independent,
     };
     let master = match election {
         instance::Election::Master(master) => Some(master),
@@ -661,13 +654,7 @@ fn run_launch(
         });
     }
 
-    app::run(
-        launch,
-        start_time,
-        master,
-        #[cfg(windows)]
-        cmd,
-    )
+    app::run(launch, start_time, master)
 }
 
 fn resolve_command_palette_working_directory(
