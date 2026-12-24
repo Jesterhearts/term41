@@ -257,21 +257,20 @@ impl WorkerBackend {
             return None;
         }
         let requested = snapshot_names(std::str::from_utf8(&names).ok()?, scope);
-        let mut snapshot = Vec::new();
-        if !requested.is_empty()
-            && let Response::Data(parts) = self.formats(
+        let parts = if requested.is_empty() {
+            Vec::new()
+        } else {
+            let Response::Data(parts) = self.formats(
                 kind,
                 Operation::Read(requested),
                 ordered_after_copy,
                 deadline,
-            )
-        {
-            snapshot = parts;
-        }
-        Some(PasteFormats {
-            names,
-            parts: snapshot,
-        })
+            ) else {
+                return None;
+            };
+            parts
+        };
+        Some(PasteFormats { names, parts })
     }
 
     fn formats(
@@ -1137,6 +1136,49 @@ mod tests {
             retry_at: Some(Instant::now() + retry_after),
             ..Default::default()
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_paste_snapshot_fails_when_the_requested_data_cannot_be_read() {
+        let (clipboard, peer) = scripted_test_worker(&[
+            (b"\x05\x00\x00", b"\x00.\x00\x0a\x00\x00\x00text/plain"),
+            (b"\x05\x00\x01text/plain\x00", b"\x04"),
+        ]);
+        let mut backend = WorkerBackend {
+            clipboard: Some(PlatformClipboard::Process(clipboard)),
+            ..Default::default()
+        };
+        let snapshot = backend.paste(
+            ClipboardKind::Clipboard,
+            PasteScope::Text,
+            false,
+            Instant::now() + REQUEST_TIMEOUT,
+        );
+        assert!(snapshot.is_none());
+        peer.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_text_paste_preserves_names_when_no_text_format_is_offered() {
+        let (clipboard, peer) =
+            scripted_test_worker(&[(b"\x05\x00\x00", b"\x00.\x00\x09\x00\x00\x00image/png")]);
+        let mut backend = WorkerBackend {
+            clipboard: Some(PlatformClipboard::Process(clipboard)),
+            ..Default::default()
+        };
+        let snapshot = backend
+            .paste(
+                ClipboardKind::Clipboard,
+                PasteScope::Text,
+                false,
+                Instant::now() + REQUEST_TIMEOUT,
+            )
+            .unwrap();
+        assert_eq!(&*snapshot.names, b"image/png");
+        assert!(snapshot.parts.is_empty());
+        peer.join().unwrap();
     }
 
     fn begin_set_selections(
