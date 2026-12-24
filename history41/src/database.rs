@@ -48,16 +48,11 @@ pub fn open(path: &Path) -> Result<HistoryStore, HistoryError> {
     open_with_recovery(path, false)
 }
 
-fn open_store(path: &Path) -> Result<(DatabaseFile, Connection, Connection), HistoryError> {
-    create_private_database(path)?;
-    let database = DatabaseFile {
-        path: path.to_owned(),
-        identity: file_identity(path)?,
-    };
-    let writer = open_connection(&database)?;
+fn open_store(database: &DatabaseFile) -> Result<(Connection, Connection), HistoryError> {
+    let writer = open_connection(database)?;
     initialize_schema(&writer)?;
-    let reader = open_connection(&database)?;
-    Ok((database, reader, writer))
+    let reader = open_connection(database)?;
+    Ok((reader, writer))
 }
 
 fn prepare_parent(
@@ -87,10 +82,11 @@ fn prepare_parent(
 }
 
 /// Preserve a corrupt database and its sidecars, then open a fresh database.
-/// On Unix, restrict access to the database directory as well as the file.
-/// Call this only for a dedicated directory owned by the application.
-/// Returns a `WouldBlock` I/O error if another process is opening the database,
-/// or if recovery is needed while another store is still using it.
+/// On Unix, restrict access to the supplied path's parent directory and the
+/// database file. Call this only for a dedicated directory owned by the
+/// application. Returns a `WouldBlock` I/O error if another process is opening
+/// the database, or if recovery is needed while another store is still using
+/// it.
 pub fn open_recovering(path: &Path) -> Result<HistoryStore, HistoryError> {
     open_with_recovery(path, true)
 }
@@ -105,21 +101,24 @@ fn open_with_recovery(
 fn open_with(
     path: &Path,
     recover: bool,
-    mut open_store: impl FnMut(&Path) -> Result<(DatabaseFile, Connection, Connection), HistoryError>,
+    mut open_store: impl FnMut(&DatabaseFile) -> Result<(Connection, Connection), HistoryError>,
 ) -> Result<HistoryStore, HistoryError> {
     prepare_parent(path, recover)?;
-    let path = &std::path::absolute(path)?;
-    let open_lock = lock_file(path, ".open.lock")?;
+    let path = std::path::absolute(path)?;
+    let resolved = resolve_database_path(&path)?;
+    // SQLite opens the resolved file and names its sidecars after it.
+    let open_lock = lock_file(&resolved, ".open.lock")?;
     if recover {
         try_lock_result(open_lock.try_lock())?;
     } else {
         open_lock.lock()?;
     }
     let _open_lock = HeldLock(open_lock);
-    let live_lock = HeldLock(lock_file(path, ".live.lock")?);
+    let live_lock = HeldLock(lock_file(&resolved, ".live.lock")?);
+    let mut database = prepare_database(&path, &resolved)?;
     // The open lock prevents another opener from acquiring a shared lock
     // between quarantine and taking our lifetime lock.
-    let (database, reader, writer) = match open_store(path) {
+    let (reader, writer) = match open_store(&database) {
         Err(HistoryError::Database(rusqlite::Error::SqliteFailure(error, _)))
             if recover
                 && matches!(
@@ -128,8 +127,10 @@ fn open_with(
                 ) =>
         {
             try_lock_result(live_lock.0.try_lock())?;
-            quarantine_database(path)?;
-            let connections = open_store(path)?;
+            verify_database_file(&database)?;
+            quarantine_database(&resolved)?;
+            database = prepare_database(&path, &resolved)?;
+            let connections = open_store(&database)?;
             live_lock.0.unlock()?;
             connections
         }
@@ -142,6 +143,33 @@ fn open_with(
         database: Arc::new(database),
         _live_lock: Arc::new(live_lock),
     })
+}
+
+fn resolve_database_path(path: &Path) -> std::io::Result<PathBuf> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => fs::canonicalize(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+            let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+            Ok(fs::canonicalize(parent)?.join(name))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn prepare_database(
+    path: &Path,
+    resolved: &Path,
+) -> Result<DatabaseFile, HistoryError> {
+    create_private_database(resolved)?;
+    let database = DatabaseFile {
+        path: path.to_owned(),
+        identity: file_identity(path)?,
+    };
+    if database.identity.resolved_path != resolved {
+        return Err(database_file_changed(&database));
+    }
+    Ok(database)
 }
 
 fn lock_file(
@@ -510,7 +538,7 @@ mod tests {
         drop((store, other));
         let injected_open = || {
             let mut first = true;
-            open_with(&path, true, |path| {
+            open_with(&path, true, |database| {
                 if std::mem::take(&mut first) {
                     Err(rusqlite::Error::SqliteFailure(
                         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
@@ -518,7 +546,7 @@ mod tests {
                     )
                     .into())
                 } else {
-                    open_store(path)
+                    open_store(database)
                 }
             })
         };
@@ -585,6 +613,57 @@ mod tests {
             .find(|path| path.is_dir())
             .unwrap();
         assert_eq!(fs::read(backup.join("history.sqlite3")).unwrap(), contents);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovering_open_uses_the_target_of_a_relative_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("recovering_open_relative_symlink");
+        let target = root.join("history.sqlite3");
+        let alias_dir = root.join("aliases");
+        fs::create_dir(&alias_dir).unwrap();
+        let alias = alias_dir.join("alias.sqlite3");
+        let link_target = Path::new("../history.sqlite3");
+        let store = open(&target).unwrap();
+        store_at(&store, "shared command", root.clone(), 1);
+        symlink(link_target, &alias).unwrap();
+
+        let other = open_recovering(&alias).unwrap();
+        assert_eq!(
+            stored_commands(&all_commands(&other).unwrap()),
+            ["shared command"]
+        );
+        drop(other);
+        let result = open_with(&alias, true, |_| {
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                None,
+            )
+            .into())
+        });
+        assert!(matches!(
+            result,
+            Err(HistoryError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        drop(store);
+
+        let contents = b"not a history database";
+        fs::write(&target, contents).unwrap();
+        let store = open_recovering(&alias).unwrap();
+        assert!(all_commands(&store).unwrap().is_empty());
+        assert!(all_commands(&open(&target).unwrap()).unwrap().is_empty());
+        assert_eq!(fs::read_link(&alias).unwrap(), link_target);
+        assert_eq!(fs::read_dir(&alias_dir).unwrap().count(), 1);
+        let backup = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir() && path != &alias_dir)
+            .unwrap();
+        assert_eq!(fs::read(backup.join("history.sqlite3")).unwrap(), contents);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
