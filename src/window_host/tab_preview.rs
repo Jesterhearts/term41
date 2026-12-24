@@ -11,25 +11,30 @@ pub(crate) struct TabDropSlot {
 }
 
 pub(crate) fn tab_bar_entries<'a>(
-    tabs: impl IntoIterator<Item = (TabId, TabInfo<'a>)>,
+    tabs: impl Iterator<Item = (TabId, TabInfo<'a>)>,
     mut slot: Option<TabDropSlot>,
-) -> Vec<(Option<TabId>, TabBarEntry<'a>)> {
-    let mut entries = Vec::new();
+) -> (Vec<Option<TabId>>, Vec<TabBarEntry<'a>>) {
+    let capacity = tabs.size_hint().0 + usize::from(slot.is_some());
+    let mut ids = Vec::with_capacity(capacity);
+    let mut entries = Vec::with_capacity(capacity);
     let dragged = slot.map(|preview| preview.dragged);
     for (id, tab) in tabs {
         if dragged == Some(id) {
             continue;
         }
         if slot.is_some_and(|preview| preview.before == Some(id)) {
-            entries.push((None, TabBarEntry::DropSlot));
+            ids.push(None);
+            entries.push(TabBarEntry::DropSlot);
             slot = None;
         }
-        entries.push((Some(id), TabBarEntry::Tab(tab)));
+        ids.push(Some(id));
+        entries.push(TabBarEntry::Tab(tab));
     }
     if slot.is_some() {
-        entries.push((None, TabBarEntry::DropSlot));
+        ids.push(None);
+        entries.push(TabBarEntry::DropSlot);
     }
-    entries
+    (ids, entries)
 }
 
 impl WindowHost {
@@ -67,20 +72,46 @@ mod tests {
                 },
             )
         });
-        let entries = tab_bar_entries(
-            tabs,
+        let (ids, entries) = tab_bar_entries(
+            tabs.into_iter(),
             Some(TabDropSlot {
                 dragged: TabId(3),
                 before: Some(TabId(2)),
             }),
         );
+        assert_eq!(ids, [Some(TabId(1)), None, Some(TabId(2))]);
         assert!(matches!(
             entries.as_slice(),
             [
-                (Some(TabId(1)), TabBarEntry::Tab(_)),
-                (None, TabBarEntry::DropSlot),
-                (Some(TabId(2)), TabBarEntry::Tab(_)),
+                TabBarEntry::Tab(_),
+                TabBarEntry::DropSlot,
+                TabBarEntry::Tab(_),
             ]
+        ));
+    }
+
+    #[test]
+    fn a_drop_slot_without_a_matching_target_tab_is_appended() {
+        let (ids, entries) = tab_bar_entries(
+            [(
+                TabId(1),
+                TabInfo {
+                    label: "Terminal",
+                    active: true,
+                    activity: None,
+                    drag_left: None,
+                },
+            )]
+            .into_iter(),
+            Some(TabDropSlot {
+                dragged: TabId(3),
+                before: Some(TabId(2)),
+            }),
+        );
+        assert_eq!(ids, [Some(TabId(1)), None]);
+        assert!(matches!(
+            entries.as_slice(),
+            [TabBarEntry::Tab(_), TabBarEntry::DropSlot]
         ));
     }
 }

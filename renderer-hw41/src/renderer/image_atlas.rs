@@ -4,10 +4,13 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::Weak;
 
 use atomic_refcell::AtomicRefCell;
 use evictor::Lru;
 use image41::DecodedImage;
+use image41::Frame;
 use renderer41::TabId;
 use renderer41::image::ImageSourceId;
 use renderer41::image::needs_area_filter;
@@ -29,16 +32,56 @@ const MAX_OVERFLOW_SUBMISSIONS: usize = 4;
 struct ImageKey {
     tab_id: TabId,
     image_id: ImageSourceId,
+    frame_allocation: usize,
     frame_index: usize,
+    source_width: u32,
     source: [u32; 4],
     sampled_size: [u32; 2],
     tile_origin: [u32; 2],
+}
+
+impl ImageKey {
+    fn new(
+        (tab_id, image_id): (TabId, ImageSourceId),
+        pixels: &ImagePixels<'_>,
+        region: &TileRegion,
+    ) -> Self {
+        Self {
+            tab_id,
+            image_id,
+            frame_allocation: Arc::as_ptr(&pixels.image.frames).cast::<Frame>().addr(),
+            frame_index: pixels.frame_index,
+            source_width: pixels.image.width,
+            source: pixels.source,
+            sampled_size: pixels.sampled_size,
+            tile_origin: [region.src_x, region.src_y],
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub struct ImageTile {
     pub page_index: usize,
     pub alloc: Allocation,
+}
+
+struct CachedTile {
+    tile: ImageTile,
+    // Keep the address reserved without keeping the decoded pixel buffers
+    // alive.
+    _frames: Weak<[Frame]>,
+}
+
+impl CachedTile {
+    fn new(
+        tile: ImageTile,
+        pixels: &ImagePixels<'_>,
+    ) -> Self {
+        Self {
+            tile,
+            _frames: Arc::downgrade(&pixels.image.frames),
+        }
+    }
 }
 
 pub(super) struct ImagePixels<'a> {
@@ -119,9 +162,9 @@ pub struct ImageAtlas {
     sampler: wgpu::Sampler,
     pages: Vec<ImageAtlasPage>,
     page_limit: usize,
-    cache: Lru<ImageKey, ImageTile>,
+    cache: Lru<ImageKey, CachedTile>,
     frame_pins: HashSet<ImageKey>,
-    frame_tiles: HashMap<ImageKey, ImageTile>,
+    frame_tiles: HashMap<ImageKey, CachedTile>,
     overflow_page: Option<ImageAtlasPage>,
     overflow_tiles: Vec<OverflowTile>,
     overflow_submissions: AtomicRefCell<VecDeque<wgpu::SubmissionIndex>>,
@@ -182,7 +225,7 @@ impl ImageAtlas {
 
     pub fn end_frame(&mut self) {
         self.frame_pins.clear();
-        for (_, tile) in self.frame_tiles.drain() {
+        for (_, CachedTile { tile, .. }) in self.frame_tiles.drain() {
             if let Some(page) = self.pages.get_mut(tile.page_index) {
                 page.packer.free(&tile.alloc);
             }
@@ -297,24 +340,17 @@ impl ImageAtlas {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        (tab_id, image_id): (TabId, ImageSourceId),
+        source: (TabId, ImageSourceId),
         pixels: &ImagePixels<'_>,
         region: &TileRegion,
     ) -> ImageTile {
-        let key = ImageKey {
-            tab_id,
-            image_id,
-            frame_index: pixels.frame_index,
-            source: pixels.source,
-            sampled_size: pixels.sampled_size,
-            tile_origin: [region.src_x, region.src_y],
-        };
-        if let Some(&tile) = self.cache.get(&key) {
+        let key = ImageKey::new(source, pixels, region);
+        if let Some(cached) = self.cache.get(&key) {
             self.frame_pins.insert(key);
-            return tile;
+            return cached.tile;
         }
-        if let Some(&tile) = self.frame_tiles.get(&key) {
-            return tile;
+        if let Some(cached) = self.frame_tiles.get(&key) {
+            return cached.tile;
         }
 
         let tile = loop {
@@ -342,7 +378,7 @@ impl ImageAtlas {
                     page_index,
                     alloc: overflow_allocation(region),
                 };
-                self.frame_tiles.insert(key, tile);
+                self.frame_tiles.insert(key, CachedTile::new(tile, pixels));
                 return tile;
             }
         };
@@ -354,13 +390,14 @@ impl ImageAtlas {
             pixels,
         );
 
+        let cached = CachedTile::new(tile, pixels);
         if self.cache.len() >= self.cache.capacity()
             && !evict_one_unpinned(&mut self.cache, &mut self.pages, &self.frame_pins)
         {
-            self.frame_tiles.insert(key, tile);
+            self.frame_tiles.insert(key, cached);
         } else {
             debug_assert!(self.cache.len() < self.cache.capacity());
-            self.cache.insert(key, tile);
+            self.cache.insert(key, cached);
             self.frame_pins.insert(key);
         }
         tile
@@ -488,7 +525,9 @@ fn atlas_key(
     ImageKey {
         tab_id,
         image_id: ImageSourceId::Inline(image_id),
+        frame_allocation: 0,
         frame_index,
+        source_width: 1,
         source: [0, 0, 1, 1],
         sampled_size: [1, 1],
         tile_origin: [0, 0],
@@ -556,20 +595,20 @@ fn tile_regions(
 }
 
 fn evict_one_unpinned(
-    cache: &mut Lru<ImageKey, ImageTile>,
+    cache: &mut Lru<ImageKey, CachedTile>,
     pages: &mut [ImageAtlasPage],
     pinned: &HashSet<ImageKey>,
 ) -> bool {
     let Some(key) = least_recent_unpinned_key(cache, pinned) else {
         return false;
     };
-    let tile = cache.remove(&key).unwrap();
+    let CachedTile { tile, .. } = cache.remove(&key).unwrap();
     pages[tile.page_index].packer.free(&tile.alloc);
     true
 }
 
 fn least_recent_unpinned_key(
-    cache: &Lru<ImageKey, ImageTile>,
+    cache: &Lru<ImageKey, CachedTile>,
     pinned: &HashSet<ImageKey>,
 ) -> Option<ImageKey> {
     cache.keys().find(|key| !pinned.contains(key)).copied()
@@ -917,6 +956,39 @@ mod tests {
         );
     }
 
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn reused_kitty_revision_gets_a_new_tile_when_the_frames_change() {
+        let (device, queue) = graphics_device();
+        let mut atlas = ImageAtlas::new(&device);
+        let source = (
+            TabId(1),
+            ImageSourceId::Kitty {
+                id: 42,
+                revision: 1,
+            },
+        );
+        let mut tile_for = |image: &DecodedImage| {
+            let pixels = ImagePixels::new(image, 0, [0, 0, 1, 1], [1.0; 2]).unwrap();
+            let region = pixels.regions().next().unwrap();
+            let tile = atlas.ensure_tile(&device, &queue, source, &pixels, &region);
+            atlas.end_frame();
+            (tile.page_index, tile.alloc.x, tile.alloc.y)
+        };
+
+        let red = DecodedImage::single_frame(1, 1, vec![255, 0, 0, 255]);
+        let red_tile = tile_for(&red);
+        assert_eq!(tile_for(&red.clone()), red_tile);
+        assert_eq!(Arc::strong_count(&red.frames), 1);
+        assert_eq!(Arc::weak_count(&red.frames), 1);
+        drop(red);
+
+        let blue = DecodedImage::single_frame(1, 1, vec![0, 0, 255, 255]);
+        let blue_tile = tile_for(&blue);
+        assert_ne!(blue_tile, red_tile);
+        assert_eq!(tile_for(&blue), blue_tile);
+    }
+
     use crate::graphics_device;
 
     fn cached_tile(
@@ -974,6 +1046,25 @@ mod tests {
             atlas_key(TabId(1), 0, 1 << 16),
         ];
         assert_eq!(HashSet::from(keys).len(), keys.len());
+    }
+
+    #[test]
+    fn cache_keys_include_the_frame_allocation() {
+        let source = (
+            TabId(1),
+            ImageSourceId::Kitty {
+                id: 42,
+                revision: 1,
+            },
+        );
+        let key_for = |image: &DecodedImage| {
+            let pixels = ImagePixels::new(image, 0, [0, 0, 1, 1], [1.0; 2]).unwrap();
+            ImageKey::new(source, &pixels, &pixels.regions().next().unwrap())
+        };
+        let red = DecodedImage::single_frame(1, 1, vec![255, 0, 0, 255]);
+        let blue = DecodedImage::single_frame(1, 1, vec![0, 0, 255, 255]);
+        assert_eq!(key_for(&red), key_for(&red.clone()));
+        assert_ne!(key_for(&red), key_for(&blue));
     }
 
     #[test]
@@ -1079,19 +1170,14 @@ mod tests {
             atlas_key(TabId(2), 0, 0),
             atlas_key(TabId(2), 1, 0),
         ];
+        let image = DecodedImage::single_frame(1, 1, vec![0; 4]);
+        let pixels = ImagePixels::new(&image, 0, [0, 0, 1, 1], [1.0; 2]).unwrap();
+        let tile = ImageTile {
+            page_index: 0,
+            alloc: overflow_allocation(&pixels.regions().next().unwrap()),
+        };
         for key in keys {
-            cache.insert(
-                key,
-                ImageTile {
-                    page_index: 0,
-                    alloc: Allocation {
-                        x: 0,
-                        y: 0,
-                        width: 1,
-                        height: 1,
-                    },
-                },
-            );
+            cache.insert(key, CachedTile::new(tile, &pixels));
         }
 
         let pinned = HashSet::from([keys[0], keys[1]]);

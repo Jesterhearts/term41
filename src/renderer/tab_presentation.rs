@@ -81,8 +81,6 @@ impl TabBarPresentation {
             }),
             self.drop_slot,
         )
-        .into_iter()
-        .unzip()
     }
 }
 
