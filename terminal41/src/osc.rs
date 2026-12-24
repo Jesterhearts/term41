@@ -326,7 +326,7 @@ pub(super) fn cancel(
     // An unknown prefix could have dropped a file part. Never offer a
     // partial download, but preserve transfers unrelated to a known command.
     if matches!(discarded, None | Some(1337)) {
-        terminal.images.iterm_chunked.cancel();
+        terminal.images.cancel_iterm_upload();
     }
     if matches!(discarded, None | Some(5113)) {
         terminal.protocol.kitty_transfers = Default::default();

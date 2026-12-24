@@ -567,7 +567,7 @@ fn apply_classified(
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Apc(dispatch::ApcAction::Cancel) => {
-            terminal.images.kitty_chunked.clear();
+            terminal.images.cancel_kitty_upload();
             dispatch::PendingApplication::None
         }
     };

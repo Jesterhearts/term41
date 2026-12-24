@@ -45,9 +45,7 @@ pub(crate) struct ControlState<'a> {
     pub protocol: &'a mut TerminalProtocolState,
     shell_prompt_trust: &'a mut crate::osc::ShellPromptTrust,
     activity: &'a mut crate::activity::TerminalActivity,
-    iterm_chunked: &'a mut image41::iterm::ChunkedTransmission,
-    kitty_chunked: &'a mut image41::kitty::ChunkedTransmission,
-    screen_epoch: &'a mut u64,
+    images: &'a mut crate::TerminalImageState,
     pub saved_modes: &'a mut HashMap<PrivateMode, bool>,
     pub vt52_cursor_addr: &'a mut crate::Vt52CursorAddr,
 }
@@ -85,9 +83,7 @@ impl<'a> ControlState<'a> {
             protocol: &mut terminal.protocol,
             shell_prompt_trust: &mut terminal.shell_prompt_trust,
             activity: &mut terminal.activity,
-            iterm_chunked: &mut terminal.images.iterm_chunked,
-            kitty_chunked: &mut terminal.images.kitty_chunked,
-            screen_epoch: &mut terminal.images.screen_epoch,
+            images: &mut terminal.images,
             saved_modes: &mut terminal.saved_private_modes,
             vt52_cursor_addr: &mut terminal.vt52_cursor_addr,
         }
@@ -97,13 +93,13 @@ impl<'a> ControlState<'a> {
         self.shell_prompt_trust.reset_prompt();
         *self.colors.stack = Default::default();
         *self.activity = Default::default();
-        self.iterm_chunked.cancel();
+        self.images.cancel_iterm_upload();
         self.protocol.kitty_transfers = Default::default();
         self.protocol.notifications.clear();
         self.protocol.kitty_clipboard = None;
         self.protocol.paste_grant = None;
-        self.kitty_chunked.clear();
-        *self.screen_epoch = self.screen_epoch.wrapping_add(1);
+        self.images.cancel_kitty_upload();
+        self.images.screen_epoch = self.images.screen_epoch.wrapping_add(1);
         self.metadata.current_title = None;
         self.metadata.title_stack.clear();
         self.metadata.icon_title = None;

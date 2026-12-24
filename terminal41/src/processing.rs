@@ -405,6 +405,8 @@ impl TerminalProcessor {
         self.frames
             .iter()
             .filter_map(|frame| frame.string_deadline)
+            .chain(terminal.images.kitty_upload.deadline)
+            .chain(terminal.images.iterm_upload.deadline)
             .chain(terminal.protocol.kitty_transfers.deadline())
             .chain(
                 terminal
@@ -444,6 +446,7 @@ impl TerminalProcessor {
                 frame.discard_payload();
             }
         }
+        terminal.images.expire_uploads(now);
         terminal.protocol.kitty_transfers.expire(now);
         terminal
             .protocol
@@ -796,12 +799,13 @@ impl TerminalProcessor {
     ) -> TerminalEffects {
         debug_assert!(!self.has_pending_work());
         self.frames[0].discard_payload();
-        access.terminal().images.kitty_chunked.clear();
-        access.terminal().images.iterm_chunked.cancel();
-        access.terminal().protocol.kitty_transfers = Default::default();
-        access.terminal().protocol.notifications.clear();
-        access.terminal().protocol.kitty_clipboard = None;
-        access.terminal().protocol.paste_grant = None;
+        let terminal = access.terminal();
+        terminal.images.cancel_kitty_upload();
+        terminal.images.cancel_iterm_upload();
+        terminal.protocol.kitty_transfers = Default::default();
+        terminal.protocol.notifications.clear();
+        terminal.protocol.kitty_clipboard = None;
+        terminal.protocol.paste_grant = None;
         if !self.frames[0].parser.finish_input() {
             return TerminalEffects::default();
         }
@@ -875,6 +879,77 @@ mod tests {
                 .process_bytes(&mut term.inner, b"\x1b]5522;type=wdata\x07")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn idle_image_uploads_expire_independently_and_cannot_be_resumed() {
+        let mut term = TestTerm::new_80x24();
+        let mut processor = TerminalProcessor::new();
+        processor.process_bytes(
+            &mut term.inner,
+            b"\x1b_Ga=t,f=32,s=1,v=1,i=7,m=1;/wAA\x1b\\\
+              \x1b]1337;MultipartFile=\x07\x1b]1337;FilePart=Y\x07",
+        );
+
+        let early = Instant::now() + Duration::from_secs(1);
+        term.inner.images.kitty_upload.deadline = Some(early);
+        term.inner.images.iterm_upload.deadline = Some(early);
+        processor.process_bytes(&mut term.inner, b"\x1b]1337;FilePart=Q==\x07");
+        assert_eq!(processor.payload_deadline(&term.inner), Some(early));
+        let (_, next) = processor.tick(&mut term.inner, early);
+        assert!(next.is_some_and(|deadline| deadline > early));
+        assert!(term.inner.images.kitty_chunked.cmd.is_none());
+        assert!(term.inner.images.kitty_chunked.payload.is_empty());
+        assert_eq!(
+            term.inner.images.iterm_chunked.pending_payload_len(),
+            Some(4)
+        );
+
+        assert!(processor.tick(&mut term.inner, next.unwrap()).1.is_none());
+        let mut later_client = TerminalProcessor::new();
+        let effects = later_client.process_bytes(
+            &mut term.inner,
+            b"\x1b_Gm=0;/w==\x1b\\\x1b]1337;FilePart=Yg==\x07\x1b]1337;FileEnd\x07",
+        );
+        assert!(effects.host_bytes.is_empty());
+        assert!(effects.iterm_downloads.is_empty());
+        assert!(term.kitty_images().get(7).is_none());
+
+        let effects = later_client.process_bytes(
+            &mut term.inner,
+            b"\x1b_Ga=t,f=32,s=1,v=1,i=8,m=1;AP8A\x1b\\\x1b_Gm=0;/w==\x1b\\\
+              \x1b]1337;MultipartFile=\x07\x1b]1337;FilePart=Yw==\x07\x1b]1337;FileEnd\x07",
+        );
+        assert_eq!(effects.host_bytes, b"\x1b_Gi=8;OK\x1b\\");
+        assert_eq!(effects.iterm_downloads[0].bytes, b"c");
+        assert!(later_client.payload_deadline(&term.inner).is_none());
+    }
+
+    #[test]
+    fn large_multipart_appends_publish_in_pty_order() {
+        let terminal = Mutex::new(TestTerm::new_80x24().inner);
+        let mut terminal = terminal.lock();
+        let mut processor = TerminalProcessor::new();
+        let chunk = "AAAA".repeat(PARSE_SLICE / 4 + 1);
+        let width = chunk.len() / 2;
+        let input = format!(
+            "\x1b_Ga=t,f=24,s={width},v=1,i=7,m=1;{chunk}\x1b\\\x1b_Gm=0;{chunk}\x1b\\\x1b_Ga=d,\
+             d=I,i=7\x1b\\\x1b]1337;MultipartFile=\x07\x1b]1337;FilePart={chunk}\x07\x1b]1337;\
+             FilePart={chunk}\x07\x1b]1337;FileEnd\x07\x1b]1337;File=:YQ==\x07",
+        );
+
+        let (consumed, effects) = processor.process(
+            TerminalAccess::Shared(&mut terminal),
+            input.as_bytes(),
+            None,
+        );
+        assert_eq!(consumed, input.len());
+        assert_eq!(effects.host_bytes, b"\x1b_Gi=7;OK\x1b\\");
+        assert!(terminal.kitty_images().get(7).is_none());
+        assert_eq!(effects.iterm_downloads.len(), 2);
+        assert_eq!(effects.iterm_downloads[0].bytes, vec![0; width * 3]);
+        assert_eq!(effects.iterm_downloads[1].bytes, b"a");
+        assert!(processor.payload_deadline(&terminal).is_none());
     }
 
     #[test]

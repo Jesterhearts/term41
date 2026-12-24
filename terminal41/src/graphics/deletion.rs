@@ -145,10 +145,8 @@ pub(super) fn handle_kitty_delete(
     stash: &mut Screen,
     viewport: &Viewport,
     store: &mut image41::kitty::KittyImageStore,
-    chunked: &mut image41::kitty::ChunkedTransmission,
     cell_size: CellDimensions,
 ) {
-    chunked.clear();
     if !kitty_delete_selector_supported(cmd.delete) {
         return;
     }

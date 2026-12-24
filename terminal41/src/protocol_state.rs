@@ -71,9 +71,61 @@ pub struct TerminalImageState {
         std::collections::HashMap<u32, std::sync::Weak<crate::image::PendingKittyRoot>>,
     /// Accumulates chunks for multi-part kitty graphics transmissions.
     pub kitty_chunked: image41::kitty::ChunkedTransmission,
+    pub(crate) kitty_upload: UploadActivity,
     /// Accumulates chunks for multi-part iTerm2 graphics transmissions
     /// (`MultipartFile` -> `FilePart*` -> `FileEnd`).
     pub iterm_chunked: image41::iterm::ChunkedTransmission,
+    pub(crate) iterm_upload: UploadActivity,
+}
+
+impl TerminalImageState {
+    pub(crate) fn cancel_kitty_upload(&mut self) {
+        self.kitty_chunked.clear();
+        self.kitty_upload.update(false);
+    }
+
+    pub(crate) fn cancel_iterm_upload(&mut self) {
+        self.iterm_chunked.cancel();
+        self.iterm_upload.update(false);
+    }
+
+    pub(crate) fn expire_uploads(
+        &mut self,
+        now: Instant,
+    ) {
+        if self
+            .kitty_upload
+            .deadline
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.cancel_kitty_upload();
+        }
+        if self
+            .iterm_upload
+            .deadline
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.cancel_iterm_upload();
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct UploadActivity {
+    pub(crate) deadline: Option<Instant>,
+    // Keep the revision under the lock while the buffer is out of the terminal.
+    pub(crate) revision: u64,
+}
+
+impl UploadActivity {
+    pub(crate) fn update(
+        &mut self,
+        pending: bool,
+    ) -> u64 {
+        self.revision = self.revision.wrapping_add(1);
+        self.deadline = pending.then(|| Instant::now() + crate::processing::PAYLOAD_IDLE_TIMEOUT);
+        self.revision
+    }
 }
 
 /// State machine for absorbing the two parameter bytes of a VT52

@@ -5,11 +5,13 @@ use utils41::Instant;
 use crate::PlacedImage;
 use crate::Screen;
 use crate::Viewport;
+use crate::processing::PARSE_SLICE;
+use crate::processing::TerminalAccess;
 use crate::screen;
 
 pub(crate) fn handle_iterm_graphics(
     rest: &[u8],
-    access: &mut crate::processing::TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_, '_>,
     effects: &mut crate::TerminalEffects,
 ) {
     let Some(command) = classify_file_command(rest) else {
@@ -17,30 +19,36 @@ pub(crate) fn handle_iterm_graphics(
     };
     let terminal = access.terminal();
     let limits = terminal.protocol.limits;
-    let chunked = &mut terminal.images.iterm_chunked;
     let payload_limit = limits.inline_graphics_payload_bytes;
+    let images = &mut terminal.images;
+    let mut revision = images.iterm_upload.revision;
     let cmd = match command {
         FileCommand::Part(chunk) => {
-            chunked.push(chunk, payload_limit);
-            None
+            append_iterm_part(access, chunk);
+            return;
         }
         FileCommand::End => {
-            let mut completed = std::mem::take(chunked);
+            let mut completed = std::mem::take(&mut images.iterm_chunked);
+            revision = images.iterm_upload.update(false);
             access.without_lock(|| completed.finish(payload_limit))
         }
         FileCommand::MultipartStart(_) => {
             if let Some(header) = command.parse_header(payload_limit) {
-                chunked.begin(header);
+                images.iterm_chunked.begin(header);
+                images.iterm_upload.update(true);
             } else {
-                chunked.cancel();
+                images.cancel_iterm_upload();
             }
-            None
+            return;
         }
         FileCommand::File(_) => access.without_lock(|| command.parse_header(payload_limit)),
     };
     let Some(cmd) = cmd else {
         return;
     };
+    if access.terminal().images.iterm_upload.revision != revision {
+        return;
+    }
     if !cmd.inline {
         effects.offer_download(crate::ItermDownload {
             suggested_name: cmd.name,
@@ -52,6 +60,9 @@ pub(crate) fn handle_iterm_graphics(
         image41::decode_image_bounded(&cmd.payload, limits.inline_graphics_decoded_bytes)
     }) {
         let terminal = access.terminal();
+        if terminal.images.iterm_upload.revision != revision {
+            return;
+        }
         let reading_position = screen::reading_position(&terminal.active, &terminal.viewport);
         place_iterm_image(
             cmd,
@@ -69,6 +80,45 @@ pub(crate) fn handle_iterm_graphics(
             reading_position,
         );
     }
+}
+
+fn append_iterm_part(
+    access: &mut TerminalAccess<'_, '_>,
+    chunk: &[u8],
+) {
+    let terminal = access.terminal();
+    let limit = terminal.protocol.limits.inline_graphics_payload_bytes;
+    let images = &mut terminal.images;
+    let Some(buffered) = images.iterm_chunked.pending_payload_len() else {
+        // If another append is out of the terminal, dropping this part
+        // also invalidates that append. Never publish a file with a gap.
+        if images.iterm_upload.deadline.is_some() {
+            images.cancel_iterm_upload();
+        }
+        return;
+    };
+    let total = buffered.saturating_add(chunk.len());
+    if total > limit {
+        images.cancel_iterm_upload();
+        return;
+    }
+    let revision = images.iterm_upload.update(true);
+    if total <= PARSE_SLICE || chunk.is_empty() {
+        images.iterm_chunked.push(chunk, limit);
+        return;
+    }
+
+    let mut chunks = std::mem::take(&mut images.iterm_chunked);
+    access.without_lock(|| chunks.push(chunk, limit));
+    let terminal = access.terminal();
+    if terminal.images.iterm_upload.revision != revision {
+        return;
+    }
+    if total > terminal.protocol.limits.inline_graphics_payload_bytes {
+        terminal.images.cancel_iterm_upload();
+        return;
+    }
+    terminal.images.iterm_chunked = chunks;
 }
 
 fn place_iterm_image(

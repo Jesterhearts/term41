@@ -305,6 +305,11 @@ impl ChunkedTransmission {
         *self = Self::default();
     }
 
+    /// Return the encoded bytes buffered so far, or `None` without a header.
+    pub fn pending_payload_len(&self) -> Option<usize> {
+        self.header.as_ref().map(|_| self.b64_buf.len())
+    }
+
     /// Append a `FilePart=` chunk. Drops silently if no `MultipartFile` is
     /// in progress.
     pub fn push(

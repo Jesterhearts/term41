@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use config41::PermissionPolicy;
+use image41::kitty::KittyCommand;
 use vte_mode41::C1Mode;
 
 use self::deletion::handle_kitty_delete;
@@ -26,6 +27,8 @@ use crate::conformance;
 use crate::image::PlacementParent;
 use crate::image::RelativePlacement;
 use crate::lifecycle_ops;
+use crate::processing::PARSE_SLICE;
+use crate::processing::TerminalAccess;
 use crate::screen;
 
 mod animation;
@@ -93,7 +96,7 @@ impl<'a> KittyTransmissionState<'a> {
 
 pub(crate) fn handle_kitty_graphics(
     mut data: Vec<u8>,
-    access: &mut crate::processing::TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_, '_>,
     effects: &mut crate::TerminalEffects,
 ) {
     if data.first() != Some(&b'G') {
@@ -110,7 +113,7 @@ pub(crate) fn handle_kitty_graphics(
         .position(|&b| b == b';');
     let end = separator.unwrap_or(control.len());
     if end > MAX_CONTROL_BYTES {
-        access.terminal().images.kitty_chunked.clear();
+        access.terminal().images.cancel_kitty_upload();
         return;
     }
     let mut parsed = image41::kitty::parse_command(&control[..end]);
@@ -118,20 +121,21 @@ pub(crate) fn handle_kitty_graphics(
         let start = separator + 2;
         // Reuse the APC buffer. Large single-part uploads can take longer
         // than a parser slice just to move the payload to its start.
-        if data.len() - start > 4096 {
+        if data.len() - start > PARSE_SLICE {
+            let revision = access.terminal().images.kitty_upload.revision;
             access.without_lock(|| drop(data.drain(..start)));
+            if access.terminal().images.kitty_upload.revision != revision {
+                return;
+            }
         } else {
             drop(data.drain(..start));
         }
         parsed.payload = data;
     }
     let terminal = access.terminal();
-    let limits = terminal.protocol.limits;
-    let chunked = &mut terminal.images.kitty_chunked;
     let c1_mode = terminal.modes.c1_mode;
     let pending_output = &mut effects.host_bytes;
-    let malformed = parsed.is_malformed();
-    if !malformed
+    if !parsed.is_malformed()
         && parsed.action == b'q'
         && let Some(action) = parsed.feature_query
     {
@@ -142,46 +146,8 @@ pub(crate) fn handle_kitty_graphics(
         send_kitty_feature_reply(&parsed, action, c1_mode, pending_output, files);
         return;
     }
-    chunked.discard_interrupted_transmission(&parsed);
-    if malformed {
-        send_kitty_response(
-            &parsed,
-            response_image_id(&parsed),
-            false,
-            "EINVAL",
-            c1_mode,
-            pending_output,
-        );
+    let Some(cmd) = assemble_kitty_command(parsed, access, c1_mode, pending_output) else {
         return;
-    }
-    if parsed.action != b'd'
-        && chunked.payload.len().saturating_add(parsed.payload.len())
-            > limits.kitty_graphics_payload_bytes
-    {
-        let response = chunked.cmd.as_ref().unwrap_or(&parsed);
-        send_kitty_response(
-            response,
-            response_image_id(response),
-            false,
-            "ENOSPC",
-            c1_mode,
-            pending_output,
-        );
-        chunked.clear();
-        return;
-    }
-    let cmd = if parsed.action == b'd' {
-        chunked.clear();
-        parsed
-    } else {
-        match chunked.feed(parsed, limits.kitty_graphics_payload_bytes) {
-            Ok(Some(cmd)) => cmd,
-            Ok(None) => return,
-            Err(_) => {
-                chunked.clear();
-                return;
-            }
-        }
     };
 
     if command_has_conflicting_ids(&cmd)
@@ -198,6 +164,9 @@ pub(crate) fn handle_kitty_graphics(
         return;
     }
 
+    let terminal = access.terminal();
+    let limits = terminal.protocol.limits;
+    let revision = terminal.images.kitty_upload.revision;
     let decoded = if cmd.transmission == b'd'
         && match cmd.action {
             b'q' | b't' => true,
@@ -223,6 +192,9 @@ pub(crate) fn handle_kitty_graphics(
         Err(image41::DecodeError::InvalidData)
     };
     let terminal = access.terminal();
+    if terminal.images.kitty_upload.revision != revision {
+        return;
+    }
     let limits = terminal.protocol.limits;
     let file_policy = KittyFilePolicy {
         permission: terminal.protocol.feature_permissions.kitty_graphics_files,
@@ -300,7 +272,6 @@ pub(crate) fn handle_kitty_graphics(
                 &mut terminal.stash,
                 &terminal.viewport,
                 &mut terminal.images.kitty_images,
-                &mut terminal.images.kitty_chunked,
                 cell_size,
             );
         }
@@ -318,6 +289,77 @@ pub(crate) fn handle_kitty_graphics(
     }
     screen::restore_reading_position(&mut terminal.active, &terminal.viewport, reading_position);
     apply_auto_approved(access, auto_approved, pending_output);
+}
+
+fn assemble_kitty_command(
+    parsed: KittyCommand,
+    access: &mut TerminalAccess<'_, '_>,
+    c1_mode: C1Mode,
+    output: &mut Vec<u8>,
+) -> Option<KittyCommand> {
+    let terminal = access.terminal();
+    let limit = terminal.protocol.limits.kitty_graphics_payload_bytes;
+    let images = &mut terminal.images;
+    if parsed.is_malformed() {
+        images.cancel_kitty_upload();
+        send_kitty_response(&parsed, parsed.image_id, false, "EINVAL", c1_mode, output);
+        return None;
+    }
+    if parsed.action == b'd' {
+        images.cancel_kitty_upload();
+        return Some(parsed);
+    }
+
+    let chunks = &mut images.kitty_chunked;
+    chunks.discard_interrupted_transmission(&parsed);
+    let total = chunks.payload.len().saturating_add(parsed.payload.len());
+    if total > limit {
+        let response = chunks.cmd.as_ref().unwrap_or(&parsed);
+        send_kitty_response(
+            response,
+            response.image_id,
+            false,
+            "ENOSPC",
+            c1_mode,
+            output,
+        );
+        images.cancel_kitty_upload();
+        return None;
+    }
+
+    let revision = images.kitty_upload.update(parsed.more == 1);
+    let large_append = chunks.cmd.is_some()
+        && (parsed.payload.len() > PARSE_SLICE
+            || (total > chunks.payload.capacity() && chunks.payload.len() > PARSE_SLICE));
+    if !large_append {
+        return chunks.feed(parsed, limit).ok().flatten();
+    }
+
+    // The current chunk and a possible reallocation of the accumulated
+    // payload can both be expensive. Publish only if no reset or cancel
+    // superseded this upload while the lock was released.
+    let mut chunks = std::mem::take(chunks);
+    let completed = access.without_lock(|| chunks.feed(parsed, limit)).ok()?;
+    let terminal = access.terminal();
+    if terminal.images.kitty_upload.revision != revision {
+        return None;
+    }
+    if total > terminal.protocol.limits.kitty_graphics_payload_bytes {
+        if let Some(response) = completed.as_ref().or(chunks.cmd.as_ref()) {
+            send_kitty_response(
+                response,
+                response.image_id,
+                false,
+                "ENOSPC",
+                c1_mode,
+                output,
+            );
+        }
+        terminal.images.cancel_kitty_upload();
+        return None;
+    }
+    terminal.images.kitty_chunked = chunks;
+    completed
 }
 
 fn apply_auto_approved(
