@@ -6,28 +6,6 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'Run this installer on Windows.' }
-$registry = [Microsoft.Win32.Registry]::CurrentUser
-$root = 'Software\Classes\terminal'
-$id = 'com.jesterhearts.term41'
-$link = Join-Path ([Environment]::GetFolderPath('Programs')) 'term41.lnk'
-$shell = New-Object -ComObject WScript.Shell
-$shortcut = $shell.CreateShortcut($link)
-$key = $registry.OpenSubKey($root)
-$registered = $null -ne $key
-$owned = $false
-$installedLauncher = $null
-if ($registered) {
-    try {
-        $owned = $key.GetValue('Term41Owner') -eq $id
-        if ($Uninstall -and $owned -and ($key.GetValueNames() -contains 'Term41Launcher') -and
-            ($key.GetValueKind('Term41Launcher') -eq 'String')) {
-            $installedLauncher = $key.GetValue('Term41Launcher')
-        }
-    } finally {
-        $key.Dispose()
-    }
-}
-$ours = $shortcut.Description -eq $id
 
 function Get-TerminalRegistration($root, $id, $exe) {
     [ordered]@{
@@ -50,15 +28,17 @@ function Test-RegistrationValue($key, $name, $expected) {
     ($key.GetValue($name, $null, 'DoNotExpandEnvironmentNames') -ceq $expected)
 }
 
-function Invoke-RegistrationCleanup($registry, $registration, $commandPath) {
+function Test-RegistrationCommand($registry, $commandPath, $expected) {
     $command = $registry.OpenSubKey($commandPath)
-    if ($null -eq $command) { return }
+    if ($null -eq $command) { return $false }
     try {
-        if (!(Test-RegistrationValue -Key $command -Name '' -Expected $registration[$commandPath][''])) { return }
+        Test-RegistrationValue -Key $command -Name '' -Expected $expected
     } finally {
         $command.Dispose()
     }
+}
 
+function Invoke-RegistrationCleanup($registry, $registration) {
     # Delete from the leaves up, keeping keys that still have values or children.
     $paths = @($registration.Keys)
     [array]::Reverse($paths)
@@ -77,28 +57,6 @@ function Invoke-RegistrationCleanup($registry, $registration, $commandPath) {
         }
         if ($empty) { $registry.DeleteSubKey($path, $false) }
     }
-}
-
-$commandPath = "$root\shell\open\command"
-if ($Uninstall) {
-    # Older installations record the executable only in the shortcut.
-    if (!$installedLauncher -and $ours) { $installedLauncher = $shortcut.TargetPath }
-    if ($owned -and $installedLauncher) {
-        $registration = Get-TerminalRegistration -Root $root -Id $id -Exe $installedLauncher
-        Invoke-RegistrationCleanup -Registry $registry -Registration $registration -CommandPath $commandPath
-    }
-    if ($ours) { Remove-Item -LiteralPath $link }
-    return
-}
-if ($registered -and !$owned) { throw 'Another user-level terminal: handler already exists.' }
-$hasLink = Test-Path -LiteralPath $link
-if ($hasLink -and !$ours) { throw "Shortcut already exists: $link" }
-if (!$Launcher) { $Launcher = (Get-Command term41-desktop.exe -CommandType Application).Source }
-$exe = (Get-Item -LiteralPath $Launcher).FullName
-$dir = Split-Path -Parent $exe
-if ((Split-Path -Leaf $exe) -ne 'term41-desktop.exe' -or
-    !(Test-Path -LiteralPath (Join-Path $dir 'term41.exe') -PathType Leaf)) {
-    throw 'Install term41-desktop.exe next to term41.exe first.'
 }
 
 function Write-RegistrationKey($registry, $path, $values, $undo) {
@@ -143,31 +101,102 @@ function Restore-RegistrationChange($registry, $change) {
     }
 }
 
-$shortcut.TargetPath = $exe
-$shortcut.Arguments = ''
-$shortcut.WorkingDirectory = $HOME
-$shortcut.IconLocation = "$exe,0"
-$shortcut.Description = $id
-$previousLink = $null
-if ($hasLink) { $previousLink = [IO.File]::ReadAllBytes($link) }
-$registration = Get-TerminalRegistration -Root $root -Id $id -Exe $exe
-# Record each change before attempting the write so a partial write is also undone.
-$undo = [Collections.Generic.Stack[hashtable]]::new()
-try {
-    $shortcut.Save()
-    foreach ($entry in $registration.GetEnumerator()) {
-        Write-RegistrationKey -Registry $registry -Path $entry.Key -Values $entry.Value -Undo $undo
+function Invoke-DesktopSetup($Launcher, [switch]$Uninstall) {
+    $registry = [Microsoft.Win32.Registry]::CurrentUser
+    $root = 'Software\Classes\terminal'
+    $commandPath = "$root\shell\open\command"
+    $id = 'com.jesterhearts.term41'
+    $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'term41.lnk'
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut($link)
+    $ours = $shortcut.Description -eq $id
+    $key = $registry.OpenSubKey($root)
+    $registered = $null -ne $key
+    $owned = $false
+    $installedLauncher = $null
+    if ($registered) {
+        try {
+            $owned = $key.GetValue('Term41Owner') -eq $id
+            if ($owned -and ($key.GetValueNames() -contains 'Term41Launcher') -and
+                ($key.GetValueKind('Term41Launcher') -eq 'String')) {
+                $installedLauncher = $key.GetValue('Term41Launcher')
+            }
+        } finally {
+            $key.Dispose()
+        }
     }
-} catch {
-    foreach ($change in $undo) {
-        try { Restore-RegistrationChange -Registry $registry -Change $change }
-        catch { Write-Warning "Could not restore registry key $($change.Path): $_" -WarningAction Continue }
+    # Older installations record the executable only in the shortcut.
+    if (!$installedLauncher -and $ours) { $installedLauncher = $shortcut.TargetPath }
+    $ownsCommand = $false
+    if ($owned -and $installedLauncher) {
+        $installedRegistration = Get-TerminalRegistration -Root $root -Id $id -Exe $installedLauncher
+        $ownsCommand = Test-RegistrationCommand -Registry $registry -CommandPath $commandPath `
+            -Expected $installedRegistration[$commandPath]['']
     }
+    if ($Uninstall) {
+        if ($ownsCommand) {
+            Invoke-RegistrationCleanup -Registry $registry -Registration $installedRegistration
+        }
+        if ($ours) { Remove-Item -LiteralPath $link }
+        return
+    }
+    if ($registered -and !$ownsCommand) { throw 'Another user-level terminal: handler already exists.' }
+    $hasLink = Test-Path -LiteralPath $link
+    if ($hasLink -and !$ours) { throw "Shortcut already exists: $link" }
+    if (!$Launcher) { $Launcher = (Get-Command term41-desktop.exe -CommandType Application).Source }
+    $exe = (Get-Item -LiteralPath $Launcher).FullName
+    $dir = Split-Path -Parent $exe
+    if ((Split-Path -Leaf $exe) -ne 'term41-desktop.exe' -or
+        !(Test-Path -LiteralPath (Join-Path $dir 'term41.exe') -PathType Leaf)) {
+        throw 'Install term41-desktop.exe next to term41.exe first.'
+    }
+
+    $shortcut.TargetPath = $exe
+    $shortcut.Arguments = ''
+    $shortcut.WorkingDirectory = $HOME
+    $shortcut.IconLocation = "$exe,0"
+    $shortcut.Description = $id
+    $previousLink = $null
+    if ($hasLink) { $previousLink = [IO.File]::ReadAllBytes($link) }
+    $registration = Get-TerminalRegistration -Root $root -Id $id -Exe $exe
+    # Record each change before attempting the write so a partial write is also undone.
+    $undo = [Collections.Generic.Stack[hashtable]]::new()
     try {
-        if ($hasLink) { [IO.File]::WriteAllBytes($link, $previousLink) }
-        else { [IO.File]::Delete($link) }
+        $shortcut.Save()
+        foreach ($entry in $registration.GetEnumerator()) {
+            Write-RegistrationKey -Registry $registry -Path $entry.Key -Values $entry.Value -Undo $undo
+        }
     } catch {
-        Write-Warning "Could not restore shortcut ${link}: $_" -WarningAction Continue
+        foreach ($change in $undo) {
+            try { Restore-RegistrationChange -Registry $registry -Change $change }
+            catch { Write-Warning "Could not restore registry key $($change.Path): $_" -WarningAction Continue }
+        }
+        try {
+            if ($hasLink) { [IO.File]::WriteAllBytes($link, $previousLink) }
+            else { [IO.File]::Delete($link) }
+        } catch {
+            Write-Warning "Could not restore shortcut ${link}: $_" -WarningAction Continue
+        }
+        throw
     }
-    throw
+}
+
+# HKCU is shared by this user across Windows sessions.
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$mutex = [Threading.Mutex]::new($false, "Global\term41-desktop-assets-$sid")
+$acquired = $false
+try {
+    try {
+        $acquired = $mutex.WaitOne()
+    } catch [Threading.AbandonedMutexException] {
+        $acquired = $true
+        Write-Verbose 'Acquired the installer mutex after its previous owner exited.'
+    }
+    Invoke-DesktopSetup -Launcher $Launcher -Uninstall:$Uninstall
+} finally {
+    try {
+        if ($acquired) { $mutex.ReleaseMutex() }
+    } finally {
+        $mutex.Dispose()
+    }
 }
