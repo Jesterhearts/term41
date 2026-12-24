@@ -28,11 +28,11 @@ use winit::window::WindowId;
 
 use crate::history_runtime;
 use crate::history_runtime::HistoryWriter;
-use crate::instance::Launch;
 use crate::instance::LaunchId;
 use crate::instance::LaunchReply;
 use crate::instance::Master;
 use crate::instance::Server;
+use crate::instance::ShellLaunch;
 use crate::renderer::RenderEvent;
 use crate::session;
 use crate::window_host::DetachedTab;
@@ -101,7 +101,7 @@ impl CapturedWindowEvent {
 pub(crate) enum AppEvent {
     #[cfg(target_os = "macos")]
     QuitRequested,
-    Launch(LaunchId, Launch),
+    Launch(LaunchId, ShellLaunch),
     LaunchPrepared(
         WindowPreparation,
         Instant,
@@ -320,15 +320,14 @@ pub(crate) struct InitialLaunch {
 }
 
 impl InitialLaunch {
-    pub(crate) fn broker_request(&self) -> Option<Launch> {
+    pub(crate) fn broker_request(&self) -> Option<ShellLaunch> {
         // Supervisors expect an explicit command to run in the process they
         // started. That process must also avoid hosting unrelated launches.
         if self.command.is_some() {
             return None;
         }
-        Some(Launch {
+        Some(ShellLaunch {
             cwd: self.cwd.clone().map(PathBuf::into_os_string),
-            command: None,
             environment: self.environment.clone(),
             umask: self.umask,
         })
@@ -973,6 +972,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
             && self.server.as_ref().is_none_or(Server::close_if_idle)
         {
             self.shutdown_cleanup.warn_if_unfinished();
+            crate::window_host::shutdown_notifications();
             clip41::shutdown_platform_workers();
             #[cfg(target_os = "macos")]
             if matches!(self.quit, quit::Quit::Finishing) {
