@@ -73,6 +73,14 @@ fn load_external_corpus() -> Option<(std::path::PathBuf, Vec<u8>)> {
     Some((path, bytes))
 }
 
+fn external_corpus_name(bytes: &[u8]) -> String {
+    // FNV-1a keeps the name stable across runs and toolchain versions.
+    let fingerprint = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("external-{fingerprint:016x}")
+}
+
 fn bench_corpus(
     c: &mut Criterion,
     name: &str,
@@ -145,8 +153,9 @@ fn bench_all(c: &mut Criterion) {
             path.display(),
             bytes.len()
         );
-        bench_corpus(c, "external", &bytes);
-        bench_terminal_corpus(c, "external", &bytes);
+        let name = external_corpus_name(&bytes);
+        bench_corpus(c, &name, &bytes);
+        bench_terminal_corpus(c, &name, &bytes);
     }
 }
 

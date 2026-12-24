@@ -13,6 +13,28 @@ from unittest import mock
 from scripts import bench_input, bench_native
 
 
+class BenchmarkFreshnessTests(unittest.TestCase):
+    def test_first_presentations_exclude_generations_at_or_below_the_baseline(self):
+        before = (
+            b"snapshot presented generation=9 age_us=200\n"
+            b"snapshot presented generation=10 age_us=300\n"
+        )
+        during = (
+            b"snapshot presented generation=10 age_us=500\n"
+            b"snapshot presented generation=9 age_us=800\n"
+            b"\x1b[32msnapshot presented\x1b[0m generation=11 age_us=1000\n"
+            b"snapshot presented generation=11 age_us=2000\n"
+            b"snapshot presented generation=12 age_us=3000\n"
+        )
+        self.assertEqual(
+            bench_input.fresh_presentations(before, during), ({11: 1.0, 12: 3.0}, 3)
+        )
+
+    def test_first_presentation_counts_without_a_baseline(self):
+        during = b"snapshot presented generation=1 age_us=200\n"
+        self.assertEqual(bench_input.fresh_presentations(b"", during), ({1: 0.2}, 1))
+
+
 class NativeInputTests(unittest.TestCase):
     def test_mac_keys_only_target_the_live_benchmark(self):
         quartz = mock.Mock(kCGEventFlagMaskControl=1)

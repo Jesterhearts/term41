@@ -203,6 +203,31 @@ def receive(events, expected):
     return int(timestamp)
 
 
+def presented_frames(raw):
+    plain = re.sub(rb"\x1b\[[\d;]*m", b"", raw)
+    return [
+        (int(generation), int(age))
+        for generation, age in re.findall(
+            rb"snapshot presented generation=(\d+) age_us=(\d+)", plain
+        )
+    ]
+
+
+def fresh_presentations(before, during):
+    # A generation already presented before sampling can be presented again
+    # during sampling. Its first-presentation age is outside the measurement.
+    baseline = max(
+        (generation for generation, _ in presented_frames(before)), default=-1
+    )
+    first = {}
+    count = 0
+    for generation, age in presented_frames(during):
+        if generation > baseline:
+            first.setdefault(generation, age / 1000)
+            count += 1
+    return first, count
+
+
 def measure_freshness(window, progress, log):
     # Sample only the benchmark window. Keep the numbered rows in view and
     # avoid counting the title bar or a blinking cursor on the last row.
@@ -231,22 +256,20 @@ def measure_freshness(window, progress, log):
         samples += 1
         time.sleep(0.018)
     end = time.monotonic()
+    end_offset = log.tell()
     elapsed = end - start
     longest_gap = max(longest_gap, end - last_change)
     written = int.from_bytes(progress.read_bytes(), "little") - initial
     if written <= 0:
         raise RuntimeError("PTY output stopped during measurement")
     # pread leaves the shared file position alone while term41 logs more frames.
-    raw = os.pread(log.fileno(), log.tell() - offset, offset)
-    plain = re.sub(rb"\x1b\[[\d;]*m", b"", raw)
-    frames = re.findall(rb"snapshot presented generation=(\d+) age_us=(\d+)", plain)
-    first = {}
-    for generation, age in frames:
-        first.setdefault(generation, int(age) / 1000)
+    before = os.pread(log.fileno(), offset, 0)
+    during = os.pread(log.fileno(), end_offset - offset, offset)
+    first, presentations = fresh_presentations(before, during)
     print(
         f"Visual: {changes}/{samples - 1} pixel samples changed; "
         f"longest sampled gap {longest_gap * 1000:.1f} ms; "
-        f"{len(first)} distinct generations in {len(frames)} live presentations; "
+        f"{len(first)} fresh generations in {presentations} live presentations; "
         f"PTY writes {written / elapsed / 1024**2:.1f} MiB/s",
         flush=True,
     )

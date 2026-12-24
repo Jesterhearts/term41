@@ -67,14 +67,22 @@ mkdir -p "$XDG_CONFIG_HOME/term41"
 cargo build --locked -p term41 --no-default-features --features wayland-data-control
 term41="${CARGO_TARGET_DIR:-target}/debug/term41"
 sh scripts/install_desktop_assets.sh --exec-path "$(realpath "$term41")"
-# The command running inside each PTY expands its own output directory.
-# shellcheck disable=SC2016
-report_grid='
-    stty size > "$1/initial-size.tmp" && mv "$1/initial-size.tmp" "$1/initial-size" || exit 1
-    sleep 1
-    stty size > "$1/settled-size.tmp" && mv "$1/settled-size.tmp" "$1/settled-size"
-'
-"$term41" -- /bin/sh -c "$report_grid" sh "$work" > "$work/term41.log" 2>&1 &
+# Explicit commands bypass launch forwarding. Use a default shell that keeps
+# both windows alive until the compositor tree has been checked.
+cat > "$work/report-grid" <<'EOF'
+#!/bin/sh
+set -eu
+cd "$TERM41_TEST_GRID_DIR"
+stty size > initial-size.tmp
+mv initial-size.tmp initial-size
+sleep 1
+stty size > settled-size.tmp
+mv settled-size.tmp settled-size
+exec cat > /dev/null
+EOF
+chmod +x "$work/report-grid"
+export SHELL="$work/report-grid"
+TERM41_TEST_GRID_DIR="$work" "$term41" > "$work/term41.log" 2>&1 &
 terminal=$!
 SWAYSOCK=$(find "$work" -name 'sway-ipc.*.sock' -print -quit)
 export SWAYSOCK
@@ -127,7 +135,7 @@ if [ ! -d "$work/state/term41/logs" ]; then
     exit 1
 fi
 mkdir "$work/forwarded"
-timeout 15 "$term41" -- /bin/sh -c "$report_grid" sh "$work/forwarded"
+TERM41_TEST_GRID_DIR="$work/forwarded" timeout 15 "$term41"
 check_grid "$work/forwarded"
 swaymsg -t get_tree -r | jq -e --argjson pid "$terminal" --arg app_id "$expected_app_id" \
     '[.. | objects | select(.pid == $pid and .app_id != null) | .app_id] == [$app_id, $app_id]' >/dev/null
