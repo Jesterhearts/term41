@@ -19,12 +19,13 @@ const SCAN_PAGE_SIZE: usize = 256;
 type RowOrder = (Option<i64>, i64, Reverse<u8>);
 
 /// Visit distinct history entries newest first, in fixed-size pages from one
-/// database snapshot. This scan uses its own reader connection.
+/// database snapshot. This scan uses its own reader connection and fails if
+/// the store's path no longer refers to the original database.
 pub fn visit_command_pages(
     store: &HistoryStore,
     mut visit: impl FnMut(Vec<StoredHistoryEntry>),
 ) -> Result<(), HistoryError> {
-    let mut conn = open_scan_reader(&store.database_path)?;
+    let mut conn = open_scan_reader(&store.database)?;
     let tx = conn.transaction()?;
     let mut listing = tx.prepare(COMMAND_LIST_SQL)?;
     let mut latest_global = tx.prepare(

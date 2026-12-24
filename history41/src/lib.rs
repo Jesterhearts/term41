@@ -50,7 +50,7 @@ type HistoryEntryMap = LinkedHashMap<String, HistoryEntry>;
 pub struct HistoryStore {
     reader: Arc<Mutex<Connection>>,
     writer: Arc<Mutex<Connection>>,
-    database_path: Arc<PathBuf>,
+    database: Arc<database::DatabaseFile>,
     _live_lock: Arc<database::HeldLock>,
 }
 

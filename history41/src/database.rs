@@ -17,6 +17,22 @@ use crate::HistoryError;
 use crate::HistoryStore;
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+
+#[derive(Debug)]
+pub(super) struct DatabaseFile {
+    path: PathBuf,
+    identity: FileIdentity,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FileIdentity {
+    resolved_path: PathBuf,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
 #[derive(Debug)]
 pub(super) struct HeldLock(fs::File);
 
@@ -32,13 +48,16 @@ pub fn open(path: &Path) -> Result<HistoryStore, HistoryError> {
     open_with_recovery(path, false)
 }
 
-fn open_store(path: &Path) -> Result<(Connection, Connection), HistoryError> {
-    #[cfg(unix)]
+fn open_store(path: &Path) -> Result<(DatabaseFile, Connection, Connection), HistoryError> {
     create_private_database(path)?;
-    let writer = open_connection(path)?;
+    let database = DatabaseFile {
+        path: path.to_owned(),
+        identity: file_identity(path)?,
+    };
+    let writer = open_connection(&database)?;
     initialize_schema(&writer)?;
-    let reader = open_connection(path)?;
-    Ok((reader, writer))
+    let reader = open_connection(&database)?;
+    Ok((database, reader, writer))
 }
 
 fn prepare_parent(
@@ -86,9 +105,10 @@ fn open_with_recovery(
 fn open_with(
     path: &Path,
     recover: bool,
-    mut open_store: impl FnMut(&Path) -> Result<(Connection, Connection), HistoryError>,
+    mut open_store: impl FnMut(&Path) -> Result<(DatabaseFile, Connection, Connection), HistoryError>,
 ) -> Result<HistoryStore, HistoryError> {
     prepare_parent(path, recover)?;
+    let path = &std::path::absolute(path)?;
     let open_lock = lock_file(path, ".open.lock")?;
     if recover {
         try_lock_result(open_lock.try_lock())?;
@@ -99,7 +119,7 @@ fn open_with(
     let live_lock = HeldLock(lock_file(path, ".live.lock")?);
     // The open lock prevents another opener from acquiring a shared lock
     // between quarantine and taking our lifetime lock.
-    let (reader, writer) = match open_store(path) {
+    let (database, reader, writer) = match open_store(path) {
         Err(HistoryError::Database(rusqlite::Error::SqliteFailure(error, _)))
             if recover
                 && matches!(
@@ -119,7 +139,7 @@ fn open_with(
     Ok(HistoryStore {
         reader: Arc::new(Mutex::new(reader)),
         writer: Arc::new(Mutex::new(writer)),
-        database_path: Arc::new(std::path::absolute(path)?),
+        database: Arc::new(database),
         _live_lock: Arc::new(live_lock),
     })
 }
@@ -183,19 +203,19 @@ fn quarantine_database(path: &Path) -> Result<(), HistoryError> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn create_private_database(path: &Path) -> Result<(), HistoryError> {
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     // Closing a descriptor for an existing database releases this process's
     // POSIX record locks on the inode, including locks held by SQLite.
-    match fs::File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-    {
+    let mut options = fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    match options.open(path) {
         Ok(_) => return Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
@@ -208,6 +228,7 @@ fn create_private_database(path: &Path) -> Result<(), HistoryError> {
         )
         .into());
     }
+    #[cfg(unix)]
     if metadata.permissions().mode() & 0o077 != 0 {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
@@ -227,12 +248,67 @@ fn restrict_permissions(
     Ok(())
 }
 
-fn open_connection(path: &Path) -> Result<Connection, HistoryError> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
+    let resolved_path = fs::canonicalize(path)?;
+    // The Windows VFS denies deletion while a connection has the file open.
+    // Unix permits replacement, so check the file's device and inode as well.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = fs::metadata(&resolved_path)?;
+        Ok(FileIdentity {
+            resolved_path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
     #[cfg(not(unix))]
-    let flags = flags | OpenFlags::SQLITE_OPEN_CREATE;
-    let conn = Connection::open_with_flags(path, flags)?;
+    Ok(FileIdentity { resolved_path })
+}
+
+fn verify_database_file(database: &DatabaseFile) -> Result<(), HistoryError> {
+    if file_identity(&database.path)? != database.identity {
+        return Err(database_file_changed(database));
+    }
+    Ok(())
+}
+
+fn database_file_changed(database: &DatabaseFile) -> HistoryError {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("history database file changed: {}", database.path.display()),
+    )
+    .into()
+}
+
+fn open_database_connection(
+    database: &DatabaseFile,
+    access: OpenFlags,
+) -> Result<Connection, HistoryError> {
+    verify_database_file(database)?;
+    let flags = access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(&database.identity.resolved_path, flags)?;
+    // Check the connection as well as the path: a rename can race SQLite's
+    // open.
+    #[cfg(unix)]
+    {
+        let mut moved = 0;
+        conn.file_control(
+            Some(rusqlite::MAIN_DB),
+            rusqlite::FileControl::HasMoved(&mut moved),
+        )?;
+        if moved != 0 {
+            return Err(database_file_changed(database));
+        }
+    }
+    verify_database_file(database)?;
     conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    Ok(conn)
+}
+
+fn open_connection(database: &DatabaseFile) -> Result<Connection, HistoryError> {
+    let conn = open_database_connection(database, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.execute_batch(
         "\
         PRAGMA synchronous = NORMAL;
@@ -243,11 +319,8 @@ fn open_connection(path: &Path) -> Result<Connection, HistoryError> {
     Ok(conn)
 }
 
-pub(super) fn open_scan_reader(path: &Path) -> Result<Connection, HistoryError> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(path, flags)?;
-    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
-    Ok(conn)
+pub(super) fn open_scan_reader(database: &DatabaseFile) -> Result<Connection, HistoryError> {
+    open_database_connection(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
 }
 
 fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
@@ -342,6 +415,73 @@ mod tests {
     use crate::tests::store_at;
     use crate::tests::stored_commands;
     use crate::tests::temp_root;
+    #[cfg(unix)]
+    use crate::visit_command_pages;
+
+    #[cfg(unix)]
+    #[test]
+    fn command_pages_reject_a_retargeted_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("scan_retargeted_symlink");
+        let path = root.join("history.sqlite3");
+        let original = root.join("original.sqlite3");
+        let replacement = root.join("replacement.sqlite3");
+        drop(open(&original).unwrap());
+        symlink(&original, &path).unwrap();
+        let store = open(&path).unwrap();
+        populate_overlapping_databases(&store, &replacement, &root);
+
+        fs::remove_file(&path).unwrap();
+        symlink(&replacement, &path).unwrap();
+        assert_scan_rejects_replacement(&store);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_pages_reject_a_replacement_at_the_same_path() {
+        let root = temp_root("scan_replaced_database");
+        let path = root.join("history.sqlite3");
+        let replacement = root.join("replacement.sqlite3");
+        let store = open(&path).unwrap();
+        populate_overlapping_databases(&store, &replacement, &root);
+
+        fs::rename(&replacement, &path).unwrap();
+        assert_scan_rejects_replacement(&store);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn populate_overlapping_databases(
+        store: &HistoryStore,
+        replacement: &Path,
+        cwd: &Path,
+    ) {
+        let other = open(replacement).unwrap();
+        store_at(store, "shared", cwd.to_owned(), 1);
+        store_at(&other, "shared", cwd.to_owned(), 1);
+        store_at(store, "original only", cwd.to_owned(), 2);
+        store_at(&other, "replacement only", cwd.to_owned(), 2);
+        assert_eq!(
+            all_commands(store).unwrap()[1].key,
+            all_commands(&other).unwrap()[1].key
+        );
+        let mut scanned = Vec::new();
+        visit_command_pages(store, |page| scanned.extend(page)).unwrap();
+        assert_eq!(scanned, all_commands(store).unwrap());
+    }
+
+    #[cfg(unix)]
+    fn assert_scan_rejects_replacement(store: &HistoryStore) {
+        let result = visit_command_pages(store, |_| panic!("visited a page after replacement"));
+        assert!(matches!(
+            result,
+            Err(HistoryError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+    }
 
     #[test]
     fn recovering_open_defers_replacement_until_the_last_store_closes() {
