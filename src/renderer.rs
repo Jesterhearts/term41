@@ -2536,7 +2536,6 @@ impl RenderHost {
                 .map(|path| path.to_string_lossy().into_owned()),
             tab_count: self.tabs.len(),
             active_tab_index: active_idx + 1,
-            ..ScriptInput::default()
         }
     }
 

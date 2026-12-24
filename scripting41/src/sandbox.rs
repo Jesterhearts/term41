@@ -77,7 +77,16 @@ pub(super) fn sandboxed_lua(permissions: ScriptPermissions) -> mlua::Result<Lua>
     if !permissions.resource_usage {
         globals.set("collectgarbage", Value::Nil)?;
     }
-    if !permissions.filesystem {
+    configure_io_table(&globals, permissions.filesystem)?;
+    configure_os_table(&lua, &globals, permissions)?;
+    Ok(lua)
+}
+
+fn configure_io_table(
+    globals: &Table,
+    filesystem: bool,
+) -> mlua::Result<()> {
+    if !filesystem {
         globals.set("dofile", Value::Nil)?;
         globals.set("loadfile", Value::Nil)?;
     } else {
@@ -90,6 +99,14 @@ pub(super) fn sandboxed_lua(permissions: ScriptPermissions) -> mlua::Result<Lua>
         }
         io.set("popen", Value::Nil)?;
     }
+    Ok(())
+}
+
+fn configure_os_table(
+    lua: &Lua,
+    globals: &Table,
+    permissions: ScriptPermissions,
+) -> mlua::Result<()> {
     if let Ok(os) = globals.get::<Table>("os") {
         os.set("exit", Value::Nil)?;
         os.set("setlocale", Value::Nil)?;
@@ -97,46 +114,7 @@ pub(super) fn sandboxed_lua(permissions: ScriptPermissions) -> mlua::Result<Lua>
         if !permissions.shell {
             os.set("execute", Value::Nil)?;
         } else {
-            let execute = lua.create_function(|_, command: Option<String>| {
-                let Some(command) = command else {
-                    return Ok((Some(true), None, None));
-                };
-                #[cfg(windows)]
-                let mut child = {
-                    use std::os::windows::process::CommandExt;
-                    let mut child = std::process::Command::new("cmd.exe");
-                    // /S strips the outer quotes so cmd receives the script's
-                    // command string with its own quoting intact.
-                    child
-                        .args(["/D", "/S", "/C"])
-                        .raw_arg(format!("\"{command}\""));
-                    child
-                };
-                #[cfg(not(windows))]
-                let mut child = {
-                    let mut child = std::process::Command::new("/bin/sh");
-                    child.args(["-c", &command]);
-                    child
-                };
-                let status = child
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .map_err(mlua::Error::external)?;
-                let (kind, code) = match status.code() {
-                    Some(code) => ("exit", code),
-                    None => {
-                        #[cfg(unix)]
-                        let signal =
-                            std::os::unix::process::ExitStatusExt::signal(&status).unwrap_or(0);
-                        #[cfg(not(unix))]
-                        let signal = 0;
-                        ("signal", signal)
-                    }
-                };
-                Ok((status.success().then_some(true), Some(kind), Some(code)))
-            })?;
+            let execute = lua.create_function(|_, command| run_shell_command(command))?;
             os.set("execute", execute)?;
         }
         if !permissions.filesystem {
@@ -153,7 +131,49 @@ pub(super) fn sandboxed_lua(permissions: ScriptPermissions) -> mlua::Result<Lua>
             os.set("clock", Value::Nil)?;
         }
     }
-    Ok(lua)
+    Ok(())
+}
+
+type ShellResult = (Option<bool>, Option<&'static str>, Option<i32>);
+
+fn run_shell_command(command: Option<String>) -> mlua::Result<ShellResult> {
+    let Some(command) = command else {
+        return Ok((Some(true), None, None));
+    };
+    #[cfg(windows)]
+    let mut child = {
+        use std::os::windows::process::CommandExt;
+        let mut child = std::process::Command::new("cmd.exe");
+        // /S strips the outer quotes so cmd receives the script's
+        // command string with its own quoting intact.
+        child
+            .args(["/D", "/S", "/C"])
+            .raw_arg(format!("\"{command}\""));
+        child
+    };
+    #[cfg(not(windows))]
+    let mut child = {
+        let mut child = std::process::Command::new("/bin/sh");
+        child.args(["-c", &command]);
+        child
+    };
+    let status = child
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(mlua::Error::external)?;
+    let (kind, code) = match status.code() {
+        Some(code) => ("exit", code),
+        None => {
+            #[cfg(unix)]
+            let signal = std::os::unix::process::ExitStatusExt::signal(&status).unwrap_or(0);
+            #[cfg(not(unix))]
+            let signal = 0;
+            ("signal", signal)
+        }
+    };
+    Ok((status.success().then_some(true), Some(kind), Some(code)))
 }
 
 fn restrict_chunk_loaders(

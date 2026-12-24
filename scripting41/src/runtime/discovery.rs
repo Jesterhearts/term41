@@ -14,13 +14,12 @@ use std::sync::mpsc;
 #[cfg(test)]
 use std::thread;
 use std::time::Duration;
+#[cfg(unix)]
 use std::time::SystemTime;
 
 use config41::ScriptPermissions;
 
 use super::ScriptFile;
-use super::ScriptHandle;
-use super::spawn_script;
 use crate::MAX_SCRIPT_SOURCE_BYTES;
 
 // Keep independent capacity for directory listings and file reads. A blocked
@@ -75,18 +74,16 @@ struct SourceRead {
 struct SourceResult {
     generation: Option<SourceGeneration>,
     source: io::Result<Option<String>>,
-    committed: Option<CommittedSource>,
-}
-
-struct CommittedSource {
-    permissions: ScriptPermissions,
-    worker: Option<ScriptHandle>,
+    committed_permissions: Option<ScriptPermissions>,
 }
 
 #[derive(PartialEq, Eq)]
 struct SourceGeneration {
     len: u64,
+    #[cfg(unix)]
     modified: SystemTime,
+    #[cfg(windows)]
+    modified: u64,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
     #[cfg(windows)]
@@ -97,7 +94,6 @@ struct SourceGeneration {
 pub(super) struct DiscoveryUpdate {
     pub files: Option<Vec<ScriptFile>>,
     pub sources: Vec<ScriptSource>,
-    pub started: Vec<ScriptHandle>,
 }
 
 pub(super) struct ScriptSource {
@@ -174,14 +170,13 @@ impl Discovery {
         }
     }
 
-    pub fn poll_with_scripts(
+    pub fn poll(
         &mut self,
         read_source: impl Fn(&Path) -> io::Result<Option<String>> + Clone + Send + 'static,
-        scripts: &[ScriptHandle],
     ) -> DiscoveryUpdate {
         let mut update = DiscoveryUpdate::default();
         self.poll_listings(&mut update);
-        self.poll_reads(&read_source, scripts, &mut update);
+        self.poll_reads(&read_source, &mut update);
         self.retry_busy_reads();
         self.start_listing();
         self.start_reads(read_source, &mut update);
@@ -198,14 +193,6 @@ impl Discovery {
             self.current = None;
         }
         update
-    }
-
-    #[cfg(test)]
-    fn poll(
-        &mut self,
-        read_source: impl Fn(&Path) -> io::Result<Option<String>> + Clone + Send + 'static,
-    ) -> DiscoveryUpdate {
-        self.poll_with_scripts(read_source, &[])
     }
 
     fn poll_listings(
@@ -259,11 +246,10 @@ impl Discovery {
     fn poll_reads(
         &mut self,
         read_source: &(impl Fn(&Path) -> io::Result<Option<String>> + Clone + Send + 'static),
-        scripts: &[ScriptHandle],
         update: &mut DiscoveryUpdate,
     ) {
         self.reads.retain_mut(|read| {
-            let mut result = match read.result.try_recv() {
+            let result = match read.result.try_recv() {
                 Ok(result) => result,
                 Err(error) => return error == mpsc::TryRecvError::Empty,
             };
@@ -278,11 +264,8 @@ impl Discovery {
                 return false;
             }
             let permissions = scan.permissions_for(&read.file);
-            let committed = result
-                .committed
-                .take()
-                .filter(|started| started.permissions == permissions);
-            if read.revision == scan.revision() || committed.is_some() {
+            if read.revision == scan.revision() || result.committed_permissions == Some(permissions)
+            {
                 // A later listing still needs to check for changes after an
                 // asynchronous startup committed.
                 if scan
@@ -291,20 +274,14 @@ impl Discovery {
                 {
                     scan.unread.retain(|file| file.path != read.file.path);
                 }
-                if let Some(started) = committed
-                    && result.source.as_ref().is_ok_and(Option::is_some)
-                {
-                    update.started.extend(started.worker);
-                } else {
-                    scan.finish_read(&read.file, result.source, update);
-                }
+                scan.finish_read(&read.file, result.source, update);
                 return false;
             }
             // A newer reload may have replaced the path even after a recheck.
             // Keep the bytes and the read slot so another check needs only
             // metadata for an unchanged file and can run ahead of its listing.
             scan.unread.retain(|file| file.path != read.file.path);
-            match scan.start_source_check(read, result, read_source.clone(), scripts) {
+            match scan.start_source_check(read, result, read_source.clone()) {
                 Ok(result) => {
                     read.revision = scan.revision();
                     let first_check = *read.first_check_revision.get_or_insert(read.revision);
@@ -396,7 +373,6 @@ impl Scan {
         read: &SourceRead,
         result: SourceResult,
         read_source: impl FnOnce(&Path) -> io::Result<Option<String>> + Send + 'static,
-        scripts: &[ScriptHandle],
     ) -> io::Result<mpsc::Receiver<SourceResult>> {
         let can_commit = read.checked_after_newer_listing && result.generation.is_some();
         let file = read.file.clone();
@@ -404,42 +380,19 @@ impl Scan {
         let scan_revision = self.revision.clone();
         let render_thread = self.render_thread.clone();
         let permissions = self.permissions_for(&file);
-        let reuse = match &result.source {
-            Ok(Some(source)) if can_commit => scripts
-                .binary_search_by(|handle| handle.script.name.cmp(&file.name))
-                .ok()
-                .map(|index| &scripts[index])
-                .filter(|handle| handle.reuses_source(&file, source, permissions))
-                .map(|handle| handle.live.clone()),
-            _ => None,
-        };
-        spawn_io(render_thread.clone(), move || {
+        spawn_io(render_thread, move || {
             let mut result = if result.generation.is_some() {
                 result.check(&file.path)
             } else {
                 read_script_source(&file.path, read_source)
             };
-            // A matching revision commits startup on this thread, next to
-            // the generation check. Waiting for another render poll would
-            // let reloads repeatedly overtake the check.
+            // Record the successful check before another reload can overtake
+            // it.
             if can_commit
                 && result.generation.is_some()
                 && scan_revision.load(Ordering::Acquire) == revision
             {
-                let still_live = reuse.is_some_and(|live| live.load(Ordering::Acquire));
-                let worker = match &result.source {
-                    Ok(Some(source)) if !still_live => Some(spawn_script(
-                        file,
-                        Ok(source.clone()),
-                        permissions,
-                        render_thread,
-                    )),
-                    _ => None,
-                };
-                result.committed = Some(CommittedSource {
-                    permissions,
-                    worker,
-                });
+                result.committed_permissions = Some(permissions);
             }
             result
         })
@@ -545,7 +498,7 @@ impl SourceResult {
                 io::ErrorKind::WouldBlock,
                 "script changed during discovery",
             )),
-            committed: None,
+            committed_permissions: None,
         }
     }
 }
@@ -565,7 +518,7 @@ fn read_script_source(
     SourceResult {
         generation,
         source,
-        committed: None,
+        committed_permissions: None,
     }
     .check(path)
 }
@@ -613,7 +566,8 @@ fn source_generation(path: &Path) -> Option<SourceGeneration> {
     };
     Some(SourceGeneration {
         len: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
-        modified: file.metadata().ok()?.modified().ok()?,
+        modified: (u64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
+            | u64::from(info.ftLastWriteTime.dwLowDateTime),
         identity: (
             info.dwVolumeSerialNumber,
             (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
@@ -897,16 +851,14 @@ mod tests {
         complete.send(checked).unwrap();
         let update = discovery.poll(unexpected_read);
         assert!(update.sources.is_empty());
-        assert!(update.started.is_empty());
 
         let (complete, checked) = hold_read(&mut discovery);
         if matches!(reload, StartupReload::Replace) {
-            assert!(checked.committed.is_none());
+            assert!(checked.committed_permissions.is_none());
             complete.send(checked).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 let update = discovery.poll(read_source);
-                assert!(update.started.is_empty());
                 if let [script] = &update.sources[..] {
                     assert_eq!(script.source.as_ref().unwrap().as_deref(), Some("return 2"));
                     assert_eq!(script.permissions, latest_permissions);
@@ -927,17 +879,16 @@ mod tests {
             let mut expected_permissions = latest_permissions;
             if matches!(reload, StartupReload::Revoke) {
                 // Collection must still respect the permissions on reload.
-                assert!(update.started.is_empty());
                 assert!(update.sources.is_empty());
                 let (complete, checked) = hold_read(&mut discovery);
                 complete.send(checked).unwrap();
                 update = discovery.poll(unexpected_read);
                 expected_permissions = ScriptPermissions::default();
             }
-            let [script] = &update.started[..] else {
+            let [script] = &update.sources[..] else {
                 panic!("startup stalled behind a pending listing");
             };
-            assert_eq!(script.source.as_deref(), Some("return 1"));
+            assert_eq!(script.source.as_ref().unwrap().as_deref(), Some("return 1"));
             assert_eq!(script.permissions, expected_permissions);
         }
     }

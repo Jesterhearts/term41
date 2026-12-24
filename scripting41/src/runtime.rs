@@ -19,6 +19,7 @@ use crate::ScriptFile;
 use crate::ScriptInput;
 use crate::ScriptOutput;
 use crate::StatusText;
+use crate::WorkerInput;
 use crate::worker;
 
 static LIVE_SUPERVISORS: AtomicUsize = AtomicUsize::new(0);
@@ -47,9 +48,9 @@ struct ScriptHandle {
     source: Option<String>,
     live: Arc<AtomicBool>,
     permissions: ScriptPermissions,
-    tx: mpsc::Sender<ScriptInput>,
+    tx: mpsc::Sender<WorkerInput>,
     output: Arc<ArcSwap<ScriptOutput>>,
-    delivered: Option<ScriptInput>,
+    delivered: Option<WorkerInput>,
     tab_status: BTreeMap<u64, (ScriptInput, StatusText)>,
     last_error: Option<String>,
 }
@@ -92,13 +93,12 @@ impl ScriptHandle {
 
         // Switching tabs starts a new request even when all Lua-visible inputs
         // match.
-        let std::collections::btree_map::Entry::Occupied(mut entry) =
+        let std::collections::btree_map::Entry::Occupied(entry) =
             self.tab_status.entry(input.tab_id)
         else {
             return None;
         };
-        let (saved, _) = entry.get_mut();
-        saved.generation = input.generation;
+        let (saved, _) = entry.get();
         if saved != input {
             entry.remove();
             return None;
@@ -113,7 +113,7 @@ pub struct ScriptRuntime {
     // Name order keeps output priority independent of read completion order.
     scripts: Vec<ScriptHandle>,
     scripts_dir: Option<PathBuf>,
-    latest_input: Option<ScriptInput>,
+    latest_input: Option<WorkerInput>,
     discovery: Discovery,
 }
 
@@ -164,15 +164,6 @@ impl ScriptRuntime {
             self.scripts
                 .retain(|handle| paths.contains(&handle.script.path));
         }
-        for handle in update.started {
-            let index = self
-                .scripts
-                .binary_search_by(|existing| existing.script.name.cmp(&handle.script.name));
-            match index {
-                Ok(index) => self.scripts[index] = handle,
-                Err(index) => self.scripts.insert(index, handle),
-            }
-        }
         for ScriptSource {
             file,
             source,
@@ -215,18 +206,16 @@ impl ScriptRuntime {
     /// win independently. Worker errors are logged when they change.
     pub fn update(
         &mut self,
-        mut input: ScriptInput,
+        input: ScriptInput,
     ) -> ScriptOutput {
-        let discovered = self
-            .discovery
-            .poll_with_scripts(discovery::read_source, &self.scripts);
+        let discovered = self.discovery.poll(discovery::read_source);
         self.install_discovered_scripts(discovered);
-        if let Some(previous) = &self.latest_input {
-            input.generation = previous.generation;
-            if input != *previous {
-                input.generation = input.generation.wrapping_add(1);
-            }
-        }
+        let generation = self.latest_input.as_ref().map_or(0, |previous| {
+            previous
+                .generation
+                .wrapping_add(u64::from(input != previous.input))
+        });
+        let input = WorkerInput { generation, input };
         self.send_input(&input);
         let output = self.output_for(&input);
         self.latest_input = Some(input);
@@ -235,7 +224,7 @@ impl ScriptRuntime {
 
     fn send_input(
         &mut self,
-        input: &ScriptInput,
+        input: &WorkerInput,
     ) {
         for script in &mut self.scripts {
             if script.delivered.as_ref() == Some(input) {
@@ -264,19 +253,19 @@ impl ScriptRuntime {
 
     fn output_for(
         &mut self,
-        input: &ScriptInput,
+        input: &WorkerInput,
     ) -> ScriptOutput {
         let mut merged = ScriptOutput::default();
         for script in &mut self.scripts {
             let output = script.output.load_full();
             if script.live.load(Ordering::Acquire) {
-                let current = (output.tab_id == input.tab_id
+                let current = (output.tab_id == input.input.tab_id
                     && output.generation == input.generation)
                     .then_some(output.as_ref());
                 if merged.title.is_none() {
                     merged.title = current.and_then(|output| output.title.clone());
                 }
-                let status = script.status_for(input, current);
+                let status = script.status_for(&input.input, current);
                 if merged.status_text.is_none() {
                     merged.status_text = status.cloned();
                 }
@@ -412,9 +401,7 @@ mod tests {
     ) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let update = runtime
-                .discovery
-                .poll_with_scripts(read_source.clone(), &runtime.scripts);
+            let update = runtime.discovery.poll(read_source.clone());
             runtime.install_discovered_scripts(update);
             if ready(runtime) {
                 return;
@@ -824,7 +811,7 @@ mod tests {
         fn script(
             root: &Path,
             name: &str,
-        ) -> (ScriptHandle, mpsc::Receiver<ScriptInput>) {
+        ) -> (ScriptHandle, mpsc::Receiver<WorkerInput>) {
             let (tx, rx) = mpsc::channel(1);
             (
                 ScriptHandle {
@@ -873,7 +860,7 @@ mod tests {
             ..Default::default()
         };
         runtime.update(input.clone());
-        assert_eq!(kept_mailbox.try_recv().unwrap(), input);
+        assert_eq!(kept_mailbox.try_recv().unwrap().input, input);
         assert!(matches!(
             removed_mailbox.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
@@ -928,15 +915,21 @@ mod tests {
             ..Default::default()
         });
         runtime.update(latest.clone());
-        assert_eq!(rx.try_recv().unwrap(), first);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            WorkerInput {
+                generation: 0,
+                input: first
+            }
+        );
         assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 
         runtime.update(latest.clone());
         assert_eq!(
             rx.try_recv().unwrap(),
-            ScriptInput {
-                generation: first.generation + 2,
-                ..latest.clone()
+            WorkerInput {
+                generation: 2,
+                input: latest.clone()
             }
         );
         runtime.update(latest);
@@ -945,7 +938,7 @@ mod tests {
 
     fn status_runtime() -> (
         ScriptRuntime,
-        mpsc::Receiver<ScriptInput>,
+        mpsc::Receiver<WorkerInput>,
         Arc<ArcSwap<ScriptOutput>>,
     ) {
         let (tx, rx) = mpsc::channel(1);
@@ -1021,7 +1014,7 @@ mod tests {
         runtime.update(input.clone());
         let request = rx.blocking_recv().unwrap();
         output.store(Arc::new(ScriptOutput {
-            tab_id: request.tab_id,
+            tab_id: request.input.tab_id,
             generation: request.generation,
             title: Some("Build".into()),
             ..Default::default()
@@ -1049,7 +1042,7 @@ mod tests {
         runtime.update(a.clone());
         let first = rx.blocking_recv().unwrap();
         output.store(Arc::new(ScriptOutput {
-            tab_id: first.tab_id,
+            tab_id: first.input.tab_id,
             generation: first.generation,
             title: Some("Project A".into()),
             status_text: Some(StatusText::Replace("A".into())),
@@ -1062,7 +1055,7 @@ mod tests {
         assert_eq!(runtime.update(b.clone()), ScriptOutput::default());
         let second = rx.blocking_recv().unwrap();
         output.store(Arc::new(ScriptOutput {
-            tab_id: second.tab_id,
+            tab_id: second.input.tab_id,
             generation: second.generation,
             status_text: Some(StatusText::Append("B".into())),
             ..Default::default()
@@ -1077,7 +1070,7 @@ mod tests {
         assert_eq!(pending.status_text, Some(StatusText::Replace("A".into())));
         let refresh = rx.blocking_recv().unwrap();
         output.store(Arc::new(ScriptOutput {
-            tab_id: first.tab_id,
+            tab_id: first.input.tab_id,
             generation: first.generation,
             title: Some("Old title".into()),
             status_text: Some(StatusText::Replace("Late reply".into())),
@@ -1086,7 +1079,7 @@ mod tests {
         assert_eq!(runtime.update(a.clone()), pending);
 
         output.store(Arc::new(ScriptOutput {
-            tab_id: refresh.tab_id,
+            tab_id: refresh.input.tab_id,
             generation: refresh.generation,
             ..Default::default()
         }));

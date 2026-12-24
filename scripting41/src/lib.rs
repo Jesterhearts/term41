@@ -32,12 +32,20 @@ pub trait ScriptWake: Send + Sync {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptInput {
     pub tab_id: u64,
-    pub generation: u64,
     pub tab_title: Option<String>,
     pub cwd: Option<String>,
     pub tab_count: usize,
     /// One-based active tab index for Lua callers.
     pub active_tab_index: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct WorkerInput {
+    #[serde(default)]
+    generation: u64,
+    // Keep the snapshot fields at the top level of the existing wire format.
+    #[serde(flatten)]
+    input: ScriptInput,
 }
 
 /// A worker reply or the merged display changes returned by the runtime.
