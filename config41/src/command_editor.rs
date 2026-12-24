@@ -173,6 +173,8 @@ pub(crate) fn resolve_editor(
     }
 }
 
+// Keep normalized file entries in source order until they are merged for
+// publication.
 #[cfg(feature = "file-config")]
 #[derive(Default)]
 pub(crate) struct CompletionCatalogs(BTreeMap<PathBuf, Vec<CommandCompletionConfig>>);
@@ -402,7 +404,7 @@ impl JsonSubcommandValue {
 fn normalize_command_completions(
     commands: impl IntoIterator<Item = JsonCommandCompletion>
 ) -> Vec<CommandCompletionConfig> {
-    let normalized: Vec<_> = commands
+    commands
         .into_iter()
         .filter(|command| !has_unsupported_shell_controls(&command.command))
         .filter_map(|command| {
@@ -412,8 +414,7 @@ fn normalize_command_completions(
                 subcommands: normalize_subcommands(command.subcommands),
             })
         })
-        .collect();
-    merge_command_completions(&normalized)
+        .collect()
 }
 
 #[cfg(feature = "file-config")]
@@ -774,7 +775,8 @@ mod tests {
             &first,
             r#"[
                 {"command":"z","subcommands":{"y":["overwritten"],"x":[],"y":["second","first"]}},
-                {"command":"a"}
+                {"command":"a"},
+                {"command":" z ","subcommands":[{"name":" y ","arguments":["first","","local"]},"x"]}
             ]"#,
         )
         .unwrap();
@@ -808,6 +810,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["y", "x", "a"]
         );
-        assert_eq!(subcommands[0].arguments, ["second", "first", "third"]);
+        assert_eq!(
+            subcommands[0].arguments,
+            ["second", "first", "local", "third"]
+        );
     }
 }
