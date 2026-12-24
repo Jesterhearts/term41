@@ -4,7 +4,6 @@ use std::time::Instant;
 use input_encoding41::KittyInput;
 use input_encoding41::KittyKeyEventType;
 use input_encoding41::KittyKeyIdentity;
-use input_encoding41::kitty_encode_input;
 use input_encoding41::kitty_encode_press;
 use input_encoding41::legacy_control_byte;
 use input_encoding41::legacy_encode_key;
@@ -308,7 +307,8 @@ pub(super) fn forward_recorded_repeat(
     if forwarded.delivery.discarded() {
         return;
     }
-    let Some(target) = host.input.endpoints.get_mut(&forwarded.tab_id) else {
+    let tab_id = forwarded.tab_id;
+    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return;
     };
     {
@@ -358,7 +358,28 @@ pub(super) fn forward_recorded_repeat(
                 }
                 Some(identity.repeat(kitty_input, modes.kitty, modes.c1))
             } else {
-                kitty_encode_input(kitty_input, modes.kitty, modes.c1)
+                // A repeat can enter Kitty reporting after a raw press if the
+                // modifiers or terminal mode changed while the key was held.
+                kitty_input.event_type = KittyKeyEventType::Press;
+                match kitty_encode_press(kitty_input, modes.kitty, modes.c1) {
+                    Some((bytes, Some(identity))) => {
+                        let press = TerminalPress {
+                            encoding: ForwardedKeyEncoding::Terminal {
+                                key: press_key.clone(),
+                                key_without_modifiers: key_without_modifiers.clone(),
+                                location: *location,
+                                native_option: native_key.is_some(),
+                            },
+                            release: Some(identity),
+                            interrupt: false,
+                            ctrl_c_started: None,
+                        };
+                        deliver_press(host, tab_id, physical, bytes, Some(press));
+                        return;
+                    }
+                    Some((bytes, None)) => Some(bytes),
+                    None => None,
+                }
             };
             encoded.or_else(|| {
                 legacy_encode_key(
@@ -378,7 +399,7 @@ pub(super) fn forward_recorded_repeat(
         show_pty_input_error(host, error);
         return;
     }
-    let snapshot_tab = accepted_key(forwarded.tab_id, &mut target.terminal.lock(), &bytes);
+    let snapshot_tab = accepted_key(tab_id, &mut target.terminal.lock(), &bytes);
     host.redraw_after_forwarded_key(snapshot_tab);
 }
 
@@ -933,6 +954,86 @@ mod tests {
             handle_key_release(&mut host, physical);
             let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
             assert_eq!(capture_pty_input(writer, &mut reader, timeout), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_raw_key_repeat_starts_kitty_events_with_a_press() {
+        for (mode, saturate_queue, expected) in [
+            (b"\x1b[>1u", false, b"\x1b[97;5ua|".as_slice()),
+            (b"\x1b[>3u", false, b"\x1b[97;5:1u\x1b[97;1:2u|".as_slice()),
+            (b"\x1b[>3u", true, b"\x1b[97;5:1u\x1b[97;1:2u|".as_slice()),
+        ] {
+            let (mut host, _) = headless_host();
+            let tab = TabId(1);
+            let mut term = TestTerm::new_80x24();
+            term.process(mode);
+            let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+            let timeout = Duration::from_secs(5);
+            let physical = PhysicalKey::Code(KeyCode::KeyA);
+            let press = |host: &mut WindowHost, repeat, text: &str| {
+                let key = Key::Character("a".into());
+                handle_key_press(
+                    host,
+                    key.clone(),
+                    KeyLocation::Standard,
+                    physical,
+                    repeat,
+                    key,
+                    Some(text.into()),
+                );
+            };
+
+            press(&mut host, false, "a");
+            assert_eq!(read_pty_until(&mut reader, b"a", timeout), b"a");
+            handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+
+            if saturate_queue {
+                let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+                let reservations = reserve_remaining_input(&mut endpoint.writer);
+                press(&mut host, true, "\x01");
+                assert_eq!(
+                    host.render.input_state.lock().toast.as_ref().unwrap().text,
+                    "Terminal input was dropped: the queue is full"
+                );
+                drop(reservations);
+                let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+                assert_eq!(
+                    capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
+                    b"|"
+                );
+            }
+
+            press(&mut host, true, "\x01");
+            handle_modifiers_changed(&mut host, ModifiersState::empty());
+            press(&mut host, true, "a");
+            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+            assert_eq!(
+                capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
+                expected
+            );
+            let reservations = saturate_queue.then(|| {
+                // Read a separate chunk so the preceding repeat has already
+                // left the queue before filling it.
+                assert_eq!(
+                    capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
+                    b"|"
+                );
+                reserve_remaining_input(&mut endpoint.writer)
+            });
+            handle_key_release(&mut host, physical);
+            drop(reservations);
+            let expected = if mode == b"\x1b[>3u" {
+                b"\x1b[97;1:3u|".as_slice()
+            } else {
+                b"|".as_slice()
+            };
+            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+            assert_eq!(
+                capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
+                expected
+            );
         }
     }
 
