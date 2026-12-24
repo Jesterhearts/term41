@@ -23,6 +23,7 @@ use renderer_sw41::StartupPresenter;
 #[cfg(test)]
 use winit::dpi::PhysicalSize;
 use winit::dpi::Size;
+use winit::event::Ime;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 #[cfg(target_os = "linux")]
@@ -58,6 +59,7 @@ use crate::renderer::startup_background::StartupWallpaper;
 use crate::session;
 use crate::session::LaunchEnvironment;
 use crate::window_host::CommandRuntime;
+use crate::window_host::ImeOwner;
 use crate::window_host::InputRuntime;
 use crate::window_host::InputState;
 use crate::window_host::KeyboardRuntime;
@@ -75,6 +77,26 @@ pub(crate) enum WindowPreparation {
     Broker(LaunchId),
     Local(u64),
     Transfer { tab: TabId, request: u64 },
+}
+
+#[derive(Debug)]
+pub(crate) enum LaunchFailure {
+    NotStarted(String),
+    // The child may have had side effects even if the window never opened.
+    PossiblyStarted(String),
+}
+
+impl std::fmt::Display for LaunchFailure {
+    fn fmt(
+        &self,
+        formatter: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        match self {
+            Self::NotStarted(message) | Self::PossiblyStarted(message) => {
+                formatter.write_str(message)
+            }
+        }
+    }
 }
 
 pub(super) enum WindowRequester {
@@ -269,10 +291,70 @@ fn can_replay_startup_input(event: &WindowEvent) -> bool {
     )
 }
 
+const MAX_STARTUP_EVENTS: usize = 256;
+const MAX_STARTUP_TEXT_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartupStateEvent {
+    Focus,
+    Modifiers,
+    ImeEnabled,
+    Occlusion,
+    Cursor,
+    Resize,
+    Scale,
+}
+
+fn startup_state_event(event: &WindowEvent) -> Option<StartupStateEvent> {
+    Some(match event {
+        WindowEvent::Focused(_) => StartupStateEvent::Focus,
+        WindowEvent::ModifiersChanged(_) => StartupStateEvent::Modifiers,
+        WindowEvent::Ime(Ime::Enabled | Ime::Disabled) => StartupStateEvent::ImeEnabled,
+        WindowEvent::Occluded(_) => StartupStateEvent::Occlusion,
+        WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. } => {
+            StartupStateEvent::Cursor
+        }
+        WindowEvent::Resized(_) => StartupStateEvent::Resize,
+        WindowEvent::ScaleFactorChanged { .. } => StartupStateEvent::Scale,
+        _ => return None,
+    })
+}
+
+fn startup_text_bytes(event: &WindowEvent) -> usize {
+    match event {
+        WindowEvent::Ime(Ime::Commit(text) | Ime::Preedit(text, _)) => text.capacity(),
+        WindowEvent::KeyboardInput { event, .. } => {
+            use winit::keyboard::Key;
+
+            let key_bytes = |key: &Key| match key {
+                Key::Character(text) => text.len(),
+                _ => 0,
+            };
+            let bytes = key_bytes(&event.logical_key)
+                .saturating_add(event.text.as_ref().map_or(0, |text| text.len()));
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            let bytes = {
+                use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+
+                bytes
+                    .saturating_add(key_bytes(&event.key_without_modifiers()))
+                    .saturating_add(event.text_with_all_modifiers().map_or(0, str::len))
+            };
+            bytes
+        }
+        _ => 0,
+    }
+}
+
 #[derive(Default)]
 struct StartupInput {
     events: Vec<CapturedWindowEvent>,
+    text_bytes: usize,
     last_was_cursor_move: bool,
+    received_focus: bool,
+    overflowed: bool,
+    canceled_input: bool,
+    canceled_preedit_active: Option<bool>,
 }
 
 impl StartupInput {
@@ -281,14 +363,59 @@ impl StartupInput {
         event: CapturedWindowEvent,
         replay: bool,
     ) {
-        let cursor_move = matches!(event.event, WindowEvent::CursorMoved { .. });
-        if replay {
-            if cursor_move && self.last_was_cursor_move {
-                self.events.pop();
-            }
-            self.events.push(event);
+        if !replay {
+            self.last_was_cursor_move = false;
+            return;
         }
-        self.last_was_cursor_move = replay && cursor_move;
+        self.received_focus |= matches!(event.event, WindowEvent::Focused(true));
+        if self.overflowed {
+            self.record_state(event);
+            return;
+        }
+        let cursor_move = matches!(event.event, WindowEvent::CursorMoved { .. });
+        if cursor_move && self.last_was_cursor_move {
+            self.events.pop();
+        }
+        self.text_bytes = self
+            .text_bytes
+            .saturating_add(startup_text_bytes(&event.event));
+        if self.events.len() == MAX_STARTUP_EVENTS || self.text_bytes > MAX_STARTUP_TEXT_BYTES {
+            // Replaying a partial key or IME sequence can change its meaning.
+            // Keep the latest window state in arrival order and cancel all
+            // typing.
+            self.overflowed = true;
+            for queued in std::mem::take(&mut self.events) {
+                self.record_state(queued);
+            }
+            self.record_state(event);
+            return;
+        }
+        self.events.push(event);
+        self.last_was_cursor_move = cursor_move;
+    }
+
+    fn record_state(
+        &mut self,
+        event: CapturedWindowEvent,
+    ) {
+        match &event.event {
+            WindowEvent::Ime(Ime::Preedit(text, _)) if !text.is_empty() => {
+                self.canceled_preedit_active = Some(true);
+            }
+            WindowEvent::Ime(Ime::Preedit(_, _)) => {
+                // The IME can clear preedit immediately before committing it.
+                self.canceled_preedit_active = self.canceled_preedit_active.map(|_| false);
+            }
+            WindowEvent::Ime(Ime::Commit(_) | Ime::Disabled) => self.canceled_preedit_active = None,
+            _ => {}
+        }
+        if let Some(kind) = startup_state_event(&event.event) {
+            self.events
+                .retain(|queued| startup_state_event(&queued.event) != Some(kind));
+            self.events.push(event);
+        } else {
+            self.canceled_input = true;
+        }
     }
 }
 
@@ -582,7 +709,7 @@ fn create_pending_surface(
     start_time: Instant,
     app_started: Instant,
     focus_serial: u64,
-) -> Result<(PendingSurface, WindowConfiguration), LaunchReply> {
+) -> Result<(PendingSurface, WindowConfiguration), LaunchFailure> {
     let needs_session = prepared.start.needs_session();
     prepared.window.reconcile_config(config41::config());
     let config = &prepared.window.config;
@@ -602,7 +729,7 @@ fn create_pending_surface(
         #[cfg(target_os = "linux")]
         std::mem::take(&mut prepared.window.activation).for_window(event_loop),
     )
-    .map_err(|error| surface_failure(error.to_string(), shell.is_some()))?;
+    .map_err(|error| launch_failure(error.to_string(), shell.is_some()))?;
     #[cfg(target_os = "macos")]
     if let Some(WindowPosition::AppKit(point)) = prepared.start.position() {
         tab_drop::position_macos_window(&window, point);
@@ -685,41 +812,39 @@ fn create_pending_surface(
     Ok((surface, configuration))
 }
 
-fn surface_failure(
+fn launch_failure(
     error: String,
     child_started: bool,
-) -> LaunchReply {
+) -> LaunchFailure {
     if child_started {
-        LaunchReply::PossiblyStarted(error)
+        LaunchFailure::PossiblyStarted(error)
     } else {
-        LaunchReply::Failed(error)
+        LaunchFailure::NotStarted(error)
     }
 }
 
 fn report_initial_launch_failure(
     mut diagnostic: impl io::Write,
-    reply: LaunchReply,
-) -> bool {
-    let error = match reply {
-        LaunchReply::Failed(error) => error,
-        LaunchReply::PossiblyStarted(error) => format!(
+    failure: LaunchFailure,
+) {
+    let error = match failure {
+        LaunchFailure::NotStarted(error) => error,
+        LaunchFailure::PossiblyStarted(error) => format!(
             "The requested process may have run. Check its effects before retrying: {error}"
         ),
-        LaunchReply::Opened | LaunchReply::Retry => return false,
     };
     let _ = writeln!(diagnostic, "term41: failed to open initial window: {error}");
-    true
 }
 
 fn check_launch_surface(
     software_result: Result<(), String>,
     hardware_available: bool,
     child_started: bool,
-) -> Result<(), LaunchReply> {
+) -> Result<(), LaunchFailure> {
     if hardware_available {
         return Ok(());
     }
-    software_result.map_err(|error| surface_failure(error, child_started))
+    software_result.map_err(|error| launch_failure(error, child_started))
 }
 
 fn session_request(
@@ -764,15 +889,11 @@ fn spawn_prepared_session(
     })
 }
 
-fn pty_launch_error(error: io::Error) -> LaunchReply {
-    if error
+fn pty_launch_error(error: io::Error) -> LaunchFailure {
+    let child_started = error
         .get_ref()
-        .is_some_and(|error| error.is::<pty_pipe41::ChildStartedError>())
-    {
-        LaunchReply::PossiblyStarted(error.to_string())
-    } else {
-        LaunchReply::Failed(error.to_string())
-    }
+        .is_some_and(|error| error.is::<pty_pipe41::ChildStartedError>());
+    launch_failure(error.to_string(), child_started)
 }
 
 fn run_session_worker(
@@ -786,9 +907,9 @@ fn run_session_worker(
     Ok(())
 }
 
-fn session_result<T>(spawn: impl FnOnce() -> Result<T, LaunchReply>) -> Result<T, LaunchReply> {
+fn session_result<T>(spawn: impl FnOnce() -> Result<T, LaunchFailure>) -> Result<T, LaunchFailure> {
     catch_unwind(AssertUnwindSafe(spawn)).unwrap_or_else(|_| {
-        Err(LaunchReply::PossiblyStarted(
+        Err(LaunchFailure::PossiblyStarted(
             "Session setup panicked".into(),
         ))
     })
@@ -798,7 +919,7 @@ fn start_session_worker(
     setup: SessionSetup,
     events: WindowEventSender,
     lifetime: WindowWorkerLifetime,
-    spawn: impl FnOnce() -> Result<Box<SpawnedSession>, LaunchReply> + Send + 'static,
+    spawn: impl FnOnce() -> Result<Box<SpawnedSession>, LaunchFailure> + Send + 'static,
 ) -> io::Result<()> {
     run_session_worker(lifetime, move || {
         if setup.stopped() {
@@ -974,8 +1095,10 @@ fn start_window_preparation(
         let prepared = match catch_unwind(AssertUnwindSafe(|| prepare(&stopped))) {
             Ok(result) => result
                 .map(Box::new)
-                .map_err(|error| LaunchReply::Failed(error.to_string())),
-            Err(_) => Err(LaunchReply::Failed("window preparation failed".into())),
+                .map_err(|error| LaunchFailure::NotStarted(error.to_string())),
+            Err(_) => Err(LaunchFailure::NotStarted(
+                "window preparation failed".into(),
+            )),
         };
         if !stopped() {
             events.send(AppEvent::LaunchPrepared(preparation, start_time, prepared));
@@ -1020,7 +1143,9 @@ impl AppHost {
     ) {
         self.advance_quit();
         if self.quit.committed() {
-            self.reply_to_window_request(&WindowRequester::Broker(id), LaunchReply::Retry);
+            if let Some(server) = &self.server {
+                server.complete(id, LaunchReply::Retry);
+            }
             return;
         }
         let requester = WindowRequester::Broker(id);
@@ -1033,9 +1158,9 @@ impl AppHost {
                 &self.broker_preparation_workers,
                 MAX_BROKER_PREPARATION_WORKERS,
             ) else {
-                self.reply_to_window_request(
-                    &requester,
-                    LaunchReply::Failed(PREPARATION_WORKERS_BUSY.into()),
+                self.finish_window_launch(
+                    Some(&requester),
+                    LaunchFailure::NotStarted(PREPARATION_WORKERS_BUSY.into()),
                 );
                 return;
             };
@@ -1053,7 +1178,10 @@ impl AppHost {
                     self.preparing_launches.insert(id, task);
                 }
                 Err(error) => {
-                    self.reply_to_window_request(&requester, LaunchReply::Failed(error.to_string()))
+                    self.finish_window_launch(
+                        Some(&requester),
+                        LaunchFailure::NotStarted(error.to_string()),
+                    );
                 }
             }
         }
@@ -1064,7 +1192,7 @@ impl AppHost {
         event_loop: &ActiveEventLoop,
         preparation: WindowPreparation,
         start_time: Instant,
-        prepared: Result<Box<PreparedWindow>, LaunchReply>,
+        prepared: Result<Box<PreparedWindow>, LaunchFailure>,
     ) {
         self.advance_quit();
         let requester = match preparation {
@@ -1092,7 +1220,7 @@ impl AppHost {
                 Ok(prepared) => {
                     self.begin_window_launch(event_loop, *prepared, Some(requester), start_time)
                 }
-                Err(reply) => self.reply_to_window_request(&requester, reply),
+                Err(failure) => self.finish_window_launch(Some(&requester), failure),
             }
         }
     }
@@ -1142,7 +1270,7 @@ impl AppHost {
         &mut self,
         event_loop: &ActiveEventLoop,
         address: WindowAddress,
-        spawned: Result<Box<SpawnedSession>, LaunchReply>,
+        spawned: Result<Box<SpawnedSession>, LaunchFailure>,
     ) {
         self.advance_quit();
         let Some(PendingWindow {
@@ -1177,7 +1305,7 @@ impl AppHost {
                         .map_or(PendingPresentation::Initial, PendingPresentation::Requested);
                     self.pending_presentations.insert(address, presentation);
                 }
-                Err(reply) => self.finish_window_launch(requester.as_ref(), reply),
+                Err(failure) => self.finish_window_launch(requester.as_ref(), failure),
             }
         }
     }
@@ -1267,7 +1395,7 @@ impl AppHost {
         event_loop: &ActiveEventLoop,
         prepared: PreparedWindow,
         start_time: Instant,
-    ) -> Result<WindowAddress, Box<dyn std::error::Error>> {
+    ) -> Result<WindowAddress, LaunchFailure> {
         create_pending_surface(
             event_loop,
             prepared,
@@ -1295,12 +1423,6 @@ impl AppHost {
                 },
             )
         })
-        .map_err(|reply| match reply {
-            LaunchReply::Failed(error) | LaunchReply::PossiblyStarted(error) => {
-                io::Error::other(error).into()
-            }
-            _ => unreachable!("opening a window only returns failure replies as errors"),
-        })
     }
 
     fn open_prepared_window(
@@ -1309,7 +1431,7 @@ impl AppHost {
         surface: PendingSurface,
         address: WindowAddress,
         spawned: SpawnedSession,
-    ) -> Result<WindowAddress, LaunchReply> {
+    ) -> Result<WindowAddress, LaunchFailure> {
         let PendingSurface {
             window,
             mut presenter,
@@ -1317,11 +1439,7 @@ impl AppHost {
             render_settings,
             mut size,
             focus_serial,
-            input:
-                StartupInput {
-                    events: input_events,
-                    ..
-                },
+            input,
             start_time,
         } = surface;
         let SpawnedSession {
@@ -1329,6 +1447,7 @@ impl AppHost {
             session,
             position: transfer_position,
         } = spawned;
+        let child_started = session.is_some();
         #[cfg(windows)]
         let _ = transfer_position;
         // Configuration can change while the worker is opening the PTY.
@@ -1463,7 +1582,7 @@ impl AppHost {
         };
         host.update_monitor_size(true);
         if let Some(start_terminal) = start_terminal {
-            start_terminal().map_err(|error| LaunchReply::PossiblyStarted(error.to_string()))?;
+            start_terminal().map_err(|error| LaunchFailure::PossiblyStarted(error.to_string()))?;
         }
         if crate::window_host::present_startup_frame(&mut host, &window) {
             window.request_redraw();
@@ -1509,15 +1628,26 @@ impl AppHost {
                 .unwrap_or(Err("render thread panicked"));
                 proxy.send_lifecycle_event(WindowLifecycleEvent::RenderStopped(result));
             })
-            .map_err(|error| LaunchReply::PossiblyStarted(error.to_string()))?;
+            .map_err(|error| launch_failure(error.to_string(), child_started))?;
         self.running_renderers.insert(address);
         self.windows.insert(id, host);
-        if self.reconcile_startup_focus(id, focus_serial, focused, &input_events) {
+        if self.reconcile_startup_focus(id, focus_serial, focused, &input) {
             let event = self.capture_window_event(id, WindowEvent::Focused(true));
             self.dispatch_window_event(event_loop, id, event);
         }
-        for event in input_events {
+        for event in input.events {
             self.dispatch_window_event(event_loop, id, event);
+        }
+        if input.canceled_input {
+            let host = self.windows.get_mut(&id).unwrap();
+            if let Some(active) = input.canceled_preedit_active {
+                host.keyboard.ime_owner = Some(ImeOwner::Canceled);
+                host.keyboard.ime_preedit_active = active;
+            }
+            let _ = host.handle_message(WindowMessage::ShowToast(
+                "Startup input was canceled because the buffer filled. Please type it again."
+                    .into(),
+            ));
         }
         Ok(address)
     }
@@ -1527,20 +1657,16 @@ impl AppHost {
         id: WindowId,
         focus_serial: u64,
         focused: bool,
-        input_events: &[CapturedWindowEvent],
+        input: &StartupInput,
     ) -> bool {
         let synthesize_focus = focused
-            && !input_events
+            && !input
+                .events
                 .iter()
                 .any(|event| matches!(event.event, WindowEvent::Focused(_)));
         // Replay focus for the new host's input state, but keep app-wide focus
         // ordered by when the native events arrived.
-        if focus_serial == self.focus_serial
-            && (synthesize_focus
-                || input_events
-                    .iter()
-                    .any(|event| matches!(event.event, WindowEvent::Focused(true))))
-        {
+        if focus_serial == self.focus_serial && (synthesize_focus || input.received_focus) {
             self.last_focused = Some(id);
         }
         synthesize_focus
@@ -1573,7 +1699,7 @@ impl AppHost {
                     prepared,
                     grid,
                 })
-                .map_err(|_| LaunchReply::PossiblyStarted("Shell setup worker stopped".into()))
+                .map_err(|_| LaunchFailure::PossiblyStarted("Shell setup worker stopped".into()))
         } else {
             let Some(lifetime) = self.begin_session_setup(requester.as_ref()) else {
                 return;
@@ -1584,7 +1710,7 @@ impl AppHost {
                     .map(Box::new)
                     .map_err(pty_launch_error)
             })
-            .map_err(|error| LaunchReply::Failed(error.to_string()))
+            .map_err(|error| LaunchFailure::NotStarted(error.to_string()))
         };
         match spawned {
             Ok(()) => {
@@ -1597,7 +1723,7 @@ impl AppHost {
                     },
                 );
             }
-            Err(reply) => self.finish_window_launch(requester.as_ref(), reply),
+            Err(failure) => self.finish_window_launch(requester.as_ref(), failure),
         }
     }
 
@@ -1613,7 +1739,9 @@ impl AppHost {
         let Some(lifetime) = WindowWorkerLifetime::reserve_session(workers) else {
             self.finish_window_launch(
                 requester,
-                LaunchReply::Failed("Too many window session setups are still running".into()),
+                LaunchFailure::NotStarted(
+                    "Too many window session setups are still running".into(),
+                ),
             );
             return None;
         };
@@ -1655,7 +1783,7 @@ impl AppHost {
                 Err(error) => {
                     self.finish_window_launch(
                         requester.as_ref(),
-                        LaunchReply::Failed(error.to_string()),
+                        LaunchFailure::NotStarted(error.to_string()),
                     );
                     return;
                 }
@@ -1684,19 +1812,42 @@ impl AppHost {
                     },
                 );
             }
-            Err(reply) => self.finish_window_launch(requester.as_ref(), reply),
+            Err(failure) => self.finish_window_launch(requester.as_ref(), failure),
         }
     }
 
     fn finish_window_launch(
         &mut self,
         requester: Option<&WindowRequester>,
-        reply: LaunchReply,
+        failure: LaunchFailure,
     ) {
-        if let Some(requester) = requester {
-            self.reply_to_window_request(requester, reply);
-        } else if report_initial_launch_failure(io::stderr(), reply) {
-            self.exit_status = ExitCode::FAILURE;
+        match requester {
+            Some(WindowRequester::Broker(id)) => {
+                if let Some(server) = &self.server {
+                    server.complete(
+                        *id,
+                        match failure {
+                            LaunchFailure::NotStarted(error) => LaunchReply::Failed(error),
+                            LaunchFailure::PossiblyStarted(error) => {
+                                LaunchReply::PossiblyStarted(error)
+                            }
+                        },
+                    );
+                }
+            }
+            Some(WindowRequester::Local(proxy)) => {
+                let message = match failure {
+                    LaunchFailure::NotStarted(error) => format!("Could not open window: {error}"),
+                    LaunchFailure::PossiblyStarted(error) => {
+                        format!("The shell may have started, but the window failed: {error}")
+                    }
+                };
+                self.report_local_window_failure(proxy.address, message, io::stderr());
+            }
+            None => {
+                report_initial_launch_failure(io::stderr(), failure);
+                self.exit_status = ExitCode::FAILURE;
+            }
         }
     }
 
@@ -1705,20 +1856,20 @@ impl AppHost {
         requester: Option<&WindowRequester>,
         phase: &WindowLaunchPhase,
     ) {
-        let reply = match phase {
+        let failure = match phase {
             WindowLaunchPhase::Configuring(config) if config.shell.is_some() => {
-                LaunchReply::PossiblyStarted("Window closed during shell startup".into())
+                LaunchFailure::PossiblyStarted("Window closed during shell startup".into())
             }
             WindowLaunchPhase::Configuring(_) => {
-                LaunchReply::Failed("Window closed before the command started".into())
+                LaunchFailure::NotStarted("Window closed before the command started".into())
             }
             WindowLaunchPhase::StartingSession(setup) => {
                 setup.cancel();
-                LaunchReply::PossiblyStarted("Window closed during session setup".into())
+                LaunchFailure::PossiblyStarted("Window closed during session setup".into())
             }
         };
         if requester.is_some() || self.initial_command_requested {
-            self.finish_window_launch(requester, reply);
+            self.finish_window_launch(requester, failure);
         }
     }
 
@@ -1727,10 +1878,11 @@ impl AppHost {
         address: WindowAddress,
     ) {
         self.finish_presented_moves(address);
-        if let Some(PendingPresentation::Requested(requester)) =
+        if let Some(PendingPresentation::Requested(WindowRequester::Broker(id))) =
             self.pending_presentations.remove(&address)
+            && let Some(server) = &self.server
         {
-            self.reply_to_window_request(&requester, LaunchReply::Opened);
+            server.complete(id, LaunchReply::Opened);
         }
     }
 
@@ -1749,7 +1901,7 @@ impl AppHost {
             .unwrap_or("Window closed before its first frame");
         self.finish_window_launch(
             requester.as_ref(),
-            LaunchReply::PossiblyStarted(message.into()),
+            LaunchFailure::PossiblyStarted(message.into()),
         );
         true
     }
@@ -1841,7 +1993,7 @@ impl AppHost {
             }
             None => self.finish_window_launch(
                 requester,
-                LaunchReply::PossiblyStarted("Timed out during session setup".into()),
+                LaunchFailure::PossiblyStarted("Timed out during session setup".into()),
             ),
         }
     }
@@ -1877,9 +2029,9 @@ impl AppHost {
             &self.local_preparation_workers,
             MAX_LOCAL_PREPARATION_WORKERS,
         ) else {
-            self.reply_to_window_request(
-                &WindowRequester::Local(requester),
-                LaunchReply::Failed(PREPARATION_WORKERS_BUSY.into()),
+            self.finish_window_launch(
+                Some(&WindowRequester::Local(requester)),
+                LaunchFailure::NotStarted(PREPARATION_WORKERS_BUSY.into()),
             );
             return;
         };
@@ -1901,9 +2053,9 @@ impl AppHost {
             Ok(()) => {
                 self.preparing_local_windows.insert(id, pending);
             }
-            Err(error) => self.reply_to_window_request(
-                &WindowRequester::Local(requester),
-                LaunchReply::Failed(error.to_string()),
+            Err(error) => self.finish_window_launch(
+                Some(&WindowRequester::Local(requester)),
+                LaunchFailure::NotStarted(error.to_string()),
             ),
         }
     }
@@ -1918,9 +2070,9 @@ impl AppHost {
         if now < pending.task.deadline {
             Some(requester)
         } else {
-            self.reply_to_window_request(
-                &requester,
-                LaunchReply::Failed("Timed out preparing the window".into()),
+            self.finish_window_launch(
+                Some(&requester),
+                LaunchFailure::NotStarted("Timed out preparing the window".into()),
             );
             None
         }
@@ -1937,30 +2089,6 @@ impl AppHost {
             .collect();
         for id in expired {
             self.finish_local_preparation(id, now);
-        }
-    }
-
-    fn reply_to_window_request(
-        &mut self,
-        requester: &WindowRequester,
-        reply: LaunchReply,
-    ) {
-        match requester {
-            WindowRequester::Broker(id) => {
-                if let Some(server) = &self.server {
-                    server.complete(*id, reply);
-                }
-            }
-            WindowRequester::Local(proxy) => {
-                let message = match reply {
-                    LaunchReply::Failed(error) => format!("Could not open window: {error}"),
-                    LaunchReply::PossiblyStarted(error) => {
-                        format!("The shell may have started, but the window failed: {error}")
-                    }
-                    LaunchReply::Opened | LaunchReply::Retry => return,
-                };
-                self.report_local_window_failure(proxy.address, message, io::stderr());
-            }
         }
     }
 
@@ -1988,25 +2116,20 @@ mod tests {
 
     #[test]
     fn initial_launch_failures_write_one_diagnostic_without_tracing() {
-        for (reply, expected) in [
+        for (failure, expected) in [
             (
-                LaunchReply::Failed("Window creation failed".into()),
+                LaunchFailure::NotStarted("Window creation failed".into()),
                 "term41: failed to open initial window: Window creation failed\n",
             ),
             (
-                LaunchReply::PossiblyStarted("Timed out during session setup".into()),
+                LaunchFailure::PossiblyStarted("Timed out during session setup".into()),
                 "term41: failed to open initial window: The requested process may have run. Check \
                  its effects before retrying: Timed out during session setup\n",
             ),
         ] {
             let mut diagnostic = Vec::new();
-            assert!(report_initial_launch_failure(&mut diagnostic, reply));
+            report_initial_launch_failure(&mut diagnostic, failure);
             assert_eq!(diagnostic, expected.as_bytes());
-        }
-        for reply in [LaunchReply::Opened, LaunchReply::Retry] {
-            let mut diagnostic = Vec::new();
-            assert!(!report_initial_launch_failure(&mut diagnostic, reply));
-            assert!(diagnostic.is_empty());
         }
     }
 
@@ -2166,10 +2289,13 @@ mod tests {
         let active = WindowId::from(2);
         app.focus_serial = 2;
         app.last_focused = Some(active);
-        let buffered = [
-            CapturedWindowEvent::capture(WindowEvent::Focused(true), |_| None),
-            CapturedWindowEvent::capture(WindowEvent::Focused(false), |_| None),
-        ];
+        let mut buffered = StartupInput::default();
+        for focused in [true, false] {
+            buffered.record(
+                CapturedWindowEvent::capture(WindowEvent::Focused(focused), |_| None),
+                true,
+            );
+        }
 
         assert!(!app.reconcile_startup_focus(pending, 1, false, &buffered));
         assert_eq!(app.last_focused, Some(active));
@@ -2272,6 +2398,54 @@ mod tests {
                 (9.0, false, ctrl),
             ]
         );
+    }
+
+    #[test]
+    fn startup_event_overflow_cancels_typing_and_keeps_the_latest_window_state() {
+        let mut input = StartupInput::default();
+        let record = |input: &mut StartupInput, event| {
+            input.record(CapturedWindowEvent::capture(event, |_| None), true);
+        };
+        record(&mut input, WindowEvent::Focused(true));
+        record(
+            &mut input,
+            WindowEvent::Resized(PhysicalSize::new(640, 480)),
+        );
+        for _ in 0..MAX_STARTUP_EVENTS {
+            record(&mut input, WindowEvent::Ime(Ime::Commit("x".into())));
+        }
+        record(&mut input, WindowEvent::Focused(false));
+        let latest_size = PhysicalSize::new(960, 720);
+        record(&mut input, WindowEvent::Resized(latest_size));
+        record(&mut input, WindowEvent::Ime(Ime::Commit("tail".into())));
+
+        assert!(input.canceled_input);
+        assert!(input.received_focus);
+        assert!(matches!(&input.events[..], [focus, resize]
+            if matches!(focus.event, WindowEvent::Focused(false))
+                && matches!(resize.event, WindowEvent::Resized(size) if size == latest_size)));
+    }
+
+    #[test]
+    fn startup_text_limit_accounts_for_the_retained_allocation() {
+        let mut text = String::with_capacity(MAX_STARTUP_TEXT_BYTES + 1);
+        text.push('x');
+        let mut input = StartupInput::default();
+        input.record(
+            CapturedWindowEvent::capture(WindowEvent::Ime(Ime::Preedit(text, None)), |_| None),
+            true,
+        );
+        assert!(input.canceled_input);
+        assert!(input.events.is_empty());
+        assert_eq!(input.canceled_preedit_active, Some(true));
+        input.record(
+            CapturedWindowEvent::capture(
+                WindowEvent::Ime(Ime::Preedit(String::new(), None)),
+                |_| None,
+            ),
+            true,
+        );
+        assert_eq!(input.canceled_preedit_active, Some(false));
     }
 
     #[test]
@@ -2785,7 +2959,7 @@ mod tests {
             WindowWorkerLifetime::reserve_session(&Arc::default()).unwrap(),
             move || {
                 spawned.send(()).unwrap();
-                Err(LaunchReply::Failed("test worker".into()))
+                Err(LaunchFailure::NotStarted("test worker".into()))
             },
         )
         .unwrap();
@@ -2827,7 +3001,7 @@ mod tests {
             move || {
                 started.send(()).unwrap();
                 blocked.recv_timeout(timeout).unwrap();
-                Err(LaunchReply::Failed("late session result".into()))
+                Err(LaunchFailure::NotStarted("late session result".into()))
             },
         )
         .unwrap();
@@ -2889,7 +3063,7 @@ mod tests {
             move || {
                 started.send(()).unwrap();
                 blocked.recv_timeout(timeout).unwrap();
-                Err(LaunchReply::Failed("injected PTY failure".into()))
+                Err(LaunchFailure::NotStarted("injected PTY failure".into()))
             },
         )
         .unwrap();
@@ -2900,7 +3074,7 @@ mod tests {
         release.send(()).unwrap();
         assert!(matches!(
             replies.recv_timeout(timeout).unwrap(),
-            AppEvent::SessionPrepared(result_address, Err(LaunchReply::Failed(_))) if result_address == address
+            AppEvent::SessionPrepared(result_address, Err(LaunchFailure::NotStarted(_))) if result_address == address
         ));
     }
 
@@ -2908,10 +3082,10 @@ mod tests {
     fn software_surface_failure_reports_whether_the_child_started() {
         let fail = || Err("injected presenter failure".to_owned());
         assert!(
-            matches!(check_launch_surface(fail(), false, false), Err(LaunchReply::Failed(message)) if message.contains("presenter"))
+            matches!(check_launch_surface(fail(), false, false), Err(LaunchFailure::NotStarted(message)) if message.contains("presenter"))
         );
         assert!(
-            matches!(check_launch_surface(fail(), false, true), Err(LaunchReply::PossiblyStarted(message)) if message.contains("presenter"))
+            matches!(check_launch_surface(fail(), false, true), Err(LaunchFailure::PossiblyStarted(message)) if message.contains("presenter"))
         );
         assert!(check_launch_surface(fail(), true, false).is_ok());
     }

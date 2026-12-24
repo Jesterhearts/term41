@@ -29,14 +29,12 @@ use winit::window::WindowId;
 use crate::history_runtime;
 use crate::history_runtime::HistoryWriter;
 use crate::instance::LaunchId;
-use crate::instance::LaunchReply;
 use crate::instance::Master;
 use crate::instance::Server;
 use crate::instance::ShellLaunch;
 use crate::renderer::RenderEvent;
 use crate::session;
 use crate::window_host::DetachedTab;
-use crate::window_host::TabAttachment;
 use crate::window_host::TabDestination;
 use crate::window_host::TabId;
 use crate::window_host::TabMessage;
@@ -56,6 +54,7 @@ mod wayland_registry;
 #[cfg(target_os = "linux")]
 mod wayland_tab_drag;
 
+use launch::LaunchFailure;
 use launch::LocalWindowPreparation;
 use launch::PendingPresentation;
 use launch::PendingWindow;
@@ -64,6 +63,7 @@ use launch::PreparedWindow;
 use launch::SpawnedSession;
 use launch::WindowPreparation;
 use tab_move::MoveDestination;
+use tab_move::PendingMove;
 
 struct CapturedWindowEvent {
     event: WindowEvent,
@@ -105,9 +105,9 @@ pub(crate) enum AppEvent {
     LaunchPrepared(
         WindowPreparation,
         Instant,
-        Result<Box<PreparedWindow>, LaunchReply>,
+        Result<Box<PreparedWindow>, LaunchFailure>,
     ),
-    SessionPrepared(WindowAddress, Result<Box<SpawnedSession>, LaunchReply>),
+    SessionPrepared(WindowAddress, Result<Box<SpawnedSession>, LaunchFailure>),
     Window(WindowAddress, WindowMessage),
     WindowLifecycle(WindowAddress, WindowLifecycleEvent),
     Tab(TabId, TabMessage),
@@ -298,18 +298,6 @@ impl WindowEventSender {
             }
         }
     }
-}
-
-struct PendingMove {
-    source: WindowAddress,
-    destination: MoveDestination,
-    restore: Option<crate::window_host::TabRestore>,
-    source_focus: Option<u64>,
-    target_focus: Option<u64>,
-    preparation: Option<tab_move::MovePreparation>,
-    // The destination renderer returns the tab here if it stops before commit.
-    attachment: Option<(WindowAddress, Arc<TabAttachment>)>,
-    presentation: tab_move::MovePresentation,
 }
 
 pub(crate) struct InitialLaunch {
