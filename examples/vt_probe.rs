@@ -267,12 +267,17 @@ mod tests {
 
     #[test]
     fn osc_observations_follow_requested_fields() {
+        // Prompt start resets the pointer, so request the shape afterward.
         let mut case = json!({
             "group": "osc",
             "name": "renamed",
             "cols": 12,
             "rows": 6,
-            "steps": ["\x1b]2;alpha\x1b\\\x1b]22;crosshair\x1b\\\x1b]133;A\x1b\\$ "],
+            "steps": [
+                "\x1b]2;alpha\x1b\\",
+                "\x1b]133;A\x1b\\$ ",
+                "\x1b]22;crosshair\x1b\\",
+            ],
             "observations": ["title", "pointer", "atPrompt"],
         });
         let result = probe(&case);
