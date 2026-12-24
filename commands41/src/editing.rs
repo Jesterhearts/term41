@@ -307,25 +307,18 @@ pub(crate) fn previous_grapheme_boundary(
     text: &str,
     cursor: usize,
 ) -> Option<usize> {
-    if cursor == 0 {
-        return None;
-    }
-    text.grapheme_indices(true)
-        .map(|(idx, _)| idx)
-        .take_while(|idx| *idx < cursor)
-        .last()
+    GraphemeCursor::new(cursor, text.len(), true)
+        .prev_boundary(text, 0)
+        .expect("the editor cursor is a character boundary in the full buffer")
 }
 
 pub(crate) fn next_grapheme_boundary(
     text: &str,
     cursor: usize,
 ) -> Option<usize> {
-    if cursor >= text.len() {
-        return None;
-    }
-    text.grapheme_indices(true)
-        .map(|(idx, g)| idx + g.len())
-        .find(|idx| *idx > cursor)
+    GraphemeCursor::new(cursor, text.len(), true)
+        .next_boundary(text, 0)
+        .expect("the editor cursor is a character boundary in the full buffer")
 }
 
 fn previous_word_start(
@@ -589,6 +582,51 @@ fn submit(
 mod tests {
     use super::*;
     use crate::HistoryEntry;
+
+    #[test]
+    fn horizontal_movement_keeps_combining_text_and_emoji_together() {
+        let settings = EditorSettings::default();
+        let mut editor = CommandEditor::new();
+        let graphemes = [
+            "x",
+            "e\u{301}",
+            "\u{1f469}\u{200d}\u{1f4bb}",
+            "\u{1f1e8}\u{1f1e6}",
+            "\u{1f1fa}\u{1f1f8}",
+            "y",
+        ];
+        apply_input(
+            &mut editor,
+            EditorInput::Paste(graphemes.concat()),
+            &settings,
+        );
+
+        let mut cursor = editor.buffer.len();
+        for grapheme in graphemes.iter().rev() {
+            cursor -= grapheme.len();
+            assert_eq!(
+                apply_input(&mut editor, EditorInput::MoveLeft, &settings),
+                EditOutcome::Updated,
+            );
+            assert_eq!(editor.cursor, cursor);
+        }
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::MoveLeft, &settings),
+            EditOutcome::Ignored,
+        );
+        for grapheme in graphemes {
+            cursor += grapheme.len();
+            assert_eq!(
+                apply_input(&mut editor, EditorInput::MoveRight, &settings),
+                EditOutcome::Updated,
+            );
+            assert_eq!(editor.cursor, cursor);
+        }
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::MoveRight, &settings),
+            EditOutcome::Ignored,
+        );
+    }
 
     #[test]
     fn submit_preserves_the_shell_buffer() {
