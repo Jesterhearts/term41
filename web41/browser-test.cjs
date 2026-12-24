@@ -228,6 +228,33 @@ async function test(type) {
     await wait("DA1");
     await page.keyboard.press("Control+c");
     await wait("prompt");
+    const controlKeyHandled = (key, code) =>
+      page.locator("textarea").evaluate(
+        (input, { key, code }) =>
+          !input.dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key,
+              code,
+              ctrlKey: true,
+              cancelable: true,
+            }),
+          ),
+        { key, code },
+      );
+    assert.equal(await controlKeyHandled("v", "KeyC"), false);
+    await page.keyboard.insertText("junk");
+    assert.equal(await controlKeyHandled("u", "KeyC"), true);
+    await enter("query");
+    await wait("DA1");
+    const exitLabel = { x: 5, y: 9 };
+    await canvas.dblclick({ position: exitLabel });
+    assert.equal(await copy(), "Escape");
+    assert.equal(await controlKeyHandled("c", "KeyU"), false);
+    assert.equal(await controlKeyHandled("\u0441", "KeyC"), false);
+    assert.equal(await copy(), "Escape");
+    await canvas.click({ position: exitLabel });
+    assert.equal(await controlKeyHandled("c", "KeyU"), true);
+    await wait("prompt");
     // A collapsed panel cannot present until layout gives it space again.
     await page
       .locator("main")

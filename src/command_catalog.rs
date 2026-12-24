@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -176,18 +177,23 @@ impl CommandCatalog {
         };
         #[cfg(not(windows))]
         let discovery = CommandDiscovery::default();
-        let mut commands = commands_in_dirs(dirs, &discovery, &mut budget);
+        let CommandScan {
+            mut commands,
+            complete,
+        } = commands_in_dirs(dirs, &discovery, &mut budget);
         let mut paths = BTreeMap::new();
-        for (comparison_key, (name, path)) in
-            commands_in_dirs(configured_dirs, &discovery, &mut budget)
-        {
-            if !commands.contains_key(&comparison_key)
-                && let Some(path) = path
-                    .to_str()
-                    .filter(|path| !path.chars().any(char::is_control))
+        if complete {
+            for (comparison_key, (name, path)) in
+                commands_in_dirs(configured_dirs, &discovery, &mut budget).commands
             {
-                paths.insert(name.clone(), path.to_owned());
-                commands.insert(comparison_key, (name, path.into()));
+                if !commands.contains_key(&comparison_key)
+                    && let Some(path) = path
+                        .to_str()
+                        .filter(|path| !path.chars().any(char::is_control))
+                {
+                    paths.insert(name.clone(), path.to_owned());
+                    commands.insert(comparison_key, (name, path.into()));
+                }
             }
         }
         Self {
@@ -247,6 +253,7 @@ where
     #[cfg(not(windows))]
     let discovery = CommandDiscovery::default();
     commands_in_dirs(dirs, &discovery, &mut ScanBudget::new())
+        .commands
         .into_values()
         .map(|(name, _)| name)
         .collect()
@@ -260,32 +267,40 @@ struct CommandDiscovery {
     extensionless: bool,
 }
 
+struct CommandScan {
+    commands: BTreeMap<String, (String, PathBuf)>,
+    complete: bool,
+}
+
 fn commands_in_dirs<I, P>(
     dirs: I,
     discovery: &CommandDiscovery,
     budget: &mut ScanBudget,
-) -> BTreeMap<String, (String, PathBuf)>
+) -> CommandScan
 where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
     let mut commands = BTreeMap::new();
+    let mut complete = true;
     let mut seen = HashSet::new();
     for dir in dirs {
         if budget.exhausted() {
+            complete = false;
             break;
         }
         budget.entries -= 1;
         let dir = dir.as_ref();
         budget.bytes = budget.bytes.saturating_sub(dir.as_os_str().len());
         if budget.bytes == 0 {
+            complete = false;
             break;
         }
         if seen.insert(dir.to_owned()) {
-            collect_commands(dir, discovery, &mut commands, budget);
+            complete &= collect_commands(dir, discovery, &mut commands, budget);
         }
     }
-    commands
+    CommandScan { commands, complete }
 }
 
 fn collect_commands(
@@ -293,15 +308,18 @@ fn collect_commands(
     discovery: &CommandDiscovery,
     commands: &mut BTreeMap<String, (String, PathBuf)>,
     budget: &mut ScanBudget,
-) {
-    let Ok(mut entries) = fs::read_dir(dir) else {
-        return;
+) -> bool {
+    let mut entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
+        }
     };
     let mut local = BTreeMap::new();
     while !budget.exhausted() {
         let Some(entry) = entries.next() else { break };
         budget.entries -= 1;
-        let Ok(entry) = entry else { continue };
+        let Ok(entry) = entry else { return false };
         if !is_executable_file(&entry) {
             continue;
         }
@@ -327,11 +345,12 @@ fn collect_commands(
     // Only publish complete directories. In particular, a later file in
     // this directory may have higher PATHEXT priority on Windows.
     if budget.exhausted() {
-        return;
+        return false;
     }
     for (key, (_, path, command)) in local {
         commands.entry(key).or_insert((command, path));
     }
+    true
 }
 
 fn command_comparison_key(command: &str) -> String {
@@ -393,6 +412,60 @@ fn command_name<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_path_entries_suppress_configured_executables() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let unreadable = root.path().join("unreadable");
+        let readable = root.path().join("readable");
+        let configured = root.path().join("configured");
+        for dir in [&unreadable, &readable, &configured] {
+            fs::create_dir(dir).unwrap();
+        }
+        write_executable(unreadable.join("tool"));
+        write_executable(readable.join("known"));
+        write_executable(configured.join("tool"));
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o111)).unwrap();
+        // A privileged test runner can still list the directory. A symlink
+        // loop exercises an unexpected read failure without requiring
+        // privileges.
+        let failing_dir = if fs::read_dir(&unreadable).is_ok() {
+            let cycle = root.path().join("cycle");
+            symlink(&cycle, &cycle).unwrap();
+            cycle
+        } else {
+            unreadable.clone()
+        };
+        let catalog = CommandCatalog::load(CatalogKey {
+            binary_dirs: vec![configured],
+            path: Some(std::env::join_paths([failing_dir, readable]).unwrap()),
+            ..Default::default()
+        });
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(&*catalog.names(), ["known"]);
+        assert!(catalog.paths().is_empty());
+    }
+
+    #[test]
+    fn missing_path_entries_allow_configured_executables() {
+        let root = tempfile::tempdir().unwrap();
+        let configured = root.path().join("configured");
+        fs::create_dir(&configured).unwrap();
+        write_executable(configured.join("tool"));
+        let catalog = CommandCatalog::load(CatalogKey {
+            binary_dirs: vec![configured],
+            path: Some(std::env::join_paths([root.path().join("missing")]).unwrap()),
+            #[cfg(windows)]
+            extensions: Some(".EXE".into()),
+            ..Default::default()
+        });
+        assert_eq!(&*catalog.names(), ["tool"]);
+        assert!(catalog.paths().contains_key("tool"));
+    }
 
     #[test]
     fn exhausted_scans_keep_complete_directories_and_stop_before_configured_tools() {
@@ -651,7 +724,8 @@ mod tests {
                         extensionless: false,
                     },
                     &mut ScanBudget::new()
-                )["TOOL"]
+                )
+                .commands["TOOL"]
                     .1,
                 expected
             );

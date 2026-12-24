@@ -121,14 +121,16 @@ function mount({ BrowserTerminal }) {
       )
         return;
       // Only intercept the local cancel and erase-line shortcuts.
-      if (e.ctrlKey && (e.shiftKey || !["KeyC", "KeyU"].includes(e.code)))
-        return;
-      if (
-        e.ctrlKey &&
-        e.code === "KeyC" &&
-        (app.has_selection() || window.getSelection()?.toString())
-      )
-        return;
+      if (e.ctrlKey) {
+        if (e.shiftKey) return;
+        const byte = app.control_byte(e);
+        if (byte !== 0x03 && byte !== 0x15) return;
+        if (
+          byte === 0x03 &&
+          (app.has_selection() || window.getSelection()?.toString())
+        )
+          return;
+      }
       if (e.key === "Escape" && type === "keydown") cancel();
       if (app.key(e)) {
         e.preventDefault();

@@ -1,6 +1,7 @@
 use input_encoding41::KittyInput;
 use input_encoding41::KittyKeyEventType;
 use input_encoding41::encode_key_event;
+use input_encoding41::legacy_control_byte;
 use terminal41::HostInput;
 use terminal41::HostMouse;
 use terminal41::KittyKeys;
@@ -148,6 +149,17 @@ impl BrowserTerminal {
         true
     }
 
+    pub fn control_byte(
+        &self,
+        event: &KeyboardEvent,
+    ) -> Option<u8> {
+        let key = character_key(&event.key())?;
+        legacy_control_byte(
+            &key,
+            PhysicalKey::from_key_code_attribute_value(&event.code()),
+        )
+    }
+
     pub fn pointer(
         &mut self,
         action: &str,
@@ -251,24 +263,20 @@ fn encode(
         "End" => NamedKey::End,
         "PageUp" => NamedKey::PageUp,
         "PageDown" => NamedKey::PageDown,
-        _ => return character(e, term, &key),
+        _ => {
+            let character = character_key(&key)?;
+            return encode_event(
+                e,
+                term,
+                character,
+                Key::Character(key.to_lowercase().into()),
+            );
+        }
     };
     encode_event(e, term, Key::Named(named), Key::Named(named))
 }
-fn character(
-    e: &KeyboardEvent,
-    term: &terminal41::Terminal,
-    text: &str,
-) -> Option<Vec<u8>> {
-    if text.chars().count() != 1 {
-        return None;
-    }
-    encode_event(
-        e,
-        term,
-        Key::Character(text.into()),
-        Key::Character(text.to_lowercase().into()),
-    )
+fn character_key(text: &str) -> Option<Key> {
+    (text.chars().count() == 1).then(|| Key::Character(text.into()))
 }
 fn encode_event(
     e: &KeyboardEvent,
