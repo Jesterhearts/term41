@@ -80,22 +80,20 @@ pub(super) fn forward_key_press(
         location: event.location,
         native_option: native_key.is_some(),
     };
-    if !modes.vt52 {
-        let kitty_input = if let Some(native_key) = &native_key {
-            event.with_native_option(native_key)
-        } else {
-            event
+    let kitty_input = if let Some(native_key) = &native_key {
+        event.with_native_option(native_key)
+    } else {
+        event
+    };
+    if let Some((bytes, release)) = kitty_encode_press(kitty_input, &modes) {
+        let press = TerminalPress {
+            encoding,
+            release,
+            interrupt,
+            ctrl_c_started: None,
         };
-        if let Some((bytes, release)) = kitty_encode_press(kitty_input, modes.kitty, modes.c1) {
-            let press = TerminalPress {
-                encoding,
-                release,
-                interrupt,
-                ctrl_c_started: None,
-            };
-            deliver_press(host, tab_id, physical, bytes, Some(press));
-            return;
-        }
+        deliver_press(host, tab_id, physical, bytes, Some(press));
+        return;
     }
 
     let legacy_input = desktop_legacy_input(event, native_key.as_ref(), &host.keyboard);

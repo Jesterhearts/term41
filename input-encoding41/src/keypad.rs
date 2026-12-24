@@ -9,12 +9,52 @@ use winit::keyboard::PhysicalKey;
 use crate::encode_ss3_bytes;
 use crate::legacy::legacy_modifier_param;
 
-pub(super) fn kitty_numpad_code(
+pub(super) fn kitty_numpad_key(
     key: &Key,
     location: KeyLocation,
     physical: PhysicalKey,
-) -> Option<u32> {
-    Some(keypad_key(key, location, physical)?.kitty_code)
+) -> Option<KittyKeypadKey> {
+    let keypad = keypad_key(key, location, physical)?;
+    Some(KittyKeypadKey {
+        code: keypad.kitty_code,
+        is_digit: keypad.numeric.is_ascii_digit(),
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct KittyKeypadKey {
+    pub(super) code: u32,
+    pub(super) is_digit: bool,
+}
+
+pub(super) enum KittyKeypadForm {
+    Begin,
+    CsiU(u32),
+}
+
+pub(super) fn kitty_named_numpad_form(
+    named: NamedKey,
+    location: KeyLocation,
+    physical_code: Option<KittyKeypadKey>,
+) -> Option<KittyKeypadForm> {
+    if location != KeyLocation::Numpad && physical_code.is_none() {
+        return None;
+    }
+    let code = match named {
+        NamedKey::ArrowLeft => 57417,
+        NamedKey::ArrowRight => 57418,
+        NamedKey::ArrowUp => 57419,
+        NamedKey::ArrowDown => 57420,
+        NamedKey::PageUp => 57421,
+        NamedKey::PageDown => 57422,
+        NamedKey::Home => 57423,
+        NamedKey::End => 57424,
+        NamedKey::Insert => 57425,
+        NamedKey::Delete => 57426,
+        NamedKey::Clear => return Some(KittyKeypadForm::Begin),
+        _ => physical_code?.code,
+    };
+    Some(KittyKeypadForm::CsiU(code))
 }
 
 struct KeypadKey {
@@ -66,7 +106,7 @@ fn keypad_key(
 }
 
 /// Encode a keypad key, or return `None` to continue normal key handling.
-pub fn legacy_encode_keypad(
+pub(crate) fn legacy_encode_keypad(
     key: &Key,
     location: KeyLocation,
     physical: PhysicalKey,

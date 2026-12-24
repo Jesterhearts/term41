@@ -5,12 +5,11 @@ mod kitty;
 mod legacy;
 mod shortcuts;
 
-pub use keypad::legacy_encode_keypad;
 pub use kitty::KittyInput;
 pub use kitty::KittyKeyEventType;
 pub use kitty::KittyKeyIdentity;
 pub use kitty::kitty_encode_ime_commit;
-pub use kitty::kitty_encode_input;
+use kitty::kitty_encode_input;
 pub use kitty::kitty_encode_press;
 pub use kitty::kitty_encode_release;
 pub use kitty::kitty_encode_repeat;
@@ -18,11 +17,12 @@ pub use legacy::function_key_tilde_code;
 pub use legacy::legacy_control_byte;
 pub use legacy::legacy_encode_key;
 pub use legacy::legacy_encode_named;
-pub use legacy::modify_other_key;
 pub use shortcuts::ctrl_byte;
 pub use shortcuts::latin_shortcut_letter;
 use vte_mode41::C1Mode;
 use vte_mode41::KeyboardModes;
+use winit::keyboard::ModifiersState;
+use winit::keyboard::NamedKey;
 
 /// Encode an isolated event using the active keyboard protocol.
 /// Use [`encode_tracked_key_event`] for a stream of key presses and releases.
@@ -49,11 +49,7 @@ pub fn encode_tracked_key_event(
     let encoded = match input.event_type {
         KittyKeyEventType::Press => {
             *press = None;
-            if modes.vt52 {
-                None
-            } else {
-                kitty_encode_press(input, modes.kitty, modes.c1)
-            }
+            kitty_encode_press(input, modes)
         }
         KittyKeyEventType::Repeat => kitty_encode_repeat(input, *press, modes),
         KittyKeyEventType::Release => {
@@ -71,7 +67,7 @@ fn encode_csi_bytes(
     args: std::fmt::Arguments<'_>,
     c1_mode: C1Mode,
 ) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(16);
     if c1_mode == C1Mode::EightBit {
         out.push(0x9B);
     } else {
@@ -86,7 +82,7 @@ fn encode_ss3_bytes(
     final_byte: char,
     c1_mode: C1Mode,
 ) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(3);
     if c1_mode == C1Mode::EightBit {
         out.push(0x8F);
     } else {
@@ -94,6 +90,52 @@ fn encode_ss3_bytes(
     }
     out.push(final_byte as u8);
     out
+}
+
+fn direct_named_code(key: NamedKey) -> Option<u32> {
+    Some(match key {
+        NamedKey::Enter => 13,
+        NamedKey::Tab => 9,
+        NamedKey::Backspace => 127,
+        NamedKey::Escape => 27,
+        NamedKey::Space => 32,
+        _ => return None,
+    })
+}
+
+fn xterm_modifier_bits(modifiers: ModifiersState) -> u8 {
+    u8::from(modifiers.shift_key())
+        | (u8::from(modifiers.alt_key()) << 1)
+        | (u8::from(modifiers.control_key()) << 2)
+}
+
+fn format_csi_function_key(
+    first_param: u32,
+    mod_bits: u8,
+    event_type: Option<KittyKeyEventType>,
+    action: char,
+    c1_mode: C1Mode,
+) -> Vec<u8> {
+    let mod_param = u16::from(mod_bits) + 1;
+    match event_type {
+        Some(event_type) => encode_csi_bytes(
+            format_args!("{first_param};{mod_param}:{}{action}", event_type as u8),
+            c1_mode,
+        ),
+        None => encode_csi_bytes(format_args!("{first_param};{mod_param}{action}"), c1_mode),
+    }
+}
+
+fn format_csi_tilde_key(
+    code: u32,
+    mod_bits: u8,
+    event_type: Option<KittyKeyEventType>,
+    c1_mode: C1Mode,
+) -> Vec<u8> {
+    if mod_bits == 0 && event_type.is_none() {
+        return encode_csi_bytes(format_args!("{code}~"), c1_mode);
+    }
+    format_csi_function_key(code, mod_bits, event_type, '~', c1_mode)
 }
 
 #[cfg(test)]

@@ -13,10 +13,14 @@ use winit::keyboard::PhysicalKey;
 use crate::KittyInput;
 use crate::KittyKeyEventType;
 use crate::ctrl_byte;
+use crate::direct_named_code;
 use crate::encode_csi_bytes;
 use crate::encode_ss3_bytes;
+use crate::format_csi_function_key;
+use crate::format_csi_tilde_key;
+use crate::keypad::legacy_encode_keypad;
 use crate::latin_shortcut_letter;
-use crate::legacy_encode_keypad;
+use crate::xterm_modifier_bits;
 
 /// Encode a legacy key press or repeat after the host has normalized its event.
 /// For a named Space, nonliteral text can carry a platform compose result.
@@ -177,7 +181,7 @@ pub fn legacy_control_byte(
 
 /// Encode xterm's non-function keys. Preserve composed text and ordinary
 /// shifted letters, which already carry their Shift in the text itself.
-pub fn modify_other_key(
+pub(crate) fn modify_other_key(
     key: &Key,
     mods: ModifiersState,
     level: ModifyOtherKeys,
@@ -192,11 +196,7 @@ pub fn modify_other_key(
         Key::Character(text) if parameter != 2 && text.chars().count() == 1 => {
             text.chars().next()? as u32
         }
-        Key::Named(NamedKey::Space) => 32,
-        Key::Named(NamedKey::Enter) => 13,
-        Key::Named(NamedKey::Tab) => 9,
-        Key::Named(NamedKey::Backspace) => 127,
-        Key::Named(NamedKey::Escape) => 27,
+        Key::Named(key) => direct_named_code(*key)?,
         _ => return None,
     };
     if level == ModifyOtherKeys::ExceptLegacy {
@@ -239,7 +239,7 @@ pub fn legacy_encode_named(
     };
     let (key, mods) =
         shifted_function_key.map_or((key, mods), |key| (key, mods | ModifiersState::SHIFT));
-    let mod_param = legacy_modifier_param(mods);
+    let mod_bits = xterm_modifier_bits(mods);
 
     if let Some(mut bytes) = legacy_direct_key(key, mods, c1_mode) {
         if mods.alt_key() {
@@ -266,8 +266,8 @@ pub fn legacy_encode_named(
     if let Some((ch, use_ss3)) = letter {
         return if vt52_mode {
             Some(vec![0x1b, ch as u8])
-        } else if mod_param > 0 {
-            Some(encode_csi_bytes(format_args!("1;{mod_param}{ch}"), c1_mode))
+        } else if mod_bits != 0 {
+            Some(format_csi_function_key(1, mod_bits, None, ch, c1_mode))
         } else if use_ss3 {
             Some(encode_ss3_bytes(ch, c1_mode))
         } else {
@@ -285,13 +285,7 @@ pub fn legacy_encode_named(
         NamedKey::F5 => Some(15),
         _ => function_key_tilde_code(key),
     };
-    tilde_code.map(|code| {
-        if mod_param > 0 {
-            encode_csi_bytes(format_args!("{code};{mod_param}~"), c1_mode)
-        } else {
-            encode_csi_bytes(format_args!("{code}~"), c1_mode)
-        }
-    })
+    tilde_code.map(|code| format_csi_tilde_key(u32::from(code), mod_bits, None, c1_mode))
 }
 
 /// Return the F6-F20 tilde codes, which also serve as DEC UDK selectors.
@@ -323,15 +317,10 @@ fn legacy_direct_key(
     c1_mode: C1Mode,
 ) -> Option<Vec<u8>> {
     match key {
-        NamedKey::Enter => Some(b"\r".to_vec()),
-        NamedKey::Backspace if mods.control_key() => Some(b"\x08".to_vec()),
-        NamedKey::Backspace => Some(b"\x7f".to_vec()),
+        NamedKey::Backspace if mods.control_key() => Some(vec![8]),
         NamedKey::Tab if mods.shift_key() => Some(encode_csi_bytes(format_args!("Z"), c1_mode)),
-        NamedKey::Tab => Some(b"\t".to_vec()),
-        NamedKey::Escape => Some(b"\x1b".to_vec()),
-        NamedKey::Space if mods.control_key() => Some(b"\0".to_vec()),
-        NamedKey::Space => Some(b" ".to_vec()),
-        _ => None,
+        NamedKey::Space if mods.control_key() => Some(vec![0]),
+        _ => Some(vec![direct_named_code(key)? as u8]),
     }
 }
 
@@ -339,16 +328,7 @@ fn legacy_direct_key(
 /// Returns 0 when no modifiers are held, meaning the plain (unmodified)
 /// sequence should be used.
 pub(super) fn legacy_modifier_param(mods: ModifiersState) -> u8 {
-    let mut bits: u8 = 0;
-    if mods.shift_key() {
-        bits |= 1;
-    }
-    if mods.alt_key() {
-        bits |= 2;
-    }
-    if mods.control_key() {
-        bits |= 4;
-    }
+    let bits = xterm_modifier_bits(mods);
     if bits == 0 { 0 } else { bits + 1 }
 }
 

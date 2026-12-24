@@ -1,6 +1,7 @@
 use input_encoding41::KittyInput;
 use input_encoding41::KittyKeyEventType;
 use input_encoding41::kitty_encode_press;
+use input_encoding41::kitty_encode_release;
 use input_encoding41::legacy_encode_named;
 use terminal41::HostInput;
 use terminal41::HostInputEffects;
@@ -328,30 +329,27 @@ fn alternate_scroll_bytes(
         (NamedKey::ArrowDown, KeyCode::ArrowDown)
     };
     let key = Key::Named(named);
-    let c1_mode = terminal.modes.c1_mode;
-    let vt52_mode = terminal.modes.vt52_mode;
-    let kitty_flags = terminal.kitty_keyboard.current();
+    let modes = terminal.keyboard_modes();
     let modifiers = ModifiersState::empty();
     let lock_keys = terminal41::KittyKeys::empty();
     let count = lines.unsigned_abs().min(MAX_WHEEL_REPORTS_PER_AXIS) as usize;
-    if !vt52_mode
-        && let Some((mut bytes, release)) = kitty_encode_press(
-            KittyInput {
-                key: &key,
-                key_without_modifiers: &key,
-                text: None,
-                location: KeyLocation::Standard,
-                physical: PhysicalKey::Code(code),
-                modifiers,
-                lock_keys,
-                event_type: KittyKeyEventType::Press,
-            },
-            kitty_flags,
-            c1_mode,
-        )
-    {
-        if let Some(release) = release {
-            bytes.extend(release.release(modifiers, lock_keys, kitty_flags, c1_mode));
+    if let Some((mut bytes, release)) = kitty_encode_press(
+        KittyInput {
+            key: &key,
+            key_without_modifiers: &key,
+            text: None,
+            location: KeyLocation::Standard,
+            physical: PhysicalKey::Code(code),
+            modifiers,
+            lock_keys,
+            event_type: KittyKeyEventType::Press,
+        },
+        &modes,
+    ) {
+        if let Some(bytes_to_release) = release
+            .and_then(|identity| kitty_encode_release(identity, modifiers, lock_keys, &modes))
+        {
+            bytes.extend(bytes_to_release);
         }
         return bytes.repeat(count);
     }
@@ -359,8 +357,8 @@ fn alternate_scroll_bytes(
         named,
         modifiers,
         view::app_cursor_keys(terminal.active()),
-        c1_mode,
-        vt52_mode,
+        modes.c1,
+        modes.vt52,
     )
     .map_or_else(Vec::new, |bytes| bytes.repeat(count))
 }
