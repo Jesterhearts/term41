@@ -41,7 +41,8 @@ def check_pixels(records):
             raise ValueError(
                 f"{name}: expected one mouse tracking mode, got {tracking}"
             )
-        required = PIXEL_EVENTS[tracking.pop()]
+        mode = tracking.pop()
+        required = PIXEL_EVENTS[mode]
         steps = [
             step
             for step in probe["steps"]
@@ -60,7 +61,13 @@ def check_pixels(records):
             if report is None:
                 raise ValueError(f"{label}: invalid SGR pixel report {bytes(event)!r}")
             buttons, coordinates, suffix = report.groups()
-            check(f"{label} motion bit", bool(int(buttons) & 32), kind == "MOTION")
+            # The probes always use the left button (code 0). X10 omits modifiers.
+            mods = step["mods"] if mode != 9 else 0
+            shift = 4 if mods & 1 else 0
+            control = 16 if mods & 2 else 0
+            alt = 8 if mods & 4 else 0
+            motion = 32 if kind == "MOTION" else 0
+            check(f"{label} button field", int(buttons), shift | control | alt | motion)
             check(f"{label} suffix", suffix, b"m" if kind == "RELEASE" else b"M")
             x, y = step["position"]
             # xterm's EmitMousePosition adds one for both SGR modes.

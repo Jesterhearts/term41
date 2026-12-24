@@ -129,6 +129,12 @@ class BenchmarkFloodTests(unittest.TestCase):
             bench_input.receive(events, "key", not_before_ns=10)
         self.assertEqual(events.read(), b"key 10\n")
 
+    def test_receive_rejects_unexpected_input_even_before_current_sample(self):
+        events = BytesIO(b"unexpected-input 5\nkey 10\n")
+        with self.assertRaisesRegex(RuntimeError, "Unexpected input"):
+            bench_input.receive(events, "key", not_before_ns=10)
+        self.assertEqual(events.read(), b"key 10\n")
+
     def test_receive_rejects_overlong_incomplete_record(self):
         events = mock.Mock()
         events.readline.return_value = b"x" * (bench_input.EVENT_MAX_BYTES + 1)
@@ -139,6 +145,33 @@ class BenchmarkFloodTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "posix", "requires POSIX terminal I/O")
 class PosixFloodTests(unittest.TestCase):
+    def test_flood_rejects_unrelated_keys_and_escape_sequences(self):
+        import tty
+
+        for unrelated in (b"x", b"\x1b"):
+            with (
+                self.subTest(unrelated=unrelated),
+                tempfile.TemporaryDirectory() as home,
+                mock.patch.object(tty, "setcbreak"),
+                mock.patch.object(signal, "signal"),
+                mock.patch.object(os, "fork", return_value=123),
+                mock.patch.object(
+                    os, "read", side_effect=[b"a", unrelated, b"a", b"q"]
+                ) as read,
+                mock.patch.object(os, "kill") as kill,
+                mock.patch.object(os, "waitpid") as wait,
+            ):
+                path = Path(home) / "events"
+                bench_input.flood(str(path), visual=False)
+                with path.open("rb") as events:
+                    bench_input.receive(events, "key")
+                    with self.assertRaisesRegex(RuntimeError, "Unexpected input"):
+                        bench_input.receive(events, "key")
+                    self.assertEqual(events.read(), b"")
+                self.assertEqual(read.call_count, 2)
+                kill.assert_called_once_with(123, signal.SIGTERM)
+                wait.assert_called_once_with(123, 0)
+
     def test_partial_writes_keep_order_and_retry_after_readiness_timeout(self):
         writes = []
         replies = iter([2, BlockingIOError(), 0, 3, 1, BrokenPipeError()])
@@ -249,6 +282,25 @@ class PosixFloodTests(unittest.TestCase):
 
 
 class NativeInputTests(unittest.TestCase):
+    def test_windows_flood_rejects_unrelated_keys_and_extended_key_prefixes(self):
+        for unrelated in ("x", "\x00", "\xe0"):
+            console = mock.Mock()
+            console.getwch.side_effect = ["a", unrelated, "a", "q"]
+            with (
+                self.subTest(unrelated=unrelated),
+                tempfile.TemporaryDirectory() as home,
+                mock.patch.dict(sys.modules, msvcrt=console),
+                mock.patch.object(bench_native.threading, "Thread"),
+            ):
+                path = Path(home) / "events"
+                bench_native.windows_flood(str(path))
+                with path.open("rb") as events:
+                    bench_input.receive(events, "key")
+                    with self.assertRaisesRegex(RuntimeError, "Unexpected input"):
+                        bench_input.receive(events, "key")
+                    self.assertEqual(events.read(), b"")
+                self.assertEqual(console.getwch.call_count, 2)
+
     def test_windows_flood_writes_a_record_the_reader_can_parse(self):
         def windows_open(path, mode, **kwargs):
             if "b" not in mode:

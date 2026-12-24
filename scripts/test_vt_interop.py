@@ -1,4 +1,4 @@
-"""Check that the pixel verifier rejects missing and spurious mouse reports."""
+"""Check that the pixel verifier validates mouse reports."""
 
 import unittest
 
@@ -9,7 +9,7 @@ MOTION = b"\x1b[<32;21;30M"
 RELEASE = b"\x1b[<0;21;30m"
 
 
-def pixel_probe(tracking, *events):
+def pixel_probe(tracking, *events, mods=0):
     return {
         "probe": {
             "group": "mouse",
@@ -17,7 +17,7 @@ def pixel_probe(tracking, *events):
             "steps": [
                 f"\x1b[?{tracking}h\x1b[?1016h",
                 *(
-                    {"mouse": kind, "position": [20, 29]}
+                    {"mouse": kind, "position": [20, 29], "mods": mods}
                     for kind in ("PRESS", "MOTION", "RELEASE")
                 ),
             ],
@@ -57,7 +57,41 @@ class PixelInteropTests(unittest.TestCase):
             check_pixels([pixel_probe(9, PRESS, b"", RELEASE)])
 
     def test_duplicate_press_does_not_count_as_motion_or_release(self):
-        with self.assertRaisesRegex(ValueError, "motion bit"):
+        with self.assertRaisesRegex(ValueError, "button field"):
             check_pixels([pixel_probe(1003, PRESS, PRESS, RELEASE)])
         with self.assertRaisesRegex(ValueError, "suffix"):
             check_pixels([pixel_probe(1003, PRESS, MOTION, PRESS)])
+
+    def test_pixel_button_field_includes_modifiers_except_in_x10(self):
+        check_pixels([pixel_probe(9, PRESS, b"", b"", mods=7)])
+        for mods, bits in [(1, 4), (2, 16), (4, 8), (7, 28)]:
+            with self.subTest(mods=mods):
+                check_pixels(
+                    [
+                        pixel_probe(
+                            1003,
+                            f"\x1b[<{bits};21;30M".encode(),
+                            f"\x1b[<{bits + 32};21;30M".encode(),
+                            f"\x1b[<{bits};21;30m".encode(),
+                            mods=mods,
+                        )
+                    ]
+                )
+
+    def test_pixel_reports_reject_wrong_button_or_modifier_bits(self):
+        for field in (17, 18, 0, 8, 80):
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(ValueError, "release button field"),
+            ):
+                check_pixels(
+                    [
+                        pixel_probe(
+                            1003,
+                            b"\x1b[<16;21;30M",
+                            b"\x1b[<48;21;30M",
+                            f"\x1b[<{field};21;30m".encode(),
+                            mods=2,
+                        )
+                    ]
+                )

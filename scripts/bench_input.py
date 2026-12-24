@@ -89,7 +89,12 @@ def flood(path, visual):
                 )
             return write_posix_flood(path, block)
         try:
-            while (key := os.read(0, 1)) and key != b"q":
+            benchmark_key = bench_native.BENCHMARK_KEY.encode("ascii")
+            stop_key = bench_native.STOP_KEY.encode("ascii")
+            while (key := os.read(0, 1)) and key != stop_key:
+                if key != benchmark_key:
+                    report(bench_native.UNEXPECTED_INPUT)
+                    break
                 report("key")
         finally:
             os.kill(writer, signal.SIGTERM)
@@ -251,6 +256,8 @@ def receive(events, expected, not_before_ns=0):
         kind, separator, timestamp = line.rstrip(b"\n").partition(b" ")
         if not separator or not timestamp.isdigit():
             raise RuntimeError(f"Invalid {expected} event record: {bytes(line)!r}")
+        if kind == bench_native.UNEXPECTED_INPUT.encode("ascii"):
+            raise RuntimeError("Unexpected input during benchmark")
         recorded_ns = int(timestamp)
         # A previous submission can leave duplicate records queued.
         if recorded_ns < not_before_ns:
@@ -476,14 +483,14 @@ def measure(args, home):
             wait_for_flood(proc, progress)
             if args.visual:
                 measure_freshness(window, progress, log)
-                submit("q")
+                submit(bench_native.STOP_KEY)
                 return
-            trials = [("key", "a")]
+            trials = [("key", bench_native.BENCHMARK_KEY)]
             if sys.platform != "win32":
                 trials.append(("interrupt", "c"))
             for kind, symbol in trials:
                 measure_input_trial(args, events, progress, submit, kind, symbol)
-            submit("q")
+            submit(bench_native.STOP_KEY)
         finally:
             finish_process(proc, exit_timeout=2, terminate_timeout=2)
 

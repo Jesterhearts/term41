@@ -5,6 +5,10 @@ import sys
 import threading
 import time
 
+BENCHMARK_KEY = "a"
+STOP_KEY = "q"
+UNEXPECTED_INPUT = "unexpected-input"
+
 
 def write_event(events, kind):
     # The reader expects an ASCII record with an untranslated LF.
@@ -103,7 +107,12 @@ def windows_flood(path):
         writer = threading.Thread(target=write, daemon=True)
         writer.start()
         try:
-            while msvcrt.getwch() != "q":
+            while (key := msvcrt.getwch()) != STOP_KEY:
+                # A special key starts with a prefix. Stop before its scan
+                # code can be read as the benchmark or stop key.
+                if key != BENCHMARK_KEY:
+                    write_event(events, UNEXPECTED_INPUT)
+                    break
                 write_event(events, "key")
         finally:
             stopped.set()
