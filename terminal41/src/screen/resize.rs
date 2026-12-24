@@ -87,18 +87,6 @@ pub(crate) fn resize_screen(
     }
 }
 
-impl Screen {
-    /// Reset resize-related margins without changing the grid dimensions.
-    pub(crate) fn reset_resize_margins(
-        &mut self,
-        viewport: &Viewport,
-    ) {
-        self.grapheme_continuation = false;
-        prepare_margin_reset(self, viewport);
-        reset_margins(self, viewport.cols, viewport.rows);
-    }
-}
-
 fn prepare_margin_reset(
     screen: &mut Screen,
     viewport: &Viewport,

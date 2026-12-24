@@ -365,10 +365,9 @@ pub(crate) fn csi_parse<'a>(
             'p' => ParsedCsiAction::QueryAnsiMode {
                 mode: first_group_param(&params, 0),
             },
-            '|' => ParsedCsiAction::Resize(ResizeCsiAction::Columns {
-                cols: first_group_param(&params, 80),
-                skipped_width_change: false,
-            }),
+            '|' => {
+                ParsedCsiAction::Resize(ResizeCsiAction::Columns(first_group_param(&params, 80)))
+            }
             _ => rect::parse(action, params)
                 .map_or(ParsedCsiAction::Unsupported, ParsedCsiAction::Rectangle),
         },

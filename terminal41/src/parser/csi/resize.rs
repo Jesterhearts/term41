@@ -9,10 +9,7 @@ use crate::screen;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ResizeCsiAction {
-    Columns {
-        cols: u16,
-        skipped_width_change: bool,
-    },
+    Columns(u16),
     ScreenLines(u16),
     WindowLines(u16),
     StatusDisplay(u16),
@@ -97,10 +94,7 @@ pub(super) fn apply(
             None
         }
         _ if !allow_host_resize => None,
-        ResizeCsiAction::Columns {
-            cols: cols @ (80 | 132),
-            skipped_width_change,
-        } => {
+        ResizeCsiAction::Columns(cols @ (80 | 132)) => {
             let old_cols = screens.viewport.cols;
             // DECSCPP selects the column mode without DECCOLM's screen clear.
             let selection = if cols == 132 {
@@ -110,11 +104,6 @@ pub(super) fn apply(
             };
             let cols = select_columns(selection, old_cols, &mut modes.deccolm_saved_cols);
             if cols == old_cols {
-                if skipped_width_change {
-                    // A coalesced width change still resets the margins even
-                    // when neither screen needs to be reflowed.
-                    reset_column_resize_margins(&mut screens);
-                }
                 return None;
             }
             let size = resize_host_columns(&mut screens, metadata, cols, PageMemoryResize::Fit);
@@ -168,18 +157,6 @@ fn select_columns(
 enum PageMemoryResize {
     Fit,
     Keep,
-}
-
-fn reset_column_resize_margins(screens: &mut ScreenBuffers<'_>) {
-    let host_rows = lifecycle_ops::total_rows(screens.active, screens.viewport);
-    for screen in [&mut *screens.active, &mut *screens.stash] {
-        let viewport = Viewport {
-            cols: screens.viewport.cols,
-            rows: host_rows.saturating_sub(screen::status_line_rows(screen)),
-            top: 0,
-        };
-        screen.reset_resize_margins(&viewport);
-    }
 }
 
 fn resize_host_columns(

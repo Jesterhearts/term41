@@ -676,8 +676,7 @@ impl TerminalProcessor {
             let mut pending = dispatch::PendingApplication::None;
             let mut actions = 0_u8;
             let mut yielded = false;
-            let mut pending_columns = None;
-            let mut requested_different_width = false;
+            let mut column_run_start = None;
             let mut check_deadline = false;
             let mut unapplied_print_bytes = 0;
 
@@ -706,25 +705,18 @@ impl TerminalProcessor {
                     && let Some(cols) =
                         crate::parser::requested_columns(&action, &terminal.active, &terminal.modes)
                 {
-                    // An intervening standard width replaces any saved DECCOLM
-                    // reset width, even when we skip its physical reflow.
-                    if pending_columns == Some(80) && cols == 132 {
-                        terminal.modes.deccolm_saved_cols = Some(80);
+                    let (initial_cols, prior_request) = *column_run_start
+                        .get_or_insert((terminal.viewport.cols, effects.resize_request));
+                    check_deadline = apply::apply_columns(&mut access, cols, &mut effects);
+                    // Each width affects the screen. Only drop the host
+                    // request when adjacent commands return to their initial
+                    // width.
+                    if u32::from(cols) == initial_cols {
+                        effects.resize_request = prior_request;
                     }
-                    pending_columns = Some(cols);
-                    requested_different_width |= u32::from(cols) != terminal.viewport.cols;
                     continue;
                 }
-                // The next action may observe the width. It has already been
-                // parsed, so finish it before yielding to the runtime.
-                if let Some(cols) = pending_columns.take() {
-                    check_deadline = apply::apply_columns(
-                        &mut access,
-                        cols,
-                        std::mem::take(&mut requested_different_width),
-                        &mut effects,
-                    );
-                }
+                column_run_start = None;
                 let reply_start = effects.host_bytes.len();
                 match frame.dcs.consume(action) {
                     dcs::HookAccumulation::Pending => {}
@@ -822,9 +814,6 @@ impl TerminalProcessor {
                     break;
                 }
             }
-            if let Some(cols) = pending_columns {
-                apply::apply_columns(&mut access, cols, requested_different_width, &mut effects);
-            }
             // Both print runs borrow ground-state input and leave the parser
             // in ground state. An unapplied tail starts on a character
             // boundary.
@@ -897,7 +886,9 @@ impl TerminalProcessor {
         let resized = viewport_before != (terminal.viewport.cols, terminal.viewport.rows);
         crate::osc::pointer::select(&mut terminal.modes, terminal.on_alt_screen);
         effects.pointer_changed |= pointer_before != terminal.modes.pointer;
-        if resized {
+        // Resizing back to the original dimensions can still change the
+        // placement of content captured by an older snapshot.
+        if resized || effects.text_area_changed {
             terminal.snapshot.invalidate_grid();
         }
         // A VT command can change the text area even if the host cannot
@@ -1466,15 +1457,73 @@ mod tests {
     }
 
     #[test]
-    fn adjacent_column_requests_skip_intermediate_reflows() {
+    fn adjacent_column_requests_coalesce_only_host_resize() {
         let mut term = TestTerm::new_80x24();
         term.allow_host_resize();
         term.process(b"\x1b[5;20r");
         let snapshot = crate::snapshot::snapshot_terminal(&mut term.inner);
-        term.process(&b"\x1b[132$|\x1b[80$|".repeat(32));
-        assert!(!snapshot.visuals.resized());
+        term.process(b"\x1b[132$|\x1b[80$|");
+        assert!(snapshot.visuals.resized());
         assert_eq!(term.take_pending_host_resize(), None);
         assert_eq!(term.viewport.cols, 80);
+
+        term.process(b"\x1b[8;30;100t\x1b[132$|\x1b[80$|");
+        assert_eq!(term.take_pending_host_resize(), Some((100, 30)));
+    }
+
+    #[test]
+    fn column_round_trip_preserves_state_across_every_input_split() {
+        let shrink = b"\x1b[80$|";
+        let resize = b"\x1b[80$|\x1b[132$|";
+        let setup = || {
+            let mut term = TestTerm::new(132, 24, 100, 16, 8);
+            term.allow_host_resize();
+            // Disable wrapping, clear the default tabs and set a custom
+            // tab stop at column 120, where the text and cursor are.
+            term.process(b"\x1b[?7l\x1b[3g\x1b[1;120HX\x1b[1;120H\x1bH");
+            assert_eq!(term.cell_char(0, 119), 'X');
+            assert_eq!(term.active.cursor.col, 119);
+            assert!(term.active.tab_stops[119]);
+            term
+        };
+
+        let mut separate = setup();
+        separate.process(shrink);
+        separate.process(&resize[shrink.len()..]);
+        assert_eq!(separate.cell_char(0, 119), ' ');
+        assert_eq!(separate.active.cursor.col, 79);
+        assert!(!separate.active.tab_stops[119]);
+        assert!(separate.active.tab_stops[120]);
+
+        for split in 0..=resize.len() {
+            let mut term = setup();
+            term.process(&resize[..split]);
+            term.process(&resize[split..]);
+            assert_eq!(term.viewport.cols, 132, "split {split}");
+            assert_eq!(term.row_text(0), separate.row_text(0), "split {split}");
+            assert_eq!(
+                term.active.cursor.col, separate.active.cursor.col,
+                "split {split}"
+            );
+            assert_eq!(
+                term.active.cursor.row, separate.active.cursor.row,
+                "split {split}"
+            );
+            assert_eq!(
+                term.active.tab_stops, separate.active.tab_stops,
+                "split {split}"
+            );
+            let expected_resize = if (shrink.len()..resize.len()).contains(&split) {
+                Some((132, 24))
+            } else {
+                None
+            };
+            assert_eq!(
+                term.take_pending_host_resize(),
+                expected_resize,
+                "split {split}"
+            );
+        }
     }
 
     #[test]
@@ -1533,12 +1582,12 @@ mod tests {
 
     #[test]
     fn deadline_flushes_only_the_consumed_column_requests() {
-        check_column_yield(&b"\x1b[132$|\x1b[80$|".repeat(4), 80, b"\x1b[132$|", 132);
+        check_column_yield(b"\x1b[132$|", 132, b"\x1b[80$|", 80);
     }
 
     #[test]
     fn column_reflow_checks_the_deadline_before_another_run() {
-        check_column_yield(b"\x1b[132$|X", 132, b"\x1b[80$|", 80);
+        check_column_yield(b"\x1b[132$|", 132, b"X\x1b[80$|", 80);
     }
 
     fn check_column_yield(
