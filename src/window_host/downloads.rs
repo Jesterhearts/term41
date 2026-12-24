@@ -11,6 +11,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use terminal41::ItermDownload;
+use tokio::sync::oneshot;
 
 use super::PermissionRequest;
 use super::TabId;
@@ -54,6 +55,7 @@ impl Drop for FileWrite {
 pub(crate) struct PendingDownload {
     tab_id: TabId,
     approval: Arc<AtomicBool>,
+    _picker_open: oneshot::Sender<()>,
 }
 
 pub(crate) enum SaveOutcome {
@@ -143,8 +145,8 @@ pub(super) fn start_save(
         .set_parent(window.as_ref())
         .set_title(PICKER_TITLE)
         .set_file_name(name);
-    run_save_worker(host, tab_id, move |approval| {
-        let result = choose_destination_and_save(picker, download.bytes, approval);
+    run_save_worker(host, tab_id, move |approval, picker_closed| {
+        let result = choose_destination_and_save(picker, download.bytes, approval, picker_closed);
         // The picker holds raw parent handles until it returns.
         #[cfg(not(target_os = "linux"))]
         drop(window);
@@ -158,7 +160,7 @@ pub(super) fn save_copy(
     path: PathBuf,
     bytes: Vec<u8>,
 ) {
-    run_save_worker(host, tab_id, move |approval| {
+    run_save_worker(host, tab_id, move |approval, _| {
         save_download(path, bytes, true, approval)
     });
 }
@@ -166,14 +168,15 @@ pub(super) fn save_copy(
 fn run_save_worker(
     host: &mut WindowHost,
     tab_id: TabId,
-    work: impl FnOnce(&AtomicBool) -> io::Result<SaveOutcome> + Send + 'static,
+    work: impl FnOnce(&AtomicBool, oneshot::Receiver<()>) -> io::Result<SaveOutcome> + Send + 'static,
 ) {
     let approval = Arc::new(AtomicBool::new(true));
     let worker_approval = approval.clone();
+    let (picker_open, picker_closed) = oneshot::channel();
     let proxy = host.render.event_proxy.clone();
     let worker = runtime41::spawn_blocking(move || {
-        let result =
-            catch_unwind(AssertUnwindSafe(|| work(&worker_approval))).unwrap_or_else(|_| {
+        let result = catch_unwind(AssertUnwindSafe(|| work(&worker_approval, picker_closed)))
+            .unwrap_or_else(|_| {
                 Err(io::Error::other(
                     "The file save worker stopped unexpectedly",
                 ))
@@ -181,7 +184,13 @@ fn run_save_worker(
         proxy.send_event(WindowMessage::DownloadFinished(worker_approval, result));
     });
     match worker {
-        Ok(_) => host.modals.pending_download = Some(PendingDownload { tab_id, approval }),
+        Ok(_) => {
+            host.modals.pending_download = Some(PendingDownload {
+                tab_id,
+                approval,
+                _picker_open: picker_open,
+            })
+        }
         Err(error) => show_toast(host, format!("Could not start file save: {error}")),
     }
 }
@@ -190,11 +199,12 @@ fn choose_destination_and_save(
     picker: SavePicker,
     bytes: Vec<u8>,
     approval: &AtomicBool,
+    picker_closed: oneshot::Receiver<()>,
 ) -> io::Result<SaveOutcome> {
     if !approval.load(Ordering::Acquire) {
         return Ok(SaveOutcome::Canceled);
     }
-    let destination = pick_destination(picker);
+    let destination = pick_destination(picker, picker_closed);
     if !approval.load(Ordering::Acquire) {
         return Ok(SaveOutcome::Canceled);
     }
@@ -205,7 +215,10 @@ fn choose_destination_and_save(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn pick_destination(picker: SavePicker) -> io::Result<Option<PathBuf>> {
+fn pick_destination(
+    picker: SavePicker,
+    _: oneshot::Receiver<()>,
+) -> io::Result<Option<PathBuf>> {
     Ok(picker.save_file())
 }
 
@@ -369,7 +382,7 @@ mod tests {
             let (mut host, events) = super::super::headless_host();
             let id = TabId(1);
             host.input.active_tab = Some(id);
-            run_save_worker(&mut host, id, |approval| {
+            run_save_worker(&mut host, id, |approval, picker_closed| {
                 choose_destination_and_save(
                     SavePicker {
                         parent: None,
@@ -377,8 +390,25 @@ mod tests {
                     },
                     b"incoming".to_vec(),
                     approval,
+                    picker_closed,
                 )
             });
+            let revoked_pid = if mode == "revoked" {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let pid = loop {
+                    if let Ok(contents) = fs::read_to_string("picker.pid")
+                        && let Ok(pid) = contents.trim().parse::<u32>()
+                    {
+                        break pid;
+                    }
+                    assert!(Instant::now() < deadline, "Zenity did not start");
+                    std::thread::sleep(Duration::from_millis(10));
+                };
+                cancel_for_tab(&mut host.modals.pending_download, id);
+                Some(pid)
+            } else {
+                None
+            };
             let (approval, result) = receive_save_result(&events);
             match mode.to_str().unwrap() {
                 "missing" | "failed" => {
@@ -387,10 +417,13 @@ mod tests {
                     let state = host.render.input_state.lock();
                     assert!(state.toast.as_ref().unwrap().text.contains("Zenity"));
                 }
-                "cancel" => {
+                "cancel" | "revoked" => {
                     assert!(matches!(result, Ok(SaveOutcome::Canceled)));
                     finish_save(&mut host, &approval, result);
                     assert!(host.render.input_state.lock().toast.is_none());
+                    if let Some(pid) = revoked_pid {
+                        assert!(!PathBuf::from(format!("/proc/{pid}")).exists());
+                    }
                 }
                 "saved" => {
                     let path = std::env::current_dir().unwrap().join("download");
@@ -408,6 +441,11 @@ mod tests {
             ("missing", None, 0),
             ("cancel", Some("#!/bin/sh\nexit 1\n"), 1),
             ("failed", Some("#!/bin/sh\nexit 255\n"), 1),
+            (
+                "revoked",
+                Some("#!/bin/sh\nprintf '%s\\n' \"$$\" > picker.pid\nexec /bin/sleep 10\n"),
+                2,
+            ),
             (
                 "saved",
                 Some("#!/bin/sh\nprintf '%s/download\\n' \"$PWD\"\n"),
@@ -449,7 +487,7 @@ mod tests {
         let (mut host, events) = super::super::headless_host();
         let id = TabId(1);
         host.input.active_tab = Some(id);
-        run_save_worker(&mut host, id, |_| panic!("test worker failure"));
+        run_save_worker(&mut host, id, |_, _| panic!("test worker failure"));
         super::super::request_permission(
             &mut host,
             id,
@@ -485,7 +523,7 @@ mod tests {
         let path = dir.path().join("download");
         fs::write(&path, b"original").unwrap();
         let destination = path.clone();
-        run_save_worker(&mut host, id, move |approval| {
+        run_save_worker(&mut host, id, move |approval, _| {
             save_download(destination, b"incoming".to_vec(), false, approval)
         });
         let (approval, result) = receive_save_result(&events);
@@ -526,6 +564,7 @@ mod tests {
             let mut pending = Some(PendingDownload {
                 tab_id: TabId(1),
                 approval: approval.clone(),
+                _picker_open: oneshot::channel().0,
             });
             cancel_for_tab(&mut pending, TabId(2));
             assert!(approval.load(Ordering::Acquire));
@@ -553,7 +592,7 @@ mod tests {
         host.input.endpoints.insert(new, new_endpoint);
         host.input.active_tab = Some(old);
         let (resume, waiting) = mpsc::channel();
-        run_save_worker(&mut host, old, move |approval| {
+        run_save_worker(&mut host, old, move |approval, _| {
             waiting.recv().unwrap();
             assert!(!approval.load(Ordering::Acquire));
             Ok(SaveOutcome::Canceled)
@@ -570,7 +609,7 @@ mod tests {
         assert_eq!(host.modals.permission_modal.as_ref().unwrap().tab_id, new);
         assert!(host.modals.pending_download.is_none());
         let (resume_new, wait_new) = mpsc::channel();
-        run_save_worker(&mut host, new, move |approval| {
+        run_save_worker(&mut host, new, move |approval, _| {
             wait_new.recv().unwrap();
             assert!(approval.load(Ordering::Acquire));
             Ok(SaveOutcome::Canceled)
@@ -593,7 +632,7 @@ mod tests {
         let (blocked, writer_blocked) = mpsc::channel();
         let (resume, writer_resume) = mpsc::channel();
         let destination = path.clone();
-        run_save_worker(&mut host, TabId(1), move |approval| {
+        run_save_worker(&mut host, TabId(1), move |approval, _| {
             save_staged_download(
                 destination,
                 b"incoming".to_vec(),

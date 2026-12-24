@@ -1,8 +1,13 @@
+use std::io;
+use std::time::Duration;
+
 use futures_util::StreamExt;
 
 use super::Banner;
 use super::Event;
 use super::Result;
+
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Id {
@@ -40,12 +45,48 @@ impl Service {
                 return Some(event);
             }
         }
-        self.bus = None;
+        self.reset_bus();
         None
+    }
+
+    fn reset_bus(&mut self) {
+        self.bus = None;
+        self.generation += 1;
+    }
+
+    fn delivery_result<T>(
+        &mut self,
+        result: std::result::Result<Result<T>, zruntime::TimedOut>,
+    ) -> Result<T> {
+        match result {
+            Ok(result) => result,
+            Err(zruntime::TimedOut) => {
+                // The daemon may still act on the timed-out request. Discard
+                // its connection and IDs so late signals cannot target a new
+                // banner.
+                self.reset_bus();
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Desktop notification D-Bus request timed out",
+                )
+                .into())
+            }
+        }
     }
 
     pub async fn close(
         &mut self,
+        id: Id,
+    ) -> Result<()> {
+        let runtime = zruntime::SharedRuntime::current()?;
+        let result = runtime
+            .timeout(DELIVERY_TIMEOUT, self.close_on_bus(id))
+            .await;
+        self.delivery_result(result)
+    }
+
+    async fn close_on_bus(
+        &self,
         id: Id,
     ) -> Result<()> {
         if let Some(bus) = &self.bus
@@ -65,6 +106,18 @@ impl Service {
     }
 
     pub async fn show(
+        &mut self,
+        previous: Option<Id>,
+        banner: Banner,
+    ) -> Result<Id> {
+        let runtime = zruntime::SharedRuntime::current()?;
+        let result = runtime
+            .timeout(DELIVERY_TIMEOUT, self.show_on_bus(previous, banner))
+            .await;
+        self.delivery_result(result)
+    }
+
+    async fn show_on_bus(
         &mut self,
         mut previous: Option<Id>,
         banner: Banner,

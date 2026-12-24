@@ -2725,6 +2725,7 @@ dependencies = [
  "tokio",
  "windows",
  "zbus",
+ "zruntime",
 ]
 
 [[package]]

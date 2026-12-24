@@ -2,13 +2,18 @@ use std::ffi::OsString;
 use std::io;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ashpd::WindowIdentifier;
 use ashpd::desktop::Request;
 use ashpd::desktop::ResponseError;
 use ashpd::desktop::file_chooser::SelectedFiles;
+use ashpd::zbus;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use tokio::sync::oneshot;
 use winit::raw_window_handle::HasDisplayHandle;
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::Window;
@@ -20,16 +25,47 @@ pub(super) struct SavePicker {
     pub(super) name: String,
 }
 
-pub(super) fn pick_destination(picker: SavePicker) -> io::Result<Option<PathBuf>> {
-    let request = runtime41::io_runtime()?.block_on(request_portal_save(&picker));
+pub(super) fn pick_destination(
+    picker: SavePicker,
+    picker_closed: oneshot::Receiver<()>,
+) -> io::Result<Option<PathBuf>> {
+    runtime41::io_runtime()?.block_on(pick_destination_async(picker, picker_closed))
+}
+
+async fn pick_destination_async(
+    picker: SavePicker,
+    mut picker_closed: oneshot::Receiver<()>,
+) -> io::Result<Option<PathBuf>> {
+    let connection = tokio::select! {
+        biased;
+        _ = &mut picker_closed => return Ok(None),
+        connection = zbus::Connection::session() => connection,
+    };
+    let request = match connection {
+        Ok(connection) => {
+            tokio::select! {
+                biased;
+                _ = &mut picker_closed => {
+                    // ashpd does not return the request handle until the dialog answers.
+                    // xdg-desktop-portal closes requests when their D-Bus client disconnects.
+                    let _ = tokio::time::timeout(Duration::from_millis(500), connection.close()).await;
+                    return Ok(None);
+                }
+                request = request_portal_save(&picker, connection.clone()) => request,
+            }
+        }
+        Err(error) => Err(error.into()),
+    };
     let request = match request {
         Ok(request) => request,
         Err(error) => {
-            return pick_with_zenity(&picker.name).map_err(|zenity_error| {
-                io::Error::other(format!(
-                    "File chooser portal failed ({error}); Zenity failed ({zenity_error})"
-                ))
-            });
+            return pick_with_zenity(&picker.name, picker_closed)
+                .await
+                .map_err(|zenity_error| {
+                    io::Error::other(format!(
+                        "File chooser portal failed ({error}); Zenity failed ({zenity_error})"
+                    ))
+                });
         }
     };
     let selection = match request.response() {
@@ -44,13 +80,17 @@ pub(super) fn pick_destination(picker: SavePicker) -> io::Result<Option<PathBuf>
     local_path(uri.as_str()).map(Some)
 }
 
-async fn request_portal_save(picker: &SavePicker) -> Result<Request<SelectedFiles>, ashpd::Error> {
+async fn request_portal_save(
+    picker: &SavePicker,
+    connection: zbus::Connection,
+) -> Result<Request<SelectedFiles>, ashpd::Error> {
     // The parent must live until the portal releases its exported handle.
     let identifier = match picker.parent.as_deref() {
         Some(window) => parent_identifier(window).await,
         None => None,
     };
     SelectedFiles::save_file()
+        .connection(Some(connection))
         .identifier(identifier)
         .title(PICKER_TITLE)
         .current_name(picker.name.as_str())
@@ -73,8 +113,14 @@ fn local_path(uri: &str) -> io::Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_vec(bytes)))
 }
 
-fn pick_with_zenity(name: &str) -> io::Result<Option<PathBuf>> {
-    let output = Command::new("zenity")
+async fn pick_with_zenity(
+    name: &str,
+    mut picker_closed: oneshot::Receiver<()>,
+) -> io::Result<Option<PathBuf>> {
+    if picker_closed.try_recv() != Err(oneshot::error::TryRecvError::Empty) {
+        return Ok(None);
+    }
+    let mut child = Command::new("zenity")
         .args([
             "--no-markup",
             "--title",
@@ -85,20 +131,33 @@ fn pick_with_zenity(name: &str) -> io::Result<Option<PathBuf>> {
             "--save",
             "--confirm-overwrite",
         ])
-        .output()?;
-    match output.status.code() {
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdout = child.stdout.take().unwrap();
+    let mut bytes = Vec::new();
+    let status = tokio::select! {
+        biased;
+        _ = &mut picker_closed => {
+            child.kill().await?;
+            return Ok(None);
+        }
+        output = async { tokio::try_join!(child.wait(), stdout.read_to_end(&mut bytes)) } => {
+            output?.0
+        }
+    };
+    match status.code() {
         Some(0) => {
-            let path = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+            let path = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
             if path.is_empty() {
                 return Err(io::Error::other("No save location was returned"));
             }
             Ok(Some(PathBuf::from(OsString::from_vec(path.to_vec()))))
         }
         Some(1) => Ok(None),
-        _ => Err(io::Error::other(format!(
-            "Process ended with {}",
-            output.status
-        ))),
+        _ => Err(io::Error::other(format!("Process ended with {status}"))),
     }
 }
 

@@ -19,22 +19,34 @@ class Notifications(dbus.service.Object):
         super().__init__(bus, "/org/freedesktop/Notifications")
         self.calls = []
 
-    @dbus.service.method(SERVICE, in_signature="susssasa{sv}i", out_signature="u")
-    def Notify(self, app, replace, icon, title, body, actions, hints, expiry):
+    @dbus.service.method(
+        SERVICE,
+        in_signature="susssasa{sv}i",
+        out_signature="u",
+        async_callbacks=("reply", "error"),
+    )
+    def Notify(
+        self, app, replace, icon, title, body, actions, hints, expiry, reply, error
+    ):
         assert title == "term41: Build" and body == "A &lt; B &amp; C"
         assert hints["urgency"] == 2
         self.calls.append(("notify", int(replace)))
+        if expiry == 124:
+            return
         if expiry == 123:
-            raise dbus.exceptions.DBusException(
-                "mock replacement rejected",
-                name="org.freedesktop.DBus.Error.ServiceUnknown",
+            error(
+                dbus.exceptions.DBusException(
+                    "mock replacement rejected",
+                    name="org.freedesktop.DBus.Error.ServiceUnknown",
+                )
             )
+            return
         if actions:
             assert list(actions) == ["default", "Open", "1", "Details"]
             assert icon == "dialog-information"
             self.ActionInvoked(len(self.calls), "1")
             self.NotificationClosed(len(self.calls), 2)
-        return replace or len(self.calls)
+        reply(replace or len(self.calls))
 
     @dbus.service.signal(SERVICE, signature="us")
     def ActionInvoked(self, number, action):
@@ -90,6 +102,9 @@ def run_test():
         ("close", 1),
         ("close", 1),
         ("close", 2),
+        ("notify", 0),
+        ("notify", 0),
+        ("notify", 9),
         ("notify", 0),
     ], server.calls
 

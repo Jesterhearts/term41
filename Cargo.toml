@@ -185,6 +185,7 @@ rfd = "0.18.0"
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd            = { version = "0.14.3", default-features = false, features = ["async-io", "file_chooser", "raw_handle", "wayland"] }
 percent-encoding = "2.3.2"
+tokio            = { workspace = true, features = ["process"] }
 wayland-client   = { version = "0.31.15", features = ["system"] }
 x11rb            = { version = "0.14.0", features = ["xkb"] }
 xkbcommon-dl     = "0.4.2"

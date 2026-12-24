@@ -559,6 +559,44 @@ mod tests {
                 handle_signal(&mut ids, signal);
             }
             assert!(ids.is_empty());
+
+            let request = |timeout_ms| {
+                Request::Show(
+                    Some(key(1)),
+                    Banner {
+                        title: "term41: Build".into(),
+                        body: "A < B & C".into(),
+                        urgency: 2,
+                        options: terminal41::NotificationOptions {
+                            timeout_ms,
+                            ..Default::default()
+                        },
+                        recipient: None,
+                    },
+                )
+            };
+            show_notification(&mut bus, &mut ids, request(None))
+                .await
+                .unwrap();
+            let old_id = ids[0].id.clone();
+            let error = tokio::time::timeout(
+                Duration::from_secs(5),
+                show_notification(&mut bus, &mut ids, request(Some(124))),
+            )
+            .await
+            .expect("notification delivery must have its own deadline")
+            .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::TimedOut
+            );
+            assert!(!bus.is_current(&old_id));
+            // Pass the old ID back in to exercise the replacement path after
+            // reconnecting.
+            show_notification(&mut bus, &mut ids, request(None))
+                .await
+                .unwrap();
+            assert!(bus.is_current(&ids[0].id));
         });
         for _ in 0..2 {
             let crate::app::AppEvent::Tab(id, message) =
