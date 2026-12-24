@@ -98,6 +98,7 @@ impl Console {
         command: Command,
     ) -> io::Result<Session> {
         let prepared = command.prepare()?;
+        let executable = prepared.executable_path();
         let (input, input_peer) = Input::open()?;
         let (output, output_peer) = Output::open()?;
         let handle: Arc<Mutex<Option<NativeConsole>>> = Arc::default();
@@ -135,6 +136,7 @@ impl Console {
             input,
             process,
             legacy_close,
+            executable,
         })
     }
 
@@ -214,6 +216,7 @@ pub(crate) struct Session {
     pub(crate) input: Input,
     pub(crate) process: Process,
     pub(crate) legacy_close: Option<CloseConsole>,
+    pub(crate) executable: std::ffi::OsString,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

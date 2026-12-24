@@ -29,6 +29,12 @@ pub(super) struct Prepared {
     pub(super) cwd: Option<Vec<u16>>,
 }
 
+impl Prepared {
+    pub(super) fn executable_path(&self) -> OsString {
+        OsString::from_wide(&self.executable[..self.executable.len() - 1])
+    }
+}
+
 impl Command {
     pub(crate) fn new(
         mode: LaunchCommand,

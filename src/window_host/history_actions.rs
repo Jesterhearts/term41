@@ -853,6 +853,7 @@ fn shell_history_entries(
     {
         let proxy = host.render.event_proxy.clone();
         let environment = endpoint.launch.environment.clone();
+        let executable = endpoint.foreground.executable().to_owned();
         let provider = history.provider.clone();
         let replay_headroom = utils41::replay_retention::shell_replay_headroom(
             limit,
@@ -932,7 +933,7 @@ fn shell_history_entries(
                 Some(ShellHistoryFile::Disabled) => {
                     shellhist41::load_reported_shell_history(context, &options, None)
                 }
-                None => shellhist41::load_shell_history(context, &options),
+                None => shellhist41::load_shell_history_for_shell(context, &options, executable),
             }
             .map(|entries| {
                 entries

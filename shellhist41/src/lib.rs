@@ -261,7 +261,23 @@ pub fn load_shell_history(
     context: ShellHistoryContext<'_>,
     options: &ShellHistoryOptions,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
-    let shell = context.shell();
+    load_shell_history_with_shell(context, options, context.shell())
+}
+
+/// Read history using the executable selected by the session launcher.
+pub fn load_shell_history_for_shell(
+    context: ShellHistoryContext<'_>,
+    options: &ShellHistoryOptions,
+    shell: OsString,
+) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
+    load_shell_history_with_shell(context, options, Some(shell))
+}
+
+fn load_shell_history_with_shell(
+    context: ShellHistoryContext<'_>,
+    options: &ShellHistoryOptions,
+    shell: Option<OsString>,
+) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
     let last_error = match active_atuin_history(context, options) {
         Some(Ok(entries)) => return Ok(entries),
         Some(Err(error)) => Some(error),
@@ -331,8 +347,8 @@ fn detect_shell_provider(shell: Option<&OsStr>) -> Option<ShellHistorySource> {
         .unwrap_or_default();
     match name.to_ascii_lowercase().as_str() {
         "bash" | "bash.exe" => Some(ShellHistorySource::Bash),
-        "zsh" => Some(ShellHistorySource::Zsh),
-        "fish" => Some(ShellHistorySource::Fish),
+        "zsh" | "zsh.exe" => Some(ShellHistorySource::Zsh),
+        "fish" | "fish.exe" => Some(ShellHistorySource::Fish),
         "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" => {
             Some(ShellHistorySource::PowerShell)
         }
@@ -978,6 +994,32 @@ mod tests {
         let entries = result.unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].command, "cargo check");
+    }
+
+    #[test]
+    fn launched_shell_wins_when_shell_and_comspec_conflict() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/zsh-fc.history");
+        let environment = [
+            ("SHELL".into(), "cmd.exe".into()),
+            ("ComSpec".into(), "zsh.exe".into()),
+            ("HISTFILE".into(), fixture.into_os_string()),
+        ];
+        let context = ShellHistoryContext {
+            environment: Some(&environment),
+            cwd: None,
+        };
+        let options = ShellHistoryOptions::default();
+        assert!(matches!(
+            load_shell_history(context, &options),
+            Err(ShellHistoryError::UnsupportedShell(_))
+        ));
+        let entries = load_shell_history_for_shell(context, &options, "zsh.exe".into()).unwrap();
+        assert!(!entries.is_empty());
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.source == ShellHistorySource::Zsh)
+        );
     }
 
     #[test]

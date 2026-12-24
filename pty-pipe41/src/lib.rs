@@ -6,6 +6,7 @@
 //! read/write/control handles, and pumps output into a bounded ring buffer so
 //! huge bursts of PTY output cannot grow memory without limit.
 
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io;
 #[cfg(all(test, windows))]
@@ -123,6 +124,7 @@ pub struct PtyLaunchOptions<'a> {
 /// PTY resize and child lifetime control, owned by the render thread.
 pub struct Pty {
     child_pid: u32,
+    executable: Arc<OsStr>,
     master: Arc<parking_lot::Mutex<PlatformMaster>>,
     sent_size: Arc<parking_lot::Mutex<PtySize>>,
     child_watcher: Arc<ChildWatcher>,
@@ -134,6 +136,7 @@ pub struct Pty {
 #[derive(Clone)]
 pub struct PtyForeground {
     child_pid: u32,
+    executable: Arc<OsStr>,
     #[cfg(unix)]
     master: Arc<parking_lot::Mutex<PlatformMaster>>,
 }
@@ -153,6 +156,11 @@ pub use foreground41::JOB_ENDED;
 pub use foreground41::JobMonitor;
 
 impl PtyForeground {
+    /// The executable selected for the original PTY child.
+    pub fn executable(&self) -> &OsStr {
+        &self.executable
+    }
+
     /// Best-effort activity only. Never use it to authenticate replies.
     pub fn job_active(
         &self,
@@ -381,6 +389,8 @@ impl Pty {
         #[cfg(unix)]
         let (reader, writer) = unix_master_io(&master)?;
         #[cfg(unix)]
+        let executable = cmd.get_program().to_owned();
+        #[cfg(unix)]
         let cancel_discard = Arc::new(Notify::new());
         let runtime = runtime::io_runtime()?;
         let data_thread = data_thread.into();
@@ -398,6 +408,7 @@ impl Pty {
             input: writer,
             process,
             legacy_close: legacy_console,
+            executable,
         } = PlatformMaster::spawn(size, cmd).map_err(|error| spawn_error(cwd.as_deref(), error))?;
         #[cfg(windows)]
         let child = ChildGuard::new(process);
@@ -436,6 +447,7 @@ impl Pty {
         Ok((
             Self {
                 child_pid,
+                executable: executable.into(),
                 master: Arc::new(parking_lot::Mutex::new(master)),
                 sent_size: Arc::new(parking_lot::Mutex::new(size)),
                 child_watcher,
@@ -518,6 +530,7 @@ impl Pty {
     pub fn foreground(&self) -> PtyForeground {
         PtyForeground {
             child_pid: self.child_pid,
+            executable: self.executable.clone(),
             #[cfg(unix)]
             master: self.master.clone(),
         }
@@ -1562,7 +1575,9 @@ printf prefix
     #[cfg(windows)]
     #[test]
     fn default_shell_accepts_missing_and_relative_comspec() {
-        let builder = WindowsCommand::new(LaunchCommand::Argv(Vec::new()), Some(&[]), None);
+        let environment = [("SHELL".into(), "pwsh.exe".into())];
+        let builder =
+            WindowsCommand::new(LaunchCommand::Argv(Vec::new()), Some(&environment), None);
         let shell = builder.default_shell_path().unwrap();
         let shell = std::path::Path::new(&shell);
         assert!(shell.is_absolute() && shell.is_file());
@@ -1595,8 +1610,10 @@ printf prefix
                 output: _output,
                 mut input,
                 process,
+                executable,
                 ..
             } = PlatformMaster::spawn(pty_size(TEST_GEOMETRY), builder).unwrap();
+            assert_eq!(std::path::Path::new(&executable), expected_shell);
             input.write_all(b"exit /B 23\r").unwrap();
             let deadline = Instant::now() + TEST_TIMEOUT;
             let status = loop {

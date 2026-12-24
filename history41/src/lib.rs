@@ -251,34 +251,61 @@ pub fn store_command_if_allowed(
     request: StoreCommandRequest,
     key: DirectoryKey,
 ) -> Result<bool, HistoryError> {
-    if should_skip_command(&request) {
+    for delay in STORE_RETRY_DELAYS {
+        match store_command_attempt(store, &request, &key, true) {
+            Err(error) if error.is_busy() => std::thread::sleep(delay),
+            result => return result,
+        }
+    }
+    store_command_attempt(store, &request, &key, true)
+}
+
+/// Try to store a command without waiting for SQLite write contention to clear.
+/// Returns `Ok(false)` if the command is excluded by the history settings.
+pub fn try_store_command_if_allowed(
+    store: &HistoryStore,
+    request: &StoreCommandRequest,
+    key: &DirectoryKey,
+) -> Result<bool, HistoryError> {
+    store_command_attempt(store, request, key, false)
+}
+
+fn store_command_attempt(
+    store: &HistoryStore,
+    request: &StoreCommandRequest,
+    key: &DirectoryKey,
+    wait_for_sqlite: bool,
+) -> Result<bool, HistoryError> {
+    if should_skip_command(request) {
         return Ok(false);
     }
 
     let cwd = ResolvedCwd {
-        key: key.0,
+        key: key.0.clone(),
         display: path_to_string(&request.cwd),
     };
     let submitted_at_millis = system_time_to_millis(request.submitted_at);
     let submitted_at_sql = millis_to_sql(submitted_at_millis)?;
-    for delay in STORE_RETRY_DELAYS {
-        match store_command_once(store, &request, &cwd, submitted_at_sql) {
-            Err(error) if error.is_busy() => {
-                std::thread::sleep(delay);
-            }
-            result => return result.map(|()| true),
-        }
+    let mut conn = store.writer.lock();
+    if wait_for_sqlite {
+        store_command_once(&mut conn, request, &cwd, submitted_at_sql)?;
+    } else {
+        // Other operations on this connection still use its configured timeout.
+        let timeout = conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+        conn.busy_timeout(Duration::ZERO)?;
+        let result = store_command_once(&mut conn, request, &cwd, submitted_at_sql);
+        conn.busy_timeout(Duration::from_millis(timeout))?;
+        result?;
     }
-    store_command_once(store, &request, &cwd, submitted_at_sql).map(|()| true)
+    Ok(true)
 }
 
 fn store_command_once(
-    store: &HistoryStore,
+    conn: &mut Connection,
     request: &StoreCommandRequest,
     cwd: &ResolvedCwd,
     submitted_at_sql: i64,
 ) -> Result<(), HistoryError> {
-    let mut conn = store.writer.lock();
     // A deferred read transaction can get SQLITE_BUSY when promoted to a
     // write transaction even when a busy timeout is set.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1304,6 +1331,49 @@ mod tests {
         assert_eq!(entry.cwd, alias);
         delete_entries(&store, std::slice::from_ref(&entry.key)).unwrap();
         assert_eq!(stored_commands(&all_commands(&store).unwrap()), ["newer"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn single_attempt_write_reports_busy_and_preserves_the_connection_timeout() {
+        let root = temp_root("single_attempt_write");
+        let path = root.join("history.sqlite3");
+        let store = open(&path).unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        store
+            .writer
+            .lock()
+            .busy_timeout(Duration::from_secs(10))
+            .unwrap();
+        let mut request = StoreCommandRequest {
+            command: " private".into(),
+            cwd: root.clone(),
+            ..Default::default()
+        };
+        let key = DirectoryKey::resolve(&root);
+        assert!(!try_store_command_if_allowed(&store, &request, &key).unwrap());
+        request.command = "visible".into();
+        let started = std::time::Instant::now();
+        assert!(
+            try_store_command_if_allowed(&store, &request, &key)
+                .unwrap_err()
+                .is_busy()
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let timeout: u64 = store
+            .writer
+            .lock()
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout, 10000);
+        assert!(all_commands(&store).unwrap().is_empty());
+
+        other.execute_batch("COMMIT").unwrap();
+        assert!(try_store_command_if_allowed(&store, &request, &key).unwrap());
+        assert_eq!(stored_commands(&all_commands(&store).unwrap()), ["visible"]);
+        drop(other);
+        drop(store);
         fs::remove_dir_all(root).unwrap();
     }
 

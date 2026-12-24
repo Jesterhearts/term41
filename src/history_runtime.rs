@@ -214,7 +214,7 @@ fn write_history_with_retry(
 ) -> Result<bool, String> {
     let key = key.unwrap_or_else(|| history41::DirectoryKey::resolve(&request.cwd));
     retry_history_write(shutdown_deadline, || {
-        history41::store_command_if_allowed(store, request.clone(), key.clone())
+        history41::try_store_command_if_allowed(store, &request, &key)
     })
 }
 
@@ -232,8 +232,15 @@ fn retry_history_write<T>(
             return Err("history shutdown deadline elapsed".into());
         }
         match operation() {
-            Err(error) if error.is_busy() && Instant::now() < deadline => {
-                thread::sleep(HISTORY_WRITE_RETRY_DELAY);
+            Err(error) if error.is_busy() => {
+                let retry_deadline = shutdown_deadline
+                    .get()
+                    .map_or(deadline, |at| deadline.min(*at));
+                let wait = retry_deadline.saturating_duration_since(Instant::now());
+                thread::sleep(wait.min(HISTORY_WRITE_RETRY_DELAY));
+                if Instant::now() >= deadline {
+                    return Err(error.to_string());
+                }
             }
             result => return result.map_err(|error| error.to_string()),
         }
