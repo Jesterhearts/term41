@@ -522,11 +522,14 @@ mod tests {
         );
         let timeout = Duration::from_secs(5);
         let mut processor = terminal41::TerminalProcessor::new();
+        let mut monitor = pty_pipe41::JobMonitor::default();
         let output = read_pty_until(&mut bash.reader, ready.as_bytes(), timeout);
         let effects = processor.process_bytes(&mut bash.endpoint.terminal.lock(), &output);
         assert_eq!(effects.command_finished, None);
         assert_eq!(
-            bash.endpoint.foreground.foreground_job_active(),
+            bash.endpoint
+                .foreground
+                .job_active(&mut monitor, Instant::now()),
             Some(false)
         );
 
@@ -540,7 +543,12 @@ mod tests {
         assert!(output.ends_with(b"jobready"));
         let effects = processor.process_bytes(&mut bash.endpoint.terminal.lock(), &output);
         assert_eq!(effects.command_finished, None);
-        assert_eq!(bash.endpoint.foreground.foreground_job_active(), Some(true));
+        assert_eq!(
+            bash.endpoint
+                .foreground
+                .job_active(&mut monitor, Instant::now()),
+            Some(true)
+        );
 
         bash.endpoint.writer.write(b"done\r").unwrap();
         let output = read_pty_until(&mut bash.reader, ready.as_bytes(), timeout);
@@ -548,7 +556,9 @@ mod tests {
         let effects = processor.process_bytes(&mut bash.endpoint.terminal.lock(), &output);
         assert_eq!(effects.command_finished, Some(23));
         assert_eq!(
-            bash.endpoint.foreground.foreground_job_active(),
+            bash.endpoint
+                .foreground
+                .job_active(&mut monitor, Instant::now()),
             Some(false)
         );
     }
@@ -574,19 +584,23 @@ mod tests {
         assert!(read_pty_until(&mut reader, b"jobready", timeout).ends_with(b"jobready"));
 
         let mut watch = JobWatch::default();
+        let mut monitor = pty_pipe41::JobMonitor::default();
         let now = Instant::now();
         assert_eq!(
-            watch.poll(now, true, || endpoint.foreground.foreground_job_active()),
+            watch.poll(now, true, || endpoint
+                .foreground
+                .job_active(&mut monitor, now)),
             None
         );
 
         endpoint.writer.write(b"stop\r").unwrap();
         let stopped = read_pty_until(&mut reader, BASH_PTY_PROMPT.as_bytes(), timeout);
         assert!(stopped.ends_with(BASH_PTY_PROMPT.as_bytes()));
+        let later = now + Duration::from_secs(1);
         assert_eq!(
-            watch.poll(now + Duration::from_secs(1), true, || {
-                endpoint.foreground.foreground_job_active()
-            }),
+            watch.poll(later, true, || endpoint
+                .foreground
+                .job_active(&mut monitor, later)),
             Some("Shell regained the foreground")
         );
 

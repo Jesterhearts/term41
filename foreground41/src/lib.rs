@@ -31,9 +31,18 @@ impl JobMonitor {
         #[cfg(not(windows))]
         {
             let _ = now;
-            group.map(|pid| pid != shell)
+            foreground_job_active(shell, group)
         }
     }
+}
+
+/// Whether a group observation indicates a job other than the shell.
+#[cfg(not(windows))]
+pub fn foreground_job_active(
+    shell: u32,
+    group: Option<u32>,
+) -> Option<bool> {
+    group.map(|pid| pid != shell)
 }
 
 #[cfg(windows)]

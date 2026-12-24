@@ -165,7 +165,7 @@ impl PtyForeground {
     /// Whether a job other than the original PTY child owns the foreground.
     #[cfg(unix)]
     pub fn foreground_job_active(&self) -> Option<bool> {
-        self.process_group().map(|group| group != self.child_pid)
+        foreground41::foreground_job_active(self.child_pid, self.process_group())
     }
 
     /// Read the process group currently receiving input from this PTY.
@@ -217,7 +217,7 @@ impl Pty {
         child_exited: impl FnOnce(TabId, Option<ExitStatus>) + Send + 'static,
     ) -> io::Result<(Self, PtyWriter, PtyReader)>
     where
-        TabId: Send + 'static + Into<u64>,
+        TabId: Send + 'static,
     {
         Self::spawn_with_umask(
             tab_id,
@@ -254,24 +254,20 @@ impl Pty {
         child_exited: impl FnOnce(TabId, Option<ExitStatus>) + Send + 'static,
     ) -> io::Result<(Self, PtyWriter, PtyReader)>
     where
-        TabId: Send + 'static + Into<u64>,
+        TabId: Send + 'static,
     {
-        Self::spawn_with_options(
+        Self::spawn_command(
             tab_id,
-            PtyGeometry {
-                cols,
-                rows,
-                cell_width,
-                cell_height,
-            },
-            PtyLaunchOptions {
-                term_features,
-                command: command.map(LaunchCommand::Argv),
-                environment,
-                shell_hooks,
-                cwd,
-                umask,
-            },
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+            term_features,
+            command.map(LaunchCommand::Argv),
+            environment,
+            shell_hooks,
+            cwd,
+            umask,
             data_thread,
             child_exited,
         )
@@ -295,7 +291,7 @@ impl Pty {
         child_exited: impl FnOnce(TabId, Option<ExitStatus>) + Send + 'static,
     ) -> io::Result<(Self, PtyWriter, PtyReader)>
     where
-        TabId: Send + 'static + Into<u64>,
+        TabId: Send + 'static,
     {
         Self::spawn_with_options(
             tab_id,
@@ -330,7 +326,7 @@ impl Pty {
         child_exited: impl FnOnce(TabId, Option<ExitStatus>) + Send + 'static,
     ) -> io::Result<(Self, PtyWriter, PtyReader)>
     where
-        TabId: Send + 'static + Into<u64>,
+        TabId: Send + 'static,
     {
         let start_time = std::time::Instant::now();
         let PtyLaunchOptions {
@@ -1308,22 +1304,21 @@ mod tests {
 
     #[test]
     fn child_exit_calls_watcher_callback_with_tab_id() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct TabId(u64);
+
         #[cfg(unix)]
         let command = ["/bin/sh", "-c", "exit 0"];
         #[cfg(windows)]
         let command = ["cmd.exe", "/C", "exit 0"];
         let (exit_tx, exit_rx) = mpsc::channel();
-        let (_pty, _writer, _reader) = Pty::spawn(
-            42u64,
-            80,
-            24,
-            8,
-            16,
-            None,
-            Some(command.map(OsString::from).into()),
-            None,
-            false,
-            None,
+        let (_pty, _writer, _reader) = Pty::spawn_with_options(
+            TabId(42),
+            TEST_GEOMETRY,
+            PtyLaunchOptions {
+                command: Some(LaunchCommand::Argv(command.map(OsString::from).into())),
+                ..Default::default()
+            },
             Arc::new(OnceLock::new()),
             move |id, status| {
                 let _ = exit_tx.send((id, status.map(|status| status.exit_code())));
@@ -1331,7 +1326,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(exit_rx.recv_timeout(TEST_TIMEOUT).unwrap(), (42, Some(0)));
+        assert_eq!(
+            exit_rx.recv_timeout(TEST_TIMEOUT).unwrap(),
+            (TabId(42), Some(0))
+        );
     }
 
     #[cfg(unix)]
