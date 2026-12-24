@@ -265,6 +265,7 @@ impl PendingConfigReload {
         !updates.is_empty() && self.0.fetch_or(updates.bits(), Ordering::Release) == 0
     }
 
+    #[cfg(any(feature = "hardware-accelerated", test))]
     fn is_pending(&self) -> bool {
         self.0.load(Ordering::Acquire) != 0
     }
