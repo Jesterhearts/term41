@@ -84,6 +84,7 @@ fn wayland_frames() {
     open_menus_emit_no_completion_foreground_or_background_geometry(&event_loop);
     geometry_tests::visible_blinking_text_schedules_its_next_phase(&event_loop);
     fractional_cell_graphics_fit_the_row_pixel_band(&event_loop);
+    italic_and_osc66_cell_graphics_tile_at_fractional_pitch(&event_loop);
     permission_approval_waits_for_dialog_glyphs(&event_loop);
     frozen_terminal_retries_incomplete_rows(&event_loop);
     terminal_rows_reuse_pixels_after_an_oversized_glyph(&event_loop);
@@ -555,6 +556,75 @@ fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loo
     row.cells.fill(" ".into());
     row.generation += 1;
     assert!(paint(&snap).iter().flatten().all(|&painted| !painted));
+}
+
+#[cfg(target_os = "linux")]
+fn italic_and_osc66_cell_graphics_tile_at_fractional_pitch(
+    event_loop: &winit::event_loop::EventLoop<()>
+) {
+    let size = PhysicalSize::new(140, 134);
+    let started = Instant::now();
+    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
+    renderer.resize(size);
+    let mut fonts = FontSystem::embedded(16.0, 1);
+    fonts.cell_width = 8;
+    fonts.cell_height = 16;
+    let mut term = TestTerm::new(16, 8, 0, 16, 8);
+    term.process(
+        concat!(
+            "\x1b[?25l\x1b[38;2;255;255;255m \u{2588} \u{2500}\u{2500}   ",
+            "\x1b[3m \u{2588} \u{2500}\u{2500}\x1b[23m",
+            "\x1b[2;1H\x1b]66;w=2:s=4;\u{2588}\u{2588}\x07",
+            "\x1b]66;w=1:s=4;\u{2588}\x07",
+            "\x1b]66;w=1:s=4:n=1:d=2:h=1:v=1;\u{2588}\x07",
+            "\x1b[8;1H ", // Keep the viewport from bottom-aligning sparse rows.
+        )
+        .as_bytes(),
+    );
+    let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+    let mut snap = snapshots.read().as_ref().clone();
+    snap.palette.bg = palette::Srgb::new(0, 0, 0);
+    let layout = frame::frame_layout(&renderer, &fonts, &[], &snap);
+    assert_eq!(layout.cell_h, 16.75);
+    assert_eq!(layout.gutter_px, 12.0);
+
+    let frame = ready_frame(&mut renderer);
+    let source = frame.0.clone();
+    assert!(
+        renderer
+            .render_frame(
+                frame,
+                &mut fonts,
+                test_frame(&snap, started),
+                FrameChrome::default(),
+                Overlays::default(),
+            )
+            .is_some()
+    );
+    let pixels = frame_pixels(&renderer, &source);
+    let scanlines: Vec<Vec<_>> = pixels
+        .iter()
+        .map(|line| line.iter().map(|pixel| pixel[..3] != [0; 3]).collect())
+        .collect();
+    assert!(
+        scanlines[..17]
+            .iter()
+            .any(|line| line[36..52] == [true; 16])
+    );
+    for (y, line) in scanlines.iter().enumerate() {
+        if y < 17 {
+            assert_eq!(line[20..28], [true; 8], "full block at {y}");
+            assert_eq!(line[12..76], line[76..140], "italic graphics at {y}");
+        } else {
+            assert_eq!(line[12..108], [y < 84; 96], "adjoining blocks at {y}");
+            assert_eq!(line[108..124], [false; 16], "alignment padding at {y}");
+            assert_eq!(
+                line[124..140],
+                [(50..84).contains(&y); 16],
+                "aligned block at {y}"
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

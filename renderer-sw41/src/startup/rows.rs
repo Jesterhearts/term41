@@ -20,7 +20,6 @@ use renderer41::paint::text_cursor;
 use renderer41::paint::visible_row_cols;
 use renderer41::text::drcs_geometry_class;
 use renderer41::text::raster_terminal_glyph_x;
-use renderer41::text::raster_terminal_glyph_y;
 use renderer41::text::terminal_ink_rows;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
@@ -261,12 +260,9 @@ pub(super) fn paint_content(
             ) else {
                 continue;
             };
-            let (glyph_top, glyph_cell_h) = glyph.row_band((top, nominal_bottom), layout.cell_h);
-            let Some(y) = raster_terminal_glyph_y(
-                glyph.fills_cell,
-                glyph_top,
-                glyph_cell_h,
-                glyph.layout,
+            let Some(y) = glyph.raster_y(
+                (top, nominal_bottom),
+                layout.cell_h,
                 baseline - raster.bearing_y as f32 / raster_scale[1] - glyph.y_offset,
                 0.0..raster.height as f32,
                 terminal_ink_rows(
@@ -289,7 +285,7 @@ pub(super) fn paint_content(
                 glyph.fg,
                 (
                     renderer41::text::italic_shear(glyph.synth_italic, glyph.layout),
-                    glyph.layout.baseline_y(glyph_top, glyph_cell_h, baseline),
+                    glyph.layout.baseline_y(top, layout.cell_h, baseline),
                 ),
             );
         }

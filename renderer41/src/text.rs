@@ -86,19 +86,51 @@ pub struct CollectedGlyph {
 }
 
 impl CollectedGlyph {
-    /// Fit cell graphics to the pixel rows owned by this cell before clipping.
-    /// Ordinary and explicitly sized text keep their fractional layout.
-    pub fn row_band(
+    pub fn raster_y(
         &self,
-        (top, bottom): (f32, f32),
+        row_edges: (f32, f32),
         cell_h: f32,
-    ) -> (f32, f32) {
-        if self.fills_cell && self.layout.columns.is_none() {
-            let pixel_top = pixel_edge(top);
-            (pixel_top as f32, (pixel_edge(bottom) - pixel_top) as f32)
-        } else {
-            (top, cell_h)
+        offset: f32,
+        texture: Range<f32>,
+        ink_rows: Option<(u32, u32)>,
+        raster_scale: f32,
+    ) -> Option<(Range<f32>, Range<f32>)> {
+        let (row_top, row_bottom) = row_edges;
+        if self.fills_cell && self.layout.columns.is_some() {
+            let (top, scale) = self.layout.size.vertical_layout(self.layout.row_offset);
+            let sample_scale = scale / (texture.end - texture.start);
+            // Clip in cell units so adjacent row slices meet at the same texel.
+            let (draw, samples) = glyph_axis(top, sample_scale, texture, 0.0..1.0)?;
+            let edge = |position| {
+                let y = if position == 1.0 {
+                    row_bottom
+                } else {
+                    row_top + position * cell_h
+                };
+                pixel_edge(y) as f32
+            };
+            let draw = edge(draw.start)..edge(draw.end);
+            return (draw.start < draw.end).then_some((draw, samples));
         }
+        let (row_top, cell_h) = if self.fills_cell {
+            let pixel_top = pixel_edge(row_top);
+            (
+                pixel_top as f32,
+                (pixel_edge(row_bottom) - pixel_top) as f32,
+            )
+        } else {
+            (row_top, cell_h)
+        };
+        raster_terminal_glyph_y(
+            self.fills_cell,
+            row_top,
+            cell_h,
+            self.layout,
+            offset,
+            texture,
+            ink_rows,
+            raster_scale,
+        )
     }
 
     pub fn raster_request<'a>(
@@ -135,6 +167,8 @@ pub struct GlyphLayout {
     pub row_offset: u8,
     /// An explicit block width in physical cells; ordinary glyphs can overhang.
     pub columns: Option<usize>,
+    // Column within the OSC 66 text before applying its scale and alignment.
+    cell_offset: u16,
     horizontal_fit: Option<HorizontalFit>,
 }
 
@@ -154,6 +188,7 @@ impl GlyphLayout {
             size,
             row_offset,
             columns,
+            cell_offset: 0,
             horizontal_fit: None,
         }
     }
@@ -334,15 +369,31 @@ pub fn raster_terminal_glyph_x(
     raster_scale: f32,
 ) -> Option<(Range<f32>, Range<f32>)> {
     let col = f32::from(glyph.col);
-    let mut left = gutter + col * pitch;
-    if glyph.layout.columns.is_none() {
-        left = pixel_edge(left) as f32;
-        if glyph.fills_cell {
-            let end = col + f32::from(glyph.cells_wide);
-            let right = pixel_edge(gutter + end * pitch) as f32;
-            return (right > left).then_some((left..right, texture));
+    let left = gutter + col * pitch;
+    if glyph.fills_cell {
+        let edge = |column| pixel_edge(gutter + column * pitch) as f32;
+        let width = f32::from(glyph.cells_wide);
+        if let Some(columns) = glyph.layout.columns {
+            let (align, scale) = glyph.layout.size.horizontal_layout(columns);
+            let index = f32::from(glyph.layout.cell_offset);
+            let start = edge(col + align + index * scale);
+            let end = edge(col + align + (index + width) * scale);
+            let sample_scale = (end - start) / (texture.end - texture.start);
+            return glyph_axis(
+                start,
+                sample_scale,
+                texture,
+                edge(col)..edge(col + columns as f32),
+            );
         }
+        let draw = edge(col)..edge(col + width);
+        return (draw.start < draw.end).then_some((draw, texture));
     }
+    let left = if glyph.layout.columns.is_none() {
+        pixel_edge(left) as f32
+    } else {
+        left
+    };
     raster_glyph_x(left, cell_w, glyph.layout, offset, texture, raster_scale)
 }
 
@@ -492,19 +543,17 @@ pub fn collect_row_glyphs(
             let wants_bold = cell_attrs.contains(CellAttrs::BOLD) && bold_enabled;
             let wants_italic = cell_attrs.contains(CellAttrs::ITALIC);
             let synth_bold = wants_bold && font_system.needs_synthetic_bold(sg.font_index);
-            // Shearing a registered outline would paint outside its span.
-            let registered = sg.font_index == font41::DRCS_FONT_INDEX
-                && font41::glyph::Slot::from_id(sg.glyph_id).is_some();
+            let fills_cell = font41::is_cell_graphic(sg.font_index)
+                || sg.font_index == font41::DRCS_FONT_INDEX
+                    && drcs.is_some_and(|context| font41::drcs_fills_cell(context, sg.glyph_id));
+            // Shear would shift cell graphics outside the cells they tile.
             let synth_italic =
-                wants_italic && !registered && !font_system.font_is_italic(sg.font_index);
+                wants_italic && !fills_cell && !font_system.font_is_italic(sg.font_index);
 
             let [alpha, red, green, blue] = foregrounds[usize::from(col)].to_be_bytes();
 
             collected.push(CollectedGlyph {
-                fills_cell: font41::is_cell_graphic(sg.font_index)
-                    || sg.font_index == font41::DRCS_FONT_INDEX
-                        && drcs
-                            .is_some_and(|context| font41::drcs_fills_cell(context, sg.glyph_id)),
+                fills_cell,
                 font_index: sg.font_index,
                 glyph_id: sg.glyph_id,
                 cells_wide: sg.cells_wide,
@@ -584,6 +633,10 @@ pub fn collect_row_glyphs(
                 };
             }
             let x = f32::from(sg.col) * font_system.cell_width as f32;
+            let layout = GlyphLayout {
+                cell_offset: sg.col,
+                ..layout
+            };
             collect(font_system, sg, slice.col as u16, x, layout);
         }
     }

@@ -2774,6 +2774,68 @@ mod tests {
     }
 
     #[test]
+    fn italic_and_osc66_cell_graphics_tile_at_fractional_pitch() {
+        const WIDTH: usize = 140;
+        const HEIGHT: usize = 134; // 8 rows at 16.75 pixels.
+
+        let mut fonts = FontSystem::embedded(16.0, 1);
+        fonts.cell_width = 8;
+        fonts.cell_height = 16;
+        let mut term = terminal41::test_support::TestTerm::new(16, 8, 0, 16, 8);
+        term.process(
+            concat!(
+                "\x1b[?25l\x1b[38;2;255;255;255m \u{2588} \u{2500}\u{2500}   ",
+                "\x1b[3m \u{2588} \u{2500}\u{2500}\x1b[23m",
+                "\x1b[2;1H\x1b]66;w=2:s=4;\u{2588}\u{2588}\x07",
+                "\x1b]66;w=1:s=4;\u{2588}\x07",
+                "\x1b]66;w=1:s=4:n=1:d=2:h=1:v=1;\u{2588}\x07",
+                "\x1b[8;1H ", // Keep the viewport from bottom-aligning sparse rows.
+            )
+            .as_bytes(),
+        );
+        let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let mut snap = snapshots.read().as_ref().clone();
+        snap.palette.bg = Srgb::new(0, 0, 0);
+
+        let mut pixels = vec![0; WIDTH * HEIGHT];
+        let painted = paint_frame(
+            &mut pixels,
+            winit::dpi::PhysicalSize::new(WIDTH as u32, HEIGHT as u32),
+            &mut fonts,
+            &mut GlyphCache::new(),
+            &mut TerminalPaintCache::default(),
+            &snap.rows,
+            build_startup_frame(&snap, &[], 0, Duration::ZERO),
+            TerminalFrameMode::Live,
+            Instant::now(),
+            true,
+            None,
+            None,
+            &Overlays::default().resolve(),
+            StartupChrome::default(),
+        );
+        assert_eq!(painted.gutter_px, 12.0);
+        let scanlines = pixels.as_chunks::<WIDTH>().0;
+        assert!(
+            scanlines[..17]
+                .iter()
+                .any(|line| line[36..52] == [0xffffff; 16])
+        );
+        for (y, line) in scanlines.iter().enumerate() {
+            if y < 17 {
+                assert_eq!(line[20..28], [0xffffff; 8], "full block at {y}");
+                assert_eq!(line[12..76], line[76..140], "italic graphics at {y}");
+            } else {
+                let full = if y < 84 { 0xffffff } else { 0 };
+                let aligned = if (50..84).contains(&y) { 0xffffff } else { 0 };
+                assert_eq!(line[12..108], [full; 96], "adjoining blocks at {y}");
+                assert_eq!(line[108..124], [0; 16], "alignment padding at {y}");
+                assert_eq!(line[124..140], [aligned; 16], "aligned block at {y}");
+            }
+        }
+    }
+
+    #[test]
     fn full_block_glyphs_cover_every_scanline_at_fractional_row_pitch() {
         const WIDTH: usize = 16;
         const HEIGHT: usize = 610;
