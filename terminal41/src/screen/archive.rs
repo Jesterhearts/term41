@@ -13,8 +13,8 @@ use super::resize::reflow_archived_grid;
 use crate::image::PlacedImage;
 use crate::image::VirtualAnchors;
 use crate::image::VirtualParent;
-use crate::lifecycle_ops::BlockPlaceholderIdentities;
-use crate::lifecycle_ops::PlaceholderScan;
+use crate::image::screen_images::BlockPlaceholderIdentities;
+use crate::image::screen_images::PlaceholderScan;
 use crate::selection::Selection;
 use crate::selection::SelectionMode;
 

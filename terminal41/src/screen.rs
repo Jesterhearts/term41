@@ -615,7 +615,7 @@ pub(crate) fn active_block_rendered_rows_len_for_viewport(
 ) -> usize {
     let index = screen.kitty_placements.read();
     let anchors = std::cell::LazyCell::new(|| {
-        crate::lifecycle_ops::virtual_placement_anchors(screen, viewport.cols, &index)
+        crate::image::screen_images::virtual_placement_anchors(screen, viewport.cols, &index)
     });
     active_block_rows_with_image_anchors(screen, viewport, &index, || Some(&anchors))
 }

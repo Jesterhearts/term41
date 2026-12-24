@@ -165,7 +165,7 @@ pub struct Row {
 
 #[derive(Debug, Default)]
 pub(crate) struct PlaceholderCache(
-    pub(crate) parking_lot::Mutex<Option<Box<crate::lifecycle_ops::KittyPlaceholderSummary>>>,
+    pub(crate) parking_lot::Mutex<Option<Box<crate::image::screen_images::KittyPlaceholderSummary>>>,
 );
 
 impl Clone for PlaceholderCache {

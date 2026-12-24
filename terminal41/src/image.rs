@@ -17,6 +17,7 @@ use crate::screen::scroll;
 use crate::screen::scroll::ScrollRegion;
 
 mod anchors;
+pub(crate) mod screen_images;
 pub(crate) use anchors::ScreenImages;
 
 pub const KITTY_UNICODE_PLACEHOLDER: char = '\u{10EEEE}';

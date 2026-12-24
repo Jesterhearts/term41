@@ -15,7 +15,7 @@ use crate::image::image_screen_column;
 use crate::image::kitty_placement_is_current;
 use crate::image::positioned_anchor;
 use crate::image::resolve_placement_anchor;
-use crate::lifecycle_ops;
+use crate::image::screen_images;
 use crate::screen;
 
 pub(super) fn kitty_delete_selector_supported(selector: u8) -> bool {
@@ -157,15 +157,15 @@ pub(super) fn handle_kitty_delete(
     let mut affected = HashSet::new();
     if uppercase && selector != b'f' {
         for screen in [&*screen, &*stash] {
-            affected.extend(lifecycle_ops::placed_kitty_image_ids(screen));
+            affected.extend(screen_images::placed_kitty_image_ids(screen));
         }
     }
     let virtual_anchors = if matches!(selector, 0 | b'a' | b'c' | b'p' | b'q' | b'x' | b'y') {
-        lifecycle_ops::virtual_placement_anchors(screen, viewport.cols, &store.placement_index())
+        screen_images::virtual_placement_anchors(screen, viewport.cols, &store.placement_index())
     } else {
         VirtualAnchors::new()
     };
-    let rendered_base = lifecycle_ops::image_active_rendered_base(screen);
+    let rendered_base = screen_images::image_active_rendered_base(screen);
     match selector {
         b'f' => {
             if let Ok(id) = animation::existing_image_id(cmd, store) {
@@ -247,7 +247,7 @@ pub(super) fn reclaim_kitty_images(
         return;
     }
     for screen in screens {
-        for id in lifecycle_ops::placed_kitty_image_ids(screen) {
+        for id in screen_images::placed_kitty_image_ids(screen) {
             affected.remove(&id);
             if affected.is_empty() {
                 return;
@@ -317,7 +317,7 @@ fn remove_positioned_kitty(
                 rendered_base,
             )?;
             // All rows of the image use the anchor row's horizontal scale.
-            let col = lifecycle_ops::active_image_screen_column(screen, rendered_base, row, col);
+            let col = screen_images::active_image_screen_column(screen, rendered_base, row, col);
             matches(image, (row, col)).then_some(image.id)
         })
         .collect();
@@ -367,12 +367,12 @@ pub(crate) fn erase_visible_kitty_placements(terminal: &mut crate::Terminal) {
         return;
     }
     let store = &mut terminal.images.kitty_images;
-    let virtual_anchors = lifecycle_ops::virtual_placement_anchors(
+    let virtual_anchors = screen_images::virtual_placement_anchors(
         screen,
         terminal.viewport.cols,
         &store.placement_index(),
     );
-    let rendered_base = lifecycle_ops::image_active_rendered_base(screen);
+    let rendered_base = screen_images::image_active_rendered_base(screen);
     delete_spatial_placements(
         screen,
         store,
