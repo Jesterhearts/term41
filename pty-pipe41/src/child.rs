@@ -12,6 +12,7 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use tokio::io::unix::AsyncFd;
 use tokio::sync::Notify;
+use tokio::sync::oneshot;
 
 #[cfg(windows)]
 use crate::windows::Process as PlatformChild;
@@ -215,7 +216,7 @@ async fn watch_child(
             }
             // A forced shutdown can block in waitpid or ConPTY cleanup.
             // Keep the watcher alive until the blocking worker reaps it.
-            let _ = tokio::task::spawn_blocking(move || drop(child)).await;
+            finish_child_cleanup(child, poll_interval).await;
             return None;
         }
         #[cfg(target_os = "linux")]
@@ -227,6 +228,49 @@ async fn watch_child(
             continue;
         }
         let _ = tokio::time::timeout(poll_interval, cancel.notified()).await;
+    }
+}
+
+async fn finish_child_cleanup(
+    child: ChildGuard,
+    poll_interval: Duration,
+) {
+    let (finished, done) = oneshot::channel();
+    let Err((error, mut child)) = runtime41::spawn_blocking_owned(child, move |child| {
+        drop(child);
+        let _ = finished.send(());
+    }) else {
+        let _ = done.await;
+        return;
+    };
+
+    debug!("Could not start PTY child cleanup worker: {error}");
+    // Retain the child and use nonblocking waits when no worker can start.
+    #[cfg(unix)]
+    child.signal(libc::SIGKILL);
+    #[cfg(windows)]
+    child.child.start_rollback();
+    #[cfg(windows)]
+    let deadline = std::time::Instant::now() + Duration::from_millis(250);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                child.reaped = true;
+                debug!("Could not wait for PTY child during cleanup: {error}");
+                return;
+            }
+        }
+        #[cfg(windows)]
+        if std::time::Instant::now() >= deadline {
+            debug!("PTY process {} did not finish during cleanup", child.id());
+            // Termination and console close have already been requested.
+            child.reaped = true;
+            return;
+        }
+        tokio::time::sleep(poll_interval).await;
     }
 }
 
@@ -249,11 +293,11 @@ fn child_exit_poll(child: &ChildGuard) -> Option<AsyncFd<std::os::fd::OwnedFd>> 
 
 #[cfg(test)]
 mod tests {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     use std::sync::mpsc;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     use std::thread;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     use std::time::Instant;
 
     use super::*;
@@ -261,7 +305,7 @@ mod tests {
     use crate::LaunchCommand;
     #[cfg(windows)]
     use crate::PlatformMaster;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     use crate::TEST_TIMEOUT;
     #[cfg(windows)]
     use crate::WindowsCommand;
@@ -284,6 +328,99 @@ mod tests {
         assert_eq!(status.exit_code(), 1);
         assert_eq!(status.signal(), Some("Terminated"));
         assert_eq!(status.to_string(), "Terminated by Terminated");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn forced_shutdown_reaps_child_when_a_worker_cannot_start() {
+        const TEST: &str = "child::tests::forced_shutdown_reaps_child_when_a_worker_cannot_start";
+        const CHILD: &str = "TERM41_TEST_PTY_THREAD_LIMIT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            check_forced_shutdown_under_thread_limit();
+            return;
+        }
+
+        // Keep the runtime and process limit isolated from concurrent tests.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if !output.stderr.is_empty() {
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_forced_shutdown_under_thread_limit() {
+        let runtime = runtime41::io_runtime().unwrap();
+        let (_master, slave) = unix::open(pty_size(TEST_GEOMETRY)).unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "kill -STOP $$; exec sleep 30"]);
+        let mut child = ChildGuard::new(unix::spawn(command, slave, None).unwrap());
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        // Wait for the stop so SIGHUP cannot end the child before forced
+        // cleanup.
+        let mut status = 0;
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            // SAFETY: The guard owns this child and status is writable.
+            match unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED | libc::WNOHANG) } {
+                0 => {
+                    assert!(Instant::now() < deadline, "PTY child did not stop");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                result => {
+                    assert_eq!(result, pid);
+                    child.reaped = !libc::WIFSTOPPED(status);
+                    assert!(!child.reaped, "PTY child exited before it stopped");
+                    break;
+                }
+            }
+        }
+
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: Both calls use a live rlimit value with the required access.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut limit) },
+            0
+        );
+        limit.rlim_cur = 0;
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &limit) }, 0);
+        match thread::Builder::new().spawn(|| {}) {
+            Ok(thread) => {
+                thread.join().unwrap();
+                eprintln!("Skipping: the OS does not enforce RLIMIT_NPROC for this process");
+                return;
+            }
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+        }
+
+        let (finished, result) = mpsc::channel();
+        let watcher = ChildWatcher::spawn(runtime, child, move |status| {
+            finished.send(status).unwrap();
+        });
+        assert!(child_cleanup_pending());
+        watcher.stop();
+        assert!(result.recv_timeout(TEST_TIMEOUT).unwrap().is_none());
+        // SAFETY: WNOHANG avoids blocking and status is writable.
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
     }
 
     #[cfg(windows)]

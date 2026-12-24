@@ -315,9 +315,13 @@ impl Process {
         self.wait_for(0)
     }
 
-    pub(crate) fn rollback(&self) {
+    pub(crate) fn start_rollback(&self) {
         self.close.close();
         let _ = self.kill();
+    }
+
+    pub(crate) fn rollback(&self) {
+        self.start_rollback();
         if !matches!(self.wait_for(250), Ok(Some(_))) {
             log::debug!("PTY process {} did not finish during cleanup", self.id);
         }

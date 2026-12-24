@@ -32,7 +32,19 @@ struct Pool {
 /// Run a finite blocking operation on a shared worker with access to the I/O
 /// runtime. Returns an error if a required worker cannot start.
 pub fn spawn_blocking(job: impl FnOnce() + Send + 'static) -> io::Result<()> {
-    BLOCKING.submit(super::io_runtime()?, Box::new(job))
+    spawn_blocking_owned(job, |job| job()).map_err(|(error, _)| error)
+}
+
+/// Run a blocking operation, returning its input if submission fails.
+pub fn spawn_blocking_owned<T: Send + 'static>(
+    input: T,
+    job: impl FnOnce(T) + Send + 'static,
+) -> Result<(), (io::Error, T)> {
+    let runtime = match super::io_runtime() {
+        Ok(runtime) => runtime,
+        Err(error) => return Err((error, input)),
+    };
+    BLOCKING.submit(runtime, input, job)
 }
 
 impl Pool {
@@ -48,22 +60,26 @@ impl Pool {
         }
     }
 
-    fn submit(
+    fn submit<T: Send + 'static>(
         self: &Arc<Self>,
         runtime: &'static Runtime,
-        job: Job,
-    ) -> io::Result<()> {
+        input: T,
+        job: impl FnOnce(T) + Send + 'static,
+    ) -> Result<(), (io::Error, T)> {
         let mut state = self.state.lock().unwrap();
         if state.workers < self.limit && state.jobs.len() >= state.idle {
             let pool = self.clone();
             // Start before queueing so an OS error cannot leave a rejected job
             // behind. The new worker takes this lock before checking the queue.
-            thread::Builder::new()
+            if let Err(error) = thread::Builder::new()
                 .name("term-io-blocking".into())
-                .spawn(move || pool.run(runtime))?;
+                .spawn(move || pool.run(runtime))
+            {
+                return Err((error, input));
+            }
             state.workers += 1;
         }
-        state.jobs.push_back(job);
+        state.jobs.push_back(Box::new(move || job(input)));
         self.ready.notify_one();
         Ok(())
     }
@@ -123,24 +139,20 @@ mod tests {
         let pool = Arc::new(Pool::new(1, Duration::ZERO));
         let (started, running) = mpsc::channel();
         let (release, waiting) = mpsc::channel();
-        pool.submit(
-            runtime,
-            Box::new(move || {
-                started.send(thread::current().id()).unwrap();
-                waiting.recv_timeout(TIMEOUT).unwrap();
-                panic!("blocking job failed");
-            }),
-        )
+        pool.submit(runtime, (), move |()| {
+            started.send(thread::current().id()).unwrap();
+            waiting.recv_timeout(TIMEOUT).unwrap();
+            panic!("blocking job failed");
+        })
         .unwrap();
         let worker = running.recv_timeout(TIMEOUT).unwrap();
 
         let (finished, result) = mpsc::channel();
         for order in [1, 2] {
             let finished = finished.clone();
-            pool.submit(
-                runtime,
-                Box::new(move || finished.send((order, thread::current().id())).unwrap()),
-            )
+            pool.submit(runtime, (), move |()| {
+                finished.send((order, thread::current().id())).unwrap()
+            })
             .unwrap();
         }
         assert_eq!(result.try_recv(), Err(mpsc::TryRecvError::Empty));
@@ -155,10 +167,9 @@ mod tests {
         let pool = Arc::new(Pool::new(1, Duration::ZERO));
         let (finished, result) = mpsc::channel();
         let first = finished.clone();
-        pool.submit(
-            runtime,
-            Box::new(move || first.send(thread::current().id()).unwrap()),
-        )
+        pool.submit(runtime, (), move |()| {
+            first.send(thread::current().id()).unwrap()
+        })
         .unwrap();
         let worker = result.recv_timeout(TIMEOUT).unwrap();
 
@@ -168,10 +179,9 @@ mod tests {
             thread::yield_now();
         }
 
-        pool.submit(
-            runtime,
-            Box::new(move || finished.send(thread::current().id()).unwrap()),
-        )
+        pool.submit(runtime, (), move |()| {
+            finished.send(thread::current().id()).unwrap()
+        })
         .unwrap();
         assert_ne!(result.recv_timeout(TIMEOUT).unwrap(), worker);
     }

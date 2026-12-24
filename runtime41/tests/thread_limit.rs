@@ -65,14 +65,20 @@ fn check_worker_start() {
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     assert_eq!(rejected.try_recv(), Err(mpsc::TryRecvError::Disconnected));
 
+    let (sent, pending) = mpsc::channel();
+    let (error, sent) =
+        runtime41::spawn_blocking_owned(sent, |sent| sent.send(thread::current().id()).unwrap())
+            .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(pending.try_recv(), Err(mpsc::TryRecvError::Empty));
+
     set_limit(&original);
-    let (sent, completed) = mpsc::channel();
-    runtime41::spawn_blocking(move || {
+    runtime41::spawn_blocking_owned(sent, |sent| {
         assert!(tokio::runtime::Handle::try_current().is_ok());
         sent.send(thread::current().id()).unwrap();
     })
     .unwrap();
-    let first_worker = completed.recv_timeout(TIMEOUT).unwrap();
+    let first_worker = pending.recv_timeout(TIMEOUT).unwrap();
 
     set_limit(&blocked);
     let deadline = Instant::now() + TIMEOUT;
