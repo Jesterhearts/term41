@@ -6,8 +6,7 @@ use std::io::BufRead;
 use font41::attrs::CellAttrs;
 use input_encoding41::KittyInput;
 use input_encoding41::KittyKeyEventType;
-use input_encoding41::kitty_encode_input;
-use input_encoding41::legacy_encode_named;
+use input_encoding41::encode_key_event;
 use serde_json::Value;
 use serde_json::json;
 use terminal41::ColorSource;
@@ -55,15 +54,7 @@ fn key_bytes(
         lock_keys: KittyKeys::empty(),
         event_type: KittyKeyEventType::Press,
     };
-    let c1 = term.modes.c1_mode;
-    let flags = term.kitty_keyboard.current();
-    if !flags.is_empty()
-        && let Some(bytes) = kitty_encode_input(input, flags, c1)
-    {
-        return bytes;
-    }
-    legacy_encode_named(named, modifiers, term.app_cursor_keys(), c1, false)
-        .expect("probe uses a supported named key")
+    encode_key_event(input, &term.keyboard_modes()).unwrap_or_default()
 }
 
 fn mouse_bytes(
@@ -253,6 +244,26 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vt52_keys_use_vt52_sequences_with_kitty_enabled() {
+        let mut case = json!({
+            "group": "key",
+            "cols": 12,
+            "rows": 6,
+            "steps": [
+                "\x1b[>11u",
+                "\x1b[?2l",
+                {"key": "ARROW_UP", "mods": 7},
+                {"key": "F1", "mods": 0},
+            ],
+        });
+        let expected = json!([[27, 65], [27, 80]]);
+        for split in [false, true] {
+            case["split"] = json!(split);
+            assert_eq!(probe(&case)["events"], expected);
+        }
+    }
 
     #[test]
     fn osc_observations_follow_requested_fields() {

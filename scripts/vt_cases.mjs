@@ -75,6 +75,12 @@ export function cases(names) {
       }
     }
   }
+  add("key", "vt52", [
+    `${csi}>11u`,
+    `${csi}?2l`,
+    { key: "ARROW_UP", mods: 7 },
+    { key: "F1", mods: 0 },
+  ]);
   for (const tracking of [9, 1000, 1002, 1003]) {
     for (const format of [0, 1005, 1006, 1015, 1016]) {
       for (const mods of [0, 1, 2, 4, 7]) {

@@ -9,20 +9,33 @@ use winit::keyboard::PhysicalKey;
 use crate::encode_ss3_bytes;
 use crate::legacy::legacy_modifier_param;
 
-pub(super) fn kitty_numpad_physical_code(physical: PhysicalKey) -> Option<u32> {
-    let PhysicalKey::Code(code) = physical else {
-        return None;
-    };
-    Some(keypad_key(code)?.kitty_code)
+pub(super) fn kitty_numpad_code(
+    key: &Key,
+    location: KeyLocation,
+    physical: PhysicalKey,
+) -> Option<u32> {
+    Some(keypad_key(key, location, physical)?.kitty_code)
 }
 
 struct KeypadKey {
+    code: KeyCode,
     kitty_code: u32,
     application_final: char,
     numeric: u8,
 }
 
-fn keypad_key(code: KeyCode) -> Option<KeypadKey> {
+fn keypad_key(
+    key: &Key,
+    location: KeyLocation,
+    physical: PhysicalKey,
+) -> Option<KeypadKey> {
+    let code = match physical {
+        PhysicalKey::Code(code) => code,
+        _ if location == KeyLocation::Numpad && *key == Key::Named(NamedKey::Enter) => {
+            KeyCode::NumpadEnter
+        }
+        _ => return None,
+    };
     let (kitty_code, application_final, numeric) = match code {
         KeyCode::Numpad0 => (57399, 'p', b'0'),
         KeyCode::Numpad1 => (57400, 'q', b'1'),
@@ -45,6 +58,7 @@ fn keypad_key(code: KeyCode) -> Option<KeypadKey> {
         _ => return None,
     };
     Some(KeypadKey {
+        code,
         kitty_code,
         application_final,
         numeric,
@@ -66,14 +80,8 @@ pub fn legacy_encode_keypad(
         return None;
     }
 
-    let code = match physical {
-        PhysicalKey::Code(code) => code,
-        _ if location == KeyLocation::Numpad && *key == Key::Named(NamedKey::Enter) => {
-            KeyCode::NumpadEnter
-        }
-        _ => return None,
-    };
-    let keypad = keypad_key(code)?;
+    let keypad = keypad_key(key, location, physical)?;
+    let code = keypad.code;
     if app_keypad
         && (!num_lock
             || code == KeyCode::NumpadEnter

@@ -10,7 +10,7 @@ use winit::keyboard::PhysicalKey;
 
 use crate::encode_csi_bytes;
 use crate::function_key_tilde_code;
-use crate::keypad::kitty_numpad_physical_code;
+use crate::keypad::kitty_numpad_code;
 use crate::shortcuts::base_layout_code;
 
 const LOCK_MODIFIERS: u8 = KittyKeys::CAPS_LOCK.bits() | KittyKeys::NUM_LOCK.bits();
@@ -96,8 +96,7 @@ pub fn kitty_encode_press(
     ))
 }
 
-// Reduce platform key data to the identities used by the protocol. Only
-// named keys need a location; physical keys contribute keypad and layout codes.
+// Reduce platform key data to the identities used by the protocol.
 enum ProtocolKey {
     Character {
         primary: u32,
@@ -143,7 +142,7 @@ fn kitty_encode_event(
     };
     let event = ProtocolEvent {
         key,
-        keypad: kitty_numpad_physical_code(input.physical),
+        keypad: kitty_numpad_code(input.key, input.location, input.physical),
         text: input.text,
         mod_bits: kitty_modifier_bits(input.modifiers, input.lock_keys),
         event_type: input.event_type,
@@ -647,6 +646,7 @@ fn kitty_named_code(
 
 #[cfg(test)]
 mod tests {
+    use winit::keyboard::NativeKeyCode;
     use winit::keyboard::SmolStr;
 
     use super::*;
@@ -1254,6 +1254,46 @@ mod tests {
                 format!("\x1b[{code};1:3u").as_bytes()
             );
         }
+    }
+
+    #[test]
+    fn numpad_enter_without_physical_code_keeps_its_event_identity() {
+        let enter = Key::Named(NamedKey::Enter);
+        let press = KittyInput {
+            key: &enter,
+            key_without_modifiers: &enter,
+            text: Some("\r"),
+            location: KeyLocation::Numpad,
+            physical: PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
+            modifiers: ModifiersState::empty(),
+            lock_keys: KittyKeys::empty(),
+            event_type: KittyKeyEventType::Press,
+        };
+        let flags = KittyFlags::DISAMBIGUATE_ESCAPE_CODES | KittyFlags::REPORT_EVENT_TYPES;
+        let mode = C1Mode::SevenBit;
+        let (bytes, identity) = kitty_encode_press(press, flags, mode).unwrap();
+        assert_eq!(bytes, b"\x1b[57414;1:1u");
+        let identity = identity.unwrap();
+        let repeat = KittyInput {
+            event_type: KittyKeyEventType::Repeat,
+            ..press
+        };
+        assert_eq!(identity.repeat(repeat, flags, mode), b"\x1b[57414;1:2u");
+        assert_eq!(
+            identity.release(press.modifiers, press.lock_keys, mode),
+            b"\x1b[57414;1:3u"
+        );
+        assert!(
+            kitty_encode_input(
+                KittyInput {
+                    location: KeyLocation::Standard,
+                    ..press
+                },
+                flags,
+                mode,
+            )
+            .is_none()
+        );
     }
 
     #[test]
