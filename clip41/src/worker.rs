@@ -28,6 +28,7 @@ use crate::mime::Operation;
 use crate::mime::PasteFormats;
 use crate::mime::PasteScope;
 use crate::mime::Response;
+use crate::mime::snapshot_formats;
 
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -256,7 +257,10 @@ impl WorkerBackend {
         if names.is_empty() {
             return None;
         }
-        let requested = snapshot_names(std::str::from_utf8(&names).ok()?, scope);
+        let offered = std::str::from_utf8(&names).ok()?.split_ascii_whitespace();
+        let requested: Vec<_> = snapshot_formats(offered, |name| name, scope)
+            .map(str::to_owned)
+            .collect();
         let parts = if requested.is_empty() {
             Vec::new()
         } else {
@@ -280,13 +284,19 @@ impl WorkerBackend {
         ordered_after_copy: bool,
         deadline: Instant,
     ) -> Response {
+        let writing = matches!(operation, Operation::Write(_));
+        let index = selection_index(kind);
+        if writing {
+            // Even a write that expires before reaching the platform must
+            // prevent ordered reads from seeing older contents.
+            self.write_outcomes[index] = Some(WriteOutcome::Failed);
+        }
         if Instant::now() >= deadline {
             return Response::Failed;
         }
-        let writing = matches!(operation, Operation::Write(_));
         // A failed or local copy must never expose older system contents.
         if !writing && ordered_after_copy {
-            match self.write_outcomes[selection_index(kind)] {
+            match self.write_outcomes[index] {
                 Some(WriteOutcome::Failed) => return Response::Failed,
                 Some(WriteOutcome::LocalOnly) => return self.local_formats(kind, operation),
                 _ => {}
@@ -306,6 +316,9 @@ impl WorkerBackend {
             return self.local_formats(kind, operation);
         }
         self.reconnect(deadline);
+        if writing && Instant::now() >= deadline {
+            return Response::Failed;
+        }
         if self.clipboard.is_none() && !writing {
             return self.local_formats(kind, operation);
         }
@@ -319,16 +332,11 @@ impl WorkerBackend {
         };
         self.release_failed_worker();
         if reading && result.as_ref().is_ok_and(|parts| !parts.is_empty()) {
-            self.fallback[selection_index(kind)] = FallbackText::System;
+            self.fallback[index] = FallbackText::System;
         }
-        if writing {
-            let index = selection_index(kind);
-            self.write_outcomes[index] = Some(if result.is_ok() {
-                self.fallback[index] = FallbackText::System;
-                WriteOutcome::System
-            } else {
-                WriteOutcome::Failed
-            });
+        if writing && result.is_ok() {
+            self.fallback[index] = FallbackText::System;
+            self.write_outcomes[index] = Some(WriteOutcome::System);
         }
         match result {
             Ok(_) if writing => Response::Written(WriteOutcome::System),
@@ -897,37 +905,6 @@ fn check_blocking_request() -> Result<(), String> {
     Ok(())
 }
 
-fn snapshot_names(
-    names: &str,
-    scope: PasteScope,
-) -> Vec<String> {
-    let mut requested = Vec::new();
-    let mut text = false;
-    for name in names.split_ascii_whitespace() {
-        if crate::mime::is_text(name) {
-            // A paste grant can serve either text alias from one snapshot.
-            if text {
-                continue;
-            }
-            text = true;
-        } else if scope == PasteScope::Text {
-            continue;
-        }
-        requested.push(name.to_owned());
-    }
-    requested
-}
-
-#[test]
-fn snapshots_read_text_once_even_with_wayland_aliases() {
-    let names = "text/plain;charset=utf-8 text/html text/plain application/test";
-    assert_eq!(snapshot_names(names, PasteScope::Text), [crate::mime::UTF8]);
-    assert_eq!(
-        snapshot_names(names, PasteScope::All),
-        [crate::mime::UTF8, "text/html", "application/test"]
-    );
-}
-
 pub(super) fn paste_formats(
     worker: &ClipboardWorker,
     kind: ClipboardKind,
@@ -1136,6 +1113,77 @@ mod tests {
             retry_at: Some(Instant::now() + retry_after),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn an_expired_mime_write_blocks_ordered_reads_of_old_contents() {
+        let kind = ClipboardKind::Clipboard;
+        let other = ClipboardKind::Primary;
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        for name in [crate::mime::TEXT, "application/test"] {
+            let mut backend = disconnected_backend(RECONNECT_INTERVAL);
+            backend.set(kind, "older", deadline).unwrap();
+            backend.set(other, "other selection", deadline).unwrap();
+            let write = Operation::Write(vec![(name.into(), b"new".as_slice().into())]);
+
+            assert!(matches!(
+                backend.formats(kind, write, false, Instant::now()),
+                Response::Failed
+            ));
+            assert!(matches!(
+                backend.get(kind, true),
+                Err(arboard::Error::ContentNotAvailable)
+            ));
+            assert!(
+                backend
+                    .paste(kind, PasteScope::All, true, deadline)
+                    .is_none()
+            );
+            assert_eq!(backend.get(other, true).unwrap(), "other selection");
+            assert_eq!(backend.get(kind, false).unwrap(), "older");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn paste_uses_only_the_first_offered_text_alias_in_both_scopes() {
+        let names = b"text/plain;charset=utf-8 text/html text/plain";
+        const LIST_RESPONSE: &[u8] =
+            b"\x00.\x00\x2d\x00\x00\x00text/plain;charset=utf-8 text/html text/plain";
+        let (clipboard, peer) = scripted_test_worker(&[
+            (b"\x05\x00\x00", LIST_RESPONSE),
+            (
+                b"\x05\x00\x01text/plain;charset=utf-8\x00",
+                b"\x00text/plain;charset=utf-8\x00\x05\x00\x00\x00first",
+            ),
+            (b"\x05\x00\x00", LIST_RESPONSE),
+            (
+                b"\x05\x00\x01text/plain;charset=utf-8\x00text/html\x00",
+                b"\x00text/plain;charset=utf-8\x00\x05\x00\x00\x00first\
+                  text/html\x00\x04\x00\x00\x00rich",
+            ),
+        ]);
+        let mut backend = WorkerBackend {
+            clipboard: Some(PlatformClipboard::Process(clipboard)),
+            ..Default::default()
+        };
+        let expected = [
+            (crate::mime::UTF8.into(), b"first".as_slice().into()),
+            ("text/html".into(), b"rich".as_slice().into()),
+        ];
+        for (scope, count) in [(PasteScope::Text, 1), (PasteScope::All, 2)] {
+            let snapshot = backend
+                .paste(
+                    ClipboardKind::Clipboard,
+                    scope,
+                    false,
+                    Instant::now() + REQUEST_TIMEOUT,
+                )
+                .unwrap();
+            assert_eq!(&*snapshot.names, names);
+            assert_eq!(snapshot.parts, expected[..count]);
+        }
+        peer.join().unwrap();
     }
 
     #[cfg(target_os = "linux")]

@@ -27,13 +27,14 @@ pub enum PasteScope {
 }
 
 #[test]
-fn only_explicit_rich_pastes_capture_binary_data() {
+fn paste_captures_one_text_alias_and_only_explicitly_requested_binary_data() {
     let mut clipboard = Clipboard::in_memory();
     let kind = ClipboardKind::Clipboard;
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     let parts: Formats = vec![
-        (TEXT.into(), b"hello".as_slice().into()),
+        (UTF8.into(), b"first alias".as_slice().into()),
         ("application/test".into(), [0, 255].as_slice().into()),
+        (TEXT.into(), b"second alias".as_slice().into()),
     ];
     assert!(clipboard.submit_formats(kind, Operation::Write(parts.clone()), deadline, |_| {}));
     for (scope, count) in [(PasteScope::Text, 1), (PasteScope::All, 2)] {
@@ -41,7 +42,10 @@ fn only_explicit_rich_pastes_capture_binary_data() {
         assert!(clipboard.paste_formats(kind, scope, deadline, move |data| tx.send(data).unwrap()));
         let snapshot = rx.try_recv().unwrap().unwrap();
         assert_eq!(snapshot.parts, parts[..count]);
-        assert_eq!(&*snapshot.names, b"text/plain application/test");
+        assert_eq!(
+            &*snapshot.names,
+            b"text/plain;charset=utf-8 application/test text/plain"
+        );
     }
 }
 
@@ -74,6 +78,23 @@ pub enum Response {
 
 pub fn is_text(name: &str) -> bool {
     name.eq_ignore_ascii_case(TEXT) || name.eq_ignore_ascii_case(UTF8)
+}
+
+pub(super) fn snapshot_formats<T>(
+    formats: impl Iterator<Item = T>,
+    name: impl Fn(&T) -> &str,
+    scope: PasteScope,
+) -> impl Iterator<Item = T> {
+    let mut has_text = false;
+    formats.filter(move |format| {
+        if is_text(name(format)) {
+            // A paste grant serves both text aliases from the first one
+            // offered.
+            !std::mem::replace(&mut has_text, true)
+        } else {
+            scope == PasteScope::All
+        }
+    })
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -179,9 +200,7 @@ impl Clipboard {
                             .join(" ")
                             .into_bytes()
                             .into(),
-                        parts: parts
-                            .iter()
-                            .filter(|(name, _)| scope == PasteScope::All || is_text(name))
+                        parts: snapshot_formats(parts.iter(), |part| &part.0, scope)
                             .cloned()
                             .collect(),
                     }
