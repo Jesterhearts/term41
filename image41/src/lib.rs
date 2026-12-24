@@ -16,6 +16,16 @@ use std::time::Duration;
 
 use utils41::decode_png_rgba;
 
+/// Bytes needed for decoded RGBA pixels, or `None` on size overflow.
+pub fn rgba_bytes(
+    width: u32,
+    height: u32,
+) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+}
+
 /// A single frame of a decoded image. Static images carry exactly one
 /// frame with `delay = Duration::ZERO`; animated images (GIFs today) carry
 /// multiple frames with per-frame presentation delays.
@@ -245,7 +255,7 @@ fn decode_jpeg_rgba(
     let (width, height) = decoder.dimensions()?;
     let width = u32::try_from(width).ok()?;
     let height = u32::try_from(height).ok()?;
-    let expected_len = kitty::rgba_bytes(width, height)?;
+    let expected_len = rgba_bytes(width, height)?;
     if expected_len > max_bytes {
         return None;
     }
@@ -328,6 +338,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn rgba_size_is_checked_and_keeps_the_kitty_export() {
+        for rgba_bytes in [crate::rgba_bytes, crate::kitty::rgba_bytes] {
+            assert_eq!(rgba_bytes(2, 3), Some(24));
+            assert_eq!(rgba_bytes(0, u32::MAX), Some(0));
+            assert_eq!(rgba_bytes(u32::MAX, u32::MAX), None);
+        }
+    }
 
     fn asymmetric_jpeg() -> Vec<u8> {
         BASE64

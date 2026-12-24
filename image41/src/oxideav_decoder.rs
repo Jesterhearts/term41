@@ -176,7 +176,7 @@ fn select_decoder(
         .find_map(|s| {
             let mut stream = s.clone();
             if let Some((w, h)) = stream.params.width.zip(stream.params.height)
-                && crate::kitty::rgba_bytes(w, h)? > limit
+                && crate::rgba_bytes(w, h)? > limit
             {
                 return None;
             }
@@ -287,7 +287,7 @@ impl FrameReader {
             .budget
             .as_ref()
             .map_or(MAX_FRAME_BYTES, |budget| budget.bytes_left);
-        let bytes = crate::kitty::rgba_bytes(width, height)
+        let bytes = crate::rgba_bytes(width, height)
             .filter(|&bytes| bytes <= limit)
             .ok_or_else(|| Error::resource_exhausted("packed video frame byte budget exceeded"))?;
         if let Some(budget) = &mut self.budget {

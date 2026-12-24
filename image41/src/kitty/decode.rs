@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use super::KittyCommand;
 use crate::DecodedImage;
+use crate::rgba_bytes;
 
 /// Decode a base64 payload, optionally decompress, then interpret as pixels.
 ///
@@ -117,15 +118,16 @@ pub fn decode_file_payload_with_limits(
                     }
                     _ => size,
                 };
-                let bytes = media_io41::snapshot(
-                    name.to_str()?,
-                    cmd.data_offset as usize,
-                    size,
-                    file_limit,
-                )?;
+                let name = name.to_str()?;
+                let start = cmd.data_offset as usize;
+                #[cfg(windows)]
+                let bytes = media_io41::snapshot(name, start, size, file_limit)?;
+                #[cfg(target_os = "macos")]
+                let (bytes, cleanup) =
+                    media_io41::snapshot_with_cleanup(name, start, size, file_limit)?;
                 let image = decode_data(cmd, bytes, payload_limit, decoded_limit)?;
                 #[cfg(target_os = "macos")]
-                rustix::shm::unlink(&name).ok()?;
+                cleanup.unlink()?;
                 return Some(image);
             }
             return consume_media(path, cmd, file_limit, payload_limit, decoded_limit);
@@ -506,16 +508,6 @@ fn decode_rgba(
     Some(DecodedImage::single_frame(width, height, data))
 }
 
-/// Bytes needed for decoded RGBA pixels, or `None` on size overflow.
-pub fn rgba_bytes(
-    width: u32,
-    height: u32,
-) -> Option<usize> {
-    (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(4)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,6 +561,30 @@ mod tests {
         let image = decode_file_payload_from_path(&cmd, &path, true, 4).unwrap();
         assert_eq!(image.frames[0].pixels, [12, 34, 56, 255]);
         assert!(!path.exists());
+    }
+
+    #[cfg(all(target_os = "macos", feature = "file-media"))]
+    #[test]
+    fn posix_shared_memory_is_removed_only_after_a_successful_decode() {
+        use rustix::shm;
+
+        let name = format!("/term41-image-{}", std::process::id());
+        let path = Path::new(&name);
+        let fd = shm::open(
+            &name,
+            shm::OFlags::CREATE | shm::OFlags::EXCL | shm::OFlags::RDWR,
+            shm::Mode::RUSR | shm::Mode::WUSR,
+        )
+        .unwrap();
+        rustix::fs::ftruncate(&fd, 16384).unwrap();
+        let invalid = parse_command(b"t=s,f=100,S=4");
+        assert!(decode_file_payload_from_path(&invalid, path, true, 4).is_none());
+        let cmd = parse_command(b"t=s,f=32,s=1,v=1,S=4");
+        let image = decode_file_payload_from_path(&cmd, path, true, 4);
+        let name_remaining = shm::open(&name, shm::OFlags::RDONLY, shm::Mode::empty()).is_ok();
+        let _ = shm::unlink(&name);
+        assert_eq!(image.unwrap().frames[0].pixels, [0; 4]);
+        assert!(!name_remaining);
     }
 
     #[cfg(windows)]

@@ -146,7 +146,7 @@ pub(super) fn valid_image(image: &DecodedImage) -> bool {
     image.width != 0
         && image.height != 0
         && image.frames.len() == 1
-        && super::rgba_bytes(image.width, image.height) == Some(image.frames[0].pixels.len())
+        && crate::rgba_bytes(image.width, image.height) == Some(image.frames[0].pixels.len())
 }
 
 fn playback_position(

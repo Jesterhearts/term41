@@ -9,6 +9,17 @@ pub fn snapshot(
     size: usize,
     limit: usize,
 ) -> Option<Vec<u8>> {
+    snapshot_with_cleanup(name, start, size, limit).map(|(bytes, _)| bytes)
+}
+
+/// Copy a range and retain the original shared memory object for later cleanup.
+#[cfg(target_os = "macos")]
+pub fn snapshot_with_cleanup(
+    name: &str,
+    start: usize,
+    size: usize,
+    limit: usize,
+) -> Option<(Vec<u8>, SharedMemoryCleanup<'_>)> {
     use mach2::traps::mach_task_self;
     use mach2::vm::mach_vm_read_overwrite;
     use rustix::mm::MapFlags;
@@ -31,7 +42,7 @@ pub fn snapshot(
     // SAFETY: The OS chooses a fresh address for a nonempty read-only
     // mapping. The kernel copies into our owned buffer before we unmap.
     // No pointer to the mapped region escapes this block.
-    unsafe {
+    let copied_all = unsafe {
         let base = mmap(
             std::ptr::null_mut(),
             extent,
@@ -50,7 +61,84 @@ pub fn snapshot(
             &mut copied,
         );
         munmap(base, extent).ok()?;
-        (result == 0 && copied == len as u64).then_some(bytes)
+        result == 0 && copied == len as u64
+    };
+    copied_all.then_some((bytes, SharedMemoryCleanup { name, fd }))
+}
+
+/// Holds the original shared memory descriptor until cleanup or discard.
+#[cfg(target_os = "macos")]
+pub struct SharedMemoryCleanup<'a> {
+    name: &'a str,
+    fd: rustix::fd::OwnedFd,
+}
+
+#[cfg(target_os = "macos")]
+impl SharedMemoryCleanup<'_> {
+    /// Unlink only after verifying that the name still resolves to the
+    /// snapshot's object.
+    ///
+    /// The check is best effort. `shm_unlink` takes only a name, so a
+    /// concurrent unlink and replacement between the check and the call can
+    /// still win.
+    pub fn unlink(self) -> Option<()> {
+        use rustix::shm;
+
+        let original = first_page_object_id(&self.fd)?;
+        let current = shm::open(self.name, shm::OFlags::RDONLY, shm::Mode::empty()).ok()?;
+        if first_page_object_id(&current)? != original {
+            return None;
+        }
+        shm::unlink(self.name).ok()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn first_page_object_id(fd: &rustix::fd::OwnedFd) -> Option<u64> {
+    use mach2::traps::mach_task_self;
+    use mach2::vm::mach_vm_region_recurse;
+    use mach2::vm_region::vm_region_submap_info_64;
+    use rustix::mm::MapFlags;
+    use rustix::mm::ProtFlags;
+    use rustix::mm::mmap;
+    use rustix::mm::munmap;
+
+    // XNU's pshm_stat leaves st_dev and st_ino zero. Separate shared memory
+    // objects get separate backing VM objects; MAP_SHARED exposes the same
+    // first backing object for each open of a given name. The live fd pins it.
+    // SAFETY: The OS chooses a fresh address. We query its region metadata
+    // into a buffer with the Mach ABI's layout and do not access mapped bytes.
+    unsafe {
+        let base = mmap(
+            std::ptr::null_mut(),
+            1,
+            ProtFlags::READ,
+            MapFlags::SHARED,
+            fd,
+            0,
+        )
+        .ok()?;
+        let mut address = base as u64;
+        let mut size = 0;
+        let mut depth = 0;
+        let mut info = vm_region_submap_info_64::default();
+        let mut count = vm_region_submap_info_64::count();
+        let result = mach_vm_region_recurse(
+            mach_task_self(),
+            &mut address,
+            &mut size,
+            &mut depth,
+            std::ptr::from_mut(&mut info).cast(),
+            &mut count,
+        );
+        munmap(base, 1).ok()?;
+        (result == 0
+            && count == vm_region_submap_info_64::count()
+            && address == base as u64
+            && info.offset == 0
+            && info.is_submap == 0
+            && info.object_id_full != 0)
+            .then_some(info.object_id_full)
     }
 }
 
@@ -147,21 +235,42 @@ pub fn delete_on_close(file: std::fs::File) -> Option<()> {
 #[cfg(target_os = "macos")]
 #[test]
 fn snapshot_respects_posix_range_and_keeps_the_name_until_cleanup() {
-    use rustix::shm;
     let name = format!("/term41-{}", std::process::id());
+    create_posix_test_object(&name);
+    let (range, cleanup) = snapshot_with_cleanup(&name, 2, 4, 4).unwrap();
+    assert!(snapshot(&name, 2, 5, 4).is_none());
+    assert_eq!(snapshot(&name, 2, 4, 4), Some(vec![0; 4]));
+    cleanup.unlink().unwrap();
+    assert_eq!(range, vec![0; 4]);
+    assert_eq!(snapshot(&name, 2, 4, 4), None);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn snapshot_cleanup_preserves_a_replacement_with_the_same_size_and_owner() {
+    use rustix::shm;
+    let name = format!("/term41-replace-{}", std::process::id());
+    create_posix_test_object(&name);
+    let (_, cleanup) = snapshot_with_cleanup(&name, 0, 4, 4).unwrap();
+    shm::unlink(&name).unwrap();
+    create_posix_test_object(&name);
+    let removed = cleanup.unlink();
+    let replacement = snapshot(&name, 0, 4, 4);
+    let _ = shm::unlink(&name);
+    assert_eq!(removed, None);
+    assert_eq!(replacement, Some(vec![0; 4]));
+}
+
+#[cfg(all(target_os = "macos", test))]
+fn create_posix_test_object(name: &str) {
+    use rustix::shm;
     let fd = shm::open(
-        &name,
+        name,
         shm::OFlags::CREATE | shm::OFlags::EXCL | shm::OFlags::RDWR,
         shm::Mode::RUSR | shm::Mode::WUSR,
     )
     .unwrap();
     rustix::fs::ftruncate(&fd, 16384).unwrap();
-    let range = snapshot(&name, 2, 4, 4);
-    let oversized = snapshot(&name, 2, 5, 4);
-    shm::unlink(&name).unwrap();
-    assert_eq!(range, Some(vec![0; 4]));
-    assert_eq!(oversized, None);
-    assert_eq!(snapshot(&name, 2, 4, 4), None);
 }
 
 #[cfg(windows)]

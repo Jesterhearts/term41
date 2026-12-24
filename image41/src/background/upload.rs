@@ -1,6 +1,6 @@
 use super::BackgroundFrame;
 use super::MAX_DECODED_BYTES;
-use crate::kitty::rgba_bytes;
+use crate::rgba_bytes;
 
 pub struct BackgroundUpload {
     source: (u32, u32),
