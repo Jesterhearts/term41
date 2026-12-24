@@ -810,26 +810,35 @@ fn collect_link_paths(
     path: &Path,
     links: &mut BTreeSet<PathBuf>,
 ) {
-    for component in path.ancestors() {
-        let (Some(parent), Some(name)) = (component.parent(), component.file_name()) else {
-            continue;
-        };
-        let Ok(parent) = parent.canonicalize() else {
-            continue;
-        };
-        let entry = parent.join(name);
-        match entry.symlink_metadata() {
-            Ok(metadata) if metadata.is_symlink() => {
-                if links.insert(entry.clone())
-                    && let Ok(target) = entry.read_link()
-                {
-                    collect_link_paths(&parent.join(target), links);
+    // Each read_link can extend the traversal even when canonicalize would
+    // reject the full chain. Bound target reads while keeping watch points
+    // already found, including missing components that might be created.
+    const MAX_LINK_TARGETS: usize = 64;
+    let mut remaining = MAX_LINK_TARGETS;
+    let mut pending = vec![path.to_owned()];
+    while let Some(path) = pending.pop() {
+        for component in path.ancestors() {
+            let (Some(parent), Some(name)) = (component.parent(), component.file_name()) else {
+                continue;
+            };
+            let Ok(parent) = parent.canonicalize() else {
+                continue;
+            };
+            let entry = parent.join(name);
+            match entry.symlink_metadata() {
+                Ok(metadata) if metadata.is_symlink() => {
+                    if links.insert(entry.clone()) && remaining > 0 {
+                        remaining -= 1;
+                        if let Ok(target) = entry.read_link() {
+                            pending.push(parent.join(target));
+                        }
+                    }
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    links.insert(entry);
+                }
+                _ => {}
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                links.insert(entry);
-            }
-            _ => {}
         }
     }
 }
@@ -1012,6 +1021,42 @@ mod tests {
     #[track_caller]
     pub(super) fn receive<T>(channel: &mpsc::Receiver<T>) -> T {
         channel.recv_timeout(TEST_TIMEOUT).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_paths_bound_long_symlink_chains() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        for index in 0..128 {
+            symlink(
+                format!("link-{}", index + 1),
+                root.join(format!("link-{index}")),
+            )
+            .unwrap();
+        }
+        let mut links = BTreeSet::new();
+        collect_link_paths(&root.join("link-0"), &mut links);
+        assert_eq!(
+            links,
+            (0..=64)
+                .map(|index| root.join(format!("link-{index}")))
+                .collect()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_paths_keep_each_link_in_a_symlink_cycle() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        symlink("second", &first).unwrap();
+        symlink("first", &second).unwrap();
+        let mut links = BTreeSet::new();
+        collect_link_paths(&first, &mut links);
+        assert_eq!(links, BTreeSet::from([first, second]));
     }
 
     #[cfg(target_os = "linux")]
