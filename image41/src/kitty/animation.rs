@@ -4,7 +4,11 @@ use std::time::Duration;
 
 use utils41::Instant;
 
-use super::KittyCommand;
+use super::AnimationControlParams;
+use super::AnimationPlayback;
+use super::FrameBlend;
+use super::FrameComposeParams;
+use super::FrameTransmitParams;
 use super::KittyImageStore;
 use crate::DecodedImage;
 
@@ -547,7 +551,7 @@ impl KittyImageStore {
     pub fn transmit_frame(
         &mut self,
         id: u32,
-        cmd: &KittyCommand,
+        cmd: &FrameTransmitParams,
         patch: DecodedImage,
         max_bytes: usize,
         now: Instant,
@@ -560,7 +564,7 @@ impl KittyImageStore {
     pub fn plan_transmission(
         &self,
         id: u32,
-        cmd: &KittyCommand,
+        cmd: &FrameTransmitParams,
         patch: DecodedImage,
         max_bytes: usize,
     ) -> Result<KittyFrameEdit, KittyAnimationError> {
@@ -571,23 +575,23 @@ impl KittyImageStore {
         let width = image.root().width;
         let height = image.root().height;
         let dst = Rectangle {
-            x: cmd.src_x,
-            y: cmd.src_y,
+            x: cmd.destination_x,
+            y: cmd.destination_y,
             width: patch.width,
             height: patch.height,
         };
         validate_rectangle(dst, width, height)?;
-        if cmd.cell_x_offset > 1 || !valid_image(&patch) {
+        if cmd.blend == FrameBlend::Unsupported || !valid_image(&patch) {
             return Err(KittyAnimationError::InvalidArgument);
         }
-        let target = if cmd.rows == 0 || cmd.rows as usize > image.frames.len() {
+        let target = if cmd.frame_number == 0 || cmd.frame_number as usize > image.frames.len() {
             None
         } else {
-            Some(frame_index(cmd.rows, image.frames.len())?)
+            Some(frame_index(cmd.frame_number, image.frames.len())?)
         };
-        let base = if target.is_none() && cmd.columns != 0 {
+        let base = if target.is_none() && cmd.base_frame != 0 {
             Some(
-                frame_index(cmd.columns, image.frames.len())
+                frame_index(cmd.base_frame, image.frames.len())
                     .map_err(|_| KittyAnimationError::InvalidArgument)?,
             )
         } else {
@@ -609,7 +613,7 @@ impl KittyImageStore {
             None => Canvas::Background {
                 width,
                 height,
-                rgba: cmd.cell_y_offset,
+                rgba: cmd.background_rgba,
             },
         };
         let previous = target.map_or(DEFAULT_GAP, |index| image.frames[index].gap);
@@ -620,14 +624,14 @@ impl KittyImageStore {
                 generation: image.update_generation,
                 output_bytes: bytes,
                 index: target,
-                gap: Some(frame_gap(cmd.z_index, previous)),
+                gap: Some(frame_gap(cmd.gap_ms, previous)),
             },
             canvas,
             patch: FramePatch {
                 source: Some(patch),
                 src,
                 dst,
-                overwrite: cmd.cell_x_offset == 1,
+                overwrite: cmd.blend == FrameBlend::Overwrite,
             },
         })
     }
@@ -731,30 +735,30 @@ impl KittyImageStore {
     pub fn control_animation(
         &mut self,
         id: u32,
-        cmd: &KittyCommand,
+        cmd: &AnimationControlParams,
         now: Instant,
     ) -> Result<(), KittyAnimationError> {
         let image = self
             .images
             .get_mut(&id)
             .ok_or(KittyAnimationError::MissingImage)?;
-        if cmd.width > 3 {
-            return Err(KittyAnimationError::InvalidArgument);
-        }
-        let selected = frame_index(cmd.columns, image.frames.len()).ok();
-        let affected = frame_index(cmd.rows, image.frames.len()).ok();
+        let playback = match cmd.playback {
+            AnimationPlayback::Unchanged => None,
+            AnimationPlayback::Stopped => Some(PlaybackMode::Stopped),
+            AnimationPlayback::Loading => Some(PlaybackMode::Loading),
+            AnimationPlayback::Running => Some(PlaybackMode::Running),
+            AnimationPlayback::Unsupported => return Err(KittyAnimationError::InvalidArgument),
+        };
+        let selected = frame_index(cmd.current_frame, image.frames.len()).ok();
+        let affected = frame_index(cmd.timed_frame, image.frames.len()).ok();
         settle_playback(image, now);
         if let Some(index) = affected {
-            image.frames[index].gap = frame_gap(cmd.z_index, image.frames[index].gap);
+            image.frames[index].gap = frame_gap(cmd.gap_ms, image.frames[index].gap);
             clamp_elapsed_to_gap(image, index);
         }
-        let entering_loading = cmd.width == 2 && image.mode != PlaybackMode::Loading;
-        if cmd.width != 0 {
-            let mode = match cmd.width {
-                1 => PlaybackMode::Stopped,
-                2 => PlaybackMode::Loading,
-                _ => PlaybackMode::Running,
-            };
+        let entering_loading =
+            playback == Some(PlaybackMode::Loading) && image.mode != PlaybackMode::Loading;
+        if let Some(mode) = playback {
             if image.mode == PlaybackMode::Stopped || mode == PlaybackMode::Stopped {
                 image.frame_elapsed = Duration::ZERO;
             }
@@ -768,8 +772,8 @@ impl KittyImageStore {
         } else if entering_loading {
             normalize_loading_playhead(image);
         }
-        if cmd.height != 0 {
-            image.loop_limit = (cmd.height > 1).then_some(u64::from(cmd.height - 1));
+        if let Some(count) = cmd.loop_count {
+            image.loop_limit = (count != 0).then_some(u64::from(count));
         }
         self.mark_image_updated(id);
         Ok(())
@@ -780,7 +784,7 @@ impl KittyImageStore {
     pub fn compose_frame(
         &mut self,
         id: u32,
-        cmd: &KittyCommand,
+        cmd: &FrameComposeParams,
     ) -> Result<(), KittyAnimationError> {
         let edit = self.plan_composition(id, cmd)?;
         self.apply_in_place(edit, Instant::now());
@@ -791,27 +795,35 @@ impl KittyImageStore {
     pub fn plan_composition(
         &self,
         id: u32,
-        cmd: &KittyCommand,
+        cmd: &FrameComposeParams,
     ) -> Result<KittyFrameEdit, KittyAnimationError> {
         let image = self
             .images
             .get(&id)
             .ok_or(KittyAnimationError::MissingImage)?;
-        let source = frame_index(cmd.rows, image.frames.len())?;
-        let destination = frame_index(cmd.columns, image.frames.len())?;
+        let source = frame_index(cmd.source_frame, image.frames.len())?;
+        let destination = frame_index(cmd.destination_frame, image.frames.len())?;
         let width = image.root().width;
         let height = image.root().height;
-        let rect_width = if cmd.src_w == 0 { width } else { cmd.src_w };
-        let rect_height = if cmd.src_h == 0 { height } else { cmd.src_h };
+        let rect_width = if cmd.region_width == 0 {
+            width
+        } else {
+            cmd.region_width
+        };
+        let rect_height = if cmd.region_height == 0 {
+            height
+        } else {
+            cmd.region_height
+        };
         let src = Rectangle {
-            x: cmd.cell_x_offset,
-            y: cmd.cell_y_offset,
+            x: cmd.source_x,
+            y: cmd.source_y,
             width: rect_width,
             height: rect_height,
         };
         let dst = Rectangle {
-            x: cmd.src_x,
-            y: cmd.src_y,
+            x: cmd.destination_x,
+            y: cmd.destination_y,
             ..src
         };
         validate_rectangle(src, width, height)?;
@@ -833,7 +845,7 @@ impl KittyImageStore {
                 source: (source != destination).then(|| image.frames[source].image.clone()),
                 src,
                 dst,
-                overwrite: cmd.no_move_cursor,
+                overwrite: cmd.overwrite,
             },
         })
     }

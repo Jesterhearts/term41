@@ -25,10 +25,13 @@ fuzz_target!(|input: &[u8]| {
         1 => decode_sixel(payload, protocol & 4 != 0),
         2 => {
             let command = image41::kitty::parse_command(payload);
-            if command.transmission != b'd' {
+            let Some(data) = command.action.ok().and_then(|action| action.image_data()) else {
+                return;
+            };
+            if data.medium != image41::kitty::TransmissionMedium::Direct {
                 return;
             }
-            image41::kitty::decode_payload_bounded(&command, &command.payload, DECODED_LIMIT)
+            image41::kitty::decode_payload_bounded(&data, &command.payload, DECODED_LIMIT)
         }
         _ => image41::iterm::parse_file(payload, ITERM_BASE64_LIMIT)
             .and_then(|command| image41::decode_image_bounded(&command.payload, DECODED_LIMIT)),

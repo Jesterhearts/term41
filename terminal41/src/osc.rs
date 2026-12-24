@@ -10,11 +10,11 @@ use clip41::ClipboardKind;
 use config41::ClipboardPermissions;
 #[cfg(test)]
 use config41::PermissionPolicy;
+use osc41::directory::DirectoryAction;
+use osc41::hyperlink::HyperlinkAction;
 
 use self::clipboard::ClipboardAction;
 use self::color_query::ColorControlAction;
-use self::directory::DirectoryAction;
-use self::hyperlink::HyperlinkAction;
 use self::iterm::ItermQuery;
 use self::shell_integration::ShellIntegrationAction;
 use self::shell_integration::VscodeShellIntegrationAction;
@@ -34,8 +34,6 @@ use crate::screen::ActiveDisplay;
 mod clipboard;
 
 mod color_query;
-mod directory;
-mod hyperlink;
 mod iterm;
 pub(crate) mod kitty_clipboard;
 mod kitty_color;
@@ -231,10 +229,10 @@ fn parse_osc_with_permissions<'a>(
                 .map(|(target, title)| ParsedOscAction::SetTitle(target, title))
                 .unwrap_or(ParsedOscAction::Unsupported)
         }
-        OscCommand::SetDirectory => directory::parse_file_uri(rest)
+        OscCommand::SetDirectory => osc41::directory::parse_file_uri(rest)
             .map(ParsedOscAction::SetDirectory)
             .unwrap_or(ParsedOscAction::Unsupported),
-        OscCommand::Hyperlink => ParsedOscAction::SetHyperlink(hyperlink::parse(rest)),
+        OscCommand::Hyperlink => ParsedOscAction::SetHyperlink(osc41::hyperlink::parse(rest)),
         OscCommand::PaletteColor => color_query::parse_palette(rest)
             .map(ParsedOscAction::ColorControl)
             .unwrap_or(ParsedOscAction::Unsupported),
@@ -330,7 +328,13 @@ pub(super) fn cancel(
         .flatten();
     // An unknown prefix could have dropped a file part. Never offer a
     // partial download, but preserve transfers unrelated to a known command.
-    if discarded.is_none() || (discarded == Some(1337) && could_be_iterm_multipart(rest)) {
+    if discarded.is_none()
+        || (discarded == Some(1337)
+            && image41::iterm::is_file_command_prefix(
+                rest,
+                image41::iterm::FileCommandPrefix::Multipart,
+            ))
+    {
         terminal.images.cancel_iterm_upload();
     }
     match discarded {
@@ -351,15 +355,6 @@ pub(super) fn cancel(
     }
 }
 
-fn could_be_iterm_multipart(rest: &[u8]) -> bool {
-    matches!(
-        image41::iterm::classify_file_command(rest),
-        Some(image41::iterm::FileCommand::Part(_) | image41::iterm::FileCommand::MultipartStart(_))
-    ) || [b"FilePart=".as_slice(), b"MultipartFile=", b"FileEnd"]
-        .iter()
-        .any(|command| command.starts_with(rest))
-}
-
 fn apply_hyperlink(
     terminal: &mut Terminal,
     action: HyperlinkAction<'_>,
@@ -374,7 +369,10 @@ fn apply_hyperlink(
             &mut status.current_hyperlink
         }
     };
-    hyperlink::apply(action, &mut terminal.hyperlinks, current);
+    *current = match action {
+        HyperlinkAction::Clear => None,
+        HyperlinkAction::Open { id, uri } => terminal.hyperlinks.intern(id, uri),
+    };
 }
 
 fn apply_parsed_osc(
@@ -443,11 +441,12 @@ fn apply_parsed_osc(
         SetTitle(target, title) => title::apply(target, title, metadata),
         SetDirectory(action)
         | VscodeShellIntegration(VscodeShellIntegrationAction::SetDirectory(action)) => {
-            directory::apply(
-                action,
-                &mut metadata.current_directory,
-                &mut metadata.current_directory_is_local_uri,
-            );
+            let (path, local_uri) = match action {
+                DirectoryAction::Clear => (None, false),
+                DirectoryAction::Set { path, local_uri } => (Some(path), local_uri),
+            };
+            metadata.current_directory = path;
+            metadata.current_directory_is_local_uri = local_uri;
         }
         SetHyperlink(action) => apply_hyperlink(terminal, action),
         ColorControl(action) => {

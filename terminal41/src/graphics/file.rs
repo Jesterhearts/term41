@@ -1,11 +1,21 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Weak;
 
 use config41::PermissionPolicy;
 use image41::DecodedImage;
-use image41::kitty::KittyCommand;
+use image41::kitty::DeleteSelector;
+use image41::kitty::FrameTransmitParams;
+use image41::kitty::ImageData;
+use image41::kitty::ImageIdentity;
+use image41::kitty::KittyDeleteTarget;
 use image41::kitty::KittyImageStore;
+use image41::kitty::KittyReply;
+use image41::kitty::PixelFormat;
+use image41::kitty::PlacementParams;
+use image41::kitty::TransmissionMedium;
+use image41::kitty::TransmitParams;
 use vte_mode41::C1Mode;
 
 use super::CellDimensions;
@@ -20,9 +30,9 @@ use super::placement::kitty_placement_geometry;
 use super::placement::named_physical_placement;
 use super::placement::placement_anchor;
 use super::placement::relative_placement;
-use super::response_image_id;
 use super::send_kitty_response;
 use super::spatial::SpatialDeleteHit;
+use super::spatial::resolve_spatial_hit;
 use crate::Screen;
 use crate::Terminal;
 use crate::TerminalEffects;
@@ -30,14 +40,11 @@ use crate::TerminalLimits;
 use crate::Viewport;
 use crate::effects::KittyFileDenials;
 use crate::image::KittyPlacementGeometry;
-use crate::image::PendingKittyRoot;
 use crate::image::PlacementAnchor;
 use crate::image::PlacementParent;
 use crate::image::RelativePlacement;
 use crate::image::VirtualParent;
-use crate::image::positioned_kitty_anchor;
 use crate::image::resolve_placement_anchor;
-use crate::image::screen_images;
 use crate::processing::TerminalAccess;
 use crate::protocol_state::TerminalImageState;
 use crate::screen;
@@ -80,7 +87,7 @@ pub(crate) fn reject_kitty_file(request: KittyFileRequest) -> TerminalEffects {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KittyFileRequest {
-    cmd: KittyCommand,
+    reply: KittyReply,
     path: PathBuf,
     action: KittyFileAction,
     c1_mode: C1Mode,
@@ -94,12 +101,24 @@ pub struct KittyFileRequest {
 const MAX_DEFERRED_SPATIAL_HITS: usize = 32;
 
 #[derive(Debug)]
-pub(crate) struct PendingKittyDisplay {
+struct PendingKittyDisplay {
     target: Weak<KittyDisplayTarget>,
     z_index: i32,
     raw_geometry: Option<KittyPlacementGeometry>,
     spatial_hits: Vec<SpatialDeleteHit>,
     hit_limit_reached: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PendingKittyFiles {
+    roots: HashMap<u32, Weak<PendingKittyRoot>>,
+    displays: Vec<PendingKittyDisplay>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PendingKittyRoot {
+    /// `Some(0)` means the transmission displays an unnamed placement.
+    placement_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,7 +144,7 @@ impl KittyFileRequest {
     ) -> bool {
         permissions.kitty_graphics_files != PermissionPolicy::Deny
             && super::unsupported_transmission(
-                &self.cmd,
+                self.action.data().medium,
                 permissions.kitty_graphics_temporary_media,
             )
             .is_none()
@@ -170,7 +189,7 @@ impl KittyFileRequest {
         &self,
         other: &Self,
     ) -> bool {
-        matches!(self.action, KittyFileAction::Query) && self == other
+        matches!(self.action, KittyFileAction::Query(_)) && self == other
     }
 
     pub fn permission_feature(&self) -> String {
@@ -185,122 +204,119 @@ impl KittyFileRequest {
                     .map(char::from),
             );
         }
-        match self.cmd.transmission {
-            b's' if cfg!(windows) => format!("Read shared memory\n{path}"),
-            b's' => format!("Read and unlink shared memory\n{path}"),
-            b't' => format!("Read and delete temporary image\n{path}"),
+        match self.action.data().medium {
+            TransmissionMedium::SharedMemory if cfg!(windows) => {
+                format!("Read shared memory\n{path}")
+            }
+            TransmissionMedium::SharedMemory => format!("Read and unlink shared memory\n{path}"),
+            TransmissionMedium::TemporaryFile => format!("Read and delete temporary image\n{path}"),
             _ => format!("Read image file\n{path}"),
         }
     }
 }
 
-fn replacement_id(cmd: &KittyCommand) -> Option<u32> {
-    // A number labels a new image. Only explicit IDs can replace an image.
-    (matches!(cmd.action, b't' | b'T') && cmd.image_id != 0).then_some(cmd.image_id)
-}
-
-fn root_identity(
-    store: &KittyImageStore,
-    cmd: &KittyCommand,
-) -> Option<(u32, u64)> {
-    let id = store.resolve_existing_id(cmd)?;
-    Some((id, store.image_update_generation(id)))
-}
-
 pub(super) fn replacement_identity(
     store: &KittyImageStore,
-    cmd: &KittyCommand,
+    image: ImageIdentity,
 ) -> Option<(u32, u64)> {
-    replacement_id(cmd).and_then(|_| root_identity(store, cmd))
+    // A number labels a new image. Only explicit IDs can replace an image.
+    let id = image.image_id;
+    (id != 0).then(|| (id, store.image_update_generation(id)))
 }
 
 pub(super) fn record_file_requests(
     images: &mut TerminalImageState,
     cell_size: CellDimensions,
-    cmd: &KittyCommand,
+    image: ImageIdentity,
+    params: TransmitParams,
     previous_identity: Option<(u32, u64)>,
     requests: &mut [KittyFileRequest],
 ) {
-    let root = replacement_id(cmd);
-    let pending = &mut images.pending_kitty_roots;
-    let displays = &mut images.pending_kitty_displays;
+    let PendingKittyFiles { roots, displays } = &mut images.pending_kitty_files;
     for request in requests {
         if let KittyFileAction::Transmit {
             target: Some(target),
+            ..
         } = &request.action
             && target.anchor.is_some()
+            && let Some(placement) = params.placement
         {
             displays.retain(|display| display.target.strong_count() > 0);
-            let raw_geometry = matches!(cmd.format, 24 | 32).then(|| {
-                let [_, _, width, height] = image41::kitty::source_rect_for_size(
-                    (cmd.width, cmd.height),
-                    [cmd.src_x, cmd.src_y, cmd.src_w, cmd.src_h],
-                );
-                kitty_placement_geometry(cmd, (width, height), cell_size)
-            });
+            let raw_geometry = matches!(params.data.format, PixelFormat::Rgb | PixelFormat::Rgba)
+                .then(|| {
+                    let [_, _, width, height] = image41::kitty::source_rect_for_size(
+                        (params.data.pixel_width, params.data.pixel_height),
+                        placement.source_rect,
+                    );
+                    kitty_placement_geometry(&placement, (width, height), cell_size)
+                });
             displays.push(PendingKittyDisplay {
                 target: Arc::downgrade(target),
-                z_index: cmd.z_index,
+                z_index: placement.z_index,
                 raw_geometry,
                 spatial_hits: Vec::new(),
                 hit_limit_reached: false,
             });
         }
-        if let Some(key) = root {
-            pending.retain(|_, ticket| ticket.strong_count() > 0);
-            let placement_id = (cmd.action == b'T').then_some(cmd.placement_id);
-            let ticket = Arc::new(PendingKittyRoot { placement_id });
-            pending.insert(key, Arc::downgrade(&ticket));
+        if image.image_id != 0 {
+            roots.retain(|_, ticket| ticket.strong_count() > 0);
+            let ticket = Arc::new(PendingKittyRoot {
+                placement_id: params.placement.map(|placement| placement.placement_id),
+            });
+            roots.insert(image.image_id, Arc::downgrade(&ticket));
             request.root = Some(KittyRootRevision {
                 ticket,
                 image: previous_identity,
             });
         }
     }
-    if let Some(key) = root
-        && root_identity(&images.kitty_images, cmd) != previous_identity
+    if image.image_id != 0 && replacement_identity(&images.kitty_images, image) != previous_identity
     {
-        pending.remove(&key);
+        roots.remove(&image.image_id);
     }
 }
 
 pub(super) fn invalidate_deleted_file_requests(
     images: &mut TerminalImageState,
-    cmd: &KittyCommand,
+    target: KittyDeleteTarget,
 ) {
     let store = &images.kitty_images;
-    let pending = &mut images.pending_kitty_roots;
-    let delete_pixels = cmd.delete.is_ascii_uppercase();
-    match cmd.delete.to_ascii_lowercase() {
-        b'i' | b'n' => {
-            if let Some(id) = store.resolve_existing_id(cmd)
-                && ((delete_pixels && cmd.placement_id == 0)
-                    || pending
+    let PendingKittyFiles { roots, displays } = &mut images.pending_kitty_files;
+    let KittyDeleteTarget {
+        free_data,
+        selector,
+    } = target;
+    match selector {
+        DeleteSelector::Image {
+            image,
+            placement_id,
+        } => {
+            if let Some(id) = store.resolve_existing_id(image)
+                && ((free_data && placement_id == 0)
+                    || roots
                         .get(&id)
                         .and_then(Weak::upgrade)
                         .and_then(|ticket| ticket.placement_id)
-                        .is_some_and(|placement| {
-                            cmd.placement_id == 0 || cmd.placement_id == placement
-                        }))
+                        .is_some_and(|placement| placement_id == 0 || placement_id == placement))
             {
-                pending.remove(&id);
+                roots.remove(&id);
             }
         }
-        b'r' => {
-            let ids = cmd.src_x..=cmd.src_y;
+        DeleteSelector::ImageRange { first, last } => {
+            let ids = first..=last;
             // A placement-only delete leaves transmissions that only store
             // pixels intact.
-            pending.retain(|id, ticket| {
+            roots.retain(|id, ticket| {
                 !ids.contains(id)
-                    || (!delete_pixels
+                    || (!free_data
                         && ticket
                             .upgrade()
                             .is_some_and(|root| root.placement_id.is_none()))
             });
         }
-        b'z' => images
-            .pending_kitty_displays
-            .retain(|display| display.target.strong_count() > 0 && display.z_index != cmd.z_index),
+        DeleteSelector::Layer(layer) => {
+            displays.retain(|display| display.target.strong_count() > 0 && display.z_index != layer)
+        }
         _ => {}
     }
 }
@@ -312,7 +328,8 @@ pub(super) fn pending_virtual_parents<'a>(
 ) -> impl Iterator<Item = VirtualParent> + 'a {
     let document_base = screen::active_block_document_base(screen);
     images
-        .pending_kitty_displays
+        .pending_kitty_files
+        .displays
         .iter()
         .filter_map(move |display| {
             let target = display.target.upgrade()?;
@@ -331,12 +348,11 @@ pub(super) fn record_spatial_delete(
     screen: &Screen,
     delete: &SpatialPlacementDelete,
 ) {
-    let displays = &mut images.pending_kitty_displays;
+    let displays = &mut images.pending_kitty_files.displays;
     if displays.is_empty() {
         return;
     }
     let index = images.kitty_images.placement_index();
-    let rendered_base = delete.rendered_base;
     let epoch = images.screen_epoch;
     let document_base = screen::active_block_document_base(screen);
     displays.retain_mut(|display| {
@@ -349,22 +365,15 @@ pub(super) fn record_spatial_delete(
         let anchor = target
             .anchor
             .expect("pending physical display has an anchor");
-        let Some((row, col)) = positioned_kitty_anchor(
+        // Approval must use the position and cell size at deletion time.
+        let Some(hit) = resolve_spatial_hit(
+            delete,
+            screen,
+            &index,
             target.relative,
             (anchor.row as i64, i64::from(anchor.col)),
-            &screen.images,
-            &index,
-            || Some(&delete.virtual_anchors),
-            rendered_base,
+            display.z_index,
         ) else {
-            return true;
-        };
-        let col = screen_images::active_image_screen_column(screen, rendered_base, row, col);
-        // Approval must use the position and cell size at deletion time.
-        let Some(hit) = delete
-            .spatial
-            .at_anchor((row, col), display.z_index, delete.cell_size)
-        else {
             return true;
         };
         if let Some(geometry) = display.raw_geometry {
@@ -405,7 +414,7 @@ fn hit_intersects_geometry(
 fn pending_display_error(
     displays: &mut Vec<PendingKittyDisplay>,
     target: &Arc<KittyDisplayTarget>,
-    cmd: &KittyCommand,
+    placement: &PlacementParams,
     decoded: Option<&DecodedImage>,
 ) -> Result<(), &'static str> {
     if target.anchor.is_none() {
@@ -421,10 +430,9 @@ fn pending_display_error(
         return Ok(());
     };
     if !display.spatial_hits.is_empty() {
-        let [_, _, width, height] =
-            image41::kitty::source_rect(image, [cmd.src_x, cmd.src_y, cmd.src_w, cmd.src_h]);
+        let [_, _, width, height] = image41::kitty::source_rect(image, placement.source_rect);
         if display.spatial_hits.iter().any(|hit| {
-            let geometry = kitty_placement_geometry(cmd, (width, height), hit.cell_size);
+            let geometry = kitty_placement_geometry(placement, (width, height), hit.cell_size);
             hit_intersects_geometry(hit, geometry)
         }) {
             return Err("ENOENT");
@@ -446,16 +454,35 @@ pub struct PreparedKittyFile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum KittyFileAction {
-    Query,
+    Query(ImageData),
     Transmit {
+        params: TransmitParams,
         target: Option<Arc<KittyDisplayTarget>>,
     },
     Frame {
+        params: FrameTransmitParams,
         image_id: u32,
         generation: u64,
         target: Option<image41::kitty::KittyFrameIdentity>,
         base: Option<image41::kitty::KittyFrameIdentity>,
     },
+}
+
+impl KittyFileAction {
+    fn data(&self) -> ImageData {
+        match self {
+            Self::Query(data) => *data,
+            Self::Transmit { params, .. } => params.data,
+            Self::Frame { params, .. } => params.data,
+        }
+    }
+
+    fn placement(&self) -> Option<PlacementParams> {
+        match self {
+            Self::Transmit { params, .. } => params.placement,
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -470,15 +497,16 @@ pub(super) struct KittyDisplayTarget {
 
 pub(super) fn display_target(
     screen_epoch: u64,
-    cmd: &KittyCommand,
+    image: ImageIdentity,
+    cmd: &PlacementParams,
     screen: &Screen,
     viewport: &Viewport,
     store: &KittyImageStore,
 ) -> Result<KittyDisplayTarget, &'static str> {
     // A placement-only delete leaves the image revision used by the root
     // ticket intact. Track the named slot separately so it stays deleted.
-    let replaced_placement = if let Some(id) = replacement_id(cmd).filter(|_| cmd.placement_id != 0)
-    {
+    let id = image.image_id;
+    let replaced_placement = if id != 0 && cmd.placement_id != 0 {
         named_physical_placement(screen, store, id, cmd.placement_id)
             .map(|(image, _)| PlacementParent::Physical(image.id))
             .or_else(|| {
@@ -503,31 +531,36 @@ pub(super) fn display_target(
 }
 
 pub(super) fn make_file_request(
-    cmd: &KittyCommand,
-    action: KittyFileAction,
+    reply: &KittyReply,
+    payload: &[u8],
+    mut action: KittyFileAction,
     c1_mode: C1Mode,
     limits: TerminalLimits,
     policy_generation: u64,
 ) -> Result<Option<KittyFileRequest>, &'static str> {
-    if !matches!(cmd.transmission, b'f' | b't' | b's') {
+    let medium = action.data().medium;
+    if !medium.is_file() {
         return Ok(None);
     }
-    let Some(path) = image41::kitty::file_payload_path(&cmd.payload) else {
-        return Err("EINVAL");
-    };
-    let path = match cmd.transmission {
-        b'f' => image41::kitty::resolve_file_payload_path(&path, false),
+    let path = image41::kitty::file_payload_path(payload).ok_or("EINVAL")?;
+    let path = match medium {
+        TransmissionMedium::File => image41::kitty::resolve_file_payload_path(&path, false),
         medium => image41::kitty::temporary_media_path(medium, &path),
     }
     .ok_or("EINVAL")?;
-    let mut cmd = cmd.clone();
-    // An append must remain an append if other frames arrive while
-    // this request waits for file permission.
-    if matches!(action, KittyFileAction::Frame { target: None, .. }) {
-        cmd.rows = 0;
+    let mut reply = *reply;
+    // An append must stay an append if more frames arrive before approval.
+    if let KittyFileAction::Frame {
+        params,
+        target: None,
+        ..
+    } = &mut action
+    {
+        params.frame_number = 0;
+        reply.frame_number = Some(0);
     }
     Ok(Some(KittyFileRequest {
-        cmd,
+        reply,
         path,
         action,
         c1_mode,
@@ -568,19 +601,26 @@ pub(super) fn handle_file_request(
 }
 
 pub(super) fn decode_kitty_file_request(request: &KittyFileRequest) -> KittyDecode {
-    #[cfg(not(feature = "native-session"))]
+    #[cfg(not(feature = "file-media"))]
     {
         let _ = request;
         Err(image41::DecodeError::InvalidData)
     }
-    #[cfg(feature = "native-session")]
-    image41::kitty::try_decode_file_payload_with_limits(
-        &request.cmd,
-        &request.path,
-        matches!(request.cmd.transmission, b't' | b's'),
-        request.limits.kitty_graphics_payload_bytes,
-        kitty_decode_limit(&request.cmd, request.limits),
-    )
+    #[cfg(feature = "file-media")]
+    {
+        let data = request.action.data();
+        image41::kitty::try_decode_file_payload_with_limits(
+            &data,
+            &request.path,
+            data.medium.is_temporary(),
+            request.limits.kitty_graphics_payload_bytes,
+            kitty_decode_limit(
+                request.action.placement(),
+                request.reply.image,
+                request.limits,
+            ),
+        )
+    }
 }
 
 pub(crate) fn apply_decoded_kitty_file_request(
@@ -595,15 +635,15 @@ pub(crate) fn apply_decoded_kitty_file_request(
         return;
     }
     if let Some(revision) = &request.root {
-        let cmd = &request.cmd;
-        let key = replacement_id(cmd).expect("root transmission has an explicit ID");
-        let current = terminal.images.pending_kitty_roots.get(&key);
+        let key = request.reply.image.image_id;
+        let current = terminal.images.pending_kitty_files.roots.get(&key);
         if current.is_none_or(|current| !Weak::ptr_eq(current, &Arc::downgrade(&revision.ticket)))
-            || root_identity(&terminal.images.kitty_images, cmd) != revision.image
+            || replacement_identity(&terminal.images.kitty_images, request.reply.image)
+                != revision.image
         {
             send_kitty_response(
-                cmd,
-                response_image_id(cmd),
+                &request.reply,
+                key,
                 false,
                 "ENOENT",
                 request.c1_mode,
@@ -611,17 +651,17 @@ pub(crate) fn apply_decoded_kitty_file_request(
             );
             return;
         }
-        terminal.images.pending_kitty_roots.remove(&key);
+        terminal.images.pending_kitty_files.roots.remove(&key);
     }
     let limits = terminal.protocol.limits;
     if decoded.as_ref().is_ok_and(|image| {
-        image
-            .byte_len()
-            .is_none_or(|bytes| bytes > kitty_decode_limit(&request.cmd, limits))
+        image.byte_len().is_none_or(|bytes| {
+            bytes > kitty_decode_limit(request.action.placement(), request.reply.image, limits)
+        })
     }) {
         send_kitty_response(
-            &request.cmd,
-            response_image_id(&request.cmd),
+            &request.reply,
+            request.reply.image.image_id,
             false,
             "ENOSPC",
             request.c1_mode,
@@ -630,10 +670,11 @@ pub(crate) fn apply_decoded_kitty_file_request(
         return;
     }
     let reading_position = screen::reading_position(&terminal.active, &terminal.viewport);
-    let cmd = request.cmd;
+    let reply = &request.reply;
     match (request.action, decoded) {
         (
             KittyFileAction::Frame {
+                params,
                 image_id,
                 generation,
                 target,
@@ -643,17 +684,17 @@ pub(crate) fn apply_decoded_kitty_file_request(
         ) => {
             let store = &mut terminal.images.kitty_images;
             let current_base = if target.is_none() {
-                store.frame_identity(image_id, cmd.columns)
+                store.frame_identity(image_id, params.base_frame)
             } else {
                 None
             };
             if store.image_generation(image_id) != generation
                 || store.get(image_id).is_none()
-                || store.frame_identity(image_id, cmd.rows) != target
+                || store.frame_identity(image_id, params.frame_number) != target
                 || current_base != base
             {
                 send_kitty_response(
-                    &cmd,
+                    reply,
                     image_id,
                     false,
                     "ENOENT",
@@ -662,7 +703,8 @@ pub(crate) fn apply_decoded_kitty_file_request(
                 );
             } else {
                 animation::finish_frame(
-                    &cmd,
+                    reply,
+                    &params,
                     image_id,
                     decoded,
                     access,
@@ -673,42 +715,44 @@ pub(crate) fn apply_decoded_kitty_file_request(
             }
             return;
         }
-        (KittyFileAction::Query, Ok(_)) => {
+        (KittyFileAction::Query(_), Ok(_)) => {
             send_kitty_response(
-                &cmd,
-                response_image_id(&cmd),
+                reply,
+                reply.image.image_id,
                 true,
                 "",
                 request.c1_mode,
                 pending_output,
             );
         }
-        (KittyFileAction::Query, Err(error)) => {
+        (KittyFileAction::Query(_), Err(error)) => {
             send_kitty_response(
-                &cmd,
-                response_image_id(&cmd),
+                reply,
+                reply.image.image_id,
                 false,
                 super::kitty_decode_error(error),
                 request.c1_mode,
                 pending_output,
             );
         }
-        (KittyFileAction::Transmit { target }, decoded) => {
+        (KittyFileAction::Transmit { params, target }, decoded) => {
             let screen_epoch = terminal.images.screen_epoch;
-            let pending = target.as_ref().map_or(Ok(()), |target| {
+            let display = target.as_ref().zip(params.placement.as_ref());
+            let pending = display.map_or(Ok(()), |(target, placement)| {
                 pending_display_error(
-                    &mut terminal.images.pending_kitty_displays,
+                    &mut terminal.images.pending_kitty_files.displays,
                     target,
-                    &cmd,
+                    placement,
                     decoded.as_ref().ok(),
                 )
             });
             let state = KittyTransmissionState::borrow(terminal);
             let stale = decoded.is_ok()
-                && target.as_ref().is_some_and(|target| {
+                && display.is_some_and(|(target, placement)| {
                     display_target(
                         screen_epoch,
-                        &cmd,
+                        reply.image,
+                        placement,
                         state.screen,
                         state.viewport,
                         state.store,
@@ -718,8 +762,8 @@ pub(crate) fn apply_decoded_kitty_file_request(
                 });
             if let Err(error) = if stale { Err("ENOENT") } else { pending } {
                 send_kitty_response(
-                    &cmd,
-                    response_image_id(&cmd),
+                    reply,
+                    reply.image.image_id,
                     false,
                     error,
                     request.c1_mode,
@@ -728,7 +772,8 @@ pub(crate) fn apply_decoded_kitty_file_request(
                 return;
             }
             finish_kitty_transmission(
-                &cmd,
+                reply,
+                params.placement,
                 decoded,
                 target.and_then(|target| target.anchor),
                 state,
@@ -745,8 +790,8 @@ pub(crate) fn deny_kitty_file_request(
     pending_output: &mut Vec<u8>,
 ) {
     send_kitty_response(
-        &request.cmd,
-        response_image_id(&request.cmd),
+        &request.reply,
+        request.reply.image.image_id,
         false,
         "EPERM",
         request.c1_mode,
@@ -754,7 +799,7 @@ pub(crate) fn deny_kitty_file_request(
     );
 }
 
-#[cfg(feature = "native-session")]
+#[cfg(feature = "file-media")]
 #[cfg(test)]
 pub(super) mod tests {
     use base64::Engine;
@@ -824,7 +869,10 @@ pub(super) mod tests {
                 let response = submit_kitty_transmission(&mut term, &options, &pixels, file);
                 assert_eq!(response, b"\x1b_Gi=1,I=9,p=7;OK\x1b\\");
                 let query = image41::kitty::parse_command(b"I=9");
-                assert_eq!(term.kitty_images().resolve_existing_id(&query), Some(1));
+                assert_eq!(
+                    term.kitty_images().resolve_existing_id(query.reply.image),
+                    Some(1)
+                );
                 assert_eq!(term.kitty_images().get(1).unwrap().frames[0].pixels, pixels);
                 let images = visible_images(&term);
                 assert_eq!(images.len(), visible_count);
@@ -872,7 +920,10 @@ pub(super) mod tests {
             assert_eq!(response, b"\x1b_Gi=2,I=9;ENOSPC\x1b\\");
             assert_eq!(visible_images(&term)[0].kitty_image_id, Some(47));
             let query = image41::kitty::parse_command(b"I=9");
-            assert_eq!(term.kitty_images().resolve_existing_id(&query), Some(1));
+            assert_eq!(
+                term.kitty_images().resolve_existing_id(query.reply.image),
+                Some(1)
+            );
             assert!(term.kitty_images().get(2).is_none());
         }
         std::fs::remove_file(path).unwrap();
@@ -980,14 +1031,18 @@ pub(super) mod tests {
             let response = term.inner.apply_kitty_file_request(request);
             assert!(response.host_bytes.ends_with(b";OK\x1b\\"));
             let query = image41::kitty::parse_command(b"I=9");
-            ids.push(term.kitty_images().resolve_existing_id(&query).unwrap());
+            ids.push(
+                term.kitty_images()
+                    .resolve_existing_id(query.reply.image)
+                    .unwrap(),
+            );
         }
         assert_eq!(ids.len(), 2);
         assert_ne!(ids[0], ids[1]);
         term.process(b"\x1b_Ga=d,d=N,I=9\x1b\\");
         let query = image41::kitty::parse_command(b"I=9");
         assert_eq!(
-            term.kitty_images().resolve_existing_id(&query),
+            term.kitty_images().resolve_existing_id(query.reply.image),
             Some(ids[0])
         );
         std::fs::remove_file(path).unwrap();

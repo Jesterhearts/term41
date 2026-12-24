@@ -1,46 +1,46 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
+use image41::kitty::DeleteSelector;
+use image41::kitty::KittyDeleteTarget;
 use utils41::Instant;
 
 use super::SpatialPlacementDelete;
 use super::animation;
+use super::spatial::resolve_spatial_hit;
 use crate::PlacedImage;
 use crate::Screen;
 use crate::image::kitty_placement_is_current;
-use crate::image::positioned_anchor;
 use crate::image::resolve_placement_anchor;
 use crate::image::screen_images;
 
-pub(super) fn kitty_delete_selector_supported(selector: u8) -> bool {
-    matches!(
-        selector.to_ascii_lowercase(),
-        0 | b'a' | b'c' | b'f' | b'i' | b'n' | b'p' | b'q' | b'r' | b'x' | b'y' | b'z'
-    )
-}
-
 pub(super) fn handle_kitty_delete(
-    cmd: &image41::kitty::KittyCommand,
+    target: KittyDeleteTarget,
     screen: &mut Screen,
     stash: &mut Screen,
     store: &mut image41::kitty::KittyImageStore,
     spatial: Option<&SpatialPlacementDelete>,
 ) {
-    if !kitty_delete_selector_supported(cmd.delete) {
+    let KittyDeleteTarget {
+        selector,
+        free_data,
+    } = target;
+    if selector == DeleteSelector::Unsupported {
         return;
     }
-    let uppercase = cmd.delete.is_ascii_uppercase();
-    let selector = cmd.delete.to_ascii_lowercase();
     let mut affected = HashSet::new();
-    if uppercase && selector != b'f' {
+    if free_data && !matches!(selector, DeleteSelector::Frame { .. }) {
         for screen in [&*screen, &*stash] {
             affected.extend(screen_images::placed_kitty_image_ids(screen));
         }
     }
     match selector {
-        b'f' => {
-            if let Ok(id) = animation::existing_image_id(cmd, store) {
-                let _ = store.delete_frame(id, cmd.rows, uppercase, Instant::now());
+        DeleteSelector::Frame {
+            image,
+            frame_number,
+        } => {
+            if let Ok(id) = animation::existing_image_id(image, store) {
+                let _ = store.delete_frame(id, frame_number, free_data, Instant::now());
                 if store.get(id).is_none() {
                     crate::screen::retain_images(screen, |img| {
                         img.shared_kitty_image_id() != Some(id)
@@ -48,24 +48,26 @@ pub(super) fn handle_kitty_delete(
                 }
             }
         }
-        b'i' | b'n' => {
-            let Some(id) = store.resolve_existing_id(cmd) else {
+        DeleteSelector::Image {
+            image,
+            placement_id,
+        } => {
+            let Some(id) = store.resolve_existing_id(image) else {
                 return;
             };
-            if uppercase
-                && (cmd.placement_id == 0
-                    || store.virtual_placement(id, cmd.placement_id).is_some())
+            if free_data
+                && (placement_id == 0 || store.virtual_placement(id, placement_id).is_some())
             {
                 affected.insert(id);
             }
-            if cmd.placement_id != 0 {
+            if placement_id != 0 {
                 crate::screen::retain_images(screen, |img| {
-                    img.shared_kitty_placement() != Some((id, Some(cmd.placement_id)))
+                    img.shared_kitty_placement() != Some((id, Some(placement_id)))
                 });
-                store.remove_virtual_placements(id, Some(cmd.placement_id));
+                store.remove_virtual_placements(id, Some(placement_id));
             } else {
                 crate::screen::retain_images(screen, |img| img.shared_kitty_image_id() != Some(id));
-                if uppercase {
+                if free_data {
                     crate::screen::retain_images(stash, |img| {
                         img.shared_kitty_image_id() != Some(id)
                     });
@@ -73,33 +75,31 @@ pub(super) fn handle_kitty_delete(
                 store.remove_virtual_placements(id, None);
             }
         }
-        0 | b'a' | b'c' | b'p' | b'q' | b'x' | b'y' => {
+        DeleteSelector::Spatial(_) => {
             let spatial = spatial.expect("validated spatial selector");
             delete_spatial_placements(screen, store, spatial);
         }
-        b'r' => {
-            let lo = cmd.src_x;
-            let hi = cmd.src_y;
+        DeleteSelector::ImageRange { first, last } => {
             crate::screen::retain_images(screen, |img| {
                 img.shared_kitty_image_id()
-                    .map(|id| id < lo || id > hi)
+                    .map(|id| id < first || id > last)
                     .unwrap_or(true)
             });
-            store.remove_virtual_placements_range(lo, hi);
-            if uppercase {
-                affected.extend(store.image_ids().filter(|id| (lo..=hi).contains(id)));
+            store.remove_virtual_placements_range(first, last);
+            if free_data {
+                affected.extend(store.image_ids().filter(|id| (first..=last).contains(id)));
             }
         }
-        b'z' => {
+        DeleteSelector::Layer(layer) => {
             crate::screen::retain_images(screen, |img| {
-                !img.is_kitty_placement() || img.z_index != cmd.z_index
+                !img.is_kitty_placement() || img.z_index != layer
             });
         }
-        _ => unreachable!("validated Kitty delete selector"),
+        DeleteSelector::Unsupported => unreachable!("unsupported selector handled above"),
     }
     let detached = remove_detached_screen_placements(screen, store);
     let stashed_detached = remove_detached_screen_placements(stash, store);
-    if uppercase {
+    if free_data {
         affected.extend(detached);
         affected.extend(stashed_detached);
     }
@@ -169,7 +169,6 @@ pub(super) fn delete_spatial_placements(
     delete: &SpatialPlacementDelete,
 ) {
     let cell_size = delete.cell_size;
-    let rendered_base = delete.rendered_base;
     let index = store.placement_index();
     let removed: Vec<_> = screen
         .images
@@ -179,18 +178,17 @@ pub(super) fn delete_spatial_placements(
             image.is_kitty_placement() && image.display_width != 0 && image.display_height != 0
         })
         .filter_map(|image| {
-            let (row, col) = positioned_anchor(
-                image,
-                &screen.images,
+            if !kitty_placement_is_current(image, &index) {
+                return None;
+            }
+            let hit = resolve_spatial_hit(
+                delete,
+                screen,
                 &index,
-                || Some(&delete.virtual_anchors),
-                rendered_base,
+                image.relative_to,
+                (image.row as i64, i64::from(image.col)),
+                image.z_index,
             )?;
-            // All rows of the image use the anchor row's horizontal scale.
-            let col = screen_images::active_image_screen_column(screen, rendered_base, row, col);
-            let hit = delete
-                .spatial
-                .at_anchor((row, col), image.z_index, cell_size)?;
             hit.intersects(image.pixel_rect(cell_size.width, cell_size.height as f32))
                 .then_some(image.id)
         })
@@ -486,6 +484,38 @@ mod tests {
                 .values()
                 .any(|image| image.shared_kitty_image_id() == Some(7))
         );
+    }
+
+    #[test]
+    fn kitty_spatial_deletes_with_max_coordinates_preserve_scrollback_images() {
+        let mut term = TestTerm::new(10, 3, 20, 16, 8);
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,C=1,q=2;/wAA/w==\x1b\\");
+        term.process(b"\x1b[3;1H\n\n");
+        assert!(visible_images(&term).is_empty());
+        assert_eq!(term.active.grid.rows.len(), 5);
+
+        let max = u32::MAX;
+        for selector in [
+            format!("d=Y,y={max}"),
+            format!("d=p,x=1,y={max}"),
+            format!("d=q,x=1,y={max},z=0"),
+            format!("d=p,x={max},y=1"),
+            format!("d=X,x={max}"),
+        ] {
+            term.process(format!("\x1b_Ga=d,{selector}\x1b\\").as_bytes());
+            assert!(term.take_pending_output().is_empty(), "{selector}");
+            assert!(term.kitty_images().get(7).is_some(), "{selector}");
+            assert!(
+                term.active
+                    .images
+                    .values()
+                    .any(|image| image.shared_kitty_image_id() == Some(7)),
+                "{selector}"
+            );
+        }
+
+        assert_eq!(term.scroll_viewport_up(2), 2);
+        assert_eq!(visible_images(&term)[0].kitty_image_id, Some(7));
     }
 
     #[test]

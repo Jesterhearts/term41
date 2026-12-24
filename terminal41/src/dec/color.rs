@@ -2,8 +2,10 @@ use config41::ColorPalette;
 use font41::attrs::CellAttrs;
 use palette::FromColor;
 use palette::Hsl;
-use palette::RgbHue;
 use palette::Srgb;
+use utils41::DEC_HUE_OFFSET;
+use utils41::dec_hls_to_rgb;
+use utils41::dec_rgb_component;
 
 use crate::color;
 
@@ -17,8 +19,6 @@ pub const DEC_COLOR_TABLE_SIZE: usize = 256;
 pub const DEC_ALT_TEXT_COMBINATIONS: usize = 16;
 const DEC_COLOR_SPACE_HLS: u16 = 1;
 const DEC_COLOR_SPACE_RGB: u16 = 2;
-// DEC places blue at 0 degrees and red at 120. HSL places red at 0.
-const DEC_HUE_OFFSET: f32 = 120.0;
 pub(crate) const DEFAULT_TEXT_FG_INDEX: u8 = 7;
 pub(crate) const DEFAULT_TEXT_BG_INDEX: u8 = 0;
 
@@ -384,21 +384,16 @@ fn restore_color(
                 return None;
             }
             Some(Srgb::new(
-                scale_percent(x),
-                scale_percent(y),
-                scale_percent(z),
+                dec_rgb_component(x),
+                dec_rgb_component(y),
+                dec_rgb_component(z),
             ))
         }
         ColorSpace::Hls => {
             if x > 360 || y > 100 || z > 100 {
                 return None;
             }
-            let hue = RgbHue::from_degrees(x as f32 - DEC_HUE_OFFSET);
-            let lightness = y as f32 / 100.0;
-            let saturation = z as f32 / 100.0;
-            let hsl = Hsl::new(hue, saturation, lightness);
-            let rgb: Srgb<f32> = Srgb::from_color(hsl);
-            Some(rgb.into_format())
+            Some(dec_hls_to_rgb(x, y, z))
         }
     }
 }
@@ -415,10 +410,6 @@ fn rgb_to_hls(color: Srgb<u8>) -> (u16, u16, u16) {
             .rem_euclid(360.0) as u16
     };
     (hue, lightness, saturation)
-}
-
-fn scale_percent(value: u16) -> u8 {
-    ((value as f32 / 100.0) * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 fn rgb_component_to_percent(value: u8) -> u16 {

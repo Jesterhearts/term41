@@ -18,6 +18,6 @@ path  = "fuzz_targets/image_protocols.rs"
 test  = false
 
 [dependencies]
-image41       = { path = ".." }
+image41       = { path = "..", default-features = false, features = ["oxideav", "terminal-graphics"] }
 libfuzzer-sys = "0.4.12"
 vtepp         = { path = "../../vtepp" }

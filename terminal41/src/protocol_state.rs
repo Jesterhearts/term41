@@ -63,12 +63,10 @@ pub struct TerminalImageState {
     pub(crate) render_budget: crate::image::RenderBudget,
     pub(crate) next_image_id: u64,
     pub(crate) screen_epoch: u64,
-    pub(crate) pending_kitty_displays: Vec<crate::graphics::PendingKittyDisplay>,
+    pub(crate) pending_kitty_files: crate::graphics::PendingKittyFiles,
     /// Kitty graphics protocol image store. Images transmitted via `a=t`
     /// live here until placed or deleted.
     pub kitty_images: image41::kitty::KittyImageStore,
-    pub(crate) pending_kitty_roots:
-        std::collections::HashMap<u32, std::sync::Weak<crate::image::PendingKittyRoot>>,
     /// Accumulates chunks for multi-part kitty graphics transmissions.
     pub kitty_chunked: image41::kitty::ChunkedTransmission,
     pub(crate) kitty_upload: UploadActivity,

@@ -15,10 +15,12 @@ use parking_lot::RwLock;
 use crate::DecodedImage;
 pub use crate::rgba_bytes;
 
+mod action;
 mod animation;
 mod command;
 mod decode;
 
+pub use action::*;
 pub use animation::KittyAnimationError;
 pub use animation::KittyFrameEdit;
 pub use animation::KittyFrameIdentity;
@@ -27,7 +29,10 @@ pub use animation::RenderedKittyFrame;
 use animation::StoredImage;
 pub use command::ChunkedTransmission;
 pub use command::ChunkedTransmissionError;
-pub use command::KittyCommand;
+pub use command::FeatureQuery;
+pub use command::KittyPacket;
+pub use command::KittyReply;
+pub use command::MalformedKittyCommand;
 pub use command::parse_command;
 pub use decode::TEMPORARY_FILE_TRANSMISSION_SUPPORTED;
 #[cfg(feature = "file-media")]
@@ -47,10 +52,9 @@ pub use decode::try_decode_payload_with_limits;
 /// Apply source-rectangle cropping to a decoded image.
 pub fn crop_source_rect(
     image: DecodedImage,
-    cmd: &KittyCommand,
+    rect: [u32; 4],
 ) -> DecodedImage {
-    let [src_x, src_y, src_w, src_h] =
-        source_rect(&image, [cmd.src_x, cmd.src_y, cmd.src_w, cmd.src_h]);
+    let [src_x, src_y, src_w, src_h] = source_rect(&image, rect);
     if src_x == 0 && src_y == 0 && src_w == image.width && src_h == image.height {
         return image;
     }
@@ -275,23 +279,26 @@ impl KittyImageStore {
     /// Resolve an existing image id from `i=` / `I=` keys.
     pub fn resolve_existing_id(
         &self,
-        cmd: &KittyCommand,
+        identity: ImageIdentity,
     ) -> Option<u32> {
-        if cmd.image_id != 0 || cmd.image_number == 0 {
-            return Some(cmd.image_id);
+        if identity.image_id != 0 || identity.image_number == 0 {
+            return Some(identity.image_id);
         }
-        self.numbered_images.get(&cmd.image_number)?.last().copied()
+        self.numbered_images
+            .get(&identity.image_number)?
+            .last()
+            .copied()
     }
 
     /// Resolve or assign the id for a new image transmission.
     pub fn resolve_transmission_id(
         &mut self,
-        cmd: &KittyCommand,
+        identity: ImageIdentity,
     ) -> u32 {
-        if cmd.image_id != 0 {
-            return cmd.image_id;
+        if identity.image_id != 0 {
+            return identity.image_id;
         }
-        if cmd.image_number == 0 {
+        if identity.image_number == 0 {
             return 0;
         }
         loop {
@@ -306,15 +313,15 @@ impl KittyImageStore {
     /// Publish a numbered transmission only after its image has been stored.
     pub fn publish_transmission_number(
         &mut self,
-        cmd: &KittyCommand,
+        identity: ImageIdentity,
         id: u32,
     ) {
-        if cmd.image_number == 0 || cmd.image_id != 0 || !self.images.contains_key(&id) {
+        if identity.image_number == 0 || identity.image_id != 0 || !self.images.contains_key(&id) {
             return;
         }
         self.remove_numbered_ids(|candidate| candidate == id);
         self.numbered_images
-            .entry(cmd.image_number)
+            .entry(identity.image_number)
             .or_default()
             .push(id);
     }
@@ -467,7 +474,7 @@ impl KittyImageStore {
     pub fn store_virtual_placement(
         &mut self,
         image_id: u32,
-        cmd: &KittyCommand,
+        cmd: &PlacementParams,
     ) -> Result<(), KittyStoreError> {
         let mut index = self.placements.0.write();
         let key = (image_id, cmd.placement_id);
@@ -481,10 +488,10 @@ impl KittyImageStore {
             placement_id: cmd.placement_id,
             columns: cmd.columns,
             rows: cmd.rows,
-            src_x: cmd.src_x,
-            src_y: cmd.src_y,
-            src_w: cmd.src_w,
-            src_h: cmd.src_h,
+            src_x: cmd.source_rect[0],
+            src_y: cmd.source_rect[1],
+            src_w: cmd.source_rect[2],
+            src_h: cmd.source_rect[3],
             cell_x_offset: cmd.cell_x_offset,
             cell_y_offset: cmd.cell_y_offset,
             z_index: cmd.z_index,
@@ -672,24 +679,24 @@ mod tests {
     #[test]
     fn image_number_transmissions_allocate_fresh_ids() {
         let mut store = KittyImageStore::new();
-        let cmd = KittyCommand {
+        let cmd = ImageIdentity {
             image_number: 13,
             ..Default::default()
         };
 
-        let first = store.resolve_transmission_id(&cmd);
+        let first = store.resolve_transmission_id(cmd);
         let image = DecodedImage::single_frame(1, 1, vec![255; 4]);
         store.store(first, image.clone(), 12).unwrap();
-        store.publish_transmission_number(&cmd, first);
-        let second = store.resolve_transmission_id(&cmd);
+        store.publish_transmission_number(cmd, first);
+        let second = store.resolve_transmission_id(cmd);
 
         assert_ne!(first, second);
-        assert_eq!(store.resolve_existing_id(&cmd), Some(first));
+        assert_eq!(store.resolve_existing_id(cmd), Some(first));
         store.store(second, image, 12).unwrap();
-        store.publish_transmission_number(&cmd, second);
-        assert_eq!(store.resolve_existing_id(&cmd), Some(second));
+        store.publish_transmission_number(cmd, second);
+        assert_eq!(store.resolve_existing_id(cmd), Some(second));
         store.remove(second);
-        assert_eq!(store.resolve_existing_id(&cmd), Some(first));
+        assert_eq!(store.resolve_existing_id(cmd), Some(first));
     }
 
     #[test]
@@ -698,7 +705,7 @@ mod tests {
         let image = DecodedImage::single_frame(1, 1, vec![255; 4]);
         store.store(1, image.clone(), 12).unwrap();
         store.store(2, image, 12).unwrap();
-        let id = store.resolve_transmission_id(&KittyCommand {
+        let id = store.resolve_transmission_id(ImageIdentity {
             image_number: 19,
             ..Default::default()
         });
@@ -708,37 +715,40 @@ mod tests {
     #[test]
     fn replacing_an_image_id_removes_only_its_number_alias() {
         let mut store = KittyImageStore::new();
-        let numbered = parse_command(b"I=42");
+        let numbered = ImageIdentity {
+            image_number: 42,
+            ..Default::default()
+        };
         let pixel = DecodedImage::single_frame(1, 1, vec![255; 4]);
-        let first = store.resolve_transmission_id(&numbered);
+        let first = store.resolve_transmission_id(numbered);
         store.store(first, pixel.clone(), 8).unwrap();
-        store.publish_transmission_number(&numbered, first);
-        let latest = store.resolve_transmission_id(&numbered);
+        store.publish_transmission_number(numbered, first);
+        let latest = store.resolve_transmission_id(numbered);
         store.store(latest, pixel, 8).unwrap();
-        store.publish_transmission_number(&numbered, latest);
+        store.publish_transmission_number(numbered, latest);
 
         let replacement = DecodedImage::single_frame(1, 1, vec![0; 4]);
         assert_eq!(
             store.store(latest, replacement.clone(), 4),
             Err(KittyStoreError::StorageLimitExceeded)
         );
-        assert_eq!(store.resolve_existing_id(&numbered), Some(latest));
+        assert_eq!(store.resolve_existing_id(numbered), Some(latest));
         store.store(latest, replacement.clone(), 8).unwrap();
-        assert_eq!(store.resolve_existing_id(&numbered), Some(first));
+        assert_eq!(store.resolve_existing_id(numbered), Some(first));
         store.store(first, replacement, 8).unwrap();
-        assert_eq!(store.resolve_existing_id(&numbered), None);
+        assert_eq!(store.resolve_existing_id(numbered), None);
         assert_eq!(store.get(latest).unwrap().frames[0].pixels, [0; 4]);
     }
 
     #[test]
     fn default_image_store_auto_assigns_nonzero_ids() {
         let mut store = KittyImageStore::default();
-        let cmd = KittyCommand {
+        let cmd = ImageIdentity {
             image_number: 13,
             ..Default::default()
         };
 
-        assert_ne!(store.resolve_transmission_id(&cmd), 0);
+        assert_ne!(store.resolve_transmission_id(cmd), 0);
     }
 
     #[test]
@@ -786,11 +796,20 @@ mod tests {
         let mut store = KittyImageStore::new();
         let pixel = DecodedImage::single_frame(1, 1, vec![255; 4]);
         let budget = 12;
-        let numbered = parse_command(b"I=42,p=7");
-        let candidate = store.resolve_transmission_id(&numbered);
+        let numbered = ImageIdentity {
+            image_number: 42,
+            ..Default::default()
+        };
+        let placement = PlacementParams {
+            placement_id: 7,
+            ..Default::default()
+        };
+        let candidate = store.resolve_transmission_id(numbered);
         store.store(candidate, pixel.clone(), budget).unwrap();
-        store.publish_transmission_number(&numbered, candidate);
-        store.store_virtual_placement(candidate, &numbered).unwrap();
+        store.publish_transmission_number(numbered, candidate);
+        store
+            .store_virtual_placement(candidate, &placement)
+            .unwrap();
         let placement = store.virtual_placement(candidate, 7).unwrap();
         store.store(2, pixel.clone(), budget).unwrap();
         store.store(3, pixel, budget).unwrap();
@@ -805,7 +824,7 @@ mod tests {
             store.image_ids().collect::<HashSet<_>>(),
             HashSet::from([candidate, 2, 3])
         );
-        assert_eq!(store.resolve_existing_id(&numbered), Some(candidate));
+        assert_eq!(store.resolve_existing_id(numbered), Some(candidate));
         let surviving_placement = store.virtual_placement(candidate, 7).unwrap();
         assert_eq!(surviving_placement.identity, placement.identity);
         assert_eq!(surviving_placement.generation, placement.generation);
@@ -820,10 +839,12 @@ mod tests {
         let budget = 32;
         for id in [6, 7, 8] {
             store.store(id, pixel.clone(), budget).unwrap();
-            for placement in [b"p=0".as_slice(), b"p=4294967295"] {
-                store
-                    .store_virtual_placement(id, &parse_command(placement))
-                    .unwrap();
+            for placement_id in [0, u32::MAX] {
+                let placement = PlacementParams {
+                    placement_id,
+                    ..Default::default()
+                };
+                store.store_virtual_placement(id, &placement).unwrap();
             }
         }
         let revision = store.virtual_placement_revision();
@@ -842,14 +863,32 @@ mod tests {
     #[test]
     fn batch_eviction_preserves_protected_aliases_and_placements() {
         let mut store = KittyImageStore::new();
-        let numbered = parse_command(b"I=42,p=7");
-        let discarded_number = parse_command(b"I=43,p=8");
+        let numbered = ImageIdentity {
+            image_number: 42,
+            ..Default::default()
+        };
+        let placement = PlacementParams {
+            placement_id: 7,
+            ..Default::default()
+        };
+        let discarded_number = ImageIdentity {
+            image_number: 43,
+            ..Default::default()
+        };
+        let discarded_placement = PlacementParams {
+            placement_id: 8,
+            ..Default::default()
+        };
         let pixel = DecodedImage::single_frame(1, 1, vec![255; 4]);
         let budget = 16;
-        for (id, cmd) in [(1, &numbered), (2, &numbered), (3, &discarded_number)] {
+        for (id, identity, placement) in [
+            (1, numbered, placement),
+            (2, numbered, placement),
+            (3, discarded_number, discarded_placement),
+        ] {
             store.store(id, pixel.clone(), budget).unwrap();
-            store.publish_transmission_number(cmd, id);
-            store.store_virtual_placement(id, cmd).unwrap();
+            store.publish_transmission_number(identity, id);
+            store.store_virtual_placement(id, &placement).unwrap();
         }
         let lookup = store.placement_lookup();
         let generation = store.image_generation(1);
@@ -868,8 +907,8 @@ mod tests {
             .unwrap();
 
         let index = lookup.read();
-        assert_eq!(store.resolve_existing_id(&numbered), Some(1));
-        assert_eq!(store.resolve_existing_id(&discarded_number), None);
+        assert_eq!(store.resolve_existing_id(numbered), Some(1));
+        assert_eq!(store.resolve_existing_id(discarded_number), None);
         assert_eq!(index.image_generation(1), generation);
         let surviving_placement = index.virtual_placement(1, 7).unwrap();
         assert_eq!(surviving_placement.identity, placement.identity);
@@ -887,14 +926,32 @@ mod tests {
     #[test]
     fn image_store_removes_unreferenced_images_and_their_metadata() {
         let mut store = KittyImageStore::new();
-        let numbered = parse_command(b"I=42,p=7");
-        let discarded_number = parse_command(b"I=43,p=8");
+        let numbered = ImageIdentity {
+            image_number: 42,
+            ..Default::default()
+        };
+        let placement = PlacementParams {
+            placement_id: 7,
+            ..Default::default()
+        };
+        let discarded_number = ImageIdentity {
+            image_number: 43,
+            ..Default::default()
+        };
+        let discarded_placement = PlacementParams {
+            placement_id: 8,
+            ..Default::default()
+        };
         let pixel = DecodedImage::single_frame(1, 1, vec![0; 4]);
         let budget = 12;
-        for (id, cmd) in [(1, &numbered), (2, &numbered), (3, &discarded_number)] {
+        for (id, identity, placement) in [
+            (1, numbered, placement),
+            (2, numbered, placement),
+            (3, discarded_number, discarded_placement),
+        ] {
             store.store(id, pixel.clone(), budget).unwrap();
-            store.publish_transmission_number(cmd, id);
-            store.store_virtual_placement(id, cmd).unwrap();
+            store.publish_transmission_number(identity, id);
+            store.store_virtual_placement(id, &placement).unwrap();
         }
         let generation = store.image_generation(1);
         let placement = store.virtual_placement(1, 7).unwrap();
@@ -904,8 +961,8 @@ mod tests {
 
         assert!(store.get(1).is_some());
         assert_eq!(store.image_generation(1), generation);
-        assert_eq!(store.resolve_existing_id(&numbered), Some(1));
-        assert_eq!(store.resolve_existing_id(&discarded_number), None);
+        assert_eq!(store.resolve_existing_id(numbered), Some(1));
+        assert_eq!(store.resolve_existing_id(discarded_number), None);
         let surviving_placement = store.virtual_placement(1, 7).unwrap();
         assert_eq!(surviving_placement.identity, placement.identity);
         assert_eq!(surviving_placement.generation, placement.generation);
@@ -939,8 +996,7 @@ mod tests {
     #[test]
     fn crop_identity() {
         let image = DecodedImage::single_frame(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]);
-        let cmd = KittyCommand::default();
-        let cropped = crop_source_rect(image.clone(), &cmd);
+        let cropped = crop_source_rect(image.clone(), [0; 4]);
         assert_eq!(cropped.frames[0].pixels, image.frames[0].pixels);
     }
 }

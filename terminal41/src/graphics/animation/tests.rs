@@ -78,7 +78,7 @@ fn png_decode_budget_is_reported_for_queries_transmissions_and_frames() {
 }
 
 #[test]
-#[cfg(feature = "native-session")]
+#[cfg(feature = "file-media")]
 fn png_decode_budget_survives_file_approval() {
     use crate::graphics::file::tests::submit_kitty_transmission;
     use crate::graphics::file::tests::write_temp_payload;
@@ -400,13 +400,18 @@ fn invalid_animation_selectors_are_silent_and_valid_controls_still_apply() {
 }
 
 #[test]
-fn invalid_upload_base_returns_einval_without_queuing_file_requests() {
+fn invalid_upload_base_is_rejected_without_queuing_file_requests() {
     let mut term = TestTerm::new_80x24();
     seed(&mut term);
     send(&mut term, "a=f,i=7,c=99,s=1,v=1", &[0, 0, 255, 255]);
     assert_eq!(term.take_pending_output(), b"\x1b_Gi=7;EINVAL\x1b\\");
     send(&mut term, "a=f,i=7,c=99,s=1,v=1,t=f", b"/unused.rgba");
-    assert_eq!(term.take_pending_output(), b"\x1b_Gi=7;EINVAL\x1b\\");
+    let file_reply = if cfg!(feature = "file-media") {
+        b"\x1b_Gi=7;EINVAL\x1b\\".as_slice()
+    } else {
+        b"\x1b_Gi=7;ENOTSUP\x1b\\".as_slice()
+    };
+    assert_eq!(term.take_pending_output(), file_reply);
     assert!(term.effects.kitty_file_requests.is_empty());
     assert_eq!(
         visible(&term, Instant::now())[0].image.frames[0].pixels,
@@ -544,7 +549,7 @@ fn frame_edits_reach_completed_blocks_and_stale_placements_do_not_bind_reused_id
 }
 
 #[test]
-#[cfg(feature = "native-session")]
+#[cfg(feature = "file-media")]
 fn shared_terminal_composes_an_approved_file_frame() {
     let path =
         std::env::temp_dir().join(format!("term41-shared-frame-{}.rgba", std::process::id()));
@@ -574,7 +579,7 @@ fn shared_terminal_composes_an_approved_file_frame() {
 }
 
 #[test]
-#[cfg(feature = "native-session")]
+#[cfg(feature = "file-media")]
 fn file_frame_uses_existing_permission_flow_and_rejects_replaced_targets() {
     let path = std::env::temp_dir().join(format!("term41-animation-{}.rgba", std::process::id()));
     std::fs::write(&path, [0, 255, 0, 255]).unwrap();
@@ -604,6 +609,7 @@ fn file_frame_uses_existing_permission_flow_and_rejects_replaced_targets() {
 }
 
 #[test]
+#[cfg(feature = "file-media")]
 fn deferred_file_frame_rejects_renumbered_targets() {
     let path = std::env::temp_dir().join(format!(
         "term41-animation-renumber-{}.rgba",
@@ -638,6 +644,7 @@ fn deferred_file_frame_rejects_renumbered_targets() {
 }
 
 #[test]
+#[cfg(feature = "file-media")]
 fn deferred_file_frame_rejects_a_deleted_base() {
     let path =
         std::env::temp_dir().join(format!("term41-animation-base-{}.rgba", std::process::id()));
@@ -665,7 +672,7 @@ fn deferred_file_frame_rejects_a_deleted_base() {
 }
 
 #[test]
-#[cfg(feature = "native-session")]
+#[cfg(feature = "file-media")]
 fn deferred_file_frames_preserve_append_intent_and_allow_successive_edits() {
     let path = std::env::temp_dir().join(format!(
         "term41-animation-queue-{}.rgba",

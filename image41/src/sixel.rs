@@ -1,10 +1,10 @@
 //! Sixel rasterizer.
 
 use atoi::FromRadix10Checked;
-use palette::Hsla;
-use palette::IntoColor;
 use palette::Srgb;
 use palette::Srgba;
+use utils41::dec_hls_to_rgb;
+use utils41::dec_rgb_component;
 use vtepp::Params;
 
 use crate::DecodedImage;
@@ -389,20 +389,14 @@ fn process_color(
     };
     let rgb = match pu {
         2 => Srgba::new(
-            (px.min(100) * 255 / 100) as u8,
-            (py.min(100) * 255 / 100) as u8,
-            (pz.min(100) * 255 / 100) as u8,
+            dec_rgb_component(px.min(100) as u16),
+            dec_rgb_component(py.min(100) as u16),
+            dec_rgb_component(pz.min(100) as u16),
             255,
         ),
         1 => {
-            let hsl = Hsla::new(
-                ((px % 360 + 240) % 360) as f32,
-                pz.min(100) as f32 / 100.0,
-                py.min(100) as f32 / 100.0,
-                1.0,
-            );
-            let rgb: Srgba = hsl.into_color();
-            rgb.into_format()
+            let rgb = dec_hls_to_rgb((px % 360) as u16, py.min(100) as u16, pz.min(100) as u16);
+            Srgba::new(rgb.red, rgb.green, rgb.blue, 255)
         }
         _ => Srgba::default(),
     };
@@ -554,6 +548,16 @@ mod tests {
             assert_eq!(parse_sixel(params, b"~", 120).unwrap().height, height);
             assert_eq!(parse_sixel(params, b"\"1;1~", 24).unwrap().height, 6);
         }
+    }
+
+    #[test]
+    fn sixel_rgb_and_hls_midpoints_use_the_same_byte() {
+        let raster = b"#1;2;50;50;50@#2;1;0;50;0@";
+        let image = parse_sixel(default_sixel_params(), raster, 1024).unwrap();
+        assert_eq!(
+            image.frames[0].pixels[..8],
+            [128, 128, 128, 255, 128, 128, 128, 255]
+        );
     }
 
     #[test]

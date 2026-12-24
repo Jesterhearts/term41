@@ -2,9 +2,8 @@ use image41::iterm::FileCommand;
 use image41::iterm::classify_file_command;
 use utils41::Instant;
 
-use super::UploadChunk;
-use super::append_chunk_unlocked;
-use super::append_needs_unlocked_copy;
+use super::upload::append_iterm_chunk_unlocked;
+use super::upload::append_needs_unlocked_copy;
 use crate::PlacedImage;
 use crate::Screen;
 use crate::Viewport;
@@ -113,7 +112,7 @@ fn append_iterm_part(
         images.iterm_chunked.push(chunk, limit);
         return;
     }
-    let _ = append_chunk_unlocked(access, UploadChunk::Iterm(chunk), total, limit, revision);
+    append_iterm_chunk_unlocked(access, chunk, total, limit, revision);
 }
 
 fn place_iterm_image(
@@ -142,8 +141,6 @@ fn place_iterm_image(
         viewport_size: (viewport.cols, viewport.rows),
         available_width,
         preserve_aspect: cmd.preserve_aspect_ratio,
-        trimmed_rows: 0,
-        crop: None,
     };
     let Some(layout) = geometry.layout((image.width, image.height), (cell_width, cell_height))
     else {
@@ -167,13 +164,10 @@ fn place_iterm_image(
         id,
         PlacedImage {
             placement_charge,
-            kind: crate::image::PlacementKind::Iterm {
-                pixels: image,
-                geometry: geometry.uses_relative_dimensions().then_some(geometry),
-                cell_height,
-                clipped_top_px: 0,
-                clip_rows: None,
-            },
+            kind: crate::image::PlacementKind::Iterm(
+                image,
+                crate::image::ItermPlacementState::new(geometry, cell_height),
+            ),
             name: cmd
                 .name
                 .as_deref()

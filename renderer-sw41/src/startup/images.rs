@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::Weak;
 
 use image41::Frame;
-#[cfg(any(test, feature = "window"))]
+#[cfg(any(feature = "window", all(test, not(target_arch = "wasm32"))))]
 use image41::background::BackgroundFrame;
 use lru::LruCache;
 use renderer41::TabId;
@@ -61,7 +61,7 @@ pub(super) fn paint_startup_preview(
     true
 }
 
-#[cfg(any(test, feature = "window"))]
+#[cfg(any(feature = "window", all(test, not(target_arch = "wasm32"))))]
 pub(super) fn paint_scaled_wallpaper(
     buffer: &mut [u32],
     width: usize,
@@ -630,6 +630,7 @@ fn rgba_at(
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn wallpaper_cover_keeps_fractional_crops_centered() {
         for (window_w, window_h, image_w, image_h) in [(2, 3, 3, 2), (3, 2, 2, 3)] {
@@ -654,6 +655,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn zero_opacity_hides_wallpaper_without_changing_nonzero_dimming() {
         let frame = BackgroundFrame {

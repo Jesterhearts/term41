@@ -21,3 +21,17 @@ fn parse_hex_component(component: &str) -> Option<u16> {
     }
     u16::from_str_radix(component, 16).ok()
 }
+
+/// A terminal color that an OSC command can address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorTarget {
+    Indexed(u8),
+    Foreground,
+    Background,
+    CursorBackground,
+    CursorForeground,
+    SelectionForeground,
+    SelectionBackground,
+    Bell,
+    Transparent(usize),
+}

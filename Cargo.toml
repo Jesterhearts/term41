@@ -144,7 +144,7 @@ getrandom.workspace            = true
 harfrust.workspace             = true
 history41.workspace            = true
 hooks41.workspace              = true
-image41                        = { workspace = true, features = ["file-media"] }
+image41                        = { workspace = true, features = ["wallpaper"] }
 infer.workspace                = true
 input-encoding41               = { workspace = true, features = ["winit"] }
 log.workspace                  = true
@@ -165,7 +165,7 @@ serde_json.workspace           = true
 shellhist41.workspace          = true
 smol_str.workspace             = true
 tempfile.workspace             = true
-terminal41                     = { workspace = true, features = ["native-session"] }
+terminal41                     = { workspace = true, features = ["file-media", "native-session"] }
 time                           = { version = "0.3.55", features = ["formatting", "local-offset", "macros"] }
 tokio                          = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tracing.workspace              = true

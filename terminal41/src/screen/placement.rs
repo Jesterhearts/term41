@@ -4,6 +4,9 @@ use std::sync::Arc;
 
 use utils41::Instant;
 
+use crate::image::ItermPlacementState;
+use crate::image::ItermResize;
+
 mod anchors;
 pub(crate) mod budget;
 mod grid_ops;
@@ -30,13 +33,8 @@ pub(crate) use grid_ops::shift_anchored_cells_up;
 pub(crate) use grid_ops::shift_anchored_columns;
 pub(crate) use grid_ops::shift_in_region;
 pub use layout::ImageCellFit;
-pub(crate) use layout::ImageLayout;
-pub use layout::ItermCellFit;
-pub(crate) use layout::ItermPlacementGeometry;
 pub(crate) use layout::KittyPlacementGeometry;
 pub use layout::VisibleImage;
-pub(crate) use layout::image_layout;
-pub(crate) use layout::kitty_image_layout;
 pub(crate) use relative::MAX_VIRTUAL_DESCENDANTS_PER_SCREEN;
 pub(crate) use relative::PlacementAnchor;
 pub(crate) use relative::PlacementParent;
@@ -106,13 +104,7 @@ pub(crate) enum PlacementKind {
         source_rect: [u32; 4],
     },
     Sixel(Arc<InlineImage>, SixelPlacementGeometry),
-    Iterm {
-        pixels: Arc<InlineImage>,
-        geometry: Option<ItermPlacementGeometry>,
-        cell_height: u32,
-        clipped_top_px: u32,
-        clip_rows: Option<usize>,
-    },
+    Iterm(Arc<InlineImage>, ItermPlacementState),
     #[cfg(test)]
     TestInline(Arc<InlineImage>),
 }
@@ -128,7 +120,7 @@ impl PlacementKind {
     pub(crate) fn inline_pixels(&self) -> Option<&Arc<InlineImage>> {
         match self {
             Self::KittyShared { .. } => None,
-            Self::KittyInline(pixels, _) | Self::Sixel(pixels, _) | Self::Iterm { pixels, .. } => {
+            Self::KittyInline(pixels, _) | Self::Sixel(pixels, _) | Self::Iterm(pixels, _) => {
                 Some(pixels)
             }
             #[cfg(test)]
@@ -144,16 +136,14 @@ impl PlacementKind {
             Self::KittyInline(_, geometry) | Self::KittyShared { geometry, .. } => {
                 geometry.render_fit()
             }
-            Self::Iterm { geometry, .. } => {
-                (*geometry)?.render_fit(cell_size).map(ImageCellFit::Iterm)
-            }
+            Self::Iterm(_, state) => state.render_fit(cell_size).map(ImageCellFit::Iterm),
             _ => None,
         }
     }
 
     fn clip_rows(&self) -> Option<usize> {
         match self {
-            Self::Iterm { clip_rows, .. } => *clip_rows,
+            Self::Iterm(_, state) => state.clip_rows,
             Self::Sixel(_, geometry) => geometry.clip_rows,
             _ => None,
         }
@@ -161,7 +151,7 @@ impl PlacementKind {
 
     fn clipped_top_px(&self) -> u32 {
         match self {
-            Self::Iterm { clipped_top_px, .. } => *clipped_top_px,
+            Self::Iterm(_, state) => state.clipped_top_px,
             Self::KittyInline(_, geometry) | Self::KittyShared { geometry, .. } => {
                 geometry.clipped_pixels
             }
@@ -175,7 +165,7 @@ impl PlacementKind {
                 Some(geometry.cell_size.1)
             }
             Self::Sixel(_, geometry) => Some(geometry.cell_height),
-            Self::Iterm { cell_height, .. } => Some(*cell_height),
+            Self::Iterm(_, state) => Some(state.cell_height),
             #[cfg(test)]
             Self::TestInline(_) => None,
         }
@@ -273,23 +263,8 @@ impl PlacedImage {
                 geometry.clip_rows = clip_rows;
                 geometry.clipped_top_px = geometry.clipped_top_px.saturating_add(clipped);
             }
-            PlacementKind::Iterm {
-                geometry,
-                clipped_top_px,
-                clip_rows: kept,
-                ..
-            } => {
-                *kept = clip_rows;
-                *clipped_top_px = clipped_top_px.saturating_add(clipped);
-                if let Some(geometry) = geometry {
-                    geometry.trimmed_rows = geometry.trimmed_rows.saturating_add(rows);
-                    if clipped != 0 {
-                        geometry.crop = Some((
-                            *clipped_top_px,
-                            self.display_height.saturating_add(*clipped_top_px),
-                        ));
-                    }
-                }
+            PlacementKind::Iterm(_, state) => {
+                state.trim_top(rows, clipped, clip_rows, self.display_height);
             }
             #[cfg(test)]
             PlacementKind::TestInline(_) => unreachable!("test placements have no cell height"),
@@ -306,36 +281,21 @@ impl PlacedImage {
             PlacementKind::Sixel(_, geometry) => {
                 geometry.cell_height = cell_size.1;
             }
-            PlacementKind::Iterm {
-                geometry,
-                pixels: image,
-                cell_height,
-                clipped_top_px,
-                ..
-            } => {
-                *cell_height = cell_size.1;
-                let Some(geometry) = geometry else {
-                    return;
-                };
-                let Some(layout) =
-                    geometry.layout((image.image.width, image.image.height), cell_size)
-                else {
-                    self.display_width = 0;
-                    self.display_height = 0;
-                    return;
-                };
-                let trimmed_px = geometry.trimmed_rows.saturating_mul(cell_size.1);
-                *clipped_top_px = geometry.crop.map_or(0, |(clipped, full)| {
-                    (u64::from(clipped) * u64::from(layout.height) / u64::from(full)) as u32
-                });
-                self.display_width = layout.width;
-                self.display_height = layout.height.saturating_sub(*clipped_top_px);
-                self.cell_x_offset = layout.x;
-                self.cell_y_offset = if geometry.crop.is_some() {
-                    0
-                } else {
-                    layout.y.saturating_sub(trimmed_px)
-                };
+            PlacementKind::Iterm(pixels, state) => {
+                let image = &pixels.image;
+                match state.resize((image.width, image.height), cell_size) {
+                    ItermResize::Fixed => {}
+                    ItermResize::Hidden => {
+                        self.display_width = 0;
+                        self.display_height = 0;
+                    }
+                    ItermResize::Fitted(layout) => {
+                        self.display_width = layout.width;
+                        self.display_height = layout.height;
+                        self.cell_x_offset = layout.x;
+                        self.cell_y_offset = layout.y;
+                    }
+                }
             }
             PlacementKind::KittyInline(_, geometry)
             | PlacementKind::KittyShared { geometry, .. } => {
@@ -387,13 +347,8 @@ impl PlacedImage {
         row_pitch: f32,
     ) -> (f32, f32, f32, f32) {
         let fitted = match &self.kind {
-            PlacementKind::Iterm {
-                pixels,
-                geometry: Some(geometry),
-                cell_height,
-                ..
-            } => geometry
-                .render_fit((cell_width, *cell_height))
+            PlacementKind::Iterm(pixels, state) => state
+                .render_fit((cell_width, state.cell_height))
                 .and_then(|fit| {
                     fit.resized_rect(
                         (pixels.image.width, pixels.image.height),

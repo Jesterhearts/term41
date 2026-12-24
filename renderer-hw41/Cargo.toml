@@ -12,7 +12,7 @@ command-data41.workspace = true
 config41.workspace       = true
 dirs                     = { workspace = true, optional = true }
 font41                   = { workspace = true, features = ["system-fonts"] }
-image41                  = { workspace = true, features = ["file-media"] }
+image41                  = { workspace = true, features = ["wallpaper"] }
 log.workspace            = true
 lru.workspace            = true
 palette.workspace        = true

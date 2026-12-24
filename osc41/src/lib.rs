@@ -5,6 +5,8 @@ use base64::engine::general_purpose::STANDARD;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use icu_properties::CodePointMapData;
 use icu_properties::props::GeneralCategory;
+use image41::iterm::FileCommandPrefix;
+use image41::iterm::is_file_command_prefix;
 
 pub mod color;
 pub mod directory;
@@ -75,7 +77,10 @@ pub const MAX_KITTY_TRANSFER_PACKET_BYTES: usize = 16 * 1024;
 pub fn command_limit(prefix: &[u8]) -> usize {
     // Leave space for shell metadata fields of up to 64 KiB plus framing.
     const METADATA_LIMIT: usize = 128 * 1024;
-    if prefix.starts_with(b"1337;File=") || prefix.starts_with(b"1337;FilePart=") {
+    if prefix
+        .strip_prefix(b"1337;")
+        .is_some_and(|rest| is_file_command_prefix(rest, FileCommandPrefix::LargePayload))
+    {
         return vtepp::MAX_OSC_LEN;
     }
     let (command, rest) = split_osc(prefix);

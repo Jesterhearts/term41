@@ -3300,7 +3300,9 @@ version = "0.3.1"
 dependencies = [
  "allocation-counter",
  "base64 0.23.1",
+ "config41",
  "icu_properties",
+ "image41",
  "percent-encoding",
  "sized-text41",
  "vte-mode41",

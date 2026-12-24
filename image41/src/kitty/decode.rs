@@ -9,7 +9,10 @@ use std::io::SeekFrom;
 use std::path::Path;
 use std::path::PathBuf;
 
-use super::KittyCommand;
+use super::Compression;
+use super::ImageData;
+use super::PixelFormat;
+use super::TransmissionMedium;
 use crate::DecodeError;
 use crate::DecodeError::BudgetExceeded;
 use crate::DecodeError::InvalidData;
@@ -22,15 +25,15 @@ use crate::rgba_bytes;
 /// dimensions, etc.). Compressed payloads must contain one complete zlib
 /// stream. Compressed RGB and RGBA must match the declared pixel count.
 pub fn decode_payload(
-    cmd: &KittyCommand,
+    format: &ImageData,
     raw_b64: &[u8],
 ) -> Option<DecodedImage> {
-    decode_payload_bounded(cmd, raw_b64, usize::MAX)
+    decode_payload_bounded(format, raw_b64, usize::MAX)
 }
 
 /// Decode with a bound on inflated data and decoded RGBA bytes.
 pub fn decode_payload_bounded(
-    cmd: &KittyCommand,
+    format: &ImageData,
     raw_b64: &[u8],
     max_bytes: usize,
 ) -> Option<DecodedImage> {
@@ -39,23 +42,23 @@ pub fn decode_payload_bounded(
 
     let decoded = engine.decode(raw_b64).ok()?;
 
-    decode_data(cmd, decoded, max_bytes, max_bytes).ok()
+    decode_data(format, decoded, max_bytes, max_bytes).ok()
 }
 
 /// Bound the encoded payload, inflated file data, and retained pixels
 /// independently.
 pub fn decode_payload_with_limits(
-    cmd: &KittyCommand,
+    format: &ImageData,
     raw_b64: &[u8],
     payload_limit: usize,
     decoded_limit: usize,
 ) -> Option<DecodedImage> {
-    try_decode_payload_with_limits(cmd, raw_b64, payload_limit, decoded_limit).ok()
+    try_decode_payload_with_limits(format, raw_b64, payload_limit, decoded_limit).ok()
 }
 
 /// Decode an inline transfer, preserving failures of the decoded pixel budget.
 pub fn try_decode_payload_with_limits(
-    cmd: &KittyCommand,
+    format: &ImageData,
     raw_b64: &[u8],
     payload_limit: usize,
     decoded_limit: usize,
@@ -64,10 +67,10 @@ pub fn try_decode_payload_with_limits(
     if raw_b64.len() > payload_limit {
         return Err(InvalidData);
     }
-    let data = base64::engine::general_purpose::STANDARD
+    let bytes = base64::engine::general_purpose::STANDARD
         .decode(raw_b64)
         .map_err(|_| InvalidData)?;
-    decode_data(cmd, data, payload_limit, decoded_limit)
+    decode_data(format, bytes, payload_limit, decoded_limit)
 }
 
 pub fn file_payload_path(raw_b64: &[u8]) -> Option<PathBuf> {
@@ -94,65 +97,66 @@ pub fn resolve_file_payload_path(
 
 #[cfg(feature = "file-media")]
 pub fn decode_file_payload_from_path(
-    cmd: &KittyCommand,
+    format: &ImageData,
     path: &Path,
     delete: bool,
     max_bytes: usize,
 ) -> Option<DecodedImage> {
-    decode_file_payload_with_limits(cmd, path, delete, max_bytes, max_bytes)
+    decode_file_payload_with_limits(format, path, delete, max_bytes, max_bytes)
 }
 
 #[cfg(feature = "file-media")]
 pub fn decode_file_payload_with_limits(
-    cmd: &KittyCommand,
+    format: &ImageData,
     path: &Path,
     delete: bool,
     payload_limit: usize,
     decoded_limit: usize,
 ) -> Option<DecodedImage> {
-    try_decode_file_payload_with_limits(cmd, path, delete, payload_limit, decoded_limit).ok()
+    try_decode_file_payload_with_limits(format, path, delete, payload_limit, decoded_limit).ok()
 }
 
 /// Decode a file transfer, preserving failures of the decoded pixel budget.
 #[cfg(feature = "file-media")]
 pub fn try_decode_file_payload_with_limits(
-    cmd: &KittyCommand,
+    format: &ImageData,
     path: &Path,
     delete: bool,
     payload_limit: usize,
     decoded_limit: usize,
 ) -> Result<DecodedImage, DecodeError> {
-    let temporary = matches!(cmd.transmission, b't' | b's');
-    if temporary && cmd.is_malformed() {
-        return Err(InvalidData);
-    }
     // Raw transfers declare their pixel size before we open the file.
-    if matches!(cmd.format, 24 | 32) {
-        raw_rgba_bytes(cmd, decoded_limit)?;
+    if matches!(format.format, PixelFormat::Rgb | PixelFormat::Rgba) {
+        raw_rgba_bytes(format, decoded_limit)?;
     }
-    let file_limit = if cmd.format == 100 || cmd.compression == b'z' {
-        payload_limit
-    } else {
-        payload_limit.min(decoded_limit)
-    };
-    if temporary {
+    let file_limit =
+        if format.format == PixelFormat::Encoded || format.compression == Compression::Zlib {
+            payload_limit
+        } else {
+            payload_limit.min(decoded_limit)
+        };
+    if format.medium.is_temporary() {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if delete {
             #[cfg(any(target_os = "macos", windows))]
-            if cmd.transmission == b's' {
-                let name = temporary_media_path(b's', path).ok_or(InvalidData)?;
-                let size = cmd.data_size as usize;
+            if format.medium == TransmissionMedium::SharedMemory {
+                let name = temporary_media_path(TransmissionMedium::SharedMemory, path)
+                    .ok_or(InvalidData)?;
+                let size = format.file_size as usize;
                 // Windows mappings are page-rounded. Only raw formats
                 // have an exact implicit size.
                 #[cfg(windows)]
-                let size = match (size, cmd.compression, cmd.format) {
-                    (0, 0, 24 | 32) => {
-                        raw_rgba_bytes(cmd, decoded_limit)? / 4 * (cmd.format as usize / 8)
+                let size = match (size, format.compression, format.format) {
+                    (0, Compression::None, PixelFormat::Rgb) => {
+                        raw_rgba_bytes(format, decoded_limit)? / 4 * 3
+                    }
+                    (0, Compression::None, PixelFormat::Rgba) => {
+                        raw_rgba_bytes(format, decoded_limit)?
                     }
                     _ => size,
                 };
                 let name = name.to_str().ok_or(InvalidData)?;
-                let start = cmd.data_offset as usize;
+                let start = format.file_offset as usize;
                 #[cfg(windows)]
                 let bytes =
                     media_io41::snapshot(name, start, size, file_limit).ok_or(InvalidData)?;
@@ -160,26 +164,26 @@ pub fn try_decode_file_payload_with_limits(
                 let (bytes, cleanup) =
                     media_io41::snapshot_with_cleanup(name, start, size, file_limit)
                         .ok_or(InvalidData)?;
-                let image = decode_data(cmd, bytes, payload_limit, decoded_limit)?;
+                let image = decode_data(format, bytes, payload_limit, decoded_limit)?;
                 #[cfg(target_os = "macos")]
                 cleanup.unlink().ok_or(InvalidData)?;
                 return Ok(image);
             }
-            return consume_media(path, cmd, file_limit, payload_limit, decoded_limit);
+            return consume_media(path, format, file_limit, payload_limit, decoded_limit);
         }
         return Err(InvalidData);
     }
     let path = resolve_file_payload_path(path, delete).ok_or(InvalidData)?;
-    let file_data = read_file_payload(&path, cmd, file_limit).ok_or(InvalidData)?;
+    let file_data = read_file_payload(&path, format, file_limit).ok_or(InvalidData)?;
 
-    decode_data(cmd, file_data, payload_limit, decoded_limit)
+    decode_data(format, file_data, payload_limit, decoded_limit)
 }
 
 #[cfg(unix)]
 #[cfg(feature = "file-media")]
 fn read_file_payload(
     path: &Path,
-    cmd: &KittyCommand,
+    format: &ImageData,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
     use rustix::fs::OFlags;
@@ -192,7 +196,7 @@ fn read_file_payload(
         return None;
     }
     let file = open_regular_kitty_file(fs::CWD, path, flags)?;
-    read_ranged_file(&mut File::from(file), cmd, max_bytes)
+    read_ranged_file(&mut File::from(file), format, max_bytes)
 }
 
 #[cfg(target_os = "linux")]
@@ -259,13 +263,13 @@ fn open_regular_kitty_file(
 #[cfg(feature = "file-media")]
 fn read_file_payload(
     path: &Path,
-    cmd: &KittyCommand,
+    format: &ImageData,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
     if !path.metadata().ok()?.is_file() {
         return None;
     }
-    read_ranged_file(&mut File::open(path).ok()?, cmd, max_bytes)
+    read_ranged_file(&mut File::open(path).ok()?, format, max_bytes)
 }
 
 pub const TEMPORARY_FILE_TRANSMISSION_SUPPORTED: bool = cfg!(all(
@@ -312,13 +316,13 @@ fn temporary_file_path(input: &Path) -> Option<PathBuf> {
 /// Resolve a single name without filesystem access. Never treat a POSIX
 /// shared memory name as an arbitrary host path.
 pub fn temporary_media_path(
-    medium: u8,
+    medium: TransmissionMedium,
     input: &Path,
 ) -> Option<PathBuf> {
     let raw = input.to_str()?;
     let name = match medium {
-        b't' => return temporary_file_path(input),
-        b's' => raw.strip_prefix('/').unwrap_or(raw),
+        TransmissionMedium::TemporaryFile => return temporary_file_path(input),
+        TransmissionMedium::SharedMemory => raw.strip_prefix('/').unwrap_or(raw),
         _ => return None,
     };
     if matches!(name, "" | "." | "..") || name.contains(['/', '\\', '\0']) {
@@ -333,7 +337,7 @@ pub fn temporary_media_path(
 #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "file-media"))]
 fn consume_media(
     path: &Path,
-    cmd: &KittyCommand,
+    format: &ImageData,
     file_limit: usize,
     payload_limit: usize,
     decoded_limit: usize,
@@ -345,12 +349,12 @@ fn consume_media(
         self,
     };
     let name = path.file_name().ok_or(InvalidData)?;
-    let input = if cmd.transmission == b's' {
+    let input = if format.medium == TransmissionMedium::SharedMemory {
         Path::new(name)
     } else {
         path
     };
-    let resolved = temporary_media_path(cmd.transmission, input).ok_or(InvalidData)?;
+    let resolved = temporary_media_path(format.medium, input).ok_or(InvalidData)?;
     if resolved.as_os_str() != path.as_os_str() {
         return Err(InvalidData);
     }
@@ -379,8 +383,8 @@ fn consume_media(
     }
     // Keep the descriptor alive until cleanup so its inode cannot be reused.
     let mut file = File::from(file);
-    let bytes = read_ranged_file(&mut file, cmd, file_limit).ok_or(InvalidData)?;
-    let image = decode_data(cmd, bytes, payload_limit, decoded_limit)?;
+    let bytes = read_ranged_file(&mut file, format, file_limit).ok_or(InvalidData)?;
+    let image = decode_data(format, bytes, payload_limit, decoded_limit)?;
     let after = fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| InvalidData)?;
     if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino) || after.st_nlink != 1 {
         return Err(InvalidData);
@@ -392,24 +396,24 @@ fn consume_media(
 #[cfg(all(windows, feature = "file-media"))]
 fn consume_media(
     path: &Path,
-    cmd: &KittyCommand,
+    format: &ImageData,
     file_limit: usize,
     payload_limit: usize,
     decoded_limit: usize,
 ) -> Result<DecodedImage, DecodeError> {
     let path = temporary_file_path(path).ok_or(InvalidData)?;
     let mut file = media_io41::open_temporary(&path).ok_or(InvalidData)?;
-    let bytes = read_ranged_file(&mut file, cmd, file_limit).ok_or(InvalidData)?;
-    let image = decode_data(cmd, bytes, payload_limit, decoded_limit)?;
+    let bytes = read_ranged_file(&mut file, format, file_limit).ok_or(InvalidData)?;
+    let image = decode_data(format, bytes, payload_limit, decoded_limit)?;
     media_io41::delete_on_close(file).ok_or(InvalidData)?;
     Ok(image)
 }
 
 fn raw_rgba_bytes(
-    cmd: &KittyCommand,
+    format: &ImageData,
     decoded_limit: usize,
 ) -> Result<usize, DecodeError> {
-    let bytes = rgba_bytes(cmd.width, cmd.height).ok_or(BudgetExceeded)?;
+    let bytes = rgba_bytes(format.pixel_width, format.pixel_height).ok_or(BudgetExceeded)?;
     if bytes == 0 {
         return Err(InvalidData);
     }
@@ -420,39 +424,47 @@ fn raw_rgba_bytes(
 }
 
 fn decode_data(
-    cmd: &KittyCommand,
+    format: &ImageData,
     data: Vec<u8>,
     payload_limit: usize,
     decoded_limit: usize,
 ) -> Result<DecodedImage, DecodeError> {
-    if !matches!(cmd.compression, 0 | b'z') {
+    if format.compression == Compression::Unsupported {
         return Err(InvalidData);
     }
-    let inflate_limit = match cmd.format {
-        100 => payload_limit,
-        24 | 32 => {
-            let rgba = raw_rgba_bytes(cmd, decoded_limit)?;
-            if cmd.format == 24 { rgba / 4 * 3 } else { rgba }
+    let inflate_limit = match format.format {
+        PixelFormat::Encoded => payload_limit,
+        PixelFormat::Rgb | PixelFormat::Rgba => {
+            let rgba = raw_rgba_bytes(format, decoded_limit)?;
+            if format.format == PixelFormat::Rgb {
+                rgba / 4 * 3
+            } else {
+                rgba
+            }
         }
         _ => return Err(InvalidData),
     };
-    let pixels = if cmd.compression == b'z' {
+    let pixels = if format.compression == Compression::Zlib {
         inflate(&data, inflate_limit).ok_or(InvalidData)?
     } else {
         // Uncompressed file ranges can include padding after the last pixel.
-        if cmd.format != 100 && data.len() > decoded_limit {
+        if format.format != PixelFormat::Encoded && data.len() > decoded_limit {
             return Err(InvalidData);
         }
         data
     };
 
-    match cmd.format {
-        100 => {
+    match format.format {
+        PixelFormat::Encoded => {
             let kind = infer::get(&pixels).ok_or(InvalidData)?;
             crate::try_decode_png_or_jpeg_bounded(&pixels, kind.mime_type(), decoded_limit)
         }
-        24 => decode_rgb(&pixels, cmd.width, cmd.height).ok_or(InvalidData),
-        32 => decode_rgba(pixels, cmd.width, cmd.height).ok_or(InvalidData),
+        PixelFormat::Rgb => {
+            decode_rgb(&pixels, format.pixel_width, format.pixel_height).ok_or(InvalidData)
+        }
+        PixelFormat::Rgba => {
+            decode_rgba(pixels, format.pixel_width, format.pixel_height).ok_or(InvalidData)
+        }
         _ => Err(InvalidData),
     }
 }
@@ -498,7 +510,7 @@ fn inflate(
 #[cfg(feature = "file-media")]
 fn read_ranged_file(
     file: &mut File,
-    cmd: &KittyCommand,
+    format: &ImageData,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
     let metadata = file.metadata().ok()?;
@@ -507,15 +519,15 @@ fn read_ranged_file(
     }
 
     let data_len = metadata.len();
-    let start = cmd.data_offset as u64;
+    let start = format.file_offset as u64;
     if start > data_len {
         return None;
     }
 
-    let requested_len = if cmd.data_size == 0 {
+    let requested_len = if format.file_size == 0 {
         data_len - start
     } else {
-        u64::from(cmd.data_size)
+        u64::from(format.file_size)
     };
     if requested_len > data_len - start || requested_len > max_bytes as u64 {
         return None;
@@ -564,17 +576,25 @@ mod tests {
     use super::*;
     use crate::kitty::parse_command;
 
+    fn parse_image_data(control: &[u8]) -> ImageData {
+        parse_command(control).action.unwrap().image_data().unwrap()
+    }
+
     #[test]
     fn temporary_media_rejects_traversal_and_ordinary_file_names() {
         for name in ["", "/", "..", "/../data", "/a/b", "a\\b", "test\0file"] {
-            assert!(temporary_media_path(b's', Path::new(name)).is_none());
+            assert!(
+                temporary_media_path(TransmissionMedium::SharedMemory, Path::new(name)).is_none()
+            );
         }
         for name in [
             "/tmp/image",
             "/tmp/../tty-graphics-protocol-data",
             "tty-graphics-protocol-data",
         ] {
-            assert!(temporary_media_path(b't', Path::new(name)).is_none());
+            assert!(
+                temporary_media_path(TransmissionMedium::TemporaryFile, Path::new(name)).is_none()
+            );
         }
     }
 
@@ -594,10 +614,10 @@ mod tests {
             .unwrap()
             .write_all(&[0, 12, 34, 56, 255])
             .unwrap();
-        let cmd = parse_command(b"t=t,f=32,s=1,v=1,O=1,S=4");
+        let cmd = parse_image_data(b"t=t,f=32,s=1,v=1,O=1,S=4");
         assert!(decode_file_payload_from_path(&cmd, &path, false, 4).is_none());
         assert!(decode_file_payload_from_path(&cmd, &path, true, 3).is_none());
-        let oversized = parse_command(b"t=t,f=32,s=1,v=1,O=1,S=5");
+        let oversized = parse_image_data(b"t=t,f=32,s=1,v=1,O=1,S=5");
         assert!(decode_file_payload_from_path(&oversized, &path, true, 8).is_none());
         for header in [
             "t=t,f=32,s=1bad,v=1",
@@ -609,11 +629,13 @@ mod tests {
             "t=t,f=24,f=32,s=1,v=1",
         ] {
             let cmd = parse_command(format!("{header},O=1,S=4").as_bytes());
-            assert!(cmd.is_malformed(), "{header}");
-            assert!(
-                decode_file_payload_from_path(&cmd, &path, true, 4).is_none(),
-                "{header}"
-            );
+            assert!(cmd.action.is_err(), "{header}");
+            let image = cmd
+                .action
+                .ok()
+                .and_then(|action| action.image_data())
+                .and_then(|data| decode_file_payload_from_path(&data, &path, true, 4));
+            assert!(image.is_none(), "{header}");
             assert_eq!(std::fs::read(&path).unwrap(), [0, 12, 34, 56, 255]);
         }
         #[cfg(unix)]
@@ -656,11 +678,16 @@ mod tests {
         let limit = compressed.len();
         for field in ["o=zjunk", "o=z,o=z", "o=z,o", " o=z", "o=", "o=x"] {
             let cmd = parse_command(format!("t=t,f=32,s=1,v=1,{field}").as_bytes());
-            assert!(cmd.is_malformed(), "{field}");
-            assert!(decode_file_payload_from_path(&cmd, &path, true, limit).is_none());
+            assert!(cmd.action.is_err(), "{field}");
+            let image = cmd
+                .action
+                .ok()
+                .and_then(|action| action.image_data())
+                .and_then(|data| decode_file_payload_from_path(&data, &path, true, limit));
+            assert!(image.is_none(), "{field}");
             assert_eq!(std::fs::read(&path).unwrap(), compressed, "{field}");
         }
-        let cmd = parse_command(b"t=t,f=32,s=1,v=1,o=z");
+        let cmd = parse_image_data(b"t=t,f=32,s=1,v=1,o=z");
         let image = decode_file_payload_from_path(&cmd, &path, true, limit).unwrap();
         assert_eq!(image.frames[0].pixels, pixels);
         assert!(!path.exists());
@@ -680,9 +707,9 @@ mod tests {
         )
         .unwrap();
         rustix::fs::ftruncate(&fd, 16384).unwrap();
-        let invalid = parse_command(b"t=s,f=100,S=4");
+        let invalid = parse_image_data(b"t=s,f=100,S=4");
         assert!(decode_file_payload_from_path(&invalid, path, true, 4).is_none());
-        let cmd = parse_command(b"t=s,f=32,s=1,v=1,S=4");
+        let cmd = parse_image_data(b"t=s,f=32,s=1,v=1,S=4");
         let image = decode_file_payload_from_path(&cmd, path, true, 4);
         let name_remaining = shm::open(&name, shm::OFlags::RDONLY, shm::Mode::empty()).is_ok();
         let _ = shm::unlink(&name);
@@ -701,7 +728,9 @@ mod tests {
             "tty-graphics-protocol.",
             "tty-graphics-protocol ",
         ] {
-            assert!(temporary_media_path(b't', &root.join(name)).is_none());
+            assert!(
+                temporary_media_path(TransmissionMedium::TemporaryFile, &root.join(name)).is_none()
+            );
         }
     }
 
@@ -715,7 +744,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("term41-image-{}-{timestamp}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        let cmd = parse_command(b"t=t,f=32,s=1,v=1");
+        let cmd = parse_image_data(b"t=t,f=32,s=1,v=1");
         let marked_dir = dir.join("tty-graphics-protocol-dir");
         std::fs::create_dir(&marked_dir).unwrap();
         for path in [
@@ -725,7 +754,7 @@ mod tests {
             std::fs::write(&path, [12, 34, 56, 255]).unwrap();
             assert!(decode_file_payload_from_path(&cmd, &path, true, 4).is_none());
             assert!(decode_file_payload_from_path(&cmd, &path, false, 4).is_none());
-            let file_cmd = parse_command(b"t=f,f=32,s=1,v=1");
+            let file_cmd = parse_image_data(b"t=f,f=32,s=1,v=1");
             let image = decode_file_payload_from_path(&file_cmd, &path, false, 4).unwrap();
             assert_eq!(image.frames[0].pixels, [12, 34, 56, 255]);
             assert_eq!(std::fs::read(&path).unwrap(), [12, 34, 56, 255]);
@@ -748,7 +777,7 @@ mod tests {
     #[test]
     fn compressed_raw_pixels_must_match_the_declared_size() {
         for (header, size) in [(b"f=24,s=1,v=1,o=z", 3), (b"f=32,s=1,v=1,o=z", 4)] {
-            let cmd = parse_command(header);
+            let cmd = parse_image_data(header);
             let decode = |bytes: &[u8]| decode_data(&cmd, compress(bytes), 1024, 1024);
             assert!(matches!(decode(&[0; 5][..size - 1]), Err(InvalidData)));
             assert!(matches!(decode(&[0; 5][..size + 1]), Err(InvalidData)));
@@ -773,7 +802,7 @@ mod tests {
 
     #[test]
     fn rgba_reuses_exact_buffers_and_discards_uncompressed_padding() {
-        let cmd = parse_command(b"f=32,s=1,v=1");
+        let cmd = parse_image_data(b"f=32,s=1,v=1");
         let pixels = vec![1, 2, 3, 4];
         let buffer = pixels.as_ptr();
         let image = decode_data(&cmd, pixels, 4, 4).unwrap();
@@ -786,12 +815,12 @@ mod tests {
     fn bounded_decode_rejects_expansion_and_dimension_overflow() {
         use base64::Engine;
         let payload = base64::engine::general_purpose::STANDARD.encode(compress(&[0; 1024]));
-        let compressed = parse_command(b"a=f,f=32,s=1,v=1,o=z");
+        let compressed = parse_image_data(b"a=f,f=32,s=1,v=1,o=z");
         assert!(decode_payload_bounded(&compressed, payload.as_bytes(), 16).is_none());
 
-        let huge = parse_command(b"a=f,f=32,s=4294967295,v=4294967295");
+        let huge = parse_image_data(b"a=f,f=32,s=4294967295,v=4294967295");
         assert!(decode_payload_bounded(&huge, b"AAAAAA==", usize::MAX).is_none());
-        let cmd = parse_command(b"a=f,f=32,s=1,v=1");
+        let cmd = parse_image_data(b"a=f,f=32,s=1,v=1");
         assert!(decode_payload_bounded(&cmd, b"AAAAAA==", 4).is_some());
         assert!(decode_payload_bounded(&cmd, b"AAAAAA==", 3).is_none());
     }
@@ -813,7 +842,7 @@ mod tests {
         }
         assert!(png.len() < 1024);
         let payload = base64::engine::general_purpose::STANDARD.encode(png);
-        let cmd = parse_command(b"a=f,f=100");
+        let cmd = parse_image_data(b"a=f,f=100");
         assert!(decode_payload_bounded(&cmd, payload.as_bytes(), 1024).is_none());
         assert!(decode_payload_bounded(&cmd, payload.as_bytes(), 4096).is_some());
     }
@@ -830,7 +859,7 @@ mod tests {
             .unwrap()
             .write_image_data(&[1, 2, 3, 255])
             .unwrap();
-        let compressed = parse_command(b"a=t,f=100,o=z");
+        let compressed = parse_image_data(b"a=t,f=100,o=z");
         let compressed_png = compress(&png);
         let image = decode_data(&compressed, compressed_png.clone(), png.len(), 4).unwrap();
         assert_eq!(image.frames[0].pixels, [1, 2, 3, 255]);
@@ -843,7 +872,7 @@ mod tests {
             Err(BudgetExceeded)
         ));
         let payload = base64::engine::general_purpose::STANDARD.encode(png);
-        let cmd = parse_command(b"a=t,f=100");
+        let cmd = parse_image_data(b"a=t,f=100");
         assert_eq!(
             decode_payload_with_limits(&cmd, payload.as_bytes(), payload.len(), 4)
                 .unwrap()
@@ -868,10 +897,10 @@ mod tests {
         ];
         let b64 = engine.encode(&pixels);
 
-        let cmd = KittyCommand {
-            format: 32,
-            width: 2,
-            height: 1,
+        let cmd = ImageData {
+            format: PixelFormat::Rgba,
+            pixel_width: 2,
+            pixel_height: 1,
             ..Default::default()
         };
         let image = decode_payload(&cmd, b64.as_bytes()).unwrap();
@@ -888,10 +917,10 @@ mod tests {
         let rgb: Vec<u8> = vec![255, 0, 0, 0, 255, 0];
         let b64 = engine.encode(&rgb);
 
-        let cmd = KittyCommand {
-            format: 24,
-            width: 2,
-            height: 1,
+        let cmd = ImageData {
+            format: PixelFormat::Rgb,
+            pixel_width: 2,
+            pixel_height: 1,
             ..Default::default()
         };
         let image = decode_payload(&cmd, b64.as_bytes()).unwrap();
@@ -910,8 +939,8 @@ mod tests {
             .expect("valid JPEG fixture");
         let b64 = engine.encode(jpeg);
 
-        let cmd = KittyCommand {
-            format: 100,
+        let cmd = ImageData {
+            format: PixelFormat::Encoded,
             ..Default::default()
         };
         let image = decode_payload(&cmd, b64.as_bytes()).unwrap();

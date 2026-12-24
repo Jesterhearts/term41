@@ -12,7 +12,7 @@ flate2.workspace               = true
 font41.workspace               = true
 futures-util                   = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
 icu_properties.workspace       = true
-image41.workspace              = true
+image41                        = { workspace = true, features = ["terminal-graphics"] }
 log.workspace                  = true
 osc41.workspace                = true
 palette.workspace              = true
@@ -43,15 +43,9 @@ png.workspace = true
 pty-pipe41 = { workspace = true, features = ["test-support"] }
 
 [features]
-default        = ["native-session"]
-native-session = [
-  "clip41/system-clipboard",
-  "dep:futures-util",
-  "dep:pty-pipe41",
-  "dep:tokio",
-  "font41/system-fonts",
-  "image41/file-media"
-]
+default        = ["file-media", "native-session"]
+file-media     = ["image41/file-media"]
+native-session = ["clip41/system-clipboard", "dep:futures-util", "dep:pty-pipe41", "dep:tokio", "font41/system-fonts"]
 
 [lints]
 workspace = true

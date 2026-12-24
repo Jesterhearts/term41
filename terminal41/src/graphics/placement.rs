@@ -42,7 +42,7 @@ impl PreparedKittyPlacement {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_kitty_placement(
     image: &image41::DecodedImage,
-    cmd: &image41::kitty::KittyCommand,
+    cmd: &image41::kitty::PlacementParams,
     kitty_image_id: u32,
     store: &image41::kitty::KittyImageStore,
     screen: &mut Screen,
@@ -113,7 +113,7 @@ pub(super) fn prepare_kitty_placement(
         }
     }
 
-    let source_rect = [cmd.src_x, cmd.src_y, cmd.src_w, cmd.src_h];
+    let source_rect = cmd.source_rect;
     let [_, _, width, height] = image41::kitty::source_rect(image, source_rect);
     let geometry = kitty_placement_geometry(cmd, (width, height), cell_size);
     let layout = geometry.layout(geometry.cell_size).ok_or("EINVAL")?;
@@ -150,7 +150,7 @@ pub(super) fn prepare_kitty_placement(
     } else {
         let (pixels, placement_charge) = crate::image::retain_inline_kitty(
             screen,
-            image41::kitty::crop_source_rect(image.clone(), cmd),
+            image41::kitty::crop_source_rect(image.clone(), cmd.source_rect),
             inline_limit,
         )
         .ok_or("ENOSPC")?;
@@ -184,7 +184,7 @@ pub(super) fn prepare_kitty_placement(
 }
 
 pub(super) fn kitty_placement_geometry(
-    cmd: &image41::kitty::KittyCommand,
+    cmd: &image41::kitty::PlacementParams,
     source_size: (u32, u32),
     cell_size: CellDimensions,
 ) -> crate::image::KittyPlacementGeometry {
@@ -321,7 +321,7 @@ pub(super) fn remove_kitty_physical_placement(
 }
 
 pub(super) fn placement_anchor(
-    cmd: &image41::kitty::KittyCommand,
+    cmd: &image41::kitty::PlacementParams,
     screen: &Screen,
     viewport: &Viewport,
     store: &image41::kitty::KittyImageStore,
@@ -361,7 +361,7 @@ pub(super) fn placement_anchor(
 }
 
 pub(super) fn relative_placement(
-    cmd: &image41::kitty::KittyCommand,
+    cmd: &image41::kitty::PlacementParams,
     screen: &Screen,
     store: &image41::kitty::KittyImageStore,
 ) -> Result<Option<RelativePlacement>, &'static str> {
@@ -431,11 +431,11 @@ fn find_physical_placement<'a>(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "native-session")]
+    #[cfg(feature = "file-media")]
     use crate::graphics::file::tests::submit_kitty_transmission;
-    #[cfg(feature = "native-session")]
+    #[cfg(feature = "file-media")]
     use crate::graphics::file::tests::write_temp_payload;
-    #[cfg(feature = "native-session")]
+    #[cfg(feature = "file-media")]
     use crate::graphics::tests::kitty_virtual_rgba;
     use crate::graphics::tests::visible_images;
     use crate::test_support::TestTerm;
@@ -498,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "native-session")]
+    #[cfg(feature = "file-media")]
     fn kitty_retransmission_counts_only_surviving_virtual_descendants() {
         let pixels = [0, 0, 255, 255];
         let path = write_temp_payload("replace-virtual-descendant", &pixels);
@@ -542,7 +542,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "native-session")]
+    #[cfg(feature = "file-media")]
     fn kitty_transmit_and_place_use_non_square_cells_for_cursor_advance() {
         let pixels = [255; 8 * 17 * 4];
         let path = write_temp_payload("non-square-cells", &pixels);

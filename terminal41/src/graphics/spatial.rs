@@ -1,8 +1,15 @@
 use std::ops::Range;
 
+use image41::kitty::KittyPlacementIndex;
+use image41::kitty::SpatialSelector;
+
 use super::CellDimensions;
+use super::SpatialPlacementDelete;
 use crate::Screen;
 use crate::Viewport;
+use crate::image::RelativePlacement;
+use crate::image::positioned_kitty_anchor;
+use crate::image::screen_images;
 use crate::screen;
 
 pub(super) struct SpatialDelete {
@@ -12,38 +19,45 @@ pub(super) struct SpatialDelete {
 }
 
 impl SpatialDelete {
-    pub(super) fn from_command(
-        selector: u8,
-        (x, y): (u32, u32),
-        z_index: i32,
+    /// Resolve a selector within the viewport, if possible.
+    pub(super) fn from_selector(
+        selector: SpatialSelector,
         screen: &Screen,
         viewport: &Viewport,
     ) -> Option<Self> {
-        let selector = selector.to_ascii_lowercase();
-        let (rows, columns) = match selector {
-            0 | b'a' => return Some(Self::visible(screen, viewport)),
-            b'c' => {
+        let (rows, columns, layer) = match selector {
+            SpatialSelector::Visible => return Some(Self::visible(screen, viewport)),
+            SpatialSelector::Cursor => {
                 let row = screen::active_row_index(screen, viewport);
-                let col = crate::screen::visible_cursor_column(screen, viewport);
-                (Some(row), Some(cell_screen_columns(screen, row, col)))
+                let col = screen::visible_cursor_column(screen, viewport);
+                (Some(row), Some(cell_screen_columns(screen, row, col)), None)
             }
-            b'p' | b'q' | b'y' => {
-                let view = screen::screen_viewport(screen, viewport);
-                let row = view.top_index(screen.grid.rows.len()) + y.saturating_sub(1) as usize;
-                let col = x.saturating_sub(1);
-                let columns = (selector != b'y').then(|| cell_screen_columns(screen, row, col));
-                (Some(row), columns)
+            SpatialSelector::Cell { column, row, layer } => {
+                let row = active_row_for_selector(screen, viewport, row)?;
+                let column = selector_offset(column, viewport.cols)?;
+                let columns = cell_screen_columns(screen, row, column);
+                (Some(row), Some(columns), layer)
             }
-            b'x' => {
-                let col = i64::from(x.saturating_sub(1));
-                (None, Some(col..col + 1))
+            SpatialSelector::Row(row) => (
+                Some(active_row_for_selector(screen, viewport, row)?),
+                None,
+                None,
+            ),
+            SpatialSelector::Column(column) => {
+                let col = i64::from(selector_offset(column, viewport.cols)?);
+                (None, Some(col..col + 1), None)
             }
-            _ => return None,
+        };
+        let rows = if let Some(row) = rows {
+            let row = i64::try_from(row).ok()?;
+            Some(row..row.checked_add(1)?)
+        } else {
+            None
         };
         Some(Self {
-            rows: rows.map(|row| row as i64..row as i64 + 1),
+            rows,
             columns,
-            layer: (selector == b'q').then_some(z_index),
+            layer,
         })
     }
 
@@ -118,6 +132,49 @@ impl SpatialDeleteHit {
                 .as_ref()
                 .is_none_or(|cols| overlaps(cols, left, left + width))
     }
+}
+
+/// Resolve an anchor into a hit test using the screen state at deletion time.
+pub(super) fn resolve_spatial_hit(
+    delete: &SpatialPlacementDelete,
+    screen: &Screen,
+    index: &KittyPlacementIndex,
+    relative: Option<RelativePlacement>,
+    grid_anchor: (i64, i64),
+    z_index: i32,
+) -> Option<SpatialDeleteHit> {
+    let rendered_base = delete.rendered_base;
+    let (row, col) = positioned_kitty_anchor(
+        relative,
+        grid_anchor,
+        &screen.images,
+        index,
+        || Some(&delete.virtual_anchors),
+        rendered_base,
+    )?;
+    // All rows of the image use the anchor row's horizontal scale.
+    let col = screen_images::active_image_screen_column(screen, rendered_base, row, col);
+    delete
+        .spatial
+        .at_anchor((row, col), z_index, delete.cell_size)
+}
+
+fn active_row_for_selector(
+    screen: &Screen,
+    viewport: &Viewport,
+    row: u32,
+) -> Option<usize> {
+    let view = screen::screen_viewport(screen, viewport);
+    let offset = usize::try_from(selector_offset(row, view.rows)?).ok()?;
+    view.top_index(screen.grid.rows.len()).checked_add(offset)
+}
+
+fn selector_offset(
+    position: u32,
+    extent: u32,
+) -> Option<u32> {
+    let offset = position.saturating_sub(1);
+    (offset < extent).then_some(offset)
 }
 
 fn cell_screen_columns(

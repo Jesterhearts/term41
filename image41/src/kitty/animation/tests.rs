@@ -1,5 +1,22 @@
 use super::*;
+use crate::kitty::KittyAction;
 use crate::kitty::parse_command;
+
+fn frame_params(keys: &[u8]) -> FrameTransmitParams {
+    let Ok(KittyAction::TransmitFrame(params)) = parse_command(&[b"a=f,", keys].concat()).action
+    else {
+        panic!("expected frame transmission");
+    };
+    params
+}
+
+fn compose_params(keys: &[u8]) -> FrameComposeParams {
+    let Ok(KittyAction::ComposeFrame(params)) = parse_command(&[b"a=c,", keys].concat()).action
+    else {
+        panic!("expected frame composition");
+    };
+    params
+}
 
 fn pixel(rgba: [u8; 4]) -> DecodedImage {
     DecodedImage::single_frame(1, 1, rgba.to_vec())
@@ -16,9 +33,12 @@ fn control(
     keys: &str,
     now: Instant,
 ) {
-    store
-        .control_animation(7, &parse_command(keys.as_bytes()), now)
-        .unwrap();
+    let Ok(KittyAction::ControlAnimation(params)) =
+        parse_command(&[b"a=a,", keys.as_bytes()].concat()).action
+    else {
+        panic!("expected animation control");
+    };
+    store.control_animation(7, &params, now).unwrap();
 }
 
 fn append(
@@ -28,7 +48,7 @@ fn append(
     now: Instant,
 ) -> u32 {
     store
-        .transmit_frame(7, &parse_command(keys.as_bytes()), pixel(rgba), 1024, now)
+        .transmit_frame(7, &frame_params(keys.as_bytes()), pixel(rgba), 1024, now)
         .unwrap()
 }
 
@@ -45,7 +65,7 @@ fn rendered_composition_cannot_overwrite_a_newer_edit() {
     let mut store = store();
     append(&mut store, [0, 255, 0, 255], "", now);
     let edit = store
-        .plan_composition(7, &parse_command(b"r=2,c=1,C=1"))
+        .plan_composition(7, &compose_params(b"r=2,c=1,C=1"))
         .unwrap();
     let rendered = edit.render();
     assert_eq!(pixels(&store, now), [255, 0, 0, 255]);
@@ -67,7 +87,7 @@ fn rendered_append_rechecks_store_identity_and_available_space() {
     let mut other = store();
     let plan = |store: &KittyImageStore| {
         store
-            .plan_transmission(7, &parse_command(b"c=1"), pixel([0, 0, 255, 128]), 8)
+            .plan_transmission(7, &frame_params(b"c=1"), pixel([0, 0, 255, 128]), 8)
             .unwrap()
     };
     assert_eq!(
@@ -83,7 +103,7 @@ fn rendered_append_rechecks_store_identity_and_available_space() {
     assert_eq!(original.frame_identity(7, 2), None);
     assert_eq!(original.used_bytes, 8);
     let rendered = original
-        .plan_transmission(7, &parse_command(b"c=1"), pixel([0, 0, 255, 128]), 12)
+        .plan_transmission(7, &frame_params(b"c=1"), pixel([0, 0, 255, 128]), 12)
         .unwrap()
         .render();
     assert_eq!(original.commit_frame(rendered, 12, now), Ok(2));
@@ -136,20 +156,20 @@ fn composition_checks_bounds_and_overlap_before_mutation() {
     ] {
         assert!(
             store
-                .compose_frame(7, &parse_command(keys.as_bytes()))
+                .compose_frame(7, &compose_params(keys.as_bytes()))
                 .is_err()
         );
         assert_eq!(store.presentation(7, now).unwrap().revision, original);
     }
     let original_pixels = pixels(&store, now).as_ptr();
     store
-        .compose_frame(7, &parse_command(b"r=1,c=1,w=1,X=1,x=0"))
+        .compose_frame(7, &compose_params(b"r=1,c=1,w=1,X=1,x=0"))
         .unwrap();
     assert_eq!(pixels(&store, now), [127, 0, 128, 255, 0, 0, 255, 128]);
     assert_eq!(pixels(&store, now).as_ptr(), original_pixels);
     let snapshot = store.presentation(7, now).unwrap().image.clone();
     store
-        .compose_frame(7, &parse_command(b"r=1,c=1,w=1,X=1,x=0,C=1"))
+        .compose_frame(7, &compose_params(b"r=1,c=1,w=1,X=1,x=0,C=1"))
         .unwrap();
     assert_eq!(pixels(&store, now), [0, 0, 255, 128, 0, 0, 255, 128]);
     assert_eq!(
@@ -184,7 +204,7 @@ fn cross_frame_composition_reuses_only_unique_destination_pixels() {
     append(&mut store, [0, 255, 0, 255], "", now);
     control(&mut store, "c=2", now);
     let original_pixels = pixels(&store, now).as_ptr();
-    let compose = parse_command(b"r=1,c=2,C=1");
+    let compose = compose_params(b"r=1,c=2,C=1");
     store.compose_frame(7, &compose).unwrap();
     assert_eq!(pixels(&store, now), [255, 0, 0, 255]);
     assert_eq!(pixels(&store, now).as_ptr(), original_pixels);
@@ -618,7 +638,7 @@ fn deletion_promotes_root_renumbers_frames_and_releases_quota() {
 fn quota_and_invalid_patch_fail_without_changing_existing_frames() {
     let now = Instant::now();
     let mut store = store();
-    let cmd = parse_command(b"a=f");
+    let cmd = FrameTransmitParams::default();
     let old = store.presentation(7, now).unwrap().revision;
     assert_eq!(
         store.transmit_frame(7, &cmd, pixel([0; 4]), 7, now),
@@ -630,15 +650,15 @@ fn quota_and_invalid_patch_fail_without_changing_existing_frames() {
         Err(KittyAnimationError::InvalidArgument)
     );
     assert_eq!(
-        store.transmit_frame(7, &parse_command(b"x=4294967295"), pixel([0; 4]), 1024, now),
+        store.transmit_frame(7, &frame_params(b"x=4294967295"), pixel([0; 4]), 1024, now),
         Err(KittyAnimationError::InvalidArgument)
     );
     assert_eq!(
-        store.transmit_frame(7, &parse_command(b"c=5"), pixel([0; 4]), 1024, now),
+        store.transmit_frame(7, &frame_params(b"c=5"), pixel([0; 4]), 1024, now),
         Err(KittyAnimationError::InvalidArgument)
     );
     assert_eq!(store.presentation(7, now).unwrap().revision, old);
-    let edit = parse_command(b"r=1,X=1");
+    let edit = frame_params(b"r=1,X=1");
     assert_eq!(
         store.transmit_frame(7, &edit, pixel([0; 4]), 3, now),
         Err(KittyAnimationError::StorageLimitExceeded)
@@ -665,11 +685,23 @@ fn frame_count_is_bounded_even_when_pixel_quota_has_room() {
     let mut store = store();
     for _ in 1..MAX_FRAMES {
         store
-            .transmit_frame(7, &KittyCommand::default(), pixel([0; 4]), usize::MAX, now)
+            .transmit_frame(
+                7,
+                &FrameTransmitParams::default(),
+                pixel([0; 4]),
+                usize::MAX,
+                now,
+            )
             .unwrap();
     }
     assert_eq!(
-        store.transmit_frame(7, &KittyCommand::default(), pixel([0; 4]), usize::MAX, now),
+        store.transmit_frame(
+            7,
+            &FrameTransmitParams::default(),
+            pixel([0; 4]),
+            usize::MAX,
+            now
+        ),
         Err(KittyAnimationError::StorageLimitExceeded)
     );
 }

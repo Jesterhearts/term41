@@ -9,7 +9,9 @@ name    = "parsing"
 
 [dependencies]
 base64.workspace         = true
+config41.workspace       = true
 icu_properties.workspace = true
+image41                  = { workspace = true, features = ["iterm-framing"] }
 percent-encoding         = "2.3.2"
 vtepp.workspace          = true
 

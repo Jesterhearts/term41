@@ -1,14 +1,9 @@
-#[cfg(feature = "file-media")]
 mod load;
 use std::time::Duration;
 
-#[cfg(feature = "file-media")]
 pub use load::BackgroundLoad;
-#[cfg(feature = "file-media")]
 pub use load::LoadedBackground;
-#[cfg(feature = "file-media")]
 mod playback;
-#[cfg(feature = "file-media")]
 pub use playback::*;
 mod upload;
 

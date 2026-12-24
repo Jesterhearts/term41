@@ -645,13 +645,7 @@ pub fn crop_visible_images(
                 .or_insert_with(|| {
                     image41::kitty::crop_source_rect(
                         visible.image.clone(),
-                        &image41::kitty::KittyCommand {
-                            src_x,
-                            src_y,
-                            src_w,
-                            src_h,
-                            ..Default::default()
-                        },
+                        [src_x, src_y, src_w, src_h],
                     )
                 })
                 .clone();

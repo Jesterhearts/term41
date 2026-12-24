@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
+use osc41::directory;
+use osc41::directory::DirectoryAction;
 use utils41::Instant;
 
-use super::directory;
-use super::directory::DirectoryAction;
 use super::split_key_value;
 use super::split_osc;
 use crate::CommandMeta;

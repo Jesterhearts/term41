@@ -1,11 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! Image decoders for in-band graphics protocols (sixel, kitty, iterm).
+//! Image codecs, terminal graphics protocols, and wallpaper playback.
 
+#[cfg(feature = "wallpaper")]
 pub mod background;
+#[cfg(feature = "iterm-framing")]
 pub mod iterm;
+#[cfg(feature = "terminal-graphics")]
 pub mod kitty;
 /// Sixel decoder.
+#[cfg(feature = "terminal-graphics")]
 pub mod sixel;
 
 #[cfg(feature = "oxideav")]
@@ -16,8 +20,10 @@ use std::time::Duration;
 
 use utils41::decode_png_rgba;
 
+#[cfg(any(feature = "wallpaper", feature = "oxideav"))]
 pub(crate) const DEFAULT_MEDIA_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
+#[cfg(feature = "terminal-graphics")]
 pub(crate) fn parse_decimal_u32(value: &[u8]) -> Option<u32> {
     if value.is_empty() {
         return None;
@@ -207,7 +213,7 @@ fn decode_image_with_budget(
     }
 }
 
-#[cfg(any(feature = "oxideav", all(test, feature = "file-media")))]
+#[cfg(any(feature = "oxideav", all(test, feature = "wallpaper")))]
 fn is_animated_mime(mime: &str) -> bool {
     matches!(
         mime,
@@ -394,7 +400,10 @@ mod tests {
 
     #[test]
     fn rgba_size_is_checked_and_keeps_the_kitty_export() {
-        for rgba_bytes in [crate::rgba_bytes, crate::kitty::rgba_bytes] {
+        let functions = [crate::rgba_bytes];
+        #[cfg(feature = "terminal-graphics")]
+        let functions = [functions[0], crate::kitty::rgba_bytes];
+        for rgba_bytes in functions {
             assert_eq!(rgba_bytes(2, 3), Some(24));
             assert_eq!(rgba_bytes(0, u32::MAX), Some(0));
             assert_eq!(rgba_bytes(u32::MAX, u32::MAX), None);
@@ -450,21 +459,26 @@ mod tests {
             big[19] = orientation;
             little[18] = orientation;
             let expected = order.map(|index| pixels[index]);
-            let cmd = kitty::KittyCommand {
-                format: 100,
+            #[cfg(feature = "terminal-graphics")]
+            let cmd = kitty::ImageData {
+                format: kitty::PixelFormat::Encoded,
                 ..Default::default()
             };
             for tiff in [big, little] {
                 let tagged = insert_exif(&jpeg, &tiff);
-                let payload = BASE64.encode(&tagged);
-                let decode_kitty =
-                    |budget| kitty::decode_payload_bounded(&cmd, payload.as_bytes(), budget);
                 assert!(decode_image_bounded(&tagged, 23).is_none());
-                assert!(decode_kitty(23).is_none());
-                for image in [
-                    decode_image_bounded(&tagged, 24).unwrap(),
-                    decode_kitty(24).unwrap(),
-                ] {
+                let core = decode_image_bounded(&tagged, 24).unwrap();
+                let images = [core];
+                #[cfg(feature = "terminal-graphics")]
+                let images = {
+                    let payload = BASE64.encode(&tagged);
+                    let decode =
+                        |budget| kitty::decode_payload_bounded(&cmd, payload.as_bytes(), budget);
+                    assert!(decode(23).is_none());
+                    let [core] = images;
+                    [core, decode(24).unwrap()]
+                };
+                for image in images {
                     assert_eq!(
                         (image.width, image.height),
                         dimensions,
@@ -505,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "file-media")]
+    #[cfg(feature = "wallpaper")]
     fn wallpaper_playback_uses_jpeg_exif_orientation() {
         let jpeg = asymmetric_jpeg();
         let source = decode_jpeg(&jpeg).unwrap();

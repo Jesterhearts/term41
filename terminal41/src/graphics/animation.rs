@@ -1,3 +1,7 @@
+use image41::kitty::AnimationControlParams;
+use image41::kitty::FrameComposeParams;
+use image41::kitty::FrameTransmitParams;
+use image41::kitty::PixelFormat;
 use utils41::Instant;
 
 use super::*;
@@ -7,20 +11,22 @@ use crate::processing::TerminalAccess;
 mod tests;
 
 pub(super) fn existing_image_id(
-    cmd: &image41::kitty::KittyCommand,
+    image: ImageIdentity,
     store: &image41::kitty::KittyImageStore,
 ) -> Result<u32, &'static str> {
-    if command_has_conflicting_ids(cmd) || (cmd.image_id == 0 && cmd.image_number == 0) {
+    if image.conflicts() || image == ImageIdentity::default() {
         return Err("EINVAL");
     }
     store
-        .resolve_existing_id(cmd)
+        .resolve_existing_id(image)
         .filter(|id| store.get(*id).is_some())
         .ok_or("ENOENT")
 }
 
 pub(super) fn handle_frame(
-    cmd: &image41::kitty::KittyCommand,
+    reply: &KittyReply,
+    params: FrameTransmitParams,
+    payload: &[u8],
     decoded: KittyDecode,
     access: &mut TerminalAccess<'_, '_>,
     c1_mode: C1Mode,
@@ -30,12 +36,12 @@ pub(super) fn handle_frame(
     file_policy: KittyFilePolicy,
 ) {
     let store = &access.terminal().images.kitty_images;
-    let id = match existing_image_id(cmd, store) {
+    let id = match existing_image_id(reply.image, store) {
         Ok(id) => id,
         Err(message) => {
             send_kitty_response(
-                cmd,
-                response_image_id(cmd),
+                reply,
+                reply.image.image_id,
                 false,
                 message,
                 c1_mode,
@@ -44,21 +50,22 @@ pub(super) fn handle_frame(
             return;
         }
     };
-    if let Some(message) = unsupported_transmission(cmd, file_policy.temporary_media) {
-        send_kitty_response(cmd, id, false, message, c1_mode, pending_output);
-        return;
-    }
-    if !matches!(cmd.format, 24 | 32 | 100)
-        || !matches!(cmd.transmission, b'd' | b'f' | b't' | b's')
-        || !matches!(cmd.compression, 0 | b'z')
+    if let Some(message) = unsupported_transmission(params.data.medium, file_policy.temporary_media)
     {
-        send_kitty_response(cmd, id, false, "EINVAL", c1_mode, pending_output);
+        send_kitty_response(reply, id, false, message, c1_mode, pending_output);
         return;
     }
-    let target = store.frame_identity(id, cmd.rows);
-    let base = if target.is_none() && cmd.columns != 0 {
-        let Some(base) = store.frame_identity(id, cmd.columns) else {
-            send_kitty_response(cmd, id, false, "EINVAL", c1_mode, pending_output);
+    if params.data.format == PixelFormat::Unsupported
+        || params.data.medium == TransmissionMedium::Unsupported
+        || params.data.compression == Compression::Unsupported
+    {
+        send_kitty_response(reply, id, false, "EINVAL", c1_mode, pending_output);
+        return;
+    }
+    let target = store.frame_identity(id, params.frame_number);
+    let base = if target.is_none() && params.base_frame != 0 {
+        let Some(base) = store.frame_identity(id, params.base_frame) else {
+            send_kitty_response(reply, id, false, "EINVAL", c1_mode, pending_output);
             return;
         };
         Some(base)
@@ -66,12 +73,20 @@ pub(super) fn handle_frame(
         None
     };
     let action = KittyFileAction::Frame {
+        params,
         image_id: id,
         generation: store.image_generation(id),
         target,
         base,
     };
-    match make_file_request(cmd, action, c1_mode, limits, file_policy.generation) {
+    match make_file_request(
+        reply,
+        payload,
+        action,
+        c1_mode,
+        limits,
+        file_policy.generation,
+    ) {
         Ok(Some(request)) => {
             handle_file_request(
                 request,
@@ -80,15 +95,23 @@ pub(super) fn handle_frame(
                 file_requests,
             );
         }
-        Ok(None) => {
-            finish_frame(cmd, id, decoded, access, None, c1_mode, pending_output);
-        }
-        Err(message) => send_kitty_response(cmd, id, false, message, c1_mode, pending_output),
+        Ok(None) => finish_frame(
+            reply,
+            &params,
+            id,
+            decoded,
+            access,
+            None,
+            c1_mode,
+            pending_output,
+        ),
+        Err(message) => send_kitty_response(reply, id, false, message, c1_mode, pending_output),
     }
 }
 
 pub(super) fn finish_frame(
-    cmd: &image41::kitty::KittyCommand,
+    reply: &KittyReply,
+    params: &FrameTransmitParams,
     id: u32,
     decoded: KittyDecode,
     access: &mut TerminalAccess<'_, '_>,
@@ -100,7 +123,7 @@ pub(super) fn finish_frame(
         Ok(image) => image,
         Err(error) => {
             send_kitty_response(
-                cmd,
+                reply,
                 id,
                 false,
                 kitty_decode_error(error),
@@ -115,12 +138,16 @@ pub(super) fn finish_frame(
     let edit = terminal
         .images
         .kitty_images
-        .plan_transmission(id, cmd, image, limit);
+        .plan_transmission(id, params, image, limit);
     match render_and_commit(access, edit, file_generation) {
         Ok(number) => {
-            super::send_kitty_response_at_frame(cmd, id, true, "", number, c1_mode, pending_output);
+            let reply = KittyReply {
+                frame_number: Some(number),
+                ..*reply
+            };
+            send_kitty_response(&reply, id, true, "", c1_mode, pending_output);
         }
-        Err(message) => send_kitty_response(cmd, id, false, message, c1_mode, pending_output),
+        Err(message) => send_kitty_response(reply, id, false, message, c1_mode, pending_output),
     }
 }
 
@@ -155,18 +182,19 @@ fn render_and_commit(
 }
 
 pub(super) fn handle_control(
-    cmd: &image41::kitty::KittyCommand,
+    reply: &KittyReply,
+    params: &AnimationControlParams,
     access: &mut TerminalAccess<'_, '_>,
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
 ) {
     let store = &mut access.terminal().images.kitty_images;
-    let id = match existing_image_id(cmd, store) {
+    let id = match existing_image_id(reply.image, store) {
         Ok(id) => id,
         Err(message) => {
             send_kitty_response(
-                cmd,
-                response_image_id(cmd),
+                reply,
+                reply.image.image_id,
                 false,
                 message,
                 c1_mode,
@@ -175,19 +203,36 @@ pub(super) fn handle_control(
             return;
         }
     };
-    let result = if cmd.action == b'a' {
-        store
-            .control_animation(id, cmd, Instant::now())
-            .map_err(|error| error.code())
-    } else {
-        let edit = store.plan_composition(id, cmd);
-        render_and_commit(access, edit, None).map(|_| ())
-    };
-    match result {
-        Ok(()) if cmd.action == b'c' => {
-            send_kitty_response(cmd, id, true, "", c1_mode, pending_output)
+    if let Err(error) = store.control_animation(id, params, Instant::now()) {
+        send_kitty_response(reply, id, false, error.code(), c1_mode, pending_output);
+    }
+}
+
+pub(super) fn handle_composition(
+    reply: &KittyReply,
+    params: &FrameComposeParams,
+    access: &mut TerminalAccess<'_, '_>,
+    c1_mode: C1Mode,
+    pending_output: &mut Vec<u8>,
+) {
+    let store = &access.terminal().images.kitty_images;
+    let id = match existing_image_id(reply.image, store) {
+        Ok(id) => id,
+        Err(message) => {
+            send_kitty_response(
+                reply,
+                reply.image.image_id,
+                false,
+                message,
+                c1_mode,
+                pending_output,
+            );
+            return;
         }
-        Ok(()) => {}
-        Err(message) => send_kitty_response(cmd, id, false, message, c1_mode, pending_output),
+    };
+    let edit = store.plan_composition(id, params);
+    match render_and_commit(access, edit, None) {
+        Ok(_) => send_kitty_response(reply, id, true, "", c1_mode, pending_output),
+        Err(message) => send_kitty_response(reply, id, false, message, c1_mode, pending_output),
     }
 }

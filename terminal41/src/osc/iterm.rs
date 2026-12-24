@@ -4,16 +4,13 @@ use clip41::ClipboardKind;
 use config41::ClipboardPermissions;
 use config41::FeaturePermissions;
 use osc41::iterm::Action;
-use osc41::iterm::ColorTarget;
 use osc41::iterm::Command;
-use osc41::iterm::CursorShape;
 use osc41::iterm::Notification;
 use palette::Srgb;
 
 use super::ParsedOscAction;
 use super::clipboard;
 use super::kitty_color::Assignment;
-use super::kitty_color::Target;
 use crate::C1Mode;
 use crate::conformance;
 
@@ -33,16 +30,12 @@ pub(super) fn prepare<'a>(
             Action::SetUserVar { name, value } => ParsedOscAction::SetUserVar { name, value },
             Action::ItermQuery(query) => ParsedOscAction::ItermQuery(query),
         },
-        Command::CursorShape(shape) => ParsedOscAction::CursorShape(match shape {
-            CursorShape::Block => config41::CursorShape::Block,
-            CursorShape::Beam => config41::CursorShape::Beam,
-            CursorShape::Underline => config41::CursorShape::Underline,
-        }),
+        Command::CursorShape(shape) => ParsedOscAction::CursorShape(shape),
         Command::Notification(notification) => {
             ParsedOscAction::Notify(notification_text(notification))
         }
-        Command::SetColor(target, rgb) => {
-            ParsedOscAction::ItermColor(color_assignment(target, rgb))
+        Command::SetColor(target, [red, green, blue]) => {
+            ParsedOscAction::ItermColor(Assignment::opaque(target, Srgb::new(red, green, blue)))
         }
         Command::Copy(data) => {
             clipboard::parse_write(data, vec![ClipboardKind::Clipboard], clipboard_permissions)
@@ -62,22 +55,6 @@ fn notification_text(notification: Notification) -> String {
     .filter(|part| !part.is_empty())
     .collect::<Vec<_>>()
     .join(": ")
-}
-
-fn color_assignment(
-    target: ColorTarget,
-    [red, green, blue]: [u8; 3],
-) -> Assignment {
-    let target = match target {
-        ColorTarget::Foreground => Target::Foreground,
-        ColorTarget::Background => Target::Background,
-        ColorTarget::CursorBackground => Target::Cursor,
-        ColorTarget::CursorForeground => Target::CursorText,
-        ColorTarget::SelectionBackground => Target::SelectionBg,
-        ColorTarget::SelectionForeground => Target::SelectionFg,
-        ColorTarget::Indexed(index) => Target::Indexed(index),
-    };
-    Assignment::opaque(target, Srgb::new(red, green, blue))
 }
 
 #[test]

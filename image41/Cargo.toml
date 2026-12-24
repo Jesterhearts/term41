@@ -4,72 +4,43 @@ version = "0.3.1"
 edition = "2024"
 
 [dependencies]
-arrayvec              = { version = "0.7.9", optional = true }
-atoi                  = "3.1.1"
-atomic_refcell        = { workspace = true, optional = true }
-base64.workspace      = true
-flate2.workspace      = true
-image                 = { version = "0.25.10", default-features = false }
-infer.workspace       = true
-log                   = { workspace = true, optional = true }
-oxideav-core          = { version = "0.1.43", optional = true }
-oxideav-image         = { version = "0.0.7", optional = true }
-oxideav-meta          = { version = "0.0.4", default-features = false, features = [
-  "av1",
-  "avi",
-  "ffv1",
-  "gif",
-  "h264",
-  "h265",
-  "mjpeg",
-  "mkv",
-  "mov",
-  "mp4",
-  "mpeg4video",
-  "prores",
-  "vp8",
-  "vp9"
-], optional = true }
-oxideav-mov           = { version = "0.0.7", optional = true }
-oxideav-mp4           = { version = "0.0.11", optional = true }
-palette.workspace     = true
-parking_lot.workspace = true
-runtime41             = { workspace = true, optional = true }
-utils41               = { workspace = true, features = [
-  "base64",
-  "png",
-  "web-time"
-] }
-vtepp.workspace       = true
-zune-jpeg             = "0.5.15"
+arrayvec        = { version = "0.7.9", optional = true }
+atoi            = { version = "3.1.1", optional = true }
+atomic_refcell  = { workspace = true, optional = true }
+base64          = { workspace = true, optional = true }
+flate2          = { workspace = true, optional = true }
+image           = { version = "0.25.10", default-features = false }
+infer.workspace = true
+log             = { workspace = true, optional = true }
+oxideav-core    = { version = "0.1.43", optional = true }
+oxideav-image   = { version = "0.0.7", optional = true }
+oxideav-meta    = { version = "0.0.4", default-features = false, features = ["av1", "avi", "ffv1", "gif", "h264", "h265", "mjpeg", "mkv", "mov", "mp4", "mpeg4video", "prores", "vp8", "vp9"], optional = true }
+oxideav-mov     = { version = "0.0.7", optional = true }
+oxideav-mp4     = { version = "0.0.11", optional = true }
+palette         = { workspace = true, optional = true }
+parking_lot     = { workspace = true, optional = true }
+runtime41       = { workspace = true, optional = true }
+utils41         = { workspace = true, features = ["png"] }
+vtepp           = { workspace = true, optional = true }
+zune-jpeg       = "0.5.15"
 
 [dev-dependencies]
-png.workspace = true
+base64.workspace = true
+png.workspace    = true
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 media-io41 = { path = "../media-io41", version = "0.3.1", optional = true }
 
 [target."cfg(unix)".dependencies]
-rustix = { workspace = true, features = ["fs", "process", "shm"], optional = true }
+rustix = { workspace = true, features = ["fs"], optional = true }
 
 [features]
-default    = ["file-media", "oxideav"]
-file-media = [
-  "dep:arrayvec",
-  "dep:atomic_refcell",
-  "dep:log",
-  "dep:media-io41",
-  "dep:runtime41",
-  "dep:rustix"
-]
-oxideav    = [
-  "dep:log",
-  "dep:oxideav-core",
-  "dep:oxideav-image",
-  "dep:oxideav-meta",
-  "dep:oxideav-mov",
-  "dep:oxideav-mp4"
-]
+default           = ["file-media", "oxideav", "wallpaper"]
+file-media        = ["dep:media-io41", "dep:rustix", "rustix?/process", "rustix?/shm", "terminal-graphics"]
+iterm-framing     = []
+oxideav           = ["dep:log", "dep:oxideav-core", "dep:oxideav-image", "dep:oxideav-meta", "dep:oxideav-mov", "dep:oxideav-mp4"]
+terminal-graphics = ["dep:atoi", "dep:base64", "dep:flate2", "dep:palette", "dep:parking_lot", "dep:vtepp", "iterm-framing", "utils41/base64", "utils41/palette", "utils41/web-time"]
+wallpaper         = ["dep:arrayvec", "dep:atomic_refcell", "dep:log", "dep:runtime41", "dep:rustix", "utils41/web-time"]
 
 [lints]
 workspace = true

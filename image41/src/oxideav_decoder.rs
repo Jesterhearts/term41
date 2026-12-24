@@ -70,7 +70,7 @@ struct Picture {
 pub(crate) struct PackedFrame {
     pub pixels: Vec<u8>,
     pub delay: Duration,
-    #[cfg_attr(not(any(test, feature = "file-media")), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "wallpaper")), allow(dead_code))]
     pub known_opaque: bool,
 }
 
@@ -757,7 +757,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "file-media")]
+    #[cfg(feature = "wallpaper")]
     fn mov_display_rotation_reaches_wallpaper_and_looping_reader() {
         let bytes = include_bytes!("../tests/fixtures/display-matrix.mov");
         let format = CONTEXT

@@ -195,6 +195,57 @@ pub fn lerp(
     start + (end - start) * t
 }
 
+/// DEC hue places blue at 0 degrees and red at 120. HSL places red at 0.
+#[cfg(feature = "palette")]
+pub const DEC_HUE_OFFSET: f32 = 120.0;
+
+/// Convert a DEC RGB percentage to the nearest byte. Clamp at 100 percent.
+#[cfg(feature = "palette")]
+pub fn dec_rgb_component(percent: u16) -> u8 {
+    ((percent.min(100) * 255 + 50) / 100) as u8
+}
+
+/// Convert DEC hue, lightness and saturation to RGB. Wrap hue and clamp
+/// percentages.
+#[cfg(feature = "palette")]
+pub fn dec_hls_to_rgb(
+    hue: u16,
+    lightness: u16,
+    saturation: u16,
+) -> Srgb<u8> {
+    use palette::FromColor;
+    use palette::Hsl;
+    use palette::RgbHue;
+
+    if saturation == 0 {
+        let gray = dec_rgb_component(lightness);
+        return Srgb::new(gray, gray, gray);
+    }
+
+    let hue = RgbHue::from_degrees(f32::from(hue % 360) - DEC_HUE_OFFSET);
+    let hsl = Hsl::new(
+        hue,
+        f32::from(saturation.min(100)) / 100.0,
+        f32::from(lightness.min(100)) / 100.0,
+    );
+    Srgb::<f32>::from_color(hsl).into_format()
+}
+
+#[cfg(feature = "palette")]
+#[test]
+fn dec_hls_grayscale_matches_dec_rgb_at_every_percentage() {
+    for lightness in 0..=100 {
+        let gray = dec_rgb_component(lightness);
+        for hue in [0, 120, 240, 359, u16::MAX] {
+            assert_eq!(
+                dec_hls_to_rgb(hue, lightness, 0),
+                Srgb::new(gray, gray, gray),
+                "hue {hue}, lightness {lightness}"
+            );
+        }
+    }
+}
+
 /// Linear interpolation between two `u8` values, with rounding and clamping.
 pub fn lerp_u8(
     start: u8,

@@ -1,3 +1,4 @@
+use super::action::*;
 use crate::parse_decimal_u32;
 
 /// All key=value fields from a single kitty graphics APC escape.
@@ -7,83 +8,79 @@ use crate::parse_decimal_u32;
 /// composition coordinates, background color, or overwrite mode as defined by
 /// the action.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KittyCommand {
+struct WireCommand {
     /// Whether the control block contains metadata beyond action and
     /// continuation.
-    pub has_command_header: bool,
+    has_command_header: bool,
     /// Whether the action was explicit in the control block.
-    pub has_explicit_action: bool,
+    has_explicit_action: bool,
     /// `a` - action (default `t`, or zero if an action value was malformed).
-    pub action: u8,
+    action: u8,
     /// `e` - action whose supported options a feature query asks about.
-    pub feature_query: Option<u8>,
+    feature_query: Option<u8>,
     /// `f` - pixel format: 24 (RGB), 32 (RGBA, default), 100 (PNG by spec;
     /// term41 also accepts JPEG bytes as a compatibility extension).
-    pub format: u32,
+    format: u32,
     /// `t` - transmission medium: `d` direct, `f` file, `t` temporary file,
     /// `s` shared memory. The terminal gates local access separately.
-    pub transmission: u8,
+    transmission: u8,
     /// `o` - compression: 0 none, `z` zlib.
-    pub compression: u8,
+    compression: u8,
     /// `i` - image id (1-4294967295, 0 = unset).
-    pub image_id: u32,
+    image_id: u32,
     /// `I` - image number (client-assigned, terminal maps to an id).
-    pub image_number: u32,
+    image_number: u32,
     /// An `i` or `I` field did not contain a complete unsigned decimal value.
-    pub malformed_image_identity: bool,
+    malformed_image_identity: bool,
     /// `p` - placement id.
-    pub placement_id: u32,
+    placement_id: u32,
     /// `s` - source image width in pixels (required for raw formats).
-    pub width: u32,
+    width: u32,
     /// `v` - source image height in pixels (required for raw formats).
-    pub height: u32,
+    height: u32,
     /// `S` - bytes to read from file payloads (0 = to end).
-    pub data_size: u32,
+    data_size: u32,
     /// `O` - byte offset to read from file payloads.
-    pub data_offset: u32,
+    data_offset: u32,
     /// `x` - left edge of the source rectangle (pixels).
-    pub src_x: u32,
+    src_x: u32,
     /// `y` - top edge of the source rectangle (pixels).
-    pub src_y: u32,
+    src_y: u32,
     /// `w` - width of the source rectangle (0 = full width).
-    pub src_w: u32,
+    src_w: u32,
     /// `h` - height of the source rectangle (0 = full height).
-    pub src_h: u32,
+    src_h: u32,
     /// `c` - display columns (0 = auto).
-    pub columns: u32,
+    columns: u32,
     /// `r` - display rows (0 = auto).
-    pub rows: u32,
+    rows: u32,
     /// `X` - pixel offset within the cell (horizontal).
-    pub cell_x_offset: u32,
+    cell_x_offset: u32,
     /// `Y` - pixel offset within the cell (vertical).
-    pub cell_y_offset: u32,
+    cell_y_offset: u32,
     /// `z` - z-index for stacking order.
-    pub z_index: i32,
+    z_index: i32,
     /// `m` - more data: 1 = more chunks follow, 0 = final chunk.
-    pub more: u8,
+    more: u8,
     /// `q` - suppress responses: 0 = normal, 1 = suppress OK, 2 = suppress all.
-    pub quiet: u8,
+    quiet: u8,
     /// `C` - cursor movement: 0 = move cursor, 1 = don't move.
-    pub no_move_cursor: bool,
+    no_move_cursor: bool,
     /// `U` - create a virtual placement for Unicode placeholders.
-    pub virtual_placement: bool,
+    virtual_placement: bool,
     /// `P` - parent image id for relative placement.
-    pub parent_image_id: u32,
+    parent_image_id: u32,
     /// `Q` - parent placement id for relative placement.
-    pub parent_placement_id: u32,
+    parent_placement_id: u32,
     /// `H` - horizontal cell offset from the parent placement.
-    pub relative_col_offset: i32,
+    relative_col_offset: i32,
     /// `V` - vertical cell offset from the parent placement.
-    pub relative_row_offset: i32,
+    relative_row_offset: i32,
     /// `d` - delete specifier character.
-    pub delete: u8,
-    /// A delete selector field was malformed or a required identity was absent.
-    pub malformed_delete_selector: bool,
-    /// Raw base64 payload (not yet decoded).
-    pub payload: Vec<u8>,
+    delete: u8,
 }
 
-impl Default for KittyCommand {
+impl Default for WireCommand {
     fn default() -> Self {
         Self {
             has_command_header: false,
@@ -119,45 +116,55 @@ impl Default for KittyCommand {
             relative_col_offset: 0,
             relative_row_offset: 0,
             delete: 0,
-            malformed_delete_selector: false,
-            payload: Vec::new(),
         }
     }
 }
 
-impl KittyCommand {
-    /// Whether the parsed control fields make this command invalid.
-    pub fn is_malformed(&self) -> bool {
-        self.action == 0
-            || self.malformed_image_identity
-            || (self.action == b'd' && self.malformed_delete_selector)
-    }
+/// Packet fields shared by all Kitty actions and their error replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KittyReply {
+    pub image: ImageIdentity,
+    pub placement_id: u32,
+    pub frame_number: Option<u32>,
+    pub quiet: QuietMode,
+    pub malformed_image_identity: bool,
+}
 
-    /// Whether this command can extend an upload started by `first`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MalformedKittyCommand;
+
+/// One Kitty graphics packet, including chunk framing and undecoded payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KittyPacket {
+    pub action: Result<KittyAction, MalformedKittyCommand>,
+    pub reply: KittyReply,
+    pub more: bool,
+    pub payload: Vec<u8>,
+    has_command_header: bool,
+    explicit_action: Option<u8>,
+}
+
+impl KittyPacket {
+    /// Whether this packet can extend an upload started by `first`.
     pub fn continues_transmission(
         &self,
         first: &Self,
     ) -> bool {
-        !self.is_malformed()
+        self.action.is_ok()
             && !self.has_command_header
-            && (!self.has_explicit_action || self.action == first.action)
+            && self
+                .explicit_action
+                .is_none_or(|action| action == first.explicit_action.unwrap_or(b't'))
     }
 }
 
-/// Parse an APC payload into a `KittyCommand`.
-///
-/// Expected format: `G<key>=<val>,<key>=<val>,...;<base64 payload>`
-/// The leading `G` must already have been verified by the caller.
-pub fn parse_command(payload: &[u8]) -> KittyCommand {
-    let mut cmd = KittyCommand::default();
-
-    // Find semicolon separating control data from base64 payload.
+/// Parse a Kitty APC after its leading `G`.
+pub fn parse_command(payload: &[u8]) -> KittyPacket {
+    let mut cmd = WireCommand::default();
     let (control, data) = match payload.iter().position(|&b| b == b';') {
         Some(pos) => (&payload[..pos], &payload[pos + 1..]),
         None => (payload, &[] as &[u8]),
     };
-
-    cmd.payload = data.to_vec();
 
     // Temporary transfers can remove their sources, so reject malformed
     // fields that could change the medium, range, or decoded pixels.
@@ -200,15 +207,473 @@ pub fn parse_command(payload: &[u8]) -> KittyCommand {
     if matches!(cmd.transmission, b't' | b's') && temp_media_invalid {
         cmd.action = 0;
     }
-    if cmd.action == b'd' {
-        let missing_identity = match cmd.delete.to_ascii_lowercase() {
-            b'i' => cmd.image_id == 0,
-            b'n' => cmd.image_number == 0,
-            _ => false,
-        };
-        cmd.malformed_delete_selector = missing_identity || delete_field_invalid;
+    KittyPacket {
+        action: project_action(&cmd, delete_field_invalid),
+        reply: KittyReply {
+            image: cmd.image(),
+            placement_id: cmd.placement_id,
+            frame_number: matches!(cmd.action, b'f' | b'a').then_some(cmd.rows),
+            quiet: match cmd.quiet {
+                0 => QuietMode::Normal,
+                1 => QuietMode::ErrorsOnly,
+                _ => QuietMode::Silent,
+            },
+            malformed_image_identity: cmd.malformed_image_identity,
+        },
+        more: cmd.more == 1,
+        payload: data.to_vec(),
+        has_command_header: cmd.has_command_header,
+        explicit_action: cmd.has_explicit_action.then_some(cmd.action),
     }
-    cmd
+}
+
+fn project_action(
+    cmd: &WireCommand,
+    delete_field_invalid: bool,
+) -> Result<KittyAction, MalformedKittyCommand> {
+    if cmd.action == 0 || cmd.malformed_image_identity {
+        return Err(MalformedKittyCommand);
+    }
+    Ok(match cmd.action {
+        b'q' => match cmd.feature_query {
+            Some(key) => KittyAction::FeatureQuery(FeatureQuery::new(key, cmd)),
+            None => KittyAction::Query(cmd.image_data()),
+        },
+        b't' | b'T' => KittyAction::Transmit(TransmitParams {
+            data: cmd.image_data(),
+            placement: (cmd.action == b'T').then(|| cmd.placement()),
+        }),
+        b'p' => KittyAction::Place(cmd.placement()),
+        b'd' => {
+            let target = cmd.delete_target();
+            let missing_image = matches!(
+                target.selector,
+                DeleteSelector::Image {
+                    image: ImageIdentity {
+                        image_id: 0,
+                        image_number: 0
+                    },
+                    ..
+                }
+            );
+            if delete_field_invalid || missing_image {
+                return Err(MalformedKittyCommand);
+            }
+            KittyAction::Delete(target)
+        }
+        b'f' => KittyAction::TransmitFrame(cmd.frame_transmission()),
+        b'a' => KittyAction::ControlAnimation(cmd.animation_control()),
+        b'c' => KittyAction::ComposeFrame(cmd.frame_composition()),
+        _ => KittyAction::Unsupported,
+    })
+}
+
+impl WireCommand {
+    fn image(&self) -> ImageIdentity {
+        ImageIdentity {
+            image_id: self.image_id,
+            image_number: self.image_number,
+        }
+    }
+
+    fn image_data(&self) -> ImageData {
+        ImageData {
+            format: match self.format {
+                24 => PixelFormat::Rgb,
+                32 => PixelFormat::Rgba,
+                100 => PixelFormat::Encoded,
+                _ => PixelFormat::Unsupported,
+            },
+            medium: match self.transmission {
+                b'd' => TransmissionMedium::Direct,
+                b'f' => TransmissionMedium::File,
+                b't' => TransmissionMedium::TemporaryFile,
+                b's' => TransmissionMedium::SharedMemory,
+                _ => TransmissionMedium::Unsupported,
+            },
+            compression: match self.compression {
+                0 => Compression::None,
+                b'z' => Compression::Zlib,
+                _ => Compression::Unsupported,
+            },
+            pixel_width: self.width,
+            pixel_height: self.height,
+            file_size: self.data_size,
+            file_offset: self.data_offset,
+        }
+    }
+
+    fn placement(&self) -> PlacementParams {
+        PlacementParams {
+            placement_id: self.placement_id,
+            source_rect: [self.src_x, self.src_y, self.src_w, self.src_h],
+            columns: self.columns,
+            rows: self.rows,
+            cell_x_offset: self.cell_x_offset,
+            cell_y_offset: self.cell_y_offset,
+            z_index: self.z_index,
+            no_move_cursor: self.no_move_cursor,
+            virtual_placement: self.virtual_placement,
+            parent_image_id: self.parent_image_id,
+            parent_placement_id: self.parent_placement_id,
+            relative_col_offset: self.relative_col_offset,
+            relative_row_offset: self.relative_row_offset,
+        }
+    }
+
+    fn frame_transmission(&self) -> FrameTransmitParams {
+        FrameTransmitParams {
+            data: self.image_data(),
+            frame_number: self.rows,
+            base_frame: self.columns,
+            destination_x: self.src_x,
+            destination_y: self.src_y,
+            background_rgba: self.cell_y_offset,
+            blend: match self.cell_x_offset {
+                0 => FrameBlend::Alpha,
+                1 => FrameBlend::Overwrite,
+                _ => FrameBlend::Unsupported,
+            },
+            gap_ms: self.z_index,
+        }
+    }
+
+    fn animation_control(&self) -> AnimationControlParams {
+        AnimationControlParams {
+            current_frame: self.columns,
+            timed_frame: self.rows,
+            gap_ms: self.z_index,
+            playback: match self.width {
+                0 => AnimationPlayback::Unchanged,
+                1 => AnimationPlayback::Stopped,
+                2 => AnimationPlayback::Loading,
+                3 => AnimationPlayback::Running,
+                _ => AnimationPlayback::Unsupported,
+            },
+            loop_count: self.height.checked_sub(1),
+        }
+    }
+
+    fn frame_composition(&self) -> FrameComposeParams {
+        FrameComposeParams {
+            source_frame: self.rows,
+            destination_frame: self.columns,
+            source_x: self.cell_x_offset,
+            source_y: self.cell_y_offset,
+            destination_x: self.src_x,
+            destination_y: self.src_y,
+            region_width: self.src_w,
+            region_height: self.src_h,
+            overwrite: self.no_move_cursor,
+        }
+    }
+
+    fn delete_target(&self) -> KittyDeleteTarget {
+        use DeleteSelector as Delete;
+        use SpatialSelector as Spatial;
+        let selector = match self.delete.to_ascii_lowercase() {
+            0 | b'a' => Delete::Spatial(Spatial::Visible),
+            b'c' => Delete::Spatial(Spatial::Cursor),
+            b'i' => Delete::Image {
+                image: ImageIdentity {
+                    image_id: self.image_id,
+                    image_number: 0,
+                },
+                placement_id: self.placement_id,
+            },
+            b'n' => Delete::Image {
+                image: ImageIdentity {
+                    image_id: 0,
+                    image_number: self.image_number,
+                },
+                placement_id: self.placement_id,
+            },
+            b'f' => Delete::Frame {
+                image: self.image(),
+                frame_number: self.rows,
+            },
+            b'p' | b'q' => Delete::Spatial(Spatial::Cell {
+                column: self.src_x,
+                row: self.src_y,
+                layer: self
+                    .delete
+                    .eq_ignore_ascii_case(&b'q')
+                    .then_some(self.z_index),
+            }),
+            b'x' => Delete::Spatial(Spatial::Column(self.src_x)),
+            b'y' => Delete::Spatial(Spatial::Row(self.src_y)),
+            b'r' => Delete::ImageRange {
+                first: self.src_x,
+                last: self.src_y,
+            },
+            b'z' => Delete::Layer(self.z_index),
+            _ => Delete::Unsupported,
+        };
+        KittyDeleteTarget {
+            free_data: self.delete.is_ascii_uppercase(),
+            selector,
+        }
+    }
+}
+
+/// The action and supported options requested by a feature query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeatureQuery {
+    key: u8,
+    options: FeatureOptions,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeatureOptions {
+    Transmit(TransmitParams),
+    Place(PlacementParams),
+    Delete(u8, DeleteSelector),
+    Frame(FrameTransmitParams),
+    ControlAnimation(AnimationControlParams),
+    ComposeFrame(FrameComposeParams),
+    Unsupported,
+}
+
+impl FeatureQuery {
+    fn new(
+        key: u8,
+        cmd: &WireCommand,
+    ) -> Self {
+        let options = match key {
+            b't' | b'T' => FeatureOptions::Transmit(TransmitParams {
+                data: cmd.image_data(),
+                placement: (key == b'T').then(|| cmd.placement()),
+            }),
+            b'p' => FeatureOptions::Place(cmd.placement()),
+            b'd' => FeatureOptions::Delete(cmd.delete, cmd.delete_target().selector),
+            b'f' => FeatureOptions::Frame(cmd.frame_transmission()),
+            b'a' => FeatureOptions::ControlAnimation(cmd.animation_control()),
+            b'c' => FeatureOptions::ComposeFrame(cmd.frame_composition()),
+            _ => FeatureOptions::Unsupported,
+        };
+        Self { key, options }
+    }
+
+    pub fn medium(self) -> Option<TransmissionMedium> {
+        match self.options {
+            FeatureOptions::Transmit(params) => Some(params.data.medium),
+            FeatureOptions::Frame(params) => Some(params.data.medium),
+            _ => None,
+        }
+    }
+
+    /// Append supported option keys to the reply control block.
+    pub fn write_options(
+        self,
+        output: &mut String,
+        files_allowed: bool,
+    ) {
+        use std::fmt::Write as _;
+
+        if self.options == FeatureOptions::Unsupported {
+            return;
+        }
+        let _ = write!(output, ",e={}", char::from(self.key));
+        match self.options {
+            FeatureOptions::Transmit(params) => {
+                write_data_options(output, params.data, files_allowed);
+                if let Some(placement) = params.placement {
+                    write_placement_options(output, placement);
+                }
+            }
+            FeatureOptions::Place(placement) => write_placement_options(output, placement),
+            FeatureOptions::Delete(key, selector) => {
+                write_delete_options(output, key, selector);
+            }
+            FeatureOptions::Frame(params) => {
+                write_data_options(output, params.data, files_allowed);
+                write_unsigned_options(
+                    output,
+                    &[
+                        ('r', params.frame_number),
+                        ('c', params.base_frame),
+                        ('x', params.destination_x),
+                        ('y', params.destination_y),
+                        ('X', u32::from(params.blend == FrameBlend::Overwrite)),
+                        ('Y', params.background_rgba),
+                    ],
+                );
+                write_signed_options(output, &[('z', params.gap_ms)]);
+            }
+            FeatureOptions::ControlAnimation(params) => {
+                write_animation_control_options(output, params);
+            }
+            FeatureOptions::ComposeFrame(params) => {
+                write_unsigned_options(
+                    output,
+                    &[
+                        ('r', params.source_frame),
+                        ('c', params.destination_frame),
+                        ('x', params.destination_x),
+                        ('y', params.destination_y),
+                        ('w', params.region_width),
+                        ('h', params.region_height),
+                        ('X', params.source_x),
+                        ('Y', params.source_y),
+                        ('C', u32::from(params.overwrite)),
+                    ],
+                );
+            }
+            FeatureOptions::Unsupported => {}
+        }
+    }
+}
+
+fn write_animation_control_options(
+    output: &mut String,
+    params: AnimationControlParams,
+) {
+    let state = match params.playback {
+        AnimationPlayback::Unchanged | AnimationPlayback::Unsupported => 0,
+        AnimationPlayback::Stopped => 1,
+        AnimationPlayback::Loading => 2,
+        AnimationPlayback::Running => 3,
+    };
+    write_unsigned_options(
+        output,
+        &[
+            ('s', state),
+            ('r', params.timed_frame),
+            ('c', params.current_frame),
+            ('v', params.loop_count.map_or(0, |count| count + 1)),
+        ],
+    );
+    write_signed_options(output, &[('z', params.gap_ms)]);
+}
+
+fn write_delete_options(
+    output: &mut String,
+    key: u8,
+    selector: DeleteSelector,
+) {
+    use std::fmt::Write as _;
+
+    if selector == DeleteSelector::Unsupported {
+        return;
+    }
+    if !matches!(key, 0 | b'a') {
+        let _ = write!(output, ",d={}", char::from(key));
+    }
+    match selector {
+        DeleteSelector::Image { placement_id, .. } => {
+            write_unsigned_options(output, &[('p', placement_id)]);
+        }
+        DeleteSelector::Frame { frame_number, .. } => {
+            write_unsigned_options(output, &[('r', frame_number)]);
+        }
+        DeleteSelector::ImageRange { first, last } => {
+            write_unsigned_options(output, &[('x', first), ('y', last)]);
+        }
+        DeleteSelector::Layer(layer) => write_signed_options(output, &[('z', layer)]),
+        DeleteSelector::Spatial(SpatialSelector::Cell { column, row, layer }) => {
+            write_unsigned_options(output, &[('x', column), ('y', row)]);
+            write_signed_options(output, &[('z', layer.unwrap_or_default())]);
+        }
+        DeleteSelector::Spatial(SpatialSelector::Column(column)) => {
+            write_unsigned_options(output, &[('x', column)]);
+        }
+        DeleteSelector::Spatial(SpatialSelector::Row(row)) => {
+            write_unsigned_options(output, &[('y', row)]);
+        }
+        DeleteSelector::Spatial(SpatialSelector::Visible | SpatialSelector::Cursor)
+        | DeleteSelector::Unsupported => {}
+    }
+}
+
+fn write_data_options(
+    output: &mut String,
+    data: ImageData,
+    files_allowed: bool,
+) {
+    use std::fmt::Write as _;
+
+    match data.format {
+        PixelFormat::Rgb => output.push_str(",f=24"),
+        PixelFormat::Encoded => output.push_str(",f=100"),
+        _ => {}
+    }
+    if files_allowed {
+        let medium = match data.medium {
+            TransmissionMedium::File => Some('f'),
+            TransmissionMedium::TemporaryFile => Some('t'),
+            TransmissionMedium::SharedMemory => Some('s'),
+            _ => None,
+        };
+        if let Some(medium) = medium {
+            let _ = write!(output, ",t={medium}");
+            write_unsigned_options(output, &[('S', data.file_size), ('O', data.file_offset)]);
+        }
+    }
+    if data.compression == Compression::Zlib {
+        output.push_str(",o=z");
+    }
+    if matches!(data.format, PixelFormat::Rgb | PixelFormat::Rgba) {
+        write_unsigned_options(output, &[('s', data.pixel_width), ('v', data.pixel_height)]);
+    }
+}
+
+fn write_placement_options(
+    output: &mut String,
+    placement: PlacementParams,
+) {
+    let [x, y, width, height] = placement.source_rect;
+    write_unsigned_options(
+        output,
+        &[
+            ('C', u32::from(placement.no_move_cursor)),
+            ('U', u32::from(placement.virtual_placement)),
+            ('p', placement.placement_id),
+            ('P', placement.parent_image_id),
+            ('Q', placement.parent_placement_id),
+            ('c', placement.columns),
+            ('r', placement.rows),
+            ('x', x),
+            ('y', y),
+            ('w', width),
+            ('h', height),
+            ('X', placement.cell_x_offset),
+            ('Y', placement.cell_y_offset),
+        ],
+    );
+    write_signed_options(
+        output,
+        &[
+            ('z', placement.z_index),
+            ('H', placement.relative_col_offset),
+            ('V', placement.relative_row_offset),
+        ],
+    );
+}
+
+fn write_unsigned_options(
+    output: &mut String,
+    options: &[(char, u32)],
+) {
+    use std::fmt::Write as _;
+
+    for &(key, value) in options {
+        if value != 0 {
+            let _ = write!(output, ",{key}={value}");
+        }
+    }
+}
+
+fn write_signed_options(
+    output: &mut String,
+    options: &[(char, i32)],
+) {
+    use std::fmt::Write as _;
+
+    for &(key, value) in options {
+        if value != 0 {
+            let _ = write!(output, ",{key}={value}");
+        }
+    }
 }
 
 fn malformed_delete_field(
@@ -248,7 +713,7 @@ fn parse_i32(val: &[u8]) -> i32 {
 }
 
 fn apply_key(
-    cmd: &mut KittyCommand,
+    cmd: &mut WireCommand,
     key: u8,
     val: &[u8],
 ) {
@@ -311,7 +776,7 @@ fn apply_key(
 #[derive(Debug, Default)]
 pub struct ChunkedTransmission {
     /// Control keys from the first chunk. Its payload moves into `payload`.
-    pub cmd: Option<KittyCommand>,
+    pub cmd: Option<KittyPacket>,
     /// Accumulated base64 payload across chunks.
     pub payload: Vec<u8>,
 }
@@ -326,7 +791,7 @@ impl ChunkedTransmission {
     /// malformed chunk. A later continuation must not finish the old upload.
     pub fn discard_interrupted_transmission(
         &mut self,
-        command: &KittyCommand,
+        command: &KittyPacket,
     ) {
         if self
             .cmd
@@ -352,17 +817,17 @@ impl ChunkedTransmission {
     /// arrives (`m=0`), or `None` while accumulating (`m=1`).
     pub fn feed(
         &mut self,
-        mut cmd: KittyCommand,
+        mut cmd: KittyPacket,
         max_payload_bytes: usize,
-    ) -> Result<Option<KittyCommand>, ChunkedTransmissionError> {
+    ) -> Result<Option<KittyPacket>, ChunkedTransmissionError> {
         self.discard_interrupted_transmission(&cmd);
         if self.payload.len().saturating_add(cmd.payload.len()) > max_payload_bytes {
             self.clear();
             return Err(ChunkedTransmissionError::PayloadLimitExceeded);
         }
         let Some(mut first) = self.cmd.take() else {
-            if cmd.more != 1 {
-                cmd.more = 0;
+            if !cmd.more {
+                cmd.more = false;
                 return Ok(Some(cmd));
             }
             self.payload = std::mem::take(&mut cmd.payload);
@@ -371,17 +836,17 @@ impl ChunkedTransmission {
         };
 
         self.payload.extend_from_slice(&cmd.payload);
-        if cmd.quiet != 0 {
-            first.quiet = cmd.quiet;
+        if cmd.reply.quiet != QuietMode::Normal {
+            first.reply.quiet = cmd.reply.quiet;
         }
 
-        if cmd.more == 1 {
+        if cmd.more {
             self.cmd = Some(first);
             return Ok(None);
         }
 
         first.payload = std::mem::take(&mut self.payload);
-        first.more = 0;
+        first.more = false;
         Ok(Some(first))
     }
 }
@@ -393,26 +858,38 @@ mod tests {
     #[test]
     fn malformed_actions_do_not_become_delete_or_transmit() {
         for command in [b"a=display,i=7".as_slice(), b"a=,i=7", b"a=bad,a=d,i=7"] {
-            assert_eq!(parse_command(command).action, 0);
+            assert!(parse_command(command).action.is_err());
         }
-        assert!(parse_command(b"a=d,a,i=7").malformed_delete_selector);
-        assert!(parse_command(b"a=d, a=display,i=7").malformed_delete_selector);
+        assert!(parse_command(b"a=d,a,i=7").action.is_err());
+        assert!(parse_command(b"a=d, a=display,i=7").action.is_err());
     }
 
     #[test]
     fn animation_gap_accepts_the_full_signed_integer_range() {
-        assert_eq!(parse_command(b"a=f,z=-2147483648").z_index, i32::MIN);
-        assert_eq!(parse_command(b"a=f,z=2147483647").z_index, i32::MAX);
+        for (wire, gap) in [
+            (b"a=f,z=-2147483648".as_slice(), i32::MIN),
+            (b"a=f,z=2147483647", i32::MAX),
+        ] {
+            let Ok(KittyAction::TransmitFrame(params)) = parse_command(wire).action else {
+                panic!("expected frame transmission");
+            };
+            assert_eq!(params.gap_ms, gap);
+        }
     }
 
     #[test]
     fn parse_transmit_display_png() {
         let cmd = parse_command(b"a=T,f=100,s=200,v=150,i=42;AAAA");
-        assert_eq!(cmd.action, b'T');
-        assert_eq!(cmd.format, 100);
-        assert_eq!(cmd.width, 200);
-        assert_eq!(cmd.height, 150);
-        assert_eq!(cmd.image_id, 42);
+        let Ok(KittyAction::Transmit(params)) = cmd.action else {
+            panic!("expected image transmission");
+        };
+        assert!(params.placement.is_some());
+        assert_eq!(params.data.format, PixelFormat::Encoded);
+        assert_eq!(
+            (params.data.pixel_width, params.data.pixel_height),
+            (200, 150)
+        );
+        assert_eq!(cmd.reply.image.image_id, 42);
         assert_eq!(cmd.payload, b"AAAA");
     }
 
@@ -430,63 +907,82 @@ mod tests {
             b"i=7x,i=7",
         ] {
             assert!(
-                parse_command(command).malformed_image_identity,
+                parse_command(command).reply.malformed_image_identity,
                 "{command:?}"
             );
         }
         for command in [b"i=0".as_slice(), b"I=0007", b"i=4294967295", b"m=0"] {
             assert!(
-                !parse_command(command).malformed_image_identity,
+                !parse_command(command).reply.malformed_image_identity,
                 "{command:?}"
             );
         }
-        assert_eq!(parse_command(b"i=7x").image_id, 0);
-        assert_eq!(parse_command(b"I=4294967296").image_number, 0);
-        assert_eq!(parse_command(b"i=4294967295").image_id, u32::MAX);
+        assert_eq!(parse_command(b"i=7x").reply.image.image_id, 0);
+        assert_eq!(parse_command(b"I=4294967296").reply.image.image_number, 0);
+        assert_eq!(
+            parse_command(b"i=4294967295").reply.image.image_id,
+            u32::MAX
+        );
     }
 
     #[test]
     fn parse_defaults() {
         let cmd = parse_command(b";AAAA");
-        assert_eq!(cmd.action, b't');
-        assert_eq!(cmd.format, 32);
-        assert_eq!(cmd.transmission, b'd');
+        assert_eq!(
+            cmd.action,
+            Ok(KittyAction::Transmit(TransmitParams::default()))
+        );
         assert_eq!(cmd.payload, b"AAAA");
     }
 
     #[test]
     fn parse_file_range_and_relative_placement_keys() {
-        let cmd = parse_command(b"a=p,i=5,p=9,S=123,O=7,U=1,P=3,Q=4,H=-2,V=6;");
-        assert_eq!(cmd.action, b'p');
-        assert_eq!(cmd.image_id, 5);
-        assert_eq!(cmd.placement_id, 9);
-        assert_eq!(cmd.data_size, 123);
-        assert_eq!(cmd.data_offset, 7);
-        assert!(cmd.virtual_placement);
-        assert_eq!(cmd.parent_image_id, 3);
-        assert_eq!(cmd.parent_placement_id, 4);
-        assert_eq!(cmd.relative_col_offset, -2);
-        assert_eq!(cmd.relative_row_offset, 6);
+        let cmd = parse_command(b"a=T,i=5,p=9,S=123,O=7,U=1,P=3,Q=4,H=-2,V=6;");
+        let Ok(KittyAction::Transmit(params)) = cmd.action else {
+            panic!("expected image transmission");
+        };
+        assert_eq!(cmd.reply.image.image_id, 5);
+        assert_eq!(params.data.file_size, 123);
+        assert_eq!(params.data.file_offset, 7);
+        let placement = params.placement.unwrap();
+        assert_eq!(placement.placement_id, 9);
+        assert!(placement.virtual_placement);
+        assert_eq!(placement.parent_image_id, 3);
+        assert_eq!(placement.parent_placement_id, 4);
+        assert_eq!(placement.relative_col_offset, -2);
+        assert_eq!(placement.relative_row_offset, 6);
     }
 
     #[test]
     fn temporary_media_checks_complete_pixel_layout_fields() {
-        assert!(parse_command(b"f=32bad,s=1,v=1,t=s").is_malformed());
-        assert!(parse_command(b"f=100,s=bad,t=t").is_malformed());
-        assert!(!parse_command(b"t=t,s=1,v=1").is_malformed());
-        assert!(!parse_command(b"t=s,f=100").is_malformed());
-        assert!(!parse_command(b"f=32bad,s=1,v=1").is_malformed());
-        assert!(parse_command(b"t=s,o=zjunk").is_malformed());
-        assert!(parse_command(b"t=s,o=z,o=z").is_malformed());
-        assert!(!parse_command(b"t=s,o=z").is_malformed());
+        assert!(parse_command(b"f=32bad,s=1,v=1,t=s").action.is_err());
+        assert!(parse_command(b"f=100,s=bad,t=t").action.is_err());
+        assert!(!parse_command(b"t=t,s=1,v=1").action.is_err());
+        assert!(!parse_command(b"t=s,f=100").action.is_err());
+        assert!(!parse_command(b"f=32bad,s=1,v=1").action.is_err());
+        assert!(parse_command(b"t=s,o=zjunk").action.is_err());
+        assert!(parse_command(b"t=s,o=z,o=z").action.is_err());
+        assert!(!parse_command(b"t=s,o=z").action.is_err());
     }
 
     #[test]
     fn parse_delete_command() {
-        let cmd = parse_command(b"a=d,d=i,i=7");
-        assert_eq!(cmd.action, b'd');
-        assert_eq!(cmd.delete, b'i');
-        assert_eq!(cmd.image_id, 7);
+        for (wire, free_data) in [(b"a=d,d=i,i=7".as_slice(), false), (b"a=d,d=I,i=7", true)] {
+            let cmd = parse_command(wire);
+            assert_eq!(
+                cmd.action,
+                Ok(KittyAction::Delete(KittyDeleteTarget {
+                    free_data,
+                    selector: DeleteSelector::Image {
+                        image: ImageIdentity {
+                            image_id: 7,
+                            image_number: 0
+                        },
+                        placement_id: 0,
+                    },
+                }))
+            );
+        }
     }
 
     #[test]
@@ -506,7 +1002,7 @@ mod tests {
             b"a=d,d=Z,z=-2147483649",
             b"a=d,d=Z,z=+1",
         ] {
-            assert!(parse_command(command).malformed_delete_selector);
+            assert!(parse_command(command).action.is_err());
         }
         for command in [
             b"a=d,d=I,i=7,p=4294967295".as_slice(),
@@ -516,46 +1012,38 @@ mod tests {
             b"a=d",
             b"a=f,r=1suffix",
         ] {
-            assert!(!parse_command(command).malformed_delete_selector);
+            assert!(!parse_command(command).action.is_err());
         }
     }
 
     #[test]
     fn parse_negative_z_index() {
-        let cmd = parse_command(b"z=-1,i=1;");
-        assert_eq!(cmd.z_index, -1);
+        let Ok(KittyAction::Place(placement)) = parse_command(b"a=p,z=-1,i=1;").action else {
+            panic!("expected placement");
+        };
+        assert_eq!(placement.z_index, -1);
     }
 
     #[test]
     fn chunked_accumulation() {
         let mut chunked = ChunkedTransmission::new();
 
-        let c1 = KittyCommand {
-            action: b'T',
-            format: 100,
-            image_id: 5,
-            more: 1,
-            payload: b"AAAA".to_vec(),
-            ..Default::default()
-        };
-        assert!(chunked.feed(c1, usize::MAX).unwrap().is_none());
+        let first = parse_command(b"a=T,f=100,i=5,m=1;AAAA");
+        let expected = first.action;
+        assert!(chunked.feed(first, usize::MAX).unwrap().is_none());
+        assert!(
+            chunked
+                .feed(parse_command(b"m=1;BBBB"), usize::MAX)
+                .unwrap()
+                .is_none()
+        );
 
-        let c2 = KittyCommand {
-            more: 1,
-            payload: b"BBBB".to_vec(),
-            ..Default::default()
-        };
-        assert!(chunked.feed(c2, usize::MAX).unwrap().is_none());
-
-        let c3 = KittyCommand {
-            more: 0,
-            payload: b"CCCC".to_vec(),
-            ..Default::default()
-        };
-        let final_cmd = chunked.feed(c3, usize::MAX).unwrap().unwrap();
-        assert_eq!(final_cmd.action, b'T');
-        assert_eq!(final_cmd.format, 100);
-        assert_eq!(final_cmd.image_id, 5);
+        let final_cmd = chunked
+            .feed(parse_command(b";CCCC"), usize::MAX)
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_cmd.action, expected);
+        assert_eq!(final_cmd.reply.image.image_id, 5);
         assert_eq!(final_cmd.payload, b"AAAABBBBCCCC");
     }
 
@@ -576,8 +1064,8 @@ mod tests {
         let last = parse_command(b"q=2,m=0;BBBB");
         let complete = chunks.feed(last, 8).unwrap().unwrap();
         assert_eq!(complete.payload, b"AAAABBBB");
-        assert_eq!(complete.image_id, 5);
-        assert_eq!(complete.quiet, 2);
+        assert_eq!(complete.reply.image.image_id, 5);
+        assert_eq!(complete.reply.quiet, QuietMode::Silent);
     }
 
     #[test]
@@ -597,18 +1085,10 @@ mod tests {
     #[test]
     fn chunked_accumulation_enforces_payload_limit() {
         let mut chunked = ChunkedTransmission::new();
-        let first = KittyCommand {
-            more: 1,
-            payload: b"AAAA".to_vec(),
-            ..Default::default()
-        };
+        let first = parse_command(b"m=1;AAAA");
         assert!(chunked.feed(first, 8).unwrap().is_none());
 
-        let second = KittyCommand {
-            more: 0,
-            payload: b"BBBBB".to_vec(),
-            ..Default::default()
-        };
+        let second = parse_command(b"m=0;BBBBB");
         assert!(chunked.feed(second, 8).is_err());
         assert!(chunked.cmd.is_none());
         assert!(chunked.payload.is_empty());

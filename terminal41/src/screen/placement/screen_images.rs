@@ -964,7 +964,7 @@ struct VirtualImage {
     source_rect: [u32; 4],
     id: u64,
     pixel_revision: u64,
-    layout: crate::screen::placement::ImageLayout,
+    layout: crate::image::ImageLayout,
     next_frame_in: Option<std::time::Duration>,
 }
 
@@ -983,7 +983,7 @@ fn virtual_image(
     ];
     let image = presentation.image;
     let [_, _, width, height] = image41::kitty::source_rect(image, source_rect);
-    let layout = crate::screen::placement::kitty_image_layout(
+    let layout = crate::image::kitty_image_layout(
         (width, height),
         (placement.columns, placement.rows),
         cell_size,
@@ -1774,7 +1774,9 @@ mod tests {
 
     #[test]
     fn kitty_animation_is_shared_by_live_and_archived_physical_and_virtual_placements() {
-        use image41::kitty::parse_command;
+        use image41::kitty::AnimationControlParams;
+        use image41::kitty::AnimationPlayback;
+        use image41::kitty::FrameTransmitParams;
 
         let mut term = TestTerm::new(10, 8, 100, 16, 8);
         term.process(b"old\x1b]133;A\x07");
@@ -1790,14 +1792,26 @@ mod tests {
         store
             .transmit_frame(
                 42,
-                &parse_command(b"z=200"),
+                &FrameTransmitParams {
+                    gap_ms: 200,
+                    ..Default::default()
+                },
                 image41::DecodedImage::single_frame(1, 1, vec![0, 255, 0, 255]),
                 usize::MAX,
                 now,
             )
             .unwrap();
         store
-            .control_animation(42, &parse_command(b"s=3,r=1,z=100"), now)
+            .control_animation(
+                42,
+                &AnimationControlParams {
+                    playback: AnimationPlayback::Running,
+                    timed_frame: 1,
+                    gap_ms: 100,
+                    ..Default::default()
+                },
+                now,
+            )
             .unwrap();
 
         let sample = |elapsed_ms| {

@@ -3,6 +3,7 @@ use std::fmt::Write;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use config41::ColorPalette;
+use osc41::color::ColorTarget as Target;
 use palette::Srgb;
 use palette::Srgba;
 
@@ -21,19 +22,6 @@ use crate::dynamic_color::{
 };
 
 mod names;
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum Target {
-    Indexed(u8),
-    Foreground,
-    Background,
-    Cursor,
-    CursorText,
-    SelectionFg,
-    SelectionBg,
-    Bell,
-    Transparent(usize),
-}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Assignment {
@@ -70,10 +58,10 @@ fn target(key: &str) -> Option<Target> {
     Some(match key {
         "foreground" => Target::Foreground,
         "background" => Target::Background,
-        "cursor" => Target::Cursor,
-        "cursor_text" => Target::CursorText,
-        "selection_foreground" => Target::SelectionFg,
-        "selection_background" => Target::SelectionBg,
+        "cursor" => Target::CursorBackground,
+        "cursor_text" => Target::CursorForeground,
+        "selection_foreground" => Target::SelectionForeground,
+        "selection_background" => Target::SelectionBackground,
         "visual_bell" => Target::Bell,
         _ if key.bytes().all(|b| b.is_ascii_digit()) => Target::Indexed(key.parse().ok()?),
         _ => {
@@ -141,10 +129,10 @@ fn update(
         }
     };
     match target {
-        Target::Cursor => colors.cursor = setting.into(),
-        Target::CursorText => colors.cursor_text = setting,
-        Target::SelectionFg => colors.selection_fg = setting,
-        Target::SelectionBg => colors.selection_bg = setting,
+        Target::CursorBackground => colors.cursor = setting.into(),
+        Target::CursorForeground => colors.cursor_text = setting,
+        Target::SelectionForeground => colors.selection_fg = setting,
+        Target::SelectionBackground => colors.selection_bg = setting,
         Target::Bell => colors.visual_bell = setting,
         Target::Transparent(i) => colors.transparent[i] = None,
         Target::Indexed(_) | Target::Foreground | Target::Background => {
@@ -182,10 +170,10 @@ fn query(
         Target::Indexed(i) => (p.indexed_color(i), c.indexed(i)),
         Target::Foreground => (p.fg, c.dec(dec.text.fg)),
         Target::Background => (p.bg, c.dec(dec.text.bg)),
-        Target::Cursor => (p.cursor?, c.cursor()),
-        Target::CursorText => (p.cursor_text?, c.cursor_text()),
-        Target::SelectionFg => (p.selection_fg?, c.selection_fg()),
-        Target::SelectionBg => (p.selection_bg?, c.selection_bg()),
+        Target::CursorBackground => (p.cursor?, c.cursor()),
+        Target::CursorForeground => (p.cursor_text?, c.cursor_text()),
+        Target::SelectionForeground => (p.selection_fg?, c.selection_fg()),
+        Target::SelectionBackground => (p.selection_bg?, c.selection_bg()),
         Target::Bell => return c.visual_bell().map(BackgroundColor::Explicit),
         Target::Transparent(i) => return c.transparent[i],
     };

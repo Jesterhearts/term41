@@ -1,3 +1,6 @@
+pub use config41::CursorShape;
+
+pub use super::color::ColorTarget;
 use super::color::parse_scaled_hex_component;
 use super::directory;
 use crate::decode_base64;
@@ -12,29 +15,11 @@ pub enum Command<'a> {
     Copy(&'a [u8]),
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum CursorShape {
-    Block,
-    Beam,
-    Underline,
-}
-
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Notification {
     pub title: String,
     pub subtitle: String,
     pub message: String,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum ColorTarget {
-    Foreground,
-    Background,
-    CursorBackground,
-    CursorForeground,
-    SelectionBackground,
-    SelectionForeground,
-    Indexed(u8),
 }
 
 #[derive(Debug, PartialEq, Eq)]
