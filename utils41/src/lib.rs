@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Shared helpers for command replay, interpolation, PNG decoding, and timing.
+//! Shared helpers for command replay, executable lookup, interpolation, PNG
+//! decoding, and timing.
 //!
 //! The `palette` and `web-time` features are enabled by default and provide
 //! `blend_colors` and `Instant`, respectively. Command replay and numeric
@@ -9,8 +10,20 @@
 
 pub mod replay_retention;
 
+use std::ffi::OsStr;
+use std::path::PathBuf;
+
 #[cfg(feature = "palette")]
 use palette::Srgb;
+
+/// Split an executable search path into directories.
+///
+/// On Windows, empty entries do not search the current directory. An explicit
+/// `.` still does. On other platforms, empty entries retain their usual
+/// meaning.
+pub fn executable_search_dirs(path: &OsStr) -> impl Iterator<Item = PathBuf> + '_ {
+    std::env::split_paths(path).filter(|dir| !cfg!(windows) || !dir.as_os_str().is_empty())
+}
 
 /// Decode the first PNG frame as straight RGBA8. Bound the full canvas
 /// before allocating, even if the frame covers only part of it.

@@ -7,6 +7,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 use std::path::PathBuf;
 
+use utils41::executable_search_dirs;
 use windows_sys::Win32::Globalization::CSTR_EQUAL;
 use windows_sys::Win32::Globalization::CSTR_GREATER_THAN;
 use windows_sys::Win32::Globalization::CSTR_LESS_THAN;
@@ -167,8 +168,7 @@ impl Command {
         let directories = self
             .get_env("PATH")
             .into_iter()
-            .flat_map(std::env::split_paths)
-            .filter(|dir| !dir.as_os_str().is_empty());
+            .flat_map(executable_search_dirs);
         let mut extensionless = None;
         for dir in directories {
             let path = cwd.join(dir).join(executable);

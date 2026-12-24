@@ -28,6 +28,7 @@ use std::time::Instant;
 
 use file_records::strip_line_ending;
 use provider_process::run_command;
+use utils41::executable_search_dirs;
 use utils41::replay_retention::RetainedCommand;
 use utils41::replay_retention::RetentionCount;
 use utils41::replay_retention::RetentionLimit;
@@ -213,7 +214,7 @@ impl ShellHistoryContext<'_> {
         } else {
             OsString::from(program)
         };
-        env::split_paths(&paths)
+        executable_search_dirs(&paths)
             .filter_map(|path| self.resolve(&path.join(&program)))
             .find(|path| is_executable(path))
     }
@@ -1586,5 +1587,32 @@ mod tests {
                 .as_deref(),
             Some(executable.as_path())
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atuin_lookup_ignores_empty_path_entries_but_respects_explicit_dot() {
+        let cwd = env::temp_dir().join(format!("term41-atuin-path-{}", std::process::id()));
+        fs::create_dir(&cwd).unwrap();
+        let executable = cwd.join("atuin.exe");
+        fs::write(&executable, b"").unwrap();
+        let empty_entries = [("Path".into(), ";missing;;".into())];
+        let explicit_dot = [("Path".into(), ".;missing".into())];
+        let context = ShellHistoryContext {
+            environment: Some(&empty_entries),
+            cwd: Some(&cwd),
+        };
+
+        let without_dot = context.find_on_path("atuin");
+        let with_dot = ShellHistoryContext {
+            environment: Some(&explicit_dot),
+            ..context
+        }
+        .find_on_path("atuin");
+
+        fs::remove_file(&executable).unwrap();
+        fs::remove_dir(&cwd).unwrap();
+        assert_eq!(without_dot, None);
+        assert_eq!(with_dot, Some(executable));
     }
 }
