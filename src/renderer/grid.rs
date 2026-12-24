@@ -128,7 +128,7 @@ fn apply_terminal_settings(
 
 #[cfg(test)]
 #[test]
-fn only_confirmed_reload_trims_existing_scrollback() {
+fn only_confirmed_or_explicitly_approved_limits_trim_existing_scrollback() {
     use terminal41::test_support::TestTerm;
     use terminal41::view::rendered_rows_len;
 
@@ -148,9 +148,16 @@ fn only_confirmed_reload_trims_existing_scrollback() {
         apply_terminal_settings(&mut term.inner, &config);
         assert_eq!(rows(&term), initial_rows);
     }
-    config.reload = ConfigReload::Confirmed;
+    config.approved_limits.scrollback = Some(6);
+    apply_terminal_settings(&mut term.inner, &config);
+    assert_eq!(rows(&term), initial_rows);
+    config.approved_limits.scrollback = Some(5);
     apply_terminal_settings(&mut term.inner, &config);
     assert_eq!(rows(&term), 7);
+    config.reload = ConfigReload::Confirmed;
+    config.scrollback_lines = 3;
+    apply_terminal_settings(&mut term.inner, &config);
+    assert_eq!(rows(&term), 5);
 }
 
 #[cfg(all(test, unix))]

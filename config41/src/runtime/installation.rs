@@ -145,6 +145,16 @@ pub(super) fn install_config(
     } else {
         let editor = &replacement.command_editor;
         let limits = &mut replacement.pending_limits;
+        // A debounced save may update the default for new tabs while
+        // existing tabs keep their rows. Keep that reduction reviewable
+        // through repeated watcher events.
+        limits.scrollback = limits.scrollback.filter(|&lines| {
+            current.as_ref().is_some_and(|old| {
+                lines < old.scrollback_lines
+                    || (lines == old.scrollback_lines
+                        && old.pending_limits.scrollback == Some(lines))
+            })
+        });
         limits.commands = limits.commands.filter(|&n| n < editor.max_history);
         limits.per_directory = limits
             .per_directory
@@ -280,6 +290,27 @@ mod tests {
         let config = current.as_ref().unwrap();
         assert_eq!(config.reload, save_confidence(rename));
         assert_eq!(config.scrollback_lines, 5);
+    }
+
+    #[test]
+    fn repeated_saves_keep_only_pending_scrollback_reductions() {
+        let current = Mutex::new(Some(Config {
+            scrollback_lines: 100,
+            ..Default::default()
+        }));
+        let mut baseline = 200;
+        for (lines, pending) in [(100, None), (150, None), (50, Some(50)), (50, Some(50))] {
+            let parsed = parse_loaded_config(
+                Path::new("config.toml"),
+                &format!("scrollback_lines = {lines}"),
+            )
+            .unwrap();
+            install_config(&current, &mut baseline, parsed, ConfigReload::Debounced);
+            assert_eq!(
+                current.lock().as_ref().unwrap().pending_limits.scrollback,
+                pending
+            );
+        }
     }
 
     #[test]
