@@ -182,6 +182,13 @@ enum Backend {
 #[cfg(feature = "system-clipboard")]
 static CLIPBOARD: OnceLock<Arc<Backend>> = OnceLock::new();
 
+/// Use the process-wide in-memory clipboard when the platform worker cannot
+/// be configured. Call before opening any clipboard handles.
+#[cfg(feature = "system-clipboard")]
+pub fn configure_local_clipboard() {
+    let _ = CLIPBOARD.set(Clipboard::in_memory().backend);
+}
+
 /// Latest deadline among active and queued clipboard writes, if any.
 #[cfg(feature = "system-clipboard")]
 pub fn pending_write_deadline() -> Option<utils41::Instant> {
@@ -911,12 +918,42 @@ fn get_real(
 #[cfg(feature = "system-clipboard")]
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
     use std::process::Command;
     use std::sync::Arc;
 
     use super::Clipboard;
     use super::ClipboardKind;
+
+    #[test]
+    fn local_clipboard_configuration_shares_text_without_a_platform_worker() {
+        const CHILD: &str = "TERM41_TEST_LOCAL_CLIPBOARD";
+        if std::env::var_os(CHILD).is_some() {
+            super::configure_local_clipboard();
+            let mut writer = Clipboard::new();
+            let mut reader = Clipboard::new();
+            writer.set(ClipboardKind::Clipboard, "local text");
+            assert_eq!(
+                reader.get(ClipboardKind::Clipboard).as_deref(),
+                Some("local text")
+            );
+            assert!(super::get_raw_image_bytes().is_none());
+            assert!(matches!(
+                reader.backend.as_ref(),
+                super::Backend::InMemory(_)
+            ));
+            return;
+        }
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::local_clipboard_configuration_shares_text_without_a_platform_worker",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

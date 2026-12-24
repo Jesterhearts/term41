@@ -69,7 +69,7 @@ pub(crate) enum LaunchReply {
 
 pub(crate) enum Election {
     Master(Master),
-    Independent,
+    Independent { warning: Option<String> },
     Forwarded,
 }
 
@@ -209,28 +209,23 @@ fn unconfirmed_launch_message(error: impl std::fmt::Display) -> String {
 fn windows_forwarding_scope(
     eligible: impl FnOnce() -> io::Result<bool>,
     scope: impl FnOnce() -> io::Result<String>,
-) -> Option<String> {
-    match eligible().and_then(|eligible| eligible.then(scope).transpose()) {
-        Ok(scope) => scope,
-        Err(error) => {
-            warn!("Starting without launch forwarding: {error}");
-            None
-        }
-    }
+) -> io::Result<Option<String>> {
+    eligible()?.then(scope).transpose()
 }
 
 #[cfg(test)]
 #[test]
-fn windows_scope_lookup_failures_fall_back_to_independent_launch() {
+fn windows_scope_lookup_preserves_failures() {
     let failed = || Err(io::Error::other("lookup failed"));
     assert!(
-        windows_forwarding_scope(failed, || panic!("scope lookup after token failure")).is_none()
+        windows_forwarding_scope(failed, || panic!("scope lookup after token failure")).is_err()
     );
     assert!(
         windows_forwarding_scope(
             || Ok(false),
             || panic!("scope lookup for an ineligible token")
         )
+        .unwrap()
         .is_none()
     );
     assert!(
@@ -238,10 +233,12 @@ fn windows_scope_lookup_failures_fall_back_to_independent_launch() {
             || Ok(true),
             || Err(io::Error::other("session lookup failed"))
         )
-        .is_none()
+        .is_err()
     );
     assert_eq!(
-        windows_forwarding_scope(|| Ok(true), || Ok("session".into())).as_deref(),
+        windows_forwarding_scope(|| Ok(true), || Ok("session".into()))
+            .unwrap()
+            .as_deref(),
         Some("session")
     );
 }
@@ -252,23 +249,28 @@ pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
 
 fn elect_with(
     launch: &Launch,
-    directory: impl FnOnce() -> Option<PathBuf>,
+    directory: impl FnOnce() -> io::Result<Option<PathBuf>>,
 ) -> io::Result<Election> {
     // Supervisors such as timeout need the process they started to own the
     // command window. It must also avoid hosting unrelated launches.
     if launch.command.is_some() {
-        return Ok(Election::Independent);
+        return Ok(Election::Independent { warning: None });
     }
-    let Some(dir) = directory() else {
-        return Ok(Election::Independent);
-    };
-    elect_in(&dir, launch)
+    match directory() {
+        Ok(Some(dir)) => elect_in(&dir, launch),
+        Ok(None) => Ok(Election::Independent { warning: None }),
+        Err(error) => Ok(Election::Independent {
+            warning: Some(error.to_string()),
+        }),
+    }
 }
 
 #[cfg(unix)]
-fn instance_dir() -> Option<PathBuf> {
-    let scope = display_scope(|name| std::env::var_os(name))?;
-    Some(dirs::runtime_dir().map_or_else(
+fn instance_dir() -> io::Result<Option<PathBuf>> {
+    let Some(scope) = display_scope(|name| std::env::var_os(name)) else {
+        return Ok(None);
+    };
+    Ok(Some(dirs::runtime_dir().map_or_else(
         || {
             Path::new("/tmp").join(format!(
                 "term41-{}-instance-{scope}",
@@ -276,19 +278,20 @@ fn instance_dir() -> Option<PathBuf> {
             ))
         },
         |root| root.join(format!("term41-instance-{scope}")),
-    ))
+    )))
 }
 
 #[cfg(windows)]
-fn instance_dir() -> Option<PathBuf> {
-    let scope = windows_forwarding_scope(windows::can_forward_launch, windows::broker_dir_name)?;
-    let dir = dirs::runtime_dir()
+fn instance_dir() -> io::Result<Option<PathBuf>> {
+    let Some(scope) =
+        windows_forwarding_scope(windows::can_forward_launch, windows::broker_dir_name)?
+    else {
+        return Ok(None);
+    };
+    dirs::runtime_dir()
         .or_else(dirs::cache_dir)
-        .map(|root| root.join(scope));
-    if dir.is_none() {
-        warn!("Starting without launch forwarding: no term41 runtime directory");
-    }
-    dir
+        .map(|root| Some(root.join(scope)))
+        .ok_or_else(|| io::Error::other("no term41 runtime directory"))
 }
 
 #[cfg(unix)]
@@ -399,11 +402,9 @@ fn election_setup_failed(
     dir: &Path,
     error: io::Error,
 ) -> Election {
-    tracing::warn!(
-        "Starting without launch forwarding: {}: {error}",
-        dir.display()
-    );
-    Election::Independent
+    Election::Independent {
+        warning: Some(format!("{}: {error}", dir.display())),
+    }
 }
 
 #[cfg(windows)]
@@ -886,11 +887,84 @@ mod tests {
         let dir = TestDir::new();
         let mut request = launch(1);
         let command = elect_with(&request, || panic!("unexpected broker lookup")).unwrap();
-        assert!(matches!(command, Election::Independent));
+        assert!(matches!(command, Election::Independent { warning: None }));
 
         request.command = None;
-        let shell = elect_with(&request, || Some(dir.0.clone())).unwrap();
+        let shell = elect_with(&request, || Ok(Some(dir.0.clone()))).unwrap();
         assert!(matches!(shell, Election::Master(_)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn forwarded_launch_skips_local_startup() {
+        use std::process::Command;
+        use std::process::ExitCode;
+        use std::process::Stdio;
+
+        const CHILD: &str = "TERM41_TEST_FORWARDED_LAUNCH";
+        if let Ok(expected) = std::env::var(CHILD) {
+            let launch = crate::run_launch(Instant::now(), crate::LaunchTarget::Shell(None), None);
+            if expected == "rejected" {
+                assert_eq!(launch.unwrap_err().to_string(), "requested launch rejected");
+            } else {
+                assert_eq!(launch.unwrap(), ExitCode::SUCCESS);
+            }
+            return;
+        }
+
+        let root = TestDir::new();
+        let display = "term41-test-forwarding";
+        let scope =
+            display_scope(|name| (name == "WAYLAND_DISPLAY").then(|| display.into())).unwrap();
+        let socket_dir = root.0.join(format!("term41-instance-{scope}"));
+        let Election::Master(master) = elect_in(&socket_dir, &launch(0)).unwrap() else {
+            panic!("expected an initial master");
+        };
+        let (send, received) = mpsc::channel();
+        let server = master
+            .listen_or_release(move |id, _| send.send(id).is_ok())
+            .unwrap();
+        let profile = root.0.join("profile");
+        let data = profile.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let background = data.join("startup_background_.png");
+        fs::write(&background, b"legacy background").unwrap();
+
+        for (expected, reply) in [
+            ("opened", LaunchReply::Opened),
+            (
+                "rejected",
+                LaunchReply::Failed("requested launch rejected".into()),
+            ),
+        ] {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "instance::tests::forwarded_launch_skips_local_startup",
+                ])
+                .env(CHILD, expected)
+                .env("XDG_RUNTIME_DIR", &root.0)
+                .env("TERM41_PROFILE_DIR", &profile)
+                .env("WAYLAND_DISPLAY", display)
+                .env_remove("WAYLAND_SOCKET")
+                .env_remove("DISPLAY")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            match received.recv_timeout(Duration::from_secs(5)) {
+                Ok(id) => server.complete(id, reply),
+                Err(error) => {
+                    let _ = child.kill();
+                    let output = child.wait_with_output().unwrap();
+                    panic!("no forwarded request: {error}; child output: {output:?}");
+                }
+            }
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(fs::read(&background).unwrap(), b"legacy background");
+            assert!(!profile.join("logs").exists());
+        }
     }
 
     pub(super) fn launch(id: usize) -> Launch {
@@ -956,7 +1030,8 @@ mod tests {
         fs::write(&blocked, b"not a directory").unwrap();
         assert!(matches!(
             elect_in(&blocked, &launch(0)).unwrap(),
-            Election::Independent
+            Election::Independent { warning: Some(warning) }
+                if warning.contains(&*blocked.to_string_lossy())
         ));
         assert_eq!(fs::read(&blocked).unwrap(), b"not a directory");
     }
@@ -1019,7 +1094,7 @@ mod tests {
         fs::create_dir(&lock).unwrap();
         assert!(matches!(
             elect_in(&dir.0, &launch(0)).unwrap(),
-            Election::Independent
+            Election::Independent { warning: Some(_) }
         ));
         assert!(lock.is_dir());
     }

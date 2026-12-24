@@ -325,10 +325,6 @@ fn cmd_cli_preserves_exactly_one_quoted_command_string() {
 }
 
 fn main() -> ExitCode {
-    use tracing_subscriber::fmt::format::FmtSpan;
-    use tracing_subscriber::layer::SubscriberExt;
-    use tracing_subscriber::util::SubscriberInitExt;
-
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let Some(result) = clip41::run_platform_worker(&args) {
         return result;
@@ -382,10 +378,13 @@ fn main() -> ExitCode {
     };
     #[cfg(not(unix))]
     let umask = None;
-    let start_time = Instant::now();
-    if let Ok(executable) = scripting::worker_executable() {
-        clip41::configure_platform_worker(executable);
-    }
+    run_launch(Instant::now(), target, umask).unwrap_or_else(|error| {
+        eprintln!("Failed to launch term41: {error}");
+        ExitCode::FAILURE
+    })
+}
+
+fn remove_legacy_startup_background() {
     if let Some(path) = config41::data_dir_path().map(|dir| dir.join("startup_background_.png")) {
         match std::fs::remove_file(path) {
             Ok(()) => {}
@@ -393,8 +392,14 @@ fn main() -> ExitCode {
             Err(error) => eprintln!("Could not remove the old startup background: {error}"),
         }
     }
+}
 
-    let (file_writer, _log_guard) = file_log::open().unzip();
+fn start_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    use tracing_subscriber::fmt::format::FmtSpan;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let (file_writer, log_guard) = file_log::open().unzip();
     tracing_subscriber::registry()
         .with(logging::filter_layer())
         .with(file_writer.map(|writer| {
@@ -409,11 +414,7 @@ fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     window_host::enable_download_picker_diagnostics();
 
-    let result = run_launch(start_time, target, umask);
-    result.unwrap_or_else(|error| {
-        eprintln!("Failed to launch term41: {error}");
-        ExitCode::FAILURE
-    })
+    log_guard
 }
 
 fn run_launch(
@@ -456,13 +457,28 @@ fn run_launch(
     };
     let election = match launch.broker_request() {
         Some(request) => instance::elect(&request)?,
-        None => instance::Election::Independent,
+        None => instance::Election::Independent { warning: None },
     };
-    let master = match election {
-        instance::Election::Master(master) => Some(master),
-        instance::Election::Independent => None,
+    let (master, warning) = match election {
+        instance::Election::Master(master) => (Some(master), None),
+        instance::Election::Independent { warning } => (None, warning),
         instance::Election::Forwarded => return Ok(ExitCode::SUCCESS),
     };
+
+    remove_legacy_startup_background();
+    let _log_guard = start_logging();
+    if let Some(warning) = warning {
+        tracing::warn!("Starting without launch forwarding: {warning}");
+    }
+    match runtime41::worker_executable() {
+        Ok(executable) => clip41::configure_platform_worker(executable),
+        Err(error) => {
+            clip41::configure_local_clipboard();
+            tracing::warn!(
+                "Could not locate the clipboard worker; using the local buffer: {error}"
+            );
+        }
+    }
 
     #[cfg(feature = "deadlock-detection")]
     {

@@ -1,5 +1,6 @@
 //! Process-wide workers shared by windows and tabs.
 use std::io;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use tokio::runtime::Builder;
@@ -8,6 +9,19 @@ use tokio::runtime::Runtime;
 mod blocking;
 
 pub use blocking::spawn_blocking;
+
+/// Return the path to launch another worker from the running application.
+pub fn worker_executable() -> io::Result<PathBuf> {
+    if cfg!(target_os = "linux") {
+        // Keep the link itself so workers still run this image after an upgrade
+        // replaces the executable at its original path.
+        let executable = PathBuf::from("/proc/self/exe");
+        std::fs::read_link(&executable)?;
+        Ok(executable)
+    } else {
+        std::env::current_exe()
+    }
+}
 
 // Windows can close and reopen while PTY drains and launch requests are
 // outstanding. The reactor must outlive every individual window.

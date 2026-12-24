@@ -292,18 +292,6 @@ impl ScriptRuntime {
     }
 }
 
-/// Return the current program's launch path, or an error if it cannot be
-/// located.
-pub fn worker_executable() -> std::io::Result<PathBuf> {
-    if cfg!(target_os = "linux") {
-        // Resolving the link would lose access to the running image after
-        // an upgrade atomically replaces the executable's original path.
-        Ok(PathBuf::from("/proc/self/exe"))
-    } else {
-        std::env::current_exe()
-    }
-}
-
 fn spawn_script(
     script: ScriptFile,
     worker_source: std::io::Result<String>,
@@ -330,7 +318,7 @@ fn spawn_script(
                 }
             };
             if let Err(error) = async {
-                let executable = worker_executable()?;
+                let executable = runtime41::worker_executable()?;
                 let source = worker_source.map_err(|error| {
                     std::io::Error::other(format!(
                         "could not read script {}: {error}",
@@ -471,7 +459,7 @@ mod tests {
             let replacement = running.with_file_name("replacement");
             std::fs::File::create_new(&replacement).unwrap();
             std::fs::rename(replacement, running).unwrap();
-            let child = std::process::Command::new(worker_executable().unwrap())
+            let child = std::process::Command::new(runtime41::worker_executable().unwrap())
                 .args(["--exact", TEST, "--list"])
                 .output()
                 .unwrap();

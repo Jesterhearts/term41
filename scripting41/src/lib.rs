@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 pub use runtime::ScriptRuntime;
 pub use runtime::script_cleanup_pending;
-pub use runtime::worker_executable;
+pub use runtime41::worker_executable;
 use serde::Deserialize;
 use serde::Serialize;
 pub use worker::run_script_worker;
