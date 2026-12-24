@@ -20,6 +20,7 @@ const MAX_COMPOUND_DEPTH: usize = 1024;
 
 #[derive(Default)]
 pub(super) struct LineContext {
+    seen_timestamp: bool,
     current: LexicalContext,
     outer_contexts: Vec<LexicalContext>,
     continued: bool,
@@ -168,11 +169,23 @@ impl LineContext {
         if self.uncertain {
             return false;
         }
-        if self.can_accept_timestamp() && is_bash_timestamp(raw_line, marker, format) {
+        // Before the first timestamp, Lines mode treats every physical line
+        // as a separate command, even if it leaves a quote open.
+        let plain_lines = format == BashHistoryFormat::Lines && !self.seen_timestamp;
+        if (plain_lines || self.can_accept_timestamp())
+            && is_bash_timestamp(raw_line, marker, format)
+        {
+            self.seen_timestamp = true;
             return true;
         }
-        self.scan_line(strip_line_ending(raw_line));
+        if !plain_lines {
+            self.scan_line(strip_line_ending(raw_line));
+        }
         false
+    }
+
+    pub(super) fn seen_timestamp(&self) -> bool {
+        self.seen_timestamp
     }
 
     pub(super) fn tail_is_complete(&self) -> bool {

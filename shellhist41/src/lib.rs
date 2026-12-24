@@ -1199,6 +1199,35 @@ mod tests {
     }
 
     #[test]
+    fn capped_bash_lines_ignore_open_quotes_before_the_first_timestamp() {
+        let path = env::temp_dir().join(format!("term41-bash-lines-prefix-{}", std::process::id()));
+        let options = ShellHistoryOptions {
+            bash_history_format: BashHistoryFormat::Lines,
+            ..Default::default()
+        };
+        let commands = |padding: &str| {
+            let raw = format!(
+                "printf 'unfinished\n#1700000000\necho old #{padding}\n#1700000001\necho \
+                 next\n#1700000002\necho last\n"
+            );
+            fs::write(&path, raw).unwrap();
+            load_history_file(&path, ShellHistorySource::Bash, &options)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.command)
+                .collect::<Vec<_>>()
+        };
+        let uncapped = commands("");
+        let capped = commands(&"x".repeat(MAX_HISTORY_BYTES as usize));
+        fs::remove_file(path).unwrap();
+        assert_eq!(
+            uncapped,
+            ["printf 'unfinished", "echo old #", "echo next", "echo last"]
+        );
+        assert_eq!(capped, uncapped[2..]);
+    }
+
+    #[test]
     fn capped_bash_history_does_not_recover_context_beyond_scan_limits() {
         let path =
             env::temp_dir().join(format!("term41-history-scan-limit-{}", std::process::id()));

@@ -48,23 +48,17 @@ pub(super) fn visit_bash_history(
             emit_history_command(&mut emit, command);
         }
     };
-    let mut seen_timestamp = false;
     let mut record = Vec::new();
     let mut record_lines = 0;
     let mut complete_line = false;
     for line in raw.split_inclusive(|&byte| byte == b'\n') {
-        let timestamp = if format == BashHistoryFormat::Lines && !seen_timestamp {
-            is_bash_timestamp(line, marker, format)
-        } else {
-            context.timestamp(line, marker, format)
-        };
+        let timestamp = context.timestamp(line, marker, format);
         complete_line = line.ends_with(b"\n");
         if timestamp {
             push(&record);
             record.clear();
             record_lines = 0;
-            seen_timestamp = true;
-        } else if seen_timestamp {
+        } else if context.seen_timestamp() {
             if record_lines != 0 {
                 record.push(b'\n');
             }
