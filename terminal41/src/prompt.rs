@@ -1701,12 +1701,18 @@ mod tests {
     fn rendered_prompt_lookup_includes_marker_rows_and_falls_back_to_the_archive() {
         let mut term = TestTerm::new(12, 6, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07one\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
-        term.process(b"\x1b]133;A\x07$ two");
+        term.process(b"\x1b]133;A\x07$ two\r\nlive text");
 
         // Move the live marker below the first live row to exercise the
         // archive fallback for a click before it.
-        term.active.grid.rows[0].prompt_start = false;
-        term.active.grid.rows[1].prompt_start = true;
+        term.active
+            .grid
+            .rows
+            .edit_shell_marks(0, |row| row.prompt_start = false);
+        term.active
+            .grid
+            .rows
+            .edit_shell_marks(1, |row| row.prompt_start = true);
         let archived_row = term.active.archive.row_base();
         let active_row = screen::active_block_document_base(&term.active);
         let archived = Some(super::PromptRef {
