@@ -232,8 +232,11 @@ impl WriterQueue {
     }
 
     fn available(&self) -> usize {
-        self.available_without_deferred()
-            .saturating_sub(self.deferred.as_ref().map_or(0, |input| input.bytes.len()))
+        self.available_without_deferred().saturating_sub(
+            self.deferred
+                .as_ref()
+                .map_or(0, |input| input.bytes.capacity()),
+        )
     }
 
     fn available_without_deferred(&self) -> usize {
@@ -308,10 +311,7 @@ impl WriterQueue {
             InputKind::Reply | InputKind::Focus => self.shared_available(),
             InputKind::Interactive | InputKind::Immediate => self.available(),
         };
-        let required = match &*data {
-            Cow::Owned(bytes) if kind == InputKind::Reply && !bytes.is_empty() => bytes.capacity(),
-            _ => data.len(),
-        };
+        let required = retained_bytes(data);
         if (reserved_bytes.is_none() && required > available)
             || (kind == InputKind::Reply && !data.is_empty() && self.replies == MAX_QUEUED_REPLIES)
         {
@@ -321,13 +321,16 @@ impl WriterQueue {
             );
             return Err(io::ErrorKind::WouldBlock.into());
         }
+        // An interrupt release can spend its reservation above ordinary
+        // capacity.
+        let available = available.max(required);
         let held_delivery = delivery.filter(|delivery| delivery.pending());
         if let Some(deferred) = &mut self.deferred
             && held_delivery.map_or(kind == InputKind::Interactive, |delivery| {
                 delivery.matches(&deferred.delivery)
             })
         {
-            deferred.bytes.extend_from_slice(data);
+            extend_with_budget(&mut deferred.bytes, data, available);
             return Ok(EnqueueOutcome::Deferred(deferred.delivery.clone()));
         }
         // Keep unused owned data and callbacks with the caller so rejection
@@ -371,7 +374,10 @@ impl WriterQueue {
             EditKeys::Encoded(Vec::new()),
         )?;
         if !data.is_empty()
-            && data.len() > self.shared_available().saturating_sub(deferred.bytes.len())
+            && WriterChunk::paste_bytes(retained_bytes(data), &plan)
+                > self
+                    .shared_available()
+                    .saturating_sub(deferred.bytes.capacity())
         {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -422,7 +428,7 @@ impl WriterQueue {
                 false,
                 None,
                 InputDelivery::default(),
-                0,
+                data.len(),
             );
         }
         self.reserved += release_bytes;
@@ -480,7 +486,7 @@ impl WriterQueue {
             && !active.canceled
         {
             active.canceled = true;
-            self.bytes -= active.held.bytes.len();
+            self.bytes -= active.held.bytes.capacity();
             active.held = HeldInput::default();
             Some(0)
         } else {
@@ -490,7 +496,7 @@ impl WriterQueue {
         self.chunks.retain(|chunk| {
             if let Some(paste) = &chunk.paste {
                 paste.held.delivery.set(DeliveryState::Discarded);
-                self.bytes -= chunk.bytes.len() + paste.held.bytes.len();
+                self.bytes -= chunk.queue_bytes() + paste.held.bytes.capacity();
                 first.get_or_insert(index);
                 false
             } else if chunk.reply || chunk.delivery.discarded() {
@@ -510,20 +516,22 @@ impl WriterQueue {
         bytes: Vec<u8>,
         paste: WriterPaste,
     ) {
-        let (bytes, paste) = if bytes.is_empty() {
-            (paste.held.release(), None)
+        let (bytes, paste, held_bytes) = if bytes.is_empty() {
+            (paste.held.release(), None, 0)
         } else {
-            (bytes, Some(paste))
+            let held_bytes = paste.held.bytes.capacity();
+            (bytes, Some(paste), held_bytes)
         };
         if !bytes.is_empty() {
-            self.bytes += bytes.len() + paste.as_ref().map_or(0, |paste| paste.held.bytes.len());
-            self.chunks.push_back(WriterChunk {
+            let chunk = WriterChunk {
                 bytes,
                 reply: false,
                 permitted: None,
                 paste,
                 delivery: InputDelivery::default(),
-            });
+            };
+            self.bytes += chunk.queue_bytes() + held_bytes;
+            self.chunks.push_back(chunk);
         }
     }
 
@@ -549,7 +557,8 @@ impl WriterQueue {
             && last.bytes.len() + bytes.len() <= MAX_READ_CHUNK
         {
             let previous = last.queue_bytes();
-            last.extend(bytes, available);
+            let growth = available.min(MAX_READ_CHUNK.saturating_sub(last.bytes.capacity()));
+            extend_with_budget(&mut last.bytes, bytes, growth);
             self.bytes += last.queue_bytes() - previous;
         } else {
             let chunk = WriterChunk {
@@ -575,29 +584,44 @@ struct WriterChunk {
 }
 
 impl WriterChunk {
-    fn queue_bytes(&self) -> usize {
-        if self.reply {
-            self.bytes.capacity()
-        } else {
-            self.bytes.len()
-        }
+    fn paste_bytes(
+        capacity: usize,
+        plan: &PastePlan,
+    ) -> usize {
+        capacity + size_of::<Self>() + plan.heap_bytes()
     }
 
-    fn extend(
-        &mut self,
-        bytes: &[u8],
-        available: usize,
-    ) {
-        let len = self.bytes.len() + bytes.len();
+    // Held input is charged separately because it can outlive this chunk.
+    fn queue_bytes(&self) -> usize {
         let capacity = self.bytes.capacity();
-        if self.reply && len > capacity {
-            // Vec's default growth could use the headroom reserved for keys.
-            let target = (capacity * 2).clamp(len, MAX_READ_CHUNK);
-            self.bytes
-                .reserve_exact(target.min(capacity + available) - self.bytes.len());
-        }
-        self.bytes.extend_from_slice(bytes);
+        self.paste
+            .as_ref()
+            .map_or(capacity, |paste| Self::paste_bytes(capacity, &paste.plan))
     }
+}
+
+fn retained_bytes(data: &Cow<'_, [u8]>) -> usize {
+    match data {
+        Cow::Owned(bytes) if !bytes.is_empty() => bytes.capacity(),
+        _ => data.len(),
+    }
+}
+
+fn extend_with_budget(
+    buffer: &mut Vec<u8>,
+    bytes: &[u8],
+    available: usize,
+) {
+    let len = buffer.len() + bytes.len();
+    let capacity = buffer.capacity();
+    if len > capacity {
+        // Vec's default growth could use space reserved for other inputs.
+        let target = capacity
+            .saturating_mul(2)
+            .clamp(len, capacity.saturating_add(available));
+        buffer.reserve_exact(target - buffer.len());
+    }
+    buffer.extend_from_slice(bytes);
 }
 
 struct ActivePaste {
@@ -962,6 +986,11 @@ impl PtyWriter {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let plan = PastePlan::new(&data, spans, bracketed, edit_keys)?;
+        let required = if data.is_empty() {
+            0
+        } else {
+            WriterChunk::paste_bytes(data.capacity(), &plan)
+        };
         let delivery = InputDelivery::held(&self.queue);
         let paste = WriterPaste {
             plan,
@@ -974,7 +1003,7 @@ impl PtyWriter {
             // On rejection, release the lock before freeing the edit and its
             // potentially large arrays of paste spans and encoded key runs.
             let mut queue = self.queue.lock();
-            queue.check_paste_edit(data.len(), predecessor)?;
+            queue.check_paste_edit(required, predecessor)?;
             queue.push_paste(data, paste);
         }
         self.pump.notify_one();
@@ -1443,14 +1472,22 @@ pub(crate) mod tests {
         let allocation = paste.as_ptr();
         writer.begin_deferred_write().unwrap();
         writer.write(b"\r").unwrap();
+        writer.write(b"abc").unwrap();
+        writer.write(b"x").unwrap();
         writer.finish_deferred_paste_owned(paste, false).unwrap();
 
         let mut queue = writer.queue.lock();
         let chunk = queue.start_chunk().unwrap();
         assert_eq!(chunk.bytes.as_ptr(), allocation);
-        assert_eq!(queue.bytes, chunk.bytes.len() + 1);
+        let held_capacity = queue.active_paste.as_ref().unwrap().held.bytes.capacity();
+        assert!(held_capacity > b"\rabcx".len());
+        assert_eq!(queue.bytes, chunk.queue_bytes() + held_capacity);
         queue.finish_chunk(chunk.queue_bytes(), chunk.reply);
-        assert_eq!(queue.start_chunk().unwrap().bytes, b"\r");
+        let held = queue.start_chunk().unwrap();
+        assert_eq!(held.bytes, b"\rabcx");
+        assert_eq!(queue.bytes, held_capacity);
+        queue.finish_chunk(held.queue_bytes(), held.reply);
+        assert_eq!(queue.bytes, 0);
     }
 
     #[test]
@@ -1583,8 +1620,9 @@ pub(crate) mod tests {
         );
         let press = b"\x1b[99;5:1u";
         let release = b"\x1b[99;5:3u";
+        let paste_charge = writer.queue.lock().bytes - 1;
         let reservation = writer.write_interrupt(press, 64).unwrap().unwrap();
-        assert_eq!(writer.queue.lock().bytes, paste.len() + press.len());
+        assert_eq!(writer.queue.lock().bytes, paste_charge + press.len());
         drop(keys);
         writer.write_reserved(reservation, release, true).unwrap();
         assert_eq!(writer.queue.lock().reserved, 0);
@@ -1717,6 +1755,110 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn tiny_pastes_charge_capacity_before_and_during_delivery() {
+        let (mut writer, attempted, respond) = stepped_writer(4096);
+        let tiny = |byte, capacity| {
+            let mut data = Vec::with_capacity(capacity);
+            data.push(byte);
+            data
+        };
+
+        writer.begin_deferred_write().unwrap();
+        let held = writer.write_tracked(b"discarded").unwrap();
+        assert_eq!(
+            writer
+                .finish_deferred_paste_owned(tiny(b'x', 4096), false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(held.discarded());
+        assert_eq!(
+            writer
+                .write_edit_paste(tiny(b'x', 4096), 0..1, false)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        writer
+            .finish_deferred_paste_owned(tiny(b'a', 1536), false)
+            .unwrap();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"a");
+        writer
+            .write_edit_paste(tiny(b'b', 768), 0..1, false)
+            .unwrap();
+        assert_eq!(
+            writer
+                .finish_deferred_paste_owned(tiny(b'c', 1536), false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        respond.send(Ok(1)).unwrap();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"b");
+        let canceled = writer
+            .write_edit_paste(tiny(b'c', 1536), 0..1, false)
+            .unwrap();
+        writer.write_interrupt(b"\x03", 0).unwrap();
+        assert!(canceled.discarded());
+        writer
+            .finish_deferred_paste_owned(tiny(b'd', 1536), false)
+            .unwrap();
+        assert_eq!(
+            writer
+                .finish_deferred_paste_owned(tiny(b'e', 1024), false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        respond.send(Err(io::ErrorKind::WouldBlock.into())).unwrap();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"\x03");
+        writer
+            .finish_deferred_paste_owned(tiny(b'e', 1024), false)
+            .unwrap();
+        for expected in [b"d", b"e"] {
+            respond.send(Ok(1)).unwrap();
+            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
+        }
+        respond.send(Ok(1)).unwrap();
+    }
+
+    #[test]
+    fn paste_spans_and_encoded_run_capacity_count_against_the_budget() {
+        let (mut writer, attempted, respond) = stepped_writer(4096);
+        writer.write(b"blocked").unwrap();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"blocked");
+
+        let legacy = writer.write_edit_with_pastes(
+            b"x".to_vec(),
+            std::iter::repeat_n(0..0, 256),
+            false,
+            None,
+        );
+        assert_eq!(legacy.err().unwrap().kind(), io::ErrorKind::WouldBlock);
+
+        let mut runs = Vec::with_capacity(256);
+        runs.push(EditKeyRun {
+            range: 0..1,
+            key_len: 1,
+        });
+        let encoded = writer.write_encoded_edit_with_pastes(
+            b"xp".to_vec(),
+            std::iter::once(1..2),
+            false,
+            runs,
+            None,
+        );
+        assert_eq!(encoded.err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        assert!(!writer.has_pending_paste());
+        respond.send(Ok(7)).unwrap();
+    }
+
+    #[test]
     fn growing_a_reply_batch_preserves_interactive_headroom() {
         let (mut writer, attempted, respond) = stepped_writer(16);
         writer.write(b"x").unwrap();
@@ -1769,10 +1911,14 @@ pub(crate) mod tests {
             let held = writer.write_tracked(b"held press").unwrap();
             let release = writer.reserve_write(16).unwrap();
             writer.finish_deferred_paste(b"paste", false).unwrap();
-            if active {
+            let in_flight = if active {
                 respond.send(Ok(6)).unwrap();
                 assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"paste");
-            }
+                let queue = writer.queue.lock();
+                queue.bytes - queue.active_paste.as_ref().unwrap().held.bytes.capacity()
+            } else {
+                b"before".len()
+            };
             assert!(!held.discarded());
             writer.write_followup(&held, b"held repeat", true).unwrap();
             writer.write(b"ordinary").unwrap();
@@ -1782,11 +1928,6 @@ pub(crate) mod tests {
             writer.write_interrupt(b"interrupt", 0).unwrap();
             assert!(held.discarded());
             assert!(!independent.discarded());
-            let in_flight = if active {
-                b"paste".len()
-            } else {
-                b"before".len()
-            };
             assert_eq!(
                 writer.queue.lock().bytes,
                 in_flight + b"interruptordinary".len()
@@ -1920,12 +2061,14 @@ pub(crate) mod tests {
 
     #[test]
     fn rejected_interrupt_preserves_the_editor_paste_and_its_followups() {
-        let (mut writer, attempted, respond) = stepped_writer(16);
+        let (mut writer, attempted, respond) = stepped_writer(1024);
         let delivery = writer
             .write_edit_paste(b"paste".to_vec(), 0..5, false)
             .unwrap();
         assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"paste");
         writer.write_followup(&delivery, b"\r", true).unwrap();
+        let remaining = writer.queue.lock().available();
+        let _reservation = writer.reserve_write(remaining).unwrap();
         assert_eq!(
             writer
                 .write_interrupt(b"\x03", INTERRUPT_HEADROOM)

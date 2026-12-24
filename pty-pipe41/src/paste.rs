@@ -92,6 +92,14 @@ impl PastePlan {
             cancel_prefix_end: None,
         }
     }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        let key_bytes = match &self.edit_keys {
+            EditKeys::Legacy => 0,
+            EditKeys::Encoded(runs) => runs.capacity() * size_of::<EditKeyRun>(),
+        };
+        self.spans.capacity() * size_of::<PasteSpan>() + key_bytes
+    }
 }
 
 struct PasteSpan {
