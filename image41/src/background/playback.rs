@@ -151,7 +151,7 @@ impl BackgroundPlayback {
     }
 
     /// Save the current staged generation and keep its decoder available at
-    /// the new path. Reject a staging path that no longer names this source.
+    /// the new path. The staging path must name this source directly.
     pub fn rename_source(
         &self,
         staging: &Path,
@@ -164,6 +164,13 @@ impl BackgroundPlayback {
             .is_some_and(|source| source.as_ptr() == Arc::as_ptr(&self.source))
         {
             return Err(io::Error::other("staged wallpaper source changed"));
+        }
+        // The decoder follows symlinks, but rename moves the directory entry.
+        if !staging.symlink_metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staged wallpaper must be a regular file",
+            ));
         }
         std::fs::rename(staging, destination)?;
         // A rename can change the file's metadata, and the staging path could
@@ -1177,6 +1184,36 @@ mod tests {
         let mut reopened = BackgroundPlayback::open(&saved).unwrap();
         assert!(reopened.shares_source(&playback.source()));
         assert_eq!(reopened.first_frame().unwrap().pixels, green);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staging_symlink_does_not_replace_the_saved_wallpaper() {
+        let dir = std::env::temp_dir().join(format!(
+            "term41-staged-wallpaper-symlink-{}",
+            std::process::id()
+        ));
+        let staging_dir = dir.join("staging");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        let staging = staging_dir.join("staged.image");
+        let target = staging_dir.join("source.png");
+        let saved = dir.join("saved.image");
+        let bytes = include_bytes!("../../../resources/icon.png");
+        std::fs::write(&target, bytes).unwrap();
+        std::os::unix::fs::symlink("source.png", &staging).unwrap();
+        std::fs::write(&saved, b"existing wallpaper").unwrap();
+        let mut playback = BackgroundPlayback::open(&staging).unwrap();
+        assert!(playback.first_frame().is_some());
+
+        assert_eq!(
+            playback.rename_source(&staging, &saved).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(saved.symlink_metadata().unwrap().is_file());
+        assert_eq!(std::fs::read(&saved).unwrap(), b"existing wallpaper");
+        assert_eq!(staging.read_link().unwrap(), Path::new("source.png"));
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
