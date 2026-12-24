@@ -38,16 +38,10 @@ pub use palette::default_bg;
 pub use palette::default_fg;
 #[cfg(feature = "regular-file")]
 pub use regular_file::CompletedTextError;
-#[cfg(all(feature = "file-config", target_os = "linux"))]
-use regular_file::open_regular_file;
 #[cfg(feature = "regular-file")]
 pub use regular_file::read_completed_text;
 #[cfg(feature = "regular-file")]
 pub use regular_file::read_completed_text_if_regular;
-#[cfg(all(feature = "file-config", target_os = "linux"))]
-use regular_file::read_regular_file;
-#[cfg(feature = "file-config")]
-use regular_file::read_regular_text;
 #[cfg(feature = "file-config")]
 pub use runtime::ConfigChange;
 #[cfg(feature = "file-config")]

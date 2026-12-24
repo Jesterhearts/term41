@@ -43,7 +43,7 @@ pub struct CommandEditorConfig {
 impl Default for CommandEditorConfig {
     fn default() -> Self {
         #[cfg(feature = "file-config")]
-        let dirs = default_binary_dirs();
+        let dirs = dedupe_paths(default_binary_dirs());
         #[cfg(not(feature = "file-config"))]
         let dirs = Vec::new();
         Self::with_dirs(dirs)
@@ -109,17 +109,6 @@ pub(crate) struct CommandEditorSettings {
 #[cfg(feature = "file-config")]
 pub(crate) fn build_command_editor(raw: Option<CommandEditorSettings>) -> CommandEditorConfig {
     let mut settings = raw.unwrap_or_default();
-    let dirs = build_command_editor_binary_dirs(
-        default_binary_dirs(),
-        settings
-            .binary_dirs
-            .take()
-            .unwrap_or_default()
-            .into_iter()
-            .map(expand_path)
-            .collect(),
-        settings.merge_extra_dirs.unwrap_or(true),
-    );
     let files = settings
         .completion_files
         .take()
@@ -130,22 +119,40 @@ pub(crate) fn build_command_editor(raw: Option<CommandEditorSettings>) -> Comman
             std::path::absolute(&path).unwrap_or(path)
         });
     settings.completion_files = Some(files.collect());
-    resolve_editor(Some(settings), dirs)
+    resolve_editor(Some(settings), default_binary_dirs(), BinaryDirsMode::File)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BinaryDirsMode {
+    Embedded,
+    #[cfg(feature = "file-config")]
+    File,
 }
 
 pub(crate) fn resolve_editor(
     raw: Option<CommandEditorSettings>,
     dirs: Vec<PathBuf>,
+    mode: BinaryDirsMode,
 ) -> CommandEditorConfig {
     let settings = raw.unwrap_or_default();
     let completion_files = dedupe_paths(settings.completion_files.unwrap_or_default());
     let defaults = CommandEditorConfig::with_dirs(Vec::new());
-    let merge_extra_dirs = settings
-        .merge_extra_dirs
-        .unwrap_or(settings.binary_dirs.is_none());
+    let merge_extra_dirs = settings.merge_extra_dirs.unwrap_or(match mode {
+        BinaryDirsMode::Embedded => settings.binary_dirs.is_none(),
+        #[cfg(feature = "file-config")]
+        BinaryDirsMode::File => true,
+    });
     let binary_dirs = match settings.binary_dirs {
-        None => dedupe_paths(dirs),
-        Some(configured) => build_command_editor_binary_dirs(dirs, configured, merge_extra_dirs),
+        None if matches!(mode, BinaryDirsMode::Embedded) => dedupe_paths(dirs),
+        configured => {
+            let configured = configured.unwrap_or_default();
+            #[cfg(feature = "file-config")]
+            let configured = match mode {
+                BinaryDirsMode::Embedded => configured,
+                BinaryDirsMode::File => configured.into_iter().map(expand_path).collect(),
+            };
+            build_command_editor_binary_dirs(dirs, configured, merge_extra_dirs)
+        }
     };
     let mut completions = settings.completions.unwrap_or_default();
     completions.retain(|text| !has_unsupported_shell_controls(text));
@@ -534,7 +541,7 @@ fn default_binary_dirs_for(
         ]);
     }
     dirs.extend(platform_dirs);
-    dedupe_paths(dirs)
+    dirs
 }
 
 #[cfg(unix)]

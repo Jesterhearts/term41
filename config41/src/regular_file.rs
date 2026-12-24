@@ -144,6 +144,32 @@ pub(super) fn read_regular_file(
     Ok(contents)
 }
 
+/// Read a completed file without waiting for an open writer.
+#[cfg(feature = "file-config")]
+pub(crate) fn read_strictly_completed_text(
+    path: &Path,
+    max_bytes: u64,
+) -> io::Result<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let file = open_regular_file(path)?;
+        read_lease::acquire(&file)?;
+        read_regular_file(&file, max_bytes)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        read_completed_text(path, max_bytes)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (path, max_bytes);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cannot exclude an active config writer on this platform",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

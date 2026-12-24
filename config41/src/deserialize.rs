@@ -104,20 +104,6 @@ impl<T: Copy> HistoryLimit<T> {
     }
 }
 
-pub(crate) fn float_opt_clamp_0_1<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    float_opt(deserializer).map(|value| {
-        value.map(|f| {
-            if !(0.0..=1.0).contains(&f) {
-                warn!("float value {f} out of range [0.0, 1.0]; clamping");
-            }
-            f.clamp(0.0, 1.0)
-        })
-    })
-}
-
 #[derive(Default)]
 pub(crate) struct KeybindingEntries {
     pub(crate) bindings: Vec<KeybindingConfig>,

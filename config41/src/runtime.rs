@@ -1,6 +1,4 @@
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
-use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,7 +15,6 @@ use parking_lot::Mutex;
 
 use crate::Config;
 use crate::command_editor::CompletionCatalogs;
-use crate::command_editor::KEEP_ALL_PERSISTENT_HISTORY;
 use crate::command_editor::read_catalog;
 use crate::schema::ParsedConfig;
 
@@ -27,10 +24,15 @@ mod installation;
 pub(super) mod publication;
 mod script_events;
 mod watch_event;
+mod watch_paths;
 
 use catalog_events::CatalogEvents;
 use catalog_loads::CatalogLoads;
-use catalog_loads::load_unwatched_catalogs;
+use catalog_loads::CatalogOutcome;
+use catalog_loads::CatalogResult;
+use catalog_loads::CatalogSink;
+use catalog_loads::has_work;
+use catalog_loads::next_direct_result;
 pub use installation::ConfigChange;
 use installation::ConfigLoadError;
 pub use installation::ConfigReload;
@@ -39,16 +41,36 @@ use installation::load_startup_config;
 use publication::ConfigGeneration;
 use publication::ConfigPublication;
 use publication::ReloadStatus;
+#[cfg(target_os = "linux")]
 use publication::confirmed_save;
 use script_events::ScriptEvents;
 #[cfg(target_os = "linux")]
 use script_events::confirm_creation;
-#[cfg(target_os = "linux")]
-use watch_event::ConfigFileWatch;
 use watch_event::classify_watch_event;
 use watch_event::record_config_publication;
+use watch_paths::ScriptWatchPaths;
+use watch_paths::WatchPaths;
+#[cfg(all(test, unix))]
+use watch_paths::collect_link_paths;
+#[cfg(test)]
+use watch_paths::completion_watch_paths;
 
-static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
+struct LiveConfig {
+    config: Config,
+    confirmed_history_limit: usize,
+}
+
+impl LiveConfig {
+    fn new(config: Config) -> Self {
+        let confirmed_history_limit = config.command_editor.max_persistent_history_per_dir;
+        Self {
+            config,
+            confirmed_history_limit,
+        }
+    }
+}
+
+static CONFIG: Mutex<Option<LiveConfig>> = Mutex::new(None);
 
 /// Apply only the values shown in the confirmation. Reject stale or
 /// repeated approvals. The caller must publish the returned change.
@@ -57,9 +79,10 @@ pub fn apply_history_limits(reviewed: crate::HistoryLimits) -> Option<ConfigChan
 }
 
 fn approve_limits(
-    config: &mut Config,
+    live: &mut LiveConfig,
     reviewed: crate::HistoryLimits,
 ) -> Option<ConfigChange> {
+    let config = &mut live.config;
     if reviewed == crate::HistoryLimits::default() || config.pending_limits != reviewed {
         return None;
     }
@@ -71,6 +94,7 @@ fn approve_limits(
     }
     if let Some(count) = reviewed.per_directory {
         config.command_editor.max_persistent_history_per_dir = count;
+        live.confirmed_history_limit = count;
     }
     config.pending_limits = Default::default();
     config.approved_limits = reviewed;
@@ -150,13 +174,13 @@ pub fn init_config(on_change: impl Fn(ConfigChange) + Send + 'static) -> (Config
     let mut current = CONFIG.lock();
     if let Some(config) = current.as_ref() {
         warn!("Init config called twice");
-        return (config.clone(), ConfigChange::default());
+        return (config.config.clone(), ConfigChange::default());
     }
 
     let Some(config_path) = config_path() else {
         error!("Failed to initialize config watcher");
         let defaults = Config::default();
-        *current = Some(defaults.clone());
+        *current = Some(LiveConfig::new(defaults.clone()));
         return (defaults, ConfigChange::default());
     };
 
@@ -171,7 +195,7 @@ pub fn init_config(on_change: impl Fn(ConfigChange) + Send + 'static) -> (Config
         paths.refresh(watcher, &config_path, None);
     }
     let (config, startup_change, startup_retry) = load_startup_config(&config_path);
-    *current = Some(config.clone());
+    *current = Some(LiveConfig::new(config.clone()));
     drop(current);
 
     // Keep the callback available for catalog loading if the watcher thread
@@ -207,7 +231,7 @@ pub fn init_config(on_change: impl Fn(ConfigChange) + Send + 'static) -> (Config
 
 fn load_catalogs_without_watcher(
     files: &[PathBuf],
-    current: &Mutex<Option<Config>>,
+    current: &Mutex<Option<LiveConfig>>,
     on_change: impl Fn(ConfigChange),
 ) {
     load_unwatched_catalogs(files, |catalogs| {
@@ -216,24 +240,53 @@ fn load_catalogs_without_watcher(
     });
 }
 
+fn load_unwatched_catalogs(
+    files: &[PathBuf],
+    publish: impl Fn(&mut CompletionCatalogs),
+) {
+    let (mut loads, results) = CatalogLoads::direct();
+    loads.request(files, |_| false);
+    let mut catalogs = CompletionCatalogs::default();
+    let watches = BTreeMap::new();
+    while has_work(&loads) {
+        loads.start_pending(&watches, read_catalog);
+        if let Some(result) = next_direct_result(&loads, &results) {
+            let mut updated = false;
+            for result in std::iter::once(result).chain(results.try_iter()) {
+                if let CatalogOutcome::Loaded(path, entries) = loads.apply_result(result) {
+                    catalogs.apply(path, entries);
+                    updated = true;
+                }
+            }
+            if updated {
+                publish(&mut catalogs);
+            }
+        }
+    }
+}
+
 fn publish_catalogs(
-    current: &Mutex<Option<Config>>,
+    current: &Mutex<Option<LiveConfig>>,
     catalogs: &mut CompletionCatalogs,
 ) {
     let files = current
         .lock()
         .as_ref()
-        .map(|config| config.command_editor.completion_files.clone());
+        .map(|live| live.config.command_editor.completion_files.clone());
     if let Some(files) = files {
         let merged = catalogs.merge(&files);
         if let Some(config) = current.lock().as_mut() {
-            config.command_editor.command_completions = merged.into();
+            config.config.command_editor.command_completions = merged.into();
         }
     }
 }
 
 pub fn config() -> Config {
-    CONFIG.lock().clone().unwrap_or_default()
+    CONFIG
+        .lock()
+        .as_ref()
+        .map(|live| live.config.clone())
+        .unwrap_or_default()
 }
 
 /// Read the live catalog without cloning unrelated settings.
@@ -241,7 +294,7 @@ pub fn command_completions() -> Arc<[crate::CommandCompletionConfig]> {
     CONFIG
         .lock()
         .as_ref()
-        .map(|config| config.command_editor.command_completions.clone())
+        .map(|live| live.config.command_editor.command_completions.clone())
         .unwrap_or_default()
 }
 
@@ -251,7 +304,7 @@ pub fn shell_integration() -> crate::ShellIntegrationConfig {
     CONFIG
         .lock()
         .as_ref()
-        .map(|config| config.shell_integration)
+        .map(|live| live.config.shell_integration)
         .unwrap_or_default()
 }
 
@@ -308,6 +361,7 @@ enum WatchMessage {
     Event(notify::Result<Event>, Option<ConfigGeneration>),
     Flush(Instant),
     ScriptPaths(ScriptWatchPaths),
+    CatalogLoaded(CatalogResult),
     #[cfg(target_os = "linux")]
     ScriptCreationChecked(PathBuf, std::io::Result<()>),
 }
@@ -373,11 +427,15 @@ impl WatchMessage {
         event: notify::Result<Event>,
         config_path: &Path,
     ) -> Self {
-        let generation = if cfg!(target_os = "linux")
-            && event.as_ref().is_ok_and(|event| confirmed_save(event.kind))
-        {
-            ConfigGeneration::read(config_path)
-        } else {
+        #[cfg(target_os = "linux")]
+        let generation = event
+            .as_ref()
+            .ok()
+            .filter(|event| confirmed_save(event.kind))
+            .and_then(|_| ConfigGeneration::read(config_path));
+        #[cfg(not(target_os = "linux"))]
+        let generation = {
+            let _ = config_path;
             None
         };
         Self::Event(event, generation)
@@ -459,12 +517,12 @@ fn refresh_watches(
     paths: &mut WatchPaths,
     watcher: &mut RecommendedWatcher,
     config_path: &Path,
-    current: &Mutex<Option<Config>>,
+    current: &Mutex<Option<LiveConfig>>,
 ) {
     let files = current
         .lock()
         .as_ref()
-        .map(|config| config.command_editor.completion_files.clone());
+        .map(|live| live.config.command_editor.completion_files.clone());
     paths.refresh(watcher, config_path, files.as_deref());
 }
 
@@ -500,8 +558,7 @@ fn restore_dir_watch(
 }
 
 fn publish_config(
-    current: &Mutex<Option<Config>>,
-    confirmed_history_limit: &mut usize,
+    current: &Mutex<Option<LiveConfig>>,
     _config_path: &Path,
     catalogs: &mut CompletionCatalogs,
     replacement: Result<ParsedConfig, ConfigLoadError>,
@@ -523,66 +580,33 @@ fn publish_config(
     };
 
     catalogs.update_editor(&mut replacement.config.command_editor);
-    let installed = install_config(
-        current,
-        confirmed_history_limit,
-        replacement,
-        status.confidence(),
-    );
+    let installed = install_config(current, replacement, status.confidence());
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     if let Some(warning) = status.deferred_settings_warning(_config_path, &installed.deferred) {
-        warn!("{warning}");
-        let advice = match status {
-            #[cfg(target_os = "linux")]
-            ReloadStatus::MetadataChanged => "save the config again.",
-            #[cfg(target_os = "linux")]
-            ReloadStatus::LeaseUnavailable(_) => "a read lease was unavailable.",
-            #[cfg(target_os = "macos")]
-            _ => "macOS could not confirm the save.",
-            #[cfg(not(target_os = "macos"))]
-            _ => "restart term41 after saving.",
-        };
-        tracing::warn!(target: "term41::user_notification", "Config settings deferred; {advice}");
+        warn!("{}", warning.log);
+        tracing::warn!(target: "term41::user_notification", "{}", warning.notification);
     }
     Some(installed.change)
 }
 
-#[derive(Default)]
-struct PendingCreate {
-    opens: usize,
-}
-
-impl PendingCreate {
-    fn ready(&self) -> bool {
-        self.opens == 0
-    }
-
-    fn opened(
-        &mut self,
-        empty: bool,
-    ) {
-        if !self.ready() || empty {
-            self.opens = self.opens.saturating_add(1);
-        }
-    }
-
-    /// A read-only close can make a tentative create eligible for reload.
-    /// Inotify can coalesce opens, so this is never proof of a completed save.
-    fn closed_read(&mut self) -> bool {
-        if self.ready() {
-            return false;
-        }
-        self.opens -= 1;
-        self.ready()
-    }
+struct WatcherState {
+    watcher: RecommendedWatcher,
+    events: WatchEvents,
+    paths: WatchPaths,
+    loads: CatalogLoads,
+    publication: ConfigPublication,
+    catalogs: CompletionCatalogs,
+    catalog_events: CatalogEvents,
+    script_events: ScriptEvents,
+    script_scan: ScriptPathScan,
 }
 
 fn watch_config_events(
-    mut watcher: RecommendedWatcher,
-    mut events: WatchEvents,
+    watcher: RecommendedWatcher,
+    events: WatchEvents,
     config_path: &Path,
-    current: &Mutex<Option<Config>>,
-    mut paths: WatchPaths,
+    current: &Mutex<Option<LiveConfig>>,
+    paths: WatchPaths,
     startup_retry: bool,
     resolve_script_paths: impl Fn(&Path) -> ScriptWatchPaths + Clone + Send + 'static,
     on_change: impl Fn(ConfigChange),
@@ -591,450 +615,237 @@ fn watch_config_events(
     let base = config_path
         .parent()
         .expect("configuration file has a parent");
-    let mut loads = CatalogLoads::new();
-    let mut confirmed_history_limit = KEEP_ALL_PERSISTENT_HISTORY;
-    if let Some(config) = current.lock().as_ref() {
-        loads.request(&config.command_editor.completion_files, |_| false);
-        confirmed_history_limit = config.command_editor.max_persistent_history_per_dir;
+    let mut loads = CatalogLoads::new(CatalogSink::Watched(events.sender.clone()));
+    if let Some(live) = current.lock().as_ref() {
+        loads.request(&live.config.command_editor.completion_files, |_| false);
     }
-    refresh_watches(&mut paths, &mut watcher, config_path, current);
-    let mut publication = ConfigPublication::new(startup_retry);
-    let mut catalogs = CompletionCatalogs::default();
-    let mut catalog_events = CatalogEvents::default();
-    let mut script_events = ScriptEvents::default();
-    let mut script_scan = ScriptPathScan {
-        requested: true,
-        ..Default::default()
+    let mut state = WatcherState {
+        watcher,
+        events,
+        paths,
+        loads,
+        publication: ConfigPublication::new(startup_retry),
+        catalogs: CompletionCatalogs::default(),
+        catalog_events: CatalogEvents::default(),
+        script_events: ScriptEvents::default(),
+        script_scan: ScriptPathScan {
+            requested: true,
+            ..Default::default()
+        },
     };
+    refresh_watches(&mut state.paths, &mut state.watcher, config_path, current);
     loop {
-        script_scan.start(&scripts_dir, &events, resolve_script_paths.clone());
-        let (watches_updated, entries_updated) = loads.collect(&mut catalogs, &mut paths);
-        if watches_updated {
-            refresh_watches(&mut paths, &mut watcher, config_path, current);
-        }
-        if entries_updated {
-            publish_catalogs(current, &mut catalogs);
-            on_change(ConfigChange::CATALOGS);
-        }
-        loads.start_pending(&paths, read_catalog);
+        state
+            .script_scan
+            .start(&scripts_dir, &state.events, resolve_script_paths.clone());
+        state
+            .loads
+            .start_pending(&state.paths.completions, read_catalog);
         let due = [
-            publication.deadline(),
-            catalog_events.deadline(),
-            script_events.deadline(),
+            state.publication.deadline(),
+            state.catalog_events.deadline(),
+            state.script_events.deadline(),
         ]
         .into_iter()
         .flatten()
         .min();
         let wait_until = due
             .into_iter()
-            .chain(loads.next_check_at())
-            .chain(script_scan.retry_at)
+            .chain(state.loads.next_check_at())
+            .chain(state.script_scan.retry_at)
             .min();
-        let (event, event_generation) = match events.recv(Instant::now(), due, wait_until) {
-            Ok(WatchMessage::Event(Ok(event), generation)) => (event, generation),
-            Ok(WatchMessage::Event(Err(e), _)) => {
-                warn!("config watcher error: {e}");
-                continue;
-            }
+        match state.events.recv(Instant::now(), due, wait_until) {
+            Ok(WatchMessage::Event(Ok(event), generation)) => handle_fs_event(
+                &mut state,
+                config_path,
+                base,
+                &scripts_dir,
+                current,
+                event,
+                generation,
+            ),
+            Ok(WatchMessage::Event(Err(error), _)) => warn!("config watcher error: {error}"),
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(WatchMessage::ScriptPaths(resolved)) => {
-                script_scan.running = false;
-                if !script_scan.requested {
-                    let catch_up = resolved.adds_external_paths(&paths.scripts, &scripts_dir);
-                    paths.scripts = resolved;
-                    paths.refresh_external_dirs(&mut watcher, config_path);
+                state.script_scan.running = false;
+                if !state.script_scan.requested {
+                    let catch_up = resolved.adds_external_paths(&state.paths.scripts, &scripts_dir);
+                    state.paths.scripts = resolved;
+                    state
+                        .paths
+                        .refresh_external_dirs(&mut state.watcher, config_path);
                     if catch_up {
-                        // A change at a newly resolved target may have arrived
-                        // before the watcher could recognize it.
+                        // Catch up on changes that arrived before the new
+                        // watches.
                         on_change(ConfigChange::SCRIPTS);
                     }
                 }
-                continue;
             }
+            Ok(WatchMessage::CatalogLoaded(result)) => match state.loads.apply_result(result) {
+                CatalogOutcome::Resolved(path, watched) => {
+                    state.paths.completions.insert(path, watched);
+                    refresh_watches(&mut state.paths, &mut state.watcher, config_path, current);
+                }
+                CatalogOutcome::Loaded(path, entries) => {
+                    state.catalogs.apply(path, entries);
+                    publish_catalogs(current, &mut state.catalogs);
+                    on_change(ConfigChange::CATALOGS);
+                }
+                CatalogOutcome::Ignored | CatalogOutcome::RetryScheduled => {}
+            },
             #[cfg(target_os = "linux")]
             Ok(WatchMessage::ScriptCreationChecked(path, result)) => {
-                if script_events.finish_creation_check(path, result) {
+                if state.script_events.finish_creation_check(path, result) {
                     on_change(ConfigChange::SCRIPTS);
                 }
-                continue;
             }
             Ok(WatchMessage::Flush(queued_at)) => {
-                let change =
-                    publication
-                        .flush(config_path, queued_at)
-                        .and_then(|(replacement, status)| {
-                            publish_config(
-                                current,
-                                &mut confirmed_history_limit,
-                                config_path,
-                                &mut catalogs,
-                                replacement,
-                                status,
-                            )
-                        });
-                let config_changed = change.is_some();
-                let scripts_changed = script_events.flush(queued_at);
-                #[cfg(target_os = "linux")]
-                script_events.start_creation_checks(queued_at, &events, confirm_creation);
-                if config_changed {
-                    refresh_watches(&mut paths, &mut watcher, config_path, current);
+                if let Some(change) = handle_flush(&mut state, config_path, current, queued_at) {
+                    on_change(change);
                 }
-                catalog_events.flush(
-                    &mut loads,
-                    current
-                        .lock()
-                        .as_ref()
-                        .map(|config| config.command_editor.completion_files.as_slice()),
-                    queued_at,
-                    config_changed,
-                );
-                if config_changed || scripts_changed {
-                    on_change(ConfigChange {
-                        scripts_changed,
-                        ..change.unwrap_or_default()
-                    });
-                }
-                continue;
             }
-        };
-        if event.need_rescan() {
-            #[cfg(target_os = "linux")]
-            paths.config_file.clear(&mut watcher);
-            discard_external_watches(&mut paths, &mut watcher, |_| true);
-            if let Some(parent) = base.parent() {
-                restore_dir_watch(&mut watcher, parent, RecursiveMode::NonRecursive);
-            }
-            restore_dir_watch(&mut watcher, base, RecursiveMode::Recursive);
-            refresh_watches(&mut paths, &mut watcher, config_path, current);
-            let deadline = Instant::now() + WATCH_DEBOUNCE;
-            publication.rescan(deadline);
-            catalog_events.rescan(deadline);
-            script_events.rescan(deadline);
-            script_scan.requested = true;
-            continue;
         }
-        #[cfg(target_os = "linux")]
-        if let Some(id) = event.user_data() {
-            paths.config_file.record(
-                &mut publication,
-                id,
-                event.kind,
-                event_generation,
-                Instant::now() + WATCH_DEBOUNCE,
-            );
-            continue;
-        }
-        // A replacement can remove paths from the next watch set. Classify
-        // relevance and moves against the paths that were already watched.
-        let impact = classify_watch_event(&event, &paths, config_path, base, &scripts_dir);
-        script_scan.requested |= impact.refresh_script_paths;
-        if impact.path_tree_changed {
-            discard_external_watches(&mut paths, &mut watcher, |dir| {
-                event.paths.iter().any(|path| dir.starts_with(path))
+    }
+}
+
+fn handle_flush(
+    state: &mut WatcherState,
+    config_path: &Path,
+    current: &Mutex<Option<LiveConfig>>,
+    queued_at: Instant,
+) -> Option<ConfigChange> {
+    let change =
+        state
+            .publication
+            .flush(config_path, queued_at)
+            .and_then(|(replacement, status)| {
+                publish_config(
+                    current,
+                    config_path,
+                    &mut state.catalogs,
+                    replacement,
+                    status,
+                )
             });
-        }
-        // A watch can remain attached to a renamed inode. Restore the parent
-        // first so it can report another replacement of the config directory.
-        if impact.base_ancestor_changed
-            && let Some(parent) = base.parent()
-        {
-            restore_dir_watch(&mut watcher, parent, RecursiveMode::NonRecursive);
-        }
-        if impact.base_changed {
-            restore_dir_watch(&mut watcher, base, RecursiveMode::Recursive);
-        }
-        let catalog_paths_changed = catalog_events.record(
-            &event,
-            &paths.completions,
-            impact.path_tree_changed,
-            impact.removed,
-            impact.activity,
-            Instant::now() + WATCH_DEBOUNCE,
-        );
-        if impact.refresh_config_paths || catalog_paths_changed {
-            refresh_watches(&mut paths, &mut watcher, config_path, current);
-        }
-        let deadline = Instant::now() + WATCH_DEBOUNCE;
-        let refreshed_paths = &paths;
-        record_config_publication(
-            &mut publication,
-            deadline,
-            &event,
-            event_generation,
-            &impact,
-            config_path,
-            refreshed_paths,
-        );
-        script_events.record(&event, &impact, deadline);
-    }
-}
-
-#[derive(Default)]
-struct WatchPaths {
-    base_target: Option<PathBuf>,
-    base_links: BTreeSet<PathBuf>,
-    config_target: Option<PathBuf>,
-    config_links: BTreeSet<PathBuf>,
+    let config_changed = change.is_some();
+    let scripts_changed = state.script_events.flush(queued_at);
     #[cfg(target_os = "linux")]
-    config_file: ConfigFileWatch,
-    completions: BTreeMap<PathBuf, CompletionWatchPaths>,
-    scripts: ScriptWatchPaths,
-    external_dirs: BTreeSet<PathBuf>,
-}
-
-#[derive(Debug, Default)]
-struct ScriptWatchPaths {
-    files: BTreeSet<PathBuf>,
-    links: BTreeSet<PathBuf>,
-    directory: Option<PathBuf>,
-    directories: BTreeSet<PathBuf>,
-}
-
-fn is_script_file_in(
-    path: &Path,
-    directory: &Path,
-) -> bool {
-    path.parent() == Some(directory) && path.extension().is_some_and(|ext| ext == "lua")
-}
-
-impl ScriptWatchPaths {
-    fn adds_external_paths(
-        &self,
-        previous: &Self,
-        scripts_dir: &Path,
-    ) -> bool {
-        self.files
-            .difference(&previous.files)
-            .chain(self.links.difference(&previous.links))
-            .chain(
-                self.directory
-                    .iter()
-                    .filter(|_| self.directory != previous.directory),
-            )
-            .any(|path| path != scripts_dir && !is_script_file_in(path, scripts_dir))
+    state
+        .script_events
+        .start_creation_checks(queued_at, &state.events, confirm_creation);
+    if config_changed {
+        refresh_watches(&mut state.paths, &mut state.watcher, config_path, current);
     }
-
-    fn resolve(scripts_dir: &Path) -> Self {
-        let mut paths = Self::default();
-        collect_link_paths(scripts_dir, &mut paths.links);
-        paths.directory = scripts_dir.canonicalize().ok();
-        if let Ok(entries) = scripts_dir.read_dir() {
-            for path in entries.flatten().map(|entry| entry.path()) {
-                if path.extension().is_some_and(|ext| ext == "lua") {
-                    collect_link_paths(&path, &mut paths.links);
-                    paths.files.extend(watched_file_target(&path));
-                }
-            }
-        }
-        paths.directories = watch_directories(
-            paths
-                .files
-                .iter()
-                .chain(&paths.links)
-                .filter_map(|path| path.parent())
-                .chain(paths.directory.as_deref()),
-        )
-        .collect();
-        paths
-    }
-}
-
-#[derive(Clone, Default, PartialEq, Eq)]
-struct CompletionWatchPaths {
-    target: Option<PathBuf>,
-    files: BTreeSet<PathBuf>,
-    links: BTreeSet<PathBuf>,
-    directories: BTreeSet<PathBuf>,
-}
-
-fn collect_link_paths(
-    path: &Path,
-    links: &mut BTreeSet<PathBuf>,
-) {
-    // Each read_link can extend the traversal even when canonicalize would
-    // reject the full chain. Bound target reads while keeping watch points
-    // already found, including missing components that might be created.
-    const MAX_LINK_TARGETS: usize = 64;
-    let mut remaining = MAX_LINK_TARGETS;
-    let mut pending = vec![path.to_owned()];
-    while let Some(path) = pending.pop() {
-        for component in path.ancestors() {
-            let (Some(parent), Some(name)) = (component.parent(), component.file_name()) else {
-                continue;
-            };
-            let Ok(parent) = parent.canonicalize() else {
-                continue;
-            };
-            let entry = parent.join(name);
-            match entry.symlink_metadata() {
-                Ok(metadata) if metadata.is_symlink() => {
-                    if links.insert(entry.clone()) && remaining > 0 {
-                        remaining -= 1;
-                        if let Ok(target) = entry.read_link() {
-                            pending.push(parent.join(target));
-                        }
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    links.insert(entry);
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-fn watched_file_target(path: &Path) -> Option<PathBuf> {
-    path.canonicalize()
-        .ok()
-        .or_else(|| dangling_file_target(path))
-}
-
-fn dangling_file_target(path: &Path) -> Option<PathBuf> {
-    let target = path.parent()?.join(std::fs::read_link(path).ok()?);
-    let ancestor = target.parent()?.ancestors().find(|path| path.is_dir())?;
-    Some(
-        ancestor
-            .canonicalize()
-            .ok()?
-            .join(target.strip_prefix(ancestor).ok()?),
-    )
-}
-
-fn completion_watch_paths(path: &Path) -> CompletionWatchPaths {
-    let mut links = BTreeSet::new();
-    collect_link_paths(path, &mut links);
-    let normalized = path.parent().and_then(|parent| {
-        let ancestor = parent.ancestors().find(|dir| dir.is_dir())?;
-        let suffix = path.strip_prefix(ancestor).ok()?;
-        Some(ancestor.canonicalize().ok()?.join(suffix))
-    });
-    let target = path.canonicalize().ok();
-    let watched_target = target.clone().or_else(|| dangling_file_target(path));
-    let files: BTreeSet<_> = [Some(path.to_owned()), normalized, watched_target]
-        .into_iter()
-        .flatten()
-        .collect();
-    let parents = files.iter().chain(&links).filter_map(|path| path.parent());
-    let directories = watch_directories(parents).collect();
-    CompletionWatchPaths {
-        target,
-        files,
-        links,
-        directories,
-    }
-}
-
-fn watch_directories<'a>(parents: impl Iterator<Item = &'a Path>) -> impl Iterator<Item = PathBuf> {
-    #[cfg(target_os = "linux")]
-    return existing_watch_parents(parents).flat_map(|dir| {
-        // Inotify stays attached to the old inode when an ancestor is renamed.
-        // Watch every ancestor so we can detect replacements and reattach.
-        std::iter::successors(Some(dir), |dir| dir.parent().map(Path::to_path_buf))
-    });
-    #[cfg(not(target_os = "linux"))]
-    existing_watch_parents(parents).flat_map(|dir| {
-        let parent = dir.parent().map(Path::to_path_buf);
-        std::iter::once(dir).chain(parent)
+    state.catalog_events.flush(
+        &mut state.loads,
+        current
+            .lock()
+            .as_ref()
+            .map(|live| live.config.command_editor.completion_files.as_slice()),
+        queued_at,
+        config_changed,
+    );
+    (config_changed || scripts_changed).then(|| ConfigChange {
+        scripts_changed,
+        ..change.unwrap_or_default()
     })
 }
 
-fn existing_watch_parents<'a>(
-    parents: impl Iterator<Item = &'a Path>
-) -> impl Iterator<Item = PathBuf> {
-    parents
-        .filter_map(|parent| parent.ancestors().find(|dir| dir.is_dir()))
-        .filter_map(|dir| dir.canonicalize().ok())
+fn handle_rescan(
+    state: &mut WatcherState,
+    config_path: &Path,
+    base: &Path,
+    current: &Mutex<Option<LiveConfig>>,
+) {
+    #[cfg(target_os = "linux")]
+    state.paths.config_file.clear(&mut state.watcher);
+    discard_external_watches(&mut state.paths, &mut state.watcher, |_| true);
+    if let Some(parent) = base.parent() {
+        restore_dir_watch(&mut state.watcher, parent, RecursiveMode::NonRecursive);
+    }
+    restore_dir_watch(&mut state.watcher, base, RecursiveMode::Recursive);
+    refresh_watches(&mut state.paths, &mut state.watcher, config_path, current);
+    let deadline = Instant::now() + WATCH_DEBOUNCE;
+    state.publication.rescan(deadline);
+    state.catalog_events.rescan(deadline);
+    state.script_events.rescan(deadline);
+    state.script_scan.requested = true;
 }
 
-impl WatchPaths {
-    fn refresh(
-        &mut self,
-        watcher: &mut RecommendedWatcher,
-        config_path: &Path,
-        files: Option<&[PathBuf]>,
-    ) {
-        self.base_target = config_path
-            .parent()
-            .and_then(|base| base.canonicalize().ok());
-        self.base_links.clear();
-        if let Some(base) = config_path.parent() {
-            collect_link_paths(base, &mut self.base_links);
+fn handle_fs_event(
+    state: &mut WatcherState,
+    config_path: &Path,
+    base: &Path,
+    scripts_dir: &Path,
+    current: &Mutex<Option<LiveConfig>>,
+    event: Event,
+    event_generation: Option<ConfigGeneration>,
+) {
+    if event.need_rescan() {
+        handle_rescan(state, config_path, base, current);
+        return;
+    }
+    let deadline = Instant::now() + WATCH_DEBOUNCE;
+    #[cfg(target_os = "linux")]
+    if let Some(id) = event.user_data() {
+        if let Some(generation) = event_generation
+            && state
+                .paths
+                .config_file
+                .matches_close(id, event.kind, &generation)
+        {
+            state.publication.saved_by_inode(generation, deadline);
         }
-        self.config_target = watched_file_target(config_path);
-        self.config_links.clear();
-        collect_link_paths(config_path, &mut self.config_links);
-        let files = files.unwrap_or_default();
-        let membership: HashSet<_> = files.iter().map(PathBuf::as_path).collect();
-        self.completions
-            .retain(|path, _| membership.contains(path.as_path()));
-        for path in files {
-            self.completions
-                .entry(path.clone())
-                .or_insert_with(|| CompletionWatchPaths {
-                    files: BTreeSet::from([path.clone()]),
-                    ..Default::default()
-                });
-        }
-        self.refresh_external_dirs(watcher, config_path);
-        #[cfg(target_os = "linux")]
-        self.config_file.refresh(watcher, config_path);
+        return;
+    }
+    // A replacement can remove paths from the next watch set. Classify
+    // relevance and moves against the paths that were already watched.
+    let impact = classify_watch_event(&event, &state.paths, config_path, base, scripts_dir);
+    state.script_scan.requested |= impact.refresh_script_paths;
+    if impact.path_tree_changed {
+        discard_external_watches(&mut state.paths, &mut state.watcher, |dir| {
+            event.paths.iter().any(|path| dir.starts_with(path))
+        });
+    }
+    // A watch can remain attached to a renamed inode. Restore the parent
+    // first so it can report another replacement of the config directory.
+    if impact.base_ancestor_changed
+        && let Some(parent) = base.parent()
+    {
+        restore_dir_watch(&mut state.watcher, parent, RecursiveMode::NonRecursive);
+    }
+    if impact.base_changed {
+        restore_dir_watch(&mut state.watcher, base, RecursiveMode::Recursive);
+    }
+    let catalog_paths_changed = state.catalog_events.record(
+        &event,
+        &state.paths.completions,
+        impact.path_tree_changed,
+        impact.removed,
+        impact.activity,
+        deadline,
+    );
+    if impact.refresh_config_paths || catalog_paths_changed {
+        refresh_watches(&mut state.paths, &mut state.watcher, config_path, current);
     }
 
-    fn refresh_external_dirs(
-        &mut self,
-        watcher: &mut RecommendedWatcher,
-        config_path: &Path,
-    ) {
-        // Watch directories so atomic replacements still produce events after
-        // the original inode is gone. The config directory is already watched
-        // recursively.
-        let base = config_path.parent();
-        let parent = base.and_then(Path::parent);
-        let dirs: BTreeSet<_> = watch_directories(
-            self.config_target
-                .iter()
-                .chain(&self.config_links)
-                .filter_map(|path| path.parent())
-                .chain(base),
-        )
-        .chain(self.scripts.directories.iter().cloned())
-        .chain(
-            self.completions
-                .values()
-                .flat_map(|watched| watched.directories.iter().cloned()),
-        )
-        .filter(|dir| {
-            self.base_target
-                .as_ref()
-                .is_none_or(|base| !dir.starts_with(base))
-                && parent != Some(dir.as_path())
-        })
-        .collect();
-        for dir in self.external_dirs.difference(&dirs) {
-            let _ = watcher.unwatch(dir);
-        }
-        self.external_dirs.retain(|dir| dirs.contains(dir));
-        for dir in dirs {
-            if self.external_dirs.contains(&dir) {
-                continue;
-            }
-            match watcher.watch(&dir, RecursiveMode::NonRecursive) {
-                Ok(()) => {
-                    self.external_dirs.insert(dir);
-                }
-                Err(error) => warn!(
-                    "failed to watch configuration files in {}: {error}",
-                    dir.display()
-                ),
-            }
-        }
-    }
+    record_config_publication(
+        &mut state.publication,
+        deadline,
+        &event,
+        event_generation,
+        &impact,
+        config_path,
+        &state.paths,
+    );
+    state.script_events.record(&event, &impact, deadline);
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::collections::BTreeSet;
     #[cfg(unix)]
     use std::fs;
     use std::io::Write as _;
@@ -1111,7 +922,7 @@ mod tests {
         let files = [busy.clone(), ready];
         let mut config = Config::default();
         config.command_editor.completion_files = files.to_vec();
-        let current = Mutex::new(Some(config));
+        let current = Mutex::new(Some(LiveConfig::new(config)));
         let (changed, changes) = mpsc::channel();
 
         std::thread::scope(|scope| {
@@ -1161,7 +972,7 @@ mod tests {
             .unwrap();
         assert_eq!(status.confidence(), ConfigReload::Confirmed);
         assert_eq!(
-            replacement.unwrap().configured_persistent_history_limit,
+            replacement.unwrap().configured_limits.per_directory,
             Some(100)
         );
     }
@@ -1262,7 +1073,10 @@ mod tests {
         with_watched_config("split-save", |path, current, changes| {
             std::fs::write(path, "scrollback_lines = 50000\n").unwrap();
             receive(changes);
-            assert_eq!(current.lock().as_ref().unwrap().scrollback_lines, 50_000);
+            assert_eq!(
+                current.lock().as_ref().unwrap().config.scrollback_lines,
+                50_000
+            );
             let mut draft = std::fs::File::create(path).unwrap();
             writeln!(draft, "font_size = 23").unwrap();
             draft.flush().unwrap();
@@ -1318,7 +1132,7 @@ mod tests {
             receive(changes);
             {
                 let config = current.lock();
-                let config = config.as_ref().unwrap();
+                let config = &config.as_ref().unwrap().config;
                 assert_eq!(config.opacity, 0.7);
                 assert_eq!(config.scrollback_lines, 12_000);
                 assert_eq!(config.font_size, 25.0);
@@ -1372,6 +1186,7 @@ mod tests {
                         .lock()
                         .as_ref()
                         .unwrap()
+                        .config
                         .command_editor
                         .command_completions[0]
                         .command,
@@ -1386,6 +1201,7 @@ mod tests {
                     .lock()
                     .as_ref()
                     .unwrap()
+                    .config
                     .command_editor
                     .command_completions[0]
                     .command,
@@ -1414,7 +1230,7 @@ mod tests {
             std::fs::remove_file(path).unwrap();
             std::fs::hard_link(&source, path).unwrap();
             receive(changes);
-            assert_eq!(current.lock().as_ref().unwrap().opacity, 0.7);
+            assert_eq!(current.lock().as_ref().unwrap().config.opacity, 0.7);
 
             // The remaining writes and close occur outside the watched
             // directories.
@@ -1423,12 +1239,12 @@ mod tests {
                 changes.recv_timeout(QUIET_PERIOD),
                 Err(mpsc::RecvTimeoutError::Timeout)
             );
-            assert_eq!(current.lock().as_ref().unwrap().font_size, 31.0);
+            assert_eq!(current.lock().as_ref().unwrap().config.font_size, 31.0);
             drop(draft);
 
             receive(changes);
             let config = current.lock();
-            let config = config.as_ref().unwrap();
+            let config = &config.as_ref().unwrap().config;
             assert_eq!(config.font_size, 25.0);
             assert_eq!(config.reload, ConfigReload::Confirmed);
         });
@@ -1463,12 +1279,12 @@ mod tests {
                     changes.recv_timeout(QUIET_PERIOD),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 );
-                assert_eq!(current.lock().as_ref().unwrap().font_size, 31.0);
+                assert_eq!(current.lock().as_ref().unwrap().config.font_size, 31.0);
                 drop(writer);
 
                 receive(changes);
                 let config = current.lock();
-                let config = config.as_ref().unwrap();
+                let config = &config.as_ref().unwrap().config;
                 assert_eq!(config.opacity, 0.7);
                 assert_eq!(config.font_size, 25.0);
                 assert_eq!(config.reload, ConfigReload::Confirmed);
@@ -1494,7 +1310,7 @@ mod tests {
             std::os::unix::fs::symlink("../target.toml", path).unwrap();
             receive(changes);
             let config = current.lock();
-            let config = config.as_ref().unwrap();
+            let config = &config.as_ref().unwrap().config;
             assert_eq!(config.scrollback_lines, 12_000);
             assert_eq!(config.font_size, 25.0);
             assert!(!config.gutter);
@@ -1527,7 +1343,7 @@ mod tests {
                 receive(changes);
                 {
                     let config = current.lock();
-                    let config = config.as_ref().unwrap();
+                    let config = &config.as_ref().unwrap().config;
                     assert_eq!(config.scrollback_lines, 50_000);
                     assert_eq!(config.font_size, 31.0);
                 }
@@ -1538,7 +1354,7 @@ mod tests {
                 drop(draft);
                 receive(changes);
                 let config = current.lock();
-                let config = config.as_ref().unwrap();
+                let config = &config.as_ref().unwrap().config;
                 assert_eq!(config.scrollback_lines, 12_000);
                 assert_eq!(config.font_size, 25.0);
             });
@@ -1551,7 +1367,7 @@ mod tests {
         with_watched_config_events("empty-hard-link", |path, current, changes, delivery| {
             std::fs::write(path, "opacity = 0.7").unwrap();
             receive(changes);
-            assert_eq!(current.lock().as_ref().unwrap().opacity, 0.7);
+            assert_eq!(current.lock().as_ref().unwrap().config.opacity, 0.7);
 
             let staged = path.parent().unwrap().with_file_name("empty-config");
             std::fs::File::create_new(&staged).unwrap();
@@ -1569,7 +1385,7 @@ mod tests {
             drop(probe);
             receive(changes);
             assert_eq!(
-                current.lock().as_ref().unwrap().opacity,
+                current.lock().as_ref().unwrap().config.opacity,
                 Config::default().opacity
             );
         });
@@ -1635,7 +1451,7 @@ mod tests {
         fn start<'scope>(
             self,
             scope: &'scope std::thread::Scope<'scope, '_>,
-            current: &'scope Mutex<Option<Config>>,
+            current: &'scope Mutex<Option<LiveConfig>>,
         ) -> (SyntheticEvents<'a>, mpsc::Receiver<ConfigChange>)
         where
             'a: 'scope,
@@ -1646,7 +1462,7 @@ mod tests {
         fn start_with_script_resolver<'scope>(
             self,
             scope: &'scope std::thread::Scope<'scope, '_>,
-            current: &'scope Mutex<Option<Config>>,
+            current: &'scope Mutex<Option<LiveConfig>>,
             resolve: impl Fn(&Path) -> ScriptWatchPaths + Clone + Send + 'static,
         ) -> (SyntheticEvents<'a>, mpsc::Receiver<ConfigChange>)
         where
@@ -1684,7 +1500,7 @@ mod tests {
         let path = base.path().join("config.toml");
         let script = base.path().join("scripts/command.lua");
         let catalog = base.path().join("catalog.json");
-        let current = Mutex::new(Some(Config::default()));
+        let current = Mutex::new(Some(LiveConfig::new(Config::default())));
         let watcher = SyntheticWatcher::new(&path);
         std::fs::write(&catalog, r#"{"command":"example"}"#).unwrap();
         std::fs::write(
@@ -1711,7 +1527,12 @@ mod tests {
             );
             assert_eq!(receive(&changes), ConfigChange::CATALOGS);
             let config = current.lock();
-            let entries = &config.as_ref().unwrap().command_editor.command_completions;
+            let entries = &config
+                .as_ref()
+                .unwrap()
+                .config
+                .command_editor
+                .command_completions;
             assert_eq!(entries[0].command, "example");
         });
     }
@@ -1722,7 +1543,7 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let path = base.path().join("config.toml");
         let script = base.path().join("scripts").join("script.lua");
-        let current = Mutex::new(Some(Config::default()));
+        let current = Mutex::new(Some(LiveConfig::new(Config::default())));
         std::thread::scope(|scope| {
             let (release, wait) = mpsc::channel::<()>();
             let wait = Arc::new(Mutex::new(wait));
@@ -1875,7 +1696,7 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let path = base.path().join("config.toml");
         let script = base.path().join("scripts").join("command.lua");
-        let current = Mutex::new(Some(Config::default()));
+        let current = Mutex::new(Some(LiveConfig::new(Config::default())));
         let watcher = SyntheticWatcher::new(&path);
         let saved = EventKind::Access(AccessKind::Close(AccessMode::Write));
         std::fs::write(
@@ -1898,7 +1719,7 @@ mod tests {
                 }
             };
             assert_eq!(config_change.persistent_history_trim, Some(1));
-            assert_eq!(current.lock().as_ref().unwrap().opacity, 0.5);
+            assert_eq!(current.lock().as_ref().unwrap().config.opacity, 0.5);
             assert_eq!(receive(&changes), ConfigChange::SCRIPTS);
         });
     }
@@ -1910,7 +1731,7 @@ mod tests {
 
         let base = tempfile::tempdir().unwrap();
         let path = base.path().join("config.toml");
-        let current = Mutex::new(Some(Config {
+        let current = Mutex::new(Some(LiveConfig::new(Config {
             opacity: 0.7,
             font_size: 31.0,
             scrollback_lines: 50_000,
@@ -1920,7 +1741,7 @@ mod tests {
                 ..Default::default()
             },
             ..Config::default()
-        }));
+        })));
         std::thread::scope(|scope| {
             // Feed the events Linux can deliver when two opens collapse into
             // one. A real writer remains open until the confirmed-save step.
@@ -1934,7 +1755,7 @@ mod tests {
             assert_eq!(receive(&changes).persistent_history_trim, None,);
             {
                 let config = current.lock();
-                let config = config.as_ref().unwrap();
+                let config = &config.as_ref().unwrap().config;
                 assert_eq!(config.opacity, Config::default().opacity);
                 assert_eq!(config.scrollback_lines, 50_000);
                 assert_eq!(config.font_size, 31.0);
@@ -1953,7 +1774,7 @@ mod tests {
             assert_eq!(receive(&changes).persistent_history_trim, Some(90),);
             {
                 let config = current.lock();
-                let config = config.as_ref().unwrap();
+                let config = &config.as_ref().unwrap().config;
                 assert_eq!(config.scrollback_lines, 15_000);
                 assert_eq!(config.font_size, 26.0);
                 assert_eq!(config.command_editor.max_history, 80);
@@ -1965,7 +1786,10 @@ mod tests {
             std::fs::rename(staged, &path).unwrap();
             report(EventKind::Modify(ModifyKind::Name(RenameMode::To)));
             assert_eq!(receive(&changes).persistent_history_trim, None,);
-            assert_eq!(current.lock().as_ref().unwrap().scrollback_lines, 12_000);
+            assert_eq!(
+                current.lock().as_ref().unwrap().config.scrollback_lines,
+                12_000
+            );
         });
     }
 
@@ -1986,7 +1810,9 @@ mod tests {
                      1000\nmax_persistent_history_per_dir = 2000",
                 )
                 .unwrap();
-                let current = Mutex::new(Some(load_from(&path).unwrap().resolve(None)));
+                let current = Mutex::new(Some(LiveConfig::new(
+                    load_from(&path).unwrap().resolve(None),
+                )));
                 std::thread::scope(|scope| {
                     if !writer_open {
                         watcher.input.report(save, &path);
@@ -2023,7 +1849,7 @@ mod tests {
                     receive(&changes);
                     {
                         let config = current.lock();
-                        let config = config.as_ref().unwrap();
+                        let config = &config.as_ref().unwrap().config;
                         assert_eq!(config.scrollback_lines, 50_000);
                         assert_eq!(config.font_size, 31.0);
                         assert_eq!(config.command_editor.max_history, 1_000);
@@ -2038,7 +1864,7 @@ mod tests {
                     }
                     receive(&changes);
                     let config = current.lock();
-                    let config = config.as_ref().unwrap();
+                    let config = &config.as_ref().unwrap().config;
                     assert_eq!(config.reload, ConfigReload::Confirmed);
                     assert_eq!(config.scrollback_lines, 1_000);
                     assert_eq!(config.font_size, 25.0);
@@ -2059,7 +1885,7 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let path = base.path().join("config.toml");
         let watcher = SyntheticWatcher::new(&path);
-        let current = Mutex::new(Some(Config {
+        let current = Mutex::new(Some(LiveConfig::new(Config {
             opacity: 0.7,
             scrollback_lines: 50_000,
             command_editor: crate::CommandEditorConfig {
@@ -2067,7 +1893,7 @@ mod tests {
                 ..Default::default()
             },
             ..Config::default()
-        }));
+        })));
         std::thread::scope(|scope| {
             let save = EventKind::Access(AccessKind::Close(AccessMode::Write));
             std::fs::write(
@@ -2091,12 +1917,12 @@ mod tests {
             watcher.input.flush();
             let (input, changes) = watcher.start(scope, &current);
             assert_eq!(receive(&changes).persistent_history_trim, None);
-            assert_eq!(current.lock().as_ref().unwrap().opacity, 0.7);
+            assert_eq!(current.lock().as_ref().unwrap().config.opacity, 0.7);
             drop(writer);
             assert_eq!(receive(&changes).persistent_history_trim, None);
             {
                 let config = current.lock();
-                let config = config.as_ref().unwrap();
+                let config = &config.as_ref().unwrap().config;
                 assert_eq!(config.reload, ConfigReload::Unconfirmed);
                 assert_eq!(config.opacity, 0.5);
                 assert_eq!(config.scrollback_lines, 50_000);
@@ -2106,7 +1932,7 @@ mod tests {
             input.report(save, &path);
             assert_eq!(receive(&changes).persistent_history_trim, Some(20));
             let config = current.lock();
-            let config = config.as_ref().unwrap();
+            let config = &config.as_ref().unwrap().config;
             assert_eq!(config.reload, ConfigReload::Confirmed);
             assert_eq!(config.scrollback_lines, 1_000);
         });
@@ -2119,10 +1945,10 @@ mod tests {
 
         let base = tempfile::tempdir().unwrap();
         let path = base.path().join("config.toml");
-        let current = Mutex::new(Some(Config {
+        let current = Mutex::new(Some(LiveConfig::new(Config {
             scrollback_lines: 50_000,
             ..Config::default()
-        }));
+        })));
         let watcher = SyntheticWatcher::new(&path);
         std::thread::scope(|scope| {
             let save = EventKind::Access(AccessKind::Close(AccessMode::Write));
@@ -2141,7 +1967,7 @@ mod tests {
             receive(&changes);
             {
                 let config = current.lock();
-                let config = config.as_ref().unwrap();
+                let config = &config.as_ref().unwrap().config;
                 assert_eq!(config.background_opacity, 0.7);
                 assert_eq!(config.scrollback_lines, 50_000);
             }
@@ -2149,7 +1975,10 @@ mod tests {
             drop(draft);
             input.report(save, &path);
             receive(&changes);
-            assert_eq!(current.lock().as_ref().unwrap().scrollback_lines, 1_000);
+            assert_eq!(
+                current.lock().as_ref().unwrap().config.scrollback_lines,
+                1_000
+            );
         });
     }
 
@@ -2172,13 +2001,13 @@ mod tests {
                 changes.recv_timeout(QUIET_PERIOD),
                 Err(mpsc::RecvTimeoutError::Timeout)
             );
-            assert_eq!(current.lock().as_ref().unwrap().font_size, 31.0);
+            assert_eq!(current.lock().as_ref().unwrap().config.font_size, 31.0);
 
             let replacement = path.with_file_name("staged-config");
             std::fs::write(&replacement, "font_size = 32").unwrap();
             std::fs::rename(replacement, path).unwrap();
             receive(changes);
-            assert_eq!(current.lock().as_ref().unwrap().font_size, 32.0);
+            assert_eq!(current.lock().as_ref().unwrap().config.font_size, 32.0);
         });
     }
 
@@ -2207,7 +2036,7 @@ mod tests {
                     changes.recv_timeout(QUIET_PERIOD),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 );
-                assert_eq!(current.lock().as_ref().unwrap().font_size, 23.0);
+                assert_eq!(current.lock().as_ref().unwrap().config.font_size, 23.0);
                 writeln!(draft, "background_opacity = 0.6").unwrap();
                 drop(draft);
                 wait_for_config(current, changes, "closed alias save", |config| {
@@ -2256,8 +2085,8 @@ mod tests {
             writeln!(draft, "opacity = 0.7").unwrap();
             drop(draft);
             receive(changes);
-            assert_eq!(current.lock().as_ref().unwrap().font_size, 23.0);
-            assert_eq!(current.lock().as_ref().unwrap().opacity, 0.7);
+            assert_eq!(current.lock().as_ref().unwrap().config.font_size, 23.0);
+            assert_eq!(current.lock().as_ref().unwrap().config.opacity, 0.7);
 
             let base = path.parent().unwrap();
             let staged = base.with_file_name("staged");
@@ -2266,11 +2095,14 @@ mod tests {
             std::fs::rename(base, base.with_file_name("retired")).unwrap();
             std::fs::rename(staged, base).unwrap();
             receive(changes);
-            assert_eq!(current.lock().as_ref().unwrap().font_size, 28.0);
+            assert_eq!(current.lock().as_ref().unwrap().config.font_size, 28.0);
             for size in [33, 34] {
                 std::fs::write(path, format!("font_size = {size}")).unwrap();
                 receive(changes);
-                assert_eq!(current.lock().as_ref().unwrap().font_size, size as f32);
+                assert_eq!(
+                    current.lock().as_ref().unwrap().config.font_size,
+                    size as f32
+                );
             }
         });
     }
@@ -2302,7 +2134,7 @@ mod tests {
                 while changes.recv_timeout(QUIET_PERIOD).is_ok() {}
                 {
                     let current = current.lock();
-                    let config = current.as_ref().unwrap();
+                    let config = &current.as_ref().unwrap().config;
                     assert_eq!(config.font_size, 23.0);
                     assert_eq!(config.opacity, Config::default().opacity);
                 }
@@ -2506,7 +2338,7 @@ mod tests {
                     .map(|entry| entry.command.clone())
                     .collect::<Vec<_>>()
             };
-            if commands(current.lock().as_ref().unwrap()) != ["old-a", "old-b"] {
+            if commands(&current.lock().as_ref().unwrap().config) != ["old-a", "old-b"] {
                 wait_for_config(current, changes, "catalogs [old-a, old-b]", |config| {
                     commands(config) == ["old-a", "old-b"]
                 });
@@ -2525,7 +2357,7 @@ mod tests {
             drop(draft);
             receive(changes);
             assert_eq!(
-                commands(current.lock().as_ref().unwrap()),
+                commands(&current.lock().as_ref().unwrap().config),
                 ["old-a", "new-b"]
             );
         });
@@ -2725,7 +2557,7 @@ mod tests {
 
     fn with_watched_config(
         name: &str,
-        exercise: impl FnOnce(&Path, &Mutex<Option<Config>>, &mpsc::Receiver<()>),
+        exercise: impl FnOnce(&Path, &Mutex<Option<LiveConfig>>, &mpsc::Receiver<()>),
     ) {
         with_watched_config_events(name, |path, current, changes, _| {
             exercise(path, current, changes);
@@ -2734,7 +2566,7 @@ mod tests {
 
     fn with_watched_config_events(
         name: &str,
-        exercise: impl FnOnce(&Path, &Mutex<Option<Config>>, &mpsc::Receiver<()>, &Mutex<()>),
+        exercise: impl FnOnce(&Path, &Mutex<Option<LiveConfig>>, &mpsc::Receiver<()>, &Mutex<()>),
     ) {
         with_watched_config_setup(name, |_| {}, exercise);
     }
@@ -2742,7 +2574,7 @@ mod tests {
     fn with_watched_config_setup(
         name: &str,
         setup: impl FnOnce(&Path),
-        exercise: impl FnOnce(&Path, &Mutex<Option<Config>>, &mpsc::Receiver<()>, &Mutex<()>),
+        exercise: impl FnOnce(&Path, &Mutex<Option<LiveConfig>>, &mpsc::Receiver<()>, &Mutex<()>),
     ) {
         let root = tempfile::Builder::new()
             .prefix(&format!("term41-{name}-"))
@@ -2757,7 +2589,7 @@ mod tests {
             &current,
             |paths, watcher| {
                 paths.refresh(watcher, &path, None);
-                *current.lock() = Some(load_startup_config(&path).0);
+                *current.lock() = Some(LiveConfig::new(load_startup_config(&path).0));
             },
             |changes, delivery| exercise(&path, &current, &changes, delivery),
         );
@@ -2765,7 +2597,7 @@ mod tests {
 
     fn with_native_watcher(
         path: &Path,
-        current: &Mutex<Option<Config>>,
+        current: &Mutex<Option<LiveConfig>>,
         setup: impl FnOnce(&mut WatchPaths, &mut RecommendedWatcher),
         exercise: impl FnOnce(mpsc::Receiver<()>, &Mutex<()>),
     ) {
@@ -2805,7 +2637,7 @@ mod tests {
 
     #[track_caller]
     fn wait_for_config(
-        current: &Mutex<Option<Config>>,
+        current: &Mutex<Option<LiveConfig>>,
         changes: &mpsc::Receiver<()>,
         expected: &str,
         matches: impl Fn(&Config) -> bool,
@@ -2818,7 +2650,7 @@ mod tests {
             if let Err(error) = changes.recv_timeout(remaining) {
                 panic!("waiting for {expected}: {error}");
             }
-            if matches(current.lock().as_ref().unwrap()) {
+            if matches(&current.lock().as_ref().unwrap().config) {
                 return;
             }
         }
@@ -2827,7 +2659,7 @@ mod tests {
     #[cfg(unix)]
     #[track_caller]
     fn wait_for_catalog_command(
-        current: &Mutex<Option<Config>>,
+        current: &Mutex<Option<LiveConfig>>,
         changes: &mpsc::Receiver<()>,
         command: &str,
     ) {
@@ -2847,7 +2679,7 @@ mod tests {
 
     #[track_caller]
     fn wait_for_first_catalog_command(
-        current: &Mutex<Option<Config>>,
+        current: &Mutex<Option<LiveConfig>>,
         changes: &mpsc::Receiver<()>,
         command: &str,
     ) {
@@ -2873,7 +2705,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "").unwrap();
-        let current = Mutex::new(Some(load_startup_config(&path).0));
+        let current = Mutex::new(Some(LiveConfig::new(load_startup_config(&path).0)));
         let key = Key::Character("w".into());
         let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
         let binding = || {
@@ -2881,6 +2713,7 @@ mod tests {
                 .lock()
                 .as_ref()
                 .unwrap()
+                .config
                 .keybindings
                 .lookup(&key, mods)
         };
@@ -2891,12 +2724,10 @@ mod tests {
             r#"keybindings = [{ keys = "Ctrl+Shift+W", action = "typo" }]"#,
         )
         .unwrap();
-        let mut confirmed_history_limit =
-            crate::CommandEditorConfig::default().max_persistent_history_per_dir;
+
         assert_eq!(
             publish_config(
                 &current,
-                &mut confirmed_history_limit,
                 &path,
                 &mut CompletionCatalogs::default(),
                 load_from(&path),
@@ -2924,8 +2755,8 @@ mod tests {
         }
         std::os::unix::fs::symlink(external.join("old"), routing.join("current")).unwrap();
         std::os::unix::fs::symlink(routing.join("current/config.toml"), &path).unwrap();
-        let current = Mutex::new(Some(load_startup_config(&path).0));
-        assert_eq!(current.lock().as_ref().unwrap().font_size, 12.0);
+        let current = Mutex::new(Some(LiveConfig::new(load_startup_config(&path).0)));
+        assert_eq!(current.lock().as_ref().unwrap().config.font_size, 12.0);
         with_native_watcher(
             &path,
             &current,
@@ -2935,7 +2766,7 @@ mod tests {
                 std::os::unix::fs::symlink(external.join("new"), &replacement).unwrap();
                 std::fs::rename(replacement, routing.join("current")).unwrap();
                 receive(&changes);
-                assert_eq!(current.lock().as_ref().unwrap().font_size, 22.0);
+                assert_eq!(current.lock().as_ref().unwrap().config.font_size, 22.0);
 
                 std::fs::write(external.join("new/config.toml"), "opacity = 0.7").unwrap();
                 wait_for_config(
@@ -3025,7 +2856,7 @@ mod tests {
         } else {
             std::os::unix::fs::symlink(&target, &path).unwrap();
         }
-        let current = Mutex::new(Some(load_startup_config(&path).0));
+        let current = Mutex::new(Some(LiveConfig::new(load_startup_config(&path).0)));
         with_native_watcher(
             &path,
             &current,
@@ -3044,17 +2875,20 @@ mod tests {
                     std::os::unix::fs::symlink(&target, &replacement).unwrap();
                     std::fs::rename(replacement, &path).unwrap();
                     assert!(changes.recv_timeout(QUIET_PERIOD).is_err());
-                    assert_eq!(current.lock().as_ref().unwrap().font_size, 19.0);
+                    assert_eq!(current.lock().as_ref().unwrap().config.font_size, 19.0);
                 }
                 std::fs::create_dir(target.parent().unwrap()).unwrap();
                 std::fs::write(&target, "background_opacity = 0.7").unwrap();
                 receive(&changes);
-                assert_eq!(current.lock().as_ref().unwrap().background_opacity, 0.7);
+                assert_eq!(
+                    current.lock().as_ref().unwrap().config.background_opacity,
+                    0.7
+                );
 
                 // The initial load may only have seen the directory appear.
                 // Once watched, a complete save can also change the live grid.
                 std::fs::write(&target, "font_size = 33").unwrap();
-                if current.lock().as_ref().unwrap().font_size != 33.0 {
+                if current.lock().as_ref().unwrap().config.font_size != 33.0 {
                     wait_for_config(
                         &current,
                         &changes,
@@ -3072,7 +2906,7 @@ mod tests {
         let dir = root.path().join("term41");
         assert!(!dir.exists());
         let path = dir.join("config.toml");
-        let current = Mutex::new(Some(Config::default()));
+        let current = Mutex::new(Some(LiveConfig::new(Config::default())));
 
         with_native_watcher(
             &path,
@@ -3193,12 +3027,13 @@ mod tests {
                     ),
                 )
                 .unwrap();
-                *current.lock() = Some(load_startup_config(&path).0);
+                *current.lock() = Some(LiveConfig::new(load_startup_config(&path).0));
                 assert!(
                     current
                         .lock()
                         .as_ref()
                         .unwrap()
+                        .config
                         .command_editor
                         .command_completions
                         .is_empty()
@@ -3241,17 +3076,16 @@ mod tests {
             max_persistent_history_per_dir: 50,
             ..Default::default()
         };
-        let current = Mutex::new(Some(Config {
+        let current = Mutex::new(Some(LiveConfig::new(Config {
             font_size: 37.0,
             gutter: false,
             command_editor: previous_editor.clone(),
             ..Config::default()
-        }));
-        let mut confirmed_history_limit = previous_editor.max_persistent_history_per_dir;
+        })));
+
         let mut publish = |replacement| {
             publish_config(
                 &current,
-                &mut confirmed_history_limit,
                 &path,
                 &mut catalogs,
                 replacement,
@@ -3260,7 +3094,7 @@ mod tests {
         };
         let assert_unchanged = || {
             let current = current.lock();
-            let config = current.as_ref().unwrap();
+            let config = &current.as_ref().unwrap().config;
             assert_eq!(config.font_size, 37.0);
             assert!(!config.gutter);
             assert_eq!(config.reload, ConfigReload::Unconfirmed);
@@ -3312,7 +3146,7 @@ mod tests {
             })
         );
         let current = current.lock();
-        let config = current.as_ref().unwrap();
+        let config = &current.as_ref().unwrap().config;
         assert_eq!(config.font_size, 19.0);
         assert!(config.gutter);
         assert_eq!(config.reload, ConfigReload::Confirmed);

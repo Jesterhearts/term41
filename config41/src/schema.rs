@@ -29,7 +29,6 @@ use crate::deserialize::cursor_blink_opt;
 use crate::deserialize::cursor_shape_opt;
 use crate::deserialize::dimensions_opt;
 use crate::deserialize::float_opt;
-use crate::deserialize::float_opt_clamp_0_1;
 use crate::deserialize::fullscreen_opt;
 use crate::deserialize::gutter_opt;
 use crate::deserialize::keybindings_opt;
@@ -57,7 +56,7 @@ pub(crate) struct ConfigFile {
     fullscreen: Option<bool>,
     #[serde(default, deserialize_with = "dimensions_opt")]
     dimensions: Option<crate::WindowDimensions>,
-    #[serde(deserialize_with = "float_opt_clamp_0_1")]
+    #[serde(deserialize_with = "float_opt")]
     #[serde(default)]
     opacity: Option<f32>,
     #[serde(default)]
@@ -124,7 +123,7 @@ pub(crate) struct ConfigFile {
     /// image at full brightness; `0.0` makes it invisible. Useful for
     /// dimming a busy wallpaper enough that text remains readable. The
     /// image's own alpha channel is preserved either way.
-    #[serde(deserialize_with = "float_opt_clamp_0_1")]
+    #[serde(deserialize_with = "float_opt")]
     #[serde(default)]
     background_opacity: Option<f32>,
 
@@ -160,17 +159,24 @@ fn bounded_setting(
     min: f32,
     max: f32,
 ) -> f32 {
-    let Some(value) = value else {
-        return default;
-    };
+    bounded_optional_setting(value, name, min, max).unwrap_or(default)
+}
+
+fn bounded_optional_setting(
+    value: Option<f32>,
+    name: &str,
+    min: f32,
+    max: f32,
+) -> Option<f32> {
+    let value = value?;
     if !value.is_finite() {
-        warn!("invalid {name}: {value}; using {default}");
-        return default;
+        warn!("invalid {name}: {value}; ignoring setting");
+        return None;
     }
     if !(min..=max).contains(&value) {
         warn!("{name} value {value} out of range [{min}, {max}]; clamping");
     }
-    value.clamp(min, max)
+    Some(value.clamp(min, max))
 }
 
 fn bounded_integer(
@@ -193,7 +199,7 @@ fn bounded_integer(
 pub(crate) struct ParsedConfig {
     pub(crate) config: Config,
     #[cfg(feature = "file-config")]
-    pub(crate) configured_persistent_history_limit: Option<usize>,
+    pub(crate) configured_limits: crate::HistoryLimits,
     invalid_history: InvalidHistoryLimits,
 }
 
@@ -258,7 +264,13 @@ impl Config {
         parse_settings(
             contents,
             &"embedded",
-            |raw| crate::command_editor::resolve_editor(raw, dirs),
+            |raw| {
+                crate::command_editor::resolve_editor(
+                    raw,
+                    dirs,
+                    crate::command_editor::BinaryDirsMode::Embedded,
+                )
+            },
             std::convert::identity,
         )
         .map(|parsed| parsed.resolve(None))
@@ -312,9 +324,6 @@ fn parse_settings(
         .and_then(|editor| editor.max_history.value())
         .is_some();
     let command_editor = build_command_editor(file.command_editor);
-    #[cfg(feature = "file-config")]
-    let configured_persistent_history_limit =
-        has_persistent_history_limit.then_some(command_editor.max_persistent_history_per_dir);
     let new_tab_text = file.new_tab_text.unwrap_or('⮒'.to_smolstr());
 
     let scrollback_lines = bounded_integer(
@@ -324,15 +333,18 @@ fn parse_settings(
         0,
         1_000_000,
     );
+    #[cfg(feature = "file-config")]
+    let configured_limits = crate::HistoryLimits {
+        scrollback: file.scrollback_lines.value().map(|_| scrollback_lines),
+        commands: has_commands.then_some(command_editor.max_history),
+        per_directory: has_persistent_history_limit
+            .then_some(command_editor.max_persistent_history_per_dir),
+    };
     let config = Config {
         #[cfg(feature = "file-config")]
         approved_limits: crate::HistoryLimits::default(),
         #[cfg(feature = "file-config")]
-        pending_limits: crate::HistoryLimits {
-            scrollback: file.scrollback_lines.value().map(|_| scrollback_lines),
-            commands: has_commands.then_some(command_editor.max_history),
-            per_directory: configured_persistent_history_limit,
-        },
+        pending_limits: crate::HistoryLimits::default(),
         #[cfg(feature = "file-config")]
         reload: crate::ConfigReload::default(),
         log_level: file.log_level.unwrap_or(log::LevelFilter::Warn),
@@ -350,9 +362,7 @@ fn parse_settings(
         allow_shift_escape: file.allow_shift_escape.unwrap_or(true),
         power_preference: file.power_preference.unwrap_or_default(),
         vsync: file.vsync.unwrap_or(VSync::Auto),
-        dpi_scale: file
-            .dpi_scale
-            .map(|value| bounded_setting(Some(value), "dpi_scale", 1.0, 0.25, 4.0)),
+        dpi_scale: bounded_optional_setting(file.dpi_scale, "dpi_scale", 0.25, 4.0),
         background_image: file.background_image.map(expand_path),
         background_opacity: bounded_setting(
             file.background_opacity,
@@ -374,7 +384,7 @@ fn parse_settings(
     Ok(ParsedConfig {
         config,
         #[cfg(feature = "file-config")]
-        configured_persistent_history_limit,
+        configured_limits,
         invalid_history,
     })
 }
@@ -441,4 +451,46 @@ fn build_cursor_style(
         style.blink = b;
     }
     style
+}
+
+#[cfg(test)]
+mod numeric_tests {
+    use super::Config;
+
+    #[test]
+    fn non_finite_visual_settings_use_defaults() {
+        for value in ["-inf", "nan"] {
+            let text =
+                format!("opacity = {value}\nbackground_opacity = {value}\ndpi_scale = {value}");
+            let config = Config::parse_embedded(&text, Vec::new()).unwrap();
+            assert_eq!(config.opacity, 1.0);
+            assert_eq!(config.background_opacity, 1.0);
+            assert_eq!(config.dpi_scale, None);
+        }
+    }
+
+    #[test]
+    fn finite_visual_settings_clamp_to_supported_ranges() {
+        for (value, opacity, dpi) in [(-2, 0.0, 0.25), (5, 1.0, 4.0)] {
+            let text = format!(
+                "opacity = {value}.0\nbackground_opacity = {value}.0\ndpi_scale = {value}.0"
+            );
+            let config = Config::parse_embedded(&text, Vec::new()).unwrap();
+            assert_eq!(config.opacity, opacity);
+            assert_eq!(config.background_opacity, opacity);
+            assert_eq!(config.dpi_scale, Some(dpi));
+        }
+    }
+
+    #[cfg(feature = "file-config")]
+    #[test]
+    fn embedded_limits_do_not_request_approval() {
+        let config = Config::parse_embedded(
+            "scrollback_lines = 1\n[command_editor]\nmax_history = \
+             2\nmax_persistent_history_per_dir = 3",
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(config.pending_limits, crate::HistoryLimits::default());
+    }
 }

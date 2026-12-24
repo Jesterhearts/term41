@@ -9,21 +9,41 @@ use std::time::Instant;
 use notify::Event;
 
 #[cfg(target_os = "linux")]
+use super::SpawnBackoff;
+#[cfg(target_os = "linux")]
 use super::WATCH_DEBOUNCE;
 #[cfg(target_os = "linux")]
 use super::WatchEvents;
 #[cfg(target_os = "linux")]
 use super::WatchMessage;
-#[cfg(target_os = "linux")]
-use super::publication::read_lease;
 use super::watch_event::WatchEventImpact;
+#[cfg(target_os = "linux")]
+use crate::regular_file::open_regular_file;
+#[cfg(target_os = "linux")]
+use crate::regular_file::read_lease;
+
+#[cfg(target_os = "linux")]
+struct PendingCreation {
+    ready_at: Instant,
+    backoff: SpawnBackoff,
+}
+
+#[cfg(target_os = "linux")]
+impl PendingCreation {
+    fn new(ready_at: Instant) -> Self {
+        Self {
+            ready_at,
+            backoff: SpawnBackoff::default(),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct ScriptEvents {
     rescan: Option<Instant>,
     saves: BTreeMap<PathBuf, Instant>,
     #[cfg(target_os = "linux")]
-    creations: BTreeMap<PathBuf, Instant>,
+    creations: BTreeMap<PathBuf, PendingCreation>,
     #[cfg(target_os = "linux")]
     checking: BTreeMap<PathBuf, bool>,
 }
@@ -47,7 +67,7 @@ impl ScriptEvents {
         self.creations
             .iter()
             .filter(|(path, _)| !self.checking.contains_key(*path))
-            .map(|(_, deadline)| *deadline)
+            .map(|(_, pending)| pending.ready_at)
             .min()
     }
 
@@ -98,7 +118,7 @@ impl ScriptEvents {
                     .created_scripts
                     .iter()
                     .cloned()
-                    .map(|path| (path, deadline)),
+                    .map(|path| (path, PendingCreation::new(deadline))),
             );
         }
     }
@@ -126,12 +146,12 @@ impl ScriptEvents {
         let slots = Self::MAX_CHECKS - self.checking.len();
         let ready = self
             .creations
-            .extract_if(.., |path, at| {
-                *at <= queued_at && !self.checking.contains_key(path)
+            .extract_if(.., |path, pending| {
+                pending.ready_at <= queued_at && !self.checking.contains_key(path)
             })
             .take(slots)
             .collect::<Vec<_>>();
-        for (path, _) in ready {
+        for (path, mut pending) in ready {
             let sender = events.sender.clone();
             let worker_path = path.clone();
             let confirm = confirm.clone();
@@ -149,7 +169,8 @@ impl ScriptEvents {
                 }
                 Err(error) => {
                     warn!("failed to start script creation check: {error}");
-                    self.creations.insert(path, Instant::now() + WATCH_DEBOUNCE);
+                    pending.ready_at = pending.backoff.retry_at(Instant::now());
+                    self.creations.insert(path, pending);
                 }
             }
         }
@@ -167,7 +188,8 @@ impl ScriptEvents {
         match result {
             Ok(()) => true,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                self.creations.insert(path, Instant::now() + WATCH_DEBOUNCE);
+                self.creations
+                    .insert(path, PendingCreation::new(Instant::now() + WATCH_DEBOUNCE));
                 false
             }
             // Without a lease, wait for the normal close-write or rename event.
@@ -184,7 +206,7 @@ pub(super) fn confirm_creation(path: &Path) -> io::Result<()> {
     if path.symlink_metadata()?.is_symlink() {
         return Ok(());
     }
-    let file = crate::open_regular_file(path)?;
+    let file = open_regular_file(path)?;
     read_lease::acquire(&file)?;
     let opened = file.metadata()?;
     let current = path.metadata()?;

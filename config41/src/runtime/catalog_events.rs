@@ -5,10 +5,11 @@ use std::time::Instant;
 
 use notify::Event;
 
-use super::CatalogLoads;
-use super::CompletionWatchPaths;
+use super::catalog_loads::CatalogLoads;
 use super::watch_event::LinuxFileEvent;
 use super::watch_event::write_complete;
+use super::watch_paths::CompletionWatchPaths;
+use super::watch_paths::touches_link_or_ancestor;
 
 #[derive(Default)]
 pub(super) struct CatalogEvents {
@@ -49,11 +50,7 @@ impl CatalogEvents {
             let touches_file = event.paths.iter().any(|path| watched.files.contains(path));
             let touches_parent = path_tree_changed
                 && event.paths.iter().any(|path| {
-                    watched.links.iter().any(|link| link.starts_with(path))
-                        || watched
-                            .files
-                            .iter()
-                            .any(|file| file != path && file.starts_with(path))
+                    touches_link_or_ancestor(path, watched.files.iter(), &watched.links)
                 });
             paths_changed |= touches_parent || (touches_file && path_tree_changed);
             if (touches_file
@@ -109,7 +106,9 @@ mod tests {
     #[test]
     fn repeated_catalog_saves_do_not_postpone_another_catalog() {
         let mut events = CatalogEvents::default();
-        let mut loads = CatalogLoads::new();
+        let mut loads = CatalogLoads::new(super::super::catalog_loads::CatalogSink::Watched(
+            std::sync::Weak::new(),
+        ));
         let frequent = PathBuf::from("frequent.toml");
         let stable = PathBuf::from("stable.toml");
         let configured = [frequent.clone(), stable.clone()];
@@ -159,7 +158,9 @@ mod tests {
     #[test]
     fn config_only_flush_does_not_consume_pending_catalog_rescan() {
         let mut events = CatalogEvents::default();
-        let mut loads = CatalogLoads::new();
+        let mut loads = CatalogLoads::new(super::super::catalog_loads::CatalogSink::Watched(
+            std::sync::Weak::new(),
+        ));
         let existing = PathBuf::from("existing.toml");
         let added = PathBuf::from("added.toml");
         loads.request(std::slice::from_ref(&existing), |_| false);
