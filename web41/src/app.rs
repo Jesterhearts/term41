@@ -25,6 +25,7 @@ const COMMANDS: [&str; 9] = [
     "clear",
 ];
 const PROMPT: &str = "\x1b[38;2;109;219;184m>\x1b[0m ";
+const CLEAR_PROMPT: &str = "\r\x1b[2K";
 const EXIT: &str = "\x1b[2mEscape returns to the prompt.\x1b[0m\r\n\r\n";
 #[derive(Default)]
 enum Mode {
@@ -205,14 +206,14 @@ impl App {
     ) {
         // Keep editing on one row so erasing the line never leaves old text
         // above the cursor. UTF-8 byte length bounds the displayed cell count.
-        let cols = (self.width / self.terminal.cell_width()) as usize;
+        let cols = self.terminal.viewport().cols as usize;
         let room = cols.saturating_sub(2);
         let start = self
             .line
             .ceil_char_boundary(self.line.len().saturating_sub(room));
         let prefix = if cols > 2 { PROMPT } else { ">" };
         let visible = &self.line[start..];
-        self.output(format!("\r\x1b[2K{prefix}{visible}").as_bytes(), now);
+        self.output(format!("{CLEAR_PROMPT}{prefix}{visible}").as_bytes(), now);
     }
 
     pub fn input(
@@ -413,10 +414,20 @@ impl App {
         // At most 240 x 100 cells and 4096 x 2160 backing pixels.
         let cols = (w.min(4096) / cw).clamp(1, 240);
         let rows = (h.min(2160) / ch).clamp(1, 100);
+        let prompt_redraw_at = (matches!(self.mode, Mode::Prompt)
+            && cols != self.terminal.viewport().cols)
+            .then(Instant::now);
+        if let Some(now) = prompt_redraw_at {
+            // Otherwise terminal reflow can split the old input across rows.
+            self.output(CLEAR_PROMPT.as_bytes(), now);
+        }
         self.width = cw * cols;
         self.height = ch * rows;
         self.terminal.set_cell_dimensions(cw, ch);
         self.terminal.resize(cols, rows);
+        if let Some(now) = prompt_redraw_at {
+            self.prompt(now);
+        }
     }
 
     pub fn frame(
@@ -586,6 +597,52 @@ mod tests {
         app.input(b"\x15", now);
         assert_eq!(snapshot_at(&mut app.terminal, now).cursor, before);
         assert!(app.line.is_empty());
+    }
+
+    #[test]
+    fn narrowing_and_clearing_the_prompt_leaves_no_old_input() {
+        let now = Instant::now();
+        let mut app = App::new(now).unwrap();
+        app.fresh();
+        app.output(b"Keep\r\n", now);
+        let input = "x".repeat(48);
+        app.input(input.as_bytes(), now);
+
+        app.resize(9 * app.terminal.cell_width(), app.height, 1.);
+        assert_eq!(app.line, input);
+        let narrowed = snapshot_at(&mut app.terminal, now);
+        assert_eq!(narrowed.viewport_cols, 9);
+        assert!(narrowed.rows.iter().any(|row| {
+            row.cells[0] == ">"
+                && row.cells[1] == " "
+                && row.cells[2..].iter().all(|cell| cell.as_str() == "x")
+        }));
+        assert_eq!(
+            narrowed
+                .rows
+                .iter()
+                .flat_map(|row| row.cells.iter())
+                .filter(|cell| cell.as_str() == "x")
+                .count(),
+            7
+        );
+
+        app.input(b"\x15", now);
+        let cleared = snapshot_at(&mut app.terminal, now);
+        assert!(app.line.is_empty());
+        assert!(
+            cleared
+                .rows
+                .iter()
+                .all(|row| row.cells.iter().all(|cell| cell.as_str() != "x"))
+        );
+        assert!(cleared.rows.iter().any(|row| {
+            row.cells
+                .iter()
+                .take(4)
+                .map(|cell| cell.as_str())
+                .eq(["K", "e", "e", "p"])
+        }));
     }
 
     #[test]

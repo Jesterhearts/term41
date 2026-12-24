@@ -9,7 +9,9 @@ use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::TextSize;
 use unicode_segmentation::UnicodeSegmentation;
-use utils41::lerp_u8;
+/// Blend two colors in sRGB byte space. `t = 0` returns `a`, and `t = 1`
+/// returns `b`.
+pub use utils41::blend_colors as blend;
 
 use crate::paint::blink_animation_enabled;
 use crate::paint::block_cursor_columns;
@@ -28,22 +30,6 @@ pub(crate) fn char_prefix(
         Some((end, _)) => &text[..end],
         None => text,
     }
-}
-
-/// `t = 0` returns `a`, `t = 1` returns `b`. Kept byte-space on purpose -
-/// the renderer already treats the existing cell fg/bg as sRGB8 throughout,
-/// so a gamma-correct blend would be inconsistent with the rest of the
-/// pipeline and is overkill for the search-bar highlight use case.
-pub fn blend(
-    a: Srgb<u8>,
-    b: Srgb<u8>,
-    t: f32,
-) -> Srgb<u8> {
-    Srgb::new(
-        lerp_u8(a.red, b.red, t),
-        lerp_u8(a.green, b.green, t),
-        lerp_u8(a.blue, b.blue, t),
-    )
 }
 
 pub(crate) fn has_text_contrast(
