@@ -17,11 +17,11 @@ fn sixel_placement(
         size,
         (None, None),
         false,
-        (terminal.cell_width, terminal.cell_height),
+        (terminal.metrics.cell_width, terminal.metrics.cell_height),
         (0, 0),
     )?;
     let row = screen::active_row_index(&terminal.active, &terminal.viewport);
-    let col = crate::parser::visible_cursor_column(&terminal.active, &terminal.viewport);
+    let col = crate::screen::visible_cursor_column(&terminal.active, &terminal.viewport);
     Some(((row, col), layout.rows))
 }
 
@@ -36,7 +36,7 @@ pub(super) fn sixel_plan(
         terminal.protocol.limits.inline_graphics_decoded_bytes,
         anchor,
         rows as usize,
-        terminal.cell_height,
+        terminal.metrics.cell_height,
     )
 }
 
@@ -105,7 +105,7 @@ pub(crate) fn place_sixel_image(
             limit,
             (row, col),
             image_rows as usize,
-            terminal.cell_height,
+            terminal.metrics.cell_height,
         ),
         SixelPlan::Overlay | SixelPlan::Composite { .. } => {
             if let SixelPlan::Composite { id, .. } = plan {
@@ -127,7 +127,7 @@ pub(crate) fn place_sixel_image(
             kind: crate::image::PlacementKind::Sixel(
                 image,
                 crate::image::SixelPlacementGeometry {
-                    cell_height: terminal.cell_height,
+                    cell_height: terminal.metrics.cell_height,
                     clipped_top_px: 0,
                     clip_rows: None,
                 },

@@ -1,5 +1,6 @@
 use unicode_segmentation::UnicodeSegmentation;
 
+#[cfg(test)]
 use crate::Row;
 use crate::screen::row::RowText;
 
@@ -8,7 +9,8 @@ use crate::screen::row::RowText;
 /// Returns the inclusive `(start_col, end_col)` range covered by the
 /// Unicode word-bound segment at `col`. If `col` is out of range the cell
 /// itself is returned as a degenerate range.
-pub fn expand_to_word(
+#[cfg(test)]
+fn expand_to_word(
     row: &Row,
     col: u32,
 ) -> (u32, u32) {
@@ -64,7 +66,8 @@ fn byte_to_col(
 /// Expand a point to cover a full row in Line mode. Returns the inclusive
 /// column range; the caller pairs this with the row to produce start/end
 /// selection points.
-pub fn expand_to_line(row: &Row) -> (u32, u32) {
+#[cfg(test)]
+fn expand_to_line(row: &Row) -> (u32, u32) {
     line_columns(row.text())
 }
 

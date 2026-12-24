@@ -575,7 +575,14 @@ mod integration_tests {
             });
             let row = term.visible_row(0);
             assert_eq!(row.sized_text()[0].text, expected);
-            let shaped = fonts.shape_row_with_drcs(&row.cells()[..2], &row.attrs[..2], context);
+            let shaped = fonts.shape_row_with_drcs(
+                &row.cells()[..2],
+                &row.meta[..2]
+                    .iter()
+                    .map(|cell| cell.attrs)
+                    .collect::<Vec<_>>(),
+                context,
+            );
             assert!(shaped.iter().any(|glyph| glyph.col == 0
                 && glyph.font_id == font41::FontId::Drcs
                 && glyph.glyph_id == 1));
@@ -602,7 +609,14 @@ mod integration_tests {
             });
             let row = term.visible_row(0);
             assert_eq!(term.cursor_col(), 3);
-            let shaped = fonts.shape_row_with_drcs(&row.cells()[..3], &row.attrs[..3], context);
+            let shaped = fonts.shape_row_with_drcs(
+                &row.cells()[..3],
+                &row.meta[..3]
+                    .iter()
+                    .map(|cell| cell.attrs)
+                    .collect::<Vec<_>>(),
+                context,
+            );
             let slot = shaped.iter().find(|glyph| glyph.col == 1);
             if is_defined {
                 let slot = slot.unwrap();
@@ -631,28 +645,22 @@ mod integration_tests {
 
         let mut term = TestTerm::new_80x24();
         term.process("\x1b[?1049h\x1bP1;1{ @~\x1b\\\x1b( @!\u{301}\x1b(BX".as_bytes());
-        let selected = start_rendered_selection(
-            term.active(),
-            term.viewport(),
-            true,
-            0,
-            0,
-            SelectionMode::Line,
-        );
+        let selected =
+            start_rendered_selection(term.active(), term.viewport(), 0, 0, SelectionMode::Line);
         assert_eq!(
             selection_text(selected.as_ref(), term.active()).as_deref(),
             Some("\u{f0000}X")
         );
         term.open_search();
         term.update_search(SearchAction::Append("\u{f0000}X"));
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         assert_eq!(term.search.matches().len(), 1);
         let matched = term.search.matches()[0];
         assert_eq!((matched.start_col, matched.end_col), (0, 1));
 
         term.open_search();
         term.update_search(SearchAction::Append("\0"));
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         assert!(term.search.matches().is_empty());
     }
 

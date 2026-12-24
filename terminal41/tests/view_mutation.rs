@@ -11,6 +11,37 @@ use terminal41::test_support::TestTerm;
 use terminal41::view::SearchAction;
 
 #[test]
+fn moving_the_cursor_above_trailing_blank_rows_clears_their_selection() {
+    let mut term = TestTerm::new(8, 3, 100, 16, 8);
+    term.process(b"abc\r\n\r\n");
+    let selection =
+        start_rendered_selection(term.active(), term.viewport(), 0, 0, SelectionMode::Char)
+            .unwrap();
+    let selection = extend_rendered_selection(&selection, term.active(), term.viewport(), 1, 2);
+    term.set_selection(selection);
+    assert!(term.has_selection());
+
+    term.process(b"\x1b[H");
+    assert!(term.selection().is_none());
+}
+
+#[test]
+fn height_only_resize_clears_a_selection_on_rows_drawn_only_for_a_kitty_image() {
+    let mut term = TestTerm::new(8, 3, 100, 16, 8);
+    term.process(b"abc\r\n\r\n\x1b[H\x1b_Ga=T,f=32,s=1,v=1,r=3,C=1,q=2;/wAA/w==\x1b\\");
+    let selection =
+        start_rendered_selection(term.active(), term.viewport(), 0, 0, SelectionMode::Char)
+            .unwrap();
+    let selection = extend_rendered_selection(&selection, term.active(), term.viewport(), 1, 2);
+    term.set_selection(selection);
+    assert!(selection_text(term.selection(), term.active()).is_some());
+
+    term.resize(8, 4);
+
+    assert!(term.selection().is_none());
+}
+
+#[test]
 fn height_only_resize_keeps_the_view_in_completed_command_history() {
     let mut term = TestTerm::new(20, 4, 100, 16, 8);
     for id in 0..12 {
@@ -101,14 +132,8 @@ fn selection_and_search_changes_publish_highlights_without_manual_invalidation()
     output.update();
     let generation = output.read().rows[0].generation;
 
-    let selection = start_rendered_selection(
-        term.active(),
-        term.viewport(),
-        term.on_alt_screen(),
-        1,
-        0,
-        SelectionMode::Word,
-    );
+    let selection =
+        start_rendered_selection(term.active(), term.viewport(), 1, 0, SelectionMode::Word);
     term.set_selection(selection);
     publish_terminal_snapshot(&mut term, &mut publisher);
     output.update();
@@ -139,7 +164,6 @@ fn select_word_at(
     let selection = start_rendered_selection(
         term.active(),
         term.viewport(),
-        term.on_alt_screen(),
         col,
         row,
         SelectionMode::Word,
@@ -357,7 +381,6 @@ fn a_mouse_selection_spanning_the_scroll_region_is_cleared() {
         term.selection().unwrap(),
         term.active(),
         term.viewport(),
-        false,
         2,
         0,
     );
@@ -446,14 +469,8 @@ fn closing_search_makes_one_cell_copyable_but_a_click_does_not() {
         );
 
         let row = if alternate { 0 } else { 2 };
-        let click = start_rendered_selection(
-            term.active(),
-            term.viewport(),
-            alternate,
-            1,
-            row,
-            SelectionMode::Char,
-        );
+        let click =
+            start_rendered_selection(term.active(), term.viewport(), 1, row, SelectionMode::Char);
         assert!(click.is_some());
         term.set_selection(click);
         assert!(!term.has_selection());
@@ -727,14 +744,8 @@ fn opening_another_search_clears_only_the_previous_search_selection() {
     assert_eq!(&row.active_match[6..10], &[true; 4]);
 
     term.update_search(SearchAction::Close);
-    let selection = start_rendered_selection(
-        term.active(),
-        term.viewport(),
-        term.on_alt_screen(),
-        1,
-        0,
-        SelectionMode::Word,
-    );
+    let selection =
+        start_rendered_selection(term.active(), term.viewport(), 1, 0, SelectionMode::Word);
     term.set_selection(selection);
     term.update_search(SearchAction::Open);
     term.update_search(SearchAction::Append("missing"));

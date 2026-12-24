@@ -7,12 +7,12 @@ use super::edit::HorizontalDirection;
 use super::edit::shift_rows_horizontally;
 use super::sized;
 use crate::Viewport;
-use crate::image::PlacedImage;
-use crate::image::rebase_images_after_front_trim;
-use crate::image::shift_anchored_cells_down;
-use crate::image::shift_anchored_cells_up;
-use crate::image::shift_in_region;
 use crate::screen::grid::Grid;
+use crate::screen::placement::PlacedImage;
+use crate::screen::placement::rebase_images_after_front_trim;
+use crate::screen::placement::shift_anchored_cells_down;
+use crate::screen::placement::shift_anchored_cells_up;
+use crate::screen::placement::shift_in_region;
 
 fn clear_range(
     grid: &mut Grid,
@@ -267,7 +267,7 @@ fn prepare_scroll_rect(
     }
     for row in top..end {
         grid.track_command_cell_edit(row, left..right);
-        grid.track_selection_row(row);
+        grid.track_cell_damage(row, left..right);
         sized::erase_intersecting(grid, row, left..right, false);
         super::rect::erase_wide_at_rect_edges(grid, row, left, right);
     }
@@ -500,7 +500,6 @@ mod tests {
                     col: 0,
                 },
                 mode: SelectionMode::Exact,
-                rendered: false,
                 origin: anchor,
             };
             let copied = selection_text(Some(&selection), &term.active).unwrap();

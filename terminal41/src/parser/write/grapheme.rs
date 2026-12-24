@@ -139,7 +139,7 @@ pub(super) fn can_extend_cell(
     col: usize,
 ) -> bool {
     let text = &row.cells[col];
-    !text.is_empty() && (text != " " || row.spaces[col] == CellSpace::Printed)
+    !text.is_empty() && (text != " " || row.meta[col].space() == CellSpace::Printed)
 }
 
 #[inline(always)]

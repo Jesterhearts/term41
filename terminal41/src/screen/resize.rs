@@ -15,64 +15,10 @@ use super::reading_position;
 use super::rendered_scrollback_len;
 use super::resize_status_line;
 use super::row_has_visible_content;
-use crate::image::PlacedImage;
-use crate::image::prune_missing_parents;
-use crate::image::rebase_images_after_front_trim;
-use crate::metadata::TerminalMetadata;
-use crate::metadata::restore_command_meta_positions;
-use crate::metadata::track_command_meta_positions;
-use crate::parser::current_row_display_cols;
-
-/// Resize both buffers to the host window, including their status lines.
-pub(crate) fn resize(
-    active: &mut Screen,
-    stash: &mut Screen,
-    viewport: &mut Viewport,
-    cols: u32,
-    rows: u32,
-    metadata: &mut TerminalMetadata,
-) {
-    let old_cols = viewport.cols;
-    let old_total_rows = super::total_rows(active, viewport);
-    let (old_active_rows, new_active_rows) = super::fit_resize_rows(active, old_total_rows, rows);
-    let (old_stash_rows, new_stash_rows) = super::fit_resize_rows(stash, old_total_rows, rows);
-
-    let (active_metadata, stash_metadata) = if active.is_alternate {
-        (None, Some(metadata))
-    } else {
-        (Some(metadata), None)
-    };
-    resize_screen(
-        active,
-        old_cols,
-        old_active_rows,
-        cols,
-        new_active_rows,
-        active_metadata,
-    );
-    resize_screen(
-        stash,
-        old_cols,
-        old_stash_rows,
-        cols,
-        new_stash_rows,
-        stash_metadata,
-    );
-    viewport.cols = cols;
-    viewport.rows = new_active_rows;
-
-    // Reflowing to a narrower window turns one stored row into several, so the
-    // retained blocks can land over budget even though no new output arrived.
-    super::trim_scrollback_blocks(active, viewport);
-    super::trim_scrollback_blocks(
-        stash,
-        &Viewport {
-            rows: new_stash_rows,
-            cols,
-            top: 0,
-        },
-    );
-}
+use crate::screen::current_row_display_cols;
+use crate::screen::placement::PlacedImage;
+use crate::screen::placement::prune_missing_parents;
+use crate::screen::placement::rebase_images_after_front_trim;
 
 /// Resize a single screen to new dimensions.
 ///
@@ -85,12 +31,14 @@ pub(crate) fn resize_screen(
     old_rows: u32,
     new_cols: u32,
     new_rows: u32,
-    metadata: Option<&mut TerminalMetadata>,
-) {
+    positions: &mut Vec<ReflowPosition>,
+) -> Option<super::page_memory::PageRowMap> {
     screen.grapheme_continuation = false;
     resize_status_line(screen, new_cols);
     grid::sized::erase_outside_size(&mut screen.grid, 0, usize::MAX, new_rows);
-    screen.archive.erase_unfit_sized_text(new_rows);
+    screen
+        .archive
+        .erase_unfit_sized_text(new_rows, &mut screen.grid.edits);
 
     let old_viewport = Viewport {
         rows: old_rows,
@@ -106,13 +54,14 @@ pub(crate) fn resize_screen(
     let top = reading_position(screen, &old_viewport).map(|position| position.top as usize);
     let completed_rows = screen.archive.rendered_rows();
     let mut active_top = top.and_then(|row| row.checked_sub(completed_rows));
-    if let Some(page_rows) = page_rows(screen) {
-        resize_page_grid(screen, &old_viewport, &new_viewport, page_rows, metadata);
+    let page_map = if let Some(page_rows) = page_rows(screen) {
+        resize_page_grid(screen, &old_viewport, &new_viewport, page_rows)
     } else {
         active_top = resize_scrolling_grid(
-            screen, old_cols, old_rows, new_cols, new_rows, metadata, active_top,
+            screen, old_cols, old_rows, new_cols, new_rows, positions, active_top,
         );
-    }
+        None
+    };
     let archived_top = top.filter(|&row| row < completed_rows);
     let archived_top = if new_cols != old_cols {
         let active_rows = active_budget_rows(screen, &new_viewport);
@@ -136,6 +85,7 @@ pub(crate) fn resize_screen(
     for (col, stop) in screen.tab_stops.iter_mut().enumerate().skip(first_new_col) {
         *stop = col.is_multiple_of(8);
     }
+    page_map
 }
 
 fn prepare_margin_reset(
@@ -171,7 +121,7 @@ fn resize_scrolling_grid(
     old_rows: u32,
     new_cols: u32,
     new_rows: u32,
-    metadata: Option<&mut TerminalMetadata>,
+    positions: &mut Vec<ReflowPosition>,
     reading_row: Option<usize>,
 ) -> Option<usize> {
     let grid = &mut screen.grid;
@@ -183,24 +133,17 @@ fn resize_scrolling_grid(
     // before a later resize observes the new logical height.
     let effective_old_rows = (old_rows as usize).min(grid.rows.len());
     let visible_start = grid.rows.len() - effective_old_rows;
-    let mut positions = Vec::new();
+    let tracked_len = positions.len();
     let mut track_cursor = |cursor: &Cursor| {
         let row = visible_start + (cursor.row as usize).min(effective_old_rows.saturating_sub(1));
-        track_position(&mut positions, row, cursor.col as usize)
+        track_position(positions, row, cursor.col as usize)
     };
     let cursor_index = track_cursor(&screen.cursor);
     let saved_cursor_index = screen
         .saved_cursor
         .as_ref()
         .map(|saved| track_cursor(&saved.cursor));
-    let reading_index = reading_row.map(|row| track_position(&mut positions, row, 0));
-    let tracked_metadata = if width_changed {
-        metadata
-            .as_deref()
-            .map(|metadata| track_command_meta_positions(metadata, grid, &mut positions))
-    } else {
-        None
-    };
+    let reading_index = reading_row.map(|row| track_position(positions, row, 0));
 
     // Keep the tail through any tracked position or physical image anchor.
     let last_used_row = positions
@@ -221,28 +164,11 @@ fn resize_scrolling_grid(
     }
 
     let popped = if width_changed {
-        let popped_before = grid.total_popped;
         let fixed_start = (!screen.autowrap).then_some(visible_start);
-        let popped = reflow_grid_with_images(
-            grid,
-            images,
-            new_cols,
-            max_rows,
-            &mut positions,
-            fixed_start,
-        );
-        if let (Some(metadata), Some(tracked)) = (metadata, tracked_metadata) {
-            restore_command_meta_positions(metadata, tracked, &positions, grid, popped_before);
-        }
-        popped
+        reflow_grid_with_images(grid, images, new_cols, max_rows, positions, fixed_start)
     } else {
         let popped = grid.trim_to_row_budget(max_rows);
         rebase_images_after_front_trim(images, popped);
-        if let Some(metadata) = metadata {
-            metadata
-                .command_metas
-                .retire_before(grid.total_popped as u64);
-        }
         popped
     };
 
@@ -270,7 +196,9 @@ fn resize_scrolling_grid(
     if let (Some(saved), Some(index)) = (&mut screen.saved_cursor, saved_cursor_index) {
         restore_cursor(&mut saved.cursor, index, saved.autowrap);
     }
-    reading_index.map(|index| positions[index].row.saturating_sub(popped))
+    let reading_row = reading_index.map(|index| positions[index].row.saturating_sub(popped));
+    positions.truncate(tracked_len);
+    reading_row
 }
 
 /// Reflow a completed block without trimming its blank padding. If the block
@@ -304,7 +232,11 @@ pub(super) fn reflow_archived_grid(
         *observed = observed
             .take()
             .zip(prompt_row)
-            .filter(|(_, row)| grid.rows.get(*row).is_some_and(|row| row.prompt_start))
+            .filter(|(_, row)| {
+                grid.rows
+                    .get(*row)
+                    .is_some_and(|row| row.marks.prompt_start)
+            })
             .map(|(mut command, row)| {
                 command.prompt_row = row;
                 command
@@ -531,28 +463,18 @@ mod tests {
 
     #[test]
     fn clipping_sized_text_does_not_mark_selected_history_as_edited() {
-        use crate::selection::Selection;
-        use crate::selection::SelectionMode;
-        use crate::selection::SelectionPoint;
-
         let mut term = TestTerm::new(8, 3, 20, 16, 8);
         term.process(b"keep\r\nlive\r\nxyz\r\n\x1b[?7l\x1b[1;4H\x1b]66;w=4;X\x07");
         let grid = &mut term.active.grid;
         assert!(!grid.rows[1].sized_text.is_empty());
-        let anchor = SelectionPoint { row: 0, col: 0 };
-        grid.watch_selection(
-            Some(Selection {
-                anchor,
-                head: SelectionPoint { row: 0, col: 3 },
-                mode: SelectionMode::Char,
-                rendered: false,
-                origin: anchor,
-            }),
-            0,
-        );
+        grid.edits.cell_watch = Some(super::grid::CellWatch {
+            rows: 0..=0,
+            first_col: 0,
+            last_col: usize::MAX,
+        });
         super::resize_without_autowrap(grid, 1, 4, 23, &mut []);
         assert!(grid.rows[1].sized_text.is_empty());
-        assert!(!grid.selection_text_changed());
+        assert!(grid.edits.damaged_rows.is_empty());
     }
 
     #[test]
@@ -663,9 +585,9 @@ mod tests {
         let discarded_image = place_test_image(&mut term, 2, 199, 16);
         let retained_image = place_test_image(&mut term, 7, 8, 16);
         let tail = &mut term.active.grid.rows[7];
-        tail.command_start_col = Some(5);
-        tail.output_start = true;
-        tail.output_start_col = Some(9);
+        tail.marks.command_start_col = Some(5);
+        tail.marks.output_start = true;
+        tail.marks.output_start_col = Some(9);
 
         term.resize(4, 6);
 
@@ -675,9 +597,9 @@ mod tests {
         assert!(grid.rows.capacity() <= 12);
         assert_eq!(grid.rows[1].sized_text()[0].text, "A");
         assert_eq!(grid.rows[2].sized_text()[0].row_offset, 1);
-        assert_eq!(grid.rows[4].command_start_col, Some(1));
-        assert!(grid.rows[5].output_start);
-        assert_eq!(grid.rows[5].output_start_col, Some(1));
+        assert_eq!(grid.rows[4].marks.command_start_col, Some(1));
+        assert!(grid.rows[5].marks.output_start);
+        assert_eq!(grid.rows[5].marks.output_start_col, Some(1));
         assert!(!term.active.images.contains_key(&discarded_image));
         let image = &term.active.images[&retained_image];
         assert_eq!((image.row, image.col), (5, 0));
@@ -835,8 +757,8 @@ mod tests {
             newer_base
         );
         assert_eq!(newer.prompt_markers, [(0, Some(7))]);
-        assert_eq!(newer.grid.rows[2].command_start_col, Some(0));
-        assert_eq!(newer.grid.rows[4].output_start_col, Some(0));
+        assert_eq!(newer.grid.rows[2].marks.command_start_col, Some(0));
+        assert_eq!(newer.grid.rows[4].marks.output_start_col, Some(0));
         assert_eq!(
             archive.rendered_rows(),
             budget + 1 + newer.grid.rows.len() + 1

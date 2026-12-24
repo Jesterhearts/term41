@@ -17,9 +17,8 @@ use crate::Terminal;
 use crate::host;
 use crate::prompt;
 use crate::screen::ActiveDisplay;
-use crate::selection::is_absolute_cell_active_match;
-use crate::selection::is_absolute_cell_match;
-use crate::selection::is_absolute_cell_selected;
+use crate::selection::is_document_cell_active_match;
+use crate::selection::is_document_cell_match;
 use crate::selection::is_rendered_cell_selected;
 use crate::selection::search_active;
 use crate::selection::search_state;
@@ -45,13 +44,12 @@ pub struct RowSnapshot {
     pub fg_source: Vec<crate::ColorSource>,
     /// Source identity corresponding to each background color.
     pub bg_source: Vec<crate::ColorSource>,
-    /// Source for each explicit underline color.
-    pub underline_source: Vec<crate::ColorSource>,
     pub underline_color: Vec<Option<Srgb<u8>>>,
     pub has_link: Vec<bool>,
     pub line_attr: LineAttr,
     /// Sized text drawn in this row, in column order, including lower slices.
     pub sized_text: Vec<crate::TextSlice>,
+    /// Empty highlight masks mean every column is false.
     pub selected: Vec<bool>,
     pub matched: Vec<bool>,
     pub active_match: Vec<bool>,
@@ -85,14 +83,13 @@ impl RowSnapshot {
             bg: vec![bg; cols],
             fg_source: vec![color_source; cols],
             bg_source: vec![color_source; cols],
-            underline_source: vec![crate::ColorSource::Direct; cols],
             underline_color: vec![None; cols],
             has_link: vec![false; cols],
             line_attr: LineAttr::Normal,
             sized_text: Vec::new(),
-            selected: vec![false; cols],
-            matched: vec![false; cols],
-            active_match: vec![false; cols],
+            selected: Vec::new(),
+            matched: Vec::new(),
+            active_match: Vec::new(),
             prompt_start: false,
             exit_status: None,
             block_separator: false,
@@ -437,7 +434,15 @@ pub fn publish_terminal_snapshot(
     terminal: &mut Terminal,
     publisher: &mut TermSnapshotPublisher,
 ) {
-    let mut snapshot = snapshot_terminal(terminal);
+    publish_terminal_snapshot_at(terminal, publisher, Instant::now());
+}
+
+pub(crate) fn publish_terminal_snapshot_at(
+    terminal: &mut Terminal,
+    publisher: &mut TermSnapshotPublisher,
+    now: Instant,
+) {
+    let mut snapshot = snapshot_at(terminal, now);
     if tracing::enabled!(target: "term41_freshness", tracing::Level::TRACE) {
         snapshot.visuals.published_at = Some(Instant::now());
     }
@@ -456,17 +461,14 @@ pub fn snapshot_at(
     terminal: &mut Terminal,
     now: Instant,
 ) -> TermSnapshot {
-    terminal.refresh_search_matches(Some(crate::selection::search::scan_deadline()));
     let vp_rows = terminal.viewport.rows;
     let vp_cols = terminal.viewport.cols;
     let search_active = search_active(&terminal.search);
     let status_line_row = crate::screen::status_line_row(&terminal.active).map(|_| vp_rows);
-    let layout = crate::screen::RenderedLayout::compute(
-        &terminal.active,
-        &terminal.viewport,
-        vp_rows,
-        terminal.on_alt_screen(),
-    );
+    let layout =
+        crate::screen::RenderedLayout::compute(&terminal.active, &terminal.viewport, vp_rows);
+    let layout =
+        terminal.refresh_search_matches(layout, Some(crate::selection::search::scan_deadline()));
     let rendered_terminal_rows = layout.visible_rows as u32;
     let rendered_view_top = layout.view_top as u32;
     let terminal_rows = vp_rows;
@@ -543,7 +545,7 @@ pub fn snapshot_at(
                 layout
                     .cursor_viewport_row(terminal.active.cursor.row, layout.view_top)
                     .saturating_sub(layout.row_offset as u32),
-                crate::parser::visible_cursor_column(&terminal.active, &terminal.viewport),
+                crate::screen::visible_cursor_column(&terminal.active, &terminal.viewport),
             ))
         }
     } else {
@@ -586,9 +588,9 @@ pub fn snapshot_at(
         status_display: view::status_display_kind(&terminal.active),
         drcs_glyphs: terminal.drcs_render_glyphs(),
         drcs_generation: terminal.protocol.drcs.render_generation(),
-        dec_color: Arc::clone(&terminal.dec_color),
-        palette: Arc::clone(&terminal.palette),
-        runtime_colors: Arc::clone(&terminal.runtime_colors),
+        dec_color: Arc::clone(&terminal.colors.dec_color),
+        palette: Arc::clone(&terminal.colors.palette),
+        runtime_colors: Arc::clone(&terminal.colors.runtime_colors),
         search_active,
         search,
         cursor: input_caret.filter(|_| terminal.active.cursor_visible),
@@ -645,7 +647,14 @@ fn snapshot_rendered_row(
     document_row: Option<u64>,
 ) -> RowSnapshot {
     use crate::screen::DocumentRowRef;
-    let blank = || blank_terminal_row(row, terminal.viewport.cols, &terminal.palette, generation);
+    let blank = || {
+        blank_terminal_row(
+            row,
+            terminal.viewport.cols,
+            &terminal.colors.palette,
+            generation,
+        )
+    };
     let screen = &terminal.active;
     let Some(id) = document_row else {
         return blank();
@@ -661,22 +670,16 @@ fn snapshot_rendered_row(
             ));
             row
         }
-        Some(DocumentRowRef::Active { local, absolute }) => snapshot_grid_row(
+        Some(DocumentRowRef::Active { local, .. }) => snapshot_grid_row(
             terminal,
             row,
             &screen.grid.rows[local],
             generation,
-            Some(absolute),
-            (!terminal.on_alt_screen()).then_some(id),
-        ),
-        Some(DocumentRowRef::Archived { block, local, .. }) => snapshot_grid_row(
-            terminal,
-            row,
-            &block.grid.rows[local],
-            generation,
-            None,
             Some(id),
         ),
+        Some(DocumentRowRef::Archived { block, local, .. }) => {
+            snapshot_grid_row(terminal, row, &block.grid.rows[local], generation, Some(id))
+        }
     }
 }
 
@@ -685,17 +688,79 @@ fn snapshot_grid_row(
     row: u32,
     grid_row: &crate::Row,
     generation: u64,
-    active_absolute_row: Option<u64>,
-    rendered_row: Option<u64>,
+    document_row: Option<u64>,
 ) -> RowSnapshot {
     let cols = grid_row.line_attr.display_cols(terminal.viewport.cols);
 
-    let absolute = rendered_row.or(active_absolute_row).unwrap();
-    let mut selected = vec![false; cols as usize];
-    let mut matched = vec![false; cols as usize];
-    let mut active_match = vec![false; cols as usize];
+    let (selected, matched, active_match) = document_row.map_or_else(
+        || (Vec::new(), Vec::new(), Vec::new()),
+        |id| snapshot_highlights(terminal, grid_row, cols, id),
+    );
+    let mut snapshot = RowSnapshot {
+        screen_row: row,
+        generation,
+        cells: grid_row.cells.clone(),
+        status_padding: 0..0,
+        attrs: grid_row.meta.iter().map(|cell| cell.attrs).collect(),
+        fg: grid_row.meta.iter().map(|cell| cell.fg).collect(),
+        bg: grid_row.meta.iter().map(|cell| cell.bg).collect(),
+        fg_source: grid_row.meta.iter().map(|cell| cell.fg_index()).collect(),
+        bg_source: grid_row.meta.iter().map(|cell| cell.bg_index()).collect(),
+        underline_color: grid_row
+            .meta
+            .iter()
+            .map(|cell| cell.underline_color)
+            .collect(),
+        has_link: grid_row
+            .meta
+            .iter()
+            .map(|cell| cell.link.is_some())
+            .collect(),
+        line_attr: grid_row.line_attr,
+        sized_text: grid_row.sized_text.clone(),
+        selected,
+        matched,
+        active_match,
+        prompt_start: document_row.is_some() && grid_row.marks.prompt_start,
+        exit_status: document_row.and_then(|_| grid_row.marks.authenticated_prompt?.exit_status),
+        block_separator: false,
+        sticky_prompt: false,
+        selection_row: document_row.map(|id| crate::selection::CapturedRow::new(grid_row, id)),
+    };
+    crate::screen::palette_sync::resolve_snapshot(
+        &terminal.active,
+        grid_row,
+        document_row.is_none(),
+        &mut snapshot.fg,
+        &mut snapshot.bg,
+        &mut snapshot.underline_color,
+    );
+    normalize_snapshot_row(
+        &mut snapshot,
+        terminal.viewport.cols,
+        &terminal.colors.palette,
+    );
+    snapshot
+}
+
+fn snapshot_highlights(
+    terminal: &Terminal,
+    grid_row: &crate::Row,
+    cols: u32,
+    absolute: u64,
+) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
     let search = &terminal.search;
     let highlight = search.is_active() && !search.results_pending() && !search.matches().is_empty();
+    let mut selected = terminal
+        .selection
+        .as_ref()
+        .map_or_else(Vec::new, |_| vec![false; cols as usize]);
+    let mut matched = if highlight {
+        vec![false; cols as usize]
+    } else {
+        Vec::new()
+    };
+    let mut active_match = matched.clone();
     if terminal.selection.is_some() || highlight {
         let limit = if highlight || terminal.search_selection_cells.is_some() {
             crate::selection::search::searchable_cells(grid_row, terminal.viewport.cols).len()
@@ -723,11 +788,11 @@ fn snapshot_grid_row(
             if let Some(selection) = &terminal.selection
                 && (terminal.search_selection_cells.is_none() || searchable)
             {
-                selected[index] = rendered_row.is_some_and(|id| {
-                    is_rendered_cell_selected(Some(selection), id.saturating_sub(offset), col)
-                }) || active_absolute_row.is_some_and(|id| {
-                    is_absolute_cell_selected(Some(selection), id.saturating_sub(offset), col)
-                });
+                selected[index] = is_rendered_cell_selected(
+                    Some(selection),
+                    absolute.saturating_sub(offset),
+                    col,
+                );
             }
             if highlight && searchable {
                 let id = absolute.saturating_sub(offset);
@@ -738,41 +803,13 @@ fn snapshot_grid_row(
                     {}
                     matches.peek().is_some_and(|span| span.contains(id, col))
                 } else {
-                    is_absolute_cell_match(search, id, col)
+                    is_document_cell_match(search, id, col)
                 };
-                active_match[index] = is_absolute_cell_active_match(search, id, col);
+                active_match[index] = is_document_cell_active_match(search, id, col);
             }
         }
     }
-    let mut snapshot = RowSnapshot {
-        screen_row: row,
-        generation,
-        cells: grid_row.cells.clone(),
-        status_padding: 0..0,
-        attrs: grid_row.attrs.clone(),
-        fg: grid_row.fg.clone(),
-        bg: grid_row.bg.clone(),
-        fg_source: grid_row.fg_index.clone(),
-        bg_source: grid_row.bg_index.clone(),
-        underline_source: grid_row.underline_index.clone(),
-        underline_color: grid_row.underline_color.clone(),
-        has_link: grid_row.links.iter().map(|l| l.is_some()).collect(),
-        line_attr: grid_row.line_attr,
-        sized_text: grid_row.sized_text.clone(),
-        selected,
-        matched,
-        active_match,
-        prompt_start: grid_row.prompt_start,
-        exit_status: grid_row
-            .authenticated_prompt
-            .and_then(|prompt| prompt.exit_status),
-        block_separator: false,
-        sticky_prompt: false,
-        selection_row: Some(crate::selection::CapturedRow::new(grid_row, absolute)),
-    };
-    crate::screen::palette_sync::resolve_snapshot(&terminal.active, grid_row, &mut snapshot);
-    normalize_snapshot_row(&mut snapshot, terminal.viewport.cols, &terminal.palette);
-    snapshot
+    (selected, matched, active_match)
 }
 
 /// Snapshot a pinned document row using the same selection and match flags as
@@ -787,7 +824,6 @@ pub fn snapshot_sticky_prompt(
         0,
         &prompt.row,
         generation,
-        prompt.active_absolute_row,
         Some(prompt.rendered_row),
     );
     snapshot.sticky_prompt = true;
@@ -901,16 +937,20 @@ fn cached_status_line_row(
         return Some(Arc::clone(&cached.row));
     }
     let snapshot = match &key {
-        StatusRowKey::HostWritable { generation } => {
-            snapshot_host_status_row(terminal, cols, *generation)?
-        }
+        StatusRowKey::HostWritable { generation } => snapshot_grid_row(
+            terminal,
+            row,
+            crate::screen::status_line_row(&terminal.active)?,
+            *generation,
+            None,
+        ),
         StatusRowKey::Indicator { text, udks, .. } => {
             terminal.snapshot.mark_row(row);
             status_line_indicator_row(
                 text,
                 udks,
                 cols,
-                &terminal.palette,
+                &terminal.colors.palette,
                 row,
                 row_generation(&terminal.snapshot, row),
             )
@@ -922,40 +962,6 @@ fn cached_status_line_row(
         row: Arc::clone(&row),
     });
     Some(row)
-}
-
-fn snapshot_host_status_row(
-    terminal: &Terminal,
-    vp_cols: u32,
-    generation: u64,
-) -> Option<RowSnapshot> {
-    let grid_row = view::status_line_row(&terminal.active)?;
-    let mut snapshot = RowSnapshot {
-        screen_row: terminal.viewport.rows,
-        generation,
-        cells: grid_row.cells.clone(),
-        status_padding: 0..0,
-        attrs: grid_row.attrs.clone(),
-        fg: grid_row.fg.clone(),
-        bg: grid_row.bg.clone(),
-        fg_source: grid_row.fg_index.clone(),
-        bg_source: grid_row.bg_index.clone(),
-        underline_source: grid_row.underline_index.clone(),
-        underline_color: grid_row.underline_color.clone(),
-        has_link: grid_row.links.iter().map(|l| l.is_some()).collect(),
-        line_attr: grid_row.line_attr,
-        sized_text: Vec::new(),
-        selected: vec![false; vp_cols as usize],
-        matched: vec![false; vp_cols as usize],
-        active_match: vec![false; vp_cols as usize],
-        prompt_start: false,
-        exit_status: None,
-        block_separator: false,
-        sticky_prompt: false,
-        selection_row: None,
-    };
-    normalize_snapshot_row(&mut snapshot, vp_cols, &terminal.palette);
-    Some(snapshot)
 }
 
 fn normalize_snapshot_row(
@@ -970,8 +976,6 @@ fn normalize_snapshot_row(
     row.bg.resize(cols, palette.bg);
     row.fg_source.resize(cols, crate::ColorSource::Default);
     row.bg_source.resize(cols, crate::ColorSource::Default);
-    row.underline_source
-        .resize(cols, crate::ColorSource::Direct);
     row.underline_color.resize(cols, None);
     row.has_link.resize(cols, false);
 }
@@ -1438,7 +1442,7 @@ mod tests {
             for (row, rendered) in snap.rows.iter().enumerate() {
                 assert_eq!(rendered.screen_row, row as u32);
                 assert_eq!(rendered.bg_source, [crate::ColorSource::Indexed(4); 7]);
-                assert_eq!(rendered.bg, [term.palette.ansi[4]; 7]);
+                assert_eq!(rendered.bg, [term.colors.palette.ansi[4]; 7]);
                 if row != 0 {
                     assert_eq!(snapshot_row_text(rendered), "       ");
                 }
@@ -1526,14 +1530,14 @@ mod tests {
         term.process(b"ababab-ab\r\nabab");
         term.update_search(SearchAction::Open);
         term.update_search(SearchAction::Append("ab"));
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         let snap = snapshot_terminal(&mut term.inner);
         assert_eq!(snap.search.unwrap().match_count, 6);
         for row in &snap.rows {
             for (col, &matched) in row.matched.iter().enumerate() {
                 assert_eq!(
                     matched,
-                    is_absolute_cell_match(&term.search, u64::from(row.screen_row), col as u32)
+                    is_document_cell_match(&term.search, u64::from(row.screen_row), col as u32)
                 );
             }
         }
@@ -1551,8 +1555,8 @@ mod tests {
         term.update_search(SearchAction::Close);
         let closed = snapshot_terminal(&mut term.inner);
         assert_eq!(closed.rows[0].selected, snap.rows[0].matched);
-        assert_eq!(closed.rows[0].matched, [false; 5]);
-        assert_eq!(closed.rows[0].active_match, [false; 5]);
+        assert!(closed.rows[0].matched.is_empty());
+        assert!(closed.rows[0].active_match.is_empty());
         assert_eq!(
             crate::selection::selection_text(term.selection(), term.active()).as_deref(),
             Some("\u{754c}")
@@ -1668,7 +1672,7 @@ mod tests {
             term.update_search(crate::view::SearchAction::Append("one"));
             let searched = snapshot_terminal(&mut term.inner);
             assert_eq!(searched.rows[0].matched, [true, true, true, false, false]);
-            assert_eq!(edited.rows[0].matched, [false; 5]);
+            assert!(edited.rows[0].matched.is_empty());
         }
     }
 
@@ -1715,9 +1719,7 @@ mod tests {
         }
         term.process(b"!");
         assert_eq!(
-            crate::view::status_line_row(term.active())
-                .unwrap()
-                .fg_index[6],
+            crate::view::status_line_row(term.active()).unwrap().meta[6].fg_index(),
             crate::ColorSource::Indexed(1)
         );
     }
@@ -1897,7 +1899,6 @@ mod tests {
                 let selected = crate::selection::start_rendered_selection(
                     &term.active,
                     &term.viewport,
-                    alternate,
                     0,
                     0,
                     crate::selection::SelectionMode::Exact,
@@ -2016,7 +2017,7 @@ mod tests {
         for col in 7..10 {
             assert_eq!(row.cells[col], " ");
             assert!(row.attrs[col].contains(CellAttrs::SINGLE_UNDERLINE));
-            assert_eq!(row.bg[col], term.palette.ansi[1]);
+            assert_eq!(row.bg[col], term.colors.palette.ansi[1]);
         }
         assert!(row.attrs[10..].iter().all(|attrs| attrs.is_empty()));
     }
@@ -2038,7 +2039,7 @@ mod tests {
         );
         let row = &snap.rows[end - 1];
         assert!(snapshot_row_text(row).trim_end().is_empty());
-        assert_eq!(row.bg[..8], [term.palette.ansi[4]; 8]);
+        assert_eq!(row.bg[..8], [term.colors.palette.ansi[4]; 8]);
     }
 
     #[test]
@@ -2121,7 +2122,7 @@ mod tests {
             term.process(b"\x1b[4;2H");
             term.update_search(SearchAction::Open);
             term.update_search(SearchAction::Append("hit"));
-            term.refresh_search_matches(None);
+            term.refresh_search_for_test(None);
             let before = snapshot_terminal(&mut term.inner);
             assert!(before.rows[2].matched[1]);
             assert!(!before.rows[1].matched[1]);
@@ -2130,7 +2131,7 @@ mod tests {
 
             assert_eq!(term.row_text(1), " hit    ");
             assert_eq!(term.row_text(2), " end    ");
-            term.refresh_search_matches(None);
+            term.refresh_search_for_test(None);
             let after = snapshot_terminal(&mut term.inner);
             assert_eq!(after.rows.len(), 5);
             for row in &after.rows {
@@ -2448,7 +2449,6 @@ mod tests {
         terminal.selection = start_rendered_selection(
             &terminal.active,
             &terminal.viewport,
-            terminal.on_alt_screen(),
             0,
             0,
             SelectionMode::Char,
@@ -2457,7 +2457,6 @@ mod tests {
             &terminal.selection.clone().unwrap(),
             &terminal.active,
             &terminal.viewport,
-            terminal.on_alt_screen(),
             2,
             2,
         );
@@ -2487,7 +2486,7 @@ mod tests {
             &mut terminal.active,
             &mut terminal.stash,
             &mut terminal.viewport,
-            &terminal.palette,
+            &terminal.colors.palette,
             &mut terminal.default_status_display,
             StatusDisplayKind::Indicator,
         );
@@ -2497,8 +2496,8 @@ mod tests {
         let row = snap.rows.last().unwrap();
         assert_eq!(row.screen_row, terminal.viewport.rows);
         let cols = row.cells.len();
-        assert_eq!(row.fg, vec![terminal.palette.status_line_fg(); cols]);
-        assert_eq!(row.bg, vec![terminal.palette.status_line_bg(); cols]);
+        assert_eq!(row.fg, vec![terminal.colors.palette.status_line_fg(); cols]);
+        assert_eq!(row.bg, vec![terminal.colors.palette.status_line_bg(); cols]);
         assert_eq!(row.fg_source, vec![crate::ColorSource::Default; cols]);
         assert_eq!(row.bg_source, vec![crate::ColorSource::Default; cols]);
     }

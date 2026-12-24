@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
 
 use icu_properties::props::BinaryProperty;
@@ -7,6 +8,11 @@ pub(crate) use osc41::is_metadata_character;
 use unicode_segmentation::UnicodeSegmentation;
 use utils41::Instant;
 
+use crate::ColorPalette;
+use crate::Screen;
+use crate::StatusDisplayKind;
+use crate::Viewport;
+use crate::screen;
 use crate::screen::grid::Grid;
 use crate::screen::grid::ReflowPosition;
 
@@ -134,11 +140,7 @@ impl CommandMeta {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct ObservedCommand {
-    pub(crate) text: Option<String>,
-    pub(crate) rerunnable: bool,
-}
+pub(crate) use crate::screen::ObservedCommand;
 
 /// Per-prompt metadata indexed by absolute row in the primary grid.
 #[derive(Debug, Default)]
@@ -226,6 +228,29 @@ impl TitleTarget {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) enum RightPrompt {
+    #[default]
+    None,
+    Drawing {
+        row: u64,
+        col: u32,
+    },
+    Drawn {
+        row: u64,
+        cols: Range<u32>,
+    },
+}
+
+impl RightPrompt {
+    pub(crate) fn bounds(&self) -> Option<(u64, &Range<u32>)> {
+        match self {
+            Self::Drawn { row, cols } => Some((*row, cols)),
+            Self::None | Self::Drawing { .. } => None,
+        }
+    }
+}
+
 /// Shell/app metadata derived from OSC and window-title sequences.
 #[derive(Debug, Default)]
 pub struct TerminalMetadata {
@@ -247,6 +272,8 @@ pub struct TerminalMetadata {
     /// Per-prompt metadata (command column, output row, timing) keyed by the
     /// absolute row of the prompt's `A` mark.
     pub command_metas: CommandMetas,
+    /// Authenticated right-prompt markers use the same absolute row IDs.
+    pub(crate) right_prompt: RightPrompt,
     /// Most recent OSC 133 / OSC 633 phase. Used only as a compatibility hint;
     /// terminal semantics still come from explicit VT input.
     pub shell_integration_phase: ShellIntegrationPhase,
@@ -313,7 +340,7 @@ fn shell_markers_preserve_the_eviction_boundary_until_the_grid_restarts() {
     assert_eq!(term.metadata.command_metas.retained_from, 0);
 }
 
-pub(crate) struct CommandMetaPositions {
+struct CommandMetaPositions {
     original_prompt: u64,
     prompt: usize,
     command: Option<usize>,
@@ -321,7 +348,7 @@ pub(crate) struct CommandMetaPositions {
     finished: Option<usize>,
 }
 
-pub(crate) fn track_command_meta_positions(
+fn track_command_meta_positions(
     metadata: &TerminalMetadata,
     grid: &Grid,
     positions: &mut Vec<ReflowPosition>,
@@ -346,7 +373,7 @@ pub(crate) fn track_command_meta_positions(
             let line = grid.rows.get(local)?;
             // Completed blocks have their own metadata and can have used
             // the same absolute rows before the live grid restarted.
-            if !line.prompt_start && metadata.current_prompt_row != Some(original_prompt) {
+            if !line.marks.prompt_start && metadata.current_prompt_row != Some(original_prompt) {
                 return None;
             }
             Some(CommandMetaPositions {
@@ -366,7 +393,7 @@ pub(crate) fn track_command_meta_positions(
         .collect()
 }
 
-pub(crate) fn restore_command_meta_positions(
+fn restore_command_meta_positions(
     metadata: &mut TerminalMetadata,
     mut tracked: Vec<CommandMetaPositions>,
     positions: &[ReflowPosition],
@@ -401,4 +428,203 @@ pub(crate) fn restore_command_meta_positions(
             metadata.command_metas.entry(prompt).or_insert(meta);
         }
     }
+}
+
+/// Resize both buffers to the host window, including their status lines.
+pub(crate) fn resize_buffers(
+    active: &mut Screen,
+    stash: &mut Screen,
+    viewport: &mut Viewport,
+    cols: u32,
+    rows: u32,
+    metadata: &mut TerminalMetadata,
+) {
+    let old_cols = viewport.cols;
+    let old_total_rows = screen::total_rows(active, viewport);
+    let (old_active_rows, new_active_rows) = screen::fit_resize_rows(active, old_total_rows, rows);
+    let (old_stash_rows, new_stash_rows) = screen::fit_resize_rows(stash, old_total_rows, rows);
+
+    let (active_metadata, stash_metadata) = if active.is_alternate {
+        (None, Some(metadata))
+    } else {
+        (Some(metadata), None)
+    };
+    resize_screen(
+        active,
+        old_cols,
+        old_active_rows,
+        cols,
+        new_active_rows,
+        active_metadata,
+    );
+    resize_screen(
+        stash,
+        old_cols,
+        old_stash_rows,
+        cols,
+        new_stash_rows,
+        stash_metadata,
+    );
+    viewport.cols = cols;
+    viewport.rows = new_active_rows;
+
+    // Reflowing to a narrower window turns one stored row into several, so the
+    // retained blocks can land over budget even though no new output arrived.
+    screen::trim_scrollback_blocks(active, viewport);
+    screen::trim_scrollback_blocks(
+        stash,
+        &Viewport {
+            rows: new_stash_rows,
+            cols,
+            top: 0,
+        },
+    );
+}
+
+pub(crate) fn set_default_status_display(
+    active: &mut Screen,
+    stash: &mut Screen,
+    viewport: &mut Viewport,
+    palette: &ColorPalette,
+    default_status_display: &mut StatusDisplayKind,
+    status_display: StatusDisplayKind,
+    metadata: Option<&mut TerminalMetadata>,
+) {
+    *default_status_display = status_display;
+    let total_rows = screen::total_rows(active, viewport);
+    let cols = viewport.cols;
+    let (active_metadata, stash_metadata) = if active.is_alternate {
+        (None, metadata)
+    } else {
+        (metadata, None)
+    };
+    viewport.rows = apply_status_display_mode(
+        active,
+        total_rows,
+        cols,
+        status_display,
+        palette,
+        active_metadata,
+    );
+    apply_status_display_mode(
+        stash,
+        total_rows,
+        cols,
+        status_display,
+        palette,
+        stash_metadata,
+    );
+}
+
+pub(crate) fn apply_status_display_mode(
+    screen: &mut Screen,
+    total_rows: u32,
+    cols: u32,
+    status_display: StatusDisplayKind,
+    palette: &ColorPalette,
+    metadata: Option<&mut TerminalMetadata>,
+) -> u32 {
+    let old_rows = total_rows.saturating_sub(screen::status_line_rows(screen));
+    let new_rows = screen::set_status_display(
+        screen,
+        total_rows,
+        cols,
+        status_display,
+        palette.status_line_fg(),
+        palette.status_line_bg(),
+    );
+    if new_rows != old_rows {
+        resize_screen(screen, cols, old_rows, cols, new_rows, metadata);
+    }
+    new_rows
+}
+
+pub(crate) fn resize_screen(
+    screen: &mut Screen,
+    old_cols: u32,
+    old_rows: u32,
+    new_cols: u32,
+    new_rows: u32,
+    metadata: Option<&mut TerminalMetadata>,
+) {
+    let popped_before = screen.grid.total_popped;
+    let scrolling = !screen::page_memory_active(screen);
+    let mut positions = Vec::new();
+    let tracked = if old_cols != new_cols && scrolling {
+        metadata
+            .as_deref()
+            .map(|meta| track_command_meta_positions(meta, &screen.grid, &mut positions))
+    } else {
+        None
+    };
+    if tracked.is_some() {
+        // The old span uses pre-reflow coordinates. Rebuild it after the
+        // metadata has been mapped to the new rows.
+        screen.grid.edits.command_cells = None;
+    }
+    let page_map = screen::resize_screen(
+        screen,
+        old_cols,
+        old_rows,
+        new_cols,
+        new_rows,
+        &mut positions,
+    );
+    if let Some(metadata) = metadata {
+        if let Some(tracked) = tracked {
+            restore_command_meta_positions(
+                metadata,
+                tracked,
+                &positions,
+                &screen.grid,
+                popped_before,
+            );
+            crate::prompt::refresh_command_cell_watch(screen, metadata);
+        } else if let Some(map) = page_map {
+            remap_page_metadata(screen, metadata, map);
+        } else if scrolling {
+            metadata
+                .command_metas
+                .retire_before(screen.grid.total_popped as u64);
+        }
+    }
+}
+
+pub(crate) fn resize_page_memory(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    lines_per_page: u32,
+    metadata: Option<&mut TerminalMetadata>,
+) {
+    let map = screen::resize_page_memory(screen, viewport, lines_per_page);
+    if let (Some(metadata), Some(map)) = (metadata, map) {
+        remap_page_metadata(screen, metadata, map);
+    }
+}
+
+fn remap_page_metadata(
+    screen: &mut Screen,
+    metadata: &mut TerminalMetadata,
+    map: screen::PageRowMap,
+) {
+    let popped = screen.grid.total_popped as u64;
+    let map_row = |absolute: u64| {
+        let Some(local) = absolute.checked_sub(popped) else {
+            return Some(absolute);
+        };
+        map.map(usize::try_from(local).ok()?)
+            .map(|row| popped + row as u64)
+    };
+    crate::prompt::remap_command_metadata(metadata, map_row);
+    match &mut metadata.right_prompt {
+        RightPrompt::None => {}
+        RightPrompt::Drawing { row, .. } | RightPrompt::Drawn { row, .. } => {
+            if let Some(mapped) = map_row(*row) {
+                *row = mapped;
+            } else {
+                metadata.right_prompt = RightPrompt::None;
+            }
+        }
+    }
+    crate::prompt::refresh_command_cell_watch(screen, metadata);
 }

@@ -1,54 +1,59 @@
 //! Text-selection model for mouse-driven copy.
 //!
-//! Selections use absolute grid rows or rendered document rows. Rendered
-//! document rows also address completed command blocks.
+//! Selection endpoints use document row IDs, including completed command
+//! blocks.
 
-mod active;
 mod captured;
 mod coords;
+mod document;
 mod endpoints;
 mod model;
-mod rendered;
 pub mod search;
 mod text;
 mod word;
 
-pub use active::extend_selection;
-pub use active::extend_selection_from_start;
-pub use active::is_absolute_cell_selected;
-pub use active::is_cell_selected;
-pub use active::start_selection;
 pub use captured::CapturedRow;
 pub use captured::CapturedSelection;
 pub(crate) use coords::absolute_row_to_local;
-pub use coords::active_screen_row_at_viewport_row;
+#[cfg(test)]
+pub(crate) use coords::active_screen_row_at_viewport_row;
 pub(crate) use coords::active_viewport;
-pub use coords::rendered_screen_row_at_viewport_row;
+#[cfg(test)]
+use coords::rendered_screen_row_at_viewport_row;
+pub use document::extend_document_selection;
+pub use document::extend_rendered_selection;
+#[cfg(test)]
+pub(crate) use document::extend_selection;
+#[cfg(test)]
+pub(crate) use document::extend_selection_from_start;
+#[cfg(test)]
+pub(crate) use document::is_cell_selected;
+pub use document::is_rendered_cell_selected;
+pub use document::rendered_document_row_at_viewport_row;
+pub(crate) use document::rendered_row_ref;
+pub(crate) use document::rendered_selection_point;
+pub use document::start_document_selection;
+pub use document::start_rendered_selection;
+#[cfg(test)]
+pub(crate) use document::start_selection;
 pub use model::Selection;
 pub use model::SelectionMode;
 pub use model::SelectionPoint;
-pub use rendered::extend_document_selection;
-pub use rendered::extend_rendered_selection;
-pub use rendered::is_rendered_cell_selected;
-pub use rendered::rendered_document_row_at_viewport_row;
-pub(crate) use rendered::rendered_selection_point;
-pub use rendered::start_document_selection;
-pub use rendered::start_rendered_selection;
 pub use search::close_search;
-pub(crate) use search::is_absolute_cell_active_match;
-pub(crate) use search::is_absolute_cell_match;
-pub use search::is_cell_active_match;
-pub use search::is_cell_match;
+#[cfg(test)]
+pub(crate) use search::is_cell_active_match;
+#[cfg(test)]
+pub(crate) use search::is_cell_match;
+pub(crate) use search::is_document_cell_active_match;
+pub(crate) use search::is_document_cell_match;
 pub use search::open_search;
 pub use search::search_active;
 pub use search::search_state;
-pub use search::search_step_next;
-pub use search::search_step_prev;
-pub(crate) use text::append_selected_row;
+#[cfg(test)]
+pub(crate) use text::ROWS_COMPARED;
+pub(crate) use text::SelectionTextBaseline;
 pub use text::copy_selection;
 pub use text::selection_text;
-pub use word::expand_to_line;
-pub use word::expand_to_word;
 
 #[cfg(test)]
 mod integration_tests {
@@ -99,32 +104,29 @@ mod integration_tests {
         assert_eq!(term.cell_char(0, 4), 'X');
         let screen = &term.inner.active;
         let first = SelectionPoint { row: 0, col: 0 };
-        for rendered in [false, true] {
-            for (mode, head, expected) in [
-                (SelectionMode::Line, first, "ABCD"),
-                (
-                    SelectionMode::Exact,
-                    SelectionPoint { row: 0, col: 4 },
-                    "ABCD",
-                ),
-                (
-                    SelectionMode::Char,
-                    SelectionPoint { row: 1, col: 0 },
-                    "ABCD\nE",
-                ),
-            ] {
-                let selection = Selection {
-                    anchor: first,
-                    head,
-                    mode,
-                    rendered,
-                    origin: first,
-                };
-                assert_eq!(
-                    selection_text(Some(&selection), screen).as_deref(),
-                    Some(expected)
-                );
-            }
+        for (mode, head, expected) in [
+            (SelectionMode::Line, first, "ABCD"),
+            (
+                SelectionMode::Exact,
+                SelectionPoint { row: 0, col: 4 },
+                "ABCD",
+            ),
+            (
+                SelectionMode::Char,
+                SelectionPoint { row: 1, col: 0 },
+                "ABCD\nE",
+            ),
+        ] {
+            let selection = Selection {
+                anchor: first,
+                head,
+                mode,
+                origin: first,
+            };
+            assert_eq!(
+                selection_text(Some(&selection), screen).as_deref(),
+                Some(expected)
+            );
         }
     }
 
@@ -141,7 +143,6 @@ mod integration_tests {
             anchor,
             head: SelectionPoint { row: 2, col: 0 },
             mode: SelectionMode::Char,
-            rendered: false,
             origin: anchor,
         };
         assert_eq!(
@@ -163,7 +164,6 @@ mod integration_tests {
                 anchor,
                 head: SelectionPoint { row: 1, col: 2 },
                 mode: SelectionMode::Char,
-                rendered: false,
                 origin: anchor,
             };
             assert_eq!(
@@ -332,7 +332,6 @@ mod integration_tests {
                 col: end_col,
             },
             mode: SelectionMode::Char,
-            rendered: false,
             origin: anchor,
         }));
         term.copy_selection(ClipboardKind::Clipboard);
@@ -399,30 +398,15 @@ mod integration_tests {
         write_row(&mut term, 0, "hello");
 
         assert_eq!(
-            rendered_screen_row_at_viewport_row(
-                &term.inner.active,
-                &term.inner.viewport,
-                term.inner.active.is_alternate,
-                0,
-            ),
+            rendered_screen_row_at_viewport_row(&term.inner.active, &term.inner.viewport, 0,),
             None
         );
         assert_eq!(
-            rendered_screen_row_at_viewport_row(
-                &term.inner.active,
-                &term.inner.viewport,
-                term.inner.active.is_alternate,
-                2,
-            ),
+            rendered_screen_row_at_viewport_row(&term.inner.active, &term.inner.viewport, 2,),
             Some(0)
         );
-        let row = active_screen_row_at_viewport_row(
-            &term.inner.active,
-            &term.inner.viewport,
-            term.inner.active.is_alternate,
-            2,
-        )
-        .unwrap();
+        let row =
+            active_screen_row_at_viewport_row(&term.inner.active, &term.inner.viewport, 2).unwrap();
         assert_eq!(row, 0);
         term.inner.selection = start_selection(
             &term.inner.active,
@@ -452,30 +436,15 @@ mod integration_tests {
         term.process(b"\x1b]133;A\x07new");
 
         assert_eq!(
-            rendered_screen_row_at_viewport_row(
-                &term.inner.active,
-                &term.inner.viewport,
-                term.inner.active.is_alternate,
-                1,
-            ),
+            rendered_screen_row_at_viewport_row(&term.inner.active, &term.inner.viewport, 1,),
             Some(0)
         );
         assert_eq!(
-            active_screen_row_at_viewport_row(
-                &term.inner.active,
-                &term.inner.viewport,
-                term.inner.active.is_alternate,
-                1,
-            ),
+            active_screen_row_at_viewport_row(&term.inner.active, &term.inner.viewport, 1,),
             None
         );
         assert_eq!(
-            active_screen_row_at_viewport_row(
-                &term.inner.active,
-                &term.inner.viewport,
-                term.inner.active.is_alternate,
-                3,
-            ),
+            active_screen_row_at_viewport_row(&term.inner.active, &term.inner.viewport, 3,),
             Some(0)
         );
     }
@@ -488,12 +457,7 @@ mod integration_tests {
         term.process(b"\x1b]133;A\x07three");
 
         assert_eq!(
-            active_screen_row_at_viewport_row(
-                &term.inner.active,
-                &term.inner.viewport,
-                term.inner.active.is_alternate,
-                4,
-            ),
+            active_screen_row_at_viewport_row(&term.inner.active, &term.inner.viewport, 4,),
             Some(0)
         );
     }
@@ -515,7 +479,7 @@ mod integration_tests {
             let viewport = &term.viewport;
             for (viewport_row, expected) in expected.into_iter().enumerate() {
                 let selection =
-                    active_screen_row_at_viewport_row(screen, viewport, false, viewport_row as u32)
+                    active_screen_row_at_viewport_row(screen, viewport, viewport_row as u32)
                         .and_then(|row| {
                             start_selection(screen, viewport, 0, row, SelectionMode::Line)
                         });
@@ -538,7 +502,6 @@ mod integration_tests {
         term.inner.selection = start_rendered_selection(
             &term.inner.active,
             &term.inner.viewport,
-            term.inner.active.is_alternate,
             0,
             0,
             SelectionMode::Char,
@@ -547,7 +510,6 @@ mod integration_tests {
             &term.inner.selection.unwrap(),
             &term.inner.active,
             &term.inner.viewport,
-            term.inner.active.is_alternate,
             2,
             2,
         );
@@ -586,7 +548,6 @@ mod integration_tests {
         term.inner.selection = start_rendered_selection(
             &term.inner.active,
             &term.inner.viewport,
-            term.inner.active.is_alternate,
             0,
             3,
             SelectionMode::Char,
@@ -595,7 +556,6 @@ mod integration_tests {
             &term.inner.selection.unwrap(),
             &term.inner.active,
             &term.inner.viewport,
-            term.inner.active.is_alternate,
             2,
             5,
         );
@@ -618,7 +578,6 @@ mod integration_tests {
         term.inner.selection = start_rendered_selection(
             &term.inner.active,
             &term.inner.viewport,
-            term.inner.active.is_alternate,
             0,
             0,
             SelectionMode::Char,
@@ -627,18 +586,10 @@ mod integration_tests {
             &term.inner.selection.unwrap(),
             &term.inner.active,
             &term.inner.viewport,
-            term.inner.active.is_alternate,
             3,
             1,
         );
 
-        assert_eq!(
-            term.inner
-                .selection
-                .as_ref()
-                .map(|selection| selection.rendered),
-            Some(false)
-        );
         assert_eq!(
             selection_text(term.inner.selection.as_ref(), &term.inner.active).as_deref(),
             Some("alpha\nbeta")
@@ -654,20 +605,13 @@ mod integration_tests {
         let selection = start_rendered_selection(
             &term.inner.active,
             &term.inner.viewport,
-            false,
             0,
             23,
             SelectionMode::Char,
         )
         .unwrap();
-        let selection = extend_rendered_selection(
-            &selection,
-            &term.inner.active,
-            &term.inner.viewport,
-            false,
-            1,
-            23,
-        );
+        let selection =
+            extend_rendered_selection(&selection, &term.inner.active, &term.inner.viewport, 1, 23);
         term.set_selection(selection);
         assert_eq!(
             selection_text(term.inner.selection.as_ref(), &term.inner.active).as_deref(),
@@ -698,7 +642,6 @@ mod integration_tests {
         term.inner.selection = start_rendered_selection(
             &term.inner.active,
             &term.inner.viewport,
-            term.inner.active.is_alternate,
             0,
             bottom_row,
             SelectionMode::Char,
@@ -707,7 +650,6 @@ mod integration_tests {
             &term.inner.selection.unwrap(),
             &term.inner.active,
             &term.inner.viewport,
-            term.inner.active.is_alternate,
             3,
             bottom_row,
         );
@@ -951,7 +893,7 @@ mod integration_tests {
         write_row(&mut term, 0, "abc foo def");
         term.open_search();
         term.update_search(SearchAction::Append("foo"));
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         term.update_search(SearchAction::Close);
         let selection = term.inner.selection.as_ref();
         for col in 0..11 {
@@ -983,7 +925,7 @@ mod integration_tests {
         assert!(term.has_selection());
         term.open_search();
         term.update_search(SearchAction::Append("nonexistent"));
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         term.update_search(SearchAction::Close);
         assert!(is_cell_selected(
             term.selection.as_ref(),

@@ -22,16 +22,16 @@ pub(crate) fn drain_host_reports(
     let reply_start = effects.host_bytes.len();
     effects
         .host_bytes
-        .append(&mut terminal.pending_host_replies);
+        .append(&mut terminal.host_reports.pending_host_replies);
     effects
         .host_bytes
-        .append(&mut terminal.pending_resize_report);
+        .append(&mut terminal.host_reports.pending_resize_report);
     effects
         .host_bytes
-        .append(&mut terminal.pending_color_scheme_reports);
+        .append(&mut terminal.host_reports.pending_color_scheme_reports);
     effects
         .host_bytes
-        .append(&mut terminal.pending_visibility_reports);
+        .append(&mut terminal.host_reports.pending_visibility_reports);
     terminal
         .pending_clipboard_read
         .defer_host_replies(effects, reply_start);
@@ -78,7 +78,7 @@ impl Terminal {
             return false;
         }
         write_visibility_report(
-            &mut self.pending_visibility_reports,
+            &mut self.host_reports.pending_visibility_reports,
             self.modes.c1_mode,
             hidden,
         );
@@ -324,16 +324,46 @@ pub struct TerminalProcessor {
     repeat: Option<(bool, u16)>,
 }
 
-pub(crate) struct BatchBudget<'a> {
+pub(crate) struct BatchBudget {
     pub deadline: Instant,
-    pub now: &'a dyn Fn() -> Instant,
     pub remaining_repeats: u16,
     pub pace_scroll: bool,
+    #[cfg(test)]
+    checks_before_deadline: std::cell::Cell<Option<usize>>,
 }
 
-impl BatchBudget<'_> {
+impl BatchBudget {
+    #[cfg(any(test, feature = "native-session"))]
+    pub(crate) fn new(
+        deadline: Instant,
+        remaining_repeats: u16,
+        pace_scroll: bool,
+    ) -> Self {
+        Self {
+            deadline,
+            remaining_repeats,
+            pace_scroll,
+            #[cfg(test)]
+            checks_before_deadline: Default::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_after_checks(
+        &self,
+        count: usize,
+    ) {
+        self.checks_before_deadline.set(Some(count));
+    }
+
     fn deadline_reached(&self) -> bool {
-        (self.now)() >= self.deadline
+        #[cfg(test)]
+        if let Some(remaining) = self.checks_before_deadline.get() {
+            self.checks_before_deadline
+                .set(Some(remaining.saturating_sub(1)));
+            return remaining == 0;
+        }
+        Instant::now() >= self.deadline
     }
 
     pub(crate) fn exhausted(&self) -> bool {
@@ -412,7 +442,7 @@ fn apply_paced_print(
     access: &mut TerminalAccess<'_, '_>,
     mut action: vtepp::Action<'_>,
     effects: &mut TerminalEffects,
-    budget: &BatchBudget<'_>,
+    budget: &BatchBudget,
     scroll_before: u64,
 ) -> usize {
     use vtepp::Action;
@@ -605,7 +635,7 @@ impl TerminalProcessor {
         &mut self,
         access: TerminalAccess<'_, '_>,
         data: &[u8],
-        budget: Option<&mut BatchBudget<'_>>,
+        budget: Option<&mut BatchBudget>,
     ) -> (usize, TerminalEffects) {
         let mut effects = TerminalEffects::default();
         let consumed = self.process_into(access, data, budget, &mut effects);
@@ -616,7 +646,7 @@ impl TerminalProcessor {
         &mut self,
         mut access: TerminalAccess<'_, '_>,
         data: &[u8],
-        mut budget: Option<&mut BatchBudget<'_>>,
+        mut budget: Option<&mut BatchBudget>,
         effects: &mut TerminalEffects,
     ) -> usize {
         let standalone = matches!(access, TerminalAccess::Exclusive(_));
@@ -700,7 +730,7 @@ impl TerminalProcessor {
     fn run_repeat_slice(
         &mut self,
         terminal: &mut Terminal,
-        budget: Option<&mut BatchBudget<'_>>,
+        budget: Option<&mut BatchBudget>,
         effects: &mut TerminalEffects,
         pace_scroll: bool,
     ) {
@@ -831,7 +861,7 @@ fn parse_frame_slice(
     frame: &mut ParserFrame,
     access: &mut TerminalAccess<'_, '_>,
     slice: &[u8],
-    budget: Option<&BatchBudget<'_>>,
+    budget: Option<&BatchBudget>,
     effects: &mut TerminalEffects,
     baseline: BatchBaseline,
 ) -> SliceOutcome {
@@ -908,13 +938,12 @@ fn parse_frame_slice(
                     &action,
                     Action::CsiDispatch { .. } | Action::EscDispatch { .. }
                 );
-                if matches!(action, Action::CancelOsc) {
-                    crate::osc::cancel(
-                        access.terminal(),
-                        parser.discarded_osc_command(),
-                        parser.discarded_osc_prefix(),
-                        parser.osc_interrupted(),
-                    );
+                if let Action::CancelOsc {
+                    prefix,
+                    interrupted,
+                } = action
+                {
+                    crate::osc::cancel(access.terminal(), &prefix, interrupted);
                 } else if baseline.pace_scroll
                     && matches!(action, Action::PrintAscii(_) | Action::PrintText(_))
                     && access.terminal().smooth_scroll_pacing()
@@ -926,9 +955,7 @@ fn parse_frame_slice(
                         yielded = true;
                         break;
                     }
-                } else if !matches!(action, Action::CancelApc)
-                    || parser.discarded_apc_identifier() == Some(b'G')
-                {
+                } else {
                     pending = apply::apply(access, action, effects);
                 }
                 if can_resize && !effects.text_area_changed {
@@ -1001,7 +1028,7 @@ fn finalize_batch(
 ) {
     terminal.settle_scrollback();
     if baseline.standalone {
-        crate::screen::palette_sync::flush_palette_rows(terminal);
+        terminal.flush_palette_rows();
     }
     let resized = baseline.viewport != (terminal.viewport.cols, terminal.viewport.rows);
     crate::osc::pointer::select(&mut terminal.modes, terminal.active.is_alternate);
@@ -1423,21 +1450,8 @@ mod tests {
             let terminal = Mutex::new(TestTerm::new_80x24().inner);
             let mut terminal = terminal.lock();
             let mut processor = TerminalProcessor::new();
-            let start = Instant::now();
-            let deadline = start + Duration::from_millis(4);
-            let first = std::cell::Cell::new(true);
-            let mut budget = BatchBudget {
-                deadline,
-                now: &|| {
-                    if first.replace(false) {
-                        start
-                    } else {
-                        deadline
-                    }
-                },
-                remaining_repeats: 1024,
-                pace_scroll: false,
-            };
+            let mut budget = BatchBudget::new(Instant::now(), 1024, false);
+            budget.expire_after_checks(1);
             let input = [prefix, b"X"].concat();
             let (consumed, _) = processor.process(
                 TerminalAccess::Shared(&mut terminal),
@@ -1456,7 +1470,7 @@ mod tests {
         let shared = Mutex::new(term.inner);
         let mut terminal = shared.lock();
         let mut processor = TerminalProcessor::new();
-        let original = terminal.active.grid.rows[0].fg[0];
+        let original = terminal.active.grid.rows[0].meta[0].fg;
         let live_top = terminal.active.grid.rows.len() - 2;
         assert_eq!(live_top, 1024);
         for input in [
@@ -1464,15 +1478,15 @@ mod tests {
             b"\x1b]4;196;#abcdef\x07\x1bPq\x1b\\",
         ] {
             processor.process(TerminalAccess::Shared(&mut terminal), input, None);
-            assert_eq!(terminal.active.grid.rows[live_top].fg[0], original);
-            let current = terminal.palette.indexed_color(196);
+            assert_eq!(terminal.active.grid.rows[live_top].meta[0].fg, original);
+            let current = terminal.colors.palette.indexed_color(196);
             let row = crate::view::visible_row(&terminal.active, &terminal.viewport, 0).unwrap();
-            assert_eq!(row.foregrounds()[0], current);
+            assert_eq!(row.meta[0].fg, current);
             assert_eq!(snapshot_terminal(&mut terminal).rows[0].fg[0], current);
         }
-        crate::screen::palette_sync::flush_palette_rows(&mut terminal);
+        terminal.flush_palette_rows();
         assert_eq!(
-            terminal.active.grid.rows[live_top].fg[0],
+            terminal.active.grid.rows[live_top].meta[0].fg,
             palette::Srgb::new(0xab, 0xcd, 0xef)
         );
         assert!(
@@ -1481,7 +1495,7 @@ mod tests {
                 .grid
                 .rows
                 .range(..live_top)
-                .all(|row| row.fg[0] == original)
+                .all(|row| row.meta[0].fg == original)
         );
     }
 
@@ -1495,7 +1509,7 @@ mod tests {
         let after = snapshot_terminal(&mut term.inner);
         assert!(std::sync::Arc::ptr_eq(&before.rows[0], &after.rows[0]));
         term.process(b"\x1b[1;2;0,|");
-        assert_eq!(term.dec_color.text.fg, 2);
+        assert_eq!(term.colors.dec_color.text.fg, 2);
         assert_eq!(term.active.palette_generation, generation);
         term.process(b"\x1bP2$p1;2;30;20;10\x1b\\");
         assert_ne!(term.active.palette_generation, generation);
@@ -1507,7 +1521,7 @@ mod tests {
         term.process(b"needle");
         term.update_search(crate::view::SearchAction::Open);
         term.update_search(crate::view::SearchAction::Append("needle"));
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         assert!(!term.search.scan_pending());
         let before = snapshot_terminal(&mut term.inner);
 
@@ -1740,21 +1754,8 @@ mod tests {
         let terminal = Mutex::new(term.inner);
         let mut terminal = terminal.lock();
         let mut processor = TerminalProcessor::new();
-        let start = Instant::now();
-        let deadline = start + std::time::Duration::from_millis(4);
-        let first = std::cell::Cell::new(true);
-        let mut budget = BatchBudget {
-            deadline,
-            now: &|| {
-                if first.replace(false) {
-                    start
-                } else {
-                    deadline
-                }
-            },
-            remaining_repeats: 1024,
-            pace_scroll: false,
-        };
+        let mut budget = BatchBudget::new(Instant::now(), 1024, false);
+        budget.expire_after_checks(1);
         let data = [prefix, suffix].concat();
         let (consumed, effects) = processor.process(
             TerminalAccess::Shared(&mut terminal),
@@ -1774,12 +1775,7 @@ mod tests {
         let mut processor = TerminalProcessor::new();
         let bytes = b"M\x1b[2$~\x1b[1$}S\x1b[6b";
         let now = Instant::now();
-        let mut budget = BatchBudget {
-            deadline: now + std::time::Duration::from_secs(1),
-            now: &|| now,
-            remaining_repeats: 2,
-            pace_scroll: false,
-        };
+        let mut budget = BatchBudget::new(now + std::time::Duration::from_secs(1), 2, false);
         let (consumed, _) = processor.process(
             TerminalAccess::Exclusive(&mut term.inner),
             bytes,
@@ -1790,11 +1786,11 @@ mod tests {
         assert_eq!(term.active.status_line.as_ref().unwrap().cursor.col, 3);
 
         let terminal = &mut term.inner;
-        crate::screen::set_default_status_display(
+        crate::metadata::set_default_status_display(
             &mut terminal.active,
             &mut terminal.stash,
             &mut terminal.viewport,
-            &terminal.palette,
+            &terminal.colors.palette,
             &mut terminal.default_status_display,
             crate::StatusDisplayKind::Indicator,
             None,
@@ -1809,21 +1805,8 @@ mod tests {
         let terminal = Mutex::new(TestTerm::new_80x24().inner);
         let mut terminal = terminal.lock();
         let mut processor = TerminalProcessor::new();
-        let start = Instant::now();
-        let deadline = start + std::time::Duration::from_millis(4);
-        let first = std::cell::Cell::new(true);
-        let mut budget = BatchBudget {
-            deadline,
-            now: &|| {
-                if first.replace(false) {
-                    start
-                } else {
-                    deadline
-                }
-            },
-            remaining_repeats: 1024,
-            pace_scroll: false,
-        };
+        let mut budget = BatchBudget::new(Instant::now(), 1024, false);
+        budget.expire_after_checks(1);
 
         let right = b"\x1b[C";
         let data = right.repeat(9);
@@ -1835,7 +1818,7 @@ mod tests {
         assert_eq!(consumed, 8 * right.len());
         assert_eq!(terminal.active.cursor.col, 8);
 
-        first.set(true);
+        budget.expire_after_checks(1);
         let (resumed, _) = processor.process(
             TerminalAccess::Shared(&mut terminal),
             &data[consumed..],
@@ -1851,12 +1834,7 @@ mod tests {
         let mut terminal = terminal.lock();
         let mut processor = TerminalProcessor::new();
         let start = Instant::now();
-        let mut budget = BatchBudget {
-            deadline: start + std::time::Duration::from_secs(1),
-            now: &|| start,
-            remaining_repeats: 1024,
-            pace_scroll: false,
-        };
+        let mut budget = BatchBudget::new(start + std::time::Duration::from_secs(1), 1024, false);
 
         let data = b"\x1b[1$~\x1b[?2048h\x1b[0$~";
         let (consumed, effects) = processor.process(
@@ -1970,12 +1948,7 @@ mod tests {
         let mut processor = TerminalProcessor::new();
         let input = b"\x1b[1*zZ";
         let start = Instant::now();
-        let mut budget = BatchBudget {
-            deadline: start + Duration::from_secs(1),
-            now: &|| start,
-            remaining_repeats: 4096,
-            pace_scroll: false,
-        };
+        let mut budget = BatchBudget::new(start + Duration::from_secs(1), 4096, false);
         let (offset, _) = processor.process(
             TerminalAccess::Exclusive(&mut replay.inner),
             input,
@@ -2019,15 +1992,8 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         let malformed = b"\x1b]66;s=0;ignored\x07";
         let input = [malformed.as_slice(), b"\x1b]2;resumed\x07"].concat();
-        let start = utils41::Instant::now();
-        let deadline = start + std::time::Duration::from_millis(4);
-        let clock = std::cell::Cell::new(start);
-        let mut budget = super::BatchBudget {
-            deadline,
-            now: &|| clock.replace(deadline),
-            remaining_repeats: 1024,
-            pace_scroll: false,
-        };
+        let mut budget = BatchBudget::new(Instant::now(), 1024, false);
+        budget.expire_after_checks(1);
         let (consumed, _) = processor.process(
             TerminalAccess::Exclusive(&mut term.inner),
             &input,
@@ -2063,5 +2029,22 @@ mod tests {
         // batch.
         processor.process_bytes(&mut term.inner, b"\xe1");
         assert!(!processor.has_pending_work());
+    }
+
+    #[test]
+    fn canceled_non_kitty_apc_preserves_a_combining_accent() {
+        let mut term = TestTerm::new_80x24();
+        term.process("\x1b[?2027he\x1b_X\x1b[31m\u{0301}z".as_bytes());
+        assert_eq!(term.visible_row(0).cells()[..2], ["e\u{0301}", "z"]);
+    }
+
+    #[test]
+    fn canceled_non_kitty_apc_preserves_a_regional_indicator_pair() {
+        let mut term = TestTerm::new_80x24();
+        term.process("\x1b[?2027h\u{1F1FA}\x1b_X\x1b[31m\u{1F1F8}z".as_bytes());
+        assert_eq!(
+            term.visible_row(0).cells()[..3],
+            ["\u{1F1FA}\u{1F1F8}", "", "z"]
+        );
     }
 }

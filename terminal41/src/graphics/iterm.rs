@@ -72,8 +72,8 @@ pub(crate) fn handle_iterm_graphics(
             &mut terminal.active,
             &terminal.viewport,
             &mut terminal.images.next_image_id,
-            terminal.cell_height,
-            terminal.cell_width,
+            terminal.metrics.cell_height,
+            terminal.metrics.cell_width,
             terminal.protocol.limits.inline_graphics_decoded_bytes,
         );
         screen::restore_reading_position(
@@ -127,8 +127,8 @@ fn place_iterm_image(
     inline_limit: usize,
 ) {
     let row = screen::active_row_index(screen, viewport);
-    let col = crate::parser::visible_cursor_column(screen, viewport);
-    let columns = crate::parser::current_row_display_cols(screen, viewport);
+    let col = crate::screen::visible_cursor_column(screen, viewport);
+    let columns = crate::screen::current_row_display_cols(screen, viewport);
     let remaining = columns.saturating_sub(col);
     use image41::iterm::Dimension;
     let available_width = if matches!(cmd.width, Dimension::Pixels(_)) {
@@ -195,7 +195,7 @@ fn place_iterm_image(
         crate::image::advance_cursor_after_inline_image(screen, viewport, layout.rows - 1);
         screen.last_char = None;
         screen.cursor.col =
-            (col + layout.cols).min(crate::parser::current_row_display_cols(screen, viewport));
+            (col + layout.cols).min(crate::screen::current_row_display_cols(screen, viewport));
     }
 }
 
@@ -354,8 +354,8 @@ mod tests {
             &mut terminal.active,
             &terminal.viewport,
             &mut terminal.images.next_image_id,
-            terminal.cell_height,
-            terminal.cell_width,
+            terminal.metrics.cell_height,
+            terminal.metrics.cell_width,
             terminal.protocol.limits.inline_graphics_decoded_bytes,
         );
         assert!(visible_images(&term).is_empty());

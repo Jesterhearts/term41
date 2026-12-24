@@ -3,14 +3,15 @@ use std::sync::Arc;
 use super::Selection;
 use super::SelectionMode;
 use super::SelectionPoint;
+use super::document::rendered_row_ref;
 use super::endpoints::extend_to_hit;
 use super::endpoints::start_at_hit;
-use super::rendered::rendered_row_ref;
 use super::text::append_selected_text;
 use crate::Row;
 use crate::RowSnapshot;
 use crate::TermSnapshot;
 use crate::screen::row::CellSpace;
+use crate::screen::row::RowSpaces;
 use crate::screen::row::RowText;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +29,7 @@ impl CapturedRow {
     ) -> Self {
         Self {
             row: index,
-            spaces: row.spaces.clone(),
+            spaces: row.meta.iter().map(|cell| cell.space()).collect(),
             wrapped: row.wrapped,
             wrap_end: row.wrap_end,
         }
@@ -41,7 +42,7 @@ impl CapturedRow {
         let width = self.spaces.len().min(snapshot.cells.len());
         RowText {
             cells: &snapshot.cells[..width],
-            spaces: &self.spaces[..width],
+            spaces: RowSpaces::Captured(&self.spaces[..width]),
             line_attr: snapshot.line_attr,
             sized_text: &snapshot.sized_text,
             wrapped: self.wrapped,
@@ -54,7 +55,10 @@ impl CapturedRow {
         snapshot: &RowSnapshot,
         live: &Row,
     ) -> bool {
-        self.spaces == live.spaces
+        self.spaces
+            .iter()
+            .copied()
+            .eq(live.meta.iter().map(|cell| cell.space()))
             && self.wrapped == live.wrapped
             && self.wrap_end == live.wrap_end
             && snapshot.cells.get(..live.cells.len()) == Some(live.cells.as_slice())
@@ -104,7 +108,7 @@ impl CapturedSelection {
         mode: SelectionMode,
     ) -> Option<Self> {
         let hit = hit(&snapshot, row, col)?;
-        let selection = start_at_hit(hit, mode, !snapshot.on_alt_screen);
+        let selection = start_at_hit(hit, mode);
         let document_rows = Arc::new(DocumentRows::new(&snapshot));
         Self::new(snapshot, document_rows, selection)
     }
@@ -119,7 +123,7 @@ impl CapturedSelection {
             return None;
         }
         let selection = terminal.selection()?.clone();
-        if selection.rendered == snapshot.on_alt_screen || selection.is_empty() {
+        if selection.is_empty() {
             return None;
         }
         let document_rows = Arc::new(DocumentRows::new(&snapshot));
@@ -178,8 +182,7 @@ impl CapturedSelection {
         col: u32,
     ) -> Option<Selection> {
         let selection = terminal.selection()?;
-        if !selection.rendered
-            || selection.is_empty()
+        if selection.is_empty()
             || snapshot.on_alt_screen
             || terminal.on_alt_screen()
             || snapshot.viewport_cols != terminal.viewport().cols
@@ -340,21 +343,26 @@ impl CapturedSelection {
     ) -> Option<Vec<bool>> {
         let metadata = row.selection_row.as_ref()?;
         if self.text.is_none() || row.block_separator {
-            return Some(vec![false; row.selected.len()]);
+            return Some(Vec::new());
         }
         let text_row = metadata.text_row(row);
         let columns_per_cell = u32::from(row.line_attr.text_layout().0.columns_per_cell());
-        Some(
-            (0..row.selected.len())
-                .map(|col| {
-                    let (offset, col) = text_row.text_hit(col as u32 * columns_per_cell);
-                    metadata
-                        .row
-                        .checked_sub(u64::from(offset))
-                        .is_some_and(|row| self.selection.contains(SelectionPoint { row, col }))
-                })
-                .collect(),
-        )
+        let cols = row.line_attr.display_cols(row.cells.len() as u32);
+        let mut flags = (0..cols).map(|col| {
+            let (offset, col) = text_row.text_hit(col * columns_per_cell);
+            metadata
+                .row
+                .checked_sub(u64::from(offset))
+                .is_some_and(|row| self.selection.contains(SelectionPoint { row, col }))
+        });
+        let Some(first) = flags.position(|selected| selected) else {
+            return Some(Vec::new());
+        };
+        let mut mask = Vec::with_capacity(cols as usize);
+        mask.resize(first, false);
+        mask.push(true);
+        mask.extend(flags);
+        Some(mask)
     }
 }
 
@@ -408,7 +416,7 @@ mod tests {
         let snapshot = Arc::new(snapshot_terminal(&mut term.inner));
         let drag = CapturedSelection::start(snapshot.clone(), 0, 0, SelectionMode::Char).unwrap();
         let mut scene = (*snapshot).clone();
-        Arc::make_mut(&mut scene.rows[0]).selected[0] = true;
+        Arc::make_mut(&mut scene.rows[0]).selected = vec![true];
         let extended = drag.extend(Arc::new(scene.clone()), 0, 1, false).unwrap();
         assert_eq!(extended.text(), Some("on"));
         assert!(Arc::ptr_eq(&drag.document_rows, &extended.document_rows));
@@ -437,7 +445,6 @@ mod tests {
                 .unwrap();
 
             let live = drag.as_live_selection(&snapshot, &term.inner).unwrap();
-            assert_eq!(live.rendered, !alternate);
             assert_eq!(
                 selection_text(Some(live), term.active()).as_deref(),
                 Some("our")

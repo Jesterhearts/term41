@@ -1,4 +1,3 @@
-use font41::attrs::CellAttrs;
 use smol_str::SmolStr;
 use unicode_width::UnicodeWidthStr;
 
@@ -7,11 +6,10 @@ use crate::Screen;
 use crate::Viewport;
 use crate::apply::EmojiPolicy;
 use crate::charset;
-use crate::color::ColorSource;
 use crate::parser::ascii_cell;
-use crate::parser::current_row_display_cols;
 use crate::screen;
 use crate::screen::StatusLine;
+use crate::screen::current_row_display_cols;
 use crate::screen::grid;
 use crate::screen::row::CellSpace;
 use crate::screen::row::blank_cell;
@@ -48,9 +46,7 @@ use target::WriteTarget;
 use target::advance_target_cursor;
 use target::fit_char_to_target;
 use target::insert_end_col;
-pub(crate) use target::main_print_cols;
 use target::prepare_ascii_cursor;
-use target::print_cols_at;
 use target::set_target_last_char;
 use target::set_target_last_char_after_in_place_extension;
 use target::status_emoji_policy;
@@ -63,19 +59,11 @@ use target::target_row_mut;
 use target::target_shift_chars;
 use target::target_style;
 use target::track_target_cell_edit;
-use target::uses_right_print_margin;
 
-#[derive(Clone, Copy)]
-struct CellStyle {
-    fg: palette::Srgb<u8>,
-    fg_index: ColorSource,
-    bg: palette::Srgb<u8>,
-    bg_index: ColorSource,
-    attrs: CellAttrs,
-    underline_color: Option<palette::Srgb<u8>>,
-    underline_index: ColorSource,
-    link: Option<screen::hyperlink::HyperlinkId>,
-}
+use crate::screen::main_print_cols;
+use crate::screen::print_cols_at;
+use crate::screen::row::CellMeta as CellStyle;
+use crate::screen::uses_right_print_margin;
 
 pub(super) fn status_shift_chars(
     status: &mut StatusLine,
@@ -430,7 +418,7 @@ fn extend_grapheme(
     } else {
         match extension {
             GraphemeExtension::Unicode(widths) => {
-                grapheme_width(&combined, row.attrs[col], widths).max(old_width)
+                grapheme_width(&combined, row.meta[col].attrs, widths).max(old_width)
             }
             GraphemeExtension::Flag => 2,
             GraphemeExtension::EmojiPresentation | GraphemeExtension::EmojiModifier => {
@@ -907,7 +895,13 @@ fn clear_overlapping_cells(
     let last_end = last + cell_width_at(&row.cells, last);
     for range in [first..start, end..last_end] {
         if !range.is_empty() {
-            row.clear_expanded_range(range, style.fg, style.fg_index, style.bg, style.bg_index);
+            row.clear_expanded_range(
+                range,
+                style.fg,
+                style.fg_index(),
+                style.bg,
+                style.bg_index(),
+            );
         }
     }
 }
@@ -930,15 +924,16 @@ fn write_styled_glyph(
         clear_overlapping_cells(row, col, col + width, style);
     }
     row.cells[col] = s.clone();
-    row.spaces[col..col + width].fill(CellSpace::Ordinary);
-    row.spaces[col] = CellSpace::from_printed_space(s == " ");
-    row.may_have_kitty_placeholder |= s.starts_with(crate::image::KITTY_UNICODE_PLACEHOLDER);
+    if s.starts_with(crate::image::KITTY_UNICODE_PLACEHOLDER) {
+        row.note_kitty_placeholder();
+    }
     if width > 1 {
         row.cells[col + 1..col + width].fill(continuation_cell());
         row.has_wide_cells = true;
     }
 
     fill_row_style(row, col, width, style);
+    row.meta[col].set_space(CellSpace::from_printed_space(s == " "));
 }
 
 #[inline(always)]
@@ -949,44 +944,19 @@ fn fill_row_style(
     style: CellStyle,
 ) {
     row.invalidate_kitty_placeholders();
-    row.fg[col..col + width].fill(style.fg);
-    row.fg_index[col..col + width].fill(style.fg_index);
-    row.bg[col..col + width].fill(style.bg);
-    row.bg_index[col..col + width].fill(style.bg_index);
-    row.attrs[col..col + width].fill(style.attrs);
-    row.underline_color[col..col + width].fill(style.underline_color);
-    row.underline_index[col..col + width].fill(style.underline_index);
-    row.links[col..col + width].fill(style.link);
+    row.meta[col..col + width].fill(style.with_space(CellSpace::Ordinary));
 }
 
 fn cell_style(
     row: &Row,
     col: usize,
 ) -> CellStyle {
-    CellStyle {
-        fg: row.fg[col],
-        fg_index: row.fg_index[col],
-        bg: row.bg[col],
-        bg_index: row.bg_index[col],
-        attrs: row.attrs[col],
-        underline_color: row.underline_color[col],
-        underline_index: row.underline_index[col],
-        link: row.links[col],
-    }
+    row.meta[col]
 }
 
 #[inline(always)]
 fn screen_style(screen: &Screen) -> CellStyle {
-    CellStyle {
-        fg: screen.pen.fg,
-        fg_index: screen.pen.fg_index,
-        bg: screen.pen.bg,
-        bg_index: screen.pen.bg_index,
-        attrs: screen.pen.attrs,
-        underline_color: screen.pen.underline_color,
-        underline_index: screen.pen.underline_index,
-        link: screen.current_hyperlink,
-    }
+    CellStyle::from_pen(screen.pen, screen.current_hyperlink)
 }
 
 #[inline(always)]
@@ -1024,7 +994,9 @@ fn try_extend_prev_main_cell(
     prev.cells.get(tail)?;
     let prev_col = cell_anchor(&prev.cells, tail);
 
-    screen.grid.track_selection_row(prev_row);
+    screen
+        .grid
+        .track_cell_damage(prev_row, prev_col..prev_col + 1);
     let row = &mut screen.grid.rows[prev_row];
     if row.sized_text_at(prev_col).is_some() {
         return None;
@@ -1126,7 +1098,7 @@ fn soft_wrap(
     screen.cursor.col = col;
     if !matches!(region, ScrollRegion::Rectangle { .. }) {
         let r = screen::active_row_index(screen, viewport);
-        screen.grid.track_selection_row(r);
+        screen.grid.track_row_damage(r);
         let row = &mut screen.grid.rows[r];
         row.wrapped = true;
         row.wrap_end = wrap_end.or_else(|| {
@@ -1213,15 +1185,39 @@ mod tests {
         assert_eq!(row.line_attr, screen::row::LineAttr::Normal);
         assert!(!row.wrapped);
         assert!(!row.has_wide_cells);
-        assert_eq!(row.spaces[0], CellSpace::Printed);
-        assert_eq!(row.spaces[1], CellSpace::Ordinary);
+        assert_eq!(row.meta[0].space(), CellSpace::Printed);
+        assert_eq!(row.meta[1].space(), CellSpace::Ordinary);
         let style = screen_style(&term.active);
         assert!(style.link.is_some());
-        assert_eq!(row.links, [style.link; 6]);
-        assert_eq!(row.attrs, [style.attrs; 6]);
-        assert_eq!(row.fg_index, [style.fg_index; 6]);
-        assert_eq!(row.bg_index, [style.bg_index; 6]);
-        assert_eq!(row.underline_index, [style.underline_index; 6]);
+        assert_eq!(
+            row.meta.iter().map(|cell| cell.link).collect::<Vec<_>>(),
+            [style.link; 6]
+        );
+        assert_eq!(
+            row.meta.iter().map(|cell| cell.attrs).collect::<Vec<_>>(),
+            [style.attrs; 6]
+        );
+        assert_eq!(
+            row.meta
+                .iter()
+                .map(|cell| cell.fg_index())
+                .collect::<Vec<_>>(),
+            [style.fg_index(); 6]
+        );
+        assert_eq!(
+            row.meta
+                .iter()
+                .map(|cell| cell.bg_index())
+                .collect::<Vec<_>>(),
+            [style.bg_index(); 6]
+        );
+        assert_eq!(
+            row.meta
+                .iter()
+                .map(|cell| cell.underline_index())
+                .collect::<Vec<_>>(),
+            [style.underline_index(); 6]
+        );
 
         term.process(b"\x1b[b");
         assert_eq!(term.row_text(1), "Z     ");
@@ -1268,8 +1264,8 @@ mod tests {
 
         let r = screen.grid.active_row_index(&screen.cursor, &viewport);
         assert_eq!(screen.grid.rows[r].cells[0], "A");
-        assert_eq!(screen.grid.rows[r].fg[0], Srgb::new(1, 2, 3));
-        assert_eq!(screen.grid.rows[r].bg[0], Srgb::new(4, 5, 6));
+        assert_eq!(screen.grid.rows[r].meta[0].fg, Srgb::new(1, 2, 3));
+        assert_eq!(screen.grid.rows[r].meta[0].bg, Srgb::new(4, 5, 6));
         assert_eq!(screen.cursor.col, 1);
         assert_eq!(screen.cursor.row, 0);
     }

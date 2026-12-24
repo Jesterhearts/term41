@@ -20,7 +20,6 @@ fn expanded_columns(
 pub(super) fn start_at_hit(
     (origin, row): (SelectionPoint, RowText<'_>),
     mode: SelectionMode,
-    rendered: bool,
 ) -> Selection {
     let (start, end) = expanded_columns(mode, origin, row);
     Selection {
@@ -30,7 +29,6 @@ pub(super) fn start_at_hit(
         },
         head: SelectionPoint { col: end, ..origin },
         mode,
-        rendered,
         origin,
     }
 }
@@ -56,7 +54,6 @@ pub(super) fn extend_to_hit(
         },
         head: SelectionPoint { col: head, ..point },
         mode,
-        rendered: selection.rendered,
         origin,
     }
 }

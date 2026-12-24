@@ -15,14 +15,14 @@ use crate::parser::ParsedEscAction;
 use crate::parser::Vt52EscAction;
 use crate::parser::can_negotiate_c1;
 use crate::parser::clamp_cursor_to_row_width;
-use crate::parser::row_display_cols;
 use crate::parser::status::erase_status_line;
-use crate::parser::visible_cursor_column;
 use crate::screen;
 use crate::screen::grid;
 use crate::screen::palette_sync::sync_screen_erase_defaults;
+use crate::screen::row_display_cols;
 use crate::screen::scroll;
 use crate::screen::scroll::ScrollRegion;
+use crate::screen::visible_cursor_column;
 
 fn parse_vt52_esc(byte: u8) -> Option<ParsedEscAction> {
     let action = match byte {
@@ -232,7 +232,7 @@ fn apply_screen_alignment_test(
     screen.grid.clear_predecessor_wrap(first_visible);
     for local in first_visible..end {
         screen.grid.track_command_cell_edit(local, 0..usize::MAX);
-        screen.grid.track_selection_row(local);
+        screen.grid.track_row_damage(local);
         let row = &mut screen.grid.rows[local];
         row.clear(fg, bg);
         row.wrapped = false;
@@ -241,8 +241,10 @@ fn apply_screen_alignment_test(
         for cell in row.cells.iter_mut() {
             *cell = e_cell.clone();
         }
-        row.fg.fill(fg);
-        row.bg.fill(bg);
+        for cell in &mut row.meta {
+            cell.fg = fg;
+            cell.bg = bg;
+        }
     }
     screen.scroll_top = 0;
     screen.scroll_bottom = viewport.rows.saturating_sub(1);
@@ -264,7 +266,7 @@ fn apply_esc_line_attr(
         grid::sized::erase_intersecting(&mut screen.grid, abs_row, 0..usize::MAX, false);
         screen.grid.track_command_cell_edit(abs_row, 0..usize::MAX);
     }
-    screen.grid.track_selection_row(abs_row);
+    screen.grid.track_row_damage(abs_row);
     if let Some(row) = screen.grid.rows.get_mut(abs_row) {
         if row.line_attr == LineAttr::Normal && line_attr != LineAttr::Normal {
             let end = line_attr.display_cols(viewport.cols) as usize;
@@ -1161,7 +1163,6 @@ mod tests {
                 anchor,
                 head: SelectionPoint { row: 1, col: 2 },
                 mode: SelectionMode::Char,
-                rendered: false,
                 origin: anchor,
             };
             for width in [4, 8] {

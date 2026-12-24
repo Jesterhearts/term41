@@ -166,14 +166,8 @@ fn column_edits_stay_inside_the_active_margins() {
         term.process(&[0x1b, b'[', b'\'', edit]);
         assert_eq!(term.row_text(1), "ABCDEFGHIJ");
         term.process(b"\x1b[2;4H");
-        let selection = start_rendered_selection(
-            &term.active,
-            &term.viewport,
-            false,
-            0,
-            1,
-            SelectionMode::Exact,
-        );
+        let selection =
+            start_rendered_selection(&term.active, &term.viewport, 0, 1, SelectionMode::Exact);
         assert!(selection.is_some());
         term.set_selection(selection);
         term.process(&[0x1b, b'[', b'\'', edit]);
@@ -193,14 +187,8 @@ fn horizontal_scroll_shifts_and_tracks_only_rows_inside_the_scroll_region() {
     ] {
         let mut term = TestTerm::new(5, 4, 0, 16, 8);
         term.process(b"01234\r\nAFAGA\r\nJKLMN\r\n56789\x1b[2;3r");
-        let selection = start_rendered_selection(
-            &term.active,
-            &term.viewport,
-            false,
-            2,
-            1,
-            SelectionMode::Exact,
-        );
+        let selection =
+            start_rendered_selection(&term.active, &term.viewport, 2, 1, SelectionMode::Exact);
         assert!(selection.is_some());
         term.set_selection(selection);
         term.process(scroll);

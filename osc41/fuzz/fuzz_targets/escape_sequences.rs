@@ -72,8 +72,8 @@ fn strings(
             events.push(match action {
                 Action::OscDispatch(payload, end) => Event::Osc(payload, end),
                 Action::ApcDispatch(payload) => Event::Apc(payload),
-                Action::CancelOsc => Event::CancelOsc,
-                Action::CancelApc => Event::CancelApc,
+                Action::CancelOsc { .. } => Event::CancelOsc,
+                Action::CancelApc { .. } => Event::CancelApc,
                 _ => continue,
             });
         }

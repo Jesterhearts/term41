@@ -1,7 +1,7 @@
-/// A point in the grid addressable across scrollback lifetime.
+/// A text cell in the retained terminal document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SelectionPoint {
-    /// Absolute row index. `Grid::total_popped + index_in_rows` gives this.
+    /// Document row ID, shared by active rows and completed command blocks.
     pub row: u64,
     /// Column (0-based) within the row.
     pub col: u32,
@@ -36,9 +36,6 @@ pub struct Selection {
     pub head: SelectionPoint,
     /// Expansion mode for this selection.
     pub mode: SelectionMode,
-    /// True when row coordinates address the rendered command-block stream
-    /// rather than the active grid.
-    pub rendered: bool,
     /// The cell the user originally clicked. Carried so Word/Line selections
     /// can pick the correct word/line boundary as the head end when the
     /// drag direction flips relative to where the click started.
@@ -61,7 +58,6 @@ impl Selection {
             anchor: start,
             head: start,
             mode: SelectionMode::Char,
-            rendered: self.rendered,
             origin: start,
         }
     }
@@ -73,7 +69,7 @@ impl Selection {
         matches!(self.mode, SelectionMode::Char) && self.anchor == self.head
     }
 
-    /// Returns true if the given absolute cell is covered by this selection.
+    /// Returns true if the given document cell is covered by this selection.
     /// Both endpoints are inclusive so the cell under the release point is
     /// visually selected, matching xterm/alacritty behavior.
     pub fn contains(
@@ -119,7 +115,6 @@ mod tests {
             anchor,
             head,
             mode,
-            rendered: false,
             origin: anchor,
         }
     }

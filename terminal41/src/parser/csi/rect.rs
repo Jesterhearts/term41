@@ -181,9 +181,9 @@ pub(super) fn checksum(
             let x = x as usize;
             let cell = row.filter(|r| x < r.cells.len());
             let ch = cell.map_or(Some(' '), |r| r.cells[x].chars().next());
-            let attrs = cell.map(|r| r.attrs[x]).unwrap_or_default();
+            let attrs = cell.map(|r| r.meta[x].attrs).unwrap_or_default();
             if ch == Some(' ') {
-                let printed = cell.is_some_and(|r| r.spaces[x] == CellSpace::Printed);
+                let printed = cell.is_some_and(|r| r.meta[x].space() == CellSpace::Printed);
                 if !printed && flags & 12 == 0 {
                     continue;
                 }
@@ -414,9 +414,9 @@ mod tests {
     fn deccara_and_decrara_use_vt420_opcodes() {
         let mut term = TestTerm::new_80x24();
         term.process(b"X\x1b[1;1;1;1;1$r");
-        assert!(term.visible_row(0).attrs[0].contains(CellAttrs::BOLD));
+        assert!(term.visible_row(0).meta[0].attrs.contains(CellAttrs::BOLD));
         term.process(b"\x1b[1;1;1;1;1$t");
-        assert!(!term.visible_row(0).attrs[0].contains(CellAttrs::BOLD));
+        assert!(!term.visible_row(0).meta[0].attrs.contains(CellAttrs::BOLD));
     }
 
     #[test]
@@ -425,12 +425,12 @@ mod tests {
         term.process(b"\x1b[1;2HA\x1b[3;2HB");
 
         term.process(b"\x1b[1;2;3;2;1$r");
-        assert!(term.visible_row(0).attrs[1].contains(CellAttrs::BOLD));
-        assert!(!term.visible_row(1).attrs[1].contains(CellAttrs::BOLD));
-        assert!(term.visible_row(2).attrs[1].contains(CellAttrs::BOLD));
+        assert!(term.visible_row(0).meta[1].attrs.contains(CellAttrs::BOLD));
+        assert!(!term.visible_row(1).meta[1].attrs.contains(CellAttrs::BOLD));
+        assert!(term.visible_row(2).meta[1].attrs.contains(CellAttrs::BOLD));
 
         term.process(b"\x1b[2*x\x1b[1;2;3;2;1$r");
-        assert!(term.visible_row(1).attrs[1].contains(CellAttrs::BOLD));
+        assert!(term.visible_row(1).meta[1].attrs.contains(CellAttrs::BOLD));
     }
 
     #[test]
@@ -442,7 +442,7 @@ mod tests {
         assert_eq!(term.row_text(2), "X  ");
         term.process(b"\x1b[89;99;99;99;99$x\x1b[2;2;;;1$r");
         assert_eq!(term.row_text(2), "X Y");
-        assert!(term.visible_row(2).attrs[2].contains(CellAttrs::BOLD));
+        assert!(term.visible_row(2).meta[2].attrs.contains(CellAttrs::BOLD));
     }
 
     #[test]
@@ -533,19 +533,19 @@ mod tests {
             term.resize(5, 5);
             term.process(format!("\x1b[{extent}*x\x1b[1;1;5;2;1$r").as_bytes());
 
-            assert!(term.visible_row(0).attrs[0].contains(CellAttrs::BOLD));
+            assert!(term.visible_row(0).meta[0].attrs.contains(CellAttrs::BOLD));
             assert_eq!(
-                term.visible_row(4).attrs[0].contains(CellAttrs::BOLD),
+                term.visible_row(4).meta[0].attrs.contains(CellAttrs::BOLD),
                 extent == 2
             );
             term.process(b"\x1b[1;1;5;2;1$t");
 
-            assert!(!term.visible_row(0).attrs[0].contains(CellAttrs::BOLD));
-            assert!(!term.visible_row(4).attrs[0].contains(CellAttrs::BOLD));
+            assert!(!term.visible_row(0).meta[0].attrs.contains(CellAttrs::BOLD));
+            assert!(!term.visible_row(4).meta[0].attrs.contains(CellAttrs::BOLD));
             term.process(b"\x1b[1;1;5;2;1$t");
-            assert!(term.visible_row(0).attrs[0].contains(CellAttrs::BOLD));
+            assert!(term.visible_row(0).meta[0].attrs.contains(CellAttrs::BOLD));
             assert_eq!(
-                term.visible_row(4).attrs[0].contains(CellAttrs::BOLD),
+                term.visible_row(4).meta[0].attrs.contains(CellAttrs::BOLD),
                 extent == 2
             );
             assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
@@ -561,10 +561,10 @@ mod tests {
 
             let bold_columns = |row| {
                 term.visible_row(row)
-                    .attrs
+                    .meta
                     .iter()
                     .enumerate()
-                    .filter_map(|(col, attrs)| attrs.contains(CellAttrs::BOLD).then_some(col))
+                    .filter_map(|(col, cell)| cell.attrs.contains(CellAttrs::BOLD).then_some(col))
                     .collect::<Vec<_>>()
             };
             assert_eq!(bold_columns(0), [2, 3], "{operation}: first row");

@@ -36,13 +36,16 @@ impl RowState {
         self,
         row: &Row,
     ) -> Self {
-        let command = row.command_start_col.is_some();
-        let exit = row.exit_status.is_some();
-        let boundary = row.output_start || exit;
+        let command = row.marks.command_start_col.is_some();
+        let exit = row.marks.exit_status.is_some();
+        let boundary = row.marks.output_start || exit;
         Self {
             exit,
-            visible_mark: row.prompt_start || boundary,
-            marked: row.prompt_start || command || boundary || row.output_start_col.is_some(),
+            visible_mark: row.marks.prompt_start || boundary,
+            marked: row.marks.prompt_start
+                || command
+                || boundary
+                || row.marks.output_start_col.is_some(),
             command,
             boundary,
             ..self
@@ -139,7 +142,7 @@ impl ContentIndex {
                 local,
                 RowState {
                     pty_cells: cells,
-                    visible_cells: cells || row.bookmark || row_has_visible_style(row),
+                    visible_cells: cells || row.marks.bookmark || row_has_visible_style(row),
                     ..Default::default()
                 }
                 .with_marks(row),
@@ -201,7 +204,7 @@ impl GridRows {
             .range(..index.origin + local)
             .rev()
             .map(|absolute| absolute - index.origin)
-            .find(|&local| self.rows[local].prompt_start)
+            .find(|&local| self.rows[local].marks.prompt_start)
     }
 
     /// The edit must only change shell marks. Cell data and line attributes
@@ -241,7 +244,7 @@ impl GridRows {
                 .collect::<Vec<_>>()
         };
         for local in commands {
-            self.edit_shell_marks(local, |row| row.command_start_col = None);
+            self.edit_shell_marks(local, |row| row.marks.command_start_col = None);
         }
     }
 
@@ -460,30 +463,30 @@ mod tests {
         assert_eq!(
             rows.has_pty_content(),
             rows.iter()
-                .any(|r| row_has_pty_cells(r) || r.exit_status.is_some())
+                .any(|r| row_has_pty_cells(r) || r.marks.exit_status.is_some())
         );
         assert_eq!(
             rows.has_unfinished_command(),
-            rows.iter().any(|r| r.command_start_col.is_some())
+            rows.iter().any(|r| r.marks.command_start_col.is_some())
                 && !rows
                     .iter()
-                    .any(|r| r.output_start || r.exit_status.is_some())
+                    .any(|r| r.marks.output_start || r.marks.exit_status.is_some())
         );
     }
 
     #[test]
     fn previous_prompt_skips_other_marks_and_tracks_recycled_rows() {
         let mut rows = GridRows::blank(vec![Row::default(); 6].into());
-        rows.edit_shell_marks(1, |row| row.prompt_start = true);
-        rows.edit_shell_marks(3, |row| row.output_start = true);
-        rows.edit_shell_marks(4, |row| row.prompt_start = true);
+        rows.edit_shell_marks(1, |row| row.marks.prompt_start = true);
+        rows.edit_shell_marks(3, |row| row.marks.output_start = true);
+        rows.edit_shell_marks(4, |row| row.marks.prompt_start = true);
         assert_eq!(rows.previous_prompt(1), None);
         assert_eq!(rows.previous_prompt(4), Some(1));
         assert_eq!(rows.previous_prompt(5), Some(4));
 
         rows.pop_front().unwrap();
         assert_eq!(rows.previous_prompt(3), Some(0));
-        rows[0].prompt_start = false;
+        rows[0].marks.prompt_start = false;
         assert_eq!(rows.previous_prompt(3), None);
         assert_eq!(rows.previous_prompt(4), Some(3));
         rows.clear_shell_marks();
@@ -514,17 +517,17 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.process(b"x\x1b[9H\x1b]133;C\x07");
         let rows = &mut term.inner.active.grid.rows;
-        rows.edit_shell_marks(3, |row| row.command_start_col = Some(2));
-        rows.edit_shell_marks(12, |row| row.exit_status = Some(0));
+        rows.edit_shell_marks(3, |row| row.marks.command_start_col = Some(2));
+        rows.edit_shell_marks(12, |row| row.marks.exit_status = Some(0));
         check(rows);
         rows.clear_command_starts();
-        assert_eq!(rows[3].command_start_col, None);
+        assert_eq!(rows[3].marks.command_start_col, None);
         assert_eq!(rows.content_len(), 13);
         rows.clear_shell_marks();
         check(rows);
         assert_eq!(rows.content_len(), 1);
         assert!(rows.has_pty_content());
-        rows.edit_shell_marks(12, |row| row.exit_status = Some(0));
+        rows.edit_shell_marks(12, |row| row.marks.exit_status = Some(0));
         rows[0] = rows[1].clone();
         assert!(rows.has_pty_content());
         rows.clear_shell_marks();

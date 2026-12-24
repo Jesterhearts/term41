@@ -12,8 +12,6 @@ pub use self::command_document::CommandBlockView;
 pub use self::command_document::CommandTextSource;
 pub use self::command_document::command_block_command_for_prompt;
 pub use self::command_document::command_block_document;
-pub use self::command_document::command_block_for_prompt;
-pub use self::command_document::command_block_for_screen_row;
 pub use self::command_document::command_block_view_for_prompt;
 pub use self::command_document::command_block_view_for_screen_row;
 pub use self::command_document::next_command_block_after;
@@ -70,18 +68,22 @@ pub(crate) fn remap_command_metadata(
     metadata.command_metas.extend(moved);
 }
 
-pub(crate) fn watch_command_cells(terminal: &mut crate::Terminal) {
-    terminal.active.grid.edits.command_cell_watch = if terminal.active.is_alternate {
+pub(crate) fn refresh_command_cell_watch(
+    screen: &mut Screen,
+    metadata: &TerminalMetadata,
+) {
+    screen.grid.edits.command_cells = if screen.is_alternate() {
         None
     } else {
-        command_cell_watch(&terminal.active, &terminal.metadata)
+        command_cell_span(screen, metadata)
     };
+    screen.grid.edits.command_cells_touched = false;
 }
 
-fn command_cell_watch(
+fn command_cell_span(
     screen: &Screen,
     metadata: &TerminalMetadata,
-) -> Option<crate::screen::grid::CommandCellWatch> {
+) -> Option<(u64, std::ops::Range<(u64, u32)>)> {
     if !matches!(
         metadata.shell_integration_phase,
         crate::ShellIntegrationPhase::Output | crate::ShellIntegrationPhase::Finished
@@ -99,12 +101,7 @@ fn command_cell_watch(
     };
     let end = output_start_point(Some(meta)).or_else(|| command_finished_point(Some(meta)))?;
     text_range(start, end)?;
-    Some(crate::screen::grid::CommandCellWatch {
-        prompt_row,
-        start,
-        end,
-        overwritten: false,
-    })
+    Some((prompt_row, (start.row, start.col)..(end.row, end.col)))
 }
 
 pub(crate) fn prompt_row_for_archive(
@@ -133,7 +130,7 @@ pub(crate) fn invalidate_overwritten_command_cells(
             .active
             .grid
             .rows
-            .edit_shell_marks(local, |row| row.command_start_col = None);
+            .edit_shell_marks(local, |row| row.marks.command_start_col = None);
     }
 }
 
@@ -176,26 +173,14 @@ fn running_command_text(
     if !command_running {
         return None;
     }
-    display_command_text_at(prompt_abs, command_metas, screen)
-}
-
-fn display_command_text_at(
-    prompt_abs: u64,
-    command_metas: &HashMap<u64, CommandMeta>,
-    screen: &Screen,
-) -> Option<String> {
-    if let Some(prompt) = prompt_ref_for_active_abs(screen, prompt_abs)
-        && let Some(command) = command_text_for_prompt(prompt, command_metas, screen)
-    {
-        return flatten_status_command_text(&command);
-    }
-    command_text_at(prompt_abs, command_metas, screen)
-        .as_deref()
-        .and_then(flatten_status_command_text)
-        .or_else(|| {
-            untrusted_command_line_at(prompt_abs, command_metas)
-                .and_then(flatten_status_command_text)
-        })
+    let command = prompt_ref_for_active_abs(screen, prompt_abs)
+        .and_then(|prompt| command_block_command_for_prompt(prompt, command_metas, screen));
+    flatten_status_command_text(
+        command
+            .as_ref()
+            .map(|command| command.text.as_str())
+            .or_else(|| untrusted_command_line_at(prompt_abs, command_metas))?,
+    )
 }
 
 fn flatten_status_command_text(command: &str) -> Option<String> {
@@ -205,33 +190,19 @@ fn flatten_status_command_text(command: &str) -> Option<String> {
 }
 
 /// Find the nearest prompt marker at or above a viewport row.
-pub fn find_prompt_for_screen_row(
+#[cfg(test)]
+fn find_prompt_for_screen_row(
     screen: &Screen,
     viewport: &Viewport,
     screen_row: u32,
 ) -> Option<u64> {
-    let screen_row =
-        selection::active_screen_row_at_viewport_row(screen, viewport, false, screen_row)?;
+    let screen_row = selection::active_screen_row_at_viewport_row(screen, viewport, screen_row)?;
     let base = selection::active_viewport(screen, viewport).top_index(screen.grid.rows.len());
     let last = screen.grid.rows.len().checked_sub(1)?;
     let start = base.saturating_add(screen_row as usize).min(last);
     let popped = screen.grid.total_popped as u64;
     for i in (0..=start).rev() {
-        if screen.grid.rows[i].prompt_start {
-            return Some(popped + i as u64);
-        }
-    }
-    None
-}
-
-fn find_next_prompt_after(
-    screen: &Screen,
-    after_abs: u64,
-) -> Option<u64> {
-    let popped = screen.grid.total_popped as u64;
-    let start = after_abs.checked_sub(popped)? as usize + 1;
-    for (i, row) in screen.grid.rows.iter().enumerate().skip(start) {
-        if row.prompt_start {
+        if screen.grid.rows[i].marks.prompt_start {
             return Some(popped + i as u64);
         }
     }
@@ -282,7 +253,7 @@ impl<'a> RenderedRowInfo<'a> {
         std::iter::once(self.row).chain(
             self.following_rows()
                 .skip(1)
-                .take_while(|row| !row.prompt_start),
+                .take_while(|row| !row.marks.prompt_start),
         )
     }
 }
@@ -294,8 +265,7 @@ pub fn find_prompt_ref_for_screen_row(
     viewport: &Viewport,
     screen_row: u32,
 ) -> Option<PromptRef> {
-    let start =
-        selection::rendered_document_row_at_viewport_row(screen, viewport, false, screen_row)?;
+    let start = selection::rendered_document_row_at_viewport_row(screen, viewport, screen_row)?;
     find_prompt_ref_at_document_row(screen, start)
 }
 
@@ -346,53 +316,15 @@ fn prompts_in_rows(
     rows.iter()
         .take(len)
         .enumerate()
-        .filter(|(_, row)| row.prompt_start)
+        .filter(|(_, row)| row.marks.prompt_start)
         .map(move |(local, _)| PromptRef {
             rendered_row: base + local as u64,
             active_abs_row: active_abs_base.map(|abs| abs + local as u64),
         })
 }
 
-/// Return the absolute row where the command block ends.
-pub fn command_end_abs(
-    prompt_abs: u64,
-    screen: &Screen,
-) -> u64 {
-    if let Some(next) = find_next_prompt_after(screen, prompt_abs) {
-        next.saturating_sub(1)
-    } else {
-        (screen.grid.total_popped + screen.grid.rows.len() - 1) as u64
-    }
-}
-
 fn text_point_from_row_start(row: u64) -> TextPoint {
     TextPoint { row, col: 0 }
-}
-
-fn wrapped_command_end(
-    screen: &Screen,
-    start_abs: u64,
-) -> Option<TextPoint> {
-    let rows = &screen.grid.rows;
-    let start_local = selection::absolute_row_to_local(screen, start_abs)?;
-    let mut end_local = start_local;
-    while rows[end_local].wrapped && end_local + 1 < rows.len() {
-        end_local += 1;
-    }
-    Some(TextPoint {
-        row: start_abs + (end_local - start_local) as u64,
-        col: rows[end_local].printed_len() as u32,
-    })
-}
-
-fn command_start_point(
-    prompt_abs: u64,
-    meta: Option<&CommandMeta>,
-) -> TextPoint {
-    TextPoint {
-        row: meta.and_then(|m| m.command_row).unwrap_or(prompt_abs),
-        col: meta.and_then(|m| m.command_col).unwrap_or(0),
-    }
 }
 
 fn output_start_point(meta: Option<&CommandMeta>) -> Option<TextPoint> {
@@ -411,62 +343,6 @@ fn command_finished_point(meta: Option<&CommandMeta>) -> Option<TextPoint> {
     })
 }
 
-fn command_block_end_point(
-    prompt_abs: u64,
-    meta: Option<&CommandMeta>,
-    screen: &Screen,
-) -> TextPoint {
-    if let Some(finished) = command_finished_point(meta) {
-        return finished;
-    }
-    let popped = screen.grid.total_popped as u64;
-    let end_abs = command_end_abs(prompt_abs, screen) + 1;
-    let first_abs = prompt_abs.max(popped);
-    if first_abs >= end_abs {
-        return text_point_from_row_start(end_abs);
-    }
-    let local = (first_abs - popped) as usize..(end_abs - popped) as usize;
-    block_text_end(first_abs, screen.grid.rows.range(local))
-}
-
-fn command_text_range(
-    prompt_abs: u64,
-    meta: Option<&CommandMeta>,
-    screen: &Screen,
-) -> Option<TextRange> {
-    let start = command_start_point(prompt_abs, meta);
-    let end = if let Some(output) = output_start_point(meta) {
-        output
-    } else if let Some(finished) = command_finished_point(meta) {
-        finished
-    } else if let Some(next_prompt) = find_next_prompt_after(screen, prompt_abs) {
-        text_point_from_row_start(next_prompt)
-    } else {
-        wrapped_command_end(screen, start.row)?
-    };
-    text_range(start, end)
-}
-
-fn command_and_output_text_range(
-    prompt_abs: u64,
-    meta: Option<&CommandMeta>,
-    screen: &Screen,
-) -> Option<TextRange> {
-    let start = command_start_point(prompt_abs, meta);
-    let end = command_block_end_point(prompt_abs, meta, screen);
-    text_range(start, end)
-}
-
-fn output_text_range(
-    prompt_abs: u64,
-    meta: Option<&CommandMeta>,
-    screen: &Screen,
-) -> Option<TextRange> {
-    let start = output_start_point(meta)?;
-    let end = command_block_end_point(prompt_abs, meta, screen);
-    text_range(start, end)
-}
-
 fn text_range(
     start: TextPoint,
     end: TextPoint,
@@ -482,48 +358,6 @@ fn last_row_in_range(range: TextRange) -> Option<u64> {
         Some(range.end.row)
     }
     .filter(|&last| range.start.row <= last)
-}
-
-fn extract_range_text(
-    screen: &Screen,
-    range: TextRange,
-) -> String {
-    let Some(end_abs) = last_row_in_range(range) else {
-        return String::new();
-    };
-    let popped = screen.grid.total_popped as u64;
-    let mut out = String::new();
-    for abs in range.start.row..=end_abs {
-        let Some(local) = abs.checked_sub(popped).map(|l| l as usize) else {
-            continue;
-        };
-        if local >= screen.grid.rows.len() {
-            break;
-        }
-        let row = &screen.grid.rows[local];
-        let cs = if abs == range.start.row {
-            range.start.col as usize
-        } else {
-            0
-        };
-        let ce = if abs == range.end.row {
-            range.end.col as usize
-        } else {
-            row.cells.len()
-        }
-        .min(row.cells.len());
-        if cs >= ce {
-            if abs < end_abs && !row.wrapped {
-                out.push('\n');
-            }
-            continue;
-        }
-        append_prompt_row_text(row, &mut out, cs, ce);
-        if abs < end_abs && !row.wrapped {
-            out.push('\n');
-        }
-    }
-    out
 }
 
 fn append_prompt_row_text(
@@ -586,7 +420,7 @@ fn prompt_ref_for_active_abs(
     let popped = screen.grid.total_popped as u64;
     let local = prompt_abs.checked_sub(popped)? as usize;
     let row = screen.grid.rows.get(local)?;
-    if !row.prompt_start {
+    if !row.marks.prompt_start {
         return None;
     }
     Some(PromptRef {
@@ -604,7 +438,7 @@ fn rendered_row_matches_prompt(
         None => {
             prompt.rendered_row < screen::active_block_document_base(screen)
                 && rendered_row_info(screen, prompt.rendered_row)
-                    .is_some_and(|info| info.row.prompt_start)
+                    .is_some_and(|info| info.row.marks.prompt_start)
         }
     }
 }
@@ -615,7 +449,7 @@ fn rendered_command_start_point(
 ) -> Option<TextPoint> {
     let info = rendered_row_info(screen, prompt.rendered_row)?;
     for (offset, row) in info.prompt_rows().enumerate() {
-        if let Some(col) = valid_command_start_col(row, row.command_start_col) {
+        if let Some(col) = valid_command_start_col(row, row.marks.command_start_col) {
             return Some(TextPoint {
                 row: prompt.rendered_row + offset as u64,
                 col,
@@ -630,7 +464,8 @@ fn first_content_col(row: &crate::Row) -> u32 {
 }
 
 fn output_start_col(row: &Row) -> u32 {
-    row.output_start_col
+    row.marks
+        .output_start_col
         .unwrap_or_else(|| first_content_col(row))
 }
 
@@ -639,7 +474,7 @@ fn valid_command_start_col(
     col: Option<u32>,
 ) -> Option<u32> {
     let col = col?;
-    if col == 0 && row.prompt_start && row.content_len() > 0 {
+    if col == 0 && row.marks.prompt_start && row.content_len() > 0 {
         return None;
     }
     Some(col)
@@ -664,8 +499,7 @@ fn rendered_block_end(
     prompt_rows: usize,
 ) -> TextPoint {
     let active_finish = command_finished_point(meta).map(|mut finished| {
-        finished.row +=
-            screen::active_block_document_base(screen) - screen.grid.total_popped as u64;
+        finished.row += screen::active_document_offset(screen);
         finished
     });
     let mut finished = active_finish.or(info.archived_finish);
@@ -748,27 +582,9 @@ fn row_has_only_padding_before(
 ) -> bool {
     row.cells
         .iter()
-        .zip(&row.spaces)
+        .zip(row.meta.iter().map(|cell| cell.space()))
         .take(col)
-        .all(|(cell, space)| cell == " " && *space != CellSpace::Printed)
-}
-
-fn rendered_output_text_range(
-    prompt: PromptRef,
-    command_metas: &HashMap<u64, CommandMeta>,
-    screen: &Screen,
-) -> Option<TextRange> {
-    let [_, _, output] = prompt_ranges(prompt, command_metas, screen)?;
-    output
-}
-
-fn rendered_command_and_output_text_range(
-    prompt: PromptRef,
-    command_metas: &HashMap<u64, CommandMeta>,
-    screen: &Screen,
-) -> Option<TextRange> {
-    let [combined, _, _] = prompt_ranges(prompt, command_metas, screen)?;
-    combined
+        .all(|(cell, space)| cell == " " && space != CellSpace::Printed)
 }
 
 fn prompt_ranges(
@@ -795,14 +611,14 @@ fn rendered_command_block_ranges(
     for (offset, row) in info.prompt_rows().enumerate() {
         let rendered_row = prompt.rendered_row + offset as u64;
         if command.is_none()
-            && let Some(col) = valid_command_start_col(row, row.command_start_col)
+            && let Some(col) = valid_command_start_col(row, row.marks.command_start_col)
         {
             command = Some(TextPoint {
                 row: rendered_row,
                 col,
             });
         }
-        if output.is_none() && row.output_start {
+        if output.is_none() && row.marks.output_start {
             output = Some(TextPoint {
                 row: rendered_row,
                 col: output_start_col(row),
@@ -810,10 +626,24 @@ fn rendered_command_block_ranges(
         }
         row_count = offset + 1;
     }
-    if command.is_none() && output.is_none() {
-        return [None; 3];
-    }
-
+    let block_rows = prompt.rendered_row..prompt.rendered_row + row_count as u64;
+    let to_document = |point: TextPoint| {
+        let row = point.row + screen::active_document_offset(screen);
+        block_rows.contains(&row).then_some(TextPoint {
+            row,
+            col: point.col,
+        })
+    };
+    let command = command.or_else(|| {
+        let meta = meta.filter(|meta| !meta.command_cells_overwritten)?;
+        let local = selection::absolute_row_to_local(screen, meta.command_row?)?;
+        let col = valid_command_start_col(&screen.grid.rows[local], meta.command_col)?;
+        to_document(TextPoint {
+            row: meta.command_row?,
+            col,
+        })
+    });
+    let output = output.or_else(|| to_document(output_start_point(meta)?));
     let end = rendered_block_end(prompt, meta, screen, info, row_count);
     let command_range = command.and_then(|start| {
         let end = output.map_or(end, |output| {
@@ -822,7 +652,7 @@ fn rendered_command_block_ranges(
         text_range(start, end)
     });
     let output_range = output.and_then(|start| text_range(start, end));
-    let combined_range = command.and_then(|start| text_range(start, end));
+    let combined_range = command_range.and_then(|range| text_range(range.start, end));
     [combined_range, command_range, output_range]
 }
 
@@ -912,24 +742,13 @@ fn rendered_row_text_start(
     row: &Row,
     continued: bool,
 ) -> usize {
-    if row.output_start && !continued {
+    if row.marks.output_start && !continued {
         let prefix = output_start_col(row).min(row.len()) as usize;
         if row_has_only_padding_before(row, prefix) {
             return prefix;
         }
     }
     0
-}
-
-/// Extract the command text associated with a prompt row.
-pub(crate) fn command_text_at(
-    prompt_abs: u64,
-    command_metas: &HashMap<u64, CommandMeta>,
-    screen: &Screen,
-) -> Option<String> {
-    let meta = command_metas.get(&prompt_abs);
-    let text = extract_range_text(screen, command_text_range(prompt_abs, meta, screen)?);
-    if text.is_empty() { None } else { Some(text) }
 }
 
 pub(crate) fn capture_observed_command(
@@ -940,7 +759,7 @@ pub(crate) fn capture_observed_command(
     let capture = || {
         let prompt = prompt_ref_for_active_abs(screen, prompt_abs)?;
         let start = rendered_command_start_point(prompt, screen)?;
-        let offset = screen::active_block_document_base(screen) - screen.grid.total_popped as u64;
+        let offset = screen::active_document_offset(screen);
         let output = TextPoint {
             row: output.row + offset,
             ..output
@@ -949,6 +768,7 @@ pub(crate) fn capture_observed_command(
         let text = extract_rendered_range_text(screen, range);
         let authenticated = rendered_row_info(screen, prompt.rendered_row)?
             .row
+            .marks
             .authenticated_prompt
             .is_some();
         let rerunnable = authenticated && command_cells_can_rerun(screen, range, &text).is_some();
@@ -986,7 +806,7 @@ pub fn rerun_text_for_prompt(
         return None;
     }
     let info = rendered_row_info(screen, prompt.rendered_row)?;
-    info.row.authenticated_prompt?;
+    info.row.marks.authenticated_prompt?;
     if let Some(capture) = observed_command(prompt, command_metas, &info) {
         return capture.rerunnable.then(|| capture.text.clone()).flatten();
     }
@@ -1022,10 +842,10 @@ fn command_cells_can_rerun(
             row.wrapped_text_limit()
         };
         if row
-            .attrs
+            .meta
             .get(start..end)?
             .iter()
-            .any(|attrs| attrs.contains(font41::attrs::CellAttrs::HIDDEN))
+            .any(|cell| cell.attrs.contains(font41::attrs::CellAttrs::HIDDEN))
         {
             return None;
         }
@@ -1040,61 +860,62 @@ fn command_cells_can_rerun(
     (!text.trim().is_empty()).then_some(())
 }
 
-/// Extract the command text associated with a rendered prompt.
-pub fn command_text_for_prompt(
+struct PromptTexts {
+    command: Option<String>,
+    output: Option<String>,
+    combined: Option<String>,
+}
+
+fn resolve_prompt_texts(
     prompt: PromptRef,
     command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
-) -> Option<String> {
-    if !rendered_row_matches_prompt(screen, prompt) {
-        return None;
+    info: &RenderedRowInfo<'_>,
+    command_only: bool,
+) -> PromptTexts {
+    let meta = prompt
+        .active_abs_row
+        .and_then(|row| command_metas.get(&row));
+    let capture = observed_command(prompt, command_metas, info);
+    if command_only && let Some(capture) = capture {
+        return PromptTexts {
+            command: capture.text.clone(),
+            output: None,
+            combined: None,
+        };
     }
-    let info = rendered_row_info(screen, prompt.rendered_row)?;
-    if let Some(capture) = observed_command(prompt, command_metas, &info) {
-        return capture.text.clone();
-    }
-    if let Some(text) = rendered_command_text(prompt, command_metas, screen) {
-        return Some(text);
-    }
-    active_command_text_fallback(prompt, command_metas, screen)
-}
-
-fn active_command_text_fallback(
-    prompt: PromptRef,
-    command_metas: &HashMap<u64, CommandMeta>,
-    screen: &Screen,
-) -> Option<String> {
-    let prompt_abs = prompt.active_abs_row?;
-    if !has_valid_command_start(command_metas.get(&prompt_abs), screen) {
-        return None;
-    }
-    command_text_at(prompt_abs, command_metas, screen)
-}
-
-fn has_valid_command_start(
-    meta: Option<&CommandMeta>,
-    screen: &Screen,
-) -> bool {
-    let Some(meta) = meta.filter(|meta| !meta.command_cells_overwritten) else {
-        return false;
+    let [combined, command, output] = rendered_command_block_ranges(prompt, meta, screen, info);
+    let ranges = if command_only {
+        [None, command, None]
+    } else {
+        [combined, command, output]
     };
-    meta.command_row
-        .and_then(|row| selection::absolute_row_to_local(screen, row))
-        .and_then(|local| screen.grid.rows.get(local))
-        .and_then(|row| valid_command_start_col(row, meta.command_col))
-        .is_some()
+    let [mut combined, mut command, output] =
+        extract_rendered_ranges(screen, ranges).map(|text| (!text.is_empty()).then_some(text));
+    if let Some(capture) = capture {
+        if combined.is_none() || command.as_deref() != capture.text.as_deref() {
+            combined = join_captured_command_and_output(capture, output.as_deref());
+        }
+        command.clone_from(&capture.text);
+    } else if combined.is_none() {
+        combined.clone_from(&output);
+    }
+    PromptTexts {
+        command,
+        output,
+        combined,
+    }
 }
 
-fn rendered_command_text(
+#[cfg(test)]
+fn command_text_for_prompt(
     prompt: PromptRef,
     command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> Option<String> {
-    let text = extract_rendered_range_text(
-        screen,
-        rendered_command_text_range(prompt, command_metas, screen)?,
-    );
-    if text.is_empty() { None } else { Some(text) }
+    let info = rendered_row_info(screen, prompt.rendered_row)
+        .filter(|_| rendered_row_matches_prompt(screen, prompt))?;
+    resolve_prompt_texts(prompt, command_metas, screen, &info, true).command
 }
 
 /// Return the OSC 633 `E` command-line metadata associated with a prompt row.
@@ -1109,85 +930,26 @@ pub(crate) fn untrusted_command_line_at(
         .filter(|text| !text.is_empty())
 }
 
-/// Extract command output associated with a prompt row.
-pub(crate) fn output_text_at(
-    prompt_abs: u64,
-    command_metas: &HashMap<u64, CommandMeta>,
-    screen: &Screen,
-) -> Option<String> {
-    let meta = command_metas.get(&prompt_abs);
-    let text = extract_range_text(screen, output_text_range(prompt_abs, meta, screen)?);
-    if text.is_empty() { None } else { Some(text) }
-}
-
-/// Extract command output associated with a rendered prompt.
-pub fn output_text_for_prompt(
+#[cfg(test)]
+fn output_text_for_prompt(
     prompt: PromptRef,
     command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> Option<String> {
-    if !rendered_row_matches_prompt(screen, prompt) {
-        return None;
-    }
-    if let Some(text) = rendered_output_text(prompt, command_metas, screen) {
-        return Some(text);
-    }
-    if let Some(prompt_abs) = prompt.active_abs_row
-        && let Some(text) = output_text_at(prompt_abs, command_metas, screen)
-    {
-        return Some(text);
-    }
-    None
+    let info = rendered_row_info(screen, prompt.rendered_row)
+        .filter(|_| rendered_row_matches_prompt(screen, prompt))?;
+    resolve_prompt_texts(prompt, command_metas, screen, &info, false).output
 }
 
-fn rendered_output_text(
+#[cfg(test)]
+fn command_and_output_text_for_prompt(
     prompt: PromptRef,
     command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> Option<String> {
-    let text = extract_rendered_range_text(
-        screen,
-        rendered_output_text_range(prompt, command_metas, screen)?,
-    );
-    if text.is_empty() { None } else { Some(text) }
-}
-
-/// Extract command text plus output associated with a prompt row.
-pub(crate) fn command_and_output_text_at(
-    prompt_abs: u64,
-    command_metas: &HashMap<u64, CommandMeta>,
-    screen: &Screen,
-) -> Option<String> {
-    let meta = command_metas.get(&prompt_abs);
-    let text = extract_range_text(
-        screen,
-        command_and_output_text_range(prompt_abs, meta, screen)?,
-    );
-    if text.is_empty() { None } else { Some(text) }
-}
-
-/// Extract command text plus output associated with a rendered prompt.
-pub fn command_and_output_text_for_prompt(
-    prompt: PromptRef,
-    command_metas: &HashMap<u64, CommandMeta>,
-    screen: &Screen,
-) -> Option<String> {
-    if !rendered_row_matches_prompt(screen, prompt) {
-        return None;
-    }
-    let info = rendered_row_info(screen, prompt.rendered_row)?;
-    let combined = rendered_command_and_output_text(prompt, command_metas, screen);
-    if let Some(capture) = observed_command(prompt, command_metas, &info) {
-        if combined.is_some()
-            && rendered_command_text(prompt, command_metas, screen).as_deref()
-                == capture.text.as_deref()
-        {
-            return combined;
-        }
-        let output = output_text_for_prompt(prompt, command_metas, screen);
-        return join_captured_command_and_output(capture, output.as_deref());
-    }
-    combined.or_else(|| command_and_output_text_at(prompt.active_abs_row?, command_metas, screen))
+    let info = rendered_row_info(screen, prompt.rendered_row)
+        .filter(|_| rendered_row_matches_prompt(screen, prompt))?;
+    resolve_prompt_texts(prompt, command_metas, screen, &info, false).combined
 }
 
 fn join_captured_command_and_output(
@@ -1202,18 +964,6 @@ fn join_captured_command_and_output(
         (Some(text), None) | (None, Some(text)) => Some(text.to_owned()),
         (None, None) => None,
     }
-}
-
-fn rendered_command_and_output_text(
-    prompt: PromptRef,
-    command_metas: &HashMap<u64, CommandMeta>,
-    screen: &Screen,
-) -> Option<String> {
-    let text = extract_rendered_range_text(
-        screen,
-        rendered_command_and_output_text_range(prompt, command_metas, screen)?,
-    );
-    if text.is_empty() { None } else { Some(text) }
 }
 
 /// Return the recorded runtime for a completed command.
@@ -1271,28 +1021,8 @@ fn navigation_rows<'a>(
     rows.iter()
         .take(len)
         .enumerate()
-        .filter(move |(_, row)| row.prompt_start && keep(row.command_exit_status()))
+        .filter(move |(_, row)| row.marks.prompt_start && keep(row.command_exit_status()))
         .map(move |(local, _)| base + local as u64)
-}
-
-/// Replace the current selection with the command text at a prompt row.
-pub(crate) fn select_command_at(
-    selection: &mut Option<Selection>,
-    prompt_abs: u64,
-    command_metas: &HashMap<u64, CommandMeta>,
-    screen: &Screen,
-) {
-    let meta = command_metas.get(&prompt_abs);
-    let Some(range) = command_text_range(prompt_abs, meta, screen) else {
-        return;
-    };
-    select_text_range(
-        selection,
-        range,
-        &extract_range_text(screen, range),
-        false,
-        |row| selection::absolute_row_to_local(screen, row).map(|local| &screen.grid.rows[local]),
-    );
 }
 
 /// Replace the current selection with the command text at a rendered prompt.
@@ -1302,81 +1032,45 @@ pub fn select_command_for_prompt(
     command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) {
-    if !rendered_row_matches_prompt(screen, prompt) {
+    let Some(info) = rendered_row_info(screen, prompt.rendered_row)
+        .filter(|_| rendered_row_matches_prompt(screen, prompt))
+    else {
         return;
-    }
-    if select_rendered_command_for_prompt(selection, prompt, command_metas, screen) {
+    };
+    let meta = prompt
+        .active_abs_row
+        .and_then(|row| command_metas.get(&row));
+    let [_, Some(range), _] = rendered_command_block_ranges(prompt, meta, screen, &info) else {
         return;
-    }
-    if let Some(prompt_abs) = prompt.active_abs_row
-        && has_valid_command_start(command_metas.get(&prompt_abs), screen)
-        && command_metas[&prompt_abs]
-            .observed_command
-            .as_ref()
-            .is_none_or(|capture| {
-                command_text_at(prompt_abs, command_metas, screen) == capture.text
-            })
-    {
-        select_command_at(selection, prompt_abs, command_metas, screen);
-    }
-}
-
-fn select_rendered_command_for_prompt(
-    selection: &mut Option<Selection>,
-    prompt: PromptRef,
-    command_metas: &HashMap<u64, CommandMeta>,
-    screen: &Screen,
-) -> bool {
-    let Some(range) = rendered_command_text_range(prompt, command_metas, screen) else {
-        return false;
     };
     let text = extract_rendered_range_text(screen, range);
-    let Some(info) = rendered_row_info(screen, prompt.rendered_row) else {
-        return false;
-    };
-    if observed_command(prompt, command_metas, &info)
-        .is_some_and(|capture| capture.text.as_deref() != Some(&text))
+    if text.trim().is_empty()
+        || observed_command(prompt, command_metas, &info)
+            .is_some_and(|capture| capture.text.as_deref() != Some(&text))
     {
-        return false;
-    }
-    select_text_range(selection, range, &text, true, |row| {
-        rendered_row_info(screen, row).map(|info| info.row)
-    })
-}
-
-fn select_text_range<'a>(
-    selection: &mut Option<Selection>,
-    range: TextRange,
-    text: &str,
-    rendered: bool,
-    lookup: impl FnOnce(u64) -> Option<&'a Row>,
-) -> bool {
-    if text.trim().is_empty() {
-        return false;
+        return;
     }
     let anchor = SelectionPoint {
         row: range.start.row,
         col: range.start.col,
     };
-    let Some(head) = selection_head(range, lookup) else {
-        return false;
+    let Some(head) = selection_head(range, screen) else {
+        return;
     };
     *selection = Some(Selection {
         anchor,
         head,
         mode: SelectionMode::Exact,
-        rendered,
         origin: anchor,
     });
-    true
 }
 
-fn selection_head<'a>(
+fn selection_head(
     range: TextRange,
-    lookup: impl FnOnce(u64) -> Option<&'a Row>,
+    screen: &Screen,
 ) -> Option<SelectionPoint> {
     let row = last_row_in_range(range)?;
-    let last = lookup(row);
+    let last = rendered_row_info(screen, row).map(|info| info.row);
     let col = if range.end.col > 0 {
         last.map_or(range.end.col, |last| range.end.col.min(last.len()))
             .checked_sub(1)?
@@ -1393,17 +1087,13 @@ mod tests {
     use super::CommandBlockState;
     use super::TextPoint;
     use super::TextRange;
-    use super::command_and_output_text_at;
     use super::command_and_output_text_for_prompt;
     use super::command_block_document;
-    use super::command_text_at;
     use super::command_text_for_prompt;
     use super::find_prompt_for_screen_row;
     use super::find_prompt_ref_for_screen_row;
-    use super::output_text_at;
     use super::output_text_for_prompt;
     use super::previous_command_block_matching;
-    use super::select_command_at;
     use super::select_command_for_prompt;
     use super::selection_head;
     use crate::screen;
@@ -1416,7 +1106,6 @@ mod tests {
     fn command_selection_head_clips_explicit_ends_and_preserves_printed_spaces() {
         let mut term = TestTerm::new(8, 3, 100, 16, 8);
         term.process(b"cmd  ");
-        let last = &term.inner.active.grid.rows[0];
         for (end, expected_col) in [
             (TextPoint { row: 0, col: 20 }, 7),
             (TextPoint { row: 1, col: 0 }, 4),
@@ -1425,11 +1114,7 @@ mod tests {
                 start: TextPoint { row: 0, col: 0 },
                 end,
             };
-            let head = selection_head(range, |row| {
-                assert_eq!(row, 0);
-                Some(last)
-            })
-            .unwrap();
+            let head = selection_head(range, &term.active).unwrap();
             assert_eq!((head.row, head.col), (0, expected_col));
         }
     }
@@ -1526,17 +1211,48 @@ mod tests {
         term.process(b"\x1b]133;D;0\x07");
 
         assert_eq!(
-            command_text_at(0, &term.metadata.command_metas, &term.active).as_deref(),
+            command_text_for_prompt(
+                super::prompt_ref_for_active_abs(&term.active, 0).unwrap(),
+                &term.metadata.command_metas,
+                &term.active
+            )
+            .as_deref(),
             Some("cargo")
         );
         assert_eq!(
-            output_text_at(0, &term.metadata.command_metas, &term.active).as_deref(),
+            output_text_for_prompt(
+                super::prompt_ref_for_active_abs(&term.active, 0).unwrap(),
+                &term.metadata.command_metas,
+                &term.active
+            )
+            .as_deref(),
             Some("out")
         );
         assert_eq!(
-            command_and_output_text_at(0, &term.metadata.command_metas, &term.active).as_deref(),
+            command_and_output_text_for_prompt(
+                super::prompt_ref_for_active_abs(&term.active, 0).unwrap(),
+                &term.metadata.command_metas,
+                &term.active
+            )
+            .as_deref(),
             Some("cargoout")
         );
+    }
+
+    #[test]
+    fn command_and_output_excludes_prompt_decoration_without_a_command_start() {
+        let mut term = TestTerm::new(20, 4, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;C\x07out\x1b]133;D;0\x07");
+        let copy = |term: &TestTerm| {
+            let document = command_block_document(&term.active, &term.metadata.command_metas);
+            let prompt = document.blocks[0].prompt;
+            command_and_output_text_for_prompt(prompt, &term.metadata.command_metas, &term.active)
+        };
+
+        assert_eq!(copy(&term).as_deref(), Some("out"));
+        term.process(b"\x1b]133;A\x07next$ ");
+        assert!(!term.active.archive.blocks().is_empty());
+        assert_eq!(copy(&term).as_deref(), Some("out"));
     }
 
     #[test]
@@ -1546,11 +1262,21 @@ mod tests {
         let metas = &term.metadata.command_metas;
 
         assert_eq!(
-            command_text_at(0, metas, &term.active).as_deref(),
+            command_text_for_prompt(
+                super::prompt_ref_for_active_abs(&term.active, 0).unwrap(),
+                metas,
+                &term.active
+            )
+            .as_deref(),
             Some("abcdefghijk")
         );
         let mut selected = None;
-        select_command_at(&mut selected, 0, metas, &term.active);
+        select_command_for_prompt(
+            &mut selected,
+            super::prompt_ref_for_active_abs(&term.active, 0).unwrap(),
+            metas,
+            &term.active,
+        );
         assert_eq!(
             selection::selection_text(selected.as_ref(), &term.active).as_deref(),
             Some("abcdefghijk")
@@ -1566,7 +1292,15 @@ mod tests {
         for (output, expected) in [("", None), ("first\r\n\r\nlast\r\n", Some("first\n\nlast"))] {
             term.process(output.as_bytes());
             let metas = &term.metadata.command_metas;
-            assert_eq!(output_text_at(0, metas, &term.active).as_deref(), expected);
+            assert_eq!(
+                output_text_for_prompt(
+                    super::prompt_ref_for_active_abs(&term.active, 0).unwrap(),
+                    metas,
+                    &term.active
+                )
+                .as_deref(),
+                expected
+            );
             assert_eq!(
                 output_text_for_prompt(prompt, metas, &term.active).as_deref(),
                 expected
@@ -1744,7 +1478,12 @@ mod tests {
             term.process(b"\x1b]133;C\x07out");
 
             let mut selected = None;
-            select_command_at(&mut selected, 0, &term.metadata.command_metas, &term.active);
+            select_command_for_prompt(
+                &mut selected,
+                super::prompt_ref_for_active_abs(&term.active, 0).unwrap(),
+                &term.metadata.command_metas,
+                &term.active,
+            );
             assert_eq!(
                 selection::selection_text(selected.as_ref(), &term.active).as_deref(),
                 Some(expected)
@@ -1762,11 +1501,6 @@ mod tests {
                     &term.metadata.command_metas,
                     &term.active,
                 );
-                assert!(
-                    selected
-                        .as_ref()
-                        .is_some_and(|selection| selection.rendered)
-                );
                 assert_eq!(
                     selection::selection_text(selected.as_ref(), &term.active).as_deref(),
                     Some(expected)
@@ -1781,9 +1515,9 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07cargo\x1b]133;C\x07out");
 
         let mut selection = None;
-        select_command_at(
+        select_command_for_prompt(
             &mut selection,
-            0,
+            super::prompt_ref_for_active_abs(&term.active, 0).unwrap(),
             &term.metadata.command_metas,
             &term.active,
         );
@@ -1802,7 +1536,11 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ b");
         term.active.offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
 
-        assert!(term.active.archive.blocks()[0].grid.rows[1].output_start);
+        assert!(
+            term.active.archive.blocks()[0].grid.rows[1]
+                .marks
+                .output_start
+        );
         assert_eq!(
             find_prompt_for_screen_row(&term.active, &term.inner.viewport, 1),
             None
@@ -1814,7 +1552,7 @@ mod tests {
         let mut term = TestTerm::new(10, 4, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ a\x1b]133;B\x07\n\x1b]133;C\x07out");
 
-        assert!(term.active.grid.rows[1].output_start);
+        assert!(term.active.grid.rows[1].marks.output_start);
         assert_eq!(
             find_prompt_for_screen_row(&term.active, &term.inner.viewport, 3),
             Some(0)
@@ -1859,11 +1597,11 @@ mod tests {
         term.active
             .grid
             .rows
-            .edit_shell_marks(0, |row| row.prompt_start = false);
+            .edit_shell_marks(0, |row| row.marks.prompt_start = false);
         term.active
             .grid
             .rows
-            .edit_shell_marks(1, |row| row.prompt_start = true);
+            .edit_shell_marks(1, |row| row.marks.prompt_start = true);
         let archived_row = term.active.archive.row_base();
         let active_row = screen::active_block_document_base(&term.active);
         let archived = Some(super::PromptRef {
@@ -1904,7 +1642,6 @@ mod tests {
         );
 
         let selected = selected.expect("rendered command selection");
-        assert!(selected.rendered);
         assert_eq!(
             selection::selection_text(Some(&selected), &term.active).as_deref(),
             Some("ab")
@@ -1990,7 +1727,7 @@ mod tests {
         let duration =
             super::command_duration_at(old_prompt, &term.metadata.command_metas).unwrap();
         let command_row = selection::absolute_row_to_local(&term.active, old_prompt).unwrap();
-        term.active.grid.rows[command_row].command_start_col = None;
+        term.active.grid.rows[command_row].marks.command_start_col = None;
 
         term.resize(7, 8);
         let new_prompt = term.metadata.current_prompt_row.unwrap();
@@ -2039,8 +1776,8 @@ mod tests {
             let absolute = term.metadata.current_prompt_row.unwrap();
             let local = selection::absolute_row_to_local(&term.active, absolute).unwrap();
             let row = &term.active.grid.rows[local];
-            assert!(row.prompt_start, "width {width}");
-            assert_eq!(row.exit_status, Some(7), "width {width}");
+            assert!(row.marks.prompt_start, "width {width}");
+            assert_eq!(row.marks.exit_status, Some(7), "width {width}");
             let document = command_block_document(&term.active, &term.metadata.command_metas);
             assert_eq!(document.blocks.len(), 1, "width {width}");
             assert_eq!(
@@ -2064,8 +1801,8 @@ mod tests {
         let absolute = term.metadata.current_prompt_row.unwrap();
         let row = &term.active.grid.rows[absolute as usize];
         assert_eq!(row.cells(), &["5", "6", "7", "8", "9", "界", ""]);
-        assert!(row.prompt_start);
-        assert_eq!(row.exit_status, Some(7));
+        assert!(row.marks.prompt_start);
+        assert_eq!(row.marks.exit_status, Some(7));
     }
 
     #[test]
@@ -2077,7 +1814,6 @@ mod tests {
             anchor,
             head: selection::SelectionPoint { row: 0, col: 7 },
             mode: selection::SelectionMode::Char,
-            rendered: false,
             origin: anchor,
         }));
         let revision = term.selection_revision();
@@ -2108,7 +1844,6 @@ mod tests {
         );
 
         let selected = selected.expect("active rendered command selection");
-        assert!(selected.rendered);
         assert_eq!(
             selection::selection_text(Some(&selected), &term.active).as_deref(),
             Some("abcdefghijk")

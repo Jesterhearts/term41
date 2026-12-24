@@ -10,13 +10,11 @@ use super::grid;
 use super::grid::Grid;
 use super::grid::ReflowPosition;
 use super::resize::reflow_archived_grid;
-use crate::image::PlacedImage;
-use crate::image::VirtualAnchors;
-use crate::image::VirtualParent;
-use crate::image::screen_images::BlockPlaceholderIdentities;
-use crate::image::screen_images::PlaceholderScan;
-use crate::selection::Selection;
-use crate::selection::SelectionMode;
+use crate::screen::placement::PlacedImage;
+use crate::screen::placement::VirtualAnchors;
+use crate::screen::placement::VirtualParent;
+use crate::screen::placement::screen_images::BlockPlaceholderIdentities;
+use crate::screen::placement::screen_images::PlaceholderScan;
 
 /// Completed rows retain only the state needed by reflow.
 #[derive(Debug)]
@@ -77,7 +75,13 @@ pub(crate) struct CommandBlock {
 #[derive(Debug)]
 pub(crate) struct ArchivedObservedCommand {
     pub prompt_row: usize,
-    pub capture: crate::metadata::ObservedCommand,
+    pub capture: ObservedCommand,
+}
+
+#[derive(Debug)]
+pub(crate) struct ObservedCommand {
+    pub(crate) text: Option<String>,
+    pub(crate) rerunnable: bool,
 }
 
 pub(crate) fn command_block_rendered_rows_len(block: &CommandBlock) -> usize {
@@ -102,9 +106,6 @@ pub(crate) struct CommandArchive {
     /// surviving rows keep the identities used by selections and search.
     row_base: u64,
     kitty_anchors: Mutex<Option<ArchivedKittyAnchors>>,
-    /// Resizing can erase text without changing archived row identities.
-    watched_selection: Option<Selection>,
-    selection_text_changed: bool,
 }
 
 #[derive(Debug)]
@@ -127,14 +128,14 @@ impl CommandArchive {
             return;
         };
         for (index, status) in &mut block.prompt_markers {
-            let Some(mut prompt) = block.grid.rows[*index].authenticated_prompt else {
+            let Some(mut prompt) = block.grid.rows[*index].marks.authenticated_prompt else {
                 continue;
             };
             if prompt.id == id && prompt.exit_status.is_none() {
                 prompt.exit_status = Some(exit);
                 let row = &mut block.grid.rows[*index];
-                row.authenticated_prompt = Some(prompt);
-                row.exit_status = Some(exit);
+                row.marks.authenticated_prompt = Some(prompt);
+                row.marks.exit_status = Some(exit);
                 *status = Some(exit);
                 block.duration = Some(duration);
                 return;
@@ -356,32 +357,33 @@ impl CommandArchive {
         *self.kitty_anchors.get_mut() = None;
     }
 
-    pub(crate) fn watch_selection(
-        &mut self,
-        selection: Option<&Selection>,
-    ) {
-        self.watched_selection = selection
-            .filter(|selection| selection.rendered && !selection.is_empty())
-            .cloned();
-        self.selection_text_changed = false;
-    }
-
-    pub(crate) fn selection_text_changed(&mut self) -> bool {
-        std::mem::take(&mut self.selection_text_changed)
-    }
-
     pub(super) fn erase_unfit_sized_text(
         &mut self,
         new_rows: u32,
+        edits: &mut grid::GridEditJournal,
     ) {
         *self.kitty_anchors.get_mut() = None;
         let mut base = self.row_base;
         for block in &mut self.blocks {
             *block.placeholders.get_mut() = None;
-            self.selection_text_changed |= self
-                .watched_selection
-                .as_ref()
-                .is_some_and(|selection| selects_unfit_text(block, base, selection, new_rows));
+            if let Some(watch) = &edits.cell_watch {
+                let first = watch.rows.start().saturating_sub(base);
+                let end = watch
+                    .rows
+                    .end()
+                    .saturating_add(1)
+                    .saturating_sub(base)
+                    .min(block.grid.rows.len() as u64);
+                for row in first..end {
+                    for slice in block.grid.rows[row as usize]
+                        .sized_text
+                        .iter()
+                        .filter(|slice| u32::from(slice.size.rows()) > new_rows)
+                    {
+                        edits.record_damage(base + row, slice.columns());
+                    }
+                }
+            }
             let mut grid = block.grid.take_grid();
             grid::sized::erase_outside_size(&mut grid, 0, usize::MAX, new_rows);
             block.grid = grid.into();
@@ -526,49 +528,14 @@ fn relative_image_ids(
 }
 
 fn has_placeholders(grid: &ArchivedGrid) -> bool {
-    grid.rows.iter().any(|row| row.may_have_kitty_placeholder)
-}
-
-fn selects_unfit_text(
-    block: &CommandBlock,
-    base: u64,
-    selection: &Selection,
-    new_rows: u32,
-) -> bool {
-    let (start, end) = selection.ordered();
-    let first = start.row.saturating_sub(base);
-    let stop = end
-        .row
-        .saturating_add(1)
-        .saturating_sub(base)
-        .min(command_block_rendered_rows_len(block) as u64);
-    (first..stop).any(|local| {
-        let row = base + local;
-        let mut columns = 0..usize::MAX;
-        if selection.mode != SelectionMode::Line {
-            if row == start.row {
-                columns.start = start.col as usize;
-            }
-            if row == end.row {
-                columns.end = (end.col as usize).saturating_add(1);
-            }
-        }
-        block.grid.rows[local as usize]
-            .sized_text
-            .iter()
-            .any(|slice| {
-                slice.row_offset == 0
-                    && u32::from(slice.size.rows()) > new_rows
-                    && slice.intersects(&columns)
-            })
-    })
+    grid.rows.iter().any(crate::Row::may_have_kitty_placeholder)
 }
 
 fn command_block_prompt_markers(grid: &ArchivedGrid) -> Vec<(usize, Option<i32>)> {
     grid.rows
         .iter()
         .enumerate()
-        .filter(|(_, row)| row.prompt_start)
+        .filter(|(_, row)| row.marks.prompt_start)
         .map(|(index, row)| (index, row.command_exit_status()))
         .collect()
 }

@@ -276,7 +276,12 @@ fn grow(
             };
             positions.map(src, last, dst, |col| dst_col + col - src_col);
         }
-        move_markers_in_copied_range(d, s, src_col, copy_end, dst_col, boundary == s_content);
+        s.marks.move_range(
+            &mut d.marks,
+            src_col..copy_end,
+            dst_col,
+            boundary == s_content,
+        );
         dst_col += n;
         src_col += n;
 
@@ -305,7 +310,7 @@ fn grow(
                 positions.map(src, usize::MAX, dst, |col| col.saturating_sub(src_col));
                 grid.rows[dst].copy_within(src_col.., 0);
                 shift_sized_text_left(&mut grid.rows[dst], src_col);
-                shift_markers_left(&mut grid.rows[dst], src_col);
+                grid.rows[dst].marks.shift_left(src_col);
                 let len = grid.rows[dst].len() as usize;
                 grid.rows[dst].clear_expanded_range(
                     len - src_col..len,
@@ -364,7 +369,7 @@ fn shrink(
             let mut piece = shrink_piece(grid, &mut line, start..end, new_width);
             piece.wrapped = true;
             piece.wrap_end = (end - start < new_width as usize).then_some(end - start);
-            move_markers_after_split(&mut piece, &mut line, (end - start) as u32);
+            piece.marks.split_at(&mut line.marks, (end - start) as u32);
             positions.map(src_row, end - 1, dst_row, |col| {
                 if end - start > target_cols {
                     0
@@ -411,14 +416,16 @@ fn shrink(
             if to_copy > 0 {
                 piece.copy_cells_from(continuation, 0..to_copy, filled);
             }
-            move_markers_in_copied_range(&mut piece, continuation, 0, to_copy, filled, consumed);
+            continuation
+                .marks
+                .move_range(&mut piece.marks, 0..to_copy, filled, consumed);
             filled += to_copy;
             if consumed {
                 piece.wrapped = continuation.wrapped;
                 source.next();
             } else {
                 start = to_copy;
-                shift_markers_left(continuation, start);
+                continuation.marks.shift_left(start);
                 continuation.wrap_end = continuation.wrapped.then_some(next_content);
                 break;
             }
@@ -457,13 +464,7 @@ fn shrink_piece(
             }),
     );
     piece.line_attr = line.line_attr;
-    piece.prompt_start = std::mem::take(&mut line.prompt_start);
-    piece.bookmark = std::mem::take(&mut line.bookmark);
-    piece.authenticated_prompt = line.authenticated_prompt.take();
-    piece.exit_status = line.exit_status.take();
-    piece.command_start_col = line.command_start_col.take();
-    piece.output_start = std::mem::take(&mut line.output_start);
-    piece.output_start_col = line.output_start_col.take();
+    piece.marks = line.marks.take();
     if piece.len() > new_width {
         piece.truncate(new_width);
     } else if piece.len() < new_width {
@@ -548,139 +549,4 @@ fn shift_sized_text_left(
         slice.col = col;
         true
     });
-}
-
-fn move_markers_after_split(
-    row: &mut Row,
-    overflow: &mut Row,
-    split_col: u32,
-) {
-    let split_col = split_col as usize;
-    move_command_start_after_split(row, overflow, split_col);
-    move_output_start_after_split(row, overflow, split_col);
-}
-
-fn move_command_start_after_split(
-    row: &mut Row,
-    overflow: &mut Row,
-    split_col: usize,
-) {
-    let Some(col) = row.command_start_col else {
-        return;
-    };
-    let col = col as usize;
-    if col < split_col {
-        return;
-    }
-    row.command_start_col = None;
-    overflow.command_start_col = Some((col - split_col) as u32);
-}
-
-fn move_output_start_after_split(
-    row: &mut Row,
-    overflow: &mut Row,
-    split_col: usize,
-) {
-    if !row.output_start {
-        return;
-    }
-    let col = row.output_start_col.unwrap_or(0) as usize;
-    if col < split_col {
-        return;
-    }
-    row.output_start = false;
-    row.output_start_col = None;
-    overflow.output_start = true;
-    overflow.output_start_col = Some((col - split_col) as u32);
-}
-
-fn move_markers_in_copied_range(
-    dst: &mut Row,
-    src: &mut Row,
-    src_start: usize,
-    src_end: usize,
-    dst_start: usize,
-    consumed: bool,
-) {
-    if src_start == 0 && (src_end > 0 || consumed) {
-        dst.bookmark |= std::mem::take(&mut src.bookmark);
-    }
-    if src_start == 0 && (src_end > 0 || consumed) && src.prompt_start {
-        dst.prompt_start = true;
-        dst.authenticated_prompt = src.authenticated_prompt.take();
-        dst.exit_status = src.exit_status.take();
-        src.prompt_start = false;
-    }
-    move_command_start_in_copied_range(dst, src, src_start, src_end, dst_start, consumed);
-    move_output_start_in_copied_range(dst, src, src_start, src_end, dst_start, consumed);
-}
-
-fn copied_marker_column(
-    col: usize,
-    start: usize,
-    end: usize,
-    consumed: bool,
-) -> Option<usize> {
-    // A marker in discarded padding stays at the end of the copied row.
-    (col >= start && (col < end || consumed)).then(|| col.min(end) - start)
-}
-
-fn move_command_start_in_copied_range(
-    dst: &mut Row,
-    src: &mut Row,
-    src_start: usize,
-    src_end: usize,
-    dst_start: usize,
-    consumed: bool,
-) {
-    let Some(col) = src.command_start_col else {
-        return;
-    };
-    let Some(col) = copied_marker_column(col as usize, src_start, src_end, consumed) else {
-        return;
-    };
-    src.command_start_col = None;
-    dst.command_start_col = Some((dst_start + col) as u32);
-}
-
-fn move_output_start_in_copied_range(
-    dst: &mut Row,
-    src: &mut Row,
-    src_start: usize,
-    src_end: usize,
-    dst_start: usize,
-    consumed: bool,
-) {
-    if !src.output_start {
-        return;
-    }
-    let col = src.output_start_col.unwrap_or(0);
-    let Some(col) = copied_marker_column(col as usize, src_start, src_end, consumed) else {
-        return;
-    };
-    src.output_start = false;
-    src.output_start_col = None;
-    dst.output_start = true;
-    dst.output_start_col = Some((dst_start + col) as u32);
-}
-
-fn shift_markers_left(
-    row: &mut Row,
-    amount: usize,
-) {
-    if amount == 0 {
-        return;
-    }
-    if let Some(col) = row.command_start_col {
-        row.command_start_col = col.checked_sub(amount as u32);
-    }
-    if row.output_start {
-        let col = row.output_start_col.unwrap_or(0) as usize;
-        if col >= amount {
-            row.output_start_col = Some((col - amount) as u32);
-        } else {
-            row.output_start = false;
-            row.output_start_col = None;
-        }
-    }
 }

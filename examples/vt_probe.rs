@@ -109,18 +109,18 @@ fn flag_names(attrs: CellAttrs) -> Vec<&'static str> {
 fn cells(row: &Row) -> Vec<Value> {
     let mut cells = Vec::with_capacity(row.cells().len());
     for (i, text) in row.cells().iter().enumerate() {
-        let attrs = row.attributes()[i];
+        let attrs = row.cell_metadata()[i].attrs;
         let underline = (1..=5)
             .find(|&n| attrs.contains(CellAttrs::underline_from_sgr(n)))
             .unwrap_or(0);
-        let fg = row.foregrounds()[i];
-        let bg = row.backgrounds()[i];
+        let fg = row.cell_metadata()[i].fg;
+        let bg = row.cell_metadata()[i].bg;
         cells.push(json!({
             "text": text.as_str(), "flags": flag_names(attrs), "underline": underline,
-            "fg": (row.fg_sources()[i] != ColorSource::Default).then_some([fg.red,fg.green,fg.blue]),
-            "bg": (row.bg_sources()[i] != ColorSource::Default).then_some([bg.red,bg.green,bg.blue]),
-            "ul": row.underline_colors()[i].map(|c| [c.red,c.green,c.blue]),
-            "link": row.hyperlinks()[i].is_some(),
+            "fg": (row.cell_metadata()[i].fg_index() != ColorSource::Default).then_some([fg.red,fg.green,fg.blue]),
+            "bg": (row.cell_metadata()[i].bg_index() != ColorSource::Default).then_some([bg.red,bg.green,bg.blue]),
+            "ul": row.cell_metadata()[i].underline_color.map(|c| [c.red,c.green,c.blue]),
+            "link": row.cell_metadata()[i].link.is_some(),
         }));
     }
     cells

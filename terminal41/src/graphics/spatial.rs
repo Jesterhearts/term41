@@ -24,7 +24,7 @@ impl SpatialDelete {
             0 | b'a' => return Some(Self::visible(screen, viewport)),
             b'c' => {
                 let row = screen::active_row_index(screen, viewport);
-                let col = crate::parser::visible_cursor_column(screen, viewport);
+                let col = crate::screen::visible_cursor_column(screen, viewport);
                 (Some(row), Some(cell_screen_columns(screen, row, col)))
             }
             b'p' | b'q' | b'y' => {

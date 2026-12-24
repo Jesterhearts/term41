@@ -268,7 +268,7 @@ fn apply_dcs_action(
         }
         ParsedDcsAction::Sixel { params, payload } => {
             let limit = terminal.protocol.limits.inline_graphics_decoded_bytes;
-            let background = terminal.palette.bg;
+            let background = terminal.colors.palette.bg;
             if let Some(raster) = access
                 .without_lock(|| image41::sixel::measure_sixel(params, &payload, limit, background))
             {

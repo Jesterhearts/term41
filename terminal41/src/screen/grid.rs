@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::VecDeque;
@@ -7,8 +8,6 @@ use palette::Srgb;
 
 use crate::color::ColorSource;
 use crate::screen::row::Row;
-use crate::selection::Selection;
-use crate::selection::append_selected_row;
 
 mod content;
 mod edit;
@@ -116,16 +115,54 @@ pub(crate) struct GridEditJournal {
     /// Whole-row shifts to apply to shell metadata at the end of this action.
     pub(crate) row_shifts: Vec<RowShift>,
     pub(crate) scrolled_rows: Vec<Range<usize>>,
-    pub(crate) selection_edit: Option<SelectionEdit>,
-    pub(crate) command_cell_watch: Option<CommandCellWatch>,
+    /// Watched document cells and the offset from absolute grid rows.
+    pub(crate) cell_watch: Option<CellWatch>,
+    pub(crate) document_offset: u64,
+    pub(crate) damaged_rows: Vec<RowDamage>,
+    /// Prompt row and half-open command cell range in absolute grid
+    /// coordinates.
+    pub(crate) command_cells: Option<(u64, Range<(u64, u32)>)>,
+    pub(crate) command_cells_touched: bool,
 }
 
 #[derive(Debug)]
-pub(crate) struct CommandCellWatch {
-    pub prompt_row: u64,
-    pub start: crate::prompt::TextPoint,
-    pub end: crate::prompt::TextPoint,
-    pub overwritten: bool,
+pub(crate) struct CellWatch {
+    pub(crate) rows: std::ops::RangeInclusive<u64>,
+    pub(crate) first_col: usize,
+    pub(crate) last_col: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct RowDamage {
+    pub(crate) row: u64,
+    columns: Range<usize>,
+}
+
+impl GridEditJournal {
+    pub(crate) fn record_damage(
+        &mut self,
+        row: u64,
+        columns: Range<usize>,
+    ) {
+        let Some(watch) = &self.cell_watch else {
+            return;
+        };
+        if !watch.rows.contains(&row)
+            || columns.is_empty()
+            || (row == *watch.rows.start() && columns.end <= watch.first_col)
+            || (row == *watch.rows.end() && columns.start > watch.last_col)
+        {
+            return;
+        }
+        if let Some(last) = self.damaged_rows.last_mut()
+            && last.row == row
+        {
+            last.columns.start = last.columns.start.min(columns.start);
+            last.columns.end = last.columns.end.max(columns.end);
+        } else {
+            self.damaged_rows.push(RowDamage { row, columns });
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -148,13 +185,6 @@ impl RowShift {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct SelectionEdit {
-    selection: Selection,
-    document_origin: u64,
-    before: BTreeMap<usize, String>,
-}
-
 impl Grid {
     #[inline]
     pub(crate) fn track_command_cell_edit(
@@ -162,11 +192,15 @@ impl Grid {
         local: usize,
         mut columns: Range<usize>,
     ) {
-        let Some(watch) = self.edits.command_cell_watch.as_mut() else {
+        let Some((_, watch)) = self.edits.command_cells.as_ref() else {
             return;
         };
         let row = (self.total_popped + local) as u64;
-        if watch.overwritten || row < watch.start.row || row > watch.end.row || columns.is_empty() {
+        if self.edits.command_cells_touched
+            || row < watch.start.0
+            || row > watch.end.0
+            || columns.is_empty()
+        {
             return;
         }
         if let Some(row) = self.rows.get(local)
@@ -180,36 +214,22 @@ impl Grid {
                 columns.end = columns.end.max(span.end);
             }
         }
-        watch.overwritten = (row > watch.start.row || columns.end > watch.start.col as usize)
-            && (row < watch.end.row || columns.start < watch.end.col as usize);
+        self.edits.command_cells_touched = (row > watch.start.0
+            || columns.end > watch.start.1 as usize)
+            && (row < watch.end.0 || columns.start < watch.end.1 as usize);
     }
 
     pub(crate) fn track_command_rows_removed(
         &mut self,
         rows: Range<usize>,
     ) {
-        let Some(watch) = self.edits.command_cell_watch.as_mut() else {
+        let Some((_, watch)) = self.edits.command_cells.as_ref() else {
             return;
         };
         let first = (self.total_popped + rows.start) as u64;
         let end = (self.total_popped + rows.end) as u64;
-        let watched_end = watch.end.row + u64::from(watch.end.col > 0);
-        watch.overwritten |= first < watched_end && watch.start.row < end;
-    }
-
-    pub(crate) fn watch_selection(
-        &mut self,
-        selection: Option<Selection>,
-        document_origin: u64,
-    ) {
-        self.edits.selection_edit =
-            selection
-                .filter(|selection| !selection.is_empty())
-                .map(|selection| SelectionEdit {
-                    selection,
-                    document_origin,
-                    before: BTreeMap::new(),
-                });
+        let watched_end = watch.end.0 + u64::from(watch.end.1 > 0);
+        self.edits.command_cells_touched |= first < watched_end && watch.start.0 < end;
     }
 
     pub(crate) fn clear_scroll_bottom_wrap(
@@ -228,7 +248,7 @@ impl Grid {
         if let Some(prev) = row.checked_sub(1)
             && self.rows[prev].wrapped
         {
-            self.track_selection_row(prev);
+            self.track_row_damage(prev);
             self.rows[prev].wrapped = false;
             self.rows[prev].wrap_end = None;
             let absolute = self.total_popped + prev;
@@ -241,47 +261,56 @@ impl Grid {
         }
     }
 
-    pub(crate) fn track_selection_row(
+    pub(crate) fn track_row_damage(
         &mut self,
         local: usize,
     ) {
-        let Some(edit) = &mut self.edits.selection_edit else {
-            return;
-        };
-        let absolute = self.total_popped + local;
-        let document = edit.document_origin + absolute as u64;
-        let (start, end) = edit.selection.ordered();
-        if (start.row..=end.row).contains(&document)
-            && let Some(row) = self.rows.get(local)
-        {
-            edit.before.entry(absolute).or_insert_with(|| {
-                let mut text = String::new();
-                append_selected_row(&mut text, row, edit.selection.mode, document, start, end);
-                text
-            });
-        }
+        let document = self.edits.document_offset + (self.total_popped + local) as u64;
+        self.edits.record_damage(document, 0..usize::MAX);
     }
 
-    pub(crate) fn selection_text_changed(&mut self) -> bool {
-        let Some(edit) = &mut self.edits.selection_edit else {
-            return false;
+    #[inline]
+    pub(crate) fn track_cell_damage(
+        &mut self,
+        local: usize,
+        mut columns: Range<usize>,
+    ) {
+        let Some(watch) = &self.edits.cell_watch else {
+            return;
         };
-        let (start, end) = edit.selection.ordered();
-        let mut current = String::new();
-        std::mem::take(&mut edit.before)
-            .into_iter()
-            .any(|(absolute, before)| {
-                let Some(row) = absolute
-                    .checked_sub(self.total_popped)
-                    .and_then(|local| self.rows.get(local))
-                else {
-                    return true;
-                };
-                current.clear();
-                let document = edit.document_origin + absolute as u64;
-                append_selected_row(&mut current, row, edit.selection.mode, document, start, end);
-                current != before
-            })
+        let document = self.edits.document_offset + (self.total_popped + local) as u64;
+        if !watch.rows.contains(&document) || columns.is_empty() {
+            return;
+        }
+        if let Some(row) = self.rows.get(local) {
+            if row.has_wide_cells {
+                // An overwrite can also erase the part of a wide cell outside
+                // its range.
+                columns = row.expand_grapheme_erase_range(columns);
+            }
+            if document < *watch.rows.end()
+                && row.wrapped
+                && let Some(end) = row.wrap_end
+                && columns.end > end
+            {
+                // Extending a wrap can expose cells between the old end and the
+                // write.
+                columns.start = columns.start.min(end);
+                columns.end = row.cells.len();
+            }
+        }
+        self.edits.record_damage(document, columns);
+    }
+
+    pub(crate) fn watched_rows_overlap(
+        &self,
+        local: Range<usize>,
+    ) -> bool {
+        let base = self.edits.document_offset + self.total_popped as u64;
+        self.edits.cell_watch.as_ref().is_some_and(|watch| {
+            base + (local.start as u64) <= *watch.rows.end()
+                && *watch.rows.start() < base + local.end as u64
+        })
     }
 
     pub(crate) fn record_scrolled_rows(
@@ -407,6 +436,7 @@ impl Grid {
     }
 
     pub(crate) fn pop_front_row(&mut self) -> Option<Row> {
+        self.track_command_rows_removed(0..1);
         sized::erase_split_at(self, 1);
         let row = self.rows.pop_front()?;
         self.total_popped += 1;
@@ -426,7 +456,6 @@ impl Grid {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
 
     use config41::default_bg;
     use config41::default_fg;
@@ -442,7 +471,7 @@ mod tests {
         fn scroll_up_in_region(
             &mut self,
             viewport: &Viewport,
-            images: &mut BTreeMap<u64, crate::image::PlacedImage>,
+            images: &mut BTreeMap<u64, crate::screen::placement::PlacedImage>,
             top: u32,
             bottom: u32,
             n: u32,
@@ -450,7 +479,7 @@ mod tests {
         fn scroll_down_in_region(
             &mut self,
             viewport: &Viewport,
-            images: &mut BTreeMap<u64, crate::image::PlacedImage>,
+            images: &mut BTreeMap<u64, crate::screen::placement::PlacedImage>,
             top: u32,
             bottom: u32,
             n: u32,
@@ -468,7 +497,7 @@ mod tests {
         fn scroll_up_in_region(
             &mut self,
             viewport: &Viewport,
-            images: &mut BTreeMap<u64, crate::image::PlacedImage>,
+            images: &mut BTreeMap<u64, crate::screen::placement::PlacedImage>,
             top: u32,
             bottom: u32,
             n: u32,
@@ -479,7 +508,7 @@ mod tests {
         fn scroll_down_in_region(
             &mut self,
             viewport: &Viewport,
-            images: &mut BTreeMap<u64, crate::image::PlacedImage>,
+            images: &mut BTreeMap<u64, crate::screen::placement::PlacedImage>,
             top: u32,
             bottom: u32,
             n: u32,
@@ -820,11 +849,11 @@ mod tests {
         // Color on the next row should land at the right position after pull.
         let mut grid = make_grid(5, &[("abcde", true), ("fg   ", false)]);
         let red = Srgb::new(255, 0, 0);
-        grid.rows[1].fg[0] = red; // 'f' is red
+        grid.rows[1].meta[0].fg = red; // 'f' is red
         grid.reflow(3);
         // "def" in row 1 - 'f' is at col 2.
         assert_eq!(grid.rows[1].cells[2], "f");
-        assert_eq!(grid.rows[1].fg[2], red);
+        assert_eq!(grid.rows[1].meta[2].fg, red);
     }
 
     // ── Reflow: trailing space stripping ────────────────────────────
@@ -940,7 +969,7 @@ mod tests {
             for row in grid.rows.range_mut(discarded) {
                 row.cells.reserve(32);
                 buffers.push(row.cells.as_ptr());
-                row.prompt_start = true;
+                row.marks.prompt_start = true;
                 row.wrapped = true;
                 row.line_attr = crate::screen::row::LineAttr::DoubleWidth;
             }
@@ -956,7 +985,7 @@ mod tests {
             assert_eq!(grid.rows.as_slices().0.len(), 5);
             for row in grid.rows.range(blanks) {
                 assert!(buffers.contains(&row.cells.as_ptr()));
-                assert!(!row.prompt_start && !row.wrapped);
+                assert!(!row.marks.prompt_start && !row.wrapped);
                 assert_eq!(row.line_attr, crate::screen::row::LineAttr::Normal);
             }
         }
@@ -1068,24 +1097,24 @@ mod tests {
     fn scroll_up_preserves_colors() {
         let (mut grid, vp) = make_grid_with_scrollback(3, 3, &['A', 'B', 'C']);
         let red = Srgb::new(255, 0, 0);
-        grid.rows[1].fg[0] = red; // row B, first cell
+        grid.rows[1].meta[0].fg = red; // row B, first cell
         grid.scroll_up_in_region(&vp, &mut BTreeMap::new(), 0, 2, 1);
         // B is now row 0; its color should survive.
-        assert_eq!(grid.rows[0].fg[0], red);
+        assert_eq!(grid.rows[0].meta[0].fg, red);
         // New blank row at bottom should have default colors.
-        assert_eq!(grid.rows[2].fg[0], default_fg());
+        assert_eq!(grid.rows[2].meta[0].fg, default_fg());
     }
 
     #[test]
     fn scroll_down_preserves_colors() {
         let (mut grid, vp) = make_grid_with_scrollback(3, 3, &['A', 'B', 'C']);
         let blue = Srgb::new(0, 0, 255);
-        grid.rows[1].fg[0] = blue; // row B
+        grid.rows[1].meta[0].fg = blue; // row B
         grid.scroll_down_in_region(&vp, &mut BTreeMap::new(), 0, 2, 1);
         // B moved from row 1 to row 2.
-        assert_eq!(grid.rows[2].fg[0], blue);
+        assert_eq!(grid.rows[2].meta[0].fg, blue);
         // New blank row at top should have default colors.
-        assert_eq!(grid.rows[0].fg[0], default_fg());
+        assert_eq!(grid.rows[0].meta[0].fg, default_fg());
     }
 
     #[test]
@@ -1340,20 +1369,20 @@ mod tests {
     fn reflow_shrink_preserves_colors() {
         let mut grid = make_grid(6, &[("abcdef", false)]);
         let red = Srgb::new(255, 0, 0);
-        grid.rows[0].fg[3] = red; // 'd' is red
+        grid.rows[0].meta[3].fg = red; // 'd' is red
         grid.reflow(3);
         // 'd' is now at row 1, col 0.
-        assert_eq!(grid.rows[1].fg[0], red);
+        assert_eq!(grid.rows[1].meta[0].fg, red);
     }
 
     #[test]
     fn reflow_grow_preserves_colors() {
         let mut grid = make_grid(3, &[("abc", true), ("def", false)]);
         let red = Srgb::new(255, 0, 0);
-        grid.rows[1].fg[0] = red; // 'd' is red
+        grid.rows[1].meta[0].fg = red; // 'd' is red
         grid.reflow(6);
         // Merged into one row: "abcdef". 'd' is at col 3.
-        assert_eq!(grid.rows[0].fg[3], red);
+        assert_eq!(grid.rows[0].meta[3].fg, red);
     }
 
     // ── 4. push_visible_row ─────────────────────────────────────────
@@ -1540,16 +1569,16 @@ mod tests {
         // when the grow width is more than double the shrunk width.
         let mut grid = make_grid(10, &[("abcdefghij", false)]);
         let red = Srgb::new(255, 0, 0);
-        grid.rows[0].fg[6] = red; // 'g' is red
+        grid.rows[0].meta[6].fg = red; // 'g' is red
 
         grid.reflow(3);
         // After shrink: "abc"W "def"W "ghi"W "j  "U - 'g' at row 2 col 0.
         assert_eq!(grid.rows[2].cells[0], "g");
-        assert_eq!(grid.rows[2].fg[0], red);
+        assert_eq!(grid.rows[2].meta[0].fg, red);
 
         grid.reflow(10);
         // After roundtrip: 'g' should be back at col 6 with its red color.
         assert_eq!(grid.rows[0].cells[6], "g");
-        assert_eq!(grid.rows[0].fg[6], red);
+        assert_eq!(grid.rows[0].meta[6].fg, red);
     }
 }

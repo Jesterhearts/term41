@@ -276,7 +276,7 @@ impl Terminal {
     /// Keep Kitty file overflow replies with the permission requests so a
     /// host that settles requests asynchronously can deliver them in order.
     pub fn defer_kitty_file_denials(&mut self) {
-        self.defer_kitty_file_denials = true;
+        self.host_reports.defer_kitty_file_denials = true;
     }
 
     /// Queue a reply from a host permission decision. The caller must wake
@@ -286,10 +286,13 @@ impl Terminal {
         &mut self,
         bytes: &[u8],
     ) -> std::io::Result<()> {
-        if bytes.len() > MAX_PENDING_HOST_REPLY_BYTES - self.pending_host_replies.len() {
+        if bytes.len() > MAX_PENDING_HOST_REPLY_BYTES - self.host_reports.pending_host_replies.len()
+        {
             return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
         }
-        self.pending_host_replies.extend_from_slice(bytes);
+        self.host_reports
+            .pending_host_replies
+            .extend_from_slice(bytes);
         Ok(())
     }
 

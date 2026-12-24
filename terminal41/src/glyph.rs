@@ -128,6 +128,7 @@ fn coverage(
                 .is_some()
         });
         let system = terminal
+            .metrics
             .grapheme_widths
             .as_ref()
             .and_then(|fonts| fonts.covers(cp));

@@ -253,7 +253,7 @@ pub(super) fn commit_kitty_placement(
 
     if move_cursor
         && screen::active_row_index(screen, viewport) == row
-        && crate::parser::visible_cursor_column(screen, viewport) == col
+        && crate::screen::visible_cursor_column(screen, viewport) == col
     {
         // Kitty counts the starting row. Its written protocol counts only rows
         // crossed.
@@ -262,7 +262,7 @@ pub(super) fn commit_kitty_placement(
             config41::KittyCursorMovement::Spec => rows,
         };
         crate::image::advance_cursor_after_inline_image(screen, viewport, down);
-        let right = crate::parser::current_row_display_cols(screen, viewport) - 1;
+        let right = crate::screen::current_row_display_cols(screen, viewport) - 1;
         screen.cursor.col = col.saturating_add(cols).min(right);
     }
 }
@@ -329,7 +329,7 @@ pub(super) fn placement_anchor(
     let Some(relative) = relative_placement(cmd, screen, store)? else {
         return Ok(KittyPlacementAnchor {
             row: screen::active_row_index(screen, viewport),
-            col: crate::parser::visible_cursor_column(screen, viewport),
+            col: crate::screen::visible_cursor_column(screen, viewport),
             from_cursor: true,
         });
     };

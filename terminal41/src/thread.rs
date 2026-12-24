@@ -214,7 +214,6 @@ impl TerminalThread {
                     prefix: &mut prefix,
                     output_drained: &mut output_drained,
                 },
-                Instant::now,
             );
             if AssertUnwindSafe(task).catch_unwind().await.is_err() {
                 failed.store(true, Ordering::Release);

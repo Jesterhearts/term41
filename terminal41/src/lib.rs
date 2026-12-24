@@ -113,6 +113,7 @@ pub use crate::metadata::CommandMeta;
 pub use crate::metadata::CommandMetas;
 pub use crate::metadata::ShellIntegrationPhase;
 pub use crate::metadata::TerminalMetadata;
+pub(crate) use crate::metadata::apply_status_display_mode;
 pub use crate::metadata::single_line_display_text;
 pub use crate::osc::notification::DesktopNotification;
 pub use crate::osc::notification::NotificationBatch;
@@ -120,8 +121,6 @@ pub use crate::osc::notification::NotificationOptions;
 pub use crate::osc::notification::NotificationSupport;
 pub use crate::osc::notification::Occasion;
 pub use crate::osc::shell_integration::ShellHistoryFile;
-pub(crate) use crate::parser::MainCsiAction;
-pub(crate) use crate::parser::ParsedCsiAction;
 pub use crate::processing::HostInput;
 pub use crate::processing::HostInputEffects;
 pub use crate::processing::HostMouse;
@@ -137,7 +136,6 @@ pub(crate) use crate::report::deccir_report;
 pub(crate) use crate::report::dectabsr_report;
 pub use crate::screen::Screen;
 pub use crate::screen::StatusDisplayKind;
-pub(crate) use crate::screen::apply_status_display_mode;
 pub use crate::screen::grid::Viewport;
 pub use crate::screen::hyperlink::HyperlinkRegistry;
 pub use crate::screen::row::LineAttr;
@@ -147,6 +145,7 @@ pub use crate::text_size::grapheme_columns;
 pub use crate::text_size::sized_grapheme_width;
 
 mod text_size;
+pub use crate::screen::row::CellMeta;
 pub use crate::screen::row::Row;
 pub use crate::snapshot::RowSnapshot;
 pub use crate::snapshot::SearchSnapshot;
@@ -291,11 +290,11 @@ mod terminal_effects_tests {
                 term.shell_prompt_history_file(),
                 Some(&crate::ShellHistoryFile::Disabled)
             );
-            assert_eq!(term.active.grid.rows[1].command_start_col, Some(3));
+            assert_eq!(term.active.grid.rows[1].marks.command_start_col, Some(3));
 
             term.process(b"\x1b]133;C\x07\x1b]133;D;7\x07");
             assert!(!term.trusted_shell_prompt());
-            assert_eq!(term.active.grid.rows[0].exit_status, Some(7));
+            assert_eq!(term.active.grid.rows[0].marks.exit_status, Some(7));
         }
     }
 
@@ -308,7 +307,7 @@ mod terminal_effects_tests {
             term.metadata.shell_integration_phase,
             ShellIntegrationPhase::Command
         );
-        assert_eq!(term.active.grid.rows[0].command_start_col, Some(3));
+        assert_eq!(term.active.grid.rows[0].marks.command_start_col, Some(3));
         assert!(!term.trusted_shell_prompt());
         assert!(!term.has_seen_authenticated_shell_prompt());
     }
@@ -364,7 +363,7 @@ mod terminal_effects_tests {
                 .grid
                 .rows
                 .iter()
-                .any(|row| row.exit_status == Some(23))
+                .any(|row| row.marks.exit_status == Some(23))
         );
 
         let next = b"\x1b]133;A;term41=local;powershell=2\x07PS> ";
@@ -392,7 +391,7 @@ mod terminal_effects_tests {
         term.process(b"\x1b]133;R;start;term41=local\x07\r\n\x1b]133;R;end;term41=local\x07");
         assert!(term.effects.input_context_changed);
         assert!(term.trusted_shell_prompt());
-        assert!(term.inner.shell_prompt_trust.draft.right_prompt.is_none());
+        assert!(term.metadata.right_prompt.bounds().is_none());
     }
 }
 
@@ -453,7 +452,7 @@ mod command_block_tests {
         term.process(b"\x1b]133;A\x07$ ");
 
         assert!(term.active.archive.blocks().is_empty());
-        assert!(term.active.grid.rows[0].prompt_start);
+        assert!(term.active.grid.rows[0].marks.prompt_start);
         assert!(row_text(&term.active.grid.rows[0]).starts_with("$ "));
     }
 
@@ -468,7 +467,7 @@ mod command_block_tests {
         assert_eq!(term.active.archive.blocks().len(), 2);
         assert!(row_text(&term.active.archive.blocks()[0].grid.rows[0]).starts_with("old"));
         assert!(row_text(&term.active.archive.blocks()[1].grid.rows[0]).starts_with("$ "));
-        assert!(term.active.grid.rows[0].prompt_start);
+        assert!(term.active.grid.rows[0].marks.prompt_start);
     }
 
     #[test]
@@ -562,7 +561,9 @@ mod command_block_tests {
 
         assert_eq!(term.active.archive.blocks().len(), 1);
         assert_eq!(
-            term.active.archive.blocks()[0].grid.rows[0].exit_status,
+            term.active.archive.blocks()[0].grid.rows[0]
+                .marks
+                .exit_status,
             Some(130)
         );
         assert!(row_text(&term.active.grid.rows[0]).starts_with("$ "));
@@ -911,8 +912,8 @@ mod emoji_compatibility_tests {
         assert!(row.cells[1].is_empty());
         assert_eq!(row.cells[2], " ");
         assert_eq!(row.cells[3], "B");
-        assert_eq!(row.fg[0], row.fg[1]);
-        assert_ne!(row.fg[0], term.active.pen.fg);
+        assert_eq!(row.meta[0].fg, row.meta[1].fg);
+        assert_ne!(row.meta[0].fg, term.active.pen.fg);
         assert_eq!(term.cursor_col(), 2);
 
         term.process(b"\x1b[2GQ");

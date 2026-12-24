@@ -106,17 +106,17 @@ impl crate::Terminal {
         }
         if self.default_status_display != settings.status_display {
             let grid_before = self.grid_shape();
-            crate::screen::set_default_status_display(
+            crate::metadata::set_default_status_display(
                 &mut self.active,
                 &mut self.stash,
                 &mut self.viewport,
-                &self.palette,
+                &self.colors.palette,
                 &mut self.default_status_display,
                 settings.status_display,
                 Some(&mut self.metadata),
             );
             if self.grid_shape() != grid_before {
-                self.invalidate_grid_metrics();
+                self.on_geometry_changed(false);
             }
         }
         set_scrollback_policy(
@@ -125,31 +125,27 @@ impl crate::Terminal {
             &self.viewport,
             settings.scrollback_lines,
         );
-        let primary = self.primary_screen();
-        self.metadata
-            .command_metas
-            .retire_before(primary.grid.total_popped as u64);
+        self.settle_scrollback();
         self.search.invalidate();
-        self.validate_retained_selection();
         set_feature_permissions(&mut self.protocol, settings.permissions.clone());
         set_terminal_limits(&mut self.protocol, settings.limits);
         let report_palette_change =
-            self.modes.color_scheme_reporting && &self.base_palette != settings.palette;
+            self.modes.color_scheme_reporting && &self.colors.base_palette != settings.palette;
         set_palette(
             &mut self.active,
             &mut self.stash,
-            &mut self.palette,
-            &mut self.base_palette,
-            &mut self.dec_color,
-            &self.runtime_colors,
+            &mut self.colors.palette,
+            &mut self.colors.base_palette,
+            &mut self.colors.dec_color,
+            &self.colors.runtime_colors,
             settings.palette.clone(),
         );
-        crate::screen::palette_sync::flush_palette_rows(self);
+        self.flush_palette_rows();
         if report_palette_change {
             write_color_scheme_report(
-                &mut self.pending_color_scheme_reports,
+                &mut self.host_reports.pending_color_scheme_reports,
                 self.modes.c1_mode,
-                self.base_palette.bg,
+                self.colors.base_palette.bg,
             );
         }
         self.invalidate_snapshot_rows();
@@ -163,11 +159,7 @@ impl crate::Terminal {
         height: u32,
     ) {
         let cell_size = (width.max(1), height.max(1));
-        if (self.cell_width, self.cell_height) != cell_size {
-            self.modes.clear_locator_position();
-            // A font change can move images without changing the grid size.
-            self.snapshot.invalidate_grid();
-            self.invalidate_grid_metrics();
+        if (self.metrics.cell_width, self.metrics.cell_height) != cell_size {
             let reading_position = screen::reading_position(&self.active, &self.viewport);
             for screen in [&mut self.active, &mut self.stash] {
                 screen.image_cell_size = cell_size;
@@ -181,9 +173,9 @@ impl crate::Terminal {
                 }
             }
             screen::restore_reading_position(&mut self.active, &self.viewport, reading_position);
+            (self.metrics.cell_width, self.metrics.cell_height) = cell_size;
+            self.on_geometry_changed(false);
         }
-        (self.cell_width, self.cell_height) = cell_size;
-        self.invalidate_snapshot_rows();
     }
 }
 
@@ -297,7 +289,7 @@ pub(crate) fn set_default_status_display(
     default_status_display: &mut StatusDisplayKind,
     status_display: StatusDisplayKind,
 ) {
-    crate::screen::set_default_status_display(
+    crate::metadata::set_default_status_display(
         active,
         stash,
         viewport,
@@ -474,12 +466,12 @@ mod tests {
 
         term.set_palette(new.clone());
 
-        assert_eq!(term.palette.fg, new.fg);
-        assert_eq!(term.palette.bg, new.bg);
+        assert_eq!(term.colors.palette.fg, new.fg);
+        assert_eq!(term.colors.palette.bg, new.bg);
         assert_eq!(term.active.grid.default_fg, new.fg);
         assert_eq!(term.active.grid.default_bg, new.bg);
-        assert_eq!(term.active.grid.rows[0].fg[0], new.fg);
-        assert_eq!(term.active.grid.rows[0].bg[0], new.bg);
+        assert_eq!(term.active.grid.rows[0].meta[0].fg, new.fg);
+        assert_eq!(term.active.grid.rows[0].meta[0].bg, new.bg);
         assert_eq!(term.active.pen.fg, new.fg);
         assert_eq!(term.active.pen.bg, new.bg);
     }
@@ -488,14 +480,14 @@ mod tests {
     fn set_palette_preserves_non_default_foreground_colors() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"\x1b[31mx");
-        let old_fg = term.active.grid.rows[0].fg[0];
+        let old_fg = term.active.grid.rows[0].meta[0].fg;
         let mut new = term.palette().clone();
         new.fg = Srgb::new(10, 20, 30);
         new.bg = Srgb::new(40, 50, 60);
 
         term.set_palette(new);
 
-        assert_eq!(term.active.grid.rows[0].fg[0], old_fg);
+        assert_eq!(term.active.grid.rows[0].meta[0].fg, old_fg);
     }
 
     #[test]
@@ -509,9 +501,9 @@ mod tests {
         term.set_palette(new);
 
         let row = &term.active.grid.rows[0];
-        assert_eq!(row.fg[0], new_red);
-        assert_eq!(row.bg[0], new_red);
-        assert_eq!(row.underline_color[0], Some(new_red));
+        assert_eq!(row.meta[0].fg, new_red);
+        assert_eq!(row.meta[0].bg, new_red);
+        assert_eq!(row.meta[0].underline_color, Some(new_red));
         assert_eq!(term.active.pen.fg, new_red);
         assert_eq!(term.active.pen.bg, new_red);
         assert_eq!(term.active.pen.underline_color, Some(new_red));
@@ -530,9 +522,9 @@ mod tests {
         term.set_palette(new);
 
         let row = &term.active.grid.rows[0];
-        assert_eq!(row.fg[0], explicit);
-        assert_eq!(row.bg[0], Srgb::new(4, 5, 6));
-        assert_eq!(row.underline_color[0], Some(Srgb::new(7, 8, 9)));
+        assert_eq!(row.meta[0].fg, explicit);
+        assert_eq!(row.meta[0].bg, Srgb::new(4, 5, 6));
+        assert_eq!(row.meta[0].underline_color, Some(Srgb::new(7, 8, 9)));
     }
 
     #[test]
@@ -546,7 +538,7 @@ mod tests {
         term.set_palette(new);
 
         let row = &term.active.grid.rows[0];
-        assert_eq!(row.fg[0], new_red);
-        assert_eq!(row.fg[1], Srgb::new(205, 0, 0));
+        assert_eq!(row.meta[0].fg, new_red);
+        assert_eq!(row.meta[1].fg, Srgb::new(205, 0, 0));
     }
 }

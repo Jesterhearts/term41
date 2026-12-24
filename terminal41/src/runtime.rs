@@ -19,7 +19,7 @@ use crate::processing::BatchBudget;
 use crate::processing::PARSE_SLICE;
 use crate::processing::TerminalAccess;
 use crate::processing::drain_host_reports;
-use crate::publish_terminal_snapshot;
+use crate::snapshot::publish_terminal_snapshot_at;
 use crate::thread::OutputPrefixRequest;
 
 pub(crate) struct OutputPrefix {
@@ -103,6 +103,21 @@ struct TaskLoopState {
     scroll_delay_left: Duration,
 }
 
+impl TaskLoopState {
+    fn new(started: Instant) -> Self {
+        Self {
+            consumer_started: started,
+            last_output: started,
+            processor: TerminalProcessor::new(),
+            buf: vec![0; MAX_READ_CHUNK],
+            read: 0,
+            offset: 0,
+            exit_drain_cutoff: None,
+            scroll_delay_left: SCROLL_PACING_LIMIT,
+        }
+    }
+}
+
 #[derive(Default)]
 struct BatchOutcome {
     hit_budget: bool,
@@ -114,7 +129,6 @@ struct BatchOutcome {
 pub(crate) async fn run_terminal_task(
     mut io: TaskIo<'_>,
     mut control: TaskControl<'_>,
-    now: impl Fn() -> Instant,
 ) {
     let started = Instant::now();
     io.pty_reader.begin_exit_drain_window(started);
@@ -122,18 +136,9 @@ pub(crate) async fn run_terminal_task(
         .lock()
         .pending_clipboard_read
         .set_task_wake(control.wake.clone());
-    let mut state = TaskLoopState {
-        consumer_started: started,
-        last_output: started,
-        processor: TerminalProcessor::new(),
-        buf: vec![0; MAX_READ_CHUNK],
-        read: 0,
-        offset: 0,
-        exit_drain_cutoff: None,
-        scroll_delay_left: SCROLL_PACING_LIMIT,
-    };
+    let mut state = TaskLoopState::new(started);
     while !control.stop.load(Ordering::Acquire) {
-        let mut batch = process_batch(&mut state, &mut io, &mut control, &now);
+        let mut batch = process_batch(&mut state, &mut io, &mut control, Instant::now());
         if control.stop.load(Ordering::Acquire) {
             break;
         }
@@ -174,11 +179,10 @@ fn process_batch(
     state: &mut TaskLoopState,
     io: &mut TaskIo<'_>,
     control: &mut TaskControl<'_>,
-    now: &dyn Fn() -> Instant,
+    batch_started: Instant,
 ) -> BatchOutcome {
     io.pty_reader.clear_pending();
     let mut batch = BatchOutcome::default();
-    let batch_started = now();
     // Cut off incoming bytes even while the parser has accepted work left.
     if control.output_drained.is_some()
         && io.pty_reader.advance_exit_drain(
@@ -190,12 +194,7 @@ fn process_batch(
     {
         state.exit_drain_cutoff = Some(PtyOutputEnd::DrainTimeout);
     }
-    let mut budget = BatchBudget {
-        deadline: batch_started + TERMINAL_BATCH_TIME_BUDGET,
-        now,
-        remaining_repeats: 4096,
-        pace_scroll: false,
-    };
+    let mut budget = BatchBudget::new(batch_started + TERMINAL_BATCH_TIME_BUDGET, 4096, false);
     while !control.stop.load(Ordering::Acquire) {
         if control.prefix.is_none()
             && let Some(request) = control.output_prefix.lock().pop_front()
@@ -210,7 +209,7 @@ fn process_batch(
             continue;
         }
         if state.offset == state.read && !state.processor.has_pending_work() {
-            match read_pty_chunk(state, io, control, now) {
+            match read_pty_chunk(state, io, control) {
                 ReadOutcome::Read => {}
                 ReadOutcome::Retry => continue,
                 ReadOutcome::Empty(end) => {
@@ -278,7 +277,6 @@ fn read_pty_chunk(
     state: &mut TaskLoopState,
     io: &mut TaskIo<'_>,
     control: &mut TaskControl<'_>,
-    now: &dyn Fn() -> Instant,
 ) -> ReadOutcome {
     if state.read != 0 {
         state.last_output = Instant::now();
@@ -298,7 +296,7 @@ fn read_pty_chunk(
                 state.consumer_started,
                 state.last_output,
                 true,
-                now(),
+                Instant::now(),
             )
         {
             // The pump can still commit staged bytes after the cutoff.
@@ -340,8 +338,8 @@ fn publish_and_drain_host(
     let mut host_effects = TerminalEffects::default();
     let deadline_and_search = {
         let mut terminal = io.terminal.lock();
-        crate::screen::palette_sync::flush_palette_rows(&mut terminal);
-        publish_terminal_snapshot(&mut terminal, &mut io.snapshot_publisher);
+        terminal.flush_palette_rows();
+        publish_terminal_snapshot_at(&mut terminal, &mut io.snapshot_publisher, Instant::now());
         // Host changes can wake the task without any new PTY output.
         drain_host_reports(&mut terminal, &mut host_effects);
         let deadline = next_wake_deadline(&mut state.processor, &mut terminal, Instant::now());
@@ -486,7 +484,6 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let replies = Arc::new(Mutex::new(Vec::new()));
         let delivered = replies.clone();
-        let batch_start = Instant::now();
         crate::thread::parser_runtime()
             .unwrap()
             .block_on(super::run_terminal_task(
@@ -513,7 +510,6 @@ mod tests {
                     prefix: &mut None,
                     output_drained: &mut None,
                 },
-                || batch_start,
             ));
         assert_eq!(
             *replies.lock(),
@@ -569,7 +565,6 @@ mod tests {
                         stop_after_drain.store(true, Ordering::Release)
                     })),
                 },
-                Instant::now,
             ));
         let replies = received.try_recv().unwrap();
         assert_eq!(replies.len(), 1);
@@ -610,33 +605,31 @@ mod tests {
         let mut terminal = TestTerm::new_80x24().inner;
         let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
         let reader = reader_with_ended_output(&input, PtyOutputEnd::Eof);
-        let stop = Arc::new(AtomicBool::new(false));
-        let batches = Arc::new(Mutex::new(Vec::new()));
-        let delivered = batches.clone();
-        let batch_start = Instant::now();
-        crate::thread::parser_runtime()
-            .unwrap()
-            .block_on(super::run_terminal_task(
-                super::TaskIo {
-                    terminal: Arc::new(Mutex::new(terminal)),
-                    pty_reader: reader,
-                    snapshot_publisher: publisher,
-                    snapshot_ready: &|| stop.store(true, Ordering::Release),
-                    tee_read: Box::new(|_| {}),
-                    deliver_effects: Box::new(move |effects| delivered.lock().push(effects)),
-                },
-                super::TaskControl {
-                    wake: &Arc::default(),
-                    stop: &stop,
-                    output_prefix: &Mutex::default(),
-                    prefix: &mut None,
-                    output_drained: &mut None,
-                },
-                || batch_start,
-            ));
-        let batches = batches.lock();
-        assert_eq!(batches.len(), 1);
-        let batch = &batches[0];
+        let mut io = super::TaskIo {
+            terminal: Arc::new(Mutex::new(terminal)),
+            pty_reader: reader,
+            snapshot_publisher: publisher,
+            snapshot_ready: &|| {},
+            tee_read: Box::new(|_| {}),
+            deliver_effects: Box::new(|_| {}),
+        };
+        let mut control = super::TaskControl {
+            wake: &Arc::default(),
+            stop: &AtomicBool::new(false),
+            output_prefix: &Mutex::default(),
+            prefix: &mut None,
+            output_drained: &mut None,
+        };
+        let start = Instant::now();
+        let mut state = super::TaskLoopState::new(start);
+        let batch = super::process_batch(
+            &mut state,
+            &mut io,
+            &mut control,
+            start + Duration::from_secs(5),
+        );
+        assert_eq!(batch.drained, Some(PtyOutputEnd::Eof));
+        let batch = batch.effects;
         assert_eq!(batch.host_bytes, expected.as_bytes());
         assert_eq!(batch.dropped_iterm_downloads, 1);
         let downloads: Vec<_> = batch
@@ -717,7 +710,6 @@ mod tests {
         let stop_after_drain = stop.clone();
         let replies = Arc::new(Mutex::new(Vec::new()));
         let delivered = replies.clone();
-        let now = Instant::now();
         crate::thread::parser_runtime()
             .unwrap()
             .block_on(super::run_terminal_task(
@@ -745,7 +737,6 @@ mod tests {
                         stop_after_drain.store(true, Ordering::Release);
                     })),
                 },
-                || now,
             ));
         let replies = replies.lock();
         let encoded = replies
@@ -817,7 +808,6 @@ mod tests {
                         prefix: &mut prefix,
                         output_drained: &mut drained,
                     },
-                    Instant::now,
                 ));
                 assert!(
                     poll_fn(|cx| Poll::Ready(task.as_mut().poll(cx)))
@@ -872,12 +862,7 @@ mod tests {
         let mut batches = 0;
         let start = Instant::now();
         while offset < data.len() || processor.has_pending_work() {
-            let mut budget = BatchBudget {
-                deadline: start + Duration::from_secs(1),
-                now: &|| start,
-                remaining_repeats: 1024,
-                pace_scroll: false,
-            };
+            let mut budget = BatchBudget::new(start + Duration::from_secs(1), 1024, false);
             let (consumed, _) = processor.process(
                 TerminalAccess::Shared(&mut terminal.lock()),
                 &data[offset..],
@@ -924,12 +909,7 @@ mod tests {
     fn smooth_scroll_yields_after_a_line_scroll_in_live_batches() {
         let mut term = TestTerm::new(10, 2, 0, 16, 8);
         let mut processor = TerminalProcessor::new();
-        let mut budget = BatchBudget {
-            deadline: Instant::now() + Duration::from_secs(5),
-            now: &Instant::now,
-            remaining_repeats: 4096,
-            pace_scroll: true,
-        };
+        let mut budget = BatchBudget::new(Instant::now() + Duration::from_secs(5), 4096, true);
         let input = b"\x1b[?4hA\r\nB\r\nC";
         let (used, _) = processor.process(
             TerminalAccess::Exclusive(&mut term.inner),
@@ -945,12 +925,7 @@ mod tests {
     fn smooth_scroll_yields_at_each_wrap_in_a_continuous_ascii_run() {
         let mut term = TestTerm::new(4, 2, 0, 16, 8);
         let mut processor = TerminalProcessor::new();
-        let mut budget = BatchBudget {
-            deadline: Instant::now() + Duration::from_secs(5),
-            now: &Instant::now,
-            remaining_repeats: 4096,
-            pace_scroll: true,
-        };
+        let mut budget = BatchBudget::new(Instant::now() + Duration::from_secs(5), 4096, true);
         let mode = b"\x1b[?4h";
         let input = b"\x1b[?4habcdefghijklmnopqrst";
         let (first, _) = processor.process(
@@ -990,12 +965,7 @@ mod tests {
         let mut term = TestTerm::new(4, 2, 0, 16, 8);
         let mut reference = TestTerm::new(4, 2, 0, 16, 8);
         let mut processor = TerminalProcessor::new();
-        let mut budget = BatchBudget {
-            deadline: Instant::now() + Duration::from_secs(5),
-            now: &Instant::now,
-            remaining_repeats: 4096,
-            pace_scroll: true,
-        };
+        let mut budget = BatchBudget::new(Instant::now() + Duration::from_secs(5), 4096, true);
         let input = "\x1b[?4h\x1b[?2027habécdéfg界\u{301}hi🦀jklmn";
         let mut remaining = input.as_bytes();
         for (expected, scrolls) in [
@@ -1076,7 +1046,6 @@ mod tests {
                         assert_eq!(end, crate::TerminalOutputEnd::Closed)
                     })),
                 },
-                || now,
             ));
     }
 
@@ -1100,110 +1069,101 @@ mod tests {
 
         let mut terminal = TestTerm::new(10, 2, 0, 16, 8).inner;
         let (publisher, output) = crate::terminal_snapshot_buffer(&mut terminal);
-        let snapshots = Mutex::new((output, 0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let now = Instant::now();
-        crate::thread::parser_runtime()
-            .unwrap()
-            .block_on(super::run_terminal_task(
-                super::TaskIo {
-                    terminal: Arc::new(Mutex::new(terminal)),
-                    pty_reader: reader,
-                    snapshot_publisher: publisher,
-                    snapshot_ready: &|| {
-                        let (output, count) = &mut *snapshots.lock();
-                        *count += 1;
-                        assert!(*count <= 5, "scrolling did not catch up");
-                        if output.read().rows[1].cells[0] == "Z" {
-                            stop.store(true, Ordering::Release);
-                        }
-                    },
-                    tee_read: Box::new(|_| {}),
-                    deliver_effects: Box::new(|_| {}),
-                },
-                super::TaskControl {
-                    wake: &Arc::default(),
-                    stop: &stop,
-                    output_prefix: &Mutex::default(),
-                    prefix: &mut None,
-                    output_drained: &mut None,
-                },
-                || now,
+        let mut output = output;
+        let mut io = super::TaskIo {
+            terminal: Arc::new(Mutex::new(terminal)),
+            pty_reader: reader,
+            snapshot_publisher: publisher,
+            snapshot_ready: &|| {},
+            tee_read: Box::new(|_| {}),
+            deliver_effects: Box::new(|_| {}),
+        };
+        let mut control = super::TaskControl {
+            wake: &Arc::default(),
+            stop: &AtomicBool::new(false),
+            output_prefix: &Mutex::default(),
+            prefix: &mut None,
+            output_drained: &mut None,
+        };
+        let start = Instant::now();
+        let mut state = super::TaskLoopState::new(start);
+        let runtime = crate::thread::parser_runtime().unwrap();
+        for _ in 0..4 {
+            let batch = super::process_batch(
+                &mut state,
+                &mut io,
+                &mut control,
+                start + Duration::from_secs(5),
+            );
+            assert!(batch.pace_scroll);
+            runtime.block_on(super::sleep_until_next_wake(
+                &mut state,
+                &io.pty_reader,
+                &mut control,
+                &batch,
+                None,
+                false,
             ));
-        assert_eq!(snapshots.into_inner().1, 5);
+        }
+        assert!(state.scroll_delay_left.is_zero());
+        let mut batch = super::process_batch(
+            &mut state,
+            &mut io,
+            &mut control,
+            start + Duration::from_secs(5),
+        );
+        assert!(!batch.pace_scroll);
+        super::publish_and_drain_host(&mut state, &mut io, &mut batch);
+        output.update();
+        assert_eq!(output.read().rows[1].cells[0], "Z");
     }
 
     #[cfg(unix)]
     #[test]
     fn terminal_batch_yields_at_the_deadline_and_resumes_pending_output() {
-        use std::cell::Cell;
-
-        let (_pty, _writer, mut reader) = spawn_shell(
-            TEST_GEOMETRY,
-            "printf 'x\\033[2bZ'",
-            Arc::new(OnceLock::from(thread::current())),
-        );
-        let timeout = Instant::now() + Duration::from_secs(5);
-        while reader.buffered_output_len() < b"x\x1b[2bZ".len() {
-            assert!(
-                Instant::now() < timeout,
-                "PTY did not buffer the test input"
-            );
-            thread::park_timeout(Duration::from_millis(1));
-        }
-
-        let start = Instant::now();
-        let deadline = start + super::TERMINAL_BATCH_TIME_BUDGET;
-        // Let the parser queue the repeat just before the deadline, then make
-        // the pending repeat and the trailing Z wait for the next batch.
-        let clock_reads = Cell::new(0);
-        let batch_now = || {
-            let read = clock_reads.get();
-            clock_reads.set(read + 1);
-            assert!(read < 32, "worker did not advance to the next batch");
-            match read {
-                0 => start,
-                1 => deadline - Duration::from_nanos(1),
-                _ => deadline,
-            }
-        };
-
         let mut terminal = TestTerm::new_80x24().inner;
-        let (publisher, output) = crate::terminal_snapshot_buffer(&mut terminal);
-        let output = Mutex::new(output);
-        let stop = Arc::new(AtomicBool::new(false));
-        let first_snapshot = AtomicBool::new(true);
-        crate::thread::parser_runtime()
-            .unwrap()
-            .block_on(super::run_terminal_task(
-                super::TaskIo {
-                    terminal: Arc::new(Mutex::new(terminal)),
-                    pty_reader: reader,
-                    snapshot_publisher: publisher,
-                    snapshot_ready: &|| {
-                        let mut output = output.lock();
-                        let cells = &output.read().rows[0].cells;
-                        let expected = if first_snapshot.swap(false, Ordering::Relaxed) {
-                            ["x", " ", " ", " "]
-                        } else {
-                            stop.store(true, Ordering::Release);
-                            ["x", "x", "x", "Z"]
-                        };
-                        assert_eq!(cells[..4], expected);
-                    },
-                    tee_read: Box::new(|_| {}),
-                    deliver_effects: Box::new(|_| {}),
-                },
-                super::TaskControl {
-                    wake: &Arc::default(),
-                    stop: &stop,
-                    output_prefix: &Mutex::default(),
-                    prefix: &mut None,
-                    output_drained: &mut None,
-                },
-                batch_now,
-            ));
-        assert!(stop.load(Ordering::Acquire));
+        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
+        let start = Instant::now();
+        let mut state = super::TaskLoopState::new(start);
+        let mut budget = BatchBudget::new(start, 4096, false);
+        budget.expire_after_checks(1);
+        state.processor.process(
+            TerminalAccess::Exclusive(&mut terminal),
+            b"x\x1b[2b",
+            Some(&mut budget),
+        );
+        assert!(state.processor.has_pending_work());
+
+        let mut io = super::TaskIo {
+            terminal: Arc::new(Mutex::new(terminal)),
+            pty_reader: reader_with_ended_output(b"Z", PtyOutputEnd::Eof),
+            snapshot_publisher: publisher,
+            snapshot_ready: &|| {},
+            tee_read: Box::new(|_| {}),
+            deliver_effects: Box::new(|_| {}),
+        };
+        let mut control = super::TaskControl {
+            wake: &Arc::default(),
+            stop: &AtomicBool::new(false),
+            output_prefix: &Mutex::default(),
+            prefix: &mut None,
+            output_drained: &mut None,
+        };
+        let expired = start - super::TERMINAL_BATCH_TIME_BUDGET;
+        let batch = super::process_batch(&mut state, &mut io, &mut control, expired);
+        assert!(batch.hit_budget);
+        assert!(state.processor.has_pending_work());
+        assert_eq!(
+            io.terminal.lock().active.grid.rows[0].cells[..4],
+            ["x", " ", " ", " "]
+        );
+
+        super::process_batch(&mut state, &mut io, &mut control, Instant::now());
+        assert!(!state.processor.has_pending_work());
+        assert_eq!(
+            io.terminal.lock().active.grid.rows[0].cells[..4],
+            ["x", "x", "x", "Z"]
+        );
     }
 
     #[cfg(unix)]
@@ -1454,7 +1414,6 @@ mod tests {
     #[test]
     fn last_prefix_read_reports_the_exit_drain_cutoff() {
         use super::OutputPrefixRequest;
-        use super::TerminalOutputEnd;
 
         let (_pty, _writer, mut reader) = spawn_shell(
             TEST_GEOMETRY,
@@ -1477,8 +1436,6 @@ mod tests {
 
         let start = Instant::now();
         assert!(!super::can_pace_scroll(&reader, start, start, false));
-        // Reach the hard cutoff while the worker still has the prefix to read.
-        let now = || start + Duration::from_secs(60);
         let (done, completed) = mpsc::channel();
         let requests = Mutex::new(VecDeque::from([OutputPrefixRequest {
             deadline: start + Duration::from_secs(5),
@@ -1486,33 +1443,32 @@ mod tests {
         }]));
         let mut terminal = TestTerm::new_80x24().inner;
         let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_after_drain = stop.clone();
         let (tee, bytes) = mpsc::channel();
-        crate::thread::parser_runtime()
-            .unwrap()
-            .block_on(super::run_terminal_task(
-                super::TaskIo {
-                    terminal: Arc::new(Mutex::new(terminal)),
-                    pty_reader: reader,
-                    snapshot_publisher: publisher,
-                    snapshot_ready: &|| {},
-                    tee_read: Box::new(move |chunk| tee.send(chunk.to_vec()).unwrap()),
-                    deliver_effects: Box::new(|_| {}),
-                },
-                super::TaskControl {
-                    wake: &Arc::default(),
-                    stop: &stop,
-                    output_prefix: &requests,
-                    prefix: &mut None,
-                    output_drained: &mut Some(Box::new(move |end| {
-                        assert_eq!(end, TerminalOutputEnd::Pty(PtyOutputEnd::DrainTimeout));
-                        stop_after_drain.store(true, Ordering::Release);
-                    })),
-                },
-                now,
-            ));
-        assert_eq!(bytes.into_iter().flatten().collect::<Vec<_>>(), b"prefix");
+        reader.begin_exit_drain_window(start);
+        let mut state = super::TaskLoopState::new(start);
+        let mut io = super::TaskIo {
+            terminal: Arc::new(Mutex::new(terminal)),
+            pty_reader: reader,
+            snapshot_publisher: publisher,
+            snapshot_ready: &|| {},
+            tee_read: Box::new(move |chunk| tee.send(chunk.to_vec()).unwrap()),
+            deliver_effects: Box::new(|_| {}),
+        };
+        let mut control = super::TaskControl {
+            wake: &Arc::default(),
+            stop: &AtomicBool::new(false),
+            output_prefix: &requests,
+            prefix: &mut None,
+            output_drained: &mut Some(Box::new(|_| {})),
+        };
+        // Reach the hard cutoff while the worker still has the prefix to read.
+        super::process_batch(
+            &mut state,
+            &mut io,
+            &mut control,
+            start + Duration::from_secs(60),
+        );
+        assert_eq!(bytes.try_iter().flatten().collect::<Vec<_>>(), b"prefix");
         assert_eq!(
             completed.try_recv().unwrap(),
             Err(PtyOutputEnd::DrainTimeout)
@@ -1522,7 +1478,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pending_repeats_do_not_delay_the_exit_drain_cutoff() {
-        let (_pty, writer, mut reader) = spawn_shell(
+        let (_pty, mut writer, mut reader) = spawn_shell(
             TEST_GEOMETRY,
             "trap '' HUP; /bin/sleep 8 & printf 'x\\033[9000bZ'",
             Arc::new(OnceLock::from(thread::current())),
@@ -1541,50 +1497,44 @@ mod tests {
 
         let mut terminal = TestTerm::new_80x24().inner;
         let (publisher, mut output) = crate::terminal_snapshot_buffer(&mut terminal);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_after_drain = stop.clone();
-        let snapshots = AtomicBool::new(false);
-        let writer = Mutex::new(writer);
-        crate::thread::parser_runtime()
-            .unwrap()
-            .block_on(super::run_terminal_task(
-                super::TaskIo {
-                    terminal: Arc::new(Mutex::new(terminal)),
-                    pty_reader: reader,
-                    snapshot_publisher: publisher,
-                    snapshot_ready: &|| {
-                        if snapshots.swap(true, Ordering::Relaxed) {
-                            assert_eq!(
-                                writer.lock().reserve_write(1).err().unwrap().kind(),
-                                std::io::ErrorKind::BrokenPipe
-                            );
-                        }
-                    },
-                    tee_read: Box::new(move |chunk| assert_eq!(chunk, data)),
-                    deliver_effects: Box::new(|_| {}),
-                },
-                super::TaskControl {
-                    wake: &Arc::default(),
-                    stop: &stop,
-                    output_prefix: &Mutex::default(),
-                    prefix: &mut None,
-                    output_drained: &mut Some(Box::new(move |end| {
-                        assert_eq!(
-                            end,
-                            crate::TerminalOutputEnd::Pty(pty_pipe41::PtyOutputEnd::DrainTimeout)
-                        );
-                        stop_after_drain.store(true, Ordering::Release);
-                    })),
-                },
-                || {
-                    if snapshots.load(Ordering::Relaxed) {
-                        start + Duration::from_secs(60)
-                    } else {
-                        start
-                    }
-                },
-            ));
-        assert!(stop.load(Ordering::Acquire));
+        reader.begin_exit_drain_window(start);
+        let mut state = super::TaskLoopState::new(start);
+        let mut io = super::TaskIo {
+            terminal: Arc::new(Mutex::new(terminal)),
+            pty_reader: reader,
+            snapshot_publisher: publisher,
+            snapshot_ready: &|| {},
+            tee_read: Box::new(move |chunk| assert_eq!(chunk, data)),
+            deliver_effects: Box::new(|_| {}),
+        };
+        let mut control = super::TaskControl {
+            wake: &Arc::default(),
+            stop: &AtomicBool::new(false),
+            output_prefix: &Mutex::default(),
+            prefix: &mut None,
+            output_drained: &mut Some(Box::new(|_| {})),
+        };
+        let first = super::process_batch(&mut state, &mut io, &mut control, Instant::now());
+        assert!(first.hit_budget);
+        assert!(state.processor.has_pending_work());
+
+        let cutoff = start + Duration::from_secs(60);
+        let mut batch = super::process_batch(&mut state, &mut io, &mut control, cutoff);
+        assert_eq!(state.exit_drain_cutoff, Some(PtyOutputEnd::DrainTimeout));
+        assert_eq!(
+            writer.reserve_write(1).err().unwrap().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+
+        while batch.drained.is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "PTY did not drain"
+            );
+            batch = super::process_batch(&mut state, &mut io, &mut control, cutoff);
+        }
+        assert_eq!(batch.drained, Some(PtyOutputEnd::DrainTimeout));
+        super::publish_and_drain_host(&mut state, &mut io, &mut batch);
         output.update();
         assert!(
             output

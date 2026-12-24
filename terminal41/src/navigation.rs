@@ -21,8 +21,7 @@ pub(crate) fn scroll_to_prompt(
     if screen::page_memory_active(screen) {
         return;
     }
-    let layout =
-        screen::RenderedLayout::compute(screen, viewport, viewport.rows, screen.is_alternate);
+    let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows);
     let top = document_viewport_top(layout);
     let forward = matches!(target, PromptTarget::Next);
     let keep = |succeeded| match target {
@@ -85,8 +84,7 @@ fn scroll_document_row_to_viewport_top(
     if screen::page_memory_active(screen) {
         return;
     }
-    let layout =
-        screen::RenderedLayout::compute(screen, viewport, viewport.rows, screen.is_alternate);
+    let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows);
     if let Some(offset) = layout.offset_for_document_row(target) {
         screen.offset = offset;
     }
@@ -111,8 +109,7 @@ pub(crate) fn rendered_view_top(
     viewport: &Viewport,
     viewport_rows: u32,
 ) -> u32 {
-    screen::RenderedLayout::compute(screen, viewport, viewport_rows, screen.is_alternate).view_top
-        as u32
+    screen::RenderedLayout::compute(screen, viewport, viewport_rows).view_top as u32
 }
 
 /// Find the closest prompt row at or above the top of the view.
@@ -123,8 +120,7 @@ pub(crate) fn sticky_prompt_above_view<'a>(
     viewport: &Viewport,
     viewport_rows: u32,
 ) -> Option<StickyPrompt<'a>> {
-    let layout =
-        screen::RenderedLayout::compute(screen, viewport, viewport_rows, screen.is_alternate);
+    let layout = screen::RenderedLayout::compute(screen, viewport, viewport_rows);
     sticky_prompt_in_layout(screen, layout)
 }
 
@@ -180,7 +176,6 @@ mod tests {
             screen,
             viewport,
             viewport.rows,
-            screen.is_alternate,
         ))
     }
 

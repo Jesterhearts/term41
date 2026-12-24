@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::ops::RangeBounds;
 
 use font41::attrs::CellAttrs;
@@ -7,7 +8,9 @@ use smol_str::SmolStr;
 use crate::TextSize;
 use crate::TextSlice;
 use crate::color::ColorSource;
+use crate::color::PenState;
 use crate::screen::hyperlink::HyperlinkId;
+use crate::screen::placement::screen_images::PlaceholderRowCache;
 
 /// Inline SmolStr for the default blank cell. Cheap to clone.
 pub(crate) const fn blank_cell() -> SmolStr {
@@ -56,10 +59,13 @@ impl LineAttr {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub(crate) enum CellSpace {
     Ordinary,
+    /// An explicitly printed space stays in copied text and reflow.
     Printed,
     Erased,
+    /// Padding can carry paint, but it does not reflow as text.
     ResizePadding,
 }
 
@@ -81,7 +87,7 @@ pub(crate) struct AuthenticatedPrompt {
     pub exit_status: Option<i32>,
 }
 
-/// A terminal row stored as struct-of-arrays for cache-friendly access.
+/// A terminal row with separate storage for text and cell metadata.
 /// Each cell holds a grapheme cluster or the text anchored by an explicit
 /// OSC 66 block. Combining marks are stored alongside their base character.
 #[derive(Debug, Default, Clone)]
@@ -91,34 +97,31 @@ pub struct Row {
     pub(crate) palette_generation: u64,
     /// Grapheme cluster stored in each cell.
     pub(crate) cells: Vec<SmolStr>,
-    /// Printed spaces anchor text; resize padding may be painted but must not
-    /// reflow.
-    pub(crate) spaces: Vec<CellSpace>,
-    /// Per-cell foreground colors.
-    pub(crate) fg: Vec<Srgb<u8>>,
-    /// Color source for each foreground.
-    pub(crate) fg_index: Vec<ColorSource>,
-    /// Per-cell background colors.
-    pub(crate) bg: Vec<Srgb<u8>>,
-    /// Color source for each background.
-    pub(crate) bg_index: Vec<ColorSource>,
-    /// Per-cell text attributes (bold/italic/strikethrough). Set from
-    /// `screen.pen.attrs` at write time alongside `fg`/`bg`.
-    pub(crate) attrs: Vec<CellAttrs>,
-    /// Per-cell underline color override. `None` means "use the cell's
-    /// foreground color" (the default). Set via SGR 58, cleared by SGR 59.
-    pub(crate) underline_color: Vec<Option<Srgb<u8>>>,
-    /// Color source for each explicit underline color.
-    pub(crate) underline_index: Vec<ColorSource>,
-    /// Hyperlink id per cell, set from the screen's current OSC 8 span at
-    /// write time. `None` for plain cells; reused ids share the same target
-    /// in the screen's hyperlink registry so adjacent cells of one link
-    /// render as one underlined region.
-    pub(crate) links: Vec<Option<HyperlinkId>>,
+    pub(crate) meta: Vec<CellMeta>,
     /// True if this row continues into the next row (soft wrap).
     pub wrapped: bool,
     /// End of the logical text when wrapping before a block that did not fit.
     pub(crate) wrap_end: Option<usize>,
+    pub(crate) marks: RowMarks,
+    /// DEC double-width / double-height attribute for this row. Set by ESC#3
+    /// (DECDHL top half), ESC#4 (DECDHL bottom half), ESC#5 (DECSWL, reset
+    /// to normal), and ESC#6 (DECDWL, double-width single-height). Cleared
+    /// to `Normal` on a full-row wipe (`clear()`).
+    pub line_attr: LineAttr,
+    /// Whether this row may contain wide-cell continuation markers. ASCII-only
+    /// rows keep this false so overwrites can skip per-cell grapheme cleanup.
+    pub(crate) has_wide_cells: bool,
+    /// The anchor in a one-column row still needs its second cell on growth.
+    pub(crate) clipped_wide: bool,
+    /// Only rows that may contain a Kitty placeholder allocate a cache.
+    pub(crate) placeholder_cache: Option<Box<PlaceholderRowCache>>,
+    /// Sorted, non-overlapping block slices. Only the anchor row stores
+    /// the block's text in `cells`, so text extraction emits it once.
+    pub(crate) sized_text: Vec<TextSlice>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RowMarks {
     /// OSC 133 `A` was emitted on this row - shell prompt starts here.
     /// Only set on the head of a logical line (the non-continuation row), so
     /// reflow naturally keeps the mark with its prompt.
@@ -144,33 +147,219 @@ pub struct Row {
     /// shell-integration `D`, or when `D` arrived after the prompt row
     /// scrolled out of history.
     pub exit_status: Option<i32>,
-    /// DEC double-width / double-height attribute for this row. Set by ESC#3
-    /// (DECDHL top half), ESC#4 (DECDHL bottom half), ESC#5 (DECSWL, reset
-    /// to normal), and ESC#6 (DECDWL, double-width single-height). Cleared
-    /// to `Normal` on a full-row wipe (`clear()`).
-    pub line_attr: LineAttr,
-    /// Whether this row may contain wide-cell continuation markers. ASCII-only
-    /// rows keep this false so overwrites can skip per-cell grapheme cleanup.
-    pub(crate) has_wide_cells: bool,
-    /// The anchor in a one-column row still needs its second cell on growth.
-    pub(crate) clipped_wide: bool,
-    /// Conservative hint for locating Kitty placeholders in retained rows.
-    /// Partial edits may remove the last placeholder without clearing this.
-    pub(crate) may_have_kitty_placeholder: bool,
-    pub(crate) kitty_placeholders: PlaceholderCache,
-    /// Sorted, non-overlapping block slices. Only the anchor row stores
-    /// the block's text in `cells`, so text extraction emits it once.
-    pub(crate) sized_text: Vec<TextSlice>,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct PlaceholderCache(
-    pub(crate) parking_lot::Mutex<Option<Box<crate::image::screen_images::KittyPlaceholderSummary>>>,
-);
+impl RowMarks {
+    pub(super) fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
 
-impl Clone for PlaceholderCache {
-    fn clone(&self) -> Self {
-        Self::default()
+    pub(super) fn split_at(
+        &mut self,
+        overflow: &mut Self,
+        split: u32,
+    ) {
+        if let Some(col) = self.command_start_col.filter(|&col| col >= split) {
+            self.command_start_col = None;
+            overflow.command_start_col = Some(col - split);
+        }
+        let output = self.output_start_col.unwrap_or(0);
+        if self.output_start && output >= split {
+            self.output_start = false;
+            self.output_start_col = None;
+            overflow.output_start = true;
+            overflow.output_start_col = Some(output - split);
+        }
+    }
+
+    pub(super) fn move_range(
+        &mut self,
+        destination: &mut Self,
+        source: Range<usize>,
+        dest_start: usize,
+        consumed: bool,
+    ) {
+        if source.start == 0 && (!source.is_empty() || consumed) {
+            destination.bookmark |= std::mem::take(&mut self.bookmark);
+            if std::mem::take(&mut self.prompt_start) {
+                destination.prompt_start = true;
+                destination.authenticated_prompt = self.authenticated_prompt.take();
+                destination.exit_status = self.exit_status.take();
+            }
+        }
+        let map = |col: u32| {
+            let col = col as usize;
+            // A marker in discarded padding stays at the end of the copied row.
+            (col >= source.start && (col < source.end || consumed))
+                .then(|| (dest_start + col.min(source.end) - source.start) as u32)
+        };
+        if let Some(col) = self.command_start_col.and_then(map) {
+            self.command_start_col = None;
+            destination.command_start_col = Some(col);
+        }
+        if self.output_start
+            && let Some(col) = map(self.output_start_col.unwrap_or(0))
+        {
+            self.output_start = false;
+            self.output_start_col = None;
+            destination.output_start = true;
+            destination.output_start_col = Some(col);
+        }
+    }
+
+    pub(super) fn shift_left(
+        &mut self,
+        amount: usize,
+    ) {
+        if amount != 0 {
+            self.command_start_col = self
+                .command_start_col
+                .and_then(|col| col.checked_sub(amount as u32));
+            if self.output_start {
+                self.output_start_col = self
+                    .output_start_col
+                    .unwrap_or(0)
+                    .checked_sub(amount as u32);
+                self.output_start = self.output_start_col.is_some();
+            }
+        }
+    }
+
+    fn clear_shell_marks(&mut self) {
+        *self = Self {
+            bookmark: self.bookmark,
+            ..Self::default()
+        };
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellMeta {
+    pub attrs: CellAttrs,
+    pub fg: Srgb<u8>,
+    pub bg: Srgb<u8>,
+    pub underline_color: Option<Srgb<u8>>,
+    pub link: Option<HyperlinkId>,
+    // Three 10-bit color sources leave two bits for printed and erased spaces.
+    sources_and_space: u32,
+}
+
+const COLOR_SOURCE_MASK: u32 = 0x3ff;
+const BG_SOURCE_SHIFT: u32 = 10;
+const UNDERLINE_SOURCE_SHIFT: u32 = 20;
+const CELL_SPACE_SHIFT: u32 = 30;
+
+fn encode_color_source(source: ColorSource) -> u32 {
+    match source {
+        ColorSource::Indexed(index) => u32::from(index),
+        ColorSource::Dec(index) => 0x100 | u32::from(index),
+        ColorSource::Default => 0x200,
+        ColorSource::Direct => 0x300,
+    }
+}
+
+fn decode_color_source(bits: u32) -> ColorSource {
+    match (bits & COLOR_SOURCE_MASK) >> 8 {
+        0 => ColorSource::Indexed(bits as u8),
+        1 => ColorSource::Dec(bits as u8),
+        2 => ColorSource::Default,
+        _ => ColorSource::Direct,
+    }
+}
+
+impl CellMeta {
+    pub(crate) fn from_pen(
+        pen: PenState,
+        link: Option<HyperlinkId>,
+    ) -> Self {
+        Self {
+            attrs: pen.attrs,
+            fg: pen.fg,
+            bg: pen.bg,
+            underline_color: pen.underline_color,
+            link,
+            sources_and_space: encode_color_source(pen.fg_index)
+                | (encode_color_source(pen.bg_index) << BG_SOURCE_SHIFT)
+                | (encode_color_source(pen.underline_index) << UNDERLINE_SOURCE_SHIFT),
+        }
+    }
+
+    pub fn fg_index(&self) -> ColorSource {
+        decode_color_source(self.sources_and_space)
+    }
+
+    pub fn bg_index(&self) -> ColorSource {
+        decode_color_source(self.sources_and_space >> BG_SOURCE_SHIFT)
+    }
+
+    pub fn underline_index(&self) -> ColorSource {
+        decode_color_source(self.sources_and_space >> UNDERLINE_SOURCE_SHIFT)
+    }
+
+    pub(crate) fn space(&self) -> CellSpace {
+        match self.sources_and_space >> CELL_SPACE_SHIFT {
+            0 => CellSpace::Ordinary,
+            1 => CellSpace::Printed,
+            2 => CellSpace::Erased,
+            _ => CellSpace::ResizePadding,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_space(
+        &mut self,
+        space: CellSpace,
+    ) {
+        self.sources_and_space =
+            (self.sources_and_space & (u32::MAX >> 2)) | ((space as u32) << CELL_SPACE_SHIFT);
+    }
+
+    pub(crate) fn with_space(
+        mut self,
+        space: CellSpace,
+    ) -> Self {
+        self.set_space(space);
+        self
+    }
+
+    pub(crate) fn blank(
+        fg: Srgb<u8>,
+        fg_index: ColorSource,
+        bg: Srgb<u8>,
+        bg_index: ColorSource,
+        space: CellSpace,
+    ) -> Self {
+        Self::from_pen(
+            PenState {
+                fg,
+                fg_index,
+                bg,
+                bg_index,
+                attrs: CellAttrs::empty(),
+                underline_color: None,
+                underline_index: ColorSource::Direct,
+            },
+            None,
+        )
+        .with_space(space)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RowSpaces<'a> {
+    Live(&'a [CellMeta]),
+    Captured(&'a [CellSpace]),
+}
+
+impl RowSpaces<'_> {
+    fn at(
+        self,
+        col: usize,
+    ) -> CellSpace {
+        match self {
+            Self::Live(meta) => meta[col].space(),
+            Self::Captured(spaces) => spaces[col],
+        }
     }
 }
 
@@ -178,7 +367,7 @@ impl Clone for PlaceholderCache {
 #[derive(Clone, Copy)]
 pub(crate) struct RowText<'a> {
     pub(crate) cells: &'a [SmolStr],
-    pub(crate) spaces: &'a [CellSpace],
+    pub(crate) spaces: RowSpaces<'a>,
     pub(crate) line_attr: LineAttr,
     pub(crate) sized_text: &'a [TextSlice],
     pub(crate) wrapped: bool,
@@ -222,7 +411,7 @@ impl RowText<'_> {
         let text_end = columns
             .clone()
             .rev()
-            .find(|&col| self.spaces[col] == CellSpace::Printed || self.cells[col] != " ")
+            .find(|&col| self.spaces.at(col) == CellSpace::Printed || self.cells[col] != " ")
             .map_or(columns.start, |col| col + 1);
         self.sized_text
             .iter()
@@ -279,11 +468,19 @@ fn is_wide_anchor_at(
 }
 
 impl Row {
+    pub(crate) fn may_have_kitty_placeholder(&self) -> bool {
+        self.placeholder_cache.is_some()
+    }
+
+    pub(crate) fn note_kitty_placeholder(&mut self) {
+        self.placeholder_cache.get_or_insert_with(Box::default);
+    }
+
     /// Invalidate before editing the text, foreground, or underline color.
     #[inline]
     pub(crate) fn invalidate_kitty_placeholders(&mut self) {
-        if self.may_have_kitty_placeholder {
-            *self.kitty_placeholders.0.get_mut() = None;
+        if let Some(cache) = &mut self.placeholder_cache {
+            cache.invalidate();
         }
     }
 
@@ -339,40 +536,9 @@ impl Row {
         &self.cells
     }
 
-    pub fn foregrounds(&self) -> &[Srgb<u8>] {
-        &self.fg
-    }
-
-    pub fn backgrounds(&self) -> &[Srgb<u8>] {
-        &self.bg
-    }
-
-    pub fn attributes(&self) -> &[CellAttrs] {
-        &self.attrs
-    }
-
-    pub fn underline_colors(&self) -> &[Option<Srgb<u8>>] {
-        &self.underline_color
-    }
-
-    pub fn hyperlinks(&self) -> &[Option<HyperlinkId>] {
-        &self.links
-    }
-
-    /// Return the color source for each foreground cell.
-    pub fn fg_sources(&self) -> &[ColorSource] {
-        &self.fg_index
-    }
-
-    /// Return the color source for each background cell.
-    pub fn bg_sources(&self) -> &[ColorSource] {
-        &self.bg_index
-    }
-
-    /// Sources for explicit underline colors. Absent colors follow the
-    /// foreground.
-    pub fn underline_sources(&self) -> &[ColorSource] {
-        &self.underline_index
+    /// Cell metadata in the same column order as `cells()`.
+    pub fn cell_metadata(&self) -> &[CellMeta] {
+        &self.meta
     }
 }
 
@@ -397,30 +563,15 @@ impl Row {
         Self {
             palette_generation: 0,
             cells: vec![blank_cell(); n],
-            spaces: vec![CellSpace::Erased; n],
-            fg: vec![fg; n],
-            fg_index: vec![fg_source; n],
-            bg: vec![bg; n],
-            bg_index: vec![bg_source; n],
-            attrs: vec![CellAttrs::default(); n],
-            underline_color: vec![None; n],
-            underline_index: vec![ColorSource::Direct; n],
-            links: vec![None; n],
+            meta: vec![CellMeta::blank(fg, fg_source, bg, bg_source, CellSpace::Erased); n],
             wrapped: false,
-            prompt_start: false,
-            bookmark: false,
-            authenticated_prompt: None,
-            command_start_col: None,
-            output_start: false,
-            output_start_col: None,
-            exit_status: None,
+            marks: RowMarks::default(),
             line_attr: LineAttr::Normal,
             sized_text: Vec::new(),
             wrap_end: None,
             has_wide_cells: false,
             clipped_wide: false,
-            may_have_kitty_placeholder: false,
-            kitty_placeholders: PlaceholderCache::default(),
+            placeholder_cache: None,
         }
     }
 
@@ -449,10 +600,9 @@ impl Row {
             | CellAttrs::UNDERLINE_MASK
             | CellAttrs::STRIKETHROUGH
             | CellAttrs::OVERLINE;
-        self.spaces.iter().enumerate().any(|(col, &space)| {
-            space != CellSpace::ResizePadding
-                && (self.bg_index[col] != ColorSource::Default
-                    || self.attrs[col].intersects(decoration))
+        self.meta.iter().any(|cell| {
+            cell.space() != CellSpace::ResizePadding
+                && (cell.bg_index() != ColorSource::Default || cell.attrs.intersects(decoration))
         })
     }
 
@@ -481,12 +631,12 @@ impl Row {
         (printed..self.cells.len())
             .rev()
             .find(|&col| {
-                self.spaces[col] == CellSpace::Ordinary
-                    && (self.fg_index[col] != ColorSource::Default
-                        || self.bg_index[col] != ColorSource::Default
-                        || !self.attrs[col].is_empty()
-                        || self.underline_color[col].is_some()
-                        || self.links[col].is_some())
+                self.meta[col].space() == CellSpace::Ordinary
+                    && (self.meta[col].fg_index() != ColorSource::Default
+                        || self.meta[col].bg_index() != ColorSource::Default
+                        || !self.meta[col].attrs.is_empty()
+                        || self.meta[col].underline_color.is_some()
+                        || self.meta[col].link.is_some())
             })
             .map_or(printed, |col| col + 1)
     }
@@ -505,8 +655,8 @@ impl Row {
     ) -> usize {
         self.cells[range.clone()]
             .iter()
-            .zip(&self.spaces[range])
-            .rposition(|(cell, space)| cell != " " || *space == CellSpace::Printed)
+            .zip(&self.meta[range])
+            .rposition(|(cell, meta)| cell != " " || meta.space() == CellSpace::Printed)
             .map_or(0, |col| col + 1)
     }
 
@@ -514,9 +664,9 @@ impl Row {
         &self,
         content: usize,
     ) -> usize {
-        self.spaces[content..]
+        self.meta[content..]
             .iter()
-            .rposition(|&space| space == CellSpace::Printed)
+            .rposition(|meta| meta.space() == CellSpace::Printed)
             .map_or(content, |col| content + col + 1)
     }
 
@@ -545,7 +695,7 @@ impl Row {
     pub(crate) fn text(&self) -> RowText<'_> {
         RowText {
             cells: &self.cells,
-            spaces: &self.spaces,
+            spaces: RowSpaces::Live(&self.meta),
             line_attr: self.line_attr,
             sized_text: &self.sized_text,
             wrapped: self.wrapped,
@@ -572,7 +722,7 @@ impl Row {
         if let Some(end) = &mut self.wrap_end
             && let Some(col) = (dest.max(*end)..moved_end)
                 .rev()
-                .find(|&col| self.cells[col] != " " || self.spaces[col] == CellSpace::Printed)
+                .find(|&col| self.cells[col] != " " || self.meta[col].space() == CellSpace::Printed)
         {
             *end = col + 1;
         }
@@ -602,15 +752,10 @@ impl Row {
         let new_len = new_len as usize;
         self.invalidate_kitty_placeholders();
         self.cells.resize(new_len, blank_cell());
-        self.spaces.resize(new_len, CellSpace::ResizePadding);
-        self.fg.resize(new_len, fg);
-        self.fg_index.resize(new_len, fg_source);
-        self.bg.resize(new_len, bg);
-        self.bg_index.resize(new_len, bg_source);
-        self.attrs.resize(new_len, CellAttrs::default());
-        self.underline_color.resize(new_len, None);
-        self.underline_index.resize(new_len, ColorSource::Direct);
-        self.links.resize(new_len, None);
+        self.meta.resize(
+            new_len,
+            CellMeta::blank(fg, fg_source, bg, bg_source, CellSpace::ResizePadding),
+        );
         if new_len > 1 && std::mem::take(&mut self.clipped_wide) {
             self.copy_within(0..1, 1);
             self.cells[1] = continuation_cell();
@@ -618,7 +763,10 @@ impl Row {
             if self.wrapped && self.wrap_end.is_none_or(|end| end == 1) {
                 self.wrap_end = Some(2);
             }
-            for marker in [&mut self.command_start_col, &mut self.output_start_col] {
+            for marker in [
+                &mut self.marks.command_start_col,
+                &mut self.marks.output_start_col,
+            ] {
                 if *marker == Some(1) {
                     *marker = Some(2);
                 }
@@ -636,15 +784,7 @@ impl Row {
         let new_len = new_len as usize;
         self.invalidate_kitty_placeholders();
         self.cells.truncate(new_len);
-        self.spaces.truncate(new_len);
-        self.fg.truncate(new_len);
-        self.fg_index.truncate(new_len);
-        self.bg.truncate(new_len);
-        self.bg_index.truncate(new_len);
-        self.attrs.truncate(new_len);
-        self.underline_color.truncate(new_len);
-        self.underline_index.truncate(new_len);
-        self.links.truncate(new_len);
+        self.meta.truncate(new_len);
     }
 
     pub(crate) fn clear(
@@ -663,7 +803,7 @@ impl Row {
         bg_source: ColorSource,
     ) {
         self.clear_cells_styled(fg, fg_source, bg, bg_source);
-        self.bookmark = false;
+        self.marks.bookmark = false;
         self.clear_shell_marks();
     }
 
@@ -678,33 +818,28 @@ impl Row {
         self.wrap_end = None;
         self.clear_expanded_range(0..self.cells.len(), fg, fg_source, bg, bg_source);
         self.has_wide_cells = false;
-        self.may_have_kitty_placeholder = false;
+        self.placeholder_cache = None;
     }
 
     /// A missing verified finish leaves a hooked command's outcome unknown.
     pub(crate) fn command_exit_status(&self) -> Option<i32> {
-        self.authenticated_prompt
-            .map_or(self.exit_status, |prompt| prompt.exit_status)
+        self.marks
+            .authenticated_prompt
+            .map_or(self.marks.exit_status, |prompt| prompt.exit_status)
     }
 
     pub(crate) fn clear_shell_marks(&mut self) {
-        self.prompt_start = false;
-        self.authenticated_prompt = None;
-        self.command_start_col = None;
-        self.output_start = false;
-        self.output_start_col = None;
-        self.exit_status = None;
+        self.marks.clear_shell_marks();
     }
 
     /// Keep the cell arrays intact. The caller must replace every cell and
     /// style before returning this row to the grid.
     pub(crate) fn reset_for_overwrite(&mut self) {
-        self.invalidate_kitty_placeholders();
-        self.may_have_kitty_placeholder = false;
+        self.placeholder_cache = None;
         self.has_wide_cells = false;
         self.clipped_wide = false;
         self.sized_text.clear();
-        self.bookmark = false;
+        self.marks.bookmark = false;
         self.clear_shell_marks();
         self.reset_line_layout();
     }
@@ -785,15 +920,13 @@ impl Row {
             self.clipped_wide = false;
         }
         self.cells[range.clone()].fill(blank_cell());
-        self.spaces[range.clone()].fill(CellSpace::Erased);
-        self.fg[range.clone()].fill(fg);
-        self.fg_index[range.clone()].fill(fg_source);
-        self.bg[range.clone()].fill(bg);
-        self.bg_index[range.clone()].fill(bg_source);
-        self.attrs[range.clone()].fill(CellAttrs::default());
-        self.underline_color[range.clone()].fill(None);
-        self.underline_index[range.clone()].fill(ColorSource::Direct);
-        self.links[range].fill(None);
+        self.meta[range].fill(CellMeta::blank(
+            fg,
+            fg_source,
+            bg,
+            bg_source,
+            CellSpace::Erased,
+        ));
     }
 
     /// Selective clear: erase only cells whose `PROTECTED` bit is *not* set.
@@ -809,20 +942,12 @@ impl Row {
         let range = self.expand_grapheme_erase_range(range);
         self.invalidate_kitty_placeholders();
         for i in range {
-            if !self.attrs[i].contains(CellAttrs::PROTECTED) {
+            if !self.meta[i].attrs.contains(CellAttrs::PROTECTED) {
                 if i == 0 {
                     self.clipped_wide = false;
                 }
                 self.cells[i] = blank_cell();
-                self.spaces[i] = CellSpace::Erased;
-                self.fg[i] = fg;
-                self.fg_index[i] = fg_source;
-                self.bg[i] = bg;
-                self.bg_index[i] = bg_source;
-                self.attrs[i] = CellAttrs::default();
-                self.underline_color[i] = None;
-                self.underline_index[i] = ColorSource::Direct;
-                self.links[i] = None;
+                self.meta[i] = CellMeta::blank(fg, fg_source, bg, bg_source, CellSpace::Erased);
             }
         }
     }
@@ -839,7 +964,7 @@ impl Row {
         self.clear_range_selective_styled(0..self.cells.len(), fg, fg_source, bg, bg_source);
     }
 
-    fn expand_grapheme_erase_range(
+    pub(super) fn expand_grapheme_erase_range(
         &self,
         range: std::ops::Range<usize>,
     ) -> std::ops::Range<usize> {
@@ -897,12 +1022,12 @@ impl Row {
         src: R,
         dest: usize,
     ) where
-        R: RangeBounds<usize> + Clone,
+        R: RangeBounds<usize>,
     {
         self.invalidate_kitty_placeholders();
         // SmolStr isn't Copy, so copy_within isn't available - use a manual
         // forward/backward clone loop to handle overlapping ranges.
-        let (start, end) = range_bounds(src.clone(), self.cells.len());
+        let (start, end) = range_bounds(src, self.cells.len());
         let count = end - start;
         if dest <= start {
             for i in 0..count {
@@ -913,15 +1038,7 @@ impl Row {
                 self.cells[dest + i] = self.cells[start + i].clone();
             }
         }
-        self.fg.copy_within(src.clone(), dest);
-        self.spaces.copy_within(src.clone(), dest);
-        self.fg_index.copy_within(src.clone(), dest);
-        self.bg.copy_within(src.clone(), dest);
-        self.bg_index.copy_within(src.clone(), dest);
-        self.attrs.copy_within(src.clone(), dest);
-        self.underline_color.copy_within(src.clone(), dest);
-        self.underline_index.copy_within(src.clone(), dest);
-        self.links.copy_within(src, dest);
+        self.meta.copy_within(start..end, dest);
     }
 
     /// Copy an exact stored range, including any complete block slices.
@@ -932,9 +1049,7 @@ impl Row {
         src: std::ops::Range<usize>,
         dest_offset: usize,
     ) {
-        self.invalidate_kitty_placeholders();
-        let dest = dest_offset..dest_offset + src.len();
-        if dest.contains(&0) {
+        if dest_offset == 0 && !src.is_empty() {
             // Multiline reflow can copy only the anchor into a one-column
             // row. Keep enough information to restore its continuation.
             self.clipped_wide = self.cells.len() == 1
@@ -942,21 +1057,7 @@ impl Row {
                     || (other.is_wide_anchor_at(src.start)
                         && other.sized_text_at(src.start).is_none()));
         }
-        self.cells[dest.clone()].clone_from_slice(&other.cells[src.clone()]);
-        if self.palette_generation != other.palette_generation {
-            self.palette_generation = 0;
-        }
-        self.spaces[dest.clone()].copy_from_slice(&other.spaces[src.clone()]);
-        self.fg[dest.clone()].copy_from_slice(&other.fg[src.clone()]);
-        self.fg_index[dest.clone()].copy_from_slice(&other.fg_index[src.clone()]);
-        self.bg[dest.clone()].copy_from_slice(&other.bg[src.clone()]);
-        self.bg_index[dest.clone()].copy_from_slice(&other.bg_index[src.clone()]);
-        self.attrs[dest.clone()].copy_from_slice(&other.attrs[src.clone()]);
-        self.underline_color[dest.clone()].copy_from_slice(&other.underline_color[src.clone()]);
-        self.underline_index[dest.clone()].copy_from_slice(&other.underline_index[src.clone()]);
-        self.links[dest].copy_from_slice(&other.links[src.clone()]);
-        self.has_wide_cells |= cells_contain_wide(&other.cells[src.clone()]);
-        self.may_have_kitty_placeholder |= other.may_have_kitty_placeholder;
+        self.copy_cell_storage(other, src.clone(), dest_offset);
         let first = other
             .sized_text
             .partition_point(|slice| slice.col < src.start);
@@ -982,30 +1083,15 @@ impl Row {
         Self {
             palette_generation: self.palette_generation,
             cells: self.cells[left..right_excl].to_vec(),
-            spaces: self.spaces[left..right_excl].to_vec(),
-            fg: self.fg[left..right_excl].to_vec(),
-            fg_index: self.fg_index[left..right_excl].to_vec(),
-            bg: self.bg[left..right_excl].to_vec(),
-            bg_index: self.bg_index[left..right_excl].to_vec(),
-            attrs: self.attrs[left..right_excl].to_vec(),
-            underline_color: self.underline_color[left..right_excl].to_vec(),
-            underline_index: self.underline_index[left..right_excl].to_vec(),
-            links: self.links[left..right_excl].to_vec(),
+            meta: self.meta[left..right_excl].to_vec(),
             wrapped: false,
-            prompt_start: false,
-            bookmark: false,
-            authenticated_prompt: None,
-            command_start_col: None,
-            output_start: false,
-            output_start_col: None,
-            exit_status: None,
+            marks: RowMarks::default(),
             line_attr: LineAttr::Normal,
             sized_text: Vec::new(),
             wrap_end: None,
             has_wide_cells: cells_contain_wide(&self.cells[left..right_excl]),
             clipped_wide: left == 0 && right_excl == 1 && self.clipped_wide,
-            may_have_kitty_placeholder: self.may_have_kitty_placeholder,
-            kitty_placeholders: PlaceholderCache::default(),
+            placeholder_cache: self.placeholder_cache.clone(),
         }
     }
 
@@ -1021,27 +1107,29 @@ impl Row {
         if copy_len == 0 {
             return;
         }
-        self.invalidate_kitty_placeholders();
         if dst_start == 0 {
             self.clipped_wide = self.len() == 1 && snap.clipped_wide;
         }
-        if self.palette_generation != snap.palette_generation {
+        self.copy_cell_storage(snap, 0..copy_len, dst_start);
+    }
+
+    fn copy_cell_storage(
+        &mut self,
+        other: &Self,
+        src: Range<usize>,
+        dest_offset: usize,
+    ) {
+        let dest = dest_offset..dest_offset + src.len();
+        self.cells[dest.clone()].clone_from_slice(&other.cells[src.clone()]);
+        self.meta[dest].copy_from_slice(&other.meta[src.clone()]);
+        if self.palette_generation != other.palette_generation {
             self.palette_generation = 0;
         }
-        self.cells[dst_start..dst_start + copy_len].clone_from_slice(&snap.cells[..copy_len]);
-        self.spaces[dst_start..dst_start + copy_len].copy_from_slice(&snap.spaces[..copy_len]);
-        self.fg[dst_start..dst_start + copy_len].copy_from_slice(&snap.fg[..copy_len]);
-        self.fg_index[dst_start..dst_start + copy_len].copy_from_slice(&snap.fg_index[..copy_len]);
-        self.bg[dst_start..dst_start + copy_len].copy_from_slice(&snap.bg[..copy_len]);
-        self.bg_index[dst_start..dst_start + copy_len].copy_from_slice(&snap.bg_index[..copy_len]);
-        self.attrs[dst_start..dst_start + copy_len].copy_from_slice(&snap.attrs[..copy_len]);
-        self.underline_color[dst_start..dst_start + copy_len]
-            .copy_from_slice(&snap.underline_color[..copy_len]);
-        self.underline_index[dst_start..dst_start + copy_len]
-            .copy_from_slice(&snap.underline_index[..copy_len]);
-        self.links[dst_start..dst_start + copy_len].copy_from_slice(&snap.links[..copy_len]);
-        self.has_wide_cells |= snap.has_wide_cells;
-        self.may_have_kitty_placeholder |= snap.may_have_kitty_placeholder;
+        self.has_wide_cells |= cells_contain_wide(&other.cells[src]);
+        if other.may_have_kitty_placeholder() {
+            self.note_kitty_placeholder();
+        }
+        self.invalidate_kitty_placeholders();
     }
 
     /// Apply SGR attribute parameters to every cell in [left, right_excl).
@@ -1067,30 +1155,32 @@ impl Row {
         col: usize,
         sgr_params: &[u16],
     ) {
-        let previous = self.attrs[col];
+        let previous = self.meta[col].attrs;
         for &p in sgr_params {
             match p {
                 0 => {
-                    self.attrs[col].remove(CellAttrs::BOLD | CellAttrs::BLINK | CellAttrs::REVERSE);
+                    self.meta[col]
+                        .attrs
+                        .remove(CellAttrs::BOLD | CellAttrs::BLINK | CellAttrs::REVERSE);
                 }
-                1 => self.attrs[col].insert(CellAttrs::BOLD),
-                4 => self.attrs[col].insert(CellAttrs::SINGLE_UNDERLINE),
-                5 => self.attrs[col].insert(CellAttrs::BLINK),
-                7 => self.attrs[col].insert(CellAttrs::REVERSE),
-                22 => self.attrs[col].remove(CellAttrs::BOLD),
-                24 => self.attrs[col].remove(CellAttrs::SINGLE_UNDERLINE),
-                25 => self.attrs[col].remove(CellAttrs::BLINK),
-                27 => self.attrs[col].remove(CellAttrs::REVERSE),
+                1 => self.meta[col].attrs.insert(CellAttrs::BOLD),
+                4 => self.meta[col].attrs.insert(CellAttrs::SINGLE_UNDERLINE),
+                5 => self.meta[col].attrs.insert(CellAttrs::BLINK),
+                7 => self.meta[col].attrs.insert(CellAttrs::REVERSE),
+                22 => self.meta[col].attrs.remove(CellAttrs::BOLD),
+                24 => self.meta[col].attrs.remove(CellAttrs::SINGLE_UNDERLINE),
+                25 => self.meta[col].attrs.remove(CellAttrs::BLINK),
+                27 => self.meta[col].attrs.remove(CellAttrs::REVERSE),
                 _ => {}
             }
         }
-        if self.attrs[col] != previous
+        if self.meta[col].attrs != previous
             && matches!(
-                self.spaces[col],
+                self.meta[col].space(),
                 CellSpace::Erased | CellSpace::ResizePadding
             )
         {
-            self.spaces[col] = CellSpace::Ordinary;
+            self.meta[col].set_space(CellSpace::Ordinary);
         }
     }
 
@@ -1136,16 +1226,16 @@ impl Row {
             return;
         }
         if matches!(
-            self.spaces[col],
+            self.meta[col].space(),
             CellSpace::Erased | CellSpace::ResizePadding
         ) {
-            self.spaces[col] = CellSpace::Ordinary;
+            self.meta[col].set_space(CellSpace::Ordinary);
         }
-        self.attrs[col] ^= flags;
+        self.meta[col].attrs ^= flags;
         if toggle_ul {
-            let sel = self.attrs[col] & CellAttrs::UNDERLINE_MASK;
-            self.attrs[col] &= !CellAttrs::UNDERLINE_MASK;
-            self.attrs[col] |= if sel.is_empty() {
+            let sel = self.meta[col].attrs & CellAttrs::UNDERLINE_MASK;
+            self.meta[col].attrs &= !CellAttrs::UNDERLINE_MASK;
+            self.meta[col].attrs |= if sel.is_empty() {
                 CellAttrs::SINGLE_UNDERLINE
             } else {
                 CellAttrs::empty()
@@ -1201,12 +1291,42 @@ mod tests {
     }
 
     #[test]
+    fn compact_cell_metadata_keeps_color_sources_when_changing_space() {
+        assert!(std::mem::size_of::<CellMeta>() <= 20);
+        let pen = PenState {
+            fg_index: ColorSource::Dec(255),
+            bg_index: ColorSource::Indexed(255),
+            underline_index: ColorSource::Direct,
+            ..PenState::new(default_fg(), default_bg())
+        };
+        let mut cell = CellMeta::from_pen(pen, None);
+        for space in [
+            CellSpace::Ordinary,
+            CellSpace::Printed,
+            CellSpace::Erased,
+            CellSpace::ResizePadding,
+        ] {
+            cell.set_space(space);
+            assert_eq!(cell.space(), space);
+            assert_eq!(cell.fg_index(), pen.fg_index);
+            assert_eq!(cell.bg_index(), pen.bg_index);
+            assert_eq!(cell.underline_index(), pen.underline_index);
+        }
+    }
+
+    #[test]
     fn row_new_filled_with_spaces() {
         let row = Row::new(4, default_fg(), default_bg());
         assert_eq!(row.len(), 4);
         assert_eq!(row.cells, vec![blank_cell(); 4]);
-        assert_eq!(row.fg, vec![default_fg(); 4]);
-        assert_eq!(row.bg, vec![default_bg(); 4]);
+        assert_eq!(
+            row.meta.iter().map(|cell| cell.fg).collect::<Vec<_>>(),
+            vec![default_fg(); 4]
+        );
+        assert_eq!(
+            row.meta.iter().map(|cell| cell.bg).collect::<Vec<_>>(),
+            vec![default_bg(); 4]
+        );
         assert!(!row.wrapped);
     }
 
@@ -1236,10 +1356,13 @@ mod tests {
         let mut row = Row::new(3, default_fg(), default_bg());
         set_cell(&mut row, 0, 'x');
         set_cell(&mut row, 1, 'y');
-        row.fg[0] = Srgb::new(255, 0, 0);
+        row.meta[0].fg = Srgb::new(255, 0, 0);
         row.clear(default_fg(), default_bg());
         assert_eq!(row.cells, vec![blank_cell(); 3]);
-        assert_eq!(row.fg, vec![default_fg(); 3]);
+        assert_eq!(
+            row.meta.iter().map(|cell| cell.fg).collect::<Vec<_>>(),
+            vec![default_fg(); 3]
+        );
     }
 
     #[test]

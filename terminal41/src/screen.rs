@@ -5,6 +5,7 @@ pub(crate) mod grid;
 pub(crate) mod hyperlink;
 mod page_memory;
 pub(crate) mod palette_sync;
+pub(crate) mod placement;
 pub(crate) mod resize;
 pub(crate) mod row;
 pub(crate) mod scroll;
@@ -16,7 +17,10 @@ use smol_str::SmolStr;
 
 use self::archive::CommandArchive;
 pub(crate) use self::archive::CommandBlock;
+pub(crate) use self::archive::ObservedCommand;
 pub(crate) use self::archive::command_block_rendered_rows_len;
+pub(super) use self::command_history::CommandBlockCompletion;
+pub(super) use self::command_history::CommandBlockTransition;
 use self::command_history::active_budget_rows;
 pub(super) use self::command_history::clear_command_history_blocks;
 pub(super) use self::command_history::start_command_block;
@@ -24,36 +28,98 @@ pub(super) use self::command_history::trim_scrollback_blocks;
 pub(crate) use self::document::DocumentRowRef;
 pub(crate) use self::document::RenderedLayout;
 pub(super) use self::document::active_block_document_base;
+pub(super) use self::document::active_document_offset;
 pub(super) use self::document::completed_document_blocks;
+pub(super) use self::document::document_row_blocks;
 pub(crate) use self::document::resolve_document_row;
 pub(super) use self::page_memory::PageMemory;
+pub(crate) use self::page_memory::PageRowMap;
 pub(super) use self::page_memory::available_page_count;
 pub(super) use self::page_memory::deactivate_page_memory;
 pub(super) use self::page_memory::ensure_page_memory;
 pub(super) use self::page_memory::page_memory_active;
 pub(super) use self::page_memory::page_rows;
 pub(super) use self::page_memory::page_viewport;
-#[cfg(test)]
-pub(super) use self::page_memory::resize_page_memory;
-pub(super) use self::page_memory::resize_page_memory_with_metadata;
+pub(crate) use self::page_memory::resize_page_memory;
 pub(super) use self::page_memory::select_page;
 pub(super) use self::resize::resize_screen;
 use crate::ColorPalette;
-use crate::TerminalMetadata;
 use crate::charset::CharsetState;
 use crate::charset::UserPreferredSupplementalSet;
 use crate::color::ColorSource;
 use crate::color::PenState;
-use crate::image::PlacedImage;
-use crate::image::clear_images_for_screen_reset;
 use crate::screen::grid::AttrChangeExtent;
 use crate::screen::grid::Cursor;
 use crate::screen::grid::Grid;
 use crate::screen::grid::Viewport;
 use crate::screen::hyperlink::HyperlinkId;
+use crate::screen::placement::PlacedImage;
+use crate::screen::placement::clear_images_for_screen_reset;
 use crate::screen::row::CellSpace;
 use crate::screen::row::LineAttr;
 use crate::screen::row::Row;
+
+pub(crate) fn row_display_cols(
+    screen: &Screen,
+    viewport: &Viewport,
+    row: u32,
+) -> u32 {
+    let row_index = visible_row_index(screen, viewport, row);
+    let line_attr = screen
+        .grid
+        .rows
+        .get(row_index)
+        .map(|row| row.line_attr)
+        .unwrap_or(LineAttr::Normal);
+    line_attr.display_cols(viewport.cols)
+}
+
+pub(crate) fn current_row_display_cols(
+    screen: &Screen,
+    viewport: &Viewport,
+) -> u32 {
+    row_display_cols(screen, viewport, screen.cursor.row)
+}
+
+pub(crate) fn visible_cursor_column(
+    screen: &Screen,
+    viewport: &Viewport,
+) -> u32 {
+    screen.cursor.col.min(main_print_cols(screen, viewport) - 1)
+}
+
+pub(crate) fn main_print_cols(
+    screen: &Screen,
+    viewport: &Viewport,
+) -> u32 {
+    print_cols_at(
+        screen,
+        current_row_display_cols(screen, viewport),
+        screen.cursor.col,
+    )
+}
+
+pub(crate) fn uses_right_print_margin(
+    screen: &Screen,
+    col: u32,
+) -> bool {
+    // A print at the margin leaves the cursor one column past it.
+    // Cursor addressing can reach the same column, but clears the last print.
+    col <= screen.right_margin
+        || (col == screen.right_margin.saturating_add(1) && screen.last_char.is_some())
+}
+
+pub(crate) fn print_cols_at(
+    screen: &Screen,
+    cols: u32,
+    col: u32,
+) -> u32 {
+    if uses_right_print_margin(screen, col) {
+        cols.min(screen.right_margin.saturating_add(1))
+    } else {
+        cols
+    }
+}
 
 pub(super) const MIN_MAIN_ROWS: u32 = 1;
 
@@ -156,9 +222,9 @@ pub struct Screen {
     /// their grid has no scrollback.
     pub(crate) offset: u32,
     /// Images placed on this screen, keyed by terminal-local image id.
-    pub(crate) images: crate::image::ScreenImages,
+    pub(crate) images: crate::screen::placement::ScreenImages,
     pub(crate) image_cell_size: (u32, u32),
-    pub(crate) inline_image_budget: crate::image::InlineImageBudget,
+    pub(crate) inline_image_budget: crate::screen::placement::InlineImageBudget,
     pub(crate) row_palette: Option<Box<palette_sync::RowPalette>>,
     pub(crate) palette_generation: u64,
     pub(crate) palette_rows_dirty: bool,
@@ -263,6 +329,10 @@ pub(crate) fn reset_soft_state(
 }
 
 impl Screen {
+    pub fn is_alternate(&self) -> bool {
+        self.is_alternate
+    }
+
     pub(super) fn new(
         cols: u32,
         rows: u32,
@@ -300,9 +370,9 @@ impl Screen {
             left_margin: 0,
             right_margin: cols.saturating_sub(1),
             offset: 0,
-            images: crate::image::ScreenImages::default(),
+            images: crate::screen::placement::ScreenImages::default(),
             image_cell_size: (1, 1),
-            inline_image_budget: crate::image::InlineImageBudget::default(),
+            inline_image_budget: crate::screen::placement::InlineImageBudget::default(),
             row_palette: None,
             palette_generation: 0,
             palette_rows_dirty: false,
@@ -481,10 +551,9 @@ pub(super) fn retain_images(
 pub(super) fn cursor_viewport_row(
     screen: &Screen,
     viewport: &Viewport,
-    on_alt_screen: bool,
 ) -> u32 {
-    let layout = RenderedLayout::compute(screen, viewport, viewport.rows, on_alt_screen);
-    let live_top = if on_alt_screen || page_memory_active(screen) {
+    let layout = RenderedLayout::compute(screen, viewport, viewport.rows);
+    let live_top = if screen.is_alternate() || page_memory_active(screen) {
         layout.view_top
     } else {
         layout.max_offset() as usize
@@ -511,7 +580,42 @@ pub(super) fn rendered_scrollback_len(
     screen: &Screen,
     viewport: &Viewport,
 ) -> u32 {
-    RenderedLayout::compute(screen, viewport, viewport.rows, screen.is_alternate).max_offset()
+    RenderedLayout::compute(screen, viewport, viewport.rows).max_offset()
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct ReadingShape {
+    stored_rows: usize,
+    archive_rows: usize,
+    archive_base: u64,
+    popped: usize,
+    has_images: bool,
+}
+
+impl ReadingShape {
+    pub(crate) fn may_have_changed(
+        &self,
+        screen: &Screen,
+        viewport: &Viewport,
+    ) -> bool {
+        // Image extent can change when a cell edit moves a virtual anchor.
+        self.has_images
+            || screen.images.has_placements()
+            || *self != reading_shape(screen, viewport)
+    }
+}
+
+pub(crate) fn reading_shape(
+    screen: &Screen,
+    viewport: &Viewport,
+) -> ReadingShape {
+    ReadingShape {
+        stored_rows: stored_active_rows(screen, active_row_index(screen, viewport)),
+        archive_rows: screen.archive.rendered_rows(),
+        archive_base: screen.archive.row_base(),
+        popped: screen.grid.total_popped,
+        has_images: screen.images.has_placements(),
+    }
 }
 
 pub(crate) struct ReadingPosition {
@@ -524,11 +628,14 @@ pub(crate) fn reading_position(
     screen: &Screen,
     viewport: &Viewport,
 ) -> Option<ReadingPosition> {
-    if screen.offset == 0 {
+    if screen.offset == 0 || screen.is_alternate() || page_memory_active(screen) {
         return None;
     }
+    let rows = screen.archive.rendered_rows()
+        + active_block_rendered_rows_len_for_viewport(screen, viewport);
+    let max_offset = u32::try_from(rows.saturating_sub(viewport.rows as usize)).unwrap_or(u32::MAX);
     Some(ReadingPosition {
-        top: rendered_scrollback_len(screen, viewport).saturating_sub(screen.offset),
+        top: max_offset.saturating_sub(screen.offset),
         archived_rows: screen.archive.row_base(),
         active_rows_popped: screen.grid.total_popped,
     })
@@ -607,7 +714,11 @@ pub(crate) fn active_block_rendered_rows_len_for_viewport(
     }
     let index = screen.kitty_placements.read();
     let anchors = std::cell::LazyCell::new(|| {
-        crate::image::screen_images::virtual_placement_anchors(screen, viewport.cols, &index)
+        crate::screen::placement::screen_images::virtual_placement_anchors(
+            screen,
+            viewport.cols,
+            &index,
+        )
     });
     active_block_rows_with_image_anchors(screen, viewport, &index, || Some(&anchors))
 }
@@ -616,7 +727,7 @@ pub(super) fn active_block_rows_with_image_anchors<'a>(
     screen: &Screen,
     viewport: &Viewport,
     index: &image41::kitty::KittyPlacementIndex,
-    virtual_anchors: impl Fn() -> Option<&'a crate::image::VirtualAnchors>,
+    virtual_anchors: impl Fn() -> Option<&'a crate::screen::placement::VirtualAnchors>,
 ) -> usize {
     let rows = stored_active_rows(screen, active_row_index(screen, viewport));
     extend_rows_for_images(screen, viewport, index, virtual_anchors, rows)
@@ -626,7 +737,7 @@ fn extend_rows_for_images<'a>(
     screen: &Screen,
     viewport: &Viewport,
     index: &image41::kitty::KittyPlacementIndex,
-    virtual_anchors: impl Fn() -> Option<&'a crate::image::VirtualAnchors>,
+    virtual_anchors: impl Fn() -> Option<&'a crate::screen::placement::VirtualAnchors>,
     mut extent: usize,
 ) -> usize {
     if screen.images.is_empty() || page_memory_active(screen) {
@@ -640,7 +751,7 @@ fn extend_rows_for_images<'a>(
         if image.display_width == 0 || image.display_height == 0 {
             continue;
         }
-        let Some((row, col)) = crate::image::positioned_anchor(
+        let Some((row, col)) = crate::screen::placement::positioned_anchor(
             image,
             &screen.images,
             index,
@@ -652,7 +763,7 @@ fn extend_rows_for_images<'a>(
         if row >= bottom as i64 {
             continue;
         }
-        let col = crate::image::image_screen_column(&screen.grid.rows, row, col);
+        let col = crate::screen::placement::image_screen_column(&screen.grid.rows, row, col);
         let Some(rows) = image.layout_extent(col, viewport.cols, screen.image_cell_size) else {
             continue;
         };
@@ -665,16 +776,18 @@ fn extend_rows_for_images<'a>(
 fn row_has_pty_cells(row: &Row) -> bool {
     !row.sized_text.is_empty()
         || row.cells.iter().any(|cell| cell != " ")
-        || row.spaces.contains(&CellSpace::Printed)
-        || row.links.iter().any(Option::is_some)
+        || row
+            .meta
+            .iter()
+            .any(|cell| cell.space() == CellSpace::Printed || cell.link.is_some())
 }
 
 fn row_has_visible_content(row: &Row) -> bool {
     row_has_pty_cells(row)
-        || row.exit_status.is_some()
-        || row.prompt_start
-        || row.bookmark
-        || row.output_start
+        || row.marks.exit_status.is_some()
+        || row.marks.prompt_start
+        || row.marks.bookmark
+        || row.marks.output_start
         || row_has_visible_style(row)
 }
 
@@ -813,13 +926,13 @@ pub(super) fn clear_visible(
     if let Some(previous) = first_visible.checked_sub(1)
         && screen.grid.rows[previous].wrapped
     {
-        screen.grid.track_selection_row(previous);
+        screen.grid.track_row_damage(previous);
         let row = &mut screen.grid.rows[previous];
         row.wrapped = false;
         row.wrap_end = None;
     }
     for local in first_visible..end {
-        screen.grid.track_selection_row(local);
+        screen.grid.track_row_damage(local);
         let row = &mut screen.grid.rows[local];
         row.clear_styled(fg, fg_source, bg, bg_source);
         row.wrapped = false;
@@ -942,7 +1055,7 @@ pub(super) fn set_private_mode(
             active.cursor.row = if enable { active.scroll_top } else { 0 };
             ensure_cursor_row_exists(active, viewport);
             active.cursor.col = if enable {
-                let cols = crate::parser::current_row_display_cols(active, viewport);
+                let cols = crate::screen::current_row_display_cols(active, viewport);
                 active.left_margin.min(cols.saturating_sub(1))
             } else {
                 0
@@ -950,7 +1063,7 @@ pub(super) fn set_private_mode(
         }
         ScreenPrivateMode::Autowrap => {
             if enable && !active.autowrap {
-                active.cursor.col = crate::parser::visible_cursor_column(active, viewport);
+                active.cursor.col = crate::screen::visible_cursor_column(active, viewport);
             }
             active.autowrap = enable;
         }
@@ -964,7 +1077,7 @@ pub(super) fn set_private_mode(
             // Unlike 1049 these switches share the live position in both
             // directions. Each screen still owns its saved cursor slot.
             let row = cursor_report_row(active, viewport);
-            let col = crate::parser::visible_cursor_column(active, viewport);
+            let col = crate::screen::visible_cursor_column(active, viewport);
             // xterm clears the alt buffer when leaving via 1047l so stale
             // content isn't re-shown the next time it's entered.
             if clear && !enable {
@@ -977,7 +1090,7 @@ pub(super) fn set_private_mode(
             }
             active.cursor.row = row.min(viewport.rows.saturating_sub(1));
             ensure_cursor_row_exists(active, viewport);
-            let cols = crate::parser::current_row_display_cols(active, viewport);
+            let cols = crate::screen::current_row_display_cols(active, viewport);
             active.cursor.col = col.min(cols.saturating_sub(1));
         }
         ScreenPrivateMode::SaveCursor => {
@@ -993,7 +1106,7 @@ pub(super) fn set_private_mode(
                 let position = (!active.is_alternate).then(|| {
                     (
                         cursor_report_row(active, viewport),
-                        crate::parser::visible_cursor_column(active, viewport),
+                        crate::screen::visible_cursor_column(active, viewport),
                     )
                 });
                 // Save into primary's DECSC slot before swapping, so the
@@ -1053,64 +1166,6 @@ pub(crate) fn status_line_row(screen: &Screen) -> Option<&Row> {
 pub(crate) fn status_line_input_caret_col(screen: &Screen) -> Option<u32> {
     (screen.active_display == ActiveDisplay::Status && status_line_visible(screen))
         .then_some(screen.status_line.as_ref()?.cursor.col)
-}
-
-pub(crate) fn set_default_status_display(
-    active: &mut Screen,
-    stash: &mut Screen,
-    viewport: &mut Viewport,
-    palette: &ColorPalette,
-    default_status_display: &mut StatusDisplayKind,
-    status_display: StatusDisplayKind,
-    metadata: Option<&mut TerminalMetadata>,
-) {
-    *default_status_display = status_display;
-    let total_rows = total_rows(active, viewport);
-    let cols = viewport.cols;
-    let (active_metadata, stash_metadata) = if active.is_alternate {
-        (None, metadata)
-    } else {
-        (metadata, None)
-    };
-    viewport.rows = apply_status_display_mode(
-        active,
-        total_rows,
-        cols,
-        status_display,
-        palette,
-        active_metadata,
-    );
-    apply_status_display_mode(
-        stash,
-        total_rows,
-        cols,
-        status_display,
-        palette,
-        stash_metadata,
-    );
-}
-
-pub(crate) fn apply_status_display_mode(
-    screen: &mut Screen,
-    total_rows: u32,
-    cols: u32,
-    status_display: StatusDisplayKind,
-    palette: &ColorPalette,
-    metadata: Option<&mut TerminalMetadata>,
-) -> u32 {
-    let old_rows = total_rows.saturating_sub(status_line_rows(screen));
-    let new_rows = set_status_display(
-        screen,
-        total_rows,
-        cols,
-        status_display,
-        palette.status_line_fg(),
-        palette.status_line_bg(),
-    );
-    if new_rows != old_rows {
-        resize_screen(screen, cols, old_rows, cols, new_rows, metadata);
-    }
-    new_rows
 }
 
 /// Fit a buffer to the host window, accounting for its own status line.
@@ -1375,12 +1430,12 @@ mod integration_tests {
             let mut term = TestTerm::new(cols, 4, 10, 16, 8);
             term.process(b"\x1b#6");
             term.process(input.as_bytes());
-            let link = term.visible_row(0).links[3];
+            let link = term.visible_row(0).meta[3].link;
             term.inner.update_search(SearchAction::Open);
             term.inner
                 .update_search_with_deadline(SearchAction::Append(text), utils41::Instant::now());
             assert!(term.search.results_pending());
-            term.inner.refresh_search_matches(None);
+            term.inner.refresh_search_for_test(None);
             assert_eq!(term.search.matches().len(), 1);
 
             term.resize(3, 4);
@@ -1388,7 +1443,7 @@ mod integration_tests {
             assert_eq!(first.line_attr, super::row::LineAttr::DoubleWidth);
             assert_eq!(first.wrap_end, Some(2));
             assert_eq!(&first.cells[..2], &["界", ""]);
-            term.inner.refresh_search_matches(None);
+            term.inner.refresh_search_for_test(None);
             assert_eq!(term.search.matches().len(), 1);
             let start =
                 start_selection(&term.active, &term.viewport, 0, 0, SelectionMode::Char).unwrap();
@@ -1400,15 +1455,15 @@ mod integration_tests {
             if last_row == 2 {
                 let row = term.visible_row(1);
                 assert_eq!(row.wrap_end, Some(2));
-                assert_eq!(row.spaces[1], super::row::CellSpace::Printed);
-                assert!(row.attrs[1].contains(CellAttrs::BOLD));
+                assert_eq!(row.meta[1].space(), super::row::CellSpace::Printed);
+                assert!(row.meta[1].attrs.contains(CellAttrs::BOLD));
                 assert!(link.is_some());
-                assert_eq!(row.links[1], link);
+                assert_eq!(row.meta[1].link, link);
             }
 
             term.resize(16, 4);
             assert!(visible_row_text(&term, 0).starts_with(text));
-            term.inner.refresh_search_matches(None);
+            term.inner.refresh_search_for_test(None);
             assert_eq!(term.search.matches().len(), 1);
         }
     }
@@ -1418,13 +1473,13 @@ mod integration_tests {
         let mut term = TestTerm::new(8, 4, 10, 16, 8);
         term.process(b"\x1b[2;1Habc ");
         assert_eq!(
-            term.visible_row(1).spaces[3],
+            term.visible_row(1).meta[3].space(),
             super::row::CellSpace::Printed
         );
         term.process(b"\x1b[1;4H\x1b]66;s=2:w=2;AB\x07");
         let row = term.visible_row(1);
         assert!(row.sized_text_at(3).is_some());
-        assert_ne!(row.spaces[3], super::row::CellSpace::Printed);
+        assert_ne!(row.meta[3].space(), super::row::CellSpace::Printed);
     }
 
     #[test]
@@ -1486,9 +1541,9 @@ mod integration_tests {
         term.process(b"abcd\x1b[1mefgh\x1b#6\x1b#5");
         assert_eq!(term.row_text(0), "abcd    ");
         assert!(
-            term.visible_row(0).attributes()[4..]
+            term.visible_row(0).meta[4..]
                 .iter()
-                .all(CellAttrs::is_empty)
+                .all(|cell| cell.attrs.is_empty())
         );
 
         let mut term = TestTerm::new(8, 4, 10, 16, 8);
@@ -1569,8 +1624,8 @@ mod integration_tests {
         term.process(b"\x1b[2;4r\x1b[?6h\x1b[1;41m\x1b8q");
         assert!(!term.active.origin_mode);
         assert_eq!(term.cell_char(0, 0), 'q');
-        assert!(term.visible_row(0).attrs[0].is_empty());
-        assert_eq!(term.visible_row(0).bg[0], term.palette.bg);
+        assert!(term.visible_row(0).meta[0].attrs.is_empty());
+        assert_eq!(term.visible_row(0).meta[0].bg, term.colors.palette.bg);
     }
 
     #[test]
@@ -1674,7 +1729,10 @@ mod integration_tests {
             }
             term.process(b"old\r\nnow\x1b[41m");
             term.resize(8, 2);
-            assert_ne!(term.visible_row(0).bg[3], term.visible_row(0).bg[4]);
+            assert_ne!(
+                term.visible_row(0).meta[3].bg,
+                term.visible_row(0).meta[4].bg
+            );
             term.process(b"\x1b[0m");
             term.resize(4, 2);
 
@@ -1690,9 +1748,15 @@ mod integration_tests {
     fn resizing_multiline_text_keeps_styled_spaces_and_pending_wrap() {
         let mut term = TestTerm::new(8, 4, 10, 16, 8);
         term.process(b"\x1b]66;s=2;A\x07\x1b[42m  \x1b[0m");
-        let green = term.visible_row(0).bg[2];
+        let green = term.visible_row(0).meta[2].bg;
         term.resize(4, 4);
-        assert_eq!(term.visible_row(0).bg[2..], [green, green]);
+        assert_eq!(
+            term.visible_row(0).meta[2..]
+                .iter()
+                .map(|cell| cell.bg)
+                .collect::<Vec<_>>(),
+            [green, green]
+        );
         term.process(b"X");
         assert_eq!(term.visible_row(0).cells()[3], " ");
         assert_eq!(term.visible_row(1).cells()[2], "X");
@@ -1716,7 +1780,7 @@ mod integration_tests {
         term.inner.update_search(crate::view::SearchAction::Open);
         term.inner
             .update_search(crate::view::SearchAction::Append("bc  Z"));
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert_eq!(term.search.matches().len(), 1);
     }
 
@@ -2000,10 +2064,7 @@ mod integration_tests {
                     .iter()
                     .all(|row| row.cells.iter().all(|cell| cell == " "))
             );
-            assert_eq!(
-                view::cursor_viewport_row(&term.active, &term.viewport, false),
-                5
-            );
+            assert_eq!(view::cursor_viewport_row(&term.active, &term.viewport), 5);
             let image = compact_block_images(&term).pop().unwrap();
             assert_eq!((image.screen_row, image.display_height), (2, 48));
             assert_eq!(image.clip_bottom_row, None);
@@ -2160,7 +2221,7 @@ mod integration_tests {
             term.cell_height(),
             term.cell_width(),
             term.kitty_images(),
-            &term.palette,
+            &term.colors.palette,
             utils41::Instant::now(),
         )
         .collect()
@@ -2406,7 +2467,7 @@ mod integration_tests {
             term.inner.update_search(crate::view::SearchAction::Open);
             term.inner
                 .update_search(crate::view::SearchAction::Append(expected));
-            term.inner.refresh_search_matches(None);
+            term.inner.refresh_search_for_test(None);
             assert_eq!(term.search.matches().len(), 1);
             term.resize(10, 4);
             assert_eq!(visible_row_text(&term, 0).trim_end(), expected);
@@ -2559,7 +2620,6 @@ mod integration_tests {
                     &term.active,
                     &term.viewport,
                     &term.hyperlinks,
-                    true,
                     row,
                     0
                 ),
@@ -2575,13 +2635,9 @@ mod integration_tests {
         term.resize(5, 5);
 
         assert_eq!(term.hyperlink_at(0, 0), Some("https://example.com"));
-        let blank_row = crate::selection::active_screen_row_at_viewport_row(
-            &term.active,
-            &term.viewport,
-            term.on_alt_screen(),
-            4,
-        )
-        .unwrap();
+        let blank_row =
+            crate::selection::active_screen_row_at_viewport_row(&term.active, &term.viewport, 4)
+                .unwrap();
         assert_eq!(term.hyperlink_at(blank_row, 0), None);
     }
 
@@ -2769,9 +2825,9 @@ mod integration_tests {
 
         assert_eq!(term.active.cursor.row, 0);
         assert_eq!(term.active.cursor.col, 0);
-        assert_eq!(term.active.pen.fg, term.palette.fg);
+        assert_eq!(term.active.pen.fg, term.colors.palette.fg);
         assert_eq!(term.active.pen.fg_index, ColorSource::Default);
-        assert_eq!(term.active.pen.bg, term.palette.bg);
+        assert_eq!(term.active.pen.bg, term.colors.palette.bg);
         assert_eq!(term.active.pen.bg_index, ColorSource::Default);
         assert_eq!(term.active.pen.attrs, font41::attrs::CellAttrs::default());
         assert_eq!(term.active.pen.underline_color, None);
@@ -2791,17 +2847,25 @@ mod integration_tests {
         assert_eq!(status_line_text(&term).unwrap().trim_end(), "");
 
         let status = term.active.status_line.as_ref().unwrap();
-        assert_eq!(status.row.bg, [term.palette.status_line_bg(); 8]);
+        assert_eq!(
+            status
+                .row
+                .meta
+                .iter()
+                .map(|cell| cell.bg)
+                .collect::<Vec<_>>(),
+            [term.colors.palette.status_line_bg(); 8]
+        );
         assert_eq!(status.saved_cursor, None);
 
         term.process(b"\x1b[1$}\x1b[b\x1b8NEW");
         assert_eq!(status_line_text(&term).unwrap().trim_end(), "NEW");
         let status = term.active.status_line.as_ref().unwrap();
-        assert_eq!(status.row.fg[0], term.palette.status_line_fg());
-        assert_eq!(status.row.bg[0], term.palette.status_line_bg());
-        assert_eq!(status.row.attrs[0], CellAttrs::empty());
-        assert_eq!(status.row.underline_color[0], None);
-        assert_eq!(status.row.links[0], None);
+        assert_eq!(status.row.meta[0].fg, term.colors.palette.status_line_fg());
+        assert_eq!(status.row.meta[0].bg, term.colors.palette.status_line_bg());
+        assert_eq!(status.row.meta[0].attrs, CellAttrs::empty());
+        assert_eq!(status.row.meta[0].underline_color, None);
+        assert_eq!(status.row.meta[0].link, None);
     }
 
     #[test]
@@ -2816,15 +2880,33 @@ mod integration_tests {
             for n in 0..3 {
                 let row = term.visible_row(n);
                 assert_eq!(term.row_text(n), "    ");
-                assert_eq!(row.bg, [Srgb::new(0x23, 0x45, 0x67); 4]);
-                assert_eq!(row.bg_index, [ColorSource::Default; 4]);
+                assert_eq!(
+                    row.meta.iter().map(|cell| cell.bg).collect::<Vec<_>>(),
+                    [Srgb::new(0x23, 0x45, 0x67); 4]
+                );
+                assert_eq!(
+                    row.meta
+                        .iter()
+                        .map(|cell| cell.bg_index())
+                        .collect::<Vec<_>>(),
+                    [ColorSource::Default; 4]
+                );
             }
 
             term.process(b"A\x1b]10;#456789\x07\x1b]11;#56789a\x07");
             let row = term.visible_row(0);
-            assert_eq!(row.fg[0], Srgb::new(0x45, 0x67, 0x89));
-            assert_eq!(row.bg, [Srgb::new(0x56, 0x78, 0x9a); 4]);
-            assert_eq!(row.bg_index, [ColorSource::Default; 4]);
+            assert_eq!(row.meta[0].fg, Srgb::new(0x45, 0x67, 0x89));
+            assert_eq!(
+                row.meta.iter().map(|cell| cell.bg).collect::<Vec<_>>(),
+                [Srgb::new(0x56, 0x78, 0x9a); 4]
+            );
+            assert_eq!(
+                row.meta
+                    .iter()
+                    .map(|cell| cell.bg_index())
+                    .collect::<Vec<_>>(),
+                [ColorSource::Default; 4]
+            );
 
             term.process(b"\x1b[?1049lQ");
             assert_eq!(term.cursor(), (0, 2));
@@ -2834,7 +2916,14 @@ mod integration_tests {
             assert!(term.active.pen.attrs.contains(CellAttrs::BOLD));
 
             term.process(b"\x1b[2K");
-            assert_eq!(term.visible_row(0).bg, [Srgb::new(0x34, 0x56, 0x78); 4]);
+            assert_eq!(
+                term.visible_row(0)
+                    .meta
+                    .iter()
+                    .map(|cell| cell.bg)
+                    .collect::<Vec<_>>(),
+                [Srgb::new(0x34, 0x56, 0x78); 4]
+            );
         }
     }
 
@@ -2859,13 +2948,27 @@ mod integration_tests {
     fn alt_screen_47_and_1047_keep_their_buffer_switch_semantics() {
         let mut term = TestTerm::new(4, 3, 0, 16, 8);
         term.process(b"\x1b[?47h\x1b[46m\x1b[2KA\x1b[?47l\x1b[?47h");
-        let bg = term.palette.indexed_color(6);
+        let bg = term.colors.palette.indexed_color(6);
         assert_eq!(term.row_text(0), "A   ");
-        assert_eq!(term.visible_row(0).bg, [bg; 4]);
+        assert_eq!(
+            term.visible_row(0)
+                .meta
+                .iter()
+                .map(|cell| cell.bg)
+                .collect::<Vec<_>>(),
+            [bg; 4]
+        );
 
         term.process(b"\x1b[?1047l\x1b[?47h");
         assert_eq!(term.row_text(0), "    ");
-        assert_eq!(term.visible_row(0).bg, [bg; 4]);
+        assert_eq!(
+            term.visible_row(0)
+                .meta
+                .iter()
+                .map(|cell| cell.bg)
+                .collect::<Vec<_>>(),
+            [bg; 4]
+        );
     }
 
     #[test]

@@ -13,6 +13,7 @@ use crate::ShellIntegrationPhase;
 use crate::Terminal;
 use crate::TerminalEffects;
 use crate::hex;
+use crate::metadata::RightPrompt;
 use crate::screen::Screen;
 use crate::screen::grid::Viewport;
 
@@ -142,8 +143,6 @@ pub(crate) struct ActivePromptDraft {
     pub(crate) directory: Option<(PathBuf, PathBuf)>,
     pending_history: Option<ShellHistoryFile>,
     pub(crate) history: Option<ShellHistoryFile>,
-    right_prompt_start: Option<(u64, u32)>,
-    pub(crate) right_prompt: Option<(u64, std::ops::Range<u32>)>,
 }
 
 impl std::fmt::Debug for ShellPromptTrust {
@@ -197,20 +196,22 @@ pub(crate) fn observe_wire_marker(
 ) -> bool {
     if let Some(marker) = bytes.strip_prefix(b"133;R;") {
         if terminal.trusted_shell_prompt() {
-            let before = terminal.shell_prompt_trust.draft.right_prompt.clone();
+            let before = terminal.metadata.right_prompt.clone();
             let row = current_absolute_row(&terminal.active, &terminal.viewport);
-            terminal
-                .shell_prompt_trust
-                .observe_right_prompt(marker, (row, terminal.active.cursor.col));
+            terminal.shell_prompt_trust.observe_right_prompt(
+                marker,
+                (row, terminal.active.cursor.col),
+                &mut terminal.metadata.right_prompt,
+            );
             effects.input_context_changed |=
-                terminal.shell_prompt_trust.draft.right_prompt != before;
+                terminal.metadata.right_prompt.bounds() != before.bounds();
         }
         return false;
     }
     let executed_prompt_before = terminal.last_executed_shell_prompt();
     match terminal.shell_prompt_trust.observe(
         bytes,
-        &terminal.metadata,
+        &mut terminal.metadata,
         terminal.active.is_alternate,
     ) {
         MarkerObservation::Ignore => return false,
@@ -292,16 +293,11 @@ impl ShellPromptTrust {
             .map(|(_, (prompt, _))| prompt)
     }
 
-    pub(crate) fn clear_right_prompt(&mut self) {
-        self.draft.right_prompt_start = None;
-        self.draft.right_prompt = None;
-    }
-
     /// Observe lifecycle markers separately from ordinary prompt decoration.
     fn observe(
         &mut self,
         bytes: &[u8],
-        metadata: &crate::TerminalMetadata,
+        metadata: &mut crate::TerminalMetadata,
         on_alt_screen: bool,
     ) -> MarkerObservation {
         let (protocol, rest) = split_osc(bytes);
@@ -334,6 +330,7 @@ impl ShellPromptTrust {
             {
                 // A prompt theme can replace the prompt while the command
                 // hooks keep running. Never reuse the completed prompt row.
+                metadata.right_prompt = RightPrompt::None;
                 self.reset_prompt();
                 return MarkerObservation::UnpromptedOutputStart;
             }
@@ -359,7 +356,7 @@ impl ShellPromptTrust {
         let Some(action) = parse_lifecycle(kind, args) else {
             return MarkerObservation::Apply;
         };
-        self.clear_right_prompt();
+        metadata.right_prompt = RightPrompt::None;
         let hook_protocol = protocol == b"133";
         match action {
             ShellIntegrationAction::CommandStart => {
@@ -583,29 +580,30 @@ impl ShellPromptTrust {
     }
 
     fn observe_right_prompt(
-        &mut self,
+        &self,
         marker: &[u8],
-        pos: (u64, u32),
+        (row, col): (u64, u32),
+        right_prompt: &mut RightPrompt,
     ) {
         let (edge, token) = split_osc(marker);
         if !self.draft.authenticated || !self.matches_token(token) {
             return;
         }
-        match edge {
-            b"start" => {
-                self.draft.right_prompt = None;
-                self.draft.right_prompt_start = Some(pos);
-            }
-            b"end" => {
-                self.draft.right_prompt = self
-                    .draft
-                    .right_prompt_start
-                    .take()
-                    .filter(|&(row, col)| row == pos.0 && col < pos.1)
-                    .map(|(row, col)| (row, col..pos.1));
-            }
-            _ => {}
-        }
+        *right_prompt = match (edge, &*right_prompt) {
+            (b"start", _) => RightPrompt::Drawing { row, col },
+            (
+                b"end",
+                RightPrompt::Drawing {
+                    row: start_row,
+                    col: start,
+                },
+            ) if *start_row == row && *start < col => RightPrompt::Drawn {
+                row,
+                cols: *start..col,
+            },
+            (b"end", _) => RightPrompt::None,
+            _ => return,
+        };
     }
 }
 
@@ -877,7 +875,7 @@ fn fish_history_requires_an_authenticated_start_and_completion_for_the_submitted
                     .grid
                     .rows
                     .iter()
-                    .any(|row| row.exit_status == Some(7))
+                    .any(|row| row.marks.exit_status == Some(7))
             );
         }
         term.process(format!("\x1b]{allow}\x07").as_bytes());
@@ -1026,7 +1024,7 @@ pub(crate) fn record_authenticated_finish(
 ) {
     if let Some(local) = prompt.and_then(|abs| absolute_to_local(screen, abs)) {
         screen.grid.rows.edit_shell_marks(local, |row| {
-            if let Some(prompt) = &mut row.authenticated_prompt {
+            if let Some(prompt) = &mut row.marks.authenticated_prompt {
                 prompt.exit_status = Some(exit);
             }
         });
@@ -1049,6 +1047,7 @@ pub(super) fn apply(
     let Terminal {
         active: screen,
         selection,
+        selected_text_baseline,
         viewport,
         shell_prompt_trust: trust,
         metadata,
@@ -1073,13 +1072,39 @@ pub(super) fn apply(
                 activity.clear_transient_activity();
             }
             let previous = crate::prompt::prompt_row_for_archive(screen, *current_prompt_row)
-                .and_then(|row| Some((row, command_metas.get_mut(&row)?)));
-            if crate::screen::start_command_block(screen, viewport, selection, previous) {
+                .and_then(|row| {
+                    let meta = command_metas.get_mut(&row)?;
+                    Some(crate::screen::CommandBlockCompletion {
+                        finished: meta
+                            .finished_row
+                            .map(|row| (row, meta.finished_col.unwrap_or(0))),
+                        duration: meta
+                            .finished_at
+                            .zip(meta.started_at)
+                            .map(|(end, start)| end.duration_since(start)),
+                        observed: Some((row, &mut meta.observed_command)),
+                    })
+                });
+            let active_base = crate::screen::active_block_document_base(screen);
+            let popped = screen.grid.total_popped as u64;
+            let transition = crate::screen::start_command_block(screen, viewport, previous);
+            if selection
+                .as_ref()
+                .is_some_and(|current| current.ordered().1.row >= active_base)
+                && matches!(
+                    transition,
+                    crate::screen::CommandBlockTransition::Archived(_)
+                )
+            {
+                selected_text_baseline.rebase_rows(active_base, popped);
+            }
+            update_selection_after_prompt(selection, transition, active_base, popped);
+            if !matches!(transition, crate::screen::CommandBlockTransition::Unchanged) {
                 command_metas.clear();
             }
             let abs = mark_current_row(screen, viewport, |row| {
                 row.clear_shell_marks();
-                row.prompt_start = true;
+                row.marks.prompt_start = true;
             });
             *current_prompt_row = Some(abs);
             *shell_integration_phase = ShellIntegrationPhase::Prompt;
@@ -1099,7 +1124,7 @@ pub(super) fn apply(
             if let Some(prompt_abs) = *current_prompt_row {
                 if let Some(local) = absolute_to_local(screen, prompt_abs) {
                     screen.grid.rows.edit_shell_marks(local, |row| {
-                        row.authenticated_prompt = trust.draft.authenticated.then_some(
+                        row.marks.authenticated_prompt = trust.draft.authenticated.then_some(
                             crate::screen::row::AuthenticatedPrompt {
                                 id: trust.config.prompt_id,
                                 exit_status: None,
@@ -1109,7 +1134,7 @@ pub(super) fn apply(
                 }
                 let command_col = screen.cursor.col;
                 let abs = mark_current_row(screen, viewport, |row| {
-                    row.command_start_col = Some(command_col);
+                    row.marks.command_start_col = Some(command_col);
                 });
                 if let Some(meta) = command_metas.get_mut(&prompt_abs) {
                     meta.command_col = Some(command_col);
@@ -1141,14 +1166,14 @@ pub(super) fn apply(
                     .and_then(|abs| absolute_to_local(screen, abs))
             {
                 screen.grid.rows.edit_shell_marks(local, |row| {
-                    row.output_start = false;
-                    row.output_start_col = None;
+                    row.marks.output_start = false;
+                    row.marks.output_start_col = None;
                 });
             }
             let output_col = screen.cursor.col;
             let abs = mark_current_row(screen, viewport, |row| {
-                row.output_start = true;
-                row.output_start_col = Some(output_col);
+                row.marks.output_start = true;
+                row.marks.output_start_col = Some(output_col);
             });
             if let Some(prompt_abs) = *current_prompt_row
                 && let Some(meta) = command_metas.get_mut(&prompt_abs)
@@ -1165,7 +1190,7 @@ pub(super) fn apply(
                 screen
                     .grid
                     .rows
-                    .edit_shell_marks(local, |row| row.exit_status = Some(exit));
+                    .edit_shell_marks(local, |row| row.marks.exit_status = Some(exit));
             }
             if trust.pending.output == HookOutput::AwaitingHookFinish {
                 return;
@@ -1179,6 +1204,34 @@ pub(super) fn apply(
                 meta.finished_at = Some(Instant::now());
             }
         }
+    }
+    crate::prompt::refresh_command_cell_watch(&mut terminal.active, &terminal.metadata);
+}
+
+fn update_selection_after_prompt(
+    selection: &mut Option<crate::selection::Selection>,
+    transition: crate::screen::CommandBlockTransition,
+    active_base: u64,
+    popped: u64,
+) {
+    let Some(current) = selection.as_mut() else {
+        return;
+    };
+    let end = current.ordered().1.row.max(current.origin.row);
+    use crate::screen::CommandBlockTransition;
+    match transition {
+        CommandBlockTransition::Reset if end >= active_base => *selection = None,
+        CommandBlockTransition::Archived(rows) if end >= active_base + rows as u64 => {
+            *selection = None;
+        }
+        CommandBlockTransition::Archived(_) => {
+            for point in [&mut current.anchor, &mut current.head, &mut current.origin] {
+                if point.row >= active_base {
+                    point.row -= popped;
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1253,10 +1306,10 @@ fn inserting_and_deleting_lines_moves_prompt_metadata_with_the_marks() {
     assert_eq!((meta.command_row, meta.command_col), (Some(3), Some(2)));
     assert_eq!((meta.output_row, meta.output_col), (Some(4), Some(0)));
     term.process(b"\x1b[2;1H\x1b]133;D;1\x07");
-    assert_eq!(term.visible_row(0).exit_status, None);
-    assert_eq!(term.visible_row(1).exit_status, None);
-    assert!(term.visible_row(3).prompt_start);
-    assert_eq!(term.visible_row(3).exit_status, Some(1));
+    assert_eq!(term.visible_row(0).marks.exit_status, None);
+    assert_eq!(term.visible_row(1).marks.exit_status, None);
+    assert!(term.visible_row(3).marks.prompt_start);
+    assert_eq!(term.visible_row(3).marks.exit_status, Some(1));
 
     term.process(b"\x1b[M");
     assert_eq!(term.metadata.current_prompt_row, Some(2));
@@ -1264,11 +1317,11 @@ fn inserting_and_deleting_lines_moves_prompt_metadata_with_the_marks() {
     assert_eq!(meta.command_row, Some(2));
     assert_eq!(meta.output_row, Some(3));
     assert_eq!(meta.finished_row, None);
-    assert_eq!(term.visible_row(2).exit_status, Some(1));
+    assert_eq!(term.visible_row(2).marks.exit_status, Some(1));
 
     term.process(b"\x1b[3;1H\x1b[4L\x1b]133;D;2\x07");
     assert_eq!(term.metadata.current_prompt_row, None);
-    assert_eq!(term.visible_row(2).exit_status, None);
+    assert_eq!(term.visible_row(2).marks.exit_status, None);
 }
 
 fn parse_osc_633_command_line(args: &[u8]) -> Option<String> {

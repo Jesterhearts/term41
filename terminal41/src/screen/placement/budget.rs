@@ -162,7 +162,7 @@ pub(crate) fn retain_inline_replacement(
     Some((budget.retain_pixels(image, limit)?, charge))
 }
 
-pub(super) fn replacement_fits(
+pub(crate) fn replacement_fits(
     screen: &Screen,
     bytes: usize,
     limit: usize,
@@ -175,7 +175,7 @@ pub(super) fn replacement_fits(
     })
 }
 
-pub(super) fn inline_placement_fits(
+pub(crate) fn inline_placement_fits(
     screen: &Screen,
     pixels: usize,
     limit: usize,

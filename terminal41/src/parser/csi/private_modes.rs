@@ -19,11 +19,11 @@ use crate::io::mouse::set_tracking_mode;
 use crate::mode;
 use crate::mode::PrivateMode;
 use crate::parser::BorrowedParams;
-use crate::parser::current_row_display_cols;
 use crate::report::TextAreaSize;
 use crate::report::write_visibility_report;
 use crate::screen;
 use crate::screen::ScreenPrivateMode;
+use crate::screen::current_row_display_cols;
 use crate::screen::palette_sync::sync_screen_erase_defaults;
 
 pub(super) enum PrivateModeOperation {

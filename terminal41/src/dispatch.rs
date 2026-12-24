@@ -10,7 +10,6 @@ use crate::osc::handle_osc;
 use crate::parser::ParsedCsiAction;
 use crate::parser::ParsedEscAction;
 use crate::parser::csi_parse;
-use crate::parser::current_row_display_cols;
 use crate::parser::esc_parse;
 use crate::parser::execute_status;
 use crate::parser::execute_with_scrollback_policy;
@@ -21,6 +20,7 @@ use crate::parser::write::put_printable;
 use crate::parser::write::put_text_run;
 use crate::screen;
 use crate::screen::Screen;
+use crate::screen::current_row_display_cols;
 use crate::screen::grid::Viewport;
 
 #[derive(Debug)]
@@ -188,12 +188,15 @@ where
         Action::ApcDispatch(data) => {
             TerminalAction::Apc(ApcAction::KittyGraphics(std::mem::take(data)))
         }
-        Action::CancelApc => TerminalAction::Apc(ApcAction::Cancel),
+        Action::CancelApc {
+            identifier: Some(b'G'),
+        } => TerminalAction::Apc(ApcAction::Cancel),
         Action::Hook { .. }
         | Action::Put(_)
         | Action::Unhook
         | Action::CancelDcs
-        | Action::CancelOsc => TerminalAction::Ignore,
+        | Action::CancelApc { .. }
+        | Action::CancelOsc { .. } => TerminalAction::Ignore,
     }
 }
 

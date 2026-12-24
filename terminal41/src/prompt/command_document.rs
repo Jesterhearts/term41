@@ -4,17 +4,14 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use super::PromptRef;
-use super::active_command_text_fallback;
-use super::command_and_output_text_at;
 use super::command_duration_for_prompt;
+#[cfg(test)]
 use super::command_text_for_prompt;
-use super::extract_rendered_ranges;
 use super::find_prompt_ref_for_screen_row;
-use super::output_text_at;
 use super::prompts_in_rows;
-use super::rendered_command_block_ranges;
 use super::rendered_row_info;
 use super::rendered_row_matches_prompt;
+use super::resolve_prompt_texts;
 use super::untrusted_command_line_at;
 use crate::CommandMeta;
 use crate::Screen;
@@ -89,26 +86,8 @@ pub fn command_block_view_for_prompt(
     let meta = prompt
         .active_abs_row
         .and_then(|prompt_abs| command_metas.get(&prompt_abs));
-    let ranges = rendered_command_block_ranges(prompt, meta, screen, &info);
-    let [combined, command, output] =
-        extract_rendered_ranges(screen, ranges).map(|text| (!text.is_empty()).then_some(text));
-    let capture = super::observed_command(prompt, command_metas, &info);
-    let output = output.or_else(|| output_text_at(prompt.active_abs_row?, command_metas, screen));
-    let command_and_output = if let Some(capture) = capture {
-        if combined.is_some() && command.as_deref() == capture.text.as_deref() {
-            combined
-        } else {
-            super::join_captured_command_and_output(capture, output.as_deref())
-        }
-    } else {
-        combined
-            .or_else(|| command_and_output_text_at(prompt.active_abs_row?, command_metas, screen))
-    };
-    let command = match capture {
-        Some(capture) => capture.text.clone(),
-        None => command.or_else(|| active_command_text_fallback(prompt, command_metas, screen)),
-    };
-    let command = command_with_source(command, prompt, command_metas);
+    let texts = resolve_prompt_texts(prompt, command_metas, screen, &info, false);
+    let command = command_with_source(texts.command, prompt, command_metas);
     let archived = prompt.active_abs_row.is_none();
     let duration = command_duration_for_prompt(prompt, command_metas, screen);
     let exit_status = info.row.command_exit_status();
@@ -117,8 +96,8 @@ pub fn command_block_view_for_prompt(
     CommandBlockView {
         prompt,
         command,
-        output,
-        command_and_output,
+        output: texts.output,
+        command_and_output: texts.combined,
         duration,
         exit_status,
         state,
@@ -130,11 +109,10 @@ pub fn command_block_command_for_prompt(
     command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> Option<CommandBlockCommand> {
-    if !rendered_row_matches_prompt(screen, prompt) {
-        return None;
-    }
-    let observed = command_text_for_prompt(prompt, command_metas, screen);
-    command_with_source(observed, prompt, command_metas)
+    let info = rendered_row_info(screen, prompt.rendered_row)
+        .filter(|_| rendered_row_matches_prompt(screen, prompt))?;
+    let texts = resolve_prompt_texts(prompt, command_metas, screen, &info, true);
+    command_with_source(texts.command, prompt, command_metas)
 }
 
 fn command_with_source(
@@ -187,7 +165,8 @@ pub fn command_block_document(
 }
 
 /// Find the command block for an exact prompt reference.
-pub fn command_block_for_prompt(
+#[cfg(test)]
+fn command_block_for_prompt(
     document: &CommandBlockDocument,
     prompt: PromptRef,
 ) -> Option<&CommandBlockView> {
@@ -195,7 +174,8 @@ pub fn command_block_for_prompt(
 }
 
 /// Find the command block for the nearest prompt at or above a viewport row.
-pub fn command_block_for_screen_row<'a>(
+#[cfg(test)]
+fn command_block_for_screen_row<'a>(
     document: &'a CommandBlockDocument,
     screen: &Screen,
     viewport: &Viewport,
@@ -479,12 +459,6 @@ mod tests {
                     Some(combined),
                 );
                 let mut selection = None;
-                assert!(!super::super::select_rendered_command_for_prompt(
-                    &mut selection,
-                    prompt,
-                    metas,
-                    &term.active
-                ));
                 super::super::select_command_for_prompt(
                     &mut selection,
                     prompt,
@@ -503,12 +477,7 @@ mod tests {
         let metas = &term.metadata.command_metas;
         let prompt = command_block_document(&term.active, metas).blocks[0].prompt;
         let mut selection = None;
-        assert!(super::super::select_rendered_command_for_prompt(
-            &mut selection,
-            prompt,
-            metas,
-            &term.active,
-        ));
+        super::super::select_command_for_prompt(&mut selection, prompt, metas, &term.active);
         assert_eq!(
             crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
             Some("echo original"),

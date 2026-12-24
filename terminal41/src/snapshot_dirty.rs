@@ -1,9 +1,6 @@
-use crate::MainCsiAction;
 use crate::MouseTracking;
-use crate::ParsedCsiAction;
 use crate::ShellIntegrationPhase;
 use crate::Terminal;
-use crate::dispatch;
 use crate::screen;
 use crate::snapshot::SnapshotState;
 
@@ -52,15 +49,6 @@ pub(crate) struct InputContextState {
     shell_integration_phase: ShellIntegrationPhase,
 }
 
-pub(crate) fn action_clears_history_blocks(action: &dispatch::TerminalAction<'_>) -> bool {
-    matches!(
-        action,
-        dispatch::TerminalAction::Csi(ParsedCsiAction::Main(MainCsiAction::EraseInDisplay {
-            mode: 3
-        }))
-    )
-}
-
 fn mark_snapshot_cursor_rows(
     snapshot: &mut SnapshotState,
     before: SnapshotDirtyBaseline,
@@ -89,12 +77,7 @@ pub(crate) fn snapshot_dirty_baseline(terminal: &Terminal) -> SnapshotDirtyBasel
         screen_epoch: terminal.images.screen_epoch,
         grid_rows_len: terminal.active.grid.rows.len(),
         total_popped: terminal.active.grid.total_popped,
-        document_origin: if terminal.active.is_alternate {
-            0
-        } else {
-            screen::active_block_document_base(&terminal.active)
-                - terminal.active.grid.total_popped as u64
-        },
+        document_origin: screen::active_document_offset(&terminal.active),
         viewport_top: screen::screen_viewport(&terminal.active, &terminal.viewport)
             .top_index(terminal.active.grid.rows.len()),
         page_memory: screen::page_memory_active(&terminal.active),
@@ -129,137 +112,6 @@ pub(crate) fn input_context_state(terminal: &Terminal) -> InputContextState {
     }
 }
 
-fn csi_preserves_rows(action: &ParsedCsiAction<'_>) -> bool {
-    matches!(
-        action,
-        ParsedCsiAction::Unsupported
-            | ParsedCsiAction::ReportTerminalState
-            | ParsedCsiAction::ReportColorTable(_)
-            | ParsedCsiAction::ColorStack(crate::dynamic_color::StackAction::Report)
-            | ParsedCsiAction::PrivateDeviceStatusReport { .. }
-            | ParsedCsiAction::ReportStatus { .. }
-            | ParsedCsiAction::QueryPrivateMode { .. }
-            | ParsedCsiAction::QueryAnsiMode { .. }
-            | ParsedCsiAction::RectangleChecksum(_)
-            | ParsedCsiAction::ReportUserPreferredSupplementalSet
-            | ParsedCsiAction::ReportXtVersion
-            | ParsedCsiAction::ReportSecondaryDeviceAttrs
-            | ParsedCsiAction::ReportTertiaryDeviceAttrs
-            | ParsedCsiAction::Main(
-                MainCsiAction::ReportPrimaryDeviceAttrs
-                    | MainCsiAction::DeviceStatusReport { .. }
-                    | MainCsiAction::ReportPixelSize
-                    | MainCsiAction::ReportCellSize
-                    | MainCsiAction::ReportTextSize
-                    | MainCsiAction::ReportScreenSize
-                    // SGR changes the style of future writes only.
-                    | MainCsiAction::SetGraphicsRendition { .. }
-            )
-    )
-}
-
-pub(crate) fn snapshot_dirty_scope(
-    terminal: &Terminal,
-    action: &dispatch::TerminalAction<'_>,
-    before: SnapshotDirtyBaseline,
-) -> SnapshotDirtyScope {
-    match action {
-        dispatch::TerminalAction::Ignore => SnapshotDirtyScope::None,
-        dispatch::TerminalAction::Basic(action) => {
-            basic_action_dirty_scope(terminal, action, before)
-        }
-        dispatch::TerminalAction::Vt52(action) => match action {
-            dispatch::Vt52Action::AwaitCursorColumn => SnapshotDirtyScope::None,
-            dispatch::Vt52Action::CursorPosition { trailing_ascii, .. } => {
-                if trailing_ascii.is_empty() {
-                    SnapshotDirtyScope::CursorRows
-                } else {
-                    SnapshotDirtyScope::All
-                }
-            }
-        },
-        dispatch::TerminalAction::Csi(action) if csi_preserves_rows(action) => {
-            SnapshotDirtyScope::None
-        }
-        dispatch::TerminalAction::Csi(ParsedCsiAction::Main(_))
-            if screen::status_line_selected(&terminal.active) =>
-        {
-            SnapshotDirtyScope::CursorRows
-        }
-        dispatch::TerminalAction::Csi(_)
-        | dispatch::TerminalAction::Esc(_)
-        | dispatch::TerminalAction::Osc(_)
-        | dispatch::TerminalAction::Apc(_) => SnapshotDirtyScope::All,
-    }
-}
-
-fn basic_action_dirty_scope(
-    terminal: &Terminal,
-    action: &dispatch::BasicAction<'_>,
-    before: SnapshotDirtyBaseline,
-) -> SnapshotDirtyScope {
-    if before.active_display == screen::ActiveDisplay::Status {
-        return SnapshotDirtyScope::CursorRows;
-    }
-    // UTF-8 byte length bounds the advance, including for a scalar split
-    // across reads. Compare against the effective width of a DEC wide row.
-    let max_advance = match action {
-        dispatch::BasicAction::PrintAscii(run) => run.len(),
-        dispatch::BasicAction::PrintText(run) => run.len(),
-        dispatch::BasicAction::Print(text) => text.len(),
-        dispatch::BasicAction::Print8Bit(_) => 1,
-        dispatch::BasicAction::Execute(b'\n' | b'\x0b' | b'\x0c')
-            if before.cursor_row == before.scroll_bottom =>
-        {
-            return SnapshotDirtyScope::All;
-        }
-        dispatch::BasicAction::Execute(_) => return SnapshotDirtyScope::CursorRows,
-    };
-    let viewport = screen::screen_viewport(&terminal.active, &terminal.viewport);
-    let cols = crate::parser::write::main_print_cols(&terminal.active, &viewport);
-    if (before.cursor_col as usize).saturating_add(max_advance) > cols as usize {
-        // One print run can wrap several times and scroll rows above its
-        // starting cursor, even when it starts above the scroll margin.
-        SnapshotDirtyScope::All
-    } else {
-        SnapshotDirtyScope::CursorRows
-    }
-}
-
-pub(crate) fn search_dirty_scope(
-    action: &dispatch::TerminalAction<'_>,
-    before: SnapshotDirtyBaseline,
-) -> SearchDirtyScope {
-    use dispatch::BasicAction;
-    use dispatch::TerminalAction;
-
-    use crate::parser::ParsedEscAction;
-
-    match action {
-        TerminalAction::Basic(BasicAction::Execute(byte))
-            if !matches!(byte, b'\n' | b'\x0b' | b'\x0c') =>
-        {
-            SearchDirtyScope::None
-        }
-        TerminalAction::Csi(action) if csi_preserves_rows(action) => SearchDirtyScope::None,
-        TerminalAction::Csi(ParsedCsiAction::Main(_))
-            if before.active_display == screen::ActiveDisplay::Status =>
-        {
-            SearchDirtyScope::None
-        }
-        TerminalAction::Basic(_)
-        | TerminalAction::Esc(dispatch::EscAction::Parsed(
-            ParsedEscAction::Index | ParsedEscAction::NextLine,
-        ))
-        | TerminalAction::Csi(ParsedCsiAction::Main(MainCsiAction::RepeatLastChar { .. }))
-            if before.full_scroll_region && !before.page_memory =>
-        {
-            SearchDirtyScope::CursorRows
-        }
-        _ => SearchDirtyScope::Snapshot,
-    }
-}
-
 pub(crate) fn reconcile_after_action(
     terminal: &mut Terminal,
     before: SnapshotDirtyBaseline,
@@ -272,25 +124,25 @@ pub(crate) fn reconcile_after_action(
     invalidate_after_action(terminal, before, scope, search_scope);
 }
 
-fn reconcile_command_metadata(terminal: &mut Terminal) {
-    let mut overwritten = terminal
-        .active
-        .grid
-        .edits
-        .command_cell_watch
-        .take()
-        .filter(|watch| watch.overwritten)
-        .map(|watch| watch.prompt_row);
-    for shift in terminal.active.grid.edits.row_shifts.drain(..) {
+pub(crate) fn reconcile_command_metadata(terminal: &mut Terminal) {
+    let edits = &mut terminal.active.grid.edits;
+    let mut overwritten = std::mem::take(&mut edits.command_cells_touched)
+        .then(|| edits.command_cells.take().map(|(prompt, _)| prompt))
+        .flatten();
+    let shifted = !edits.row_shifts.is_empty();
+    for shift in edits.row_shifts.drain(..) {
         if !terminal.active.is_alternate {
             crate::prompt::shift_command_metadata(&mut terminal.metadata, &shift);
             overwritten = overwritten.and_then(|row| shift.map(row));
         }
     }
-    if !terminal.active.is_alternate
-        && let Some(prompt_row) = overwritten
-    {
-        crate::prompt::invalidate_overwritten_command_cells(terminal, prompt_row);
+    if !terminal.active.is_alternate {
+        if let Some(prompt_row) = overwritten {
+            crate::prompt::invalidate_overwritten_command_cells(terminal, prompt_row);
+        }
+        if shifted {
+            crate::prompt::refresh_command_cell_watch(&mut terminal.active, &terminal.metadata);
+        }
     }
 }
 

@@ -805,7 +805,6 @@ pub(super) fn start_terminal_selection(
         start_rendered_selection(
             terminal.active(),
             terminal.viewport(),
-            terminal.on_alt_screen(),
             col,
             viewport_row,
             mode,
@@ -971,14 +970,7 @@ fn extend_mouse_selection(
     if let Some(prompt) = sticky_prompt_at_pointer(target, terminal, row) {
         extend_document_selection(selection, terminal.active(), prompt.rendered_row, col)
     } else {
-        extend_rendered_selection(
-            selection,
-            terminal.active(),
-            terminal.viewport(),
-            terminal.on_alt_screen(),
-            col,
-            row,
-        )
+        extend_rendered_selection(selection, terminal.active(), terminal.viewport(), col, row)
     }
 }
 

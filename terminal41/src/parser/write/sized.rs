@@ -299,7 +299,7 @@ impl SizedWriter<'_> {
             screen
                 .grid
                 .track_command_cell_edit(row_index, columns.clone());
-            screen.grid.track_selection_row(row_index);
+            screen.grid.track_row_damage(row_index);
             let row = &mut screen.grid.rows[row_index];
             let row_offset = (row_index - top) as u8;
             if row_offset == 0 {
@@ -311,7 +311,6 @@ impl SizedWriter<'_> {
                     clear_overlapping_cells(row, columns.start, columns.end, style);
                 }
                 row.cells[columns.clone()].fill_with(blank_cell);
-                row.spaces[columns.clone()].fill(crate::screen::row::CellSpace::Ordinary);
                 fill_row_style(row, col, width, style);
             }
             let index = row.sized_text.partition_point(|slice| slice.col < col);
@@ -448,7 +447,7 @@ fn grow_predecessor(
             extra.start,
             extra.end,
         );
-        screen.grid.track_selection_row(row);
+        screen.grid.track_row_damage(row);
         let row = &mut screen.grid.rows[row];
         let style = cell_style(row, slice.col);
         if row.has_wide_cells {
@@ -463,7 +462,6 @@ fn grow_predecessor(
         } else {
             row.cells[extra.clone()].fill_with(blank_cell);
         }
-        row.spaces[extra.clone()].fill(crate::screen::row::CellSpace::Ordinary);
         fill_row_style(row, extra.start, extra.len(), style);
     }
     screen.cursor.col = extra.end as u32;
@@ -713,24 +711,17 @@ mod tests {
             term.process(input);
             term.process(b"\x1b[1;4H\x1b]66;w=4;X\x07");
 
-            let start = start_rendered_selection(
-                term.active(),
-                term.viewport(),
-                true,
-                0,
-                0,
-                SelectionMode::Line,
-            )
-            .unwrap();
-            let selection =
-                extend_rendered_selection(&start, term.active(), term.viewport(), true, 0, 1);
+            let start =
+                start_rendered_selection(term.active(), term.viewport(), 0, 0, SelectionMode::Line)
+                    .unwrap();
+            let selection = extend_rendered_selection(&start, term.active(), term.viewport(), 0, 1);
             assert_eq!(
                 selection_text(selection.as_ref(), term.active()).as_deref(),
                 Some(expected)
             );
             term.open_search();
             term.update_search(SearchAction::Append(expected));
-            term.refresh_search_matches(None);
+            term.refresh_search_for_test(None);
             assert_eq!(term.search.matches().len(), 1);
         }
     }
@@ -1287,7 +1278,6 @@ mod tests {
         let selection = start_rendered_selection(
             term.inner.active(),
             term.inner.viewport(),
-            true,
             3,
             1,
             SelectionMode::Word,
@@ -1534,11 +1524,11 @@ mod tests {
             assert_eq!(screen.archive.blocks().len(), 2);
             for block in screen.archive.blocks() {
                 let rows = &block.grid.rows;
-                let prompts: Vec<_> = rows.iter().filter(|row| row.prompt_start).collect();
+                let prompts: Vec<_> = rows.iter().filter(|row| row.marks.prompt_start).collect();
                 assert_eq!(prompts.len(), 1);
                 assert!(prompts[0].cells().concat().starts_with("$ printf"));
-                assert_eq!(prompts[0].exit_status, Some(0));
-                assert_eq!(rows.iter().filter(|row| row.output_start).count(), 1);
+                assert_eq!(prompts[0].marks.exit_status, Some(0));
+                assert_eq!(rows.iter().filter(|row| row.marks.output_start).count(), 1);
                 assert_eq!(
                     rows.iter()
                         .filter(|row| {
@@ -1556,7 +1546,7 @@ mod tests {
                 assert_eq!(text, "Triple sized text");
                 assert_eq!(rows.len(), 1 + 3 * anchor_rows + 1);
             }
-            let mut live_prompts = screen.grid.rows.iter().filter(|row| row.prompt_start);
+            let mut live_prompts = screen.grid.rows.iter().filter(|row| row.marks.prompt_start);
             assert_eq!(live_prompts.next().unwrap().cells()[0], "$");
             assert!(live_prompts.next().is_none());
             let document =

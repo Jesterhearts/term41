@@ -146,13 +146,17 @@ pub(crate) fn sync_screen_erase_defaults(
 
 /// Refresh only the live page of each buffer. Scrollback and inactive pages
 /// keep their source indices and resolve into the reader's copy on demand.
-pub(crate) fn flush_palette_rows(terminal: &mut crate::Terminal) {
-    let total = terminal.viewport.rows + super::status_line_rows(&terminal.active);
-    for screen in [&mut terminal.active, &mut terminal.stash] {
+pub(crate) fn flush_palette_rows(
+    active: &mut Screen,
+    stash: &mut Screen,
+    viewport: &super::Viewport,
+) {
+    let total = viewport.rows + super::status_line_rows(active);
+    for screen in [active, stash] {
         if !std::mem::take(&mut screen.palette_rows_dirty) {
             continue;
         }
-        let viewport = super::viewport_for_screen(screen, &terminal.viewport, total);
+        let viewport = super::viewport_for_screen(screen, viewport, total);
         let len = screen.grid.rows.len();
         let start = super::screen_viewport(screen, &viewport).top_index(len);
         let end = len.min(start + viewport.rows as usize);
@@ -189,57 +193,50 @@ pub(crate) fn resolved_row<'a>(
 pub(crate) fn resolve_snapshot(
     screen: &Screen,
     row: &Row,
-    snapshot: &mut crate::RowSnapshot,
+    status: bool,
+    fg: &mut [Srgb<u8>],
+    bg: &mut [Srgb<u8>],
+    underline: &mut [Option<Srgb<u8>>],
 ) {
-    if row.palette_generation != screen.palette_generation {
-        let palette = screen.row_palette.as_deref().expect("changed palette");
-        resolve_colors(
-            palette,
-            false,
-            (&mut snapshot.fg, &snapshot.fg_source),
-            (&mut snapshot.bg, &snapshot.bg_source),
-            (&mut snapshot.underline_color, &snapshot.underline_source),
-        );
+    if row.palette_generation == screen.palette_generation {
+        return;
+    }
+    let palette = screen.row_palette.as_deref().expect("changed palette");
+    let (default_fg, default_bg) = defaults(palette, status);
+    for (((fg, bg), underline), meta) in fg.iter_mut().zip(bg).zip(underline).zip(&row.meta) {
+        *fg = palette.resolve(*fg, meta.fg_index(), default_fg);
+        *bg = palette.resolve(*bg, meta.bg_index(), default_bg);
+        *underline =
+            underline.map(|color| palette.resolve(color, meta.underline_index(), default_fg));
     }
 }
 
 fn remap_row_palette_colors(
-    row: &mut crate::Row,
+    row: &mut Row,
     remap: &RowPalette,
-    status_line: bool,
+    status: bool,
 ) {
     row.invalidate_kitty_placeholders();
-    resolve_colors(
-        remap,
-        status_line,
-        (&mut row.fg, &row.fg_index),
-        (&mut row.bg, &row.bg_index),
-        (&mut row.underline_color, &row.underline_index),
-    );
+    let (fg, bg) = defaults(remap, status);
+    for meta in &mut row.meta {
+        meta.fg = remap.resolve(meta.fg, meta.fg_index(), fg);
+        meta.bg = remap.resolve(meta.bg, meta.bg_index(), bg);
+        meta.underline_color = meta
+            .underline_color
+            .map(|color| remap.resolve(color, meta.underline_index(), fg));
+    }
 }
 
-fn resolve_colors(
+fn defaults(
     remap: &RowPalette,
-    status_line: bool,
-    (fg, fg_index): (&mut [Srgb<u8>], &[ColorSource]),
-    (bg, bg_index): (&mut [Srgb<u8>], &[ColorSource]),
-    (underline, underline_index): (&mut [Option<Srgb<u8>>], &[ColorSource]),
-) {
-    let (default_fg, default_bg) = if status_line {
+    status: bool,
+) -> (Srgb<u8>, Srgb<u8>) {
+    if status {
         (
             remap.palette.status_line_fg(),
             remap.palette.status_line_bg(),
         )
     } else {
         (remap.palette.fg, remap.palette.bg)
-    };
-    for (color, index) in fg.iter_mut().zip(fg_index) {
-        *color = remap.resolve(*color, *index, default_fg);
-    }
-    for (color, index) in bg.iter_mut().zip(bg_index) {
-        *color = remap.resolve(*color, *index, default_bg);
-    }
-    for (color, index) in underline.iter_mut().zip(underline_index) {
-        *color = color.map(|color| remap.resolve(color, *index, default_fg));
     }
 }

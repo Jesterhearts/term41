@@ -63,8 +63,8 @@ struct CellDimensions {
 impl CellDimensions {
     fn from_terminal(terminal: &crate::Terminal) -> Self {
         Self {
-            width: terminal.cell_width,
-            height: terminal.cell_height,
+            width: terminal.metrics.cell_width,
+            height: terminal.metrics.cell_height,
         }
     }
 }
@@ -240,6 +240,7 @@ fn dispatch_kitty_command(
             &mut effects.kitty_file_requests
         },
         denials: terminal
+            .host_reports
             .defer_kitty_file_denials
             .then(|| effects.kitty_file_denials.get_or_insert_default()),
     };
@@ -1427,7 +1428,7 @@ mod tests {
             term.inner.cell_height(),
             term.inner.cell_width(),
             &term.inner.images.kitty_images,
-            &term.inner.palette,
+            &term.inner.colors.palette,
             Instant::now(),
         )
         .collect()
@@ -1631,7 +1632,8 @@ mod tests {
                 panic!("expected a sixel hook");
             };
             let raster =
-                image41::sixel::measure_sixel(params, b"\"2;1;2;1@", 16, term.palette.bg).unwrap();
+                image41::sixel::measure_sixel(params, b"\"2;1;2;1@", 16, term.colors.palette.bg)
+                    .unwrap();
             term.process(b"\x1b[1;2H");
             assert!(super::sixel::sixel_plan(&term.inner, &raster).is_none());
             term.process(b"\x1b[H");
@@ -1692,7 +1694,8 @@ mod tests {
         let Some(vtepp::Action::Hook { params, .. }) = parser.parse(b"\x1bP7;1q").next() else {
             panic!("expected a sixel hook");
         };
-        let raster = image41::sixel::measure_sixel(params, b"?@", 16, term.palette.bg).unwrap();
+        let raster =
+            image41::sixel::measure_sixel(params, b"?@", 16, term.colors.palette.bg).unwrap();
         let plan = |term: &TestTerm| super::sixel::sixel_plan(&term.inner, &raster).unwrap();
         let empty = plan(&term);
         term.process(b"\x1bP7;1q@A\x1b\\\x1b[H");

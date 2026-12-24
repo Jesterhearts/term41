@@ -46,7 +46,7 @@ pub(crate) struct ControlState<'a> {
     pub protocol: &'a mut TerminalProtocolState,
     shell_prompt_trust: &'a mut crate::osc::ShellPromptTrust,
     activity: &'a mut crate::activity::TerminalActivity,
-    images: &'a mut crate::TerminalImageState,
+    pub(crate) images: &'a mut crate::TerminalImageState,
     pub saved_modes: &'a mut HashMap<PrivateMode, bool>,
     pub vt52_cursor_addr: &'a mut crate::Vt52CursorAddr,
 }
@@ -60,8 +60,8 @@ impl<'a> ControlState<'a> {
                 stash: &mut terminal.stash,
                 viewport: &mut terminal.viewport,
                 default_status_display: &mut terminal.default_status_display,
-                cell_width: terminal.cell_width,
-                cell_height: terminal.cell_height,
+                cell_width: terminal.metrics.cell_width,
+                cell_height: terminal.metrics.cell_height,
             },
             cursor: CursorStyles {
                 default: terminal.default_cursor_style,
@@ -69,11 +69,11 @@ impl<'a> ControlState<'a> {
                 saved_alt: &mut terminal.saved_alt_cursor_style,
             },
             colors: TerminalColors {
-                stack: &mut terminal.color_stack,
-                palette: &mut terminal.palette,
-                base: &terminal.base_palette,
-                dec: &mut terminal.dec_color,
-                overrides: &mut terminal.runtime_colors,
+                stack: &mut terminal.colors.color_stack,
+                palette: &mut terminal.colors.palette,
+                base: &terminal.colors.base_palette,
+                dec: &mut terminal.colors.dec_color,
+                overrides: &mut terminal.colors.runtime_colors,
             },
             modes: &mut terminal.modes,
             legacy_emoji_compatibility,
@@ -91,6 +91,7 @@ impl<'a> ControlState<'a> {
 
     pub(crate) fn hard_reset(self) -> crate::C1Mode {
         self.shell_prompt_trust.reset_prompt();
+        self.metadata.right_prompt = Default::default();
         *self.colors.stack = Default::default();
         *self.activity = Default::default();
         self.images.cancel_iterm_upload();
@@ -199,8 +200,8 @@ pub(crate) fn apply_esc(
         &terminal.viewport,
         on_alt_screen,
         &mut terminal.modes,
-        &terminal.palette,
-        &terminal.dec_color,
+        &terminal.colors.palette,
+        &terminal.colors.dec_color,
         &mut effects.host_bytes,
         &mut terminal.vt52_cursor_addr,
     );

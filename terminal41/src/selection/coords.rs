@@ -16,6 +16,7 @@ pub(crate) fn active_viewport(
     view
 }
 
+#[cfg(test)]
 pub(crate) fn screen_row_to_absolute(
     screen: &Screen,
     viewport: &Viewport,
@@ -27,27 +28,27 @@ pub(crate) fn screen_row_to_absolute(
 
 /// Map a physical viewport row from mouse input to the terminal row index used
 /// by snapshots and selection APIs.
+#[cfg(test)]
 pub fn rendered_screen_row_at_viewport_row(
     screen: &Screen,
     viewport: &Viewport,
-    on_alt_screen: bool,
     viewport_row: u32,
 ) -> Option<u32> {
-    let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows, on_alt_screen);
+    let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows);
     let local = layout.viewport_row_to_local(viewport_row)?;
     Some((local - layout.view_top) as u32)
 }
 
 /// Map a physical viewport row to a row relative to the active grid viewport.
-pub fn active_screen_row_at_viewport_row(
+#[cfg(test)]
+pub(crate) fn active_screen_row_at_viewport_row(
     screen: &Screen,
     viewport: &Viewport,
-    on_alt_screen: bool,
     viewport_row: u32,
 ) -> Option<u32> {
-    let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows, on_alt_screen);
+    let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows);
     let local = layout.viewport_row_to_local(viewport_row)?;
-    if on_alt_screen || screen::page_memory_active(screen) {
+    if screen.is_alternate() || screen::page_memory_active(screen) {
         return Some(viewport_row);
     }
     let grid_row = local.checked_sub(layout.archive_rows)?;
@@ -62,8 +63,7 @@ impl Terminal {
     ) -> Option<u32> {
         let screen = &self.active;
         let viewport = &self.viewport;
-        let layout =
-            screen::RenderedLayout::compute(screen, viewport, viewport.rows, self.on_alt_screen());
+        let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows);
         let local = layout.viewport_row_to_local(viewport_row)?;
         if self.on_alt_screen() || screen::page_memory_active(screen) {
             return Some(viewport_row);

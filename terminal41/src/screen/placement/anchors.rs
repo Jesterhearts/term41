@@ -48,6 +48,11 @@ impl Default for ScreenImages {
 }
 
 impl ScreenImages {
+    pub(crate) fn has_placements(&self) -> bool {
+        // An unmaterialized shift always contains at least one root.
+        self.current.get().is_none_or(|images| !images.is_empty())
+    }
+
     fn bounds(&mut self) -> ImageBounds {
         if let Some(bounds) = self.bounds {
             return bounds;
@@ -146,11 +151,11 @@ impl DerefMut for ScreenImages {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::KittyPlacementGeometry;
-    use crate::image::PlacementKind;
-    use crate::image::PlacementParent;
-    use crate::image::RelativePlacement;
-    use crate::image::SixelPlacementGeometry;
+    use crate::screen::placement::KittyPlacementGeometry;
+    use crate::screen::placement::PlacementKind;
+    use crate::screen::placement::PlacementParent;
+    use crate::screen::placement::RelativePlacement;
+    use crate::screen::placement::SixelPlacementGeometry;
     use crate::test_support::TestTerm;
     use crate::test_support::place_test_image;
 

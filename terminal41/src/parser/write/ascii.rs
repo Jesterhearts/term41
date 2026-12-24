@@ -2,7 +2,6 @@ use super::CellStyle;
 use super::WriteTarget;
 use super::advance_target_cursor;
 use super::clear_overlapping_cells;
-use super::fill_row_style;
 use super::main_print_cols;
 use super::prepare_ascii_cursor;
 use super::set_target_last_char;
@@ -154,7 +153,9 @@ fn write_recycled_ascii_row(
             ScrollRegion::Viewport
         )
         || screen.page_memory.is_some()
-        || screen.grid.edits.selection_edit.is_some()
+        || screen.grid.watched_rows_overlap(
+            viewport.top_index(screen.grid.rows.len())..screen.grid.rows.len(),
+        )
         || !screen.grid.can_recycle_row(viewport)
         || screen.grid.rows[0].len() != viewport.cols
     {
@@ -196,13 +197,16 @@ fn write_ascii_chunk(
     if row.has_wide_cells {
         clear_overlapping_cells(row, col, end, style);
     }
-    for (cell, &byte) in row.cells[col..end].iter_mut().zip(chunk) {
+    row.invalidate_kitty_placeholders();
+    let cells = &mut row.cells[col..end];
+    let meta = &mut row.meta[col..end];
+    meta.fill(style.with_space(CellSpace::Ordinary));
+    for ((cell, meta), &byte) in cells.iter_mut().zip(meta).zip(chunk) {
         *cell = ascii_cell(byte);
+        if byte == b' ' {
+            meta.set_space(CellSpace::Printed);
+        }
     }
-    for (space, &byte) in row.spaces[col..end].iter_mut().zip(chunk) {
-        *space = CellSpace::from_printed_space(byte == b' ');
-    }
-    fill_row_style(row, col, chunk.len(), style);
 }
 
 #[inline(always)]

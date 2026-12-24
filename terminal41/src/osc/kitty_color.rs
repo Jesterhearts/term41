@@ -296,7 +296,7 @@ mod tests {
     #[test]
     fn batch_observes_writes_resets_and_dynamic_settings_in_order() {
         let mut term = TestTerm::new_80x24();
-        let mut theme = term.base_palette.clone();
+        let mut theme = term.colors.base_palette.clone();
         theme.cursor = Some(Srgb::new(1, 2, 3));
         term.set_palette(theme);
         term.process(
@@ -358,7 +358,7 @@ mod tests {
         term.process(
             b"\x1b]21;foreground=red;background=blue;5=green;foreground=;background=;5=\x07",
         );
-        assert_eq!(*term.palette, term.base_palette);
+        assert_eq!(*term.colors.palette, term.colors.base_palette);
     }
 
     #[test]
@@ -369,7 +369,7 @@ mod tests {
             term.take_pending_output(),
             b"\x1b]21;foreground=rgb:ff/00/00@0;foreground=rgb:ff/00/00@0\x07"
         );
-        assert_eq!(term.palette.fg, Srgb::new(255, 0, 0));
+        assert_eq!(term.colors.palette.fg, Srgb::new(255, 0, 0));
     }
 
     #[test]
@@ -421,19 +421,22 @@ mod tests {
             \x1b]30001\x07\x1b]4;1;#ffffff\x07\x1b[2#P\x1b[#R",
         );
         assert_eq!(term.take_pending_output(), b"\x1b[?0;1#Q");
-        let mut theme = term.base_palette.clone();
+        let mut theme = term.colors.base_palette.clone();
         theme.bg = Srgb::new(11, 22, 33);
         term.set_palette(theme);
         term.process(b"\x1b]21;background=red;selection_background;cursor=green\x07\x1b[#Q");
         assert_eq!(
-            term.runtime_colors.indexed(1),
+            term.colors.runtime_colors.indexed(1),
             Some(Srgba::new(255, 0, 0, 128))
         );
-        assert_eq!(term.palette.bg, Srgb::new(11, 22, 33));
-        assert_eq!(term.palette.selection_bg, Some(Srgb::new(0, 0, 255)));
-        assert_eq!(term.palette.cursor, None);
+        assert_eq!(term.colors.palette.bg, Srgb::new(11, 22, 33));
+        assert_eq!(term.colors.palette.selection_bg, Some(Srgb::new(0, 0, 255)));
+        assert_eq!(term.colors.palette.cursor, None);
         term.process(b"\x1b[2#Q\x1b[#P\x1b]21;1=red\x07\x1b]30101\x07\x1b[#R");
-        assert_eq!(term.palette.indexed_color(1), Srgb::new(255, 255, 255));
+        assert_eq!(
+            term.colors.palette.indexed_color(1),
+            Srgb::new(255, 255, 255)
+        );
         assert_eq!(term.take_pending_output(), b"\x1b[?0;0#Q");
     }
 
@@ -452,12 +455,12 @@ mod tests {
         }
         term.process(b"\x1b[#R\x1b[1#Q");
         assert_eq!(term.take_pending_output(), b"\x1b[?9;10#Q");
-        assert_eq!(term.palette.indexed_color(2), Srgb::new(0, 0, 1));
+        assert_eq!(term.colors.palette.indexed_color(2), Srgb::new(0, 0, 1));
         term.process(b"\x1bc\x1b[1#Q\x1b]30101\x07\x1b[#R");
         assert_eq!(term.take_pending_output(), b"\x1b[?0;0#Q");
         assert_eq!(
-            term.palette.indexed_color(2),
-            term.base_palette.indexed_color(2)
+            term.colors.palette.indexed_color(2),
+            term.colors.base_palette.indexed_color(2)
         );
     }
 }

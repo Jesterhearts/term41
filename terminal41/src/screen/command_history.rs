@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::collections::VecDeque;
 
 use super::Screen;
-use super::active_block_document_base;
 use super::active_block_has_pty_backed_content;
 use super::active_block_rows_with_image_anchors;
 use super::active_row_index;
@@ -12,46 +11,49 @@ use super::archive::ArchivedObservedCommand;
 use super::grid;
 use super::page_memory_active;
 use super::rendered_scrollback_len;
-use crate::image::PlacedImage;
-use crate::metadata::CommandMeta;
 use crate::screen::grid::Grid;
 use crate::screen::grid::ReflowPosition;
 use crate::screen::grid::Viewport;
+use crate::screen::placement::PlacedImage;
 use crate::screen::row::Row;
 
-/// Start a command block. Return whether the old grid's prompt metadata is
-/// invalid.
+#[derive(Clone, Copy)]
+pub(crate) enum CommandBlockTransition {
+    Unchanged,
+    ClearedMarks,
+    Reset,
+    Archived(usize),
+}
+
+/// Absolute coordinates and captured text supplied when completing a block.
+pub(crate) struct CommandBlockCompletion<'a> {
+    pub finished: Option<(u64, u32)>,
+    pub duration: Option<std::time::Duration>,
+    pub observed: Option<(u64, &'a mut Option<super::ObservedCommand>)>,
+}
+
+/// Start a command block and report what happened to its former rows.
 pub(crate) fn start_command_block(
     screen: &mut Screen,
     viewport: &Viewport,
-    selection: &mut Option<crate::selection::Selection>,
-    previous: Option<(u64, &mut CommandMeta)>,
-) -> bool {
+    previous: Option<CommandBlockCompletion<'_>>,
+) -> CommandBlockTransition {
     if page_memory_active(screen) {
-        return false;
+        return CommandBlockTransition::Unchanged;
     }
     if active_block_is_unfinished_prompt_or_command(screen) {
-        // Readline can repaint only the prompt and skip over command cells
-        // already on screen. A prompt marker must not erase those cells.
+        // Readline can repaint the prompt without overwriting command cells.
         if !cursor_is_on_prompt_row(screen, viewport) {
-            if selection.as_ref().is_some_and(|selection| {
-                !selection.rendered
-                    || selection.ordered().1.row >= active_block_document_base(screen)
-            }) {
-                *selection = None;
-            }
             reset_active_command_block(screen, viewport);
-            return true;
+            return CommandBlockTransition::Reset;
         }
-        // OSC 133 B will mark the new prompt end, which can move to a different
-        // row. Clear the old mark without touching the displayed command cells.
         screen.grid.rows.clear_command_starts();
-        return false;
+        return CommandBlockTransition::Unchanged;
     }
     if !active_block_has_pty_backed_content(screen, viewport) {
         screen.grid.rows.clear_shell_marks();
         screen.active_command_block_started = true;
-        return true;
+        return CommandBlockTransition::ClearedMarks;
     }
     let replacement = Grid {
         rows: VecDeque::from([Row::new_styled(
@@ -71,13 +73,12 @@ pub(crate) fn start_command_block(
         default_bg: screen.grid.default_bg,
         default_bg_source: screen.grid.default_bg_source,
     };
-    let finished = previous.as_ref().and_then(|(_, meta)| {
-        let row = meta
-            .finished_row?
-            .checked_sub(screen.grid.total_popped as u64)? as usize;
+    let finished = previous.as_ref().and_then(|completion| {
+        let (row, col) = completion.finished?;
+        let row = row.checked_sub(screen.grid.total_popped as u64)? as usize;
         (row < screen.grid.rows.len()).then_some(ReflowPosition {
             row,
-            col: meta.finished_col.unwrap_or(0) as usize,
+            col: col as usize,
         })
     });
     let finished_rows = finished.map_or(0, |point| point.row + 1);
@@ -90,33 +91,26 @@ pub(crate) fn start_command_block(
     .max(finished_rows);
     screen.grid.ensure_row_count(completed_rows, viewport.cols);
     grid::sized::erase_split_at(&mut screen.grid, completed_rows);
-    if screen.grid.selection_text_changed()
-        || selection.as_ref().is_some_and(|selection| {
-            let end = selection.ordered().1.row.max(selection.origin.row);
-            !selection.rendered || end >= active_block_document_base(screen) + completed_rows as u64
-        })
-    {
-        *selection = None;
+    let popped = screen.grid.total_popped as u64;
+    let mut damaged = std::mem::take(&mut screen.grid.edits.damaged_rows);
+    for damage in &mut damaged {
+        damage.row -= popped;
     }
-    if let Some(selection) = selection.as_mut().filter(|s| s.rendered) {
-        rebase_archived_selection(screen, selection);
-    }
-    screen.grid.edits.selection_edit = None;
     let mut completed =
         super::archive::ArchivedGrid::from(std::mem::replace(&mut screen.grid, replacement));
+    screen.grid.edits.damaged_rows = damaged;
     completed.rows.truncate(completed_rows);
     let images = completed_block_images(&mut screen.images, completed_rows);
-    let duration = previous
-        .as_ref()
-        .and_then(|(_, meta)| Some(meta.finished_at?.duration_since(meta.started_at?)));
-    let observed_command = previous.and_then(|(prompt, meta)| {
+    let duration = previous.as_ref().and_then(|completion| completion.duration);
+    let observed_command = previous.and_then(|completion| {
+        let (prompt, capture) = completion.observed?;
         let prompt_row = prompt.checked_sub(completed.total_popped as u64)? as usize;
-        if !completed.rows.get(prompt_row)?.prompt_start {
+        if !completed.rows.get(prompt_row)?.marks.prompt_start {
             return None;
         }
         Some(ArchivedObservedCommand {
             prompt_row,
-            capture: meta.observed_command.take()?,
+            capture: capture.take()?,
         })
     });
     screen
@@ -126,24 +120,7 @@ pub(crate) fn start_command_block(
     screen.active_command_block_started = true;
     screen.cursor.row = 0;
     screen.cursor.col = 0;
-    true
-}
-
-fn rebase_archived_selection(
-    screen: &Screen,
-    selection: &mut crate::selection::Selection,
-) {
-    let first_active_row = active_block_document_base(screen);
-    for point in [
-        &mut selection.anchor,
-        &mut selection.head,
-        &mut selection.origin,
-    ] {
-        if point.row >= first_active_row {
-            // Archived rows no longer carry the live grid's recycling offset.
-            point.row -= screen.grid.total_popped as u64;
-        }
-    }
+    CommandBlockTransition::Archived(completed_rows)
 }
 
 fn cursor_is_on_prompt_row(
@@ -154,7 +131,7 @@ fn cursor_is_on_prompt_row(
         .grid
         .rows
         .get(active_row_index(screen, viewport))
-        .is_some_and(|row| row.prompt_start)
+        .is_some_and(|row| row.marks.prompt_start)
 }
 
 /// Evict whole command blocks from the front of the document once the budget
@@ -224,12 +201,12 @@ fn completed_block_images(
     images: &mut BTreeMap<u64, PlacedImage>,
     completed_rows: usize,
 ) -> BTreeMap<u64, PlacedImage> {
-    let virtual_descendants = crate::image::keep_virtual_descendants(images);
+    let virtual_descendants = crate::screen::placement::keep_virtual_descendants(images);
     let mut completed = std::mem::replace(images, virtual_descendants);
     // A relative image belongs to its parent's block even if its offset draws
     // it over the separator or a later block.
     completed.retain(|_, image| image.relative_to.is_some() || image.row < completed_rows);
-    crate::image::prune_missing_parents(&mut completed);
+    crate::screen::placement::prune_missing_parents(&mut completed);
     completed
 }
 
@@ -250,6 +227,31 @@ mod tests {
         term.active.archive.blocks().front().map_or(0, |block| {
             crate::screen::command_block_rendered_rows_len(block) + 1
         })
+    }
+
+    #[test]
+    fn empty_prompts_discard_abandoned_metadata() {
+        use crate::selection::Selection;
+        use crate::selection::SelectionMode;
+        use crate::selection::SelectionPoint;
+
+        let mut term = TestTerm::new(20, 120, 0, 16, 8);
+        term.process(b"\x1b]133;A\x07");
+        let anchor = SelectionPoint { row: 0, col: 0 };
+        term.set_selection(Some(Selection {
+            anchor,
+            head: anchor,
+            origin: anchor,
+            mode: SelectionMode::Exact,
+        }));
+        let revision = term.selection_revision();
+        for _ in 0..100 {
+            term.process(b"\r\n\x1b]133;A\x07");
+            assert_eq!(term.metadata.command_metas.len(), 1);
+            assert_eq!(term.selection_revision(), revision);
+        }
+        assert_eq!(term.active.cursor.row, 100);
+        assert!(term.active.archive.blocks().is_empty());
     }
 
     #[test]

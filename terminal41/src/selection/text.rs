@@ -1,13 +1,97 @@
+use std::collections::HashMap;
+use std::ops::Range;
+
 use clip41::Clipboard;
 use clip41::ClipboardKind;
 
+use super::document::rendered_row_ref;
 use super::model::Selection;
 use super::model::SelectionMode;
 use super::model::SelectionPoint;
-use super::rendered::rendered_row_ref;
 use crate::Row;
 use crate::Screen;
+use crate::screen;
 use crate::screen::row::RowText;
+
+/// Copy text by document row so a write only needs to compare affected rows.
+#[derive(Debug, Default)]
+pub(crate) struct SelectionTextBaseline {
+    text: String,
+    rows: HashMap<u64, Range<usize>>,
+}
+
+impl SelectionTextBaseline {
+    pub(crate) fn capture(
+        selection: Option<&Selection>,
+        screen: &Screen,
+    ) -> Self {
+        let mut baseline = Self::default();
+        let Some(selection) = selection.filter(|selection| !selection.is_empty()) else {
+            return baseline;
+        };
+        let (start, end) = selection.ordered();
+        for (base, rows) in screen::document_row_blocks(screen, start.row) {
+            if base > end.row {
+                break;
+            }
+            let first = start.row.saturating_sub(base).min(rows.len() as u64) as usize;
+            let stop = end
+                .row
+                .saturating_sub(base)
+                .saturating_add(1)
+                .min(rows.len() as u64) as usize;
+            for (index, row) in rows.range(first..stop).enumerate() {
+                let id = base + (first + index) as u64;
+                let offset = baseline.text.len();
+                append_selected_row(&mut baseline.text, row, selection.mode, id, start, end);
+                baseline.rows.insert(id, offset..baseline.text.len());
+            }
+        }
+        baseline
+    }
+
+    pub(crate) fn rebase_rows(
+        &mut self,
+        from: u64,
+        subtract: u64,
+    ) {
+        if subtract != 0 {
+            self.rows = self
+                .rows
+                .drain()
+                .map(|(row, text)| {
+                    let row = if row >= from { row - subtract } else { row };
+                    (row, text)
+                })
+                .collect();
+        }
+    }
+
+    pub(crate) fn matches_row(
+        &self,
+        selection: &Selection,
+        screen: &Screen,
+        id: u64,
+        text: &mut String,
+    ) -> bool {
+        #[cfg(test)]
+        ROWS_COMPARED.set(ROWS_COMPARED.get() + 1);
+
+        let baseline = self.rows.get(&id);
+        let Some(row) = rendered_row_ref(screen, id) else {
+            return baseline.is_none();
+        };
+        let (start, end) = selection.ordered();
+        text.clear();
+        append_selected_row(text, row, selection.mode, id, start, end);
+        baseline.is_some_and(|range| self.text[range.clone()] == *text)
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static ROWS_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Extract selected text from the screen.
 pub fn selection_text(
@@ -19,54 +103,35 @@ pub fn selection_text(
         return None;
     }
     let (start, end) = selection.ordered();
-    if selection.rendered {
-        return rendered_selection_text(selection, screen, start, end);
-    }
-    let popped = screen.grid.total_popped as u64;
-    let first = usize::try_from(start.row.checked_sub(popped)?).ok()?;
-    let last = usize::try_from(end.row.checked_sub(popped)?).ok()?;
-    if last >= screen.grid.rows.len() {
-        return None;
-    }
-
-    let mut out = String::new();
-    for (local, row) in (first..=last).zip(screen.grid.rows.range(first..=last)) {
-        let abs_row = popped + local as u64;
-        append_selected_row(&mut out, row, selection.mode, abs_row, start, end);
-    }
-
-    Some(out)
-}
-
-fn rendered_selection_text(
-    selection: &Selection,
-    screen: &Screen,
-    start: SelectionPoint,
-    end: SelectionPoint,
-) -> Option<String> {
     // Copy only while both selected endpoints are retained.
     rendered_row_ref(screen, start.row)?;
     rendered_row_ref(screen, end.row)?;
 
     let mut out = String::new();
-    for (base, block) in screen.archive.blocks_from(start.row) {
+    let active_base = crate::screen::active_block_document_base(screen);
+    for (base, rows) in crate::screen::document_row_blocks(screen, start.row) {
         if base > end.row {
             break;
         }
-        let separator = base + crate::screen::command_block_rendered_rows_len(block) as u64;
-        for abs_row in start.row.max(base)..=end.row.min(separator.saturating_sub(1)) {
-            if let Some(row) = block.grid.rows.get((abs_row - base) as usize) {
-                append_selected_row(&mut out, row, selection.mode, abs_row, start, end);
-            }
+        let separator = base + rows.len() as u64;
+        let first = start.row.saturating_sub(base) as usize;
+        let stop = end
+            .row
+            .saturating_add(1)
+            .saturating_sub(base)
+            .min(rows.len() as u64) as usize;
+        for (local, row) in (first..stop).zip(rows.range(first.min(stop)..stop)) {
+            append_selected_row(
+                &mut out,
+                row,
+                selection.mode,
+                base + local as u64,
+                start,
+                end,
+            );
         }
-        if (start.row..end.row).contains(&separator) {
+        if base < active_base && (start.row..end.row).contains(&separator) {
             out.push('\n');
-        }
-    }
-    let base = crate::screen::active_block_document_base(screen);
-    for abs_row in start.row.max(base)..=end.row {
-        if let Some(row) = screen.grid.rows.get((abs_row - base) as usize) {
-            append_selected_row(&mut out, row, selection.mode, abs_row, start, end);
         }
     }
     Some(out)

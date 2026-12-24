@@ -465,7 +465,6 @@ pub(super) fn terminal_hyperlink_at<'a>(
             terminal.active(),
             terminal.viewport(),
             &terminal.hyperlinks,
-            terminal.on_alt_screen(),
             viewport_row,
             col,
         )

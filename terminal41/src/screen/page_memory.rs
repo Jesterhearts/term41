@@ -3,9 +3,7 @@ use super::Viewport;
 use super::grid;
 use super::screen_viewport;
 use super::visible_row_index;
-use crate::image::clear_in_range;
-use crate::metadata::TerminalMetadata;
-use crate::prompt::remap_command_metadata;
+use crate::screen::placement::clear_in_range;
 
 #[derive(Debug, Clone)]
 pub struct PageMemory {
@@ -101,25 +99,48 @@ pub(crate) fn deactivate_page_memory(
     screen.trim_scrollback(viewport);
 }
 
+/// Translate retained rows when the stride between pages changes.
+#[derive(Clone, Copy)]
+pub(crate) struct PageRowMap {
+    first: usize,
+    old_stride: usize,
+    new_stride: usize,
+    pages: usize,
+    rows: usize,
+}
+
+impl PageRowMap {
+    pub(crate) fn map(
+        self,
+        row: usize,
+    ) -> Option<usize> {
+        let Some(offset) = row.checked_sub(self.first) else {
+            return Some(row);
+        };
+        let page = offset / self.old_stride;
+        let line = offset % self.old_stride;
+        (page < self.pages && line < self.rows).then(|| self.first + page * self.new_stride + line)
+    }
+}
+
 /// Resize existing pages or initialize page memory for an explicit request.
-pub(crate) fn resize_page_memory_with_metadata(
+pub(crate) fn resize_page_memory(
     screen: &mut Screen,
     viewport: &Viewport,
     lines_per_page: u32,
-    metadata: Option<&mut TerminalMetadata>,
-) {
+) -> Option<PageRowMap> {
     let lines_per_page = lines_per_page.max(viewport.rows).max(1);
     let page_count = page_count_for_lines(lines_per_page) as usize;
     let Some(page) = screen.page_memory.as_mut() else {
         initialize_page_memory(screen, viewport, lines_per_page, page_count);
-        return;
+        return None;
     };
 
     let page0_start = page.page_starts.first().copied().unwrap_or(0);
     let old_stride = page.lines_per_page as usize;
     let new_stride = lines_per_page as usize;
     let retained_pages = page_count.min(page.page_starts.len());
-    if old_stride != new_stride {
+    let row_map = if old_stride != new_stride {
         let retained_rows = old_stride.min(new_stride);
         for &start in &page.page_starts[..retained_pages] {
             grid::sized::erase_split_at(&mut screen.grid, start + retained_rows);
@@ -138,32 +159,24 @@ pub(crate) fn resize_page_memory_with_metadata(
             }
             grid.ensure_row_count(page0_start + (index + 1) * new_stride, viewport.cols);
         }
-        let remap_row = |row: usize| {
-            let Some(offset) = row.checked_sub(page0_start) else {
-                return Some(row);
-            };
-            let index = offset / old_stride;
-            let line = offset % old_stride;
-            (index < retained_pages && line < retained_rows)
-                .then(|| page0_start + index * new_stride + line)
+        let row_map = PageRowMap {
+            first: page0_start,
+            old_stride,
+            new_stride,
+            pages: retained_pages,
+            rows: retained_rows,
         };
-        crate::image::retain_image_roots(&mut screen.images, |image| {
-            let Some(row) = remap_row(image.row) else {
+        crate::screen::placement::retain_image_roots(&mut screen.images, |image| {
+            let Some(row) = row_map.map(image.row) else {
                 return false;
             };
             image.row = row;
             true
         });
-        if let Some(metadata) = metadata {
-            let popped = grid.total_popped as u64;
-            remap_command_metadata(metadata, |absolute| {
-                let Some(local) = absolute.checked_sub(popped) else {
-                    return Some(absolute);
-                };
-                remap_row(usize::try_from(local).ok()?).map(|row| popped + row as u64)
-            });
-        }
-    }
+        Some(row_map)
+    } else {
+        None
+    };
     page.lines_per_page = lines_per_page;
     page.page_starts = (0..page_count)
         .map(|idx| page0_start + idx * new_stride)
@@ -172,14 +185,7 @@ pub(crate) fn resize_page_memory_with_metadata(
     page.display_top = page
         .display_top
         .min(lines_per_page.saturating_sub(viewport.rows));
-}
-
-pub(crate) fn resize_page_memory(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    lines_per_page: u32,
-) {
-    resize_page_memory_with_metadata(screen, viewport, lines_per_page, None);
+    row_map
 }
 
 pub(crate) fn page_rows(screen: &Screen) -> Option<u32> {
@@ -245,8 +251,7 @@ pub(super) fn resize_page_grid(
     old_viewport: &Viewport,
     new_viewport: &Viewport,
     lines_per_page: u32,
-    metadata: Option<&mut TerminalMetadata>,
-) {
+) -> Option<PageRowMap> {
     let logical_view = |screen: &Screen| {
         screen
             .page_memory
@@ -256,17 +261,18 @@ pub(super) fn resize_page_grid(
     let old_view = logical_view(screen);
     let old_cols = old_viewport.cols;
     let new_cols = new_viewport.cols;
-    if new_viewport.rows != old_viewport.rows {
-        resize_page_memory_with_metadata(
+    let row_map = if new_viewport.rows != old_viewport.rows {
+        resize_page_memory(
             screen,
             &Viewport {
                 cols: old_cols,
                 ..*new_viewport
             },
             lines_per_page,
-            metadata,
-        );
-    }
+        )
+    } else {
+        None
+    };
 
     // Page starts and cursor rows address fixed slots. Reflowing or trimming
     // the grid as scrollback would shift those slots and could discard pages.
@@ -292,6 +298,7 @@ pub(super) fn resize_page_grid(
     });
     screen.cursor = cursor;
     screen.offset = 0;
+    row_map
 }
 
 pub(super) fn resize_fixed_rows(
@@ -441,9 +448,9 @@ mod tests {
             assert_eq!((meta.command_row, meta.command_col), (Some(8), Some(2)));
             assert_eq!((meta.output_row, meta.output_col), (Some(9), Some(0)));
             assert_eq!((meta.finished_row, meta.finished_col), (Some(9), Some(3)));
-            assert_eq!(term.visible_row(0).exit_status, Some(7));
+            assert_eq!(term.visible_row(0).marks.exit_status, Some(7));
             term.process(b"\x1b[1V");
-            assert_eq!(term.visible_row(0).exit_status, Some(3));
+            assert_eq!(term.visible_row(0).marks.exit_status, Some(3));
         }
     }
 

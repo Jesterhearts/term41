@@ -212,14 +212,22 @@ pub enum Action<'d> {
     /// inside the parser.
     OscDispatch(Vec<u8>, OscTerminator),
     /// An OSC was canceled or exceeded the string size limit.
-    CancelOsc,
+    CancelOsc {
+        /// Up to `STRING_PREFIX_LEN` bytes, possibly ending mid-field.
+        prefix: Box<[u8]>,
+        /// A control interrupted the string before any size or idle discard.
+        interrupted: bool,
+    },
     /// A complete APC (Application Program Command) string.
     ///
     /// Used by the kitty graphics protocol (`ESC _ G ...`). Payload contains
     /// the raw bytes between the APC introducer and its terminator (ST).
     ApcDispatch(Vec<u8>),
     /// An APC was canceled or exceeded the string size limit.
-    CancelApc,
+    CancelApc {
+        /// First byte of the payload, if one was received.
+        identifier: Option<u8>,
+    },
     /// Start of a DCS (Device Control String) - parameters and intermediates
     /// are available, mirroring CSI dispatch.
     Hook {
@@ -263,9 +271,14 @@ enum RawAction {
         byte: u8,
     },
     OscDispatch(Vec<u8>, OscTerminator),
-    CancelOsc,
+    CancelOsc {
+        prefix: Box<[u8]>,
+        interrupted: bool,
+    },
     ApcDispatch(Vec<u8>),
-    CancelApc,
+    CancelApc {
+        identifier: Option<u8>,
+    },
     Hook {
         params: Params,
         intermediates: Intermediates,
@@ -415,10 +428,13 @@ pub struct Parser {
     command_limit: Option<fn(StringKind, &[u8]) -> usize>,
     escaping_string: Option<State>,
     dcs_charset_restore: bool,
-    string_overflow: bool,
-    discarded_osc_prefix: Box<[u8]>,
-    discarded_apc_identifier: Option<u8>,
-    osc_interrupted: bool,
+    discarded_string: Option<DiscardedString>,
+}
+
+#[derive(Debug)]
+enum DiscardedString {
+    Osc(Box<[u8]>),
+    Apc(Option<u8>),
 }
 
 impl Default for Parser {
@@ -455,10 +471,7 @@ impl Parser {
             command_limit: None,
             escaping_string: None,
             dcs_charset_restore: false,
-            string_overflow: false,
-            discarded_osc_prefix: Box::default(),
-            discarded_apc_identifier: None,
-            osc_interrupted: false,
+            discarded_string: None,
         }
     }
 
@@ -483,7 +496,7 @@ impl Parser {
 
     /// Borrow the bytes received so far for an unfinished OSC or APC.
     pub fn pending_string(&self) -> Option<(StringKind, &[u8])> {
-        if self.string_overflow {
+        if self.discarded_string.is_some() {
             return None;
         }
         let kind = match self.escaping_string.unwrap_or(self.state) {
@@ -498,12 +511,11 @@ impl Parser {
     /// The usual cancellation action follows at the end of the string.
     pub fn discard_string(&mut self) {
         if let Some((kind, data)) = self.pending_string() {
-            match kind {
-                StringKind::Osc => self.discarded_osc_prefix = string_prefix(data).into(),
-                StringKind::Apc => self.discarded_apc_identifier = data.first().copied(),
-            }
+            self.discarded_string = Some(match kind {
+                StringKind::Osc => DiscardedString::Osc(string_prefix(data).into()),
+                StringKind::Apc => DiscardedString::Apc(data.first().copied()),
+            });
             self.string_buf = Vec::new();
-            self.string_overflow = true;
         }
     }
 
@@ -511,7 +523,7 @@ impl Parser {
         &mut self,
         bytes: &[u8],
     ) {
-        if self.string_overflow {
+        if self.discarded_string.is_some() {
             return;
         }
         let mut bytes = bytes;
@@ -731,35 +743,43 @@ impl Parser {
         terminator: Option<OscTerminator>,
     ) -> Option<RawAction> {
         self.reset_string_utf8();
-        let overflow = std::mem::take(&mut self.string_overflow);
         if self.command_limit.is_some() {
             self.string_limit = STRING_PREFIX_LEN;
         }
-        match state {
-            State::DcsPassthrough if terminator.is_some() => Some(RawAction::Unhook),
-            State::DcsPassthrough => Some(RawAction::CancelDcs),
-            State::OscString => {
-                let data = std::mem::take(&mut self.string_buf);
-                self.osc_interrupted = !overflow && terminator.is_none();
-                if self.osc_interrupted {
-                    self.discarded_osc_prefix = string_prefix(&data).into();
-                }
-                if let Some(terminator) = terminator.filter(|_| !overflow) {
-                    Some(RawAction::OscDispatch(data, terminator))
-                } else {
-                    Some(RawAction::CancelOsc)
-                }
+        match self.discarded_string.take() {
+            Some(DiscardedString::Osc(prefix)) => {
+                return Some(RawAction::CancelOsc {
+                    prefix,
+                    interrupted: false,
+                });
             }
-            State::ApcString => {
+            Some(DiscardedString::Apc(identifier)) => {
+                return Some(RawAction::CancelApc { identifier });
+            }
+            None => {}
+        }
+        match (state, terminator) {
+            (State::DcsPassthrough, Some(_)) => Some(RawAction::Unhook),
+            (State::DcsPassthrough, None) => Some(RawAction::CancelDcs),
+            (State::OscString, Some(terminator)) => Some(RawAction::OscDispatch(
+                std::mem::take(&mut self.string_buf),
+                terminator,
+            )),
+            (State::OscString, None) => {
                 let data = std::mem::take(&mut self.string_buf);
-                if terminator.is_some() && !overflow {
-                    Some(RawAction::ApcDispatch(data))
-                } else {
-                    if !overflow {
-                        self.discarded_apc_identifier = data.first().copied();
-                    }
-                    Some(RawAction::CancelApc)
-                }
+                Some(RawAction::CancelOsc {
+                    prefix: string_prefix(&data).into(),
+                    interrupted: true,
+                })
+            }
+            (State::ApcString, Some(_)) => {
+                Some(RawAction::ApcDispatch(std::mem::take(&mut self.string_buf)))
+            }
+            (State::ApcString, None) => {
+                let data = std::mem::take(&mut self.string_buf);
+                Some(RawAction::CancelApc {
+                    identifier: data.first().copied(),
+                })
             }
             _ => None,
         }
@@ -1358,31 +1378,6 @@ fn string_prefix(data: &[u8]) -> &[u8] {
 }
 
 impl<'a> ParseIter<'a> {
-    /// First byte of the last canceled APC, if received before discard.
-    pub fn discarded_apc_identifier(&self) -> Option<u8> {
-        self.parser.discarded_apc_identifier
-    }
-
-    /// Immediately after `CancelOsc`, return the command number if its
-    /// delimiter arrived before cancellation, overflow or timeout.
-    pub fn discarded_osc_command(&self) -> Option<u16> {
-        let prefix = self.discarded_osc_prefix();
-        let end = prefix.iter().position(|&b| b == b';')?;
-        std::str::from_utf8(&prefix[..end]).ok()?.parse().ok()
-    }
-
-    /// Immediately after `CancelOsc`, return up to [`STRING_PREFIX_LEN`]
-    /// bytes of the discarded string. The last field may be incomplete.
-    pub fn discarded_osc_prefix(&self) -> &[u8] {
-        &self.parser.discarded_osc_prefix
-    }
-
-    /// True after `CancelOsc` for a control that interrupted a buffered
-    /// command. A prior size or inactivity discard takes precedence.
-    pub fn osc_interrupted(&self) -> bool {
-        self.parser.osc_interrupted
-    }
-
     /// Restore UTF-8 when the host applies a terminal reset.
     pub fn reset_text_encoding(&mut self) {
         self.parser.text_mode = TextMode::Utf8;
@@ -1434,9 +1429,15 @@ impl<'a> ParseIter<'a> {
                 byte,
             },
             RawAction::OscDispatch(data, terminator) => Action::OscDispatch(data, terminator),
-            RawAction::CancelOsc => Action::CancelOsc,
+            RawAction::CancelOsc {
+                prefix,
+                interrupted,
+            } => Action::CancelOsc {
+                prefix,
+                interrupted,
+            },
             RawAction::ApcDispatch(data) => Action::ApcDispatch(data),
-            RawAction::CancelApc => Action::CancelApc,
+            RawAction::CancelApc { identifier } => Action::CancelApc { identifier },
             RawAction::Hook {
                 params,
                 intermediates,
@@ -1540,9 +1541,9 @@ mod tests {
                     byte,
                 } => Owned::Esc(intermediates.as_slice().to_vec(), byte),
                 Action::OscDispatch(data, terminator) => Owned::Osc(data, terminator),
-                Action::CancelOsc => Owned::CancelOsc,
+                Action::CancelOsc { .. } => Owned::CancelOsc,
                 Action::ApcDispatch(d) => Owned::Apc(d),
-                Action::CancelApc => Owned::CancelApc,
+                Action::CancelApc { .. } => Owned::CancelApc,
                 Action::Hook { action, .. } => Owned::Hook(action),
                 Action::Put(b) => Owned::Put(b.to_vec()),
                 Action::Unhook => Owned::Unhook,
@@ -1703,7 +1704,7 @@ mod tests {
             assert!(matches!(
                 actions.as_slice(),
                 [
-                    Action::CancelOsc | Action::CancelApc,
+                    Action::CancelOsc { .. } | Action::CancelApc { .. },
                     Action::PrintAscii(b"X")
                 ]
             ));
@@ -1714,9 +1715,28 @@ mod tests {
             parser.discard_string();
             assert!(matches!(
                 parser.parse(b"\\").next(),
-                Some(Action::CancelOsc | Action::CancelApc)
+                Some(Action::CancelOsc { .. } | Action::CancelApc { .. })
             ));
         }
+    }
+
+    #[test]
+    fn cancellation_details_belong_to_each_action() {
+        let mut parser = Parser::new();
+        let actions: Vec<_> = parser
+            .parse(b"\x1b]8;uri\x18\x1b_Gpayload\x18\x1b_\x18")
+            .collect();
+        assert!(
+            matches!(&actions[0], Action::CancelOsc { prefix, interrupted: true } if prefix.as_ref() == b"8;uri")
+        );
+        let identifiers: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::CancelApc { identifier } => Some(*identifier),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(identifiers, [Some(b'G'), None]);
     }
 
     #[test]
@@ -1740,7 +1760,7 @@ mod tests {
             assert_eq!(parser.string_buf.capacity(), 0);
             assert!(matches!(
                 parser.parse(b"tail\x07").next(),
-                Some(Action::CancelOsc)
+                Some(Action::CancelOsc { .. })
             ));
         }
     }
@@ -1768,16 +1788,18 @@ mod tests {
                     assert!(parser.parse(b"\x1b").next().is_none());
                     let mut actions = parser.parse(b"\\X");
                     if start == b"\x1b]" {
-                        assert!(matches!(actions.next(), Some(Action::CancelOsc)));
-                        assert_eq!(actions.discarded_osc_command(), Some(1337));
-                        assert_eq!(
-                            actions.discarded_osc_prefix(),
-                            &payload[..STRING_PREFIX_LEN]
-                        );
-                        assert!(!actions.osc_interrupted());
+                        assert!(matches!(
+                            actions.next(),
+                            Some(Action::CancelOsc { prefix, interrupted: false })
+                                if prefix.as_ref() == &payload[..STRING_PREFIX_LEN]
+                        ));
                     } else {
-                        assert!(matches!(actions.next(), Some(Action::CancelApc)));
-                        assert_eq!(actions.discarded_apc_identifier(), Some(b'G'));
+                        assert!(matches!(
+                            actions.next(),
+                            Some(Action::CancelApc {
+                                identifier: Some(b'G')
+                            })
+                        ));
                     }
                     assert!(matches!(actions.next(), Some(Action::PrintAscii(b"X"))));
                     assert!(actions.next().is_none());

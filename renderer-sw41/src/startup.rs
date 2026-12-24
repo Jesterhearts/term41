@@ -1489,8 +1489,8 @@ mod tests {
         snap.cursor = None;
         let last_row = Arc::make_mut(&mut snap.rows[1]);
         last_row.cells[0] = "z".into();
-        last_row.matched[0] = true;
-        last_row.active_match[0] = true;
+        last_row.matched = vec![true];
+        last_row.active_match = vec![true];
         last_row.fg[0] = Srgb::new(200, 200, 200);
         last_row.bg[0] = Srgb::new(0, 0, 0);
         last_row.fg_source[0] = terminal41::ColorSource::Direct;

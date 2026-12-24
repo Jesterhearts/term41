@@ -426,7 +426,6 @@ impl App {
         let term = &mut self.terminal;
         let screen = term.active();
         let viewport = term.viewport();
-        let alt = term.on_alt_screen();
         let next = if clicks == 0 || (extend && term.selection().is_some()) {
             let Some(current) = term.selection() else {
                 return false;
@@ -434,7 +433,7 @@ impl App {
             let anchor = extend.then(|| current.restart_at_ordered_start());
             let current = anchor.as_ref().unwrap_or(current);
             let Some(next) =
-                selection::extend_rendered_selection(current, screen, viewport, alt, col, row)
+                selection::extend_rendered_selection(current, screen, viewport, col, row)
             else {
                 return false;
             };
@@ -445,7 +444,7 @@ impl App {
                 2 => SelectionMode::Word,
                 _ => SelectionMode::Line,
             };
-            selection::start_rendered_selection(screen, viewport, alt, col, row, mode)
+            selection::start_rendered_selection(screen, viewport, col, row, mode)
         };
         if next.as_ref() == term.selection() {
             return false;

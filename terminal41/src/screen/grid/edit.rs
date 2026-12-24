@@ -5,12 +5,12 @@ use font41::attrs::CellAttrs;
 
 use super::sized;
 use crate::Viewport;
-use crate::image::PlacedImage;
-use crate::image::clear_anchored_cells;
-use crate::image::clip_inline_images_above_viewport;
-use crate::image::shift_anchored_columns;
 use crate::screen::grid::Cursor;
 use crate::screen::grid::Grid;
+use crate::screen::placement::PlacedImage;
+use crate::screen::placement::clear_anchored_cells;
+use crate::screen::placement::clip_inline_images_above_viewport;
+use crate::screen::placement::shift_anchored_columns;
 
 fn clear_row_cells(
     grid: &mut Grid,
@@ -18,7 +18,7 @@ fn clear_row_cells(
 ) {
     grid.track_command_cell_edit(row, 0..usize::MAX);
     sized::erase_intersecting(grid, row, 0..usize::MAX, false);
-    grid.track_selection_row(row);
+    grid.track_row_damage(row);
     grid.rows[row].clear_cells_styled(
         grid.default_fg,
         grid.default_fg_source,
@@ -34,7 +34,7 @@ fn clear_display_rows(
     for row in rows {
         clear_row_cells(grid, row);
         grid.rows[row].clear_shell_marks();
-        grid.rows[row].bookmark = false;
+        grid.rows[row].marks.bookmark = false;
         grid.rows[row].reset_line_layout();
     }
 }
@@ -48,7 +48,7 @@ fn clear_row_range(
         grid.track_command_cell_edit(row, range.clone());
     }
     sized::erase_intersecting(grid, row, range.clone(), false);
-    grid.track_selection_row(row);
+    grid.track_cell_damage(row, range.clone());
     grid.rows[row].clear_range_styled(
         range,
         grid.default_fg,
@@ -64,7 +64,7 @@ fn clear_row_selective(
 ) {
     grid.track_command_cell_edit(row, 0..usize::MAX);
     sized::erase_intersecting(grid, row, 0..usize::MAX, true);
-    grid.track_selection_row(row);
+    grid.track_row_damage(row);
     grid.rows[row].clear_selective_styled(
         grid.default_fg,
         grid.default_fg_source,
@@ -80,9 +80,9 @@ fn clear_unprotected_wrap(
 ) {
     if grid.rows[row].wrapped
         && !grid.rows[row]
-            .attrs
+            .meta
             .iter()
-            .any(|attrs| attrs.contains(CellAttrs::PROTECTED))
+            .any(|cell| cell.attrs.contains(CellAttrs::PROTECTED))
     {
         grid.clear_predecessor_wrap(row + 1);
     }
@@ -97,7 +97,7 @@ fn clear_row_range_selective(
         grid.track_command_cell_edit(row, range.clone());
     }
     sized::erase_intersecting(grid, row, range.clone(), true);
-    grid.track_selection_row(row);
+    grid.track_cell_damage(row, range.clone());
     grid.rows[row].clear_range_selective_styled(
         range,
         grid.default_fg,
@@ -143,6 +143,9 @@ pub(crate) fn erase_in_display(
             }
             let cols = grid.rows[active].cells.len();
             clear_row_range(grid, active, col..cols);
+            if grid.rows[active].wrapped {
+                grid.track_row_damage(active);
+            }
             grid.rows[active].wrapped = false;
             grid.rows[active].wrap_end = None;
             clear_display_rows(grid, (active + 1)..visible_end);
@@ -179,7 +182,7 @@ pub(crate) fn erase_in_display(
             for _ in 0..first_visible {
                 grid.rows.pop_front();
             }
-            crate::image::rebase_images_after_front_trim(images, first_visible);
+            crate::screen::placement::rebase_images_after_front_trim(images, first_visible);
         }
         _ => {}
     }
@@ -277,6 +280,7 @@ pub(crate) fn erase_in_line(
             clear_row_range(grid, active, col..cols);
             clear_anchored_cells(images, active, active + 1, col, cols);
             if grid.rows[active].wrapped {
+                grid.track_row_damage(active);
                 grid.rows[active].wrapped = false;
                 grid.rows[active].wrap_end = None;
             }
@@ -388,7 +392,7 @@ pub(super) fn shift_rows_horizontally(
     };
     for row in rows.clone() {
         grid.track_command_cell_edit(row, columns.clone());
-        grid.track_selection_row(row);
+        grid.track_cell_damage(row, columns.clone());
         sized::prepare_column_shift(grid, row, columns.clone(), source.clone(), dest);
         grid.rows[row].shift_cells(
             columns.clone(),

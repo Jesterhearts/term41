@@ -367,10 +367,14 @@ impl TestTerm {
         let Terminal {
             active,
             stash,
-            palette: current_palette,
-            base_palette,
-            dec_color,
-            runtime_colors,
+            colors:
+                crate::state::PaletteState {
+                    palette: current_palette,
+                    base_palette,
+                    dec_color,
+                    runtime_colors,
+                    ..
+                },
             ..
         } = &mut self.inner;
         settings::set_palette(
@@ -382,7 +386,7 @@ impl TestTerm {
             runtime_colors,
             palette,
         );
-        crate::screen::palette_sync::flush_palette_rows(&mut self.inner);
+        self.inner.flush_palette_rows();
     }
 
     pub fn set_scrollback_policy(
@@ -406,7 +410,7 @@ impl TestTerm {
             active,
             stash,
             viewport,
-            palette,
+            colors: crate::state::PaletteState { palette, .. },
             default_status_display,
             ..
         } = &mut self.inner;

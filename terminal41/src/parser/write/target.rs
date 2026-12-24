@@ -10,11 +10,12 @@ use crate::Row;
 use crate::Screen;
 use crate::Viewport;
 use crate::apply::EmojiPolicy;
-use crate::parser::current_row_display_cols;
 use crate::screen;
 use crate::screen::PrintedCell;
 use crate::screen::StatusLine;
+use crate::screen::current_row_display_cols;
 use crate::screen::grid;
+use crate::screen::main_print_cols;
 
 #[derive(Clone, Copy)]
 pub(super) enum WriteTarget {
@@ -53,16 +54,8 @@ pub(super) fn target_style(
 ) -> Option<CellStyle> {
     match target {
         WriteTarget::Main { .. } => Some(screen_style(screen)),
-        WriteTarget::Status => status_line_ref(screen).map(|status| CellStyle {
-            fg: status.pen.fg,
-            fg_index: status.pen.fg_index,
-            bg: status.pen.bg,
-            bg_index: status.pen.bg_index,
-            attrs: status.pen.attrs,
-            underline_color: status.pen.underline_color,
-            underline_index: status.pen.underline_index,
-            link: status.current_hyperlink,
-        }),
+        WriteTarget::Status => status_line_ref(screen)
+            .map(|status| CellStyle::from_pen(status.pen, status.current_hyperlink)),
     }
 }
 
@@ -76,39 +69,6 @@ pub(super) fn target_cols(
         WriteTarget::Main { .. } => Some(main_print_cols(screen, viewport)),
         WriteTarget::Status => status_line_ref(screen).map(|status| status.row.len().max(1)),
     }
-}
-
-pub(crate) fn main_print_cols(
-    screen: &Screen,
-    viewport: &Viewport,
-) -> u32 {
-    print_cols_at(
-        screen,
-        current_row_display_cols(screen, viewport),
-        screen.cursor.col,
-    )
-}
-
-pub(super) fn print_cols_at(
-    screen: &Screen,
-    cols: u32,
-    col: u32,
-) -> u32 {
-    if uses_right_print_margin(screen, col) {
-        cols.min(screen.right_margin.saturating_add(1))
-    } else {
-        cols
-    }
-}
-
-pub(super) fn uses_right_print_margin(
-    screen: &Screen,
-    col: u32,
-) -> bool {
-    // A print at the margin leaves the cursor one column past it.
-    // Cursor addressing can reach the same column, but clears the last print.
-    col <= screen.right_margin
-        || (col == screen.right_margin.saturating_add(1) && screen.last_char.is_some())
 }
 
 #[inline(always)]
@@ -299,6 +259,7 @@ pub(super) fn target_clear_anchored_cells(
     screen
         .grid
         .track_command_cell_edit(row, left_col..right_col);
+    screen.grid.track_cell_damage(row, left_col..right_col);
     grid::sized::erase_intersecting(&mut screen.grid, row, left_col..right_col, false);
     screen.images.clear_written_cells(row, left_col, right_col);
 }
@@ -313,6 +274,7 @@ pub(super) fn track_target_cell_edit(
     if matches!(target, WriteTarget::Main { .. }) {
         let row = screen::active_row_index(screen, viewport);
         screen.grid.track_command_cell_edit(row, col..col + 1);
+        screen.grid.track_cell_damage(row, col..col + 1);
     }
 }
 
@@ -326,7 +288,6 @@ pub(super) fn target_row_mut<'a>(
         WriteTarget::Main { .. } => {
             screen::ensure_cursor_row_exists(screen, viewport);
             let row = screen::active_row_index(screen, viewport);
-            screen.grid.track_selection_row(row);
             Some(&mut screen.grid.rows[row])
         }
         WriteTarget::Status => status_line_mut(screen).map(|status| &mut status.row),

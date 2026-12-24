@@ -21,7 +21,6 @@ use crate::screen;
 use crate::snapshot_dirty;
 use crate::snapshot_dirty::SearchDirtyScope;
 use crate::snapshot_dirty::SnapshotDirtyScope;
-use crate::snapshot_dirty::action_clears_history_blocks;
 #[cfg(test)]
 use crate::test_support::TestTerm;
 
@@ -29,22 +28,25 @@ pub(crate) fn restore_dec_color_table(
     terminal: &mut Terminal,
     payload: &[u8],
 ) -> bool {
-    let old_table = terminal.dec_color.table;
-    if !restore_color_table(std::sync::Arc::make_mut(&mut terminal.dec_color), payload) {
+    let old_table = terminal.colors.dec_color.table;
+    if !restore_color_table(
+        std::sync::Arc::make_mut(&mut terminal.colors.dec_color),
+        payload,
+    ) {
         return false;
     }
-    if old_table == terminal.dec_color.table {
+    if old_table == terminal.colors.dec_color.table {
         return true;
     }
     let palette = effective_runtime_palette(
-        &terminal.base_palette,
-        &terminal.runtime_colors,
-        &terminal.dec_color,
+        &terminal.colors.base_palette,
+        &terminal.colors.runtime_colors,
+        &terminal.colors.dec_color,
     );
     sync_effective_palette(
         [&mut terminal.active, &mut terminal.stash],
-        &mut terminal.palette,
-        &terminal.dec_color,
+        &mut terminal.colors.palette,
+        &terminal.colors.dec_color,
         palette,
         true,
     );
@@ -107,42 +109,166 @@ enum ScrollbackPreparation {
     Graphics,
 }
 
-fn action_preparation(
-    action: &dispatch::TerminalAction<'_>
-) -> (CsiPreparation, ScrollbackPreparation) {
+struct ActionPlan {
+    csi: CsiPreparation,
+    scrollback: ScrollbackPreparation,
+    snapshot: SnapshotDirtyScope,
+    search: SearchDirtyScope,
+    check_geometry: bool,
+    clear_history: bool,
+    preserve_grapheme: bool,
+    check_directory: bool,
+}
+
+fn action_plan(
+    action: &dispatch::TerminalAction<'_>,
+    screen: &crate::Screen,
+    viewport: &crate::Viewport,
+) -> ActionPlan {
+    use SnapshotDirtyScope::All;
+    use SnapshotDirtyScope::CursorRows;
+    use dispatch::BasicAction;
     use dispatch::OscAction;
     use dispatch::TerminalAction;
-    let scrollback = match action {
-        TerminalAction::Csi(action) => {
-            let csi = csi_preparation(action);
-            let scrollback = match csi {
-                CsiPreparation::Resize => ScrollbackPreparation::Resize,
-                CsiPreparation::CancelWrap | CsiPreparation::None => {
-                    ScrollbackPreparation::Preserve
+    let mut plan = ActionPlan {
+        csi: CsiPreparation::None,
+        scrollback: ScrollbackPreparation::Preserve,
+        snapshot: All,
+        search: SearchDirtyScope::Snapshot,
+        check_geometry: false,
+        clear_history: false,
+        preserve_grapheme: false,
+        check_directory: false,
+    };
+    let status = screen::status_line_selected(screen);
+    let whole_view = screen.scroll_top == 0
+        && screen.scroll_bottom == viewport.rows - 1
+        && screen.left_margin == 0
+        && screen.right_margin == viewport.cols - 1
+        && !screen::page_memory_active(screen);
+    let search_rows = if whole_view {
+        SearchDirtyScope::CursorRows
+    } else {
+        SearchDirtyScope::Snapshot
+    };
+    match action {
+        TerminalAction::Ignore => {
+            plan.snapshot = SnapshotDirtyScope::None;
+            plan.search = SearchDirtyScope::None;
+        }
+        TerminalAction::Basic(action) => {
+            plan.preserve_grapheme = true;
+            plan.search = search_rows;
+            plan.snapshot = CursorRows;
+            let advance = match action {
+                BasicAction::PrintAscii(run) => run.len(),
+                BasicAction::PrintText(run) => run.len(),
+                BasicAction::Print(text) => text.len(),
+                BasicAction::Print8Bit(_) => 1,
+                BasicAction::Execute(b'\n' | b'\x0b' | b'\x0c') => {
+                    if !status && screen.cursor.row == screen.scroll_bottom {
+                        plan.snapshot = All;
+                    }
+                    return plan;
+                }
+                BasicAction::Execute(_) => {
+                    plan.search = SearchDirtyScope::None;
+                    return plan;
                 }
             };
-            return (csi, scrollback);
+            if !status {
+                let view = screen::screen_viewport(screen, viewport);
+                let cols = screen::main_print_cols(screen, &view);
+                // Byte length bounds the cursor advance even for split UTF-8.
+                if (screen.cursor.col as usize).saturating_add(advance) > cols as usize {
+                    plan.snapshot = All;
+                }
+            }
         }
-        TerminalAction::Osc(OscAction::Standard(bytes, _))
-            if shell_integration::is_prompt_start_marker(bytes) =>
-        {
-            ScrollbackPreparation::Archive
+        TerminalAction::Vt52(action) => {
+            plan.snapshot = match action {
+                dispatch::Vt52Action::AwaitCursorColumn => SnapshotDirtyScope::None,
+                dispatch::Vt52Action::CursorPosition {
+                    trailing_ascii: [], ..
+                } => CursorRows,
+                _ => All,
+            };
         }
-        // Image decoding can release the lock. Placement captures the reading
-        // position.
-        TerminalAction::Apc(dispatch::ApcAction::Glyph(_)) => ScrollbackPreparation::Preserve,
-        TerminalAction::Osc(OscAction::ItermGraphics(_)) | TerminalAction::Apc(_) => {
-            ScrollbackPreparation::Graphics
+        TerminalAction::Csi(action) => {
+            plan.check_geometry = true;
+            plan.csi = csi_preparation(action);
+            if plan.csi == CsiPreparation::Resize {
+                plan.scrollback = ScrollbackPreparation::Resize;
+            }
+            use ParsedCsiAction::Main;
+            match action {
+                Main(MainCsiAction::SetGraphicsRendition { .. }) => {
+                    plan.preserve_grapheme = true;
+                    plan.snapshot = SnapshotDirtyScope::None;
+                    plan.search = SearchDirtyScope::None;
+                }
+                ParsedCsiAction::Unsupported
+                | ParsedCsiAction::ReportTerminalState
+                | ParsedCsiAction::ReportColorTable(_)
+                | ParsedCsiAction::ColorStack(crate::dynamic_color::StackAction::Report)
+                | ParsedCsiAction::PrivateDeviceStatusReport { .. }
+                | ParsedCsiAction::ReportStatus { .. }
+                | ParsedCsiAction::QueryPrivateMode { .. }
+                | ParsedCsiAction::QueryAnsiMode { .. }
+                | ParsedCsiAction::RectangleChecksum(_)
+                | ParsedCsiAction::ReportUserPreferredSupplementalSet
+                | ParsedCsiAction::ReportXtVersion
+                | ParsedCsiAction::ReportSecondaryDeviceAttrs
+                | ParsedCsiAction::ReportTertiaryDeviceAttrs
+                | Main(
+                    MainCsiAction::ReportPrimaryDeviceAttrs
+                    | MainCsiAction::DeviceStatusReport { .. }
+                    | MainCsiAction::ReportPixelSize
+                    | MainCsiAction::ReportCellSize
+                    | MainCsiAction::ReportTextSize
+                    | MainCsiAction::ReportScreenSize,
+                ) => {
+                    plan.snapshot = SnapshotDirtyScope::None;
+                    plan.search = SearchDirtyScope::None;
+                }
+                Main(_) if status => {
+                    plan.snapshot = CursorRows;
+                    plan.search = SearchDirtyScope::None;
+                }
+                Main(MainCsiAction::EraseInDisplay { mode: 3 }) => {
+                    plan.clear_history =
+                        !screen.is_alternate() && !screen::page_memory_active(screen);
+                }
+                Main(MainCsiAction::RepeatLastChar { .. }) => plan.search = search_rows,
+                _ => {}
+            }
         }
-        TerminalAction::Ignore
-        | TerminalAction::Basic(_)
-        | TerminalAction::Vt52(_)
-        | TerminalAction::Esc(_)
-        | TerminalAction::Osc(OscAction::Standard(..) | OscAction::TextSizing(_)) => {
-            ScrollbackPreparation::Preserve
+        TerminalAction::Esc(dispatch::EscAction::Parsed(action)) => {
+            plan.check_geometry = true;
+            if matches!(
+                action,
+                crate::parser::ParsedEscAction::Index | crate::parser::ParsedEscAction::NextLine
+            ) {
+                plan.search = search_rows;
+            }
         }
-    };
-    (CsiPreparation::None, scrollback)
+        TerminalAction::Osc(action) => {
+            plan.check_directory = true;
+            match action {
+                OscAction::Standard(bytes, _)
+                    if shell_integration::is_prompt_start_marker(bytes) =>
+                {
+                    plan.scrollback = ScrollbackPreparation::Archive;
+                }
+                OscAction::ItermGraphics(_) => plan.scrollback = ScrollbackPreparation::Graphics,
+                OscAction::TextSizing(_) => plan.preserve_grapheme = true,
+                OscAction::Standard(..) => {}
+            }
+        }
+        TerminalAction::Apc(dispatch::ApcAction::Glyph(_)) => {}
+        TerminalAction::Apc(_) => plan.scrollback = ScrollbackPreparation::Graphics,
+    }
+    plan
 }
 
 impl Terminal {
@@ -202,6 +328,9 @@ pub(crate) fn apply(
             dispatch::PendingApplication::None
         }
         Action::Print(ref text) if text.contains(is_c1) => dispatch::PendingApplication::None,
+        Action::CancelApc { identifier } if identifier != Some(b'G') => {
+            dispatch::PendingApplication::None
+        }
         _ => apply_action(access, action, effects),
     }
 }
@@ -331,7 +460,7 @@ struct ActionBaseline {
     input_context: snapshot_dirty::InputContextState,
     trusted_prompt_before: bool,
     directory: Option<(Option<std::path::PathBuf>, bool)>,
-    reading_position: Option<screen::ReadingPosition>,
+    reading_position: Option<(screen::ReadingPosition, screen::ReadingShape)>,
     was_on_alt_screen: bool,
     old_cols: u32,
     had_selection_before_archive: bool,
@@ -339,24 +468,18 @@ struct ActionBaseline {
 
 fn begin_action(
     terminal: &mut Terminal,
-    action: &dispatch::TerminalAction<'_>,
-    scrollback: ScrollbackPreparation,
+    plan: &ActionPlan,
     trusted_prompt_before: bool,
 ) -> ActionBaseline {
-    crate::prompt::watch_command_cells(terminal);
-    let grid = matches!(
-        action,
-        dispatch::TerminalAction::Csi(_) | dispatch::TerminalAction::Esc(_)
-    )
-    .then(|| terminal.grid_shape());
+    let grid = plan.check_geometry.then(|| terminal.grid_shape());
     let mut dirty = snapshot_dirty::snapshot_dirty_baseline(terminal);
-    let dirty_scope = snapshot_dirty::snapshot_dirty_scope(terminal, action, dirty);
-    let search_scope = snapshot_dirty::search_dirty_scope(action, dirty);
+    let dirty_scope = plan.snapshot;
+    let search_scope = plan.search;
     if dirty_scope == SnapshotDirtyScope::CursorRows {
         snapshot_dirty::capture_cursor_row(terminal, &mut dirty);
     }
     let input_context = snapshot_dirty::input_context_state(terminal);
-    let directory = matches!(action, dispatch::TerminalAction::Osc(_)).then(|| {
+    let directory = plan.check_directory.then(|| {
         (
             terminal.metadata.current_directory.clone(),
             terminal.metadata.current_directory_is_local_uri,
@@ -365,15 +488,24 @@ fn begin_action(
     let was_on_alt_screen = terminal.active.is_alternate;
     let old_cols = terminal.viewport.cols;
     let had_selection_before_archive =
-        scrollback == ScrollbackPreparation::Archive && terminal.selection.is_some();
-    // Let resize handle the reading position using the new dimensions.
-    let reading_position = (!was_on_alt_screen
+        plan.scrollback == ScrollbackPreparation::Archive && terminal.selection.is_some();
+    // Resize and image placement preserve the reading position themselves.
+    let reading_position = if !was_on_alt_screen
+        && terminal.active.offset != 0
+        && dirty_scope != SnapshotDirtyScope::None
         && matches!(
-            scrollback,
+            plan.scrollback,
             ScrollbackPreparation::Preserve | ScrollbackPreparation::Archive
-        ))
-    .then(|| screen::reading_position(&terminal.active, &terminal.viewport))
-    .flatten();
+        ) {
+        screen::reading_position(&terminal.active, &terminal.viewport).map(|position| {
+            (
+                position,
+                screen::reading_shape(&terminal.active, &terminal.viewport),
+            )
+        })
+    } else {
+        None
+    };
     ActionBaseline {
         grid,
         dirty,
@@ -395,36 +527,23 @@ fn apply_classified(
     effects: &mut TerminalEffects,
     trusted_prompt_before: bool,
 ) -> dispatch::PendingApplication {
-    let (csi, scrollback) = action_preparation(&action);
+    let terminal = access.terminal();
+    let plan = action_plan(&action, &terminal.active, &terminal.viewport);
     if matches!(
-        scrollback,
+        plan.scrollback,
         ScrollbackPreparation::Resize | ScrollbackPreparation::Archive
     ) {
-        access.terminal().settle_scrollback();
+        terminal.settle_scrollback();
     }
-    let terminal = access.terminal();
-    let mut baseline = begin_action(terminal, &action, scrollback, trusted_prompt_before);
-    if !terminal.active.is_alternate
-        && !screen::status_line_selected(&terminal.active)
-        && !screen::page_memory_active(&terminal.active)
-        && action_clears_history_blocks(&action)
-    {
+    let mut baseline = begin_action(terminal, &plan, trusted_prompt_before);
+    if plan.clear_history {
         rebase_selection_before_clearing_blocks(terminal);
         screen::clear_command_history_blocks(&mut terminal.active, &terminal.viewport);
-        terminal.watch_selected_text();
+        terminal.watch_selected_rows();
         terminal.snapshot.mark_all();
-        baseline.reading_position = screen::reading_position(&terminal.active, &terminal.viewport);
+        baseline.reading_position = None;
     }
-    // OSC 66 can extend the previous grapheme. SGR leaves that grapheme in
-    // place and changes only the style of subsequent cells.
-    if !matches!(
-        action,
-        dispatch::TerminalAction::Basic(_)
-            | dispatch::TerminalAction::Osc(dispatch::OscAction::TextSizing(_))
-            | dispatch::TerminalAction::Csi(crate::ParsedCsiAction::Main(
-                crate::parser::MainCsiAction::SetGraphicsRendition { .. }
-            ))
-    ) {
+    if !plan.preserve_grapheme {
         terminal.active.grapheme_continuation = false;
     }
     let pending = match action {
@@ -442,7 +561,7 @@ fn apply_classified(
                 preserve_top_origin_scrollback,
                 legacy_emoji_compatibility,
                 terminal.modes.grapheme_mode,
-                terminal.grapheme_widths.as_mut(),
+                terminal.metrics.grapheme_widths.as_mut(),
             );
             dispatch::PendingApplication::None
         }
@@ -457,42 +576,20 @@ fn apply_classified(
             );
             dispatch::PendingApplication::None
         }
-        dispatch::TerminalAction::Csi(mut action) => {
-            if let ParsedCsiAction::Main(MainCsiAction::EraseInDisplay { mode }) = &mut action
-                && !screen::status_line_selected(&terminal.active)
-            {
-                // Use the same effective erase mode for text and Kitty
-                // placements.
-                if *mode == 22
-                    && !screen::scroll::preserves_top_origin_scrollback(
-                        &terminal.active,
-                        !terminal.active.is_alternate,
-                    )
-                {
-                    *mode = 2;
-                }
-                if *mode == 2 {
-                    graphics::erase_visible_kitty_placements(
-                        &mut terminal.images,
-                        &mut terminal.active,
-                        &terminal.viewport,
-                        (terminal.cell_width, terminal.cell_height),
-                    );
-                }
-            }
+        dispatch::TerminalAction::Csi(action) => {
             let assigning_color = matches!(action, ParsedCsiAction::AssignDecColor { .. });
-            let text_before = terminal.dec_color.text;
-            let frame_before = terminal.dec_color.window_frame;
+            let text_before = terminal.colors.dec_color.text;
+            let frame_before = terminal.colors.dec_color.window_frame;
             let pending = crate::parser::csi_apply(
                 crate::control::ControlState::new(terminal),
                 action,
-                csi,
+                plan.csi,
                 effects,
             );
             if assigning_color {
                 baseline.search_scope = SearchDirtyScope::None;
-                if terminal.dec_color.text == text_before
-                    && terminal.dec_color.window_frame == frame_before
+                if terminal.colors.dec_color.text == text_before
+                    && terminal.colors.dec_color.window_frame == frame_before
                 {
                     baseline.dirty_scope = SnapshotDirtyScope::None;
                 }
@@ -537,25 +634,23 @@ fn finish_action(
     baseline: ActionBaseline,
     effects: &mut TerminalEffects,
 ) {
-    // Later actions can release the terminal lock before this batch ends.
+    // This action may release the lock before the batch ends.
     if baseline
         .grid
         .is_some_and(|before| terminal.grid_shape() != before)
     {
-        terminal.invalidate_grid_metrics();
+        terminal.on_geometry_changed(terminal.viewport.cols != baseline.old_cols);
     }
-    if !terminal.active.is_alternate
+    if !terminal.active.is_alternate()
+        && let Some((position, before)) = baseline.reading_position
+        && before.may_have_changed(&terminal.active, &terminal.viewport)
         && screen::restore_reading_position(
             &mut terminal.active,
             &terminal.viewport,
-            baseline.reading_position,
+            Some(position),
         )
     {
         terminal.snapshot.mark_all();
-    }
-    if terminal.viewport.cols != baseline.old_cols {
-        terminal.clear_selection();
-        terminal.shell_prompt_trust.clear_right_prompt();
     }
     if std::mem::take(&mut terminal.active.switched_or_reset) {
         terminal.images.screen_epoch = terminal.images.screen_epoch.wrapping_add(1);
@@ -564,12 +659,13 @@ fn finish_action(
         crate::osc::pointer::select(&mut terminal.modes, terminal.active.is_alternate);
         terminal.clear_selection();
         terminal.shell_prompt_trust.reset_prompt_for_screen_switch();
+        terminal.metadata.right_prompt = Default::default();
     }
     if baseline.had_selection_before_archive {
         if terminal.selection.is_none() {
             terminal.selection_removed();
         } else {
-            terminal.watch_selected_text();
+            terminal.watch_selected_rows();
         }
     }
     snapshot_dirty::reconcile_after_action(
@@ -637,8 +733,8 @@ fn grapheme_continuation_survives_sgr_until_cursor_movement() {
 
         let row = term.visible_row(0);
         assert_eq!(&row.cells()[..2], &[expected, "X"]);
-        assert_eq!(row.fg_sources()[0], ColorSource::Default);
-        assert_eq!(row.fg_sources()[1], ColorSource::Indexed(1));
+        assert_eq!(row.meta[0].fg_index(), ColorSource::Default);
+        assert_eq!(row.meta[1].fg_index(), ColorSource::Indexed(1));
     }
 }
 
@@ -700,12 +796,8 @@ pub(crate) fn apply_repeat_slice(
         dispatch::TerminalAction::Csi(ParsedCsiAction::Main(MainCsiAction::RepeatLastChar {
             count,
         }));
-    let mut baseline = begin_action(
-        terminal,
-        &classified,
-        ScrollbackPreparation::Preserve,
-        terminal.trusted_shell_prompt(),
-    );
+    let plan = action_plan(&classified, &terminal.active, &terminal.viewport);
+    let mut baseline = begin_action(terminal, &plan, terminal.trusted_shell_prompt());
     // A host settings change between slices can change which display is
     // selected. Keep repeating on the target captured by the original CSI.
     if status_line != screen::status_line_selected(&terminal.active) {
@@ -721,7 +813,7 @@ pub(crate) fn apply_repeat_slice(
 }
 
 fn rebase_selection_before_clearing_blocks(terminal: &mut Terminal) {
-    let Some(selection) = terminal.selection.as_mut().filter(|s| s.rendered) else {
+    let Some(selection) = terminal.selection.as_mut() else {
         return;
     };
     let completed_rows = screen::completed_block_rendered_rows_len(&terminal.active);
@@ -740,4 +832,7 @@ fn rebase_selection_before_clearing_blocks(terminal: &mut Terminal) {
     ] {
         point.row -= completed_rows;
     }
+    terminal
+        .selected_text_baseline
+        .rebase_rows(first_active_row, completed_rows);
 }

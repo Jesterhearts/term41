@@ -24,25 +24,23 @@ impl RenderedLayout {
         screen: &Screen,
         viewport: &Viewport,
         viewport_rows: u32,
-        on_alt_screen: bool,
     ) -> Self {
-        let active_rows = if on_alt_screen || super::page_memory_active(screen) {
+        let active_rows = if screen.is_alternate() || super::page_memory_active(screen) {
             screen.grid.rows.len()
         } else {
             active_block_rendered_rows_len_for_viewport(screen, viewport)
         };
-        Self::from_active_rows(screen, viewport, viewport_rows, on_alt_screen, active_rows)
+        Self::from_active_rows(screen, viewport, viewport_rows, active_rows)
     }
 
     pub(crate) fn from_active_rows(
         screen: &Screen,
         viewport: &Viewport,
         viewport_rows: u32,
-        on_alt_screen: bool,
         active_rows: usize,
     ) -> Self {
-        let fixed_view = on_alt_screen || super::page_memory_active(screen);
-        let (archive_base, archive_rows) = if on_alt_screen {
+        let fixed_view = screen.is_alternate() || super::page_memory_active(screen);
+        let (archive_base, archive_rows) = if screen.is_alternate() {
             (0, 0)
         } else {
             (screen.archive.row_base(), screen.archive.rendered_rows())
@@ -75,6 +73,20 @@ impl RenderedLayout {
             active_view_top,
             fixed_view,
         }
+    }
+
+    pub(crate) fn is_fixed(self) -> bool {
+        self.fixed_view
+    }
+
+    pub(crate) fn with_offset(
+        mut self,
+        offset: u32,
+    ) -> Self {
+        if !self.fixed_view {
+            self.view_top = self.max_offset().saturating_sub(offset) as usize;
+        }
+        self
     }
 
     pub(crate) fn total_rows(self) -> usize {
@@ -152,7 +164,6 @@ pub(crate) enum DocumentRowRef<'a> {
     Separator,
     Active {
         local: usize,
-        absolute: u64,
     },
 }
 
@@ -171,18 +182,33 @@ pub(crate) fn resolve_document_row(
         });
     }
     let local = usize::try_from(doc_row.checked_sub(active_block_document_base(screen))?).ok()?;
-    (local < screen.grid.rows.len()).then_some(DocumentRowRef::Active {
-        local,
-        absolute: screen.grid.total_popped as u64 + local as u64,
-    })
+    (local < screen.grid.rows.len()).then_some(DocumentRowRef::Active { local })
 }
 
 /// Document row of the first retained active row. Recycled active rows leave
 /// a gap after the completed blocks so surviving active rows keep their IDs.
 pub(crate) fn active_block_document_base(screen: &Screen) -> u64 {
-    screen.archive.row_base()
-        + screen.archive.rendered_rows() as u64
-        + screen.grid.total_popped as u64
+    active_document_offset(screen) + screen.grid.total_popped as u64
+}
+
+/// Add this offset to an absolute active-grid row to get its document ID.
+pub(crate) fn active_document_offset(screen: &Screen) -> u64 {
+    screen.archive.row_base() + screen.archive.rendered_rows() as u64
+}
+
+/// Stored rows in document order. Gaps and block separators have no stored row.
+pub(crate) fn document_row_blocks(
+    screen: &Screen,
+    start: u64,
+) -> impl Iterator<Item = (u64, &std::collections::VecDeque<crate::Row>)> {
+    screen
+        .archive
+        .blocks_from(start)
+        .map(|(base, block)| (base, &block.grid.rows))
+        .chain(std::iter::once((
+            active_block_document_base(screen),
+            &*screen.grid.rows,
+        )))
 }
 
 /// Retained command blocks and the document row where each starts.
@@ -209,8 +235,7 @@ pub(crate) fn document_row_for_local_row(
     viewport: &Viewport,
     local_row: usize,
 ) -> Option<u64> {
-    RenderedLayout::compute(screen, viewport, viewport.rows, screen.is_alternate)
-        .local_to_document_row(local_row)
+    RenderedLayout::compute(screen, viewport, viewport.rows).local_to_document_row(local_row)
 }
 
 /// Convert a document row ID to its current index. Evicted rows, recycled
@@ -221,8 +246,7 @@ fn local_row_for_document_row(
     viewport: &Viewport,
     document_row: u64,
 ) -> Option<usize> {
-    RenderedLayout::compute(screen, viewport, viewport.rows, screen.is_alternate)
-        .document_row_to_local(document_row)
+    RenderedLayout::compute(screen, viewport, viewport.rows).document_row_to_local(document_row)
 }
 
 #[cfg(test)]
@@ -303,12 +327,9 @@ mod tests {
                 expected
             );
         }
+        assert_eq!(active_screen_row_at_viewport_row(screen, viewport, 1), None);
         assert_eq!(
-            active_screen_row_at_viewport_row(screen, viewport, false, 1),
-            None
-        );
-        assert_eq!(
-            active_screen_row_at_viewport_row(screen, viewport, false, 2),
+            active_screen_row_at_viewport_row(screen, viewport, 2),
             Some(0)
         );
     }

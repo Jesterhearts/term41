@@ -23,10 +23,8 @@ use crate::parser::TabClearMode;
 use crate::parser::WinManipulationAction;
 use crate::parser::apply_status_line_csi;
 use crate::parser::clamp_cursor_to_row_width;
-use crate::parser::current_row_display_cols;
 use crate::parser::next_tab_stop;
 use crate::parser::prev_tab_stop;
-use crate::parser::row_display_cols;
 use crate::parser::status::erase_status_line;
 use crate::parser::write::repeat_main_cell;
 use crate::parser::write::repeat_status_cell;
@@ -35,8 +33,10 @@ use crate::report::write_color_scheme_report;
 use crate::report::write_visibility_report;
 use crate::screen;
 use crate::screen::ActiveDisplay;
+use crate::screen::current_row_display_cols;
 use crate::screen::grid;
 use crate::screen::palette_sync::sync_screen_erase_defaults;
+use crate::screen::row_display_cols;
 use crate::screen::scroll;
 use crate::screen::scroll::ScrollRegion;
 #[cfg(test)]
@@ -601,8 +601,6 @@ fn apply_main_csi(
             );
         }
         MainCsiAction::RepeatLastChar { .. } => unreachable!("REP is applied in slices"),
-        // The action dispatcher has already mapped 22 to 2 on screens
-        // that cannot move the erased display into scrollback.
         MainCsiAction::EraseInDisplay { mode: 22 } => {
             screen::ensure_cursor_row_exists(screen, &viewport);
             scroll::scroll_up(
@@ -1118,7 +1116,7 @@ pub(crate) fn apply_repeat(
 
 pub(crate) fn csi_apply(
     state: crate::control::ControlState<'_>,
-    action: ParsedCsiAction<'_>,
+    mut action: ParsedCsiAction<'_>,
     preparation: CsiPreparation,
     effects: &mut crate::TerminalEffects,
 ) -> PendingApplication {
@@ -1149,6 +1147,19 @@ pub(crate) fn csi_apply(
     {
         erase_status_line(status, mode, true);
         return PendingApplication::None;
+    }
+    if let ParsedCsiAction::Main(MainCsiAction::EraseInDisplay { mode }) = &mut action {
+        if *mode == 22 && !scroll::preserves_top_origin_scrollback(screen, !screen.is_alternate()) {
+            *mode = 2;
+        }
+        if *mode == 2 {
+            crate::graphics::erase_visible_kitty_placements(
+                state.images,
+                screen,
+                state.screens.viewport,
+                (state.screens.cell_width, state.screens.cell_height),
+            );
+        }
     }
     if preparation == CsiPreparation::CancelWrap {
         screen.cursor.col = super::visible_cursor_column(screen, state.screens.viewport);

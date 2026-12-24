@@ -79,7 +79,7 @@ pub(super) fn advance_line(
         .get(abs_row)
         .is_some_and(|row| row.wrapped || row.wrap_end.is_some())
     {
-        screen.grid.track_selection_row(abs_row);
+        screen.grid.track_row_damage(abs_row);
         let row = &mut screen.grid.rows[abs_row];
         row.wrapped = false;
         row.wrap_end = None;

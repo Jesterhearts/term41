@@ -12,9 +12,11 @@ use crate::charset::GraphicSetSlot;
 use crate::drcs::DrcsStore;
 use crate::screen;
 use crate::screen::Screen;
+use crate::screen::current_row_display_cols;
 use crate::screen::grid;
 use crate::screen::grid::Viewport;
-use crate::screen::row::LineAttr;
+use crate::screen::row_display_cols;
+use crate::screen::visible_cursor_column;
 
 mod csi;
 mod esc;
@@ -64,28 +66,6 @@ const fn ascii_cell(byte: u8) -> SmolStr {
         }),
         _ => unreachable!(),
     }
-}
-
-fn row_display_cols(
-    screen: &Screen,
-    viewport: &Viewport,
-    row: u32,
-) -> u32 {
-    let row_index = screen::visible_row_index(screen, viewport, row);
-    let line_attr = screen
-        .grid
-        .rows
-        .get(row_index)
-        .map(|row| row.line_attr)
-        .unwrap_or(LineAttr::Normal);
-    line_attr.display_cols(viewport.cols)
-}
-
-pub(crate) fn current_row_display_cols(
-    screen: &Screen,
-    viewport: &Viewport,
-) -> u32 {
-    row_display_cols(screen, viewport, screen.cursor.row)
 }
 
 fn clamp_cursor_to_row_width(
@@ -575,16 +555,6 @@ fn prev_tab_stop(
         }
     }
     left
-}
-
-pub(crate) fn visible_cursor_column(
-    screen: &Screen,
-    viewport: &Viewport,
-) -> u32 {
-    screen
-        .cursor
-        .col
-        .min(write::main_print_cols(screen, viewport) - 1)
 }
 
 fn move_backward(

@@ -4,7 +4,6 @@ use super::Grid;
 use super::LineAttr;
 use super::Position;
 use super::Row;
-use super::move_markers_in_copied_range;
 use super::trim_reflowed_rows;
 
 /// Reflow the text in reading order. A block is copied from its anchor,
@@ -101,11 +100,9 @@ fn reflow_row(
         }
         dest.copy_block(source, &below[..height - 1], col..col + width);
         let row_index = dest.row_index();
-        move_markers_in_copied_range(
-            &mut dest.grid.rows[row_index],
-            source,
-            col,
-            end,
+        source.marks.move_range(
+            &mut dest.grid.rows[row_index].marks,
+            col..end,
             dest.col - width,
             false,
         );
@@ -116,21 +113,21 @@ fn reflow_row(
     // column can now be in a reserved row, even after a hard line break.
     if let Some(index) = first.unwrap_or(dest.row).checked_sub(dest.first_row()) {
         let target = &mut dest.grid.rows[index];
-        target.bookmark |= source.bookmark;
-        if source.prompt_start {
-            target.prompt_start = true;
-            target.authenticated_prompt = source.authenticated_prompt;
-            target.exit_status = source.exit_status;
+        target.marks.bookmark |= source.marks.bookmark;
+        if source.marks.prompt_start {
+            target.marks.prompt_start = true;
+            target.marks.authenticated_prompt = source.marks.authenticated_prompt;
+            target.marks.exit_status = source.marks.exit_status;
         }
     }
     let row_index = dest.row_index();
     let end = &mut dest.grid.rows[row_index];
-    if source.command_start_col.is_some() {
-        end.command_start_col = Some(dest.col as u32);
+    if source.marks.command_start_col.is_some() {
+        end.marks.command_start_col = Some(dest.col as u32);
     }
-    if source.output_start {
-        end.output_start = true;
-        end.output_start_col = Some(dest.col as u32);
+    if source.marks.output_start {
+        end.marks.output_start = true;
+        end.marks.output_start_col = Some(dest.col as u32);
     }
     let start = position_index(positions, source_row, 0);
     let stop = position_index(positions, source_row + 1, 0);
@@ -315,8 +312,8 @@ mod tests {
             term.process(b"\x1b]66;s=3;A\x07xyz\r\nabcdefgh\r\nij");
             let grid = &mut term.active.grid;
             assert_eq!(grid.rows[0].sized_text()[0].size.rows(), 3);
-            grid.rows[1].prompt_start = true;
-            grid.rows[2].command_start_col = Some(1);
+            grid.rows[1].marks.prompt_start = true;
+            grid.rows[2].marks.command_start_col = Some(1);
             let mut positions = [
                 Position { row: 0, col: 250 },
                 Position { row: 1, col: 250 },
@@ -347,8 +344,11 @@ mod tests {
             {
                 assert_eq!(row.cells, expected.cells);
                 assert_eq!(row.sized_text, expected.sized_text);
-                assert_eq!(row.prompt_start, expected.prompt_start);
-                assert_eq!(row.command_start_col, expected.command_start_col);
+                assert_eq!(row.marks.prompt_start, expected.marks.prompt_start);
+                assert_eq!(
+                    row.marks.command_start_col,
+                    expected.marks.command_start_col
+                );
                 assert_eq!(row.wrapped, expected.wrapped);
                 assert_eq!(row.wrap_end, expected.wrap_end);
             }

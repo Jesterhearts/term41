@@ -159,7 +159,7 @@ fn oversized_strings_cancel_once_and_recover_with_bounded_heap() {
             for bytes in input.as_bytes().chunks(chunk) {
                 for action in parser.parse(bytes) {
                     match (count, action) {
-                        (0, vtepp::Action::CancelOsc) => {}
+                        (0, vtepp::Action::CancelOsc { .. }) => {}
                         (1, vtepp::Action::OscDispatch(payload, _)) => assert_eq!(payload, b"2;ok"),
                         _ => panic!("unexpected action"),
                     }

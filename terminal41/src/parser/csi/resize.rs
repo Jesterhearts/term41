@@ -173,7 +173,7 @@ fn resize_host_columns(
     let host_rows = crate::screen::total_rows(active, viewport);
     for (screen, primary) in [(&mut **active, !alternate), (&mut **stash, alternate)] {
         let rows = host_rows.saturating_sub(screen::status_line_rows(screen));
-        screen::resize_screen(
+        crate::metadata::resize_screen(
             screen,
             old_cols,
             rows,
@@ -184,7 +184,7 @@ fn resize_host_columns(
         if matches!(page_memory, PageMemoryResize::Fit)
             && let Some(page_rows) = screen::page_rows(screen)
         {
-            screen::resize_page_memory_with_metadata(
+            crate::metadata::resize_page_memory(
                 screen,
                 &Viewport { rows, cols, top: 0 },
                 page_rows,
@@ -223,7 +223,7 @@ fn resize_screen_lines(
         } else {
             old_rows
         };
-        screen::resize_page_memory_with_metadata(
+        crate::metadata::resize_page_memory(
             screen,
             &Viewport {
                 rows: page_view_rows,
@@ -233,7 +233,7 @@ fn resize_screen_lines(
             page_rows.max(new_rows),
             primary.then_some(&mut *metadata),
         );
-        screen::resize_screen(screen, cols, old_rows, cols, new_rows, None);
+        crate::metadata::resize_screen(screen, cols, old_rows, cols, new_rows, None);
     }
     viewport.rows = rows;
     (cols, new_total_rows)
@@ -259,7 +259,7 @@ fn resize_window_lines(
                 rows: total_rows.saturating_sub(screen::status_line_rows(screen)),
                 ..*viewport
             };
-            screen::resize_page_memory_with_metadata(
+            crate::metadata::resize_page_memory(
                 screen,
                 &view,
                 rows,
@@ -274,7 +274,7 @@ fn resize_window_lines(
 
     let cols = viewport.cols;
     let total_rows = rows + screen::configured_status_line_rows(active);
-    crate::screen::resize::resize(active, stash, viewport, cols, total_rows, metadata);
+    crate::metadata::resize_buffers(active, stash, viewport, cols, total_rows, metadata);
     Some((cols, total_rows))
 }
 

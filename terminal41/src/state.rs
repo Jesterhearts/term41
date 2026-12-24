@@ -49,20 +49,8 @@ impl GridMetricsStamp {
     }
 }
 
-/// Complete mutable terminal state for one tab.
 #[derive(Debug)]
-pub struct Terminal {
-    /// Currently visible screen buffer.
-    pub(crate) active: Screen,
-    /// Inactive screen buffer used for primary/alternate-screen swapping.
-    pub(crate) stash: Screen,
-    /// Window-sized viewport shared by the active and stashed screens.
-    pub(crate) viewport: Viewport,
-
-    /// `true` when the alt screen is active, `false` when the primary
-    /// screen is active. Initialized to `false`; `stash` starts as the alt
-    /// screen.
-
+pub(crate) struct DisplayMetrics {
     /// Cell height in pixels, used to convert sixel image pixel height to rows.
     pub(crate) cell_height: u32,
     /// Cell width in pixels. Stored for kitty display-sizing (`c=`/`r=` keys)
@@ -70,16 +58,10 @@ pub struct Terminal {
     pub(crate) cell_width: u32,
     pub(crate) grapheme_widths: Option<font41::GraphemeWidths>,
     grid_metrics_stamp: Option<GridMetricsStamp>,
+}
 
-    /// System clipboard gateway. Shared between OSC 52 and mouse-driven
-    /// copy/paste paths.
-    pub clipboard: Clipboard,
-    pub(crate) pending_clipboard_read: crate::io::clipboard::ClipboardReads,
-
-    /// Terminal-level modes toggled by escape sequences (DECSET/DECRST,
-    /// mode 2004, mode 2026, etc.) and reset together by RIS.
-    pub modes: TerminalModes,
-
+#[derive(Debug, Default)]
+pub(crate) struct HostReportQueues {
     /// Latest host resize report awaiting delivery by the terminal thread.
     /// A burst of resizes can replace this report before the thread wakes.
     pub(crate) pending_resize_report: Vec<u8>,
@@ -92,16 +74,57 @@ pub struct Terminal {
     /// thread.
     pub(crate) pending_color_scheme_reports: Vec<u8>,
 
+    pub(crate) pending_visibility_reports: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub(crate) struct PaletteState {
+    /// Runtime color palette. Stored here so SGR resets, OSC color queries,
+    /// and the renderer can all resolve themed colors.
+    pub(crate) palette: Arc<ColorPalette>,
+    /// User/theme palette before DEC color-table overrides are applied.
+    pub(crate) base_palette: ColorPalette,
+    /// DEC color-table and lookup-mode state.
+    pub(crate) dec_color: Arc<DecColorState>,
+    /// Per-session OSC indexed and dynamic-color overrides.
+    #[doc(hidden)]
+    pub(crate) runtime_colors: Arc<RuntimeColorOverrides>,
+    pub(crate) color_stack: crate::dynamic_color::ColorStack,
+}
+
+/// Complete mutable terminal state for one tab.
+#[derive(Debug)]
+pub struct Terminal {
+    /// Currently visible screen buffer.
+    pub(crate) active: Screen,
+    /// Inactive screen buffer used for primary/alternate-screen swapping.
+    pub(crate) stash: Screen,
+    /// Window-sized viewport shared by the active and stashed screens.
+    pub(crate) viewport: Viewport,
+
+    pub(crate) metrics: DisplayMetrics,
+
+    /// System clipboard gateway. Shared between OSC 52 and mouse-driven
+    /// copy/paste paths.
+    pub clipboard: Clipboard,
+    pub(crate) pending_clipboard_read: crate::io::clipboard::ClipboardReads,
+
+    /// Terminal-level modes toggled by escape sequences (DECSET/DECRST,
+    /// mode 2004, mode 2026, etc.) and reset together by RIS.
+    pub modes: TerminalModes,
+
+    pub(crate) host_reports: HostReportQueues,
+
     /// Host visibility persists across terminal resets.
     pub(crate) view_hidden: bool,
-    pub(crate) pending_visibility_reports: Vec<u8>,
 
     /// Active text selection, if any. Positions use absolute row indices so
     /// the selection stays locked to content across scrollback trimming.
     pub(crate) selection: Option<Selection>,
     selection_revision: u64,
+    pub(crate) selected_text_baseline: crate::selection::SelectionTextBaseline,
     /// Original cell text for a selection created by closing search.
-    pub(crate) search_selection_cells: Option<Vec<smol_str::SmolStr>>,
+    pub(crate) search_selection_cells: Option<crate::selection::search::SearchSelectionCells>,
 
     pub(crate) search: SearchState,
 
@@ -140,17 +163,7 @@ pub struct Terminal {
     /// Image-protocol transmission/storage state plus image-id allocation.
     pub(crate) images: TerminalImageState,
 
-    /// Runtime color palette. Stored here so SGR resets, OSC color queries,
-    /// and the renderer can all resolve themed colors.
-    pub(crate) palette: Arc<ColorPalette>,
-    /// User/theme palette before DEC color-table overrides are applied.
-    pub(crate) base_palette: ColorPalette,
-    /// DEC color-table and lookup-mode state.
-    pub(crate) dec_color: Arc<DecColorState>,
-    /// Per-session OSC indexed and dynamic-color overrides.
-    #[doc(hidden)]
-    pub(crate) runtime_colors: Arc<RuntimeColorOverrides>,
-    pub(crate) color_stack: crate::dynamic_color::ColorStack,
+    pub(crate) colors: PaletteState,
 
     /// State machine for the VT52 `ESC Y Pr Pc` direct cursor address. After
     /// `ESC Y` is dispatched, the next 1-2 byte actions carry the row and
@@ -196,7 +209,7 @@ impl Terminal {
     }
 
     pub fn palette(&self) -> &ColorPalette {
-        &self.palette
+        &self.colors.palette
     }
 
     pub fn selection(&self) -> Option<&Selection> {
@@ -233,13 +246,17 @@ impl Terminal {
 
     pub(crate) fn selection_removed(&mut self) {
         self.search_selection_cells = None;
-        self.stash.grid.edits.selection_edit = None;
+        self.stash.grid.edits.cell_watch = None;
+        self.stash.grid.edits.damaged_rows.clear();
         self.selection_changed();
     }
 
     fn selection_changed(&mut self) {
         self.selection_revision = self.selection_revision.wrapping_add(1);
-        self.watch_selected_text();
+        self.selected_text_baseline =
+            crate::selection::SelectionTextBaseline::capture(self.selection.as_ref(), &self.active);
+        self.active.grid.edits.damaged_rows.clear();
+        self.watch_selected_rows();
         self.snapshot.mark_all();
     }
 
@@ -315,18 +332,20 @@ impl Terminal {
                 palette.status_line_bg(),
             ),
             viewport: Viewport { rows, cols, top: 0 },
-            cell_height,
+            metrics: DisplayMetrics {
+                cell_height,
+                cell_width,
+                grapheme_widths: None,
+                grid_metrics_stamp: None,
+            },
             clipboard,
             pending_clipboard_read: Default::default(),
             modes: TerminalModes::new(),
-            pending_resize_report: Vec::new(),
-            pending_host_replies: Vec::new(),
-            defer_kitty_file_denials: false,
-            pending_color_scheme_reports: Vec::new(),
+            host_reports: HostReportQueues::default(),
             view_hidden: false,
-            pending_visibility_reports: Vec::new(),
             selection: None,
             selection_revision: 0,
+            selected_text_baseline: Default::default(),
             search_selection_cells: None,
             search: SearchState::new(),
             hyperlinks: HyperlinkRegistry::new(),
@@ -339,14 +358,13 @@ impl Terminal {
             shell_prompt_trust: crate::osc::ShellPromptTrust::default(),
             activity: TerminalActivity::default(),
             images: TerminalImageState::default(),
-            cell_width,
-            grapheme_widths: None,
-            grid_metrics_stamp: None,
-            palette: Arc::new(palette),
-            base_palette,
-            dec_color: Arc::new(dec_color),
-            runtime_colors: Arc::default(),
-            color_stack: Default::default(),
+            colors: PaletteState {
+                palette: Arc::new(palette),
+                base_palette,
+                dec_color: Arc::new(dec_color),
+                runtime_colors: Arc::default(),
+                color_stack: Default::default(),
+            },
             vt52_cursor_addr: Vt52CursorAddr::Idle,
             default_status_display,
             emoji_compatibility_mode: EmojiCompatibilityMode::Auto,
@@ -365,7 +383,7 @@ impl Terminal {
             active,
             stash,
             viewport,
-            palette,
+            colors: crate::state::PaletteState { palette, .. },
             default_status_display: current_default_status_display,
             images,
             ..
@@ -394,6 +412,7 @@ impl Terminal {
         token: Option<&str>,
     ) {
         self.shell_prompt_trust.set_token(token);
+        self.metadata.right_prompt = Default::default();
     }
 
     /// Whether the current command prompt came from the local shell hooks.
@@ -504,7 +523,7 @@ impl Terminal {
 
     /// Borrow the DEC color state currently affecting rendering.
     pub fn dec_color_state(&self) -> &DecColorState {
-        &self.dec_color
+        &self.colors.dec_color
     }
 
     /// Return DRCS glyphs in the format expected by the font rasterizer.
@@ -578,12 +597,12 @@ impl Terminal {
 
     /// Current cell width in pixels.
     pub fn cell_width(&self) -> u32 {
-        self.cell_width
+        self.metrics.cell_width
     }
 
     /// Current cell height in pixels.
     pub fn cell_height(&self) -> u32 {
-        self.cell_height
+        self.metrics.cell_height
     }
 
     /// Use the renderer's font metrics for new ambiguous graphemes in mode
@@ -593,6 +612,7 @@ impl Terminal {
         fonts: &font41::FontSystem,
     ) {
         if self
+            .metrics
             .grapheme_widths
             .as_ref()
             .is_some_and(|widths| widths.matches(fonts))
@@ -600,23 +620,24 @@ impl Terminal {
             return;
         }
         self.invalidate_grid_metrics();
-        if let Some(widths) = &mut self.grapheme_widths {
+        if let Some(widths) = &mut self.metrics.grapheme_widths {
             widths.refresh(fonts);
         } else {
-            self.grapheme_widths = Some(fonts.grapheme_widths());
+            self.metrics.grapheme_widths = Some(fonts.grapheme_widths());
         }
     }
 
     /// Capture a stamp after applying grid and font metrics under the terminal
     /// lock.
     pub fn grid_metrics_stamp(&mut self) -> GridMetricsStamp {
-        self.grid_metrics_stamp
+        self.metrics
+            .grid_metrics_stamp
             .get_or_insert_with(|| GridMetricsStamp(Arc::default()))
             .clone()
     }
 
     pub(crate) fn invalidate_grid_metrics(&mut self) {
-        if let Some(stamp) = self.grid_metrics_stamp.take() {
+        if let Some(stamp) = self.metrics.grid_metrics_stamp.take() {
             stamp.0.store(true, Ordering::Release);
         }
     }
@@ -713,15 +734,8 @@ impl Terminal {
         {
             return;
         }
-        self.modes.clear_locator_position();
-        self.shell_prompt_trust.clear_right_prompt();
-        self.snapshot.invalidate_grid();
-        self.invalidate_grid_metrics();
-        if self.viewport.cols != cols {
-            // Width reflow changes both row boundaries and cell positions.
-            self.clear_selection();
-        }
-        crate::screen::resize::resize(
+        let cols_changed = self.viewport.cols != cols;
+        crate::metadata::resize_buffers(
             &mut self.active,
             &mut self.stash,
             &mut self.viewport,
@@ -729,8 +743,23 @@ impl Terminal {
             rows,
             &mut self.metadata,
         );
+        self.on_geometry_changed(cols_changed);
+    }
+
+    pub(crate) fn on_geometry_changed(
+        &mut self,
+        cols_changed: bool,
+    ) {
+        self.modes.clear_locator_position();
+        self.snapshot.invalidate_grid();
+        self.invalidate_grid_metrics();
+        if cols_changed {
+            self.metadata.right_prompt = Default::default();
+            self.clear_selection();
+        }
         self.search.invalidate();
         self.validate_retained_selection();
+        crate::snapshot_dirty::reconcile_command_metadata(self);
         self.snapshot.mark_all();
     }
 
@@ -738,8 +767,11 @@ impl Terminal {
     /// and its PTY. The caller must wake the terminal thread to deliver it.
     pub fn queue_resize_report(&mut self) {
         if let Some(size) = self.record_text_area_resize() {
-            self.pending_resize_report.clear();
-            size.write_resize_report(self.modes.c1_mode, &mut self.pending_resize_report);
+            self.host_reports.pending_resize_report.clear();
+            size.write_resize_report(
+                self.modes.c1_mode,
+                &mut self.host_reports.pending_resize_report,
+            );
         }
     }
 
@@ -751,8 +783,10 @@ impl Terminal {
 
     pub(crate) fn unreported_text_area_size(&self) -> Option<crate::report::TextAreaSize> {
         let last_size = self.modes.in_band_resize?;
-        let size =
-            crate::report::TextAreaSize::new(&self.viewport, (self.cell_width, self.cell_height));
+        let size = crate::report::TextAreaSize::new(
+            &self.viewport,
+            (self.metrics.cell_width, self.metrics.cell_height),
+        );
         (size != last_size).then_some(size)
     }
 
@@ -777,8 +811,11 @@ impl Terminal {
             && self.active.is_alternate == snapshot.on_alt_screen
     }
 
-    /// Enforce scrollback limits and retire metadata and selections that are no
-    /// longer retained.
+    pub(crate) fn flush_palette_rows(&mut self) {
+        screen::palette_sync::flush_palette_rows(&mut self.active, &mut self.stash, &self.viewport);
+    }
+
+    /// Enforce scrollback limits and retire evicted metadata and selections.
     pub(crate) fn settle_scrollback(&mut self) {
         let min_abs = self.primary_screen().grid.total_popped as u64;
         self.metadata.command_metas.retire_before(min_abs);
@@ -788,6 +825,15 @@ impl Terminal {
             &self.viewport,
         );
         screen::trim_scrollback_blocks(primary, &viewport);
+        if primary
+            .grid
+            .edits
+            .command_cells
+            .as_ref()
+            .is_some_and(|(prompt, _)| *prompt < min_abs)
+        {
+            primary.grid.edits.command_cells = None;
+        }
         self.validate_retained_selection();
     }
 }

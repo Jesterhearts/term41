@@ -320,11 +320,14 @@ use osc41::split_key_value;
 
 pub(super) fn cancel(
     terminal: &mut Terminal,
-    discarded: Option<u16>,
     prefix: &[u8],
     interrupted: bool,
 ) {
-    let (_, rest) = split_osc(prefix);
+    let (command, rest) = split_osc(prefix);
+    let discarded = prefix
+        .contains(&b';')
+        .then(|| osc41::osc_number(command))
+        .flatten();
     // An unknown prefix could have dropped a file part. Never offer a
     // partial download, but preserve transfers unrelated to a known command.
     if discarded.is_none() || (discarded == Some(1337) && could_be_iterm_multipart(rest)) {
@@ -417,7 +420,7 @@ fn apply_parsed_osc(
                 let screen = &mut terminal.active;
                 crate::screen::ensure_cursor_row_exists(screen, &terminal.viewport);
                 let index = crate::screen::active_row_index(screen, &terminal.viewport);
-                screen.grid.rows[index].bookmark = true;
+                screen.grid.rows[index].marks.bookmark = true;
             }
         }
         KittyClipboard(data) => kitty_clipboard::apply(data, terminal, effects),
@@ -484,8 +487,8 @@ fn apply_parsed_osc(
             &mut effects.host_bytes,
             c1_mode,
             permissions,
-            terminal.cell_width,
-            terminal.cell_height,
+            terminal.metrics.cell_width,
+            terminal.metrics.cell_height,
         ),
         KittyTransfer(payload) => kitty_transfer::apply(payload, access, effects),
         Progress(report) => terminal.activity.apply_progress(report),
@@ -1667,8 +1670,8 @@ mod tests {
     fn osc_10_sets_and_queries_foreground() {
         let mut term = osc_terminal_with_clipboard();
         dispatch_osc(&mut term, b"10;rgb:1234/5678/9abc");
-        assert_eq!(term.palette.fg, palette::Srgb::new(0x12, 0x56, 0x9a));
-        assert_eq!(term.active.pen.fg, term.palette.fg);
+        assert_eq!(term.colors.palette.fg, palette::Srgb::new(0x12, 0x56, 0x9a));
+        assert_eq!(term.active.pen.fg, term.colors.palette.fg);
 
         dispatch_osc(&mut term, b"10;?");
         assert_eq!(term.effects.host_bytes, b"\x1b]10;rgb:1212/5656/9a9a\x1b\\");
@@ -1711,11 +1714,11 @@ mod tests {
         let mut term = osc_terminal_with_clipboard();
         dispatch_osc(&mut term, b"4;1;#123456;196;rgb:ffff/8080/0000;1;?;196;?");
         assert_eq!(
-            term.palette.indexed_color(1),
+            term.colors.palette.indexed_color(1),
             palette::Srgb::new(0x12, 0x34, 0x56)
         );
         assert_eq!(
-            term.palette.indexed_color(196),
+            term.colors.palette.indexed_color(196),
             palette::Srgb::new(255, 128, 0)
         );
         assert_eq!(
@@ -1727,24 +1730,24 @@ mod tests {
     #[test]
     fn osc_4_invalid_index_is_ignored() {
         let mut term = osc_terminal_with_clipboard();
-        let original = term.palette.indexed_color(255);
+        let original = term.colors.palette.indexed_color(255);
         dispatch_osc(&mut term, b"4;999;?;255;#010203;255;?");
-        assert_eq!(term.palette.indexed_color(255), original);
+        assert_eq!(term.colors.palette.indexed_color(255), original);
         assert!(term.effects.host_bytes.is_empty());
     }
 
     #[test]
     fn osc_4_indices_zero_and_seven_do_not_change_dynamic_defaults() {
         let mut term = osc_terminal_with_clipboard();
-        let foreground = term.palette.fg;
-        let background = term.palette.bg;
-        let dec_background = term.dec_color.table[0];
-        let dec_foreground = term.dec_color.table[7];
+        let foreground = term.colors.palette.fg;
+        let background = term.colors.palette.bg;
+        let dec_background = term.colors.dec_color.table[0];
+        let dec_foreground = term.colors.dec_color.table[7];
         dispatch_osc(&mut term, b"4;0;#ff0000;7;#0000ff");
-        assert_eq!(term.palette.fg, foreground);
-        assert_eq!(term.palette.bg, background);
-        assert_eq!(term.dec_color.table[0], dec_background);
-        assert_eq!(term.dec_color.table[7], dec_foreground);
+        assert_eq!(term.colors.palette.fg, foreground);
+        assert_eq!(term.colors.palette.bg, background);
+        assert_eq!(term.colors.dec_color.table[0], dec_background);
+        assert_eq!(term.colors.dec_color.table[7], dec_foreground);
     }
 
     // ---- OSC 12 cursor color controls ----
@@ -1769,16 +1772,19 @@ mod tests {
     fn osc_10_parameters_continue_through_background_and_cursor() {
         let mut term = osc_terminal_with_clipboard();
         dispatch_osc(&mut term, b"10;#ff0000;#00ff00;#0000ff");
-        assert_eq!(term.palette.fg, palette::Srgb::new(255, 0, 0));
-        assert_eq!(term.palette.bg, palette::Srgb::new(0, 255, 0));
-        assert_eq!(term.palette.cursor, Some(palette::Srgb::new(0, 0, 255)));
+        assert_eq!(term.colors.palette.fg, palette::Srgb::new(255, 0, 0));
+        assert_eq!(term.colors.palette.bg, palette::Srgb::new(0, 255, 0));
+        assert_eq!(
+            term.colors.palette.cursor,
+            Some(palette::Srgb::new(0, 0, 255))
+        );
     }
 
     #[test]
     fn dynamic_queries_use_colors_from_before_the_control_sequence() {
         let mut term = osc_terminal_with_clipboard();
         dispatch_osc(&mut term, b"10;#ff0000;?;?");
-        assert_eq!(term.palette.fg, palette::Srgb::new(255, 0, 0));
+        assert_eq!(term.colors.palette.fg, palette::Srgb::new(255, 0, 0));
         assert_eq!(
             term.effects.host_bytes,
             b"\x1b]11;rgb:0000/0000/0000\x1b\\\x1b]12;rgb:cccc/cccc/cccc\x1b\\"
@@ -1788,11 +1794,14 @@ mod tests {
     #[test]
     fn dynamic_colors_skip_invalid_slots_and_continue() {
         let mut term = osc_terminal_with_clipboard();
-        let background = term.palette.bg;
+        let background = term.colors.palette.bg;
         dispatch_osc(&mut term, b"10;#010203;;#070809");
-        assert_eq!(term.palette.fg, palette::Srgb::new(1, 2, 3));
-        assert_eq!(term.palette.bg, background);
-        assert_eq!(term.palette.cursor, Some(palette::Srgb::new(7, 8, 9)));
+        assert_eq!(term.colors.palette.fg, palette::Srgb::new(1, 2, 3));
+        assert_eq!(term.colors.palette.bg, background);
+        assert_eq!(
+            term.colors.palette.cursor,
+            Some(palette::Srgb::new(7, 8, 9))
+        );
     }
 
     // ---- OSC 104/110/111/112 color resets ----
@@ -1800,23 +1809,23 @@ mod tests {
     #[test]
     fn osc_104_without_indices_resets_the_full_indexed_palette() {
         let mut term = osc_terminal_with_clipboard();
-        let original_1 = term.base_palette.indexed_color(1);
-        let original_196 = term.base_palette.indexed_color(196);
+        let original_1 = term.colors.base_palette.indexed_color(1);
+        let original_196 = term.colors.base_palette.indexed_color(196);
         dispatch_osc(&mut term, b"4;1;#ff0000;196;#0000ff");
         dispatch_osc(&mut term, b"104");
-        assert_eq!(term.palette.indexed_color(1), original_1);
-        assert_eq!(term.palette.indexed_color(196), original_196);
+        assert_eq!(term.colors.palette.indexed_color(1), original_1);
+        assert_eq!(term.colors.palette.indexed_color(196), original_196);
     }
 
     #[test]
     fn osc_104_resets_only_the_listed_indices() {
         let mut term = osc_terminal_with_clipboard();
-        let original_1 = term.base_palette.indexed_color(1);
+        let original_1 = term.colors.base_palette.indexed_color(1);
         dispatch_osc(&mut term, b"4;1;#ff0000;196;#0000ff");
         dispatch_osc(&mut term, b"104;1");
-        assert_eq!(term.palette.indexed_color(1), original_1);
+        assert_eq!(term.colors.palette.indexed_color(1), original_1);
         assert_eq!(
-            term.palette.indexed_color(196),
+            term.colors.palette.indexed_color(196),
             palette::Srgb::new(0, 0, 255)
         );
     }
@@ -1824,29 +1833,32 @@ mod tests {
     #[test]
     fn osc_104_stops_at_the_first_invalid_index() {
         let mut term = osc_terminal_with_clipboard();
-        let original_1 = term.base_palette.indexed_color(1);
+        let original_1 = term.colors.base_palette.indexed_color(1);
         dispatch_osc(&mut term, b"4;1;#010203;2;#040506");
         dispatch_osc(&mut term, b"104;1;bad;2");
-        assert_eq!(term.palette.indexed_color(1), original_1);
-        assert_eq!(term.palette.indexed_color(2), palette::Srgb::new(4, 5, 6));
+        assert_eq!(term.colors.palette.indexed_color(1), original_1);
+        assert_eq!(
+            term.colors.palette.indexed_color(2),
+            palette::Srgb::new(4, 5, 6)
+        );
     }
 
     #[test]
     fn osc_110_restores_configured_foreground() {
         let mut term = osc_terminal_with_clipboard();
-        let original = term.base_palette.fg;
+        let original = term.colors.base_palette.fg;
         dispatch_osc(&mut term, b"10;#ff0000");
         dispatch_osc(&mut term, b"110");
-        assert_eq!(term.palette.fg, original);
+        assert_eq!(term.colors.palette.fg, original);
     }
 
     #[test]
     fn osc_111_restores_configured_background() {
         let mut term = osc_terminal_with_clipboard();
-        let original = term.base_palette.bg;
+        let original = term.colors.base_palette.bg;
         dispatch_osc(&mut term, b"11;#ff0000");
         dispatch_osc(&mut term, b"111");
-        assert_eq!(term.palette.bg, original);
+        assert_eq!(term.colors.palette.bg, original);
     }
 
     #[test]
@@ -1855,8 +1867,13 @@ mod tests {
         dispatch_osc(&mut term, b"12;#ff0000");
         dispatch_osc(&mut term, b"112");
         assert_eq!(
-            term.palette.cursor,
-            Some(term.base_palette.cursor.unwrap_or(term.base_palette.fg))
+            term.colors.palette.cursor,
+            Some(
+                term.colors
+                    .base_palette
+                    .cursor
+                    .unwrap_or(term.colors.base_palette.fg)
+            )
         );
     }
 
@@ -1877,8 +1894,8 @@ mod tests {
         term.process(b"\x1b]4;196;#123456\x07B");
 
         let row = &term.active.grid.rows[0];
-        assert_eq!(row.fg[0], palette::Srgb::new(0x12, 0x34, 0x56));
-        assert_eq!(row.fg[1], palette::Srgb::new(0x12, 0x34, 0x56));
+        assert_eq!(row.meta[0].fg, palette::Srgb::new(0x12, 0x34, 0x56));
+        assert_eq!(row.meta[1].fg, palette::Srgb::new(0x12, 0x34, 0x56));
     }
 
     #[test]
@@ -1887,9 +1904,9 @@ mod tests {
         term.process(b"\x1b[91mA\x1b[38;5;196mB\x1b[38;2;255;0;0mC\x1b]4;196;#123456\x07");
 
         let row = &term.active.grid.rows[0];
-        assert_eq!(row.fg[0], palette::Srgb::new(255, 0, 0));
-        assert_eq!(row.fg[1], palette::Srgb::new(0x12, 0x34, 0x56));
-        assert_eq!(row.fg[2], palette::Srgb::new(255, 0, 0));
+        assert_eq!(row.meta[0].fg, palette::Srgb::new(255, 0, 0));
+        assert_eq!(row.meta[1].fg, palette::Srgb::new(0x12, 0x34, 0x56));
+        assert_eq!(row.meta[2].fg, palette::Srgb::new(255, 0, 0));
     }
 
     #[test]
@@ -1898,8 +1915,8 @@ mod tests {
         term.process(b"\x1b]4;196;#123456\x07\x1b[38;5;196mA\x1b[38;2;18;52;86mB\x1b]104;196\x07");
 
         let row = &term.active.grid.rows[0];
-        assert_eq!(row.fg[0], term.base_palette.indexed_color(196));
-        assert_eq!(row.fg[1], palette::Srgb::new(0x12, 0x34, 0x56));
+        assert_eq!(row.meta[0].fg, term.colors.base_palette.indexed_color(196));
+        assert_eq!(row.meta[1].fg, palette::Srgb::new(0x12, 0x34, 0x56));
     }
 
     #[test]
@@ -1908,8 +1925,8 @@ mod tests {
         term.process(b"\x1b[38;2;204;204;204mA\x1b[39mB\x1b]10;#123456\x07");
 
         let row = &term.active.grid.rows[0];
-        assert_eq!(row.fg[0], palette::Srgb::new(204, 204, 204));
-        assert_eq!(row.fg[1], palette::Srgb::new(0x12, 0x34, 0x56));
+        assert_eq!(row.meta[0].fg, palette::Srgb::new(204, 204, 204));
+        assert_eq!(row.meta[1].fg, palette::Srgb::new(0x12, 0x34, 0x56));
     }
 
     #[test]
@@ -1919,29 +1936,41 @@ mod tests {
 
         assert!(
             term.active.grid.rows[0]
-                .bg
+                .meta
                 .iter()
-                .all(|color| *color == palette::Srgb::new(0x12, 0x34, 0x56))
+                .all(|cell| cell.bg == palette::Srgb::new(0x12, 0x34, 0x56))
         );
     }
 
     #[test]
     fn writable_status_defaults_follow_dynamic_colors_and_resets() {
         let mut term = TestTerm::new(4, 3, 10, 16, 8);
-        let original = term.palette.clone();
+        let original = term.colors.palette.clone();
         term.process(b"\x1b[2$~\x1b[1$}A\x1b[38;2;1;2;3mB");
         term.process(b"\x1b]10;#c80000\x07\x1b]11;#0000c8\x07\x1b[0mC");
 
         let row = &term.active.status_line.as_ref().unwrap().row;
         let red = palette::Srgb::new(200, 0, 0);
         let direct = palette::Srgb::new(1, 2, 3);
-        assert_eq!(row.fg[..3], [red, direct, red]);
-        assert_eq!(row.bg[..3], [palette::Srgb::new(50, 0, 150); 3]);
+        assert_eq!(
+            row.meta[..3].iter().map(|cell| cell.fg).collect::<Vec<_>>(),
+            [red, direct, red]
+        );
+        assert_eq!(
+            row.meta[..3].iter().map(|cell| cell.bg).collect::<Vec<_>>(),
+            [palette::Srgb::new(50, 0, 150); 3]
+        );
 
         term.process(b"\x1b]110\x07\x1b]111\x07");
         let row = &term.active.status_line.as_ref().unwrap().row;
-        assert_eq!(row.fg[..3], [original.fg, direct, original.fg]);
-        assert_eq!(row.bg[..3], [original.status_line_bg(); 3]);
+        assert_eq!(
+            row.meta[..3].iter().map(|cell| cell.fg).collect::<Vec<_>>(),
+            [original.status_line_fg(), direct, original.status_line_fg()]
+        );
+        assert_eq!(
+            row.meta[..3].iter().map(|cell| cell.bg).collect::<Vec<_>>(),
+            [original.status_line_bg(); 3]
+        );
     }
 
     #[test]
@@ -1953,9 +1982,9 @@ mod tests {
         assert!(
             status
                 .row
-                .bg
+                .meta
                 .iter()
-                .all(|color| *color == palette::Srgb::new(0x12, 0x34, 0x56))
+                .all(|cell| cell.bg == palette::Srgb::new(0x12, 0x34, 0x56))
         );
     }
 
@@ -1966,9 +1995,9 @@ mod tests {
 
         assert!(
             term.active.grid.rows[0]
-                .bg
+                .meta
                 .iter()
-                .all(|color| *color == palette::Srgb::new(0x12, 0x34, 0x56))
+                .all(|cell| cell.bg == palette::Srgb::new(0x12, 0x34, 0x56))
         );
     }
 
@@ -1979,9 +2008,9 @@ mod tests {
 
         assert!(
             term.active.grid.rows[0]
-                .bg
+                .meta
                 .iter()
-                .all(|color| *color == palette::Srgb::new(0x12, 0x34, 0x56))
+                .all(|cell| cell.bg == palette::Srgb::new(0x12, 0x34, 0x56))
         );
     }
 
@@ -1992,9 +2021,9 @@ mod tests {
 
         assert!(
             term.active.grid.rows[0]
-                .bg
+                .meta
                 .iter()
-                .all(|color| *color == palette::Srgb::new(0x12, 0x34, 0x56))
+                .all(|cell| cell.bg == palette::Srgb::new(0x12, 0x34, 0x56))
         );
     }
 
@@ -2002,10 +2031,13 @@ mod tests {
     fn osc_4_updates_completed_blocks_and_saved_cursor_colors() {
         let mut term = TestTerm::new(8, 3, 10, 16, 8);
         term.process(b"\x1b[38;5;196mold\x1b7\x1b]133;A\x07new");
-        let original = term.palette.indexed_color(196);
+        let original = term.colors.palette.indexed_color(196);
         term.process(b"\x1b]4;196;#123456\x07\x1b8");
 
-        assert_eq!(term.active.archive.blocks()[0].grid.rows[0].fg[0], original);
+        assert_eq!(
+            term.active.archive.blocks()[0].grid.rows[0].meta[0].fg,
+            original
+        );
         term.inner.set_viewport_offset(u32::MAX);
         let snapshot = crate::snapshot::snapshot_terminal(&mut term.inner);
         assert_eq!(snapshot.rows[0].cells[0], "o");
@@ -2019,25 +2051,24 @@ mod tests {
         term.process(
             b"\x1b[38;5;196;48;5;196;58;5;196mA\x1b[38;2;255;0;0;58;2;255;0;0mB\r\none\r\ntwo",
         );
-        let red = term.palette.indexed_color(196);
+        let red = term.colors.palette.indexed_color(196);
         term.process(b"\x1b]4;196;#123456\x07");
         term.process(b"\x1b]4;196;#abcdef\x07");
-        assert_eq!(term.active.grid.rows[0].fg[0], red);
-        assert_eq!(term.active.grid.rows[0].underline_color[0], Some(red));
+        assert_eq!(term.active.grid.rows[0].meta[0].fg, red);
+        assert_eq!(term.active.grid.rows[0].meta[0].underline_color, Some(red));
         term.inner.set_viewport_offset(u32::MAX);
         let current = palette::Srgb::new(0xab, 0xcd, 0xef);
         let row = crate::view::visible_row(&term.active, &term.viewport, 0).unwrap();
-        assert_eq!(row.foregrounds()[..2], [current, red]);
-        assert_eq!(row.underline_sources()[0], crate::ColorSource::Indexed(196));
+        assert_eq!([row.meta[0].fg, row.meta[1].fg], [current, red]);
+        assert_eq!(
+            row.meta[0].underline_index(),
+            crate::ColorSource::Indexed(196)
+        );
         let snapshot = crate::snapshot::snapshot_terminal(&mut term.inner);
         let row = &snapshot.rows[0];
         assert_eq!(row.fg[..2], [current, red]);
         assert_eq!(row.bg[..2], [current; 2]);
         assert_eq!(row.underline_color[..2], [Some(current), Some(red)]);
-        assert_eq!(
-            row.underline_source[..2],
-            [crate::ColorSource::Indexed(196), crate::ColorSource::Direct]
-        );
         term.resize(2, 5);
         term.inner.set_viewport_offset(u32::MAX);
         let snapshot = crate::snapshot::snapshot_terminal(&mut term.inner);
@@ -2066,7 +2097,10 @@ mod tests {
             block.grid.default_bg_source,
             crate::color::ColorSource::Indexed(196)
         );
-        assert_eq!(block.grid.default_bg, term.palette.indexed_color(196));
+        assert_eq!(
+            block.grid.default_bg,
+            term.colors.palette.indexed_color(196)
+        );
     }
 
     #[test]
@@ -2082,7 +2116,7 @@ mod tests {
             .grid
             .rows
             .iter()
-            .flat_map(|row| row.cells.iter().zip(&row.fg))
+            .flat_map(|row| row.cells.iter().zip(row.meta.iter().map(|cell| &cell.fg)))
             .filter(|(cell, _)| cell.as_str() != " ")
             .map(|(_, color)| *color)
             .collect::<Vec<_>>();
@@ -2092,7 +2126,11 @@ mod tests {
             .grid
             .rows
             .iter()
-            .flat_map(|row| row.cells.iter().zip(&row.underline_color))
+            .flat_map(|row| {
+                row.cells
+                    .iter()
+                    .zip(row.meta.iter().map(|cell| &cell.underline_color))
+            })
             .filter(|(cell, _)| cell.as_str() != " ")
             .map(|(_, color)| *color)
             .collect::<Vec<_>>();
@@ -2108,28 +2146,31 @@ mod tests {
         term.process(b"\x1b[38;5;196mA");
         let generation = term.active.palette_generation;
         term.process(b"\x1b]4;196;#ff0000\x07");
-        let mut theme = term.base_palette.clone();
+        let mut theme = term.colors.base_palette.clone();
         let replacement = palette::Srgb::new(1, 2, 3);
         theme.set_indexed_color(196, replacement);
         term.set_palette(theme);
         assert_eq!(term.active.palette_generation, generation);
-        assert_eq!(term.visible_row(0).fg[0], palette::Srgb::new(255, 0, 0));
+        assert_eq!(
+            term.visible_row(0).meta[0].fg,
+            palette::Srgb::new(255, 0, 0)
+        );
         term.process(b"\x1b]104;196\x07");
-        assert_eq!(term.visible_row(0).fg[0], replacement);
+        assert_eq!(term.visible_row(0).meta[0].fg, replacement);
     }
 
     #[test]
     fn osc_4_keeps_the_dec_color_table_synchronized() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
-        let original = term.dec_color.table[196];
+        let original = term.colors.dec_color.table[196];
         term.process(b"\x1b]4;196;#123456\x07");
         assert_eq!(
-            term.dec_color.table[196],
+            term.colors.dec_color.table[196],
             palette::Srgb::new(0x12, 0x34, 0x56)
         );
 
         term.process(b"\x1b]104;196\x07");
-        assert_eq!(term.dec_color.table[196], original);
+        assert_eq!(term.colors.dec_color.table[196], original);
     }
 
     #[test]
@@ -2138,40 +2179,43 @@ mod tests {
         let override_color = palette::Srgb::new(1, 2, 3);
         term.process(b"\x1b]4;1;#010203\x07");
 
-        let mut new_theme = term.base_palette.clone();
+        let mut new_theme = term.colors.base_palette.clone();
         let new_theme_color = palette::Srgb::new(9, 8, 7);
         new_theme.set_indexed_color(1, new_theme_color);
         term.set_palette(new_theme);
-        assert_eq!(term.palette.indexed_color(1), override_color);
-        assert_eq!(term.dec_color.table[1], override_color);
+        assert_eq!(term.colors.palette.indexed_color(1), override_color);
+        assert_eq!(term.colors.dec_color.table[1], override_color);
 
         term.process(b"\x1b]104;1\x07");
-        assert_eq!(term.palette.indexed_color(1), new_theme_color);
-        assert_eq!(term.dec_color.table[1], new_theme_color);
+        assert_eq!(term.colors.palette.indexed_color(1), new_theme_color);
+        assert_eq!(term.colors.dec_color.table[1], new_theme_color);
     }
 
     #[test]
     fn hard_reset_clears_runtime_color_overrides() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
-        let original = term.base_palette.indexed_color(196);
+        let original = term.colors.base_palette.indexed_color(196);
         term.process(b"\x1b]4;196;#010203\x07\x1bc");
 
-        assert_eq!(term.palette.indexed_color(196), original);
+        assert_eq!(term.colors.palette.indexed_color(196), original);
     }
 
     #[test]
     fn hard_reset_preserves_dynamic_color_overrides() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"\x1b]10;#010203;#040506;#070809\x07\x1bc");
-        assert_eq!(term.palette.fg, palette::Srgb::new(1, 2, 3));
-        assert_eq!(term.palette.bg, palette::Srgb::new(4, 5, 6));
-        assert_eq!(term.palette.cursor, Some(palette::Srgb::new(7, 8, 9)));
+        assert_eq!(term.colors.palette.fg, palette::Srgb::new(1, 2, 3));
+        assert_eq!(term.colors.palette.bg, palette::Srgb::new(4, 5, 6));
+        assert_eq!(
+            term.colors.palette.cursor,
+            Some(palette::Srgb::new(7, 8, 9))
+        );
     }
 
     #[test]
     fn hard_reset_remaps_retained_indexed_scrollback() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
-        let original = term.base_palette.indexed_color(196);
+        let original = term.colors.base_palette.indexed_color(196);
         term.process(b"\x1b]4;196;#010203\x07\x1b[38;5;196mold\r\none\r\ntwo\x1bc");
 
         term.inner.set_viewport_offset(u32::MAX);
@@ -2189,16 +2233,16 @@ mod tests {
     #[test]
     fn dynamic_color_resets_restore_custom_theme_values() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
-        let mut theme = term.base_palette.clone();
+        let mut theme = term.colors.base_palette.clone();
         theme.fg = palette::Srgb::new(10, 20, 30);
         theme.bg = palette::Srgb::new(40, 50, 60);
         theme.cursor = Some(palette::Srgb::new(70, 80, 90));
         term.set_palette(theme.clone());
 
         term.process(b"\x1b]10;#ff0000;#00ff00;#0000ff\x07\x1b]110\x07\x1b]111\x07\x1b]112\x07");
-        assert_eq!(term.palette.fg, theme.fg);
-        assert_eq!(term.palette.bg, theme.bg);
-        assert_eq!(term.palette.cursor, theme.cursor);
+        assert_eq!(term.colors.palette.fg, theme.fg);
+        assert_eq!(term.colors.palette.bg, theme.bg);
+        assert_eq!(term.colors.palette.cursor, theme.cursor);
     }
 
     #[test]
@@ -2206,8 +2250,8 @@ mod tests {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"A\x1b[?1049hB\x1b]10;#123456\x07");
         let color = palette::Srgb::new(0x12, 0x34, 0x56);
-        assert_eq!(term.active.grid.rows[0].fg[0], color);
-        assert_eq!(term.stash.grid.rows[0].fg[0], color);
+        assert_eq!(term.active.grid.rows[0].meta[0].fg, color);
+        assert_eq!(term.stash.grid.rows[0].meta[0].fg, color);
     }
 
     // ---- OSC 1337 - iTerm2 non-image commands ----
@@ -2217,9 +2261,9 @@ mod tests {
         use crate::view::ScrollTarget;
         let mut term = TestTerm::new(20, 4, 100, 16, 8);
         term.process(b"\x1b[?1049hA\x1b]1337;SetMark\x07");
-        assert!(!term.visible_row(0).bookmark);
+        assert!(!term.visible_row(0).marks.bookmark);
         term.process(b"\x1b[?1049l\x1b[2$~\x1b[1$}\x1b]1337;SetMark\x07\x1b[0$}");
-        assert!(!term.active.grid.rows.iter().any(|row| row.bookmark));
+        assert!(!term.active.grid.rows.iter().any(|row| row.marks.bookmark));
         term.process(b"\x1bc\x1b]133;A\x07$ \x1b]133;B\x07run\x1b]133;C\x07\r\n\x1b]1337;SetMark\x07result\x1b]133;D;0\x07");
         term.process(b"\r\n\x1b]133;A\x07$ next\r\n1\r\n2\r\n3\r\n4");
         assert!(!term.active.archive.blocks().is_empty());
@@ -2242,7 +2286,7 @@ mod tests {
         assert!(term.row_text(0).starts_with("two"));
         term.inner.scroll_to(ScrollTarget::PreviousMark);
         assert!(term.row_text(0).starts_with("first"));
-        assert!(!term.visible_row(0).prompt_start);
+        assert!(!term.visible_row(0).marks.prompt_start);
         term.inner.scroll_to(ScrollTarget::NextMark);
         assert!(term.row_text(0).starts_with("two"));
         term.inner.set_viewport_offset(0);
@@ -2296,7 +2340,7 @@ mod tests {
         let mut term = osc_terminal(10, 4, ALLOW_CLIPBOARD);
         move_cursor(&mut term, 0, 2);
         dispatch_osc(&mut term, b"133;A");
-        assert!(term.visible_row(2).prompt_start);
+        assert!(term.visible_row(2).marks.prompt_start);
         assert_eq!(term.metadata.current_prompt_row, Some(2));
     }
 
@@ -2307,8 +2351,8 @@ mod tests {
         dispatch_osc(&mut term, b"133;B");
         // B is deliberately a no-op at the storage layer - it shouldn't
         // mark prompt/output rows or record a prompt pointer.
-        assert!(!term.visible_row(1).prompt_start);
-        assert!(!term.visible_row(1).output_start);
+        assert!(!term.visible_row(1).marks.prompt_start);
+        assert!(!term.visible_row(1).marks.output_start);
         assert_eq!(term.metadata.current_prompt_row, None);
     }
 
@@ -2317,7 +2361,7 @@ mod tests {
         let mut term = osc_terminal(10, 4, ALLOW_CLIPBOARD);
         move_cursor(&mut term, 0, 3);
         dispatch_osc(&mut term, b"133;C");
-        assert!(term.visible_row(3).output_start);
+        assert!(term.visible_row(3).marks.output_start);
     }
 
     #[test]
@@ -2329,8 +2373,8 @@ mod tests {
         // status must land on the prompt's row.
         move_cursor(&mut term, 5, 3);
         dispatch_osc(&mut term, b"133;D;42");
-        assert_eq!(term.visible_row(1).exit_status, Some(42));
-        assert_eq!(term.visible_row(3).exit_status, None);
+        assert_eq!(term.visible_row(1).marks.exit_status, Some(42));
+        assert_eq!(term.visible_row(3).marks.exit_status, None);
     }
 
     #[test]
@@ -2339,7 +2383,7 @@ mod tests {
         move_cursor(&mut term, 0, 0);
         dispatch_osc(&mut term, b"133;A");
         dispatch_osc(&mut term, b"133;D");
-        assert_eq!(term.visible_row(0).exit_status, Some(0));
+        assert_eq!(term.visible_row(0).marks.exit_status, Some(0));
     }
 
     #[test]
@@ -2351,7 +2395,7 @@ mod tests {
         // still marks "command finished" - we pick success by default
         // rather than painting every prompt red.
         dispatch_osc(&mut term, b"133;D;not-a-number");
-        assert_eq!(term.visible_row(0).exit_status, Some(0));
+        assert_eq!(term.visible_row(0).marks.exit_status, Some(0));
     }
 
     #[test]
@@ -2362,7 +2406,7 @@ mod tests {
         // No A preceded -> no row to stamp. Must not accidentally blow up
         // or mark the current-cursor row.
         for screen_row in 0..term.viewport.rows {
-            assert_eq!(term.visible_row(screen_row).exit_status, None);
+            assert_eq!(term.visible_row(screen_row).marks.exit_status, None);
         }
     }
 
@@ -2378,8 +2422,8 @@ mod tests {
         // empty historical command block, and the second A should take over
         // as the target of the next D.
         dispatch_osc(&mut term, b"133;D;7");
-        assert_eq!(term.visible_row(2).exit_status, Some(7));
-        assert!(term.visible_row(2).prompt_start);
+        assert_eq!(term.visible_row(2).marks.exit_status, Some(7));
+        assert!(term.visible_row(2).marks.prompt_start);
         assert!(term.active.archive.blocks().is_empty());
     }
 
@@ -2390,7 +2434,7 @@ mod tests {
         let mut term = osc_terminal(10, 4, ALLOW_CLIPBOARD);
         move_cursor(&mut term, 0, 1);
         dispatch_osc(&mut term, b"133;A;aid=abc;cl=m");
-        assert!(term.visible_row(1).prompt_start);
+        assert!(term.visible_row(1).marks.prompt_start);
         assert_eq!(term.metadata.current_prompt_row, Some(1));
     }
 
@@ -2399,8 +2443,8 @@ mod tests {
         let mut term = osc_terminal(10, 4, ALLOW_CLIPBOARD);
         move_cursor(&mut term, 0, 1);
         dispatch_osc(&mut term, b"133;Z");
-        assert!(!term.visible_row(1).prompt_start);
-        assert!(!term.visible_row(1).output_start);
+        assert!(!term.visible_row(1).marks.prompt_start);
+        assert!(!term.visible_row(1).marks.output_start);
     }
 
     #[test]
@@ -2412,7 +2456,7 @@ mod tests {
         // Same row later becomes a fresh prompt (e.g. in-place redraw).
         move_cursor(&mut term, 0, 0);
         dispatch_osc(&mut term, b"133;A");
-        assert_eq!(term.visible_row(0).exit_status, None);
+        assert_eq!(term.visible_row(0).marks.exit_status, None);
     }
 
     // ---- OSC 633 - VS Code shell integration ----
@@ -2428,9 +2472,9 @@ mod tests {
         dispatch_osc(&mut term, b"633;C");
         dispatch_osc(&mut term, b"633;D;12");
 
-        assert!(term.visible_row(1).prompt_start);
-        assert!(term.visible_row(2).output_start);
-        assert_eq!(term.visible_row(1).exit_status, Some(12));
+        assert!(term.visible_row(1).marks.prompt_start);
+        assert!(term.visible_row(2).marks.output_start);
+        assert_eq!(term.visible_row(1).marks.exit_status, Some(12));
         let meta = term
             .metadata
             .command_metas
@@ -2722,8 +2766,8 @@ mod process_tests {
         let mut term = TestTerm::new(10, 6, 100, 16, 8);
         emit_prompt(&mut term, "$ ls", 1, 0);
         let prompt_row = &term.active.grid.rows[0];
-        assert!(prompt_row.prompt_start);
-        assert_eq!(prompt_row.exit_status, Some(0));
+        assert!(prompt_row.marks.prompt_start);
+        assert_eq!(prompt_row.marks.exit_status, Some(0));
     }
 
     #[test]
@@ -2737,9 +2781,9 @@ mod process_tests {
         term.process(b"\x1b]633;D;7\x1b\\");
 
         let prompt_row = &term.active.grid.rows[0];
-        assert!(prompt_row.prompt_start);
-        assert_eq!(prompt_row.exit_status, Some(7));
-        assert!(term.active.grid.rows[1].output_start);
+        assert!(prompt_row.marks.prompt_start);
+        assert_eq!(prompt_row.marks.exit_status, Some(7));
+        assert!(term.active.grid.rows[1].marks.output_start);
     }
 
     #[test]
@@ -2763,9 +2807,9 @@ mod process_tests {
             .blocks()
             .iter()
             .flat_map(|block| block.grid.rows.iter())
-            .find(|r| r.prompt_start)
+            .find(|r| r.marks.prompt_start)
             .expect("first prompt row survived");
-        assert_eq!(first.exit_status, Some(0));
+        assert_eq!(first.marks.exit_status, Some(0));
     }
 
     #[test]
@@ -2785,7 +2829,7 @@ mod process_tests {
             .rows
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.prompt_start)
+            .filter(|(_, r)| r.marks.prompt_start)
             .collect();
         assert_eq!(
             prompt_rows.len(),
@@ -2797,7 +2841,7 @@ mod process_tests {
                 .map(|(i, r)| (i, r.cells.iter().map(|c| c.as_str()).collect::<String>()))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(prompt_rows[0].1.exit_status, Some(0));
+        assert_eq!(prompt_rows[0].1.marks.exit_status, Some(0));
     }
 
     #[test]
@@ -2814,11 +2858,11 @@ mod process_tests {
             if !is_head {
                 let row = &term.active.grid.rows[i];
                 assert!(
-                    !row.prompt_start,
+                    !row.marks.prompt_start,
                     "continuation row {i} unexpectedly carries prompt_start"
                 );
                 assert!(
-                    !row.output_start,
+                    !row.marks.output_start,
                     "continuation row {i} unexpectedly carries output_start"
                 );
             }
@@ -2837,7 +2881,7 @@ mod process_tests {
             .iter()
             .rev()
             .take(term.viewport.rows as usize)
-            .any(|r| r.prompt_start || r.output_start || r.exit_status.is_some());
+            .any(|r| r.marks.prompt_start || r.marks.output_start || r.marks.exit_status.is_some());
         assert!(!any_marks, "ED 2 must drop marks on visible rows");
     }
     #[cfg(unix)]
@@ -2875,7 +2919,6 @@ mod process_tests {
                     &term.active,
                     &term.viewport,
                     &term.hyperlinks,
-                    false,
                     row,
                     0,
                 ) == Some("https://example.com")
@@ -2889,7 +2932,6 @@ mod process_tests {
                 &term.active,
                 &term.viewport,
                 &term.hyperlinks,
-                false,
                 link_row + 1,
                 0,
             )

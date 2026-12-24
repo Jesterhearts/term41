@@ -279,9 +279,9 @@ pub(crate) fn handle_decrqss(
         [item @ b'0'..=b'9', b',', kind @ (b'|' | b'}')] => {
             let item = (item - b'0') as u16;
             let report = if *kind == b'|' {
-                report_color_assignment(&terminal.dec_color, item)
+                report_color_assignment(&terminal.colors.dec_color, item)
             } else {
-                report_alternate_text_color(&terminal.dec_color, item)
+                report_alternate_text_color(&terminal.colors.dec_color, item)
             };
             if let Some(report) = report {
                 conformance::write_dcs(out, c1_mode, format_args!("1$r{report}"));
@@ -293,7 +293,7 @@ pub(crate) fn handle_decrqss(
             let item = selector[0..2]
                 .iter()
                 .fold(0u16, |acc, b| acc * 10 + (b - b'0') as u16);
-            if let Some(report) = report_alternate_text_color(&terminal.dec_color, item) {
+            if let Some(report) = report_alternate_text_color(&terminal.colors.dec_color, item) {
                 conformance::write_dcs(out, c1_mode, format_args!("1$r{report}"));
             } else {
                 conformance::write_dcs(out, c1_mode, format_args!("0$r"));
@@ -400,9 +400,7 @@ fn encode_sflag(
     if screen.origin_mode {
         bits |= 1;
     }
-    if screen.autowrap
-        && screen.cursor.col == crate::parser::write::main_print_cols(screen, viewport)
-    {
+    if screen.autowrap && screen.cursor.col == crate::screen::main_print_cols(screen, viewport) {
         bits |= 8;
     }
     match screen.charset.single_shift {
@@ -467,7 +465,7 @@ pub(crate) fn deccir_report(
     drcs: &DrcsStore,
 ) -> Option<String> {
     let row = screen::cursor_report_row(screen, viewport) + 1;
-    let col = crate::parser::visible_cursor_column(screen, viewport) + 1;
+    let col = crate::screen::visible_cursor_column(screen, viewport) + 1;
     let pgl = screen.charset.gl_slot() as u8;
     let pgr = screen.charset.gr_slot() as u8;
     let sdesig = encode_sdesig(screen, drcs)?;
@@ -762,11 +760,11 @@ pub(crate) fn restore_deccir(
             .min(page_memory.page_count().saturating_sub(1));
     }
     screen.cursor.row = row.saturating_sub(1).min(viewport.rows.saturating_sub(1));
-    let cols = crate::parser::current_row_display_cols(screen, viewport);
+    let cols = crate::screen::current_row_display_cols(screen, viewport);
     screen.cursor.col = col.saturating_sub(1).min(cols.saturating_sub(1));
     screen.grapheme_continuation = false;
     screen.last_char = None;
-    let print_cols = crate::parser::write::main_print_cols(screen, viewport);
+    let print_cols = crate::screen::main_print_cols(screen, viewport);
     if sflag_bits & 8 != 0 && screen.autowrap && col == print_cols {
         if print_cols < cols {
             let row = screen::active_row_index(screen, viewport);
@@ -1376,7 +1374,7 @@ mod integration_tests {
         term.process(b"\x1b[2;2$u");
         let expected = format!(
             "\x1bP2$s{}\x1b\\",
-            report_color_table(&term.dec_color, DecColorSpace::Rgb)
+            report_color_table(&term.colors.dec_color, DecColorSpace::Rgb)
         );
         assert_eq!(term.take_pending_output(), expected.as_bytes());
     }
@@ -1417,7 +1415,7 @@ mod integration_tests {
 
         term.process(b"\x1bP2$p16;2;0;0;0\x1b\\");
         term.process(&[b"\x1bP2$p", payload].concat());
-        assert_eq!(term.dec_color.table[16], Srgb::new(255, 128, 0));
+        assert_eq!(term.colors.dec_color.table[16], Srgb::new(255, 128, 0));
 
         term.process(b"\x1b[2;2$u");
         assert_eq!(term.take_pending_output(), report);
@@ -1428,12 +1426,18 @@ mod integration_tests {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"\x1b[1;4;7,|x");
 
-        assert_eq!(term.palette.fg, term.dec_color.table[4]);
-        assert_eq!(term.palette.bg, term.dec_color.table[7]);
-        assert_eq!(term.active.grid.default_fg, term.dec_color.table[4]);
-        assert_eq!(term.active.grid.default_bg, term.dec_color.table[7]);
-        assert_eq!(term.active.grid.rows[0].fg[0], term.dec_color.table[4]);
-        assert_eq!(term.active.grid.rows[0].bg[0], term.dec_color.table[7]);
+        assert_eq!(term.colors.palette.fg, term.colors.dec_color.table[4]);
+        assert_eq!(term.colors.palette.bg, term.colors.dec_color.table[7]);
+        assert_eq!(term.active.grid.default_fg, term.colors.dec_color.table[4]);
+        assert_eq!(term.active.grid.default_bg, term.colors.dec_color.table[7]);
+        assert_eq!(
+            term.active.grid.rows[0].meta[0].fg,
+            term.colors.dec_color.table[4]
+        );
+        assert_eq!(
+            term.active.grid.rows[0].meta[0].bg,
+            term.colors.dec_color.table[7]
+        );
 
         super::handle_decrqss(b"1,|", &mut term.inner, &mut term.effects.host_bytes);
         assert_eq!(term.take_pending_output(), b"\x1bP1$r1;4;7,|\x1b\\");
@@ -1448,12 +1452,12 @@ mod integration_tests {
         let expected_bg = Srgb::new(3, 5, 8);
         let expected_fg = Srgb::new(26, 51, 77);
 
-        assert_eq!(term.palette.bg, expected_bg);
-        assert_eq!(term.palette.fg, expected_fg);
-        assert_eq!(term.active.grid.rows[0].fg[0], expected_fg);
-        assert_eq!(term.active.grid.rows[0].bg[0], expected_bg);
-        assert_eq!(term.active.grid.rows[0].fg[1], expected_fg);
-        assert_eq!(term.active.grid.rows[0].bg[1], expected_bg);
+        assert_eq!(term.colors.palette.bg, expected_bg);
+        assert_eq!(term.colors.palette.fg, expected_fg);
+        assert_eq!(term.active.grid.rows[0].meta[0].fg, expected_fg);
+        assert_eq!(term.active.grid.rows[0].meta[0].bg, expected_bg);
+        assert_eq!(term.active.grid.rows[0].meta[1].fg, expected_fg);
+        assert_eq!(term.active.grid.rows[0].meta[1].bg, expected_bg);
     }
 
     #[test]
@@ -1474,11 +1478,11 @@ mod integration_tests {
     fn decctr_restore_preserves_explicit_sgr_colors() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"\x1b[31mx");
-        let explicit_fg = term.active.grid.rows[0].fg[0];
+        let explicit_fg = term.active.grid.rows[0].meta[0].fg;
 
         term.process(b"\x1bP2$p0;2;1;2;3/7;2;10;20;30/1;2;200;10;10\x1b\\");
 
-        assert_eq!(term.active.grid.rows[0].fg[0], explicit_fg);
+        assert_eq!(term.active.grid.rows[0].meta[0].fg, explicit_fg);
     }
 
     #[test]
@@ -1507,7 +1511,7 @@ mod integration_tests {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"\x1bP2$p16;1;0;50;100/17;1;120;50;100/18;1;240;50;100/19;1;360;50;100/20;1;240;40;0\x1b\\");
         assert_eq!(
-            term.dec_color.table[16..=20],
+            term.colors.dec_color.table[16..=20],
             [
                 Srgb::new(0, 0, 255),
                 Srgb::new(255, 0, 0),
@@ -1523,12 +1527,12 @@ mod integration_tests {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"\x1b[1){");
         assert_eq!(
-            term.dec_color.lookup_table,
+            term.colors.dec_color.lookup_table,
             crate::DecColorLookupTable::AlternateWithAttrs
         );
         term.process(b"\x1b[3){");
         assert_eq!(
-            term.dec_color.lookup_table,
+            term.colors.dec_color.lookup_table,
             crate::DecColorLookupTable::AnsiSgr
         );
     }
@@ -1798,9 +1802,9 @@ mod integration_tests {
 
         super::handle_decrqss(b"1,|", &mut term.inner, &mut term.effects.host_bytes);
         assert_eq!(term.take_pending_output(), b"\x1bP1$r1;7;0,|\x1b\\");
-        assert_eq!(term.palette.fg, custom.fg);
-        assert_eq!(term.palette.bg, custom.bg);
+        assert_eq!(term.colors.palette.fg, custom.fg);
+        assert_eq!(term.colors.palette.bg, custom.bg);
         assert_eq!(term.active.grid.default_bg, custom.bg);
-        assert_eq!(term.visible_row(0).bg[0], custom.bg);
+        assert_eq!(term.visible_row(0).meta[0].bg, custom.bg);
     }
 }

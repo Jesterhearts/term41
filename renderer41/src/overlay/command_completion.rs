@@ -672,7 +672,7 @@ mod tests {
         let (_, mut snapshots) = terminal_snapshot_buffer(&mut term.inner);
         let snap = snapshots.read();
         assert_eq!(snap.input_caret, Some((0, 9)));
-        assert!(!snap.rows[0].selected[9]);
+        assert!(!snap.rows[0].selected.get(9).copied().unwrap_or(false));
         let selection = Arc::new(
             CapturedSelection::start(snap.clone(), 0, 8, SelectionMode::Char)
                 .unwrap()
@@ -685,7 +685,10 @@ mod tests {
 
         for selection in [None, Some(&selection), None] {
             rows.update_with_selection(TabId(1), snap, selection);
-            assert_eq!(rows.rows()[0].selected[9], selection.is_some());
+            assert_eq!(
+                rows.rows()[0].selected.get(9).copied().unwrap_or(false),
+                selection.is_some()
+            );
             let paint = command_completion(snap, rows.rows(), &editor, &layout, &style, &mut fonts);
             if selection.is_some() {
                 assert!(matches!(

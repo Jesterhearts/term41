@@ -5,8 +5,8 @@ use font41::attrs::CellAttrs;
 use smol_str::SmolStr;
 
 use super::Grid;
-use crate::image::PlacedImage;
-use crate::image::shift_anchored_columns;
+use crate::screen::placement::PlacedImage;
+use crate::screen::placement::shift_anchored_columns;
 
 pub(crate) fn erase_intersecting(
     grid: &mut Grid,
@@ -16,7 +16,10 @@ pub(crate) fn erase_intersecting(
 ) {
     while let Some(slice) = grid.rows[row].sized_text.iter().find(|slice| {
         slice.intersects(&columns)
-            && (!selective || !grid.rows[row].attrs[slice.col].contains(CellAttrs::PROTECTED))
+            && (!selective
+                || !grid.rows[row].meta[slice.col]
+                    .attrs
+                    .contains(CellAttrs::PROTECTED))
     }) {
         erase_block(grid, row, slice.col, slice.row_offset);
     }
@@ -35,7 +38,7 @@ fn erase_block(
     let columns = slice.columns();
     for local in top..end {
         grid.track_command_cell_edit(local, columns.clone());
-        grid.track_selection_row(local);
+        grid.track_cell_damage(local, columns.clone());
         let row = &mut grid.rows[local];
         let Some(index) = row.sized_text.iter().position(|slice| slice.col == col) else {
             continue;
@@ -122,7 +125,7 @@ pub(crate) fn insert_columns(
     let kept = columns.start..columns.end - count;
     for row in rows.clone() {
         grid.track_command_cell_edit(row, columns.clone());
-        grid.track_selection_row(row);
+        grid.track_cell_damage(row, columns.clone());
     }
     prepare_column_shift_in_rows(grid, rows.clone(), &columns, &kept, dest);
     for row in rows.clone() {
@@ -180,7 +183,7 @@ pub(crate) fn replace_text(
     let slice = grid.rows[top].sized_text_at(col).unwrap();
     let height = usize::from(slice.size.rows());
     grid.track_command_cell_edit(top, col..col + width);
-    grid.track_selection_row(top);
+    grid.track_row_damage(top);
     grid.rows[top].invalidate_kitty_placeholders();
     grid.rows[top].cells[col] = text.clone();
     for row in grid.rows.range_mut(top..top + height) {

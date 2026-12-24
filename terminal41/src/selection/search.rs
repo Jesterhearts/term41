@@ -1,7 +1,6 @@
 //! Search-in-scrollback state.
 //!
-//! Primary-screen matches use rendered document rows, including completed
-//! command blocks. Alternate-screen matches use absolute grid rows.
+//! Matches use document row IDs, including completed command blocks.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -10,7 +9,6 @@ use std::time::Duration;
 use smol_str::SmolStr;
 use utils41::Instant;
 
-use super::coords::absolute_row_to_local;
 use super::model::Selection;
 use super::model::SelectionMode;
 use super::model::SelectionPoint;
@@ -18,6 +16,7 @@ use crate::Row;
 use crate::Screen;
 use crate::Viewport;
 use crate::screen;
+use crate::screen::RenderedLayout;
 
 // 192 KiB of retained spans and at most as much scratch space for a wide row.
 const MATCH_LIMIT: usize = 8192;
@@ -30,7 +29,7 @@ pub(crate) fn scan_deadline() -> Instant {
 /// A single match span, inclusive on both ends, in terminal columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatchSpan {
-    /// Absolute row where the match starts.
+    /// Document row where the match starts.
     pub row: u64,
     /// Inclusive start column.
     pub start_col: u32,
@@ -40,7 +39,7 @@ pub struct MatchSpan {
 }
 
 impl MatchSpan {
-    /// Whether this span covers the given absolute cell.
+    /// Whether this span covers the given document cell.
     pub fn contains(
         &self,
         row: u64,
@@ -242,11 +241,11 @@ impl SearchState {
         &mut self,
         screen: &Screen,
         viewport: &Viewport,
-        on_alt_screen: bool,
+        rendered: RenderedLayout,
         deadline: Option<Instant>,
     ) -> bool {
-        let screen_changed = self.on_alt_screen != on_alt_screen;
-        self.on_alt_screen = on_alt_screen;
+        let screen_changed = self.on_alt_screen != screen.is_alternate();
+        self.on_alt_screen = screen.is_alternate();
         if !self.active
             || self.query.is_empty()
             || !(screen_changed || self.restart || self.scan_pending())
@@ -255,7 +254,7 @@ impl SearchState {
         }
         let old_idx = self.active_idx;
         let was_truncated = self.truncated();
-        let layout = SearchLayout::new(screen, viewport, on_alt_screen);
+        let layout = SearchLayout::from_layout(screen, rendered);
         let focused = if self.results_pending {
             self.scan_focus
         } else {
@@ -371,7 +370,7 @@ impl SearchState {
                         .binary_search_by_key(&focused.sort_key(), MatchSpan::sort_key)
                         .ok()
                 })
-                .unwrap_or_else(|| first_match_at_viewport(self, screen, viewport))
+                .unwrap_or_else(|| first_match_at_viewport(self, rendered))
         };
         self.scan_focus = focused.filter(|_| pending);
         let pending_changed = std::mem::replace(&mut self.results_pending, pending) != pending;
@@ -436,7 +435,6 @@ pub fn close_search(
             anchor,
             head,
             mode: SelectionMode::Exact,
-            rendered: !search.on_alt_screen,
             origin: anchor,
         });
     }
@@ -448,54 +446,68 @@ pub fn close_search(
     reset_scan(search);
 }
 
-pub(crate) fn search_selection_cells<'a>(
-    selection: &Selection,
-    screen: &'a Screen,
-    cols: u32,
-) -> Option<impl Iterator<Item = &'a SmolStr> + use<'a>> {
-    let (start, end) = selection.ordered();
-    let (rows, local) = if selection.rendered {
-        match screen::resolve_document_row(screen, start.row)? {
-            screen::DocumentRowRef::Archived { block, local, .. } => (&block.grid.rows, local),
-            screen::DocumentRowRef::Active { local, .. } => (&*screen.grid.rows, local),
-            screen::DocumentRowRef::Separator => return None,
-        }
-    } else {
-        (
-            &*screen.grid.rows,
-            absolute_row_to_local(screen, start.row)?,
-        )
-    };
-    selection_cells(rows, local, start, end, cols)
+/// Original searchable cells by row. Copy text alone does not distinguish
+/// reserved cells or a hard line break from a soft wrap.
+#[derive(Debug)]
+pub(crate) struct SearchSelectionCells {
+    rows: Vec<Box<[SmolStr]>>,
 }
 
-fn selection_cells(
-    rows: &VecDeque<Row>,
-    local: usize,
+impl SearchSelectionCells {
+    pub(crate) fn capture(
+        selection: &Selection,
+        screen: &Screen,
+        cols: u32,
+    ) -> Option<Self> {
+        let (start, end) = selection.ordered();
+        let rows = (start.row..=end.row)
+            .map(|id| selected_search_row(screen, id, start, end, cols).map(Box::from))
+            .collect::<Option<_>>()?;
+        Some(Self { rows })
+    }
+
+    pub(crate) fn matches_row(
+        &self,
+        selection: &Selection,
+        screen: &Screen,
+        cols: u32,
+        id: u64,
+    ) -> bool {
+        let (start, end) = selection.ordered();
+        let Some(row) = id
+            .checked_sub(start.row)
+            .and_then(|index| self.rows.get(index as usize))
+        else {
+            return false;
+        };
+        selected_search_row(screen, id, start, end, cols) == Some(row.as_ref())
+    }
+}
+
+fn selected_search_row(
+    screen: &Screen,
+    id: u64,
     start: SelectionPoint,
     end: SelectionPoint,
     cols: u32,
-) -> Option<impl Iterator<Item = &SmolStr>> {
-    let last = local.checked_add(usize::try_from(end.row - start.row).ok()?)?;
-    let row_cells = move |i| {
-        let row: &Row = rows.get(i)?;
-        if i != last && !row.wrapped {
-            return None;
-        }
-        let cells = searchable_cells(row, cols);
-        let from = if i == local { start.col as usize } else { 0 };
-        let to = if i == last {
-            end.col as usize + 1
-        } else {
-            cells.len()
-        };
-        let selected = cells.get(from..to)?;
-        (!(from..to).any(|col| is_reserved_cell(row, col))).then_some(selected)
-    };
-    if last >= rows.len() || !(local..=last).all(|i| row_cells(i).is_some()) {
+) -> Option<&[SmolStr]> {
+    let row = super::document::rendered_row_ref(screen, id)?;
+    if id < end.row && !row.wrapped {
         return None;
     }
-    Some((local..=last).flat_map(move |i| row_cells(i).unwrap()))
+    let cells = searchable_cells(row, cols);
+    let from = if id == start.row {
+        start.col as usize
+    } else {
+        0
+    };
+    let to = if id == end.row {
+        end.col as usize + 1
+    } else {
+        cells.len()
+    };
+    let selected = cells.get(from..to)?;
+    (!(from..to).any(|col| is_reserved_cell(row, col))).then_some(selected)
 }
 
 /// Open search and reset any prior query/matches.
@@ -536,55 +548,35 @@ fn search_append(
     refresh_search(search, screen, viewport)
 }
 
-#[must_use]
-/// Move to the next match and return the next viewport offset.
-pub fn search_step_next(
+pub(crate) fn step_search(
     search: &mut SearchState,
-    screen: &Screen,
-    viewport: &Viewport,
-) -> u32 {
-    step_search(search, screen, viewport, 1)
-}
-
-#[must_use]
-/// Move to the previous match and return the next viewport offset.
-pub fn search_step_prev(
-    search: &mut SearchState,
-    screen: &Screen,
-    viewport: &Viewport,
-) -> u32 {
-    step_search(search, screen, viewport, -1)
-}
-
-fn step_search(
-    search: &mut SearchState,
-    screen: &Screen,
-    viewport: &Viewport,
+    layout: RenderedLayout,
+    offset: u32,
     steps: isize,
 ) -> u32 {
     if search.results_pending {
         search.pending_steps = search.pending_steps.saturating_add(steps);
-        return screen.offset;
+        return offset;
     }
     if !search.active || search.matches.is_empty() {
-        return screen.offset;
+        return offset;
     }
     let index = search.active_idx as i128 + steps as i128;
     search.active_idx = index.rem_euclid(search.matches.len() as i128) as usize;
-    scroll_to_active_match(search, screen, viewport)
+    scroll_to_active_match(search, layout, offset)
 }
 
 pub(crate) fn apply_pending_navigation(
     search: &mut SearchState,
-    screen: &Screen,
-    viewport: &Viewport,
+    layout: RenderedLayout,
+    offset: u32,
 ) -> Option<u32> {
     if search.results_pending {
         return None;
     }
     let steps = std::mem::take(&mut search.pending_steps);
     let scroll = std::mem::take(&mut search.scroll_after_edit);
-    (scroll || steps != 0).then(|| step_search(search, screen, viewport, steps))
+    (scroll || steps != 0).then(|| step_search(search, layout, offset, steps))
 }
 
 pub(crate) fn edit_query(
@@ -603,6 +595,7 @@ pub(crate) fn edit_query(
 }
 
 /// Whether a viewport cell belongs to any search match.
+#[cfg(test)]
 pub fn is_cell_match(
     search: &SearchState,
     screen: &Screen,
@@ -610,15 +603,14 @@ pub fn is_cell_match(
     screen_row: u32,
     screen_col: u32,
 ) -> bool {
-    searchable_position(search, screen, viewport, screen_row, screen_col)
-        .is_some_and(|point| is_absolute_cell_match(search, point.row, point.col))
+    searchable_position(screen, viewport, screen_row, screen_col)
+        .is_some_and(|point| is_document_cell_match(search, point.row, point.col))
 }
 
-/// Test a cell using its document row, or its absolute grid row on the
-/// alternate screen.
-pub(crate) fn is_absolute_cell_match(
+/// Test a cell using its document row ID.
+pub(crate) fn is_document_cell_match(
     search: &SearchState,
-    absolute_row: u64,
+    document_row: u64,
     col: u32,
 ) -> bool {
     if !search.active || search.results_pending || search.matches.is_empty() {
@@ -626,14 +618,15 @@ pub(crate) fn is_absolute_cell_match(
     }
     let first = search
         .matches
-        .partition_point(|m| (m.end_row, m.end_col) < (absolute_row, col));
+        .partition_point(|m| (m.end_row, m.end_col) < (document_row, col));
     search
         .matches
         .get(first)
-        .is_some_and(|m| m.contains(absolute_row, col))
+        .is_some_and(|m| m.contains(document_row, col))
 }
 
 /// Whether a viewport cell belongs to the active search match.
+#[cfg(test)]
 pub fn is_cell_active_match(
     search: &SearchState,
     screen: &Screen,
@@ -641,23 +634,20 @@ pub fn is_cell_active_match(
     screen_row: u32,
     screen_col: u32,
 ) -> bool {
-    searchable_position(search, screen, viewport, screen_row, screen_col)
-        .is_some_and(|point| is_absolute_cell_active_match(search, point.row, point.col))
+    searchable_position(screen, viewport, screen_row, screen_col)
+        .is_some_and(|point| is_document_cell_active_match(search, point.row, point.col))
 }
 
+#[cfg(test)]
 fn searchable_position(
-    search: &SearchState,
     screen: &Screen,
     viewport: &Viewport,
     screen_row: u32,
     col: u32,
 ) -> Option<SelectionPoint> {
-    let id = search_row(search, screen, viewport, screen_row)?;
-    let row = if search.on_alt_screen {
-        &screen.grid.rows[absolute_row_to_local(screen, id)?]
-    } else {
-        super::rendered::rendered_row_ref(screen, id)?
-    };
+    let layout = RenderedLayout::compute(screen, viewport, viewport.rows);
+    let id = search_row(layout, screen_row)?;
+    let row = super::document::rendered_row_ref(screen, id)?;
     if col >= row.line_attr.display_cols(viewport.cols) {
         return None;
     }
@@ -672,22 +662,18 @@ fn searchable_position(
 }
 
 fn search_row(
-    search: &SearchState,
-    screen: &Screen,
-    viewport: &Viewport,
+    layout: RenderedLayout,
     row: u32,
 ) -> Option<u64> {
-    let layout =
-        screen::RenderedLayout::compute(screen, viewport, viewport.rows, search.on_alt_screen);
     (row < layout.visible_rows as u32).then_some(())?;
     layout.local_to_document_row(layout.view_top + row as usize)
 }
 
 /// Test the focused match in the same row coordinates as
-/// `is_absolute_cell_match`.
-pub(crate) fn is_absolute_cell_active_match(
+/// `is_document_cell_match`.
+pub(crate) fn is_document_cell_active_match(
     search: &SearchState,
-    absolute_row: u64,
+    document_row: u64,
     col: u32,
 ) -> bool {
     if !search.active || search.results_pending {
@@ -696,7 +682,7 @@ pub(crate) fn is_absolute_cell_active_match(
     let Some(active) = search.matches.get(search.active_idx) else {
         return false;
     };
-    active.contains(absolute_row, col)
+    active.contains(document_row, col)
 }
 
 #[cfg(test)]
@@ -707,19 +693,19 @@ fn refresh_search(
     viewport: &Viewport,
 ) -> u32 {
     recompute_matches(search, screen, viewport);
-    search.active_idx = first_match_at_viewport(search, screen, viewport);
-    scroll_to_active_match(search, screen, viewport)
+    let layout = RenderedLayout::compute(screen, viewport, viewport.rows);
+    search.active_idx = first_match_at_viewport(search, layout);
+    scroll_to_active_match(search, layout, screen.offset)
 }
 
 fn first_match_at_viewport(
     search: &SearchState,
-    screen: &Screen,
-    viewport: &Viewport,
+    layout: RenderedLayout,
 ) -> usize {
     if search.matches.is_empty() {
         return 0;
     }
-    let Some(viewport_top) = search_row(search, screen, viewport, 0) else {
+    let Some(viewport_top) = search_row(layout, 0) else {
         return 0;
     };
     let first = search.matches.partition_point(|m| m.end_row < viewport_top);
@@ -767,7 +753,10 @@ fn recompute_matches(
     if search.query.is_empty() {
         return;
     }
-    let layout = SearchLayout::new(screen, viewport, search.on_alt_screen);
+    let layout = SearchLayout::from_layout(
+        screen,
+        RenderedLayout::compute(screen, viewport, viewport.rows),
+    );
     search.active_base = layout.active_base;
     let mut scan = SearchScan::new(&search.query, layout.first..layout.end, false);
     if let Some((_, matches)) = scan.advance(
@@ -806,15 +795,12 @@ struct SearchLayout {
 }
 
 impl SearchLayout {
-    fn new(
+    fn from_layout(
         screen: &Screen,
-        viewport: &Viewport,
-        on_alt_screen: bool,
+        layout: RenderedLayout,
     ) -> Self {
-        let layout =
-            screen::RenderedLayout::compute(screen, viewport, viewport.rows, on_alt_screen);
         let active_base = layout.active_document_origin();
-        if on_alt_screen || screen::page_memory_active(screen) {
+        if layout.is_fixed() {
             let top = layout.active_view_top;
             let first = active_base + top as u64;
             return Self {
@@ -1077,22 +1063,20 @@ impl QueryMatcher {
 #[must_use]
 fn scroll_to_active_match(
     search: &SearchState,
-    screen: &Screen,
-    viewport: &Viewport,
+    layout: RenderedLayout,
+    offset: u32,
 ) -> u32 {
     let Some(m) = search.matches.get(search.active_idx).copied() else {
-        return screen.offset;
+        return offset;
     };
-    if search.on_alt_screen || screen::page_memory_active(screen) {
-        return screen.offset;
+    if layout.is_fixed() {
+        return offset;
     }
-    let layout =
-        screen::RenderedLayout::compute(screen, viewport, viewport.rows, search.on_alt_screen);
     let Some(local) = layout.document_row_to_local(m.row) else {
-        return screen.offset;
+        return offset;
     };
     let max_top = layout.max_offset();
-    let centered_top = local.saturating_sub(viewport.rows as usize / 2);
+    let centered_top = local.saturating_sub(layout.viewport_rows / 2);
     max_top.saturating_sub(centered_top as u32)
 }
 
@@ -1109,7 +1093,7 @@ mod tests {
         term.open_search();
         assert!(term.search_active());
         term.update_search(SearchAction::Append("foo"));
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         assert_eq!(term.search.matches.len(), 1);
         let matched = term.search.matches[0];
         assert_eq!((matched.start_col, matched.end_col), (4, 6));
@@ -1128,7 +1112,7 @@ mod tests {
         term.process(b"hello");
         term.open_search();
         term.update_search(SearchAction::Append("hello"));
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         assert_eq!(term.search.matches.len(), 1);
         term.update_search(SearchAction::Close);
         assert!(!term.search_active());
@@ -1145,7 +1129,7 @@ mod tests {
         }
         term.open_search();
         term.update_search(SearchAction::Append("x"));
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         assert_eq!(term.search.matches.len(), 8192);
         assert!(!term.search.truncated());
         assert!(term.search.matches.capacity() >= 8192);
@@ -1168,7 +1152,7 @@ mod tests {
         term.update_search_with_deadline(SearchAction::Append("x"), Instant::now());
         term.update_search_with_deadline(SearchAction::Previous, Instant::now());
         assert!(term.search.results_pending());
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         assert_eq!(term.search.matches.len(), MATCH_LIMIT);
         assert!(term.search.matches.capacity() <= MATCH_LIMIT);
         assert_eq!(term.search.active_idx, MATCH_LIMIT - 1);
@@ -1182,7 +1166,7 @@ mod tests {
         term.update_search(SearchAction::Next);
         assert_eq!(term.search.active_idx, 0);
         term.update_search(SearchAction::Append("y"));
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         assert!(!term.search.truncated());
         assert!(term.search.matches.is_empty());
     }
@@ -1194,11 +1178,11 @@ mod tests {
         term.process(b"\x1b]133;A\x07x");
         term.open_search();
         term.update_search(SearchAction::Append("x"));
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         assert!(term.search.truncated());
         assert_eq!(term.search.matches.len(), MATCH_LIMIT);
         term.process(b"\r\x1b[2K");
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         assert!(!term.search.truncated());
         assert_eq!(term.search.matches.len(), MATCH_LIMIT);
         let mut reference = SearchState::new();
@@ -1208,7 +1192,7 @@ mod tests {
 
         // Scrolling past the history limit can evict the archived hits too.
         term.process("\r\n".repeat(68).as_bytes());
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         recompute_matches(&mut reference, term.active(), term.viewport());
         assert!(reference.matches.is_empty());
         assert_eq!(term.search.matches, reference.matches);
@@ -1224,12 +1208,12 @@ mod tests {
         term.process(line.repeat(4).as_bytes());
         term.open_search();
         term.update_search(SearchAction::Append("x"));
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         assert_eq!(term.search.matches.len(), MATCH_LIMIT);
         assert!(!term.search.truncated());
 
         term.process(b"\x1b[1;1Hx");
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         assert!(!term.search.results_pending());
         assert!(term.search.truncated());
         assert_eq!(term.search.matches.len(), MATCH_LIMIT);
@@ -1242,7 +1226,7 @@ mod tests {
         term.process(format!("{}\r\n", "x".repeat(100)).repeat(83).as_bytes());
         term.open_search();
         term.update_search(SearchAction::Append("x"));
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         assert!(term.search.truncated());
         for edit in [
             b"\x1b[4;1Hxxx".as_slice(),
@@ -1252,8 +1236,8 @@ mod tests {
             b"\x1b[4;1H\r\n",
         ] {
             term.process(edit);
-            term.refresh_search_matches(Some(Instant::now()));
-            term.refresh_search_matches(None);
+            term.refresh_search_for_test(Some(Instant::now()));
+            term.refresh_search_for_test(None);
             let mut reference = SearchState::new();
             open_search(&mut reference);
             let _ = search_append(&mut reference, term.active(), term.viewport(), "x");
@@ -1266,7 +1250,7 @@ mod tests {
     }
 
     #[test]
-    fn synchronous_search_closes_with_an_absolute_selection_on_the_alternate_screen() {
+    fn synchronous_search_closes_with_a_selection_on_the_alternate_screen() {
         let mut term = TestTerm::new(10, 4, 100, 16, 8);
         term.process(b"\x1b[?1049h\x1b[1U\x1b[Hneedle");
         let mut search = SearchState::new();
@@ -1278,13 +1262,12 @@ mod tests {
 
         term.update_search(SearchAction::Open);
         term.update_search(SearchAction::Append("needle"));
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         assert_eq!(search.matches, term.search.matches);
         assert_eq!(search.matches[0].row, 4);
 
         let mut selected = None;
         close_search(&mut search, &mut selected);
-        assert!(!selected.as_ref().unwrap().rendered);
         assert_eq!(
             crate::selection::selection_text(selected.as_ref(), term.active()).as_deref(),
             Some("needle")
@@ -1297,7 +1280,7 @@ mod tests {
         term.process(b"foo\r\nfoo\r\nfoo");
         term.open_search();
         term.update_search(SearchAction::Append("foo"));
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         assert_eq!(term.search.matches.len(), 3);
         assert_eq!(term.search.matches[term.search.active_idx].row, 0);
         for row in [1, 2, 0] {
@@ -1316,10 +1299,10 @@ mod tests {
         term.process(b"fox foxy fo");
         term.open_search();
         term.update_search(SearchAction::Append("foxy"));
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         assert_eq!(term.search.matches.len(), 1);
         term.update_search(SearchAction::Backspace);
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         assert_eq!(term.search.query, "fox");
         assert_eq!(term.search.matches.len(), 2);
     }
@@ -1330,7 +1313,7 @@ mod tests {
         term.process(b"word\r\nword \r\n\x1b[44mword\x1b[K\x1b[0m");
         term.inner.update_search(SearchAction::Open);
         term.inner.update_search(SearchAction::Append("word "));
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert_eq!(
             term.search.matches,
             [MatchSpan {
@@ -1341,7 +1324,7 @@ mod tests {
             }]
         );
         term.inner.update_search(SearchAction::Append(" "));
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert!(term.search.matches.is_empty());
     }
 
@@ -1366,7 +1349,7 @@ mod tests {
         }
         term.update_search(SearchAction::Open);
         term.update_search(SearchAction::Append("ab "));
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         assert_eq!(
             term.search.matches,
             [MatchSpan {
@@ -1384,7 +1367,7 @@ mod tests {
         term.process(b"\x1b]66;s=2;A\x07\x1b[2;3H  B");
         term.update_search(SearchAction::Open);
         term.update_search(SearchAction::Append("  "));
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         assert_eq!(
             term.search.matches,
             [MatchSpan {
@@ -1403,7 +1386,7 @@ mod tests {
 
         term.update_search(SearchAction::Open);
         term.update_search(SearchAction::Append("A"));
-        term.refresh_search_matches(None);
+        term.refresh_search_for_test(None);
         let (mut publisher, mut output) = crate::terminal_snapshot_buffer(&mut term.inner);
         crate::publish_terminal_snapshot(&mut term.inner, &mut publisher);
         output.update();
@@ -1447,10 +1430,10 @@ mod tests {
             end_row: 2,
             end_col: 1,
         }];
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert_eq!(term.search.matches, expected);
         term.resize(8, 4);
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert_eq!(term.search.matches, expected);
         term.inner.update_search(SearchAction::Close);
         assert_eq!(
@@ -1462,7 +1445,7 @@ mod tests {
         assert_eq!(term.active.archive.blocks().len(), 1);
         term.inner.update_search(SearchAction::Open);
         term.inner.update_search(SearchAction::Append("  "));
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert_eq!(term.search.matches, expected);
     }
 
@@ -1473,7 +1456,7 @@ mod tests {
         for (query, row, end_col) in [("c x", 0, 0), ("c界", 2, 1)] {
             term.inner.update_search(SearchAction::Open);
             term.inner.update_search(SearchAction::Append(query));
-            term.inner.refresh_search_matches(None);
+            term.inner.refresh_search_for_test(None);
             assert_eq!(
                 term.search.matches,
                 [MatchSpan {
@@ -1495,12 +1478,12 @@ mod tests {
 
         term.inner.update_search(SearchAction::Open);
         term.inner.update_search(SearchAction::Append("c  "));
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert!(term.search.matches.is_empty());
 
         term.inner.update_search(SearchAction::Open);
         term.inner.update_search(SearchAction::Append("c x"));
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert_eq!(
             term.search.matches,
             [MatchSpan {
@@ -1523,7 +1506,7 @@ mod tests {
         );
         term.inner.update_search(SearchAction::Open);
         term.inner.update_search(SearchAction::Append("hit"));
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert_eq!(term.search.matches.len(), 1);
         term.inner.update_search(SearchAction::Close);
         assert_eq!(
@@ -1541,10 +1524,10 @@ mod tests {
         term.update_search_with_deadline(SearchAction::Append("aaaaa"), Instant::now());
         assert!(term.search.results_pending());
         for _ in 0..3 {
-            term.inner.refresh_search_matches(Some(Instant::now()));
+            term.inner.refresh_search_for_test(Some(Instant::now()));
             assert!(term.search.results_pending());
         }
-        term.inner.refresh_search_matches(Some(Instant::now()));
+        term.inner.refresh_search_for_test(Some(Instant::now()));
         assert!(!term.search.results_pending());
         assert_eq!(
             term.search.matches,
@@ -1571,11 +1554,11 @@ mod tests {
         term.process(b"aaaaaaaa");
         term.inner.update_search(SearchAction::Open);
         term.inner.update_search(SearchAction::Append("aaaaaaa"));
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         for _ in 0..64 {
             term.process(b"aaaa");
             for _ in 0..2 {
-                term.inner.refresh_search_matches(Some(Instant::now()));
+                term.inner.refresh_search_for_test(Some(Instant::now()));
             }
             assert!(!term.search.scan_pending());
             let mut reference = SearchState {
@@ -1593,13 +1576,13 @@ mod tests {
         term.process(b"abcdef");
         term.inner.update_search(SearchAction::Open);
         term.inner.update_search(SearchAction::Append("cde"));
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert_eq!(term.search.matches.len(), 1);
         term.process(b"\x1b[2;1HZ");
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert!(term.search.matches.is_empty());
         term.process(b"\x1b[2;1He");
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert_eq!(term.search.matches.len(), 1);
     }
 
@@ -1609,10 +1592,10 @@ mod tests {
         term.process(b"aaaaaa");
         term.inner.update_search(SearchAction::Open);
         term.inner.update_search(SearchAction::Append("aaa"));
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert_eq!(term.search.matches.len(), 2);
         term.process(b"\r\n");
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert_eq!(term.active.grid.total_popped, 1);
         assert_eq!(
             term.search.matches,
@@ -1632,7 +1615,7 @@ mod tests {
         term.process("aaa\r\n".repeat(129).as_bytes());
         term.inner.update_search(SearchAction::Open);
         term.inner.update_search(SearchAction::Append("aaa"));
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         let focus = term.search.matches[term.search.active_idx];
         assert!(focus.row > 2);
 
@@ -1641,10 +1624,10 @@ mod tests {
         // An expired deadline permits one row. Repair the retained half of
         // the first line and its successor, then the two live cursor rows.
         for _ in 0..3 {
-            term.inner.refresh_search_matches(Some(Instant::now()));
+            term.inner.refresh_search_for_test(Some(Instant::now()));
             assert!(term.search.results_pending());
         }
-        term.inner.refresh_search_matches(Some(Instant::now()));
+        term.inner.refresh_search_for_test(Some(Instant::now()));
         assert!(!term.search.scan_pending());
         assert_eq!(term.search.matches[term.search.active_idx], focus);
         let mut reference = SearchState {
@@ -1661,16 +1644,16 @@ mod tests {
         term.process("aaa\r\n".repeat(11).as_bytes());
         term.inner.update_search(SearchAction::Open);
         term.inner.update_search(SearchAction::Append("aaa"));
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         term.inner
             .search
             .matches
             .retain(|span| !matches!(span.row, 0 | 4..=6 | 10));
         term.inner.search.invalidate_rows(4..7);
         term.inner.search.invalidate_rows(10..11);
-        term.inner.refresh_search_matches(Some(Instant::now()));
+        term.inner.refresh_search_for_test(Some(Instant::now()));
         term.inner.search.invalidate_rows(0..1);
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert!(!term.search.scan_pending());
         assert_eq!(
             term.search
@@ -1693,9 +1676,9 @@ mod tests {
         assert_eq!(scan.matcher.matched.len(), 2);
 
         term.process(b"\r\n");
-        term.inner.refresh_search_matches(Some(Instant::now()));
+        term.inner.refresh_search_for_test(Some(Instant::now()));
         assert!(term.search.matches.is_empty());
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert_eq!(
             term.search.matches,
             [MatchSpan {
@@ -1718,7 +1701,7 @@ mod tests {
         for query in ["de", "hi"] {
             term.inner.update_search(SearchAction::Open);
             term.inner.update_search(SearchAction::Append(query));
-            term.inner.refresh_search_matches(None);
+            term.inner.refresh_search_for_test(None);
             assert!(term.search.matches.is_empty(), "{query}");
         }
     }
@@ -1784,11 +1767,11 @@ mod tests {
         term.inner.update_search(SearchAction::Append("aa"));
         for _ in 0..48 {
             term.process(b"aaaaaa\r\n");
-            term.inner.refresh_search_matches(None);
+            term.inner.refresh_search_for_test(None);
         }
         for edit in [b"\x1b[2;1H\x1b[2K".as_slice(), b"aaaa", b"\x1b[2;1HaaXaaa"] {
             term.process(edit);
-            term.inner.refresh_search_matches(None);
+            term.inner.refresh_search_for_test(None);
             let mut reference = SearchState {
                 query: "aa".into(),
                 ..SearchState::default()
@@ -1812,7 +1795,7 @@ mod tests {
             term.process(line.as_bytes());
             assert_eq!(term.active.grid.total_popped, previous_popped + 1);
             for _ in 0..2 {
-                term.inner.refresh_search_matches(Some(Instant::now()));
+                term.inner.refresh_search_for_test(Some(Instant::now()));
                 if let Some(scan) = &term.search.scan {
                     if !completed_while_recycling {
                         assert!(scan.next > previous_next);
@@ -1846,9 +1829,9 @@ mod tests {
         term.inner.update_search(SearchAction::Open);
         term.inner.update_search(SearchAction::Append("hit"));
         term.inner.resize(18, 5);
-        term.inner.refresh_search_matches(Some(Instant::now()));
+        term.inner.refresh_search_for_test(Some(Instant::now()));
         assert!(term.search.scan_pending());
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert!(!term.search.scan_pending());
         assert_eq!(term.search.matches.len(), 60);
 
@@ -1873,7 +1856,7 @@ mod tests {
         assert!(term.search.results_pending());
         assert_eq!(term.search.matches.len(), 1);
         assert_eq!(term.search.matches[0].start_col, 8);
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert!(!term.search.results_pending());
         assert_eq!(term.search.matches.len(), 60);
         assert!(term.search.matches.iter().all(|span| span.start_col == 8));
@@ -1886,20 +1869,20 @@ mod tests {
         term.scroll_viewport_up(u32::MAX);
         term.inner.update_search(SearchAction::Open);
         term.inner.update_search(SearchAction::Append("hit"));
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         term.inner.update_search(SearchAction::Previous);
         term.inner.update_search(SearchAction::Previous);
         assert_eq!(term.search.matches[term.search.active_idx].row, 4);
         term.inner.search.invalidate();
-        term.inner.refresh_search_matches(Some(Instant::now()));
+        term.inner.refresh_search_for_test(Some(Instant::now()));
         assert!(term.search.results_pending());
-        assert!(!is_absolute_cell_match(&term.search, 0, 0));
-        assert!(!is_absolute_cell_active_match(&term.search, 0, 0));
+        assert!(!is_document_cell_match(&term.search, 0, 0));
+        assert!(!is_document_cell_active_match(&term.search, 0, 0));
         let offset = term.active.offset;
         term.update_search_with_deadline(SearchAction::Next, Instant::now());
         assert!(term.search.results_pending());
         assert_eq!(term.active.offset, offset);
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert!(!term.search.results_pending());
         assert_eq!(term.search.matches.len(), 6);
         assert_eq!(term.search.matches[term.search.active_idx].row, 5);
@@ -1912,17 +1895,17 @@ mod tests {
         term.process(b"hit remaining\r\nhit focus");
         term.inner.update_search(SearchAction::Open);
         term.inner.update_search(SearchAction::Append("hit"));
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         term.inner.update_search(SearchAction::Next);
         assert_eq!(term.search.matches[term.search.active_idx].row, 1);
         term.process(b"\rnot");
         // A previous edit in the same batch can leave the first refresh
         // with more than the edited cursor row to scan.
         term.inner.search.invalidate_rows(0..4);
-        term.inner.refresh_search_matches(Some(Instant::now()));
+        term.inner.refresh_search_for_test(Some(Instant::now()));
         assert!(term.search.results_pending());
-        assert!(!is_absolute_cell_match(&term.search, 1, 0));
-        term.inner.refresh_search_matches(None);
+        assert!(!is_document_cell_match(&term.search, 1, 0));
+        term.inner.refresh_search_for_test(None);
         assert_eq!(
             term.search.matches,
             [MatchSpan {
@@ -1949,7 +1932,7 @@ mod tests {
             b"\x1b[3J",
         ] {
             term.process(output);
-            term.inner.refresh_search_matches(None);
+            term.inner.refresh_search_for_test(None);
             let mut reference = SearchState {
                 query: "hit".into(),
                 on_alt_screen: term.on_alt_screen(),
@@ -1973,13 +1956,13 @@ mod tests {
             term.process(
                 b"$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07hit new\r\n\x1b]133;D;0\x07\x1b]133;A\x07",
             );
-            term.inner.refresh_search_matches(Some(Instant::now()));
+            term.inner.refresh_search_for_test(Some(Instant::now()));
             assert!(term.search.results_pending());
             assert_eq!(term.search.matches.len(), count);
         }
         assert_eq!(term.active.archive.blocks().len(), 17);
 
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         assert!(!term.search.results_pending());
         let mut reference = SearchState {
             query: "hit".into(),
@@ -1999,12 +1982,12 @@ mod tests {
         assert!(recycled > 0);
         term.inner.update_search(SearchAction::Open);
         term.inner.update_search(SearchAction::Append("cde"));
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         let old = term.search.matches[0];
         assert_eq!(old.end_row, old.row + 1);
 
         term.process(b"\x1b]133;A\x07");
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
         let mut reference = SearchState {
             query: "cde".into(),
             ..SearchState::default()
@@ -2028,7 +2011,7 @@ mod tests {
         term.inner.update_search(SearchAction::Open);
         term.inner.update_search(SearchAction::Append("hit"));
         term.process(b"hit hit hit hit hit hit hit hit hit hit hit hit");
-        term.inner.refresh_search_matches(None);
+        term.inner.refresh_search_for_test(None);
 
         assert!(term.search.matches.iter().any(|span| span.row == 1));
     }
@@ -2068,7 +2051,7 @@ mod tests {
 
             term.process(erase);
             assert!(!term.active.grid.rows[0].wrapped);
-            term.inner.refresh_search_matches(None);
+            term.inner.refresh_search_for_test(None);
             assert!(term.search.matches.is_empty(), "{erase:?}");
         }
     }
