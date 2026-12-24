@@ -233,6 +233,10 @@ pub fn apply_host_input(
 
 pub(crate) const PAYLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+// Live parsing releases the terminal lock between slices without publishing
+// a snapshot for each slice.
+pub(crate) const PARSE_SLICE: usize = 4096;
+
 use osc41::command_limit;
 
 struct ParserFrame {
@@ -277,6 +281,7 @@ pub(crate) struct BatchBudget<'a> {
     pub deadline: Instant,
     pub now: &'a dyn Fn() -> Instant,
     pub remaining_repeats: u16,
+    pub pace_scroll: bool,
 }
 
 impl BatchBudget<'_> {
@@ -503,6 +508,7 @@ impl TerminalProcessor {
         }
         let mut effects = TerminalEffects::default();
         let mut root_offset = 0;
+        let pace_scroll = budget.as_ref().is_some_and(|budget| budget.pace_scroll);
 
         loop {
             if budget.as_ref().is_some_and(|budget| budget.exhausted()) {
@@ -510,7 +516,7 @@ impl TerminalProcessor {
             }
             if let Some((status_line, remaining)) = self.repeat.take() {
                 let terminal = access.terminal();
-                let limit = if terminal.modes.smooth_scroll && !status_line {
+                let limit = if pace_scroll && terminal.modes.smooth_scroll && !status_line {
                     terminal.viewport.cols.clamp(1, 256) as u16
                 } else {
                     256
@@ -527,7 +533,7 @@ impl TerminalProcessor {
                 if count < remaining {
                     self.repeat = Some((status_line, remaining - count));
                 }
-                if budget.is_some() && access.terminal().pace_scroll_since(scroll_before) {
+                if pace_scroll && access.terminal().pace_scroll_since(scroll_before) {
                     break;
                 }
                 continue;
@@ -544,7 +550,13 @@ impl TerminalProcessor {
                 Some(input) => (input.bytes.as_slice(), &mut input.offset),
                 None => (data, &mut root_offset),
             };
-            let mut parser = frame.parser.parse(&bytes[*offset..]);
+            let remaining = &bytes[*offset..];
+            let slice = if stack_depth > 1 && budget.is_some() {
+                &remaining[..remaining.len().min(PARSE_SLICE)]
+            } else {
+                remaining
+            };
+            let mut parser = frame.parser.parse(slice);
             let mut pending = dispatch::PendingApplication::None;
             let mut actions = 0_u8;
             let mut yielded = false;
@@ -665,7 +677,7 @@ impl TerminalProcessor {
                     break;
                 }
                 let terminal = access.terminal();
-                if budget.is_some() && terminal.pace_scroll_since(scroll_before) {
+                if pace_scroll && terminal.pace_scroll_since(scroll_before) {
                     yielded = true;
                     break;
                 }
@@ -712,7 +724,9 @@ impl TerminalProcessor {
                         });
                     }
                 }
-                dispatch::PendingApplication::None if stack_depth == 1 => break,
+                dispatch::PendingApplication::None if stack_depth == 1 || *offset < bytes.len() => {
+                    break;
+                }
                 // Macro input is finite. Drain any trailing legacy bytes
                 // through the usual action path before returning to the caller.
                 dispatch::PendingApplication::None if frame.parser.finish_input() => {}
@@ -991,6 +1005,7 @@ mod tests {
                     }
                 },
                 remaining_repeats: 1024,
+                pace_scroll: false,
             };
             let input = [prefix, b"X"].concat();
             let (consumed, _) = processor.process(
@@ -1199,6 +1214,7 @@ mod tests {
                 }
             },
             remaining_repeats: 1024,
+            pace_scroll: false,
         };
         let data = [prefix, suffix].concat();
         let (consumed, effects) = processor.process(
@@ -1231,6 +1247,7 @@ mod tests {
                 }
             },
             remaining_repeats: 1024,
+            pace_scroll: false,
         };
 
         let right = b"\x1b[C";
@@ -1263,6 +1280,7 @@ mod tests {
             deadline: start + std::time::Duration::from_secs(1),
             now: &|| start,
             remaining_repeats: 1024,
+            pace_scroll: false,
         };
 
         let data = b"\x1b[1$~\x1b[?2048h\x1b[0$~";
@@ -1355,6 +1373,56 @@ mod tests {
     }
 
     #[test]
+    fn live_macro_replay_yields_between_printable_slices() {
+        use std::fmt::Write;
+
+        let mut body = vec![b'A'; PARSE_SLICE - 1];
+        body.extend_from_slice("\u{e9}".as_bytes());
+        body.resize(PARSE_SLICE + 1024, b'B');
+        let mut definition = String::from("\x1bP1;0;1!z");
+        for byte in &body {
+            write!(definition, "{byte:02X}").unwrap();
+        }
+        definition.push_str("\x1b\\");
+
+        let mut direct = TestTerm::new(80, 65, 0, 16, 8);
+        direct.process(&body);
+        direct.process(b"Z");
+        let mut replay = TestTerm::new(80, 65, 0, 16, 8);
+        replay.protocol.feature_permissions.macros = ProgramAllowlist::AllowAll;
+        replay.process(definition.as_bytes());
+
+        let mut processor = TerminalProcessor::new();
+        let input = b"\x1b[1*zZ";
+        let start = Instant::now();
+        let mut budget = BatchBudget {
+            deadline: start + Duration::from_secs(1),
+            now: &|| start,
+            remaining_repeats: 4096,
+            pace_scroll: false,
+        };
+        let (offset, _) = processor.process(
+            TerminalAccess::Exclusive(&mut replay.inner),
+            input,
+            Some(&mut budget),
+        );
+        assert_eq!(&input[offset..], b"Z");
+        assert!(processor.has_pending_work());
+        assert_eq!(processor.macro_inputs.last().unwrap().offset, PARSE_SLICE);
+
+        let (consumed, _) = processor.process(
+            TerminalAccess::Exclusive(&mut replay.inner),
+            &input[offset..],
+            Some(&mut budget),
+        );
+        assert_eq!(offset + consumed, input.len());
+        assert!(!processor.has_pending_work());
+        for row in 0..65 {
+            assert_eq!(replay.row_text(row), direct.row_text(row), "row {row}");
+        }
+    }
+
+    #[test]
     fn standalone_eof_flushes_a_trailing_legacy_byte_once() {
         let mut processor = TerminalProcessor::new();
         let mut term = TestTerm::new_80x24();
@@ -1383,6 +1451,7 @@ mod tests {
             deadline,
             now: &|| clock.replace(deadline),
             remaining_repeats: 1024,
+            pace_scroll: false,
         };
         let (consumed, _) = processor.process(
             TerminalAccess::Exclusive(&mut term.inner),

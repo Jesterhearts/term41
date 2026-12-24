@@ -18,6 +18,7 @@ use crate::TerminalEffects;
 use crate::TerminalOutputEnd;
 use crate::TerminalProcessor;
 use crate::processing::BatchBudget;
+use crate::processing::PARSE_SLICE;
 use crate::processing::TerminalAccess;
 use crate::processing::drain_host_reports;
 use crate::publish_terminal_snapshot;
@@ -50,9 +51,8 @@ fn finish_output_prefix(
 }
 
 const TERMINAL_BATCH_TIME_BUDGET: Duration = Duration::from_millis(4);
-// Let input read the current keyboard modes between slices without paying
-// for a new snapshot and a renderer wakeup after each slice.
-const PARSE_SLICE: usize = 4096;
+const SCROLL_FRAME_TIME: Duration = Duration::from_millis(16);
+const SCROLL_PACING_LIMIT: Duration = Duration::from_millis(64);
 
 fn next_wake_deadline(
     processor: &mut TerminalProcessor,
@@ -103,6 +103,7 @@ pub(crate) async fn run_terminal_task(
     let mut read = 0;
     let mut offset = 0;
     let mut exit_drain_cutoff = None;
+    let mut scroll_delay_left = SCROLL_PACING_LIMIT;
 
     while !stop.load(Ordering::Acquire) {
         pty_reader.clear_pending();
@@ -123,6 +124,7 @@ pub(crate) async fn run_terminal_task(
                 deadline: batch_started + TERMINAL_BATCH_TIME_BUDGET,
                 now: &now,
                 remaining_repeats: 4096,
+                pace_scroll: false,
             };
             while !stop.load(Ordering::Acquire) {
                 if prefix.is_none()
@@ -165,6 +167,7 @@ pub(crate) async fn run_terminal_task(
                         continue;
                     }
                     if read == 0 {
+                        scroll_delay_left = SCROLL_PACING_LIMIT;
                         if finish_output_prefix(prefix, end) {
                             continue;
                         }
@@ -183,6 +186,18 @@ pub(crate) async fn run_terminal_task(
                     finish_output_prefix(prefix, end);
                 }
 
+                // Let small scrolls animate, then catch up until the current
+                // stream of output runs dry.
+                budget.pace_scroll = !scroll_delay_left.is_zero()
+                    && read - offset + pty_reader.buffered_output_len() < PARSE_SLICE
+                    && can_pace_scroll(
+                        &pty_reader,
+                        consumer_started,
+                        last_output,
+                        exit_drain_cutoff.is_some()
+                            || prefix.is_some()
+                            || !output_prefix.lock().is_empty(),
+                    );
                 let (consumed, needs_encoding) = {
                     let mut terminal = terminal.lock();
                     let before = terminal.scroll_generation();
@@ -191,13 +206,7 @@ pub(crate) async fn run_terminal_task(
                         &buf[offset..read.min(offset + PARSE_SLICE)],
                         Some(&mut budget),
                     );
-                    // Catch up in large bursts instead of imposing a fixed
-                    // lines-per-second limit on the PTY.
-                    pace_scroll = terminal.pace_scroll_since(before)
-                        && read
-                            .saturating_sub(offset + consumed)
-                            .saturating_add(pty_reader.buffered_output_len())
-                            < PARSE_SLICE;
+                    pace_scroll = budget.pace_scroll && terminal.pace_scroll_since(before);
                     let needs_encoding = effects
                         .clipboard_replies
                         .iter()
@@ -257,19 +266,15 @@ pub(crate) async fn run_terminal_task(
         }
 
         if hit_budget || search_pending {
-            // Give the renderer a frame between scrolls without holding the
-            // terminal lock or delaying shutdown and output drain.
-            if pace_scroll
-                && can_pace_scroll(
-                    &pty_reader,
-                    consumer_started,
-                    last_output,
-                    exit_drain_cutoff.is_some()
-                        || prefix.is_some()
-                        || !output_prefix.lock().is_empty(),
-                )
-            {
-                tokio::time::sleep(Duration::from_millis(16)).await;
+            if pace_scroll {
+                // A wake can mean new output, a host change, or shutdown.
+                // Count the whole frame against the burst's delay limit even
+                // if the wait is interrupted.
+                scroll_delay_left -= SCROLL_FRAME_TIME;
+                let frame_deadline = Instant::now() + SCROLL_FRAME_TIME;
+                let deadline =
+                    wake_deadline.map_or(frame_deadline, |deadline| deadline.min(frame_deadline));
+                let _ = tokio::time::timeout_at(deadline.into(), wake.notified()).await;
             } else {
                 tokio::task::yield_now().await;
             }
@@ -636,6 +641,7 @@ mod tests {
                 deadline: start + Duration::from_secs(1),
                 now: &|| start,
                 remaining_repeats: 1024,
+                pace_scroll: false,
             };
             let (consumed, _) = processor.process(
                 TerminalAccess::Shared(&mut terminal.lock()),
@@ -687,6 +693,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(5),
             now: &Instant::now,
             remaining_repeats: 4096,
+            pace_scroll: true,
         };
         let input = b"\x1b[?4hA\r\nB\r\nC";
         let (used, _) = processor.process(
@@ -752,6 +759,55 @@ mod tests {
                 })),
                 || now,
             ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_smooth_scroll_catches_up_after_its_delay_limit() {
+        let (_pty, _writer, mut reader) = spawn_shell(
+            TEST_GEOMETRY,
+            "stty -opost; printf '\\033[?4h'; i=0; while [ \"$i\" -lt 4000 ]; do printf '\\n'; \
+             i=$((i + 1)); done; printf Z; exec cat",
+            Arc::new(OnceLock::from(thread::current())),
+        );
+        let timeout = Instant::now() + Duration::from_secs(5);
+        while reader.buffered_output_len() < b"\x1b[?4h".len() + 4001 {
+            assert!(
+                Instant::now() < timeout,
+                "PTY did not buffer the test input"
+            );
+            thread::park_timeout(Duration::from_millis(1));
+        }
+
+        let mut terminal = TestTerm::new(10, 2, 0, 16, 8).inner;
+        let (publisher, output) = crate::terminal_snapshot_buffer(&mut terminal);
+        let snapshots = Mutex::new((output, 0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let now = Instant::now();
+        crate::thread::parser_runtime()
+            .unwrap()
+            .block_on(super::run_terminal_task(
+                &Arc::default(),
+                Arc::new(Mutex::new(terminal)),
+                reader,
+                stop.clone(),
+                publisher,
+                &|| {
+                    let (output, count) = &mut *snapshots.lock();
+                    *count += 1;
+                    assert!(*count <= 5, "scrolling did not catch up");
+                    if output.read().rows[1].cells[0] == "Z" {
+                        stop.store(true, Ordering::Release);
+                    }
+                },
+                Box::new(|_| {}),
+                Box::new(|_| {}),
+                &Mutex::default(),
+                &mut None,
+                &mut None,
+                || now,
+            ));
+        assert_eq!(snapshots.into_inner().1, 5);
     }
 
     #[cfg(unix)]
