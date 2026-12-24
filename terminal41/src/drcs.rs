@@ -646,14 +646,14 @@ mod integration_tests {
         term.open_search();
         term.update_search(SearchAction::Append("\u{f0000}X"));
         term.refresh_search_matches(None);
-        assert_eq!(term.search.matches.len(), 1);
-        let matched = term.search.matches[0];
+        assert_eq!(term.search.matches().len(), 1);
+        let matched = term.search.matches()[0];
         assert_eq!((matched.start_col, matched.end_col), (0, 1));
 
         term.open_search();
         term.update_search(SearchAction::Append("\0"));
         term.refresh_search_matches(None);
-        assert!(term.search.matches.is_empty());
+        assert!(term.search.matches().is_empty());
     }
 
     #[test]

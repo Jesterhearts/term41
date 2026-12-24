@@ -1,5 +1,3 @@
-use std::collections::VecDeque;
-
 use crate::ColorPalette;
 use crate::Row;
 use crate::Screen;
@@ -233,8 +231,7 @@ pub(crate) fn rendered_view_top(
 
 /// Find the closest prompt row at or above the top of the view.
 ///
-/// Walks the rendered document in the same order it renders: each completed
-/// command block followed by its separator row, then the active block.
+/// Only consider prompts in the block that owns the top content row.
 pub(crate) fn sticky_prompt_above_view<'a>(
     screen: &'a Screen,
     viewport: &Viewport,
@@ -243,55 +240,35 @@ pub(crate) fn sticky_prompt_above_view<'a>(
     if viewport_rows <= 1 {
         return None;
     }
-    let mut idx = rendered_view_top(screen, viewport, viewport_rows);
-    let mut block_start = screen.archive.row_base();
-
-    for block in screen.archive.blocks() {
-        let block_rows = screen::command_block_rendered_rows_len(block) as u32;
-        if idx < block_rows {
-            return last_prompt_before(&block.grid.rows, idx, block_start, None);
-        }
-        idx -= block_rows;
-
-        // The separator row after a completed block belongs to no block, so
-        // landing on it means the block's own last row is the top content row.
-        let completed_block_start = block_start;
-        block_start += u64::from(block_rows);
-        if idx == 0 {
-            return last_prompt_before(&block.grid.rows, block_rows, completed_block_start, None);
-        }
-        idx -= 1;
-        block_start += 1;
-    }
-
-    let active_rows = screen::active_block_rendered_rows_len_for_viewport(screen, viewport) as u32;
-    if idx >= active_rows {
+    let top = rendered_view_top(screen, viewport, viewport_rows) as usize;
+    let Some(active_top) = screen::active_row_for_local_row(screen, top) else {
+        let document_top = screen.archive.row_base() + top as u64;
+        let (start, block) = screen.archive.blocks_from(document_top).next()?;
+        // A separator is the exclusive end of its preceding block.
+        let local_top = (document_top - start) as usize;
+        let before_top = block
+            .prompt_markers
+            .partition_point(|&(row, _)| row < local_top);
+        let &(prompt_local, _) = block.prompt_markers.get(before_top.checked_sub(1)?)?;
+        return Some(StickyPrompt {
+            row: &block.grid.rows[prompt_local],
+            rendered_row: start + prompt_local as u64,
+            active_absolute_row: None,
+        });
+    };
+    if active_top >= screen::active_block_rendered_rows_len_for_viewport(screen, viewport) {
         return None;
     }
-    let active_start = block_start + screen.grid.total_popped as u64;
-    last_prompt_before(
-        &screen.grid.rows,
-        idx,
-        active_start,
-        Some(screen.grid.total_popped as u64),
-    )
-}
-
-fn last_prompt_before<'a>(
-    rows: &'a VecDeque<Row>,
-    local_top: u32,
-    block_start: u64,
-    active_grid_base: Option<u64>,
-) -> Option<StickyPrompt<'a>> {
-    let prompt_local = rows
+    let prompt_local = screen
+        .grid
+        .rows
         .iter()
-        .take(local_top as usize)
+        .take(active_top)
         .rposition(|row| row.prompt_start)?;
-    let rendered_row = block_start + prompt_local as u64;
     Some(StickyPrompt {
-        row: &rows[prompt_local],
-        rendered_row,
-        active_absolute_row: active_grid_base.map(|base| base + prompt_local as u64),
+        row: &screen.grid.rows[prompt_local],
+        rendered_row: screen::active_block_document_base(screen) + prompt_local as u64,
+        active_absolute_row: Some(screen.grid.total_popped as u64 + prompt_local as u64),
     })
 }
 
@@ -375,6 +352,35 @@ mod tests {
             document_viewport_top(&term.inner.active, &term.inner.viewport),
             row
         );
+    }
+
+    #[test]
+    fn sticky_prompt_uses_retained_blocks_and_their_separators_after_eviction() {
+        let mut term = TestTerm::new(16, 4, 30, 16, 8);
+        for command in 0..20 {
+            emit_prompt(&mut term, &format!("$ cmd{command}"), 3, 0);
+        }
+        let screen = &mut term.inner.active;
+        let viewport = &term.inner.viewport;
+        let base = screen.archive.row_base();
+        assert!(base > 0);
+        let first = screen.archive.blocks().front().unwrap();
+        let separator = base + first.grid.rows.len() as u64;
+        let first_prompt = base + first.prompt_markers.first().unwrap().0 as u64;
+        let last_prompt = base + first.prompt_markers.last().unwrap().0 as u64;
+        for (top, expected) in [
+            (first_prompt, None),
+            (separator, Some(last_prompt)),
+            (separator + 1, None),
+        ] {
+            scroll_document_row_to_viewport_top(screen, viewport, top);
+            assert_eq!(document_viewport_top(screen, viewport), top);
+            let sticky = sticky_prompt_above_view(screen, viewport, viewport.rows);
+            assert_eq!(
+                sticky.map(|found| (found.rendered_row, found.active_absolute_row)),
+                expected.map(|row| (row, None))
+            );
+        }
     }
 
     #[test]

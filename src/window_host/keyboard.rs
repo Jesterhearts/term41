@@ -1345,7 +1345,7 @@ mod tests {
         assert!(run_local_action(&mut host, Action::OpenSearch, tab));
         press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, true);
         let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
-        assert!(endpoint.terminal.lock().search.query.is_empty());
+        assert!(endpoint.terminal.lock().search().query().is_empty());
         assert_eq!(
             capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
             b"|"

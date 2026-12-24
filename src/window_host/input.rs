@@ -14,7 +14,6 @@ use terminal41::HostInput;
 use terminal41::PasteMode;
 use terminal41::Terminal;
 use terminal41::apply_host_input;
-use terminal41::selection::search_active;
 use terminal41::view::SearchAction;
 use winit::event::ElementState;
 use winit::event::KeyEvent;
@@ -280,7 +279,7 @@ pub(super) fn handle_search_key(
     key: &Key,
     modifiers: ModifiersState,
 ) -> bool {
-    if !search_active(&terminal.search) {
+    if !terminal.search().is_active() {
         return false;
     }
     if let Some(action) = search_query_key(key, modifiers) {
@@ -1008,7 +1007,7 @@ fn tab_input_owner(
     let target = host.input.endpoints.get(&tab)?;
     let editor_enabled = host.render.input_state.lock().command_editor_config.enabled;
     let terminal = target.terminal.lock();
-    if search_active(&terminal.search) {
+    if terminal.search().is_active() {
         return Some((LocalKeyOwner::Find(tab), None));
     }
     if editor::editor_owns_input(target, &terminal, editor_enabled) {
@@ -3767,14 +3766,18 @@ mod tests {
 
         host.keyboard.modifiers = ModifiersState::CONTROL;
         press_test_key(&mut host, Key::Character("k".into()), KeyCode::KeyK, false);
-        assert!(search_active(
-            &host.input.endpoints[&id].terminal.lock().search
-        ));
+        assert!(
+            host.input.endpoints[&id]
+                .terminal
+                .lock()
+                .search()
+                .is_active()
+        );
         assert_eq!(draft(&mut host), expected);
         host.keyboard.modifiers = ModifiersState::empty();
         type_text(&mut host);
         assert_eq!(
-            host.input.endpoints[&id].terminal.lock().search.query,
+            host.input.endpoints[&id].terminal.lock().search().query(),
             expected
         );
 
@@ -4205,7 +4208,7 @@ mod tests {
         assert!(!handle_search_key(&mut term, &key, modifiers));
         term.update_search(SearchAction::Open);
         assert!(handle_search_key(&mut term, &key, modifiers));
-        assert_eq!(term.search.query, "\u{65e5}\u{672c}");
+        assert_eq!(term.search().query(), "\u{65e5}\u{672c}");
     }
 
     #[test]

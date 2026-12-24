@@ -1872,8 +1872,8 @@ mod ime_tests {
             host.input.endpoints[&tab]
                 .terminal
                 .lock()
-                .search
-                .query
+                .search()
+                .query()
                 .is_empty()
         );
         let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
@@ -1901,15 +1901,15 @@ mod ime_tests {
             host.input.endpoints[&tab]
                 .terminal
                 .lock()
-                .search
-                .query
+                .search()
+                .query()
                 .is_empty()
         );
 
         host.handle_window_event(WindowEvent::Ime(Ime::Commit("界".into())), false);
         assert!(host.render.input_state.lock().overlays().preedit.is_none());
         assert_eq!(
-            host.input.endpoints[&tab].terminal.lock().search.query,
+            host.input.endpoints[&tab].terminal.lock().search().query(),
             "界"
         );
         let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
@@ -2143,7 +2143,11 @@ mod ime_tests {
         host.handle_window_event(WindowEvent::Ime(Ime::Commit("界".into())), false);
         assert!(host.render.input_state.lock().overlays().preedit.is_none());
         assert_eq!(
-            host.input.endpoints[&second].terminal.lock().search.query,
+            host.input.endpoints[&second]
+                .terminal
+                .lock()
+                .search()
+                .query(),
             "界"
         );
         for (tab, reader) in [(first, &mut first_reader), (second, &mut second_reader)] {
@@ -2383,7 +2387,10 @@ fn a_queued_key_bound_to_new_tab_can_edit_find_after_launch() {
     press_test_key(&mut host, Key::Character("f".into()), KeyCode::KeyF, false);
     host.keyboard.modifiers = ModifiersState::empty();
     press_test_key(&mut host, key.clone(), KeyCode::KeyT, false);
-    assert_eq!(host.input.endpoints[&tab].terminal.lock().search.query, "t");
+    assert_eq!(
+        host.input.endpoints[&tab].terminal.lock().search().query(),
+        "t"
+    );
     let requested_tab = || {
         events
             .try_iter()

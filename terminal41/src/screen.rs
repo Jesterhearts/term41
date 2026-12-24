@@ -1319,7 +1319,7 @@ mod integration_tests {
                 .update_search_with_deadline(SearchAction::Append(text), utils41::Instant::now());
             assert!(term.search.results_pending());
             term.inner.refresh_search_matches(None);
-            assert_eq!(term.search.matches.len(), 1);
+            assert_eq!(term.search.matches().len(), 1);
 
             term.resize(3, 4);
             let first = term.visible_row(0);
@@ -1327,7 +1327,7 @@ mod integration_tests {
             assert_eq!(first.wrap_end, Some(2));
             assert_eq!(&first.cells[..2], &["界", ""]);
             term.inner.refresh_search_matches(None);
-            assert_eq!(term.search.matches.len(), 1);
+            assert_eq!(term.search.matches().len(), 1);
             let start =
                 start_selection(&term.active, &term.viewport, 0, 0, SelectionMode::Char).unwrap();
             let selection = extend_selection(&start, &term.active, &term.viewport, 2, last_row);
@@ -1347,7 +1347,7 @@ mod integration_tests {
             term.resize(16, 4);
             assert!(visible_row_text(&term, 0).starts_with(text));
             term.inner.refresh_search_matches(None);
-            assert_eq!(term.search.matches.len(), 1);
+            assert_eq!(term.search.matches().len(), 1);
         }
     }
 
@@ -1656,7 +1656,7 @@ mod integration_tests {
         term.inner
             .update_search(crate::view::SearchAction::Append("bc  Z"));
         term.inner.refresh_search_matches(None);
-        assert_eq!(term.search.matches.len(), 1);
+        assert_eq!(term.search.matches().len(), 1);
     }
 
     #[test]
@@ -2346,7 +2346,7 @@ mod integration_tests {
             term.inner
                 .update_search(crate::view::SearchAction::Append(expected));
             term.inner.refresh_search_matches(None);
-            assert_eq!(term.search.matches.len(), 1);
+            assert_eq!(term.search.matches().len(), 1);
             term.resize(10, 4);
             assert_eq!(visible_row_text(&term, 0).trim_end(), expected);
         }

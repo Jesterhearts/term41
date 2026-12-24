@@ -1034,12 +1034,10 @@ pub fn select_command_at(
         row: range.start.row,
         col: range.start.col,
     };
-    let Some(head) = selection_head_for_range(screen, range) else {
+    let Some(head) = selection_head(range, |row| {
+        selection::absolute_row_to_local(screen, row).map(|local| &screen.grid.rows[local])
+    }) else {
         return;
-    };
-    let head = SelectionPoint {
-        row: head.row,
-        col: head.col,
     };
     *selection = Some(Selection {
         anchor,
@@ -1087,7 +1085,9 @@ fn select_rendered_command_for_prompt(
         row: range.start.row,
         col: range.start.col,
     };
-    let Some(head) = selection_head_for_rendered_range(screen, range) else {
+    let Some(head) = selection_head(range, |row| {
+        rendered_row_info(screen, row).map(|info| info.row)
+    }) else {
         return false;
     };
     *selection = Some(Selection {
@@ -1100,56 +1100,19 @@ fn select_rendered_command_for_prompt(
     true
 }
 
-fn selection_head_for_range(
-    screen: &Screen,
+fn selection_head<'a>(
     range: TextRange,
-) -> Option<TextPoint> {
-    let end_abs = last_row_in_range(range)?;
-    if range.end.col > 0 && range.end.row == end_abs {
-        let col = selection::absolute_row_to_local(screen, end_abs)
-            .map(|local| range.end.col.min(screen.grid.rows[local].len()))
-            .unwrap_or(range.end.col);
-        if col == 0 {
-            return None;
-        }
-        return Some(TextPoint {
-            row: end_abs,
-            col: col - 1,
-        });
-    }
-    let end_col = selection::absolute_row_to_local(screen, end_abs)
-        .map(|local| screen.grid.rows[local].printed_len().saturating_sub(1) as u32)
-        .unwrap_or(0);
-    Some(TextPoint {
-        row: end_abs,
-        col: end_col,
-    })
-}
-
-fn selection_head_for_rendered_range(
-    screen: &Screen,
-    range: TextRange,
+    lookup: impl FnOnce(u64) -> Option<&'a Row>,
 ) -> Option<SelectionPoint> {
-    let end_abs = last_row_in_range(range)?;
-    if range.end.col > 0 && range.end.row == end_abs {
-        let col = rendered_row_info(screen, end_abs)
-            .map(|info| range.end.col.min(info.row.len()))
-            .unwrap_or(range.end.col);
-        if col == 0 {
-            return None;
-        }
-        return Some(SelectionPoint {
-            row: end_abs,
-            col: col - 1,
-        });
-    }
-    let end_col = rendered_row_info(screen, end_abs)
-        .map(|info| info.row.printed_len().saturating_sub(1) as u32)
-        .unwrap_or(0);
-    Some(SelectionPoint {
-        row: end_abs,
-        col: end_col,
-    })
+    let row = last_row_in_range(range)?;
+    let last = lookup(row);
+    let col = if range.end.col > 0 {
+        last.map_or(range.end.col, |last| range.end.col.min(last.len()))
+            .checked_sub(1)?
+    } else {
+        last.map_or(0, |last| last.printed_len().saturating_sub(1) as u32)
+    };
+    Some(SelectionPoint { row, col })
 }
 
 #[cfg(test)]
@@ -1157,6 +1120,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::CommandBlockState;
+    use super::TextPoint;
+    use super::TextRange;
     use super::command_and_output_text_at;
     use super::command_and_output_text_for_prompt;
     use super::command_block_document;
@@ -1169,11 +1134,34 @@ mod tests {
     use super::previous_command_block_matching;
     use super::select_command_at;
     use super::select_command_for_prompt;
+    use super::selection_head;
     use crate::screen;
     use crate::selection;
     use crate::test_support::TestTerm;
     use crate::test_support::emit_prompt;
     use crate::view;
+
+    #[test]
+    fn command_selection_head_clips_explicit_ends_and_preserves_printed_spaces() {
+        let mut term = TestTerm::new(8, 3, 100, 16, 8);
+        term.process(b"cmd  ");
+        let last = &term.inner.active.grid.rows[0];
+        for (end, expected_col) in [
+            (TextPoint { row: 0, col: 20 }, 7),
+            (TextPoint { row: 1, col: 0 }, 4),
+        ] {
+            let range = TextRange {
+                start: TextPoint { row: 0, col: 0 },
+                end,
+            };
+            let head = selection_head(range, |row| {
+                assert_eq!(row, 0);
+                Some(last)
+            })
+            .unwrap();
+            assert_eq!((head.row, head.col), (0, expected_col));
+        }
+    }
 
     #[test]
     fn indicator_status_formats_path_and_running_command() {

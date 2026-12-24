@@ -59,16 +59,11 @@ impl MatchSpan {
 /// router and the renderer can consult it without extra plumbing.
 #[derive(Debug, Default)]
 pub struct SearchState {
-    /// True while the search bar is open and consuming keyboard input.
-    pub active: bool,
-    /// Typed query. Empty query produces no matches.
-    pub query: String,
-    /// The first 8192 matches in document order, or fewer while scanning.
-    pub matches: VecDeque<MatchSpan>,
+    active: bool,
+    query: String,
+    matches: VecDeque<MatchSpan>,
     first_omitted: Option<MatchSpan>,
-    /// Index of the "focused" match - the one `next`/`prev` cycle from,
-    /// and the one the viewport scrolls to. Ignored when `matches` is empty.
-    pub active_idx: usize,
+    active_idx: usize,
     on_alt_screen: bool,
     // Stable document coordinates let appended output keep its old matches.
     // Keep the eviction repair separate from edits at the live bottom.
@@ -88,6 +83,26 @@ pub struct SearchState {
 }
 
 impl SearchState {
+    /// Whether the search bar is open and consuming keyboard input.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Typed query. An empty query produces no matches.
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// The first 8192 matches in document order, or fewer while scanning.
+    pub fn matches(&self) -> &VecDeque<MatchSpan> {
+        &self.matches
+    }
+
+    /// Index of the focused match. Ignore this value when `matches` is empty.
+    pub fn active_index(&self) -> usize {
+        self.active_idx
+    }
+
     /// Whether further matches were omitted from navigation and highlighting.
     pub fn truncated(&self) -> bool {
         self.first_omitted.is_some()
@@ -495,12 +510,12 @@ pub fn open_search(search: &mut SearchState) {
 
 /// Whether search is currently active.
 pub fn search_active(search: &SearchState) -> bool {
-    search.active
+    search.is_active()
 }
 
 /// Return search state only while search is active.
 pub fn search_state(search: &SearchState) -> Option<&SearchState> {
-    if search.active { Some(search) } else { None }
+    search.is_active().then_some(search)
 }
 
 #[must_use]

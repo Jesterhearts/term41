@@ -91,11 +91,7 @@ pub struct Terminal {
     /// Original cell text for a selection created by closing search.
     pub(crate) search_selection_cells: Option<Vec<smol_str::SmolStr>>,
 
-    /// Search-in-scrollback state: open/closed, query text, match cache.
-    /// When `active`, the host reroutes keyboard events into this struct
-    /// instead of writing them to the PTY. Lives on the terminal so both
-    /// the match renderer and the scroll-to-match navigator can touch it.
-    pub search: SearchState,
+    pub(crate) search: SearchState,
 
     /// Interns OSC 8 hyperlink targets so each cell only has to carry a
     /// 4-byte id. Lives on the terminal (not per-screen) so a link active
@@ -185,6 +181,11 @@ impl Terminal {
 
     pub fn selection(&self) -> Option<&Selection> {
         self.selection.as_ref()
+    }
+
+    /// Read the current search state. Use [`Self::update_search`] to change it.
+    pub fn search(&self) -> &SearchState {
+        &self.search
     }
 
     pub fn selection_revision(&self) -> u64 {

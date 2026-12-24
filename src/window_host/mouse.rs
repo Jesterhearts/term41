@@ -766,9 +766,11 @@ fn handle_search_mouse_input(
             _ => None,
         };
         if let Some(kind) = kind
-            && host.input.endpoints.get(&tab_id).is_some_and(|target| {
-                terminal41::selection::search_active(&target.terminal.lock().search)
-            })
+            && host
+                .input
+                .endpoints
+                .get(&tab_id)
+                .is_some_and(|target| target.terminal.lock().search().is_active())
         {
             super::request_local_paste(host, tab_id, kind, LocalPasteDestination::Search);
         }
@@ -793,7 +795,7 @@ fn search_bar_tab_at_pointer(host: &WindowHost) -> Option<TabId> {
     }
     let terminal = target.terminal.lock();
     (!terminal_scene_is_frozen(target, &terminal)
-        && terminal41::selection::search_active(&terminal.search)
+        && terminal.search().is_active()
         && search_bar_contains_pointer(
             host,
             view::total_rows(terminal.active(), terminal.viewport()),
@@ -1816,7 +1818,7 @@ pub(crate) fn terminal_cell_pitch(
         window_height.saturating_sub(renderer41::layout::tab_bar_height(cell_h)),
         cell_h,
         terminal41::view::total_rows(terminal.active(), terminal.viewport()),
-        terminal41::selection::search_active(&terminal.search),
+        terminal.search().is_active(),
     )
 }
 
@@ -1934,7 +1936,7 @@ fn mouse_report_scene(
         && snapshot.viewport_rows == viewport.rows
         && snapshot.viewport_offset == view::viewport_offset(terminal.active())
         && snapshot.total_rows == view::total_rows(terminal.active(), viewport)
-        && snapshot.search_active == terminal41::selection::search_active(&terminal.search)
+        && snapshot.search_active == terminal.search().is_active()
     {
         MouseReportScene::Current
     } else {
@@ -2335,7 +2337,7 @@ pub(super) fn status_line_at_pointer(
         window_height.saturating_sub(tab_bar),
         cell_h,
         view::total_rows(terminal.active(), terminal.viewport()),
-        terminal41::selection::search_active(&terminal.search),
+        terminal.search().is_active(),
     );
     status_line_contains_y(row, tab_bar, pitch, y)
 }

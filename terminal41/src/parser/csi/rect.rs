@@ -519,7 +519,7 @@ mod tests {
             term.inner.update_search(crate::view::SearchAction::Open);
             term.inner
                 .update_search(crate::view::SearchAction::Append("abcdeX"));
-            assert_eq!(term.search.matches.len(), 1);
+            assert_eq!(term.search.matches().len(), 1);
             term.resize(10, 4);
             assert!(term.row_text(0).starts_with("abcdeX\u{754c}"));
         }

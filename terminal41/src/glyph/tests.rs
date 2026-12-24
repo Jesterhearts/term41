@@ -82,7 +82,7 @@ fn registration_changes_pixels_and_preserves_cell_text_and_old_snapshots() {
     t.open_search();
     t.update_search(crate::view::SearchAction::Append(text));
     t.refresh_search_matches(None);
-    assert_eq!(t.search.matches.len(), 1);
+    assert_eq!(t.search.matches().len(), 1);
     assert!(
         send(
             &mut t,

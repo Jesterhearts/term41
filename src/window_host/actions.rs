@@ -4,7 +4,6 @@ use std::sync::atomic::Ordering;
 
 use clip41::ClipboardKind;
 use config41::keybindings::Action;
-use terminal41::selection::search_active;
 use terminal41::view::ScrollTarget;
 use terminal41::view::SearchAction;
 
@@ -218,7 +217,7 @@ fn paste_into_active_field(
         .input
         .endpoints
         .get(&tab_id)
-        .is_some_and(|endpoint| search_active(&endpoint.terminal.lock().search));
+        .is_some_and(|endpoint| endpoint.terminal.lock().search().is_active());
     if find_open {
         request_local_paste(host, tab_id, kind, LocalPasteDestination::Search);
     } else if !request_editor_paste(host, tab_id, kind) {
@@ -684,12 +683,16 @@ mod tests {
             host.input.endpoints[&tab]
                 .terminal
                 .lock()
-                .search
-                .query
+                .search()
+                .query()
                 .is_empty()
         );
         assert_eq!(
-            host.input.endpoints[&other].terminal.lock().search.query,
+            host.input.endpoints[&other]
+                .terminal
+                .lock()
+                .search()
+                .query(),
             "t"
         );
     }

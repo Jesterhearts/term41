@@ -734,7 +734,7 @@ mod tests {
             term.open_search();
             term.update_search(SearchAction::Append(expected));
             term.refresh_search_matches(None);
-            assert_eq!(term.search.matches.len(), 1);
+            assert_eq!(term.search.matches().len(), 1);
         }
     }
 

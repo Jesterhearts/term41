@@ -260,7 +260,7 @@ pub(crate) fn mark_snapshot_dirty_after(
     }
     let mut after = snapshot_dirty_baseline(terminal);
     let predecessor = predecessor.and_then(|row| row.checked_sub(after.total_popped));
-    if terminal.search.active && !terminal.search.query.is_empty() {
+    if terminal.search.is_active() && !terminal.search.query().is_empty() {
         mark_search_dirty(
             terminal,
             before,

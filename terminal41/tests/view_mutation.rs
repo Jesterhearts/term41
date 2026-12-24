@@ -117,10 +117,15 @@ fn selection_and_search_changes_publish_highlights_without_manual_invalidation()
     assert_eq!(&row.selected[..6], &[true, true, true, true, true, false]);
 
     assert!(term.clear_selection());
+    assert!(!term.search().is_active());
     term.update_search(SearchAction::Open);
+    assert!(term.search().is_active());
     term.update_search(SearchAction::Append("hello"));
     publish_terminal_snapshot(&mut term, &mut publisher);
     output.update();
+    assert_eq!(term.search().query(), "hello");
+    assert_eq!(term.search().matches().len(), 1);
+    assert_eq!(term.search().active_index(), 0);
     let row = &output.read().rows[0];
     assert!(row.selected.iter().all(|selected| !selected));
     assert_eq!(&row.matched[..6], &[true, true, true, true, true, false]);

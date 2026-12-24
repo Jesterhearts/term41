@@ -8,7 +8,6 @@ use input_encoding41::latin_shortcut_letter;
 use smol_str::SmolStr;
 use terminal41::C1Mode;
 use terminal41::Terminal;
-use terminal41::selection::search_active;
 use terminal41::view::SearchAction;
 use winit::keyboard::Key;
 use winit::keyboard::KeyCode;
@@ -861,10 +860,10 @@ fn apply_search_paste(
     keys: &[(Key, ModifiersState)],
 ) -> Result<(), &'static str> {
     let mut terminal = endpoint.terminal.lock();
-    if !search_active(&terminal.search) {
+    if !terminal.search().is_active() {
         return Ok(());
     }
-    let remaining = MAX_FIND_PASTE_QUERY_BYTES.saturating_sub(terminal.search.query.len());
+    let remaining = MAX_FIND_PASTE_QUERY_BYTES.saturating_sub(terminal.search().query().len());
     if text.len() > remaining {
         return Err("Clipboard text would make the Find query too long");
     }
@@ -877,7 +876,7 @@ fn replay_search_keys(
     terminal: &mut Terminal,
     keys: &[(Key, ModifiersState)],
 ) {
-    if !search_active(&terminal.search) {
+    if !terminal.search().is_active() {
         return;
     }
     for (key, modifiers) in keys {
@@ -2786,7 +2785,7 @@ mod tests {
         request(&mut host, "é");
         deliver(&mut host);
         assert_eq!(
-            host.input.endpoints[&tab].terminal.lock().search.query,
+            host.input.endpoints[&tab].terminal.lock().search().query(),
             format!("{prefix}é")
         );
 
@@ -2802,7 +2801,7 @@ mod tests {
         );
         deliver(&mut host);
         assert_eq!(
-            host.input.endpoints[&tab].terminal.lock().search.query,
+            host.input.endpoints[&tab].terminal.lock().search().query(),
             prefix
         );
         assert_eq!(
@@ -2850,7 +2849,7 @@ mod tests {
         };
         handle_reply(&mut host);
         assert_eq!(
-            host.input.endpoints[&tab].terminal.lock().search.query,
+            host.input.endpoints[&tab].terminal.lock().search().query(),
             "needle"
         );
         host.keyboard.modifiers = ModifiersState::empty();
@@ -2860,7 +2859,7 @@ mod tests {
         super::super::mouse::handle_mouse_input(&mut host, true, MouseButton::Right, false);
         handle_reply(&mut host);
         assert_eq!(
-            host.input.endpoints[&tab].terminal.lock().search.query,
+            host.input.endpoints[&tab].terminal.lock().search().query(),
             "needleneedle"
         );
         let mut palette = super::super::command_palette_view();
@@ -2883,7 +2882,7 @@ mod tests {
         );
         handle_reply(&mut host);
         assert_eq!(
-            host.input.endpoints[&tab].terminal.lock().search.query,
+            host.input.endpoints[&tab].terminal.lock().search().query(),
             "needleneedleneedleX"
         );
 
@@ -2906,8 +2905,8 @@ mod tests {
             host.input.endpoints[&tab]
                 .terminal
                 .lock()
-                .search
-                .query
+                .search()
+                .query()
                 .is_empty()
         );
 
