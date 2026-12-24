@@ -24,13 +24,14 @@ use winit::keyboard::NamedKey;
 use winit::keyboard::PhysicalKey;
 
 use crate::app::App;
+use crate::canvas_pixels::CanvasPixels;
 
 #[wasm_bindgen]
 pub struct BrowserTerminal {
     app: App,
     canvas: HtmlCanvasElement,
     ctx: CanvasRenderingContext2d,
-    rgba: Vec<u8>,
+    pixels: CanvasPixels,
 }
 #[wasm_bindgen]
 impl BrowserTerminal {
@@ -47,7 +48,7 @@ impl BrowserTerminal {
             app: App::with_scale(Instant::now(), scale)?,
             canvas,
             ctx,
-            rgba: vec![],
+            pixels: CanvasPixels::default(),
         })
     }
 
@@ -207,24 +208,23 @@ impl BrowserTerminal {
         let deadline = self.app.frame(now)?;
         let (w, h) = (self.app.width, self.app.height);
         if self.canvas.width() != w {
-            self.canvas.set_width(w)
+            self.canvas.set_width(w);
+            self.pixels.invalidate();
         }
         if self.canvas.height() != h {
-            self.canvas.set_height(h)
+            self.canvas.set_height(h);
+            self.pixels.invalidate();
         }
-        self.rgba.resize(self.app.pixels.len() * 4, 0);
-        for (dest, pixel) in self
-            .rgba
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(&self.app.pixels)
-        {
-            let [_, r, g, b] = pixel.to_be_bytes();
-            dest.copy_from_slice(&[r, g, b, 255]);
+        if let Some(region) = self.pixels.prepare(&self.app.pixels, w, h) {
+            let image = ImageData::new_with_u8_clamped_array_and_sh(
+                Clamped(self.pixels.rgba()),
+                region.x.len() as u32,
+                region.y.len() as u32,
+            )?;
+            self.ctx
+                .put_image_data(&image, region.x.start as f64, region.y.start as f64)?;
+            self.pixels.presented(&self.app.pixels, w, h, region);
         }
-        let image = ImageData::new_with_u8_clamped_array_and_sh(Clamped(&self.rgba), w, h)?;
-        self.ctx.put_image_data(&image, 0., 0.)?;
         Ok(deadline.map_or(-1., |t| {
             t.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.
         }))

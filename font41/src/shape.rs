@@ -628,6 +628,30 @@ fn retry_uncovered_spans(
     }
 }
 
+struct SystemCluster<'a> {
+    text: &'a str,
+    may_supply: bool,
+    last_face: Option<(usize, bool)>,
+}
+
+impl SystemCluster<'_> {
+    fn covered_by(
+        &mut self,
+        index: usize,
+        coverage: &IntSet<u32>,
+    ) -> bool {
+        if let Some((last_index, covered)) = self.last_face
+            && last_index == index
+        {
+            return covered;
+        }
+        let covered = cluster_covered(coverage, self.text);
+        self.may_supply |= covered;
+        self.last_face = Some((index, covered));
+        covered
+    }
+}
+
 fn shape_with_system_fonts(
     font_system: &mut FontSystem,
     inputs: &ShapeFallbackInputs<'_>,
@@ -647,7 +671,11 @@ fn shape_with_system_fonts(
     };
     let missing = &mut font_system.missing_system_coverage;
     missing.prepare(inputs.fonts.id, font_system.fallback_revision);
+    let mut cluster_indices = HashMap::new();
+    let mut clusters = Vec::new();
+    let mut remaining = Vec::new();
     let mut eligible = Vec::new();
+    let mut eligible_columns = Vec::new();
     for run in runs {
         let col_map = &inputs.col_map[run.clone()];
         let Some(&first) = col_map.first() else {
@@ -656,29 +684,42 @@ fn shape_with_system_fonts(
         let Some(&last) = col_map.last() else {
             continue;
         };
-        let cols = usize::from(first)..=usize::from(last);
-        let mut remaining: Vec<_> = cols
-            .filter(|&col| {
-                // An unrelated font can assign a different meaning to the same
-                // private-use code. Only the selected faces may supply it.
-                if state.has_glyph[col]
-                    || inputs.private_use[col]
-                    || (color_only && !inputs.wants_color[col])
-                {
-                    return false;
-                }
-                let cell = &inputs.cells[col];
+        cluster_indices.clear();
+        clusters.clear();
+        remaining.clear();
+        for col in usize::from(first)..=usize::from(last) {
+            // An unrelated font can assign a different meaning to the same
+            // private-use code. Only the selected faces may supply it.
+            if state.has_glyph[col]
+                || inputs.private_use[col]
+                || (color_only && !inputs.wants_color[col])
+            {
+                continue;
+            }
+            let cell = &inputs.cells[col];
+            let cluster = cluster_indices.entry(cell.as_str()).or_insert_with(|| {
                 // Composition can choose different pairs in different faces.
                 // Only reject single scalars using the combined coverage.
-                system_visible(cell)
+                let candidate = system_visible(cell)
                     && if cell.chars().nth(1).is_some() {
                         !missing.clusters.contains(&(cell.clone(), color_only))
                     } else {
                         coverage.is_none_or(|set| cluster_covered(set, cell))
-                    }
-            })
-            .map(|col| (col, false))
-            .collect();
+                    };
+                candidate.then(|| {
+                    let index = clusters.len();
+                    clusters.push(SystemCluster {
+                        text: cell,
+                        may_supply: false,
+                        last_face: None,
+                    });
+                    index
+                })
+            });
+            if let Some(index) = *cluster {
+                remaining.push((col, index));
+            }
+        }
         if remaining.is_empty() {
             continue;
         }
@@ -698,10 +739,9 @@ fn shape_with_system_fonts(
                 continue;
             }
             eligible.clear();
-            for (col, may_supply) in &mut remaining {
-                if cluster_covered(&coverage.codepoints, &inputs.cells[*col]) {
-                    *may_supply = true;
-                    eligible.push(*col);
+            for &(col, cluster) in &remaining {
+                if clusters[cluster].covered_by(index, &coverage.codepoints) {
+                    eligible.push(col);
                 }
             }
             if eligible.is_empty() {
@@ -726,22 +766,11 @@ fn shape_with_system_fonts(
             };
             let shaper = ShaperFont::new(&loaded.shaping_font);
             let font_idx = inputs.fonts.system_font_index(index);
-            let eligible_bytes = col_map
-                .chunk_by(|a, b| a == b)
-                .map(|bytes| {
-                    let col = usize::from(bytes[0]);
-                    let eligible = eligible.binary_search(&col).is_ok();
-                    (bytes.len(), eligible)
-                })
-                .collect::<Vec<_>>();
-            let mut offset = 0;
-            for spans in eligible_bytes.chunk_by(|a, b| a.1 == b.1) {
-                let start = offset;
-                offset += spans.iter().map(|span| span.0).sum::<usize>();
-                if !spans[0].1 {
-                    continue;
-                }
-                let span = start..offset;
+            eligible_columns.resize(inputs.cells.len(), false);
+            for &col in &eligible {
+                eligible_columns[col] = true;
+            }
+            for span in system_shaping_spans(col_map, &eligible_columns) {
                 let Some(buffer) = shape_range(
                     inputs.row_text,
                     run.start + span.start..run.start + span.end,
@@ -768,19 +797,36 @@ fn shape_with_system_fonts(
                     state,
                 );
             }
+            for &col in &eligible {
+                eligible_columns[col] = false;
+            }
             remaining.retain(|&(col, _)| !state.has_glyph[col]);
             if remaining.is_empty() {
                 break;
             }
         }
         if coverage.is_some() {
-            for (col, may_supply) in remaining {
-                if !may_supply {
+            for &(col, cluster) in &remaining {
+                if !clusters[cluster].may_supply {
                     missing.record(&inputs.cells[col], color_only);
                 }
             }
         }
     }
+}
+
+fn system_shaping_spans<'a>(
+    col_map: &'a [u16],
+    eligible: &'a [bool],
+) -> impl Iterator<Item = Range<usize>> + 'a {
+    let mut offset = 0;
+    col_map
+        .chunk_by(|&a, &b| eligible[usize::from(a)] == eligible[usize::from(b)])
+        .filter_map(move |bytes| {
+            let start = offset;
+            offset += bytes.len();
+            eligible[usize::from(bytes[0])].then_some(start..offset)
+        })
 }
 
 fn system_visible(cell: &str) -> bool {
@@ -1505,8 +1551,16 @@ mod tests {
 
         let missed = SmolStr::new("\u{0915}\u{0917}");
         let text = SmolStr::new("\u{0915}\u{FE0F}");
-        let cells = [missed.clone(), text.clone()];
-        let attrs = [CellAttrs::empty(); 2];
+        let cells = [
+            missed.clone(),
+            text.clone(),
+            text.clone(),
+            missed.clone(),
+            SmolStr::new(" "),
+            text.clone(),
+            SmolStr::new("a"),
+        ];
+        let attrs = [CellAttrs::empty(); 7];
         fonts.shape_row(&cells, &attrs);
         assert!(fonts.missing_system_coverage.clusters.is_empty());
         fonts.fonts.system.flush();
@@ -1525,10 +1579,17 @@ mod tests {
 
         for _ in 0..2 {
             let glyphs = fonts.shape_row(&cells, &attrs);
-            let missing = glyphs.iter().find(|g| g.col == 0).unwrap();
-            let shaped = glyphs.iter().find(|g| g.col == 1).unwrap();
-            assert_eq!(missing.font_index, crate::rasterize::MISSING_FONT_INDEX);
-            assert_eq!(shaped.font_index, 1);
+            for col in [0, 3] {
+                let missing = glyphs.iter().find(|g| g.col == col).unwrap();
+                assert_eq!(missing.font_index, crate::rasterize::MISSING_FONT_INDEX);
+            }
+            for col in [1, 2, 5] {
+                let shaped = glyphs.iter().find(|g| g.col == col).unwrap();
+                assert_eq!(shaped.font_index, 1);
+                assert_eq!(shaped.cells_wide, 1);
+            }
+            let latin = glyphs.iter().find(|g| g.col == 6).unwrap();
+            assert_eq!(latin.font_index, 0);
         }
     }
 
