@@ -3,6 +3,7 @@ use std::time::Duration;
 use parking_lot::MutexGuard;
 use utils41::Instant;
 
+use crate::ItermDownload;
 use crate::MouseButton;
 use crate::MouseEventKind;
 use crate::MouseModifiers;
@@ -548,9 +549,19 @@ impl TerminalProcessor {
 
     pub(crate) fn process(
         &mut self,
+        access: TerminalAccess<'_, '_>,
+        data: &[u8],
+        budget: Option<&mut BatchBudget<'_>>,
+    ) -> (usize, TerminalEffects) {
+        self.process_with_downloads(access, data, budget, Vec::new())
+    }
+
+    pub(crate) fn process_with_downloads(
+        &mut self,
         mut access: TerminalAccess<'_, '_>,
         data: &[u8],
         mut budget: Option<&mut BatchBudget<'_>>,
+        iterm_downloads: Vec<ItermDownload>,
     ) -> (usize, TerminalEffects) {
         let standalone = matches!(access, TerminalAccess::Exclusive(_));
         let terminal = access.terminal();
@@ -569,7 +580,10 @@ impl TerminalProcessor {
         if standalone {
             host_effects.encode_clipboard_replies();
         }
-        let mut effects = TerminalEffects::default();
+        let mut effects = TerminalEffects {
+            iterm_downloads,
+            ..TerminalEffects::default()
+        };
         let mut root_offset = 0;
         let pace_scroll = budget.as_ref().is_some_and(|budget| budget.pace_scroll);
 

@@ -201,11 +201,15 @@ pub(crate) async fn run_terminal_task(
                 let (consumed, needs_encoding) = {
                     let mut terminal = terminal.lock();
                     let before = terminal.scroll_generation();
-                    let (consumed, effects) = processor.process(
+                    // Downloads share the batch limit. Give the parser the
+                    // existing queue so Kitty can reply before merging effects.
+                    let (consumed, mut effects) = processor.process_with_downloads(
                         TerminalAccess::Shared(&mut terminal),
                         &buf[offset..read.min(offset + PARSE_SLICE)],
                         Some(&mut budget),
+                        std::mem::take(&mut batch_effects.iterm_downloads),
                     );
+                    batch_effects.iterm_downloads = std::mem::take(&mut effects.iterm_downloads);
                     pace_scroll = budget.pace_scroll && terminal.pace_scroll_since(before);
                     let needs_encoding = effects
                         .clipboard_replies
@@ -418,6 +422,71 @@ mod tests {
             *replies.lock(),
             [(b"\x1b[0n".to_vec(), 1), (b"\x1b[1;1R".to_vec(), 0)]
         );
+    }
+
+    #[test]
+    fn fifth_kitty_download_in_a_batch_replies_busy_across_parse_slices() {
+        use std::fmt::Write;
+
+        let mut input = b"\x1b]5113;ac=send;id=test\x07".to_vec();
+        let mut expected = "\x1b]5113;ac=status;id=test;st=T0s=\x1b\\".to_owned();
+        for (slice, byte) in (b'a'..=b'e').enumerate() {
+            input.resize(input.len().max(slice * super::PARSE_SLICE), 0);
+            let name = BASE64.encode([byte]);
+            input.extend_from_slice(
+                format!(
+                    "\x1b]5113;ac=file;id=test;fid={byte};n={name}\x07\x1b]5113;ac=end_data;\
+                     id=test;fid={byte};d={name}\x07"
+                )
+                .as_bytes(),
+            );
+            write!(
+                expected,
+                "\x1b]5113;ac=status;id=test;fid={byte};st=U1RBUlRFRA==\x1b\\\x1b]5113;ac=status;\
+                 id=test;fid={byte};st={}\x1b\\",
+                if byte == b'e' {
+                    "RUJVU1k="
+                } else {
+                    "T0s=;sz=1"
+                },
+            )
+            .unwrap();
+        }
+
+        let mut terminal = TestTerm::new_80x24().inner;
+        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
+        let reader = reader_with_ended_output(&input, PtyOutputEnd::Eof);
+        let stop = Arc::new(AtomicBool::new(false));
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let delivered = batches.clone();
+        let batch_start = Instant::now();
+        crate::thread::parser_runtime()
+            .unwrap()
+            .block_on(super::run_terminal_task(
+                &Arc::default(),
+                Arc::new(Mutex::new(terminal)),
+                reader,
+                stop.clone(),
+                publisher,
+                &|| stop.store(true, Ordering::Release),
+                Box::new(|_| {}),
+                Box::new(move |effects| delivered.lock().push(effects)),
+                &Mutex::default(),
+                &mut None,
+                &mut None,
+                || batch_start,
+            ));
+        let batches = batches.lock();
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        assert_eq!(batch.host_bytes, expected.as_bytes());
+        assert_eq!(batch.dropped_iterm_downloads, 1);
+        let downloads: Vec<_> = batch
+            .iterm_downloads
+            .iter()
+            .map(|download| download.bytes.as_slice())
+            .collect();
+        assert_eq!(downloads, [b"a", b"b", b"c", b"d"]);
     }
 
     #[test]
