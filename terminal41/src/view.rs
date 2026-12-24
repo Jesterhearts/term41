@@ -8,6 +8,7 @@ use crate::TerminalMetadata;
 use crate::Viewport;
 use crate::VisibleImage;
 use crate::lifecycle_ops;
+use crate::lifecycle_ops::PromptTarget;
 use crate::prompt;
 use crate::screen;
 use crate::screen::row::CellSpace;
@@ -81,39 +82,18 @@ impl crate::Terminal {
         &mut self,
         target: ScrollTarget,
     ) {
-        let top = lifecycle_ops::document_viewport_top(&self.active, &self.viewport);
-        let row = if matches!(target, ScrollTarget::PreviousMark | ScrollTarget::NextMark) {
-            let screen = &self.active;
-            let mut marks = screen::completed_document_blocks(screen)
-                .map(|(base, block)| (base, &block.grid.rows))
-                .chain(std::iter::once((
-                    screen::active_block_document_base(screen),
-                    &screen.grid.rows,
-                )))
-                .flat_map(|(base, rows)| {
-                    rows.iter()
-                        .enumerate()
-                        .filter(|(_, row)| row.bookmark)
-                        .map(move |(i, _)| base + i as u64)
-                });
-            if matches!(target, ScrollTarget::NextMark) {
-                marks.find(|&row| row > top)
-            } else {
-                marks.take_while(|&row| row < top).last()
+        let prompt_target = match target {
+            ScrollTarget::PreviousMark | ScrollTarget::NextMark => None,
+            ScrollTarget::PreviousPrompt | ScrollTarget::PreviousCommand => {
+                Some(PromptTarget::Previous)
             }
-        } else {
-            let mut rows = prompt::navigation_prompt_rows(&self.active, |exit| match target {
-                ScrollTarget::PreviousFailedCommand => exit.is_some_and(|code| code != 0),
-                ScrollTarget::PreviousSuccessfulCommand => exit == Some(0),
-                _ => true,
-            });
-            if matches!(target, ScrollTarget::NextPrompt) {
-                rows.find(|&row| row > top)
-            } else {
-                rows.take_while(|&row| row < top).last()
-            }
+            ScrollTarget::NextPrompt => Some(PromptTarget::Next),
+            ScrollTarget::PreviousFailedCommand => Some(PromptTarget::PreviousFailed),
+            ScrollTarget::PreviousSuccessfulCommand => Some(PromptTarget::PreviousSuccessful),
         };
-        if let Some(row) = row {
+        if let Some(target) = prompt_target {
+            lifecycle_ops::scroll_to_prompt(&mut self.active, &self.viewport, target, None);
+        } else if let Some(row) = self.bookmark_target(matches!(target, ScrollTarget::NextMark)) {
             lifecycle_ops::scroll_document_row_to_viewport_top(
                 &mut self.active,
                 &self.viewport,
@@ -121,6 +101,27 @@ impl crate::Terminal {
             );
         }
         self.invalidate_snapshot_rows();
+    }
+
+    fn bookmark_target(
+        &self,
+        forward: bool,
+    ) -> Option<u64> {
+        let top = lifecycle_ops::document_viewport_top(&self.active, &self.viewport);
+        let screen = &self.active;
+        let marks = screen::completed_document_blocks(screen)
+            .map(|(base, block)| (base, &block.grid.rows))
+            .chain(std::iter::once((
+                screen::active_block_document_base(screen),
+                &screen.grid.rows,
+            )))
+            .flat_map(|(base, rows)| {
+                rows.iter()
+                    .enumerate()
+                    .filter(|(_, row)| row.bookmark)
+                    .map(move |(i, _)| base + i as u64)
+            });
+        lifecycle_ops::navigation_row(marks, top, forward)
     }
 
     /// Update search, selection, and viewport as one presentation change.
@@ -477,7 +478,7 @@ pub fn scroll_to_prev_prompt(
     viewport: &Viewport,
     document: &prompt::CommandBlockDocument,
 ) {
-    lifecycle_ops::scroll_to_prev_prompt(screen, viewport, document)
+    lifecycle_ops::scroll_to_prompt(screen, viewport, PromptTarget::Previous, Some(document))
 }
 
 /// Move the viewport to the next prompt below the current viewport top.
@@ -486,7 +487,7 @@ pub fn scroll_to_next_prompt(
     viewport: &Viewport,
     document: &prompt::CommandBlockDocument,
 ) {
-    lifecycle_ops::scroll_to_next_prompt(screen, viewport, document)
+    lifecycle_ops::scroll_to_prompt(screen, viewport, PromptTarget::Next, Some(document))
 }
 
 /// Move the viewport to the previous failed command above the current
@@ -496,7 +497,12 @@ pub fn scroll_to_prev_failed_command(
     viewport: &Viewport,
     document: &prompt::CommandBlockDocument,
 ) {
-    lifecycle_ops::scroll_to_prev_failed_command(screen, viewport, document)
+    lifecycle_ops::scroll_to_prompt(
+        screen,
+        viewport,
+        PromptTarget::PreviousFailed,
+        Some(document),
+    )
 }
 
 /// Move the viewport to the previous command above the current viewport top.
@@ -515,7 +521,12 @@ pub fn scroll_to_prev_successful_command(
     viewport: &Viewport,
     document: &prompt::CommandBlockDocument,
 ) {
-    lifecycle_ops::scroll_to_prev_successful_command(screen, viewport, document)
+    lifecycle_ops::scroll_to_prompt(
+        screen,
+        viewport,
+        PromptTarget::PreviousSuccessful,
+        Some(document),
+    )
 }
 
 /// Scroll the viewport downward toward the live bottom. Returns the actual

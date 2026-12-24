@@ -98,8 +98,7 @@ pub(crate) fn deactivate_page_memory(
         .ensure_row_count(viewport.rows as usize, viewport.cols);
     screen.cursor.row = screen.cursor.row.min(viewport.rows.saturating_sub(1));
     screen.offset = 0;
-    let limit = screen.grid.scrollback_limit;
-    crate::feature::apply_scrollback_limit(screen, viewport, limit);
+    screen.trim_scrollback(viewport);
 }
 
 /// Resize existing pages or initialize page memory for an explicit request.
@@ -374,6 +373,23 @@ mod tests {
         }
         let viewport = term.inner.viewport;
         assert!(scroll_viewport_up(&mut term.inner.active, &viewport, 5) > 0);
+    }
+
+    #[test]
+    fn leaving_page_memory_applies_the_current_scrollback_budget() {
+        let mut term = TestTerm::new(8, 3, 20, 16, 8);
+        term.process(b"old\r\nnewer\r\nkeep\r\nstill\r\nlast");
+        term.process(b"\x1b[1Uother page");
+        term.set_scrollback_policy(1);
+        assert!(term.active.grid.rows.len() > 4);
+
+        term.process(b"\x1b[!p");
+
+        assert!(term.active.page_memory.is_none());
+        assert_eq!(term.active.grid.total_popped, 1);
+        assert_eq!(term.active.grid.rows.len(), 4);
+        assert_eq!(term.active.grid.rows[0].cells.concat().trim_end(), "newer");
+        assert_eq!(term.row_text(2).trim_end(), "last");
     }
 
     #[test]

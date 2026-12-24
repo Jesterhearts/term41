@@ -154,8 +154,8 @@ fn resize_scrolling_grid(
         trim_unused_tail(grid, last_used_row);
     }
 
-    let popped_before = grid.total_popped;
     let popped = if width_changed {
+        let popped_before = grid.total_popped;
         let fixed_start = (!screen.autowrap).then_some(visible_start);
         let popped = reflow_grid_with_images(
             grid,
@@ -170,9 +170,13 @@ fn resize_scrolling_grid(
         }
         popped
     } else {
-        trim_to_row_budget(grid, max_rows);
-        let popped = grid.total_popped - popped_before;
+        let popped = grid.trim_to_row_budget(max_rows);
         rebase_images_after_front_trim(images, popped);
+        if let Some(metadata) = metadata {
+            metadata
+                .command_metas
+                .retire_before(grid.total_popped as u64);
+        }
         popped
     };
 
@@ -294,7 +298,7 @@ fn reflow_grid_with_images(
     } else {
         grid::reflow_rows(grid, new_cols, positions, max_rows);
     }
-    trim_to_row_budget(grid, max_rows);
+    grid.trim_to_row_budget(max_rows);
     let popped = grid.total_popped - popped_before;
 
     let image_positions = &positions[image_start..image_start + image_ids.len()];
@@ -331,12 +335,36 @@ fn trim_unused_tail(
     }
 }
 
-fn trim_to_row_budget(
-    grid: &mut Grid,
-    max_rows: usize,
-) {
-    while grid.rows.len() > max_rows {
-        grid.pop_front_row();
+impl Grid {
+    /// Evict the oldest rows over budget and return the number removed.
+    fn trim_to_row_budget(
+        &mut self,
+        max_rows: usize,
+    ) -> usize {
+        let popped = self.rows.len().saturating_sub(max_rows);
+        for _ in 0..popped {
+            self.pop_front_row();
+        }
+        popped
+    }
+}
+
+impl Screen {
+    /// Apply the retained history budget after a policy or page-memory change.
+    pub(crate) fn trim_scrollback(
+        &mut self,
+        viewport: &Viewport,
+    ) {
+        if super::page_memory_active(self) {
+            return;
+        }
+        let max_rows = viewport.rows as usize + self.grid.scrollback_limit as usize;
+        let popped = self.grid.trim_to_row_budget(max_rows);
+        rebase_images_after_front_trim(&mut self.images, popped);
+        super::trim_scrollback_blocks(self, viewport);
+        if self.offset != 0 {
+            self.offset = self.offset.min(rendered_scrollback_len(self, viewport));
+        }
     }
 }
 
@@ -347,6 +375,59 @@ mod tests {
     use crate::screen::row::LineAttr;
     use crate::test_support::TestTerm;
     use crate::test_support::place_test_image;
+
+    #[test]
+    fn resizing_to_the_same_host_size_preserves_margins() {
+        for status in [b"".as_slice(), b"\x1b[2$~"] {
+            let mut term = TestTerm::new_80x24();
+            term.process(status);
+            term.process(b"\x1b[4;20r\x1b[?69h\x1b[3;70s\x1b[?6h");
+
+            term.resize(80, 24);
+            term.process(b"\x1b[999;999H\x1b[6n");
+            assert_eq!(term.take_pending_output(), b"\x1b[17;68R");
+
+            term.resize(100, 30);
+            term.process(b"\x1b[999;999H\x1b[6n");
+            let expected = if status.is_empty() {
+                b"\x1b[30;100R"
+            } else {
+                b"\x1b[29;100R"
+            };
+            assert_eq!(term.take_pending_output(), expected);
+        }
+    }
+
+    #[test]
+    fn zero_height_matches_the_single_row_host_size() {
+        let mut term = TestTerm::new(8, 1, 0, 16, 8);
+        term.process(b"\x1b[2$~\x1b[?69h\x1b[2;6s\x1b[?6h");
+        assert!(!term.status_line_visible());
+
+        term.resize(8, 0);
+        term.process(b"\x1b[99;99H\x1b[6n");
+
+        assert_eq!(term.take_pending_output(), b"\x1b[1;5R");
+    }
+
+    #[test]
+    fn shrinking_height_immediately_retires_evicted_primary_command_metadata() {
+        for alternate in [false, true] {
+            let mut term = TestTerm::new(10, 4, 0, 16, 8);
+            term.process(b"\x1b]133;A\x07$ cmd\x1b]133;B\x07\r\n\x1b]133;C\x07one\r\ntwo\r\nthree");
+            let prompt = term.metadata.current_prompt_row.unwrap();
+            assert!(term.metadata.command_metas.contains_key(&prompt));
+            if alternate {
+                term.process(b"\x1b[?1049h");
+            }
+
+            term.resize(10, 2);
+
+            let primary = if alternate { &term.stash } else { &term.active };
+            assert!(primary.grid.total_popped as u64 > prompt);
+            assert!(!term.metadata.command_metas.contains_key(&prompt));
+        }
+    }
 
     #[test]
     fn no_wrap_clips_live_rows_but_reflows_history() {
@@ -432,7 +513,7 @@ mod tests {
     #[test]
     fn resize_preserves_origin_mode_cursor_on_an_implicit_blank_row() {
         for cols in [8, 10] {
-            let mut term = TestTerm::new(8, 6, 100, 16, 8);
+            let mut term = TestTerm::new(9, 6, 100, 16, 8);
             term.resize(8, 6);
             assert_eq!(term.active.grid.rows.len(), 1);
             term.process(b"\x1b[3;6r\x1b[?6h");

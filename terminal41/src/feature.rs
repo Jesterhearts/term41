@@ -5,7 +5,6 @@ use crate::ColorPalette;
 use crate::DrcsStore;
 use crate::Screen;
 use crate::StatusDisplayKind;
-use crate::Viewport;
 use crate::dec::r#macro::MacroEncoding;
 use crate::dec::r#macro::MacroStore;
 use crate::dec::udk::DecModifierKey;
@@ -133,33 +132,4 @@ pub(crate) fn apply_status_display_mode(
         screen::resize_screen(screen, cols, old_rows, cols, new_rows, metadata);
     }
     new_rows
-}
-
-pub(crate) fn apply_scrollback_limit(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    limit: u32,
-) {
-    screen.grid.scrollback_limit = limit;
-
-    if screen::page_memory_active(screen) {
-        return;
-    }
-
-    let max_rows = viewport.rows as usize + limit as usize;
-    let grid = &mut screen.grid;
-    let popped_before = grid.rows.len();
-    while grid.rows.len() > max_rows {
-        grid.pop_front_row();
-    }
-    let popped = popped_before - grid.rows.len();
-    if popped > 0 {
-        crate::image::rebase_images_after_front_trim(&mut screen.images, popped);
-    }
-    screen::trim_scrollback_blocks(screen, viewport);
-    if screen.offset != 0 {
-        screen.offset = screen
-            .offset
-            .min(screen::rendered_scrollback_len(screen, viewport));
-    }
 }

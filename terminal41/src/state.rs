@@ -647,13 +647,15 @@ impl Terminal {
         rows: u32,
     ) {
         let cols = cols.max(1);
-        if self.viewport.cols != cols
-            || self.viewport.rows + screen::status_line_rows(&self.active) != rows
+        let rows = rows.max(MIN_MAIN_ROWS);
+        if self.viewport.cols == cols
+            && lifecycle_ops::total_rows(&self.active, &self.viewport) == rows
         {
-            self.modes.clear_locator_position();
-            self.shell_prompt_trust.clear_right_prompt();
-            self.snapshot.invalidate_grid();
+            return;
         }
+        self.modes.clear_locator_position();
+        self.shell_prompt_trust.clear_right_prompt();
+        self.snapshot.invalidate_grid();
         if self.viewport.cols != cols {
             // Width reflow changes both row boundaries and cell positions.
             self.clear_selection();

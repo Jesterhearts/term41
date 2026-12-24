@@ -14,7 +14,6 @@ use crate::dec::color::effective_palette;
 use crate::dec::color::rebase_theme_entries;
 use crate::dynamic_color::RuntimeColorOverrides;
 use crate::dynamic_color::runtime_palette;
-use crate::feature;
 use crate::lifecycle_ops;
 use crate::report::write_color_scheme_report;
 use crate::screen;
@@ -126,6 +125,14 @@ impl crate::Terminal {
             &self.viewport,
             settings.scrollback_lines,
         );
+        let primary = if self.on_alt_screen {
+            &self.stash
+        } else {
+            &self.active
+        };
+        self.metadata
+            .command_metas
+            .retire_before(primary.grid.total_popped as u64);
         self.search.invalidate();
         self.validate_retained_selection();
         set_feature_permissions(&mut self.protocol, settings.permissions.clone());
@@ -282,13 +289,15 @@ pub fn set_scrollback_policy(
     viewport: &Viewport,
     limit: u32,
 ) {
-    if on_alt_screen {
+    let (primary, rows) = if on_alt_screen {
         let rows = lifecycle_ops::total_rows(active, viewport)
-            .saturating_sub(crate::screen::status_line_rows(stash));
-        feature::apply_scrollback_limit(stash, &Viewport { rows, ..*viewport }, limit);
+            .saturating_sub(screen::status_line_rows(stash));
+        (stash, rows)
     } else {
-        feature::apply_scrollback_limit(active, viewport, limit);
-    }
+        (active, viewport.rows)
+    };
+    primary.grid.scrollback_limit = limit;
+    primary.trim_scrollback(&Viewport { rows, ..*viewport });
 }
 
 /// Replace the default status-line display mode and resize screens as needed.
@@ -369,6 +378,29 @@ mod tests {
         assert_eq!(term.active.grid.rows.len(), baseline);
         term.process(b"more output\r\n");
         assert_eq!(term.active.grid.rows.len(), baseline + 1);
+    }
+
+    #[test]
+    fn settings_immediately_retire_evicted_primary_command_metadata() {
+        for alternate in [false, true] {
+            let mut term = TestTerm::new(10, 2, 100, 16, 8);
+            term.process(b"\x1b]133;A\x07$ cmd\x1b]133;B\x07\r\n\x1b]133;C\x07one\r\ntwo\r\nthree");
+            let prompt = term.metadata.current_prompt_row.unwrap();
+            assert!(term.metadata.command_metas.contains_key(&prompt));
+            if alternate {
+                term.process(b"\x1b[?1049h");
+            }
+            let config = config41::Config {
+                scrollback_lines: 0,
+                ..Default::default()
+            };
+
+            term.apply_settings((&config).into());
+
+            let primary = if alternate { &term.stash } else { &term.active };
+            assert!(primary.grid.total_popped as u64 > prompt);
+            assert!(!term.metadata.command_metas.contains_key(&prompt));
+        }
     }
 
     #[test]

@@ -103,54 +103,59 @@ pub(crate) fn scroll_viewport_up(
     delta
 }
 
-pub(crate) fn scroll_to_prev_prompt(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    document: &prompt::CommandBlockDocument,
-) {
-    scroll_to_prev_prompt_matching(screen, viewport, document, |_| true);
+#[derive(Clone, Copy)]
+pub(crate) enum PromptTarget {
+    Previous,
+    Next,
+    PreviousFailed,
+    PreviousSuccessful,
 }
 
-pub(crate) fn scroll_to_prev_failed_command(
+pub(crate) fn scroll_to_prompt(
     screen: &mut Screen,
     viewport: &Viewport,
-    document: &prompt::CommandBlockDocument,
-) {
-    scroll_to_prev_prompt_matching(screen, viewport, document, |block| {
-        block.state == prompt::CommandBlockState::Failed
-    });
-}
-
-pub(crate) fn scroll_to_prev_successful_command(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    document: &prompt::CommandBlockDocument,
-) {
-    scroll_to_prev_prompt_matching(screen, viewport, document, |block| {
-        block.state == prompt::CommandBlockState::Succeeded
-    });
-}
-
-fn scroll_to_prev_prompt_matching(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    document: &prompt::CommandBlockDocument,
-    keep: impl Fn(&prompt::CommandBlockView) -> bool,
+    target: PromptTarget,
+    document: Option<&prompt::CommandBlockDocument>,
 ) {
     let top = document_viewport_top(screen, viewport);
-    if let Some(block) = prompt::previous_command_block_matching(document, top, keep) {
-        scroll_document_row_to_viewport_top(screen, viewport, block.prompt.rendered_row);
+    let forward = matches!(target, PromptTarget::Next);
+    let keep = |succeeded| match target {
+        PromptTarget::PreviousFailed => succeeded == Some(false),
+        PromptTarget::PreviousSuccessful => succeeded == Some(true),
+        _ => true,
+    };
+    let row = if let Some(document) = document {
+        let block = if forward {
+            prompt::next_command_block_after(document, top)
+        } else {
+            prompt::previous_command_block_matching(document, top, |block| {
+                keep(match block.state {
+                    prompt::CommandBlockState::Succeeded => Some(true),
+                    prompt::CommandBlockState::Failed => Some(false),
+                    _ => None,
+                })
+            })
+        };
+        block.map(|block| block.prompt.rendered_row)
+    } else {
+        let rows = prompt::navigation_prompt_rows(screen, |exit| keep(exit.map(|code| code == 0)));
+        navigation_row(rows, top, forward)
+    };
+    if let Some(row) = row {
+        scroll_document_row_to_viewport_top(screen, viewport, row);
     }
 }
 
-pub(crate) fn scroll_to_next_prompt(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    document: &prompt::CommandBlockDocument,
-) {
-    let top = document_viewport_top(screen, viewport);
-    if let Some(block) = prompt::next_command_block_after(document, top) {
-        scroll_document_row_to_viewport_top(screen, viewport, block.prompt.rendered_row);
+/// Pick the nearest row in the requested direction from rows in document order.
+pub(crate) fn navigation_row(
+    mut rows: impl Iterator<Item = u64>,
+    top: u64,
+    forward: bool,
+) -> Option<u64> {
+    if forward {
+        rows.find(|&row| row > top)
+    } else {
+        rows.take_while(|&row| row < top).last()
     }
 }
 
@@ -1704,6 +1709,9 @@ mod tests {
     use crate::test_support::TestTerm;
     use crate::test_support::emit_prompt;
     use crate::test_support::place_test_image;
+    use crate::view::ScrollTarget;
+    use crate::view::scroll_to_prev_failed_command;
+    use crate::view::scroll_to_prev_successful_command;
 
     fn previous_prompt_row(
         term: &TestTerm,
@@ -2245,7 +2253,9 @@ mod tests {
         let document =
             prompt::command_block_document(&term.inner.active, &term.metadata.command_metas);
         scroll_to_prev_failed_command(&mut term.inner.active, &term.inner.viewport, &document);
-
+        assert_top_is(&term, target);
+        term.set_viewport_offset(0);
+        term.scroll_to(ScrollTarget::PreviousFailedCommand);
         assert_top_is(&term, target);
     }
 
@@ -2263,7 +2273,9 @@ mod tests {
         let document =
             prompt::command_block_document(&term.inner.active, &term.metadata.command_metas);
         scroll_to_prev_successful_command(&mut term.inner.active, &term.inner.viewport, &document);
-
+        assert_top_is(&term, target);
+        term.set_viewport_offset(0);
+        term.scroll_to(ScrollTarget::PreviousSuccessfulCommand);
         assert_top_is(&term, target);
     }
 
@@ -2285,10 +2297,8 @@ mod tests {
 
         let mut offsets = Vec::new();
         for _ in 0..3 {
-            let document =
-                prompt::command_block_document(&term.inner.active, &term.metadata.command_metas);
             let target = previous_prompt_row(&term, |_| true);
-            scroll_to_prev_prompt(&mut term.inner.active, &term.inner.viewport, &document);
+            term.scroll_to(ScrollTarget::PreviousPrompt);
             assert_top_is(&term, target);
             offsets.push(term.active.offset);
         }
@@ -2297,13 +2307,8 @@ mod tests {
             "each jump should move further up: {offsets:?}"
         );
 
-        let document =
-            prompt::command_block_document(&term.inner.active, &term.metadata.command_metas);
-        scroll_to_next_prompt(&mut term.inner.active, &term.inner.viewport, &document);
-        assert!(
-            term.active.offset < offsets[offsets.len() - 1],
-            "the next-prompt jump should come back down"
-        );
+        term.scroll_to(ScrollTarget::NextPrompt);
+        assert_eq!(term.active.offset, offsets[1]);
     }
 
     #[test]
@@ -2322,6 +2327,11 @@ mod tests {
                 &term.inner.viewport,
                 &document,
             );
+            assert_top_is(&term, previous_prompt.rendered_row);
+        }
+        term.set_viewport_offset(0);
+        for previous_prompt in previous_prompts {
+            term.scroll_to(ScrollTarget::PreviousCommand);
             assert_top_is(&term, previous_prompt.rendered_row);
         }
     }
