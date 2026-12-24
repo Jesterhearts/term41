@@ -1,9 +1,11 @@
 """Test benchmark isolation and shutdown without a terminal or X11 server."""
 
 import os
+import select
 import signal
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -95,6 +97,117 @@ class BenchmarkFloodTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Oversized"):
             bench_input.receive(events, "key")
         events.readline.assert_called_once_with(bench_input.EVENT_MAX_BYTES + 1)
+
+
+@unittest.skipUnless(os.name == "posix", "requires POSIX terminal I/O")
+class PosixFloodTests(unittest.TestCase):
+    def test_partial_writes_keep_order_and_retry_after_readiness_timeout(self):
+        writes = []
+        replies = iter([2, BlockingIOError(), 0, 3, 1, BrokenPipeError()])
+
+        def write(fd, data):
+            writes.append((fd, bytes(data)))
+            reply = next(replies)
+            if isinstance(reply, OSError):
+                raise reply
+            return reply
+
+        with (
+            tempfile.TemporaryDirectory() as home,
+            mock.patch.object(os, "ttyname", return_value="/dev/tty") as ttyname,
+            mock.patch.object(os, "open", return_value=17) as open_tty,
+            mock.patch.object(os, "close") as close_tty,
+            mock.patch.object(os, "write", side_effect=write),
+            mock.patch.object(os, "pwrite", wraps=os.pwrite) as progress,
+            mock.patch.object(select, "select", return_value=([], [], [])) as wait,
+            self.assertRaises(BrokenPipeError),
+        ):
+            bench_input.write_posix_flood(str(Path(home) / "events"), b"01234")
+        ttyname.assert_called_once_with(1)
+        open_tty.assert_called_once_with(
+            "/dev/tty", os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY
+        )
+        close_tty.assert_called_once_with(17)
+        self.assertEqual(
+            writes,
+            [
+                (17, data)
+                for data in [b"01234", b"234", b"234", b"234", b"01234", b"1234"]
+            ],
+        )
+        self.assertEqual(
+            [
+                int.from_bytes(call.args[1], "little")
+                for call in progress.call_args_list
+            ],
+            [2, 5, 6],
+        )
+        self.assertEqual(
+            wait.call_args_list,
+            [mock.call([], [17], [], bench_input.FLOOD_POLL_SECONDS)] * 2,
+        )
+
+    def test_flood_keeps_writing_after_repeated_terminal_interrupts(self):
+        import pty
+        import termios
+
+        with tempfile.TemporaryDirectory() as home:
+            events_path = Path(home) / "events"
+            progress = Path(home) / "events.bytes"
+            pid, master = pty.fork()
+            if pid == 0:
+                try:
+                    os.execv(
+                        sys.executable,
+                        [
+                            sys.executable,
+                            bench_input.__file__,
+                            "--visual-flood",
+                            str(events_path),
+                        ],
+                    )
+                finally:
+                    os._exit(127)
+
+            def drain_to(target):
+                deadline = time.monotonic() + 3
+                while bench_input.flood_progress(progress) < target:
+                    remaining = deadline - time.monotonic()
+                    self.assertGreater(remaining, 0, "PTY writer did not make progress")
+                    if select.select([master], [], [], min(remaining, 0.01))[0]:
+                        os.read(master, 65536)
+
+            try:
+                drain_to(bench_input.FLOOD_WARMUP_BYTES)
+                flags = termios.tcgetattr(master)[3]
+                self.assertTrue(flags & termios.ISIG)
+                self.assertFalse(flags & termios.NOFLSH)
+                with events_path.open("rb") as events:
+                    for _ in range(12):
+                        # Let the writer fill the PTY before Ctrl-C flushes it.
+                        time.sleep(0.02)
+                        before = bench_input.flood_progress(progress)
+                        os.write(master, b"\x03")
+                        bench_input.receive(events, "interrupt")
+                        drain_to(before + bench_input.FLOOD_WARMUP_BYTES)
+                os.write(master, b"q")
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    reaped, status = os.waitpid(pid, os.WNOHANG)
+                    if reaped:
+                        pid = None
+                        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+                        break
+                    time.sleep(0.01)
+                self.assertIsNone(pid, "flood did not exit after q")
+            finally:
+                os.close(master)
+                if pid is not None:
+                    try:
+                        os.killpg(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    os.waitpid(pid, 0)
 
 
 class NativeInputTests(unittest.TestCase):

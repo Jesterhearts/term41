@@ -16,6 +16,7 @@ Delayed sampling can make the observed gap longer than the actual writer stall.
 import argparse
 import os
 import re
+import select
 import signal
 import statistics
 import subprocess
@@ -38,6 +39,29 @@ elif __package__:
     from . import bench_native
 else:
     import bench_native
+
+
+def write_posix_flood(path, block):
+    # Reopen the slave so O_NONBLOCK applies only to the writer. The inherited
+    # stdin and stdout can share a description and must keep their flags.
+    output = os.open(os.ttyname(1), os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    try:
+        with open(path + ".bytes", "wb", buffering=0) as progress:
+            data = memoryview(block)
+            total = 0
+            while True:
+                try:
+                    written = os.write(output, data[total % len(data) :])
+                except BlockingIOError:
+                    written = 0
+                if written:
+                    total += written
+                    os.pwrite(progress.fileno(), total.to_bytes(8, "little"), 0)
+                else:
+                    # Retry even if SIGINT flushing left no writable wakeup.
+                    select.select([], [output], [], FLOOD_POLL_SECONDS)
+    finally:
+        os.close(output)
 
 
 def flood(path, visual):
@@ -63,11 +87,7 @@ def flood(path, visual):
                     (f"{line:04d} " + "0123456789abcdef" * 6 + "\n").encode()
                     for line in range(512)
                 )
-            total = 0
-            with open(path + ".bytes", "wb", buffering=0) as progress:
-                while True:
-                    total += os.write(1, block)
-                    os.pwrite(progress.fileno(), total.to_bytes(8, "little"), 0)
+            return write_posix_flood(path, block)
         try:
             while (key := os.read(0, 1)) and key != b"q":
                 report("key")
