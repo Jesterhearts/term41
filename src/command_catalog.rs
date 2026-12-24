@@ -168,8 +168,6 @@ impl CommandCatalog {
         mut budget: ScanBudget,
     ) -> Self {
         let dirs = command_dirs(key.path.as_deref(), &[], key.working_directory.as_deref());
-        let configured_dirs =
-            command_dirs(None, &key.binary_dirs, key.working_directory.as_deref());
         #[cfg(windows)]
         let discovery = CommandDiscovery {
             extensions: key.extensions.clone(),
@@ -183,6 +181,8 @@ impl CommandCatalog {
         } = commands_in_dirs(dirs, &discovery, &mut budget);
         let mut paths = BTreeMap::new();
         if complete {
+            let configured_dirs =
+                command_dirs(None, &key.binary_dirs, key.working_directory.as_deref());
             for (comparison_key, (name, path)) in
                 commands_in_dirs(configured_dirs, &discovery, &mut budget).commands
             {
