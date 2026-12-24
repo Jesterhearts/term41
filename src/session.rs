@@ -5,6 +5,7 @@
 //! thread, and an [`InputEndpoint`], owned by the window thread. Both new
 //! windows and new tabs use this setup.
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io;
 use std::path::Path;
@@ -377,6 +378,47 @@ pub(crate) fn scene_for_synchronized_update(
     )
 }
 
+pub(crate) fn snapshot_for_tab_preview<'a>(
+    incoming: &'a terminal41::TermSnapshot,
+    route: &SessionRoute,
+) -> Cow<'a, terminal41::TermSnapshot> {
+    if !incoming.synchronized_update_active {
+        return Cow::Borrowed(incoming);
+    }
+    let (scene, _) = scene_for_synchronized_update(incoming, route.presented.lock().clone());
+    let snapshot = match scene {
+        Some(scene) => {
+            renderer41::frame_state::suspended_terminal_snapshot(&scene.snapshot, incoming)
+        }
+        None => renderer41::frame_state::initial_synchronized_snapshot(incoming),
+    };
+    Cow::Owned(snapshot)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn tab_preview_uses_the_latest_synchronized_capture_before_presentation() {
+    let (tab, _, _reader) = crate::renderer::test_support::test_tab_pty(TabId(1), "exec cat");
+    let mut terminal = terminal41::test_support::TestTerm::new_80x24();
+    let snapshot = |terminal: &mut terminal41::Terminal| {
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(terminal);
+        output.read().clone()
+    };
+
+    terminal.process(b"old\x1b[?2026h");
+    let first = snapshot(&mut terminal.inner);
+    let (presented, _) = scene_for_synchronized_update(&first, None);
+    tab.route.commit_presentation(presented.unwrap());
+
+    terminal.process(b"\x1b[?2026l\rnew\x1b[?2026h\rhidden");
+    let incoming = snapshot(&mut terminal.inner);
+    let preview = snapshot_for_tab_preview(&incoming, &tab.route);
+    assert_eq!(preview.rows[0].cells.concat().trim_end(), "new");
+    let presented = tab.route.presented.lock();
+    let presented = presented.as_ref().unwrap();
+    assert_eq!(presented.snapshot.rows[0].cells.concat().trim_end(), "old");
+}
+
 #[test]
 fn a_different_synchronized_capture_is_presented_even_if_rows_are_unchanged() {
     let mut terminal = terminal41::test_support::TestTerm::new_80x24();
@@ -725,8 +767,8 @@ fn spawn_session_inner(
         umask,
         window_sync_epoch,
     } = request;
-    let cell_width = fonts.cell_width;
-    let cell_height = fonts.cell_height;
+    let cell_width = fonts.cell_width();
+    let cell_height = fonts.cell_height();
     let mut terminal = Terminal::new(
         cols,
         rows,

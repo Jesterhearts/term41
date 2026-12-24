@@ -430,10 +430,7 @@ impl DragState {
         &mut self,
         name: u32,
     ) -> bool {
-        let cancelled_drag = self.owner().is_some_and(|(_, seat)| seat == name);
-        if cancelled_drag {
-            self.cancel();
-        }
+        let cancelled_drag = self.cancel_from_seat(name);
         if let Some(seat) = self.seats.remove(&name) {
             if let Some(pointer) = seat.pointer {
                 pointer.release();
@@ -445,6 +442,17 @@ impl DragState {
             if seat.seat.version() >= 5 {
                 seat.seat.release();
             }
+        }
+        cancelled_drag
+    }
+
+    fn cancel_from_seat(
+        &mut self,
+        name: u32,
+    ) -> bool {
+        let cancelled_drag = self.owner().is_some_and(|(_, seat)| seat == name);
+        if cancelled_drag {
+            self.cancel();
         }
         cancelled_drag
     }
@@ -503,6 +511,7 @@ impl Dispatch<wl_seat::WlSeat, u32> for DragState {
             pointer.release();
             seat.surface = None;
             seat.press_serial = None;
+            state.cancel_from_seat(*name);
         }
     }
 }
@@ -721,19 +730,37 @@ fn wayland_drag_releases_input_on_confirmation_and_stops_polling_after_completio
             &qh,
         );
     };
+    let pointer_lost = |state: &mut DragState, name| {
+        let seat = state.seats[&name].seat.clone();
+        <DragState as Dispatch<wl_seat::WlSeat, u32>>::event(
+            state,
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::Keyboard),
+            },
+            &name,
+            &connection,
+            &qh,
+        );
+    };
     let mut state = DragState {
         manager: wl_data_device_manager::WlDataDeviceManager::inert(backend.clone()),
-        seats: HashMap::from([(
-            seat_name,
-            Seat {
-                seat: wl_seat::WlSeat::inert(backend.clone()),
-                device: wl_data_device::WlDataDevice::inert(backend.clone()),
-                pointer: None,
-                surface: None,
-                press_serial: Some(1),
-                offer: None,
-            },
-        )]),
+        seats: [seat_name, seat_name + 1]
+            .into_iter()
+            .map(|name| {
+                (
+                    name,
+                    Seat {
+                        seat: wl_seat::WlSeat::inert(backend.clone()),
+                        device: wl_data_device::WlDataDevice::inert(backend.clone()),
+                        pointer: Some(pointer.clone()),
+                        surface: None,
+                        press_serial: Some(1),
+                        offer: None,
+                    },
+                )
+            })
+            .collect(),
         active: None,
         completed: None,
     };
@@ -805,6 +832,31 @@ fn wayland_drag_releases_input_on_confirmation_and_stops_polling_after_completio
         assert!(!state.owns_input(source.id));
         assert_eq!(state.dispatch_deadline(deadline), None);
     }
+
+    state.active = Some(ActiveDrag {
+        source,
+        tab: TabId(1),
+        seat: seat_name,
+        data: data.clone(),
+        icon: None,
+        transfer_deadline: None,
+    });
+    let seat = state.seats.get_mut(&seat_name).unwrap();
+    seat.press_serial = Some(1);
+    seat.offer = Some(DropOffer {
+        offer: wl_data_offer::WlDataOffer::inert(backend.clone()),
+        surface: 0,
+        position: (0.0, 0.0),
+    });
+    pointer_lost(&mut state, seat_name + 1);
+    assert!(state.owns_input(source.id));
+    pointer_lost(&mut state, seat_name);
+    assert!(!state.owns_input(source.id));
+    assert_eq!(state.dispatch_deadline(Instant::now()), None);
+    assert!(state.seats[&seat_name].press_serial.is_none());
+    assert!(state.seats[&seat_name].offer.is_none());
+    data_event(&mut state, wl_data_source::Event::DndFinished);
+    assert!(state.completed.is_none());
 
     state.active = Some(ActiveDrag {
         source,

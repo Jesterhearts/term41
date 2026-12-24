@@ -198,31 +198,9 @@ impl AppHost {
             .drag_preview_fonts
             .get_or_insert_with(|| FontSystem::new(None, 12.0, 2));
         fonts.sync_loaded_fonts();
-        let (incoming, presented) = {
-            let mut snapshots = endpoint.snapshot_output.lock();
-            let incoming = snapshots.read().clone();
-            let presented = if incoming.synchronized_update_active {
-                endpoint
-                    .route
-                    .presented
-                    .lock()
-                    .as_ref()
-                    .map(|scene| scene.snapshot.clone())
-            } else {
-                None
-            };
-            (incoming, presented)
-        };
-        if incoming.synchronized_update_active {
-            let snapshot = match presented {
-                Some(presented) => {
-                    renderer41::frame_state::suspended_terminal_snapshot(&presented, &incoming)
-                }
-                None => renderer41::frame_state::initial_synchronized_snapshot(&incoming),
-            };
-            return Some(drag_preview(fonts, &snapshot, include_pointer));
-        }
-        Some(drag_preview(fonts, &incoming, include_pointer))
+        let incoming = endpoint.snapshot_output.lock().read().clone();
+        let snapshot = crate::session::snapshot_for_tab_preview(&incoming, &endpoint.route);
+        Some(drag_preview(fonts, &snapshot, include_pointer))
     }
 
     pub(super) fn update_desktop_tab_drag(
