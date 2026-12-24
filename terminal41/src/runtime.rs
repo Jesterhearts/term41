@@ -12,7 +12,6 @@ use pty_pipe41::MAX_READ_CHUNK;
 use pty_pipe41::PtyOutputEnd;
 use pty_pipe41::PtyReader;
 
-use crate::SYNCHRONIZED_UPDATE_TIMEOUT;
 use crate::TermSnapshotPublisher;
 use crate::Terminal;
 use crate::TerminalEffects;
@@ -62,14 +61,20 @@ fn next_wake_deadline(
 ) -> Option<Instant> {
     // A stalled sender may never wake the task with another PTY read.
     processor.expire_payloads(terminal, now);
-    terminal
-        .modes
-        .synchronized_update_since
-        .map(|start| start + SYNCHRONIZED_UPDATE_TIMEOUT)
-        .into_iter()
-        .chain(terminal.pending_clipboard_read.deadline())
-        .chain(processor.payload_deadline(terminal))
-        .min()
+    processor.protocol_deadline(terminal, None)
+}
+
+fn can_pace_scroll(
+    reader: &PtyReader,
+    consumer_started: Instant,
+    last_output: Instant,
+    drain_requested: bool,
+) -> bool {
+    !drain_requested
+        && !reader.output_ended()
+        && reader
+            .next_exit_drain_deadline(consumer_started, last_output)
+            .is_none()
 }
 
 pub(crate) async fn run_terminal_task(
@@ -254,7 +259,16 @@ pub(crate) async fn run_terminal_task(
         if hit_budget || search_pending {
             // Give the renderer a frame between scrolls without holding the
             // terminal lock or delaying shutdown and output drain.
-            if pace_scroll && output_drained.is_none() && prefix.is_none() {
+            if pace_scroll
+                && can_pace_scroll(
+                    &pty_reader,
+                    consumer_started,
+                    last_output,
+                    exit_drain_cutoff.is_some()
+                        || prefix.is_some()
+                        || !output_prefix.lock().is_empty(),
+                )
+            {
                 tokio::time::sleep(Duration::from_millis(16)).await;
             } else {
                 tokio::task::yield_now().await;
@@ -687,6 +701,61 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn live_smooth_scroll_paces_with_an_output_completion_callback() {
+        let (_pty, _writer, mut reader) = spawn_shell(
+            TEST_GEOMETRY,
+            "printf '\\033[?4hA\\r\\nB\\r\\nC'; exec cat",
+            Arc::new(OnceLock::from(thread::current())),
+        );
+        let timeout = Instant::now() + Duration::from_secs(5);
+        while reader.buffered_output_len() < b"\x1b[?4hA\r\nB\r\nC".len() {
+            assert!(
+                Instant::now() < timeout,
+                "PTY did not buffer the test input"
+            );
+            thread::park_timeout(Duration::from_millis(1));
+        }
+
+        let mut terminal = TestTerm::new(10, 2, 0, 16, 8).inner;
+        let (publisher, output) = crate::terminal_snapshot_buffer(&mut terminal);
+        let snapshots = Mutex::new((output, None::<Instant>));
+        let stop = Arc::new(AtomicBool::new(false));
+        let now = Instant::now();
+        assert!(!super::can_pace_scroll(&reader, now, now, true));
+        crate::thread::parser_runtime()
+            .unwrap()
+            .block_on(super::run_terminal_task(
+                &Arc::default(),
+                Arc::new(Mutex::new(terminal)),
+                reader,
+                stop.clone(),
+                publisher,
+                &|| {
+                    let (output, first_snapshot) = &mut *snapshots.lock();
+                    let snapshot = output.read();
+                    if let Some(first) = *first_snapshot {
+                        assert_eq!(snapshot.rows[1].cells[0], "C");
+                        assert!(first.elapsed() >= Duration::from_millis(16));
+                        stop.store(true, Ordering::Release);
+                    } else {
+                        assert_eq!(snapshot.rows[0].cells[0], "B");
+                        assert_eq!(snapshot.rows[1].cells[0], " ");
+                        *first_snapshot = Some(Instant::now());
+                    }
+                },
+                Box::new(|_| {}),
+                Box::new(|_| {}),
+                &Mutex::default(),
+                &mut None,
+                &mut Some(Box::new(|end| {
+                    assert_eq!(end, crate::TerminalOutputEnd::Closed)
+                })),
+                || now,
+            ));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn terminal_batch_yields_at_the_deadline_and_resumes_pending_output() {
         use std::cell::Cell;
 
@@ -1024,6 +1093,7 @@ mod tests {
         assert_eq!(reader.output_end(), None);
 
         let start = Instant::now();
+        assert!(!super::can_pace_scroll(&reader, start, start, false));
         // Reach the hard cutoff while the worker still has the prefix to read.
         let now = || start + Duration::from_secs(60);
         let (done, completed) = mpsc::channel();

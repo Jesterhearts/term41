@@ -101,8 +101,18 @@ pub(super) enum EscAction {
 
 pub(super) enum OscAction {
     Standard(Vec<u8>, vtepp::OscTerminator),
-    ItermGraphics(Vec<u8>),
+    ItermGraphics(ItermGraphics),
     TextSizing(Vec<u8>),
+}
+
+const ITERM_OSC_PREFIX: &[u8] = b"1337;";
+
+pub(super) struct ItermGraphics(Vec<u8>);
+
+impl ItermGraphics {
+    pub(super) fn payload(&self) -> &[u8] {
+        &self.0[ITERM_OSC_PREFIX.len()..]
+    }
 }
 
 impl std::fmt::Debug for OscAction {
@@ -113,27 +123,44 @@ impl std::fmt::Debug for OscAction {
         match self {
             Self::Standard(bytes, terminator) => {
                 let (command, rest) = crate::osc::split_osc(bytes);
-                if crate::osc::osc_number(command) == Some(52) {
-                    let (_, payload) = crate::osc::split_osc(rest);
-                    let operation = if payload == b"?" { "read" } else { "write" };
-                    f.debug_struct("Clipboard")
-                        .field("operation", &operation)
-                        .field("payload_bytes", &payload.len())
-                        .finish()
-                } else {
-                    f.debug_tuple("Standard")
+                match crate::osc::osc_number(command) {
+                    Some(52) => {
+                        let (_, payload) = crate::osc::split_osc(rest);
+                        let operation = if payload == b"?" { "read" } else { "write" };
+                        debug_clipboard(f, operation, payload.len())
+                    }
+                    Some(5522) => f
+                        .debug_struct("KittyClipboard")
+                        .field("payload_bytes", &rest.len())
+                        .finish(),
+                    Some(1337) if let Some(payload) = rest.strip_prefix(b"Copy=:") => {
+                        debug_clipboard(f, "write", payload.len())
+                    }
+                    _ => f
+                        .debug_tuple("Standard")
                         .field(bytes)
                         .field(terminator)
-                        .finish()
+                        .finish(),
                 }
             }
-            Self::ItermGraphics(bytes) => f
+            Self::ItermGraphics(graphics) => f
                 .debug_struct("ItermGraphics")
-                .field("payload_bytes", &bytes.len())
+                .field("payload_bytes", &graphics.payload().len())
                 .finish(),
             Self::TextSizing(bytes) => f.debug_tuple("TextSizing").field(bytes).finish(),
         }
     }
+}
+
+fn debug_clipboard(
+    f: &mut std::fmt::Formatter<'_>,
+    operation: &str,
+    payload_bytes: usize,
+) -> std::fmt::Result {
+    f.debug_struct("Clipboard")
+        .field("operation", &operation)
+        .field("payload_bytes", &payload_bytes)
+        .finish()
 }
 
 #[derive(Debug)]
@@ -593,10 +620,10 @@ fn classify_osc_action(
     if data.starts_with(b"66;") {
         return OscAction::TextSizing(data);
     }
-    if let Some(rest) = data.strip_prefix(b"1337;")
+    if let Some(rest) = data.strip_prefix(ITERM_OSC_PREFIX)
         && graphics::is_iterm_image_cmd(rest)
     {
-        return OscAction::ItermGraphics(data);
+        return OscAction::ItermGraphics(ItermGraphics(data));
     }
     OscAction::Standard(data, terminator)
 }
@@ -725,39 +752,88 @@ mod tests {
     }
 
     #[test]
-    fn classified_clipboard_writes_format_only_the_operation_and_size() {
-        for prefix in [b"52;".as_slice(), b"052;", b"+52;"] {
-            let mut bytes = prefix.to_vec();
-            bytes.extend_from_slice(b"c;cHJpdmF0ZQ==");
-            let action = classify_osc_action(bytes, vtepp::OscTerminator::Bell);
-            assert_eq!(
-                format!("{action:?}"),
-                "Clipboard { operation: \"write\", payload_bytes: 12 }"
-            );
+    fn classified_clipboard_actions_redact_all_wire_forms() {
+        for (command, rest, expected) in [
+            (
+                "52",
+                "c;cHJpdmF0ZQ==",
+                "Clipboard { operation: \"write\", payload_bytes: 12 }",
+            ),
+            (
+                "52",
+                "private-selector;?",
+                "Clipboard { operation: \"read\", payload_bytes: 1 }",
+            ),
+            (
+                "5522",
+                "type=write:id=private",
+                "KittyClipboard { payload_bytes: 21 }",
+            ),
+            (
+                "5522",
+                "type=wdata;secret",
+                "KittyClipboard { payload_bytes: 17 }",
+            ),
+            (
+                "5522",
+                "type=walias;secret",
+                "KittyClipboard { payload_bytes: 18 }",
+            ),
+            (
+                "5522",
+                "type=read;secret",
+                "KittyClipboard { payload_bytes: 16 }",
+            ),
+            ("5522", "type=wdata", "KittyClipboard { payload_bytes: 10 }"),
+            (
+                "1337",
+                "Copy=:cHJpdmF0ZQ==",
+                "Clipboard { operation: \"write\", payload_bytes: 12 }",
+            ),
+        ] {
+            for prefix in ["", "0", "+", "+00"] {
+                let bytes = format!("{prefix}{command};{rest}").into_bytes();
+                for terminator in [
+                    vtepp::OscTerminator::Bell,
+                    vtepp::OscTerminator::Esc,
+                    vtepp::OscTerminator::C1,
+                ] {
+                    let action = classify_osc_action(bytes.clone(), terminator);
+                    assert_eq!(format!("{action:?}"), expected);
+                }
+            }
         }
     }
 
     #[test]
     fn classify_iterm_osc_as_iterm_graphics() {
-        let mut parser = vtepp::Parser::new();
-        let mut action = parser
-            .parse(b"\x1b]1337;File=name=test:aGVsbG8=\x07")
-            .next()
-            .expect("parsed action");
-        let modes = TerminalModes::new();
-        let drcs = crate::drcs::DrcsStore::default();
-        let screen = screen();
-        let classified = classify_action(
-            &screen,
-            &modes,
-            &drcs,
-            &mut Vt52CursorAddr::Idle,
-            &mut action,
-        );
-        assert!(matches!(
-            classified,
-            TerminalAction::Osc(OscAction::ItermGraphics(_))
-        ));
+        for payload in [
+            "File=name=test:aGVsbG8=",
+            "MultipartFile=",
+            "FilePart=YQ==",
+            "FileEnd",
+        ] {
+            let input = format!("\x1b]1337;{payload}\x07");
+            let mut parser = vtepp::Parser::new();
+            let mut action = parser
+                .parse(input.as_bytes())
+                .next()
+                .expect("parsed action");
+            let modes = TerminalModes::new();
+            let drcs = crate::drcs::DrcsStore::default();
+            let screen = screen();
+            let classified = classify_action(
+                &screen,
+                &modes,
+                &drcs,
+                &mut Vt52CursorAddr::Idle,
+                &mut action,
+            );
+            let TerminalAction::Osc(OscAction::ItermGraphics(graphics)) = classified else {
+                panic!("unexpected action: {classified:?}");
+            };
+            assert_eq!(graphics.payload(), payload.as_bytes());
+        }
     }
 
     #[test]

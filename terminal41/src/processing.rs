@@ -368,19 +368,28 @@ impl TerminalProcessor {
         self.expire_payloads(terminal, now);
         let mut effects = TerminalEffects::default();
         drain_host_reports(terminal, &mut effects);
-        let next = self
-            .payload_deadline(terminal)
+        let next = self.protocol_deadline(terminal, Some(now));
+        (effects, next)
+    }
+
+    /// When the caller will sample a snapshot at `snapshot_at`, that snapshot
+    /// handles any watchdog already due then. A worker that already published
+    /// must keep a still-pending watchdog even if its deadline has just passed.
+    pub(crate) fn protocol_deadline(
+        &self,
+        terminal: &Terminal,
+        snapshot_at: Option<Instant>,
+    ) -> Option<Instant> {
+        let watchdog = terminal
+            .modes
+            .synchronized_update_since
+            .map(|start| start + crate::SYNCHRONIZED_UPDATE_TIMEOUT)
+            .filter(|end| snapshot_at.is_none_or(|now| *end > now));
+        self.payload_deadline(terminal)
             .into_iter()
             .chain(terminal.pending_clipboard_read.deadline())
-            .chain(
-                terminal
-                    .modes
-                    .synchronized_update_since
-                    .map(|start| start + crate::SYNCHRONIZED_UPDATE_TIMEOUT)
-                    .filter(|end| *end > now),
-            )
-            .min();
-        (effects, next)
+            .chain(watchdog)
+            .min()
     }
 
     /// Next time an unfinished payload needs attention, even on an idle PTY.
@@ -600,11 +609,7 @@ impl TerminalProcessor {
                             ),
                             _ => false,
                         };
-                        if matches!(&action, Action::ApcDispatch(data) if data.starts_with(b"G"))
-                            || matches!(&action, Action::OscDispatch(data, _) if data
-                                .strip_prefix(b"1337;")
-                                .is_some_and(crate::graphics::is_iterm_image_cmd))
-                        {
+                        if matches!(&action, Action::ApcDispatch(data) if data.starts_with(b"G")) {
                             access.terminal().settle_scrollback();
                         }
                         let can_resize = matches!(
@@ -801,10 +806,19 @@ mod tests {
         let (_, wake) = processor.tick(&mut term.inner, now);
         assert!(crate::snapshot_at(&mut term.inner, now).synchronized_update_active);
         let end = wake.unwrap();
+        assert_eq!(
+            processor
+                .tick(&mut term.inner, end - Duration::from_nanos(1))
+                .1,
+            Some(end)
+        );
         assert!(processor.tick(&mut term.inner, end).1.is_none());
+        // A worker that published just before the deadline must wake again.
+        assert_eq!(processor.protocol_deadline(&term.inner, None), Some(end));
         let snapshot = crate::snapshot_at(&mut term.inner, end);
         assert!(!snapshot.synchronized_update_active);
         assert_eq!(snapshot.rows[0].cells[0], "A");
+        assert!(processor.protocol_deadline(&term.inner, None).is_none());
     }
 
     #[test]

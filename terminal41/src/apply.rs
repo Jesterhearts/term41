@@ -306,14 +306,14 @@ fn apply_action(
         &mut terminal.vt52_cursor_addr,
         &mut action,
     );
-    if !private_prompt_marker
-        && !matches!(
-            action,
-            dispatch::TerminalAction::Osc(dispatch::OscAction::ItermGraphics(_))
-                | dispatch::TerminalAction::Apc(_)
-        )
-    {
-        trace!("Classified action: {:?}", action);
+    match &action {
+        // Placement can release the lock and then capture the reading position.
+        dispatch::TerminalAction::Osc(dispatch::OscAction::ItermGraphics(_)) => {
+            terminal.settle_scrollback();
+        }
+        dispatch::TerminalAction::Apc(_) => {}
+        _ if !private_prompt_marker => trace!("Classified action: {:?}", action),
+        _ => {}
     }
 
     use dispatch::CsiAction::Parsed;
@@ -543,11 +543,7 @@ fn apply_classified(
             crate::control::apply_esc(terminal, action, effects)
         }
         dispatch::TerminalAction::Osc(dispatch::OscAction::ItermGraphics(data)) => {
-            graphics::handle_iterm_graphics(
-                data.strip_prefix(b"1337;").expect("OSC 1337 prefix"),
-                access,
-                effects,
-            );
+            graphics::handle_iterm_graphics(data.payload(), access, effects);
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Osc(action) => {
@@ -616,6 +612,40 @@ fn apply_classified(
     }
     snapshot_dirty::mark_snapshot_dirty_after(terminal, dirty_before, dirty_scope, search_scope);
     pending
+}
+
+#[cfg(test)]
+#[test]
+fn iterm_graphics_settle_scrollback_before_the_batch_ends() {
+    let mut term = TestTerm::new(10, 2, 0, 16, 8);
+    term.process(b"\x1b]133;A\x07");
+    let prompt = term.metadata.current_prompt_row.unwrap();
+    let mut access = TerminalAccess::Exclusive(&mut term.inner);
+    let mut effects = TerminalEffects::default();
+    for _ in 0..2 {
+        let _ = apply(&mut access, Action::Execute(b'\n'), &mut effects);
+    }
+    assert!(access.terminal().active.grid.total_popped as u64 > prompt);
+    assert!(
+        access
+            .terminal()
+            .metadata
+            .command_metas
+            .get(&prompt)
+            .is_some()
+    );
+
+    let action = Action::OscDispatch(b"1337;File=:YQ==".to_vec(), vtepp::OscTerminator::Bell);
+    let _ = apply(&mut access, action, &mut effects);
+    assert!(
+        access
+            .terminal()
+            .metadata
+            .command_metas
+            .get(&prompt)
+            .is_none()
+    );
+    assert_eq!(effects.iterm_downloads[0].bytes, b"a");
 }
 
 #[cfg(test)]
