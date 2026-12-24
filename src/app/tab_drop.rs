@@ -106,12 +106,13 @@ impl AppHost {
     }
 
     pub(super) fn overlapping_tab_bar(
-        &self,
+        &mut self,
         source: WindowId,
         local: (f64, f64),
     ) -> Option<DropTarget> {
         let host = self.windows.get(&source)?;
-        if host.render.input_state.lock().tab_drag.is_none() || !tab_drop_in_bar(host, local) {
+        let drag = host.render.input_state.lock().tab_drag?;
+        if !tab_drop_in_bar(host, local) {
             return None;
         }
         let point = screen_position(host, local)?;
@@ -122,6 +123,7 @@ impl AppHost {
         {
             return None;
         }
+        self.ensure_desktop_tab_drag(host.render.event_proxy.address, drag.tab_id);
         self.tab_bar_at(source, point)
             .filter(|(id, _)| *id != source)
     }
@@ -544,13 +546,53 @@ impl AppHost {
         source: WindowId,
         point: PhysicalPosition<i32>,
     ) -> Option<Option<WindowId>> {
+        let host = self.windows.get(&source)?;
         if let Some(drag) = &self.desktop_tab_drag
-            && drag.source.id == source
+            && drag.source == host.render.event_proxy.address
         {
-            return drag.x11.as_ref()?.window_at(&self.windows, point);
+            // A failed connection still uses the geometry fallback. Retrying
+            // at each pointer position would stall motion on an unavailable
+            // server.
+            return drag
+                .x11
+                .get_or_init(|| X11DropConnection::new(host))
+                .as_ref()?
+                .window_at(&self.windows, point);
         }
-        X11DropConnection::new(self.windows.get(&source)?)?.window_at(&self.windows, point)
+        X11DropConnection::new(host)?.window_at(&self.windows, point)
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn x11_overlap_keeps_the_hit_test_state_before_preview_and_clears_it_at_drag_end() {
+    let (host, _events) = crate::window_host::headless_host();
+    let source = host.render.event_proxy.address;
+    let mut app = AppHost::new(
+        host.render.event_proxy.event_sender(),
+        None,
+        None,
+        std::time::Instant::now(),
+    );
+    app.windows.insert(source.id, host);
+    let point = PhysicalPosition::new(0, 0);
+
+    app.ensure_desktop_tab_drag(source, TabId(1));
+    assert_eq!(app.x11_window_at(source.id, point), None);
+    assert!(matches!(
+        app.desktop_tab_drag.as_ref().unwrap().x11.get(),
+        Some(None)
+    ));
+
+    app.ensure_desktop_tab_drag(source, TabId(1));
+    assert!(matches!(
+        app.desktop_tab_drag.as_ref().unwrap().x11.get(),
+        Some(None)
+    ));
+
+    app.clear_desktop_tab_drag(source.id);
+    app.ensure_desktop_tab_drag(source, TabId(1));
+    assert!(app.desktop_tab_drag.as_ref().unwrap().x11.get().is_none());
 }
 
 #[cfg(windows)]

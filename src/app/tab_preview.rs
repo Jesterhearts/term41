@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+use std::cell::OnceCell;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
@@ -152,14 +154,38 @@ impl AppHost {
 pub(super) struct DesktopTabDrag {
     pub(super) source: WindowAddress,
     tab: TabId,
+    cursors: Option<DesktopTabDragCursors>,
+    #[cfg(target_os = "linux")]
+    pub(super) x11: OnceCell<Option<super::tab_drop::X11DropConnection>>,
+}
+
+struct DesktopTabDragCursors {
     tab_cursor: CustomCursor,
     window_cursor: CustomCursor,
     showing_window: Option<bool>,
-    #[cfg(target_os = "linux")]
-    pub(super) x11: Option<super::tab_drop::X11DropConnection>,
 }
 
 impl AppHost {
+    pub(super) fn ensure_desktop_tab_drag(
+        &mut self,
+        source: WindowAddress,
+        tab: TabId,
+    ) {
+        if self
+            .desktop_tab_drag
+            .as_ref()
+            .is_none_or(|drag| drag.source != source || drag.tab != tab)
+        {
+            self.desktop_tab_drag = Some(DesktopTabDrag {
+                source,
+                tab,
+                cursors: None,
+                #[cfg(target_os = "linux")]
+                x11: OnceCell::new(),
+            });
+        }
+    }
+
     pub(super) fn tab_drag_preview_images(
         &mut self,
         source: WindowAddress,
@@ -172,19 +198,31 @@ impl AppHost {
             .drag_preview_fonts
             .get_or_insert_with(|| FontSystem::new(None, 12.0, 2));
         fonts.sync_loaded_fonts();
-        let mut snapshots = endpoint.snapshot_output.lock();
-        let incoming = snapshots.read();
+        let (incoming, presented) = {
+            let mut snapshots = endpoint.snapshot_output.lock();
+            let incoming = snapshots.read().clone();
+            let presented = if incoming.synchronized_update_active {
+                endpoint
+                    .route
+                    .presented
+                    .lock()
+                    .as_ref()
+                    .map(|scene| scene.snapshot.clone())
+            } else {
+                None
+            };
+            (incoming, presented)
+        };
         if incoming.synchronized_update_active {
-            let presented = endpoint.route.presented.lock();
-            let snapshot = match presented.as_ref() {
-                Some(scene) => {
-                    renderer41::frame_state::suspended_terminal_snapshot(&scene.snapshot, incoming)
+            let snapshot = match presented {
+                Some(presented) => {
+                    renderer41::frame_state::suspended_terminal_snapshot(&presented, &incoming)
                 }
-                None => renderer41::frame_state::initial_synchronized_snapshot(incoming),
+                None => renderer41::frame_state::initial_synchronized_snapshot(&incoming),
             };
             return Some(drag_preview(fonts, &snapshot, include_pointer));
         }
-        Some(drag_preview(fonts, incoming, include_pointer))
+        Some(drag_preview(fonts, &incoming, include_pointer))
     }
 
     pub(super) fn update_desktop_tab_drag(
@@ -202,12 +240,13 @@ impl AppHost {
         };
         let source = host.render.event_proxy.address;
         if drag.in_bar {
-            if let Some(current) = self
+            if let Some(cursors) = self
                 .desktop_tab_drag
                 .as_mut()
                 .filter(|current| current.source == source)
+                .and_then(|current| current.cursors.as_mut())
             {
-                current.showing_window = None;
+                cursors.showing_window = None;
                 self.clear_tab_drop_slot();
             }
             return;
@@ -216,11 +255,8 @@ impl AppHost {
         let Some(screen) = super::tab_drop::screen_position(host, host.mouse.pos) else {
             return;
         };
-        if self
-            .desktop_tab_drag
-            .as_ref()
-            .is_none_or(|current| current.source != source || current.tab != drag.tab_id)
-        {
+        self.ensure_desktop_tab_drag(source, drag.tab_id);
+        if self.desktop_tab_drag.as_ref().unwrap().cursors.is_none() {
             let Some(images) = self.tab_drag_preview_images(source, drag.tab_id, true) else {
                 return;
             };
@@ -230,30 +266,32 @@ impl AppHost {
             let Some(window_cursor) = create_cursor(event_loop, images.window) else {
                 return;
             };
-            self.desktop_tab_drag = Some(DesktopTabDrag {
-                source,
-                tab: drag.tab_id,
+            self.desktop_tab_drag.as_mut().unwrap().cursors = Some(DesktopTabDragCursors {
                 tab_cursor,
                 window_cursor,
                 showing_window: None,
-                #[cfg(target_os = "linux")]
-                x11: super::tab_drop::X11DropConnection::new(&self.windows[&id]),
             });
         }
         let target = overlapping_bar.or_else(|| self.tab_bar_at(id, screen));
         self.update_tab_drop_slot(drag.tab_id, target);
         let showing_window = target.is_none();
-        let current = self.desktop_tab_drag.as_mut().unwrap();
-        if current.showing_window != Some(showing_window)
+        let cursors = self
+            .desktop_tab_drag
+            .as_mut()
+            .unwrap()
+            .cursors
+            .as_mut()
+            .unwrap();
+        if cursors.showing_window != Some(showing_window)
             && let Some(window) = &self.windows[&id].window
         {
             let cursor = if showing_window {
-                &current.window_cursor
+                &cursors.window_cursor
             } else {
-                &current.tab_cursor
+                &cursors.tab_cursor
             };
             window.set_cursor(cursor.clone());
-            current.showing_window = Some(showing_window);
+            cursors.showing_window = Some(showing_window);
         }
     }
 
