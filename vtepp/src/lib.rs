@@ -517,6 +517,11 @@ impl Parser {
             self.string_limit = limit(kind, &self.string_buf).clamp(STRING_PREFIX_LEN, MAX_OSC_LEN);
         }
         if bytes.len() > self.string_limit - self.string_buf.len() {
+            // This run may contain the identifier as well as the excess
+            // payload. Keep only the prefix used to identify the command.
+            let prefix_remaining = STRING_PREFIX_LEN.saturating_sub(self.string_buf.len());
+            self.string_buf
+                .extend_from_slice(&bytes[..bytes.len().min(prefix_remaining)]);
             self.discard_string();
             return;
         }
@@ -1718,13 +1723,39 @@ mod tests {
     }
 
     #[test]
-    fn oversized_osc_is_discarded() {
-        // Sequence is well over MAX_OSC_LEN when we include the terminator.
-        let mut input = Vec::with_capacity(MAX_OSC_LEN + 16);
-        input.extend_from_slice(b"\x1b]");
-        input.resize(input.len() + MAX_OSC_LEN + 8, b'a');
-        input.push(0x07);
-        assert_eq!(collect(&input), [Owned::CancelOsc]);
+    fn oversized_strings_preserve_identifiers_across_read_splits() {
+        for (mut parser, limit) in [
+            (Parser::new(), MAX_OSC_LEN),
+            (
+                Parser::with_command_limit(TextMode::Utf8, |_, _| STRING_PREFIX_LEN),
+                STRING_PREFIX_LEN,
+            ),
+        ] {
+            let mut payload = vec![b'x'; limit + 1];
+            for (start, identifier) in
+                [(b"\x1b]".as_slice(), b"1337;".as_slice()), (b"\x1b_", b"G")]
+            {
+                payload[..identifier.len()].copy_from_slice(identifier);
+                for split in [0, 1, identifier.len(), limit] {
+                    assert!(parser.parse(start).next().is_none());
+                    assert!(parser.parse(&payload[..split]).next().is_none());
+                    assert!(parser.parse(&payload[split..]).next().is_none());
+                    assert_eq!(parser.string_buf.capacity(), 0);
+                    assert!(parser.parse(b"\x1b").next().is_none());
+                    let mut actions = parser.parse(b"\\X");
+                    if start == b"\x1b]" {
+                        assert!(matches!(actions.next(), Some(Action::CancelOsc)));
+                        assert_eq!(actions.discarded_osc_command(), Some(1337));
+                        assert!(!actions.osc_interrupted());
+                    } else {
+                        assert!(matches!(actions.next(), Some(Action::CancelApc)));
+                        assert_eq!(actions.discarded_apc_identifier(), Some(b'G'));
+                    }
+                    assert!(matches!(actions.next(), Some(Action::PrintAscii(b"X"))));
+                    assert!(actions.next().is_none());
+                }
+            }
+        }
     }
 
     #[test]
