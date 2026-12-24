@@ -60,7 +60,7 @@ impl Service {
     ) -> Result<T> {
         match result {
             Ok(result) => result,
-            Err(zruntime::TimedOut) => {
+            Err(_) => {
                 // The daemon may still act on the timed-out request. Discard
                 // its connection and IDs so late signals cannot target a new
                 // banner.
