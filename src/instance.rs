@@ -8,9 +8,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::fs::File;
 use std::fs::TryLockError;
-#[cfg(unix)]
 use std::hash::Hash;
-#[cfg(unix)]
 use std::hash::Hasher;
 use std::io;
 use std::io::Read;
@@ -300,6 +298,7 @@ fn instance_dir() -> io::Result<Option<PathBuf>> {
     let Some(scope) = display_scope(|name| std::env::var_os(name)) else {
         return Ok(None);
     };
+    let scope = profile_scope(scope, config41::profile_dir().as_deref());
     Ok(Some(dirs::runtime_dir().map_or_else(
         || {
             Path::new("/tmp").join(format!(
@@ -318,10 +317,22 @@ fn instance_dir() -> io::Result<Option<PathBuf>> {
     else {
         return Ok(None);
     };
+    let scope = profile_scope(scope, config41::profile_dir().as_deref());
     dirs::runtime_dir()
         .or_else(dirs::cache_dir)
         .map(|root| Some(root.join(scope)))
         .ok_or_else(|| io::Error::other("no term41 runtime directory"))
+}
+
+fn profile_scope(
+    scope: String,
+    profile: Option<&Path>,
+) -> String {
+    let Some(profile) = profile else { return scope };
+    // Keep runtime paths short even when a profile path is long.
+    let mut hash = std::hash::DefaultHasher::new();
+    profile.hash(&mut hash);
+    format!("{scope}-{:016x}", hash.finish())
 }
 
 #[cfg(unix)]
@@ -985,6 +996,10 @@ mod tests {
 
         const CHILD: &str = "TERM41_TEST_FORWARDED_LAUNCH";
         if let Ok(expected) = std::env::var(CHILD) {
+            if expected == "master" {
+                assert!(matches!(elect(&launch(1)).unwrap(), Election::Master(_)));
+                return;
+            }
             let launch = crate::run_launch(Instant::now(), crate::LaunchTarget::Shell(None), None);
             if expected == "rejected" {
                 assert_eq!(launch.unwrap_err().to_string(), "requested launch rejected");
@@ -998,6 +1013,8 @@ mod tests {
         let display = "term41-test-forwarding";
         let scope =
             display_scope(|name| (name == "WAYLAND_DISPLAY").then(|| display.into())).unwrap();
+        let profile = root.0.join("profile");
+        let scope = profile_scope(scope, Some(&profile));
         let socket_dir = root.0.join(format!("term41-instance-{scope}"));
         let Election::Master(master) = elect_in(&socket_dir, &launch(0)).unwrap() else {
             panic!("expected an initial master");
@@ -1006,17 +1023,18 @@ mod tests {
         let server = master
             .listen_or_release(move |id, _| send.send(id).is_ok())
             .unwrap();
-        let profile = root.0.join("profile");
         let data = profile.join("data");
         fs::create_dir_all(&data).unwrap();
         let background = data.join("startup_background_.png");
         fs::write(&background, b"legacy background").unwrap();
 
-        for (expected, reply) in [
-            ("opened", LaunchReply::Opened),
+        for (child_profile, expected, reply) in [
+            (root.0.join("another-profile"), "master", None),
+            (profile.clone(), "opened", Some(LaunchReply::Opened)),
             (
+                profile.clone(),
                 "rejected",
-                LaunchReply::Failed("requested launch rejected".into()),
+                Some(LaunchReply::Failed("requested launch rejected".into())),
             ),
         ] {
             let mut child = Command::new(std::env::current_exe().unwrap())
@@ -1026,7 +1044,7 @@ mod tests {
                 ])
                 .env(CHILD, expected)
                 .env("XDG_RUNTIME_DIR", &root.0)
-                .env("TERM41_PROFILE_DIR", &profile)
+                .env("TERM41_PROFILE_DIR", child_profile)
                 .env("WAYLAND_DISPLAY", display)
                 .env_remove("WAYLAND_SOCKET")
                 .env_remove("DISPLAY")
@@ -1034,12 +1052,14 @@ mod tests {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            match received.recv_timeout(Duration::from_secs(5)) {
-                Ok(id) => server.complete(id, reply),
-                Err(error) => {
-                    let _ = child.kill();
-                    let output = child.wait_with_output().unwrap();
-                    panic!("no forwarded request: {error}; child output: {output:?}");
+            if let Some(reply) = reply {
+                match received.recv_timeout(Duration::from_secs(5)) {
+                    Ok(id) => server.complete(id, reply),
+                    Err(error) => {
+                        let _ = child.kill();
+                        let output = child.wait_with_output().unwrap();
+                        panic!("no forwarded request: {error}; child output: {output:?}");
+                    }
                 }
             }
             let output = child.wait_with_output().unwrap();
