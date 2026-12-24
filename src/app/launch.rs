@@ -713,7 +713,6 @@ fn create_pending_surface(
     focus_serial: u64,
 ) -> Result<(PendingSurface, WindowConfiguration), LaunchFailure> {
     let needs_session = prepared.start.needs_session();
-    prepared.window.reconcile_config(config41::config());
     let config = &prepared.window.config;
     let render_settings = RenderRestartSettings::from_config(config);
     prepared.window.font_system.sync_loaded_fonts();
@@ -850,6 +849,15 @@ fn session_request(
     }
 }
 
+fn reconcile_session_config(config: &mut config41::Config) {
+    // The worker can start after a reload. Refresh the settings that affect
+    // the child environment without changing the grid chosen for this launch.
+    let current = config41::config();
+    config.feature_permissions = current.feature_permissions;
+    config.shell_integration.hooks = current.shell_integration.hooks;
+    config.command_editor.enabled = current.command_editor.enabled;
+}
+
 fn spawn_prepared_session(
     prepared: PreparedWindow,
     grid: (u32, u32),
@@ -862,7 +870,8 @@ fn spawn_prepared_session(
         WindowStart::Command(command) => Some(command),
         WindowStart::Transfer { .. } => unreachable!("tab transfers already have a PTY"),
     };
-    let prepared = prepared.window;
+    let mut prepared = prepared.window;
+    reconcile_session_config(&mut prepared.config);
     let session = session::spawn_session_before(
         session_request(&prepared, grid, command),
         &prepared.config,
@@ -959,7 +968,7 @@ fn start_shell_worker(
         prepared.config.dimensions
     };
     let request = session_request(prepared, dimensions.grid(), None);
-    let config = prepared.config.clone();
+    let mut config = prepared.config.clone();
     let fonts = prepared.font_system.fork();
     let renderer = prepared.render_thread_handle.clone();
     let spawn = start.spawn.clone();
@@ -973,6 +982,7 @@ fn start_shell_worker(
             Ok(window) => (window, None),
             Err(mpsc::TryRecvError::Empty) => {
                 let session = session_result(|| {
+                    reconcile_session_config(&mut config);
                     session::spawn_session_before(
                         request,
                         &config,
@@ -1397,9 +1407,10 @@ impl AppHost {
     pub(super) fn open_transfer_window(
         &mut self,
         event_loop: &ActiveEventLoop,
-        prepared: PreparedWindow,
+        mut prepared: PreparedWindow,
         start_time: Instant,
     ) -> Result<WindowAddress, LaunchFailure> {
+        prepared.window.reconcile_config(config41::config());
         create_pending_surface(
             event_loop,
             prepared,
@@ -1768,10 +1779,11 @@ impl AppHost {
     fn begin_window_launch(
         &mut self,
         event_loop: &ActiveEventLoop,
-        prepared: PreparedWindow,
+        mut prepared: PreparedWindow,
         requester: Option<WindowRequester>,
         start_time: Instant,
     ) {
+        prepared.window.reconcile_config(config41::config());
         // Wayland tiling can change the grid after the initial buffer maps.
         // Wait for that configure before the child can read its PTY size.
         let start_shell_early = matches!(prepared.start, WindowStart::Shell);
@@ -3586,44 +3598,124 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
-    fn prepared_sessions_apply_current_permissions_before_processing_output() {
-        let mut prepared = prepare_window(
-            None,
-            WindowStart::Command(LaunchCommand::Argv(vec!["/bin/cat".into()])),
-            None,
-            None,
-            wallpaper_test_events(),
-        );
-        let mut permitted = config41::Config::default();
-        permitted.feature_permissions.macros = config41::ProgramAllowlist::AllowAll;
-        permitted.script_permissions.insert(
-            "status".into(),
-            config41::ScriptPermissions {
-                shell: true,
-                ..Default::default()
-            },
-        );
-        prepared.window.reconcile_config(permitted);
-        assert_eq!(
-            prepared.window.config.feature_permissions.macros,
-            config41::ProgramAllowlist::AllowAll
-        );
-        let (send, _events) = mpsc::channel();
-        let SpawnedSession {
-            mut prepared,
-            session,
-            ..
-        } = spawn_test_session(prepared, (80, 24), WindowEventSender::Headless(send)).unwrap();
-        let session = session.unwrap();
-        assert!(session.tab.terminal.lock().macro_feature_enabled());
+    fn both_window_startup_paths_use_reloaded_child_settings() {
+        use std::os::unix::fs::PermissionsExt;
 
-        prepared.reconcile_config(config41::Config::default());
-        assert_eq!(
-            prepared.config.feature_permissions.macros,
-            config41::ProgramAllowlist::DenyAll
+        const TEST_ROOT: &str = "TERM41_TEST_WINDOW_STARTUP_RELOAD_ROOT";
+        let Some(root) = std::env::var_os(TEST_ROOT).map(PathBuf::from) else {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::launch::tests::both_window_startup_paths_use_reloaded_child_settings",
+                ])
+                .env(TEST_ROOT, root.path())
+                .env("XDG_CONFIG_HOME", root.path())
+                .env("TMPDIR", root.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        let config_dir = root.join("term41");
+        std::fs::create_dir(&config_dir).unwrap();
+        let config_path = config_dir.join("config.toml");
+        std::fs::write(&config_path, "[shell_integration]\nhooks = false\n").unwrap();
+        let (changed, changes) = mpsc::channel();
+        let (initial, _) = config41::init_config(move |change| {
+            let _ = changed.send(change);
+        });
+        assert!(!initial.shell_integration.hooks);
+        assert!(
+            terminal41::iterm_features::term_features(&initial.feature_permissions).contains("Cw")
         );
-        assert!(prepared.config.script_permissions.is_empty());
+
+        let shell = root.join("bash");
+        std::fs::write(
+            &shell,
+            "#!/bin/sh\nprintf '%s' \"$TERM_FEATURES\" > features\n: > ready\nexec /bin/cat\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let prepare = |name| {
+            let dir = root.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let prepared = prepare_forwarded_window(
+                ShellLaunch {
+                    cwd: Some(dir.as_os_str().to_owned()),
+                    environment: vec![("SHELL".into(), shell.clone().into_os_string())],
+                    umask: None,
+                },
+                wallpaper_test_events(),
+            );
+            (dir, prepared)
+        };
+        let (early_dir, early) = prepare("early");
+        let (settled_dir, settled) = prepare("settled");
+
+        let staged = config_dir.join("staged.toml");
+        std::fs::write(
+            &staged,
+            "[shell_integration]\nhooks = true\n[security.clipboard]\nwrite = \
+             'deny'\n[security.features]\nmacros = 'all'\n",
+        )
+        .unwrap();
+        std::fs::rename(staged, &config_path).unwrap();
+        changes.recv_timeout(Duration::from_secs(5)).unwrap();
+        let current = config41::config();
+        assert!(current.shell_integration.hooks);
+        let features = terminal41::iterm_features::term_features(&current.feature_permissions);
+        assert!(!features.contains("Cw"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let wait_for_features = |dir: &std::path::Path| {
+            while !dir.join("ready").exists() {
+                assert!(Instant::now() < deadline, "shell did not start");
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                std::fs::read_to_string(dir.join("features")).unwrap(),
+                features
+            );
+        };
+
+        let (events, replies) = mpsc::channel();
+        let early_shell = start_shell(
+            &early.window,
+            deadline,
+            WindowEventSender::Headless(events),
+            WindowWorkerLifetime::reserve_session(&Arc::default()).unwrap(),
+        )
+        .unwrap();
+        wait_for_features(&early_dir);
+        early_shell
+            .settled
+            .send(SettledWindow {
+                address: WindowAddress {
+                    id: WindowId::dummy(),
+                    generation: 1,
+                },
+                prepared: early,
+                grid: (80, 24),
+            })
+            .unwrap();
+        let AppEvent::SessionPrepared(_, Ok(early)) =
+            replies.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected an early shell session");
+        };
+        let settled = spawn_test_session(settled, (80, 24), wallpaper_test_events()).unwrap();
+        wait_for_features(&settled_dir);
+        for session in [early.session.unwrap(), settled.session.unwrap()] {
+            assert!(session.tab.pty.shell_prompt_token().is_some());
+            assert!(session.tab.terminal.lock().macro_feature_enabled());
+        }
     }
 }

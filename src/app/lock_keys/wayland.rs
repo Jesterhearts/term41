@@ -46,12 +46,15 @@ fn queued_locks(
     inputs: &mut VecDeque<KeyInput>,
     key_event: Option<(PhysicalKey, ElementState)>,
 ) -> Option<KittyKeys> {
-    let input = inputs.front()?;
-    let locks = input.locks;
-    if key_event == Some((input.key, input.state)) {
-        inputs.pop_front();
+    if let Some(key_event) = key_event
+        && let Some(index) = inputs
+            .iter()
+            .position(|input| (input.key, input.state) == key_event)
+    {
+        // Winit can filter native keys before delivering keyboard input.
+        return inputs.drain(..=index).next_back().map(|input| input.locks);
     }
-    Some(locks)
+    inputs.front().map(|input| input.locks)
 }
 
 struct Seat {
@@ -409,6 +412,33 @@ mod tests {
             assert_eq!(queued_locks(&mut inputs, Some((key, state))), Some(locks));
         }
         assert_eq!(queued_locks(&mut inputs, None), None);
+    }
+
+    #[test]
+    fn filtered_key_does_not_hold_up_lock_snapshots() {
+        let filtered = PhysicalKey::Code(KeyCode::KeyA);
+        let toggle = PhysicalKey::Code(KeyCode::CapsLock);
+        let delivered = PhysicalKey::Code(KeyCode::KeyB);
+        let pressed = ElementState::Pressed;
+        let off = KittyKeys::empty();
+        let on = KittyKeys::CAPS_LOCK;
+        let mut inputs = VecDeque::from([(filtered, off), (toggle, off), (delivered, on)].map(
+            |(key, locks)| KeyInput {
+                key,
+                state: pressed,
+                locks,
+            },
+        ));
+
+        assert_eq!(
+            queued_locks(&mut inputs, Some((toggle, pressed))),
+            Some(off)
+        );
+        assert_eq!(
+            queued_locks(&mut inputs, Some((delivered, pressed))),
+            Some(on)
+        );
+        assert!(inputs.is_empty());
     }
 
     #[test]

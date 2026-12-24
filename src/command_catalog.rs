@@ -349,14 +349,19 @@ fn collect_commands(
             complete = false;
             continue;
         };
-        if !is_executable_file(&entry) {
-            continue;
-        }
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
         if let Some((command, rank)) = command_name(&name, discovery) {
             let path = entry.path();
+            match is_executable_file(&path) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => {
+                    complete = false;
+                    continue;
+                }
+            }
             let key = command_comparison_key(command);
             let bytes = path.as_os_str().len() + key.len() + command.len();
             if bytes > budget.bytes {
@@ -397,20 +402,36 @@ fn command_comparison_key(command: &str) -> String {
     }
 }
 
+fn is_executable_file(path: &Path) -> std::io::Result<bool> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => check_execute_access(path),
+        Ok(_) => Ok(false),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(unix)]
-fn is_executable_file(entry: &fs::DirEntry) -> bool {
+fn check_execute_access(path: &Path) -> std::io::Result<bool> {
     use rustix::fs::Access;
     use rustix::fs::AtFlags;
     use rustix::fs::CWD;
     use rustix::fs::accessat;
 
-    let path = entry.path();
-    path.is_file() && accessat(CWD, &path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+    match accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::ACCESS | rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[cfg(windows)]
-fn is_executable_file(entry: &fs::DirEntry) -> bool {
-    entry.path().is_file()
+fn check_execute_access(_: &Path) -> std::io::Result<bool> {
+    Ok(true)
 }
 
 #[cfg(unix)]
@@ -477,6 +498,36 @@ mod tests {
         fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(&*catalog.names(), ["known"]);
         assert!(catalog.paths().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_loop_in_path_suppresses_configured_executable() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let path_dir = root.path().join("path");
+        let configured = root.path().join("configured");
+        fs::create_dir(&path_dir).unwrap();
+        fs::create_dir(&configured).unwrap();
+        symlink("tool", path_dir.join("tool")).unwrap();
+        write_executable(path_dir.join("known"));
+        write_executable(configured.join("tool"));
+        let key = CatalogKey {
+            binary_dirs: vec![configured],
+            path: Some(std::env::join_paths([&path_dir]).unwrap()),
+            ..Default::default()
+        };
+
+        let incomplete = CommandCatalog::load(key.clone());
+        assert_eq!(&*incomplete.names(), ["known"]);
+        assert!(incomplete.paths().is_empty());
+
+        fs::remove_file(path_dir.join("tool")).unwrap();
+        symlink("missing", path_dir.join("tool")).unwrap();
+        let complete = CommandCatalog::load(key);
+        assert_eq!(&*complete.names(), ["known", "tool"]);
+        assert!(complete.paths().contains_key("tool"));
     }
 
     #[test]
