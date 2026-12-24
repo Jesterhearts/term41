@@ -26,3 +26,10 @@ local image reads.
 
 Run `cargo test -p selftest41` to check the menu, terminal input, cleanup, reports and image
 handling. The visual tests still need a person to check the displayed result.
+
+On Windows, run the console mode regression test from a fresh interactive Windows console with
+cooked input. Do not redirect the test's input or output:
+
+```powershell
+cargo test -p selftest41 --lib -- terminal_io::windows_session_restores_cooked_input --exact --ignored --nocapture
+```

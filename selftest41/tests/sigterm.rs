@@ -75,6 +75,42 @@ fn repeated_library_sessions_leave_sigterm_with_the_host() {
 }
 
 #[test]
+fn normal_and_error_exits_restore_terminal_modes() {
+    for (input, success) in [(b"\x1b[?63;4;7cq".as_slice(), true), (b"\x1bP1$s", false)] {
+        let (mut master, slave) = open_pty();
+        let original = rustix::termios::tcgetattr(&slave).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_selftest41"));
+        let mut child = spawn_with_pty(&mut command, &slave);
+        let mut output = Vec::new();
+        wait_for_output(&mut master, &mut output, b"\x1b[c", TIMEOUT);
+        let raw = rustix::termios::tcgetattr(&slave).unwrap();
+        assert!(!raw.local_modes.contains(LocalModes::ICANON));
+
+        // An unterminated DCS reply makes the input loop return an error.
+        master.write_all(input).unwrap();
+        output.clear();
+        wait_for_output(&mut master, &mut output, b"\x1b[?1049l", TIMEOUT);
+        assert!(has_bytes(&output, b"\x1b[?1000l"));
+        assert!(has_bytes(&output, b"\x1b[?25h"));
+        assert!(has_bytes(&output, b"\x1b[?2004l"));
+        if !success {
+            wait_for_output(
+                &mut master,
+                &mut output,
+                b"DCS reply did not terminate",
+                TIMEOUT,
+            );
+        }
+        assert_eq!(child.wait().success(), success);
+        let restored = rustix::termios::tcgetattr(&slave).unwrap();
+        assert_eq!(restored.local_modes, original.local_modes);
+        assert_eq!(restored.input_modes, original.input_modes);
+        assert_eq!(restored.output_modes, original.output_modes);
+        assert_eq!(restored.control_modes, original.control_modes);
+    }
+}
+
+#[test]
 fn sigterm_restores_the_terminal_during_menu_and_demo_input() {
     for (demo, ready, demo_reset, disposable) in [
         (None, b"Feature".as_slice(), None, true),

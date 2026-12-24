@@ -211,16 +211,37 @@ impl Drop for RestoreDemoModes {
 
 impl Drop for RestoreTerminal {
     fn drop(&mut self) {
+        // On Windows, disabling mouse capture restores the input mode saved
+        // when it was enabled, which was already raw.
+        let _ = execute!(io::stdout(), DisableMouseCapture);
         let _ = terminal::disable_raw_mode();
         #[cfg(unix)]
         let _ = execute!(io::stdout(), DisableBracketedPaste);
-        let _ = execute!(
-            io::stdout(),
-            cursor::Show,
-            DisableMouseCapture,
-            LeaveAlternateScreen
-        );
+        let _ = execute!(io::stdout(), cursor::Show, LeaveAlternateScreen);
     }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a fresh interactive Windows console with cooked input"]
+fn windows_session_restores_cooked_input() -> io::Result<()> {
+    assert!(
+        !terminal::is_raw_mode_enabled()?,
+        "the console must start with cooked input"
+    );
+
+    let entered_raw = TerminalSession::enter().and_then(|_session| terminal::is_raw_mode_enabled());
+    let left_raw = terminal::is_raw_mode_enabled();
+    // Restore cooked input even when the assertion would fail against the old
+    // cleanup order.
+    terminal::disable_raw_mode()?;
+
+    assert!(entered_raw?, "the session must enable raw input");
+    assert!(
+        !left_raw?,
+        "the session left the Windows console in raw mode"
+    );
+    Ok(())
 }
 
 impl TerminalSession {
