@@ -949,19 +949,10 @@ impl WindowHost {
             if let Some(modal) = &mut self.modals.permission_modal {
                 modal.pressed = None;
             }
-            let mut state = self.render.input_state.lock();
-            if let Some(modal) = state.permission_modal.as_mut() {
-                modal.invalidate_presentation();
-            }
-            if let Some(view) = state.history_deletion.as_mut() {
-                view.invalidate_presentation();
-            }
-            if let Some(modal) = state.history_confirmation.as_mut() {
-                modal.invalidate_presentation();
-            }
-            if let Some(modal) = state.recording_popup.as_mut() {
-                modal.invalidate_presentation();
-            }
+            self.render
+                .input_state
+                .lock()
+                .invalidate_consent_presentations();
         }
         self.metrics.window_size = size.into();
         refresh_command_editor_view(self);

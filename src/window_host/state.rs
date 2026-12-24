@@ -493,6 +493,21 @@ impl InputState {
         }
     }
 
+    pub(crate) fn invalidate_consent_presentations(&mut self) {
+        if let Some(modal) = self.permission_modal.as_mut() {
+            modal.invalidate_presentation();
+        }
+        if let Some(view) = self.history_deletion.as_mut() {
+            view.invalidate_presentation();
+        }
+        if let Some(modal) = self.history_confirmation.as_mut() {
+            modal.invalidate_presentation();
+        }
+        if let Some(modal) = self.recording_popup.as_mut() {
+            modal.invalidate_presentation();
+        }
+    }
+
     fn active_modal(&self) -> Option<ModalInput> {
         if self.permission_modal.is_some() {
             Some(ModalInput::Permission)

@@ -18,10 +18,18 @@ pub struct ConsentGeometry {
     pub tab_bar_h: f32,
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct ConsentPresentation(Arc<Mutex<Option<(ConsentGeometry, Instant)>>>);
+#[derive(Clone)]
+pub(crate) struct ConsentPresentation<Geometry = ConsentGeometry>(
+    Arc<Mutex<Option<(Geometry, Instant)>>>,
+);
 
-impl ConsentPresentation {
+impl<Geometry> Default for ConsentPresentation<Geometry> {
+    fn default() -> Self {
+        Self(Arc::default())
+    }
+}
+
+impl<Geometry: Copy + PartialEq> ConsentPresentation<Geometry> {
     /// Give a changed prompt a new acknowledgment so frames in flight can only
     /// acknowledge the prompt they captured.
     pub(crate) fn invalidate(&mut self) {
@@ -34,7 +42,7 @@ impl ConsentPresentation {
 
     pub(crate) fn acknowledge(
         &self,
-        geometry: ConsentGeometry,
+        geometry: Geometry,
         fully_visible: bool,
         now: Instant,
     ) {
@@ -48,7 +56,7 @@ impl ConsentPresentation {
 
     pub(crate) fn visible_for(
         &self,
-        geometry: ConsentGeometry,
+        geometry: Geometry,
         now: Instant,
     ) -> Option<Duration> {
         self.0

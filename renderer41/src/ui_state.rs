@@ -10,7 +10,7 @@ use crate::layout::visible_command_editor;
 pub struct RecordingPopup {
     lines: Arc<[String]>,
     detail: Option<Arc<str>>,
-    presented: crate::card::ConsentPresentation,
+    presented: crate::card::ConsentPresentation<(crate::card::ConsentGeometry, f32)>,
 }
 
 impl RecordingPopup {
@@ -46,7 +46,7 @@ impl RecordingPopup {
         now: utils41::Instant,
     ) {
         self.presented.acknowledge(
-            geometry,
+            (geometry, gutter),
             crate::overlay::recording_popup_fits(self, geometry, gutter),
             now,
         );
@@ -60,7 +60,7 @@ impl RecordingPopup {
         crate::overlay::recording_popup_fits(self, geometry, gutter)
             && self
                 .presented
-                .visible_for(geometry, utils41::Instant::now())
+                .visible_for((geometry, gutter), utils41::Instant::now())
                 .is_some()
     }
 

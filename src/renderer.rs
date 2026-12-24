@@ -2584,38 +2584,37 @@ impl RenderHost {
         if editor_changed || !input_state.command_editor_config.enabled {
             input_state.invalidate_command_editor_completion_views();
         }
+        let cell_width = self.font_system.cell_width();
+        let cell_height = self.font_system.cell_height();
+        let gutter_width = if self.config.gutter {
+            compute_gutter_width(cell_width)
+        } else {
+            0
+        };
+        let cell_changed =
+            (input_state.cell_width, input_state.cell_height) != (cell_width, cell_height);
         if !input_state
             .tab_order
             .iter()
             .copied()
             .eq(self.tabs.iter().map(|tab| tab.id))
-            || input_state.cell_width != self.font_system.cell_width()
-            || input_state.cell_height != self.font_system.cell_height()
+            || cell_changed
         {
             input_state.hovered_tab_bar_button = None;
         }
-        if input_state.cell_width != self.font_system.cell_width()
-            || input_state.cell_height != self.font_system.cell_height()
+        if cell_changed
+            || input_state.gutter_width != gutter_width
             || (self.startup_complete && (input_state.tab_count == 0) != self.tabs.is_empty())
         {
-            if let Some(modal) = input_state.permission_modal.as_mut() {
-                modal.invalidate_presentation();
-            }
-            if let Some(view) = input_state.history_deletion.as_mut() {
-                view.invalidate_presentation();
-            }
+            input_state.invalidate_consent_presentations();
         }
         if self.startup_complete {
             input_state.tab_count = self.tabs.len();
             input_state.tab_order = self.tabs.iter().map(|tab| tab.id).collect();
         }
-        input_state.cell_width = self.font_system.cell_width();
-        input_state.cell_height = self.font_system.cell_height();
-        input_state.gutter_width = if self.config.gutter {
-            compute_gutter_width(self.font_system.cell_width())
-        } else {
-            0
-        };
+        input_state.cell_width = cell_width;
+        input_state.cell_height = cell_height;
+        input_state.gutter_width = gutter_width;
     }
 
     fn sync_tab_font_dimensions(&mut self) {
@@ -3898,6 +3897,102 @@ fn font_reload_cancels_a_pending_initial_fit() {
 
     assert!(renderer.font_system.cell_width() < width);
     assert_eq!(renderer.initial_font_pitch, None);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn consent_requires_repaint_after_font_gutter_or_window_geometry_round_trip() {
+    use renderer41::HistoryConfirmationModal;
+    use renderer41::RecordingPopup;
+    use winit::dpi::PhysicalSize;
+    use winit::event::WindowEvent;
+
+    use crate::window_host::consent_geometry;
+
+    #[derive(Debug)]
+    enum LayoutChange {
+        FontSize,
+        Gutter,
+        WindowSize,
+    }
+
+    let (mut window, _) = headless_host();
+    let mut renderer = connect_renderer(&mut window, TabId(1));
+    let config = Config {
+        font_size: 16.0,
+        gutter: true,
+        ..Config::default()
+    };
+    renderer.apply_config(config.clone());
+    let size = window.metrics.window_size;
+
+    for change in [
+        LayoutChange::FontSize,
+        LayoutChange::Gutter,
+        LayoutChange::WindowSize,
+    ] {
+        let (geometry, gutter, confirmation, recording) = {
+            let mut state = renderer.input_state.lock();
+            let geometry = consent_geometry(&state, size);
+            let gutter = state.gutter_width as f32;
+            let confirmation = HistoryConfirmationModal::new("Close?".into(), "Enter".into());
+            let recording = RecordingPopup::new(vec!["Save recording?".into()]);
+            let now = Instant::now();
+            confirmation.acknowledge_if_readable(geometry, now);
+            recording.acknowledge_if_readable(geometry, gutter, now);
+            assert!(confirmation.was_presented_at(geometry));
+            assert!(recording.was_presented_at(geometry, gutter));
+            assert!(!recording.was_presented_at(geometry, 0.0));
+            state.history_confirmation = Some(confirmation.clone());
+            state.recording_popup = Some(recording.clone());
+            (geometry, gutter, confirmation, recording)
+        };
+
+        match change {
+            LayoutChange::FontSize => {
+                renderer.apply_config(Config {
+                    font_size: 8.0,
+                    ..config.clone()
+                });
+                assert!(consent_geometry(&renderer.input_state.lock(), size) != geometry);
+                renderer.apply_config(config.clone());
+            }
+            LayoutChange::Gutter => {
+                renderer.apply_config(Config {
+                    gutter: false,
+                    ..config.clone()
+                });
+                assert_eq!(renderer.input_state.lock().gutter_width, 0);
+                renderer.apply_config(config.clone());
+            }
+            LayoutChange::WindowSize => {
+                for width in [size.0 + 1, size.0] {
+                    window.handle_window_event(
+                        WindowEvent::Resized(PhysicalSize::new(width, size.1)),
+                        false,
+                    );
+                }
+            }
+        }
+
+        // A frame captured before the changes cannot acknowledge the current
+        // prompts.
+        let now = Instant::now();
+        confirmation.acknowledge_if_readable(geometry, now);
+        recording.acknowledge_if_readable(geometry, gutter, now);
+        let state = renderer.input_state.lock();
+        assert!(consent_geometry(&state, window.metrics.window_size) == geometry);
+        assert_eq!(state.gutter_width as f32, gutter);
+        let confirmation = state.history_confirmation.as_ref().unwrap();
+        let recording = state.recording_popup.as_ref().unwrap();
+        assert!(!confirmation.was_presented_at(geometry), "{change:?}");
+        assert!(!recording.was_presented_at(geometry, gutter), "{change:?}");
+
+        confirmation.acknowledge_if_readable(geometry, now);
+        recording.acknowledge_if_readable(geometry, gutter, now);
+        assert!(confirmation.was_presented_at(geometry));
+        assert!(recording.was_presented_at(geometry, gutter));
+    }
 }
 
 #[cfg(all(test, unix))]
