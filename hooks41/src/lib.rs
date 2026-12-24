@@ -15,38 +15,13 @@ mod nushell;
 mod powershell;
 mod zsh;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Shell {
-    Bash,
-    Zsh,
-    Fish,
-    PowerShell,
-    Nushell,
-}
-
-impl Shell {
-    pub fn escape_character(self) -> char {
-        match self {
-            Self::PowerShell => '`',
-            Self::Bash | Self::Zsh | Self::Fish | Self::Nushell => '\\',
-        }
-    }
-}
+pub use utils41::ShellKind as Shell;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellDetection {
     Supported { shell: Shell, path: OsString },
     Unsupported { name: String, path: OsString },
     Unknown,
-}
-
-impl ShellDetection {
-    pub fn escape_character(&self) -> char {
-        match self {
-            Self::Supported { shell, .. } => shell.escape_character(),
-            Self::Unsupported { .. } | Self::Unknown => '\\',
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,7 +76,7 @@ impl From<io::Error> for HookInstallError {
 }
 
 pub fn detect_current_shell() -> ShellDetection {
-    detect_shell_path(current_shell_path().as_deref())
+    detect_shell_path(utils41::default_shell_path(|name| std::env::var_os(name)).as_deref())
 }
 
 pub fn detect_shell_path(shell: Option<&OsStr>) -> ShellDetection {
@@ -109,16 +84,7 @@ pub fn detect_shell_path(shell: Option<&OsStr>) -> ShellDetection {
         return ShellDetection::Unknown;
     };
     let name = shell_name(path);
-    let shell = match name.as_deref() {
-        Some("bash") => Some(Shell::Bash),
-        #[cfg(windows)]
-        Some("bash.exe") => Some(Shell::Bash),
-        Some("zsh") => Some(Shell::Zsh),
-        Some("fish") => Some(Shell::Fish),
-        Some("pwsh" | "pwsh.exe" | "powershell" | "powershell.exe") => Some(Shell::PowerShell),
-        Some("nu" | "nu.exe") => Some(Shell::Nushell),
-        _ => None,
-    };
+    let shell = utils41::detect_shell_kind(path);
     match (shell, name) {
         (Some(shell), _) => ShellDetection::Supported {
             shell,
@@ -248,10 +214,6 @@ fn install_script_hooks(
     Ok(hooks)
 }
 
-fn current_shell_path() -> Option<OsString> {
-    std::env::var_os("SHELL").or_else(|| std::env::var_os("ComSpec"))
-}
-
 fn shell_name(path: &OsStr) -> Option<String> {
     Path::new(path)
         .file_name()
@@ -374,6 +336,7 @@ fn prune_hook_directories(
                 if let Ok(lock) = fs::File::options().read(true).write(true).open(lock_path)
                     && lock.try_lock().is_ok()
                 {
+                    drop(lock);
                     let _ = fs::remove_dir_all(path);
                 }
             }
@@ -555,19 +518,6 @@ mod tests {
                 }
             );
         }
-    }
-
-    #[test]
-    fn shell_detection_exposes_shell_escape_character() {
-        assert_eq!(Shell::Bash.escape_character(), '\\');
-        assert_eq!(Shell::Zsh.escape_character(), '\\');
-        assert_eq!(Shell::Fish.escape_character(), '\\');
-        assert_eq!(Shell::PowerShell.escape_character(), '`');
-        assert_eq!(
-            detect_shell_path(Some(OsStr::new("pwsh.exe"))).escape_character(),
-            '`'
-        );
-        assert_eq!(ShellDetection::Unknown.escape_character(), '\\');
     }
 
     #[test]

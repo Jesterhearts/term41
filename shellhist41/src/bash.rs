@@ -899,6 +899,18 @@ pub(super) fn timestamped_tail_start(
     file.rewind()?;
     let mut prefix = BufReader::new(file.take(offset));
     let mut context = LineContext::default();
+    if format == BashHistoryFormat::Lines {
+        // Before the first timestamp, Bash stored one command per line.
+        // Skip those lines without buffering them, even if one is very long.
+        if !advance_to_first_timestamp(&mut prefix, marker)? {
+            return Ok(if prefix.get_ref().limit() == 0 {
+                0
+            } else {
+                tail.len()
+            });
+        }
+        context.seen_timestamp = true;
+    }
     let mut line = Vec::new();
     // The tail can start inside a heredoc. Recover the context through the
     // first full line, without retaining old commands or growing the line
@@ -926,4 +938,29 @@ pub(super) fn timestamped_tail_start(
         offset += line.len();
     }
     Ok(offset)
+}
+
+fn advance_to_first_timestamp(
+    prefix: &mut impl BufRead,
+    marker: u8,
+) -> io::Result<bool> {
+    let mut byte = [0];
+    while prefix.read(&mut byte)? != 0 {
+        if byte[0] == marker && marker != b'\n' {
+            let mut saw_digit = false;
+            while prefix.read(&mut byte)? != 0 && byte[0].is_ascii_digit() {
+                saw_digit = true;
+            }
+            if byte[0] == b'\r' && prefix.read(&mut byte)? == 0 {
+                return Ok(false);
+            }
+            if saw_digit && byte[0] == b'\n' {
+                return Ok(true);
+            }
+        }
+        if byte[0] != b'\n' {
+            prefix.skip_until(b'\n')?;
+        }
+    }
+    Ok(false)
 }

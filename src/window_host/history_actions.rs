@@ -926,7 +926,7 @@ fn shell_history_entries(
     context: &CommandEditorContext,
 ) -> Arc<[HistoryEntry]> {
     use shellhist41::BashHistoryFormat;
-    use shellhist41::ShellHistorySource;
+    use shellhist41::ReportedShellHistory;
     use terminal41::ShellHistoryFile;
 
     let Some(endpoint) = host.input.endpoints.get_mut(&tab_id) else {
@@ -983,77 +983,56 @@ fn shell_history_entries(
                 environment: environment.as_deref(),
                 cwd: provider.directory.as_deref(),
             };
-            let mut options = shellhist41::ShellHistoryOptions {
+            let options = shellhist41::ShellHistoryOptions {
                 max_entries: limit,
                 replay_headroom: Some(replay_headroom),
                 prefer_atuin,
                 ..shellhist41::ShellHistoryOptions::default()
             };
-            match &provider.reported {
-                Some(ShellHistoryFile::Bash(_)) => {
-                    options.bash_history_format = BashHistoryFormat::Timestamped;
-                }
-                Some(ShellHistoryFile::BashLines(_)) => {
-                    options.bash_history_format = BashHistoryFormat::Lines;
-                }
-                Some(ShellHistoryFile::BashCustom {
+            let reported = provider.reported.as_ref().map(|file| match file {
+                ShellHistoryFile::Disabled => ReportedShellHistory::Disabled,
+                ShellHistoryFile::PowerShell(path) => ReportedShellHistory::PowerShell { path },
+                ShellHistoryFile::Zsh(path) => ReportedShellHistory::Zsh { path },
+                ShellHistoryFile::Atuin(program) => ReportedShellHistory::Atuin { program },
+                ShellHistoryFile::Fish(history_path) => ReportedShellHistory::Fish {
+                    history_path,
+                    shell: Some(&executable),
+                },
+                ShellHistoryFile::Bash(path) => ReportedShellHistory::Bash {
+                    path,
+                    format: BashHistoryFormat::Timestamped,
+                    timestamp_marker: b'#',
+                },
+                ShellHistoryFile::BashLines(path) => ReportedShellHistory::Bash {
+                    path,
+                    format: BashHistoryFormat::Lines,
+                    timestamp_marker: b'#',
+                },
+                ShellHistoryFile::BashCustom {
+                    path,
                     timestamp_marker,
                     history_lines,
-                    ..
-                }) => {
-                    options.bash_timestamp_marker = *timestamp_marker;
-                    options.bash_history_format = if *history_lines {
+                } => ReportedShellHistory::Bash {
+                    path,
+                    format: if *history_lines {
                         BashHistoryFormat::Lines
                     } else {
                         BashHistoryFormat::Timestamped
-                    };
-                }
-                Some(ShellHistoryFile::BashUnframed {
-                    timestamp_marker, ..
-                }) => {
-                    options.bash_timestamp_marker = *timestamp_marker;
-                    options.bash_history_format = BashHistoryFormat::Unframed;
-                }
-                _ => {}
-            }
-            let entries = match &provider.reported {
-                Some(ShellHistoryFile::PowerShell(path)) => {
-                    shellhist41::load_reported_shell_history(
-                        context,
-                        &options,
-                        Some((path, ShellHistorySource::PowerShell)),
-                    )
-                }
-                Some(
-                    ShellHistoryFile::Bash(path)
-                    | ShellHistoryFile::BashLines(path)
-                    | ShellHistoryFile::BashUnframed { path, .. }
-                    | ShellHistoryFile::BashCustom { path, .. },
-                ) => shellhist41::load_reported_shell_history(
-                    context,
-                    &options,
-                    Some((path, ShellHistorySource::Bash)),
-                ),
-                Some(ShellHistoryFile::Zsh(path)) => shellhist41::load_reported_shell_history(
-                    context,
-                    &options,
-                    Some((path, ShellHistorySource::Zsh)),
-                ),
-                Some(ShellHistoryFile::Fish(path)) => {
-                    shellhist41::load_reported_shell_history_with_shell(
-                        context,
-                        &options,
-                        Some((path, ShellHistorySource::Fish)),
-                        Some(executable),
-                    )
-                }
-                Some(ShellHistoryFile::Atuin(path)) => shellhist41::load_reported_shell_history(
-                    context,
-                    &options,
-                    Some((path, ShellHistorySource::Atuin)),
-                ),
-                Some(ShellHistoryFile::Disabled) => {
-                    shellhist41::load_reported_shell_history(context, &options, None)
+                    },
+                    timestamp_marker: *timestamp_marker,
+                },
+                ShellHistoryFile::BashUnframed {
+                    path,
+                    timestamp_marker,
+                } => ReportedShellHistory::Bash {
+                    path,
+                    format: BashHistoryFormat::Unframed,
+                    timestamp_marker: *timestamp_marker,
+                },
+            });
+            let entries = match reported {
+                Some(reported) => {
+                    shellhist41::load_reported_shell_history(context, &options, reported)
                 }
                 None => shellhist41::load_shell_history_for_shell(context, &options, executable),
             }

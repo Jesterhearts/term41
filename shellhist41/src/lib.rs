@@ -15,8 +15,6 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::hash::RandomState;
 use std::io;
-use std::io::BufRead;
-use std::io::BufReader;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
@@ -37,13 +35,14 @@ const DEFAULT_MAX_ENTRIES: usize = 1000;
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_HISTORY_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_BASH_PREFIX_SCAN_BYTES: u64 = 16 * MAX_HISTORY_BYTES;
-static BASH_HISTORY_PREFIXES: Mutex<VecDeque<BashHistoryPrefix>> = Mutex::new(VecDeque::new());
+static BASH_TAIL_STARTS: Mutex<VecDeque<BashTailStart>> = Mutex::new(VecDeque::new());
 
-struct BashHistoryPrefix {
+struct BashTailStart {
     path: PathBuf,
     stamp: HistoryFileStamp,
     marker: u8,
-    has_timestamp: bool,
+    format: BashHistoryFormat,
+    tail_start: usize,
 }
 
 #[derive(PartialEq, Eq)]
@@ -159,13 +158,7 @@ impl ShellHistoryContext<'_> {
     }
 
     fn shell(self) -> Option<OsString> {
-        self.var("SHELL").or_else(|| {
-            if cfg!(windows) {
-                self.var("ComSpec")
-            } else {
-                None
-            }
-        })
+        utils41::default_shell_path(|name| self.var(name))
     }
 
     fn working_directory(self) -> Option<PathBuf> {
@@ -180,17 +173,7 @@ impl ShellHistoryContext<'_> {
 
     /// Home directory from the session environment.
     pub fn home_directory(self) -> Option<PathBuf> {
-        self.var("HOME")
-            .filter(|home| !home.is_empty())
-            .or_else(|| {
-                if cfg!(windows) {
-                    self.var("USERPROFILE")
-                } else {
-                    None
-                }
-            })
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
+        utils41::home_directory(|name| self.var(name))
     }
 
     fn resolve(
@@ -206,14 +189,13 @@ impl ShellHistoryContext<'_> {
 
     fn find_on_path(
         self,
-        program: &str,
+        program: &OsStr,
     ) -> Option<PathBuf> {
         let paths = self.var("PATH")?;
-        let program = if cfg!(windows) && Path::new(program).extension().is_none() {
-            OsString::from(format!("{program}.exe"))
-        } else {
-            OsString::from(program)
-        };
+        let mut program = program.to_owned();
+        if cfg!(windows) && Path::new(&program).extension().is_none() {
+            program.push(".exe");
+        }
         executable_search_dirs(&paths)
             .filter_map(|path| self.resolve(&path.join(&program)))
             .find(|path| is_executable(path))
@@ -242,10 +224,10 @@ pub enum ShellHistoryError {
     UnsupportedShell(Option<OsString>),
     #[error("failed to run shell history command: {0}")]
     Command(io::Error),
-    #[error("shell history command timed out: {0}")]
-    CommandTimedOut(String),
-    #[error("shell history command failed: {0}")]
-    CommandFailed(String),
+    #[error("shell history command timed out: {0:?}")]
+    CommandTimedOut(OsString),
+    #[error("shell history command failed: {0:?}")]
+    CommandFailed(OsString),
     #[error("no shell history file could be located")]
     HistoryFileMissing,
     #[error("failed to read history file {}: {error}", path.display())]
@@ -297,42 +279,80 @@ fn load_shell_history_with_shell(
     }
 }
 
-/// Read the history source reported by a shell. `None` means native file
-/// history is disabled. An active Atuin session still takes precedence.
+/// The effective history source reported by a running shell.
+#[derive(Clone, Copy, Debug)]
+pub enum ReportedShellHistory<'a> {
+    Disabled,
+    Atuin {
+        program: &'a Path,
+    },
+    Bash {
+        path: &'a Path,
+        format: BashHistoryFormat,
+        timestamp_marker: u8,
+    },
+    Zsh {
+        path: &'a Path,
+    },
+    Fish {
+        history_path: &'a Path,
+        shell: Option<&'a OsStr>,
+    },
+    PowerShell {
+        path: &'a Path,
+    },
+}
+
+/// Read the reported source. An active Atuin session takes precedence over
+/// native history, even if native history is disabled.
 pub fn load_reported_shell_history(
     context: ShellHistoryContext<'_>,
     options: &ShellHistoryOptions,
-    file: Option<(&Path, ShellHistorySource)>,
+    reported: ReportedShellHistory<'_>,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
-    load_reported_shell_history_with_shell(context, options, file, None)
-}
-
-/// Read reported history, using the original PTY executable for Fish when
-/// provided. Without it, use the session's SHELL or search PATH for Fish.
-pub fn load_reported_shell_history_with_shell(
-    context: ShellHistoryContext<'_>,
-    options: &ShellHistoryOptions,
-    file: Option<(&Path, ShellHistorySource)>,
-    shell: Option<OsString>,
-) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
-    if let Some((program, ShellHistorySource::Atuin)) = file {
-        if !options.prefer_atuin {
-            return Ok(Vec::new());
-        }
-        if !program.is_absolute() || program.file_stem() != Some(OsStr::new("atuin")) {
-            return Err(ShellHistoryError::UnsupportedShell(None));
-        }
-        return load_atuin_history(context, program, options);
-    }
-    if let Some(Ok(entries)) = active_atuin_history(context, options) {
+    use ReportedShellHistory::*;
+    if !matches!(reported, Atuin { .. })
+        && let Some(Ok(entries)) = active_atuin_history(context, options)
+    {
         return Ok(entries);
     }
-    match file {
-        Some((path, ShellHistorySource::Fish)) => {
-            load_reported_fish_history(context, path, options, shell)
+    match reported {
+        Disabled => Ok(Vec::new()),
+        Atuin { program } => {
+            if !options.prefer_atuin {
+                return Ok(Vec::new());
+            }
+            let is_atuin = program.file_stem().is_some_and(|stem| {
+                if cfg!(windows) {
+                    stem.eq_ignore_ascii_case("atuin")
+                } else {
+                    stem == "atuin"
+                }
+            });
+            if !program.is_absolute() || !is_atuin {
+                return Err(ShellHistoryError::UnsupportedShell(None));
+            }
+            load_atuin_history(context, program, options)
         }
-        Some((path, source)) => load_history_file(path, source, options),
-        None => Ok(Vec::new()),
+        Bash {
+            path,
+            format,
+            timestamp_marker,
+        } => load_history_file(
+            path,
+            ShellHistorySource::Bash,
+            &ShellHistoryOptions {
+                bash_history_format: format,
+                bash_timestamp_marker: timestamp_marker,
+                ..*options
+            },
+        ),
+        Zsh { path } => load_history_file(path, ShellHistorySource::Zsh, options),
+        Fish {
+            history_path,
+            shell,
+        } => load_reported_fish_history(context, history_path, options, shell),
+        PowerShell { path } => load_history_file(path, ShellHistorySource::PowerShell, options),
     }
 }
 
@@ -343,7 +363,7 @@ fn active_atuin_history(
     if !options.prefer_atuin || !context.has_atuin_session() {
         return None;
     }
-    let program = context.find_on_path("atuin")?;
+    let program = context.find_on_path(OsStr::new("atuin"))?;
     Some(load_atuin_history(context, &program, options))
 }
 
@@ -352,19 +372,12 @@ pub fn detect_current_shell() -> Option<ShellHistorySource> {
 }
 
 fn detect_shell_provider(shell: Option<&OsStr>) -> Option<ShellHistorySource> {
-    let shell = shell?;
-    let name = Path::new(shell)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or_default();
-    match name.to_ascii_lowercase().as_str() {
-        "bash" | "bash.exe" => Some(ShellHistorySource::Bash),
-        "zsh" | "zsh.exe" => Some(ShellHistorySource::Zsh),
-        "fish" | "fish.exe" => Some(ShellHistorySource::Fish),
-        "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" => {
-            Some(ShellHistorySource::PowerShell)
-        }
-        _ => None,
+    match utils41::detect_shell_kind(shell?)? {
+        utils41::ShellKind::Bash => Some(ShellHistorySource::Bash),
+        utils41::ShellKind::Zsh => Some(ShellHistorySource::Zsh),
+        utils41::ShellKind::Fish => Some(ShellHistorySource::Fish),
+        utils41::ShellKind::PowerShell => Some(ShellHistorySource::PowerShell),
+        utils41::ShellKind::Nushell => None,
     }
 }
 
@@ -385,12 +398,6 @@ fn load_history_file(
     provider: ShellHistorySource,
     options: &ShellHistoryOptions,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
-    if !matches!(
-        provider,
-        ShellHistorySource::Bash | ShellHistorySource::Zsh | ShellHistorySource::PowerShell
-    ) {
-        return Err(ShellHistoryError::UnsupportedShell(None));
-    }
     let raw = read_history_tail(path, provider, options)?;
     let mut recent = RecentCommands::new(options);
     let emit = |command: &str| recent.push(command);
@@ -403,7 +410,7 @@ fn load_history_file(
         ),
         ShellHistorySource::Zsh => file_records::visit_zsh_history(&raw, emit),
         ShellHistorySource::PowerShell => file_records::visit_powershell_history(&raw, emit),
-        _ => unreachable!("file-backed shell validated above"),
+        _ => return Err(ShellHistoryError::UnsupportedShell(None)),
     }
     Ok(recent.finish(provider).0)
 }
@@ -416,10 +423,13 @@ fn history_file_path(
         return (!path.is_empty()).then(|| PathBuf::from(path));
     }
     match provider {
-        ShellHistorySource::Bash => Some(PathBuf::from(context.var("HOME")?).join(".bash_history")),
+        ShellHistorySource::Bash => Some(context.home_directory()?.join(".bash_history")),
         ShellHistorySource::Zsh => {
-            let directory = context.var("ZDOTDIR").or_else(|| context.var("HOME"))?;
-            Some(PathBuf::from(directory).join(".zsh_history"))
+            let directory = context
+                .var("ZDOTDIR")
+                .map(PathBuf::from)
+                .or_else(|| context.home_directory())?;
+            Some(directory.join(".zsh_history"))
         }
         _ => None,
     }
@@ -469,25 +479,16 @@ fn read_history_tail(
                 complete_history_start(&bytes, (start - read_from) as usize, continuation);
             if provider == ShellHistorySource::Bash && first_complete < bytes.len() {
                 let complete_offset = read_from + first_complete as u64;
-                // Either Bash scan needs the discarded prefix to distinguish
-                // timestamps from payload. Check the budget before either read.
                 if complete_offset > MAX_BASH_PREFIX_SCAN_BYTES {
                     first_complete = bytes.len();
-                } else if options.bash_history_format != BashHistoryFormat::Lines
-                    || cached_bash_prefix(
+                } else {
+                    first_complete += cached_bash_tail_start(
                         path,
                         &metadata,
                         &mut file,
                         complete_offset,
-                        options.bash_timestamp_marker,
-                    )?
-                {
-                    first_complete += bash::timestamped_tail_start(
-                        &mut file,
-                        complete_offset,
                         &bytes[first_complete..],
-                        options.bash_timestamp_marker,
-                        options.bash_history_format,
+                        options,
                     )?;
                 }
             }
@@ -501,67 +502,53 @@ fn read_history_tail(
     })
 }
 
-fn cached_bash_prefix(
+fn cached_bash_tail_start(
     path: &Path,
     metadata: &fs::Metadata,
     file: &mut fs::File,
-    end: u64,
-    marker: u8,
-) -> io::Result<bool> {
+    offset: u64,
+    tail: &[u8],
+    options: &ShellHistoryOptions,
+) -> io::Result<usize> {
+    let marker = options.bash_timestamp_marker;
+    let format = options.bash_history_format;
+    let mut scan = || bash::timestamped_tail_start(file, offset, tail, marker, format);
     let Some(stamp) = HistoryFileStamp::from_metadata(metadata) else {
-        return bash_prefix_has_timestamp(file, end, marker);
+        return scan();
     };
-    if let Some(cached) = BASH_HISTORY_PREFIXES
+    if let Some(cached) = BASH_TAIL_STARTS
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
-        .find(|cached| cached.path == path && cached.stamp == stamp && cached.marker == marker)
+        .find(|cached| {
+            cached.path == path
+                && cached.stamp == stamp
+                && cached.marker == marker
+                && cached.format == format
+        })
     {
-        return Ok(cached.has_timestamp);
+        if cached.tail_start > tail.len() {
+            return Err(io::Error::other("Bash history file changed while reading"));
+        }
+        return Ok(cached.tail_start);
     }
-    let has_timestamp = bash_prefix_has_timestamp(file, end, marker)?;
-    let mut cache = BASH_HISTORY_PREFIXES.lock().unwrap();
-    cache
-        .retain(|cached| cached.path != path || (cached.stamp == stamp && cached.marker != marker));
-    cache.push_front(BashHistoryPrefix {
+    let tail_start = scan()?;
+    let mut cache = BASH_TAIL_STARTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.retain(|cached| {
+        cached.path != path
+            || (cached.stamp == stamp && (cached.marker != marker || cached.format != format))
+    });
+    cache.push_front(BashTailStart {
         path: path.to_owned(),
         stamp,
         marker,
-        has_timestamp,
+        format,
+        tail_start,
     });
     cache.truncate(16);
-    Ok(has_timestamp)
-}
-
-fn bash_prefix_has_timestamp(
-    file: &mut fs::File,
-    end: u64,
-    marker: u8,
-) -> io::Result<bool> {
-    file.rewind()?;
-    let mut prefix = BufReader::new(file.take(end));
-    let mut first = [0];
-    while prefix.read(&mut first)? != 0 {
-        if first[0] == marker && marker != b'\n' {
-            let mut saw_digit = false;
-            while prefix.read(&mut first)? != 0 {
-                if !first[0].is_ascii_digit() {
-                    break;
-                }
-                saw_digit = true;
-            }
-            if first[0] == b'\r' && prefix.read(&mut first)? == 0 {
-                return Ok(false);
-            }
-            if saw_digit && first[0] == b'\n' {
-                return Ok(true);
-            }
-        }
-        if first[0] != b'\n' {
-            prefix.skip_until(b'\n')?;
-        }
-    }
-    Ok(false)
+    Ok(tail_start)
 }
 
 fn complete_history_start(
@@ -594,7 +581,7 @@ fn load_reported_fish_history(
     context: ShellHistoryContext<'_>,
     history: &Path,
     options: &ShellHistoryOptions,
-    shell: Option<OsString>,
+    shell: Option<&OsStr>,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
     let session = history
         .file_name()
@@ -608,12 +595,17 @@ fn load_reported_fish_history(
         .and_then(Path::parent)
         .ok_or(ShellHistoryError::HistoryFileMissing)?;
     let shell = shell
+        .map(OsStr::to_owned)
         .or_else(|| {
             context.shell().filter(|shell| {
                 detect_shell_provider(Some(shell)) == Some(ShellHistorySource::Fish)
             })
         })
-        .or_else(|| context.find_on_path("fish").map(PathBuf::into_os_string))
+        .or_else(|| {
+            context
+                .find_on_path(OsStr::new("fish"))
+                .map(PathBuf::into_os_string)
+        })
         .ok_or(ShellHistoryError::UnsupportedShell(None))?;
     let mut environment = context
         .environment
@@ -1101,6 +1093,28 @@ mod tests {
     }
 
     #[test]
+    fn cached_bash_tail_offset_rejects_a_shortened_tail() {
+        let path =
+            env::temp_dir().join(format!("term41-bash-shortened-tail-{}", std::process::id()));
+        let prefix = b"#1700000000\n";
+        let tail = b"fragment\n#1700000001\nnext\n";
+        fs::write(&path, [prefix.as_slice(), tail].concat()).unwrap();
+        let mut file = fs::File::open(&path).unwrap();
+        let metadata = file.metadata().unwrap();
+        let options = ShellHistoryOptions::default();
+        let offset = prefix.len() as u64;
+        assert_eq!(
+            cached_bash_tail_start(&path, &metadata, &mut file, offset, tail, &options).unwrap(),
+            b"fragment\n".len()
+        );
+        assert!(
+            cached_bash_tail_start(&path, &metadata, &mut file, offset, b"x", &options).is_err()
+        );
+        drop(file);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn capped_history_drops_multiline_fragments_but_keeps_plain_bash_lines() {
         let path = env::temp_dir().join(format!("term41-history-tail-{}", std::process::id()));
         for (provider, head, tail, expected) in [
@@ -1331,7 +1345,11 @@ mod tests {
                     cwd: None,
                 },
                 options,
-                Some((&path, ShellHistorySource::Bash)),
+                ReportedShellHistory::Bash {
+                    path: &path,
+                    format: options.bash_history_format,
+                    timestamp_marker: options.bash_timestamp_marker,
+                },
             )
             .unwrap()
             .into_iter()
@@ -1458,17 +1476,22 @@ mod tests {
             max_entries: 20,
             ..Default::default()
         };
-        let fish_history = Some((history.as_path(), ShellHistorySource::Fish));
-        let atuin_history = Some((atuin.as_path(), ShellHistorySource::Atuin));
+        let fish_history = ReportedShellHistory::Fish {
+            history_path: &history,
+            shell: None,
+        };
+        let atuin_history = ReportedShellHistory::Atuin { program: &atuin };
 
         let before = load_reported_shell_history(context, &options, atuin_history).unwrap();
         fs::remove_dir(&launch).unwrap();
         let login_shell_entries = load_reported_shell_history(context, &options, fish_history);
-        let fish_entries = load_reported_shell_history_with_shell(
+        let fish_entries = load_reported_shell_history(
             context,
             &options,
-            fish_history,
-            Some(fish.into_os_string()),
+            ReportedShellHistory::Fish {
+                history_path: &history,
+                shell: Some(fish.as_os_str()),
+            },
         );
         let atuin_entries = load_reported_shell_history(context, &options, atuin_history);
         fs::remove_dir_all(root).unwrap();
@@ -1503,7 +1526,7 @@ mod tests {
                 replay_headroom: Some(0),
                 ..Default::default()
             },
-            Some((&program, ShellHistorySource::Atuin)),
+            ReportedShellHistory::Atuin { program: &program },
         );
         fs::remove_dir_all(root).unwrap();
         let commands: Vec<_> = result
@@ -1540,7 +1563,7 @@ mod tests {
             cwd: Some(&root),
         };
         assert!(
-            load_reported_shell_history(empty_context, &options, None)
+            load_reported_shell_history(empty_context, &options, ReportedShellHistory::Disabled)
                 .unwrap()
                 .is_empty()
         );
@@ -1552,13 +1575,14 @@ mod tests {
             environment: Some(&environment),
             cwd: Some(&root),
         };
-        let entries = load_reported_shell_history(context, &options, None).unwrap();
+        let entries =
+            load_reported_shell_history(context, &options, ReportedShellHistory::Disabled).unwrap();
         let newest = entries.last().unwrap();
         assert_eq!(newest.source, ShellHistorySource::Atuin);
         assert_eq!(newest.command, "entry 100");
         let ps_readline = root.join("psreadline.txt");
         std::fs::write(&ps_readline, "Get-Location\n").unwrap();
-        let reported = Some((ps_readline.as_path(), ShellHistorySource::PowerShell));
+        let reported = ReportedShellHistory::PowerShell { path: &ps_readline };
         let entries = load_reported_shell_history(context, &options, reported).unwrap();
         assert_eq!(entries.last().unwrap().command, "entry 100");
         let options = ShellHistoryOptions {
@@ -1640,9 +1664,7 @@ mod tests {
             executable.file_name()
         };
         assert_eq!(
-            context
-                .find_on_path(name.unwrap().to_str().unwrap())
-                .as_deref(),
+            context.find_on_path(name.unwrap()).as_deref(),
             Some(executable.as_path())
         );
     }
@@ -1661,12 +1683,12 @@ mod tests {
             cwd: Some(&cwd),
         };
 
-        let without_dot = context.find_on_path("atuin");
+        let without_dot = context.find_on_path(OsStr::new("atuin"));
         let with_dot = ShellHistoryContext {
             environment: Some(&explicit_dot),
             ..context
         }
-        .find_on_path("atuin");
+        .find_on_path(OsStr::new("atuin"));
 
         fs::remove_file(&executable).unwrap();
         fs::remove_dir(&cwd).unwrap();

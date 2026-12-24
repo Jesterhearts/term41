@@ -32,7 +32,6 @@ where
 {
     let started = Instant::now();
     let program = Path::new(command.as_ref());
-    let command_name = program.to_string_lossy().into_owned();
     let program = if program.is_absolute() {
         program.to_owned()
     } else if program
@@ -44,7 +43,7 @@ where
             .ok_or_else(|| ShellHistoryError::Command(io::ErrorKind::NotFound.into()))?
     } else if context.environment.is_some() {
         context
-            .find_on_path(&command_name)
+            .find_on_path(program.as_os_str())
             .ok_or_else(|| ShellHistoryError::Command(io::ErrorKind::NotFound.into()))?
     } else {
         program.to_owned()
@@ -88,7 +87,12 @@ where
 
     let stdout = child.stdout.take().expect("child stdout is piped");
     let remaining = timeout.saturating_sub(started.elapsed());
-    let result = wait_for_command(&mut child, command_name, remaining, stdout);
+    let result = wait_for_command(
+        &mut child,
+        program.as_os_str().to_owned(),
+        remaining,
+        stdout,
+    );
     if result.is_err() {
         let _ = child.kill();
         let _ = child.wait();
@@ -98,7 +102,7 @@ where
 
 fn wait_for_command(
     child: &mut Child,
-    command_name: String,
+    command_name: std::ffi::OsString,
     timeout: Duration,
     mut stdout: ChildStdout,
 ) -> Result<CommandOutput, ShellHistoryError> {
