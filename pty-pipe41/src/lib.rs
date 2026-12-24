@@ -122,7 +122,6 @@ pub struct PtyLaunchOptions<'a> {
 
 /// PTY resize and child lifetime control, owned by the render thread.
 pub struct Pty {
-    #[cfg(unix)]
     child_pid: u32,
     master: Arc<parking_lot::Mutex<PlatformMaster>>,
     sent_size: Arc<parking_lot::Mutex<PtySize>>,
@@ -134,7 +133,6 @@ pub struct Pty {
 
 #[derive(Clone)]
 pub struct PtyForeground {
-    #[cfg(unix)]
     child_pid: u32,
     #[cfg(unix)]
     master: Arc<parking_lot::Mutex<PlatformMaster>>,
@@ -151,7 +149,19 @@ impl std::fmt::Debug for PtyForeground {
     }
 }
 
+pub use foreground41::JOB_ENDED;
+pub use foreground41::JobMonitor;
+
 impl PtyForeground {
+    /// Best-effort activity only. Never use it to authenticate replies.
+    pub fn job_active(
+        &self,
+        monitor: &mut JobMonitor,
+        now: std::time::Instant,
+    ) -> Option<bool> {
+        monitor.active(self.child_pid, self.process_group(), now)
+    }
+
     /// Whether a job other than the original PTY child owns the foreground.
     #[cfg(unix)]
     pub fn foreground_job_active(&self) -> Option<bool> {
@@ -407,7 +417,6 @@ impl Pty {
         #[cfg(not(unix))]
         debug!("Spawned child with PID {}.", child.id());
 
-        #[cfg(unix)]
         let child_pid = child.id();
         let child_exited_at = Arc::new(OnceLock::new());
         let pty_reader = PtyReader::spawn(
@@ -430,7 +439,6 @@ impl Pty {
 
         Ok((
             Self {
-                #[cfg(unix)]
                 child_pid,
                 master: Arc::new(parking_lot::Mutex::new(master)),
                 sent_size: Arc::new(parking_lot::Mutex::new(size)),
@@ -513,7 +521,6 @@ impl Pty {
 
     pub fn foreground(&self) -> PtyForeground {
         PtyForeground {
-            #[cfg(unix)]
             child_pid: self.child_pid,
             #[cfg(unix)]
             master: self.master.clone(),

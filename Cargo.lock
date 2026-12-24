@@ -1484,6 +1484,8 @@ name = "foreground41"
 version = "0.3.1"
 dependencies = [
  "libc",
+ "runtime41",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

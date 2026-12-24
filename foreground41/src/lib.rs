@@ -3,6 +3,44 @@
 use std::io;
 use std::path::PathBuf;
 
+#[cfg(windows)]
+mod children;
+
+/// Advisory job observations for one window. These samples cannot identify
+/// the reader of terminal input and must never authorize a terminal reply.
+#[derive(Default)]
+pub struct JobMonitor {
+    #[cfg(windows)]
+    children: children::Samples,
+}
+
+impl JobMonitor {
+    /// On Unix a separate foreground group indicates a job. ConPTY exposes
+    /// no such group, so Windows reports only direct child activity.
+    pub fn active(
+        &mut self,
+        shell: u32,
+        group: Option<u32>,
+        now: std::time::Instant,
+    ) -> Option<bool> {
+        #[cfg(windows)]
+        {
+            let _ = group;
+            self.children.active(shell, now)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = now;
+            group.map(|pid| pid != shell)
+        }
+    }
+}
+
+#[cfg(windows)]
+pub const JOB_ENDED: &str = "Shell child processes finished";
+#[cfg(not(windows))]
+pub const JOB_ENDED: &str = "Shell regained the foreground";
+
 /// Return the process directory at the time of lookup. The process can
 /// exit or change directories at any time. Never use this for authorization.
 pub fn working_directory(pid: u32) -> io::Result<PathBuf> {

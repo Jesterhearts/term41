@@ -780,7 +780,6 @@ pub(crate) fn spawn_session(
             writer,
             pending_focus_report: None,
             foreground,
-            #[cfg(unix)]
             job_watch: (!route.retain_on_exit && pty.shell_prompt_token().is_none())
                 .then(Default::default),
             recorder,

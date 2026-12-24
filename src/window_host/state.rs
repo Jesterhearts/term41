@@ -289,7 +289,6 @@ pub(crate) struct InputEndpoint {
     pub(crate) writer: PtyWriter,
     pub(crate) pending_focus_report: Option<super::input::PendingFocusReport>,
     pub(crate) foreground: pty_pipe41::PtyForeground,
-    #[cfg(unix)]
     pub(crate) job_watch: Option<super::notifications::JobWatch>,
     pub(crate) recorder: RecorderControl,
     pub(crate) recording_start: RecordingStart,
@@ -597,6 +596,7 @@ pub(crate) struct StartupState {
 }
 
 pub(crate) struct InputRuntime {
+    pub(crate) job_monitor: pty_pipe41::JobMonitor,
     pub(crate) endpoints: HashMap<TabId, InputEndpoint>,
     pub(crate) closing_tabs: HashSet<TabId>,
     pub(crate) active_tab: Option<TabId>,

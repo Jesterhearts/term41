@@ -290,14 +290,12 @@ fn enqueue(request: Request) {
     }
 }
 
-#[cfg(unix)]
 #[derive(Default)]
 pub(crate) struct JobWatch {
     next: Option<Instant>,
     running: bool,
 }
 
-#[cfg(unix)]
 impl JobWatch {
     fn poll(
         &mut self,
@@ -314,14 +312,13 @@ impl JobWatch {
         }
         self.next = Some(now + std::time::Duration::from_millis(500));
         let running = sample()?;
-        let shell_regained_foreground = self.running && !running;
+        let became_idle = self.running && !running;
         self.running = running;
         // A job can stop or move to the background without exiting.
-        shell_regained_foreground.then_some("Shell regained the foreground")
+        became_idle.then_some(pty_pipe41::JOB_ENDED)
     }
 }
 
-#[cfg(unix)]
 pub(super) fn tick(host: &mut WindowHost) -> Option<Instant> {
     let enabled = window_allows_notifications(
         &host.input,
@@ -340,18 +337,16 @@ pub(super) fn tick(host: &mut WindowHost) -> Option<Instant> {
                 .route
                 .exited
                 .load(std::sync::atomic::Ordering::Acquire);
-        if let Some(message) = watch.poll(now, live, || endpoint.foreground.foreground_job_active())
-        {
+        if let Some(message) = watch.poll(now, live, || {
+            endpoint
+                .foreground
+                .job_active(&mut host.input.job_monitor, now)
+        }) {
             send(message.into());
         }
         deadline = deadline.into_iter().chain(watch.next).min();
     }
     deadline
-}
-
-#[cfg(not(unix))]
-pub(super) fn tick(_: &mut WindowHost) -> Option<Instant> {
-    None
 }
 
 #[cfg(all(test, unix))]

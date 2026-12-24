@@ -1342,6 +1342,7 @@ impl AppHost {
                 app_started: self.start_time,
             },
             input: InputRuntime {
+                job_monitor: Default::default(),
                 pending_tab_focus: None,
                 new_tab_input: active_tab
                     .is_none()

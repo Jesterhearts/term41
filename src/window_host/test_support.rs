@@ -61,6 +61,7 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             app_started: std::time::Instant::now(),
         },
         input: InputRuntime {
+            job_monitor: Default::default(),
             pending_tab_focus: None,
             new_tab_input: None,
             endpoints: Default::default(),
@@ -391,7 +392,6 @@ fn test_pty_with_options(
         writer,
         pending_focus_report: None,
         foreground: pty.foreground(),
-        #[cfg(unix)]
         job_watch: None,
         recorder: crate::output_recording::RecorderControl::new(),
         recording_start: Default::default(),

@@ -902,8 +902,11 @@ source pixels when scaled down.
   the background. If one batch of output reports several completions, only the last one triggers a
   notification. On Unix without these hooks, term41 checks every half second while the window is
   unfocused. It notifies when the shell regains the foreground from a job. This can miss short jobs
-  and shell builtins, and suspending a job can also trigger a notification. On Windows, enable the
-  PowerShell hook for interactive commands.
+  and shell builtins, and suspending a job can also trigger a notification. On Windows without
+  hooks, term41 checks for direct shell children in a background process snapshot while the window
+  is unfocused. It notifies when the last child exits. This can miss short commands, builtins and
+  commands that leave a background process running. Enable the PowerShell hook for prompt-based
+  completion and directory tracking.
 
 - `[shell_integration] hooks = true` opts in to runtime shell hooks for the default spawned shell.
   The hooks emit OSC 133 `A`, `B`, `C`, and `D` markers for prompt start, command start, output
