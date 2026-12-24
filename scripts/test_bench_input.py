@@ -61,8 +61,8 @@ class BenchmarkFloodTests(unittest.TestCase):
 
     def test_resumed_writer_still_invalidates_trial_and_reports_slow_sample(self):
         progress = bench_input.FloodProgress(500, 100)
-        progress.observe(500, 100.4)
-        progress.observe(1000, 100.5)
+        progress.observe(500, 100.24)
+        progress.observe(1000, 100.26)
         args = SimpleNamespace(samples=1, hz=60)
         with (
             mock.patch.object(
@@ -72,14 +72,14 @@ class BenchmarkFloodTests(unittest.TestCase):
             mock.patch.object(bench_input.time, "perf_counter_ns", return_value=0),
             mock.patch.object(bench_input, "receive", return_value=498_958_000),
             mock.patch("builtins.print") as printed,
-            self.assertRaisesRegex(RuntimeError, "writer stalled"),
+            self.assertRaisesRegex(RuntimeError, "delayed sampling can overstate"),
         ):
             bench_input.measure_input_trial(
                 args, object(), Path("events.bytes"), mock.Mock(), "interrupt", "c"
             )
         summary, rejection = (call.args[0] for call in printed.call_args_list)
         self.assertIn("max 498.958", summary)
-        self.assertIn("writer stall 400.0 ms", rejection)
+        self.assertIn("gap in observed writer progress 260.0 ms", rejection)
         self.assertIn("latency samples ms (1/1): 498.958", rejection)
 
     def test_receive_waits_for_complete_record_without_losing_next_event(self):

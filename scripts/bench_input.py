@@ -9,7 +9,8 @@ keyboard and display latency. Windows measures ordinary keys only.
 On Windows, use a term41 build that supports TERM41_PROFILE_DIR.
 On X11 use --visual for a separate five-second snapshot and window pixel check.
 The trace measures live frames from ordinary output without synchronized updates.
-Latency trials report and reject 250 ms or longer gaps in observed PTY writes.
+Latency trials reject gaps of 250 ms or longer between PTY progress observations.
+Delayed sampling can make the observed gap longer than the actual writer stall.
 """
 
 import argparse
@@ -264,15 +265,16 @@ class FloodProgress:
     def __init__(self, count, now):
         self.initial = self.count = count
         self.began = self.last_progress = self.now = now
-        self.longest_stall = 0.0
+        self.longest_gap = 0.0
 
     def observe(self, count, now):
         self.now = now
+        # Include the full interval up to recovery. The writer could have
+        # resumed at any point since the previous check.
+        self.longest_gap = max(self.longest_gap, now - self.last_progress)
         if count > self.count:
             self.count = count
             self.last_progress = now
-        else:
-            self.longest_stall = max(self.longest_stall, now - self.last_progress)
 
     def rate(self):
         return (self.count - self.initial) / (self.now - self.began) / 1024**2
@@ -313,9 +315,11 @@ def measure_input_trial(args, events, progress, submit, kind, symbol):
             failure = error
 
     written = output.count - output.initial
-    stalled = output.longest_stall >= FLOOD_STALL_SECONDS
+    stalled = output.longest_gap >= FLOOD_STALL_SECONDS
     status = f"PTY writes {output.rate():.1f} MiB/s; "
-    status += f"longest observed writer stall {output.longest_stall * 1000:.1f} ms"
+    status += (
+        f"longest gap in observed writer progress {output.longest_gap * 1000:.1f} ms"
+    )
     if values:
         p95 = sorted(values)[(95 * len(values) - 1) // 100]
         late = sum(v >= 1000 / args.hz for v in values)
@@ -334,7 +338,10 @@ def measure_input_trial(args, events, progress, submit, kind, symbol):
         )
         if failure:
             raise failure
-        raise RuntimeError(f"PTY writer stalled during the {kind} trial")
+        raise RuntimeError(
+            f"PTY writer progress was insufficient during the {kind} trial; "
+            "delayed sampling can overstate a stall"
+        )
 
 
 def presented_frames(raw):
