@@ -256,20 +256,9 @@ fn parse_osc_with_permissions<'a>(
         OscCommand::VscodeShellIntegration => shell_integration::parse_osc_633(rest)
             .map(ParsedOscAction::VscodeShellIntegration)
             .unwrap_or(ParsedOscAction::Unsupported),
-        OscCommand::Iterm2 if rest.starts_with(b"Copy=:") => {
-            let data = &rest[6..];
-            if data.is_empty() {
-                return ParsedOscAction::Unsupported;
-            }
-            clipboard::parse_write(
-                data,
-                vec![clip41::ClipboardKind::Clipboard],
-                clipboard_permissions,
-            )
-            .map(ParsedOscAction::Clipboard)
-            .unwrap_or(ParsedOscAction::Unsupported)
+        OscCommand::Iterm2 => {
+            iterm::prepare(osc41::iterm::parse_command(rest), clipboard_permissions)
         }
-        OscCommand::Iterm2 => iterm::parse(rest),
         OscCommand::Pointer => std::str::from_utf8(rest)
             .ok()
             .map(ParsedOscAction::Pointer)

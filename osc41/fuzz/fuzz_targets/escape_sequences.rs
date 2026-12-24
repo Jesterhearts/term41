@@ -1,6 +1,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use osc41::iterm::ColorTarget;
+use osc41::iterm::Command;
 use vte_mode41::TextMode;
 use vtepp::Action;
 use vtepp::Parser;
@@ -15,9 +17,22 @@ fn check_payload(data: &[u8]) {
     {
         assert!(path.is_absolute());
     }
-    if let osc41::iterm::Action::SetUserVar { name, value } = osc41::iterm::parse(data) {
-        assert!((1..=256).contains(&name.len()));
-        assert!(value.is_none_or(|text| text.len() <= 4096));
+    match osc41::iterm::parse_command(data) {
+        Command::Metadata(osc41::iterm::Action::SetUserVar { name, value }) => {
+            assert!((1..=256).contains(&name.len()));
+            assert!(value.is_none_or(|text| text.len() <= 4096));
+        }
+        Command::Notification(notification) => {
+            assert!(notification.title.len() <= 128);
+            assert!(notification.subtitle.len() <= 128);
+            assert!(notification.message.len() <= 512);
+        }
+        Command::SetColor(ColorTarget::Indexed(index), _) => assert!(index < 16),
+        Command::Copy(encoded) => {
+            assert!(!encoded.is_empty());
+            assert_eq!(data.strip_prefix(b"Copy=:"), Some(encoded));
+        }
+        _ => {}
     }
     if let osc41::hyperlink::HyperlinkAction::Open { uri, .. } = osc41::hyperlink::parse(data) {
         assert!(!uri.is_empty() && uri.len() <= osc41::hyperlink::MAX_URI_BYTES);

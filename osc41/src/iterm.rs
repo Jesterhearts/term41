@@ -2,7 +2,43 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 
+use super::color::parse_scaled_hex_component;
 use super::directory;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command<'a> {
+    Metadata(Action<'a>),
+    CursorShape(CursorShape),
+    Notification(Notification),
+    SetColor(ColorTarget, [u8; 3]),
+    /// Encoded clipboard data. The caller checks permissions before decoding.
+    Copy(&'a [u8]),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CursorShape {
+    Block,
+    Beam,
+    Underline,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Notification {
+    pub title: String,
+    pub subtitle: String,
+    pub message: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ColorTarget {
+    Foreground,
+    Background,
+    CursorBackground,
+    CursorForeground,
+    SelectionBackground,
+    SelectionForeground,
+    Indexed(u8),
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action<'a> {
@@ -25,8 +61,38 @@ pub enum ItermQuery {
     ReportCapabilities,
 }
 
-/// Parse OSC 1337 metadata and queries after `1337;`. Image commands are
-/// unsupported here.
+/// Parse non-image OSC 1337 commands after `1337;`.
+pub fn parse_command(rest: &[u8]) -> Command<'_> {
+    const UNSUPPORTED: Command<'static> = Command::Metadata(Action::Unsupported);
+    if let Some(shape) = rest.strip_prefix(b"CursorShape=") {
+        return Command::CursorShape(match shape {
+            b"0" => CursorShape::Block,
+            b"1" => CursorShape::Beam,
+            b"2" => CursorShape::Underline,
+            _ => return UNSUPPORTED,
+        });
+    }
+    if let Some(fields) = rest.strip_prefix(b"Notification=") {
+        return parse_notification(fields).map_or(UNSUPPORTED, Command::Notification);
+    }
+    if let Some(setting) = rest.strip_prefix(b"SetColors=") {
+        return match parse_color(setting) {
+            Some((target, rgb)) => Command::SetColor(target, rgb),
+            None => UNSUPPORTED,
+        };
+    }
+    if let Some(data) = rest.strip_prefix(b"Copy=:") {
+        return if data.is_empty() {
+            UNSUPPORTED
+        } else {
+            Command::Copy(data)
+        };
+    }
+    Command::Metadata(parse(rest))
+}
+
+/// Parse OSC 1337 directory, mark, user variable and query commands.
+/// Use [`parse_command`] for all non-image commands.
 pub fn parse(rest: &[u8]) -> Action<'_> {
     if rest == b"SetMark" {
         return Action::SetMark;
@@ -45,6 +111,64 @@ pub fn parse(rest: &[u8]) -> Action<'_> {
         return parse_user_var(assignment).unwrap_or(Action::Unsupported);
     }
     Action::Unsupported
+}
+
+fn parse_notification(fields: &[u8]) -> Option<Notification> {
+    if fields.len() > 8192 {
+        return None;
+    }
+    let mut notification = Notification::default();
+    for field in std::str::from_utf8(fields).ok()?.split(';') {
+        let (key, value) = field.split_once('=')?;
+        let (part, limit) = match key {
+            "title" => (&mut notification.title, 128),
+            "subtitle" => (&mut notification.subtitle, 128),
+            "message" => (&mut notification.message, 512),
+            // Ignore attachments, whose paths refer to the local machine.
+            _ => continue,
+        };
+        let data = STANDARD
+            .decode(value)
+            .or_else(|_| STANDARD_NO_PAD.decode(value))
+            .ok()?;
+        let mut text = String::from_utf8(data).ok()?;
+        text.truncate(text.floor_char_boundary(limit.min(text.len())));
+        *part = text;
+    }
+    Some(notification)
+}
+
+fn parse_color(setting: &[u8]) -> Option<(ColorTarget, [u8; 3])> {
+    const COLORS: [&str; 8] = [
+        "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+    ];
+    let (key, value) = std::str::from_utf8(setting).ok()?.split_once('=')?;
+    let rgb = value
+        .strip_prefix("srgb:")
+        .or_else(|| value.strip_prefix("rgb:"))
+        .unwrap_or(value);
+    if !matches!(rgb.len(), 3 | 6) || !rgb.is_ascii() {
+        return None;
+    }
+    let width = rgb.len() / 3;
+    let color = [
+        parse_scaled_hex_component(&rgb[..width])?,
+        parse_scaled_hex_component(&rgb[width..2 * width])?,
+        parse_scaled_hex_component(&rgb[2 * width..])?,
+    ];
+    let target = match key {
+        "fg" => ColorTarget::Foreground,
+        "bg" => ColorTarget::Background,
+        "curbg" => ColorTarget::CursorBackground,
+        "curfg" => ColorTarget::CursorForeground,
+        "selbg" => ColorTarget::SelectionBackground,
+        "selfg" => ColorTarget::SelectionForeground,
+        _ => {
+            let (offset, name) = key.strip_prefix("br_").map_or((0, key), |name| (8, name));
+            ColorTarget::Indexed(offset + COLORS.iter().position(|&s| s == name)? as u8)
+        }
+    };
+    Some((target, color))
 }
 
 fn parse_user_var(assignment: &[u8]) -> Option<Action<'_>> {

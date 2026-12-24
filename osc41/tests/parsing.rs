@@ -1,6 +1,13 @@
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use osc41::directory::DirectoryAction;
 use osc41::hyperlink::HyperlinkAction;
 use osc41::iterm::Action;
+use osc41::iterm::ColorTarget;
+use osc41::iterm::Command;
+use osc41::iterm::CursorShape;
+use osc41::iterm::Notification;
+use osc41::iterm::parse_command;
 use vte_mode41::TextMode;
 use vtepp::Parser;
 
@@ -29,6 +36,68 @@ fn clear_and_invalid_metadata_are_distinct() {
         }
     );
     assert_eq!(osc41::iterm::parse(b"SetUserVar=x=!"), Action::Unsupported);
+}
+
+#[test]
+fn iterm_parses_cursor_shape_color_and_clipboard_commands() {
+    for (wire, shape) in [
+        (b"CursorShape=0", CursorShape::Block),
+        (b"CursorShape=1", CursorShape::Beam),
+        (b"CursorShape=2", CursorShape::Underline),
+    ] {
+        assert_eq!(parse_command(wire), Command::CursorShape(shape));
+    }
+    assert_eq!(
+        parse_command(b"SetColors=br_red=srgb:aB0"),
+        Command::SetColor(ColorTarget::Indexed(9), [0xaa, 0xbb, 0])
+    );
+    assert_eq!(
+        parse_command(b"SetColors=curfg=rgb:123456"),
+        Command::SetColor(ColorTarget::CursorForeground, [0x12, 0x34, 0x56])
+    );
+    assert_eq!(parse_command(b"Copy=:YQ=="), Command::Copy(b"YQ=="));
+    for malformed in [
+        b"CursorShape=3".as_slice(),
+        b"SetColors=fg=?",
+        b"SetColors=fg=abc;bg=def",
+        b"SetColors=fg=a\xc3\xa9",
+        b"SetColors=br_fg=abc",
+        b"Copy=:",
+        b"Copy=YQ==",
+        b"File=:YQ==",
+    ] {
+        assert_eq!(
+            parse_command(malformed),
+            Command::Metadata(Action::Unsupported)
+        );
+    }
+}
+
+#[test]
+fn iterm_notifications_decode_named_fields_and_bound_utf8() {
+    let title = "a".repeat(127);
+    let encoded = STANDARD.encode(format!("{title}\u{e9}"));
+    let wire = format!("Notification=title=b2xk;message=Ygo;title={encoded};image=!");
+    assert_eq!(
+        parse_command(wire.as_bytes()),
+        Command::Notification(Notification {
+            title,
+            message: "b\n".into(),
+            ..Notification::default()
+        })
+    );
+    let long = format!("Notification=ignored={}", "a".repeat(8193));
+    for malformed in [
+        b"Notification=title".as_slice(),
+        b"Notification=title=!",
+        b"Notification=title=/w==",
+        long.as_bytes(),
+    ] {
+        assert_eq!(
+            parse_command(malformed),
+            Command::Metadata(Action::Unsupported)
+        );
+    }
 }
 
 #[test]

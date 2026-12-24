@@ -1,13 +1,17 @@
 use std::collections::HashMap;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
-use base64::engine::general_purpose::STANDARD_NO_PAD;
+use clip41::ClipboardKind;
+use config41::ClipboardPermissions;
 use config41::FeaturePermissions;
+use osc41::iterm::Action;
+use osc41::iterm::ColorTarget;
+use osc41::iterm::Command;
+use osc41::iterm::CursorShape;
+use osc41::iterm::Notification;
 use palette::Srgb;
 
 use super::ParsedOscAction;
-use super::color_query::parse_scaled_hex_component;
+use super::clipboard;
 use super::kitty_color::Assignment;
 use super::kitty_color::Target;
 use crate::C1Mode;
@@ -17,94 +21,63 @@ const MAX_USER_VARS: usize = 256;
 
 pub(super) use osc41::iterm::ItermQuery;
 
-pub(super) fn parse(rest: &[u8]) -> ParsedOscAction<'_> {
-    use osc41::iterm::Action;
-    if let Some(shape) = rest.strip_prefix(b"CursorShape=") {
-        return ParsedOscAction::CursorShape(match shape {
-            b"0" => config41::CursorShape::Block,
-            b"1" => config41::CursorShape::Beam,
-            b"2" => config41::CursorShape::Underline,
-            _ => return ParsedOscAction::Unsupported,
-        });
-    }
-    if let Some(fields) = rest.strip_prefix(b"Notification=") {
-        return notification(fields).map_or(ParsedOscAction::Unsupported, ParsedOscAction::Notify);
-    }
-    if let Some(setting) = rest.strip_prefix(b"SetColors=") {
-        return color(setting).map_or(ParsedOscAction::Unsupported, ParsedOscAction::ItermColor);
-    }
-    match osc41::iterm::parse(rest) {
-        Action::Unsupported => ParsedOscAction::Unsupported,
-        Action::SetMark => ParsedOscAction::SetMark,
-        Action::SetDirectory(dir) => ParsedOscAction::SetDirectory(dir),
-        Action::SetUserVar { name, value } => ParsedOscAction::SetUserVar { name, value },
-        Action::ItermQuery(query) => ParsedOscAction::ItermQuery(query),
-    }
-}
-
-fn notification(fields: &[u8]) -> Option<String> {
-    if fields.len() > 8192 {
-        return None;
-    }
-    let mut parts = [String::new(), String::new(), String::new()];
-    for field in std::str::from_utf8(fields).ok()?.split(';') {
-        let (key, value) = field.split_once('=')?;
-        let index = match key {
-            "title" => 0,
-            "subtitle" => 1,
-            "message" => 2,
-            // Attachment paths refer to the local machine.
-            _ => continue,
-        };
-        let data = STANDARD
-            .decode(value)
-            .or_else(|_| STANDARD_NO_PAD.decode(value))
-            .ok()?;
-        parts[index] = super::bounded_metadata(
-            std::str::from_utf8(&data).ok()?,
-            if index == 2 { 512 } else { 128 },
-        );
-    }
-    Some(
-        parts
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(": "),
-    )
-}
-
-fn color(setting: &[u8]) -> Option<Assignment> {
-    const COLORS: [&str; 8] = [
-        "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
-    ];
-    let (key, value) = std::str::from_utf8(setting).ok()?.split_once('=')?;
-    let rgb = value
-        .strip_prefix("srgb:")
-        .or_else(|| value.strip_prefix("rgb:"))
-        .unwrap_or(value);
-    if !matches!(rgb.len(), 3 | 6) || !rgb.is_ascii() {
-        return None;
-    }
-    let width = rgb.len() / 3;
-    let color = Srgb::new(
-        parse_scaled_hex_component(&rgb[..width])?,
-        parse_scaled_hex_component(&rgb[width..2 * width])?,
-        parse_scaled_hex_component(&rgb[2 * width..])?,
-    );
-    let target = match key {
-        "fg" => Target::Foreground,
-        "bg" => Target::Background,
-        "curbg" => Target::Cursor,
-        "curfg" => Target::CursorText,
-        "selbg" => Target::SelectionBg,
-        "selfg" => Target::SelectionFg,
-        _ => {
-            let (offset, name) = key.strip_prefix("br_").map_or((0, key), |name| (8, name));
-            Target::Indexed(offset + COLORS.iter().position(|&s| s == name)? as u8)
+pub(super) fn prepare<'a>(
+    command: Command<'a>,
+    clipboard_permissions: &ClipboardPermissions,
+) -> ParsedOscAction<'a> {
+    match command {
+        Command::Metadata(action) => match action {
+            Action::Unsupported => ParsedOscAction::Unsupported,
+            Action::SetMark => ParsedOscAction::SetMark,
+            Action::SetDirectory(dir) => ParsedOscAction::SetDirectory(dir),
+            Action::SetUserVar { name, value } => ParsedOscAction::SetUserVar { name, value },
+            Action::ItermQuery(query) => ParsedOscAction::ItermQuery(query),
+        },
+        Command::CursorShape(shape) => ParsedOscAction::CursorShape(match shape {
+            CursorShape::Block => config41::CursorShape::Block,
+            CursorShape::Beam => config41::CursorShape::Beam,
+            CursorShape::Underline => config41::CursorShape::Underline,
+        }),
+        Command::Notification(notification) => {
+            ParsedOscAction::Notify(notification_text(notification))
         }
+        Command::SetColor(target, rgb) => {
+            ParsedOscAction::ItermColor(color_assignment(target, rgb))
+        }
+        Command::Copy(data) => {
+            clipboard::parse_write(data, vec![ClipboardKind::Clipboard], clipboard_permissions)
+                .map_or(ParsedOscAction::Unsupported, ParsedOscAction::Clipboard)
+        }
+    }
+}
+
+fn notification_text(notification: Notification) -> String {
+    [
+        notification.title,
+        notification.subtitle,
+        notification.message,
+    ]
+    .iter()
+    .map(|part| crate::single_line_display_text(part, None))
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(": ")
+}
+
+fn color_assignment(
+    target: ColorTarget,
+    [red, green, blue]: [u8; 3],
+) -> Assignment {
+    let target = match target {
+        ColorTarget::Foreground => Target::Foreground,
+        ColorTarget::Background => Target::Background,
+        ColorTarget::CursorBackground => Target::Cursor,
+        ColorTarget::CursorForeground => Target::CursorText,
+        ColorTarget::SelectionBackground => Target::SelectionBg,
+        ColorTarget::SelectionForeground => Target::SelectionFg,
+        ColorTarget::Indexed(index) => Target::Indexed(index),
     };
-    Some(Assignment::opaque(target, color))
+    Assignment::opaque(target, Srgb::new(red, green, blue))
 }
 
 #[test]
@@ -141,7 +114,7 @@ fn iterm_commands_reuse_runtime_colors_and_notification_policy() {
     assert_eq!(t.cursor_style.blink, blink);
     t.process(b"\x1b]1337;SetColors=br_red=srgb:abc\x07\x1b]1337;SetColors=fg=111;9=000\x07\x1b]21;9=?\x07");
     assert_eq!(t.take_pending_output(), b"\x1b]21;9=rgb:aa/bb/cc\x07");
-    let packet = b"\x1b]1337;Notification=message=RG9uZQ==;image=L3RtcA==;title=QnVpbGQ=\x07";
+    let packet = b"\x1b]1337;Notification=message=RG9uZQo=;image=L3RtcA==;title=QnVpbGQ=\x07";
     t.process(packet);
     assert!(t.effects.notification.is_none());
     t.protocol.feature_permissions.notifications = true;

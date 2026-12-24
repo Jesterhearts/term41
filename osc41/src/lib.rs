@@ -3,6 +3,7 @@
 use icu_properties::CodePointMapData;
 use icu_properties::props::GeneralCategory;
 
+pub mod color;
 pub mod directory;
 pub mod hyperlink;
 pub mod iterm;
