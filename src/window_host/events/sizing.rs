@@ -241,9 +241,7 @@ impl WindowHost {
         update_hovered_tab_bar_button(&self.render, None);
         if self.metrics.window_size != size.into() {
             self.startup.present_failures = 0;
-            if let Some(modal) = &mut self.modals.permission_modal {
-                modal.pressed = None;
-            }
+            crate::window_host::cancel_overlay_mouse_press(&mut self.mouse);
             self.render
                 .input_state
                 .lock()

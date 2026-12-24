@@ -321,7 +321,7 @@ pub(crate) fn handle_mouse_input(
         handle_modal_mouse_input(host, chrome, owner, pressed, button);
         return;
     }
-    host.mouse.palette_pressed_row = None;
+    cancel_overlay_mouse_press(&mut host.mouse);
     if hover_cleared {
         host.notify_interaction_changed();
     }
@@ -404,6 +404,10 @@ fn active_mouse_tab_is_presented(
     host.window.is_none() && presented.is_none()
 }
 
+pub(super) fn cancel_overlay_mouse_press(mouse: &mut super::state::MouseRuntime) {
+    mouse.overlay_mouse_press = None;
+}
+
 fn handle_modal_mouse_input(
     host: &mut WindowHost,
     chrome: PointerChromeSnapshot,
@@ -411,70 +415,98 @@ fn handle_modal_mouse_input(
     pressed: bool,
     button: MouseButton,
 ) {
-    if owner == ModalInput::Permission && host.modals.permission_modal.is_some() {
-        if button == MouseButton::Left {
-            let button = chrome.permission_button;
-            let focused = super::permissions::permission_input_focused(host);
-            let modal = host.modals.permission_modal.as_mut().unwrap();
-            if pressed {
-                modal.pressed = button.filter(|_| focused);
-            } else if let Some((choice, _)) = modal
-                .pressed
-                .take()
-                .filter(|pressed| focused && Some(*pressed) == button)
-            {
-                match choice {
-                    PermissionChoice::Allow => {
-                        settle_permission_modal(host, PermissionDecision::Allow)
-                    }
-                    PermissionChoice::Deny => {
-                        settle_permission_modal(host, PermissionDecision::Deny)
-                    }
-                    PermissionChoice::Previous => {
-                        super::permissions::navigate_permission_modal(host, false)
-                    }
-                    PermissionChoice::Next => {
-                        super::permissions::navigate_permission_modal(host, true)
-                    }
-                }
-            }
-        }
-    } else if owner == ModalInput::WindowPicker {
+    if owner == ModalInput::WindowPicker {
         super::handle_window_picker_mouse(host, pressed, button);
-    } else if owner == ModalInput::CommandPalette && button == MouseButton::Left {
-        let tab = {
-            let mut state = host.render.input_state.lock();
-            let geometry = chrome.layout.palette_geometry(host.metrics.window_size);
-            let hit = state.command_palette.as_mut().and_then(|palette| {
-                let row = renderer41::overlay::command_palette_row_at(
-                    &palette.render_view(),
-                    geometry.cell,
-                    geometry.surface,
-                    geometry.tab_bar_h,
-                    (host.mouse.pos.0 as f32, host.mouse.pos.1 as f32),
-                )?;
-                Some((palette, row))
-            });
-            if pressed {
-                host.mouse.palette_pressed_row = hit
-                    .zip(host.input.active_tab)
-                    .map(|((palette, row), tab)| palette.press_row(row, tab));
-                None
-            } else {
-                let press = host.mouse.palette_pressed_row.take();
-                hit.zip(press).and_then(|((palette, row), press)| {
-                    palette.release_row(row, press, host.input.active_tab)
-                })
-            }
-        };
-        if let Some(tab_id) = tab {
-            super::handle_command_palette_key(
-                host,
-                tab_id,
-                &winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter),
-                winit::keyboard::ModifiersState::empty(),
-            );
+        return;
+    }
+    if button != MouseButton::Left {
+        return;
+    }
+    match owner {
+        ModalInput::Permission => handle_permission_mouse(host, chrome, pressed),
+        ModalInput::CommandPalette => handle_palette_mouse(host, chrome, pressed),
+        _ => cancel_overlay_mouse_press(&mut host.mouse),
+    }
+}
+
+fn handle_permission_mouse(
+    host: &mut WindowHost,
+    chrome: PointerChromeSnapshot,
+    pressed: bool,
+) {
+    use super::state::OverlayMousePress;
+
+    let button = chrome
+        .permission_button
+        .filter(|_| super::permissions::permission_input_focused(host));
+    if pressed {
+        host.mouse.overlay_mouse_press =
+            button.map(|(choice, geometry)| OverlayMousePress::Permission(choice, geometry));
+        return;
+    }
+    let Some(OverlayMousePress::Permission(choice, geometry)) =
+        host.mouse.overlay_mouse_press.take()
+    else {
+        return;
+    };
+    if button != Some((choice, geometry)) {
+        return;
+    }
+    match choice {
+        PermissionChoice::Allow => settle_permission_modal(host, PermissionDecision::Allow),
+        PermissionChoice::Deny => settle_permission_modal(host, PermissionDecision::Deny),
+        PermissionChoice::Previous => super::permissions::navigate_permission_modal(host, false),
+        PermissionChoice::Next => super::permissions::navigate_permission_modal(host, true),
+    }
+}
+
+fn handle_palette_mouse(
+    host: &mut WindowHost,
+    chrome: PointerChromeSnapshot,
+    pressed: bool,
+) {
+    use super::state::OverlayMousePress;
+
+    let geometry = chrome.layout.palette_geometry(host.metrics.window_size);
+    let row = host
+        .render
+        .input_state
+        .lock()
+        .command_palette
+        .as_ref()
+        .and_then(|view| {
+            renderer41::overlay::command_palette_row_at(
+                view,
+                geometry.cell,
+                geometry.surface,
+                geometry.tab_bar_h,
+                (host.mouse.pos.0 as f32, host.mouse.pos.1 as f32),
+            )
+        });
+    if pressed {
+        host.mouse.overlay_mouse_press = row
+            .zip(host.input.active_tab)
+            .zip(host.modals.command_palette.as_ref())
+            .map(|((row, tab), palette)| OverlayMousePress::Palette(palette.press_row(row, tab)));
+        return;
+    }
+    let Some(OverlayMousePress::Palette(press)) = host.mouse.overlay_mouse_press.take() else {
+        return;
+    };
+    let Some((palette, row)) = host.modals.command_palette.as_mut().zip(row) else {
+        return;
+    };
+    let selected = palette.selected;
+    if let Some(tab) = palette.release_row(row, press, host.input.active_tab) {
+        if selected != row {
+            super::publish_command_palette(host);
         }
+        super::handle_command_palette_key(
+            host,
+            tab,
+            &winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter),
+            winit::keyboard::ModifiersState::empty(),
+        );
     }
 }
 
@@ -1090,19 +1122,21 @@ mod tests {
             81.0 + f64::from(renderer41::layout::tab_bar_height(16)),
         );
         host.mouse.position_known = true;
-        let query = |host: &mut WindowHost, text: &str| {
+        {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
             state.cell_height = 16;
-            let palette = state
-                .command_palette
-                .get_or_insert_with(crate::window_host::command_palette_view);
-            crate::window_host::set_command_palette_query(palette, text.to_owned());
-            palette.items[0].action
+        }
+        crate::window_host::open_command_palette(&mut host);
+        let query = |host: &mut WindowHost, text: &str| {
+            crate::window_host::update_command_palette_query(host, |query| {
+                *query = text.to_owned()
+            });
+            host.modals.command_palette.as_ref().unwrap().items[0].action
         };
         assert_eq!(query(&mut host, "close"), Action::CloseActiveTab);
         handle_mouse_input(&mut host, true, MouseButton::Left, false);
-        assert!(host.mouse.palette_pressed_row.is_some());
+        assert!(host.mouse.overlay_mouse_press.is_some());
         assert_eq!(query(&mut host, "copy"), Action::Copy);
         handle_mouse_input(&mut host, false, MouseButton::Left, false);
         assert!(host.render.input_state.lock().command_palette.is_some());
@@ -1119,6 +1153,12 @@ mod tests {
 
         let (x, y) = host.mouse.pos;
         handle_cursor_moved(&mut host, x, y, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        let (width, height) = host.metrics.window_size;
+        host.handle_resize(winit::dpi::PhysicalSize::new(width, height + 1));
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert!(host.render.input_state.lock().command_palette.is_some());
+
         handle_mouse_input(&mut host, true, MouseButton::Left, false);
         handle_mouse_input(&mut host, false, MouseButton::Left, false);
         assert!(host.render.input_state.lock().command_palette.is_none());
@@ -2079,9 +2119,10 @@ mod tests {
         host.mouse.pos = (12.0, 2.0);
         handle_mouse_wheel(&mut host, 0.0, 1.0, false);
         host.mouse.pos = (12.0, f64::from(tab_bar + 8));
-        host.modals.history_deletion_opening = true;
+        host.render.input_state.lock().history_deletion =
+            Some(crate::window_host::state::HistoryDeletionSlot::Opening);
         handle_mouse_wheel(&mut host, 0.0, 1.0, false);
-        host.modals.history_deletion_opening = false;
+        host.render.input_state.lock().history_deletion = None;
         process(b"\x1b[?1000h");
         handle_mouse_wheel(&mut host, 0.0, 1.0, false);
         host.keyboard.modifiers = ModifiersState::SHIFT;

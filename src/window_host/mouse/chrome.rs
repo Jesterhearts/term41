@@ -24,7 +24,6 @@ use crate::window_host::TabId;
 use crate::window_host::WindowButton;
 use crate::window_host::WindowHost;
 use crate::window_host::WindowMetrics;
-use crate::window_host::active_modal;
 use crate::window_host::command_editor_view_open_for_input_tab;
 use crate::window_host::layout_snapshot;
 use crate::window_host::send;
@@ -330,7 +329,7 @@ fn snapshot(
     event: PointerEvent,
 ) -> PointerChromeSnapshot {
     let layout = LayoutMetrics::from(state);
-    let modal = active_modal(state, &host.modals);
+    let modal = state.active_modal();
     let pos = host.mouse.pos;
     let tab_bar_cell_height = state
         .presented_tab_bar

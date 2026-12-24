@@ -3,7 +3,9 @@ mod command_editor;
 mod command_palette;
 mod command_runtime;
 mod downloads;
+mod editor_history;
 mod events;
+mod fuzzy;
 mod history_actions;
 mod history_deletion;
 mod input;
@@ -12,6 +14,7 @@ mod keyboard;
 mod mouse;
 mod notifications;
 mod paste;
+mod path_completion;
 mod permissions;
 mod recording;
 mod selection;
@@ -41,26 +44,26 @@ pub(crate) use command_editor::command_editor_view_for_input_tab;
 use command_editor::command_editor_view_open_for_input_tab;
 use command_editor::ignored_command_editor_input_falls_through;
 use command_editor::plain_control_character_key;
-use command_palette::CommandPaletteAccept;
 use command_palette::CommandPaletteArgument;
 use command_palette::CommandPaletteInvocation;
-use command_palette::CommandPaletteView;
-use command_palette::command_palette_selected_invocation;
-use command_palette::command_palette_view;
-use command_palette::complete_command_palette_selection;
-use command_palette::move_command_palette_selection;
 #[cfg(test)]
 pub(crate) use command_palette::set_command_palette_query;
+#[cfg(test)]
+pub(crate) use command_palette::update_command_palette_query;
+use command_palette::*;
 use command_runtime::*;
 pub(crate) use downloads::downloads_in_progress;
+use editor_history::command_editor_history_entries;
+use editor_history::enqueue_persistent_command_history;
 #[cfg(test)]
 pub(crate) use events::activate_input_tab;
 pub(crate) use events::create_window;
 pub(crate) use events::initial_window_size;
 use history_actions::*;
-use history_deletion::HistoryDeletionView;
+use history_deletion::HistoryDeletionState;
 #[cfg(test)]
 use history_deletion::history_deletion_view;
+#[cfg(test)]
 use history_deletion::scroll_history_deletion_view;
 #[cfg(test)]
 use history_deletion::set_history_deletion_query;
@@ -68,8 +71,6 @@ use history_deletion::set_history_deletion_query;
 pub(crate) use input::apply_terminal_effects;
 #[cfg(test)]
 pub(crate) use input::handle_ime_commit;
-#[cfg(test)]
-pub(crate) use input::handle_recording_popup_key;
 use input::*;
 #[cfg(all(test, unix, feature = "hardware-accelerated"))]
 pub(crate) use interaction::confirm_dialog;
@@ -85,10 +86,18 @@ pub(crate) use mouse::tab_drop_in_bar;
 use mouse::*;
 pub(crate) use notifications::shutdown_notifications;
 use paste::*;
+use path_completion::finish_path_completion;
 use permissions::*;
 #[cfg(test)]
+pub(crate) use recording::RecordingModalState;
+#[cfg(test)]
 pub(crate) use recording::confirm_recording_close;
+#[cfg(test)]
+pub(crate) use recording::handle_recording_popup_key;
 pub(crate) use recording::recording_result_message;
+pub(crate) use recording::reset_quit_recording_review;
+#[cfg(test)]
+pub(crate) use recording::set_test_finishing_recordings;
 pub(crate) use recording::settle_close_recording;
 use recording::*;
 use selection::*;
@@ -96,7 +105,7 @@ use shell_editing::*;
 pub(crate) use startup::MAX_PRESENT_FAILURES;
 pub(crate) use startup::present_startup_frame;
 use startup::request_due_startup_redraw;
-#[cfg(test)]
+#[cfg(all(test, unix, feature = "hardware-accelerated"))]
 pub(crate) use state::Confirmation;
 pub(crate) use state::DetachedTab;
 use state::ForwardedKey;
@@ -112,7 +121,6 @@ use state::KeyboardRuntime;
 use state::LayoutMetrics;
 use state::LocalKeyOwner;
 use state::ModalInput;
-use state::ModalRuntime;
 use state::ModifierPress;
 use state::MouseDelivery;
 use state::MouseReportPosition;
@@ -128,7 +136,7 @@ use state::PopupRerunPasteTarget;
 use state::RecentHistoryKey;
 use state::RecentHistoryLoad;
 #[cfg(test)]
-pub(crate) use state::RecordingPopupState;
+pub(crate) use state::RecordingPopupSlot;
 use state::RecordingPopupView;
 use state::RecordingStart;
 pub(crate) use state::RenderRuntime;
@@ -154,8 +162,8 @@ pub(crate) use state::WindowHost;
 pub(crate) use state::WindowHostInit;
 pub(crate) use state::WindowMessage;
 pub(crate) use state::WindowMetrics;
-use state::active_modal;
 use state::input_overlay;
+#[cfg(test)]
 use state::modal_input_owner;
 use state::permission_key_decision;
 pub(crate) use tab_preview::TabDropSlot;

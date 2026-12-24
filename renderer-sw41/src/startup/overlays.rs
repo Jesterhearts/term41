@@ -200,12 +200,12 @@ mod tests {
         for field in [PreeditField::CommandPalette, PreeditField::HistoryFilter] {
             let mut buffer = vec![0; width * height];
             let dialog = if field == PreeditField::CommandPalette {
-                Dialog::Palette(renderer41::CommandPaletteView {
+                Dialog::Palette(std::sync::Arc::new(renderer41::CommandPaletteView {
                     query: "query".into(),
                     labels: vec!["Action".into()],
                     selected: 0,
                     show_cursor: true,
-                })
+                }))
             } else {
                 Dialog::HistoryDeletion(renderer41::HistoryDeletionView::new(
                     "query".into(),

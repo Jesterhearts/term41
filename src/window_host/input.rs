@@ -33,8 +33,6 @@ pub(crate) use self::modal::handle_command_palette_key;
 #[cfg(test)]
 use self::modal::handle_history_deletion_key;
 use self::modal::handle_modal_input;
-#[cfg(test)]
-pub(crate) use self::modal::handle_recording_popup_key;
 use super::CommandPaletteInvocation;
 use super::ForwardedKeyEncoding;
 use super::ImeOwner;
@@ -68,11 +66,11 @@ use super::paste::is_paste_submit_key;
 use super::paste::note_input_after_paste;
 use super::paste::queue_search_key_during_paste;
 use super::plain_control_character_key;
+#[cfg(test)]
+pub(crate) use super::recording::handle_recording_popup_key;
 use super::refresh_command_editor_view_for_tab;
 use super::request_window_grid_size;
 use super::show_toast;
-#[cfg(test)]
-use crate::window_host::state::RecordingPopupState;
 
 pub(super) fn reset_viewport_and_invalidate(terminal: &mut Terminal) {
     terminal.set_viewport_offset(0);
@@ -107,7 +105,7 @@ pub(super) fn emit_popup_rerun_paste(
     let prompt = terminal.shell_prompt_id();
     reset_viewport_and_invalidate(&mut terminal);
     drop(terminal);
-    super::shell_editing::suspend_shell_editing_at(target, prompt);
+    super::shell_editing::suspend_shell_editing_at(&mut target.shell_editing, prompt);
     target.terminal_thread.notify();
     Ok(())
 }
@@ -442,18 +440,7 @@ fn handle_key_press_with_preedit(
     let target = resolve_input_target(host);
     if let InputTarget::Overlay(menu @ (InputOverlay::TabMenu | InputOverlay::GutterMenu)) = target
     {
-        if fresh_non_modifier {
-            note_input_after_paste(host);
-        }
-        host.keyboard.local_keys.remove(&physical);
-        if !repeat && key == Key::Named(NamedKey::Escape) {
-            if menu == InputOverlay::TabMenu {
-                super::update_tab_context_menu(&host.render, None);
-            } else {
-                super::close_gutter_popup(&host.render, &host.input);
-            }
-            host.notify_interaction_changed();
-        }
+        handle_menu_key_press(host, menu, &key, physical, repeat, fresh_non_modifier);
         return;
     }
     if matches!(target, InputTarget::Unassigned) && host.input.active_tab.is_none() {
@@ -485,23 +472,18 @@ fn handle_key_press_with_preedit(
         latin_key.as_ref(),
         modifiers,
     );
-    let editor = matches!(owner, Some(LocalKeyOwner::Editor(_)));
-    let command_tab = match owner {
-        Some(LocalKeyOwner::Editor(tab) | LocalKeyOwner::Terminal(tab)) => Some(tab),
-        _ => None,
-    };
-    let submit = is_paste_submit_key(&key, physical, modifiers, editor);
-    let reject_paste_submit = binding.is_none()
-        && rejected_paste_submit.is_some_and(|(tab_id, deadline)| {
-            command_tab == Some(tab_id) && Instant::now() < deadline
-        });
-    if reject_paste_submit && submit {
-        cancel_rejected_paste_submit(host, physical);
+    let Some(reject_paste_submit) = prepare_key_paste_guard(
+        host,
+        owner,
+        &key,
+        physical,
+        modifiers,
+        binding,
+        rejected_paste_submit,
+        fresh_non_modifier,
+    ) else {
         return;
-    }
-    if fresh_non_modifier && (submit || command_tab.is_none() || binding.is_some()) {
-        note_input_after_paste(host);
-    }
+    };
     // Find takes priority for query editing and navigation. Check the same
     // shortcut for press and repeat so a local press cannot become a shortcut.
     let shortcut = binding.filter(|&action| {
@@ -550,21 +532,7 @@ fn handle_key_press_with_preedit(
         return;
     };
     if let Some(action) = shortcut {
-        // A dispatched shortcut never gives the current field ownership of
-        // its repeats, even if changing modifiers removes the binding.
-        if let Some(shortcut_owner) = shortcut_repeat_owner(action, active_tab_id) {
-            host.keyboard.local_keys.insert(physical, shortcut_owner);
-        } else {
-            host.keyboard.local_keys.remove(&physical);
-        }
-        dispatch_action(
-            host,
-            CommandPaletteInvocation {
-                action,
-                argument: None,
-            },
-            active_tab_id,
-        );
+        dispatch_key_shortcut(host, active_tab_id, physical, action);
         return;
     }
 
@@ -590,6 +558,81 @@ fn handle_key_press_with_preedit(
         native_text,
         interrupt_key.is_some(),
         reject_paste_submit,
+    );
+}
+
+fn handle_menu_key_press(
+    host: &mut WindowHost,
+    menu: InputOverlay,
+    key: &Key,
+    physical: PhysicalKey,
+    repeat: bool,
+    fresh_non_modifier: bool,
+) {
+    if fresh_non_modifier {
+        note_input_after_paste(host);
+    }
+    host.keyboard.local_keys.remove(&physical);
+    if !repeat && *key == Key::Named(NamedKey::Escape) {
+        if menu == InputOverlay::TabMenu {
+            super::update_tab_context_menu(&host.render, None);
+        } else {
+            super::close_gutter_popup(&host.render, &host.input);
+        }
+        host.notify_interaction_changed();
+    }
+}
+
+fn prepare_key_paste_guard(
+    host: &mut WindowHost,
+    owner: Option<LocalKeyOwner>,
+    key: &Key,
+    physical: PhysicalKey,
+    modifiers: ModifiersState,
+    binding: Option<Action>,
+    rejected_paste_submit: Option<(TabId, Instant)>,
+    fresh_non_modifier: bool,
+) -> Option<bool> {
+    let editor = matches!(owner, Some(LocalKeyOwner::Editor(_)));
+    let command_tab = match owner {
+        Some(LocalKeyOwner::Editor(tab) | LocalKeyOwner::Terminal(tab)) => Some(tab),
+        _ => None,
+    };
+    let submit = is_paste_submit_key(key, physical, modifiers, editor);
+    let reject_paste_submit = binding.is_none()
+        && rejected_paste_submit.is_some_and(|(tab_id, deadline)| {
+            command_tab == Some(tab_id) && Instant::now() < deadline
+        });
+    if reject_paste_submit && submit {
+        cancel_rejected_paste_submit(host, physical);
+        return None;
+    }
+    if fresh_non_modifier && (submit || command_tab.is_none() || binding.is_some()) {
+        note_input_after_paste(host);
+    }
+    Some(reject_paste_submit)
+}
+
+fn dispatch_key_shortcut(
+    host: &mut WindowHost,
+    active_tab_id: TabId,
+    physical: PhysicalKey,
+    action: Action,
+) {
+    // A dispatched shortcut never gives the current field ownership of
+    // its repeats, even if changing modifiers removes the binding.
+    if let Some(shortcut_owner) = shortcut_repeat_owner(action, active_tab_id) {
+        host.keyboard.local_keys.insert(physical, shortcut_owner);
+    } else {
+        host.keyboard.local_keys.remove(&physical);
+    }
+    dispatch_action(
+        host,
+        CommandPaletteInvocation {
+            action,
+            argument: None,
+        },
+        active_tab_id,
     );
 }
 
@@ -2138,8 +2181,7 @@ mod tests {
         }
         finish_pending_history_filters(&mut host, &events);
         {
-            let state = host.render.input_state.lock();
-            let view = state.history_deletion.as_ref().unwrap();
+            let view = host.modals.history_deletion.as_ref().unwrap();
             assert_eq!(view.query(), "caf\u{e9}");
             let [index] = view.displayed.as_slice() else {
                 panic!("expected one accented match")
@@ -2194,10 +2236,11 @@ mod tests {
             state.cell_width = 8;
             state.cell_height = 16;
             state.tab_count = 1;
-            state.history_deletion = Some(super::super::history_deletion_view(
-                history41::all_commands(&store).unwrap(),
-            ));
         }
+        host.modals.history_deletion = Some(super::super::history_deletion_view(
+            history41::all_commands(&store).unwrap(),
+        ));
+        super::super::publish_history_deletion(&host);
         let enter = |host: &mut WindowHost, repeat| {
             let key = Key::Named(NamedKey::Enter);
             handle_key_press(
@@ -2420,8 +2463,7 @@ mod tests {
         load_history(&mut host);
         finish_pending_history_filters(&mut host, &events);
         {
-            let state = host.render.input_state.lock();
-            let view = state.history_deletion.as_ref().unwrap();
+            let view = host.modals.history_deletion.as_ref().unwrap();
             assert!(view.load == super::super::history_deletion::HistoryDeletionLoad::Ready);
             assert_eq!(view.query(), "cargo test");
             assert_eq!(view.displayed.len(), 1);
@@ -2452,9 +2494,7 @@ mod tests {
         load_history(&mut host);
         finish_pending_history_filters(&mut host, &events);
         assert_eq!(
-            host.render
-                .input_state
-                .lock()
+            host.modals
                 .history_deletion
                 .as_ref()
                 .unwrap()
@@ -3767,7 +3807,7 @@ mod tests {
     fn intermediate_compose_space_does_not_enter_local_text_fields() {
         let (mut host, _) = headless_host();
         host.input.active_tab = Some(TabId(1));
-        host.render.input_state.lock().command_palette = Some(super::super::command_palette_view());
+        super::super::open_command_palette(&mut host);
         let key = Key::Named(NamedKey::Space);
         let physical = PhysicalKey::Code(KeyCode::Space);
         for text in [None, Some("\u{a0}")] {
@@ -3925,7 +3965,7 @@ mod tests {
             expected
         );
 
-        host.render.input_state.lock().command_palette = Some(super::super::command_palette_view());
+        super::super::open_command_palette(&mut host);
         type_text(&mut host);
         assert_eq!(
             host.render
@@ -3969,18 +4009,16 @@ mod tests {
         for combined in ["copy\u{1f1e8}\u{1f1e6}", "copye\u{301}"] {
             super::super::set_command_palette_query(&mut palette, combined.into());
             super::super::set_history_deletion_query(&mut history, combined.into());
-            {
-                let mut state = host.render.input_state.lock();
-                state.command_palette = Some(palette);
-                state.history_deletion = Some(history);
-            }
+            host.modals.command_palette = Some(palette);
+            host.modals.history_deletion = Some(history);
+            super::super::publish_command_palette(&mut host);
+            super::super::publish_history_deletion(&host);
             handle_command_palette_key(&mut host, TabId(1), &backspace, ModifiersState::empty());
             handle_history_deletion_key(&mut host, &backspace, ModifiersState::empty());
             finish_pending_history_filters(&mut host, &events);
 
-            let mut state = host.render.input_state.lock();
-            palette = state.command_palette.take().unwrap();
-            history = state.history_deletion.take().unwrap();
+            palette = host.modals.command_palette.take().unwrap();
+            history = host.modals.history_deletion.take().unwrap();
             assert_eq!(palette.query, "copy");
             assert_eq!(palette.render_view().labels, labels);
             assert_eq!(history.query(), "copy");
@@ -4230,17 +4268,17 @@ mod tests {
                     host.handle_message(message).unwrap();
                 }
             }
-            assert!(host.modals.recording_popup.is_some());
+            assert!(host.render.input_state.lock().recording_popup.is_some());
             assert_eq!(host.modals.confirmation.is_some(), with_confirmation);
             if with_confirmation {
                 press(&mut host, Key::Named(NamedKey::Escape), KeyCode::Escape);
                 assert!(host.modals.confirmation.is_none());
-                assert!(host.modals.recording_popup.is_some());
+                assert!(host.render.input_state.lock().recording_popup.is_some());
                 assert!(host.input.closing_tabs.contains(&original));
             }
 
             press(&mut host, Key::Named(NamedKey::Escape), KeyCode::Escape);
-            assert!(host.modals.recording_popup.is_none());
+            assert!(host.render.input_state.lock().recording_popup.is_none());
             press(&mut host, Key::Character("x".into()), KeyCode::KeyX);
             renderer.drain_render_events();
             for event in events.try_iter() {
@@ -4572,7 +4610,8 @@ mod tests {
         }
         let mut palette = super::super::command_palette_view();
         super::super::set_command_palette_query(&mut palette, "Toggle output recording".into());
-        host.render.input_state.lock().command_palette = Some(palette);
+        host.modals.command_palette = Some(palette);
+        super::super::publish_command_palette(&mut host);
 
         let physical = PhysicalKey::Code(KeyCode::Enter);
         let press = |host: &mut WindowHost, repeat| {
@@ -4581,25 +4620,22 @@ mod tests {
         let size = host.metrics.window_size;
         host.metrics.window_size.1 = 40;
         press(&mut host, false);
-        assert!(host.modals.recording_popup.is_none());
+        assert!(host.render.input_state.lock().recording_popup.is_none());
         assert!(host.render.input_state.lock().command_palette.is_some());
         handle_key_release(&mut host, physical);
         host.metrics.window_size = size;
         press(&mut host, false);
-        assert!(host.modals.recording_popup.is_some());
+        assert!(host.render.input_state.lock().recording_popup.is_some());
         let dir = tempfile::tempdir().unwrap();
-        host.modals.recording_popup = Some(RecordingPopupState::PendingStart {
-            tab_id: tab,
-            path: dir.path().join("test-recording"),
-        });
+        super::super::show_recording_start_popup(&mut host, tab, dir.path().join("test-recording"));
         press(&mut host, true);
-        assert!(host.modals.recording_popup.is_some());
+        assert!(host.render.input_state.lock().recording_popup.is_some());
         assert!(
             host.input.endpoints[&tab].recording_start == super::super::state::RecordingStart::Idle
         );
         handle_key_release(&mut host, physical);
         press(&mut host, false);
-        assert!(host.modals.recording_popup.is_some());
+        assert!(host.render.input_state.lock().recording_popup.is_some());
         handle_key_release(&mut host, physical);
         for height in [40, size.1] {
             host.metrics.window_size.1 = height;
@@ -4611,15 +4647,16 @@ mod tests {
                     .recording_popup
                     .as_ref()
                     .unwrap()
+                    .view()
                     .acknowledge_if_readable(geometry, state.gutter_width as f32, Instant::now());
             }
             press(&mut host, false);
             if height == 40 {
-                assert!(host.modals.recording_popup.is_some());
+                assert!(host.render.input_state.lock().recording_popup.is_some());
                 handle_key_release(&mut host, physical);
             }
         }
-        assert!(host.modals.recording_popup.is_none());
+        assert!(host.render.input_state.lock().recording_popup.is_none());
         assert!(
             host.input.endpoints[&tab].recording_start
                 == super::super::state::RecordingStart::Preparing

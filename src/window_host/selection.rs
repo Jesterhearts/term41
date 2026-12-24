@@ -557,10 +557,7 @@ pub(super) fn run_selection_autoscroll(
     }
     let (layout, modal_open) = {
         let state = host.render.input_state.lock();
-        (
-            LayoutMetrics::from(&*state),
-            super::active_modal(&state, &host.modals).is_some(),
-        )
+        (LayoutMetrics::from(&*state), state.active_modal().is_some())
     };
     let Some(direction) = refresh_selection_autoscroll_direction(host, layout, modal_open) else {
         clear_selection_autoscroll(&mut host.mouse);

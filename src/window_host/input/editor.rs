@@ -1,7 +1,10 @@
+use commands41::CommandLineView;
 use commands41::EditOutcome;
 use commands41::EditorInput;
+use commands41::EditorSettings;
 use commands41::VimKey;
 use commands41::apply_input;
+use config41::CommandEditorConfig;
 use smol_str::SmolStr;
 use terminal41::Terminal;
 use winit::keyboard::Key;
@@ -109,27 +112,18 @@ pub(in crate::window_host) fn handle_command_editor_input(
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return Ok(false);
     };
+    let event = EditorKey {
+        key,
+        modifiers,
+        produced_text,
+        origin,
+        expected,
+    };
     let control_c = plain_control_character_key(key, modifiers, "c");
-    if control_c
-        && (target.terminal.lock().has_selection()
-            || target
-                .route
-                .captured_selection()
-                .as_ref()
-                .is_some_and(|selection| selection.text().is_some()))
-    {
+    if control_c && editor_has_copy_selection(target) {
         return Ok(false);
     }
-    // Even a key the editor does not recognize could submit to the shell.
-    if !is_standalone_modifier(key)
-        && let Some(actions) = pending_editor_actions(target)
-    {
-        actions.push(DeferredEditorAction::Key {
-            key: key.clone(),
-            produced_text: produced_text.cloned(),
-            modifiers,
-            origin,
-        });
+    if defer_editor_key(target, &event) {
         return Ok(true);
     }
     let config = command_editor_config(&host.render);
@@ -157,10 +151,11 @@ pub(in crate::window_host) fn handle_command_editor_input(
         None
     };
     if !shell_editing::shell_editing_active(target) {
-        if matches!(input, EditorInput::Cancel) && !control_c {
-            return shell_editing::cancel_fish_abbreviation_handoff(target);
-        }
-        return Ok(false);
+        return if matches!(input, EditorInput::Cancel) && !control_c {
+            shell_editing::cancel_fish_abbreviation_handoff(target)
+        } else {
+            Ok(false)
+        };
     }
     let history_arrow = matches!(
         input,
@@ -188,74 +183,21 @@ pub(in crate::window_host) fn handle_command_editor_input(
     else {
         return Ok(false);
     };
-    let mut write_error = None;
-    let view = {
-        let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
-            return Ok(false);
-        };
-        let editor_was_empty = target.command_editor.is_empty();
-        let outcome = if matches!(input, EditorInput::Enter | EditorInput::Vim(VimKey::Enter)) {
-            EditOutcome::Submitted(target.command_editor.take_submission())
-        } else {
-            apply_input(&mut target.command_editor, input.clone(), &settings)
-        };
-        match outcome {
-            EditOutcome::Submitted(command) => {
-                match shell_editing::submit_shell_input(target, prompt, command, &config, expected)
-                {
-                    Ok(()) => None,
-                    Err(error) => {
-                        write_error = Some(error);
-                        shell_editing::restore_shell_editor(target);
-                        command_editor_view(&mut target.command_editor, &settings, config.vim_mode)
-                    }
-                }
-            }
-            EditOutcome::Canceled if control_c => {
-                let result = shell_editing::interrupt_shell_editor(target, prompt, expected);
-                discard_unforwarded_input((&mut host.keyboard, &mut host.mouse), tab_id);
-                match result {
-                    Ok(()) => {
-                        target.terminal_thread.notify();
-                        None
-                    }
-                    Err(error) => {
-                        write_error = Some(error);
-                        shell_editing::restore_shell_editor(target);
-                        command_editor_view(&mut target.command_editor, &settings, config.vim_mode)
-                    }
-                }
-            }
-            EditOutcome::NoCompletion => return Ok(false),
-            EditOutcome::Updated | EditOutcome::CompletionPending | EditOutcome::Canceled => {
-                command_editor_view(&mut target.command_editor, &settings, config.vim_mode)
-            }
-            EditOutcome::Ignored => {
-                if control_c
-                    && editor_was_empty
-                    && shell_editing::owns_empty_fish_prompt(target, prompt)
-                    && !target.writer.has_pending_paste()
-                {
-                    return Ok(true);
-                }
-                if editor_input_falls_through(
-                    target,
-                    &input,
-                    key,
-                    modifiers,
-                    editor_was_empty,
-                    origin,
-                    history_arrow,
-                ) {
-                    return Ok(false);
-                }
-                command_editor_view(&mut target.command_editor, &settings, config.vim_mode)
-            }
-        }
+    let edit = EditorEdit {
+        input,
+        prompt,
+        control_c,
+        history_arrow,
     };
+    let (view, write_error) =
+        match apply_editor_key(host, tab_id, &event, &edit, &config, &settings) {
+            AppliedEditorKey::Continue { view, write_error } => (view, write_error),
+            AppliedEditorKey::Handled => return Ok(true),
+            AppliedEditorKey::Forward => return Ok(false),
+        };
     clear_terminal_selection_for_tab(host, tab_id);
     let allow_handoff = shell_handoff_allowed(origin, key, modifiers, multiline_arrow);
-    let policy = editor_shell_policy(&input, control_c, history_arrow, allow_handoff);
+    let policy = editor_shell_policy(&edit.input, control_c, history_arrow, allow_handoff);
     let has_edit = view.is_some();
     if !set_command_editor_view(host, tab_id, view, Some(&settings), policy, expected)?
         && has_edit
@@ -266,24 +208,150 @@ pub(in crate::window_host) fn handle_command_editor_input(
     write_error.map_or(Ok(true), Err)
 }
 
+struct EditorKey<'a> {
+    key: &'a Key,
+    modifiers: ModifiersState,
+    produced_text: Option<&'a SmolStr>,
+    origin: EditorInputOrigin,
+    expected: Option<PasteTerminalState>,
+}
+
+struct EditorEdit {
+    input: EditorInput,
+    prompt: Option<u64>,
+    control_c: bool,
+    history_arrow: bool,
+}
+
+enum AppliedEditorKey {
+    Continue {
+        view: Option<CommandLineView>,
+        write_error: Option<&'static str>,
+    },
+    Handled,
+    Forward,
+}
+
+fn editor_has_copy_selection(target: &InputEndpoint) -> bool {
+    target.terminal.lock().has_selection()
+        || target
+            .route
+            .captured_selection()
+            .as_ref()
+            .is_some_and(|selection| selection.text().is_some())
+}
+
+fn defer_editor_key(
+    target: &mut InputEndpoint,
+    event: &EditorKey<'_>,
+) -> bool {
+    // Even a key the editor does not recognize could submit to the shell.
+    if is_standalone_modifier(event.key) {
+        return false;
+    }
+    let Some(actions) = pending_editor_actions(target) else {
+        return false;
+    };
+    actions.push(DeferredEditorAction::Key {
+        key: event.key.clone(),
+        produced_text: event.produced_text.cloned(),
+        modifiers: event.modifiers,
+        origin: event.origin,
+    });
+    true
+}
+
+fn apply_editor_key(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    event: &EditorKey<'_>,
+    edit: &EditorEdit,
+    config: &CommandEditorConfig,
+    settings: &EditorSettings,
+) -> AppliedEditorKey {
+    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
+        return AppliedEditorKey::Forward;
+    };
+    let editor_was_empty = target.command_editor.is_empty();
+    let outcome = if matches!(
+        edit.input,
+        EditorInput::Enter | EditorInput::Vim(VimKey::Enter)
+    ) {
+        EditOutcome::Submitted(target.command_editor.take_submission())
+    } else {
+        apply_input(&mut target.command_editor, edit.input.clone(), settings)
+    };
+    let write = match outcome {
+        EditOutcome::Submitted(command) => Some(shell_editing::submit_shell_input(
+            target,
+            edit.prompt,
+            command,
+            config,
+            event.expected,
+        )),
+        EditOutcome::Canceled if edit.control_c => {
+            let result = shell_editing::interrupt_shell_editor(target, edit.prompt, event.expected);
+            discard_unforwarded_input((&mut host.keyboard, &mut host.mouse), tab_id);
+            if result.is_ok() {
+                target.terminal_thread.notify();
+            }
+            Some(result)
+        }
+        EditOutcome::NoCompletion => return AppliedEditorKey::Forward,
+        EditOutcome::Ignored => {
+            if edit.control_c
+                && editor_was_empty
+                && shell_editing::owns_empty_fish_prompt(target, edit.prompt)
+                && !target.writer.has_pending_paste()
+            {
+                return AppliedEditorKey::Handled;
+            }
+            if editor_input_falls_through(target, event, edit, editor_was_empty) {
+                return AppliedEditorKey::Forward;
+            }
+            None
+        }
+        EditOutcome::Updated | EditOutcome::CompletionPending | EditOutcome::Canceled => None,
+    };
+    if matches!(write, Some(Ok(()))) {
+        return AppliedEditorKey::Continue {
+            view: None,
+            write_error: None,
+        };
+    }
+    let write_error = write.and_then(Result::err);
+    if write_error.is_some() {
+        shell_editing::restore_shell_editor(target);
+    }
+    AppliedEditorKey::Continue {
+        view: Some(command_editor_view(
+            &mut target.command_editor,
+            settings,
+            config.vim_mode,
+        )),
+        write_error,
+    }
+}
+
 fn editor_input_falls_through(
     target: &InputEndpoint,
-    input: &EditorInput,
-    key: &Key,
-    modifiers: ModifiersState,
+    event: &EditorKey<'_>,
+    edit: &EditorEdit,
     editor_was_empty: bool,
-    origin: EditorInputOrigin,
-    history_arrow: bool,
 ) -> bool {
-    ignored_command_editor_input_falls_through(input, key, modifiers, editor_was_empty)
-        || (origin.allows_native_key()
-            && editor_was_empty
-            && history_arrow
-            && modifiers.is_empty()
-            && matches!(key, Key::Named(NamedKey::ArrowUp))
-            && (target.hooked_shell == Some(hooks41::Shell::PowerShell)
-                || target.terminal.lock().shell_prompt_history_file()
-                    == Some(&terminal41::ShellHistoryFile::Disabled)))
+    ignored_command_editor_input_falls_through(
+        &edit.input,
+        event.key,
+        event.modifiers,
+        editor_was_empty,
+    ) || (event.origin.allows_native_key()
+        && editor_was_empty
+        && edit.history_arrow
+        && event.modifiers.is_empty()
+        && matches!(event.key, Key::Named(NamedKey::ArrowUp))
+        && (target.hooked_shell == Some(hooks41::Shell::PowerShell)
+            || target.terminal.lock().shell_prompt_history_file()
+                == Some(&terminal41::ShellHistoryFile::Disabled)))
 }
 
 fn editor_shell_policy(

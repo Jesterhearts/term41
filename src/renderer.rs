@@ -1502,7 +1502,7 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
 
     use crate::output_recording::PreparedRecording;
     use crate::window_host::Confirmation;
-    use crate::window_host::RecordingPopupState;
+    use crate::window_host::RecordingModalState;
     use crate::window_host::test_running_pty;
 
     struct GatedWriter(std::fs::File, mpsc::Receiver<()>);
@@ -1649,8 +1649,8 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
         &enter
     ));
     assert!(matches!(
-        window.modals.recording_popup,
-        Some(RecordingPopupState::PendingClose { .. })
+        window.modals.recording,
+        RecordingModalState::PendingClose(_)
     ));
     {
         let state = window.render.input_state.lock();
@@ -1659,6 +1659,7 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
             .recording_popup
             .as_ref()
             .unwrap()
+            .view()
             .acknowledge_if_readable(geometry, state.gutter_width as f32, Instant::now());
     }
     assert!(crate::window_host::handle_recording_popup_key(
@@ -1666,8 +1667,8 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
         &enter
     ));
     assert!(matches!(
-        window.modals.recording_popup,
-        Some(RecordingPopupState::FinishingWindow { .. })
+        window.modals.recording,
+        RecordingModalState::Finishing(_)
     ));
     assert!(matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)));
     finish_recording.send(()).unwrap();
@@ -2394,7 +2395,9 @@ fn consent_requires_repaint_after_font_gutter_or_window_geometry_round_trip() {
             assert!(recording.was_presented_at(geometry, gutter));
             assert!(!recording.was_presented_at(geometry, 0.0));
             state.history_confirmation = Some(confirmation.clone());
-            state.recording_popup = Some(recording.clone());
+            state.recording_popup = Some(crate::window_host::RecordingPopupSlot::Start(
+                recording.clone(),
+            ));
             (geometry, gutter, confirmation, recording)
         };
 
@@ -2434,7 +2437,7 @@ fn consent_requires_repaint_after_font_gutter_or_window_geometry_round_trip() {
         assert!(consent_geometry(&state, window.metrics.window_size) == geometry);
         assert_eq!(state.gutter_width as f32, gutter);
         let confirmation = state.history_confirmation.as_ref().unwrap();
-        let recording = state.recording_popup.as_ref().unwrap();
+        let recording = state.recording_popup.as_ref().unwrap().view();
         assert!(!confirmation.was_presented_at(geometry), "{change:?}");
         assert!(!recording.was_presented_at(geometry, gutter), "{change:?}");
 
@@ -2741,7 +2744,7 @@ fn palette_close_click_does_not_follow_the_active_tab_after_exit() {
     use self::test_support::deliver_window_messages;
     use crate::window_host::read_pty_until;
     use crate::window_host::run_local_action;
-    use crate::window_host::set_command_palette_query;
+    use crate::window_host::update_command_palette_query;
 
     let (mut window, messages) = headless_host();
     let [first, second] = [TabId(1), TabId(2)];
@@ -2766,14 +2769,13 @@ fn palette_close_click_does_not_follow_the_active_tab_after_exit() {
         Action::OpenCommandPalette,
         first
     ));
-    let row_y = {
-        let mut state = window.render.input_state.lock();
-        let height = state.cell_height;
-        let palette = state.command_palette.as_mut().unwrap();
-        set_command_palette_query(palette, "Close active tab".into());
-        assert_eq!(palette.items[0].action, Action::CloseActiveTab);
-        renderer41::layout::tab_bar_height(height) + 5 * height + 1
-    };
+    update_command_palette_query(&mut window, |query| *query = "Close active tab".into());
+    assert_eq!(
+        window.modals.command_palette.as_ref().unwrap().items[0].action,
+        Action::CloseActiveTab
+    );
+    let height = window.render.input_state.lock().cell_height;
+    let row_y = renderer41::layout::tab_bar_height(height) + 5 * height + 1;
     window.handle_window_event(
         WindowEvent::CursorMoved {
             device_id: DeviceId::dummy(),
@@ -2792,7 +2794,7 @@ fn palette_close_click_does_not_follow_the_active_tab_after_exit() {
         );
     };
     mouse(&mut window, ElementState::Pressed);
-    assert!(window.mouse.palette_pressed_row.is_some());
+    assert!(window.mouse.overlay_mouse_press.is_some());
 
     window
         .input
@@ -3181,7 +3183,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
             window.handle_message(message).unwrap();
         }
     }
-    assert!(window.modals.recording_popup.is_some());
+    assert!(window.render.input_state.lock().recording_popup.is_some());
     if matches!(trigger, RecordingCloseTrigger::Quit) {
         assert!(crate::window_host::handle_recording_popup_key(
             &mut window,
@@ -3194,7 +3196,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
         )));
         assert!(!renderer.should_exit);
         assert!(window.input.endpoints[&id].recorder.is_capturing());
-        window.modals.reset_quit_recording_review();
+        crate::window_host::reset_quit_recording_review(&mut window);
         renderer.handle_render_event(&RenderEvent::CancelQuitWindow);
         renderer.handle_render_event(&RenderEvent::ReviewQuitWindow);
         for event in messages.try_iter() {
@@ -3222,8 +3224,8 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
             }
         }
         assert!(matches!(
-            window.modals.recording_popup,
-            Some(crate::window_host::RecordingPopupState::FinishingWindow { .. })
+            window.modals.recording,
+            crate::window_host::RecordingModalState::Finishing(_)
         ));
     }
     assert!(matches!(

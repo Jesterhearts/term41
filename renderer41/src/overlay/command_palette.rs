@@ -275,12 +275,14 @@ mod tests {
         let layout = FrameLayout::new(&fonts, 0, true, 320);
         let style = CardStyle::new(&snap.palette, layout.cell_h);
         let overlays = crate::Overlays {
-            dialog: Some(crate::Dialog::Palette(CommandPaletteView {
-                query: "Open".into(),
-                labels: vec!["Open tab".into(), "Open window".into()],
-                selected: 1,
-                show_cursor: true,
-            })),
+            dialog: Some(crate::Dialog::Palette(std::sync::Arc::new(
+                CommandPaletteView {
+                    query: "Open".into(),
+                    labels: vec!["Open tab".into(), "Open window".into()],
+                    selected: 1,
+                    show_cursor: true,
+                },
+            ))),
             ..Default::default()
         };
         let overlay = overlays

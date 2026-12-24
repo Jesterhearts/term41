@@ -992,12 +992,7 @@ mod tests {
         let (mut host, _) = crate::window_host::headless_host();
         let (send, render_events) = mpsc::channel();
         host.render.event_tx = send;
-        host.modals.recording_popup =
-            Some(crate::window_host::RecordingPopupState::FinishingWindow {
-                tabs: Vec::new(),
-                recordings: vec![closing],
-                confirmed_failures: 0,
-            });
+        crate::window_host::set_test_finishing_recordings(&mut host, Vec::new(), vec![closing]);
         let result = completed.recv_timeout(TIMEOUT).unwrap();
         assert!(matches!(
             &result.end, RecordingEnd::Io(actual) if actual.to_string() == error
@@ -1014,7 +1009,7 @@ mod tests {
             state.cell_height = 16;
             let finishing = renderer41::RecordingPopup::new(vec!["Finishing recordings".into()]);
             finishing.acknowledge_if_readable(geometry, 0.0, Instant::now());
-            state.recording_popup = Some(finishing);
+            state.recording_popup = Some(crate::window_host::RecordingPopupSlot::Close(finishing));
         }
         crate::window_host::settle_close_recording(&mut host, &result);
         let enter = Key::Named(NamedKey::Enter);
@@ -1024,7 +1019,7 @@ mod tests {
         assert!(render_events.try_recv().is_err());
         {
             let state = host.render.input_state.lock();
-            let view = state.recording_popup.as_ref().unwrap();
+            let view = state.recording_popup.as_ref().unwrap().view();
             view.acknowledge_if_readable(geometry, 0.0, Instant::now());
         }
         assert!(crate::window_host::handle_recording_popup_key(

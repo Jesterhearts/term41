@@ -579,7 +579,7 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
     use crate::window_host::RecordingStart;
     use crate::window_host::WindowMessage;
     use crate::window_host::headless_host;
-    use crate::window_host::state::RecordingPopupState;
+    use crate::window_host::recording::RecordingModalState;
     use crate::window_host::test_pty;
 
     let (mut host, _) = headless_host();
@@ -637,8 +637,8 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
         &Key::Named(NamedKey::Enter),
     ));
     assert!(matches!(
-        host.modals.recording_popup,
-        Some(RecordingPopupState::PendingClose { .. })
+        host.modals.recording,
+        RecordingModalState::PendingClose(_)
     ));
     assert!(render_rx.try_recv().is_err());
     assert!(super::input::handle_recording_popup_key(

@@ -2,13 +2,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nucleo_matcher::Config as NucleoConfig;
-use nucleo_matcher::Matcher;
-use nucleo_matcher::Utf32Str;
-use nucleo_matcher::pattern::AtomKind;
-use nucleo_matcher::pattern::CaseMatching;
-use nucleo_matcher::pattern::Normalization;
-use nucleo_matcher::pattern::Pattern;
+use super::fuzzy::FuzzyScorer;
 
 const HISTORY_DELETION_PREVIEW_LIMIT: usize = 4_000;
 const HISTORY_DELETION_MATCH_LIMIT: usize = 4_000;
@@ -45,7 +39,7 @@ pub(crate) struct HistoryDeletionEntry {
 }
 
 #[derive(Clone)]
-pub(crate) struct HistoryDeletionView {
+pub(crate) struct HistoryDeletionState {
     pub(crate) load: HistoryDeletionLoad,
     pub(crate) entries: Arc<[HistoryDeletionEntry]>,
     pub(crate) displayed: Arc<Vec<usize>>,
@@ -80,7 +74,7 @@ pub(crate) enum HistoryDeletionLoad {
     Stale,
 }
 
-impl HistoryDeletionView {
+impl HistoryDeletionState {
     pub(super) fn has_older_entries(&self) -> bool {
         self.source.is_some()
     }
@@ -111,30 +105,11 @@ impl HistoryDeletionView {
     ) {
         self.render.set_pending_query(query);
     }
-
-    pub(crate) fn was_presented_at(
-        &self,
-        geometry: renderer41::card::ConsentGeometry,
-    ) -> bool {
-        self.load == HistoryDeletionLoad::Ready && self.render.was_presented_at(geometry)
-    }
-
-    pub(crate) fn pan_text(
-        &mut self,
-        geometry: renderer41::card::ConsentGeometry,
-        pan: renderer41::HistoryDeletionPan,
-    ) -> bool {
-        self.render.pan_text(geometry, pan)
-    }
-
-    pub(crate) fn invalidate_presentation(&mut self) {
-        self.render.invalidate_presentation();
-    }
 }
 
 pub(super) fn history_deletion_preview(
     store: &history41::HistoryStore
-) -> Result<HistoryDeletionView, history41::HistoryError> {
+) -> Result<HistoryDeletionState, history41::HistoryError> {
     let mut entries = history41::list_commands(store, HISTORY_DELETION_PREVIEW_LIMIT + 1)?;
     let has_older_entries = entries.len() > HISTORY_DELETION_PREVIEW_LIMIT;
     entries.truncate(HISTORY_DELETION_PREVIEW_LIMIT);
@@ -148,8 +123,8 @@ pub(super) fn history_deletion_preview(
 
 pub(crate) fn history_deletion_view(
     entries: Vec<history41::StoredHistoryEntry>
-) -> HistoryDeletionView {
-    let mut view = HistoryDeletionView {
+) -> HistoryDeletionState {
+    let mut view = HistoryDeletionState {
         load: HistoryDeletionLoad::Ready,
         entries: entries.into_iter().map(history_deletion_entry).collect(),
         displayed: Arc::default(),
@@ -190,7 +165,7 @@ fn history_deletion_search_text(
 }
 
 pub(super) fn apply_pending_history_deletion_query(
-    view: &mut HistoryDeletionView
+    view: &mut HistoryDeletionState
 ) -> Result<(), history41::HistoryError> {
     let query = view.query().to_owned();
     let Some(source) = &view.source else {
@@ -216,7 +191,7 @@ fn scan_history_deletion_matches(
     store: &history41::HistoryStore,
     query: &str,
 ) -> Result<(Arc<[HistoryDeletionEntry]>, bool), history41::HistoryError> {
-    let mut score = history_deletion_scorer(query);
+    let mut scorer = FuzzyScorer::new(query);
     let mut best = BTreeMap::new();
     let mut index = 0;
     let mut truncated = false;
@@ -224,7 +199,7 @@ fn scan_history_deletion_matches(
         for entry in page {
             let (text, logical_text) =
                 history_deletion_search_text(&entry, &entry.directory_label());
-            if let Some(score) = score(&text, logical_text.as_deref()) {
+            if let Some(score) = score_history_text(&mut scorer, &text, logical_text.as_deref()) {
                 let rank = HistoryDeletionRank {
                     score: Reverse(score),
                     sort_key: entry.command.to_ascii_lowercase(),
@@ -246,7 +221,7 @@ fn scan_history_deletion_matches(
 }
 
 pub(crate) fn set_history_deletion_query(
-    view: &mut HistoryDeletionView,
+    view: &mut HistoryDeletionState,
     query: String,
 ) {
     let displayed = history_deletion_displayed_entries(&query, &view.entries);
@@ -254,7 +229,7 @@ pub(crate) fn set_history_deletion_query(
 }
 
 fn set_history_deletion_results(
-    view: &mut HistoryDeletionView,
+    view: &mut HistoryDeletionState,
     query: String,
     displayed: Vec<usize>,
 ) {
@@ -271,7 +246,7 @@ fn history_deletion_displayed_entries(
     query: &str,
     entries: &[HistoryDeletionEntry],
 ) -> Vec<usize> {
-    if query.is_empty() {
+    if query.trim().is_empty() {
         return (0..entries.len()).collect();
     }
     fuzzy_history_deletion_entries(query, entries)
@@ -281,41 +256,31 @@ fn fuzzy_history_deletion_entries(
     query: &str,
     entries: &[HistoryDeletionEntry],
 ) -> Vec<usize> {
-    let mut score = history_deletion_scorer(query);
+    let mut scorer = FuzzyScorer::new(query);
     let mut matches: Vec<_> = entries
         .iter()
         .enumerate()
         .filter_map(|(idx, entry)| {
-            score(&entry.search_text, entry.logical_search_text.as_deref())
-                .map(|score| HistoryDeletionMatch { idx, score })
+            score_history_text(
+                &mut scorer,
+                &entry.search_text,
+                entry.logical_search_text.as_deref(),
+            )
+            .map(|score| HistoryDeletionMatch { idx, score })
         })
         .collect();
     matches.sort_by(|left, right| history_deletion_match_order(left, right, entries));
     matches.into_iter().map(|matched| matched.idx).collect()
 }
 
-fn history_deletion_scorer(query: &str) -> impl FnMut(&str, Option<&str>) -> Option<u32> {
-    let pattern = Pattern::new(
-        query,
-        CaseMatching::Ignore,
-        Normalization::Smart,
-        AtomKind::Fuzzy,
-    );
-    let mut matcher = history_deletion_matcher();
-    let mut utf32_buf = Vec::new();
-    move |text, logical_text| {
-        let mut score_path =
-            |text: &str| pattern.score(Utf32Str::new(text, &mut utf32_buf), &mut matcher);
-        // Match the full query against one spelling at a time.
-        let score = score_path(text);
-        score.max(logical_text.and_then(score_path))
-    }
-}
-
-fn history_deletion_matcher() -> Matcher {
-    let mut config = NucleoConfig::DEFAULT;
-    config.prefer_prefix = true;
-    Matcher::new(config)
+fn score_history_text(
+    scorer: &mut FuzzyScorer,
+    text: &str,
+    logical_text: Option<&str>,
+) -> Option<u32> {
+    // Match the full query against one spelling at a time.
+    let score = scorer.score(text);
+    score.max(logical_text.and_then(|text| scorer.score(text)))
 }
 
 fn history_deletion_match_order(
@@ -329,24 +294,29 @@ fn history_deletion_match_order(
         .then_with(|| entries[left.idx].sort_key.cmp(&entries[right.idx].sort_key))
 }
 
+#[cfg(test)]
 pub(crate) fn scroll_history_deletion_view(
-    view: &mut HistoryDeletionView,
+    view: &mut HistoryDeletionState,
+    delta: isize,
+    visible_rows: usize,
+) {
+    scroll_history_deletion_rows(&mut view.render, delta, visible_rows);
+}
+
+pub(super) fn scroll_history_deletion_rows(
+    view: &mut renderer41::HistoryDeletionView,
     delta: isize,
     visible_rows: usize,
 ) {
     if visible_rows == 0 {
         return;
     }
-    let max_scroll = view.displayed.len().saturating_sub(visible_rows);
-    view.render.scroll = view.render.scroll.min(max_scroll);
+    let max_scroll = view.rows().len().saturating_sub(visible_rows);
+    view.scroll = view.scroll.min(max_scroll);
     if delta < 0 {
-        view.render.scroll = view.render.scroll.saturating_sub(delta.unsigned_abs());
+        view.scroll = view.scroll.saturating_sub(delta.unsigned_abs());
     } else {
-        view.render.scroll = view
-            .render
-            .scroll
-            .saturating_add(delta as usize)
-            .min(max_scroll);
+        view.scroll = view.scroll.saturating_add(delta as usize).min(max_scroll);
     }
 }
 
@@ -381,6 +351,17 @@ mod tests {
 
         assert!(view.query().is_empty());
         assert_eq!(view.displayed.len(), 2);
+    }
+
+    #[test]
+    fn history_deletion_whitespace_query_keeps_recency_order() {
+        let mut view = history_deletion_test_view();
+        assert_eq!(view.entries[0].command, "cargo test");
+        assert_eq!(view.entries[1].command, "cargo build");
+
+        set_history_deletion_query(&mut view, " \t ".into());
+
+        assert_eq!(view.displayed.as_slice(), [0, 1]);
     }
 
     #[test]
@@ -502,7 +483,8 @@ mod tests {
         let (mut host, events) = super::super::test_support::headless_host();
         let input_state = Arc::clone(&host.render.input_state);
         let entries = Arc::clone(&view.entries);
-        input_state.lock().history_deletion = Some(view);
+        host.modals.history_deletion = Some(view);
+        super::super::publish_history_deletion(&host);
         super::super::history_actions::update_history_deletion_query(&mut host, |query| {
             assert!(input_state.try_lock().is_some());
             *query = "build".into();
@@ -510,8 +492,12 @@ mod tests {
         finish_pending_history_filters(&mut host, &events);
 
         let state = input_state.lock();
-        let view = state.history_deletion.as_ref().unwrap();
-        let filtered = view.render_view();
+        let view = host.modals.history_deletion.as_ref().unwrap();
+        let Some(super::super::state::HistoryDeletionSlot::Open(filtered)) =
+            &state.history_deletion
+        else {
+            panic!("expected history deletion results");
+        };
         assert!(Arc::ptr_eq(&entries, &view.entries));
         assert_eq!(view.displayed.len(), 5_000);
         assert_eq!(filtered.rows().len(), view.displayed.len());
@@ -561,7 +547,7 @@ mod tests {
         assert!(history41::all_commands(&store).unwrap().is_empty());
     }
 
-    fn history_deletion_test_view() -> HistoryDeletionView {
+    fn history_deletion_test_view() -> HistoryDeletionState {
         let root = std::env::temp_dir().join(format!(
             "term41-history-deletion-view-{}-{:?}",
             std::process::id(),
@@ -570,7 +556,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("a")).unwrap();
         let store = history41::open(&root.join("history.sqlite3")).unwrap();
-        for (idx, command) in ["cargo test", "cargo build"].into_iter().enumerate() {
+        for (idx, command) in ["cargo build", "cargo test"].into_iter().enumerate() {
             history41::store_command(
                 &store,
                 history41::StoreCommandRequest {

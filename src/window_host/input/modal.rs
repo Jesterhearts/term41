@@ -19,15 +19,13 @@ use crate::window_host::command_palette_is_open;
 use crate::window_host::complete_host_command_palette_selection;
 use crate::window_host::confirm_dialog;
 use crate::window_host::delete_displayed_history_entries;
-use crate::window_host::dismiss_recording_popup;
 use crate::window_host::history_actions::HistoryDeletionScroll;
-use crate::window_host::history_deletion_is_open;
 use crate::window_host::move_host_command_palette_selection;
 use crate::window_host::permission_key_decision;
 use crate::window_host::plain_control_character_key;
+use crate::window_host::recording::handle_recording_popup_key;
 use crate::window_host::scroll_host_history_deletion;
 use crate::window_host::settle_permission_modal;
-use crate::window_host::state::RecordingPopupState;
 use crate::window_host::update_command_palette_query;
 use crate::window_host::update_history_deletion_query;
 
@@ -61,64 +59,6 @@ pub(super) fn handle_modal_input(
             handle_recording_popup_key(host, key);
         }
         _ => {}
-    }
-}
-
-pub(crate) fn handle_recording_popup_key(
-    host: &mut WindowHost,
-    key: &Key,
-) -> bool {
-    let Some(popup) = host.modals.recording_popup.as_ref() else {
-        return false;
-    };
-    if *key == Key::Named(NamedKey::Enter) {
-        let state = host.render.input_state.lock();
-        let geometry = host::interaction::consent_geometry(&state, host.metrics.window_size);
-        if !state
-            .recording_popup
-            .as_ref()
-            .is_some_and(|view| view.was_presented_at(geometry, state.gutter_width as f32))
-        {
-            return true;
-        }
-    }
-    match popup {
-        RecordingPopupState::PendingStart { tab_id, path } => match key {
-            Key::Named(NamedKey::Enter) => {
-                host::prepare_recording_start(host, *tab_id, path.clone());
-                true
-            }
-            Key::Named(NamedKey::Escape) => {
-                dismiss_recording_popup(
-                    &mut host.modals,
-                    &host.input,
-                    &mut host.render,
-                    &host.startup,
-                    host.window.as_ref(),
-                );
-                true
-            }
-            _ => false,
-        },
-        RecordingPopupState::PendingClose { .. } => match key {
-            Key::Named(NamedKey::Enter) => {
-                host::recording::confirm_recording_close(host);
-                true
-            }
-            Key::Named(NamedKey::Escape) => {
-                host::recording::cancel_recording_close(host);
-                true
-            }
-            _ => false,
-        },
-        RecordingPopupState::FinishingWindow { .. } => match key {
-            Key::Named(NamedKey::Enter) => {
-                host::recording::abandon_recordings_and_close(host);
-                true
-            }
-            Key::Named(NamedKey::Escape) => true,
-            _ => false,
-        },
     }
 }
 
@@ -180,13 +120,13 @@ pub(super) fn handle_history_deletion_key(
     key: &Key,
     modifiers: ModifiersState,
 ) -> bool {
-    if host.modals.history_deletion_opening {
+    if host::history_deletion_is_opening(host) {
         if *key == Key::Named(NamedKey::Escape) {
             close_history_deletion(host);
         }
         return true;
     }
-    if !history_deletion_is_open(&host.render) {
+    if host.modals.history_deletion.is_none() {
         return false;
     }
 
@@ -241,60 +181,27 @@ pub(crate) fn handle_command_palette_key(
 
     let action = match key {
         Key::Named(NamedKey::Escape) => {
-            close_command_palette(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-            );
+            close_command_palette(host);
             None
         }
         Key::Named(NamedKey::ArrowUp) => {
-            move_host_command_palette_selection(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-                -1,
-            );
+            move_host_command_palette_selection(host, -1);
             None
         }
         Key::Named(NamedKey::ArrowDown) => {
-            move_host_command_palette_selection(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-                1,
-            );
+            move_host_command_palette_selection(host, 1);
             None
         }
         Key::Named(NamedKey::Tab) => {
-            complete_host_command_palette_selection(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-            );
+            complete_host_command_palette_selection(host);
             None
         }
         Key::Named(NamedKey::Enter) if visible_command_palette_selection(host) => {
-            accept_command_palette_selection(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-            )
+            accept_command_palette_selection(host)
         }
         _ => {
             if let Some(edit) = query_edit(key, modifiers) {
-                update_command_palette_query(
-                    &host.input,
-                    &mut host.render,
-                    &host.startup,
-                    host.window.as_ref(),
-                    |query| edit.apply(query),
-                );
+                update_command_palette_query(host, |query| edit.apply(query));
             }
             None
         }
@@ -302,19 +209,20 @@ pub(crate) fn handle_command_palette_key(
 
     if let Some(invocation) = action {
         dispatch_action(host, invocation, tab_id);
+        host::advance_pending_modals(host);
     }
     true
 }
 
 fn visible_command_palette_selection(host: &WindowHost) -> bool {
     let state = host.render.input_state.lock();
-    let (width, height) = host.metrics.window_size;
-    state.command_palette.as_ref().is_some_and(|palette| {
+    let geometry = host::LayoutMetrics::from(&*state).palette_geometry(host.metrics.window_size);
+    state.command_palette.as_ref().is_some_and(|view| {
         renderer41::overlay::command_palette_can_accept(
-            &palette.render_view(),
-            (state.cell_width as f32, state.cell_height as f32),
-            (width as f32, height as f32),
-            renderer41::layout::tab_bar_height(state.cell_height) as f32,
+            view,
+            geometry.cell,
+            geometry.surface,
+            geometry.tab_bar_h,
         )
     })
 }

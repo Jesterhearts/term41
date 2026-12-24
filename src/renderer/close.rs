@@ -299,7 +299,7 @@ mod tests {
     use crate::renderer::RenderEvent;
     use crate::renderer::test_support::connect_renderer;
     use crate::renderer::test_support::tab_from_pty;
-    use crate::window_host::RecordingPopupState;
+    use crate::window_host::RecordingModalState;
     use crate::window_host::WindowHost;
     use crate::window_host::confirm_recording_close;
     use crate::window_host::headless_host;
@@ -352,8 +352,8 @@ mod tests {
         window.handle_message(finalize).unwrap();
         confirm_recording_close(&mut window);
         assert!(matches!(
-            window.modals.recording_popup,
-            Some(RecordingPopupState::FinishingWindow { .. })
+            window.modals.recording,
+            RecordingModalState::Finishing(_)
         ));
 
         // Deliver the recording result after Quit arrives at the renderer.

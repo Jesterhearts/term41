@@ -262,8 +262,7 @@ pub(crate) fn request_local_paste(
     }
     let terminal = endpoint.terminal.lock();
     let destination = if destination == LocalPasteDestination::Editor
-        && endpoint.hooked_shell == Some(hooks41::Shell::Fish)
-        && terminal.modes.bracketed_paste
+        && super::shell_editing::editor_paste_uses_terminal_brackets(endpoint, &terminal)
     {
         LocalPasteDestination::Terminal
     } else {
@@ -498,22 +497,18 @@ pub(super) fn advance_raw_paste_review(
     let Some(endpoint) = input.endpoints.get_mut(&tab_id) else {
         return;
     };
-    let Some(pending) = &endpoint.pending_local_paste else {
-        return;
-    };
-    if pending.requested_at != requested_at {
+    if !raw_paste_target_matches(endpoint, target) {
         return;
     }
-    let Some(review) = pending.review() else {
+    let Some(PendingLocalPaste {
+        requested_at: pending_at,
+        input: PendingPasteInput::Terminal(TerminalPastePhase::Reviewing(review)),
+        ..
+    }) = &mut endpoint.pending_local_paste
+    else {
         return;
     };
-    if review.can_advance(now, reviewed_bytes)
-        && raw_paste_target_matches(endpoint, target)
-        && let Some(PendingLocalPaste {
-            input: PendingPasteInput::Terminal(TerminalPastePhase::Reviewing(review)),
-            ..
-        }) = &mut endpoint.pending_local_paste
-    {
+    if *pending_at == requested_at && review.can_advance(now, reviewed_bytes) {
         review.advance(now, reviewed_bytes);
     }
 }
@@ -720,21 +715,52 @@ pub(crate) fn finish_local_paste(
         }
     };
     if let Err(reason) = result {
-        let endpoint = host.input.endpoints.get_mut(&tab_id).unwrap();
-        let canceled = cancel_pending_paste(
-            endpoint,
-            &pending,
-            (&mut host.keyboard, &mut host.mouse),
+        fail_local_paste(
+            host,
             tab_id,
+            &pending,
+            reason,
+            PasteFailure::ClipboardReply { exited },
         );
-        if active && !exited && !pending.skip_submit_guard {
-            arm_rejected_paste_submit(&mut host.keyboard, tab_id, pending.destination());
-        }
-        if !exited || canceled {
-            show_paste_cancellation(host, reason, canceled);
-        }
     }
     host.notify_interaction_changed();
+}
+
+enum PasteFailure {
+    ClipboardReply { exited: bool },
+    Review,
+}
+
+fn fail_local_paste(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    pending: &PendingLocalPaste,
+    reason: &'static str,
+    failure: PasteFailure,
+) {
+    let Some(endpoint) = host.input.endpoints.get_mut(&tab_id) else {
+        return;
+    };
+    let canceled = cancel_pending_paste(
+        endpoint,
+        pending,
+        (&mut host.keyboard, &mut host.mouse),
+        tab_id,
+    );
+    let active = host.input.active_tab == Some(tab_id);
+    let (arm_submit, report) = match failure {
+        PasteFailure::ClipboardReply { exited } => (
+            active && !exited && !pending.skip_submit_guard,
+            !exited || canceled,
+        ),
+        PasteFailure::Review => (active, active),
+    };
+    if arm_submit {
+        arm_rejected_paste_submit(&mut host.keyboard, tab_id, pending.destination());
+    }
+    if report {
+        show_paste_cancellation(host, reason, canceled);
+    }
 }
 
 pub(super) fn raw_paste_pending(
@@ -767,14 +793,17 @@ pub(super) fn resolve_raw_paste(
     text: String,
     decision: PermissionDecision,
 ) {
-    if !raw_paste_pending(&host.input, tab_id, requested_at) {
-        return;
-    }
     let active = host.input.active_tab == Some(tab_id);
-    let endpoint = host.input.endpoints.get_mut(&tab_id).unwrap();
-    let pending = endpoint.pending_local_paste.take().unwrap();
+    let Some(endpoint) = host.input.endpoints.get_mut(&tab_id) else {
+        return;
+    };
+    let Some(pending) = endpoint
+        .pending_local_paste
+        .take_if(|pending| pending.requested_at == requested_at && pending.review().is_some())
+    else {
+        return;
+    };
     let review = pending.review().unwrap();
-    let devices = (&mut host.keyboard, &mut host.mouse);
     let result = if decision == PermissionDecision::Deny {
         Err("Paste canceled")
     } else if Instant::now() >= review.deadline {
@@ -788,11 +817,7 @@ pub(super) fn resolve_raw_paste(
         finish_terminal_paste(endpoint, target, text.into_bytes(), None)
     };
     if let Err(reason) = result {
-        let canceled = cancel_pending_paste(endpoint, &pending, devices, tab_id);
-        if active {
-            arm_rejected_paste_submit(&mut host.keyboard, tab_id, LocalPasteDestination::Terminal);
-            show_paste_cancellation(host, reason, canceled);
-        }
+        fail_local_paste(host, tab_id, &pending, reason, PasteFailure::Review);
     }
 }
 
@@ -824,7 +849,7 @@ fn finish_terminal_paste(
     super::shell_editing::invalidate_shell_submission(&mut endpoint.shell_editing, &terminal);
     reset_viewport_and_invalidate(&mut terminal);
     drop(terminal);
-    super::shell_editing::suspend_shell_editing_at(endpoint, target.prompt);
+    super::shell_editing::suspend_shell_editing_at(&mut endpoint.shell_editing, target.prompt);
     endpoint.terminal_thread.notify();
     Ok(())
 }
@@ -2874,7 +2899,8 @@ mod tests {
         );
         let mut palette = super::super::command_palette_view();
         super::super::set_command_palette_query(&mut palette, "Paste".into());
-        host.render.input_state.lock().command_palette = Some(palette);
+        host.modals.command_palette = Some(palette);
+        super::super::publish_command_palette(&mut host);
         press_test_key(
             &mut host,
             Key::Named(NamedKey::Enter),

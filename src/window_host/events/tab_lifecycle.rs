@@ -195,6 +195,9 @@ impl WindowHost {
         discard_tab_permissions(self, tab_id);
         let mut endpoint = self.input.endpoints.remove(&tab_id);
         self.input.closing_tabs.remove(&tab_id);
+        if self.input.active_tab == Some(tab_id) {
+            crate::window_host::cancel_overlay_mouse_press(&mut self.mouse);
+        }
         self.keyboard
             .local_keys
             .retain(|_, owner| owner.tab_id() != Some(tab_id));
@@ -204,8 +207,8 @@ impl WindowHost {
             self.keyboard.ime_owner = Some(ImeOwner::Canceled);
         }
         let cancel_recording = matches!(
-            self.modals.recording_popup,
-            Some(crate::window_host::state::RecordingPopupState::PendingStart { tab_id: owner, .. }) if owner == tab_id
+            self.modals.recording,
+            crate::window_host::recording::RecordingModalState::PendingStart { tab_id: owner, .. } if owner == tab_id
         );
         if self.input.window_focused
             && self.input.active_tab == Some(tab_id)
@@ -214,19 +217,24 @@ impl WindowHost {
         {
             show_pty_write_error(self, error, PtyWriteKind::Reply);
         }
+        let picker_closed = self
+            .modals
+            .window_picker
+            .take_if(|picker| picker.tab_id() == tab_id)
+            .is_some();
         let (dismissed_overlay, dismissed_gutter) = {
             let mut state = self.render.input_state.lock();
             state.command_editor_views.remove(&tab_id);
             let menu = state.tab_context_menu.take_if(|menu| menu.tab_id == tab_id);
-            let picker = state
-                .window_picker
-                .take_if(|picker| picker.tab_id() == tab_id);
+            if picker_closed {
+                state.window_picker = None;
+            }
             let gutter = state.gutter_popup.take_if(|popup| popup.tab_id == tab_id);
             if cancel_preedit {
                 state.preedit = None;
             }
             (
-                menu.is_some() || picker.is_some() || gutter.is_some() || cancel_preedit,
+                menu.is_some() || picker_closed || gutter.is_some() || cancel_preedit,
                 gutter.is_some(),
             )
         };
@@ -235,15 +243,13 @@ impl WindowHost {
         }
         self.startup.tabs.retain(|tab| tab.id != tab_id);
         if cancel_recording {
-            crate::window_host::dismiss_recording_popup(
-                &mut self.modals,
-                &self.input,
-                &mut self.render,
-                &self.startup,
-                self.window.as_ref(),
-            );
+            crate::window_host::dismiss_recording_popup(self);
         } else if dismissed_overlay {
+            crate::window_host::cancel_overlay_mouse_press(&mut self.mouse);
             self.notify_interaction_changed();
+        }
+        if cancel_recording || picker_closed {
+            crate::window_host::advance_pending_modals(self);
         }
         endpoint
     }
@@ -351,7 +357,8 @@ pub(super) fn set_input_tab(
     });
     if previous != tab_id {
         crate::window_host::paste::note_input_after_paste(host);
-        host.modals.invalidate_history_lookup();
+        crate::window_host::cancel_history_lookup(host);
+        crate::window_host::cancel_overlay_mouse_press(&mut host.mouse);
         crate::window_host::close_gutter_popup(&host.render, &host.input);
         crate::window_host::stop_selection_drag(&mut host.mouse);
         host.mouse.last_motion_position = None;
@@ -359,16 +366,10 @@ pub(super) fn set_input_tab(
         host.mouse.last_click_cell = None;
         host.mouse.last_click_time = None;
         if matches!(
-            host.modals.recording_popup,
-            Some(crate::window_host::state::RecordingPopupState::PendingStart { .. })
+            host.modals.recording,
+            crate::window_host::recording::RecordingModalState::PendingStart { .. }
         ) {
-            crate::window_host::dismiss_recording_popup(
-                &mut host.modals,
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-            );
+            crate::window_host::dismiss_recording_popup(host);
         }
     }
     host.input.active_tab = tab_id;

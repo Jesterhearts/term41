@@ -15,11 +15,8 @@ use super::TabId;
 use super::TabMessage;
 use super::WindowHost;
 use super::WindowMessage;
-use super::close_gutter_popup;
 use super::paste::resolve_raw_paste;
 use super::show_toast;
-use super::stop_selection_drag;
-use super::update_tab_context_menu;
 use crate::window_host::interaction::PtyWriteKind;
 use crate::window_host::interaction::show_pty_write_error;
 
@@ -66,7 +63,7 @@ pub(super) fn navigate_permission_modal_at(
             .and_then(|view| view.navigate_with_review_progress(geometry, forward, now))
     };
     if let Some(reviewed_bytes) = reviewed_bytes {
-        modal.pressed = None;
+        super::cancel_overlay_mouse_press(&mut host.mouse);
         if forward
             && let PermissionRequest::RawPaste {
                 requested_at,
@@ -92,7 +89,9 @@ pub(crate) fn update_permission_modal_view(
     modal: Option<PermissionModal>,
 ) {
     if modal.is_some() {
-        host.modals.invalidate_history_lookup();
+        super::prepare_modal_open(host);
+    } else {
+        super::cancel_overlay_mouse_press(&mut host.mouse);
     }
     host.render.input_state.lock().permission_modal = modal;
     host.notify_interaction_changed();
@@ -327,16 +326,6 @@ fn notify_dropped_downloads(
     }
 }
 
-fn permission_modal_blocked(modals: &super::ModalRuntime) -> bool {
-    modals.permission_modal.is_some()
-        || modals.pending_download.is_some()
-        || modals.recording_close_pending()
-        || matches!(
-            modals.confirmation,
-            Some(crate::window_host::state::Confirmation::CloseWindow(_))
-        )
-}
-
 /// Returns true if a download was dropped because the approval queue was full.
 fn queue_permission_request(
     host: &mut WindowHost,
@@ -354,7 +343,7 @@ fn queue_permission_request(
         show_toast(host, UNVERIFIED_CLIPBOARD_READ);
         return false;
     }
-    if permission_modal_blocked(&host.modals) {
+    {
         let modal = host.modals.permission_modal.as_ref();
         let pending = &mut host.modals.queued_permission_requests;
         let duplicate = pending
@@ -378,49 +367,54 @@ fn queue_permission_request(
             return dropped_download;
         }
         pending.push_back((tab_id, request));
-        return false;
     }
-    show_permission_modal(host, tab_id, request);
+    super::advance_pending_modals(host);
     false
 }
 
-fn show_permission_modal(
+impl PermissionRequest {
+    fn prompt_detail(&self) -> String {
+        match self {
+            PermissionRequest::Clipboard(approval, _) => approval.request().permission_feature(),
+            PermissionRequest::KittyFile(request) => request.permission_feature(),
+            PermissionRequest::ItermDownload(download) => {
+                super::downloads::permission_details(download)
+            }
+            PermissionRequest::SaveDownloadCopy { path, .. } => {
+                let path: String = path
+                    .to_string_lossy()
+                    .chars()
+                    .flat_map(char::escape_debug)
+                    .collect();
+                format!("Save a numbered copy?\n{path}")
+            }
+            PermissionRequest::OpenLink(url) => {
+                let escaped: String = url.chars().flat_map(char::escape_debug).collect();
+                format!("Open link in browser\n{escaped}")
+            }
+            PermissionRequest::RawPaste { text, .. } => {
+                let mut escaped = String::new();
+                for ch in text.chars() {
+                    escaped.extend(ch.escape_debug());
+                    if ch == '\n' {
+                        escaped.push('\n');
+                    }
+                }
+                format!(
+                    "Paste control characters without bracketed paste? This may edit or submit \
+                     commands immediately.\nClipboard text (escaped):\n{escaped}"
+                )
+            }
+        }
+    }
+}
+
+pub(super) fn show_permission_modal(
     host: &mut WindowHost,
     tab_id: TabId,
     request: PermissionRequest,
 ) {
-    let detail = match &request {
-        PermissionRequest::Clipboard(approval, _) => approval.request().permission_feature(),
-        PermissionRequest::KittyFile(request) => request.permission_feature(),
-        PermissionRequest::ItermDownload(download) => {
-            super::downloads::permission_details(download)
-        }
-        PermissionRequest::SaveDownloadCopy { path, .. } => {
-            let path: String = path
-                .to_string_lossy()
-                .chars()
-                .flat_map(char::escape_debug)
-                .collect();
-            format!("Save a numbered copy?\n{path}")
-        }
-        PermissionRequest::OpenLink(url) => {
-            let escaped: String = url.chars().flat_map(char::escape_debug).collect();
-            format!("Open link in browser\n{escaped}")
-        }
-        PermissionRequest::RawPaste { text, .. } => {
-            let mut escaped = String::new();
-            for ch in text.chars() {
-                escaped.extend(ch.escape_debug());
-                if ch == '\n' {
-                    escaped.push('\n');
-                }
-            }
-            format!(
-                "Paste control characters without bracketed paste? This may edit or submit \
-                 commands immediately.\nClipboard text (escaped):\n{escaped}"
-            )
-        }
-    };
+    let detail = request.prompt_detail();
     let position = host
         .render
         .input_state
@@ -432,14 +426,7 @@ fn show_permission_modal(
         || "Active tab".to_owned(),
         |index| format!("Tab {}", index + 1),
     );
-    close_gutter_popup(&host.render, &host.input);
-    update_tab_context_menu(&host.render, None);
-    stop_selection_drag(&mut host.mouse);
-    host.modals.permission_modal = Some(PermissionModalState {
-        tab_id,
-        request,
-        pressed: None,
-    });
+    host.modals.permission_modal = Some(PermissionModalState { tab_id, request });
     update_permission_modal_view(
         host,
         Some(PermissionModal::new(format!("{title}: {detail}"))),
@@ -458,32 +445,28 @@ pub(crate) fn settle_permission_modal(
 
 fn finish_permission_modal(host: &mut WindowHost) {
     update_permission_modal_view(host, None);
-    super::show_pending_close_confirmation(host);
-    show_next_permission(host);
+    super::advance_pending_modals(host);
 }
 
-pub(crate) fn show_next_permission(host: &mut WindowHost) {
-    if !permission_modal_blocked(&host.modals)
-        && let Some((tab_id, next)) = host.modals.queued_permission_requests.pop_front()
-    {
-        show_permission_modal(host, tab_id, next);
-    }
+fn is_stale_raw_paste(
+    input: &super::InputRuntime,
+    tab_id: TabId,
+    request: &PermissionRequest,
+) -> bool {
+    matches!(request, PermissionRequest::RawPaste { requested_at, .. }
+        if !super::paste::raw_paste_pending(input, tab_id, *requested_at))
 }
 
 pub(super) fn discard_stale_raw_paste_permissions(host: &mut WindowHost) {
-    let is_stale = |(tab_id, request): &(TabId, PermissionRequest)| {
-        let PermissionRequest::RawPaste { requested_at, .. } = request else {
-            return false;
-        };
-        !super::paste::raw_paste_pending(&host.input, *tab_id, *requested_at)
-    };
     host.modals
         .queued_permission_requests
-        .retain(|entry| !is_stale(entry));
-    if host.modals.permission_modal.as_ref().is_some_and(|modal| {
-        matches!(&modal.request, PermissionRequest::RawPaste { requested_at, .. }
-            if !super::paste::raw_paste_pending(&host.input, modal.tab_id, *requested_at))
-    }) {
+        .retain(|(tab_id, request)| !is_stale_raw_paste(&host.input, *tab_id, request));
+    if host
+        .modals
+        .permission_modal
+        .as_ref()
+        .is_some_and(|modal| is_stale_raw_paste(&host.input, modal.tab_id, &modal.request))
+    {
         settle_permission_modal(host, PermissionDecision::Deny);
     }
 }
@@ -514,7 +497,7 @@ pub(crate) fn discard_tab_permissions(
     if dismissed {
         finish_permission_modal(host);
     } else {
-        show_next_permission(host);
+        super::advance_pending_modals(host);
     }
 }
 
@@ -591,7 +574,7 @@ mod tests {
             );
         }
         for is_read in [true, true, false, true] {
-            show_next_permission(&mut host);
+            crate::window_host::advance_pending_modals(&mut host);
             assert!(matches!(
                 &host.modals.permission_modal.as_ref().unwrap().request,
                 PermissionRequest::Clipboard(approval, Some(3)) if approval.is_read() == is_read
@@ -603,29 +586,19 @@ mod tests {
 
     #[test]
     fn close_prompts_block_new_and_queued_permissions() {
+        use crate::window_host::recording::set_test_finishing_recordings;
+        use crate::window_host::recording::set_test_recording_close_prompt;
         use crate::window_host::state::Confirmation;
-        use crate::window_host::state::RecordingPopupState;
 
         let id = TabId(1);
-        for (recording, confirmation) in [
-            (
-                Some(RecordingPopupState::PendingClose { tabs: vec![id] }),
-                None,
-            ),
-            (
-                Some(RecordingPopupState::FinishingWindow {
-                    tabs: vec![id],
-                    recordings: Vec::new(),
-                    confirmed_failures: 0,
-                }),
-                None,
-            ),
-            (None, Some(Confirmation::CloseWindow(vec![id]))),
-        ] {
+        for case in 0..3 {
             let (mut host, _) = headless_host();
             host.input.active_tab = Some(id);
-            host.modals.recording_popup = recording;
-            host.modals.confirmation = confirmation;
+            match case {
+                0 => set_test_recording_close_prompt(&mut host, vec![id]),
+                1 => set_test_finishing_recordings(&mut host, vec![id], Vec::new()),
+                _ => host.modals.confirmation = Some(Confirmation::CloseWindow(vec![id])),
+            }
             request_permission(
                 &mut host,
                 id,
@@ -634,13 +607,13 @@ mod tests {
             assert!(host.modals.permission_modal.is_none());
             assert_eq!(host.modals.queued_permission_requests.len(), 1);
 
-            show_next_permission(&mut host);
+            crate::window_host::advance_pending_modals(&mut host);
             assert!(host.modals.permission_modal.is_none());
             assert_eq!(host.modals.queued_permission_requests.len(), 1);
 
-            host.modals.recording_popup = None;
+            crate::window_host::dismiss_recording_popup(&mut host);
             host.modals.confirmation = None;
-            show_next_permission(&mut host);
+            crate::window_host::advance_pending_modals(&mut host);
             assert!(host.modals.permission_modal.is_some());
             assert!(host.modals.queued_permission_requests.is_empty());
         }

@@ -18,6 +18,7 @@ use super::WindowHost;
 use super::submit_history_mutation;
 use crate::renderer::RenderEvent;
 use crate::window_host::state::Confirmation;
+use crate::window_host::state::PendingCloseConfirmation;
 
 pub(crate) fn send(
     render: &RenderRuntime,
@@ -35,15 +36,59 @@ pub(crate) fn open_close_window_confirmation(
     host: &mut WindowHost,
     tabs: Vec<TabId>,
 ) {
-    if host.modals.permission_modal.is_some()
-        || matches!(
-            host.modals.confirmation,
-            Some(Confirmation::History(_) | Confirmation::Limits(_))
-        )
+    if matches!(&host.modals.confirmation, Some(Confirmation::CloseWindow(reviewed)) if *reviewed == tabs)
     {
-        host.modals.pending_close_confirmation = Some(tabs);
         return;
     }
+    let after_history_review = matches!(
+        host.modals.confirmation,
+        Some(Confirmation::History(
+            super::HistoryConfirmation::DeleteEntries(_)
+        ))
+    );
+    host.modals.pending_close_confirmation = Some(PendingCloseConfirmation {
+        tabs,
+        after_history_review,
+    });
+    advance_pending_modals(host);
+}
+
+pub(super) fn prepare_modal_open(host: &mut WindowHost) {
+    super::cancel_history_lookup(host);
+    super::stop_selection_drag(&mut host.mouse);
+    host.mouse.wheel.reset();
+    super::cancel_overlay_mouse_press(&mut host.mouse);
+    super::close_gutter_popup(&host.render, &host.input);
+    update_tab_context_menu(&host.render, None);
+}
+
+pub(super) fn advance_pending_modals(host: &mut WindowHost) {
+    if host.modals.permission_modal.is_some() || host.modals.recording.close_pending() {
+        return;
+    }
+    if matches!(
+        host.modals.confirmation,
+        None | Some(Confirmation::CloseWindow(_))
+    ) && let Some(close) = host.modals.pending_close_confirmation.take_if(|close| {
+        // A database refresh can return from deletion consent to the
+        // filter. Keep the close queued until that review is dismissed.
+        !close.after_history_review || host.modals.history_deletion.is_none()
+    }) {
+        show_close_window_confirmation(host, close.tabs);
+        return;
+    }
+    if host.modals.pending_download.is_none()
+        && !matches!(host.modals.confirmation, Some(Confirmation::CloseWindow(_)))
+        && let Some((tab_id, request)) = host.modals.queued_permission_requests.pop_front()
+    {
+        super::permissions::show_permission_modal(host, tab_id, request);
+    }
+}
+
+fn show_close_window_confirmation(
+    host: &mut WindowHost,
+    tabs: Vec<TabId>,
+) {
     // A key queued for a starting tab cannot answer a later confirmation.
     host.cancel_pending_tab_input("Queued input canceled when the close confirmation opened");
     let count = tabs.len();
@@ -112,8 +157,7 @@ pub(crate) fn confirm_dialog(host: &mut WindowHost) {
             } else {
                 show_toast(host, "History limits changed. Review them again.");
             }
-            show_pending_close_confirmation(host);
-            super::show_next_permission(host);
+            advance_pending_modals(host);
         }
         Confirmation::CloseWindow(tabs) => {
             send(&host.render, RenderEvent::CloseWindowConfirmed(tabs))
@@ -123,7 +167,7 @@ pub(crate) fn confirm_dialog(host: &mut WindowHost) {
                 super::close_history_deletion(host);
             }
             submit_history_mutation(host, confirmation);
-            show_pending_close_confirmation(host);
+            advance_pending_modals(host);
         }
     }
 }
@@ -137,26 +181,42 @@ pub(crate) fn consent_geometry(
 
 pub(crate) fn cancel_confirmation(host: &mut WindowHost) {
     if matches!(host.modals.confirmation, Some(Confirmation::CloseWindow(_))) {
+        host.modals.pending_close_confirmation = None;
         send(&host.render, RenderEvent::CloseWindowConfirmationCanceled);
     }
+    let confirmation = host.modals.confirmation.take();
+    update_history_confirmation_view(host, None);
     if matches!(
-        host.modals.confirmation,
+        confirmation,
         Some(Confirmation::History(
             super::HistoryConfirmation::DeleteEntries(_)
         ))
     ) {
         super::close_history_deletion(host);
     }
-    host.modals.confirmation = None;
-    update_history_confirmation_view(host, None);
-    show_pending_close_confirmation(host);
-    super::show_next_permission(host);
+    advance_pending_modals(host);
 }
 
-pub(crate) fn show_pending_close_confirmation(host: &mut WindowHost) {
-    if let Some(tabs) = host.modals.pending_close_confirmation.take() {
-        open_close_window_confirmation(host, tabs);
-    }
+#[cfg(test)]
+#[test]
+fn repeated_window_close_requests_share_one_confirmation() {
+    let (mut host, _) = super::test_support::headless_host();
+    let tabs = vec![TabId(1), TabId(2)];
+
+    open_close_window_confirmation(&mut host, tabs.clone());
+    open_close_window_confirmation(&mut host, tabs);
+    assert!(host.modals.confirmation.is_some());
+
+    cancel_confirmation(&mut host);
+    assert!(host.modals.confirmation.is_none());
+    assert!(host.modals.pending_close_confirmation.is_none());
+    assert!(
+        host.render
+            .input_state
+            .lock()
+            .history_confirmation
+            .is_none()
+    );
 }
 
 pub(crate) fn window_is_expanded(window: &Window) -> bool {
@@ -366,8 +426,9 @@ pub(crate) fn update_history_confirmation_view(
     modal: Option<HistoryConfirmationView>,
 ) {
     if modal.is_some() {
-        host.modals.invalidate_history_lookup();
-        super::stop_selection_drag(&mut host.mouse);
+        prepare_modal_open(host);
+    } else {
+        super::cancel_overlay_mouse_press(&mut host.mouse);
     }
     host.render.input_state.lock().history_confirmation = modal;
     host.notify_interaction_changed();

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use config41::keybindings::Action;
 use renderer41::PreeditField;
 use winit::dpi::PhysicalSize;
@@ -15,7 +17,7 @@ fn removing_a_tab_discards_its_gutter_popup_composition_recording_and_keys() {
     use winit::keyboard::PhysicalKey;
 
     use crate::window_host::LocalKeyOwner;
-    use crate::window_host::RecordingPopupState;
+    use crate::window_host::RecordingModalState;
     use crate::window_host::test_pty;
 
     let (mut host, _) = crate::window_host::headless_host();
@@ -73,8 +75,8 @@ fn removing_a_tab_discards_its_gutter_popup_composition_recording_and_keys() {
         matches!(host.keyboard.ime_owner, Some(ImeOwner::Tab { tab: owner, .. }) if owner == tab)
     );
     assert!(matches!(
-        host.modals.recording_popup,
-        Some(RecordingPopupState::PendingStart { .. })
+        host.modals.recording,
+        RecordingModalState::PendingStart { .. }
     ));
     assert!(host.render.input_state.lock().preedit.is_some());
 
@@ -82,14 +84,14 @@ fn removing_a_tab_discards_its_gutter_popup_composition_recording_and_keys() {
         .unwrap();
     assert!(host.render.input_state.lock().gutter_popup.is_some());
     assert!(host.render.input_state.lock().preedit.is_some());
-    assert!(host.modals.recording_popup.is_some());
+    assert!(host.render.input_state.lock().recording_popup.is_some());
     assert!(host.input.endpoints[&tab].terminal.lock().has_selection());
 
     let endpoint = host.take_input_endpoint(tab).unwrap();
 
     assert!(!endpoint.terminal.lock().has_selection());
     assert_eq!(host.keyboard.ime_owner, Some(ImeOwner::Canceled));
-    assert!(host.modals.recording_popup.is_none());
+    assert!(host.render.input_state.lock().recording_popup.is_none());
     let state = host.render.input_state.lock();
     assert!(state.gutter_popup.is_none());
     assert!(state.preedit.is_none());
@@ -409,7 +411,7 @@ mod ime_tests {
 
         open_command_palette(&mut host);
         host.handle_window_event(WindowEvent::Ime(Ime::Preedit("old".into(), None)), false);
-        close_command_palette(&host.input, &mut host.render, &host.startup, None);
+        close_command_palette(&mut host);
         host.handle_window_event(WindowEvent::Ime(Ime::Commit("late".into())), false);
         host.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh|".into())), false);
         assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"fresh|");
@@ -499,7 +501,8 @@ mod ime_tests {
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
 
-        host.render.input_state.lock().history_deletion = Some(history_deletion_view(Vec::new()));
+        host.modals.history_deletion = Some(history_deletion_view(Vec::new()));
+        crate::window_host::publish_history_deletion(&host);
 
         let preedit = || WindowEvent::Ime(Ime::Preedit("界".into(), Some((3, 3))));
         let commit = || WindowEvent::Ime(Ime::Commit("界".into()));
@@ -529,7 +532,7 @@ mod ime_tests {
                 .query,
             "界"
         );
-        close_command_palette(&host.input, &mut host.render, &host.startup, None);
+        close_command_palette(&mut host);
 
         host.handle_window_event(preedit(), false);
         {
@@ -547,9 +550,7 @@ mod ime_tests {
         host.handle_window_event(commit(), false);
         host.render.input_state.lock().history_confirmation = None;
         assert!(
-            host.render
-                .input_state
-                .lock()
+            host.modals
                 .history_deletion
                 .as_ref()
                 .unwrap()
@@ -1012,7 +1013,7 @@ fn a_queued_new_tab_shortcut_does_not_open_a_tab_over_the_palette() {
     let (mut host, _) = crate::window_host::headless_host();
     let (sender, events) = std::sync::mpsc::channel();
     host.render.event_tx = sender;
-    crate::window_host::command_runtime::open_command_palette(&mut host);
+    crate::window_host::command_palette::open_command_palette(&mut host);
 
     host.replay_pending_tab_events(vec![NewTabEvent::OpenFromShortcut], true);
 
@@ -1157,8 +1158,6 @@ fn recording_close_keys_bypass_pending_tab_input() {
 
     use crate::window_host::LocalKeyOwner;
     use crate::window_host::ModalInput;
-    use crate::window_host::RecordingPopupState;
-    use crate::window_host::RecordingPopupView;
     use crate::window_host::headless_host;
 
     let (mut host, _messages) = headless_host();
@@ -1169,20 +1168,13 @@ fn recording_close_keys_bypass_pending_tab_input() {
         let physical = PhysicalKey::Code(code);
         assert!(host.should_buffer_tab_key(physical, ElementState::Pressed, false, false));
 
-        host.modals.recording_popup = Some(RecordingPopupState::PendingClose {
-            tabs: vec![TabId(1)],
-        });
-        crate::window_host::recording::update_recording_popup_view(
-            &mut host,
-            Some(RecordingPopupView::new(vec!["Close recording?".into()])),
-        );
+        crate::window_host::recording::set_test_recording_close_prompt(&mut host, vec![TabId(1)]);
         assert!(!host.should_buffer_tab_key(physical, ElementState::Pressed, false, false));
 
         host.keyboard
             .local_keys
             .insert(physical, LocalKeyOwner::Modal(ModalInput::Recording));
-        host.modals.recording_popup = None;
-        crate::window_host::recording::update_recording_popup_view(&mut host, None);
+        crate::window_host::dismiss_recording_popup(&mut host);
         assert!(!host.should_buffer_tab_key(physical, ElementState::Pressed, true, false));
         assert!(!host.should_buffer_tab_key(physical, ElementState::Released, false, false));
         handle_key_release(&mut host, physical);

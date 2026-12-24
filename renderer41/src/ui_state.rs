@@ -166,7 +166,7 @@ pub enum Dialog {
     Permission(crate::PermissionModal),
     Recording(RecordingPopup),
     Confirmation(HistoryConfirmationModal),
-    Palette(CommandPaletteView),
+    Palette(std::sync::Arc<CommandPaletteView>),
     HistoryDeletion(HistoryDeletionView),
 }
 
@@ -680,12 +680,12 @@ mod tests {
     #[test]
     fn palette_uses_its_own_ime_anchor_and_keeps_the_toast() {
         let overlays = Overlays {
-            dialog: Some(Dialog::Palette(CommandPaletteView {
+            dialog: Some(Dialog::Palette(std::sync::Arc::new(CommandPaletteView {
                 query: "Find".into(),
                 labels: Vec::new(),
                 selected: 0,
                 show_cursor: true,
-            })),
+            }))),
             toast: Some(Toast {
                 text: "Toast".into(),
             }),

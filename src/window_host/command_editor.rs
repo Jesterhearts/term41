@@ -168,12 +168,7 @@ fn vim_command_editor_input(
     key: &Key,
     mods: ModifiersState,
 ) -> Option<EditorInput> {
-    if !mods.shift_key()
-        && mods.control_key()
-        && !mods.alt_key()
-        && !mods.super_key()
-        && matches!(key, Key::Character(text) if text.eq_ignore_ascii_case("r"))
-    {
+    if plain_control_character_key(key, mods, "r") {
         return Some(EditorInput::Redo);
     }
     if plain_control_character_key(key, mods, "c") {
@@ -304,12 +299,12 @@ pub(crate) fn command_editor_view(
     editor: &mut CommandEditor,
     settings: &EditorSettings,
     vim_mode: bool,
-) -> Option<CommandLineView> {
+) -> CommandLineView {
     let mut view = editor.displayed_view(settings);
     if !vim_mode {
         view.cursor_style = CommandEditorCursorStyle::Beam;
     }
-    Some(view)
+    view
 }
 
 #[cfg(test)]
@@ -326,7 +321,7 @@ mod command_editor_input_tests {
         for (tab, command) in [(first_tab, "cargo test"), (second_tab, "cargo check")] {
             let mut editor = CommandEditor::new();
             commands41::apply_input(&mut editor, EditorInput::Insert(command.into()), &settings);
-            let view = command_editor_view(&mut editor, &settings, false).unwrap();
+            let view = command_editor_view(&mut editor, &settings, false);
             state.command_editor_views.insert(tab, view);
         }
 
@@ -579,15 +574,11 @@ mod command_editor_input_tests {
         let settings = EditorSettings::default();
 
         assert_eq!(
-            command_editor_view(&mut editor, &settings, false)
-                .expect("view")
-                .cursor_style,
+            command_editor_view(&mut editor, &settings, false).cursor_style,
             CommandEditorCursorStyle::Beam
         );
         assert_eq!(
-            command_editor_view(&mut editor, &settings, true)
-                .expect("view")
-                .cursor_style,
+            command_editor_view(&mut editor, &settings, true).cursor_style,
             CommandEditorCursorStyle::Block
         );
     }
@@ -604,7 +595,7 @@ mod command_editor_input_tests {
             ..EditorSettings::default()
         };
         commands41::apply_input(&mut editor, EditorInput::Insert("car".to_owned()), &before);
-        let view = command_editor_view(&mut editor, &before, false).unwrap();
+        let view = command_editor_view(&mut editor, &before, false);
         assert_eq!(view.completion.as_deref(), Some("go"));
         commands41::apply_input(&mut editor, EditorInput::MoveRight, &after);
         assert_eq!(editor.view(&after).text, "cargo");

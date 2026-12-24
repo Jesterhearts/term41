@@ -600,7 +600,7 @@ impl AppHost {
         };
         for address in canceled {
             if let Some(host) = self.window_table.get_mut(address) {
-                host.modals.reset_quit_recording_review();
+                crate::window_host::reset_quit_recording_review(host);
                 crate::window_host::send(&host.render, RenderEvent::CancelQuitWindow);
             }
         }

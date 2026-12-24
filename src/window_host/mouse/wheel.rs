@@ -193,13 +193,7 @@ pub(crate) fn handle_mouse_wheel(
         .lines(destination, (raw_x, raw_y), (cell_w, cell_h), pixels);
     match destination {
         WheelDestination::CommandPalette if lines.1 != 0 => {
-            move_host_command_palette_selection(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-                lines.1 as isize,
-            );
+            move_host_command_palette_selection(host, lines.1 as isize);
         }
         WheelDestination::HistoryDeletion if lines.1 != 0 => {
             scroll_host_history_deletion(host, HistoryDeletionScroll::Lines(lines.1 as isize));
@@ -854,13 +848,7 @@ mod destination_tests {
         half_line_up(&mut host);
         assert_eq!(viewport_offset(&host, tab), 0);
         open_command_palette(&mut host);
-        host.render
-            .input_state
-            .lock()
-            .command_palette
-            .as_mut()
-            .unwrap()
-            .selected = 2;
+        move_host_command_palette_selection(&mut host, 2);
         let palette_row = |host: &WindowHost| {
             host.render
                 .input_state
@@ -875,7 +863,7 @@ mod destination_tests {
         half_line_up(&mut host);
         assert_eq!(palette_row(&host), 1);
         half_line_up(&mut host);
-        close_command_palette(&host.input, &mut host.render, &host.startup, None);
+        close_command_palette(&mut host);
 
         let geometry = consent_geometry(&host.render.input_state.lock(), host.metrics.window_size);
         let visible_rows = renderer41::overlay::history_deletion_visible_rows(geometry);
@@ -896,16 +884,16 @@ mod destination_tests {
         }
         let mut history = history_deletion_view(history41::all_commands(&store).unwrap());
         crate::window_host::scroll_history_deletion_view(&mut history, 1, visible_rows);
-        host.render.input_state.lock().history_deletion = Some(history);
+        host.modals.history_deletion = Some(history);
+        crate::window_host::publish_history_deletion(&host);
         let history_scroll = |host: &WindowHost| {
-            host.render
-                .input_state
-                .lock()
-                .history_deletion
-                .as_ref()
-                .unwrap()
-                .render_view()
-                .scroll
+            let state = host.render.input_state.lock();
+            let Some(crate::window_host::state::HistoryDeletionSlot::Open(view)) =
+                &state.history_deletion
+            else {
+                panic!("expected the history deletion view");
+            };
+            view.scroll
         };
         assert_eq!(history_scroll(&host), 1);
         half_line_up(&mut host);

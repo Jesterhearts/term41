@@ -1,19 +1,17 @@
 use std::sync::Arc;
 
 use config41::keybindings::Action;
-use nucleo_matcher::Config as NucleoConfig;
-use nucleo_matcher::Matcher;
-use nucleo_matcher::Utf32Str;
-use nucleo_matcher::pattern::AtomKind;
-use nucleo_matcher::pattern::CaseMatching;
-use nucleo_matcher::pattern::Normalization;
-use nucleo_matcher::pattern::Pattern;
 
+use super::RenderRuntime;
 use super::TabId;
+use super::WindowHost;
+use super::fuzzy::FuzzyScorer;
+use super::interaction::advance_pending_modals;
+use super::interaction::prepare_modal_open;
 
 #[derive(Clone)]
 pub(crate) struct CommandPaletteItem {
-    pub(crate) label: String,
+    pub(crate) label: &'static str,
     pub(crate) action: Action,
     argument: Option<CommandPaletteArgumentKind>,
 }
@@ -24,18 +22,22 @@ struct CommandPaletteMatch {
 }
 
 #[derive(Clone)]
-pub(crate) struct CommandPaletteView {
+pub(crate) struct CommandPaletteState {
     pub(crate) query: String,
     pub(crate) items: Vec<CommandPaletteItem>,
     pub(crate) selected: usize,
     rows_version: Arc<()>,
 }
 
-impl CommandPaletteView {
+impl CommandPaletteState {
     pub(crate) fn render_view(&self) -> renderer41::CommandPaletteView {
         renderer41::CommandPaletteView {
             query: self.query.clone(),
-            labels: self.items.iter().map(|item| item.label.clone()).collect(),
+            labels: self
+                .items
+                .iter()
+                .map(|item| item.label.to_owned())
+                .collect(),
             selected: self.selected,
             show_cursor: true,
         }
@@ -104,8 +106,8 @@ struct CommandPaletteInput<'a> {
     argument: Option<&'a str>,
 }
 
-pub(crate) fn command_palette_view() -> CommandPaletteView {
-    CommandPaletteView {
+pub(crate) fn command_palette_view() -> CommandPaletteState {
+    CommandPaletteState {
         query: String::new(),
         items: command_palette_items(""),
         selected: 0,
@@ -140,42 +142,38 @@ fn parse_command_palette_input(query: &str) -> CommandPaletteInput<'_> {
     }
 }
 
-fn command_palette_items_for_action(action: Action) -> Vec<CommandPaletteItem> {
-    let mut items = vec![command_palette_item(action, action.palette_label(), None)];
-    if action == Action::OpenWindow {
-        items.push(command_palette_item(
-            action,
-            "Open new window in dir:",
-            Some(CommandPaletteArgumentKind::WorkingDirectory),
-        ));
-    }
-    if action == Action::NewTab {
-        items.push(command_palette_item(
-            action,
-            "Open new tab in dir:",
-            Some(CommandPaletteArgumentKind::WorkingDirectory),
-        ));
-    }
-    items
+fn command_palette_items_for_action(action: Action) -> impl Iterator<Item = CommandPaletteItem> {
+    let primary = CommandPaletteItem {
+        label: action.palette_label(),
+        action,
+        argument: None,
+    };
+    let argument_label = match action {
+        Action::OpenWindow => Some("Open new window in dir:"),
+        Action::NewTab => Some("Open new tab in dir:"),
+        _ => None,
+    };
+    std::iter::once(primary).chain(argument_label.map(|label| CommandPaletteItem {
+        label,
+        action,
+        argument: Some(CommandPaletteArgumentKind::WorkingDirectory),
+    }))
 }
 
-fn command_palette_item(
-    action: Action,
-    label: &str,
-    argument: Option<CommandPaletteArgumentKind>,
-) -> CommandPaletteItem {
-    CommandPaletteItem {
-        label: label.to_owned(),
-        action,
-        argument,
-    }
+fn compare_labels(
+    left: &str,
+    right: &str,
+) -> std::cmp::Ordering {
+    left.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()))
 }
 
 fn sorted_command_palette_items(
     items: impl IntoIterator<Item = CommandPaletteItem>
 ) -> Vec<CommandPaletteItem> {
     let mut items: Vec<_> = items.into_iter().collect();
-    items.sort_by_key(|item| item.label.to_ascii_lowercase());
+    items.sort_by(|left, right| compare_labels(left.label, right.label));
     items
 }
 
@@ -183,22 +181,13 @@ fn fuzzy_command_palette_items(
     query: &str,
     items: impl IntoIterator<Item = CommandPaletteItem>,
 ) -> Vec<CommandPaletteItem> {
-    let pattern = Pattern::new(
-        query,
-        CaseMatching::Ignore,
-        Normalization::Smart,
-        AtomKind::Fuzzy,
-    );
-    let mut matcher = command_palette_matcher();
-    let mut utf32_buf = Vec::new();
+    let exact_query = query.trim();
+    let mut scorer = FuzzyScorer::new(query);
     let mut matches: Vec<_> = items
         .into_iter()
         .filter_map(|item| {
-            pattern
-                .score(
-                    Utf32Str::new(item.label.as_str(), &mut utf32_buf),
-                    &mut matcher,
-                )
+            scorer
+                .score(item.label)
                 .map(|score| CommandPaletteMatch { item, score })
         })
         .collect();
@@ -206,33 +195,16 @@ fn fuzzy_command_palette_items(
         right
             .item
             .label
-            .eq_ignore_ascii_case(query.trim())
-            .cmp(&left.item.label.eq_ignore_ascii_case(query.trim()))
-            .then_with(|| command_palette_match_order(left, right))
+            .eq_ignore_ascii_case(exact_query)
+            .cmp(&left.item.label.eq_ignore_ascii_case(exact_query))
+            .then_with(|| right.score.cmp(&left.score))
+            .then_with(|| compare_labels(left.item.label, right.item.label))
     });
     matches.into_iter().map(|matched| matched.item).collect()
 }
 
-fn command_palette_matcher() -> Matcher {
-    let mut config = NucleoConfig::DEFAULT;
-    config.prefer_prefix = true;
-    Matcher::new(config)
-}
-
-fn command_palette_match_order(
-    left: &CommandPaletteMatch,
-    right: &CommandPaletteMatch,
-) -> std::cmp::Ordering {
-    right.score.cmp(&left.score).then_with(|| {
-        left.item
-            .label
-            .to_ascii_lowercase()
-            .cmp(&right.item.label.to_ascii_lowercase())
-    })
-}
-
 pub(crate) fn move_command_palette_selection(
-    view: &mut CommandPaletteView,
+    view: &mut CommandPaletteState,
     delta: isize,
 ) {
     if view.items.is_empty() {
@@ -244,7 +216,7 @@ pub(crate) fn move_command_palette_selection(
 }
 
 pub(crate) fn set_command_palette_query(
-    view: &mut CommandPaletteView,
+    view: &mut CommandPaletteState,
     query: String,
 ) {
     if view.query != query {
@@ -255,7 +227,7 @@ pub(crate) fn set_command_palette_query(
     view.selected = 0;
 }
 
-pub(crate) fn complete_command_palette_selection(view: &mut CommandPaletteView) -> bool {
+fn complete_command_palette_selection(view: &mut CommandPaletteState) -> bool {
     let Some(query) = command_palette_completion_text(view) else {
         return false;
     };
@@ -263,11 +235,11 @@ pub(crate) fn complete_command_palette_selection(view: &mut CommandPaletteView) 
     true
 }
 
-fn command_palette_completion_text(view: &CommandPaletteView) -> Option<String> {
+fn command_palette_completion_text(view: &CommandPaletteState) -> Option<String> {
     let item = view.items.get(view.selected)?;
     let input = parse_command_palette_input(&view.query);
     if item.argument.is_none() {
-        return Some(item.label.clone());
+        return Some(item.label.to_owned());
     }
     match input.argument {
         Some(argument) if !argument.is_empty() => Some(format!("{} {}", item.label, argument)),
@@ -276,7 +248,7 @@ fn command_palette_completion_text(view: &CommandPaletteView) -> Option<String> 
 }
 
 pub(crate) fn command_palette_selected_invocation(
-    view: &CommandPaletteView
+    view: &CommandPaletteState
 ) -> Option<CommandPaletteAccept> {
     let item = view.items.get(view.selected)?;
     let input = parse_command_palette_input(&view.query);
@@ -298,6 +270,90 @@ pub(crate) fn command_palette_selected_invocation(
         action: item.action,
         argument,
     }))
+}
+
+pub(crate) fn command_palette_is_open(render: &RenderRuntime) -> bool {
+    render.input_state.lock().command_palette.is_some()
+}
+
+pub(crate) fn open_command_palette(host: &mut WindowHost) {
+    prepare_modal_open(host);
+    host.modals.command_palette = Some(command_palette_view());
+    publish_command_palette(host);
+}
+
+pub(crate) fn close_command_palette(host: &mut WindowHost) {
+    host.modals.command_palette = None;
+    publish_command_palette(host);
+    advance_pending_modals(host);
+}
+
+pub(super) fn publish_command_palette(host: &mut WindowHost) {
+    let view = host
+        .modals
+        .command_palette
+        .as_ref()
+        .map(|palette| Arc::new(palette.render_view()));
+    host.render.input_state.lock().command_palette = view;
+    super::cancel_overlay_mouse_press(&mut host.mouse);
+    host.notify_interaction_changed();
+}
+
+pub(crate) fn move_host_command_palette_selection(
+    host: &mut WindowHost,
+    delta: isize,
+) {
+    let Some(palette) = host.modals.command_palette.as_mut() else {
+        return;
+    };
+    let selected = palette.selected;
+    move_command_palette_selection(palette, delta);
+    if palette.selected != selected {
+        publish_command_palette(host);
+    }
+}
+
+pub(crate) fn update_command_palette_query(
+    host: &mut WindowHost,
+    update: impl FnOnce(&mut String),
+) {
+    let Some(palette) = host.modals.command_palette.as_mut() else {
+        return;
+    };
+    let mut query = palette.query.clone();
+    update(&mut query);
+    if query != palette.query {
+        set_command_palette_query(palette, query);
+        publish_command_palette(host);
+    }
+}
+
+pub(crate) fn complete_host_command_palette_selection(host: &mut WindowHost) {
+    let Some(palette) = host.modals.command_palette.as_mut() else {
+        return;
+    };
+    let rows_version = Arc::clone(&palette.rows_version);
+    let selected = palette.selected;
+    complete_command_palette_selection(palette);
+    if !Arc::ptr_eq(&rows_version, &palette.rows_version) || selected != palette.selected {
+        publish_command_palette(host);
+    }
+}
+
+pub(crate) fn accept_command_palette_selection(
+    host: &mut WindowHost
+) -> Option<CommandPaletteInvocation> {
+    match command_palette_selected_invocation(host.modals.command_palette.as_ref()?)? {
+        CommandPaletteAccept::Ready(invocation) => {
+            host.modals.command_palette = None;
+            publish_command_palette(host);
+            Some(invocation)
+        }
+        CommandPaletteAccept::NeedsArgument => {
+            complete_host_command_palette_selection(host);
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -331,7 +387,7 @@ mod tests {
     #[test]
     fn command_palette_items_are_sorted_by_label() {
         let items = command_palette_items("");
-        let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+        let labels: Vec<_> = items.iter().map(|item| item.label).collect();
         let mut sorted = labels.clone();
         sorted.sort_by_key(|label| label.to_ascii_lowercase());
         assert_eq!(labels, sorted);
@@ -364,12 +420,12 @@ mod tests {
             "resume",
             [
                 CommandPaletteItem {
-                    label: "Copy".to_owned(),
+                    label: "Copy",
                     action: Action::Copy,
                     argument: None,
                 },
                 CommandPaletteItem {
-                    label: "Résumé session".to_owned(),
+                    label: "Résumé session",
                     action: Action::Paste,
                     argument: None,
                 },
@@ -395,7 +451,7 @@ mod tests {
     fn command_palette_includes_argument_command_with_colon() {
         let items = command_palette_items("open new window in dir");
         assert_eq!(
-            items.first().map(|item| item.label.as_str()),
+            items.first().map(|item| item.label),
             Some("Open new window in dir:")
         );
     }
@@ -404,7 +460,7 @@ mod tests {
     fn command_palette_includes_new_tab_argument_command_with_colon() {
         let items = command_palette_items("open new tab in dir");
         assert_eq!(
-            items.first().map(|item| item.label.as_str()),
+            items.first().map(|item| item.label),
             Some("Open new tab in dir:")
         );
     }
@@ -413,7 +469,7 @@ mod tests {
     fn command_palette_argument_text_does_not_affect_matching() {
         let items = command_palette_items("open new window in dir: Documents");
         assert_eq!(
-            items.first().map(|item| item.label.as_str()),
+            items.first().map(|item| item.label),
             Some("Open new window in dir:")
         );
     }

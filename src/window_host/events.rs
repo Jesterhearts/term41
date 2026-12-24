@@ -4,7 +4,6 @@ mod tab_lifecycle;
 #[cfg(test)]
 mod tests;
 
-use std::time::Duration;
 use std::time::Instant;
 
 pub(crate) use sizing::create_window;
@@ -122,37 +121,9 @@ impl WindowHost {
                 provider,
                 entries,
             } => {
-                if let Some(endpoint) = self.input.endpoints.get_mut(&id) {
-                    endpoint.shell_history.loading = false;
-                    super::history_actions::update_shell_history_provider(endpoint);
-                    if provider != endpoint.shell_history.provider {
-                        if self.input.active_tab == Some(id) {
-                            refresh_command_editor_view(self);
-                        }
-                        return;
-                    }
-                    let config = super::command_editor_config(&self.render);
-                    if !config.deep_history_integration || config.max_history != limit {
-                        endpoint.shell_history.next_load = None;
-                        if !config.deep_history_integration {
-                            endpoint.shell_history.loaded = None;
-                        }
-                        return;
-                    }
-                    endpoint.shell_history.next_load = Some((
-                        limit,
-                        Instant::now()
-                            + if entries.is_some() {
-                                Duration::from_secs(30)
-                            } else {
-                                Duration::from_secs(5)
-                            },
-                    ));
-                    endpoint.shell_history.loaded = entries.map(|entries| (limit, entries));
-                    if self.input.active_tab == Some(id) {
-                        refresh_command_editor_view(self);
-                    }
-                }
+                super::editor_history::finish_shell_history_load(
+                    self, id, limit, provider, entries,
+                );
             }
             TabMessage::LocalPasteReady {
                 requested_at,
@@ -169,7 +140,7 @@ impl WindowHost {
         run_selection_autoscroll(self, now);
         let clipboard_deadline = super::expire_local_pastes(self, now);
         let focus_deadline = retry_focus_reports(self, now);
-        let path_completion_deadline = super::command_runtime::tick_path_completion(self, now);
+        let path_completion_deadline = super::path_completion::tick_path_completion(self, now);
         let job_deadline = super::notifications::tick(self, now);
         if self
             .modals
@@ -385,17 +356,7 @@ impl WindowHost {
                 }
             }
             WindowMessage::RecentHistoryLoaded { key, entries } => {
-                let recent = self.command.recent_history.entry(key).or_default();
-                if std::mem::take(&mut recent.load) == super::RecentHistoryLoad::Invalidated {
-                    recent.next_load = None;
-                } else {
-                    recent.next_load =
-                        Some(Instant::now() + super::history_actions::RECENT_HISTORY_REFRESH);
-                    if let Some(entries) = entries {
-                        recent.entries = entries;
-                    }
-                }
-                refresh_command_editor_view(self);
+                super::editor_history::finish_recent_history_load(self, key, entries);
             }
             WindowMessage::AllHistoryLoaded(generation, entries) => {
                 super::show_history_deletion(self, generation, entries);
@@ -689,6 +650,7 @@ impl WindowHost {
             }
 
             WindowEvent::CursorLeft { .. } => {
+                super::cancel_overlay_mouse_press(&mut self.mouse);
                 self.mouse.position_known = false;
                 self.mouse.last_motion_position = None;
                 if let Some(tab) = self.input.active_tab
@@ -753,10 +715,7 @@ impl WindowHost {
     }
 
     fn cancel_overlay_mouse_press(&mut self) {
-        if let Some(modal) = &mut self.modals.permission_modal {
-            modal.pressed = None;
-        }
-        self.mouse.palette_pressed_row = None;
+        super::cancel_overlay_mouse_press(&mut self.mouse);
     }
 }
 

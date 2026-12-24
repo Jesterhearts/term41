@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use commands41::CommandEditorCursorStyle;
 use commands41::CommandLineView;
 use pty_pipe41::InputDelivery;
@@ -14,17 +16,41 @@ use super::input::reset_viewport_and_invalidate;
 use super::paste::PASTE_TARGET_CHANGED;
 use super::paste::PasteTerminalState;
 use super::shell_edit::InsertionMode;
+use super::shell_edit::ShellEdit;
 use super::shell_edit::ShellEditError;
 
 #[derive(Default)]
 pub(crate) struct ShellEditing {
-    pub(crate) suspended: bool,
+    ownership: ShellEditOwnership,
     prompt: Option<u64>,
     sent: Option<(String, usize)>,
     confirmed: Option<commands41::CommandEditor>,
     paste: Option<InputDelivery>,
     submission: Option<PendingSubmission>,
-    fish_abbreviation_handoff: bool,
+}
+
+#[derive(Default)]
+enum ShellEditOwnership {
+    #[default]
+    Active,
+    Suspended {
+        fish_abbreviation_handoff: bool,
+    },
+}
+
+impl ShellEditing {
+    fn is_suspended(&self) -> bool {
+        matches!(self.ownership, ShellEditOwnership::Suspended { .. })
+    }
+
+    fn has_fish_abbreviation_handoff(&self) -> bool {
+        matches!(
+            self.ownership,
+            ShellEditOwnership::Suspended {
+                fish_abbreviation_handoff: true
+            }
+        )
+    }
 }
 
 struct PendingSubmission {
@@ -84,7 +110,7 @@ pub(super) fn submit_shell_input(
     reset_viewport_and_invalidate(&mut terminal);
     drop(terminal);
     target.terminal_thread.notify();
-    suspend_shell_editing_at(target, Some(prompt));
+    suspend_shell_editing_at(&mut target.shell_editing, Some(prompt));
     Ok(())
 }
 
@@ -207,8 +233,9 @@ fn apply_shell_input_adoption(
         ShellInputAdoption::Suspend => {
             // Unverified markers can end input ownership, but cannot erase a
             // draft. Only a new authenticated prompt can replace it.
-            editing.suspended = true;
-            editing.fish_abbreviation_handoff = false;
+            editing.ownership = ShellEditOwnership::Suspended {
+                fish_abbreviation_handoff: false,
+            };
         }
         ShellInputAdoption::Authenticated { prompt, empty } => {
             if !empty && editing.sent.is_none() {
@@ -221,8 +248,7 @@ fn apply_shell_input_adoption(
                 return;
             }
             editing.prompt = Some(prompt);
-            editing.suspended = false;
-            editing.fish_abbreviation_handoff = false;
+            editing.ownership = ShellEditOwnership::Active;
             editing.sent = Some((String::new(), 0));
             editing.paste = None;
             editing.confirmed = Some(editor.clone());
@@ -254,7 +280,7 @@ fn shell_input_adoption(
     let Some(prompt) = terminal.shell_prompt_id() else {
         return ShellInputAdoption::Suspend;
     };
-    if editing.prompt == Some(prompt) && (editing.sent.is_some() || editing.suspended) {
+    if editing.prompt == Some(prompt) && (editing.sent.is_some() || editing.is_suspended()) {
         return ShellInputAdoption::Keep;
     }
     ShellInputAdoption::Authenticated {
@@ -279,12 +305,12 @@ pub(super) fn shell_editing_available(
 
 pub(crate) fn shell_editing_active(target: &InputEndpoint) -> bool {
     !terminal_paste_pending(target)
-        && !target.shell_editing.suspended
+        && !target.shell_editing.is_suspended()
         && target.shell_editing.sent.is_some()
 }
 
 pub(super) fn shell_editing_suspended_at_current_prompt(target: &InputEndpoint) -> bool {
-    target.shell_editing.suspended
+    target.shell_editing.is_suspended()
         && target.shell_editing.prompt.is_some()
         && target.terminal.lock().shell_prompt_id() == target.shell_editing.prompt
 }
@@ -314,23 +340,24 @@ pub(super) fn owns_empty_fish_prompt(
 
 pub(crate) fn suspend_shell_editing(target: &mut InputEndpoint) {
     let prompt = target.terminal.lock().shell_prompt_id();
-    suspend_shell_editing_at(target, prompt);
+    suspend_shell_editing_at(&mut target.shell_editing, prompt);
 }
 
 pub(super) fn suspend_shell_editing_at(
-    target: &mut InputEndpoint,
+    editing: &mut ShellEditing,
     prompt: Option<u64>,
 ) {
-    target.shell_editing.suspended = true;
-    target.shell_editing.prompt = prompt;
-    target.shell_editing.fish_abbreviation_handoff = false;
+    editing.ownership = ShellEditOwnership::Suspended {
+        fish_abbreviation_handoff: false,
+    };
+    editing.prompt = prompt;
 }
 
 pub(super) fn interrupt_shell_editor_at(
     target: &mut InputEndpoint,
     prompt: Option<u64>,
 ) {
-    suspend_shell_editing_at(target, prompt);
+    suspend_shell_editing_at(&mut target.shell_editing, prompt);
     target.command_editor.clear();
     target.shell_editing.sent = None;
     target.shell_editing.confirmed = None;
@@ -405,10 +432,8 @@ pub(super) fn write_shell_handoff<T>(
     let terminal = target.terminal.lock();
     let result = write(&mut target.writer)?;
     invalidate_shell_submission(&mut target.shell_editing, &terminal);
-    target.shell_editing.suspended = true;
-    target.shell_editing.prompt = terminal.shell_prompt_id();
     // Later Escape keys belong to Fish once it has handled another native edit.
-    target.shell_editing.fish_abbreviation_handoff = false;
+    suspend_shell_editing_at(&mut target.shell_editing, terminal.shell_prompt_id());
     Ok(result)
 }
 
@@ -420,15 +445,25 @@ struct ShellSyncMode {
     app_cursor: bool,
 }
 
-impl ShellSyncMode {
-    fn capture(terminal: &terminal41::Terminal) -> Self {
-        Self {
-            prompt: terminal.shell_prompt_id(),
-            bracketed_paste: terminal.modes.bracketed_paste,
-            bash_multiline_replay: terminal.bash_multiline_replay(),
-            app_cursor: terminal41::view::app_cursor_keys(terminal.active()),
-        }
-    }
+enum ShellSyncAbort {
+    NotEditable,
+    PromptChanged,
+    Write(&'static str),
+    NativeHandoff,
+}
+
+struct ShellEditPlan {
+    edit: ShellEdit,
+    suffix: Range<usize>,
+    cursor_after_edit: usize,
+    replace: bool,
+    track_newline: bool,
+}
+
+enum PlannedShellEdit {
+    Write(ShellEditPlan),
+    KeepCursor(usize),
+    ClearDraft,
 }
 
 pub(crate) fn sync_shell_input(
@@ -440,53 +475,87 @@ pub(crate) fn sync_shell_input(
     if !shell_editing_active(target) {
         return Ok(false);
     }
+    let result = sync_active_shell_input(target, view, &policy, expected);
+    result.or_else(|error| handle_shell_edit_error(target, &policy, error))
+}
+
+fn sync_active_shell_input(
+    target: &mut InputEndpoint,
+    view: &mut CommandLineView,
+    policy: &ShellEditPolicy,
+    expected: Option<PasteTerminalState>,
+) -> Result<bool, ShellSyncAbort> {
+    let mode = capture_shell_sync_mode(target, expected)?;
+    let (text, cursor) = target.shell_editing.sent.as_ref().unwrap();
+    let plan = plan_shell_edit(mode, target.hooked_shell, (text, *cursor), view, policy)?;
+    match plan {
+        PlannedShellEdit::Write(plan) => {
+            commit_shell_edit(target, view, policy, expected, mode, plan)
+        }
+        PlannedShellEdit::KeepCursor(cursor) => {
+            keep_shell_cursor(&mut target.command_editor, view, cursor);
+            reset_viewport_and_invalidate(&mut target.terminal.lock());
+            confirm_shell_edit(target);
+            Ok(true)
+        }
+        PlannedShellEdit::ClearDraft => {
+            handoff_shell_cancel(target, expected).map_err(ShellSyncAbort::Write)
+        }
+    }
+}
+
+fn capture_shell_sync_mode(
+    target: &InputEndpoint,
+    expected: Option<PasteTerminalState>,
+) -> Result<ShellSyncMode, ShellSyncAbort> {
     let terminal = target.terminal.lock();
     if paste_target_changed(expected, &terminal, target) {
-        drop(terminal);
-        restore_shell_editor(target);
-        return Err(PASTE_TARGET_CHANGED);
+        return Err(ShellSyncAbort::Write(PASTE_TARGET_CHANGED));
     }
-    let mode = ShellSyncMode::capture(&terminal);
-    if mode.prompt != target.shell_editing.prompt {
-        drop(terminal);
-        restore_shell_editor(target);
-        return match policy {
-            ShellEditPolicy::ClearDraft => {
-                Err("The shell prompt changed before Escape could clear it")
-            }
-            ShellEditPolicy::HistoryArrow { .. } => {
-                Err("The shell prompt changed before Up/Down movement")
-            }
-            _ => Ok(false),
-        };
+    let prompt = terminal.shell_prompt_id();
+    if prompt != target.shell_editing.prompt {
+        return Err(ShellSyncAbort::PromptChanged);
     }
     if !command_editor_input_allowed(&terminal) {
-        return Ok(false);
+        return Err(ShellSyncAbort::NotEditable);
     }
-    drop(terminal);
+    Ok(ShellSyncMode {
+        prompt,
+        bracketed_paste: terminal.modes.bracketed_paste,
+        bash_multiline_replay: terminal.bash_multiline_replay(),
+        app_cursor: terminal41::view::app_cursor_keys(terminal.active()),
+    })
+}
+
+fn plan_shell_edit(
+    mode: ShellSyncMode,
+    shell: Option<hooks41::Shell>,
+    sent: (&str, usize),
+    view: &CommandLineView,
+    policy: &ShellEditPolicy,
+) -> Result<PlannedShellEdit, ShellSyncAbort> {
     let ShellSyncMode {
         bracketed_paste,
         bash_multiline_replay,
         app_cursor,
         ..
     } = mode;
-    let insertion_mode = match (bracketed_paste, target.hooked_shell, &policy) {
+    let insertion_mode = match (bracketed_paste, shell, policy) {
         (true, Some(hooks41::Shell::Fish), ShellEditPolicy::Local | ShellEditPolicy::Refresh) => {
             InsertionMode::BracketedNewline
         }
         (true, Some(hooks41::Shell::Fish), _) | (false, _, _) => InsertionMode::Plain,
         (true, _, _) => InsertionMode::Bracketed,
     };
-    let bash_replay = target.hooked_shell == Some(hooks41::Shell::Bash)
-        && bracketed_paste
-        && bash_multiline_replay;
-    let (text, cursor) = target.shell_editing.sent.as_ref().unwrap();
-    let text_changed = text != &view.text;
+    let bash_replay =
+        shell == Some(hooks41::Shell::Bash) && bracketed_paste && bash_multiline_replay;
+    let (text, cursor) = sent;
+    let text_changed = text != view.text;
     let multiline = text.contains(['\n', '\t']) || view.text.contains(['\n', '\t']);
     let multiline_arrow = multiline && matches!(policy, ShellEditPolicy::HistoryArrow { .. });
     let key_edit = super::shell_edit::shell_edit_bytes(
         text,
-        *cursor,
+        cursor,
         &view.text,
         view.cursor,
         insertion_mode,
@@ -498,7 +567,7 @@ pub(crate) fn sync_shell_input(
         && multiline
         && !matches!(policy, ShellEditPolicy::ClearDraft)
         && (matches!(key_edit, Err(ShellEditError::RequiresShell))
-            || (multiline_arrow && (text_changed || *cursor != view.cursor)));
+            || (multiline_arrow && (text_changed || cursor != view.cursor)));
     let edit = if replace {
         super::shell_edit::bash_replace_buffer(&view.text, view.cursor)
             .map(|(edit, suffix)| (edit, suffix, view.cursor))
@@ -514,7 +583,7 @@ pub(crate) fn sync_shell_input(
                 }
                 super::shell_edit::paste_with_unmoved_shell_cursor(
                     text,
-                    *cursor,
+                    cursor,
                     &view.text,
                     view.cursor,
                     insertion_mode,
@@ -524,110 +593,27 @@ pub(crate) fn sync_shell_input(
             .map(|(edit, cursor)| (edit, 0..0, cursor))
     };
     match edit {
-        Ok((mut edit, suffix, cursor_after_edit)) => {
-            let mut terminal = target.terminal.lock();
-            if paste_target_changed(expected, &terminal, target) {
-                drop(terminal);
-                restore_shell_editor(target);
-                return Err(PASTE_TARGET_CHANGED);
-            }
-            if terminal.shell_prompt_id() != target.shell_editing.prompt
-                || terminal.modes.bracketed_paste != bracketed_paste
-                || (replace && !terminal.bash_multiline_replay())
-                || terminal41::view::app_cursor_keys(terminal.active()) != app_cursor
-            {
-                drop(terminal);
-                restore_shell_editor(target);
-                return Err("The shell input state changed before the edit could be sent");
-            }
-            // A separator can expose a token in the new prefix or in the
-            // existing suffix before the remaining characters are inserted.
-            let fish_handoff = edit.inserts_fish_abbreviation_separator()
-                && (terminal.fish_abbreviation_may_match(text)
-                    || terminal.fish_abbreviation_may_match(&view.text));
-            if fish_handoff {
-                // Cursor motions after expansion would use stale offsets.
-                edit.stop_after_insertion();
-            }
-            let has_bytes = !edit.bytes.is_empty();
-            let tracked_newline = matches!(insertion_mode, InsertionMode::BracketedNewline)
-                && edit.bracketed_insertion;
-            let written =
-                if (replace || tracked_newline || matches!(policy, ShellEditPolicy::Paste))
-                    && has_bytes
-                {
-                    let bracketed = edit.bracketed_insertion || !suffix.is_empty();
-                    let spans = [edit.insertion, suffix]
-                        .into_iter()
-                        .filter(|span| !span.is_empty());
-                    match target.writer.write_encoded_edit_with_pastes(
-                        edit.bytes,
-                        spans,
-                        bracketed,
-                        edit.key_runs,
-                        target.shell_editing.paste.as_ref(),
-                    ) {
-                        Ok(delivery) => {
-                            target.shell_editing.paste = Some(delivery);
-                            true
-                        }
-                        Err(_) => false,
-                    }
-                } else {
-                    write_shell_edit(&mut target.writer, &target.shell_editing, &edit.bytes)
-                };
-            if !written {
-                drop(terminal);
-                restore_shell_editor(target);
-                return Err("terminal input queue is full or closed");
-            }
-            let paste = matches!(policy, ShellEditPolicy::Paste);
-            if paste {
-                terminal.clear_selection();
-                target.route.take_captured_selection();
-            }
-            if has_bytes || !matches!(policy, ShellEditPolicy::Refresh) {
-                reset_viewport_and_invalidate(&mut terminal);
-            }
-            drop(terminal);
-            if has_bytes {
-                target.terminal_thread.notify();
-            }
-            if fish_handoff {
-                target.shell_editing.suspended = true;
-                target.shell_editing.fish_abbreviation_handoff = true;
-                return Ok(true);
-            }
-            if cursor_after_edit != view.cursor {
-                keep_shell_cursor(&mut target.command_editor, view, cursor_after_edit);
-            }
-            let (sent_text, sent_cursor) = target.shell_editing.sent.as_mut().unwrap();
-            if text_changed {
-                sent_text.clone_from(&view.text);
-            }
-            *sent_cursor = view.cursor;
-            confirm_shell_edit(target);
-            Ok(true)
-        }
+        Ok((edit, suffix, cursor_after_edit)) => Ok(PlannedShellEdit::Write(ShellEditPlan {
+            edit,
+            suffix,
+            cursor_after_edit,
+            replace,
+            track_newline: matches!(insertion_mode, InsertionMode::BracketedNewline),
+        })),
         Err(ShellEditError::RequiresShell)
             if matches!(policy, ShellEditPolicy::KeepVimMode) && !text_changed =>
         {
             // Escape can change modes without simulating a Unicode motion.
-            // Keep both cursors at the byte boundary the shell already holds.
-            keep_shell_cursor(&mut target.command_editor, view, *cursor);
-            reset_viewport_and_invalidate(&mut target.terminal.lock());
-            confirm_shell_edit(target);
-            Ok(true)
+            Ok(PlannedShellEdit::KeepCursor(cursor))
         }
         Err(ShellEditError::RequiresShell)
             if matches!(policy, ShellEditPolicy::ClearDraft) && view.text.is_empty() =>
         {
-            handoff_shell_cancel(target, expected)
+            Ok(PlannedShellEdit::ClearDraft)
         }
-        Err(ShellEditError::RequiresShell) if multiline_arrow => {
-            restore_shell_editor(target);
-            Err("Up/Down movement is limited for this multiline draft; input unchanged")
-        }
+        Err(ShellEditError::RequiresShell) if multiline_arrow => Err(ShellSyncAbort::Write(
+            "Up/Down movement is limited for this multiline draft; input unchanged",
+        )),
         Err(ShellEditError::RequiresShell)
             if matches!(
                 policy,
@@ -637,19 +623,145 @@ pub(crate) fn sync_shell_input(
                     }
             ) =>
         {
-            restore_shell_editor(target);
+            Err(ShellSyncAbort::NativeHandoff)
+        }
+        Err(ShellEditError::RequiresShell) => Err(ShellSyncAbort::Write(
+            "This edit requires the shell's own editing keys",
+        )),
+        Err(ShellEditError::Invalid(error)) => Err(ShellSyncAbort::Write(error)),
+    }
+}
+
+fn commit_shell_edit(
+    target: &mut InputEndpoint,
+    view: &mut CommandLineView,
+    policy: &ShellEditPolicy,
+    expected: Option<PasteTerminalState>,
+    mode: ShellSyncMode,
+    plan: ShellEditPlan,
+) -> Result<bool, ShellSyncAbort> {
+    let ShellEditPlan {
+        mut edit,
+        suffix,
+        cursor_after_edit,
+        replace,
+        track_newline,
+    } = plan;
+    let mut terminal = target.terminal.lock();
+    if paste_target_changed(expected, &terminal, target) {
+        return Err(ShellSyncAbort::Write(PASTE_TARGET_CHANGED));
+    }
+    if terminal.shell_prompt_id() != mode.prompt
+        || terminal.modes.bracketed_paste != mode.bracketed_paste
+        || (replace && !terminal.bash_multiline_replay())
+        || terminal41::view::app_cursor_keys(terminal.active()) != mode.app_cursor
+    {
+        return Err(ShellSyncAbort::Write(
+            "The shell input state changed before the edit could be sent",
+        ));
+    }
+    let (text, _) = target.shell_editing.sent.as_ref().unwrap();
+    // A separator can expose a token in the new prefix or in the
+    // existing suffix before the remaining characters are inserted.
+    let fish_handoff = edit.inserts_fish_abbreviation_separator()
+        && (terminal.fish_abbreviation_may_match(text)
+            || terminal.fish_abbreviation_may_match(&view.text));
+    if fish_handoff {
+        // Cursor motions after expansion would use stale offsets.
+        edit.stop_after_insertion();
+    }
+    let has_bytes = !edit.bytes.is_empty();
+    let tracked_newline = track_newline && edit.bracketed_insertion;
+    let written =
+        if (replace || tracked_newline || matches!(policy, ShellEditPolicy::Paste)) && has_bytes {
+            let bracketed = edit.bracketed_insertion || !suffix.is_empty();
+            let spans = [edit.insertion, suffix]
+                .into_iter()
+                .filter(|span| !span.is_empty());
+            match target.writer.write_encoded_edit_with_pastes(
+                edit.bytes,
+                spans,
+                bracketed,
+                edit.key_runs,
+                target.shell_editing.paste.as_ref(),
+            ) {
+                Ok(delivery) => {
+                    target.shell_editing.paste = Some(delivery);
+                    true
+                }
+                Err(_) => false,
+            }
+        } else {
+            write_shell_edit(&mut target.writer, &target.shell_editing, &edit.bytes)
+        };
+    if !written {
+        return Err(ShellSyncAbort::Write(
+            "terminal input queue is full or closed",
+        ));
+    }
+    let paste = matches!(policy, ShellEditPolicy::Paste);
+    if paste {
+        terminal.clear_selection();
+        target.route.take_captured_selection();
+    }
+    if has_bytes || !matches!(policy, ShellEditPolicy::Refresh) {
+        reset_viewport_and_invalidate(&mut terminal);
+    }
+    drop(terminal);
+    if has_bytes {
+        target.terminal_thread.notify();
+    }
+    if fish_handoff {
+        target.shell_editing.ownership = ShellEditOwnership::Suspended {
+            fish_abbreviation_handoff: true,
+        };
+        return Ok(true);
+    }
+    if cursor_after_edit != view.cursor {
+        keep_shell_cursor(&mut target.command_editor, view, cursor_after_edit);
+    }
+    let (sent_text, sent_cursor) = target.shell_editing.sent.as_mut().unwrap();
+    if *sent_text != view.text {
+        sent_text.clone_from(&view.text);
+    }
+    *sent_cursor = view.cursor;
+    confirm_shell_edit(target);
+    Ok(true)
+}
+
+fn handle_shell_edit_error(
+    target: &mut InputEndpoint,
+    policy: &ShellEditPolicy,
+    error: ShellSyncAbort,
+) -> Result<bool, &'static str> {
+    if matches!(error, ShellSyncAbort::NotEditable) {
+        return Ok(false);
+    }
+    restore_shell_editor(target);
+    match error {
+        ShellSyncAbort::NotEditable => Ok(false),
+        ShellSyncAbort::PromptChanged => match policy {
+            ShellEditPolicy::ClearDraft => {
+                Err("The shell prompt changed before Escape could clear it")
+            }
+            ShellEditPolicy::HistoryArrow { .. } => {
+                Err("The shell prompt changed before Up/Down movement")
+            }
+            _ => Ok(false),
+        },
+        ShellSyncAbort::Write(message) => Err(message),
+        ShellSyncAbort::NativeHandoff => {
             suspend_shell_editing(target);
             Ok(false)
         }
-        Err(ShellEditError::RequiresShell) => {
-            restore_shell_editor(target);
-            Err("This edit requires the shell's own editing keys")
-        }
-        Err(ShellEditError::Invalid(error)) => {
-            restore_shell_editor(target);
-            Err(error)
-        }
     }
+}
+
+pub(super) fn editor_paste_uses_terminal_brackets(
+    target: &InputEndpoint,
+    terminal: &Terminal,
+) -> bool {
+    target.hooked_shell == Some(hooks41::Shell::Fish) && terminal.modes.bracketed_paste
 }
 
 fn confirm_shell_edit(target: &mut InputEndpoint) {
@@ -679,19 +791,13 @@ fn handoff_shell_cancel(
 ) -> Result<bool, &'static str> {
     let mut terminal = target.terminal.lock();
     if paste_target_changed(expected, &terminal, target) {
-        drop(terminal);
-        restore_shell_editor(target);
         return Err(PASTE_TARGET_CHANGED);
     }
     let prompt = target.shell_editing.prompt;
     if prompt.is_none() || terminal.shell_prompt_id() != prompt {
-        drop(terminal);
-        restore_shell_editor(target);
         return Err("The shell prompt changed before Escape could clear it");
     }
     if !write_shell_edit(&mut target.writer, &target.shell_editing, b"\x03") {
-        drop(terminal);
-        restore_shell_editor(target);
         return Err("Could not clear input: terminal input is full or closed");
     }
     reset_viewport_and_invalidate(&mut terminal);
@@ -704,12 +810,14 @@ fn handoff_shell_cancel(
 pub(in crate::window_host) fn cancel_fish_abbreviation_handoff(
     target: &mut InputEndpoint
 ) -> Result<bool, &'static str> {
-    if !target.shell_editing.fish_abbreviation_handoff
+    if !target.shell_editing.has_fish_abbreviation_handoff()
         || target.terminal.lock().shell_prompt_id() != target.shell_editing.prompt
     {
         return Ok(false);
     }
-    handoff_shell_cancel(target, None).map(|_| true)
+    handoff_shell_cancel(target, None)
+        .map(|_| true)
+        .inspect_err(|_| restore_shell_editor(target))
 }
 
 pub(crate) fn restore_shell_editor(target: &mut InputEndpoint) {
@@ -951,12 +1059,12 @@ pub(super) mod tests {
             term.process(bytes);
             prepare_shell_input(&term, &mut editor, &mut editing);
             assert_eq!(editor.view(&settings).text, "draft");
-            assert!(editing.suspended);
+            assert!(editing.is_suspended());
         }
         term.process(b"\x1b]133;B;term41=local\x07");
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert!(editor.is_empty());
-        assert!(!editing.suspended);
+        assert!(!editing.is_suspended());
     }
 
     #[test]
@@ -976,7 +1084,7 @@ pub(super) mod tests {
         let prompt = term.shell_prompt_id();
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert_eq!(editing.sent, Some((String::new(), 0)));
-        assert!(!editing.suspended);
+        assert!(!editing.is_suspended());
         apply_input(
             &mut editor,
             EditorInput::Insert("echo hello".into()),
@@ -987,17 +1095,17 @@ pub(super) mod tests {
         assert!(!editor.is_empty());
         term.process(b"\r\x1b[2K\x1b]133;A;term41=test-token;bash=1\x07$ ");
         prepare_shell_input(&term, &mut editor, &mut editing);
-        assert!(!editing.suspended);
+        assert!(!editing.is_suspended());
         term.process(b"\x1b]133;B;term41=test-token\x07echo hello");
         assert_eq!(term.shell_prompt_id(), prompt);
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert_eq!(editor.view(&EditorSettings::default()).text, "echo hello");
         term.process(b"\r\n\x1b]133;C\x07hello\r\n");
         prepare_shell_input(&term, &mut editor, &mut editing);
-        assert!(editing.suspended);
+        assert!(editing.is_suspended());
         term.process(b"\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
         prepare_shell_input(&term, &mut editor, &mut editing);
-        assert!(!editing.suspended);
+        assert!(!editing.is_suspended());
         assert!(editor.is_empty());
     }
 
@@ -1028,7 +1136,7 @@ pub(super) mod tests {
             prepare_shell_input(&term, &mut editor, &mut editing);
             assert_eq!(editing.prompt, Some(prompt));
             assert_eq!(editing.sent, Some((draft.into(), draft.len())));
-            assert!(!editing.suspended);
+            assert!(!editing.is_suspended());
             assert_eq!(editor.view(&settings).text, draft);
         }
         assert_eq!(term.shell_prompt_id(), Some(prompt));
@@ -1037,7 +1145,7 @@ pub(super) mod tests {
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert_ne!(editing.prompt, Some(prompt));
         assert_eq!(editing.prompt, term.shell_prompt_id());
-        assert!(!editing.suspended);
+        assert!(!editing.is_suspended());
         assert!(editor.is_empty());
     }
 
@@ -1050,15 +1158,17 @@ pub(super) mod tests {
         let mut editor = CommandEditor::new();
         let mut editing = ShellEditing::default();
         prepare_shell_input(&term, &mut editor, &mut editing);
-        assert!(!editing.suspended);
-        editing.suspended = true;
+        assert!(!editing.is_suspended());
+        editing.ownership = ShellEditOwnership::Suspended {
+            fish_abbreviation_handoff: false,
+        };
         term.process(b"\x1b]133;B;term41=test-token\x07");
         prepare_shell_input(&term, &mut editor, &mut editing);
-        assert!(editing.suspended);
+        assert!(editing.is_suspended());
         term.process(b"\r\x1b[2K\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
         assert_eq!(terminal41::view::shell_prompt_document_row(&term), old_row);
         prepare_shell_input(&term, &mut editor, &mut editing);
-        assert!(!editing.suspended);
+        assert!(!editing.is_suspended());
     }
 
     #[cfg(unix)]
@@ -1200,7 +1310,7 @@ pub(super) mod tests {
             b"\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07",
         );
         assert_ne!(endpoint.terminal.lock().shell_prompt_id(), submitted);
-        suspend_shell_editing_at(&mut endpoint, submitted);
+        suspend_shell_editing_at(&mut endpoint.shell_editing, submitted);
         adopt_shell_input(&mut endpoint);
         assert!(shell_editing_active(&endpoint));
     }
@@ -1470,7 +1580,7 @@ pub(super) mod tests {
             b"ll c\t\x1b[D\x7f\r"
         );
         let editing = &host.input.endpoints[&tab].shell_editing;
-        assert!(!editing.fish_abbreviation_handoff);
+        assert!(!editing.has_fish_abbreviation_handoff());
         assert!(editing.submission.is_none());
     }
 
@@ -1953,12 +2063,14 @@ pub(super) mod tests {
         let mut editing = ShellEditing::default();
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
         prepare_shell_input(&term, &mut editor, &mut editing);
-        editing.suspended = true;
+        editing.ownership = ShellEditOwnership::Suspended {
+            fish_abbreviation_handoff: false,
+        };
         prepare_shell_input(&term, &mut editor, &mut editing);
-        assert!(editing.suspended);
+        assert!(editing.is_suspended());
         term.process(b"\x1b[?1049h\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
         prepare_shell_input(&term, &mut editor, &mut editing);
-        assert!(editing.suspended);
+        assert!(editing.is_suspended());
     }
 
     #[test]

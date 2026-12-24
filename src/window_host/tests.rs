@@ -200,10 +200,8 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
         handle_key_release(host, PhysicalKey::Code(code));
     };
     let query = |host: &mut WindowHost, text: &str| {
-        let mut state = host.render.input_state.lock();
-        let palette = state.command_palette.as_mut().unwrap();
-        set_command_palette_query(palette, text.into());
-        palette.items[0].action
+        update_command_palette_query(host, |query| *query = text.into());
+        host.modals.command_palette.as_ref().unwrap().items[0].action
     };
     open_command_palette(&mut host);
     assert_eq!(
@@ -239,13 +237,13 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
 
     show_recording_start_popup(&mut host, first, dir.path().join("first.rec"));
     assert!(matches!(
-        &host.modals.recording_popup,
-        Some(RecordingPopupState::PendingClose { tabs }) if tabs == &[first, second]
+        &host.modals.recording,
+        RecordingModalState::PendingClose(session) if session.tabs() == [first, second]
     ));
     tap(&mut host, NamedKey::Escape, KeyCode::Escape);
     renderer.drain_render_events();
     deliver_window_messages(&mut host, &messages);
-    assert!(host.modals.recording_popup.is_none());
+    assert!(host.render.input_state.lock().recording_popup.is_none());
     assert!(recorder.is_capturing());
     assert_eq!(modal_input_owner(&host), Some(ModalInput::CommandPalette));
 
@@ -301,7 +299,8 @@ fn a_late_history_reply_cannot_open_over_the_palette() {
     assert_eq!(entries.len(), 1);
     let view = history_deletion_view(entries);
     let stale = host.modals.invalidate_history_lookup();
-    host.modals.history_deletion_opening = true;
+    host.render.input_state.lock().history_deletion =
+        Some(crate::window_host::state::HistoryDeletionSlot::Opening);
     open_command_palette(&mut host);
     host.handle_message(WindowMessage::AllHistoryLoaded(stale, Ok(view.clone())))
         .unwrap();
@@ -315,9 +314,10 @@ fn a_late_history_reply_cannot_open_over_the_palette() {
     }
     assert_eq!(modal_input_owner(&host), Some(ModalInput::CommandPalette));
 
-    close_command_palette(&host.input, &mut host.render, &host.startup, None);
+    close_command_palette(&mut host);
     let current = host.modals.invalidate_history_lookup();
-    host.modals.history_deletion_opening = true;
+    host.render.input_state.lock().history_deletion =
+        Some(crate::window_host::state::HistoryDeletionSlot::Opening);
     host.handle_message(WindowMessage::AllHistoryLoaded(current, Ok(view)))
         .unwrap();
     assert!(matches!(
@@ -545,8 +545,8 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
         deliver_window_messages(&mut host, &events);
         super::confirm_recording_close(&mut host);
         assert!(matches!(
-            host.modals.recording_popup,
-            Some(RecordingPopupState::FinishingWindow { .. })
+            host.modals.recording,
+            RecordingModalState::Finishing(_)
         ));
         assert!(host.input.endpoints.contains_key(&closing));
 
@@ -1129,7 +1129,7 @@ fn recording_confirmation_cannot_start_on_the_replacement_tab() {
         assert!(endpoint.recording_start == super::state::RecordingStart::Idle);
         assert!(!endpoint.recorder.is_busy());
     }
-    assert!(host.modals.recording_popup.is_none());
+    assert!(host.render.input_state.lock().recording_popup.is_none());
 }
 
 #[cfg(unix)]
@@ -1319,7 +1319,7 @@ fn canceling_recording_close_resumes_pending_permissions() {
     let (endpoint, _pty, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
     host.input.endpoints.insert(id, endpoint);
     host.input.active_tab = Some(id);
-    host.modals.recording_popup = Some(RecordingPopupState::PendingClose { tabs: vec![id] });
+    recording::set_test_recording_close_prompt(&mut host, vec![id]);
     request_permission(
         &mut host,
         id,
@@ -1467,7 +1467,7 @@ fn palette_owns_mouse_motion_wheel_and_release_until_dismissed() {
     let writer = &mut host.input.endpoints.get_mut(&tab_id).unwrap().writer;
     assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
 
-    close_command_palette(&host.input, &mut host.render, &host.startup, None);
+    close_command_palette(&mut host);
     handle_cursor_moved(&mut host, 48.0, 80.0, false);
     let writer = &mut host.input.endpoints.get_mut(&tab_id).unwrap().writer;
     assert!(capture_pty_input(writer, &mut reader, timeout).starts_with(b"\x1b[<35;"));
