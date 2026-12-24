@@ -36,7 +36,7 @@ use ratatui::backend::CrosstermBackend;
 #[cfg(unix)]
 use unix_input::Input;
 #[cfg(unix)]
-use unix_input::read_tty;
+use unix_input::TtyStream;
 
 use crate::capabilities;
 use crate::capabilities::CapabilityReport;
@@ -884,17 +884,12 @@ impl Reply {
         None
     }
 
-    #[cfg(unix)]
-    fn could_end_at(
-        &self,
-        byte: u8,
-    ) -> bool {
+    fn csi_final(&self) -> Option<u8> {
         match self {
-            Self::Da1 => byte == b'c',
-            Self::CursorPosition => byte == b'R',
-            Self::Csi { suffix, .. } => suffix.last() == Some(&byte),
-            Self::Dcs(_) => matches!(byte, b'\\' | 0x9c),
-            Self::Osc52 => matches!(byte, b'\\' | 0x9c | 0x07),
+            Self::Da1 => Some(b'c'),
+            Self::CursorPosition => Some(b'R'),
+            Self::Csi { suffix, .. } => suffix.last().copied(),
+            Self::Dcs(_) | Self::Osc52 => None,
         }
     }
 
@@ -934,6 +929,37 @@ impl Reply {
                 None
             }
         }
+    }
+}
+
+#[derive(Default)]
+struct CsiReplyScan {
+    start: Option<usize>,
+}
+
+impl CsiReplyScan {
+    fn push(
+        &mut self,
+        reply: &Reply,
+        bytes: &[u8],
+        continuation: bool,
+    ) -> Option<Range<usize>> {
+        let index = bytes.len() - 1;
+        match bytes[index] {
+            0x9b if !continuation => self.start = Some(index),
+            b'[' if bytes[..index].ends_with(b"\x1b") => self.start = Some(index - 1),
+            0x20..=0x3f => {}
+            byte => {
+                let start = self.start.take()?;
+                if reply.csi_final() == Some(byte) {
+                    // Validate only the completed CSI. Earlier input cannot
+                    // be part of this reply, even if it contained a CSI.
+                    let range = reply.range(&bytes[start..], Utf8Boundary::default())?;
+                    return Some(start + range.start..start + range.end);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -990,13 +1016,14 @@ fn read_terminal_reply_from_fd(
     deadline: Instant,
     unread: &mut VecDeque<u8>,
     reply_tail: &mut ReplyTail,
-    stream_utf8: &mut Utf8Boundary,
+    stream: &mut TtyStream,
     discarded_paste: &mut Option<PendingPaste>,
 ) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut ambiguous_cursor_report = None;
     let mut frame = None::<StringReplyFrame>;
-    let mut utf8 = *stream_utf8;
+    let mut utf8 = stream.utf8;
+    let mut csi = CsiReplyScan::default();
     // A prior probe or a menu read may have buffered the start of a paste.
     let mut paste = PasteFraming::default();
     let mut paste_start = None;
@@ -1010,44 +1037,45 @@ fn read_terminal_reply_from_fd(
             paste_start = paste.active.then_some(index + 1 - len);
         }
     }
-    paste.delimiter.utf8 = *stream_utf8;
+    paste.delimiter.utf8 = stream.utf8;
     let mut paste_idle_until = Instant::now() + PASTE_IDLE_TIMEOUT;
     while Instant::now() < deadline
         && (paste.active
             || discarded_paste.is_some()
             || unread.len() + bytes.len() < MAX_PROBE_BYTES)
     {
-        // Leave input after the reply in the TTY, including partial key
-        // sequences.
-        let mut byte = [0];
         let mut wait_until = reply_tail.wait_until(deadline)?;
         if paste.active {
             wait_until = wait_until.min(paste_idle_until);
         }
-        match read_tty(fd, &mut byte, wait_until)? {
-            Some(1) => {}
-            None if paste.active && wait_until == paste_idle_until => {
-                // Drop the unfinished frame before looking for fresh input.
-                unread.truncate(paste_start.take().unwrap());
-                paste = PasteFraming::default();
-                *stream_utf8 = Utf8Boundary::default();
-                utf8 = *stream_utf8;
-                continue;
+        if stream.read_ahead.is_empty() {
+            match stream.fill_probe_buffer(fd, wait_until)? {
+                Some(count) if count > 0 => {}
+                None if paste.active && wait_until == paste_idle_until => {
+                    // Drop the unfinished frame before looking for fresh input.
+                    unread.truncate(paste_start.take().unwrap());
+                    paste = PasteFraming::default();
+                    stream.utf8 = Utf8Boundary::default();
+                    utf8 = stream.utf8;
+                    continue;
+                }
+                _ => break,
             }
-            _ => break,
         }
-        stream_utf8.continuation(byte[0]);
-        let input = reply_tail.discard(&byte)?;
+        let byte = stream.read_ahead.pop_front().unwrap();
+        let continuation = stream.utf8.continuation(byte);
+        let input = reply_tail.discard(std::slice::from_ref(&byte))?;
         if discard_paste(discarded_paste, input).is_empty() {
             // The next input byte starts at the live stream boundary, not
             // after any partial key kept in unread while discarding the reply.
-            utf8 = *stream_utf8;
-            paste.delimiter.utf8 = *stream_utf8;
+            utf8 = stream.utf8;
+            paste.delimiter.utf8 = stream.utf8;
+            csi = CsiReplyScan::default();
             continue;
         }
         if frame.is_none() {
             let was_pasting = paste.active;
-            let delimiter = paste.push(byte[0]);
+            let delimiter = paste.push(byte);
             if was_pasting || paste.active {
                 paste_idle_until = Instant::now() + PASTE_IDLE_TIMEOUT;
                 if !was_pasting {
@@ -1055,7 +1083,7 @@ fn read_terminal_reply_from_fd(
                     paste_start = Some(unread.len() + 1 - delimiter.unwrap());
                 }
                 if unread.len() < MAX_PROBE_BYTES {
-                    unread.push_back(byte[0]);
+                    unread.push_back(byte);
                 } else {
                     // Drop the entire paste and continue scanning its end
                     // even if this query returns before the paste finishes.
@@ -1068,33 +1096,33 @@ fn read_terminal_reply_from_fd(
                         paste.active = false;
                     }
                 }
-                utf8 = *stream_utf8;
+                utf8 = stream.utf8;
+                csi = CsiReplyScan::default();
                 continue;
             }
         }
-        if matches!(reply, Reply::Osc52) && byte[0] == 3 {
+        if matches!(reply, Reply::Osc52) && byte == 3 {
             reply_tail.recover_clipboard(frame);
             unread.extend(bytes);
             return Ok(Vec::new());
         }
         if let Some(current) = &mut frame {
-            if current.push(byte[0]) {
+            if current.push(byte) {
                 return frame.take().unwrap().finish();
             }
             continue;
         }
-        bytes.push(byte[0]);
+        bytes.push(byte);
         if let Some((kind, len)) = string_reply_header(&bytes, utf8) {
             let header = bytes.split_off(bytes.len() - len);
             unread.extend(bytes.drain(..));
-            utf8 = *stream_utf8;
+            utf8 = stream.utf8;
+            csi = CsiReplyScan::default();
             paste = PasteFraming::default();
             frame = reply_tail.begin_frame(reply, kind, header);
             continue;
         }
-        if reply.could_end_at(byte[0])
-            && let Some(range) = reply.range(&bytes, utf8)
-        {
+        if let Some(range) = csi.push(reply, &bytes, continuation) {
             if matches!(reply, Reply::CursorPosition)
                 && matches!(
                     plain_cursor_report(&bytes[range.clone()]),
@@ -1107,7 +1135,7 @@ fn read_terminal_reply_from_fd(
                 ambiguous_cursor_report =
                     Some(unread.len() + range.start..unread.len() + range.end);
                 unread.extend(bytes.drain(..range.end));
-                utf8 = *stream_utf8;
+                utf8 = stream.utf8;
                 continue;
             }
             unread.extend(&bytes[..range.start]);
@@ -1122,32 +1150,26 @@ fn read_terminal_reply_from_fd(
 #[cfg(all(test, unix))]
 #[test]
 fn reading_a_complete_reply_leaves_following_keys_in_the_input_stream() {
-    use std::io::Read;
     use std::os::unix::net::UnixStream;
 
-    let (mut output, mut input) = UnixStream::pair().unwrap();
+    let (mut output, input) = UnixStream::pair().unwrap();
     let after = b"\x1b[D";
-    output.write_all(b"q\x1b[6;11R").unwrap();
-    output.write_all(after).unwrap();
+    output.write_all(b"q\x1b[6;11R\x1b[D").unwrap();
     let mut pending = VecDeque::new();
+    let mut stream = TtyStream::default();
     let reply = read_terminal_reply_from_fd(
         input.as_fd(),
         &Reply::for_request(b"\x1b[6n").unwrap(),
         Instant::now() + Duration::from_secs(1),
         &mut pending,
         &mut ReplyTail::default(),
-        &mut Utf8Boundary::default(),
+        &mut stream,
         &mut None,
     )
     .unwrap();
     assert_eq!(reply, b"\x1b[6;11R");
     assert_eq!(pending, [b'q']);
-    let mut remaining = [0; 3];
-    input
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .unwrap();
-    input.read_exact(&mut remaining).unwrap();
-    assert_eq!(&remaining, after);
+    assert_eq!(stream.read_ahead, *after);
 }
 
 #[cfg(all(test, unix))]
@@ -1166,7 +1188,7 @@ fn raw_probe_accepts_a_row_one_report_when_no_other_report_arrives() {
         Instant::now() + Duration::from_secs(1),
         &mut pending,
         &mut ReplyTail::default(),
-        &mut Utf8Boundary::default(),
+        &mut TtyStream::default(),
         &mut None,
     )
     .unwrap();
@@ -1181,8 +1203,8 @@ fn the_raw_probe_preserves_split_utf8_and_accepts_standalone_c1_replies() {
 
     let (mut output, input) = UnixStream::pair().unwrap();
     let mut unread = VecDeque::from([0xc3]);
-    let mut stream_utf8 = Utf8Boundary::default();
-    stream_utf8.advance(b"\xc3");
+    let mut stream = TtyStream::default();
+    stream.utf8.advance(b"\xc3");
     output
         .write_all(b"\x9d52;\xc3\x901$s\xc3\x9b?63;4;7c")
         .unwrap();
@@ -1194,7 +1216,7 @@ fn the_raw_probe_preserves_split_utf8_and_accepts_standalone_c1_replies() {
         Instant::now() + Duration::from_secs(1),
         &mut unread,
         &mut ReplyTail::default(),
-        &mut stream_utf8,
+        &mut stream,
         &mut None,
     )
     .unwrap();
@@ -1210,7 +1232,7 @@ fn a_dcs_reply_can_finish_during_the_next_query_without_leaking_its_tail() {
     let (mut output, input) = UnixStream::pair().unwrap();
     let mut unread = VecDeque::new();
     let mut tail = ReplyTail::default();
-    let mut stream_utf8 = Utf8Boundary::default();
+    let mut stream = TtyStream::default();
     output.write_all(b"x\x1bP1$r63;1\"p\x1b").unwrap();
     let first = read_terminal_reply_from_fd(
         input.as_fd(),
@@ -1218,7 +1240,7 @@ fn a_dcs_reply_can_finish_during_the_next_query_without_leaking_its_tail() {
         Instant::now() + Duration::from_millis(100),
         &mut unread,
         &mut tail,
-        &mut stream_utf8,
+        &mut stream,
         &mut None,
     )
     .unwrap();
@@ -1233,7 +1255,7 @@ fn a_dcs_reply_can_finish_during_the_next_query_without_leaking_its_tail() {
         Instant::now() + Duration::from_secs(1),
         &mut unread,
         &mut tail,
-        &mut stream_utf8,
+        &mut stream,
         &mut None,
     )
     .unwrap();
@@ -1261,7 +1283,7 @@ fn clipboard_probe_accepts_a_delayed_reply_and_supports_cancellation() {
                 Instant::now() + demo::CLIPBOARD_REPLY_TIMEOUT,
                 &mut VecDeque::new(),
                 &mut ReplyTail::default(),
-                &mut Utf8Boundary::default(),
+                &mut TtyStream::default(),
                 &mut None,
             )
             .unwrap(),
@@ -1276,7 +1298,7 @@ fn clipboard_probe_accepts_a_delayed_reply_and_supports_cancellation() {
             Instant::now() + Duration::from_secs(1),
             &mut VecDeque::new(),
             &mut ReplyTail::default(),
-            &mut Utf8Boundary::default(),
+            &mut TtyStream::default(),
             &mut None,
         )
         .unwrap()
@@ -1287,15 +1309,15 @@ fn clipboard_probe_accepts_a_delayed_reply_and_supports_cancellation() {
 #[cfg(all(test, unix))]
 #[test]
 fn an_oversize_clipboard_reply_is_drained_without_decoding_keys() {
-    use std::io::Read;
     use std::os::unix::net::UnixStream;
 
-    let (mut output, mut input) = UnixStream::pair().unwrap();
+    let (mut output, input) = UnixStream::pair().unwrap();
     output
         .set_write_timeout(Some(Duration::from_secs(3)))
         .unwrap();
     let clipboard = Reply::for_request(b"\x1b]52;c;?\x07").unwrap();
     let mut pending = VecDeque::new();
+    let mut stream = TtyStream::default();
     std::thread::scope(|scope| {
         scope.spawn(|| {
             output.write_all(b"q\x1b]52;c;").unwrap();
@@ -1310,19 +1332,19 @@ fn an_oversize_clipboard_reply_is_drained_without_decoding_keys() {
             Instant::now() + Duration::from_secs(3),
             &mut pending,
             &mut ReplyTail::default(),
-            &mut Utf8Boundary::default(),
+            &mut stream,
             &mut None,
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
         assert_eq!(pending, [b'q']);
-        input
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-        let mut byte = [0];
-        input.read_exact(&mut byte).unwrap();
-        assert_eq!(byte, *b"k");
     });
+    if stream.read_ahead.is_empty() {
+        stream
+            .fill_probe_buffer(input.as_fd(), Instant::now() + Duration::from_secs(1))
+            .unwrap();
+    }
+    assert_eq!(stream.read_ahead, [b'k']);
 }
 
 #[cfg(any(not(unix), test))]
@@ -1341,6 +1363,8 @@ fn read_terminal_reply_from_events(
     }
     let mut bytes = Vec::new();
     let mut input = Vec::new();
+    let mut csi = CsiReplyScan::default();
+    let mut utf8 = Utf8Boundary::default();
     let mut range = None;
     let mut frame = None::<StringReplyFrame>;
     let mut buffered = reply_tail
@@ -1383,10 +1407,15 @@ fn read_terminal_reply_from_events(
             }));
             let header = bytes.split_off(header_start);
             bytes.clear();
+            csi = CsiReplyScan::default();
+            utf8 = Utf8Boundary::default();
             frame = reply_tail.begin_frame(reply, kind, header);
             continue;
         }
-        range = reply.range(&bytes, Utf8Boundary::default());
+        range = (start..bytes.len()).find_map(|index| {
+            let continuation = utf8.continuation(bytes[index]);
+            csi.push(reply, &bytes[..=index], continuation)
+        });
         if range.is_some() {
             break;
         }

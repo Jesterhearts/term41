@@ -5,7 +5,7 @@ import signal
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -58,6 +58,43 @@ class BenchmarkFloodTests(unittest.TestCase):
             proc = mock.Mock(poll=lambda: None)
             with self.assertRaisesRegex(TimeoutError, "sustained progress"):
                 bench_input.wait_for_flood(proc, progress, timeout=0.03)
+
+    def test_resumed_writer_still_invalidates_trial_and_reports_slow_sample(self):
+        progress = bench_input.FloodProgress(500, 100)
+        progress.observe(500, 100.4)
+        progress.observe(1000, 100.5)
+        args = SimpleNamespace(samples=1, hz=60)
+        with (
+            mock.patch.object(
+                bench_input, "monitor_flood", return_value=nullcontext(progress)
+            ),
+            mock.patch.object(bench_input.time, "sleep"),
+            mock.patch.object(bench_input.time, "perf_counter_ns", return_value=0),
+            mock.patch.object(bench_input, "receive", return_value=498_958_000),
+            mock.patch("builtins.print") as printed,
+            self.assertRaisesRegex(RuntimeError, "writer stalled"),
+        ):
+            bench_input.measure_input_trial(
+                args, object(), Path("events.bytes"), mock.Mock(), "interrupt", "c"
+            )
+        summary, rejection = (call.args[0] for call in printed.call_args_list)
+        self.assertIn("max 498.958", summary)
+        self.assertIn("writer stall 400.0 ms", rejection)
+        self.assertIn("latency samples ms (1/1): 498.958", rejection)
+
+    def test_receive_waits_for_complete_record_without_losing_next_event(self):
+        events = mock.Mock()
+        events.readline.side_effect = [b"inter", b"rupt 498", b"958\n", b"key 500000\n"]
+        with mock.patch.object(bench_input.time, "sleep"):
+            self.assertEqual(bench_input.receive(events, "interrupt"), 498958)
+            self.assertEqual(bench_input.receive(events, "key"), 500000)
+
+    def test_receive_rejects_overlong_incomplete_record(self):
+        events = mock.Mock()
+        events.readline.return_value = b"x" * (bench_input.EVENT_MAX_BYTES + 1)
+        with self.assertRaisesRegex(RuntimeError, "Oversized"):
+            bench_input.receive(events, "key")
+        events.readline.assert_called_once_with(bench_input.EVENT_MAX_BYTES + 1)
 
 
 class NativeInputTests(unittest.TestCase):

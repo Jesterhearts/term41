@@ -45,6 +45,39 @@ const MAX_PASTE_BYTES: usize = 1024 * 1024;
 const MAX_PASTE_FRAME_BYTES: usize = MAX_PASTE_BYTES + b"\x1b[201~".len() + 1;
 pub(super) const CAPTURE_BATCH_BYTES: usize = 4096;
 
+#[derive(Default)]
+pub(super) struct TtyStream {
+    // Bytes read beyond a reply boundary still need their original framing.
+    pub(super) read_ahead: VecDeque<u8>,
+    pub(super) utf8: Utf8Boundary,
+}
+
+impl TtyStream {
+    pub(super) fn fill_probe_buffer(
+        &mut self,
+        fd: BorrowedFd<'_>,
+        deadline: Instant,
+    ) -> io::Result<Option<usize>> {
+        let mut bytes = [0; 256];
+        let count = read_tty(fd, &mut bytes, deadline)?;
+        if let Some(count) = count {
+            self.read_ahead.extend(&bytes[..count]);
+        }
+        Ok(count)
+    }
+
+    fn take_read_ahead(
+        &mut self,
+        output: &mut [u8],
+    ) -> usize {
+        let count = output.len().min(self.read_ahead.len());
+        for (slot, byte) in output.iter_mut().zip(self.read_ahead.drain(..count)) {
+            *slot = byte;
+        }
+        count
+    }
+}
+
 pub(super) struct Input {
     tty: OwnedFd,
     // Keep read-ahead and bytes skipped by a reply in wire order. Decode only
@@ -55,7 +88,7 @@ pub(super) struct Input {
     reply_tail: ReplyTail,
     clipboard_capture: ClipboardCapture,
     // Track the physical TTY stream across read-ahead, queries and capture.
-    stream_utf8: Utf8Boundary,
+    stream: TtyStream,
     // An oversized paste can outlive the probe that started draining it.
     discarded_paste: Option<PendingPaste>,
     resize: UnixStream,
@@ -84,7 +117,7 @@ impl Input {
             decoder: EventDecoder::default(),
             reply_tail: ReplyTail::default(),
             clipboard_capture: ClipboardCapture::default(),
-            stream_utf8: Utf8Boundary::default(),
+            stream: TtyStream::default(),
             discarded_paste: None,
             resize,
             resize_signal,
@@ -113,21 +146,25 @@ impl Input {
             let wait_until = self.decoder.paste_wait_until(deadline);
             let wait_until = self.decoder.escape_wait_until(wait_until);
             let wait_until = self.poll_deadline(wait_until)?;
-            let ready = poll_until(&mut fds, wait_until)?;
-            self.poll_deadline(deadline)?;
-            if !ready {
-                return Ok(self.decoder.finish_escape(wait_until));
-            }
-            if fds[1].revents().contains(PollFlags::IN) {
-                read(self.resize.as_fd(), &mut bytes)?;
-                let (columns, rows) = terminal::size()?;
-                return Ok(Some(Event::Resize(columns, rows)));
-            }
-            let count = read(self.tty.as_fd(), &mut bytes)?;
+            let count = if self.stream.read_ahead.is_empty() {
+                let ready = poll_until(&mut fds, wait_until)?;
+                self.poll_deadline(deadline)?;
+                if !ready {
+                    return Ok(self.decoder.finish_escape(wait_until));
+                }
+                if fds[1].revents().contains(PollFlags::IN) {
+                    read(self.resize.as_fd(), &mut bytes)?;
+                    let (columns, rows) = terminal::size()?;
+                    return Ok(Some(Event::Resize(columns, rows)));
+                }
+                read(self.tty.as_fd(), &mut bytes)?
+            } else {
+                self.stream.take_read_ahead(&mut bytes)
+            };
             if count == 0 {
                 return Err(input_closed());
             }
-            self.stream_utf8.advance(&bytes[..count]);
+            self.stream.utf8.advance(&bytes[..count]);
             let bytes = self.reply_tail.discard(&bytes[..count])?;
             self.unread
                 .extend(discard_paste(&mut self.discarded_paste, bytes));
@@ -153,7 +190,7 @@ impl Input {
             deadline,
             &mut self.unread,
             &mut self.reply_tail,
-            &mut self.stream_utf8,
+            &mut self.stream,
             &mut self.discarded_paste,
         )
     }
@@ -200,13 +237,18 @@ impl Input {
             let until = self
                 .clipboard_capture
                 .wait_until(&self.reply_tail, deadline)?;
-            let Some(count) = read_tty(self.tty.as_fd(), &mut bytes, until)? else {
-                break;
+            let count = if self.stream.read_ahead.is_empty() {
+                let Some(count) = read_tty(self.tty.as_fd(), &mut bytes, until)? else {
+                    break;
+                };
+                count
+            } else {
+                self.stream.take_read_ahead(&mut bytes)
             };
             if count == 0 {
                 return Err(input_closed());
             }
-            self.stream_utf8.advance(&bytes[..count]);
+            self.stream.utf8.advance(&bytes[..count]);
             let bytes = discard_paste(&mut self.discarded_paste, &bytes[..count]);
             self.clipboard_capture
                 .append(&mut self.reply_tail, bytes, &mut captured)?;
@@ -649,7 +691,7 @@ fn at_csi_boundary(prefix: &[u8]) -> bool {
     !matches!(prefix.last(), Some(0x20..=0x3f))
 }
 
-pub(super) fn read_tty(
+fn read_tty(
     fd: BorrowedFd<'_>,
     bytes: &mut [u8],
     deadline: Instant,
@@ -716,6 +758,34 @@ mod tests {
                 Some(Event::Key(KeyCode::Char('q').into()))
             );
         }
+    }
+
+    #[test]
+    fn probes_preserve_a_split_reply_and_reuse_unclassified_read_ahead() {
+        let (mut terminal, mut input) = input_pair();
+        let mut bytes = b"cRycR".repeat(51);
+        bytes.extend(b"\x1b[?63;4;7c\x1b[6;11R\x1b[");
+        terminal.write_all(&bytes).unwrap();
+        let wait = Duration::from_secs(1);
+        assert_eq!(
+            input
+                .read_reply(&Reply::Da1, Instant::now() + wait)
+                .unwrap(),
+            b"\x1b[?63;4;7c"
+        );
+        assert_eq!(
+            input
+                .read_reply(&Reply::CursorPosition, Instant::now() + wait)
+                .unwrap(),
+            b"\x1b[6;11R"
+        );
+        assert_eq!(input.unread, &bytes[..255]);
+        input.unread.clear();
+        terminal.write_all(b"D").unwrap();
+        assert_eq!(
+            input.poll_event(wait).unwrap(),
+            Some(Event::Key(KeyCode::Left.into()))
+        );
     }
 
     #[test]
@@ -860,8 +930,8 @@ mod tests {
     fn reply_preserves_navigation_mouse_and_paste_in_order() {
         let (mut terminal, input) = UnixStream::pair().unwrap();
         let mut unread = VecDeque::from([0xc3]);
-        let mut stream_utf8 = Utf8Boundary::default();
-        stream_utf8.advance(b"\xc3");
+        let mut stream = TtyStream::default();
+        stream.utf8.advance(b"\xc3");
         terminal
             .write_all(b"\xa9\x1b[1;5A\x1b[<64;3;2M\x1b[200~q\x1b[201~\x1b[?63;4;7c")
             .unwrap();
@@ -871,7 +941,7 @@ mod tests {
             Instant::now() + Duration::from_secs(1),
             &mut unread,
             &mut ReplyTail::default(),
-            &mut stream_utf8,
+            &mut stream,
             &mut None,
         )
         .unwrap();

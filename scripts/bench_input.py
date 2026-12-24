@@ -9,6 +9,7 @@ keyboard and display latency. Windows measures ordinary keys only.
 On Windows, use a term41 build that supports TERM41_PROFILE_DIR.
 On X11 use --visual for a separate five-second snapshot and window pixel check.
 The trace measures live frames from ordinary output without synchronized updates.
+Latency trials report and reject 250 ms or longer gaps in observed PTY writes.
 """
 
 import argparse
@@ -19,12 +20,17 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
 X11 = sys.platform.startswith("linux")
 FLOOD_WARMUP_BYTES = 256 * 1024
+FLOOD_POLL_SECONDS = 0.01
+FLOOD_STALL_SECONDS = 0.25
+EVENT_MAX_BYTES = 64
 if X11:
     from Xlib import X, display, error, protocol
 elif __package__:
@@ -38,11 +44,13 @@ def flood(path, visual):
         return bench_native.windows_flood(path)
     import tty
 
+    # Keep the TTY's normal SIGINT processing and queue flushing.
     tty.setcbreak(0)
-    with open(path, "w", buffering=1) as events:
+    with open(path, "wb", buffering=0) as events:
 
         def report(kind):
-            print(kind, time.perf_counter_ns(), file=events)
+            record = f"{kind} {time.perf_counter_ns()}\n".encode("ascii")
+            os.write(events.fileno(), record)
 
         signal.signal(signal.SIGINT, lambda *_: report("interrupt"))
         writer = os.fork()
@@ -55,7 +63,7 @@ def flood(path, visual):
                     for line in range(512)
                 )
             total = 0
-            with open(path + ".bytes", "wb") as progress:
+            with open(path + ".bytes", "wb", buffering=0) as progress:
                 while True:
                     total += os.write(1, block)
                     os.pwrite(progress.fileno(), total.to_bytes(8, "little"), 0)
@@ -211,13 +219,21 @@ def send(server, window, symbol, control=False):
 
 def receive(events, expected):
     deadline = time.monotonic() + 3
-    while not (line := events.readline()):
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"Missing {expected} event")
+    line = bytearray()
+    while time.monotonic() < deadline:
+        line.extend(events.readline(EVENT_MAX_BYTES + 1 - len(line)))
+        if len(line) > EVENT_MAX_BYTES:
+            raise RuntimeError(f"Oversized {expected} event record")
+        if line.endswith(b"\n"):
+            break
         time.sleep(0.0003)
-    kind, timestamp = line.split()
-    if kind != expected:
-        raise RuntimeError(f"Expected {expected}, received {kind}")
+    else:
+        raise TimeoutError(f"Missing complete {expected} event")
+    kind, separator, timestamp = line.rstrip(b"\n").partition(b" ")
+    if not separator or not timestamp.isdigit():
+        raise RuntimeError(f"Invalid {expected} event record: {bytes(line)!r}")
+    if kind != expected.encode("ascii"):
+        raise RuntimeError(f"Expected {expected}, received {bytes(kind)!r}")
     return int(timestamp)
 
 
@@ -242,6 +258,83 @@ def wait_for_flood(proc, progress, timeout=5):
             raise TimeoutError("PTY output did not reach sustained progress")
         time.sleep(0.01)
     raise RuntimeError("Benchmark process exited before the PTY flood was ready")
+
+
+class FloodProgress:
+    def __init__(self, count, now):
+        self.initial = self.count = count
+        self.began = self.last_progress = self.now = now
+        self.longest_stall = 0.0
+
+    def observe(self, count, now):
+        self.now = now
+        if count > self.count:
+            self.count = count
+            self.last_progress = now
+        else:
+            self.longest_stall = max(self.longest_stall, now - self.last_progress)
+
+    def rate(self):
+        return (self.count - self.initial) / (self.now - self.began) / 1024**2
+
+
+@contextmanager
+def monitor_flood(path):
+    progress = FloodProgress(flood_progress(path), time.monotonic())
+    done = threading.Event()
+
+    def observe():
+        while not done.wait(FLOOD_POLL_SECONDS):
+            progress.observe(flood_progress(path), time.monotonic())
+
+    # Observe even while an input event is outstanding, without adding a
+    # progress-file read to the timed path.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(observe)
+        try:
+            yield progress
+        finally:
+            done.set()
+            task.result()
+            progress.observe(flood_progress(path), time.monotonic())
+
+
+def measure_input_trial(args, events, progress, submit, kind, symbol):
+    values = []
+    failure = None
+    with monitor_flood(progress) as output:
+        try:
+            for _ in range(args.samples):
+                time.sleep(0.037)
+                start = time.perf_counter_ns()
+                submit(symbol, kind == "interrupt")
+                values.append((receive(events, kind) - start) / 1e6)
+        except (OSError, RuntimeError) as error:
+            failure = error
+
+    written = output.count - output.initial
+    stalled = output.longest_stall >= FLOOD_STALL_SECONDS
+    status = f"PTY writes {output.rate():.1f} MiB/s; "
+    status += f"longest observed writer stall {output.longest_stall * 1000:.1f} ms"
+    if values:
+        p95 = sorted(values)[(95 * len(values) - 1) // 100]
+        late = sum(v >= 1000 / args.hz for v in values)
+        print(
+            f"{kind} ms: median {statistics.median(values):.3f}, "
+            f"p95 {p95:.3f}, max {max(values):.3f}; "
+            f"{late}/{len(values)} at least one frame at {args.hz} Hz; {status}",
+            flush=True,
+        )
+    if stalled or not written or failure:
+        print(
+            f"Invalid {kind} trial: {status}; "
+            f"latency samples ms ({len(values)}/{args.samples}): "
+            + ", ".join(f"{value:.3f}" for value in values),
+            flush=True,
+        )
+        if failure:
+            raise failure
+        raise RuntimeError(f"PTY writer stalled during the {kind} trial")
 
 
 def presented_frames(raw):
@@ -326,7 +419,7 @@ def measure_freshness(window, progress, log):
 def measure(args, home):
     with (
         closing(display.Display()) if X11 else nullcontext() as server,
-        open(Path(home) / "events", "w+") as events,
+        open(Path(home) / "events", "w+b") as events,
         tempfile.TemporaryFile(dir=home) as log,
         launch(
             args.binary,
@@ -357,24 +450,7 @@ def measure(args, home):
             if sys.platform != "win32":
                 trials.append(("interrupt", "c"))
             for kind, symbol in trials:
-                values = []
-                initial = flood_progress(progress)
-                began = time.monotonic()
-                for _ in range(args.samples):
-                    time.sleep(0.037)
-                    start = time.perf_counter_ns()
-                    submit(symbol, kind == "interrupt")
-                    values.append((receive(events, kind) - start) / 1e6)
-                p95 = sorted(values)[(95 * len(values) - 1) // 100]
-                late = sum(v >= 1000 / args.hz for v in values)
-                written = flood_progress(progress) - initial
-                if written <= 0:
-                    raise RuntimeError("PTY output stopped during measurement")
-                rate = written / (time.monotonic() - began) / 1024**2
-                print(
-                    f"{kind} ms: median {statistics.median(values):.3f}, p95 {p95:.3f}, max {max(values):.3f}; "
-                    f"{late}/{len(values)} at least one frame at {args.hz} Hz; PTY writes {rate:.1f} MiB/s"
-                )
+                measure_input_trial(args, events, progress, submit, kind, symbol)
             submit("q")
         finally:
             finish_process(proc, exit_timeout=2, terminate_timeout=2)
