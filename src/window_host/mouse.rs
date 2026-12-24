@@ -3533,7 +3533,7 @@ mod tests {
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new(20, 4, 100, 16, 8);
-        term.process(b"\x1b[1$~\x1b[?1003;1006h\x1b]22;text\x07");
+        term.process(b"\x1b[1$~one\r\ntwo\r\nthree\x1b[?1003;1006h\x1b]22;text\x07");
         let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         install_active_tab(&mut host, tab, endpoint, 12);
         let tab_bar = renderer41::layout::tab_bar_height(16);
