@@ -818,29 +818,42 @@ pub(crate) fn sync_completion_sources(
     settings: &EditorSettings,
 ) {
     let previous = &editor.completion_sources;
-    if previous.allow_multiline_history != settings.allow_multiline_history {
+    let history_policy_changed =
+        previous.allow_multiline_history != settings.allow_multiline_history;
+    let configured_words_changed = !previous.matches_configured_words(settings);
+    if history_policy_changed {
         clear_completion_state(editor);
-    } else if !previous.matches_ranked_words(settings) {
+    } else if configured_words_changed {
         // A full command from history does not depend on word lookup or shell
         // escaping. Keep the one the user saw, even if history also changed.
-        let configured_words_changed = !previous.matches_configured_words(settings);
-        if configured_words_changed {
-            editor.path_cycle = None;
-        }
-        let selection_changed = editor
-            .completion_selection
-            .take_if(|selection| !selection.history)
-            .is_some();
+        editor.path_cycle = None;
         editor
-            .displayed_completion
-            .take_if(|displayed| match &displayed.offer {
-                Some(CompletionOffer::Ranked(matches)) => !matches.history,
-                Some(CompletionOffer::Path(_)) => configured_words_changed,
-                None => configured_words_changed || selection_changed,
-            });
+            .completion_selection
+            .take_if(|selection| !selection.history);
+        editor.displayed_completion.take_if(|displayed| {
+            !matches!(&displayed.offer, Some(CompletionOffer::Ranked(matches)) if matches.history)
+        });
+    }
+    // Input can arrive after a catalog refresh but before the next display.
+    // Keep the source snapshot for the offer or selection still on screen.
+    if history_policy_changed
+        || configured_words_changed
+        || (editor.displayed_completion.is_none() && editor.completion_selection.is_none())
+    {
+        editor.completion_sources = CompletionSources::from(settings);
+    }
+    discard_paths_for_other_request(editor, settings);
+}
+
+pub(crate) fn refresh_completion_display(
+    editor: &mut CommandEditor,
+    settings: &EditorSettings,
+) {
+    sync_completion_sources(editor, settings);
+    if valid_completion_selection(editor, settings).is_none() {
+        editor.completion_selection = None;
     }
     editor.completion_sources = CompletionSources::from(settings);
-    discard_paths_for_other_request(editor, settings);
 }
 
 fn structured_completion_candidates<'a>(
@@ -1419,7 +1432,14 @@ mod tests {
                 }
 
                 change(&mut updated);
-                let view = editor.view(&updated);
+                assert_eq!(
+                    apply_input(&mut editor, EditorInput::Insert(String::new()), &updated),
+                    crate::EditOutcome::Ignored
+                );
+                let preview = editor.view(&updated);
+                assert_eq!(preview.candidates, expected);
+                assert_eq!(preview.candidate_index, 0);
+                let view = editor.displayed_view(&updated);
                 assert_eq!(view.candidates, expected);
                 assert_eq!(view.candidate_index, 0);
                 apply_input(&mut editor, EditorInput::Complete, &updated);
@@ -1443,6 +1463,7 @@ mod tests {
 
         let equivalent = settings();
         assert_eq!(editor.view(&equivalent).candidate_index, 1);
+        assert_eq!(editor.displayed_view(&equivalent).candidate_index, 1);
         apply_input(&mut editor, EditorInput::Complete, &equivalent);
         assert_eq!(editor.view(&equivalent).text, r"\/tools\/bravo");
     }

@@ -348,7 +348,7 @@ impl CommandEditor {
         &mut self,
         settings: &EditorSettings,
     ) -> CommandLineView {
-        completion::sync_completion_sources(self, settings);
+        completion::refresh_completion_display(self, settings);
         let offer = completion::completion_offer(self, settings);
         let view = self.view_with_offer(settings, offer.as_ref());
         self.displayed_completion = Some(completion::DisplayedCompletion {
