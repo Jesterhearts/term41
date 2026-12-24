@@ -813,7 +813,7 @@ fn start_session_worker(
 
 struct SettledWindow {
     setup: SessionSetup,
-    prepared: WindowSetup,
+    prepared: PreparedWindow,
     grid: (u32, u32),
 }
 
@@ -830,6 +830,18 @@ fn start_shell(
     events: WindowEventSender,
     lifetime: WindowWorkerLifetime,
 ) -> io::Result<StartingShell> {
+    let (settled, window) = mpsc::channel();
+    start_shell_worker(prepared, deadline, events, lifetime, window)?;
+    Ok(StartingShell { settled, deadline })
+}
+
+fn start_shell_worker(
+    prepared: &WindowSetup,
+    deadline: Instant,
+    events: WindowEventSender,
+    lifetime: WindowWorkerLifetime,
+    window: mpsc::Receiver<SettledWindow>,
+) -> io::Result<()> {
     // The maximized grid depends on the size the compositor assigns.
     let dimensions = if prepared.config.fullscreen {
         config41::WindowDimensions::default()
@@ -840,27 +852,20 @@ fn start_shell(
     let config = prepared.config.clone();
     let fonts = prepared.font_system.fork();
     let renderer = prepared.render_thread_handle.clone();
-    let (settled, window) = mpsc::channel::<SettledWindow>();
     run_session_worker(lifetime, move || {
-        let spawn = || {
-            session::spawn_session(request, &config, &fonts, renderer, events.clone())
-                .map_err(pty_launch_error)
-        };
         if Instant::now() >= deadline {
             return;
         }
-        let (session, window) = match window.try_recv() {
+        let (window, provisional) = match window.try_recv() {
             Err(mpsc::TryRecvError::Disconnected) => return,
-            Ok(window) => {
-                if window.setup.stopped() {
-                    return;
-                }
-                (session_result(spawn), window)
-            }
+            Ok(window) => (window, None),
             Err(mpsc::TryRecvError::Empty) => {
-                let session = session_result(spawn);
+                let session = session_result(|| {
+                    session::spawn_session(request, &config, &fonts, renderer, events.clone())
+                        .map_err(pty_launch_error)
+                });
                 let Ok(window) = window.recv() else { return };
-                (session, window)
+                (window, Some(session))
             }
         };
         let SettledWindow {
@@ -872,7 +877,13 @@ fn start_shell(
             return;
         }
         let result = session_result(|| {
+            let Some(session) = provisional else {
+                return spawn_prepared_session(prepared, grid, events.clone())
+                    .map(Box::new)
+                    .map_err(pty_launch_error);
+            };
             let session = session?;
+            let prepared = prepared.window;
             crate::renderer::grid::resize_tab_to_grid(
                 &session.tab,
                 grid.0,
@@ -888,8 +899,7 @@ fn start_shell(
         if !setup.stopped() {
             events.send(AppEvent::SessionPrepared(setup.address, result));
         }
-    })?;
-    Ok(StartingShell { settled, deadline })
+    })
 }
 
 struct WindowWorkerLifetime(Arc<AtomicUsize>);
@@ -1560,7 +1570,7 @@ impl AppHost {
                 .settled
                 .send(SettledWindow {
                     setup: setup.clone(),
-                    prepared: prepared.window,
+                    prepared,
                     grid,
                 })
                 .map_err(|_| LaunchReply::PossiblyStarted("Shell setup worker stopped".into()))
@@ -2990,26 +3000,31 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn prepare_test_shell(dir: &std::path::Path) -> PreparedWindow {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("test-shell");
+        std::fs::write(&script, "#!/bin/sh\n: > ready\nexec /bin/cat\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        prepare_forwarded_window(
+            ShellLaunch {
+                cwd: Some(dir.as_os_str().to_owned()),
+                environment: vec![("SHELL".into(), script.into_os_string())],
+                umask: None,
+            },
+            wallpaper_test_events(),
+        )
+    }
+
+    #[cfg(unix)]
     fn running_test_shell() -> (
         tempfile::TempDir,
         PreparedWindow,
         StartingShell,
         mpsc::Receiver<AppEvent>,
     ) {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("test-shell");
-        std::fs::write(&script, "#!/bin/sh\n: > ready\nexec /bin/cat\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let prepared = prepare_forwarded_window(
-            ShellLaunch {
-                cwd: Some(dir.path().as_os_str().to_owned()),
-                environment: vec![("SHELL".into(), script.into_os_string())],
-                umask: None,
-            },
-            wallpaper_test_events(),
-        );
+        let prepared = prepare_test_shell(dir.path());
         let (events, replies) = mpsc::channel();
         let deadline = Instant::now() + Duration::from_secs(5);
         let shell = start_shell(
@@ -3074,7 +3089,7 @@ mod tests {
             .settled
             .send(SettledWindow {
                 setup: setup.clone(),
-                prepared: prepared.window,
+                prepared,
                 grid: (103, 37),
             })
             .unwrap();
@@ -3096,6 +3111,56 @@ mod tests {
             tab.pty
                 .is_current_geometry(session::pty_geometry(&terminal))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_starts_on_the_settled_grid_when_it_is_already_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut provisional = prepare_test_shell(dir.path());
+        provisional.window.config.dimensions = config41::WindowDimensions::default();
+        provisional.window.config.status_line = config41::StatusLineMode::Off;
+        let mut prepared = prepare_test_shell(dir.path());
+        prepared.window.config.status_line = config41::StatusLineMode::Indicator;
+        let (cols, rows) = (103, 37);
+        let now = Instant::now();
+        let setup = SessionSetup::new(
+            WindowAddress {
+                id: WindowId::dummy(),
+                generation: 1,
+            },
+            None,
+            now,
+        );
+        let (settled, window) = mpsc::channel();
+        settled
+            .send(SettledWindow {
+                setup: setup.clone(),
+                prepared,
+                grid: (cols, rows),
+            })
+            .unwrap();
+        let (events, replies) = mpsc::channel();
+        start_shell_worker(
+            &provisional.window,
+            setup.deadline,
+            WindowEventSender::Headless(events),
+            WindowWorkerLifetime::reserve_session(&Arc::default()).unwrap(),
+            window,
+        )
+        .unwrap();
+        let AppEvent::SessionPrepared(address, Ok(spawned)) =
+            replies.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected a shell session");
+        };
+        assert!(address == setup.address);
+        let tab = spawned.session.unwrap().tab;
+        // The first snapshot records the grid at spawn.
+        let snapshots = tab.snapshot_output.lock();
+        let initial = snapshots.output_buffer();
+        assert_eq!((initial.viewport_cols, initial.total_rows), (cols, rows));
+        assert_eq!(initial.status_line_row, Some(rows - 1));
     }
 
     #[cfg(unix)]

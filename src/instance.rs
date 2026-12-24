@@ -218,6 +218,17 @@ struct ClientWorker {
     unverified: Arc<Mutex<bool>>,
 }
 
+impl ClientWorker {
+    fn abort_if_unverified(&self) -> bool {
+        // Exactly one of verification and cancellation can claim this slot.
+        let unverified = std::mem::take(&mut *self.unverified.lock());
+        if unverified {
+            self.task.abort();
+        }
+        unverified
+    }
+}
+
 fn unconfirmed_launch_message(error: impl std::fmt::Display) -> String {
     format!("The requested process may have run. Check its effects before retrying: {error}")
 }
@@ -600,22 +611,19 @@ async fn serve(
     admission.lock().close();
     // Keep pending replies alive while letting a later launcher elect a master.
     listener_stopped();
+    for worker in &workers {
+        worker.abort_if_unverified();
+    }
     for worker in workers {
         let _ = worker.task.await;
     }
 }
 
 async fn cancel_unverified_client(workers: &mut Vec<ClientWorker>) -> bool {
-    // Either verification claims this slot or we cancel it. Never abort
-    // a task after it has admitted a launch to the GUI.
-    let Some(index) = workers
-        .iter()
-        .position(|worker| std::mem::take(&mut *worker.unverified.lock()))
-    else {
+    let Some(index) = workers.iter().position(ClientWorker::abort_if_unverified) else {
         return false;
     };
     let task = workers.remove(index).task;
-    task.abort();
     let _ = task.await;
     true
 }
@@ -1200,6 +1208,48 @@ mod tests {
             send.send(()).unwrap();
         });
         stopped.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn shutdown_cancels_a_client_waiting_to_prove_its_identity() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let mut client = Client::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let admission = Arc::new(Mutex::new(Admission::default()));
+            let stop = admission.clone();
+            let accepted = std::cell::Cell::new(false);
+            let accept = async move || {
+                if accepted.replace(true) {
+                    // Shut down only after the silent connection has a worker.
+                    stop.lock().close();
+                    std::future::pending().await
+                } else {
+                    listener.accept().await.map(|(client, _)| client)
+                }
+            };
+            timeout(
+                PROOF_TIMEOUT / 2,
+                serve(
+                    accept,
+                    [0; TOKEN_BYTES],
+                    [0; TOKEN_BYTES],
+                    admission,
+                    |_, _| panic!("silent client was admitted"),
+                    || {},
+                ),
+            )
+            .await
+            .expect("shutdown waited for the client's proof timeout");
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        });
     }
 
     #[test]
