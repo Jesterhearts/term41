@@ -192,6 +192,24 @@ impl Incoming {
 }
 
 impl Transfers {
+    pub(super) fn cancel_packet(
+        &mut self,
+        prefix: &[u8],
+    ) {
+        // An interrupted field may contain only part of an ID. Identify the
+        // session from complete fields, or discard all sessions rather than
+        // allow an incomplete download to finish.
+        let id = prefix
+            .iter()
+            .rposition(|&byte| byte == b';')
+            .and_then(|end| identifiable_session(&prefix[..end]));
+        if let Some(id) = id {
+            self.sessions.remove(id);
+        } else {
+            *self = Self::default();
+        }
+    }
+
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.sessions
             .values()

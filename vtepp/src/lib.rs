@@ -403,7 +403,7 @@ pub struct Parser {
     escaping_string: Option<State>,
     dcs_charset_restore: bool,
     string_overflow: bool,
-    discarded_osc_command: Option<u16>,
+    discarded_osc_prefix: Box<[u8]>,
     discarded_apc_identifier: Option<u8>,
     osc_interrupted: bool,
 }
@@ -443,7 +443,7 @@ impl Parser {
             escaping_string: None,
             dcs_charset_restore: false,
             string_overflow: false,
-            discarded_osc_command: None,
+            discarded_osc_prefix: Box::default(),
             discarded_apc_identifier: None,
             osc_interrupted: false,
         }
@@ -484,11 +484,11 @@ impl Parser {
     /// Release the payload while preserving UTF-8 and terminator state.
     /// The usual cancellation action follows at the end of the string.
     pub fn discard_string(&mut self) {
-        if self.receiving_string() {
-            // Keep only the command identifier so the consumer can cancel the
-            // affected transfer without dropping unrelated multipart data.
-            self.discarded_osc_command = osc_command(&self.string_buf);
-            self.discarded_apc_identifier = self.string_buf.first().copied();
+        if let Some((kind, data)) = self.pending_string() {
+            match kind {
+                StringKind::Osc => self.discarded_osc_prefix = string_prefix(data).into(),
+                StringKind::Apc => self.discarded_apc_identifier = data.first().copied(),
+            }
             self.string_buf = Vec::new();
             self.string_overflow = true;
         }
@@ -517,8 +517,8 @@ impl Parser {
             self.string_limit = limit(kind, &self.string_buf).clamp(STRING_PREFIX_LEN, MAX_OSC_LEN);
         }
         if bytes.len() > self.string_limit - self.string_buf.len() {
-            // This run may contain the identifier as well as the excess
-            // payload. Keep only the prefix used to identify the command.
+            // This run may contain the identifying fields as well as the
+            // excess payload. Keep the same bounded prefix across read splits.
             let prefix_remaining = STRING_PREFIX_LEN.saturating_sub(self.string_buf.len());
             self.string_buf
                 .extend_from_slice(&bytes[..bytes.len().min(prefix_remaining)]);
@@ -729,7 +729,7 @@ impl Parser {
                 let data = std::mem::take(&mut self.string_buf);
                 self.osc_interrupted = !overflow && terminator.is_none();
                 if self.osc_interrupted {
-                    self.discarded_osc_command = osc_command(&data);
+                    self.discarded_osc_prefix = string_prefix(&data).into();
                 }
                 if let Some(terminator) = terminator.filter(|_| !overflow) {
                     Some(RawAction::OscDispatch(data, terminator))
@@ -1079,17 +1079,21 @@ impl Parser {
                 self.state = State::Header(kind, HeaderPhase::Intermediate);
                 None
             }
-            0x40..=0x7E => Some(match kind {
-                HeaderKind::Csi => {
-                    self.state = State::Ground;
-                    // Each separator starts another value, even if empty.
-                    if self.param_len as usize >= MAX_PARAMS {
-                        return None;
+            0x40..=0x7E => {
+                // Each separator starts another value, even if empty.
+                let overflow = self.param_len as usize >= MAX_PARAMS;
+                match kind {
+                    HeaderKind::Csi => {
+                        self.state = State::Ground;
+                        (!overflow).then(|| self.csi_dispatch(char::from(byte)))
                     }
-                    self.csi_dispatch(char::from(byte))
+                    HeaderKind::Dcs if overflow => {
+                        self.state = State::DcsIgnore;
+                        None
+                    }
+                    HeaderKind::Dcs => Some(self.dcs_hook(byte)),
                 }
-                HeaderKind::Dcs => self.dcs_hook(byte),
-            }),
+            }
             // Private markers are valid only at entry and share the
             // intermediate buffer.
             0x30..=0x3F => {
@@ -1336,10 +1340,8 @@ impl<'a> Iterator for ParseIter<'a> {
     }
 }
 
-fn osc_command(data: &[u8]) -> Option<u16> {
-    let prefix = &data[..data.len().min(STRING_PREFIX_LEN)];
-    let end = prefix.iter().position(|&b| b == b';')?;
-    std::str::from_utf8(&prefix[..end]).ok()?.parse().ok()
+fn string_prefix(data: &[u8]) -> &[u8] {
+    &data[..data.len().min(STRING_PREFIX_LEN)]
 }
 
 impl<'a> ParseIter<'a> {
@@ -1351,7 +1353,15 @@ impl<'a> ParseIter<'a> {
     /// Immediately after `CancelOsc`, return the command number if its
     /// delimiter arrived before cancellation, overflow or timeout.
     pub fn discarded_osc_command(&self) -> Option<u16> {
-        self.parser.discarded_osc_command
+        let prefix = self.discarded_osc_prefix();
+        let end = prefix.iter().position(|&b| b == b';')?;
+        std::str::from_utf8(&prefix[..end]).ok()?.parse().ok()
+    }
+
+    /// Immediately after `CancelOsc`, return up to [`STRING_PREFIX_LEN`]
+    /// bytes of the discarded string. The last field may be incomplete.
+    pub fn discarded_osc_prefix(&self) -> &[u8] {
+        &self.parser.discarded_osc_prefix
     }
 
     /// True after `CancelOsc` for a control that interrupted a buffered
@@ -1732,9 +1742,10 @@ mod tests {
             ),
         ] {
             let mut payload = vec![b'x'; limit + 1];
-            for (start, identifier) in
-                [(b"\x1b]".as_slice(), b"1337;".as_slice()), (b"\x1b_", b"G")]
-            {
+            for (start, identifier) in [
+                (b"\x1b]".as_slice(), b"1337;FilePart=".as_slice()),
+                (b"\x1b_", b"G"),
+            ] {
                 payload[..identifier.len()].copy_from_slice(identifier);
                 for split in [0, 1, identifier.len(), limit] {
                     assert!(parser.parse(start).next().is_none());
@@ -1746,6 +1757,10 @@ mod tests {
                     if start == b"\x1b]" {
                         assert!(matches!(actions.next(), Some(Action::CancelOsc)));
                         assert_eq!(actions.discarded_osc_command(), Some(1337));
+                        assert_eq!(
+                            actions.discarded_osc_prefix(),
+                            &payload[..STRING_PREFIX_LEN]
+                        );
                         assert!(!actions.osc_interrupted());
                     } else {
                         assert!(matches!(actions.next(), Some(Action::CancelApc)));
@@ -2182,6 +2197,55 @@ mod tests {
         assert_eq!(puts.len(), 1);
         assert_eq!(puts[0], b"#0;2;0;0;0#1!14~-");
         assert!(out.iter().any(|a| matches!(a, Owned::Unhook)));
+    }
+
+    #[test]
+    fn dcs_parameter_limit_recovers_after_st_across_read_splits() {
+        for separator in [";", ":"] {
+            for (count, terminator) in [MAX_PARAMS, MAX_PARAMS + 1]
+                .into_iter()
+                .flat_map(|count| [(count, b"\x1b\\".as_slice()), (count, b"\x9c")])
+            {
+                let values = vec!["1"; count].join(separator);
+                let mut dcs = format!("\x1bP{values}qabc").into_bytes();
+                dcs.extend_from_slice(terminator);
+                for split in 0..=dcs.len() {
+                    let mut parser = Parser::new();
+                    let mut hooked = false;
+                    let mut unhooked = false;
+                    let mut payload = Vec::new();
+                    for chunk in [&dcs[..split], &dcs[split..]] {
+                        for action in parser.parse(chunk) {
+                            match action {
+                                Action::Hook {
+                                    params,
+                                    action: 'q',
+                                    ..
+                                } => {
+                                    assert!(!hooked);
+                                    assert_eq!(
+                                        params.iter().flatten().copied().collect::<Vec<_>>(),
+                                        [1; MAX_PARAMS]
+                                    );
+                                    hooked = true;
+                                }
+                                Action::Put(bytes) => payload.extend_from_slice(bytes),
+                                Action::Unhook => unhooked = true,
+                                other => panic!("unexpected DCS action: {other:?}"),
+                            }
+                        }
+                    }
+                    let accepted = count == MAX_PARAMS;
+                    assert_eq!(hooked, accepted);
+                    assert_eq!(unhooked, accepted);
+                    assert_eq!(payload, if accepted { b"abc".as_slice() } else { b"" });
+                    assert!(matches!(
+                        parser.parse(b"X").next(),
+                        Some(Action::PrintAscii(b"X"))
+                    ));
+                }
+            }
+        }
     }
 
     #[test]

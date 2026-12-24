@@ -748,6 +748,7 @@ impl TerminalProcessor {
                             crate::osc::cancel(
                                 access.terminal(),
                                 parser.discarded_osc_command(),
+                                parser.discarded_osc_prefix(),
                                 parser.osc_interrupted(),
                             );
                         } else if pace_scroll
@@ -1246,6 +1247,56 @@ mod tests {
         assert_eq!(term.effects.iterm_downloads.len(), 2);
         assert_eq!(term.effects.iterm_downloads[0].bytes, b"a");
         assert_eq!(term.effects.iterm_downloads[1].bytes, b"b");
+    }
+
+    #[test]
+    fn interrupted_iterm_subcommands_only_cancel_multipart_downloads_they_could_affect() {
+        for (command, preserves_download) in [
+            (b"CurrentDir=/tmp/work".as_slice(), true),
+            (b"File=:Yg==", true),
+            (b"FilePart=Yg==", false),
+            (b"FilePa", false),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.process(b"\x1b]1337;MultipartFile=\x07\x1b]1337;FilePart=YQ==\x07");
+            term.process(b"\x1b]1337;");
+            for byte in command.chunks(1) {
+                term.process(byte);
+            }
+            term.process(b"\x18");
+            term.process(b"\x1b]1337;FileEnd\x07");
+            let download = term.effects.iterm_downloads.first();
+            assert_eq!(
+                download.map(|download| download.bytes.as_slice()),
+                preserves_download.then_some(b"a".as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn discarded_kitty_transfer_packet_only_cancels_the_identified_session() {
+        for overflow in [false, true] {
+            let mut term = TestTerm::new_80x24();
+            term.process(
+                b"\x1b]5113;id=one;ac=send;q=2\x07\x1b]5113;id=one;ac=file;fid=1;n=YQ==\x07\
+                  \x1b]5113;id=two;ac=send;q=2\x07\x1b]5113;id=two;ac=file;fid=1;n=Yg==\x07",
+            );
+            term.process(b"\x1b]5113;ac=data;i");
+            term.process(b"d=on");
+            term.process(b"e;fid=1;d=YQ==");
+            if overflow {
+                term.process(&vec![b'A'; vtepp::STRING_PREFIX_LEN]);
+                term.process(b"\x07");
+            } else {
+                term.process(b"\x18");
+            }
+            term.process(
+                b"\x1b]5113;id=one;ac=end_data;fid=1;d=YQ==\x07\
+                  \x1b]5113;id=two;ac=end_data;fid=1;d=Yg==\x07",
+            );
+            assert_eq!(term.effects.iterm_downloads.len(), 1);
+            assert_eq!(term.effects.iterm_downloads[0].bytes, b"b");
+        }
     }
 
     #[test]

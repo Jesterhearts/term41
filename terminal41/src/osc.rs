@@ -321,15 +321,19 @@ use osc41::split_key_value;
 pub(super) fn cancel(
     terminal: &mut Terminal,
     discarded: Option<u16>,
+    prefix: &[u8],
     interrupted: bool,
 ) {
+    let (_, rest) = split_osc(prefix);
     // An unknown prefix could have dropped a file part. Never offer a
     // partial download, but preserve transfers unrelated to a known command.
-    if matches!(discarded, None | Some(1337)) {
+    if discarded.is_none() || (discarded == Some(1337) && could_be_iterm_multipart(rest)) {
         terminal.images.cancel_iterm_upload();
     }
-    if matches!(discarded, None | Some(5113)) {
-        terminal.protocol.kitty_transfers = Default::default();
+    match discarded {
+        None => terminal.protocol.kitty_transfers = Default::default(),
+        Some(5113) => terminal.protocol.kitty_transfers.cancel_packet(rest),
+        _ => {}
     }
     if matches!(discarded, None | Some(5522)) {
         terminal.protocol.kitty_clipboard = None;
@@ -342,6 +346,15 @@ pub(super) fn cancel(
     if discarded == Some(8) && !interrupted {
         apply_hyperlink(terminal, HyperlinkAction::Clear);
     }
+}
+
+fn could_be_iterm_multipart(rest: &[u8]) -> bool {
+    matches!(
+        image41::iterm::classify_file_command(rest),
+        Some(image41::iterm::FileCommand::Part(_) | image41::iterm::FileCommand::MultipartStart(_))
+    ) || [b"FilePart=".as_slice(), b"MultipartFile=", b"FileEnd"]
+        .iter()
+        .any(|command| command.starts_with(rest))
 }
 
 fn apply_hyperlink(
