@@ -112,6 +112,7 @@ impl ScriptHandle {
 pub struct ScriptRuntime {
     // Name order keeps output priority independent of read completion order.
     scripts: Vec<ScriptHandle>,
+    scripts_dir: Option<PathBuf>,
     latest_input: Option<ScriptInput>,
     discovery: Discovery,
 }
@@ -129,19 +130,20 @@ impl ScriptRuntime {
         runtime
     }
 
-    /// Request a rescan and drop handles with changed permissions immediately.
+    /// Request a rescan and drop handles immediately when the directory or
+    /// their permissions change.
     pub fn reload(
         &mut self,
         scripts_dir: Option<PathBuf>,
         permissions: &BTreeMap<String, ScriptPermissions>,
         render_thread_handle: Arc<dyn crate::ScriptWake>,
     ) {
-        let disabled = scripts_dir.is_none();
+        if self.scripts_dir != scripts_dir {
+            self.scripts.clear();
+            self.scripts_dir.clone_from(&scripts_dir);
+        }
         self.discovery
             .request(scripts_dir, permissions, render_thread_handle);
-        if disabled {
-            self.scripts.clear();
-        }
         // Revoked permissions take effect even if reading the new files is
         // slow.
         self.scripts.retain(|script| {
@@ -445,6 +447,34 @@ mod tests {
         assert!(runtime.is_empty());
     }
 
+    #[test]
+    fn changing_to_a_directory_that_cannot_be_listed_unloads_scripts_immediately() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("example.lua"), "return 1").unwrap();
+        let permissions = BTreeMap::new();
+        let mut runtime = ScriptRuntime::discover(
+            Some(root.path().to_owned()),
+            &permissions,
+            Arc::new(NoopWake),
+        );
+        poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
+            !runtime.discovery.is_pending()
+        });
+        assert_eq!(runtime.scripts.len(), 1);
+
+        let unlistable = root.path().join("invalid\0directory");
+        assert_eq!(
+            fs::read_dir(&unlistable).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput,
+        );
+        runtime.reload(Some(unlistable), &permissions, Arc::new(NoopWake));
+        assert!(runtime.scripts.is_empty());
+        poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
+            !runtime.discovery.is_pending()
+        });
+        assert!(runtime.is_empty());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn worker_launch_can_reopen_the_executable_after_atomic_replacement() {
@@ -731,6 +761,7 @@ mod tests {
         fs::write(&stopped.script.path, "return true").unwrap();
         let mut runtime = ScriptRuntime {
             scripts: vec![changed, kept, removed, stopped],
+            scripts_dir: Some(root.path().to_owned()),
             ..ScriptRuntime::default()
         };
         runtime.reload(
