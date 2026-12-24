@@ -8,6 +8,7 @@ use crate::TerminalModes;
 use crate::TerminalProtocolState;
 use crate::metadata::TerminalMetadata;
 use crate::mode::PrivateMode;
+use crate::screen;
 
 pub(crate) struct ScreenBuffers<'a> {
     pub active: &'a mut crate::Screen,
@@ -104,81 +105,84 @@ impl<'a> ControlState<'a> {
         self.metadata.title_stack.clear();
         self.metadata.icon_title = None;
         self.metadata.icon_title_stack.clear();
-        crate::parser::apply_hard_reset_state()
-            .screen(self.screens.active)
-            .stash(self.screens.stash)
-            .viewport(self.screens.viewport)
-            .on_alt_screen(self.screens.on_alt_screen)
-            .modes(self.modes)
-            .kitty_keyboard(self.keyboard)
-            .default_cursor_style(self.cursor.default)
-            .cursor_style(self.cursor.current)
-            .saved_alt_cursor_style(self.cursor.saved_alt)
-            .saved_modes(self.saved_modes)
-            .current_prompt_row(&mut self.metadata.current_prompt_row)
-            .shell_integration_phase(&mut self.metadata.shell_integration_phase)
-            .vt52_cursor_addr(self.vt52_cursor_addr)
-            .palette(self.colors.palette)
-            .base_palette(self.colors.base)
-            .dec_color(self.colors.dec)
-            .runtime_colors(self.colors.overrides)
-            .default_status_display(self.screens.default_status_display)
-            .macros(&mut self.protocol.macros)
-            .udks(&mut self.protocol.udks)
-            .drcs(&mut self.protocol.drcs)
-            .conformance_level(crate::ConformanceLevel::Level4)
-            .c1_mode(crate::C1Mode::SevenBit)
-            .call();
+
+        let ScreenBuffers {
+            active,
+            stash,
+            viewport,
+            on_alt_screen,
+            default_status_display,
+            ..
+        } = self.screens;
+        let TerminalColors {
+            palette,
+            base,
+            dec,
+            overrides,
+            ..
+        } = self.colors;
+        crate::dynamic_color::clear_indexed(overrides);
+        let reset_palette = crate::dynamic_color::runtime_palette(base, overrides);
+        *dec = crate::dec_color_state_from_palette(&reset_palette);
+        *palette = crate::dec::color::effective_palette(&reset_palette, dec);
+        let total_rows = viewport.rows + screen::status_line_rows(active);
+        if *on_alt_screen {
+            std::mem::swap(active, stash);
+            *on_alt_screen = false;
+        }
+        for screen in [&mut *active, stash] {
+            screen::palette_sync::apply_screen_palette(screen, palette, dec);
+            screen::deactivate_page_memory(screen, viewport);
+            screen.active_command_block_started = false;
+            screen.cursor = screen::grid::Cursor::default();
+            screen.offset = 0;
+            screen.active_display = screen::ActiveDisplay::Main;
+            screen.status_display = crate::StatusDisplayKind::None;
+            screen.status_line = None;
+            crate::apply_status_display_mode(
+                screen,
+                total_rows,
+                viewport.cols,
+                *default_status_display,
+                palette,
+                None,
+            );
+            let rows = total_rows
+                .saturating_sub(screen::status_line_rows(screen))
+                .max(1);
+            let view = crate::Viewport { rows, ..*viewport };
+            screen::reset_soft_state(screen, &view, palette, dec);
+            screen::clear_visible(screen, &view);
+        }
+        viewport.rows = total_rows.saturating_sub(screen::status_line_rows(active));
+        let modes = &mut *self.modes;
+        *modes = TerminalModes {
+            default_pointer: modes.default_pointer,
+            grabbed_pointer: modes.grabbed_pointer,
+            pointer: modes.default_pointer,
+            s8c1t: modes.s8c1t,
+            allow_shift_escape: modes.allow_shift_escape,
+            alternate_scroll: modes.alternate_scroll,
+            legacy_keys: crate::LegacyKeys {
+                backspace_sends_bs: false,
+                modify_other_keys: crate::ModifyOtherKeys::Off,
+                ..modes.legacy_keys
+            },
+            ..TerminalModes::new()
+        };
+        modes.conformance_level = crate::ConformanceLevel::Level4;
+        modes.select_c1(crate::C1Mode::SevenBit);
+        *self.keyboard = crate::KittyKeyboardState::new();
+        *self.cursor.current = self.cursor.default;
+        *self.cursor.saved_alt = None;
+        self.saved_modes.clear();
+        self.metadata.current_prompt_row = None;
+        self.metadata.shell_integration_phase = crate::ShellIntegrationPhase::None;
+        *self.vt52_cursor_addr = crate::Vt52CursorAddr::Idle;
+        self.protocol.macros.clear();
+        self.protocol.udks.clear();
+        self.protocol.drcs.clear();
         self.modes.c1_mode
-    }
-}
-
-pub(crate) fn apply_csi(
-    state: ControlState<'_>,
-    action: crate::CsiAction<'_>,
-    preparation: crate::parser::CsiPreparation,
-    effects: &mut TerminalEffects,
-) -> crate::dispatch::PendingApplication {
-    match action {
-        crate::CsiAction::Ignore => crate::dispatch::PendingApplication::None,
-        crate::CsiAction::ColorStack(action) => {
-            crate::dynamic_color::apply_stack(action, state, effects);
-            crate::dispatch::PendingApplication::None
-        }
-        crate::CsiAction::Special(special) => crate::dispatch::apply_special_csi()
-            .special(special)
-            .active(state.screens.active)
-            .stash(state.screens.stash)
-            .palette(state.colors.palette)
-            .base_palette(state.colors.base)
-            .dec_color(state.colors.dec)
-            .runtime_colors(state.colors.overrides)
-            .pending_output(&mut effects.host_bytes)
-            .c1_mode(state.modes.c1_mode)
-            .feature_permissions(&state.protocol.feature_permissions)
-            .call(),
-        crate::CsiAction::Parsed(action) => {
-            use crate::parser::MainCsiAction;
-            use crate::parser::ParsedCsiAction;
-            use crate::parser::StatusLineCsiAction;
-
-            let repeat = match action {
-                ParsedCsiAction::Main(MainCsiAction::RepeatLastChar { count }) => {
-                    Some((false, count.max(1)))
-                }
-                ParsedCsiAction::StatusLine(StatusLineCsiAction::RepeatLastChar { count }) => {
-                    Some((true, count))
-                }
-                _ => None,
-            };
-            if let Some((status_line, remaining)) = repeat {
-                return crate::dispatch::PendingApplication::Repeat {
-                    status_line,
-                    remaining,
-                };
-            }
-            crate::parser::csi_apply(state, action, preparation, effects)
-        }
     }
 }
 

@@ -1,9 +1,9 @@
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::sync::Arc;
 
-use base64::Engine;
+use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD;
-use base64::engine::general_purpose::STANDARD_NO_PAD;
 use flate2::Decompress;
 use flate2::FlushDecompress;
 use flate2::Status;
@@ -82,12 +82,7 @@ fn append_bytes(
 }
 
 fn decode(value: &str) -> Result<Vec<u8>, &'static str> {
-    let engine = if value.ends_with('=') {
-        &STANDARD
-    } else {
-        &STANDARD_NO_PAD
-    };
-    engine.decode(value).map_err(|_| "EINVAL")
+    osc41::decode_base64(value.as_bytes()).ok_or("EINVAL")
 }
 
 fn valid_id(value: &str) -> bool {
@@ -97,38 +92,52 @@ fn valid_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"_:./@-".contains(&byte))
 }
 
-type Fields<'a> = HashMap<&'a str, &'a str>;
+#[derive(Default)]
+struct Packet<'a> {
+    id: Option<&'a str>,
+    action: Option<&'a str>,
+    file_id: Option<&'a str>,
+    name: Option<&'a str>,
+    kind: Option<&'a str>,
+    transfer: Option<&'a str>,
+    compression: Option<&'a str>,
+    data: Option<&'a str>,
+    size: Option<&'a str>,
+    quiet: Option<&'a str>,
+}
+
+type TransferResult = Result<(&'static str, Option<usize>), &'static str>;
 
 impl Incoming {
     fn new(
-        fields: &Fields<'_>,
+        packet: &Packet<'_>,
         limit: usize,
         deadline: Instant,
     ) -> Result<Self, &'static str> {
-        let kind = match fields.get("ft").copied().unwrap_or("regular") {
+        let kind = match packet.kind.unwrap_or("regular") {
             "regular" => Kind::Regular,
             "directory" => Kind::Directory,
             "link" => Kind::HardLink,
             "symlink" => Kind::Symlink,
             _ => return Err("ENOTSUP"),
         };
-        if !matches!(fields.get("tt"), None | Some(&"simple" | &"rsync")) {
+        if !matches!(packet.transfer, None | Some("simple" | "rsync")) {
             return Err("ENOTSUP");
         }
-        let inflater = match fields.get("zip") {
-            None | Some(&"none") => None,
-            Some(&"zlib") => Some(Decompress::new(true)),
+        let inflater = match packet.compression {
+            None | Some("none") => None,
+            Some("zlib") => Some(Decompress::new(true)),
             _ => return Err("ENOTSUP"),
         };
-        let expected = match fields.get("sz") {
-            None | Some(&"-1") => None,
+        let expected = match packet.size {
+            None | Some("-1") => None,
             Some(size) => Some(size.parse::<usize>().map_err(|_| "EINVAL")?),
         };
         if expected.is_some_and(|size| size > limit) {
             return Err("EFBIG");
         }
         let name =
-            String::from_utf8(decode(fields.get("n").ok_or("EINVAL")?)?).map_err(|_| "EINVAL")?;
+            String::from_utf8(decode(packet.name.ok_or("EINVAL")?)?).map_err(|_| "EINVAL")?;
         if name.is_empty() || name.len() > 4096 || name.contains('\0') {
             return Err("EINVAL");
         }
@@ -246,138 +255,61 @@ impl Transfers {
         mode: crate::C1Mode,
         effects: &mut TerminalEffects,
     ) -> Option<ArchiveJob<'a>> {
-        let Some(fields) = parse(payload) else {
+        let Some(
+            packet @ Packet {
+                id: Some(id),
+                action: Some(action),
+                ..
+            },
+        ) = parse(payload)
+        else {
             if let Some(id) = identifiable_session(payload) {
                 self.sessions.remove(id);
             }
             return None;
         };
-        let id = fields["id"];
-        let action = fields["ac"];
-        let fid = fields.get("fid").copied().unwrap_or_default();
+        let fid = packet.file_id.unwrap_or_default();
         let now = Instant::now();
         self.expire(now);
         let deadline = now + PAYLOAD_IDLE_TIMEOUT;
         let quiet = match action {
-            "send" | "receive" => match fields.get("q") {
-                None | Some(&"0") => 0,
-                Some(&"1") => 1,
-                Some(&"2") => 2,
+            "send" | "receive" => match packet.quiet {
+                None | Some("0") => 0,
+                Some("1") => 1,
+                Some("2") => 2,
                 _ => return None,
             },
             _ => self.sessions.get(id)?.quiet,
         };
         let result = match action {
             "receive" => Err("EPERM"),
-            "send" => {
-                if self.sessions.len() >= MAX_PERMISSION_REQUESTS && !self.sessions.contains_key(id)
-                {
-                    Err("EBUSY")
-                } else {
-                    self.sessions.insert(
-                        id.to_owned(),
-                        Session {
-                            quiet,
-                            deadline,
-                            files: HashMap::new(),
-                            archive: false,
-                            failed: false,
-                        },
-                    );
-                    Ok(("OK", None))
-                }
-            }
-            "finish" | "cancel" => {
-                let session = self.sessions.remove(id).unwrap();
-                if action == "finish" {
-                    if !session.archive {
-                        return None;
-                    }
-                    return Some(ArchiveJob {
-                        session,
-                        id,
-                        fid,
-                        quiet,
-                        reset_token: self.reset_token.get_or_insert_with(Arc::default).clone(),
-                    });
-                }
+            "send" => self.begin_session(id, quiet, deadline),
+            "finish" => return self.finish_session(id, fid),
+            "cancel" => {
+                self.sessions.remove(id);
                 Ok(("CANCELED", None))
             }
-            "file" | "data" | "end_data" if !fid.is_empty() => {
-                // Include completed archive entries in the shared budget.
-                let mut available = limit;
-                let mut count = 0;
-                for (session_id, session) in &self.sessions {
-                    for (file_id, file) in &session.files {
-                        if session_id != id || file_id != fid {
-                            available = available.saturating_sub(file.bytes.capacity());
-                        }
-                        if !session.archive {
-                            count += 1;
-                        }
-                    }
-                }
-                let session = self.sessions.get_mut(id).unwrap();
-                if action == "file" {
-                    if session.files.remove(fid).is_some() {
-                        Err("EINVAL")
-                    } else if session.files.len() >= 128
-                        || (!session.archive
-                            && count >= MAX_PERMISSION_REQUESTS
-                            && fields.get("ft") != Some(&"directory"))
-                    {
-                        Err("EBUSY")
-                    } else {
-                        Incoming::new(&fields, limit, deadline).and_then(|file| {
-                            let directory = file.kind == Kind::Directory;
-                            if matches!(file.kind, Kind::HardLink | Kind::Symlink)
-                                && !session.archive
-                            {
-                                return Err("ENOTSUP");
-                            }
-                            session.archive |= directory;
-                            session.deadline = deadline;
-                            session.files.insert(fid.to_owned(), file);
-                            Ok((if directory { "OK" } else { "STARTED" }, None))
-                        })
-                    }
-                } else if let Some(file) = session.files.get_mut(fid) {
-                    let last = action == "end_data";
-                    let data = fields.get("d").copied().unwrap_or_default();
-                    if file.complete {
-                        Err("EINVAL")
-                    } else if let Err(error) = file.append(data, limit, available, last) {
-                        session.files.remove(fid);
-                        Err(error)
-                    } else if last && session.archive {
-                        session.deadline = deadline;
-                        file.complete = true;
-                        file.inflater = None;
-                        Ok(("OK", Some(file.bytes.len())))
-                    } else if last {
-                        session.deadline = deadline;
-                        let file = session.files.remove(fid).unwrap();
-                        let size = file.bytes.len();
-                        if effects.offer_download(ItermDownload {
-                            suggested_name: Some(file.name),
-                            bytes: file.bytes,
-                        }) {
-                            Ok(("OK", Some(size)))
-                        } else {
-                            Err("EBUSY")
-                        }
-                    } else {
-                        if !data.is_empty() {
-                            file.deadline = deadline;
-                            session.deadline = deadline;
-                        }
-                        Ok(("PROGRESS", Some(file.bytes.len())))
-                    }
-                } else {
-                    // A paused file can expire while its session remains
-                    // active.
-                    Err("ENOENT")
-                }
+            "file" if !fid.is_empty() => {
+                let count = self
+                    .sessions
+                    .values()
+                    .filter(|session| !session.archive)
+                    .map(|session| session.files.len())
+                    .sum();
+                self.sessions
+                    .get_mut(id)?
+                    .begin_file(fid, &packet, limit, count, deadline)
+            }
+            "data" | "end_data" if !fid.is_empty() => {
+                let available = self.available_bytes(limit, id, fid);
+                self.sessions.get_mut(id)?.append_file(
+                    fid,
+                    packet.data.unwrap_or_default(),
+                    (limit, available),
+                    action == "end_data",
+                    deadline,
+                    effects,
+                )
             }
             "status" => return None,
             _ => {
@@ -392,6 +324,139 @@ impl Transfers {
         }
         reply(effects, mode, quiet, id, fid, result);
         None
+    }
+
+    fn begin_session(
+        &mut self,
+        id: &str,
+        quiet: u8,
+        deadline: Instant,
+    ) -> TransferResult {
+        if self.sessions.len() >= MAX_PERMISSION_REQUESTS && !self.sessions.contains_key(id) {
+            return Err("EBUSY");
+        }
+        self.sessions.insert(
+            id.to_owned(),
+            Session {
+                quiet,
+                deadline,
+                files: HashMap::new(),
+                archive: false,
+                failed: false,
+            },
+        );
+        Ok(("OK", None))
+    }
+
+    fn finish_session<'a>(
+        &mut self,
+        id: &'a str,
+        fid: &'a str,
+    ) -> Option<ArchiveJob<'a>> {
+        let session = self.sessions.remove(id)?;
+        if !session.archive {
+            return None;
+        }
+        Some(ArchiveJob {
+            quiet: session.quiet,
+            session,
+            id,
+            fid,
+            reset_token: self.reset_token.get_or_insert_with(Arc::default).clone(),
+        })
+    }
+
+    fn available_bytes(
+        &self,
+        limit: usize,
+        id: &str,
+        fid: &str,
+    ) -> usize {
+        // Completed archive entries still consume the shared budget.
+        self.sessions
+            .iter()
+            .fold(limit, |available, (session_id, session)| {
+                session
+                    .files
+                    .iter()
+                    .filter(|(file_id, _)| session_id != id || *file_id != fid)
+                    .fold(available, |remaining, (_, file)| {
+                        remaining.saturating_sub(file.bytes.capacity())
+                    })
+            })
+    }
+}
+
+impl Session {
+    fn begin_file(
+        &mut self,
+        fid: &str,
+        packet: &Packet<'_>,
+        limit: usize,
+        count: usize,
+        deadline: Instant,
+    ) -> TransferResult {
+        if self.files.remove(fid).is_some() {
+            return Err("EINVAL");
+        }
+        if self.files.len() >= 128
+            || (!self.archive
+                && count >= MAX_PERMISSION_REQUESTS
+                && packet.kind != Some("directory"))
+        {
+            return Err("EBUSY");
+        }
+        let file = Incoming::new(packet, limit, deadline)?;
+        if matches!(file.kind, Kind::HardLink | Kind::Symlink) && !self.archive {
+            return Err("ENOTSUP");
+        }
+        let directory = file.kind == Kind::Directory;
+        self.archive |= directory;
+        self.deadline = deadline;
+        self.files.insert(fid.to_owned(), file);
+        Ok((if directory { "OK" } else { "STARTED" }, None))
+    }
+
+    fn append_file(
+        &mut self,
+        fid: &str,
+        data: &str,
+        (limit, available): (usize, usize),
+        last: bool,
+        deadline: Instant,
+        effects: &mut TerminalEffects,
+    ) -> TransferResult {
+        // A paused file can expire while its session remains active.
+        let file = self.files.get_mut(fid).ok_or("ENOENT")?;
+        if file.complete {
+            return Err("EINVAL");
+        }
+        if let Err(error) = file.append(data, limit, available, last) {
+            self.files.remove(fid);
+            return Err(error);
+        }
+        let size = file.bytes.len();
+        if !last {
+            if !data.is_empty() {
+                file.deadline = deadline;
+                self.deadline = deadline;
+            }
+            return Ok(("PROGRESS", Some(size)));
+        }
+        self.deadline = deadline;
+        if self.archive {
+            file.complete = true;
+            file.inflater = None;
+        } else {
+            let file = self.files.remove(fid).expect("the file is still open");
+            if !effects.offer_download(ItermDownload {
+                suggested_name: Some(file.name),
+                bytes: file.bytes,
+            }) {
+                return Err("EBUSY");
+            }
+        }
+        Ok(("OK", Some(size)))
     }
 }
 
@@ -450,21 +515,28 @@ fn reply(
     quiet: u8,
     id: &str,
     fid: &str,
-    result: Result<(&'static str, Option<usize>), &'static str>,
+    result: TransferResult,
 ) {
     if quiet == 2 || (quiet == 1 && result.is_ok()) {
         return;
     }
     let (status, size) = result.unwrap_or_else(|error| (error, None));
-    let mut reply = format!("5113;ac=status;id={id}");
+    let out = &mut effects.host_bytes;
+    crate::conformance::push_osc_prefix(out, mode);
+    write!(out, "5113;ac=status;id={id}").expect("writing to a Vec");
     if !fid.is_empty() {
-        reply.push_str(&format!(";fid={fid}"));
+        write!(out, ";fid={fid}").expect("writing to a Vec");
     }
-    reply.push_str(&format!(";st={}", STANDARD.encode(status)));
+    write!(
+        out,
+        ";st={}",
+        Base64Display::new(status.as_bytes(), &STANDARD)
+    )
+    .expect("writing to a Vec");
     if let Some(size) = size {
-        reply.push_str(&format!(";sz={size}"));
+        write!(out, ";sz={size}").expect("writing to a Vec");
     }
-    crate::conformance::write_osc(&mut effects.host_bytes, mode, format_args!("{reply}"));
+    crate::conformance::push_st(out, mode);
 }
 
 fn identifiable_session(payload: &[u8]) -> Option<&str> {
@@ -481,27 +553,34 @@ fn identifiable_session(payload: &[u8]) -> Option<&str> {
     valid_id(id).then_some(id)
 }
 
-fn parse(payload: &[u8]) -> Option<Fields<'_>> {
-    if payload.len() > 16384 {
+fn parse(payload: &[u8]) -> Option<Packet<'_>> {
+    if payload.len() > osc41::MAX_KITTY_TRANSFER_PACKET_BYTES {
         return None;
     }
-    let mut fields = Fields::new();
+    let mut packet = Packet::default();
     for field in std::str::from_utf8(payload).ok()?.split(';') {
         let (key, value) = field.split_once('=')?;
         if matches!(key, "id" | "fid") && !valid_id(value) {
             return None;
         }
-        if matches!(
-            key,
-            "ac" | "id" | "fid" | "n" | "ft" | "tt" | "zip" | "d" | "sz" | "q"
-        ) && fields.insert(key, value).is_some()
-        {
+        let slot = match key {
+            "ac" => &mut packet.action,
+            "id" => &mut packet.id,
+            "fid" => &mut packet.file_id,
+            "n" => &mut packet.name,
+            "ft" => &mut packet.kind,
+            "tt" => &mut packet.transfer,
+            "zip" => &mut packet.compression,
+            "d" => &mut packet.data,
+            "sz" => &mut packet.size,
+            "q" => &mut packet.quiet,
+            _ => continue,
+        };
+        if slot.replace(value).is_some() {
             return None;
         }
     }
-    fields.get("id")?;
-    fields.get("ac")?;
-    Some(fields)
+    Some(packet)
 }
 
 #[cfg(test)]

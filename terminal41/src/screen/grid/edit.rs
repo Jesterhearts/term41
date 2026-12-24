@@ -16,6 +16,7 @@ fn clear_row_cells(
     grid: &mut Grid,
     row: usize,
 ) {
+    grid.track_command_cell_edit(row, 0..usize::MAX);
     sized::erase_intersecting(grid, row, 0..usize::MAX, false);
     grid.track_selection_row(row);
     grid.rows[row].clear_cells_styled(
@@ -43,6 +44,9 @@ fn clear_row_range(
     row: usize,
     range: std::ops::Range<usize>,
 ) {
+    if !range.is_empty() {
+        grid.track_command_cell_edit(row, range.clone());
+    }
     sized::erase_intersecting(grid, row, range.clone(), false);
     grid.track_selection_row(row);
     grid.rows[row].clear_range_styled(
@@ -58,6 +62,7 @@ fn clear_row_selective(
     grid: &mut Grid,
     row: usize,
 ) {
+    grid.track_command_cell_edit(row, 0..usize::MAX);
     sized::erase_intersecting(grid, row, 0..usize::MAX, true);
     grid.track_selection_row(row);
     grid.rows[row].clear_selective_styled(
@@ -88,6 +93,9 @@ fn clear_row_range_selective(
     row: usize,
     range: std::ops::Range<usize>,
 ) {
+    if !range.is_empty() {
+        grid.track_command_cell_edit(row, range.clone());
+    }
     sized::erase_intersecting(grid, row, range.clone(), true);
     grid.track_selection_row(row);
     grid.rows[row].clear_range_selective_styled(
@@ -379,6 +387,7 @@ pub(super) fn shift_rows_horizontally(
         HorizontalDirection::Right => (start..end - count, start + count),
     };
     for row in rows.clone() {
+        grid.track_command_cell_edit(row, columns.clone());
         grid.track_selection_row(row);
         sized::prepare_column_shift(grid, row, columns.clone(), source.clone(), dest);
         grid.rows[row].shift_cells(

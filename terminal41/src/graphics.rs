@@ -38,6 +38,7 @@ mod deletion;
 mod file;
 mod iterm;
 mod placement;
+mod sixel;
 mod spatial;
 
 const MAX_CONTROL_BYTES: usize = 4096;
@@ -45,9 +46,13 @@ const MAX_CONTROL_BYTES: usize = 4096;
 pub use self::file::KittyFileRequest;
 pub(crate) use self::file::PendingKittyDisplay;
 pub use self::file::PreparedKittyFile;
-pub(crate) use self::file::apply_decoded_kitty_file_request;
+use self::file::apply_decoded_kitty_file_request;
+pub(crate) use self::file::apply_kitty_file_with_access;
 pub(crate) use self::file::deny_kitty_file_request;
+pub(crate) use self::file::reject_kitty_file;
 pub(crate) use self::iterm::handle_iterm_graphics;
+pub(crate) use self::sixel::place_sixel_image;
+pub(crate) use self::sixel::render_and_place_sixel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CellDimensions {
@@ -1621,10 +1626,10 @@ mod tests {
             let raster =
                 image41::sixel::measure_sixel(params, b"\"2;1;2;1@", 16, term.palette.bg).unwrap();
             term.process(b"\x1b[1;2H");
-            assert!(crate::apply::sixel_plan(&term.inner, &raster).is_none());
+            assert!(super::sixel::sixel_plan(&term.inner, &raster).is_none());
             term.process(b"\x1b[H");
-            let plan = crate::apply::sixel_plan(&term.inner, &raster).unwrap();
-            assert!(plan.same_source(&crate::apply::sixel_plan(&term.inner, &raster).unwrap()));
+            let plan = super::sixel::sixel_plan(&term.inner, &raster).unwrap();
+            assert!(plan.same_source(&super::sixel::sixel_plan(&term.inner, &raster).unwrap()));
             let held = term
                 .active
                 .images
@@ -1635,7 +1640,7 @@ mod tests {
                 .inline_pixels()
                 .unwrap()
                 .clone();
-            assert!(crate::apply::sixel_plan(&term.inner, &raster).is_none());
+            assert!(super::sixel::sixel_plan(&term.inner, &raster).is_none());
             drop(held);
         }
     }
@@ -1681,7 +1686,7 @@ mod tests {
             panic!("expected a sixel hook");
         };
         let raster = image41::sixel::measure_sixel(params, b"?@", 16, term.palette.bg).unwrap();
-        let plan = |term: &TestTerm| crate::apply::sixel_plan(&term.inner, &raster).unwrap();
+        let plan = |term: &TestTerm| super::sixel::sixel_plan(&term.inner, &raster).unwrap();
         let empty = plan(&term);
         term.process(b"\x1bP7;1q@A\x1b\\\x1b[H");
         let original = plan(&term);
@@ -1689,13 +1694,13 @@ mod tests {
         let rendered = crate::image::render_sixel(raster.clone(), &original).unwrap();
         term.process(b"\x1bP7;1qA@\x1b\\\x1b[H");
         let retry =
-            crate::apply::try_place_sixel(&mut term.inner, &raster, rendered, original).unwrap();
+            super::sixel::try_place_sixel(&mut term.inner, &raster, rendered, original).unwrap();
         assert!(retry.same_source(&plan(&term)));
         let rendered = crate::image::render_sixel(raster.clone(), &retry).unwrap();
         term.protocol.limits.inline_graphics_decoded_bytes =
             crate::image::PlacementCharge::BYTES + 16;
         let base = term.active.images.values().next().unwrap().clone();
-        assert!(crate::apply::try_place_sixel(&mut term.inner, &raster, rendered, retry).is_none());
+        assert!(super::sixel::try_place_sixel(&mut term.inner, &raster, rendered, retry).is_none());
         assert!(term.active.images.contains_key(&base.id));
         assert_eq!(term.cursor(), (0, 0));
     }

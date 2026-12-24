@@ -1,18 +1,17 @@
 use config41::EmojiCompatibilityMode;
-use utils41::Instant;
 use vtepp::Action;
 
-use crate::KittyFileRequest;
-use crate::PlacedImage;
 use crate::ShellIntegrationPhase;
 use crate::Terminal;
 use crate::TerminalEffects;
 use crate::dec::color::restore_color_table;
 use crate::dispatch;
 use crate::dynamic_color::effective_runtime_palette;
+use crate::dynamic_color::sync_effective_palette;
 use crate::feature;
 use crate::graphics;
 use crate::mode::PrivateMode;
+use crate::osc::shell_integration;
 use crate::parser::BorrowedParams;
 use crate::parser::CsiPreparation;
 use crate::parser::MainCsiAction;
@@ -20,7 +19,6 @@ use crate::parser::ParsedCsiAction;
 use crate::parser::csi_preparation;
 use crate::processing::TerminalAccess;
 use crate::screen;
-use crate::screen::palette_sync::apply_palette_to_screens;
 use crate::snapshot_dirty;
 use crate::snapshot_dirty::SearchDirtyScope;
 use crate::snapshot_dirty::SnapshotDirtyScope;
@@ -39,23 +37,20 @@ pub(crate) fn restore_dec_color_table(
     if old_table == terminal.dec_color.table {
         return true;
     }
-    apply_dec_color_defaults(terminal);
-    terminal.snapshot.mark_all();
-    true
-}
-
-fn apply_dec_color_defaults(terminal: &mut Terminal) {
-    terminal.palette = effective_runtime_palette(
+    let palette = effective_runtime_palette(
         &terminal.base_palette,
         &terminal.runtime_colors,
         &terminal.dec_color,
     );
-    apply_palette_to_screens(
-        &mut terminal.active,
-        &mut terminal.stash,
-        &terminal.palette,
+    sync_effective_palette(
+        [&mut terminal.active, &mut terminal.stash],
+        &mut terminal.palette,
         &terminal.dec_color,
+        palette,
+        true,
     );
+    terminal.snapshot.mark_all();
+    true
 }
 
 pub(crate) fn define_macro(
@@ -128,17 +123,11 @@ enum ScrollbackPreparation {
 fn action_preparation(
     action: &dispatch::TerminalAction<'_>
 ) -> (CsiPreparation, ScrollbackPreparation) {
-    use dispatch::CsiAction;
     use dispatch::OscAction;
     use dispatch::TerminalAction;
     let scrollback = match action {
         TerminalAction::Csi(action) => {
-            let csi = match action {
-                CsiAction::Parsed(parsed) => csi_preparation(parsed),
-                CsiAction::Ignore | CsiAction::Special(_) | CsiAction::ColorStack(_) => {
-                    CsiPreparation::None
-                }
-            };
+            let csi = csi_preparation(action);
             let scrollback = match csi {
                 CsiPreparation::Resize => ScrollbackPreparation::Resize,
                 CsiPreparation::CancelWrap | CsiPreparation::None => {
@@ -148,7 +137,7 @@ fn action_preparation(
             return (csi, scrollback);
         }
         TerminalAction::Osc(OscAction::Standard(bytes, _))
-            if bytes.starts_with(b"133;A") || bytes.starts_with(b"633;A") =>
+            if shell_integration::is_prompt_start_marker(bytes) =>
         {
             ScrollbackPreparation::Archive
         }
@@ -237,70 +226,15 @@ fn apply_action(
 ) -> dispatch::PendingApplication {
     let terminal = access.terminal();
     let trusted_prompt_before = terminal.trusted_shell_prompt();
-    if let Action::OscDispatch(bytes, _) = &action {
-        let executed_prompt_before = terminal.last_executed_shell_prompt();
-        if let Some(marker) = bytes.strip_prefix(b"133;R;") {
-            if trusted_prompt_before {
-                let before = terminal.shell_prompt_trust.right_prompt.clone();
-                let row = screen::active_row_index(&terminal.active, &terminal.viewport)
-                    + terminal.active.grid.total_popped;
-                terminal
-                    .shell_prompt_trust
-                    .observe_right_prompt(marker, (row as u64, terminal.active.cursor.col));
-                effects.input_context_changed |= terminal.shell_prompt_trust.right_prompt != before;
-            }
+    let private_prompt_marker = if let Action::OscDispatch(bytes, _) = &action {
+        if !shell_integration::observe_wire_marker(terminal, bytes, effects) {
             return dispatch::PendingApplication::None;
         }
-        use crate::osc::shell_integration::MarkerObservation;
-        match terminal
-            .shell_prompt_trust
-            .observe(bytes, &terminal.metadata, terminal.on_alt_screen)
-        {
-            MarkerObservation::Ignore => return dispatch::PendingApplication::None,
-            MarkerObservation::Apply => {}
-            MarkerObservation::ArchivedFinish { id, exit, started } => {
-                effects.command_finished = Some(exit);
-                terminal
-                    .active
-                    .archive
-                    .finish_last_prompt(id, exit, started.elapsed());
-                terminal.snapshot.mark_all();
-                return dispatch::PendingApplication::None;
-            }
-            MarkerObservation::UnpromptedOutputStart => {
-                terminal.metadata.current_prompt_row = None;
-            }
-            MarkerObservation::AuthenticatedPromptStart => {
-                crate::osc::pointer::reset_main(&mut terminal.modes);
-                terminal.modes.keyboard_locked = false;
-                terminal.kitty_keyboard.clear_main_stack();
-                terminal.activity.clear_transient_activity();
-            }
-            MarkerObservation::AuthenticatedFinish(exit) => {
-                effects.command_finished = Some(exit);
-                crate::osc::shell_integration::record_authenticated_finish(
-                    &mut terminal.active,
-                    terminal.metadata.current_prompt_row,
-                    exit,
-                );
-            }
-        }
-        effects.input_context_changed |=
-            terminal.last_executed_shell_prompt() != executed_prompt_before;
-    }
-    let private_prompt_marker = matches!(&action, Action::OscDispatch(bytes, _)
-            if bytes.starts_with(b"133;A;term41=")
-                || bytes.starts_with(b"133;B;term41=")
-                || bytes.starts_with(b"133;C;term41=")
-                || bytes.strip_prefix(b"133;D;").is_some_and(|args| {
-                    args.splitn(2, |&byte| byte == b';')
-                        .nth(1)
-                        .is_some_and(|args| args.starts_with(b"term41="))
-                })
-                || bytes.starts_with(b"133;P;term41=")
-                || bytes.starts_with(b"133;H;term41="));
+        shell_integration::is_private_prompt_marker(bytes)
+    } else {
+        false
+    };
     let action = dispatch::classify_action(
-        &terminal.active,
         &terminal.modes,
         &terminal.protocol.drcs,
         &mut terminal.vt52_cursor_addr,
@@ -316,14 +250,13 @@ fn apply_action(
         _ => {}
     }
 
-    use dispatch::CsiAction::Parsed;
     use dispatch::TerminalAction::Csi;
     let (modes, restore) = match action {
-        Csi(Parsed(ParsedCsiAction::SetPrivateModes {
+        Csi(ParsedCsiAction::SetPrivateModes {
             enable: true,
             modes,
-        })) => (modes, false),
-        Csi(Parsed(ParsedCsiAction::RestorePrivateModes { modes }))
+        }) => (modes, false),
+        Csi(ParsedCsiAction::RestorePrivateModes { modes })
             if terminal
                 .saved_private_modes
                 .get(&PrivateMode::SynchronizedUpdate)
@@ -334,14 +267,14 @@ fn apply_action(
         _ => return apply_classified(access, action, effects, trusted_prompt_before),
     };
     let private_modes_action = |modes| {
-        Csi(Parsed(if restore {
+        Csi(if restore {
             ParsedCsiAction::RestorePrivateModes { modes }
         } else {
             ParsedCsiAction::SetPrivateModes {
                 enable: true,
                 modes,
             }
-        }))
+        })
     };
     let mut remaining = modes;
     while let Some(index) = synchronized_update_index(remaining) {
@@ -394,13 +327,79 @@ pub(crate) fn apply_columns(
     let action = ParsedCsiAction::Resize(crate::parser::ResizeCsiAction::Columns(cols));
     apply_classified(
         access,
-        dispatch::TerminalAction::Csi(dispatch::CsiAction::Parsed(action)),
+        dispatch::TerminalAction::Csi(action),
         effects,
         trusted_prompt,
     );
     let changed = access.terminal().viewport.cols != old_cols;
     effects.text_area_changed |= changed;
     changed
+}
+
+struct ActionBaseline {
+    grid: Option<(u32, u32, bool)>,
+    dirty: snapshot_dirty::SnapshotDirtyBaseline,
+    dirty_scope: SnapshotDirtyScope,
+    search_scope: SearchDirtyScope,
+    input_context: snapshot_dirty::InputContextState,
+    trusted_prompt_before: bool,
+    directory: Option<(Option<std::path::PathBuf>, bool)>,
+    reading_position: Option<screen::ReadingPosition>,
+    was_on_alt_screen: bool,
+    old_cols: u32,
+    had_selection_before_archive: bool,
+}
+
+fn begin_action(
+    terminal: &mut Terminal,
+    action: &dispatch::TerminalAction<'_>,
+    scrollback: ScrollbackPreparation,
+    trusted_prompt_before: bool,
+) -> ActionBaseline {
+    crate::prompt::watch_command_cells(terminal);
+    let grid = matches!(
+        action,
+        dispatch::TerminalAction::Csi(_) | dispatch::TerminalAction::Esc(_)
+    )
+    .then(|| terminal.grid_shape());
+    let mut dirty = snapshot_dirty::snapshot_dirty_baseline(terminal);
+    let dirty_scope = snapshot_dirty::snapshot_dirty_scope(terminal, action, dirty);
+    let search_scope = snapshot_dirty::search_dirty_scope(action, dirty);
+    if dirty_scope == SnapshotDirtyScope::CursorRows {
+        snapshot_dirty::capture_cursor_row(terminal, &mut dirty);
+    }
+    let input_context = snapshot_dirty::input_context_state(terminal);
+    let directory = matches!(action, dispatch::TerminalAction::Osc(_)).then(|| {
+        (
+            terminal.metadata.current_directory.clone(),
+            terminal.metadata.current_directory_is_local_uri,
+        )
+    });
+    let was_on_alt_screen = terminal.on_alt_screen;
+    let old_cols = terminal.viewport.cols;
+    let had_selection_before_archive =
+        scrollback == ScrollbackPreparation::Archive && terminal.selection.is_some();
+    // Let resize handle the reading position using the new dimensions.
+    let reading_position = (!was_on_alt_screen
+        && matches!(
+            scrollback,
+            ScrollbackPreparation::Preserve | ScrollbackPreparation::Archive
+        ))
+    .then(|| screen::reading_position(&terminal.active, &terminal.viewport))
+    .flatten();
+    ActionBaseline {
+        grid,
+        dirty,
+        dirty_scope,
+        search_scope,
+        input_context,
+        trusted_prompt_before,
+        directory,
+        reading_position,
+        was_on_alt_screen,
+        old_cols,
+        had_selection_before_archive,
+    }
 }
 
 fn apply_classified(
@@ -417,25 +416,9 @@ fn apply_classified(
         access.terminal().settle_scrollback();
     }
     let terminal = access.terminal();
-    let grid_before = matches!(
-        action,
-        dispatch::TerminalAction::Csi(_) | dispatch::TerminalAction::Esc(_)
-    )
-    .then(|| terminal.grid_shape());
-    let mut dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
-    let mut dirty_scope = snapshot_dirty::snapshot_dirty_scope(terminal, &action, dirty_before);
-    let mut search_scope = snapshot_dirty::search_dirty_scope(&action, dirty_before);
-    if dirty_scope == SnapshotDirtyScope::CursorRows {
-        snapshot_dirty::capture_cursor_row(terminal, &mut dirty_before);
-    }
-    let input_context_before = snapshot_dirty::input_context_state(terminal);
-    let directory_before = matches!(&action, dispatch::TerminalAction::Osc(_)).then(|| {
-        (
-            terminal.metadata.current_directory.clone(),
-            terminal.metadata.current_directory_is_local_uri,
-        )
-    });
+    let mut baseline = begin_action(terminal, &action, scrollback, trusted_prompt_before);
     if !terminal.on_alt_screen
+        && !screen::status_line_selected(&terminal.active)
         && !screen::page_memory_active(&terminal.active)
         && action_clears_history_blocks(&action)
     {
@@ -443,31 +426,16 @@ fn apply_classified(
         screen::clear_command_history_blocks(&mut terminal.active, &terminal.viewport);
         terminal.watch_selected_text();
         terminal.snapshot.mark_all();
+        baseline.reading_position = screen::reading_position(&terminal.active, &terminal.viewport);
     }
-    let was_on_alt_screen = terminal.on_alt_screen;
-    let old_cols = terminal.viewport.cols;
-    let had_selection_before_archive =
-        scrollback == ScrollbackPreparation::Archive && terminal.selection.is_some();
-    // Let resize handle the reading position using the new dimensions.
-    let reading_position = (!was_on_alt_screen
-        && matches!(
-            scrollback,
-            ScrollbackPreparation::Preserve | ScrollbackPreparation::Archive
-        ))
-    .then(|| screen::reading_position(&terminal.active, &terminal.viewport))
-    .flatten();
     // OSC 66 can extend the previous grapheme. SGR leaves that grapheme in
     // place and changes only the style of subsequent cells.
     if !matches!(
         action,
         dispatch::TerminalAction::Basic(_)
             | dispatch::TerminalAction::Osc(dispatch::OscAction::TextSizing(_))
-            | dispatch::TerminalAction::Csi(dispatch::CsiAction::Parsed(
-                crate::ParsedCsiAction::Main(
-                    crate::parser::MainCsiAction::SetGraphicsRendition { .. }
-                ) | crate::ParsedCsiAction::StatusLine(
-                    crate::parser::StatusLineCsiAction::SetGraphicsRendition { .. }
-                )
+            | dispatch::TerminalAction::Csi(crate::ParsedCsiAction::Main(
+                crate::parser::MainCsiAction::SetGraphicsRendition { .. }
             ))
     ) {
         terminal.active.grapheme_continuation = false;
@@ -503,9 +471,8 @@ fn apply_classified(
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Csi(mut action) => {
-            if let dispatch::CsiAction::Parsed(ParsedCsiAction::Main(
-                MainCsiAction::EraseInDisplay { mode },
-            )) = &mut action
+            if let ParsedCsiAction::Main(MainCsiAction::EraseInDisplay { mode }) = &mut action
+                && !screen::status_line_selected(&terminal.active)
             {
                 // Use the same effective erase mode for text and Kitty
                 // placements.
@@ -526,24 +493,21 @@ fn apply_classified(
                     );
                 }
             }
-            let assigning_color = matches!(
-                action,
-                dispatch::CsiAction::Special(dispatch::SpecialCsi::AssignDecColor { .. })
-            );
+            let assigning_color = matches!(action, ParsedCsiAction::AssignDecColor { .. });
             let text_before = terminal.dec_color.text;
             let frame_before = terminal.dec_color.window_frame;
-            let pending = crate::control::apply_csi(
+            let pending = crate::parser::csi_apply(
                 crate::control::ControlState::new(terminal),
                 action,
                 csi,
                 effects,
             );
             if assigning_color {
-                search_scope = SearchDirtyScope::None;
+                baseline.search_scope = SearchDirtyScope::None;
                 if terminal.dec_color.text == text_before
                     && terminal.dec_color.window_frame == frame_before
                 {
-                    dirty_scope = SnapshotDirtyScope::None;
+                    baseline.dirty_scope = SnapshotDirtyScope::None;
                 }
             }
             pending
@@ -564,7 +528,7 @@ fn apply_classified(
             let before = terminal.protocol.drcs.render_generation();
             crate::glyph::handle(&data[5..], terminal, &mut effects.host_bytes);
             if terminal.protocol.drcs.render_generation() == before {
-                dirty_scope = SnapshotDirtyScope::None;
+                baseline.dirty_scope = SnapshotDirtyScope::None;
             }
             dispatch::PendingApplication::None
         }
@@ -577,33 +541,44 @@ fn apply_classified(
             dispatch::PendingApplication::None
         }
     };
-    let terminal = access.terminal();
+    finish_action(access.terminal(), baseline, effects);
+    pending
+}
+
+fn finish_action(
+    terminal: &mut Terminal,
+    baseline: ActionBaseline,
+    effects: &mut TerminalEffects,
+) {
     // Later actions can release the terminal lock before this batch ends.
-    if grid_before.is_some_and(|before| terminal.grid_shape() != before) {
+    if baseline
+        .grid
+        .is_some_and(|before| terminal.grid_shape() != before)
+    {
         terminal.invalidate_grid_metrics();
     }
     if !terminal.on_alt_screen
         && screen::restore_reading_position(
             &mut terminal.active,
             &terminal.viewport,
-            reading_position,
+            baseline.reading_position,
         )
     {
         terminal.snapshot.mark_all();
     }
-    if terminal.viewport.cols != old_cols {
+    if terminal.viewport.cols != baseline.old_cols {
         terminal.clear_selection();
         terminal.shell_prompt_trust.clear_right_prompt();
     }
     if std::mem::take(&mut terminal.active.switched_or_reset) {
         terminal.images.screen_epoch = terminal.images.screen_epoch.wrapping_add(1);
     }
-    if terminal.on_alt_screen != was_on_alt_screen {
+    if terminal.on_alt_screen != baseline.was_on_alt_screen {
         crate::osc::pointer::select(&mut terminal.modes, terminal.on_alt_screen);
         terminal.clear_selection();
         terminal.shell_prompt_trust.reset_prompt_for_screen_switch();
     }
-    if had_selection_before_archive {
+    if baseline.had_selection_before_archive {
         if terminal.selection.is_none() {
             terminal.selection_removed();
         } else {
@@ -615,17 +590,21 @@ fn apply_classified(
     terminal
         .kitty_keyboard
         .set_alternate_screen(terminal.on_alt_screen);
-    if snapshot_dirty::input_context_state(terminal) != input_context_before
-        || terminal.trusted_shell_prompt() != trusted_prompt_before
-        || directory_before.is_some_and(|(path, local_uri)| {
+    if snapshot_dirty::input_context_state(terminal) != baseline.input_context
+        || terminal.trusted_shell_prompt() != baseline.trusted_prompt_before
+        || baseline.directory.is_some_and(|(path, local_uri)| {
             path != terminal.metadata.current_directory
                 || local_uri != terminal.metadata.current_directory_is_local_uri
         })
     {
         effects.input_context_changed = true;
     }
-    snapshot_dirty::mark_snapshot_dirty_after(terminal, dirty_before, dirty_scope, search_scope);
-    pending
+    snapshot_dirty::mark_snapshot_dirty_after(
+        terminal,
+        baseline.dirty,
+        baseline.dirty_scope,
+        baseline.search_scope,
+    );
 }
 
 #[cfg(test)]
@@ -732,32 +711,28 @@ pub(crate) fn apply_repeat_slice(
 ) {
     use crate::parser::MainCsiAction;
     use crate::parser::ParsedCsiAction;
-    use crate::parser::StatusLineCsiAction;
-
-    let before = snapshot_dirty::snapshot_dirty_baseline(terminal);
-    let action = if status_line {
-        ParsedCsiAction::StatusLine(StatusLineCsiAction::RepeatLastChar { count })
-    } else {
-        ParsedCsiAction::Main(MainCsiAction::RepeatLastChar { count })
-    };
-    let classified = dispatch::TerminalAction::Csi(dispatch::CsiAction::Parsed(action.clone()));
-    let scope = snapshot_dirty::snapshot_dirty_scope(terminal, &classified, before);
-    let search_scope = snapshot_dirty::search_dirty_scope(&classified, before);
-    let reading_position = screen::reading_position(&terminal.active, &terminal.viewport);
-    let preparation = csi_preparation(&action);
-    crate::parser::csi_apply(
-        crate::control::ControlState::new(terminal),
-        action,
-        preparation,
-        effects,
+    let classified =
+        dispatch::TerminalAction::Csi(ParsedCsiAction::Main(MainCsiAction::RepeatLastChar {
+            count,
+        }));
+    let mut baseline = begin_action(
+        terminal,
+        &classified,
+        ScrollbackPreparation::Preserve,
+        terminal.trusted_shell_prompt(),
     );
-    terminal.invalidate_scrolled_selection();
-    terminal.invalidate_edited_selection();
-    if screen::restore_reading_position(&mut terminal.active, &terminal.viewport, reading_position)
-    {
-        terminal.snapshot.mark_all();
+    // A host settings change between slices can change which display is
+    // selected. Keep repeating on the target captured by the original CSI.
+    if status_line != screen::status_line_selected(&terminal.active) {
+        baseline.dirty_scope = SnapshotDirtyScope::All;
+        baseline.search_scope = SearchDirtyScope::Snapshot;
     }
-    snapshot_dirty::mark_snapshot_dirty_after(terminal, before, scope, search_scope);
+    crate::parser::apply_repeat(
+        crate::control::ControlState::new(terminal),
+        status_line,
+        count,
+    );
+    finish_action(terminal, baseline, effects);
 }
 
 fn rebase_selection_before_clearing_blocks(terminal: &mut Terminal) {
@@ -780,206 +755,4 @@ fn rebase_selection_before_clearing_blocks(terminal: &mut Terminal) {
     ] {
         point.row -= completed_rows;
     }
-}
-
-fn sixel_placement(
-    terminal: &Terminal,
-    size: (u32, u32),
-) -> Option<((usize, u32), u32)> {
-    let layout = crate::image::image_layout(
-        size,
-        (None, None),
-        false,
-        (terminal.cell_width, terminal.cell_height),
-        (0, 0),
-    )?;
-    let row = screen::active_row_index(&terminal.active, &terminal.viewport);
-    let col = crate::parser::visible_cursor_column(&terminal.active, &terminal.viewport);
-    Some(((row, col), layout.rows))
-}
-
-pub(super) fn sixel_plan(
-    terminal: &Terminal,
-    raster: &image41::sixel::SixelRaster<'_>,
-) -> Option<crate::image::SixelPlan> {
-    let (anchor, rows) = sixel_placement(terminal, raster.size())?;
-    crate::image::sixel_plan(
-        &terminal.active,
-        raster,
-        terminal.protocol.limits.inline_graphics_decoded_bytes,
-        anchor,
-        rows as usize,
-        terminal.cell_height,
-    )
-}
-
-pub(super) fn render_and_place_sixel(
-    access: &mut crate::processing::TerminalAccess<'_, '_>,
-    raster: image41::sixel::SixelRaster<'_>,
-) {
-    let Some(mut plan) = sixel_plan(access.terminal(), &raster) else {
-        return;
-    };
-    // Allow one retry for a resize. Repeated changes must not stall PTY
-    // processing.
-    for _ in 0..2 {
-        let terminal = access.terminal();
-        let Some(_charge) = terminal.images.render_budget.reserve(
-            plan.output_bytes(&raster),
-            terminal.protocol.limits.inline_graphics_decoded_bytes,
-        ) else {
-            return;
-        };
-        let Some(image) = access.without_lock(|| crate::image::render_sixel(raster.clone(), &plan))
-        else {
-            return;
-        };
-        let Some(retry) = try_place_sixel(access.terminal(), &raster, image, plan) else {
-            return;
-        };
-        plan = retry;
-    }
-}
-
-/// Return a new plan only when the pixels need to be rendered again.
-pub(super) fn try_place_sixel(
-    terminal: &mut Terminal,
-    raster: &image41::sixel::SixelRaster<'_>,
-    image: image41::DecodedImage,
-    plan: crate::image::SixelPlan,
-) -> Option<crate::image::SixelPlan> {
-    if raster.transparent() {
-        // Recheck the budget and base under the same lock as removal.
-        let current = sixel_plan(terminal, raster)?;
-        if !plan.same_source(&current) {
-            return Some(current);
-        }
-    }
-    place_sixel_image(terminal, image, raster.size(), plan);
-    None
-}
-
-/// Place a fully decoded sixel image at the current cursor position.
-pub(super) fn place_sixel_image(
-    terminal: &mut Terminal,
-    image: image41::DecodedImage,
-    patch_size: (u32, u32),
-    plan: crate::image::SixelPlan,
-) {
-    use crate::image::SixelPlan;
-    let Some(((row, col), image_rows)) = sixel_placement(terminal, patch_size) else {
-        return;
-    };
-    let dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
-    let limit = terminal.protocol.limits.inline_graphics_decoded_bytes;
-    let (display_width, display_height) = (image.width, image.height);
-    let retained = match plan {
-        SixelPlan::Replace => crate::image::retain_inline_replacement(
-            &mut terminal.active,
-            image,
-            limit,
-            (row, col),
-            image_rows as usize,
-            terminal.cell_height,
-        ),
-        SixelPlan::Overlay | SixelPlan::Composite { .. } => {
-            if let SixelPlan::Composite { id, .. } = plan {
-                terminal.active.images.remove(&id);
-            }
-            terminal.active.inline_image_budget.retain(image, limit)
-        }
-    };
-    let Some((image, placement_charge)) = retained else {
-        return;
-    };
-
-    let id = terminal.images.next_image_id;
-    terminal.images.next_image_id += 1;
-    terminal.active.images.insert(
-        id,
-        PlacedImage {
-            placement_charge,
-            kind: crate::image::PlacementKind::Sixel(
-                image,
-                crate::image::SixelPlacementGeometry {
-                    cell_height: terminal.cell_height,
-                    clipped_top_px: 0,
-                    clip_rows: None,
-                },
-            ),
-            name: None,
-            id,
-            relative_to: None,
-            row,
-            col,
-            display_width,
-            display_height,
-            cell_x_offset: 0,
-            cell_y_offset: 0,
-            z_index: 0,
-            placed_at: Instant::now(),
-        },
-    );
-
-    let scrolled = crate::image::advance_cursor_after_inline_image(
-        &mut terminal.active,
-        &terminal.viewport,
-        image_rows,
-    );
-
-    terminal.invalidate_scrolled_selection();
-    terminal.invalidate_edited_selection();
-    snapshot_dirty::mark_snapshot_dirty_after(
-        terminal,
-        dirty_before,
-        if scrolled {
-            SnapshotDirtyScope::All
-        } else {
-            SnapshotDirtyScope::CursorRows
-        },
-        SearchDirtyScope::Snapshot,
-    );
-}
-
-/// Apply one approved kitty graphics file request after the app-level
-/// permission path has allowed reading the local file.
-pub fn apply_prepared_kitty_file(
-    terminal: &mut Terminal,
-    file: crate::PreparedKittyFile,
-) -> TerminalEffects {
-    apply_kitty_file_with_access(TerminalAccess::Exclusive(terminal), file)
-}
-
-pub(crate) fn apply_kitty_file_with_access(
-    mut access: TerminalAccess<'_, '_>,
-    file: crate::PreparedKittyFile,
-) -> TerminalEffects {
-    if file.denied {
-        return deny_kitty_file_request(file.request);
-    }
-    let dirty_before = snapshot_dirty::snapshot_dirty_baseline(access.terminal());
-    let mut effects = TerminalEffects::default();
-    graphics::apply_decoded_kitty_file_request(
-        &mut access,
-        file.request,
-        file.image,
-        &mut effects.host_bytes,
-    );
-    let terminal = access.terminal();
-    terminal.settle_scrollback();
-    snapshot_dirty::mark_snapshot_dirty_after(
-        terminal,
-        dirty_before,
-        SnapshotDirtyScope::All,
-        SearchDirtyScope::Snapshot,
-    );
-    effects
-}
-
-/// Reject one kitty graphics file request after the app-level permission
-/// path has denied reading the local file.
-pub fn deny_kitty_file_request(request: KittyFileRequest) -> TerminalEffects {
-    let mut effects = TerminalEffects::default();
-    graphics::deny_kitty_file_request(request, &mut effects.host_bytes);
-    effects
 }

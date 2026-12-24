@@ -16,6 +16,7 @@ use crate::KeyboardModes;
 use crate::KittyFlags;
 use crate::Terminal;
 use crate::conformance;
+use crate::parser::BorrowedParams;
 use crate::view;
 
 /// Cap on stack depth. Apps push/pop in pairs around things like inner shells
@@ -151,19 +152,24 @@ pub fn handle_kitty_keyboard(
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
 ) {
-    let groups: Vec<&[u16]> = params.iter().collect();
-    handle_kitty_keyboard_groups(intermediate, &groups, state, c1_mode, pending_output);
+    handle_kitty_keyboard_groups(
+        intermediate,
+        BorrowedParams::from_vte(params),
+        state,
+        c1_mode,
+        pending_output,
+    );
 }
 
-pub fn handle_kitty_keyboard_groups(
+pub(crate) fn handle_kitty_keyboard_groups(
     intermediate: u8,
-    params: &[&[u16]],
+    params: BorrowedParams<'_>,
     state: &mut KittyKeyboardState,
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
 ) {
-    let first = params.first().and_then(|g| g.first().copied());
-    let second = params.get(1).and_then(|g| g.first().copied());
+    let first = params.group_first(0);
+    let second = params.group_first(1);
 
     match intermediate {
         b'>' => {

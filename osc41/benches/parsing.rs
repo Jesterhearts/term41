@@ -29,7 +29,10 @@ fn frame(
     input: &[u8],
     chunk: usize,
 ) {
-    let mut parser = Parser::with_command_limit(TextMode::Utf8, osc41::command_limit);
+    let mut parser = Parser::with_command_limit(TextMode::Utf8, |kind, prefix| match kind {
+        vtepp::StringKind::Osc => osc41::command_limit(prefix),
+        vtepp::StringKind::Apc => vtepp::MAX_OSC_LEN,
+    });
     for bytes in input.chunks(chunk) {
         for action in parser.parse(bytes) {
             black_box(action);

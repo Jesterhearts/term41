@@ -25,10 +25,17 @@ pub(crate) struct CommandBlock {
     pub grid: Grid,
     pub images: BTreeMap<u64, PlacedImage>,
     pub duration: Option<Duration>,
+    pub observed_command: Option<ArchivedObservedCommand>,
     /// Exclusive output end in block-local coordinates.
     pub finished: Option<ReflowPosition>,
     pub(crate) prompt_markers: Vec<(usize, Option<i32>)>,
     pub(crate) placeholders: Mutex<Option<Box<BlockPlaceholderIdentities>>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ArchivedObservedCommand {
+    pub prompt_row: usize,
+    pub capture: crate::metadata::ObservedCommand,
 }
 
 pub(crate) fn command_block_rendered_rows_len(block: &CommandBlock) -> usize {
@@ -216,6 +223,7 @@ impl CommandArchive {
         images: BTreeMap<u64, PlacedImage>,
         duration: Option<Duration>,
         finished: Option<ReflowPosition>,
+        observed_command: Option<ArchivedObservedCommand>,
     ) {
         let prompt_markers = command_block_prompt_markers(&grid);
         let base = self.row_base + self.rendered_rows as u64;
@@ -235,6 +243,7 @@ impl CommandArchive {
             grid,
             images,
             duration,
+            observed_command,
             finished,
             prompt_markers,
             placeholders: Mutex::default(),
@@ -374,6 +383,7 @@ impl CommandArchive {
                 max_rows,
                 reading_row,
                 &mut block.finished,
+                &mut block.observed_command,
             );
             let popped = block.grid.total_popped - popped_before;
             // A marker on an evicted row no longer points to retained text.

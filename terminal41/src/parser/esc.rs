@@ -231,6 +231,7 @@ fn apply_screen_alignment_test(
     grid::sized::erase_split_at(&mut screen.grid, end);
     screen.grid.clear_predecessor_wrap(first_visible);
     for local in first_visible..end {
+        screen.grid.track_command_cell_edit(local, 0..usize::MAX);
         screen.grid.track_selection_row(local);
         let row = &mut screen.grid.rows[local];
         row.clear(fg, bg);
@@ -261,6 +262,7 @@ fn apply_esc_line_attr(
     let abs_row = screen::active_row_index(screen, viewport);
     if line_attr != LineAttr::Normal && abs_row < screen.grid.rows.len() {
         grid::sized::erase_intersecting(&mut screen.grid, abs_row, 0..usize::MAX, false);
+        screen.grid.track_command_cell_edit(abs_row, 0..usize::MAX);
     }
     screen.grid.track_selection_row(abs_row);
     if let Some(row) = screen.grid.rows.get_mut(abs_row) {

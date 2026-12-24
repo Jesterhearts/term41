@@ -1,25 +1,11 @@
 #![allow(clippy::too_many_arguments)]
 
-use config41::ColorPalette;
 use smol_str::SmolStr;
 use vtepp::Action;
-use vtepp::Intermediates;
-use vtepp::Params;
 
-use crate::C1Mode;
-use crate::DecColorSpace;
-use crate::DecColorState;
-use crate::FeaturePermissions;
 use crate::TerminalEffects;
 use crate::TerminalModes;
 use crate::Vt52CursorAddr;
-use crate::conformance;
-use crate::dec::color::TEXT_COLOR_ASSIGNMENT_CLASS;
-use crate::dec::color::assign_color;
-use crate::dec_assign_alternate_text_color;
-use crate::dec_select_lookup_table;
-use crate::dynamic_color::RuntimeColorOverrides;
-use crate::dynamic_color::effective_runtime_palette;
 use crate::osc::handle_osc;
 use crate::parser::ParsedCsiAction;
 use crate::parser::ParsedEscAction;
@@ -28,38 +14,21 @@ use crate::parser::current_row_display_cols;
 use crate::parser::esc_parse;
 use crate::parser::execute_status;
 use crate::parser::execute_with_scrollback_policy;
-use crate::parser::put_8bit_byte_with_scrollback_policy;
-use crate::parser::put_ascii_run_with_scrollback_policy;
-use crate::parser::put_grapheme_text;
-use crate::parser::put_printable_with_scrollback_policy_and_emoji_compat;
-use crate::parser::put_status_8bit_byte;
-use crate::parser::put_status_ascii_run;
-use crate::parser::put_status_printable;
-use crate::parser::put_status_text_run;
-use crate::parser::put_text_run_with_scrollback_policy_and_emoji_compat;
-use crate::report;
-use crate::report_color_table;
+use crate::parser::write::WriteContext;
+use crate::parser::write::put_8bit_byte;
+use crate::parser::write::put_ascii_run;
+use crate::parser::write::put_printable;
+use crate::parser::write::put_text_run;
 use crate::screen;
 use crate::screen::Screen;
 use crate::screen::grid::Viewport;
-use crate::screen::palette_sync::apply_palette_to_screens;
-
-#[derive(Debug)]
-pub(super) enum SpecialCsi {
-    InvokeMacro(u16),
-    AssignDecColor { item: u16, fg: u16, bg: u16 },
-    AssignDecAlternateTextColor { item: u16, fg: u16, bg: u16 },
-    SelectDecLookupTable(u16),
-    ReportTerminalState,
-    ReportColorTable(DecColorSpace),
-}
 
 #[derive(Debug)]
 pub(super) enum TerminalAction<'a> {
     Ignore,
     Basic(BasicAction<'a>),
     Vt52(Vt52Action<'a>),
-    Csi(CsiAction<'a>),
+    Csi(ParsedCsiAction<'a>),
     Esc(EscAction),
     Osc(OscAction),
     Apc(ApcAction),
@@ -83,14 +52,6 @@ pub(super) enum Vt52Action<'a> {
         trailing_ascii: &'a [u8],
         grapheme_mode: bool,
     },
-}
-
-#[derive(Debug)]
-pub(super) enum CsiAction<'a> {
-    Ignore,
-    Special(SpecialCsi),
-    ColorStack(crate::dynamic_color::StackAction),
-    Parsed(ParsedCsiAction<'a>),
 }
 
 #[derive(Debug)]
@@ -177,7 +138,6 @@ pub(crate) enum PendingApplication {
 }
 
 pub(super) fn classify_action<'action, 'data>(
-    screen: &Screen,
     modes: &TerminalModes,
     drcs: &crate::drcs::DrcsStore,
     vt52_cursor_addr: &mut Vt52CursorAddr,
@@ -209,13 +169,7 @@ where
             params,
             intermediates,
             action,
-        } => TerminalAction::Csi(classify_csi_action(
-            screen,
-            modes,
-            params,
-            intermediates,
-            *action,
-        )),
+        } => TerminalAction::Csi(csi_parse(modes, params, intermediates.as_slice(), *action)),
         Action::EscDispatch {
             intermediates,
             byte,
@@ -255,96 +209,35 @@ pub(super) fn apply_basic_action(
     grapheme_mode: bool,
     grapheme_widths: Option<&mut font41::GraphemeWidths>,
 ) {
-    if grapheme_mode {
-        let text = match &action {
-            BasicAction::PrintAscii(run) => Some(str::from_utf8(run).unwrap()),
-            BasicAction::PrintText(run) => Some(*run),
-            BasicAction::Print(text) => Some(text.as_str()),
-            BasicAction::Print8Bit(_) | BasicAction::Execute(_) => None,
-        };
-        if let Some(text) = text {
-            let view = screen::screen_viewport(active, viewport);
-            put_grapheme_text(
-                active,
-                &view,
-                text,
-                insert_mode,
-                preserve_top_origin_scrollback,
-                grapheme_widths,
-            );
-            return;
-        }
-    }
-    // The writer decides whether a raw byte is ignored or ends a grapheme.
-    if !matches!(action, BasicAction::Print8Bit(_)) {
-        active.grapheme_continuation = false;
-    }
-    if screen::status_line_selected(active) {
-        match action {
-            BasicAction::PrintAscii(run) => {
-                put_status_ascii_run(active, viewport, run, insert_mode)
-            }
-            BasicAction::PrintText(run) => put_status_text_run(
-                active,
-                viewport,
-                run,
-                insert_mode,
-                legacy_emoji_compatibility,
-            ),
-            BasicAction::Print(text) => put_status_printable(
-                active,
-                viewport,
-                text,
-                insert_mode,
-                legacy_emoji_compatibility,
-            ),
-            BasicAction::Print8Bit(byte) => {
-                put_status_8bit_byte(active, viewport, byte, insert_mode)
-            }
-            BasicAction::Execute(byte) => execute_status(active, byte, bell_pending, newline_mode),
-        }
-        return;
-    }
-    let view = screen::screen_viewport(active, viewport);
+    let context = WriteContext::new(
+        active,
+        viewport,
+        insert_mode,
+        preserve_top_origin_scrollback,
+        grapheme_mode,
+        legacy_emoji_compatibility,
+    );
     match action {
-        BasicAction::PrintAscii(run) => put_ascii_run_with_scrollback_policy(
-            active,
-            &view,
-            run,
-            insert_mode,
-            preserve_top_origin_scrollback,
-        ),
-        BasicAction::PrintText(run) => put_text_run_with_scrollback_policy_and_emoji_compat(
-            active,
-            &view,
-            run,
-            insert_mode,
-            preserve_top_origin_scrollback,
-            legacy_emoji_compatibility,
-        ),
-        BasicAction::Print(text) => put_printable_with_scrollback_policy_and_emoji_compat(
-            active,
-            &view,
-            text,
-            insert_mode,
-            preserve_top_origin_scrollback,
-            legacy_emoji_compatibility,
-        ),
-        BasicAction::Print8Bit(byte) => put_8bit_byte_with_scrollback_policy(
-            active,
-            &view,
-            byte,
-            insert_mode,
-            preserve_top_origin_scrollback,
-        ),
-        BasicAction::Execute(byte) => execute_with_scrollback_policy(
-            active,
-            &view,
-            byte,
-            bell_pending,
-            newline_mode,
-            preserve_top_origin_scrollback,
-        ),
+        BasicAction::PrintAscii(run) => put_ascii_run(active, run, context, grapheme_widths),
+        BasicAction::PrintText(run) => put_text_run(active, run, context, grapheme_widths),
+        BasicAction::Print(text) => put_printable(active, text, context, grapheme_widths),
+        BasicAction::Print8Bit(byte) => put_8bit_byte(active, byte, context),
+        BasicAction::Execute(byte) => {
+            active.grapheme_continuation = false;
+            if screen::status_line_selected(active) {
+                execute_status(active, byte, bell_pending, newline_mode);
+            } else {
+                let view = screen::screen_viewport(active, viewport);
+                execute_with_scrollback_policy(
+                    active,
+                    &view,
+                    byte,
+                    bell_pending,
+                    newline_mode,
+                    preserve_top_origin_scrollback,
+                );
+            }
+        }
     }
 }
 
@@ -379,29 +272,15 @@ pub(super) fn apply_vt52_action(
     if trailing_ascii.is_empty() {
         return;
     }
-    if grapheme_mode {
-        let view = screen::screen_viewport(active, viewport);
-        // Only non-ASCII ambiguous characters need cached font widths.
-        put_grapheme_text(
-            active,
-            &view,
-            str::from_utf8(trailing_ascii).unwrap(),
-            insert_mode,
-            preserve_top_origin_scrollback,
-            None,
-        );
-    } else if screen::status_line_selected(active) {
-        put_status_ascii_run(active, viewport, trailing_ascii, insert_mode);
-    } else {
-        let view = screen::screen_viewport(active, viewport);
-        put_ascii_run_with_scrollback_policy(
-            active,
-            &view,
-            trailing_ascii,
-            insert_mode,
-            preserve_top_origin_scrollback,
-        );
-    }
+    let context = WriteContext::new(
+        active,
+        viewport,
+        insert_mode,
+        preserve_top_origin_scrollback,
+        grapheme_mode,
+        crate::apply::EmojiPolicy::Combine,
+    );
+    put_ascii_run(active, trailing_ascii, context, None);
 }
 
 pub(super) fn apply_osc_action(
@@ -427,59 +306,6 @@ pub(super) fn apply_osc_action(
         OscAction::Standard(data, terminator) => handle_osc(&data, terminator, access, effects),
         OscAction::ItermGraphics(_) => {
             unreachable!("image actions are dispatched before OSC application")
-        }
-    }
-}
-
-#[bon::builder]
-pub(super) fn apply_special_csi(
-    special: SpecialCsi,
-    active: &mut Screen,
-    stash: &mut Screen,
-    palette: &mut ColorPalette,
-    base_palette: &ColorPalette,
-    dec_color: &mut DecColorState,
-    runtime_colors: &RuntimeColorOverrides,
-    pending_output: &mut Vec<u8>,
-    c1_mode: C1Mode,
-    feature_permissions: &FeaturePermissions,
-) -> PendingApplication {
-    match special {
-        SpecialCsi::InvokeMacro(id)
-            if crate::feature::macro_feature_enabled(feature_permissions) =>
-        {
-            PendingApplication::Macro(id)
-        }
-        SpecialCsi::InvokeMacro(_) => PendingApplication::None,
-        SpecialCsi::AssignDecColor { item, fg, bg } => {
-            assign_dec_color(
-                active,
-                stash,
-                palette,
-                base_palette,
-                dec_color,
-                runtime_colors,
-                item,
-                fg,
-                bg,
-            );
-            PendingApplication::None
-        }
-        SpecialCsi::AssignDecAlternateTextColor { item, fg, bg } => {
-            dec_assign_alternate_text_color(dec_color, item, fg, bg);
-            PendingApplication::None
-        }
-        SpecialCsi::SelectDecLookupTable(selection) => {
-            dec_select_lookup_table(dec_color, selection);
-            PendingApplication::None
-        }
-        SpecialCsi::ReportTerminalState => {
-            write_terminal_state_report(active, pending_output, c1_mode);
-            PendingApplication::None
-        }
-        SpecialCsi::ReportColorTable(space) => {
-            write_color_table_report(dec_color, pending_output, c1_mode, space);
-            PendingApplication::None
         }
     }
 }
@@ -539,83 +365,6 @@ fn classify_vt52_cursor_action<'a>(
     }
 }
 
-fn classify_csi_action<'a>(
-    screen: &Screen,
-    modes: &TerminalModes,
-    params: &'a Params,
-    intermediates: &Intermediates,
-    action: char,
-) -> CsiAction<'a> {
-    if !(intermediates.as_slice().is_empty() && action == 'm')
-        && params.iter().any(|group| group.len() > 1)
-    {
-        return CsiAction::Ignore;
-    }
-    let special = match (intermediates.as_slice(), action) {
-        (b"#", 'P' | 'Q' | 'R') => {
-            use crate::dynamic_color::StackAction;
-            let mut groups = params.iter();
-            let slot = match groups.next() {
-                None => 0,
-                Some(&[slot])
-                    if usize::from(slot) <= crate::dynamic_color::MAX_COLOR_STACK_SLOTS =>
-                {
-                    usize::from(slot)
-                }
-                _ => return CsiAction::Ignore,
-            };
-            if groups.next().is_some() {
-                return CsiAction::Ignore;
-            }
-            return CsiAction::ColorStack(match action {
-                'P' => StackAction::Push(slot),
-                'Q' => StackAction::Pop(slot),
-                _ if slot == 0 => StackAction::Report,
-                _ => return CsiAction::Ignore,
-            });
-        }
-        (b"*", 'z') => SpecialCsi::InvokeMacro(first_param(params)),
-        (b",", '|') => {
-            let Some((item, fg, bg)) = first_triplet(params) else {
-                return CsiAction::Ignore;
-            };
-            SpecialCsi::AssignDecColor { item, fg, bg }
-        }
-        (b",", '}') => {
-            let Some((item, fg, bg)) = first_triplet(params) else {
-                return CsiAction::Ignore;
-            };
-            SpecialCsi::AssignDecAlternateTextColor { item, fg, bg }
-        }
-        (b")", '{') => SpecialCsi::SelectDecLookupTable(first_param(params)),
-        (b"$", 'u') => match first_param(params) {
-            1 => SpecialCsi::ReportTerminalState,
-            2 => {
-                let space = params
-                    .iter()
-                    .nth(1)
-                    .and_then(|group| group.first().copied())
-                    .and_then(|space| DecColorSpace::from_param(Some(space)));
-                let Some(space) = space else {
-                    return CsiAction::Ignore;
-                };
-                SpecialCsi::ReportColorTable(space)
-            }
-            _ => return CsiAction::Ignore,
-        },
-        _ => {
-            return CsiAction::Parsed(csi_parse(
-                screen,
-                modes,
-                params,
-                intermediates.as_slice(),
-                action,
-            ));
-        }
-    };
-    CsiAction::Special(special)
-}
-
 fn classify_osc_action(
     data: Vec<u8>,
     terminator: vtepp::OscTerminator,
@@ -633,86 +382,10 @@ pub(super) fn classify_iterm_graphics(data: &[u8]) -> Option<image41::iterm::Fil
     image41::iterm::classify_file_command(data.strip_prefix(ITERM_OSC_PREFIX)?)
 }
 
-fn write_terminal_state_report(
-    active: &Screen,
-    pending_output: &mut Vec<u8>,
-    c1_mode: C1Mode,
-) {
-    let payload = report::dectsr_payload(active);
-    conformance::push_dcs_prefix(pending_output, c1_mode);
-    pending_output.extend_from_slice(b"1$s");
-    pending_output.extend_from_slice(&payload);
-    conformance::push_st(pending_output, c1_mode);
-}
-
-fn write_color_table_report(
-    dec_color: &DecColorState,
-    pending_output: &mut Vec<u8>,
-    c1_mode: C1Mode,
-    space: DecColorSpace,
-) {
-    let report = report_color_table(dec_color, space);
-    conformance::write_dcs(pending_output, c1_mode, format_args!("2$s{report}"));
-}
-
-fn assign_dec_color(
-    active: &mut Screen,
-    stash: &mut Screen,
-    palette: &mut ColorPalette,
-    base_palette: &ColorPalette,
-    dec_color: &mut DecColorState,
-    runtime_colors: &RuntimeColorOverrides,
-    item: u16,
-    fg: u16,
-    bg: u16,
-) {
-    if !assign_color(dec_color, item, fg, bg) || item != TEXT_COLOR_ASSIGNMENT_CLASS {
-        return;
-    }
-    let updated = effective_runtime_palette(base_palette, runtime_colors, dec_color);
-    if *palette == updated {
-        return;
-    }
-    *palette = updated;
-    apply_palette_to_screens(active, stash, palette, dec_color);
-}
-
-fn first_param(params: &Params) -> u16 {
-    params
-        .iter()
-        .next()
-        .and_then(|group| group.first().copied())
-        .unwrap_or(0)
-}
-
-fn first_triplet(params: &Params) -> Option<(u16, u16, u16)> {
-    let mut groups = params.iter();
-    let item = groups.next().and_then(|group| group.first().copied())?;
-    let fg = groups.next().and_then(|group| group.first().copied())?;
-    let bg = groups.next().and_then(|group| group.first().copied())?;
-    Some((item, fg, bg))
-}
-
 #[cfg(test)]
 mod tests {
-    use config41::default_bg;
-    use config41::default_fg;
-
     use super::*;
     use crate::parser::MainCsiAction;
-    use crate::screen::Screen;
-
-    fn screen() -> Screen {
-        Screen::new(
-            10,
-            4,
-            100,
-            default_fg(),
-            default_bg(),
-            default_fg(),
-            default_bg(),
-        )
-    }
 
     #[test]
     fn classify_standard_csi_as_csi_dispatch() {
@@ -720,19 +393,12 @@ mod tests {
         let mut action = parser.parse(b"\x1b[31m").next().expect("parsed action");
         let modes = TerminalModes::new();
         let drcs = crate::drcs::DrcsStore::default();
-        let screen = screen();
-        let classified = classify_action(
-            &screen,
-            &modes,
-            &drcs,
-            &mut Vt52CursorAddr::Idle,
-            &mut action,
-        );
+        let classified = classify_action(&modes, &drcs, &mut Vt52CursorAddr::Idle, &mut action);
         assert!(matches!(
             classified,
-            TerminalAction::Csi(CsiAction::Parsed(ParsedCsiAction::Main(
+            TerminalAction::Csi(ParsedCsiAction::Main(
                 MainCsiAction::SetGraphicsRendition { .. }
-            )))
+            ))
         ));
     }
 
@@ -742,17 +408,10 @@ mod tests {
         let mut action = parser.parse(b"\x1b[1$u").next().expect("parsed action");
         let modes = TerminalModes::new();
         let drcs = crate::drcs::DrcsStore::default();
-        let screen = screen();
-        let classified = classify_action(
-            &screen,
-            &modes,
-            &drcs,
-            &mut Vt52CursorAddr::Idle,
-            &mut action,
-        );
+        let classified = classify_action(&modes, &drcs, &mut Vt52CursorAddr::Idle, &mut action);
         assert!(matches!(
             classified,
-            TerminalAction::Csi(CsiAction::Special(SpecialCsi::ReportTerminalState))
+            TerminalAction::Csi(ParsedCsiAction::ReportTerminalState)
         ));
     }
 
@@ -826,14 +485,7 @@ mod tests {
                 .expect("parsed action");
             let modes = TerminalModes::new();
             let drcs = crate::drcs::DrcsStore::default();
-            let screen = screen();
-            let classified = classify_action(
-                &screen,
-                &modes,
-                &drcs,
-                &mut Vt52CursorAddr::Idle,
-                &mut action,
-            );
+            let classified = classify_action(&modes, &drcs, &mut Vt52CursorAddr::Idle, &mut action);
             let TerminalAction::Osc(OscAction::ItermGraphics(graphics)) = classified else {
                 panic!("unexpected action: {classified:?}");
             };
@@ -846,9 +498,8 @@ mod tests {
         let mut state = Vt52CursorAddr::AwaitingRow;
         let modes = TerminalModes::new();
         let drcs = crate::drcs::DrcsStore::default();
-        let screen = screen();
         let mut action = Action::PrintAscii(b"!\"rest");
-        let classified = classify_action(&screen, &modes, &drcs, &mut state, &mut action);
+        let classified = classify_action(&modes, &drcs, &mut state, &mut action);
         match classified {
             TerminalAction::Vt52(Vt52Action::CursorPosition {
                 row,
@@ -951,14 +602,7 @@ mod tests {
         let mut action = parser.parse(b"\x1bc").next().expect("parsed action");
         let modes = TerminalModes::new();
         let drcs = crate::drcs::DrcsStore::default();
-        let screen = screen();
-        let classified = classify_action(
-            &screen,
-            &modes,
-            &drcs,
-            &mut Vt52CursorAddr::Idle,
-            &mut action,
-        );
+        let classified = classify_action(&modes, &drcs, &mut Vt52CursorAddr::Idle, &mut action);
         assert!(matches!(
             classified,
             TerminalAction::Esc(EscAction::Parsed(ParsedEscAction::HardReset))

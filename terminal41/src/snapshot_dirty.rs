@@ -1,4 +1,3 @@
-use crate::CsiAction;
 use crate::MainCsiAction;
 use crate::MouseTracking;
 use crate::ParsedCsiAction;
@@ -58,9 +57,9 @@ pub(crate) struct InputContextState {
 pub(crate) fn action_clears_history_blocks(action: &dispatch::TerminalAction<'_>) -> bool {
     matches!(
         action,
-        dispatch::TerminalAction::Csi(CsiAction::Parsed(ParsedCsiAction::Main(
-            MainCsiAction::EraseInDisplay { mode: 3 }
-        )))
+        dispatch::TerminalAction::Csi(ParsedCsiAction::Main(MainCsiAction::EraseInDisplay {
+            mode: 3
+        }))
     )
 }
 
@@ -147,32 +146,31 @@ pub(crate) fn input_context_state(terminal: &Terminal) -> InputContextState {
     }
 }
 
-fn csi_preserves_rows(action: &CsiAction<'_>) -> bool {
+fn csi_preserves_rows(action: &ParsedCsiAction<'_>) -> bool {
     matches!(
         action,
-        CsiAction::Special(
-            dispatch::SpecialCsi::ReportTerminalState | dispatch::SpecialCsi::ReportColorTable(_)
-        ) | CsiAction::ColorStack(crate::dynamic_color::StackAction::Report)
-            | CsiAction::Parsed(
-                ParsedCsiAction::PrivateDeviceStatusReport { .. }
-                    | ParsedCsiAction::ReportStatus { .. }
-                    | ParsedCsiAction::QueryPrivateMode { .. }
-                    | ParsedCsiAction::QueryAnsiMode { .. }
-                    | ParsedCsiAction::RectangleChecksum(_)
-                    | ParsedCsiAction::ReportUserPreferredSupplementalSet
-                    | ParsedCsiAction::ReportXtVersion
-                    | ParsedCsiAction::ReportSecondaryDeviceAttrs
-                    | ParsedCsiAction::ReportTertiaryDeviceAttrs
-                    | ParsedCsiAction::Main(
-                        MainCsiAction::ReportPrimaryDeviceAttrs
-                            | MainCsiAction::DeviceStatusReport { .. }
-                            | MainCsiAction::ReportPixelSize
-                            | MainCsiAction::ReportCellSize
-                            | MainCsiAction::ReportTextSize
-                            | MainCsiAction::ReportScreenSize
-                            // SGR changes the style of future writes only.
-                            | MainCsiAction::SetGraphicsRendition { .. }
-                    )
+        ParsedCsiAction::Unsupported
+            | ParsedCsiAction::ReportTerminalState
+            | ParsedCsiAction::ReportColorTable(_)
+            | ParsedCsiAction::ColorStack(crate::dynamic_color::StackAction::Report)
+            | ParsedCsiAction::PrivateDeviceStatusReport { .. }
+            | ParsedCsiAction::ReportStatus { .. }
+            | ParsedCsiAction::QueryPrivateMode { .. }
+            | ParsedCsiAction::QueryAnsiMode { .. }
+            | ParsedCsiAction::RectangleChecksum(_)
+            | ParsedCsiAction::ReportUserPreferredSupplementalSet
+            | ParsedCsiAction::ReportXtVersion
+            | ParsedCsiAction::ReportSecondaryDeviceAttrs
+            | ParsedCsiAction::ReportTertiaryDeviceAttrs
+            | ParsedCsiAction::Main(
+                MainCsiAction::ReportPrimaryDeviceAttrs
+                    | MainCsiAction::DeviceStatusReport { .. }
+                    | MainCsiAction::ReportPixelSize
+                    | MainCsiAction::ReportCellSize
+                    | MainCsiAction::ReportTextSize
+                    | MainCsiAction::ReportScreenSize
+                    // SGR changes the style of future writes only.
+                    | MainCsiAction::SetGraphicsRendition { .. }
             )
     )
 }
@@ -199,6 +197,11 @@ pub(crate) fn snapshot_dirty_scope(
         },
         dispatch::TerminalAction::Csi(action) if csi_preserves_rows(action) => {
             SnapshotDirtyScope::None
+        }
+        dispatch::TerminalAction::Csi(ParsedCsiAction::Main(_))
+            if screen::status_line_selected(&terminal.active) =>
+        {
+            SnapshotDirtyScope::CursorRows
         }
         dispatch::TerminalAction::Csi(_)
         | dispatch::TerminalAction::Esc(_)
@@ -256,13 +259,20 @@ pub(crate) fn search_dirty_scope(
             SearchDirtyScope::None
         }
         TerminalAction::Csi(action) if csi_preserves_rows(action) => SearchDirtyScope::None,
+        TerminalAction::Csi(ParsedCsiAction::Main(_))
+            if before.active_display == screen::ActiveDisplay::Status =>
+        {
+            SearchDirtyScope::None
+        }
         TerminalAction::Basic(_)
         | TerminalAction::Esc(dispatch::EscAction::Parsed(
             ParsedEscAction::Index | ParsedEscAction::NextLine,
         ))
-        | TerminalAction::Csi(CsiAction::Parsed(ParsedCsiAction::Main(
-            MainCsiAction::RepeatLastChar { .. },
-        ))) if before.full_scroll_region && !before.page_memory => SearchDirtyScope::CursorRows,
+        | TerminalAction::Csi(ParsedCsiAction::Main(MainCsiAction::RepeatLastChar { .. }))
+            if before.full_scroll_region && !before.page_memory =>
+        {
+            SearchDirtyScope::CursorRows
+        }
         _ => SearchDirtyScope::Snapshot,
     }
 }
@@ -276,10 +286,23 @@ pub(crate) fn mark_snapshot_dirty_after(
     let sized_text_changed = std::mem::take(&mut terminal.active.grid.sized_text_changed);
     let predecessor = terminal.active.grid.combined_predecessor_row.take();
     let changed_wrap_rows = terminal.active.grid.changed_wrap_rows.take();
+    let mut overwritten = terminal
+        .active
+        .grid
+        .command_cell_watch
+        .take()
+        .filter(|watch| watch.overwritten)
+        .map(|watch| watch.prompt_row);
     for shift in terminal.active.grid.row_shifts.drain(..) {
         if !terminal.on_alt_screen {
             crate::prompt::shift_command_metadata(&mut terminal.metadata, &shift);
+            overwritten = overwritten.and_then(|row| shift.map(row));
         }
+    }
+    if !terminal.on_alt_screen
+        && let Some(prompt_row) = overwritten
+    {
+        crate::prompt::invalidate_overwritten_command_cells(terminal, prompt_row);
     }
     if scope == SnapshotDirtyScope::None {
         return;

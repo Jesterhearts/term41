@@ -703,7 +703,7 @@ pub fn shell_prompt_is_empty(terminal: &crate::Terminal) -> bool {
             if row.printed_len() <= col as usize {
                 return true;
             }
-            let Some((right_row, right)) = &terminal.shell_prompt_trust.right_prompt else {
+            let Some((right_row, right)) = &terminal.shell_prompt_trust.draft.right_prompt else {
                 return false;
             };
             *right_row == absolute

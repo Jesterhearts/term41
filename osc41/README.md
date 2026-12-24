@@ -1,7 +1,8 @@
 # Escape sequence parsing
 
-`vtepp` assembles strings across reads. Pass `osc41::command_limit` to `Parser::with_command_limit`
-to use the terminal's OSC and APC limits. `osc41` parses the arguments of OSC 0, 1, 2, 7, 8 and the
+`vtepp` assembles strings across reads. Use `osc41::command_limit(prefix)` for OSC strings in the
+callback passed to `Parser::with_command_limit`. Choose APC limits in the caller; `terminal41` sets
+its APC limits for graphics and glyphs. `osc41` parses the arguments of OSC 0, 1, 2, 7, 8 and the
 metadata and queries in 1337. `sized-text41` takes the complete OSC 66 payload, including `66;`.
 Neither parser changes terminal state.
 

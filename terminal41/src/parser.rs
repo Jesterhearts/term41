@@ -1,33 +1,19 @@
 use std::ops::Index;
 
-use config41::ColorPalette;
-use config41::CursorStyle;
 use smol_str::SmolStr;
 use vtepp::Params;
 
 use crate::C1Mode;
 use crate::ConformanceLevel;
-use crate::ShellIntegrationPhase;
 use crate::TerminalModes;
-use crate::charset;
 use crate::charset::CharacterSet;
 use crate::charset::GraphicSetSlot;
-use crate::dec::color::DecColorState;
-use crate::dec::color::effective_palette;
-use crate::dec::r#macro::MacroStore;
-use crate::dec::udk::UdkState;
-use crate::dec_color_state_from_palette;
+#[cfg(test)]
 use crate::drcs::DrcsStore;
-use crate::io::keyboard::KittyKeyboardState;
-use crate::mode;
 use crate::screen;
-use crate::screen::ActiveDisplay;
 use crate::screen::Screen;
-use crate::screen::StatusDisplayKind;
 use crate::screen::grid;
 use crate::screen::grid::Viewport;
-use crate::screen::palette_sync::apply_screen_palette;
-use crate::screen::palette_sync::sync_screen_erase_defaults;
 use crate::screen::row::LineAttr;
 
 mod csi;
@@ -38,7 +24,6 @@ pub(crate) mod write;
 
 pub(crate) fn requested_columns(
     action: &vtepp::Action<'_>,
-    screen: &Screen,
     modes: &TerminalModes,
 ) -> Option<u16> {
     let vtepp::Action::CsiDispatch {
@@ -49,13 +34,10 @@ pub(crate) fn requested_columns(
     else {
         return None;
     };
-    if modes.vt52_mode
-        || intermediates.as_slice() != b"$"
-        || params.iter().any(|group| group.len() > 1)
-    {
+    if modes.vt52_mode || intermediates.as_slice() != b"$" {
         return None;
     }
-    match csi_parse(screen, modes, params, b"$", '|') {
+    match csi_parse(modes, params, b"$", '|') {
         ParsedCsiAction::Resize(csi::resize::ResizeCsiAction::Columns(cols @ (80 | 132))) => {
             Some(cols)
         }
@@ -64,6 +46,7 @@ pub(crate) fn requested_columns(
 }
 
 pub(crate) use self::csi::CsiPreparation;
+pub(crate) use self::csi::apply_repeat;
 pub(crate) use self::csi::csi_apply;
 pub(crate) use self::csi::csi_parse;
 pub(crate) use self::csi::csi_preparation;
@@ -73,15 +56,6 @@ pub(crate) use self::esc::esc_parse;
 pub(crate) use self::status::apply_status_line_csi;
 pub(crate) use self::status::execute_status;
 pub(crate) use self::text::execute_with_scrollback_policy;
-pub(crate) use self::write::put_8bit_byte_with_scrollback_policy;
-pub(crate) use self::write::put_ascii_run_with_scrollback_policy;
-pub(crate) use self::write::put_grapheme_text;
-pub(crate) use self::write::put_printable_with_scrollback_policy_and_emoji_compat;
-pub(crate) use self::write::put_status_8bit_byte;
-pub(crate) use self::write::put_status_ascii_run;
-pub(crate) use self::write::put_status_printable;
-pub(crate) use self::write::put_status_text_run;
-pub(crate) use self::write::put_text_run_with_scrollback_policy_and_emoji_compat;
 
 const fn ascii_cell(byte: u8) -> SmolStr {
     match byte {
@@ -159,6 +133,16 @@ impl<'a> BorrowedParams<'a> {
         self.params.get(self.start + idx)
     }
 
+    pub(crate) fn group_first(
+        &self,
+        index: usize,
+    ) -> Option<u16> {
+        if index >= self.len {
+            return None;
+        }
+        self.params.group_first(self.start + index)
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.len
     }
@@ -193,6 +177,21 @@ impl Index<usize> for BorrowedParams<'_> {
 #[derive(Debug, Clone)]
 pub(super) enum ParsedCsiAction<'a> {
     Unsupported,
+    ColorStack(crate::dynamic_color::StackAction),
+    InvokeMacro(u16),
+    AssignDecColor {
+        item: u16,
+        fg: u16,
+        bg: u16,
+    },
+    AssignDecAlternateTextColor {
+        item: u16,
+        fg: u16,
+        bg: u16,
+    },
+    SelectDecLookupTable(u16),
+    ReportTerminalState,
+    ReportColorTable(crate::DecColorSpace),
     SetPrivateModes {
         enable: bool,
         modes: BorrowedParams<'a>,
@@ -291,7 +290,6 @@ pub(super) enum ParsedCsiAction<'a> {
     ReportSecondaryDeviceAttrs,
     ReportTertiaryDeviceAttrs,
     Main(MainCsiAction<'a>),
-    StatusLine(StatusLineCsiAction<'a>),
 }
 
 #[derive(Debug, Clone)]
@@ -365,7 +363,7 @@ pub(super) enum MainCsiAction<'a> {
     },
     SetAnsiModes {
         enable: bool,
-        modes: Vec<mode::AnsiMode>,
+        modes: BorrowedParams<'a>,
     },
 }
 
@@ -384,21 +382,6 @@ pub(super) enum CursorMove {
     VerticalRelative(u16),
     ForwardTab(u16),
     BackwardTab(u16),
-}
-
-#[derive(Debug, Clone)]
-pub(super) enum StatusLineCsiAction<'a> {
-    SetGraphicsRendition { params: BorrowedParams<'a> },
-    InsertChars { count: u16 },
-    HomeRow,
-    CursorForward { count: u16 },
-    CursorBackward { count: u16 },
-    CursorHorizontalAbsolute { col: u16 },
-    CursorPosition { col: u16 },
-    EraseInLine { mode: u16 },
-    DeleteChars { count: u16 },
-    EraseChars { count: u16 },
-    RepeatLastChar { count: u16 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -558,115 +541,6 @@ impl TryFrom<u16> for TabClearMode {
 
 fn can_negotiate_c1(modes: &TerminalModes) -> bool {
     !modes.vt52_mode && modes.conformance_level.supports_c1_negotiation()
-}
-
-#[bon::builder]
-pub(crate) fn apply_hard_reset_state(
-    screen: &mut Screen,
-    stash: &mut Screen,
-    viewport: &mut Viewport,
-    on_alt_screen: &mut bool,
-    modes: &mut TerminalModes,
-    kitty_keyboard: &mut KittyKeyboardState,
-    default_cursor_style: CursorStyle,
-    cursor_style: &mut CursorStyle,
-    saved_alt_cursor_style: &mut Option<CursorStyle>,
-    saved_modes: &mut std::collections::HashMap<mode::PrivateMode, bool>,
-    current_prompt_row: &mut Option<u64>,
-    shell_integration_phase: &mut ShellIntegrationPhase,
-    vt52_cursor_addr: &mut crate::Vt52CursorAddr,
-    palette: &mut ColorPalette,
-    base_palette: &ColorPalette,
-    dec_color: &mut DecColorState,
-    runtime_colors: &mut crate::RuntimeColorOverrides,
-    default_status_display: &StatusDisplayKind,
-    macros: &mut MacroStore,
-    udks: &mut UdkState,
-    drcs: &mut DrcsStore,
-    conformance_level: ConformanceLevel,
-    c1_mode: C1Mode,
-) {
-    crate::dynamic_color::clear_indexed(runtime_colors);
-    let reset_palette = crate::dynamic_color::runtime_palette(base_palette, runtime_colors);
-    *dec_color = dec_color_state_from_palette(&reset_palette);
-    *palette = effective_palette(&reset_palette, dec_color);
-    let total_rows = viewport.rows + screen::status_line_rows(screen);
-    if *on_alt_screen {
-        std::mem::swap(screen, stash);
-        *on_alt_screen = false;
-    }
-    for s in [&mut *screen, &mut *stash] {
-        apply_screen_palette(s, palette, dec_color);
-        screen::deactivate_page_memory(s, viewport);
-        s.active_command_block_started = false;
-        s.cursor = grid::Cursor::default();
-        s.pen = crate::color::PenState::new(palette.fg, palette.bg);
-        s.scroll_top = 0;
-        s.scroll_bottom = viewport.rows.saturating_sub(1);
-        s.left_margin = 0;
-        s.right_margin = viewport.cols.saturating_sub(1);
-        s.offset = 0;
-        s.saved_cursor = None;
-        s.cursor_save_mode = false;
-        s.current_hyperlink = None;
-        s.cursor_visible = true;
-        s.last_char = None;
-        s.tab_stops = screen::init_tab_stops(viewport.cols);
-        s.origin_mode = false;
-        s.nrc_mode = false;
-        s.upss = charset::UserPreferredSupplementalSet::DecSupplemental;
-        s.autowrap = true;
-        s.reverse_wrap = false;
-        s.extended_reverse_wrap = false;
-        s.app_cursor_keys = false;
-        s.attr_change_extent = grid::AttrChangeExtent::Stream;
-        s.app_keypad = false;
-        s.charset = charset::CharsetState::new();
-        s.active_display = ActiveDisplay::Main;
-        s.status_display = StatusDisplayKind::None;
-        s.status_line = None;
-        crate::apply_status_display_mode(
-            s,
-            total_rows,
-            viewport.cols,
-            *default_status_display,
-            palette,
-            None,
-        );
-        sync_screen_erase_defaults(s, dec_color);
-        let rows = total_rows
-            .saturating_sub(screen::status_line_rows(s))
-            .max(1);
-        s.scroll_bottom = rows - 1;
-        screen::clear_visible(s, &Viewport { rows, ..*viewport });
-    }
-    viewport.rows = total_rows.saturating_sub(screen::status_line_rows(screen));
-    *modes = TerminalModes {
-        default_pointer: modes.default_pointer,
-        grabbed_pointer: modes.grabbed_pointer,
-        pointer: modes.default_pointer,
-        s8c1t: modes.s8c1t,
-        allow_shift_escape: modes.allow_shift_escape,
-        alternate_scroll: modes.alternate_scroll,
-        legacy_keys: crate::LegacyKeys {
-            backspace_sends_bs: false,
-            modify_other_keys: crate::ModifyOtherKeys::Off,
-            ..modes.legacy_keys
-        },
-        ..TerminalModes::new()
-    };
-    modes.conformance_level = conformance_level;
-    modes.select_c1(c1_mode);
-    *kitty_keyboard = KittyKeyboardState::new();
-    *cursor_style = default_cursor_style;
-    *saved_alt_cursor_style = None;
-    saved_modes.clear();
-    *current_prompt_row = None;
-    *shell_integration_phase = ShellIntegrationPhase::None;
-    *vt52_cursor_addr = crate::Vt52CursorAddr::Idle;
-    macros.clear();
-    udks.clear();
-    drcs.clear();
 }
 
 /// Forward-scan tab stops from `start_col + 1`. Returns the column of the
@@ -831,14 +705,12 @@ pub(super) mod test_support {
         input: &[u8],
         f: impl for<'a> FnOnce(ParsedCsiAction<'a>) -> R,
     ) -> R {
-        let (screen, _) = setup();
         let modes = TerminalModes::new();
-        with_csi_action_and(input, &screen, &modes, f)
+        with_csi_action_and(input, &modes, f)
     }
 
     pub(super) fn with_csi_action_and<R>(
         input: &[u8],
-        screen: &Screen,
         modes: &TerminalModes,
         f: impl for<'a> FnOnce(ParsedCsiAction<'a>) -> R,
     ) -> R {
@@ -850,13 +722,7 @@ pub(super) mod test_support {
                 action,
             } = action
             {
-                return f(csi_parse(
-                    screen,
-                    modes,
-                    &params,
-                    intermediates.as_slice(),
-                    action,
-                ));
+                return f(csi_parse(modes, &params, intermediates.as_slice(), action));
             }
         }
         panic!("no CSI dispatch from input {input:?}");

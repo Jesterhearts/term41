@@ -1,16 +1,5 @@
 use font41::attrs::CellAttrs;
-use icu_properties::CodePointMapData;
-use icu_properties::props::BinaryProperty;
-use icu_properties::props::EmojiModifier;
-use icu_properties::props::EmojiModifierBase;
-use icu_properties::props::EmojiPresentation;
-use icu_properties::props::ExtendedPictographic;
-use icu_properties::props::GraphemeClusterBreak;
-use icu_properties::props::RegionalIndicator;
 use smol_str::SmolStr;
-use smol_str::SmolStrBuilder;
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
 use crate::Row;
@@ -22,7 +11,6 @@ use crate::color::ColorSource;
 use crate::parser::ascii_cell;
 use crate::parser::current_row_display_cols;
 use crate::screen;
-use crate::screen::PrintedCell;
 use crate::screen::StatusLine;
 use crate::screen::grid;
 use crate::screen::row::CellSpace;
@@ -31,17 +19,51 @@ use crate::screen::row::continuation_cell;
 use crate::screen::scroll;
 use crate::screen::scroll::ScrollRegion;
 
+mod ascii;
+mod grapheme;
 mod sized;
+mod target;
+use ascii::debug_assert_printable_ascii_run;
+pub(crate) use ascii::paced_ascii_chunk_len;
+use ascii::put_ascii_run_fast;
+use grapheme::MAX_CELL_TEXT_BYTES;
+use grapheme::can_extend_cell;
+use grapheme::grapheme_width;
+use grapheme::is_emoji_modifier;
+use grapheme::is_emoji_modifier_base;
+use grapheme::is_legacy_emoji_cluster;
+use grapheme::is_legacy_emoji_zero_width_control;
+use grapheme::is_regional_indicator;
+use grapheme::is_single_emoji_modifier;
+use grapheme::is_single_regional_indicator;
+use grapheme::is_zero_width_emoji_control;
+use grapheme::legacy_emoji_scalar_width_override;
+use grapheme::put_grapheme_text;
+use grapheme::should_try_extend_prev_cell;
+use grapheme::try_combine_cell_text;
 use sized::extend_sized_predecessor;
 pub(crate) use sized::put_sized_text;
-
-#[derive(Clone, Copy)]
-enum WriteTarget {
-    Main {
-        preserve_top_origin_scrollback: bool,
-    },
-    Status,
-}
+pub(crate) use target::WriteContext;
+use target::WriteTarget;
+use target::advance_target_cursor;
+use target::fit_char_to_target;
+use target::insert_end_col;
+pub(crate) use target::main_print_cols;
+use target::prepare_ascii_cursor;
+use target::print_cols_at;
+use target::set_target_last_char;
+use target::set_target_last_char_after_in_place_extension;
+use target::status_emoji_policy;
+pub(super) use target::status_line_mut;
+use target::target_clear_anchored_cells;
+use target::target_cols;
+use target::target_cursor_col;
+use target::target_last_char;
+use target::target_row_mut;
+use target::target_shift_chars;
+use target::target_style;
+use target::track_target_cell_edit;
+use target::uses_right_print_margin;
 
 #[derive(Clone, Copy)]
 struct CellStyle {
@@ -53,12 +75,6 @@ struct CellStyle {
     underline_color: Option<palette::Srgb<u8>>,
     underline_index: ColorSource,
     link: Option<screen::hyperlink::HyperlinkId>,
-}
-
-pub(super) fn status_line_mut(screen: &mut Screen) -> Option<&mut StatusLine> {
-    screen::status_line_writable(screen)
-        .then_some(screen.status_line.as_mut())
-        .flatten()
 }
 
 pub(super) fn status_shift_chars(
@@ -116,31 +132,24 @@ pub(super) fn status_erase_chars(
 }
 
 #[inline(always)]
-pub(crate) fn put_ascii_run_with_scrollback_policy(
+pub(crate) fn put_ascii_run(
     screen: &mut Screen,
-    viewport: &Viewport,
     run: &[u8],
-    insert_mode: bool,
-    preserve_top_origin_scrollback: bool,
+    context: WriteContext,
+    widths: Option<&mut font41::GraphemeWidths>,
 ) {
-    put_ascii_run_impl(
-        screen,
-        viewport,
-        WriteTarget::Main {
-            preserve_top_origin_scrollback,
-        },
-        run,
-        insert_mode,
-    );
-}
-
-pub(crate) fn put_status_ascii_run(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    run: &[u8],
-    insert_mode: bool,
-) {
-    put_ascii_run_impl(screen, viewport, WriteTarget::Status, run, insert_mode);
+    if context.grapheme_mode {
+        put_grapheme_text(screen, str::from_utf8(run).unwrap(), context, widths);
+    } else {
+        screen.grapheme_continuation = false;
+        put_ascii_run_impl(
+            screen,
+            &context.viewport,
+            context.target,
+            run,
+            context.insert_mode,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -304,214 +313,62 @@ pub(super) fn translated_fill_codepoint(
 }
 
 #[inline(always)]
-pub(crate) fn put_printable_with_scrollback_policy_and_emoji_compat(
+pub(crate) fn put_printable(
     screen: &mut Screen,
-    viewport: &Viewport,
     s: SmolStr,
-    insert_mode: bool,
-    preserve_top_origin_scrollback: bool,
-    legacy_emoji_compatibility: EmojiPolicy,
+    context: WriteContext,
+    widths: Option<&mut font41::GraphemeWidths>,
 ) {
-    put_printable_impl(
-        screen,
-        viewport,
-        WriteTarget::Main {
-            preserve_top_origin_scrollback,
-        },
-        s,
-        insert_mode,
-        legacy_emoji_compatibility,
-    );
-}
-
-fn status_emoji_policy(emoji: EmojiPolicy) -> EmojiPolicy {
-    // Shell command editing only applies to the main display.
-    match emoji {
-        EmojiPolicy::Shell => EmojiPolicy::Combine,
-        other => other,
+    if context.grapheme_mode {
+        put_grapheme_text(screen, s.as_str(), context, widths);
+    } else {
+        screen.grapheme_continuation = false;
+        put_printable_impl(
+            screen,
+            &context.viewport,
+            context.target,
+            s,
+            context.insert_mode,
+            context.emoji,
+        );
     }
 }
 
-pub(crate) fn put_status_printable(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    s: SmolStr,
-    insert_mode: bool,
-    emoji: EmojiPolicy,
-) {
-    put_printable_impl(
-        screen,
-        viewport,
-        WriteTarget::Status,
-        s,
-        insert_mode,
-        status_emoji_policy(emoji),
-    );
-}
-
 #[inline(always)]
-pub(crate) fn put_8bit_byte_with_scrollback_policy(
+pub(crate) fn put_8bit_byte(
     screen: &mut Screen,
-    viewport: &Viewport,
     byte: u8,
-    insert_mode: bool,
-    preserve_top_origin_scrollback: bool,
+    context: WriteContext,
 ) {
     put_8bit_byte_impl(
         screen,
-        viewport,
-        WriteTarget::Main {
-            preserve_top_origin_scrollback,
-        },
+        &context.viewport,
+        context.target,
         byte,
-        insert_mode,
+        context.insert_mode,
     );
-}
-
-pub(crate) fn put_status_8bit_byte(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    byte: u8,
-    insert_mode: bool,
-) {
-    put_8bit_byte_impl(screen, viewport, WriteTarget::Status, byte, insert_mode);
 }
 
 #[inline(always)]
-pub(crate) fn put_text_run_with_scrollback_policy_and_emoji_compat(
+pub(crate) fn put_text_run(
     screen: &mut Screen,
-    viewport: &Viewport,
     run: &str,
-    insert_mode: bool,
-    preserve_top_origin_scrollback: bool,
-    legacy_emoji_compatibility: EmojiPolicy,
-) {
-    put_text_run_impl(
-        screen,
-        viewport,
-        WriteTarget::Main {
-            preserve_top_origin_scrollback,
-        },
-        run,
-        insert_mode,
-        legacy_emoji_compatibility,
-    );
-}
-
-pub(crate) fn put_status_text_run(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    run: &str,
-    insert_mode: bool,
-    emoji: EmojiPolicy,
-) {
-    put_text_run_impl(
-        screen,
-        viewport,
-        WriteTarget::Status,
-        run,
-        insert_mode,
-        status_emoji_policy(emoji),
-    );
-}
-
-pub(crate) fn put_grapheme_text(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    mut text: &str,
-    insert_mode: bool,
-    preserve_top_origin_scrollback: bool,
-    mut widths: Option<&mut font41::GraphemeWidths>,
-) {
-    let target = if screen.active_display == screen::ActiveDisplay::Status
-        && screen::status_line_writable(screen)
-    {
-        WriteTarget::Status
-    } else {
-        WriteTarget::Main {
-            preserve_top_origin_scrollback,
-        }
-    };
-
-    while let Some(ch) = text.chars().next() {
-        let ascii_can_batch = ch.is_ascii()
-            && screen.charset.single_shift.is_none()
-            && !charset::gl_charset_requires_translation(&screen.charset, screen.nrc_mode)
-            && (!screen.grapheme_continuation
-                || target_last_char(screen, target).is_some_and(|last| last.text.is_ascii()));
-        if ascii_can_batch {
-            let len = text.as_bytes().iter().take_while(|b| b.is_ascii()).count();
-            put_ascii_run_fast(
-                screen,
-                viewport,
-                target,
-                &text.as_bytes()[..len],
-                insert_mode,
-            );
-            screen.grapheme_continuation = true;
-            text = &text[len..];
-            continue;
-        }
-
-        let scalar = &text[..ch.len_utf8()];
-        text = &text[ch.len_utf8()..];
-        // GL designations still apply to ASCII. UTF-8 scalars are already
-        // decoded, so GR mappings apply only on the 8-bit write path.
-        let mapped = if ch.is_ascii() {
-            translated_codepoint(screen, ch)
-        } else {
-            // A single shift applies to one character. Do not carry it over
-            // to the next ASCII character if this scalar cannot use it.
-            screen.charset.single_shift = None;
-            None
-        };
-        if let Some(mapped) = mapped.filter(|mapped| mapped.as_str() != scalar) {
-            put_char_to_target(screen, viewport, target, mapped, insert_mode, Some(1));
-            screen.grapheme_continuation = true;
-        } else if screen.grapheme_continuation
-            && let Some((text, width)) =
-                extend_sized_predecessor(screen, viewport, target, scalar, insert_mode)
-        {
-            set_target_last_char(screen, target, text, width);
-            screen.grapheme_continuation = true;
-        } else if !screen.grapheme_continuation
-            || !extend_grapheme(
-                screen,
-                viewport,
-                target,
-                scalar,
-                insert_mode,
-                GraphemeExtension::Unicode(widths.as_deref_mut()),
-            )
-        {
-            let attrs = target_style(screen, target).unwrap().attrs;
-            let mut width = grapheme_width(scalar, attrs, widths.as_deref_mut());
-            if width == 0
-                && CodePointMapData::<GraphemeClusterBreak>::new().get(ch)
-                    == GraphemeClusterBreak::Prepend
-            {
-                // A prepend mark needs an anchor until its base arrives.
-                width = 1;
-            }
-            screen.grapheme_continuation = width > 0;
-            put_char_to_target(
-                screen,
-                viewport,
-                target,
-                SmolStr::new_inline(scalar),
-                insert_mode,
-                Some(width),
-            );
-        }
-    }
-}
-
-fn grapheme_width(
-    text: &str,
-    attrs: CellAttrs,
+    context: WriteContext,
     widths: Option<&mut font41::GraphemeWidths>,
-) -> usize {
-    crate::grapheme_columns(text, || widths.map_or(1, |w| w.columns(text, attrs)))
+) {
+    if context.grapheme_mode {
+        put_grapheme_text(screen, run, context, widths);
+    } else {
+        screen.grapheme_continuation = false;
+        put_text_run_impl(
+            screen,
+            &context.viewport,
+            context.target,
+            run,
+            context.insert_mode,
+            context.emoji,
+        );
+    }
 }
 
 enum GraphemeExtension<'a> {
@@ -561,13 +418,9 @@ fn extend_grapheme(
     if row.cells[col].len().saturating_add(scalar.len()) > MAX_CELL_TEXT_BYTES {
         return crate::sized_grapheme_width(scalar) == 0;
     }
-    let mut builder = SmolStrBuilder::new();
-    builder.push_str(&row.cells[col]);
-    builder.push_str(scalar);
-    let combined = builder.finish();
-    if combined.graphemes(true).nth(1).is_some() || font41::drcs_cell_text(&combined) != combined {
+    let Some(combined) = try_combine_cell_text(&row.cells[col], scalar) else {
         return false;
-    }
+    };
 
     // Keep the occupied width if a selector or combining mark would narrow it.
     let mut width = if row.clipped_wide {
@@ -604,6 +457,7 @@ fn extend_grapheme(
         None
     };
     if width == old_width || (needs_relocation && relocation.is_none()) {
+        track_target_cell_edit(screen, viewport, target, col);
         let row = target_row_mut(screen, viewport, target).unwrap();
         row.invalidate_kitty_placeholders();
         row.cells[col] = combined.clone();
@@ -615,6 +469,7 @@ fn extend_grapheme(
         set_target_last_char_after_in_place_extension(screen, viewport, target, combined, width);
     } else {
         if let Some((fit, fitted_width)) = relocation {
+            track_target_cell_edit(screen, viewport, target, col);
             let row = target_row_mut(screen, viewport, target).unwrap();
             row.clear_expanded_range(col..end, defaults.0, defaults.1, defaults.2, defaults.3);
             let preserve_scrollback = match target {
@@ -744,14 +599,7 @@ fn put_char_impl(
     insert_mode: bool,
     legacy_emoji_compatibility: EmojiPolicy,
 ) -> bool {
-    let cursor_col = target_cursor_col(screen, target);
-    if let Some((text, width)) = extend_sized_predecessor(screen, viewport, target, &s, insert_mode)
-    {
-        if target_cursor_col(screen, target) == cursor_col {
-            set_target_last_char_after_in_place_extension(screen, viewport, target, text, width);
-        } else {
-            set_target_last_char(screen, target, text, width);
-        }
+    if extend_sized_and_record(screen, viewport, target, &s, insert_mode, true) {
         return true;
     }
     if legacy_emoji_compatibility != EmojiPolicy::Combine && is_legacy_emoji_zero_width_control(&s)
@@ -804,6 +652,28 @@ fn put_char_impl(
 
     let width_override = legacy_emoji_scalar_width_override(&s, legacy_emoji_compatibility);
     put_char_to_target(screen, viewport, target, s, insert_mode, width_override)
+}
+
+fn extend_sized_and_record(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    target: WriteTarget,
+    suffix: &str,
+    insert_mode: bool,
+    preserve_addressed_cursor: bool,
+) -> bool {
+    let cursor_col = target_cursor_col(screen, target);
+    let Some((text, width)) =
+        extend_sized_predecessor(screen, viewport, target, suffix, insert_mode)
+    else {
+        return false;
+    };
+    if preserve_addressed_cursor && target_cursor_col(screen, target) == cursor_col {
+        set_target_last_char_after_in_place_extension(screen, viewport, target, text, width);
+    } else {
+        set_target_last_char(screen, target, text, width);
+    }
+    true
 }
 
 #[inline(always)]
@@ -965,158 +835,6 @@ fn utf8_char_len(lead: u8) -> usize {
 }
 
 #[inline(always)]
-fn put_ascii_run_fast(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    target: WriteTarget,
-    run: &[u8],
-    insert_mode: bool,
-) {
-    debug_assert_printable_ascii_run(run);
-    let Some(style) = target_style(screen, target) else {
-        return;
-    };
-    let mut i = 0;
-    while i < run.len() {
-        if run.len() - i >= viewport.cols as usize
-            && matches!(target, WriteTarget::Main { .. })
-            && !insert_mode
-            && write_recycled_ascii_row(screen, viewport, &run[i..], style)
-        {
-            i += viewport.cols as usize;
-            set_target_last_char(screen, target, ascii_cell(run[i - 1]), 1);
-            continue;
-        }
-        if !prepare_ascii_cursor(screen, viewport, target) {
-            // Skipping a lower slice can move the cursor past a blocked byte.
-            i += 1;
-            continue;
-        }
-
-        let cols = target_cols(screen, viewport, target).unwrap() as usize;
-        let col = target_cursor_col(screen, target).unwrap() as usize;
-        let remaining_cols = match target {
-            WriteTarget::Main { .. } => {
-                let row = screen::active_row_index(screen, viewport);
-                // In insert mode the shift ends at the right margin only
-                // when the starting column is inside the margins.
-                let left = screen.left_margin as usize;
-                let limit = if insert_mode && col < left {
-                    cols.min(left)
-                } else {
-                    cols
-                };
-                screen.grid.rows[row]
-                    .sized_text
-                    .iter()
-                    .filter(|slice| slice.row_offset != 0 && slice.col > col)
-                    .map(|slice| slice.col)
-                    .min()
-                    .unwrap_or(limit)
-                    .min(limit)
-                    - col
-            }
-            WriteTarget::Status => cols - col,
-        };
-        let chunk_len = (run.len() - i).min(remaining_cols);
-
-        if insert_mode {
-            target_shift_chars(screen, viewport, target, col, chunk_len);
-        }
-
-        target_clear_anchored_cells(screen, viewport, target, col, col + chunk_len);
-        write_ascii_chunk(
-            target_row_mut(screen, viewport, target).unwrap(),
-            col,
-            &run[i..i + chunk_len],
-            style,
-        );
-        advance_target_cursor(screen, target, chunk_len as u32);
-        i += chunk_len;
-        set_target_last_char(screen, target, ascii_cell(run[i - 1]), 1);
-    }
-}
-
-pub(crate) fn paced_ascii_chunk_len(
-    screen: &Screen,
-    viewport: &Viewport,
-    len: usize,
-) -> usize {
-    if screen::status_line_selected(screen) || screen.cursor.row > screen.scroll_bottom {
-        return len;
-    }
-    let viewport = screen::screen_viewport(screen, viewport);
-    let row = screen::active_row_index(screen, &viewport);
-    if screen
-        .grid
-        .rows
-        .get(row)
-        .is_some_and(|row| !row.sized_text.is_empty())
-    {
-        // Reserved cells in lower slices can force an early wrap.
-        return 1;
-    }
-    if !screen.autowrap {
-        return len;
-    }
-    if screen.charset.single_shift.is_some()
-        || charset::gl_charset_requires_translation(&screen.charset, screen.nrc_mode)
-        || (screen.grapheme_continuation
-            && screen
-                .last_char
-                .as_ref()
-                .is_some_and(|last| !last.text.is_ascii()))
-    {
-        return 1;
-    }
-    let remaining = main_print_cols(screen, &viewport).saturating_sub(screen.cursor.col);
-    // At a pending wrap, write just the byte that triggers the scroll.
-    len.min(remaining.max(1) as usize)
-}
-
-/// A full row written immediately after a bottom-edge wrap can replace the
-/// evicted row in one pass. Selection tracking needs the intermediate blank.
-fn write_recycled_ascii_row(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    run: &[u8],
-    style: CellStyle,
-) -> bool {
-    if screen.cursor.col != viewport.cols
-        || !screen.autowrap
-        || screen.cursor.row != screen.scroll_bottom
-        || !matches!(
-            scroll::margin_scroll_region(screen, viewport),
-            ScrollRegion::Viewport
-        )
-        || screen.page_memory.is_some()
-        || screen.grid.selection_edit.is_some()
-        || !screen.grid.can_recycle_row(viewport)
-        || screen.grid.rows[0].len() != viewport.cols
-    {
-        return false;
-    }
-
-    let grid = &mut screen.grid;
-    let bottom = grid.rows.len() - 1;
-    let previous = &mut grid.rows[bottom];
-    if previous.line_attr != screen::row::LineAttr::Normal {
-        return false;
-    }
-    previous.wrapped = true;
-    previous.wrap_end = None;
-    let mut row = grid.pop_front_row().expect("full grid has a front row");
-    row.reset_for_overwrite();
-    let width = viewport.cols as usize;
-    write_ascii_chunk(&mut row, 0, &run[..width], style);
-    grid.rows.push_back(row);
-    screen.images.trim_front(1);
-    screen.images.clear_written_cells(bottom, 0, width);
-    screen.scroll_generation = screen.scroll_generation.wrapping_add(1);
-    true
-}
-
-#[inline(always)]
 fn put_char_to_target(
     screen: &mut Screen,
     viewport: &Viewport,
@@ -1153,34 +871,6 @@ fn put_char_to_target(
     );
     advance_target_cursor(screen, target, width as u32);
     true
-}
-
-#[inline(always)]
-fn write_ascii_chunk(
-    row: &mut Row,
-    col: usize,
-    chunk: &[u8],
-    style: CellStyle,
-) {
-    let end = col + chunk.len();
-    if col == 0 {
-        row.clipped_wide = false;
-    }
-    if row.wrap_end.is_some_and(|wrap_end| end > wrap_end) {
-        row.wrap_end = None;
-    }
-
-    if row.has_wide_cells {
-        clear_overlapping_cells(row, col, end, style);
-    }
-
-    for (cell, &b) in row.cells[col..col + chunk.len()].iter_mut().zip(chunk) {
-        *cell = ascii_cell(b);
-    }
-    for (space, &byte) in row.spaces[col..end].iter_mut().zip(chunk) {
-        *space = crate::screen::row::CellSpace::from_printed_space(byte == b' ');
-    }
-    fill_row_style(row, col, chunk.len(), style);
 }
 
 #[inline(always)]
@@ -1223,50 +913,6 @@ fn clear_overlapping_cells(
 }
 
 #[inline(always)]
-fn should_try_extend_prev_cell(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(ch) = chars.next() else {
-        return false;
-    };
-    if chars.next().is_some() {
-        return true;
-    }
-
-    is_grapheme_extension_candidate(ch)
-}
-
-#[inline(always)]
-fn is_grapheme_extension_candidate(ch: char) -> bool {
-    ch.width() == Some(0)
-        || is_emoji_modifier(ch)
-        || is_extended_pictographic(ch)
-        || is_regional_indicator(ch)
-}
-
-fn is_single_regional_indicator(text: &str) -> bool {
-    let mut chars = text.chars();
-    chars.next().is_some_and(is_regional_indicator) && chars.next().is_none()
-}
-
-#[inline(always)]
-fn is_regional_indicator(ch: char) -> bool {
-    RegionalIndicator::for_char(ch)
-}
-
-#[inline(always)]
-fn is_extended_pictographic(ch: char) -> bool {
-    ExtendedPictographic::for_char(ch)
-}
-
-#[inline(always)]
-fn debug_assert_printable_ascii_run(run: &[u8]) {
-    debug_assert!(
-        run.iter().all(|&b| (0x20..=0x7E).contains(&b)),
-        "put_ascii_run_fast requires printable ASCII bytes"
-    );
-}
-
-#[inline(always)]
 fn write_styled_glyph(
     row: &mut Row,
     col: usize,
@@ -1284,8 +930,8 @@ fn write_styled_glyph(
         clear_overlapping_cells(row, col, col + width, style);
     }
     row.cells[col] = s.clone();
-    row.spaces[col..col + width].fill(crate::screen::row::CellSpace::Ordinary);
-    row.spaces[col] = crate::screen::row::CellSpace::from_printed_space(s == " ");
+    row.spaces[col..col + width].fill(CellSpace::Ordinary);
+    row.spaces[col] = CellSpace::from_printed_space(s == " ");
     row.may_have_kitty_placeholder |= s.starts_with(crate::image::KITTY_UNICODE_PLACEHOLDER);
     if width > 1 {
         row.cells[col + 1..col + width].fill(continuation_cell());
@@ -1344,315 +990,6 @@ fn screen_style(screen: &Screen) -> CellStyle {
 }
 
 #[inline(always)]
-fn status_style(status: &StatusLine) -> CellStyle {
-    CellStyle {
-        fg: status.pen.fg,
-        fg_index: status.pen.fg_index,
-        bg: status.pen.bg,
-        bg_index: status.pen.bg_index,
-        attrs: status.pen.attrs,
-        underline_color: status.pen.underline_color,
-        underline_index: status.pen.underline_index,
-        link: status.current_hyperlink,
-    }
-}
-
-#[inline(always)]
-fn status_line_ref(screen: &Screen) -> Option<&StatusLine> {
-    screen::status_line_writable(screen)
-        .then_some(screen.status_line.as_ref())
-        .flatten()
-}
-
-#[inline(always)]
-fn target_style(
-    screen: &Screen,
-    target: WriteTarget,
-) -> Option<CellStyle> {
-    match target {
-        WriteTarget::Main { .. } => Some(screen_style(screen)),
-        WriteTarget::Status => status_line_ref(screen).map(status_style),
-    }
-}
-
-#[inline(always)]
-fn target_cols(
-    screen: &Screen,
-    viewport: &Viewport,
-    target: WriteTarget,
-) -> Option<u32> {
-    match target {
-        WriteTarget::Main { .. } => Some(main_print_cols(screen, viewport)),
-        WriteTarget::Status => status_line_ref(screen).map(|status| status.row.len().max(1)),
-    }
-}
-
-pub(crate) fn main_print_cols(
-    screen: &Screen,
-    viewport: &Viewport,
-) -> u32 {
-    print_cols_at(
-        screen,
-        current_row_display_cols(screen, viewport),
-        screen.cursor.col,
-    )
-}
-
-fn print_cols_at(
-    screen: &Screen,
-    cols: u32,
-    col: u32,
-) -> u32 {
-    if uses_right_print_margin(screen, col) {
-        cols.min(screen.right_margin.saturating_add(1))
-    } else {
-        cols
-    }
-}
-
-fn uses_right_print_margin(
-    screen: &Screen,
-    col: u32,
-) -> bool {
-    // A print at the margin leaves the cursor one column past it.
-    // Cursor addressing can reach the same column, but clears the last print.
-    col <= screen.right_margin
-        || (col == screen.right_margin.saturating_add(1) && screen.last_char.is_some())
-}
-
-#[inline(always)]
-fn target_cursor_col(
-    screen: &Screen,
-    target: WriteTarget,
-) -> Option<u32> {
-    match target {
-        WriteTarget::Main { .. } => Some(screen.cursor.col),
-        WriteTarget::Status => status_line_ref(screen).map(|status| status.cursor.col),
-    }
-}
-
-#[inline(always)]
-fn set_target_last_char(
-    screen: &mut Screen,
-    target: WriteTarget,
-    last: SmolStr,
-    width: usize,
-) {
-    let cell = PrintedCell { text: last, width };
-    match target {
-        WriteTarget::Main { .. } => screen.last_char = Some(cell),
-        WriteTarget::Status => {
-            if let Some(status) = status_line_mut(screen) {
-                status.last_char = Some(cell);
-            }
-        }
-    }
-}
-
-fn set_target_last_char_after_in_place_extension(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    target: WriteTarget,
-    text: SmolStr,
-    width: usize,
-) {
-    // Cursor addressing clears last_char. At the first column outside the
-    // margin, restoring it would turn an in-place edit into pending wrap.
-    if matches!(target, WriteTarget::Main { .. })
-        && screen.cursor.col == screen.right_margin + 1
-        && screen.last_char.is_none()
-        && screen.cursor.col < current_row_display_cols(screen, viewport)
-    {
-        return;
-    }
-    set_target_last_char(screen, target, text, width);
-}
-
-fn target_last_char(
-    screen: &Screen,
-    target: WriteTarget,
-) -> Option<&PrintedCell> {
-    match target {
-        WriteTarget::Main { .. } => screen.last_char.as_ref(),
-        WriteTarget::Status => status_line_ref(screen)?.last_char.as_ref(),
-    }
-}
-
-#[inline(always)]
-fn prepare_ascii_cursor(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    target: WriteTarget,
-) -> bool {
-    match target {
-        WriteTarget::Main {
-            preserve_top_origin_scrollback,
-        } => {
-            screen::ensure_cursor_row_exists(screen, viewport);
-            let cols = main_print_cols(screen, viewport);
-            if screen.cursor.col >= cols {
-                if screen.autowrap {
-                    soft_wrap(screen, viewport, preserve_top_origin_scrollback, None);
-                } else {
-                    screen.cursor.col = cols - 1;
-                }
-            }
-            sized::skip_lower_slices(screen, viewport, 1, preserve_top_origin_scrollback).is_some()
-        }
-        WriteTarget::Status => {
-            let Some(status) = status_line_mut(screen) else {
-                return false;
-            };
-            let cols = status.row.len().max(1);
-            if status.cursor.col >= cols {
-                status.cursor.col = cols - 1;
-            }
-            true
-        }
-    }
-}
-
-#[inline(always)]
-fn fit_char_to_target(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    target: WriteTarget,
-    natural_width: usize,
-) -> Option<usize> {
-    match target {
-        WriteTarget::Main {
-            preserve_top_origin_scrollback,
-        } => {
-            screen::ensure_cursor_row_exists(screen, viewport);
-            let cols = main_print_cols(screen, viewport);
-            let width = natural_width.min(cols as usize);
-            if screen.cursor.col + width as u32 > cols {
-                if screen.autowrap {
-                    let wrap_end = early_wrap_end(screen, viewport, cols as usize);
-                    soft_wrap(screen, viewport, preserve_top_origin_scrollback, wrap_end);
-                    let width = natural_width.min(
-                        main_print_cols(screen, viewport).saturating_sub(screen.cursor.col)
-                            as usize,
-                    );
-                    return sized::skip_lower_slices(
-                        screen,
-                        viewport,
-                        width,
-                        preserve_top_origin_scrollback,
-                    );
-                } else {
-                    screen.cursor.col = cols.saturating_sub(width as u32);
-                }
-            }
-            sized::skip_lower_slices(screen, viewport, width, preserve_top_origin_scrollback)
-        }
-        WriteTarget::Status => {
-            let status = status_line_mut(screen)?;
-            let cols = status.row.len().max(1);
-            let width = natural_width.min(cols as usize);
-            if status.cursor.col + width as u32 > cols {
-                status.cursor.col = cols.saturating_sub(width as u32);
-            }
-            Some(width)
-        }
-    }
-}
-
-#[inline(always)]
-fn target_shift_chars(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    target: WriteTarget,
-    anchor_col: usize,
-    count: usize,
-) {
-    match target {
-        WriteTarget::Main { .. } => {
-            let viewport = screen::screen_viewport(screen, viewport);
-            let end_col = insert_end_col(screen, &viewport, anchor_col as u32);
-            grid::shift_chars(
-                &mut screen.grid,
-                &mut screen.cursor,
-                &viewport,
-                &mut screen.images,
-                count as u16,
-                end_col,
-            );
-        }
-        WriteTarget::Status => {
-            if let Some(status) = status_line_mut(screen) {
-                status_shift_chars(status, count);
-            }
-        }
-    }
-}
-
-fn insert_end_col(
-    screen: &Screen,
-    viewport: &Viewport,
-    anchor_col: u32,
-) -> u32 {
-    if (screen.left_margin..=screen.right_margin).contains(&anchor_col) {
-        screen.right_margin + 1
-    } else {
-        viewport.cols
-    }
-}
-
-#[inline(always)]
-fn target_clear_anchored_cells(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    target: WriteTarget,
-    left_col: usize,
-    right_col: usize,
-) {
-    if !matches!(target, WriteTarget::Main { .. }) {
-        return;
-    }
-
-    screen::ensure_cursor_row_exists(screen, viewport);
-    let row = screen::active_row_index(screen, viewport);
-    grid::sized::erase_intersecting(&mut screen.grid, row, left_col..right_col, false);
-    screen.images.clear_written_cells(row, left_col, right_col);
-}
-
-#[inline(always)]
-fn target_row_mut<'a>(
-    screen: &'a mut Screen,
-    viewport: &Viewport,
-    target: WriteTarget,
-) -> Option<&'a mut Row> {
-    match target {
-        WriteTarget::Main { .. } => {
-            screen::ensure_cursor_row_exists(screen, viewport);
-            let row = screen::active_row_index(screen, viewport);
-            screen.grid.track_selection_row(row);
-            Some(&mut screen.grid.rows[row])
-        }
-        WriteTarget::Status => status_line_mut(screen).map(|status| &mut status.row),
-    }
-}
-
-#[inline(always)]
-fn advance_target_cursor(
-    screen: &mut Screen,
-    target: WriteTarget,
-    num_graphemes: u32,
-) {
-    match target {
-        WriteTarget::Main { .. } => {
-            screen.cursor.col += num_graphemes;
-        }
-        WriteTarget::Status => {
-            if let Some(status) = status_line_mut(screen) {
-                status.cursor.col += num_graphemes;
-            }
-        }
-    }
-}
-
-#[inline(always)]
 fn try_extend_prev_cell(
     screen: &mut Screen,
     viewport: &Viewport,
@@ -1697,6 +1034,9 @@ fn try_extend_prev_main_cell(
         prev_row, prev_col, s, row.cells
     );
     let result = try_extend_row_cell(row, prev_col, s, legacy_emoji_compatibility)?;
+    screen
+        .grid
+        .track_command_cell_edit(prev_row, prev_col..prev_col + 1);
     if prev_row != active_row {
         screen.grid.combined_predecessor_row = Some(screen.grid.total_popped + prev_row);
     }
@@ -1750,22 +1090,7 @@ fn try_extend_row_cell(
         trace!("Previous cell has no printed text, cannot combine");
         return None;
     }
-    if font41::drcs_cell_text(prev) != prev.as_str() {
-        return None;
-    }
-
-    let mut combined = SmolStrBuilder::new();
-    combined.push_str(prev);
-    combined.push_str(s);
-    let combined = combined.finish();
-
-    if combined.graphemes(true).count() > 1 || font41::drcs_cell_text(&combined) != combined {
-        trace!(
-            "Combined string {:?} is not a single grapheme, cannot combine",
-            combined
-        );
-        return None;
-    }
+    let combined = try_combine_cell_text(prev, s)?;
 
     if legacy_emoji_compatibility && is_legacy_emoji_cluster(&combined) {
         trace!("Legacy emoji compatibility blocks combining {:?}", combined);
@@ -1775,63 +1100,6 @@ fn try_extend_row_cell(
     row.invalidate_kitty_placeholders();
     row.cells[col] = combined.clone();
     Some((combined, cell_width_at(&row.cells, col)))
-}
-
-fn can_extend_cell(
-    row: &Row,
-    col: usize,
-) -> bool {
-    let text = &row.cells[col];
-    !text.is_empty() && (text != " " || row.spaces[col] == CellSpace::Printed)
-}
-
-const MAX_CELL_TEXT_BYTES: usize = 128;
-
-fn is_legacy_emoji_cluster(s: &str) -> bool {
-    s.chars().any(|ch| {
-        is_zero_width_emoji_control(ch)
-            || is_emoji_modifier(ch)
-            || is_emoji_modifier_base(ch)
-            || is_emoji_presentation_scalar(ch)
-    })
-}
-
-fn is_legacy_emoji_zero_width_control(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(ch) = chars.next() else {
-        return false;
-    };
-    chars.next().is_none() && is_zero_width_emoji_control(ch)
-}
-
-fn legacy_emoji_scalar_width_override(
-    s: &str,
-    policy: EmojiPolicy,
-) -> Option<usize> {
-    (is_single_emoji_modifier(s)
-        || (policy == EmojiPolicy::Legacy && is_single_regional_indicator(s)))
-    .then_some(2)
-}
-
-fn is_single_emoji_modifier(s: &str) -> bool {
-    let mut chars = s.chars();
-    chars.next().is_some_and(is_emoji_modifier) && chars.next().is_none()
-}
-
-fn is_zero_width_emoji_control(ch: char) -> bool {
-    matches!(ch, '\u{200D}' | '\u{FE0E}' | '\u{FE0F}')
-}
-
-fn is_emoji_modifier(ch: char) -> bool {
-    EmojiModifier::for_char(ch)
-}
-
-fn is_emoji_modifier_base(ch: char) -> bool {
-    EmojiModifierBase::for_char(ch)
-}
-
-fn is_emoji_presentation_scalar(ch: char) -> bool {
-    EmojiPresentation::for_char(ch)
 }
 
 fn early_wrap_end(

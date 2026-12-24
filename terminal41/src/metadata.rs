@@ -88,6 +88,8 @@ pub enum ShellIntegrationPhase {
 /// extraction, and duration display in the gutter popup.
 #[derive(Debug)]
 pub struct CommandMeta {
+    pub(crate) observed_command: Option<ObservedCommand>,
+    pub(crate) command_cells_overwritten: bool,
     /// Column where the user's command text begins (from OSC 133 `B`).
     /// `None` when the shell doesn't emit `B`.
     pub command_col: Option<u32>,
@@ -117,6 +119,8 @@ pub struct CommandMeta {
 impl CommandMeta {
     pub(crate) fn new() -> Self {
         Self {
+            observed_command: None,
+            command_cells_overwritten: false,
             command_col: None,
             command_row: None,
             output_row: None,
@@ -128,6 +132,12 @@ impl CommandMeta {
             untrusted_command_line: None,
         }
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct ObservedCommand {
+    pub(crate) text: Option<String>,
+    pub(crate) rerunnable: bool,
 }
 
 /// Per-prompt metadata indexed by absolute row in the primary grid.

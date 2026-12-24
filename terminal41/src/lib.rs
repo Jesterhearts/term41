@@ -88,7 +88,6 @@ pub use crate::dec::color::table_color as dec_table_color;
 pub use crate::dec::udk::DecModifierKey;
 pub use crate::dec::udk::LocalFunctionKeyControl;
 pub use crate::dec::udk::ModifierKeyControl;
-pub(crate) use crate::dispatch::CsiAction;
 pub(crate) use crate::drcs::DrcsStore;
 pub use crate::dynamic_color::BackgroundColor;
 #[doc(hidden)]
@@ -392,7 +391,7 @@ mod terminal_effects_tests {
         term.process(b"\x1b]133;R;start;term41=local\x07\r\n\x1b]133;R;end;term41=local\x07");
         assert!(term.effects.input_context_changed);
         assert!(term.trusted_shell_prompt());
-        assert!(term.inner.shell_prompt_trust.right_prompt.is_none());
+        assert!(term.inner.shell_prompt_trust.draft.right_prompt.is_none());
     }
 }
 

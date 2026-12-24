@@ -106,12 +106,21 @@ pub struct Grid {
     pub(crate) row_shifts: Vec<RowShift>,
     pub(crate) scrolled_rows: Vec<Range<usize>>,
     pub(crate) selection_edit: Option<SelectionEdit>,
+    pub(crate) command_cell_watch: Option<CommandCellWatch>,
     /// Default foreground color for new / cleared cells (from palette).
     pub default_fg: Srgb<u8>,
     pub(crate) default_fg_source: ColorSource,
     /// Default background color for new / cleared cells (from palette).
     pub default_bg: Srgb<u8>,
     pub(crate) default_bg_source: ColorSource,
+}
+
+#[derive(Debug)]
+pub(crate) struct CommandCellWatch {
+    pub prompt_row: u64,
+    pub start: crate::prompt::TextPoint,
+    pub end: crate::prompt::TextPoint,
+    pub overwritten: bool,
 }
 
 #[derive(Debug)]
@@ -142,6 +151,47 @@ pub(crate) struct SelectionEdit {
 }
 
 impl Grid {
+    #[inline]
+    pub(crate) fn track_command_cell_edit(
+        &mut self,
+        local: usize,
+        mut columns: Range<usize>,
+    ) {
+        let Some(watch) = self.command_cell_watch.as_mut() else {
+            return;
+        };
+        let row = (self.total_popped + local) as u64;
+        if watch.overwritten || row < watch.start.row || row > watch.end.row || columns.is_empty() {
+            return;
+        }
+        if let Some(row) = self.rows.get(local)
+            && row.has_wide_cells
+        {
+            // An edit at either edge can clear the other half of a wide cell.
+            if let Some(span) = row.grapheme_span_at(columns.start) {
+                columns.start = span.start;
+            }
+            if let Some(span) = row.grapheme_span_at(columns.end - 1) {
+                columns.end = columns.end.max(span.end);
+            }
+        }
+        watch.overwritten = (row > watch.start.row || columns.end > watch.start.col as usize)
+            && (row < watch.end.row || columns.start < watch.end.col as usize);
+    }
+
+    pub(crate) fn track_command_rows_removed(
+        &mut self,
+        rows: Range<usize>,
+    ) {
+        let Some(watch) = self.command_cell_watch.as_mut() else {
+            return;
+        };
+        let first = (self.total_popped + rows.start) as u64;
+        let end = (self.total_popped + rows.end) as u64;
+        let watched_end = watch.end.row + u64::from(watch.end.col > 0);
+        watch.overwritten |= first < watched_end && watch.start.row < end;
+    }
+
     pub(crate) fn watch_selection(
         &mut self,
         selection: Option<Selection>,
@@ -458,6 +508,7 @@ mod tests {
             row_shifts: Vec::new(),
             scrolled_rows: Vec::new(),
             selection_edit: None,
+            command_cell_watch: None,
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -863,6 +914,7 @@ mod tests {
             row_shifts: Vec::new(),
             scrolled_rows: Vec::new(),
             selection_edit: None,
+            command_cell_watch: None,
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -1274,6 +1326,7 @@ mod tests {
             row_shifts: Vec::new(),
             scrolled_rows: Vec::new(),
             selection_edit: None,
+            command_cell_watch: None,
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -1338,6 +1391,7 @@ mod tests {
             row_shifts: Vec::new(),
             scrolled_rows: Vec::new(),
             selection_edit: None,
+            command_cell_watch: None,
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -1371,6 +1425,7 @@ mod tests {
             row_shifts: Vec::new(),
             scrolled_rows: Vec::new(),
             selection_edit: None,
+            command_cell_watch: None,
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),

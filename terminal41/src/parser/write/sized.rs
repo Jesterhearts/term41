@@ -1,4 +1,5 @@
 use sized_text41::parse;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::*;
 use crate::LineAttr;
@@ -117,15 +118,7 @@ fn extend_predecessor(
     };
     let viewport = writer.viewport;
     let insert_mode = writer.insert_mode;
-    let cursor_col = screen.cursor.col;
-    if let Some((text, width)) =
-        extend_sized_predecessor(screen, viewport, target, cluster, insert_mode)
-    {
-        if screen.cursor.col == cursor_col {
-            set_target_last_char_after_in_place_extension(screen, viewport, target, text, width);
-        } else {
-            set_target_last_char(screen, target, text, width);
-        }
+    if extend_sized_and_record(screen, viewport, target, cluster, insert_mode, true) {
         return true;
     }
 
@@ -303,6 +296,9 @@ impl SizedWriter<'_> {
             columns.end,
         );
         for row_index in top..end {
+            screen
+                .grid
+                .track_command_cell_edit(row_index, columns.clone());
             screen.grid.track_selection_row(row_index);
             let row = &mut screen.grid.rows[row_index];
             let row_offset = (row_index - top) as u8;
@@ -443,6 +439,7 @@ fn grow_predecessor(
         );
     }
     for (offset, row) in rows.enumerate() {
+        screen.grid.track_command_cell_edit(row, extra.clone());
         grid::sized::erase_intersecting(&mut screen.grid, row, extra.clone(), false);
         crate::image::clear_anchored_cells(
             &mut screen.images,

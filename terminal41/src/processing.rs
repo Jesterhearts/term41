@@ -240,8 +240,6 @@ pub(crate) const PAYLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 // a snapshot for each slice.
 pub(crate) const PARSE_SLICE: usize = 4096;
 
-use osc41::command_limit;
-
 struct ParserFrame {
     parser: vtepp::Parser,
     string_deadline: Option<Instant>,
@@ -298,6 +296,24 @@ fn refresh_upload_deadline(
 struct MacroInput {
     bytes: Vec<u8>,
     offset: usize,
+}
+
+fn command_limit(
+    kind: vtepp::StringKind,
+    prefix: &[u8],
+) -> usize {
+    if kind != vtepp::StringKind::Apc {
+        return osc41::command_limit(prefix);
+    }
+    // Allow a 32 KiB glyph in base64 plus placement fields and error framing.
+    if prefix.starts_with(b"25a1;r;") {
+        return 64 * 1024;
+    }
+    if prefix.starts_with(b"G") && prefix.contains(&b';') {
+        vtepp::MAX_OSC_LEN
+    } else {
+        vtepp::STRING_PREFIX_LEN
+    }
 }
 
 /// Stateful parser/dispatcher for PTY output bytes.
@@ -702,8 +718,7 @@ impl TerminalProcessor {
                 actions += 1;
                 let terminal = access.terminal();
                 if terminal.protocol.feature_permissions.host_resize
-                    && let Some(cols) =
-                        crate::parser::requested_columns(&action, &terminal.active, &terminal.modes)
+                    && let Some(cols) = crate::parser::requested_columns(&action, &terminal.modes)
                 {
                     let (initial_cols, prior_request) = *column_run_start
                         .get_or_insert((terminal.viewport.cols, effects.resize_request));
@@ -1679,6 +1694,42 @@ mod tests {
         assert!(effects.text_area_changed);
         let effects = processor.process_bytes(&mut terminal, &data[consumed..]);
         assert_eq!(effects.resize_request, Some((final_cols, 24)));
+    }
+
+    #[test]
+    fn status_repeat_keeps_its_target_after_a_settings_change() {
+        let mut term = TestTerm::new_80x24();
+        let mut processor = TerminalProcessor::new();
+        let bytes = b"M\x1b[2$~\x1b[1$}S\x1b[6b";
+        let now = Instant::now();
+        let mut budget = BatchBudget {
+            deadline: now + std::time::Duration::from_secs(1),
+            now: &|| now,
+            remaining_repeats: 2,
+            pace_scroll: false,
+        };
+        let (consumed, _) = processor.process(
+            TerminalAccess::Exclusive(&mut term.inner),
+            bytes,
+            Some(&mut budget),
+        );
+        assert_eq!(consumed, bytes.len());
+        assert!(processor.has_pending_work());
+        assert_eq!(term.active.status_line.as_ref().unwrap().cursor.col, 3);
+
+        let terminal = &mut term.inner;
+        crate::lifecycle_ops::set_default_status_display(
+            &mut terminal.active,
+            &mut terminal.stash,
+            &mut terminal.viewport,
+            &terminal.palette,
+            &mut terminal.default_status_display,
+            crate::StatusDisplayKind::Indicator,
+            None,
+        );
+        processor.process_bytes(terminal, b"");
+        assert!(!processor.has_pending_work());
+        assert_eq!(&term.visible_row(0).cells()[..3], ["M", " ", " "]);
     }
 
     #[test]

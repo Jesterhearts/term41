@@ -1,9 +1,6 @@
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
-use base64::engine::general_purpose::STANDARD_NO_PAD;
-
 use super::color::parse_scaled_hex_component;
 use super::directory;
+use crate::decode_base64;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command<'a> {
@@ -127,10 +124,7 @@ fn parse_notification(fields: &[u8]) -> Option<Notification> {
             // Ignore attachments, whose paths refer to the local machine.
             _ => continue,
         };
-        let data = STANDARD
-            .decode(value)
-            .or_else(|_| STANDARD_NO_PAD.decode(value))
-            .ok()?;
+        let data = decode_base64(value.as_bytes())?;
         let mut text = String::from_utf8(data).ok()?;
         text.truncate(text.floor_char_boundary(limit.min(text.len())));
         *part = text;
@@ -199,12 +193,7 @@ fn decode_user_var(encoded: &[u8]) -> Option<String> {
     if encoded.len() > MAX_USER_VAR_BASE64_BYTES {
         return None;
     }
-    let engine = if encoded.ends_with(b"=") {
-        &STANDARD
-    } else {
-        &STANDARD_NO_PAD
-    };
-    let decoded = engine.decode(encoded).ok()?;
+    let decoded = decode_base64(encoded)?;
     if decoded.len() > MAX_USER_VAR_VALUE_BYTES {
         return None;
     }

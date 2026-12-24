@@ -32,15 +32,17 @@ fn erase_block(
     let top = row.saturating_sub(usize::from(row_offset));
     let end =
         (row + usize::from(slice.size.rows().saturating_sub(row_offset))).min(grid.rows.len());
+    let columns = slice.columns();
     for local in top..end {
+        grid.track_command_cell_edit(local, columns.clone());
         grid.track_selection_row(local);
         let row = &mut grid.rows[local];
         let Some(index) = row.sized_text.iter().position(|slice| slice.col == col) else {
             continue;
         };
-        let columns = row.sized_text.remove(index).columns();
+        row.sized_text.remove(index);
         row.clear_expanded_range(
-            columns,
+            columns.clone(),
             grid.default_fg,
             grid.default_fg_source,
             grid.default_bg,
@@ -119,6 +121,7 @@ pub(crate) fn insert_columns(
     let dest = columns.start + count;
     let kept = columns.start..columns.end - count;
     for row in rows.clone() {
+        grid.track_command_cell_edit(row, columns.clone());
         grid.track_selection_row(row);
     }
     prepare_column_shift_in_rows(grid, rows.clone(), &columns, &kept, dest);
@@ -176,6 +179,7 @@ pub(crate) fn replace_text(
 ) {
     let slice = grid.rows[top].sized_text_at(col).unwrap();
     let height = usize::from(slice.size.rows());
+    grid.track_command_cell_edit(top, col..col + width);
     grid.track_selection_row(top);
     grid.rows[top].invalidate_kitty_placeholders();
     grid.rows[top].cells[col] = text.clone();

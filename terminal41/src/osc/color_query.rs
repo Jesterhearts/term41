@@ -4,11 +4,10 @@ use osc41::color::parse_scaled_hex_component;
 use palette::Srgb;
 
 use crate::C1Mode;
-use crate::DecColorState;
 use crate::conformance;
+use crate::control::TerminalColors;
 use crate::dynamic_color::ColorMutation;
 use crate::dynamic_color::DynamicColorTarget;
-use crate::dynamic_color::RuntimeColorOverrides;
 use crate::dynamic_color::apply_mutations;
 use crate::screen::Screen;
 
@@ -104,22 +103,17 @@ pub(super) fn parse_dynamic_reset(
         .then_some(ColorControlAction::ResetDynamic(target))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn apply(
     action: ColorControlAction,
     pending_output: &mut Vec<u8>,
     c1_mode: C1Mode,
     terminator: vtepp::OscTerminator,
-    active: &mut Screen,
-    stash: &mut Screen,
-    palette: &mut ColorPalette,
-    base_palette: &ColorPalette,
-    dec_color: &mut DecColorState,
-    runtime_colors: &mut RuntimeColorOverrides,
+    colors: TerminalColors<'_>,
+    screens: [&mut Screen; 2],
 ) {
     match action {
         ColorControlAction::Palette(operations) => {
-            let mut query_palette = palette.clone();
+            let mut assigned = [None; 256];
             let mut mutations = Vec::new();
             for operation in operations {
                 match operation.value {
@@ -128,10 +122,11 @@ pub(super) fn apply(
                         c1_mode,
                         terminator,
                         operation.index,
-                        query_palette.indexed_color(operation.index),
+                        assigned[usize::from(operation.index)]
+                            .unwrap_or_else(|| colors.palette.indexed_color(operation.index)),
                     ),
                     ColorValue::Set(color) => {
-                        query_palette.set_indexed_color(operation.index, color);
+                        assigned[usize::from(operation.index)] = Some(color);
                         mutations.push(ColorMutation::SetIndexed {
                             index: operation.index,
                             color,
@@ -139,18 +134,9 @@ pub(super) fn apply(
                     }
                 }
             }
-            apply_mutations(
-                active,
-                stash,
-                palette,
-                base_palette,
-                dec_color,
-                runtime_colors,
-                mutations,
-            );
+            apply_mutations(colors, screens, mutations);
         }
         ColorControlAction::Dynamic(operations) => {
-            let query_palette = palette.clone();
             for operation in &operations {
                 if operation.value == ColorValue::Query {
                     write_dynamic_query_reply(
@@ -158,17 +144,13 @@ pub(super) fn apply(
                         c1_mode,
                         terminator,
                         operation.target,
-                        &query_palette,
+                        colors.palette,
                     );
                 }
             }
             apply_mutations(
-                active,
-                stash,
-                palette,
-                base_palette,
-                dec_color,
-                runtime_colors,
+                colors,
+                screens,
                 operations.into_iter().filter_map(|operation| {
                     if let ColorValue::Set(color) = operation.value {
                         Some(ColorMutation::SetDynamic {
@@ -181,35 +163,17 @@ pub(super) fn apply(
                 }),
             );
         }
-        ColorControlAction::ResetPalette(indices) => {
-            apply_mutations(
-                active,
-                stash,
-                palette,
-                base_palette,
-                dec_color,
-                runtime_colors,
-                indices.into_iter().map(ColorMutation::ResetIndexed),
-            );
+        ColorControlAction::ResetPalette(indices) => apply_mutations(
+            colors,
+            screens,
+            indices.into_iter().map(ColorMutation::ResetIndexed),
+        ),
+        ColorControlAction::ResetAllPalette => {
+            apply_mutations(colors, screens, [ColorMutation::ResetAllIndexed])
         }
-        ColorControlAction::ResetAllPalette => apply_mutations(
-            active,
-            stash,
-            palette,
-            base_palette,
-            dec_color,
-            runtime_colors,
-            [ColorMutation::ResetAllIndexed],
-        ),
-        ColorControlAction::ResetDynamic(target) => apply_mutations(
-            active,
-            stash,
-            palette,
-            base_palette,
-            dec_color,
-            runtime_colors,
-            [ColorMutation::ResetDynamic(target)],
-        ),
+        ColorControlAction::ResetDynamic(target) => {
+            apply_mutations(colors, screens, [ColorMutation::ResetDynamic(target)])
+        }
     }
 }
 

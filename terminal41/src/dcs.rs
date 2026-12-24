@@ -7,7 +7,7 @@ use crate::report;
 
 #[derive(Default)]
 pub(crate) struct HookAccumulator {
-    hooks: Vec<HookState>,
+    active: Option<HookState>,
     limits: TerminalLimits,
 }
 
@@ -27,13 +27,13 @@ pub(crate) struct HookState {
 
 impl HookAccumulator {
     pub(crate) fn receiving_payload(&self) -> bool {
-        self.hooks.last().is_some_and(|hook| !hook.truncated)
+        self.active.as_ref().is_some_and(|hook| !hook.truncated)
     }
 
     pub(crate) fn discard_payload(&mut self) {
         // The parser still consumes the tail up to ST. With no hook,
         // neither that tail nor its terminator can dispatch an operation.
-        self.hooks.clear();
+        self.active = None;
     }
 
     pub(crate) fn set_limits(
@@ -78,12 +78,13 @@ impl HookAccumulator {
         intermediates: vtepp::Intermediates,
         action: char,
     ) {
-        self.hooks.push(HookState {
+        let limit = hook_payload_limit(action, intermediates.as_slice(), self.limits);
+        self.active = Some(HookState {
             bytes: vec![],
             params,
             intermediates,
             action,
-            truncated: false,
+            truncated: limit == 0,
         });
     }
 
@@ -91,7 +92,7 @@ impl HookAccumulator {
         &mut self,
         chunk: &[u8],
     ) {
-        let Some(last) = self.hooks.last_mut() else {
+        let Some(last) = self.active.as_mut() else {
             return;
         };
         if last.truncated {
@@ -101,13 +102,23 @@ impl HookAccumulator {
         if chunk.len() > limit.saturating_sub(last.bytes.len()) || last.bytes.len() > limit {
             last.truncated = true;
             last.bytes = Vec::new();
-        } else {
-            last.bytes.extend_from_slice(chunk);
+            return;
         }
+        let required = last.bytes.len() + chunk.len();
+        if required > last.bytes.capacity() {
+            let capacity = last
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(required)
+                .min(limit);
+            last.bytes.reserve_exact(capacity - last.bytes.len());
+        }
+        last.bytes.extend_from_slice(chunk);
     }
 
     fn complete(&mut self) -> Option<HookState> {
-        self.hooks.pop()
+        self.active.take()
     }
 }
 
@@ -214,7 +225,7 @@ fn parse_dcs_hook(
             payload: bytes,
         },
         ('u', b"!") => ParsedDcsAction::AssignUserPreferredSupplementalSet {
-            ps: first_param(&params),
+            ps: params.group_first(0).unwrap_or(0),
             payload: bytes,
         },
         ('{', []) => ParsedDcsAction::DefineDrcs {
@@ -225,12 +236,12 @@ fn parse_dcs_hook(
             params,
             payload: bytes,
         },
-        ('t', b"$") => match first_param(&params) {
+        ('t', b"$") => match params.group_first(0).unwrap_or(0) {
             1 => ParsedDcsAction::RestoreCursorInformationReport { payload: bytes },
             2 => ParsedDcsAction::RestoreTabStopReport { payload: bytes },
             _ => ParsedDcsAction::Ignore,
         },
-        ('p', b"$") => match first_param(&params) {
+        ('p', b"$") => match params.group_first(0).unwrap_or(0) {
             1 => ParsedDcsAction::RestoreTerminalStateReport { payload: bytes },
             2 => ParsedDcsAction::RestoreColorTable { payload: bytes },
             _ => ParsedDcsAction::Ignore,
@@ -241,14 +252,6 @@ fn parse_dcs_hook(
         },
         _ => ParsedDcsAction::Ignore,
     }
-}
-
-fn first_param(params: &vtepp::Params) -> u16 {
-    params
-        .iter()
-        .next()
-        .and_then(|group| group.first().copied())
-        .unwrap_or(0)
 }
 
 fn flat_params(params: &vtepp::Params) -> Vec<u16> {
@@ -281,7 +284,7 @@ fn apply_dcs_action(
             if let Some(raster) = access
                 .without_lock(|| image41::sixel::measure_sixel(params, &payload, limit, background))
             {
-                apply::render_and_place_sixel(access, raster);
+                crate::graphics::render_and_place_sixel(access, raster);
             }
         }
         ParsedDcsAction::AssignUserPreferredSupplementalSet { ps, payload } => {

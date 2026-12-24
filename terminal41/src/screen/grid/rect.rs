@@ -39,6 +39,7 @@ pub(crate) fn fill_rect(
     let right_excl = (right as usize + 1).min(viewport.cols as usize);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
+        grid.track_command_cell_edit(abs, left..right_excl);
         sized::erase_intersecting(grid, abs, left..right_excl, false);
         grid.track_selection_row(abs);
         erase_wide_at_rect_edges(grid, abs, left, right_excl);
@@ -85,6 +86,7 @@ pub(crate) fn erase_rect(
     let right_excl = (right as usize + 1).min(viewport.cols as usize);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
+        grid.track_command_cell_edit(abs, left..right_excl);
         sized::erase_intersecting(grid, abs, left..right_excl, false);
         grid.track_selection_row(abs);
         grid.rows[abs].clear_range_styled(
@@ -118,6 +120,7 @@ pub(crate) fn erase_rect_selective(
     let right_excl = (right as usize + 1).min(viewport.cols as usize);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
+        grid.track_command_cell_edit(abs, left..right_excl);
         sized::erase_intersecting(grid, abs, left..right_excl, true);
         grid.track_selection_row(abs);
         grid.rows[abs].clear_range_selective_styled(
@@ -226,6 +229,7 @@ pub(crate) fn copy_rect(
         if count == 0 {
             continue;
         }
+        grid.track_command_cell_edit(abs, dst_left..dst_left + count);
         sized::erase_intersecting(grid, abs, dst_left..dst_left + count, false);
         grid.track_selection_row(abs);
         erase_wide_at_rect_edges(grid, abs, dst_left, dst_left + count);
@@ -308,7 +312,7 @@ pub(crate) fn edit_attrs_rect(
     let left = left as usize;
     let right_excl = (right as usize + 1).min(cols);
     for r in top..=bottom {
-        let row = &mut grid.rows[first_visible + r as usize];
+        let local = first_visible + r as usize;
         let start = if !stream || r == top { left } else { 0 };
         let end = if !stream || r == bottom {
             right_excl
@@ -316,10 +320,15 @@ pub(crate) fn edit_attrs_rect(
             cols
         };
         let end = if stream {
-            end.min(row.content_len() as usize)
+            end.min(grid.rows[local].content_len() as usize)
         } else {
             end
         };
+        if start >= end {
+            continue;
+        }
+        grid.track_command_cell_edit(local, start..end);
+        let row = &mut grid.rows[local];
         match edit {
             AttrEdit::Apply => row.apply_attrs_in_range(start, end, sgr_params),
             AttrEdit::Toggle => row.toggle_attrs_in_range(start, end, sgr_params),

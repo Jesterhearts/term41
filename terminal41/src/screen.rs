@@ -230,6 +230,37 @@ pub struct Screen {
     status_line_hidden: bool,
 }
 
+pub(crate) fn reset_soft_state(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    palette: &config41::ColorPalette,
+    dec_color: &crate::DecColorState,
+) {
+    screen.pen = PenState::new(palette.fg, palette.bg);
+    palette_sync::sync_screen_erase_defaults(screen, dec_color);
+    screen.scroll_top = 0;
+    screen.scroll_bottom = viewport.rows.saturating_sub(1);
+    screen.left_margin = 0;
+    screen.right_margin = viewport.cols.saturating_sub(1);
+    screen.saved_cursor = None;
+    screen.cursor_save_mode = false;
+    screen.current_hyperlink = None;
+    screen.cursor_visible = true;
+    screen.last_char = None;
+    screen.grapheme_continuation = false;
+    screen.tab_stops = init_tab_stops(viewport.cols);
+    screen.origin_mode = false;
+    screen.nrc_mode = false;
+    screen.upss = UserPreferredSupplementalSet::DecSupplemental;
+    screen.charset = CharsetState::new();
+    screen.autowrap = true;
+    screen.reverse_wrap = false;
+    screen.extended_reverse_wrap = false;
+    screen.app_cursor_keys = false;
+    screen.attr_change_extent = AttrChangeExtent::Stream;
+    screen.app_keypad = false;
+}
+
 impl Screen {
     pub(super) fn new(
         cols: u32,
@@ -256,6 +287,7 @@ impl Screen {
                 row_shifts: Vec::new(),
                 scrolled_rows: Vec::new(),
                 selection_edit: None,
+                command_cell_watch: None,
                 default_fg: fg,
                 default_fg_source: ColorSource::Default,
                 default_bg: bg,

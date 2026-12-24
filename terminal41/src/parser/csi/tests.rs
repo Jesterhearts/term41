@@ -382,12 +382,10 @@ fn csi_parse_maps_soft_reset_semantically() {
 
 #[test]
 fn csi_parse_uses_declrmm_to_disambiguate_csi_s() {
-    let (screen, _) = setup();
     let mut modes = TerminalModes::new();
     modes.declrmm = true;
     assert!(with_csi_action_and(
         b"\x1b[2;8s",
-        &screen,
         &modes,
         |action| matches!(
             action,

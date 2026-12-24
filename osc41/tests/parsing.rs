@@ -150,7 +150,10 @@ fn oversized_strings_cancel_once_and_recover_with_bounded_heap() {
     assert_eq!(sized_text41::MAX_PAYLOAD_BYTES, vtepp::STRING_PREFIX_LEN);
     let input = format!("\x1b]66;{}\x07\x1b]2;ok\x07", "a".repeat(1 << 20));
     for chunk in [1, 4096, input.len()] {
-        let mut parser = Parser::with_command_limit(TextMode::Utf8, osc41::command_limit);
+        let mut parser = Parser::with_command_limit(TextMode::Utf8, |kind, prefix| match kind {
+            vtepp::StringKind::Osc => osc41::command_limit(prefix),
+            vtepp::StringKind::Apc => vtepp::MAX_OSC_LEN,
+        });
         let mut count = 0;
         let heap = allocation_counter::measure(|| {
             for bytes in input.as_bytes().chunks(chunk) {

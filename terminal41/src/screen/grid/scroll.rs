@@ -137,6 +137,10 @@ fn scroll_full_width(
         VerticalDirection::Up => top + count,
         VerticalDirection::Down => bottom + 1 - count,
     };
+    grid.track_command_rows_removed(match direction {
+        VerticalDirection::Up => top..split,
+        VerticalDirection::Down => split..bottom + 1,
+    });
     grid.record_scrolled_rows(top..bottom + 1);
     sized::erase_split_at(grid, top);
     sized::erase_split_at(grid, split);
@@ -262,6 +266,7 @@ fn prepare_scroll_rect(
         return None;
     }
     for row in top..end {
+        grid.track_command_cell_edit(row, left..right);
         grid.track_selection_row(row);
         sized::erase_intersecting(grid, row, left..right, false);
         super::rect::erase_wide_at_rect_edges(grid, row, left, right);

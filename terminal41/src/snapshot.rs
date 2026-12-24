@@ -1698,6 +1698,30 @@ mod tests {
     }
 
     #[test]
+    fn status_line_sgr_keeps_snapshot_generations() {
+        let mut term = crate::test_support::TestTerm::new_80x24();
+        term.process(b"main\x1b[2$~\x1b[1$}status");
+        let before = snapshot_terminal(&mut term.inner);
+        term.process(b"\x1b[31m");
+        let after = snapshot_terminal(&mut term.inner);
+        assert_eq!(before.generation, after.generation);
+        assert_eq!(before.rows.len(), after.rows.len());
+        for (before, after) in before.rows.iter().zip(&after.rows) {
+            assert_eq!(
+                (before.screen_row, before.generation),
+                (after.screen_row, after.generation)
+            );
+        }
+        term.process(b"!");
+        assert_eq!(
+            crate::view::status_line_row(term.active())
+                .unwrap()
+                .fg_index[6],
+            crate::ColorSource::Indexed(1)
+        );
+    }
+
+    #[test]
     fn full_invalidation_defers_row_work_until_the_next_snapshot() {
         let mut term = crate::test_support::TestTerm::new(8, 3, 10, 16, 8);
         term.process(b"one\r\ntwo\r\nthree");

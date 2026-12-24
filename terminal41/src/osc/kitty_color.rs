@@ -12,7 +12,8 @@ use super::color_query::parse_color_with_intensity;
 use super::color_query::parse_finite_intensity;
 use super::color_query::write_color_reply;
 use crate::BackgroundColor;
-use crate::Terminal;
+use crate::Screen;
+use crate::control::TerminalColors;
 use crate::dynamic_color::RuntimeColorOverrides;
 use crate::dynamic_color::SpecialColor;
 use crate::dynamic_color::{
@@ -162,27 +163,13 @@ fn update(
 }
 
 pub(super) fn apply_assignment(
-    terminal: &mut Terminal,
     assignment: Assignment,
+    colors: TerminalColors<'_>,
+    screens: [&mut Screen; 2],
 ) {
-    let mut next = terminal.runtime_colors.clone();
+    let mut next = colors.overrides.clone();
     update(&mut next, assignment);
-    commit(terminal, next);
-}
-
-fn commit(
-    terminal: &mut Terminal,
-    next: RuntimeColorOverrides,
-) {
-    dynamic_color::commit(
-        &mut terminal.active,
-        &mut terminal.stash,
-        &mut terminal.palette,
-        &terminal.base_palette,
-        &mut terminal.dec_color,
-        &mut terminal.runtime_colors,
-        next,
-    );
+    dynamic_color::commit(colors, screens, next);
 }
 
 fn query(
@@ -212,7 +199,9 @@ fn query(
 
 pub(super) fn apply(
     data: &[u8],
-    terminal: &mut Terminal,
+    colors: TerminalColors<'_>,
+    screens: [&mut Screen; 2],
+    c1_mode: crate::C1Mode,
     terminator: vtepp::OscTerminator,
     output: &mut Vec<u8>,
 ) {
@@ -221,9 +210,9 @@ pub(super) fn apply(
     if data.len() > 64 * 1024 {
         return;
     }
-    let mut next = terminal.runtime_colors.clone();
+    let mut next = None;
     let mut reply = String::new();
-    let mut palette = terminal.palette.clone();
+    let mut preview = None;
     let mut dirty = false;
     for field in data
         .split(|&b| b == b';')
@@ -249,25 +238,30 @@ pub(super) fn apply(
                 Err(_) => continue,
             };
             if let Some(setting) = parse_setting(value) {
-                update(&mut next, Assignment { target, setting });
+                let next = next.get_or_insert_with(|| colors.overrides.clone());
+                update(next, Assignment { target, setting });
                 dirty = true;
             }
             continue;
         }
         // Queries see earlier writes, but screens only see the final palette.
         if dirty {
-            palette = dynamic_color::rebase_palette(
-                &terminal.base_palette,
-                &mut terminal.dec_color.clone(),
-                &terminal.runtime_colors,
-                &next,
-            );
+            preview = next.as_ref().map(|next| {
+                dynamic_color::rebase_palette(
+                    colors.base,
+                    &mut colors.dec.clone(),
+                    colors.overrides,
+                    next,
+                )
+            });
             dirty = false;
         }
         reply.push(';');
         reply.push_str(std::str::from_utf8(key).expect("validated key"));
         reply.push('=');
-        if let Some(answer) = query(&palette, &next, &terminal.dec_color, target) {
+        let palette = preview.as_ref().unwrap_or(colors.palette);
+        let overrides = next.as_ref().unwrap_or(colors.overrides);
+        if let Some(answer) = query(palette, overrides, colors.dec, target) {
             let color = answer.rgb();
             write!(
                 reply,
@@ -286,14 +280,11 @@ pub(super) fn apply(
             }
         }
     }
-    commit(terminal, next);
+    if let Some(next) = next {
+        dynamic_color::commit(colors, screens, next);
+    }
     if !reply.is_empty() {
-        write_color_reply(
-            output,
-            terminal.modes.c1_mode,
-            terminator,
-            format_args!("21{reply}"),
-        );
+        write_color_reply(output, c1_mode, terminator, format_args!("21{reply}"));
     }
 }
 

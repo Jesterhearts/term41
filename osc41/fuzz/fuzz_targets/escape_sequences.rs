@@ -59,7 +59,10 @@ fn strings(
     data: &[u8],
     chunk: usize,
 ) -> Vec<Event> {
-    let mut parser = Parser::with_command_limit(TextMode::Utf8, osc41::command_limit);
+    let mut parser = Parser::with_command_limit(TextMode::Utf8, |kind, prefix| match kind {
+        vtepp::StringKind::Osc => osc41::command_limit(prefix),
+        vtepp::StringKind::Apc => vtepp::STRING_PREFIX_LEN,
+    });
     let mut events = Vec::new();
     for bytes in data.chunks(chunk) {
         for (index, action) in parser.parse(bytes).enumerate() {

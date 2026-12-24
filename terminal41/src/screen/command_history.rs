@@ -8,6 +8,7 @@ use super::active_block_document_base;
 use super::active_block_has_pty_backed_content;
 use super::active_block_rows_with_image_anchors;
 use super::active_row_index;
+use super::archive::ArchivedObservedCommand;
 use super::grid;
 use super::page_memory_active;
 use super::rendered_scrollback_len;
@@ -24,7 +25,7 @@ pub(crate) fn start_command_block(
     screen: &mut Screen,
     viewport: &Viewport,
     selection: &mut Option<crate::selection::Selection>,
-    previous: Option<&CommandMeta>,
+    previous: Option<(u64, &mut CommandMeta)>,
 ) -> bool {
     if page_memory_active(screen) {
         return false;
@@ -70,12 +71,13 @@ pub(crate) fn start_command_block(
         row_shifts: Vec::new(),
         scrolled_rows: Vec::new(),
         selection_edit: None,
+        command_cell_watch: None,
         default_fg: screen.grid.default_fg,
         default_fg_source: screen.grid.default_fg_source,
         default_bg: screen.grid.default_bg,
         default_bg_source: screen.grid.default_bg_source,
     };
-    let finished = previous.and_then(|meta| {
+    let finished = previous.as_ref().and_then(|(_, meta)| {
         let row = meta
             .finished_row?
             .checked_sub(screen.grid.total_popped as u64)? as usize;
@@ -109,9 +111,22 @@ pub(crate) fn start_command_block(
     let mut completed = std::mem::replace(&mut screen.grid, replacement);
     completed.rows.truncate(completed_rows);
     let images = completed_block_images(&mut screen.images, completed_rows);
-    let duration =
-        previous.and_then(|meta| Some(meta.finished_at?.duration_since(meta.started_at?)));
-    screen.archive.append(completed, images, duration, finished);
+    let duration = previous
+        .as_ref()
+        .and_then(|(_, meta)| Some(meta.finished_at?.duration_since(meta.started_at?)));
+    let observed_command = previous.and_then(|(prompt, meta)| {
+        let prompt_row = prompt.checked_sub(completed.total_popped as u64)? as usize;
+        if !completed.rows.get(prompt_row)?.prompt_start {
+            return None;
+        }
+        Some(ArchivedObservedCommand {
+            prompt_row,
+            capture: meta.observed_command.take()?,
+        })
+    });
+    screen
+        .archive
+        .append(completed, images, duration, finished, observed_command);
     trim_scrollback_blocks(screen, viewport);
     screen.active_command_block_started = true;
     screen.cursor.row = 0;

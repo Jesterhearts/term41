@@ -3,9 +3,7 @@
 use std::collections::HashMap;
 use std::collections::VecDeque;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
-use base64::engine::general_purpose::STANDARD_NO_PAD;
+use osc41::decode_base64;
 use utils41::Instant;
 
 use crate::C1Mode;
@@ -165,10 +163,7 @@ fn parse_header(fields: &[u8]) -> Option<Header<'_>> {
             "w" => timeout_ms = value.parse::<i32>().ok().filter(|v| *v >= 0),
             "n" if value.len() <= 172 && icon_name.is_none() => {
                 // Never let a remote application supply a file path or URI.
-                icon_name = STANDARD
-                    .decode(value)
-                    .or_else(|_| STANDARD_NO_PAD.decode(value))
-                    .ok()
+                icon_name = decode_base64(value.as_bytes())
                     .and_then(|v| String::from_utf8(v).ok())
                     .filter(|s| valid_id(s) && s.starts_with(|c: char| c.is_ascii_alphanumeric()));
             }
@@ -276,12 +271,7 @@ pub(super) fn apply(
     }
     let decoded;
     let bytes = if encoded {
-        let engine = if payload.ends_with(b"=") {
-            &STANDARD
-        } else {
-            &STANDARD_NO_PAD
-        };
-        let Ok(data) = engine.decode(payload) else {
+        let Some(data) = decode_base64(payload) else {
             return;
         };
         decoded = data;
@@ -473,7 +463,8 @@ mod tests {
     fn encoded_body_keeps_words_separate() {
         let mut t = TestTerm::new_80x24();
         t.protocol.feature_permissions.notifications = true;
-        let encoded = STANDARD.encode("first\nsecond\tthird");
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode("first\nsecond\tthird");
         t.process(format!("\x1b]99;p=body:e=1;{encoded}\x07").as_bytes());
         let batch = std::mem::take(&mut t.effects.kitty_notifications);
         assert!(matches!(batch.into_messages().next(),

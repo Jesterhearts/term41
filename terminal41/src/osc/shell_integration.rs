@@ -10,6 +10,8 @@ use crate::CommandMeta;
 use crate::CommandMetas;
 use crate::Row;
 use crate::ShellIntegrationPhase;
+use crate::Terminal;
+use crate::TerminalEffects;
 use crate::hex;
 use crate::screen::Screen;
 use crate::screen::grid::Viewport;
@@ -99,18 +101,38 @@ enum HookOutput {
 
 #[derive(Default)]
 pub(crate) struct ShellPromptTrust {
-    output: HookOutput,
-    pub(crate) token: Option<String>,
+    pub(crate) config: PromptAuthConfig,
+    pub(crate) history: ExecutionHistoryState,
+    pub(crate) draft: ActivePromptDraft,
+    pub(crate) pending: PendingExecution,
+}
+
+#[derive(Default)]
+pub(crate) struct PromptAuthConfig {
+    token: Option<String>,
     /// Older hooks authenticate B only. Keep ordinary A cleanup until a
     /// verified A arrives.
     pub(crate) uses_hook_prompt_starts: bool,
-    pub(crate) authenticated: bool,
     pub(crate) prompt_id: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct ExecutionHistoryState {
     pub(crate) executed_prompt: Option<(u64, bool)>,
     /// History text reported by Bash or Zsh for `executed_prompt`.
     pub(crate) accepted_history_text: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct PendingExecution {
+    output: HookOutput,
     pub(crate) execution_prompt: Option<(u64, Option<PromptShell>)>,
     fish_execution_allows_history: Option<bool>,
+}
+
+#[derive(Default)]
+pub(crate) struct ActivePromptDraft {
+    pub(crate) authenticated: bool,
     drawing_hooked_prompt: bool,
     prompt_serial: Option<(PromptShell, u64)>,
     pub(crate) bash_multiline_replay: bool,
@@ -130,15 +152,14 @@ impl std::fmt::Debug for ShellPromptTrust {
         fmt: &mut std::fmt::Formatter<'_>,
     ) -> std::fmt::Result {
         fmt.debug_struct("ShellPromptTrust")
-            .field("authenticated", &self.authenticated)
+            .field("authenticated", &self.draft.authenticated)
             .finish_non_exhaustive()
     }
 }
 
-pub(crate) enum MarkerObservation {
+enum MarkerObservation {
     Ignore,
     Apply,
-    AuthenticatedPromptStart,
     UnpromptedOutputStart,
     ArchivedFinish {
         id: u64,
@@ -148,12 +169,81 @@ pub(crate) enum MarkerObservation {
     AuthenticatedFinish(i32),
 }
 
+pub(crate) fn is_prompt_start_marker(bytes: &[u8]) -> bool {
+    let (protocol, rest) = split_osc(bytes);
+    matches!(protocol, b"133" | b"633") && split_osc(rest).0 == b"A"
+}
+
+pub(crate) fn is_private_prompt_marker(bytes: &[u8]) -> bool {
+    let (protocol, rest) = split_osc(bytes);
+    if protocol != b"133" {
+        return false;
+    }
+    let (kind, args) = split_osc(rest);
+    let token = match kind {
+        b"A" | b"B" | b"C" | b"P" | b"H" => args,
+        b"D" => split_osc(args).1,
+        _ => return false,
+    };
+    token.starts_with(b"term41=")
+}
+
+/// Observe private markers before classifying ordinary OSC actions.
+/// Return false when the marker has already been handled or must be ignored.
+pub(crate) fn observe_wire_marker(
+    terminal: &mut Terminal,
+    bytes: &[u8],
+    effects: &mut TerminalEffects,
+) -> bool {
+    if let Some(marker) = bytes.strip_prefix(b"133;R;") {
+        if terminal.trusted_shell_prompt() {
+            let before = terminal.shell_prompt_trust.draft.right_prompt.clone();
+            let row = current_absolute_row(&terminal.active, &terminal.viewport);
+            terminal
+                .shell_prompt_trust
+                .observe_right_prompt(marker, (row, terminal.active.cursor.col));
+            effects.input_context_changed |=
+                terminal.shell_prompt_trust.draft.right_prompt != before;
+        }
+        return false;
+    }
+    let executed_prompt_before = terminal.last_executed_shell_prompt();
+    match terminal
+        .shell_prompt_trust
+        .observe(bytes, &terminal.metadata, terminal.on_alt_screen)
+    {
+        MarkerObservation::Ignore => return false,
+        MarkerObservation::Apply => {}
+        MarkerObservation::ArchivedFinish { id, exit, started } => {
+            effects.command_finished = Some(exit);
+            terminal
+                .active
+                .archive
+                .finish_last_prompt(id, exit, started.elapsed());
+            terminal.snapshot.mark_all();
+            return false;
+        }
+        MarkerObservation::UnpromptedOutputStart => terminal.metadata.current_prompt_row = None,
+        MarkerObservation::AuthenticatedFinish(exit) => {
+            effects.command_finished = Some(exit);
+            record_authenticated_finish(
+                &mut terminal.active,
+                terminal.metadata.current_prompt_row,
+                exit,
+            );
+        }
+    }
+    effects.input_context_changed |=
+        terminal.last_executed_shell_prompt() != executed_prompt_before;
+    true
+}
+
 impl ShellPromptTrust {
     pub(crate) fn fish_abbreviation_may_match(
         &self,
         draft: &str,
     ) -> bool {
-        match &self.fish_abbreviations {
+        match &self.draft.fish_abbreviations {
             Some(FishAbbreviations::Any) => true,
             Some(FishAbbreviations::LiteralNames(names)) => {
                 // Fish matches the raw token. Contiguous ASCII word characters
@@ -173,42 +263,41 @@ impl ShellPromptTrust {
     }
 
     pub(crate) fn reset_prompt(&mut self) {
-        *self = Self {
-            token: self.token.take(),
-            uses_hook_prompt_starts: self.uses_hook_prompt_starts,
-            prompt_id: self.prompt_id,
-            executed_prompt: self.executed_prompt,
-            accepted_history_text: self.accepted_history_text.take(),
-            ..Self::default()
-        };
+        self.draft = ActivePromptDraft::default();
+        self.pending = PendingExecution::default();
+    }
+
+    pub(crate) fn set_token(
+        &mut self,
+        token: Option<&str>,
+    ) {
+        self.config.token = token.map(str::to_owned);
+        self.config.uses_hook_prompt_starts = false;
+        self.history = ExecutionHistoryState::default();
+        self.reset_prompt();
     }
 
     pub(crate) fn reset_prompt_for_screen_switch(&mut self) {
-        let output = self.output;
-        let fish_completion = self
-            .fish_execution_allows_history
-            .zip(self.execution_prompt);
-        self.reset_prompt();
-        self.output = output;
-        if let Some((history_enabled, execution_prompt)) = fish_completion {
-            self.fish_execution_allows_history = Some(history_enabled);
-            self.execution_prompt = Some(execution_prompt);
+        self.draft = ActivePromptDraft::default();
+        if self.pending.fish_execution_allows_history.is_none() {
+            self.pending.execution_prompt = None;
         }
     }
 
     pub(crate) fn fish_prompt_awaiting_history(&self) -> Option<u64> {
-        self.fish_execution_allows_history
-            .zip(self.execution_prompt)
+        self.pending
+            .fish_execution_allows_history
+            .zip(self.pending.execution_prompt)
             .map(|(_, (prompt, _))| prompt)
     }
 
     pub(crate) fn clear_right_prompt(&mut self) {
-        self.right_prompt_start = None;
-        self.right_prompt = None;
+        self.draft.right_prompt_start = None;
+        self.draft.right_prompt = None;
     }
 
     /// Observe lifecycle markers separately from ordinary prompt decoration.
-    pub(crate) fn observe(
+    fn observe(
         &mut self,
         bytes: &[u8],
         metadata: &crate::TerminalMetadata,
@@ -222,23 +311,23 @@ impl ShellPromptTrust {
         let phase = metadata.shell_integration_phase;
         // A new prompt can belong to a nested shell. Until then, another
         // integration cannot move the hook's command or output boundaries.
-        match (self.output, kind) {
+        match (self.pending.output, kind) {
             (HookOutput::Archived(started), b"D") => {
                 let (exit, args) = split_osc(args);
                 if protocol == b"133"
                     && self.matches_token(split_osc(args).0)
                     && let Some(exit) = parse_exit_status(exit)
                 {
-                    self.output = HookOutput::Unverified;
+                    self.pending.output = HookOutput::Unverified;
                     return MarkerObservation::ArchivedFinish {
-                        id: self.prompt_id,
+                        id: self.config.prompt_id,
                         exit,
                         started,
                     };
                 }
                 return MarkerObservation::Ignore;
             }
-            (HookOutput::Archived(_), b"B" | b"C") => self.output = HookOutput::Unverified,
+            (HookOutput::Archived(_), b"B" | b"C") => self.pending.output = HookOutput::Unverified,
             (HookOutput::Finished | HookOutput::AwaitingHookFinish, b"C")
                 if protocol == b"133" && self.matches_token(split_osc(args).0) =>
             {
@@ -254,7 +343,7 @@ impl ShellPromptTrust {
             | (HookOutput::Finished, b"D") => return MarkerObservation::Ignore,
             _ => {}
         }
-        if self.drawing_hooked_prompt
+        if self.draft.drawing_hooked_prompt
             && phase == ShellIntegrationPhase::Prompt
             && protocol == b"133"
             && matches!(kind, b"A" | b"B")
@@ -263,175 +352,220 @@ impl ShellPromptTrust {
             return MarkerObservation::Ignore;
         }
         if protocol == b"133" && matches!(kind, b"P" | b"H") {
-            let (token, value) = split_osc(args);
-            if self.matches_token(token) {
-                if kind == b"H" {
-                    self.pending_history = parse_history_file(value);
-                } else if let Some(path) = local_file_path(value) {
-                    let logical = metadata
-                        .current_directory
-                        .as_deref()
-                        .filter(|_| metadata.current_directory_is_local_uri);
-                    self.pending_directory = Some((logical.unwrap_or(&path).to_owned(), path));
-                }
-            }
+            self.observe_prompt_metadata(kind, args, metadata);
             return MarkerObservation::Apply;
         }
-        let action = parse_lifecycle(kind, args);
-        if action.is_some() {
-            self.clear_right_prompt();
-        }
+        let Some(action) = parse_lifecycle(kind, args) else {
+            return MarkerObservation::Apply;
+        };
+        self.clear_right_prompt();
+        let hook_protocol = protocol == b"133";
         match action {
-            Some(ShellIntegrationAction::CommandStart) => {
-                self.drawing_hooked_prompt = false;
-                self.authenticated = protocol == b"133"
-                    && (phase == ShellIntegrationPhase::Prompt
-                        || phase == ShellIntegrationPhase::Command && self.authenticated)
-                    && self.matches_token(args);
-                if self.authenticated {
-                    if phase == ShellIntegrationPhase::Prompt && !self.redrawing_prompt {
-                        self.prompt_id = self.prompt_id.wrapping_add(1);
-                    }
-                    self.redrawing_prompt = false;
-                    if let Some(directory) = self.pending_directory.take() {
-                        self.directory = Some(directory);
-                    }
-                    if let Some(history) = self.pending_history.take() {
-                        self.history = Some(history);
-                    }
-                    let shell = self
-                        .prompt_serial
-                        .map(|(shell, _)| shell)
-                        .or(match self.history {
-                            Some(ShellHistoryFile::Zsh(_)) => Some(PromptShell::Zsh),
-                            Some(ShellHistoryFile::PowerShell(_)) => Some(PromptShell::PowerShell),
-                            _ => None,
-                        });
-                    self.execution_prompt = Some((self.prompt_id, shell));
-                } else {
-                    self.reset_prompt();
-                }
+            ShellIntegrationAction::CommandStart => {
+                self.observe_command_start(hook_protocol, phase, args)
             }
-            Some(ShellIntegrationAction::PromptStart) => {
-                let (token, shell_serial) = split_osc(args);
-                let (shell_serial, capabilities) = split_osc(shell_serial);
-                let serial = (protocol == b"133" && self.matches_token(token))
-                    .then(|| parse_prompt_serial(shell_serial))
-                    .flatten();
-                // A second precmd hook can emit D,A before our hook runs.
-                // Accept a late finish until the new command starts.
-                self.output = if self.output == HookOutput::AwaitingHookFinish
-                    && serial.is_none()
-                    && let Some(started) = metadata
-                        .current_prompt_row
-                        .and_then(|row| metadata.command_metas.get(&row))
-                        .and_then(|meta| meta.started_at)
-                {
-                    HookOutput::Archived(started)
-                } else {
-                    HookOutput::Unverified
-                };
-                if phase == ShellIntegrationPhase::Prompt
-                    && serial.is_some()
-                    && serial == self.prompt_serial
-                {
-                    return MarkerObservation::Ignore;
-                }
-                self.drawing_hooked_prompt = serial.is_some();
-                self.redrawing_prompt = self.authenticated
-                    && phase == ShellIntegrationPhase::Command
-                    && serial.is_some()
-                    && serial == self.prompt_serial;
-                self.prompt_serial = serial;
-                self.bash_multiline_replay = matches!(serial, Some((PromptShell::Bash, _)))
-                    && capabilities == b"multiline-replay=1";
-                self.fish_abbreviations = matches!(serial, Some((PromptShell::Fish, _)))
-                    .then(|| parse_fish_abbreviations(capabilities))
-                    .flatten();
-                self.authenticated = false;
-                if !self.redrawing_prompt {
-                    self.execution_prompt = None;
-                    self.fish_execution_allows_history = None;
-                    self.directory = None;
-                    self.history = None;
-                    if serial.is_some() {
-                        self.uses_hook_prompt_starts = true;
-                        return MarkerObservation::AuthenticatedPromptStart;
-                    }
-                }
+            ShellIntegrationAction::PromptStart => {
+                self.observe_prompt_start(hook_protocol, metadata, args)
             }
-            Some(ShellIntegrationAction::OutputStart) => {
-                let execution_prompt = self.execution_prompt;
-                let fish_execution_allows_history = self.fish_execution_allows_history;
-                let history_enabled = self.history != Some(ShellHistoryFile::Disabled);
-                self.reset_prompt();
-                let (token, history) = split_osc(args);
-                if protocol == b"133" && self.matches_token(token) {
-                    if let Some((prompt, shell)) = execution_prompt {
-                        self.output = HookOutput::Running;
-                        if shell == Some(PromptShell::Fish) && history == b"fish-history-pending" {
-                            self.execution_prompt = execution_prompt;
-                            self.fish_execution_allows_history = Some(
-                                fish_execution_allows_history.unwrap_or(true) && history_enabled,
-                            );
-                            return MarkerObservation::Apply;
-                        }
-                        self.accepted_history_text = match shell {
-                            Some(PromptShell::Bash) => history.strip_prefix(b"bash-history="),
-                            Some(PromptShell::Zsh) => history
-                                .strip_prefix(b"zsh-history=")
-                                .filter(|command| !command.is_empty()),
-                            _ => None,
-                        }
-                        .and_then(|command| {
-                            percent_encoding::percent_decode(command)
-                                .decode_utf8()
-                                .ok()
-                                .map(|command| command.into_owned())
-                        });
-                        let record_history = match shell {
-                            Some(PromptShell::Bash | PromptShell::Zsh) => {
-                                self.accepted_history_text.is_some()
-                            }
-                            Some(PromptShell::Fish | PromptShell::PowerShell) => false,
-                            None => history.is_empty(),
-                        };
-                        self.executed_prompt = Some((prompt, history_enabled && record_history));
-                    }
-                } else {
-                    self.execution_prompt = execution_prompt;
-                    self.fish_execution_allows_history = fish_execution_allows_history;
-                }
+            ShellIntegrationAction::OutputStart => self.observe_output_start(hook_protocol, args),
+            ShellIntegrationAction::CommandFinished { .. } => {
+                self.observe_command_finish(hook_protocol, phase, args)
             }
-            Some(ShellIntegrationAction::CommandFinished { .. }) => {
-                let (exit, args) = split_osc(args);
-                let (token, policy) = split_osc(args);
-                if protocol == b"133"
-                    && phase == ShellIntegrationPhase::Output
-                    && self.matches_token(token)
-                    && let Some(exit) = parse_exit_status(exit)
-                {
-                    if let Some(history_enabled) = self.fish_execution_allows_history
-                        && let Some((prompt, Some(PromptShell::Fish))) = self.execution_prompt
-                    {
-                        self.accepted_history_text = None;
-                        self.executed_prompt =
-                            Some((prompt, history_enabled && policy == b"fish-history"));
-                    }
-                    self.reset_prompt();
-                    self.output = HookOutput::Finished;
-                    return MarkerObservation::AuthenticatedFinish(exit);
-                }
-                // An invalid finish cancels pending history permission, but
-                // the hook can still report the actual end of execution.
-                let running = self.output != HookOutput::Unverified;
-                self.reset_prompt();
-                if running {
-                    self.output = HookOutput::AwaitingHookFinish;
-                }
-            }
-            None => {}
         }
+    }
+
+    fn observe_prompt_metadata(
+        &mut self,
+        kind: &[u8],
+        args: &[u8],
+        metadata: &crate::TerminalMetadata,
+    ) {
+        let (token, value) = split_osc(args);
+        if !self.matches_token(token) {
+            return;
+        }
+        if kind == b"H" {
+            self.draft.pending_history = parse_history_file(value);
+        } else if let Some(path) = local_file_path(value) {
+            let logical = metadata
+                .current_directory
+                .as_deref()
+                .filter(|_| metadata.current_directory_is_local_uri);
+            self.draft.pending_directory = Some((logical.unwrap_or(&path).to_owned(), path));
+        }
+    }
+
+    fn observe_command_start(
+        &mut self,
+        hook_protocol: bool,
+        phase: ShellIntegrationPhase,
+        args: &[u8],
+    ) -> MarkerObservation {
+        let authenticated = hook_protocol
+            && (phase == ShellIntegrationPhase::Prompt
+                || phase == ShellIntegrationPhase::Command && self.draft.authenticated)
+            && self.matches_token(args);
+        if !authenticated {
+            self.reset_prompt();
+            return MarkerObservation::Apply;
+        }
+        let draft = &mut self.draft;
+        draft.drawing_hooked_prompt = false;
+        draft.authenticated = true;
+        if phase == ShellIntegrationPhase::Prompt && !draft.redrawing_prompt {
+            self.config.prompt_id = self.config.prompt_id.wrapping_add(1);
+        }
+        draft.redrawing_prompt = false;
+        if let Some(directory) = draft.pending_directory.take() {
+            draft.directory = Some(directory);
+        }
+        if let Some(history) = draft.pending_history.take() {
+            draft.history = Some(history);
+        }
+        let shell = draft
+            .prompt_serial
+            .map(|(shell, _)| shell)
+            .or(match draft.history {
+                Some(ShellHistoryFile::Zsh(_)) => Some(PromptShell::Zsh),
+                Some(ShellHistoryFile::PowerShell(_)) => Some(PromptShell::PowerShell),
+                _ => None,
+            });
+        self.pending.execution_prompt = Some((self.config.prompt_id, shell));
+        MarkerObservation::Apply
+    }
+
+    fn observe_prompt_start(
+        &mut self,
+        hook_protocol: bool,
+        metadata: &crate::TerminalMetadata,
+        args: &[u8],
+    ) -> MarkerObservation {
+        let (token, shell_serial) = split_osc(args);
+        let (shell_serial, capabilities) = split_osc(shell_serial);
+        let serial = (hook_protocol && self.matches_token(token))
+            .then(|| parse_prompt_serial(shell_serial))
+            .flatten();
+        // A second precmd hook can emit D,A before our hook runs.
+        // Accept a late finish until the new command starts.
+        self.pending.output = if self.pending.output == HookOutput::AwaitingHookFinish
+            && serial.is_none()
+            && let Some(started) = metadata
+                .current_prompt_row
+                .and_then(|row| metadata.command_metas.get(&row))
+                .and_then(|meta| meta.started_at)
+        {
+            HookOutput::Archived(started)
+        } else {
+            HookOutput::Unverified
+        };
+        let draft = &mut self.draft;
+        let phase = metadata.shell_integration_phase;
+        let same_prompt = serial.is_some() && serial == draft.prompt_serial;
+        if phase == ShellIntegrationPhase::Prompt && same_prompt {
+            return MarkerObservation::Ignore;
+        }
+        draft.drawing_hooked_prompt = serial.is_some();
+        draft.redrawing_prompt =
+            draft.authenticated && phase == ShellIntegrationPhase::Command && same_prompt;
+        draft.prompt_serial = serial;
+        draft.bash_multiline_replay =
+            matches!(serial, Some((PromptShell::Bash, _))) && capabilities == b"multiline-replay=1";
+        draft.fish_abbreviations = matches!(serial, Some((PromptShell::Fish, _)))
+            .then(|| parse_fish_abbreviations(capabilities))
+            .flatten();
+        draft.authenticated = false;
+        if draft.redrawing_prompt {
+            return MarkerObservation::Apply;
+        }
+        self.pending.execution_prompt = None;
+        self.pending.fish_execution_allows_history = None;
+        draft.directory = None;
+        draft.history = None;
+        if serial.is_some() {
+            self.config.uses_hook_prompt_starts = true;
+        }
+        MarkerObservation::Apply
+    }
+
+    fn observe_output_start(
+        &mut self,
+        hook_protocol: bool,
+        args: &[u8],
+    ) -> MarkerObservation {
+        let history_enabled = self.draft.history != Some(ShellHistoryFile::Disabled);
+        self.draft = ActivePromptDraft::default();
+        self.pending.output = HookOutput::Unverified;
+        let (token, history) = split_osc(args);
+        if !hook_protocol || !self.matches_token(token) {
+            return MarkerObservation::Apply;
+        }
+        let Some((prompt, shell)) = self.pending.execution_prompt else {
+            self.pending = PendingExecution::default();
+            return MarkerObservation::Apply;
+        };
+        self.pending.output = HookOutput::Running;
+        if shell == Some(PromptShell::Fish) && history == b"fish-history-pending" {
+            self.pending.fish_execution_allows_history =
+                Some(self.pending.fish_execution_allows_history.unwrap_or(true) && history_enabled);
+            return MarkerObservation::Apply;
+        }
+        self.pending.execution_prompt = None;
+        self.pending.fish_execution_allows_history = None;
+        self.history.accepted_history_text = match shell {
+            Some(PromptShell::Bash) => history.strip_prefix(b"bash-history="),
+            Some(PromptShell::Zsh) => history
+                .strip_prefix(b"zsh-history=")
+                .filter(|command| !command.is_empty()),
+            _ => None,
+        }
+        .and_then(|command| percent_encoding::percent_decode(command).decode_utf8().ok())
+        .map(|command| command.into_owned());
+        let record_history = match shell {
+            Some(PromptShell::Bash | PromptShell::Zsh) => {
+                self.history.accepted_history_text.is_some()
+            }
+            Some(PromptShell::Fish | PromptShell::PowerShell) => false,
+            None => history.is_empty(),
+        };
+        self.history.executed_prompt = Some((prompt, history_enabled && record_history));
+        MarkerObservation::Apply
+    }
+
+    fn observe_command_finish(
+        &mut self,
+        hook_protocol: bool,
+        phase: ShellIntegrationPhase,
+        args: &[u8],
+    ) -> MarkerObservation {
+        let (exit, args) = split_osc(args);
+        let (token, policy) = split_osc(args);
+        if hook_protocol
+            && phase == ShellIntegrationPhase::Output
+            && self.matches_token(token)
+            && let Some(exit) = parse_exit_status(exit)
+        {
+            if let Some(history_enabled) = self.pending.fish_execution_allows_history
+                && let Some((prompt, Some(PromptShell::Fish))) = self.pending.execution_prompt
+            {
+                self.history.accepted_history_text = None;
+                self.history.executed_prompt =
+                    Some((prompt, history_enabled && policy == b"fish-history"));
+            }
+            self.reset_prompt();
+            self.pending.output = HookOutput::Finished;
+            return MarkerObservation::AuthenticatedFinish(exit);
+        }
+        // An invalid finish cancels pending history permission. The hook can
+        // still report the actual end of execution.
+        self.draft = ActivePromptDraft::default();
+        self.pending = PendingExecution {
+            output: if self.pending.output == HookOutput::Unverified {
+                HookOutput::Unverified
+            } else {
+                HookOutput::AwaitingHookFinish
+            },
+            ..PendingExecution::default()
+        };
         MarkerObservation::Apply
     }
 
@@ -440,34 +574,30 @@ impl ShellPromptTrust {
         marker: &[u8],
     ) -> bool {
         marker.strip_prefix(b"term41=").is_some_and(|token| {
-            self.token
+            self.config
+                .token
                 .as_ref()
                 .is_some_and(|expected| token == expected.as_bytes())
         })
     }
 
-    pub(crate) fn observe_right_prompt(
+    fn observe_right_prompt(
         &mut self,
         marker: &[u8],
         pos: (u64, u32),
     ) {
         let (edge, token) = split_osc(marker);
-        if !self.authenticated
-            || token.strip_prefix(b"term41=").is_none_or(|token| {
-                self.token
-                    .as_ref()
-                    .is_none_or(|expected| token != expected.as_bytes())
-            })
-        {
+        if !self.draft.authenticated || !self.matches_token(token) {
             return;
         }
         match edge {
             b"start" => {
-                self.right_prompt = None;
-                self.right_prompt_start = Some(pos);
+                self.draft.right_prompt = None;
+                self.draft.right_prompt_start = Some(pos);
             }
             b"end" => {
-                self.right_prompt = self
+                self.draft.right_prompt = self
+                    .draft
                     .right_prompt_start
                     .take()
                     .filter(|&(row, col)| row == pos.0 && col < pos.1)
@@ -902,20 +1032,47 @@ pub(crate) fn record_authenticated_finish(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn apply(
+    terminal: &mut Terminal,
     action: ShellIntegrationAction,
-    screen: &mut Screen,
-    selection: &mut Option<crate::selection::Selection>,
-    viewport: &Viewport,
-    trust: &ShellPromptTrust,
-    current_prompt_row: &mut Option<u64>,
-    shell_integration_phase: &mut ShellIntegrationPhase,
-    command_metas: &mut CommandMetas,
 ) {
+    if terminal.on_alt_screen {
+        return;
+    }
+    if matches!(
+        action,
+        ShellIntegrationAction::PromptStart | ShellIntegrationAction::CommandFinished { .. }
+    ) {
+        super::pointer::reset_main(&mut terminal.modes);
+    }
+    let Terminal {
+        active: screen,
+        selection,
+        viewport,
+        shell_prompt_trust: trust,
+        metadata,
+        modes,
+        kitty_keyboard,
+        activity,
+        ..
+    } = terminal;
+    let crate::TerminalMetadata {
+        current_prompt_row,
+        shell_integration_phase,
+        command_metas,
+        ..
+    } = metadata;
     match action {
         ShellIntegrationAction::PromptStart => {
-            let previous = current_prompt_row.and_then(|row| command_metas.get(&row));
+            if trust.draft.drawing_hooked_prompt && !trust.draft.redrawing_prompt {
+                modes.keyboard_locked = false;
+                kitty_keyboard.clear_main_stack();
+                activity.clear_transient_activity();
+            } else if !trust.config.uses_hook_prompt_starts {
+                activity.clear_transient_activity();
+            }
+            let previous = crate::prompt::prompt_row_for_archive(screen, *current_prompt_row)
+                .and_then(|row| Some((row, command_metas.get_mut(&row)?)));
             if crate::screen::start_command_block(screen, viewport, selection, previous) {
                 command_metas.clear();
             }
@@ -928,15 +1085,22 @@ pub(super) fn apply(
             command_metas.insert(abs, CommandMeta::new());
         }
         ShellIntegrationAction::CommandStart => {
+            if current_prompt_row
+                .and_then(|row| command_metas.get(&row))
+                .is_some_and(|meta| meta.observed_command.is_some())
+            {
+                // A later B cannot reclassify application output as input.
+                return;
+            }
             *shell_integration_phase = ShellIntegrationPhase::Command;
             // Prompt end / command start. Record the cursor column so
             // "select command" can skip the prompt decoration.
             if let Some(prompt_abs) = *current_prompt_row {
                 if let Some(local) = absolute_to_local(screen, prompt_abs) {
                     screen.grid.rows.edit_shell_marks(local, |row| {
-                        row.authenticated_prompt = trust.authenticated.then_some(
+                        row.authenticated_prompt = trust.draft.authenticated.then_some(
                             crate::screen::row::AuthenticatedPrompt {
-                                id: trust.prompt_id,
+                                id: trust.config.prompt_id,
                                 exit_status: None,
                             },
                         );
@@ -953,10 +1117,23 @@ pub(super) fn apply(
             }
         }
         ShellIntegrationAction::OutputStart => {
+            let output = crate::prompt::TextPoint {
+                row: current_absolute_row(screen, viewport),
+                col: screen.cursor.col,
+            };
+            if let Some(prompt_abs) = *current_prompt_row
+                && let Some(meta) = command_metas.get_mut(&prompt_abs)
+                && meta.observed_command.is_none()
+            {
+                meta.observed_command = Some(crate::prompt::capture_observed_command(
+                    screen, prompt_abs, output,
+                ));
+            }
             *shell_integration_phase = ShellIntegrationPhase::Output;
             // An ordinary C can precede the hook. Archived text extraction
             // finds the first marked row, so retire the superseded mark.
-            if (trust.output == HookOutput::Running || trust.execution_prompt.is_some())
+            if (trust.pending.output == HookOutput::Running
+                || trust.pending.execution_prompt.is_some())
                 && let Some(previous) = current_prompt_row.and_then(|abs| command_metas.get(&abs))
                 && let Some(local) = previous
                     .output_row
@@ -989,7 +1166,7 @@ pub(super) fn apply(
                     .rows
                     .edit_shell_marks(local, |row| row.exit_status = Some(exit));
             }
-            if trust.output == HookOutput::AwaitingHookFinish {
+            if trust.pending.output == HookOutput::AwaitingHookFinish {
                 return;
             }
             *shell_integration_phase = ShellIntegrationPhase::Finished;

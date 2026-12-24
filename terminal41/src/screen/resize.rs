@@ -231,10 +231,14 @@ pub(super) fn reflow_archived_grid(
     max_rows: usize,
     reading_row: Option<usize>,
     finished: &mut Option<ReflowPosition>,
+    observed: &mut Option<super::archive::ArchivedObservedCommand>,
 ) -> Option<usize> {
     let mut positions = Vec::new();
     let reading_index = reading_row.map(|row| track_position(&mut positions, row, 0));
     let finished_index = finished.map(|point| track_position(&mut positions, point.row, point.col));
+    let observed_index = observed
+        .as_ref()
+        .map(|command| track_position(&mut positions, command.prompt_row, 0));
     let popped = reflow_grid_with_images(grid, images, new_cols, max_rows, &mut positions, None);
     *finished = finished_index.and_then(|index| {
         let point = positions[index];
@@ -244,6 +248,17 @@ pub(super) fn reflow_archived_grid(
             col: point.col,
         })
     });
+    if let Some(index) = observed_index {
+        let prompt_row = positions[index].row.checked_sub(popped);
+        *observed = observed
+            .take()
+            .zip(prompt_row)
+            .filter(|(_, row)| grid.rows.get(*row).is_some_and(|row| row.prompt_start))
+            .map(|(mut command, row)| {
+                command.prompt_row = row;
+                command
+            });
+    }
     reading_index.map(|index| positions[index].row.saturating_sub(popped))
 }
 

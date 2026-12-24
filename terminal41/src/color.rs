@@ -198,8 +198,17 @@ pub(super) fn apply_sgr_groups(
     groups: BorrowedParams,
     palette: &ColorPalette,
 ) {
+    apply_sgr_groups_with_defaults(pen, groups, palette, (palette.fg, palette.bg));
+}
+
+pub(super) fn apply_sgr_groups_with_defaults(
+    pen: &mut PenState,
+    groups: BorrowedParams<'_>,
+    palette: &ColorPalette,
+    defaults: (Srgb<u8>, Srgb<u8>),
+) {
     if groups.is_empty() {
-        reset_all(pen, palette);
+        reset_all(pen, defaults);
         return;
     }
 
@@ -210,7 +219,7 @@ pub(super) fn apply_sgr_groups(
             && let Ok(action) = SgrAction::try_from(code)
         {
             match action {
-                SgrAction::Reset => reset_all(pen, palette),
+                SgrAction::Reset => reset_all(pen, defaults),
                 SgrAction::Bold => pen.attrs.insert(CellAttrs::BOLD),
                 SgrAction::Dim => pen.attrs.insert(CellAttrs::DIM),
                 SgrAction::Italic => pen.attrs.insert(CellAttrs::ITALIC),
@@ -256,7 +265,7 @@ pub(super) fn apply_sgr_groups(
                     }
                 }
                 SgrAction::FgDefault => {
-                    pen.fg = palette.fg;
+                    pen.fg = defaults.0;
                     pen.fg_index = ColorSource::Default;
                 }
                 SgrAction::BgRange(n) => {
@@ -271,7 +280,7 @@ pub(super) fn apply_sgr_groups(
                     }
                 }
                 SgrAction::BgDefault => {
-                    pen.bg = palette.bg;
+                    pen.bg = defaults.1;
                     pen.bg_index = ColorSource::Default;
                 }
                 SgrAction::UnderlineColor => {
@@ -302,12 +311,12 @@ pub(super) fn apply_sgr_groups(
 
 fn reset_all(
     pen: &mut PenState,
-    palette: &ColorPalette,
+    (fg, bg): (Srgb<u8>, Srgb<u8>),
 ) {
     let protected = pen.attrs & CellAttrs::PROTECTED;
     *pen = PenState {
         attrs: protected,
-        ..PenState::new(palette.fg, palette.bg)
+        ..PenState::new(fg, bg)
     };
 }
 

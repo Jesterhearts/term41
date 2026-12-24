@@ -4,11 +4,39 @@ use palette::Srgba;
 
 use crate::DecColorState;
 use crate::Screen;
+use crate::control::TerminalColors;
 use crate::dec::color::effective_palette;
 use crate::dec::color::rebase_all_indexed_entries;
 use crate::dec::color::rebase_default_entries;
 use crate::dec::color::rebase_indexed_entry;
 use crate::screen::palette_sync::apply_palette_to_screens;
+
+pub(crate) fn assign_dec_color(
+    colors: TerminalColors<'_>,
+    screens: [&mut Screen; 2],
+    (item, fg, bg): (u16, u16, u16),
+) {
+    use crate::dec::color::TEXT_COLOR_ASSIGNMENT_CLASS;
+    use crate::dec::color::assign_color;
+
+    if assign_color(colors.dec, item, fg, bg) && item == TEXT_COLOR_ASSIGNMENT_CLASS {
+        let updated = effective_runtime_palette(colors.base, colors.overrides, colors.dec);
+        sync_effective_palette(screens, colors.palette, colors.dec, updated, false);
+    }
+}
+
+pub(crate) fn sync_effective_palette(
+    [active, stash]: [&mut Screen; 2],
+    palette: &mut ColorPalette,
+    dec: &DecColorState,
+    updated: ColorPalette,
+    table_changed: bool,
+) {
+    if *palette != updated || table_changed {
+        *palette = updated;
+        apply_palette_to_screens(active, stash, palette, dec);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeColorOverrides {
@@ -179,48 +207,41 @@ pub(crate) enum ColorMutation {
 }
 
 pub(crate) fn apply_mutations(
-    active: &mut Screen,
-    stash: &mut Screen,
-    palette: &mut ColorPalette,
-    base_palette: &ColorPalette,
-    dec_color: &mut DecColorState,
-    overrides: &mut RuntimeColorOverrides,
+    colors: TerminalColors<'_>,
+    screens: [&mut Screen; 2],
     mutations: impl IntoIterator<Item = ColorMutation>,
 ) {
-    let mut next = overrides.clone();
+    let mut mutations = mutations.into_iter();
+    let Some(first) = mutations.next() else {
+        return;
+    };
+    let mut next = colors.overrides.clone();
+    mutate(&mut next, first);
     for mutation in mutations {
         mutate(&mut next, mutation);
     }
-    commit(
-        active,
-        stash,
-        palette,
-        base_palette,
-        dec_color,
-        overrides,
-        next,
-    );
+    commit(colors, screens, next);
 }
 
 pub(crate) fn commit(
-    active: &mut Screen,
-    stash: &mut Screen,
-    palette: &mut ColorPalette,
-    base_palette: &ColorPalette,
-    dec_color: &mut DecColorState,
-    overrides: &mut RuntimeColorOverrides,
+    colors: TerminalColors<'_>,
+    screens: [&mut Screen; 2],
     next: RuntimeColorOverrides,
 ) {
+    let TerminalColors {
+        palette,
+        base,
+        dec,
+        overrides,
+        ..
+    } = colors;
     if *overrides == next {
         return;
     }
-    let old_table = dec_color.table;
-    let updated = rebase_palette(base_palette, dec_color, overrides, &next);
+    let old_table = dec.table;
+    let updated = rebase_palette(base, dec, overrides, &next);
     *overrides = next;
-    if *palette != updated || old_table != dec_color.table {
-        *palette = updated;
-        apply_palette_to_screens(active, stash, palette, dec_color);
-    }
+    sync_effective_palette(screens, palette, dec, updated, old_table != dec.table);
 }
 
 /// Query batches can preview the same DEC resolution on a copy of the table.
@@ -350,8 +371,8 @@ pub(crate) fn apply_stack(
     state: crate::control::ControlState<'_>,
     effects: &mut crate::TerminalEffects,
 ) {
-    let colors = state.colors;
-    let stack = colors.stack;
+    let mut colors = state.colors;
+    let stack = &mut colors.stack;
     match action {
         StackAction::Report => {
             let depth = stack.depth;
@@ -390,15 +411,7 @@ pub(crate) fn apply_stack(
                 stack.slots.get(slot - 1).cloned().flatten()
             };
             if let Some(saved) = saved {
-                commit(
-                    state.screens.active,
-                    state.screens.stash,
-                    colors.palette,
-                    colors.base,
-                    colors.dec,
-                    colors.overrides,
-                    saved,
-                );
+                commit(colors, [state.screens.active, state.screens.stash], saved);
             }
         }
         StackAction::Push(_) | StackAction::Pop(_) => {}

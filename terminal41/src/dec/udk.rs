@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use crate::C1Mode;
 use crate::conformance;
 use crate::hex;
+use crate::parser::BorrowedParams;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalFunctionKeyControl {
@@ -135,16 +137,8 @@ impl UdkState {
             return;
         }
 
-        let clear = params
-            .iter()
-            .next()
-            .and_then(|group| group.first().copied())
-            .unwrap_or(0);
-        let lock = params
-            .iter()
-            .nth(1)
-            .and_then(|group| group.first().copied())
-            .unwrap_or(0);
+        let clear = params.group_first(0).unwrap_or(0);
+        let lock = params.group_first(1).unwrap_or(0);
 
         if !matches!(clear, 0 | 1) || !matches!(lock, 0 | 1) {
             return;
@@ -183,42 +177,26 @@ impl UdkState {
         self.definitions.keys().copied().collect()
     }
 
-    pub fn set_local_functions(
+    pub(crate) fn set_local_functions(
         &mut self,
-        params: &[&[u16]],
+        params: BorrowedParams<'_>,
     ) {
-        for (selector, control) in param_pairs(params) {
-            let Some(control) = LocalFunctionControl::from_param(control) else {
-                continue;
-            };
-            if selector == 0 {
-                self.local_functions = [control; 3];
-            } else if let Some(slot) = selector
-                .checked_sub(1)
-                .and_then(|idx| self.local_functions.get_mut(idx as usize))
-            {
-                *slot = control;
-            }
-        }
+        apply_control_table(
+            &mut self.local_functions,
+            params,
+            LocalFunctionControl::from_param,
+        );
     }
 
-    pub fn set_local_function_keys(
+    pub(crate) fn set_local_function_keys(
         &mut self,
-        params: &[&[u16]],
+        params: BorrowedParams<'_>,
     ) {
-        for (selector, control) in param_pairs(params) {
-            let Some(control) = LocalFunctionKeyControl::from_param(control) else {
-                continue;
-            };
-            if selector == 0 {
-                self.local_function_keys = [control; 4];
-            } else if let Some(slot) = selector
-                .checked_sub(1)
-                .and_then(|idx| self.local_function_keys.get_mut(idx as usize))
-            {
-                *slot = control;
-            }
-        }
+        apply_control_table(
+            &mut self.local_function_keys,
+            params,
+            LocalFunctionKeyControl::from_param,
+        );
     }
 
     pub fn local_function_key(
@@ -231,23 +209,15 @@ impl UdkState {
             .copied()
     }
 
-    pub fn set_modifier_keys(
+    pub(crate) fn set_modifier_keys(
         &mut self,
-        params: &[&[u16]],
+        params: BorrowedParams<'_>,
     ) {
-        for (selector, control) in param_pairs(params) {
-            let Some(control) = ModifierKeyControl::from_param(control) else {
-                continue;
-            };
-            if selector == 0 {
-                self.modifier_keys = [control; 8];
-            } else if let Some(slot) = selector
-                .checked_sub(1)
-                .and_then(|idx| self.modifier_keys.get_mut(idx as usize))
-            {
-                *slot = control;
-            }
-        }
+        apply_control_table(
+            &mut self.modifier_keys,
+            params,
+            ModifierKeyControl::from_param,
+        );
     }
 
     pub fn modifier_key(
@@ -262,30 +232,18 @@ impl UdkState {
     }
 
     pub fn report_local_functions(&self) -> String {
-        self.local_functions
-            .iter()
-            .enumerate()
-            .map(|(idx, control)| format!("{};{}", idx + 1, control.report_param()))
-            .collect::<Vec<_>>()
-            .join(";")
+        format_control_table(&self.local_functions, LocalFunctionControl::report_param)
     }
 
     pub fn report_local_function_keys(&self) -> String {
-        self.local_function_keys
-            .iter()
-            .enumerate()
-            .map(|(idx, control)| format!("{};{}", idx + 1, control.report_param()))
-            .collect::<Vec<_>>()
-            .join(";")
+        format_control_table(
+            &self.local_function_keys,
+            LocalFunctionKeyControl::report_param,
+        )
     }
 
     pub fn report_modifier_keys(&self) -> String {
-        self.modifier_keys
-            .iter()
-            .enumerate()
-            .map(|(idx, control)| format!("{};{}", idx + 1, control.report_param()))
-            .collect::<Vec<_>>()
-            .join(";")
+        format_control_table(&self.modifier_keys, ModifierKeyControl::report_param)
     }
 
     fn clear_definitions(&mut self) {
@@ -331,12 +289,38 @@ pub fn write_modifier_report(
     conformance::write_apc(out, c1_mode, format_args!(":{selector:03}{state}"));
 }
 
-fn param_pairs<'a>(params: &'a [&'a [u16]]) -> impl Iterator<Item = (u16, u16)> + 'a {
-    params
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .filter_map(|pair| Some((pair[0].first().copied()?, pair[1].first().copied()?)))
+fn apply_control_table<T: Copy>(
+    table: &mut [T],
+    params: BorrowedParams<'_>,
+    from_param: fn(u16) -> Option<T>,
+) {
+    for pair in 0..params.len() / 2 {
+        let Some(selector) = params.group_first(pair * 2) else {
+            continue;
+        };
+        let Some(control) = params.group_first(pair * 2 + 1).and_then(from_param) else {
+            continue;
+        };
+        if selector == 0 {
+            table.fill(control);
+        } else if let Some(slot) = table.get_mut(usize::from(selector - 1)) {
+            *slot = control;
+        }
+    }
+}
+
+fn format_control_table<T: Copy>(
+    table: &[T],
+    report_param: fn(T) -> u16,
+) -> String {
+    let mut report = String::with_capacity(table.len() * 4);
+    for (index, &control) in table.iter().enumerate() {
+        if index != 0 {
+            report.push(';');
+        }
+        write!(report, "{};{}", index + 1, report_param(control)).expect("writing to a String");
+    }
+    report
 }
 
 fn parse_definition(part: &[u8]) -> Option<(u16, Vec<u8>)> {

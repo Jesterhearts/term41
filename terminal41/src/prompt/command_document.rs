@@ -92,15 +92,25 @@ pub fn command_block_view_for_prompt(
     let ranges = rendered_command_block_ranges(prompt, meta, screen, &info);
     let [combined, command, output] =
         extract_rendered_ranges(screen, ranges).map(|text| (!text.is_empty()).then_some(text));
-    let command = command.or_else(|| active_command_text_fallback(prompt, command_metas, screen));
-    let command = command_with_source(command, prompt, command_metas);
+    let capture = super::observed_command(prompt, command_metas, &info);
     let output = output.or_else(|| output_text_at(prompt.active_abs_row?, command_metas, screen));
-    let command_and_output = combined
-        .or_else(|| command_and_output_text_at(prompt.active_abs_row?, command_metas, screen));
+    let command_and_output = if let Some(capture) = capture {
+        if combined.is_some() && command.as_deref() == capture.text.as_deref() {
+            combined
+        } else {
+            super::join_captured_command_and_output(capture, output.as_deref())
+        }
+    } else {
+        combined
+            .or_else(|| command_and_output_text_at(prompt.active_abs_row?, command_metas, screen))
+    };
+    let command = match capture {
+        Some(capture) => capture.text.clone(),
+        None => command.or_else(|| active_command_text_fallback(prompt, command_metas, screen)),
+    };
+    let command = command_with_source(command, prompt, command_metas);
     let archived = prompt.active_abs_row.is_none();
-    let duration = info
-        .archived_duration
-        .or_else(|| command_duration_for_prompt(prompt, command_metas));
+    let duration = command_duration_for_prompt(prompt, command_metas, screen);
     let exit_status = info.row.command_exit_status();
     let state = command_block_state(meta, exit_status, archived);
 
@@ -409,7 +419,118 @@ mod tests {
                 expected,
                 "{marker}: {cells:?}"
             );
+            term.process(b"\r\n\x1b]133;C\x07\x1b[H$ injected");
+            let metas = &term.metadata.command_metas;
+            let prompt = command_block_document(&term.active, metas).blocks[0].prompt;
+            assert_eq!(
+                rerun_text_for_prompt(prompt, metas, &term.active).as_deref(),
+                expected,
+                "{marker}: {cells:?} after overwrite",
+            );
         }
+    }
+
+    #[test]
+    fn main_screen_output_cannot_replace_the_gutter_command() {
+        for (command, overwrite, authenticated) in [
+            (
+                "top -o %MEM",
+                "\x1b[Htop - 22:54:36 up  2:25,  1 user,  load average: 4.26, 4.39, 4.74\x1b[K\r\n",
+                true,
+            ),
+            ("echo original", "\x1b[H$ echo replacement\x1b[K\r\n", true),
+            ("echo original", "\x1b[H$ echo replacement\x1b[K\r\n", false),
+        ] {
+            let mut term = TestTerm::new(80, 6, 100, 16, 8);
+            term.set_shell_prompt_token(Some("local"));
+            let marker = if authenticated { "B;term41=local" } else { "B" };
+            term.process(
+                format!("\x1b]133;A\x07$ \x1b]133;{marker}\x07{command}\x1b]133;C\x07").as_bytes(),
+            );
+            term.process(overwrite.as_bytes());
+            for archived in [false, true] {
+                if archived {
+                    term.process(b"\x1b]133;A\x07$ next");
+                }
+                let metas = &term.metadata.command_metas;
+                let prompt = command_block_document(&term.active, metas).blocks[0].prompt;
+                assert_eq!(prompt.active_abs_row.is_none(), archived);
+                let view = command_block_view_for_prompt(prompt, metas, &term.active);
+                assert_eq!(
+                    view.command,
+                    Some(super::CommandBlockCommand {
+                        text: command.to_owned(),
+                        source: CommandTextSource::Observed,
+                    })
+                );
+                assert_eq!(
+                    super::command_text_for_prompt(prompt, metas, &term.active).as_deref(),
+                    Some(command)
+                );
+                assert_eq!(
+                    rerun_text_for_prompt(prompt, metas, &term.active).as_deref(),
+                    authenticated.then_some(command)
+                );
+                let combined = view.command_and_output.as_deref().unwrap();
+                assert!(combined.starts_with(command), "{combined:?}");
+                assert_eq!(
+                    super::super::command_and_output_text_for_prompt(prompt, metas, &term.active)
+                        .as_deref(),
+                    Some(combined),
+                );
+                let mut selection = None;
+                assert!(!super::super::select_rendered_command_for_prompt(
+                    &mut selection,
+                    prompt,
+                    metas,
+                    &term.active
+                ));
+                super::super::select_command_for_prompt(
+                    &mut selection,
+                    prompt,
+                    metas,
+                    &term.active,
+                );
+                assert!(selection.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn rewriting_prompt_decoration_keeps_command_cells_selectable() {
+        let mut term = TestTerm::new(20, 6, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07echo original\x1b]133;C\x07\x1b[H#");
+        let metas = &term.metadata.command_metas;
+        let prompt = command_block_document(&term.active, metas).blocks[0].prompt;
+        let mut selection = None;
+        assert!(super::super::select_rendered_command_for_prompt(
+            &mut selection,
+            prompt,
+            metas,
+            &term.active,
+        ));
+        assert_eq!(
+            crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
+            Some("echo original"),
+        );
+    }
+
+    #[test]
+    fn unprompted_execution_keeps_the_previous_snapshot_when_archived() {
+        let mut term = TestTerm::new(20, 6, 100, 16, 8);
+        term.set_shell_prompt_token(Some("local"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=local\x07echo original\r\n\x1b]133;C;term41=local\x07output\r\n\x1b]133;D;0;term41=local\x07");
+        term.process(b"\x1b]133;C;term41=local\x07unprompted\r\n");
+        assert!(term.metadata.current_prompt_row.is_none());
+        term.process(b"\x1b]133;A\x07$ next");
+        let metas = &term.metadata.command_metas;
+        let view = &command_block_document(&term.active, metas).blocks[0];
+        assert!(view.prompt.active_abs_row.is_none());
+        assert!(view.duration.is_some());
+        assert_eq!(
+            rerun_text_for_prompt(view.prompt, metas, &term.active).as_deref(),
+            Some("echo original"),
+        );
     }
 
     #[test]

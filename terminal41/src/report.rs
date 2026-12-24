@@ -21,6 +21,28 @@ use crate::screen::grid::AttrChangeExtent;
 #[cfg(test)]
 use crate::test_support::TestTerm;
 
+pub(crate) fn write_terminal_state_report(
+    screen: &Screen,
+    out: &mut Vec<u8>,
+    c1_mode: C1Mode,
+) {
+    let payload = dectsr_payload(screen);
+    conformance::push_dcs_prefix(out, c1_mode);
+    out.extend_from_slice(b"1$s");
+    out.extend_from_slice(&payload);
+    conformance::push_st(out, c1_mode);
+}
+
+pub(crate) fn write_color_table_report(
+    dec_color: &crate::DecColorState,
+    out: &mut Vec<u8>,
+    c1_mode: C1Mode,
+    space: crate::DecColorSpace,
+) {
+    let report = crate::report_color_table(dec_color, space);
+    conformance::write_dcs(out, c1_mode, format_args!("2$s{report}"));
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TextAreaSize {
     rows: u32,

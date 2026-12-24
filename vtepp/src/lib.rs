@@ -72,6 +72,19 @@ impl Params {
         self.num_groups == 0
     }
 
+    /// Return the first value in a semicolon-separated group.
+    pub fn group_first(
+        &self,
+        index: usize,
+    ) -> Option<u16> {
+        (index < self.len()).then(|| self.values[self.group_starts[index] as usize])
+    }
+
+    /// Return whether any group has colon-separated subparameters.
+    pub fn has_subparams(&self) -> bool {
+        self.len > self.num_groups
+    }
+
     /// Return a parameter group by its zero-based index.
     pub fn get(
         &self,

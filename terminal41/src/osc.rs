@@ -391,7 +391,14 @@ fn apply_parsed_osc(
     match action {
         Unsupported => {}
         CursorShape(shape) => terminal.cursor_style.shape = shape,
-        ItermColor(assignment) => kitty_color::apply_assignment(terminal, assignment),
+        ItermColor(assignment) => {
+            let state = crate::control::ControlState::new(terminal);
+            kitty_color::apply_assignment(
+                assignment,
+                state.colors,
+                [state.screens.active, state.screens.stash],
+            );
+        }
         KittyNotification(data) => {
             if permissions.notifications {
                 notification::apply(
@@ -412,7 +419,17 @@ fn apply_parsed_osc(
             }
         }
         KittyClipboard(data) => kitty_clipboard::apply(data, terminal, effects),
-        KittyColor(data) => kitty_color::apply(data, terminal, terminator, &mut effects.host_bytes),
+        KittyColor(data) => {
+            let state = crate::control::ControlState::new(terminal);
+            kitty_color::apply(
+                data,
+                state.colors,
+                [state.screens.active, state.screens.stash],
+                c1_mode,
+                terminator,
+                &mut effects.host_bytes,
+            );
+        }
         ColorStack(action) => crate::dynamic_color::apply_stack(
             action,
             crate::control::ControlState::new(terminal),
@@ -428,18 +445,17 @@ fn apply_parsed_osc(
             );
         }
         SetHyperlink(action) => apply_hyperlink(terminal, action),
-        ColorControl(action) => color_query::apply(
-            action,
-            &mut effects.host_bytes,
-            c1_mode,
-            terminator,
-            &mut terminal.active,
-            &mut terminal.stash,
-            &mut terminal.palette,
-            &terminal.base_palette,
-            &mut terminal.dec_color,
-            &mut terminal.runtime_colors,
-        ),
+        ColorControl(action) => {
+            let state = crate::control::ControlState::new(terminal);
+            color_query::apply(
+                action,
+                &mut effects.host_bytes,
+                c1_mode,
+                terminator,
+                state.colors,
+                [state.screens.active, state.screens.stash],
+            );
+        }
         Clipboard(action) => clipboard::apply(
             action,
             &terminal.clipboard,
@@ -449,31 +465,7 @@ fn apply_parsed_osc(
             &permissions.clipboard,
         ),
         ShellIntegration(action) | VscodeShellIntegration(Lifecycle(action)) => {
-            if terminal.on_alt_screen {
-                return;
-            }
-            if matches!(
-                action,
-                ShellIntegrationAction::PromptStart
-                    | ShellIntegrationAction::CommandFinished { .. }
-            ) {
-                pointer::reset_main(&mut terminal.modes);
-            }
-            if matches!(action, ShellIntegrationAction::PromptStart)
-                && !terminal.shell_prompt_trust.uses_hook_prompt_starts
-            {
-                terminal.activity.clear_transient_activity();
-            }
-            shell_integration::apply(
-                action,
-                &mut terminal.active,
-                &mut terminal.selection,
-                &terminal.viewport,
-                &terminal.shell_prompt_trust,
-                &mut metadata.current_prompt_row,
-                &mut metadata.shell_integration_phase,
-                &mut metadata.command_metas,
-            );
+            shell_integration::apply(terminal, action);
         }
         VscodeShellIntegration(SetCommandLine(command_line)) => {
             if !terminal.on_alt_screen {

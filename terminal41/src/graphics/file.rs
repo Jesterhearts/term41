@@ -25,6 +25,7 @@ use super::send_kitty_response;
 use super::spatial::SpatialDeleteHit;
 use crate::Screen;
 use crate::Terminal;
+use crate::TerminalEffects;
 use crate::TerminalLimits;
 use crate::Viewport;
 use crate::image::KittyPlacementGeometry;
@@ -36,8 +37,44 @@ use crate::image::VirtualParent;
 use crate::image::positioned_kitty_anchor;
 use crate::image::resolve_placement_anchor;
 use crate::image::screen_images;
+use crate::processing::TerminalAccess;
 use crate::protocol_state::TerminalImageState;
 use crate::screen;
+use crate::snapshot_dirty;
+use crate::snapshot_dirty::SearchDirtyScope;
+use crate::snapshot_dirty::SnapshotDirtyScope;
+
+pub(crate) fn apply_kitty_file_with_access(
+    mut access: TerminalAccess<'_, '_>,
+    file: PreparedKittyFile,
+) -> TerminalEffects {
+    if file.denied {
+        return reject_kitty_file(file.request);
+    }
+    let dirty_before = snapshot_dirty::snapshot_dirty_baseline(access.terminal());
+    let mut effects = TerminalEffects::default();
+    apply_decoded_kitty_file_request(
+        &mut access,
+        file.request,
+        file.image,
+        &mut effects.host_bytes,
+    );
+    let terminal = access.terminal();
+    terminal.settle_scrollback();
+    snapshot_dirty::mark_snapshot_dirty_after(
+        terminal,
+        dirty_before,
+        SnapshotDirtyScope::All,
+        SearchDirtyScope::Snapshot,
+    );
+    effects
+}
+
+pub(crate) fn reject_kitty_file(request: KittyFileRequest) -> TerminalEffects {
+    let mut effects = TerminalEffects::default();
+    deny_kitty_file_request(request, &mut effects.host_bytes);
+    effects
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KittyFileRequest {
@@ -858,7 +895,7 @@ pub(super) mod tests {
             let file = term.effects.kitty_file_requests.pop().unwrap().prepare();
             term.process(update);
             let before = term.active.cursor;
-            let effects = crate::apply::apply_prepared_kitty_file(&mut term.inner, file);
+            let effects = term.inner.apply_prepared_kitty_file(file);
             assert!(effects.host_bytes.ends_with(b";ENOENT\x1b\\"));
             assert!(term.active.images.is_empty());
             assert_eq!(

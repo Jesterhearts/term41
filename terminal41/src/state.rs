@@ -387,31 +387,28 @@ impl Terminal {
         &mut self,
         token: Option<&str>,
     ) {
-        self.shell_prompt_trust.token = token.map(str::to_owned);
-        self.shell_prompt_trust.uses_hook_prompt_starts = false;
-        self.shell_prompt_trust.executed_prompt = None;
-        self.shell_prompt_trust.reset_prompt();
+        self.shell_prompt_trust.set_token(token);
     }
 
     /// Whether the current command prompt came from the local shell hooks.
     pub fn trusted_shell_prompt(&self) -> bool {
-        self.shell_prompt_trust.authenticated
+        self.shell_prompt_trust.draft.authenticated
             && !self.on_alt_screen
             && self.metadata.shell_integration_phase == crate::ShellIntegrationPhase::Command
     }
 
     pub fn has_seen_authenticated_shell_prompt(&self) -> bool {
-        self.shell_prompt_trust.prompt_id != 0
+        self.shell_prompt_trust.config.prompt_id != 0
     }
 
     /// Identify the current authenticated prompt independently of its grid row.
     pub fn shell_prompt_id(&self) -> Option<u64> {
         self.trusted_shell_prompt()
-            .then_some(self.shell_prompt_trust.prompt_id)
+            .then_some(self.shell_prompt_trust.config.prompt_id)
     }
 
     pub fn bash_multiline_replay(&self) -> bool {
-        self.trusted_shell_prompt() && self.shell_prompt_trust.bash_multiline_replay
+        self.trusted_shell_prompt() && self.shell_prompt_trust.draft.bash_multiline_replay
     }
 
     /// Whether an abbreviation reported by an authenticated Fish prompt may
@@ -425,6 +422,7 @@ impl Terminal {
 
     pub fn last_executed_shell_prompt(&self) -> Option<u64> {
         self.shell_prompt_trust
+            .history
             .executed_prompt
             .map(|(prompt, _)| prompt)
     }
@@ -433,7 +431,7 @@ impl Terminal {
         &self,
         prompt: u64,
     ) -> bool {
-        self.shell_prompt_trust.executed_prompt == Some((prompt, true))
+        self.shell_prompt_trust.history.executed_prompt == Some((prompt, true))
     }
 
     /// Check whether the prompt allowed recording and whether any
@@ -446,6 +444,7 @@ impl Terminal {
         self.shell_prompt_allows_history(prompt)
             && self
                 .shell_prompt_trust
+                .history
                 .accepted_history_text
                 .as_deref()
                 .is_none_or(|accepted| accepted == command)
@@ -457,6 +456,7 @@ impl Terminal {
 
     pub fn shell_prompt_awaiting_execution(&self) -> Option<u64> {
         self.shell_prompt_trust
+            .pending
             .execution_prompt
             .map(|(prompt, _)| prompt)
     }
@@ -471,7 +471,7 @@ impl Terminal {
     /// Return the logical name and the physical path captured by this prompt.
     pub fn shell_prompt_directory(&self) -> Option<(&std::path::Path, &std::path::Path)> {
         self.trusted_shell_prompt()
-            .then_some(self.shell_prompt_trust.directory.as_ref())
+            .then_some(self.shell_prompt_trust.draft.directory.as_ref())
             .flatten()
             .map(|(logical, physical)| (logical.as_path(), physical.as_path()))
     }
@@ -492,7 +492,7 @@ impl Terminal {
     /// The history file or disabled state reported by the local shell.
     pub fn shell_prompt_history_file(&self) -> Option<&crate::ShellHistoryFile> {
         self.trusted_shell_prompt()
-            .then_some(self.shell_prompt_trust.history.as_ref())
+            .then_some(self.shell_prompt_trust.draft.history.as_ref())
             .flatten()
     }
 
@@ -628,7 +628,7 @@ impl Terminal {
         image: image41::DecodedImage,
     ) {
         let size = (image.width, image.height);
-        crate::apply::place_sixel_image(self, image, size, crate::image::SixelPlan::Replace);
+        crate::graphics::place_sixel_image(self, image, size, crate::image::SixelPlan::Replace);
         self.settle_scrollback();
     }
 
@@ -649,7 +649,10 @@ impl Terminal {
         &mut self,
         file: crate::PreparedKittyFile,
     ) -> crate::TerminalEffects {
-        crate::apply::apply_prepared_kitty_file(self, file)
+        crate::graphics::apply_kitty_file_with_access(
+            crate::processing::TerminalAccess::Exclusive(self),
+            file,
+        )
     }
 
     /// Release the shared terminal lock while rendering an approved frame.
@@ -657,7 +660,7 @@ impl Terminal {
         guard: &mut parking_lot::MutexGuard<'_, Self>,
         file: crate::PreparedKittyFile,
     ) -> crate::TerminalEffects {
-        crate::apply::apply_kitty_file_with_access(
+        crate::graphics::apply_kitty_file_with_access(
             crate::processing::TerminalAccess::Shared(guard),
             file,
         )
@@ -668,7 +671,7 @@ impl Terminal {
         &mut self,
         request: crate::KittyFileRequest,
     ) -> crate::TerminalEffects {
-        crate::apply::deny_kitty_file_request(request)
+        crate::graphics::reject_kitty_file(request)
     }
 
     /// Whether a non-empty selection is active.
