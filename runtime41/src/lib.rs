@@ -5,12 +5,9 @@ use std::sync::OnceLock;
 use tokio::runtime::Builder;
 use tokio::runtime::Runtime;
 
-/// Run a finite blocking operation without occupying a reactor worker.
-/// The caller delivers its result through the window or session channel.
-pub fn spawn_blocking(job: impl FnOnce() + Send + 'static) -> io::Result<()> {
-    io_runtime()?.spawn_blocking(job);
-    Ok(())
-}
+mod blocking;
+
+pub use blocking::spawn_blocking;
 
 // Windows can close and reopen while PTY drains and launch requests are
 // outstanding. The reactor must outlive every individual window.
