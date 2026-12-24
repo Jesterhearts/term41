@@ -366,33 +366,72 @@ impl TerminalAccess<'_, '_> {
     }
 }
 
-fn apply_paced_ascii(
+fn paced_ascii_len(
+    terminal: &Terminal,
+    len: usize,
+) -> usize {
+    if terminal.vt52_cursor_addr != crate::Vt52CursorAddr::Idle {
+        // Let the cursor address finish before using the new position.
+        return 1;
+    }
+    crate::parser::write::paced_ascii_chunk_len(&terminal.active, &terminal.viewport, len)
+}
+
+fn paced_text_len(
+    terminal: &Terminal,
+    run: &str,
+) -> usize {
+    let scalar = run.chars().next().expect("nonempty print run");
+    if !scalar.is_ascii() {
+        // The writer determines the width and may combine this scalar with
+        // its predecessor. Check for a scroll before applying another.
+        return scalar.len_utf8();
+    }
+    run.as_bytes()[..paced_ascii_len(terminal, run.len())]
+        .iter()
+        .take_while(|byte| byte.is_ascii())
+        .count()
+}
+
+fn apply_paced_print(
     access: &mut TerminalAccess<'_, '_>,
-    mut run: &[u8],
+    mut action: vtepp::Action<'_>,
     effects: &mut TerminalEffects,
     budget: &BatchBudget<'_>,
     scroll_before: u64,
 ) -> usize {
-    while !run.is_empty() {
+    use vtepp::Action;
+
+    loop {
         let terminal = access.terminal();
-        let len = if terminal.vt52_cursor_addr == crate::Vt52CursorAddr::Idle {
-            crate::parser::write::paced_ascii_chunk_len(
-                &terminal.active,
-                &terminal.viewport,
-                run.len(),
-            )
-        } else {
-            // Let the cursor address finish before using the new position.
-            1
+        let (chunk, rest, rest_len) = match action {
+            Action::PrintAscii(run) => {
+                let (chunk, rest) = run.split_at(paced_ascii_len(terminal, run.len()));
+                (
+                    Action::PrintAscii(chunk),
+                    Action::PrintAscii(rest),
+                    rest.len(),
+                )
+            }
+            Action::PrintText(run) => {
+                let (chunk, rest) = run.split_at(paced_text_len(terminal, run));
+                (
+                    Action::PrintText(chunk),
+                    Action::PrintText(rest),
+                    rest.len(),
+                )
+            }
+            _ => unreachable!("only print runs can be split"),
         };
-        let (chunk, rest) = run.split_at(len);
-        let _ = apply::apply(access, vtepp::Action::PrintAscii(chunk), effects);
-        run = rest;
-        if access.terminal().pace_scroll_since(scroll_before) || budget.deadline_reached() {
-            break;
+        let _ = apply::apply(access, chunk, effects);
+        if rest_len == 0
+            || access.terminal().pace_scroll_since(scroll_before)
+            || budget.deadline_reached()
+        {
+            return rest_len;
         }
+        action = rest;
     }
-    run.len()
 }
 
 pub(super) fn prepare_synchronized_update(terminal: &mut Terminal) {
@@ -640,7 +679,7 @@ impl TerminalProcessor {
             let mut pending_columns = None;
             let mut requested_different_width = false;
             let mut check_deadline = false;
-            let mut unapplied_ascii = 0;
+            let mut unapplied_print_bytes = 0;
 
             loop {
                 // Limit how many slow actions can run past the batch deadline
@@ -720,18 +759,18 @@ impl TerminalProcessor {
                                 parser.osc_interrupted(),
                             );
                         } else if pace_scroll
-                            && let Action::PrintAscii(run) = &action
+                            && matches!(action, Action::PrintAscii(_) | Action::PrintText(_))
                             && access.terminal().smooth_scroll_pacing()
                             && let Some(budget) = budget.as_deref()
                         {
-                            unapplied_ascii = apply_paced_ascii(
+                            unapplied_print_bytes = apply_paced_print(
                                 &mut access,
-                                run,
+                                action,
                                 &mut effects,
                                 budget,
                                 scroll_before,
                             );
-                            if unapplied_ascii != 0 {
+                            if unapplied_print_bytes != 0 {
                                 yielded = true;
                                 break;
                             }
@@ -786,9 +825,10 @@ impl TerminalProcessor {
             if let Some(cols) = pending_columns {
                 apply::apply_columns(&mut access, cols, requested_different_width, &mut effects);
             }
-            // PrintAscii comes directly from ground-state input. A tail we
-            // did not apply can be parsed again without restoring parser state.
-            let consumed = parser.tell() - unapplied_ascii;
+            // Both print runs borrow ground-state input and leave the parser
+            // in ground state. An unapplied tail starts on a character
+            // boundary.
+            let consumed = parser.tell() - unapplied_print_bytes;
             *offset += consumed;
             let pending_string = frame.parser.pending_string();
             if pending_string.is_none() && !frame.dcs.receiving_payload() {

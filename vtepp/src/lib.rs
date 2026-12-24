@@ -154,6 +154,9 @@ pub enum Action<'d> {
     /// C0/DEL), then validates UTF-8 structure via `std::str::from_utf8`
     /// (which is itself SIMD-optimized). The validated `&str` is zero-copy
     /// from the input buffer.
+    ///
+    /// Like [`Self::PrintAscii`], this leaves the parser in ground state.
+    /// A caller can reparse an unused suffix starting at a character boundary.
     PrintText(&'d str),
     /// A single non-ASCII UTF-8 codepoint. The payload is the raw UTF-8 for
     /// the codepoint reassembled from `utf8_buf`; grapheme-cluster

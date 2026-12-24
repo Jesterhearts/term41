@@ -819,6 +819,42 @@ mod tests {
         assert_eq!(term.scroll_generation(), 3);
     }
 
+    #[test]
+    fn smooth_scroll_yields_between_characters_in_mixed_text() {
+        let mut term = TestTerm::new(4, 2, 0, 16, 8);
+        let mut reference = TestTerm::new(4, 2, 0, 16, 8);
+        let mut processor = TerminalProcessor::new();
+        let mut budget = BatchBudget {
+            deadline: Instant::now() + Duration::from_secs(5),
+            now: &Instant::now,
+            remaining_repeats: 4096,
+            pace_scroll: true,
+        };
+        let input = "\x1b[?4h\x1b[?2027habécdéfg界\u{301}hi🦀jklmn";
+        let mut remaining = input.as_bytes();
+        for (expected, scrolls) in [
+            ("\x1b[?4h\x1b[?2027habécdéfg界", 1),
+            ("\u{301}hi🦀", 1),
+            ("jkl", 1),
+            ("mn", 0),
+        ] {
+            let before = term.scroll_generation();
+            let (used, _) = processor.process(
+                TerminalAccess::Exclusive(&mut term.inner),
+                remaining,
+                Some(&mut budget),
+            );
+            assert_eq!(&remaining[..used], expected.as_bytes());
+            assert_eq!(term.scroll_generation() - before, scrolls);
+            remaining = &remaining[used..];
+        }
+        assert!(remaining.is_empty());
+        reference.process(input.as_bytes());
+        for row in 0..2 {
+            assert_eq!(term.row_text(row), reference.row_text(row));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn live_smooth_scroll_paces_with_an_output_completion_callback() {
