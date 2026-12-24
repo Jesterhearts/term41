@@ -86,7 +86,7 @@ enum ParsedOscAction<'a> {
     Unsupported,
     SetMark,
     CursorShape(config41::CursorShape),
-    ItermColor(String),
+    ItermColor(kitty_color::Assignment),
     SetTitle(TitleTarget, Option<&'a str>),
     SetDirectory(DirectoryAction),
     SetHyperlink(HyperlinkAction<'a>),
@@ -388,12 +388,7 @@ fn apply_parsed_osc(
     match action {
         Unsupported => {}
         CursorShape(shape) => terminal.cursor_style.shape = shape,
-        ItermColor(setting) => kitty_color::apply(
-            setting.as_bytes(),
-            terminal,
-            terminator,
-            &mut effects.host_bytes,
-        ),
+        ItermColor(assignment) => kitty_color::apply_assignment(terminal, assignment),
         KittyNotification(data) => {
             if permissions.notifications {
                 notification::apply(

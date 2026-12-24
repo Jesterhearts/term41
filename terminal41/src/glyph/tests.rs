@@ -174,6 +174,24 @@ fn extensions_are_ignored_and_replies_are_not_answered() {
 }
 
 #[test]
+fn echoed_registration_replies_do_not_change_the_glyph_store_or_reply() {
+    let mut t = TestTerm::new_80x24();
+    let ok = send(&mut t, &format!("r;cp=100000;{SQUARE}"));
+    assert_eq!(ok, "\x1b_25a1;r;cp=100000;status=0\x1b\\");
+    let error = send(&mut t, "r;cp=100000;AA==");
+    assert_eq!(
+        error,
+        "\x1b_25a1;r;cp=100000;status=1;reason=malformed_payload\x1b\\"
+    );
+    let before = t.drcs_render_glyphs();
+    for reply in [ok, error] {
+        t.process(reply.as_bytes());
+        assert!(t.take_pending_output().is_empty());
+        assert!(std::sync::Arc::ptr_eq(&before, &t.drcs_render_glyphs()));
+    }
+}
+
+#[test]
 fn every_slot_can_be_registered_and_cleared_independently() {
     let mut t = TestTerm::new_80x24();
     t.inner.set_grapheme_fonts(&FontSystem::embedded(16., 1));

@@ -4,8 +4,12 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use config41::FeaturePermissions;
+use palette::Srgb;
 
 use super::ParsedOscAction;
+use super::color_query::parse_scaled_hex_component;
+use super::kitty_color::Assignment;
+use super::kitty_color::Target;
 use crate::C1Mode;
 use crate::conformance;
 
@@ -70,9 +74,7 @@ fn notification(fields: &[u8]) -> Option<String> {
     )
 }
 
-// Translate only validated RGB assignments. Never pass arbitrary OSC 1337
-// fields to the more expressive OSC 21 parser.
-fn color(setting: &[u8]) -> Option<String> {
+fn color(setting: &[u8]) -> Option<Assignment> {
     const COLORS: [&str; 8] = [
         "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
     ];
@@ -81,27 +83,52 @@ fn color(setting: &[u8]) -> Option<String> {
         .strip_prefix("srgb:")
         .or_else(|| value.strip_prefix("rgb:"))
         .unwrap_or(value);
-    if !matches!(rgb.len(), 3 | 6) || !rgb.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !matches!(rgb.len(), 3 | 6) || !rgb.is_ascii() {
         return None;
     }
+    let width = rgb.len() / 3;
+    let color = Srgb::new(
+        parse_scaled_hex_component(&rgb[..width])?,
+        parse_scaled_hex_component(&rgb[width..2 * width])?,
+        parse_scaled_hex_component(&rgb[2 * width..])?,
+    );
     let target = match key {
-        "fg" => "foreground".to_owned(),
-        "bg" => "background".to_owned(),
-        "curbg" => "cursor".to_owned(),
-        "curfg" => "cursor_text".to_owned(),
-        "selbg" => "selection_background".to_owned(),
-        "selfg" => "selection_foreground".to_owned(),
+        "fg" => Target::Foreground,
+        "bg" => Target::Background,
+        "curbg" => Target::Cursor,
+        "curfg" => Target::CursorText,
+        "selbg" => Target::SelectionBg,
+        "selfg" => Target::SelectionFg,
         _ => {
             let (offset, name) = key.strip_prefix("br_").map_or((0, key), |name| (8, name));
-            (offset + COLORS.iter().position(|&s| s == name)?).to_string()
+            Target::Indexed(offset + COLORS.iter().position(|&s| s == name)? as u8)
         }
     };
-    let hex = if rgb.len() == 3 {
-        rgb.chars().flat_map(|c| [c, c]).collect()
-    } else {
-        rgb.to_owned()
-    };
-    Some(format!("{target}=#{hex}"))
+    Some(Assignment::opaque(target, color))
+}
+
+#[test]
+fn set_colors_updates_the_same_targets_as_kitty_color() {
+    use crate::test_support::TestTerm;
+    let mut term = TestTerm::new_80x24();
+    term.process(
+        b"\x1b]1337;SetColors=fg=rgb:abc\x07\x1b]1337;SetColors=bg=123456\x07\
+          \x1b]1337;SetColors=curfg=123\x07\x1b]1337;SetColors=curbg=456\x07\
+          \x1b]1337;SetColors=selfg=789\x07\x1b]1337;SetColors=selbg=def\x07\
+          \x1b]1337;SetColors=red=abc\x07\x1b]1337;SetColors=br_red=def\x07\
+          \x1b]1337;SetColors=fg=fff@0\x07\x1b]1337;SetColors=fg=?\x07",
+    );
+    assert!(term.take_pending_output().is_empty());
+    term.process(
+        b"\x1b]21;foreground=?;background=?;cursor_text=?;cursor=?;selection_foreground=?;\
+          selection_background=?;1=?;9=?\x07",
+    );
+    assert_eq!(
+        term.take_pending_output(),
+        b"\x1b]21;foreground=rgb:aa/bb/cc;background=rgb:12/34/56;\
+          cursor_text=rgb:11/22/33;cursor=rgb:44/55/66;selection_foreground=rgb:77/88/99;\
+          selection_background=rgb:dd/ee/ff;1=rgb:aa/bb/cc;9=rgb:dd/ee/ff\x07"
+    );
 }
 
 #[test]

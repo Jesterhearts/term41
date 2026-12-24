@@ -6,7 +6,10 @@ use config41::ColorPalette;
 use palette::Srgb;
 use palette::Srgba;
 
-use super::color_query::parse_color;
+use super::color_query::IntensityRange;
+use super::color_query::clamp_intensity;
+use super::color_query::parse_color_with_intensity;
+use super::color_query::parse_finite_intensity;
 use super::color_query::write_color_reply;
 use crate::BackgroundColor;
 use crate::Terminal;
@@ -18,8 +21,8 @@ use crate::dynamic_color::{
 
 mod names;
 
-#[derive(Clone, Copy)]
-enum Target {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Target {
     Indexed(u8),
     Foreground,
     Background,
@@ -29,6 +32,37 @@ enum Target {
     SelectionBg,
     Bell,
     Transparent(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Assignment {
+    target: Target,
+    setting: Setting,
+}
+
+impl Assignment {
+    pub(super) fn opaque(
+        target: Target,
+        color: Srgb<u8>,
+    ) -> Self {
+        Self {
+            target,
+            setting: Setting::Color {
+                color,
+                opacity: Some(1.),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Setting {
+    Inherit,
+    Dynamic,
+    Color {
+        color: Srgb<u8>,
+        opacity: Option<f64>,
+    },
 }
 
 fn target(key: &str) -> Option<Target> {
@@ -51,26 +85,8 @@ fn target(key: &str) -> Option<Target> {
     })
 }
 
-fn parse_intensity(text: &str) -> Option<f64> {
-    let value = text.parse::<f64>().ok()?;
-    value.is_finite().then_some(value)
-}
-
-fn intensity(value: f64) -> u8 {
-    (value.clamp(0., 1.) * 255.).round() as u8
-}
-
 fn rgb(text: &str) -> Option<Srgb<u8>> {
-    if let Some(parts) = text.strip_prefix("rgbi:") {
-        let mut parts = parts.split('/');
-        let color = Srgb::new(
-            intensity(parse_intensity(parts.next()?)?),
-            intensity(parse_intensity(parts.next()?)?),
-            intensity(parse_intensity(parts.next()?)?),
-        );
-        return parts.next().is_none().then_some(color);
-    }
-    parse_color(text).or_else(|| {
+    parse_color_with_intensity(text, IntensityRange::Clamped).or_else(|| {
         let name = text.to_ascii_lowercase();
         let index = names::COLORS
             .binary_search_by_key(&name.as_str(), |(key, _)| *key)
@@ -80,30 +96,36 @@ fn rgb(text: &str) -> Option<Srgb<u8>> {
     })
 }
 
-fn update(
-    colors: &mut RuntimeColorOverrides,
-    target: Target,
-    value: Option<&str>,
-) {
-    let setting = match value {
-        None => SpecialColor::Inherit,
-        Some("") => SpecialColor::Dynamic,
+fn parse_setting(value: Option<&str>) -> Option<Setting> {
+    Some(match value {
+        None => Setting::Inherit,
+        Some("") => Setting::Dynamic,
         Some(text) => {
             let (name, opacity) = match text.split_once('@') {
-                Some((name, opacity)) => {
-                    let Some(opacity) = parse_intensity(opacity) else {
-                        return;
-                    };
-                    (name, Some(opacity))
-                }
+                Some((name, opacity)) => (name, Some(parse_finite_intensity(opacity)?)),
                 None => (text, None),
             };
-            let Some(color) = rgb(name) else { return };
+            Setting::Color {
+                color: rgb(name)?,
+                opacity,
+            }
+        }
+    })
+}
+
+fn update(
+    colors: &mut RuntimeColorOverrides,
+    Assignment { target, setting }: Assignment,
+) {
+    let setting = match setting {
+        Setting::Inherit => SpecialColor::Inherit,
+        Setting::Dynamic => SpecialColor::Dynamic,
+        Setting::Color { color, opacity } => {
             let rgba = Srgba::new(
                 color.red,
                 color.green,
                 color.blue,
-                intensity(opacity.unwrap_or(1.)),
+                clamp_intensity(opacity.unwrap_or(1.)),
             );
             if let Target::Transparent(i) = target {
                 let background = if opacity.is_none_or(f64::is_sign_negative) {
@@ -137,6 +159,30 @@ fn update(
             }
         }
     }
+}
+
+pub(super) fn apply_assignment(
+    terminal: &mut Terminal,
+    assignment: Assignment,
+) {
+    let mut next = terminal.runtime_colors.clone();
+    update(&mut next, assignment);
+    commit(terminal, next);
+}
+
+fn commit(
+    terminal: &mut Terminal,
+    next: RuntimeColorOverrides,
+) {
+    dynamic_color::commit(
+        &mut terminal.active,
+        &mut terminal.stash,
+        &mut terminal.palette,
+        &terminal.base_palette,
+        &mut terminal.dec_color,
+        &mut terminal.runtime_colors,
+        next,
+    );
 }
 
 fn query(
@@ -202,8 +248,10 @@ pub(super) fn apply(
                 Ok(value) => value,
                 Err(_) => continue,
             };
-            update(&mut next, target, value);
-            dirty = true;
+            if let Some(setting) = parse_setting(value) {
+                update(&mut next, Assignment { target, setting });
+                dirty = true;
+            }
             continue;
         }
         // Queries see earlier writes, but screens only see the final palette.
@@ -238,15 +286,7 @@ pub(super) fn apply(
             }
         }
     }
-    dynamic_color::commit(
-        &mut terminal.active,
-        &mut terminal.stash,
-        &mut terminal.palette,
-        &terminal.base_palette,
-        &mut terminal.dec_color,
-        &mut terminal.runtime_colors,
-        next,
-    );
+    commit(terminal, next);
     if !reply.is_empty() {
         write_color_reply(
             output,
@@ -276,6 +316,23 @@ mod tests {
             term.take_pending_output(),
             b"\x1b]21;cursor=;cursor=rgb:01/02/03;foreground=rgb:00/ff/00;\
             unknown=bm9uc2Vuc2U;255=rgb:ff/00/80;255=rgb:ee/ee/ee\x1b\\"
+        );
+    }
+
+    #[test]
+    fn mixed_case_rgbi_clamps_only_in_kitty_color() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b]21;9=RgBi:3/-2/0.5;9=?\x07");
+        assert_eq!(term.take_pending_output(), b"\x1b]21;9=rgb:ff/00/80\x07");
+        term.process(b"\x1b]4;9;RgBi:0/2/0\x07\x1b]4;9;?\x07");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b]4;9;rgb:ffff/0000/8080\x07"
+        );
+        term.process(b"\x1b]4;9;rGbI:0/0.5/1\x07\x1b]4;9;?\x07");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b]4;9;rgb:0000/8080/ffff\x07"
         );
     }
 

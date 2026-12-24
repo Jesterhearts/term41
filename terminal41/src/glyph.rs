@@ -52,14 +52,16 @@ pub(crate) fn handle(
     } else {
         (fields, &[][..])
     };
+    // A registration reply may end with status instead of a payload.
+    if is_reply_field(payload) {
+        return;
+    }
     let mut params = Params::default();
-    if !header.is_empty() {
-        for field in header.split(|b| *b == b';') {
-            if field.starts_with(b"status=") || field.starts_with(b"reason=") {
-                return;
-            }
-            params.add(field, verb);
+    for field in header.split(|b| *b == b';') {
+        if is_reply_field(field) {
+            return;
         }
+        params.add(field, verb);
     }
     let result = params.apply(verb, payload, terminal);
     if params.reply == Some("0") || params.reply == Some("2") && result.is_ok() {
@@ -78,6 +80,10 @@ pub(crate) fn handle(
             format_args!("25a1;{verb};{cp}status=1;reason={reason}"),
         ),
     }
+}
+
+fn is_reply_field(field: &[u8]) -> bool {
+    field.starts_with(b"status=") || field.starts_with(b"reason=")
 }
 
 fn valid_hex(value: &str) -> bool {

@@ -123,6 +123,15 @@ impl Default for KittyCommand {
     }
 }
 
+impl KittyCommand {
+    /// Whether the parsed control fields make this command invalid.
+    pub fn is_malformed(&self) -> bool {
+        self.action == 0
+            || self.malformed_image_identity
+            || (self.action == b'd' && self.malformed_delete_selector)
+    }
+}
+
 /// Parse an APC payload into a `KittyCommand`.
 ///
 /// Expected format: `G<key>=<val>,<key>=<val>,...;<base64 payload>`
@@ -321,12 +330,15 @@ pub enum ChunkedTransmissionError {
 }
 
 impl ChunkedTransmission {
+    /// Drop a pending upload before handling a new command or rejecting a
+    /// malformed chunk. A later continuation must not finish the old upload.
     pub fn discard_interrupted_transmission(
         &mut self,
         command: &KittyCommand,
     ) {
         if self.cmd.as_ref().is_some_and(|pending| {
-            command.has_command_header
+            command.is_malformed()
+                || command.has_command_header
                 || (command.has_explicit_action && command.action != pending.action)
         }) {
             self.clear();
@@ -562,6 +574,20 @@ mod tests {
         assert_eq!(complete.payload, b"AAAABBBB");
         assert_eq!(complete.image_id, 5);
         assert_eq!(complete.quiet, 2);
+    }
+
+    #[test]
+    fn malformed_action_without_a_header_interrupts_the_previous_upload() {
+        let mut chunks = ChunkedTransmission::new();
+        assert!(
+            chunks
+                .feed(parse_command(b"a=t,i=7,m=1;AAAA"), 8)
+                .unwrap()
+                .is_none()
+        );
+        chunks.discard_interrupted_transmission(&parse_command(b"a=invalid"));
+        assert!(chunks.cmd.is_none());
+        assert!(chunks.payload.is_empty());
     }
 
     #[test]

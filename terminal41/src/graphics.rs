@@ -131,26 +131,9 @@ pub(crate) fn handle_kitty_graphics(
     let chunked = &mut terminal.images.kitty_chunked;
     let c1_mode = terminal.modes.c1_mode;
     let pending_output = &mut effects.host_bytes;
-    if parsed.action == 0
-        || parsed.malformed_image_identity
-        || (parsed.action == b'd' && parsed.malformed_delete_selector)
-    {
-        if parsed.malformed_image_identity {
-            // A continuation of this rejected upload must not finish an older
-            // one.
-            chunked.clear();
-        }
-        send_kitty_response(
-            &parsed,
-            response_image_id(&parsed),
-            false,
-            "EINVAL",
-            c1_mode,
-            pending_output,
-        );
-        return;
-    }
-    if parsed.action == b'q'
+    let malformed = parsed.is_malformed();
+    if !malformed
+        && parsed.action == b'q'
         && let Some(action) = parsed.feature_query
     {
         let permissions = &terminal.protocol.feature_permissions;
@@ -161,6 +144,17 @@ pub(crate) fn handle_kitty_graphics(
         return;
     }
     chunked.discard_interrupted_transmission(&parsed);
+    if malformed {
+        send_kitty_response(
+            &parsed,
+            response_image_id(&parsed),
+            false,
+            "EINVAL",
+            c1_mode,
+            pending_output,
+        );
+        return;
+    }
     if parsed.action != b'd'
         && chunked.payload.len().saturating_add(parsed.payload.len())
             > limits.kitty_graphics_payload_bytes
@@ -1125,6 +1119,37 @@ mod tests {
         term.process(b"\x1b_Gm=0;/w==\x1b\\");
         assert_eq!(term.take_pending_output(), b"\x1b_Gi=0;EINVAL\x1b\\");
         assert!(term.kitty_images().get(7).is_none());
+    }
+
+    #[test]
+    fn malformed_kitty_commands_interrupt_uploads_and_keep_their_error_ids() {
+        for command in ["a=display", "a=d,d=I,p=4x", "a=t,t=t,S=broken"] {
+            let mut term = TestTerm::new_80x24();
+            term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=7,m=1;/wAA\x1b\\");
+            term.process(format!("\x1b_G{command},i=13,I=19,p=4\x1b\\").as_bytes());
+            term.process(b"\x1b_Gm=0;/w==\x1b\\");
+            assert_eq!(
+                term.take_pending_output(),
+                b"\x1b_Gi=13,I=19,p=4;EINVAL\x1b\\"
+            );
+            assert!(term.kitty_images().get(7).is_none(), "{command}");
+        }
+    }
+
+    #[test]
+    fn kitty_feature_queries_leave_pending_uploads_intact() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=7,m=1;/wAA\x1b\\");
+        term.process(b"\x1b_Ga=q,e=T,i=13\x1b\\");
+        term.process(b"\x1b_Gm=0;/w==\x1b\\");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b_Gi=13,e=T;OK\x1b\\\x1b_Gi=7;OK\x1b\\"
+        );
+        assert_eq!(
+            term.kitty_images().get(7).unwrap().frames[0].pixels,
+            [255, 0, 0, 255]
+        );
     }
 
     #[test]

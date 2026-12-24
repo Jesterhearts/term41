@@ -219,7 +219,20 @@ fn parse_value(field: &str) -> Option<ColorValue> {
     }
 }
 
-pub(super) fn parse_color(text: &str) -> Option<Srgb<u8>> {
+#[derive(Clone, Copy)]
+pub(super) enum IntensityRange {
+    Unit,
+    Clamped,
+}
+
+fn parse_color(text: &str) -> Option<Srgb<u8>> {
+    parse_color_with_intensity(text, IntensityRange::Unit)
+}
+
+pub(super) fn parse_color_with_intensity(
+    text: &str,
+    range: IntensityRange,
+) -> Option<Srgb<u8>> {
     if text
         .as_bytes()
         .get(..4)
@@ -231,7 +244,7 @@ pub(super) fn parse_color(text: &str) -> Option<Srgb<u8>> {
         .get(..5)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"rgbi:"))
     {
-        parse_rgbi_components(&text[5..])
+        parse_rgbi_components(&text[5..], range)
     } else if let Some(hex) = text.strip_prefix('#') {
         parse_hash_color(hex)
     } else {
@@ -250,11 +263,14 @@ fn parse_rgb_components(components: &str) -> Option<Srgb<u8>> {
         .then_some(Srgb::new(red, green, blue))
 }
 
-fn parse_rgbi_components(components: &str) -> Option<Srgb<u8>> {
+fn parse_rgbi_components(
+    components: &str,
+    range: IntensityRange,
+) -> Option<Srgb<u8>> {
     let mut components = components.split('/');
-    let red = parse_intensity(components.next()?)?;
-    let green = parse_intensity(components.next()?)?;
-    let blue = parse_intensity(components.next()?)?;
+    let red = parse_intensity(components.next()?, range)?;
+    let green = parse_intensity(components.next()?, range)?;
+    let blue = parse_intensity(components.next()?, range)?;
     components
         .next()
         .is_none()
@@ -273,7 +289,7 @@ fn parse_hash_color(hex: &str) -> Option<Srgb<u8>> {
     ))
 }
 
-fn parse_scaled_hex_component(component: &str) -> Option<u8> {
+pub(super) fn parse_scaled_hex_component(component: &str) -> Option<u8> {
     let value = parse_hex_component(component)?;
     let max = (1u32 << (component.len() * 4)) - 1;
     Some(((u32::from(value) * 65_535 / max) >> 8) as u8)
@@ -295,9 +311,28 @@ fn parse_hex_component(component: &str) -> Option<u16> {
     u16::from_str_radix(component, 16).ok()
 }
 
-fn parse_intensity(component: &str) -> Option<u8> {
-    let value = component.parse::<f32>().ok()?;
-    (value.is_finite() && (0.0..=1.0).contains(&value)).then_some((value * 255.0).round() as u8)
+fn parse_intensity(
+    component: &str,
+    range: IntensityRange,
+) -> Option<u8> {
+    match range {
+        IntensityRange::Unit => {
+            let value = component.parse::<f32>().ok()?;
+            (0.0..=1.0)
+                .contains(&value)
+                .then_some((value * 255.0).round() as u8)
+        }
+        IntensityRange::Clamped => parse_finite_intensity(component).map(clamp_intensity),
+    }
+}
+
+pub(super) fn parse_finite_intensity(text: &str) -> Option<f64> {
+    let value = text.parse::<f64>().ok()?;
+    value.is_finite().then_some(value)
+}
+
+pub(super) fn clamp_intensity(value: f64) -> u8 {
+    (value.clamp(0., 1.) * 255.).round() as u8
 }
 
 fn dynamic_target_index(target: DynamicColorTarget) -> usize {
