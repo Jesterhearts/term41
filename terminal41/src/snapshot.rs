@@ -536,15 +536,19 @@ pub fn snapshot_at(
     }
 
     let search = search_state(&terminal.search).map(|s| SearchSnapshot {
-        query: s.query.clone(),
+        query: s.query().to_owned(),
         pending: s.results_pending(),
         truncated: s.truncated(),
         match_count: if s.results_pending() {
             0
         } else {
-            s.matches.len()
+            s.matches().len()
         },
-        active_idx: if s.results_pending() { 0 } else { s.active_idx },
+        active_idx: if s.results_pending() {
+            0
+        } else {
+            s.active_index()
+        },
     });
 
     let input_caret = if terminal.active.offset == 0 {
@@ -737,7 +741,7 @@ fn snapshot_grid_row(
     let mut matched = vec![false; cols as usize];
     let mut active_match = vec![false; cols as usize];
     let search = &terminal.search;
-    let highlight = search.active && !search.results_pending() && !search.matches.is_empty();
+    let highlight = search.is_active() && !search.results_pending() && !search.matches().is_empty();
     if terminal.selection.is_some() || highlight {
         let limit = if highlight || terminal.search_selection_cells.is_some() {
             crate::selection::search::searchable_cells(grid_row, terminal.viewport.cols).len()
@@ -751,12 +755,12 @@ fn snapshot_grid_row(
         let sequential = grid_row.sized_text.is_empty();
         let first = if highlight && sequential {
             search
-                .matches
+                .matches()
                 .partition_point(|span| span.end_row < absolute)
         } else {
-            search.matches.len()
+            search.matches().len()
         };
-        let mut matches = search.matches.range(first..).peekable();
+        let mut matches = search.matches().range(first..).peekable();
         for index in 0..cols {
             let (offset, col) = grid_row.text_hit(index * columns_per_cell);
             let offset = u64::from(offset);
@@ -916,7 +920,7 @@ fn snapshot_status_line_row(
                 keys: terminal
                     .programmed_udk_selectors()
                     .into_iter()
-                    .filter_map(udk_selector_label)
+                    .filter_map(vte_mode41::udk_selector_label)
                     .map(str::to_string)
                     .collect(),
             },
@@ -1122,27 +1126,6 @@ fn clip_status_line_tail(
     Cow::Owned(format!("{marker}{}", &text[start..]))
 }
 
-fn udk_selector_label(selector: u16) -> Option<&'static str> {
-    match selector {
-        17 => Some("F6"),
-        18 => Some("F7"),
-        19 => Some("F8"),
-        20 => Some("F9"),
-        21 => Some("F10"),
-        23 => Some("F11"),
-        24 => Some("F12"),
-        25 => Some("F13"),
-        26 => Some("F14"),
-        28 => Some("F15"),
-        29 => Some("F16"),
-        31 => Some("F17"),
-        32 => Some("F18"),
-        33 => Some("F19"),
-        34 => Some("F20"),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use config41::StatusLineMode;
@@ -1261,6 +1244,29 @@ mod tests {
 
     fn row_text(row: &RowSnapshot) -> String {
         row.cells.concat()
+    }
+
+    #[test]
+    fn indicator_labels_every_programmable_function_key() {
+        let mut term = TestTerm::new(132, 24, 100, 16, 8);
+        term.protocol.feature_permissions.udks = config41::ProgramAllowlist::AllowAll;
+        term.process(b"\x1b[1$~");
+        let definitions = (16..=35)
+            .map(|selector| format!("{selector}/41"))
+            .collect::<Vec<_>>()
+            .join(";");
+        term.process(format!("\x1bP0;1|{definitions}\x1b\\").as_bytes());
+
+        assert_eq!(
+            term.programmed_udk_selectors(),
+            [17, 18, 19, 20, 21, 23, 24, 25, 26, 28, 29, 31, 32, 33, 34]
+        );
+        let snapshot = snapshot_terminal(&mut term.inner);
+        let indicator = snapshot.status_line_row.unwrap();
+        assert!(row_text(&indicator).ends_with(concat!(
+            "UDK [F6] [F7] [F8] [F9] [F10] [F11] [F12] [F13]",
+            " [F14] [F15] [F16] [F17] [F18] [F19] [F20]"
+        )));
     }
 
     #[test]
@@ -1838,8 +1844,8 @@ mod tests {
         term.process(b"\x1b[1 P\x1b[1;1Hneedle first\x1b[2 P\x1b[1;1Hneedle second");
         term.update_search(SearchAction::Open);
         term.update_search(SearchAction::Append("needle"));
-        assert_eq!(term.search.matches.len(), 1);
-        let second = term.search.matches[0].row;
+        assert_eq!(term.search.matches().len(), 1);
+        let second = term.search.matches()[0].row;
         assert!(snapshot_terminal(&mut term.inner).rows[0].matched[0]);
         assert!(crate::selection::is_cell_match(
             &term.search,
@@ -1858,8 +1864,8 @@ mod tests {
         term.process(b"\x1b[1 P");
         let snapshot = snapshot_terminal(&mut term.inner);
         assert!(snapshot.rows[0].matched[0]);
-        assert_eq!(term.search.matches.len(), 1);
-        assert_ne!(term.search.matches[0].row, second);
+        assert_eq!(term.search.matches().len(), 1);
+        assert_ne!(term.search.matches()[0].row, second);
     }
 
     #[test]
