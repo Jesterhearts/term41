@@ -329,6 +329,26 @@ pub(crate) fn reset_soft_state(
 }
 
 impl Screen {
+    pub(crate) fn active_pen(&self) -> &PenState {
+        if status_line_selected(self)
+            && let Some(status) = &self.status_line
+        {
+            &status.pen
+        } else {
+            &self.pen
+        }
+    }
+
+    pub(crate) fn active_pen_mut(&mut self) -> &mut PenState {
+        if status_line_selected(self)
+            && let Some(status) = &mut self.status_line
+        {
+            &mut status.pen
+        } else {
+            &mut self.pen
+        }
+    }
+
     pub fn is_alternate(&self) -> bool {
         self.is_alternate
     }

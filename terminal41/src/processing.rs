@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use parking_lot::MutexGuard;
@@ -239,24 +241,50 @@ pub(crate) const PAYLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 // a snapshot for each slice.
 pub(crate) const PARSE_SLICE: usize = 4096;
 
+static NEXT_PARTIAL_OSC_OWNER: AtomicU64 = AtomicU64::new(0);
+
 struct ParserFrame {
     parser: vtepp::Parser,
     string_deadline: Option<Instant>,
+    split_osc: Option<crate::osc::SplitOscRevisions>,
     dcs: dcs::HookAccumulator,
     reset_caller_encoding: bool,
 }
 
 impl ParserFrame {
-    fn discard_payload(&mut self) {
+    fn expire_payload(
+        &mut self,
+        terminal: &mut Terminal,
+    ) {
+        if let Some((vtepp::StringKind::Osc, payload)) = self.parser.pending_string()
+            && let Some(split) = &mut self.split_osc
+        {
+            split.cancel_discarded_payload(
+                payload,
+                self.parser.osc_payload_complete(),
+                &mut terminal.protocol,
+            );
+        }
+        self.discard_payload(terminal);
+    }
+
+    fn discard_payload(
+        &mut self,
+        terminal: &mut Terminal,
+    ) {
         self.parser.discard_string();
         self.dcs.discard_payload();
         self.string_deadline = None;
+        if let Some(split) = &mut self.split_osc {
+            split.abort_partial(&mut terminal.protocol);
+        }
     }
 
     fn new(mode: vte_mode41::TextMode) -> Self {
         Self {
             parser: vtepp::Parser::with_command_limit(mode, command_limit),
             string_deadline: None,
+            split_osc: None,
             dcs: dcs::HookAccumulator::default(),
             reset_caller_encoding: false,
         }
@@ -468,7 +496,7 @@ fn apply_paced_print(
             }
             _ => unreachable!("only print runs can be split"),
         };
-        let _ = apply::apply(access, chunk, effects);
+        let _ = apply::apply(access, chunk, effects, None);
         if rest_len == 0
             || access.terminal().pace_scroll_since(scroll_before)
             || budget.deadline_reached()
@@ -567,13 +595,7 @@ impl TerminalProcessor {
                     .as_ref()
                     .map(|grant| grant.deadline),
             )
-            .chain(
-                terminal
-                    .protocol
-                    .kitty_clipboard
-                    .as_ref()
-                    .map(|transfer| transfer.deadline),
-            )
+            .chain(terminal.protocol.kitty_clipboard.deadline())
             .min()
     }
 
@@ -588,7 +610,7 @@ impl TerminalProcessor {
                 .string_deadline
                 .is_some_and(|deadline| deadline <= now)
             {
-                frame.discard_payload();
+                frame.expire_payload(terminal);
             }
         }
         terminal.images.expire_uploads(now);
@@ -604,10 +626,10 @@ impl TerminalProcessor {
         if terminal
             .protocol
             .kitty_clipboard
-            .as_ref()
-            .is_some_and(|transfer| transfer.deadline <= now)
+            .deadline()
+            .is_some_and(|deadline| deadline <= now)
         {
-            terminal.protocol.kitty_clipboard = None;
+            terminal.protocol.kitty_clipboard.cancel();
         }
     }
 
@@ -753,7 +775,7 @@ impl TerminalProcessor {
 
     fn apply_pending_application(
         &mut self,
-        terminal: &Terminal,
+        terminal: &mut Terminal,
         pending: dispatch::PendingApplication,
         input_finished: bool,
     ) -> bool {
@@ -796,7 +818,9 @@ impl TerminalProcessor {
             // through the usual action path before returning to the caller.
             dispatch::PendingApplication::None if frame.parser.finish_input() => {}
             dispatch::PendingApplication::None => {
-                let reset = self.frames.pop().unwrap().reset_caller_encoding;
+                let mut finished = self.frames.pop().unwrap();
+                finished.discard_payload(terminal);
+                let reset = finished.reset_caller_encoding;
                 if reset {
                     let caller = self.frames.last_mut().unwrap();
                     caller.parser.parse(&[]).reset_text_encoding();
@@ -819,13 +843,13 @@ impl TerminalProcessor {
         mut access: TerminalAccess<'_, '_>,
     ) -> TerminalEffects {
         debug_assert!(!self.has_pending_work());
-        self.frames[0].discard_payload();
         let terminal = access.terminal();
+        self.frames[0].discard_payload(terminal);
         terminal.images.cancel_kitty_upload();
         terminal.images.cancel_iterm_upload();
-        terminal.protocol.kitty_transfers = Default::default();
+        terminal.protocol.kitty_transfers.clear();
         terminal.protocol.notifications.clear();
-        terminal.protocol.kitty_clipboard = None;
+        terminal.protocol.kitty_clipboard.cancel();
         terminal.protocol.paste_grant = None;
         if !self.frames[0].parser.finish_input() {
             return TerminalEffects::default();
@@ -871,6 +895,11 @@ fn parse_frame_slice(
         hook_limits.macro_storage_bytes = 0;
     }
     frame.dcs.set_limits(hook_limits);
+    let mut previous_osc_len = match frame.parser.pending_string() {
+        Some((vtepp::StringKind::Osc, bytes)) => bytes.len(),
+        _ => 0,
+    };
+    let mut osc_was_discarded = frame.parser.discarded_osc_prefix().is_some();
     let mut parser = frame.parser.parse(slice);
     let mut pending = dispatch::PendingApplication::None;
     let mut actions = 0_u8;
@@ -938,12 +967,41 @@ fn parse_frame_slice(
                     &action,
                     Action::CsiDispatch { .. } | Action::EscDispatch { .. }
                 );
+                let mut split_osc =
+                    if matches!(action, Action::OscDispatch(..) | Action::CancelOsc { .. }) {
+                        previous_osc_len = 0;
+                        osc_was_discarded = false;
+                        frame.split_osc.take()
+                    } else {
+                        None
+                    };
+                if matches!(action, Action::OscDispatch(..))
+                    && let Some(split) = &mut split_osc
+                {
+                    split.release_transfer_claim(&mut access.terminal().protocol);
+                }
                 if let Action::CancelOsc {
                     prefix,
                     interrupted,
+                    payload_complete,
                 } = action
                 {
-                    crate::osc::cancel(access.terminal(), &prefix, interrupted);
+                    crate::osc::cancel(
+                        access.terminal(),
+                        &prefix,
+                        interrupted,
+                        payload_complete,
+                        split_osc.as_mut(),
+                    );
+                    if let Some(split) = &mut split_osc {
+                        split.abort_partial(&mut access.terminal().protocol);
+                    }
+                } else if let (Some(revisions), Action::OscDispatch(data, _)) =
+                    (&mut split_osc, &action)
+                    && !revisions.accepts_protocol_packet(data, &access.terminal().protocol)
+                {
+                    revisions.abort_partial(&mut access.terminal().protocol);
+                    continue;
                 } else if baseline.pace_scroll
                     && matches!(action, Action::PrintAscii(_) | Action::PrintText(_))
                     && access.terminal().smooth_scroll_pacing()
@@ -956,7 +1014,7 @@ fn parse_frame_slice(
                         break;
                     }
                 } else {
-                    pending = apply::apply(access, action, effects);
+                    pending = apply::apply(access, action, effects, split_osc.as_ref());
                 }
                 if can_resize && !effects.text_area_changed {
                     let viewport = &access.terminal().viewport;
@@ -1004,14 +1062,49 @@ fn parse_frame_slice(
     // in ground state. An unapplied tail starts on a character
     // boundary.
     let consumed = parser.tell() - unapplied_print_bytes;
+    // Keep the first slice's revisions even if the payload times out. The
+    // parser still emits a cancellation when it reaches the end of that OSC.
     let pending_string = frame.parser.pending_string();
+    if frame.split_osc.is_none() && frame.parser.has_pending_osc() {
+        let payload = pending_string.map(|(_, bytes)| bytes);
+        let owner = payload.map(|_| NEXT_PARTIAL_OSC_OWNER.fetch_add(1, Relaxed));
+        frame.split_osc = Some(crate::osc::SplitOscRevisions::capture(
+            access.terminal(),
+            payload,
+            owner,
+        ));
+    }
     if pending_string.is_none() && !frame.dcs.receiving_payload() {
         frame.string_deadline = None;
+        // Overflow can discard the buffer before the parser emits CancelOsc.
+        if let Some(split) = &mut frame.split_osc {
+            let protocol = &mut access.terminal().protocol;
+            if !osc_was_discarded && let Some(prefix) = frame.parser.discarded_osc_prefix() {
+                split.cancel_discarded_payload(prefix, false, protocol);
+            }
+            split.abort_partial(protocol);
+        }
     } else if consumed != 0 {
         let deadline = Instant::now() + PAYLOAD_IDLE_TIMEOUT;
         frame.string_deadline = Some(deadline);
         if let Some((kind, bytes)) = pending_string {
-            refresh_upload_deadline(&mut access.terminal().images, kind, bytes, deadline);
+            let terminal = access.terminal();
+            refresh_upload_deadline(&mut terminal.images, kind, bytes, deadline);
+            if kind == vtepp::StringKind::Osc
+                && let Some(revisions) = &mut frame.split_osc
+            {
+                let payload_complete = frame.parser.osc_payload_complete();
+                // A parser waiting for the backslash leaves that state on the
+                // next byte. This slice consumed ESC if it ends in that state.
+                if payload_complete || bytes.len() > previous_osc_len {
+                    revisions.refresh_deadline(
+                        bytes,
+                        payload_complete,
+                        &mut terminal.protocol,
+                        deadline,
+                    );
+                }
+            }
         }
     }
     SliceOutcome {
@@ -1059,6 +1152,9 @@ fn finalize_batch(
 }
 
 #[cfg(test)]
+mod osc_tests;
+
+#[cfg(test)]
 mod tests {
     use config41::ProgramAllowlist;
     use parking_lot::Mutex;
@@ -1066,6 +1162,338 @@ mod tests {
     use super::*;
     use crate::snapshot::snapshot_terminal;
     use crate::test_support::TestTerm;
+
+    fn process_shared_slice(
+        processor: &mut TerminalProcessor,
+        terminal: &Mutex<Terminal>,
+        bytes: &[u8],
+    ) -> TerminalEffects {
+        let (consumed, effects) =
+            processor.process(TerminalAccess::Shared(&mut terminal.lock()), bytes, None);
+        assert_eq!(consumed, bytes.len());
+        effects
+    }
+
+    #[test]
+    fn split_kitty_file_packet_cannot_complete_or_cancel_a_replacement() {
+        const BEGIN: &[u8] =
+            b"\x1b]5113;id=t;ac=send;q=2\x07\x1b]5113;id=t;ac=file;fid=f;n=YQ==\x07";
+        const FINISH: &[u8] = b"\x1b]5113;id=t;ac=end_data;fid=f;d=Qg==\x07";
+        for terminator in *b"\x07\x18" {
+            let terminal = Mutex::new(TestTerm::new_80x24().inner);
+            let mut processor = TerminalProcessor::new();
+            let mut replacement = TerminalProcessor::new();
+            process_shared_slice(&mut processor, &terminal, BEGIN);
+            let mut packet = b"\x1b]5113;id=t;ac=end_data;fid=f;d=".to_vec();
+            packet.extend("QUFB".repeat(1100).bytes());
+            packet.push(terminator);
+            let (first, tail) = packet.split_at(PARSE_SLICE);
+            process_shared_slice(&mut processor, &terminal, first);
+
+            process_shared_slice(&mut replacement, &terminal, b"\x1b]5113;id=t;ac=cancel\x07");
+            process_shared_slice(&mut replacement, &terminal, BEGIN);
+            let stale = process_shared_slice(&mut processor, &terminal, tail);
+            assert!(stale.iterm_downloads.is_empty());
+            let fresh = process_shared_slice(&mut processor, &terminal, FINISH);
+            assert_eq!(fresh.iterm_downloads.len(), 1);
+            assert_eq!(fresh.iterm_downloads[0].bytes, b"B");
+        }
+    }
+
+    #[test]
+    fn split_kitty_file_cancellation_keeps_newer_files() {
+        for (header, ending, identifies_session) in [
+            ("id=t;ac=data;fid=1;d=", "\x18", true),
+            ("id=t;ac=data;fid=1;d=", ";broken\x07", true),
+            ("ac=data;fid=1;d=", "\x18", false),
+            ("ac=data;fid=1;d=", ";broken\x07", false),
+        ] {
+            let terminal = Mutex::new(TestTerm::new_80x24().inner);
+            let mut processor = TerminalProcessor::new();
+            let mut other = TerminalProcessor::new();
+            process_shared_slice(
+                &mut processor,
+                &terminal,
+                b"\x1b]5113;id=t;ac=send;q=2\x07\x1b]5113;id=t;ac=file;fid=1;n=YQ==\x07\
+                  \x1b]5113;id=t;ac=data;fid=1;d=QQ==\x07\
+                  \x1b]5113;id=u;ac=send;q=2\x07\x1b]5113;id=u;ac=file;fid=1;n=Yg==\x07",
+            );
+            let packet = format!("\x1b]5113;{header}{}{ending}", "QkJC".repeat(1100));
+            let (first, tail) = packet.as_bytes().split_at(PARSE_SLICE);
+            process_shared_slice(&mut processor, &terminal, first);
+            process_shared_slice(
+                &mut other,
+                &terminal,
+                b"\x1b]5113;id=t;ac=file;fid=2;n=Yw==\x07\x1b]5113;id=t;ac=data;fid=2;d=RA==\x07",
+            );
+            process_shared_slice(&mut processor, &terminal, tail);
+            let stale = process_shared_slice(
+                &mut processor,
+                &terminal,
+                b"\x1b]5113;id=t;ac=end_data;fid=1;d=Qw==\x07",
+            );
+            assert!(stale.iterm_downloads.is_empty());
+            let fresh = process_shared_slice(
+                &mut processor,
+                &terminal,
+                b"\x1b]5113;id=t;ac=end_data;fid=2;d=RQ==\x07",
+            );
+            assert_eq!(fresh.iterm_downloads.len(), 1);
+            assert_eq!(fresh.iterm_downloads[0].bytes, b"DE");
+            let unrelated = process_shared_slice(
+                &mut processor,
+                &terminal,
+                b"\x1b]5113;id=u;ac=end_data;fid=1;d=Rg==\x07",
+            );
+            assert_eq!(
+                unrelated.iterm_downloads.len(),
+                usize::from(identifies_session)
+            );
+        }
+    }
+
+    #[test]
+    fn split_vscode_command_keeps_the_command_started_after_reset() {
+        let terminal = Mutex::new(TestTerm::new_80x24().inner);
+        let mut processor = TerminalProcessor::new();
+        let mut other = TerminalProcessor::new();
+        process_shared_slice(&mut processor, &terminal, b"\x1b]633;A\x07\x1b]633;B\x07");
+        let packet = format!("\x1b]633;E;{}\x07", "\\x61".repeat(1200));
+        let (first, tail) = packet.as_bytes().split_at(PARSE_SLICE);
+        process_shared_slice(&mut processor, &terminal, first);
+        process_shared_slice(
+            &mut other,
+            &terminal,
+            b"\x1bc\x1b]633;A\x07\x1b]633;B\x07\x1b]633;E;new command\x07",
+        );
+        process_shared_slice(&mut processor, &terminal, tail);
+        let terminal = terminal.lock();
+        let prompt = terminal.metadata.current_prompt_row.unwrap();
+        assert_eq!(
+            terminal.metadata.command_metas[&prompt]
+                .untrusted_command_line
+                .as_deref(),
+            Some("new command")
+        );
+    }
+
+    #[test]
+    fn split_vscode_directory_keeps_a_newer_osc_7_directory() {
+        let terminal = Mutex::new(TestTerm::new_80x24().inner);
+        let mut processor = TerminalProcessor::new();
+        let mut other = TerminalProcessor::new();
+        let root = if cfg!(windows) { "C:/tmp/" } else { "/tmp/" };
+        let packet = format!("\x1b]633;P;Cwd={root}{}\x07", "\\x61".repeat(1200));
+        let (first, tail) = packet.as_bytes().split_at(PARSE_SLICE);
+        process_shared_slice(&mut processor, &terminal, first);
+        let update = format!(
+            "\x1b]7;file://localhost/{}new\x07",
+            root.trim_start_matches('/')
+        );
+        process_shared_slice(&mut other, &terminal, update.as_bytes());
+        process_shared_slice(&mut processor, &terminal, tail);
+        let terminal = terminal.lock();
+        assert_eq!(
+            terminal.metadata.current_directory.as_deref(),
+            Some(std::path::Path::new(&format!("{root}new")))
+        );
+        assert!(terminal.metadata.current_directory_is_local_uri);
+    }
+
+    #[test]
+    fn replacing_protocol_state_rejects_an_old_split_kitty_file_packet() {
+        const BEGIN: &[u8] =
+            b"\x1b]5113;id=t;ac=send;q=2\x07\x1b]5113;id=t;ac=file;fid=f;n=YQ==\x07";
+        for terminator in *b"\x07\x18" {
+            let terminal = Mutex::new(TestTerm::new_80x24().inner);
+            let mut processor = TerminalProcessor::new();
+            let mut other = TerminalProcessor::new();
+            process_shared_slice(&mut processor, &terminal, BEGIN);
+            let mut packet = b"\x1b]5113;id=t;ac=end_data;fid=f;d=".to_vec();
+            packet.extend("QUFB".repeat(1200).bytes());
+            packet.push(terminator);
+            let (first, tail) = packet.split_at(PARSE_SLICE);
+            process_shared_slice(&mut processor, &terminal, first);
+
+            terminal.lock().protocol = Default::default();
+            process_shared_slice(&mut other, &terminal, BEGIN);
+            let deadline = terminal.lock().protocol.kitty_transfers.deadline();
+            let (more, tail) = tail.split_at(4);
+            process_shared_slice(&mut processor, &terminal, more);
+            assert_eq!(
+                terminal.lock().protocol.kitty_transfers.deadline(),
+                deadline
+            );
+            let stale = process_shared_slice(&mut processor, &terminal, tail);
+            assert!(stale.iterm_downloads.is_empty());
+            let fresh = process_shared_slice(
+                &mut processor,
+                &terminal,
+                b"\x1b]5113;id=t;ac=end_data;fid=f;d=Qg==\x07",
+            );
+            assert_eq!(fresh.iterm_downloads.len(), 1);
+            assert_eq!(fresh.iterm_downloads[0].bytes, b"B");
+        }
+    }
+
+    #[test]
+    fn split_kitty_clipboard_packet_cannot_append_to_or_cancel_a_replacement() {
+        for terminator in *b"\x07\x18" {
+            let mut term = TestTerm::new_80x24();
+            term.clipboard = clip41::Clipboard::in_memory();
+            term.protocol.feature_permissions.clipboard.write = config41::PermissionPolicy::Allow;
+            let terminal = Mutex::new(term.inner);
+            let mut processor = TerminalProcessor::new();
+            let mut replacement = TerminalProcessor::new();
+            process_shared_slice(&mut processor, &terminal, b"\x1b]5522;type=write:id=w\x07");
+            let mut packet = b"\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;".to_vec();
+            packet.extend("QUFB".repeat(1100).bytes());
+            packet.push(terminator);
+            let (first, tail) = packet.split_at(PARSE_SLICE);
+            process_shared_slice(&mut processor, &terminal, first);
+
+            process_shared_slice(
+                &mut replacement,
+                &terminal,
+                b"\x1bc\x1b]5522;type=write:id=w\x07",
+            );
+            let stale = process_shared_slice(&mut processor, &terminal, tail);
+            assert!(stale.host_bytes.is_empty());
+            let fresh = process_shared_slice(
+                &mut processor,
+                &terminal,
+                b"\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;Qg==\x07\x1b]5522;type=wdata\x07",
+            );
+            assert_eq!(
+                fresh.host_bytes,
+                b"\x1b]5522;type=write:status=DONE:id=w\x1b\\"
+            );
+            assert_eq!(
+                terminal
+                    .lock()
+                    .clipboard
+                    .get(clip41::ClipboardKind::Clipboard)
+                    .as_deref(),
+                Some("B")
+            );
+        }
+    }
+
+    #[test]
+    fn replacing_protocol_state_rejects_an_old_split_clipboard_packet() {
+        const BEGIN: &[u8] = b"\x1b]5522;type=write:id=w\x07";
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.protocol.feature_permissions.clipboard.write = config41::PermissionPolicy::Allow;
+        let terminal = Mutex::new(term.inner);
+        let mut processor = TerminalProcessor::new();
+        let mut other = TerminalProcessor::new();
+        process_shared_slice(&mut processor, &terminal, BEGIN);
+        let packet = format!(
+            "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;{}\x07",
+            "QUFB".repeat(1200)
+        );
+        let (first, tail) = packet.as_bytes().split_at(PARSE_SLICE);
+        process_shared_slice(&mut processor, &terminal, first);
+        {
+            let mut terminal = terminal.lock();
+            terminal.protocol = Default::default();
+            terminal.protocol.feature_permissions.clipboard.write =
+                config41::PermissionPolicy::Allow;
+        }
+        process_shared_slice(&mut other, &terminal, BEGIN);
+        let deadline = terminal.lock().protocol.kitty_clipboard.deadline();
+        let (more, tail) = tail.split_at(4);
+        process_shared_slice(&mut processor, &terminal, more);
+        assert_eq!(
+            terminal.lock().protocol.kitty_clipboard.deadline(),
+            deadline
+        );
+        process_shared_slice(&mut processor, &terminal, tail);
+        process_shared_slice(
+            &mut processor,
+            &terminal,
+            b"\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;Qg==\x07\x1b]5522;type=wdata\x07",
+        );
+        assert_eq!(
+            terminal
+                .lock()
+                .clipboard
+                .get(clip41::ClipboardKind::Clipboard)
+                .as_deref(),
+            Some("B")
+        );
+    }
+
+    #[test]
+    fn split_kitty_file_activity_prevents_idle_expiration() {
+        for active in [false, true] {
+            let terminal = Mutex::new(TestTerm::new_80x24().inner);
+            let mut processor = TerminalProcessor::new();
+            process_shared_slice(
+                &mut processor,
+                &terminal,
+                b"\x1b]5113;id=t;ac=send;q=2\x07\x1b]5113;id=t;ac=file;fid=f;n=YQ==\x07",
+            );
+            let original = terminal.lock().protocol.kitty_transfers.deadline().unwrap();
+            let packet = format!(
+                "\x1b]5113;id=t;ac=end_data;fid=f;d={}\x07",
+                "QUFB".repeat(1200)
+            );
+            let tail = if active {
+                let (first, tail) = packet.as_bytes().split_at(PARSE_SLICE);
+                process_shared_slice(&mut processor, &terminal, first);
+                tail
+            } else {
+                packet.as_bytes()
+            };
+            processor.expire_payloads(&mut terminal.lock(), original);
+            let effects = process_shared_slice(&mut processor, &terminal, tail);
+            assert_eq!(effects.iterm_downloads.len(), usize::from(active));
+            if active {
+                assert_eq!(effects.iterm_downloads[0].bytes, vec![b'A'; 3600]);
+            }
+        }
+    }
+
+    #[test]
+    fn split_kitty_clipboard_activity_prevents_idle_expiration() {
+        for active in [false, true] {
+            let mut term = TestTerm::new_80x24();
+            term.clipboard = clip41::Clipboard::in_memory();
+            term.clipboard
+                .set(clip41::ClipboardKind::Clipboard, "original");
+            term.protocol.feature_permissions.clipboard.write = config41::PermissionPolicy::Allow;
+            let terminal = Mutex::new(term.inner);
+            let mut processor = TerminalProcessor::new();
+            process_shared_slice(&mut processor, &terminal, b"\x1b]5522;type=write:id=w\x07");
+            let original = terminal.lock().protocol.kitty_clipboard.deadline().unwrap();
+            let packet = format!(
+                "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;{}\x07\x1b]5522;type=wdata\x07",
+                "QUFB".repeat(1200),
+            );
+            let tail = if active {
+                let (first, tail) = packet.as_bytes().split_at(PARSE_SLICE);
+                process_shared_slice(&mut processor, &terminal, first);
+                tail
+            } else {
+                packet.as_bytes()
+            };
+            processor.expire_payloads(&mut terminal.lock(), original);
+            process_shared_slice(&mut processor, &terminal, tail);
+            assert_eq!(
+                terminal
+                    .lock()
+                    .clipboard
+                    .get(clip41::ClipboardKind::Clipboard),
+                Some(if active {
+                    "A".repeat(3600)
+                } else {
+                    "original".into()
+                })
+            );
+        }
+    }
 
     #[test]
     fn idle_tick_schedules_synchronized_output_release() {

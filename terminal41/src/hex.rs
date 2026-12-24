@@ -1,3 +1,13 @@
+pub(crate) fn encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        encoded.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        encoded.push(char::from(DIGITS[usize::from(byte & 0xf)]));
+    }
+    encoded
+}
+
 pub(crate) fn decode(digits: &[u8]) -> Option<Vec<u8>> {
     let (pairs, remainder) = digits.as_chunks::<2>();
     if !remainder.is_empty() {

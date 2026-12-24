@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
+use super::ArchiveMembers;
 use super::Incoming;
 use super::ItermDownload;
 use super::Kind;
@@ -82,7 +83,7 @@ fn link_target<'a>(
     file: &Incoming,
     prefix: &str,
 ) -> Result<&'a str, &'static str> {
-    let data = std::str::from_utf8(&file.bytes).map_err(|_| "EINVAL")?;
+    let data = std::str::from_utf8(&file.data.bytes).map_err(|_| "EINVAL")?;
     let id = if file.kind == Kind::Symlink {
         data.strip_prefix("fid:").ok_or("EPERM")?
     } else {
@@ -104,13 +105,14 @@ fn link_target<'a>(
 }
 
 pub(super) fn build(
-    session: Session,
+    archive: ArchiveMembers,
     limit: usize,
 ) -> Result<ItermDownload, &'static str> {
+    let session = &archive.session;
     if session.failed {
         return Err("EINVAL");
     }
-    let members = members(&session)?;
+    let members = members(session)?;
     let (&root, directory) = members.first_key_value().ok_or("EINVAL")?;
     let prefix = directory
         .name
@@ -141,11 +143,11 @@ pub(super) fn build(
             });
             if links {
                 header
-                    .set_link_name(link_target(&session, file, prefix)?)
+                    .set_link_name(link_target(session, file, prefix)?)
                     .map_err(|_| "EINVAL")?;
             }
             let data = if file.kind == Kind::Regular {
-                file.bytes.as_slice()
+                file.data.bytes.as_slice()
             } else {
                 &[]
             };

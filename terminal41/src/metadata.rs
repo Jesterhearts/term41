@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
 
 use icu_properties::props::BinaryProperty;
 use icu_properties::props::ExtendedPictographic;
@@ -92,7 +94,7 @@ pub enum ShellIntegrationPhase {
 /// sequences. Keyed by the absolute row of the prompt (`A` mark) in
 /// [`TerminalMetadata::command_metas`]. Enables command selection, rerun, text
 /// extraction, and duration display in the gutter popup.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandMeta {
     pub(crate) observed_command: Option<ObservedCommand>,
     pub(crate) command_cells_overwritten: bool,
@@ -252,12 +254,14 @@ impl RightPrompt {
 }
 
 /// Shell/app metadata derived from OSC and window-title sequences.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TerminalMetadata {
+    pub(crate) instance_id: u64,
     /// Last directory reported by the shell via OSC 7, OSC 633, or OSC 1337.
     /// This is untrusted metadata.
     pub current_directory: Option<PathBuf>,
     pub(crate) current_directory_is_local_uri: bool,
+    pub(crate) directory_revision: u64,
     /// Untrusted session variables reported via OSC 1337 `SetUserVar`.
     pub user_vars: HashMap<String, String>,
     /// Title last reported by the foreground app via OSC 0 / OSC 2.
@@ -277,6 +281,29 @@ pub struct TerminalMetadata {
     /// Most recent OSC 133 / OSC 633 phase. Used only as a compatibility hint;
     /// terminal semantics still come from explicit VT input.
     pub shell_integration_phase: ShellIntegrationPhase,
+    pub(crate) shell_revision: u64,
+}
+
+impl Default for TerminalMetadata {
+    fn default() -> Self {
+        static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(0);
+        Self {
+            instance_id: NEXT_INSTANCE.fetch_add(1, Relaxed),
+            current_directory: None,
+            current_directory_is_local_uri: false,
+            directory_revision: 0,
+            user_vars: HashMap::new(),
+            current_title: None,
+            icon_title: None,
+            icon_title_stack: Vec::new(),
+            title_stack: Vec::new(),
+            current_prompt_row: None,
+            command_metas: CommandMetas::default(),
+            right_prompt: RightPrompt::None,
+            shell_integration_phase: ShellIntegrationPhase::None,
+            shell_revision: 0,
+        }
+    }
 }
 
 #[test]
@@ -319,12 +346,12 @@ fn shell_markers_preserve_the_eviction_boundary_until_the_grid_restarts() {
         b"133;C",
         b"133;D;0",
     ] {
-        crate::osc::handle_osc(
-            marker,
-            vtepp::OscTerminator::Bell,
-            &mut crate::processing::TerminalAccess::Exclusive(&mut term.inner),
-            &mut term.effects,
-        );
+        use crate::osc::shell_integration::advance;
+        use crate::osc::shell_integration::apply_transition;
+        use crate::osc::shell_integration::parse_shell_marker;
+        let marker = parse_shell_marker(marker).unwrap();
+        let transition = advance(&mut term.inner, &marker);
+        apply_transition(&mut term.inner, marker, transition, &mut term.effects);
         assert_eq!(term.metadata.command_metas.retained_from, first);
     }
     let meta = &term.metadata.command_metas[&prompt];

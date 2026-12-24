@@ -2,6 +2,8 @@
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
 
 #[cfg(test)]
 use clip41::Clipboard;
@@ -16,8 +18,6 @@ use osc41::hyperlink::HyperlinkAction;
 use self::clipboard::ClipboardAction;
 use self::color_query::ColorControlAction;
 use self::iterm::ItermQuery;
-use self::shell_integration::ShellIntegrationAction;
-use self::shell_integration::VscodeShellIntegrationAction;
 use crate::Terminal;
 use crate::TerminalEffects;
 use crate::activity::ProgramReport;
@@ -41,10 +41,11 @@ pub(crate) mod kitty_transfer;
 pub(crate) mod notification;
 pub(crate) mod pointer;
 pub(crate) mod shell_integration;
-pub(crate) use shell_integration::ShellPromptTrust;
 
 use crate::metadata::TitleTarget;
 mod title;
+
+const OFF_LOCK_THRESHOLD: usize = 4096;
 
 // -- OSC command numbers ------------------------------------------------------
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,27 +85,23 @@ enum ParsedOscAction<'a> {
     Unsupported,
     SetMark,
     CursorShape(config41::CursorShape),
-    ItermColor(kitty_color::Assignment),
+    RuntimeColor(crate::dynamic_color::ColorMutation),
     SetTitle(TitleTarget, Option<&'a str>),
     SetDirectory(DirectoryAction),
     SetHyperlink(HyperlinkAction<'a>),
     ColorControl(ColorControlAction),
-    KittyColor(&'a [u8]),
+    KittyColor(kitty_color::ColorBatch<'a>),
     ColorStack(crate::dynamic_color::StackAction),
     Clipboard(ClipboardAction),
-    ShellIntegration(ShellIntegrationAction),
-    VscodeShellIntegration(VscodeShellIntegrationAction),
     SetUserVar {
         name: &'a str,
         value: Option<String>,
     },
     ItermQuery(ItermQuery),
-    KittyTransfer(&'a [u8]),
-    KittyClipboard(&'a [u8]),
     Progress(ProgressReport),
     Pointer(&'a str),
     Notify(String),
-    KittyNotification(&'a [u8]),
+    KittyNotification(notification::NotificationPacket<'a>),
     Program(ProgramReport),
 }
 
@@ -163,13 +160,41 @@ pub(super) fn handle_osc(
     terminator: vtepp::OscTerminator,
     access: &mut crate::processing::TerminalAccess<'_, '_>,
     effects: &mut TerminalEffects,
+    split: Option<&SplitOscRevisions>,
 ) {
+    let (prefix, rest) = split_osc(payload);
+    let Some(command) = osc_number(prefix).and_then(|number| OscCommand::try_from(number).ok())
+    else {
+        return;
+    };
+    // These handlers bind incoming data to an active write before decoding.
+    match command {
+        OscCommand::KittyTransfer => {
+            return kitty_transfer::apply(
+                kitty_transfer::parse_transfer(rest),
+                access,
+                effects,
+                split.map(|revs| revs.transfer),
+            );
+        }
+        OscCommand::KittyClipboard => {
+            if let Some(packet) = kitty_clipboard::parse_clipboard(rest) {
+                kitty_clipboard::apply(
+                    packet,
+                    access,
+                    effects,
+                    split.and_then(|revs| revs.partial_owner),
+                );
+            }
+            return;
+        }
+        _ => {}
+    }
     let permissions = &access.terminal().protocol.feature_permissions.clipboard;
-    let action = if payload.len() > 4096 {
-        // A single completed string can span many PTY slices. Keep decoding
-        // off the terminal lock and recheck policy before applying the result.
+    let action = if payload.len() > OFF_LOCK_THRESHOLD {
         let permissions = permissions.clone();
-        let action = access.without_lock(|| parse_osc_with_permissions(payload, &permissions));
+        let action = access
+            .without_lock(|| parse_osc_with_permissions(command, payload, rest, &permissions));
         if matches!(action, ParsedOscAction::Clipboard(_))
             && access.terminal().protocol.feature_permissions.clipboard != permissions
         {
@@ -177,41 +202,36 @@ pub(super) fn handle_osc(
         }
         action
     } else {
-        parse_osc_with_permissions(payload, permissions)
+        parse_osc_with_permissions(command, payload, rest, permissions)
     };
     apply_parsed_osc(action, terminator, access, effects);
 }
 
 #[cfg(test)]
 fn parse_osc(payload: &[u8]) -> ParsedOscAction<'_> {
-    parse_osc_with_permissions(payload, &config41::ClipboardPermissions::default())
+    let (prefix, rest) = split_osc(payload);
+    osc_number(prefix)
+        .and_then(|number| OscCommand::try_from(number).ok())
+        .map_or(ParsedOscAction::Unsupported, |command| {
+            parse_osc_with_permissions(command, payload, rest, &ClipboardPermissions::default())
+        })
 }
 
 pub(super) use osc41::osc_number;
 
 fn parse_osc_with_permissions<'a>(
+    cmd: OscCommand,
     payload: &'a [u8],
+    rest: &'a [u8],
     clipboard_permissions: &ClipboardPermissions,
 ) -> ParsedOscAction<'a> {
-    let (cmd_bytes, rest) = split_osc(payload);
-    let Some(cmd) = osc_number(cmd_bytes) else {
-        return ParsedOscAction::Unsupported;
-    };
-
-    let Ok(cmd) = OscCommand::try_from(cmd) else {
-        return ParsedOscAction::Unsupported;
-    };
-    if matches!(
-        cmd,
-        OscCommand::ShellIntegration | OscCommand::VscodeShellIntegration
-    ) && !matches!(cmd_bytes, b"133" | b"633")
-    {
-        return ParsedOscAction::Unsupported;
-    }
-
     match cmd {
-        OscCommand::KittyColor => ParsedOscAction::KittyColor(rest),
-        OscCommand::KittyNotification => ParsedOscAction::KittyNotification(rest),
+        OscCommand::KittyColor => kitty_color::parse_color_batch(rest)
+            .map_or(ParsedOscAction::Unsupported, ParsedOscAction::KittyColor),
+        OscCommand::KittyNotification => notification::parse_notification(rest).map_or(
+            ParsedOscAction::Unsupported,
+            ParsedOscAction::KittyNotification,
+        ),
         OscCommand::PushColors | OscCommand::PopColors => {
             use crate::dynamic_color::StackAction;
             if !rest.is_empty() {
@@ -248,12 +268,10 @@ fn parse_osc_with_permissions<'a>(
         OscCommand::ResetFg => parse_dynamic_color_reset(rest, DynamicColorTarget::Foreground),
         OscCommand::ResetBg => parse_dynamic_color_reset(rest, DynamicColorTarget::Background),
         OscCommand::ResetCursorColor => parse_dynamic_color_reset(rest, DynamicColorTarget::Cursor),
-        OscCommand::ShellIntegration => shell_integration::parse_osc_133(rest)
-            .map(ParsedOscAction::ShellIntegration)
-            .unwrap_or(ParsedOscAction::Unsupported),
-        OscCommand::VscodeShellIntegration => shell_integration::parse_osc_633(rest)
-            .map(ParsedOscAction::VscodeShellIntegration)
-            .unwrap_or(ParsedOscAction::Unsupported),
+        OscCommand::ShellIntegration
+        | OscCommand::VscodeShellIntegration
+        | OscCommand::KittyTransfer
+        | OscCommand::KittyClipboard => ParsedOscAction::Unsupported,
         OscCommand::Iterm2 => {
             iterm::prepare(osc41::iterm::parse_command(rest), clipboard_permissions)
         }
@@ -285,8 +303,6 @@ fn parse_osc_with_permissions<'a>(
                 .map(|s| ParsedOscAction::Notify(bounded_metadata(s, 512)))
                 .unwrap_or(ParsedOscAction::Unsupported)
         }
-        OscCommand::KittyTransfer => ParsedOscAction::KittyTransfer(rest),
-        OscCommand::KittyClipboard => ParsedOscAction::KittyClipboard(rest),
         OscCommand::ConEmu => activity::parse_progress(rest)
             .map(ParsedOscAction::Progress)
             .unwrap_or(ParsedOscAction::Unsupported),
@@ -314,18 +330,213 @@ fn parse_dynamic_color_reset(
         .unwrap_or(ParsedOscAction::Unsupported)
 }
 
-use osc41::split_key_value;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProtocolInstance(u64);
+
+impl Default for ProtocolInstance {
+    fn default() -> Self {
+        static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT_INSTANCE.fetch_add(1, Relaxed))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProtocolRevision {
+    instance: ProtocolInstance,
+    revision: u64,
+}
+
+pub(super) struct SplitOscRevisions {
+    transfer: ProtocolRevision,
+    clipboard: ProtocolRevision,
+    pub(super) shell: Option<Box<shell_integration::VscodeMetadataRevision>>,
+    partial_owner: Option<u64>,
+    claimed: Option<PartialOscTarget>,
+    kitty_cancellation_handled: bool,
+}
+
+enum PartialOscTarget {
+    Transfer,
+    Clipboard,
+}
+
+impl SplitOscRevisions {
+    pub(super) fn capture(
+        terminal: &Terminal,
+        payload: Option<&[u8]>,
+        partial_owner: Option<u64>,
+    ) -> Self {
+        let shell = payload.filter(|payload| {
+            [b"633;E;".as_slice(), b"633;P;Cwd="]
+                .iter()
+                .any(|prefix| prefix.starts_with(payload) || payload.starts_with(prefix))
+        });
+        Self {
+            transfer: terminal.protocol.kitty_transfers.revision(),
+            clipboard: terminal.protocol.kitty_clipboard.revision(),
+            shell: shell
+                .map(|_| Box::new(shell_integration::VscodeMetadataRevision::capture(terminal))),
+            partial_owner,
+            claimed: None,
+            kitty_cancellation_handled: false,
+        }
+    }
+
+    pub(super) fn accepts_protocol_packet(
+        &self,
+        payload: &[u8],
+        protocol: &crate::TerminalProtocolState,
+    ) -> bool {
+        let transfers = &protocol.kitty_transfers;
+        let transfer_changed = self.transfer != transfers.revision();
+        let clipboard_revision = protocol.kitty_clipboard.revision();
+        let clipboard_changed = self.clipboard != clipboard_revision;
+        if !transfer_changed && !clipboard_changed {
+            return true;
+        }
+        let (command, rest) = split_osc(payload);
+        match osc_number(command) {
+            Some(5113) if transfer_changed => transfers.accepts_split_packet(rest, self.transfer),
+            Some(5522) if clipboard_changed => {
+                self.clipboard.instance == clipboard_revision.instance
+                    && kitty_clipboard::parse_clipboard(rest)
+                        .is_none_or(|packet| !packet.is_write())
+            }
+            _ => true,
+        }
+    }
+
+    pub(super) fn refresh_deadline(
+        &mut self,
+        payload: &[u8],
+        payload_complete: bool,
+        protocol: &mut crate::TerminalProtocolState,
+        deadline: utils41::Instant,
+    ) {
+        let Some(owner) = self.partial_owner else {
+            return;
+        };
+        let (command, rest) = split_osc(payload);
+        match osc_number(command) {
+            Some(5113)
+                if protocol.kitty_transfers.refresh_partial_chunk(
+                    rest,
+                    payload_complete,
+                    self.transfer,
+                    owner,
+                    deadline,
+                ) =>
+            {
+                self.claimed = Some(PartialOscTarget::Transfer);
+            }
+            Some(5522)
+                if protocol.kitty_clipboard.refresh_partial_write(
+                    rest,
+                    payload_complete,
+                    self.clipboard,
+                    owner,
+                    deadline,
+                ) =>
+            {
+                self.claimed = Some(PartialOscTarget::Clipboard);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn abort_partial(
+        &mut self,
+        protocol: &mut crate::TerminalProtocolState,
+    ) {
+        let Some(owner) = self.partial_owner.take() else {
+            return;
+        };
+        match self.claimed.take() {
+            Some(PartialOscTarget::Transfer) => protocol.kitty_transfers.abort_partial_chunk(owner),
+            Some(PartialOscTarget::Clipboard) => {
+                protocol.kitty_clipboard.abort_partial_write(owner);
+            }
+            None => return,
+        }
+        // A timed-out packet can still emit CancelOsc at its terminator.
+        self.kitty_cancellation_handled = true;
+    }
+
+    pub(super) fn release_transfer_claim(
+        &mut self,
+        protocol: &mut crate::TerminalProtocolState,
+    ) {
+        if matches!(self.claimed, Some(PartialOscTarget::Transfer))
+            && let Some(owner) = self.partial_owner.take()
+        {
+            protocol.kitty_transfers.release_partial_chunk(owner);
+            self.claimed = None;
+        }
+    }
+
+    pub(super) fn cancel_discarded_payload(
+        &mut self,
+        payload: &[u8],
+        payload_complete: bool,
+        protocol: &mut crate::TerminalProtocolState,
+    ) {
+        let (command, rest) = split_discarded_osc(payload);
+        cancel_kitty_protocols(protocol, command, rest, payload_complete, Some(self));
+        // The parser can still emit CancelOsc when this discarded OSC ends.
+        self.kitty_cancellation_handled = true;
+    }
+}
+
+fn split_discarded_osc(prefix: &[u8]) -> (Option<u16>, &[u8]) {
+    let (command, rest) = split_osc(prefix);
+    let command = prefix
+        .contains(&b';')
+        .then(|| osc_number(command))
+        .flatten();
+    (command, rest)
+}
+
+fn cancel_kitty_protocols(
+    protocol: &mut crate::TerminalProtocolState,
+    command: Option<u16>,
+    rest: &[u8],
+    payload_complete: bool,
+    revisions: Option<&mut SplitOscRevisions>,
+) {
+    let (transfer_revision, clipboard_revision) = match revisions {
+        Some(revs) => {
+            revs.release_transfer_claim(protocol);
+            (Some(revs.transfer), Some(revs.clipboard))
+        }
+        None => (None, None),
+    };
+    match command {
+        None => protocol
+            .kitty_transfers
+            .cancel_packet(b"", false, transfer_revision),
+        Some(5113) => {
+            protocol
+                .kitty_transfers
+                .cancel_packet(rest, payload_complete, transfer_revision)
+        }
+        _ => {}
+    }
+    let clipboard = &mut protocol.kitty_clipboard;
+    if matches!(command, None | Some(5522))
+        && clipboard_revision.is_none_or(|revision| revision == clipboard.revision())
+    {
+        clipboard.cancel();
+    }
+}
 
 pub(super) fn cancel(
     terminal: &mut Terminal,
     prefix: &[u8],
     interrupted: bool,
+    payload_complete: bool,
+    revisions: Option<&mut SplitOscRevisions>,
 ) {
-    let (command, rest) = split_osc(prefix);
-    let discarded = prefix
-        .contains(&b';')
-        .then(|| osc41::osc_number(command))
-        .flatten();
+    let (discarded, rest) = split_discarded_osc(prefix);
     // An unknown prefix could have dropped a file part. Never offer a
     // partial download, but preserve transfers unrelated to a known command.
     if discarded.is_none()
@@ -337,13 +548,17 @@ pub(super) fn cancel(
     {
         terminal.images.cancel_iterm_upload();
     }
-    match discarded {
-        None => terminal.protocol.kitty_transfers = Default::default(),
-        Some(5113) => terminal.protocol.kitty_transfers.cancel_packet(rest),
-        _ => {}
-    }
-    if matches!(discarded, None | Some(5522)) {
-        terminal.protocol.kitty_clipboard = None;
+    if revisions
+        .as_ref()
+        .is_none_or(|revs| !revs.kitty_cancellation_handled)
+    {
+        cancel_kitty_protocols(
+            &mut terminal.protocol,
+            discarded,
+            rest,
+            payload_complete,
+            revisions,
+        );
     }
     if matches!(discarded, None | Some(99)) {
         terminal.protocol.notifications.clear();
@@ -353,6 +568,19 @@ pub(super) fn cancel(
     if discarded == Some(8) && !interrupted {
         apply_hyperlink(terminal, HyperlinkAction::Clear);
     }
+}
+
+fn apply_directory(
+    metadata: &mut crate::TerminalMetadata,
+    action: DirectoryAction,
+) {
+    let (path, local_uri) = match action {
+        DirectoryAction::Clear => (None, false),
+        DirectoryAction::Set { path, local_uri } => (Some(path), local_uri),
+    };
+    metadata.current_directory = path;
+    metadata.current_directory_is_local_uri = local_uri;
+    metadata.directory_revision += 1;
 }
 
 fn apply_hyperlink(
@@ -382,8 +610,6 @@ fn apply_parsed_osc(
     effects: &mut TerminalEffects,
 ) {
     use ParsedOscAction::*;
-    use VscodeShellIntegrationAction::Lifecycle;
-    use VscodeShellIntegrationAction::SetCommandLine;
 
     let terminal = access.terminal();
     let metadata = &mut terminal.metadata;
@@ -392,12 +618,12 @@ fn apply_parsed_osc(
     match action {
         Unsupported => {}
         CursorShape(shape) => terminal.cursor_style.shape = shape,
-        ItermColor(assignment) => {
+        RuntimeColor(mutation) => {
             let state = crate::control::ControlState::new(terminal);
-            kitty_color::apply_assignment(
-                assignment,
+            crate::dynamic_color::apply_mutations(
                 state.colors,
                 [state.screens.active, state.screens.stash],
+                [mutation],
             );
         }
         KittyNotification(data) => {
@@ -421,7 +647,6 @@ fn apply_parsed_osc(
                 screen.grid.rows[index].marks.bookmark = true;
             }
         }
-        KittyClipboard(data) => kitty_clipboard::apply(data, terminal, effects),
         KittyColor(data) => {
             let state = crate::control::ControlState::new(terminal);
             kitty_color::apply(
@@ -439,15 +664,7 @@ fn apply_parsed_osc(
             effects,
         ),
         SetTitle(target, title) => title::apply(target, title, metadata),
-        SetDirectory(action)
-        | VscodeShellIntegration(VscodeShellIntegrationAction::SetDirectory(action)) => {
-            let (path, local_uri) = match action {
-                DirectoryAction::Clear => (None, false),
-                DirectoryAction::Set { path, local_uri } => (Some(path), local_uri),
-            };
-            metadata.current_directory = path;
-            metadata.current_directory_is_local_uri = local_uri;
-        }
+        SetDirectory(action) => apply_directory(metadata, action),
         SetHyperlink(action) => apply_hyperlink(terminal, action),
         ColorControl(action) => {
             let state = crate::control::ControlState::new(terminal);
@@ -468,18 +685,6 @@ fn apply_parsed_osc(
             effects,
             &permissions.clipboard,
         ),
-        ShellIntegration(action) | VscodeShellIntegration(Lifecycle(action)) => {
-            shell_integration::apply(terminal, action);
-        }
-        VscodeShellIntegration(SetCommandLine(command_line)) => {
-            if !terminal.active.is_alternate {
-                shell_integration::apply_command_line_metadata(
-                    command_line,
-                    metadata.current_prompt_row,
-                    &mut metadata.command_metas,
-                );
-            }
-        }
         SetUserVar { name, value } => iterm::apply_user_var(&mut metadata.user_vars, name, value),
         ItermQuery(query) => iterm::reply(
             query,
@@ -489,7 +694,6 @@ fn apply_parsed_osc(
             terminal.metrics.cell_width,
             terminal.metrics.cell_height,
         ),
-        KittyTransfer(payload) => kitty_transfer::apply(payload, access, effects),
         Progress(report) => terminal.activity.apply_progress(report),
         Pointer(request) => pointer::apply(
             request,
@@ -748,7 +952,7 @@ mod tests {
         let mut term = osc_terminal_with_clipboard();
         term.process(b"\x1b]5522;type=write:status=DONE\x07\x1b]5522;type=read:status=OK\x07\x1b]5522;type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==\x07\x1b]5522;type=read:status=DONE\x07");
         assert!(term.effects.is_empty());
-        assert!(term.protocol.kitty_clipboard.is_none());
+        assert!(term.protocol.kitty_clipboard.deadline().is_none());
     }
 
     #[test]
@@ -1180,16 +1384,21 @@ mod tests {
     #[test]
     fn osc_parse_maps_shell_lifecycle_semantically() {
         assert!(matches!(
-            parse_osc(b"133;D;42"),
-            ParsedOscAction::ShellIntegration(ShellIntegrationAction::CommandFinished { exit: 42 })
+            shell_integration::parse_shell_marker(b"133;D;42"),
+            Some(shell_integration::ShellMarker::Lifecycle {
+                action: shell_integration::ShellIntegrationAction::CommandFinished {
+                    exit: Some(42)
+                },
+                ..
+            })
         ));
     }
 
     #[test]
     fn osc_parse_maps_vscode_cwd_semantically() {
         assert!(matches!(
-            parse_osc(b"633;P;Cwd=/tmp"),
-            ParsedOscAction::VscodeShellIntegration(VscodeShellIntegrationAction::SetDirectory(
+            shell_integration::parse_shell_marker(b"633;P;Cwd=/tmp"),
+            Some(shell_integration::ShellMarker::SetDirectory(
                 DirectoryAction::Set { path, .. },
             )) if path.as_path() == Path::new("/tmp")
         ));

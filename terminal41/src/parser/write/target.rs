@@ -1,18 +1,19 @@
 use smol_str::SmolStr;
 
 use super::CellStyle;
-use super::early_wrap_end;
-use super::screen_style;
-use super::sized;
-use super::soft_wrap;
-use super::status_shift_chars;
+use super::cell::screen_style;
+use super::wrap::early_wrap_end;
+use super::wrap::fit_main_write;
+use super::wrap::soft_wrap;
 use crate::Row;
 use crate::Screen;
 use crate::Viewport;
 use crate::apply::EmojiPolicy;
+use crate::parser::status::status_line_mut;
+use crate::parser::status::status_line_ref;
+use crate::parser::status::status_shift_chars;
 use crate::screen;
 use crate::screen::PrintedCell;
-use crate::screen::StatusLine;
 use crate::screen::current_row_display_cols;
 use crate::screen::grid;
 use crate::screen::main_print_cols;
@@ -31,20 +32,6 @@ pub(super) fn status_emoji_policy(emoji: EmojiPolicy) -> EmojiPolicy {
         EmojiPolicy::Shell => EmojiPolicy::Combine,
         other => other,
     }
-}
-
-#[inline(always)]
-pub(in crate::parser) fn status_line_mut(screen: &mut Screen) -> Option<&mut StatusLine> {
-    screen::status_line_writable(screen)
-        .then_some(screen.status_line.as_mut())
-        .flatten()
-}
-
-#[inline(always)]
-fn status_line_ref(screen: &Screen) -> Option<&StatusLine> {
-    screen::status_line_writable(screen)
-        .then_some(screen.status_line.as_ref())
-        .flatten()
 }
 
 #[inline(always)]
@@ -148,7 +135,7 @@ pub(super) fn prepare_ascii_cursor(
                     screen.cursor.col = cols - 1;
                 }
             }
-            sized::skip_lower_slices(screen, viewport, 1, preserve_top_origin_scrollback).is_some()
+            fit_main_write(screen, viewport, 1, preserve_top_origin_scrollback).is_some()
         }
         WriteTarget::Status => {
             let Some(status) = status_line_mut(screen) else {
@@ -181,7 +168,7 @@ pub(super) fn fit_char_to_target(
                     soft_wrap(screen, viewport, preserve_top_origin_scrollback, wrap_end);
                     let remaining =
                         main_print_cols(screen, viewport).saturating_sub(screen.cursor.col);
-                    return sized::skip_lower_slices(
+                    return fit_main_write(
                         screen,
                         viewport,
                         natural_width.min(remaining as usize),
@@ -190,7 +177,7 @@ pub(super) fn fit_char_to_target(
                 }
                 screen.cursor.col = cols.saturating_sub(width as u32);
             }
-            sized::skip_lower_slices(screen, viewport, width, preserve_top_origin_scrollback)
+            fit_main_write(screen, viewport, width, preserve_top_origin_scrollback)
         }
         WriteTarget::Status => {
             let status = status_line_mut(screen)?;

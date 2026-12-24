@@ -155,7 +155,7 @@ pub struct Terminal {
 
     /// Shell/app metadata surfaced to the host and prompt-selection tools.
     pub metadata: TerminalMetadata,
-    pub(crate) shell_prompt_trust: crate::osc::ShellPromptTrust,
+    pub(crate) shell_prompt_trust: crate::prompt::trust::ShellPromptTrust,
 
     /// Application activity reported via OSC 7501 and OSC 9;4.
     pub(crate) activity: TerminalActivity,
@@ -355,7 +355,7 @@ impl Terminal {
             saved_alt_cursor_style: None,
             saved_private_modes: HashMap::new(),
             metadata: TerminalMetadata::default(),
-            shell_prompt_trust: crate::osc::ShellPromptTrust::default(),
+            shell_prompt_trust: crate::prompt::trust::ShellPromptTrust::default(),
             activity: TerminalActivity::default(),
             images: TerminalImageState::default(),
             colors: PaletteState {
@@ -412,6 +412,7 @@ impl Terminal {
         token: Option<&str>,
     ) {
         self.shell_prompt_trust.set_token(token);
+        self.metadata.shell_revision += 1;
         self.metadata.right_prompt = Default::default();
     }
 
@@ -660,7 +661,10 @@ impl Terminal {
         image: image41::DecodedImage,
     ) {
         let size = (image.width, image.height);
-        crate::graphics::place_sixel_image(self, image, size, crate::image::SixelPlan::Replace);
+        let baseline = crate::snapshot_dirty::ProtocolBaseline::capture(self, true);
+        let hint =
+            crate::graphics::place_sixel_image(self, image, size, crate::image::SixelPlan::Replace);
+        baseline.reconcile(self, hint);
         self.settle_scrollback();
     }
 

@@ -32,6 +32,10 @@ pub const MAX_OSC_LEN: usize = 32 * 1024 * 1024;
 /// The prefix available when choosing a tighter limit for a large string.
 pub const STRING_PREFIX_LEN: usize = 16 * 1024;
 
+// With leading zeros, 5113; can start at the last byte of the command prefix.
+// Keep the four remaining bytes and the full 16 KiB payload.
+const CANCEL_OSC_PREFIX_LEN: usize = 2 * STRING_PREFIX_LEN + 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StringKind {
     Osc,
@@ -213,10 +217,12 @@ pub enum Action<'d> {
     OscDispatch(Vec<u8>, OscTerminator),
     /// An OSC was canceled or exceeded the string size limit.
     CancelOsc {
-        /// Up to `STRING_PREFIX_LEN` bytes, possibly ending mid-field.
+        /// Up to `2 * STRING_PREFIX_LEN + 4` bytes, possibly ending mid-field.
         prefix: Box<[u8]>,
         /// A control interrupted the string before any size or idle discard.
         interrupted: bool,
+        /// The prefix contains the full payload up to the `ESC` of ST.
+        payload_complete: bool,
     },
     /// A complete APC (Application Program Command) string.
     ///
@@ -274,6 +280,7 @@ enum RawAction {
     CancelOsc {
         prefix: Box<[u8]>,
         interrupted: bool,
+        payload_complete: bool,
     },
     ApcDispatch(Vec<u8>),
     CancelApc {
@@ -494,6 +501,18 @@ impl Parser {
         self.pending_string().is_some()
     }
 
+    /// True while an OSC is open, even if its payload has been discarded.
+    pub fn has_pending_osc(&self) -> bool {
+        self.escaping_string.unwrap_or(self.state) == State::OscString
+    }
+
+    /// True when an OSC payload is buffered and ESC has ended it.
+    /// The parser still needs the following backslash to dispatch the OSC.
+    #[inline]
+    pub fn osc_payload_complete(&self) -> bool {
+        self.escaping_string == Some(State::OscString) && self.discarded_string.is_none()
+    }
+
     /// Borrow the bytes received so far for an unfinished OSC or APC.
     pub fn pending_string(&self) -> Option<(StringKind, &[u8])> {
         if self.discarded_string.is_some() {
@@ -507,12 +526,21 @@ impl Parser {
         Some((kind, &self.string_buf))
     }
 
+    /// Borrow the prefix retained for an open, discarded OSC.
+    /// The cancellation action carries this same prefix when the OSC ends.
+    pub fn discarded_osc_prefix(&self) -> Option<&[u8]> {
+        match &self.discarded_string {
+            Some(DiscardedString::Osc(prefix)) => Some(prefix),
+            _ => None,
+        }
+    }
+
     /// Release the payload while preserving UTF-8 and terminator state.
     /// The usual cancellation action follows at the end of the string.
     pub fn discard_string(&mut self) {
         if let Some((kind, data)) = self.pending_string() {
             self.discarded_string = Some(match kind {
-                StringKind::Osc => DiscardedString::Osc(string_prefix(data).into()),
+                StringKind::Osc => DiscardedString::Osc(cancel_osc_prefix(data).into()),
                 StringKind::Apc => DiscardedString::Apc(data.first().copied()),
             });
             self.string_buf = Vec::new();
@@ -543,8 +571,14 @@ impl Parser {
         }
         if bytes.len() > self.string_limit - self.string_buf.len() {
             // This run may contain the identifying fields as well as the
-            // excess payload. Keep the same bounded prefix across read splits.
-            let prefix_remaining = STRING_PREFIX_LEN.saturating_sub(self.string_buf.len());
+            // excess payload. Stop at the command limit so the retained
+            // prefix is the same across read splits.
+            let prefix_limit = if self.state == State::OscString {
+                self.string_limit.min(CANCEL_OSC_PREFIX_LEN)
+            } else {
+                1
+            };
+            let prefix_remaining = prefix_limit.saturating_sub(self.string_buf.len());
             self.string_buf
                 .extend_from_slice(&bytes[..bytes.len().min(prefix_remaining)]);
             self.discard_string();
@@ -734,14 +768,15 @@ impl Parser {
     // -- exit actions -------------------------------------------------------
 
     fn exit_action(&mut self) -> Option<RawAction> {
-        self.finish_string(self.state, Some(OscTerminator::C1))
+        self.finish_string(Some(OscTerminator::C1))
     }
 
     fn finish_string(
         &mut self,
-        state: State,
         terminator: Option<OscTerminator>,
     ) -> Option<RawAction> {
+        let escaped = self.escaping_string.take();
+        let state = escaped.unwrap_or(self.state);
         self.reset_string_utf8();
         if self.command_limit.is_some() {
             self.string_limit = STRING_PREFIX_LEN;
@@ -751,6 +786,7 @@ impl Parser {
                 return Some(RawAction::CancelOsc {
                     prefix,
                     interrupted: false,
+                    payload_complete: false,
                 });
             }
             Some(DiscardedString::Apc(identifier)) => {
@@ -768,8 +804,9 @@ impl Parser {
             (State::OscString, None) => {
                 let data = std::mem::take(&mut self.string_buf);
                 Some(RawAction::CancelOsc {
-                    prefix: string_prefix(&data).into(),
+                    prefix: cancel_osc_prefix(&data).into(),
                     interrupted: true,
+                    payload_complete: escaped.is_some() && data.len() <= CANCEL_OSC_PREFIX_LEN,
                 })
             }
             (State::ApcString, Some(_)) => {
@@ -795,19 +832,20 @@ impl Parser {
         &mut self,
         byte: u8,
     ) -> Option<RawAction> {
-        if let Some(state) = self.escaping_string.take() {
+        if let Some(state) = self.escaping_string {
             if byte == b'\\' {
                 self.state = State::Ground;
-                return self.finish_string(state, Some(OscTerminator::Esc));
+                return self.finish_string(Some(OscTerminator::Esc));
             }
             if state == State::DcsPassthrough
                 && self.dcs_charset_restore
                 && matches!(byte, b'(' | b')')
             {
+                self.escaping_string = None;
                 self.state = state;
                 return Some(RawAction::PutCharsetIntroducer(byte));
             }
-            if let Some(cancel) = self.finish_string(state, None) {
+            if let Some(cancel) = self.finish_string(None) {
                 self.pending_byte = Some(byte);
                 return Some(cancel);
             }
@@ -827,7 +865,7 @@ impl Parser {
         // that's how 7-bit hosts terminate an OSC/DCS (ESC \ sequence).
         match byte {
             0x18 | 0x1A => {
-                let exit = self.finish_string(self.state, None);
+                let exit = self.finish_string(None);
                 self.state = State::Ground;
                 if let Some(exit) = exit {
                     self.pending_execute = Some(byte);
@@ -1210,7 +1248,7 @@ impl Parser {
             // BEL terminates the OSC string (xterm extension, widely
             // supported).
             0x07 => {
-                let exit = self.finish_string(self.state, Some(OscTerminator::Bell));
+                let exit = self.finish_string(Some(OscTerminator::Bell));
                 self.state = State::Ground;
                 exit
             }
@@ -1373,8 +1411,8 @@ impl<'a> Iterator for ParseIter<'a> {
     }
 }
 
-fn string_prefix(data: &[u8]) -> &[u8] {
-    &data[..data.len().min(STRING_PREFIX_LEN)]
+fn cancel_osc_prefix(data: &[u8]) -> &[u8] {
+    &data[..data.len().min(CANCEL_OSC_PREFIX_LEN)]
 }
 
 impl<'a> ParseIter<'a> {
@@ -1432,9 +1470,11 @@ impl<'a> ParseIter<'a> {
             RawAction::CancelOsc {
                 prefix,
                 interrupted,
+                payload_complete,
             } => Action::CancelOsc {
                 prefix,
                 interrupted,
+                payload_complete,
             },
             RawAction::ApcDispatch(data) => Action::ApcDispatch(data),
             RawAction::CancelApc { identifier } => Action::CancelApc { identifier },
@@ -1563,6 +1603,90 @@ mod tests {
                 Owned::PrintAscii(b"X".to_vec()),
             ]
         );
+    }
+
+    #[test]
+    fn osc_payload_is_complete_while_waiting_for_the_st_backslash() {
+        let packet = b"\x1b]0;title\x1b\\";
+        for split in 0..=packet.len() {
+            let mut parser = Parser::new();
+            let mut actions = parser.parse(&packet[..split]).count();
+            assert_eq!(parser.osc_payload_complete(), split == packet.len() - 1);
+            if parser.osc_payload_complete() {
+                assert_eq!(
+                    parser.pending_string(),
+                    Some((StringKind::Osc, b"0;title".as_slice()))
+                );
+                assert_eq!(actions, 0);
+            }
+            actions += parser.parse(&packet[split..]).count();
+            assert_eq!(actions, 1);
+            assert!(!parser.osc_payload_complete());
+        }
+    }
+
+    #[test]
+    fn pending_st_reports_no_complete_osc_payload_for_apc_or_discarded_osc() {
+        let mut parser = Parser::new();
+        assert_eq!(parser.parse(b"\x1b_Gdata\x1b").count(), 0);
+        assert!(!parser.osc_payload_complete());
+        assert_eq!(parser.parse(b"\\\x1b]0;title\x1b").count(), 1);
+        assert!(parser.osc_payload_complete());
+        parser.discard_string();
+        assert!(parser.has_pending_osc());
+        assert!(!parser.osc_payload_complete());
+        assert!(matches!(
+            parser.parse(b"\\").next(),
+            Some(Action::CancelOsc {
+                payload_complete: false,
+                ..
+            })
+        ));
+        assert!(!parser.osc_payload_complete());
+    }
+
+    #[test]
+    fn osc_interrupted_after_esc_marks_only_an_intact_prefix_complete() {
+        let mut payload = vec![b'A'; CANCEL_OSC_PREFIX_LEN + 1];
+        payload[..2].copy_from_slice(b"0;");
+        for (mut parser, len, expected_interrupted, expected_complete) in [
+            (Parser::new(), STRING_PREFIX_LEN, true, true),
+            (Parser::new(), STRING_PREFIX_LEN + 1, true, true),
+            (Parser::new(), CANCEL_OSC_PREFIX_LEN, true, true),
+            (Parser::new(), CANCEL_OSC_PREFIX_LEN + 1, true, false),
+            (
+                Parser::with_command_limit(TextMode::Utf8, |_, _| STRING_PREFIX_LEN),
+                STRING_PREFIX_LEN + 1,
+                false,
+                false,
+            ),
+        ] {
+            for control in [0x18, 0x1a] {
+                assert_eq!(parser.parse(b"\x1b]").count(), 0);
+                assert_eq!(parser.parse(&payload[..len]).count(), 0);
+                assert_eq!(parser.parse(b"\x1b").count(), 0);
+                let input = [control];
+                let mut actions = parser.parse(&input);
+                let Some(Action::CancelOsc {
+                    prefix,
+                    interrupted,
+                    payload_complete,
+                }) = actions.next()
+                else {
+                    panic!("expected OSC cancellation");
+                };
+                let retained_len = if expected_interrupted {
+                    len.min(CANCEL_OSC_PREFIX_LEN)
+                } else {
+                    STRING_PREFIX_LEN
+                };
+                assert_eq!(prefix.as_ref(), &payload[..retained_len]);
+                assert_eq!(interrupted, expected_interrupted);
+                assert_eq!(payload_complete, expected_complete);
+                assert!(matches!(actions.next(), Some(Action::Execute(byte)) if byte == control));
+                assert!(actions.next().is_none());
+            }
+        }
     }
 
     #[test]
@@ -1726,9 +1850,14 @@ mod tests {
         let actions: Vec<_> = parser
             .parse(b"\x1b]8;uri\x18\x1b_Gpayload\x18\x1b_\x18")
             .collect();
-        assert!(
-            matches!(&actions[0], Action::CancelOsc { prefix, interrupted: true } if prefix.as_ref() == b"8;uri")
-        );
+        assert!(matches!(
+            &actions[0],
+            Action::CancelOsc {
+                prefix,
+                interrupted: true,
+                payload_complete: false,
+            } if prefix.as_ref() == b"8;uri"
+        ));
         let identifiers: Vec<_> = actions
             .iter()
             .filter_map(|action| match action {
@@ -1766,6 +1895,47 @@ mod tests {
     }
 
     #[test]
+    fn discarded_osc_prefix_is_available_before_cancellation() {
+        let mut parser = Parser::with_command_limit(TextMode::Utf8, |_, _| STRING_PREFIX_LEN);
+        let mut payload = b"5113;id=t;ac=data;fid=f;d=".to_vec();
+        payload.resize(STRING_PREFIX_LEN, b'A');
+        assert_eq!(parser.parse(b"\x1b]").count(), 0);
+        assert_eq!(parser.parse(&payload).count(), 0);
+        assert!(parser.discarded_osc_prefix().is_none());
+        assert_eq!(parser.parse(b"A").count(), 0);
+        assert!(parser.pending_string().is_none());
+        assert_eq!(parser.discarded_osc_prefix(), Some(payload.as_slice()));
+        assert_eq!(parser.parse(b"\x1b").count(), 0);
+        assert_eq!(parser.discarded_osc_prefix(), Some(payload.as_slice()));
+        assert!(matches!(
+            parser.parse(b"\\").next(),
+            Some(Action::CancelOsc { prefix, interrupted: false, payload_complete: false })
+                if prefix.as_ref() == payload.as_slice()
+        ));
+        assert!(parser.discarded_osc_prefix().is_none());
+    }
+
+    #[test]
+    fn discarding_a_buffered_osc_retains_only_the_cancellation_prefix() {
+        let mut parser = Parser::new();
+        let mut payload = b"5113;id=t;ac=data;fid=f;d=".to_vec();
+        payload.resize(CANCEL_OSC_PREFIX_LEN + 1, b'A');
+        assert_eq!(parser.parse(b"\x1b]").count(), 0);
+        assert_eq!(parser.parse(&payload).count(), 0);
+        assert_eq!(parser.parse(b"\x1b").count(), 0);
+        assert!(parser.osc_payload_complete());
+        parser.discard_string();
+
+        let retained = &payload[..CANCEL_OSC_PREFIX_LEN];
+        assert_eq!(parser.discarded_osc_prefix(), Some(retained));
+        assert!(matches!(
+            parser.parse(b"\\").next(),
+            Some(Action::CancelOsc { prefix, interrupted: false, payload_complete: false })
+                if prefix.as_ref() == retained
+        ));
+    }
+
+    #[test]
     fn oversized_strings_preserve_identifiers_across_read_splits() {
         for (mut parser, limit) in [
             (Parser::new(), MAX_OSC_LEN),
@@ -1790,8 +1960,8 @@ mod tests {
                     if start == b"\x1b]" {
                         assert!(matches!(
                             actions.next(),
-                            Some(Action::CancelOsc { prefix, interrupted: false })
-                                if prefix.as_ref() == &payload[..STRING_PREFIX_LEN]
+                            Some(Action::CancelOsc { prefix, interrupted: false, payload_complete: false })
+                                if prefix.as_ref() == &payload[..limit.min(CANCEL_OSC_PREFIX_LEN)]
                         ));
                     } else {
                         assert!(matches!(

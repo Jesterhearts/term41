@@ -44,7 +44,7 @@ pub(crate) struct ControlState<'a> {
     pub keyboard: &'a mut crate::KittyKeyboardState,
     pub metadata: &'a mut TerminalMetadata,
     pub protocol: &'a mut TerminalProtocolState,
-    shell_prompt_trust: &'a mut crate::osc::ShellPromptTrust,
+    shell_prompt_trust: &'a mut crate::prompt::trust::ShellPromptTrust,
     activity: &'a mut crate::activity::TerminalActivity,
     pub(crate) images: &'a mut crate::TerminalImageState,
     pub saved_modes: &'a mut HashMap<PrivateMode, bool>,
@@ -91,13 +91,14 @@ impl<'a> ControlState<'a> {
 
     pub(crate) fn hard_reset(self) -> crate::C1Mode {
         self.shell_prompt_trust.reset_prompt();
+        self.metadata.shell_revision += 1;
         self.metadata.right_prompt = Default::default();
         *self.colors.stack = Default::default();
         *self.activity = Default::default();
         self.images.cancel_iterm_upload();
-        self.protocol.kitty_transfers = Default::default();
+        self.protocol.kitty_transfers.clear();
         self.protocol.notifications.clear();
-        self.protocol.kitty_clipboard = None;
+        self.protocol.kitty_clipboard = Default::default();
         self.protocol.paste_grant = None;
         self.images.cancel_kitty_upload();
         self.images.screen_epoch = self.images.screen_epoch.wrapping_add(1);
@@ -120,16 +121,12 @@ impl<'a> ControlState<'a> {
             overrides,
             ..
         } = self.colors;
-        crate::dynamic_color::clear_indexed(Arc::make_mut(overrides));
-        let reset_palette = crate::dynamic_color::runtime_palette(base, overrides);
-        *dec = Arc::new(crate::dec_color_state_from_palette(&reset_palette));
-        *palette = Arc::new(crate::dec::color::effective_palette(&reset_palette, dec));
         let total_rows = viewport.rows + screen::status_line_rows(active);
         if active.is_alternate {
             std::mem::swap(active, stash);
         }
+        crate::dynamic_color::reset_palette(base, overrides, dec, palette, [active, stash]);
         for screen in [&mut *active, stash] {
-            screen::palette_sync::apply_screen_palette(screen, palette, dec);
             screen::deactivate_page_memory(screen, viewport);
             screen.active_command_block_started = false;
             screen.cursor = screen::grid::Cursor::default();
@@ -171,7 +168,7 @@ impl<'a> ControlState<'a> {
         modes.conformance_level = crate::ConformanceLevel::Level4;
         modes.select_c1(crate::C1Mode::SevenBit);
         *self.keyboard = crate::KittyKeyboardState::new();
-        *self.cursor.current = self.cursor.default;
+        reset_modes_and_cursor(modes, self.cursor.current, self.cursor.default);
         *self.cursor.saved_alt = None;
         self.saved_modes.clear();
         self.metadata.current_prompt_row = None;
@@ -182,6 +179,84 @@ impl<'a> ControlState<'a> {
         self.protocol.drcs.clear();
         self.modes.c1_mode
     }
+}
+
+fn reset_modes_and_cursor(
+    modes: &mut TerminalModes,
+    cursor: &mut crate::CursorStyle,
+    default_cursor: crate::CursorStyle,
+) {
+    modes.insert_mode = false;
+    modes.keyboard_locked = false;
+    modes.checksum_flags = 0;
+    crate::locator::reset(modes);
+    modes.legacy_keys.modify_other_keys = crate::ModifyOtherKeys::Off;
+    modes.shift_escape = false;
+    *cursor = default_cursor;
+}
+
+fn soft_reset(
+    state: ControlState<'_>,
+    conformance: Option<(crate::ConformanceLevel, crate::C1Mode)>,
+) {
+    let ScreenBuffers {
+        active,
+        stash,
+        viewport,
+        ..
+    } = state.screens;
+    if !active.autowrap {
+        // The insertion column past the edge was not a pending wrap.
+        active.cursor.col = screen::visible_cursor_column(active, viewport);
+    }
+    screen::deactivate_page_memory(active, viewport);
+    crate::parser::set_left_right_margin_mode(state.modes, [active, stash], viewport, false);
+    crate::parser::set_national_replacement_mode(state.modes, [active, stash], false);
+    screen::reset_soft_state(active, viewport, state.colors.palette, state.colors.dec);
+    // DECAUPSS assigns the same set to both screens.
+    stash.upss = active.upss;
+    reset_modes_and_cursor(state.modes, state.cursor.current, state.cursor.default);
+    if let Some((level, c1_mode)) = conformance {
+        state.modes.conformance_level = level;
+        state.modes.select_c1(c1_mode);
+        state.modes.vt52_mode = false;
+    }
+}
+
+pub(crate) fn apply_reset(
+    state: ControlState<'_>,
+    action: crate::parser::ResetAction,
+    output: &mut Vec<u8>,
+) -> crate::dispatch::PendingApplication {
+    use crate::dispatch::PendingApplication;
+    use crate::parser::ResetAction;
+
+    match action {
+        ResetAction::SoftReset
+            if state.modes.vt52_mode
+                || !state.modes.conformance_level.supports_c1_negotiation() =>
+        {
+            return PendingApplication::None;
+        }
+        ResetAction::SoftReset => soft_reset(state, None),
+        ResetAction::SetConformanceLevel { level, c1_mode } => {
+            soft_reset(state, Some((level, c1_mode)))
+        }
+        ResetAction::ResetWithConfirmation { confirmation_param } => {
+            let mode = state.hard_reset();
+            if let Some(value) = confirmation_param {
+                crate::conformance::write_csi(output, mode, format_args!("{value}*q"));
+            }
+        }
+        ResetAction::SelfTest { requested_tests }
+            if requested_tests.is_empty()
+                || requested_tests.iter().any(|test| matches!(test, 0 | 1)) =>
+        {
+            state.hard_reset();
+        }
+        ResetAction::SelfTest { .. } => return PendingApplication::None,
+    }
+    PendingApplication::ResetTextEncoding
 }
 
 pub(crate) fn apply_esc(

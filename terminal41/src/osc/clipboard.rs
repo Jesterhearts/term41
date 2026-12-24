@@ -8,6 +8,7 @@ use osc41::MAX_SELECTOR_BYTES;
 use crate::C1Mode;
 use crate::io::clipboard::ClipboardReads;
 use crate::io::clipboard::ClipboardRequest;
+use crate::io::clipboard::clipboard_permitted;
 use crate::io::clipboard::queue_clipboard_approval;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +40,7 @@ pub(super) fn parse(
     let kinds = resolve_selectors(pc);
 
     if pd == b"?" {
-        if permissions.read == PermissionPolicy::Deny {
+        if !clipboard_permitted(permissions.read, true) {
             return None;
         }
         let kind = *kinds.first()?;
@@ -62,7 +63,7 @@ pub(super) fn parse_write(
     kinds: Vec<ClipboardKind>,
     permissions: &ClipboardPermissions,
 ) -> Option<ClipboardAction> {
-    if permissions.write == PermissionPolicy::Deny {
+    if !clipboard_permitted(permissions.write, true) {
         return None;
     }
     if pd.len() > MAX_ENCODED_WRITE_BYTES {

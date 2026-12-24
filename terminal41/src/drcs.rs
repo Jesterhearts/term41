@@ -41,44 +41,71 @@ struct Buffer {
     serial: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CustomGlyphStore {
+    soft_fonts: SoftFontBuffers,
+    glossary: VectorGlyphGlossary,
+    render: RenderGlyphs,
+}
+
+pub use CustomGlyphStore as DrcsStore;
+
 #[derive(Debug, Clone)]
-pub struct DrcsStore {
+struct SoftFontBuffers {
     buffers: Vec<Option<Buffer>>,
     next_serial: u64,
     total_storage_bytes: usize,
-    glossary_bytes: usize,
-    render_glyphs: DrcsGlyphMap,
-    render_generation: u64,
 }
 
-impl Default for DrcsStore {
+impl Default for SoftFontBuffers {
     fn default() -> Self {
         Self {
             buffers: vec![None; NUMBERED_BUFFER_COUNT],
             next_serial: 1,
             total_storage_bytes: 0,
-            glossary_bytes: 0,
-            render_glyphs: Default::default(),
-            render_generation: 0,
         }
     }
 }
 
-impl DrcsStore {
+#[derive(Debug, Clone, Default)]
+struct VectorGlyphGlossary {
+    storage_bytes: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RenderGlyphs {
+    map: DrcsGlyphMap,
+    generation: u64,
+}
+
+impl RenderGlyphs {
+    fn bump_generation(&mut self) {
+        // Snapshots from different tabs can reach the same renderer.
+        self.generation = NEXT_GLYPH_GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl CustomGlyphStore {
     pub fn clear(&mut self) {
-        self.buffers.fill(None);
-        self.total_storage_bytes = 0;
-        self.glossary_bytes = 0;
-        self.render_glyphs = Default::default();
-        self.render_generation = 0;
+        self.soft_fonts.buffers.fill(None);
+        self.soft_fonts.total_storage_bytes = 0;
+        self.glossary = VectorGlyphGlossary::default();
+        self.render = RenderGlyphs::default();
     }
 
     pub(crate) fn render_generation(&self) -> u64 {
-        self.render_generation
+        self.render.generation
     }
 
     pub fn render_glyphs(&self) -> DrcsGlyphMap {
-        self.render_glyphs.clone()
+        self.render.map.clone()
+    }
+
+    pub fn has_registration(
+        &self,
+        slot: font41::glyph::Slot,
+    ) -> bool {
+        self.render.map.registration(slot).is_some()
     }
 
     pub(crate) fn register(
@@ -87,39 +114,86 @@ impl DrcsStore {
         glyph: font41::glyph::Glyph,
         limit: usize,
     ) -> Result<(), &'static str> {
-        let previous = self.render_glyphs.registration(slot);
-        let used = self.glossary_bytes - previous.map_or(0, font41::glyph::Glyph::storage_bytes)
-            + glyph.storage_bytes();
-        if used > limit {
-            return Err("no_space");
-        }
-        if previous != Some(&glyph) {
-            Arc::make_mut(&mut self.render_glyphs).register(slot, glyph);
-            self.glossary_bytes = used;
-            self.render_generation = NEXT_GLYPH_GENERATION.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(())
+        self.glossary.register(&mut self.render, slot, glyph, limit)
     }
 
     pub(crate) fn clear_registration(
         &mut self,
         slot: Option<font41::glyph::Slot>,
     ) {
-        let removed = match slot {
-            Some(slot) => self
-                .render_glyphs
-                .registration(slot)
-                .map_or(0, font41::glyph::Glyph::storage_bytes),
-            None => self.glossary_bytes,
-        };
-        if removed != 0 {
-            Arc::make_mut(&mut self.render_glyphs).clear_registration(slot);
-            self.glossary_bytes -= removed;
-            self.render_generation = NEXT_GLYPH_GENERATION.fetch_add(1, Ordering::Relaxed);
-        }
+        self.glossary.clear(&mut self.render, slot);
     }
 
     pub fn designation_for_buffer(
+        &self,
+        buffer_id: u8,
+    ) -> Option<&[u8]> {
+        self.soft_fonts.designation_for_buffer(buffer_id)
+    }
+
+    pub fn charset_for_designator(
+        &self,
+        designator: &[u8],
+        size: CharsetSize,
+    ) -> Option<CharacterSet> {
+        self.soft_fonts.charset_for_designator(designator, size)
+    }
+
+    pub fn define(
+        &mut self,
+        params: &[u16],
+        payload: &[u8],
+        limits: TerminalLimits,
+    ) -> Option<(u8, CharsetSize)> {
+        self.soft_fonts
+            .define(&mut self.render, params, payload, limits)
+    }
+}
+
+impl VectorGlyphGlossary {
+    fn register(
+        &mut self,
+        render: &mut RenderGlyphs,
+        slot: font41::glyph::Slot,
+        glyph: font41::glyph::Glyph,
+        limit: usize,
+    ) -> Result<(), &'static str> {
+        let previous = render.map.registration(slot);
+        let used = self.storage_bytes - previous.map_or(0, font41::glyph::Glyph::storage_bytes)
+            + glyph.storage_bytes();
+        if used > limit {
+            return Err("no_space");
+        }
+        if previous != Some(&glyph) {
+            Arc::make_mut(&mut render.map).register(slot, glyph);
+            self.storage_bytes = used;
+            render.bump_generation();
+        }
+        Ok(())
+    }
+
+    fn clear(
+        &mut self,
+        render: &mut RenderGlyphs,
+        slot: Option<font41::glyph::Slot>,
+    ) {
+        let removed = match slot {
+            Some(slot) => render
+                .map
+                .registration(slot)
+                .map_or(0, font41::glyph::Glyph::storage_bytes),
+            None => self.storage_bytes,
+        };
+        if removed != 0 {
+            Arc::make_mut(&mut render.map).clear_registration(slot);
+            self.storage_bytes -= removed;
+            render.bump_generation();
+        }
+    }
+}
+
+impl SoftFontBuffers {
+    fn designation_for_buffer(
         &self,
         buffer_id: u8,
     ) -> Option<&[u8]> {
@@ -129,7 +203,7 @@ impl DrcsStore {
             .map(|buffer| buffer.designator.as_slice())
     }
 
-    pub fn charset_for_designator(
+    fn charset_for_designator(
         &self,
         designator: &[u8],
         size: CharsetSize,
@@ -143,8 +217,9 @@ impl DrcsStore {
             .map(|(idx, buffer)| CharacterSet::Drcs(idx as u8, buffer.charset_size))
     }
 
-    pub fn define(
+    fn define(
         &mut self,
+        render: &mut RenderGlyphs,
         params: &[u16],
         payload: &[u8],
         limits: TerminalLimits,
@@ -188,7 +263,7 @@ impl DrcsStore {
         }
         let mut erased = 0;
         if !retains_geometry(load.geometry) {
-            for (&(geometry, _), glyph) in self.render_glyphs.buffer_glyphs(id) {
+            for (&(geometry, _), glyph) in render.map.buffer_glyphs(id) {
                 if !retains_geometry(geometry) {
                     total_storage_bytes -= glyph_storage_bytes(glyph);
                     erased += 1;
@@ -209,7 +284,7 @@ impl DrcsStore {
                 pixels: pattern.pixels,
             };
             let key = (load.geometry, glyph.glyph_id);
-            let old = self.render_glyphs.get(&key);
+            let old = render.map.get(&key);
             let previous_size = old
                 .filter(|_| retains_geometry(load.geometry))
                 .map_or(0, glyph_storage_bytes);
@@ -230,7 +305,7 @@ impl DrcsStore {
         // Identical downloads still update designation precedence. An erase
         // can also remove slots that the download did not replace.
         if changed || erased > accepted.len() {
-            let glyphs = Arc::make_mut(&mut self.render_glyphs);
+            let glyphs = Arc::make_mut(&mut render.map);
             if erased != 0 {
                 let geometry = (retains_buffer && load.erase_control == 0).then_some(load.geometry);
                 glyphs.erase(id, geometry);
@@ -238,8 +313,7 @@ impl DrcsStore {
             for (key, glyph) in accepted {
                 glyphs.insert(key, glyph);
             }
-            // Snapshots from different tabs can reach the same renderer.
-            self.render_generation = NEXT_GLYPH_GENERATION.fetch_add(1, Ordering::Relaxed);
+            render.bump_generation();
         }
 
         self.total_storage_bytes = total_storage_bytes;

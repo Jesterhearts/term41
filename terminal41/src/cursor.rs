@@ -41,6 +41,19 @@ impl TryFrom<u16> for DecCusr {
 }
 
 impl DecCusr {
+    /// Return the DECSCUSR parameter for an explicit shape and blink setting.
+    pub fn from_style(style: CursorStyle) -> u16 {
+        let selector = match (style.shape, style.blink) {
+            (CursorShape::Block, true) => Self::BlinkingBlock,
+            (CursorShape::Block, false) => Self::SteadyBlock,
+            (CursorShape::Underline, true) => Self::BlinkingUnderline,
+            (CursorShape::Underline, false) => Self::SteadyUnderline,
+            (CursorShape::Beam, true) => Self::BlinkingBeam,
+            (CursorShape::Beam, false) => Self::SteadyBeam,
+        };
+        selector as u16
+    }
+
     /// Apply a DECSCUSR parameter (`CSI Ps SP q`). Values are taken from the
     /// VT520 manual; 0 and 1 are interchangeable per the spec, both meaning
     /// "blinking block". Out-of-range values are ignored, matching xterm.

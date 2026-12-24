@@ -113,7 +113,7 @@ fn private_mode_to_restore(
     needs_restore.then_some(saved)
 }
 
-pub(super) fn set_left_right_margin_mode(
+pub(crate) fn set_left_right_margin_mode(
     modes: &mut TerminalModes,
     [active, stash]: [&mut Screen; 2],
     viewport: &Viewport,
@@ -143,7 +143,7 @@ pub(super) fn set_left_right_margin_mode(
     }
 }
 
-pub(super) fn set_national_replacement_mode(
+pub(crate) fn set_national_replacement_mode(
     modes: &mut TerminalModes,
     screens: [&mut Screen; 2],
     enable: bool,
@@ -407,31 +407,4 @@ pub(super) fn query_private_mode_by_id(
     } else {
         2
     }
-}
-
-fn query_ansi_mode(
-    modes: &TerminalModes,
-    mode: mode::AnsiMode,
-) -> u8 {
-    let enabled = match mode {
-        mode::AnsiMode::Kam => modes.keyboard_locked,
-        mode::AnsiMode::Irm => modes.insert_mode,
-        mode::AnsiMode::Srm => !modes.local_echo,
-        mode::AnsiMode::Lnm => modes.newline_mode,
-    };
-    if enabled { 1 } else { 2 }
-}
-
-pub(super) fn query_ansi_mode_by_id(
-    modes: &TerminalModes,
-    ps: u16,
-) -> u8 {
-    // These recognized modes are permanently reset.
-    if matches!(ps, 1 | 5 | 7 | 10 | 11 | 13 | 14 | 15 | 16 | 17 | 18 | 19) {
-        return 4;
-    }
-    let Ok(mode) = mode::AnsiMode::try_from(ps) else {
-        return 0;
-    };
-    query_ansi_mode(modes, mode)
 }

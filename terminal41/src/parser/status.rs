@@ -1,16 +1,75 @@
-use super::write::status_delete_chars;
-use super::write::status_erase_chars;
-use super::write::status_line_mut;
-use super::write::status_shift_chars;
 use crate::Screen;
 use crate::charset;
 use crate::color::apply_sgr_groups_with_defaults;
 use crate::control::ControlState;
 use crate::parser::AsciiControlBytes;
+use crate::parser::CursorAction;
 use crate::parser::CursorMove;
-use crate::parser::MainCsiAction;
+use crate::parser::DecExtension;
+use crate::parser::ModeAction;
+use crate::parser::ParsedCsiAction;
+use crate::parser::ParsedEscAction;
+use crate::parser::QueryReport;
+use crate::parser::ResetAction;
+use crate::parser::ResizeAction;
+use crate::parser::ScreenEdit;
+use crate::parser::Vt52EscAction;
 use crate::parser::next_tab_stop;
 use crate::screen::StatusLine;
+
+pub(super) fn status_shift_chars(
+    status: &mut StatusLine,
+    count: usize,
+) {
+    let cols = status.row.cells.len();
+    let col = status.cursor.col as usize;
+    let count = count.min(cols.saturating_sub(col));
+    if count == 0 {
+        return;
+    }
+    status.row.shift_cells(
+        col..cols,
+        col..cols - count,
+        col + count,
+        (status.pen.fg, status.pen.fg_index),
+        (status.pen.bg, status.pen.bg_index),
+    );
+}
+
+pub(super) fn status_delete_chars(
+    status: &mut StatusLine,
+    count: usize,
+) {
+    let cols = status.row.cells.len();
+    let col = status.cursor.col as usize;
+    let count = count.min(cols.saturating_sub(col));
+    if count == 0 {
+        return;
+    }
+    status.row.shift_cells(
+        col..cols,
+        col + count..cols,
+        col,
+        (status.pen.fg, status.pen.fg_index),
+        (status.pen.bg, status.pen.bg_index),
+    );
+}
+
+pub(super) fn status_erase_chars(
+    status: &mut StatusLine,
+    count: usize,
+) {
+    let cols = status.row.cells.len();
+    let col = status.cursor.col as usize;
+    let end = (col + count).min(cols);
+    status.row.clear_range_styled(
+        col..end,
+        status.pen.fg,
+        status.pen.fg_index,
+        status.pen.bg,
+        status.pen.bg_index,
+    );
+}
 
 pub(crate) fn execute_status(
     screen: &mut Screen,
@@ -60,39 +119,124 @@ pub(crate) fn execute_status(
     }
 }
 
-pub(crate) fn apply_status_line_csi(
-    state: ControlState<'_>,
-    action: MainCsiAction<'_>,
-) {
-    let screen = state.screens.active;
+pub(crate) fn targets_status(action: &ParsedCsiAction<'_>) -> bool {
+    use ParsedCsiAction::*;
+    matches!(
+        action,
+        Screen(edit) if !matches!(
+            edit,
+            ScreenEdit::ScrollLeft { .. } | ScreenEdit::ScrollRight { .. }
+            | ScreenEdit::InsertColumns { .. } | ScreenEdit::DeleteColumns { .. }
+        )
+    ) || matches!(
+        action,
+        Cursor(
+            CursorAction::MoveCursor(_)
+                | CursorAction::SaveCursor
+                | CursorAction::RestoreCursor
+                | CursorAction::NextPageHome { .. }
+                | CursorAction::PrevPageHome { .. }
+                | CursorAction::TabClear { .. }
+        ) | Mode(ModeAction::SetAnsiModes { .. })
+            | Query(
+                QueryReport::ReportPrimaryDeviceAttrs
+                    | QueryReport::DeviceStatusReport { .. }
+                    | QueryReport::ReportPixelSize
+                    | QueryReport::ReportCellSize
+                    | QueryReport::ReportTextSize
+                    | QueryReport::ReportScreenSize
+            )
+            | Extension(DecExtension::PushTitle(_) | DecExtension::PopTitle(_))
+            | Resize(ResizeAction::RequestGrid { .. } | ResizeAction::WindowLines(_))
+            | Reset(ResetAction::SelfTest { .. })
+    )
+}
+
+pub(super) fn route_csi(
+    state: &mut ControlState<'_>,
+    action: &ParsedCsiAction<'_>,
+) -> bool {
+    let screen = &mut *state.screens.active;
+    if !crate::screen::status_line_selected(screen) || !targets_status(action) {
+        return false;
+    }
     let Some(status) = status_line_mut(screen) else {
-        return;
+        return true;
     };
     let cols = status.row.len().max(1);
-
+    use ParsedCsiAction::Cursor;
+    use ParsedCsiAction::Screen;
     match action {
-        MainCsiAction::SetGraphicsRendition { params } => {
-            let palette = state.colors.palette;
+        Screen(ScreenEdit::SetGraphicsRendition { params }) => {
+            let palette = &*state.colors.palette;
             let defaults = (palette.status_line_fg(), palette.status_line_bg());
-            apply_sgr_groups_with_defaults(&mut status.pen, params, palette, defaults);
+            apply_sgr_groups_with_defaults(&mut status.pen, *params, palette, defaults);
         }
-        MainCsiAction::InsertChars { count }
-        | MainCsiAction::DeleteChars { count }
-        | MainCsiAction::EraseChars { count } => {
+        Screen(
+            ScreenEdit::InsertChars { count }
+            | ScreenEdit::DeleteChars { count }
+            | ScreenEdit::EraseChars { count },
+        ) => {
             status.cursor.col = status.cursor.col.min(cols - 1);
             status.last_char = None;
             let edit = match action {
-                MainCsiAction::InsertChars { .. } => status_shift_chars,
-                MainCsiAction::DeleteChars { .. } => status_delete_chars,
+                Screen(ScreenEdit::InsertChars { .. }) => status_shift_chars,
+                Screen(ScreenEdit::DeleteChars { .. }) => status_delete_chars,
                 _ => status_erase_chars,
             };
-            edit(status, usize::from(count.max(1)));
+            edit(status, usize::from((*count).max(1)));
         }
-        MainCsiAction::MoveCursor(movement) => move_status_cursor(status, movement, cols),
-        MainCsiAction::EraseInLine { mode } | MainCsiAction::EraseInDisplay { mode } => {
-            erase_status_line(status, mode, false);
+        Cursor(CursorAction::MoveCursor(movement)) => move_status_cursor(status, *movement, cols),
+        Screen(ScreenEdit::EraseInLine { mode } | ScreenEdit::EraseInDisplay { mode }) => {
+            erase_status_line(status, *mode, false);
+        }
+        Screen(
+            ScreenEdit::SelectiveEraseLine { mode } | ScreenEdit::SelectiveEraseDisplay { mode },
+        ) => {
+            erase_status_line(status, *mode, true);
         }
         _ => {}
+    }
+    true
+}
+
+pub(super) fn select_display(
+    screen: &mut Screen,
+    mode: u16,
+) {
+    use crate::screen::ActiveDisplay;
+    screen.active_display = match mode {
+        1 if crate::screen::status_line_writable(screen) => ActiveDisplay::Status,
+        _ => ActiveDisplay::Main,
+    };
+}
+
+pub(super) fn set_character_protection(
+    screen: &mut Screen,
+    mode: u16,
+) {
+    use font41::attrs::CellAttrs;
+    let attrs = &mut screen.active_pen_mut().attrs;
+    match mode {
+        1 => attrs.insert(CellAttrs::PROTECTED),
+        0 | 2 => attrs.remove(CellAttrs::PROTECTED),
+        _ => {}
+    }
+}
+
+pub(in crate::parser) fn status_line_mut(screen: &mut Screen) -> Option<&mut StatusLine> {
+    if crate::screen::status_line_writable(screen) {
+        screen.status_line.as_mut()
+    } else {
+        None
+    }
+}
+
+pub(in crate::parser) fn status_line_ref(screen: &Screen) -> Option<&StatusLine> {
+    if crate::screen::status_line_writable(screen) {
+        screen.status_line.as_ref()
+    } else {
+        None
     }
 }
 
@@ -156,11 +300,87 @@ pub(super) fn erase_status_line(
     }
 }
 
+pub(super) fn route_esc(
+    screen: &mut Screen,
+    action: &ParsedEscAction,
+) -> bool {
+    if !crate::screen::status_line_selected(screen) {
+        return false;
+    }
+    match action {
+        ParsedEscAction::SetTabStop => {
+            let Some(status) = screen.status_line.as_ref() else {
+                return true;
+            };
+            let col = status.cursor.col.min(status.row.len().saturating_sub(1));
+            if let Some(stop) = screen.tab_stops.get_mut(col as usize) {
+                *stop = true;
+            }
+            true
+        }
+        ParsedEscAction::SaveCursor
+        | ParsedEscAction::RestoreCursor
+        | ParsedEscAction::Index
+        | ParsedEscAction::NextLine
+        | ParsedEscAction::ReverseIndex
+        | ParsedEscAction::BackIndex
+        | ParsedEscAction::ForwardIndex
+        | ParsedEscAction::ScreenAlignmentTest
+        | ParsedEscAction::SetDoubleHeightTopLine
+        | ParsedEscAction::SetDoubleHeightBottomLine
+        | ParsedEscAction::SetDoubleWidthLine
+        | ParsedEscAction::SetSingleWidthLine
+        | ParsedEscAction::Vt52(
+            Vt52EscAction::CursorUp
+            | Vt52EscAction::CursorDown
+            | Vt52EscAction::CursorRight
+            | Vt52EscAction::CursorLeft
+            | Vt52EscAction::CursorHome
+            | Vt52EscAction::ReverseIndex
+            | Vt52EscAction::EraseToEndOfScreen
+            | Vt52EscAction::EraseToEndOfLine,
+        ) => {
+            if let Some(status) = screen.status_line.as_mut() {
+                let last_col = status.row.len().saturating_sub(1);
+                match action {
+                    ParsedEscAction::SaveCursor => status.saved_cursor = Some(status.cursor),
+                    ParsedEscAction::RestoreCursor => {
+                        if let Some(cursor) = status.saved_cursor {
+                            status.cursor = cursor;
+                            status.cursor.col = cursor.col.min(last_col);
+                        }
+                    }
+                    ParsedEscAction::NextLine
+                    | ParsedEscAction::Vt52(Vt52EscAction::CursorHome) => {
+                        status.cursor.col = 0;
+                    }
+                    ParsedEscAction::BackIndex
+                    | ParsedEscAction::Vt52(Vt52EscAction::CursorLeft) => {
+                        status.cursor.col = status.cursor.col.min(last_col).saturating_sub(1);
+                    }
+                    ParsedEscAction::ForwardIndex
+                    | ParsedEscAction::Vt52(Vt52EscAction::CursorRight) => {
+                        status.cursor.col = (status.cursor.col + 1).min(last_col);
+                    }
+                    ParsedEscAction::Vt52(
+                        Vt52EscAction::EraseToEndOfScreen | Vt52EscAction::EraseToEndOfLine,
+                    ) => {
+                        erase_status_line(status, 0, false);
+                    }
+                    _ => {}
+                }
+                status.last_char = None;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::TerminalModes;
-    use crate::parser::ParsedCsiAction;
     use crate::parser::test_support::*;
     use crate::test_support::TestTerm;
 
@@ -295,7 +515,7 @@ mod tests {
         let modes = TerminalModes::new();
         assert!(with_csi_action_and(b"\x1b[31m", &modes, |action| matches!(
             action,
-            ParsedCsiAction::Main(MainCsiAction::SetGraphicsRendition { .. })
+            ParsedCsiAction::Screen(ScreenEdit::SetGraphicsRendition { .. })
         )));
     }
 }

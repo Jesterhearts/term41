@@ -1,22 +1,22 @@
 use super::CellStyle;
-use super::WriteTarget;
-use super::advance_target_cursor;
-use super::clear_overlapping_cells;
-use super::main_print_cols;
-use super::prepare_ascii_cursor;
-use super::set_target_last_char;
-use super::target_clear_anchored_cells;
-use super::target_cols;
-use super::target_cursor_col;
-use super::target_row_mut;
-use super::target_shift_chars;
-use super::target_style;
+use super::cell::clear_overlapping_cells;
+use super::target::WriteTarget;
+use super::target::advance_target_cursor;
+use super::target::prepare_ascii_cursor;
+use super::target::set_target_last_char;
+use super::target::target_clear_anchored_cells;
+use super::target::target_cols;
+use super::target::target_cursor_col;
+use super::target::target_row_mut;
+use super::target::target_shift_chars;
+use super::target::target_style;
 use crate::Row;
 use crate::Screen;
 use crate::Viewport;
 use crate::charset;
 use crate::parser::ascii_cell;
 use crate::screen;
+use crate::screen::main_print_cols;
 use crate::screen::row::CellSpace;
 use crate::screen::scroll;
 use crate::screen::scroll::ScrollRegion;
@@ -200,7 +200,7 @@ fn write_ascii_chunk(
     row.invalidate_kitty_placeholders();
     let cells = &mut row.cells[col..end];
     let meta = &mut row.meta[col..end];
-    meta.fill(style.with_space(CellSpace::Ordinary));
+    meta.fill(style.meta());
     for ((cell, meta), &byte) in cells.iter_mut().zip(meta).zip(chunk) {
         *cell = ascii_cell(byte);
         if byte == b' ' {

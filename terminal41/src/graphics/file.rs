@@ -48,9 +48,8 @@ use crate::image::resolve_placement_anchor;
 use crate::processing::TerminalAccess;
 use crate::protocol_state::TerminalImageState;
 use crate::screen;
-use crate::snapshot_dirty;
-use crate::snapshot_dirty::SearchDirtyScope;
-use crate::snapshot_dirty::SnapshotDirtyScope;
+use crate::snapshot_dirty::DirtyHint;
+use crate::snapshot_dirty::ProtocolBaseline;
 
 pub(crate) fn apply_kitty_file_with_access(
     mut access: TerminalAccess<'_, '_>,
@@ -59,22 +58,14 @@ pub(crate) fn apply_kitty_file_with_access(
     if file.denied {
         return reject_kitty_file(file.request);
     }
-    let dirty_before = snapshot_dirty::snapshot_dirty_baseline(access.terminal());
     let mut effects = TerminalEffects::default();
-    apply_decoded_kitty_file_request(
+    apply_decoded_kitty_file(
         &mut access,
         file.request,
         file.image,
         &mut effects.host_bytes,
     );
-    let terminal = access.terminal();
-    snapshot_dirty::reconcile_after_action(
-        terminal,
-        dirty_before,
-        SnapshotDirtyScope::All,
-        SearchDirtyScope::Snapshot,
-    );
-    terminal.settle_scrollback();
+    access.terminal().settle_scrollback();
     effects
 }
 
@@ -623,16 +614,28 @@ pub(super) fn decode_kitty_file_request(request: &KittyFileRequest) -> KittyDeco
     }
 }
 
-pub(crate) fn apply_decoded_kitty_file_request(
-    access: &mut crate::processing::TerminalAccess<'_, '_>,
+pub(super) fn apply_decoded_kitty_file(
+    access: &mut TerminalAccess<'_, '_>,
     request: KittyFileRequest,
     decoded: KittyDecode,
     pending_output: &mut Vec<u8>,
 ) {
+    let preserve_reading = matches!(request.action, KittyFileAction::Transmit { .. });
+    let baseline = ProtocolBaseline::capture(access.terminal(), preserve_reading);
+    let hint = apply_decoded_kitty_file_request(access, request, decoded, pending_output);
+    baseline.reconcile(access.terminal(), hint);
+}
+
+fn apply_decoded_kitty_file_request(
+    access: &mut crate::processing::TerminalAccess<'_, '_>,
+    request: KittyFileRequest,
+    decoded: KittyDecode,
+    pending_output: &mut Vec<u8>,
+) -> DirtyHint {
     let terminal = access.terminal();
     if !request.allowed_by(terminal) {
         deny_kitty_file_request(request, pending_output);
-        return;
+        return DirtyHint::NONE;
     }
     if let Some(revision) = &request.root {
         let key = request.reply.image.image_id;
@@ -649,7 +652,7 @@ pub(crate) fn apply_decoded_kitty_file_request(
                 request.c1_mode,
                 pending_output,
             );
-            return;
+            return DirtyHint::NONE;
         }
         terminal.images.pending_kitty_files.roots.remove(&key);
     }
@@ -667,9 +670,8 @@ pub(crate) fn apply_decoded_kitty_file_request(
             request.c1_mode,
             pending_output,
         );
-        return;
+        return DirtyHint::NONE;
     }
-    let reading_position = screen::reading_position(&terminal.active, &terminal.viewport);
     let reply = &request.reply;
     match (request.action, decoded) {
         (
@@ -712,8 +714,8 @@ pub(crate) fn apply_decoded_kitty_file_request(
                     request.c1_mode,
                     pending_output,
                 );
+                return DirtyHint::SCREEN;
             }
-            return;
         }
         (KittyFileAction::Query(_), Ok(_)) => {
             send_kitty_response(
@@ -769,7 +771,7 @@ pub(crate) fn apply_decoded_kitty_file_request(
                     request.c1_mode,
                     pending_output,
                 );
-                return;
+                return DirtyHint::NONE;
             }
             finish_kitty_transmission(
                 reply,
@@ -780,9 +782,10 @@ pub(crate) fn apply_decoded_kitty_file_request(
                 request.c1_mode,
                 pending_output,
             );
+            return DirtyHint::SCREEN;
         }
     }
-    screen::restore_reading_position(&mut terminal.active, &terminal.viewport, reading_position);
+    DirtyHint::NONE
 }
 
 pub(crate) fn deny_kitty_file_request(

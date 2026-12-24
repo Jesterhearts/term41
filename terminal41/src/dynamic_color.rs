@@ -1,17 +1,49 @@
 use std::sync::Arc;
 
 use config41::ColorPalette;
+use osc41::color::ColorTarget;
 use palette::Srgb;
 use palette::Srgba;
 
 use crate::DecColorState;
 use crate::Screen;
+use crate::Terminal;
 use crate::control::TerminalColors;
 use crate::dec::color::effective_palette;
 use crate::dec::color::rebase_all_indexed_entries;
 use crate::dec::color::rebase_default_entries;
 use crate::dec::color::rebase_indexed_entry;
+use crate::dec::color::restore_color_table;
 use crate::screen::palette_sync::apply_palette_to_screens;
+
+pub(crate) fn restore_dec_color_table(
+    terminal: &mut Terminal,
+    payload: &[u8],
+) -> crate::snapshot_dirty::DirtyHint {
+    let old_table = terminal.colors.dec_color.table;
+    if !restore_color_table(
+        std::sync::Arc::make_mut(&mut terminal.colors.dec_color),
+        payload,
+    ) {
+        return crate::snapshot_dirty::DirtyHint::NONE;
+    }
+    if old_table == terminal.colors.dec_color.table {
+        return crate::snapshot_dirty::DirtyHint::NONE;
+    }
+    let palette = effective_runtime_palette(
+        &terminal.colors.base_palette,
+        &terminal.colors.runtime_colors,
+        &terminal.colors.dec_color,
+    );
+    sync_effective_palette(
+        [&mut terminal.active, &mut terminal.stash],
+        &mut terminal.colors.palette,
+        &terminal.colors.dec_color,
+        palette,
+        true,
+    );
+    crate::snapshot_dirty::DirtyHint::MARKS
+}
 
 pub(crate) fn assign_dec_color(
     colors: TerminalColors<'_>,
@@ -46,15 +78,15 @@ pub(crate) fn sync_effective_palette(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeColorOverrides {
-    pub(crate) indexed: [Option<Srgba<u8>>; 256],
-    pub(crate) foreground: Option<Srgba<u8>>,
-    pub(crate) background: Option<Srgba<u8>>,
-    pub(crate) cursor: CursorColor,
-    pub(crate) cursor_text: SpecialColor,
-    pub(crate) selection_fg: SpecialColor,
-    pub(crate) selection_bg: SpecialColor,
-    pub(crate) visual_bell: SpecialColor,
-    pub(crate) transparent: [Option<BackgroundColor>; 7],
+    indexed: [Option<Srgba<u8>>; 256],
+    foreground: Option<Srgba<u8>>,
+    background: Option<Srgba<u8>>,
+    cursor: CursorColor,
+    cursor_text: SpecialColor,
+    selection_fg: SpecialColor,
+    selection_bg: SpecialColor,
+    visual_bell: SpecialColor,
+    transparent: [Option<BackgroundColor>; 7],
 }
 
 /// A match without an explicit opacity follows the window, even after reload.
@@ -84,6 +116,13 @@ impl BackgroundColor {
 }
 
 impl RuntimeColorOverrides {
+    pub(crate) fn transparent(
+        &self,
+        index: usize,
+    ) -> Option<BackgroundColor> {
+        self.transparent[index]
+    }
+
     pub fn transparent_match(
         &self,
         rgb: Srgb<u8>,
@@ -210,6 +249,30 @@ pub(crate) enum ColorMutation {
         color: Srgb<u8>,
     },
     ResetDynamic(DynamicColorTarget),
+    Slot {
+        target: ColorTarget,
+        value: RuntimeSlotValue,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuntimeSlotValue {
+    Inherit,
+    Dynamic,
+    Color { color: Srgb<u8>, alpha: Option<u8> },
+}
+
+impl ColorMutation {
+    pub(crate) fn color(
+        target: ColorTarget,
+        color: Srgb<u8>,
+        alpha: Option<u8>,
+    ) -> Self {
+        Self::Slot {
+            target,
+            value: RuntimeSlotValue::Color { color, alpha },
+        }
+    }
 }
 
 pub(crate) fn apply_mutations(
@@ -326,11 +389,23 @@ pub(crate) fn effective_runtime_palette(
     effective_palette(&runtime_palette(base_palette, overrides), dec_color)
 }
 
-pub(crate) fn clear_indexed(overrides: &mut RuntimeColorOverrides) {
-    overrides.indexed.fill(None);
+pub(crate) fn reset_palette(
+    base: &ColorPalette,
+    overrides: &mut Arc<RuntimeColorOverrides>,
+    dec: &mut Arc<DecColorState>,
+    palette: &mut Arc<ColorPalette>,
+    screens: [&mut Screen; 2],
+) {
+    mutate(Arc::make_mut(overrides), ColorMutation::ResetAllIndexed);
+    let runtime = runtime_palette(base, overrides);
+    *dec = Arc::new(crate::dec_color_state_from_palette(&runtime));
+    *palette = Arc::new(effective_palette(&runtime, dec));
+    for screen in screens {
+        crate::screen::palette_sync::apply_screen_palette(screen, palette, dec);
+    }
 }
 
-fn mutate(
+pub(crate) fn mutate(
     overrides: &mut RuntimeColorOverrides,
     mutation: ColorMutation,
 ) {
@@ -354,6 +429,52 @@ fn mutate(
             DynamicColorTarget::Background => overrides.background = None,
             DynamicColorTarget::Cursor => overrides.cursor = CursorColor::Configured,
         },
+        ColorMutation::Slot { target, value } => update_slot(overrides, target, value),
+    }
+}
+
+fn update_slot(
+    overrides: &mut RuntimeColorOverrides,
+    target: ColorTarget,
+    value: RuntimeSlotValue,
+) {
+    use ColorTarget::*;
+    if let Transparent(index) = target {
+        overrides.transparent[index] = match value {
+            RuntimeSlotValue::Color { color, alpha: None } => Some(BackgroundColor::Window(color)),
+            RuntimeSlotValue::Color {
+                color,
+                alpha: Some(alpha),
+            } => Some(BackgroundColor::Explicit(Srgba::new(
+                color.red,
+                color.green,
+                color.blue,
+                alpha,
+            ))),
+            _ => None,
+        };
+        return;
+    }
+    let setting = match value {
+        RuntimeSlotValue::Inherit => SpecialColor::Inherit,
+        RuntimeSlotValue::Dynamic => SpecialColor::Dynamic,
+        RuntimeSlotValue::Color { color, alpha } => SpecialColor::Color(Srgba::new(
+            color.red,
+            color.green,
+            color.blue,
+            alpha.unwrap_or(255),
+        )),
+    };
+    match target {
+        CursorBackground => overrides.cursor = setting.into(),
+        CursorForeground => overrides.cursor_text = setting,
+        SelectionForeground => overrides.selection_fg = setting,
+        SelectionBackground => overrides.selection_bg = setting,
+        Bell => overrides.visual_bell = setting,
+        Indexed(index) => overrides.indexed[usize::from(index)] = setting.color(),
+        Foreground => overrides.foreground = setting.color(),
+        Background => overrides.background = setting.color(),
+        Transparent(_) => unreachable!("transparent slots were handled above"),
     }
 }
 

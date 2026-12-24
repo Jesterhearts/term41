@@ -2,8 +2,6 @@
 use std::sync::Arc;
 use std::sync::mpsc;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use clip41::Clipboard;
 use clip41::ClipboardKind;
 use clip41::mime::Formats;
@@ -12,11 +10,11 @@ use config41::PermissionPolicy;
 use vte_mode41::C1Mode;
 
 use crate::conformance;
-use crate::osc::kitty_clipboard::Reply as KittyReply;
 
 mod kitty;
 mod osc52;
 mod queue;
+pub(crate) mod wire;
 
 #[cfg(feature = "native-session")]
 pub(crate) use kitty::PasteRead;
@@ -30,10 +28,13 @@ use queue::QueuedClipboardRequest;
 use queue::WakeClipboardWorker;
 pub(crate) use queue::drain_clipboard_read;
 pub(crate) use queue::queue_clipboard_approval;
+use wire::KittyReply;
+use wire::append_osc52_response;
+pub use wire::paste_event;
 
 impl crate::Terminal {
     pub fn paste_scope(&self) -> clip41::mime::PasteScope {
-        if self.protocol.feature_permissions.clipboard.read == PermissionPolicy::Allow {
+        if clipboard_permitted(self.protocol.feature_permissions.clipboard.read, false) {
             clip41::mime::PasteScope::All
         } else {
             clip41::mime::PasteScope::Text
@@ -43,21 +44,13 @@ impl crate::Terminal {
     /// If programs cannot request clipboard data, keep ordinary user pastes.
     pub fn paste_events_enabled(&self) -> bool {
         self.modes.paste_events
-            && self.protocol.feature_permissions.clipboard.read != PermissionPolicy::Deny
+            && clipboard_permitted(self.protocol.feature_permissions.clipboard.read, true)
     }
-}
-
-/// Announce the available text representation without disclosing its contents.
-pub fn paste_event(
-    mode: C1Mode,
-    kind: ClipboardKind,
-) -> Vec<u8> {
-    crate::osc::kitty_clipboard::paste_event(mode, kind)
 }
 
 pub struct ClipboardReply {
     data: ClipboardReplyData,
-    foreground: Option<(Foreground, u32)>,
+    foreground: Option<ForegroundGuard>,
 }
 
 /// Holds a clipboard operation in PTY order until the window answers the
@@ -125,6 +118,38 @@ use pty_pipe41::PtyForeground as Foreground;
 #[derive(Debug)]
 enum Foreground {}
 
+#[derive(Debug)]
+pub(crate) struct ForegroundGuard {
+    #[cfg_attr(not(feature = "native-session"), allow(dead_code))]
+    recipient: (Foreground, u32),
+}
+
+#[cfg(feature = "native-session")]
+impl From<(Foreground, u32)> for ForegroundGuard {
+    fn from(recipient: (Foreground, u32)) -> Self {
+        Self { recipient }
+    }
+}
+
+#[cfg(feature = "native-session")]
+impl ForegroundGuard {
+    pub(crate) fn is_current(&self) -> bool {
+        let (foreground, group) = &self.recipient;
+        foreground.process_group() == Some(*group)
+    }
+}
+
+pub(crate) fn clipboard_permitted(
+    policy: PermissionPolicy,
+    approved: bool,
+) -> bool {
+    match policy {
+        PermissionPolicy::Allow => true,
+        PermissionPolicy::Ask => approved,
+        PermissionPolicy::Deny => false,
+    }
+}
+
 impl ClipboardReply {
     /// Extract only replies with no foreground guard. Preserve guarded writes
     /// intact.
@@ -180,7 +205,10 @@ impl ClipboardReply {
         self,
         writer: &pty_pipe41::PtyReplyWriter,
     ) -> std::io::Result<()> {
-        writer.write(self.data.into_bytes(), self.foreground)
+        writer.write(
+            self.data.into_bytes(),
+            self.foreground.map(|guard| guard.recipient),
+        )
     }
 }
 
@@ -311,26 +339,6 @@ pub fn copy_to_clipboard(
     text: String,
 ) -> bool {
     clipboard.begin_write(vec![ClipboardKind::Clipboard], text)
-}
-
-fn append_osc52_response(
-    output: &mut Vec<u8>,
-    text: &str,
-    response_selector: &[u8],
-    c1_mode: C1Mode,
-) {
-    let encoded_len = base64::encoded_len(text.len(), true).expect("OSC 52 response fits");
-    output.reserve(encoded_len + response_selector.len() + 8);
-    conformance::push_osc_prefix(output, c1_mode);
-    output.extend_from_slice(b"52;");
-    output.extend_from_slice(response_selector);
-    output.push(b';');
-    let start = output.len();
-    output.resize(start + encoded_len, 0);
-    BASE64
-        .encode_slice(text.as_bytes(), &mut output[start..])
-        .expect("reserved space for the base64 response");
-    conformance::push_st(output, c1_mode);
 }
 
 fn format_text_preview(

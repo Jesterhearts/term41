@@ -1,98 +1,44 @@
-use font41::attrs::CellAttrs;
 use vte_mode41::C1Mode;
 use vte_mode41::ConformanceLevel;
 use vtepp::Params;
 
-use crate::Screen;
 use crate::TerminalModes;
-use crate::Viewport;
-use crate::charset;
-use crate::color::apply_sgr_groups;
-use crate::conformance;
-use crate::cursor::DecCusr;
+use crate::control::ControlState;
 use crate::dispatch::PendingApplication;
-use crate::io::keyboard::handle_kitty_keyboard_groups;
 use crate::metadata::TitleTarget;
 use crate::mode;
 use crate::parser::BorrowedParams;
+use crate::parser::CursorAction;
 use crate::parser::CursorMove;
-use crate::parser::DsrParameters;
-use crate::parser::MainCsiAction;
+use crate::parser::DecExtension;
+use crate::parser::ModeAction;
 use crate::parser::ParsedCsiAction;
-use crate::parser::TabClearMode;
+use crate::parser::QueryReport;
+use crate::parser::ResetAction;
+use crate::parser::ScreenEdit;
 use crate::parser::WinManipulationAction;
-use crate::parser::apply_status_line_csi;
-use crate::parser::clamp_cursor_to_row_width;
-use crate::parser::next_tab_stop;
-use crate::parser::prev_tab_stop;
-use crate::parser::status::erase_status_line;
+use crate::parser::status;
 use crate::parser::write::repeat_main_cell;
 use crate::parser::write::repeat_status_cell;
-use crate::parser::write::status_line_mut;
-use crate::report::write_color_scheme_report;
-use crate::report::write_visibility_report;
-use crate::screen;
-use crate::screen::ActiveDisplay;
-use crate::screen::current_row_display_cols;
 use crate::screen::grid;
-use crate::screen::palette_sync::sync_screen_erase_defaults;
-use crate::screen::row_display_cols;
-use crate::screen::scroll;
-use crate::screen::scroll::ScrollRegion;
+use crate::screen::visible_cursor_column;
+use crate::screen::{
+    self,
+};
 #[cfg(test)]
 use crate::test_support::TestTerm;
 
-mod private_modes;
+mod cursor;
+mod extension;
+mod modes;
+pub(crate) mod private_modes;
+mod query;
 pub(super) mod rect;
 pub(super) mod resize;
+mod screen_edit;
 
-use private_modes::PrivateModeOperation;
-use private_modes::apply_private_modes;
-use private_modes::query_ansi_mode_by_id;
-use private_modes::query_private_mode_by_id;
-use resize::ResizeCsiAction;
+use resize::ResizeAction;
 use resize::valid_page_lines;
-
-fn cursor_report_position(
-    screen: &Screen,
-    viewport: &Viewport,
-) -> (u32, u32) {
-    let col = super::visible_cursor_column(screen, viewport);
-    if screen.origin_mode {
-        return (
-            screen.cursor.row.saturating_sub(screen.scroll_top) + 1,
-            col.min(screen.right_margin)
-                .saturating_sub(screen.left_margin)
-                + 1,
-        );
-    }
-    let row = screen::cursor_report_row(screen, viewport);
-    (row + 1, col + 1)
-}
-
-fn horizontal_absolute(
-    screen: &Screen,
-    col: u32,
-    cols: u32,
-) -> u32 {
-    let col = if screen.origin_mode {
-        (screen.left_margin + col).min(screen.right_margin)
-    } else {
-        col
-    };
-    col.min(cols - 1)
-}
-
-fn vertical_bounds(
-    screen: &Screen,
-    viewport: &Viewport,
-) -> (u32, u32) {
-    if screen.origin_mode {
-        (screen.scroll_top, screen.scroll_bottom)
-    } else {
-        (0, viewport.rows - 1)
-    }
-}
 
 fn is_device_attributes_request(params: &BorrowedParams<'_>) -> bool {
     params.len() <= 1 && matches!(params.get(0), None | Some([0]))
@@ -105,7 +51,7 @@ fn parse_main_plain_csi<'a>(
 ) -> ParsedCsiAction<'a> {
     let position_or_count = || params.group_first(0).unwrap_or(1);
     let mode = || params.group_first(0).unwrap_or(0);
-    let move_cursor = |movement| ParsedCsiAction::Main(MainCsiAction::MoveCursor(movement));
+    let move_cursor = |movement| ParsedCsiAction::Cursor(CursorAction::MoveCursor(movement));
     match action {
         'y' => {
             let mut groups = params.iter();
@@ -113,18 +59,18 @@ fn parse_main_plain_csi<'a>(
             if selector != 4 {
                 return ParsedCsiAction::Unsupported;
             }
-            ParsedCsiAction::SelfTest {
+            ParsedCsiAction::Reset(ResetAction::SelfTest {
                 requested_tests: groups.flat_map(|g| g.iter().copied()).collect(),
-            }
+            })
         }
         'c' if is_device_attributes_request(&params) => {
-            ParsedCsiAction::Main(MainCsiAction::ReportPrimaryDeviceAttrs)
+            ParsedCsiAction::Query(QueryReport::ReportPrimaryDeviceAttrs)
         }
-        'n' => ParsedCsiAction::Main(MainCsiAction::DeviceStatusReport { selector: mode() }),
+        'n' => ParsedCsiAction::Query(QueryReport::DeviceStatusReport { selector: mode() }),
         't' => {
             let ps = mode();
             if params.iter().count() <= 1 && valid_page_lines(ps).is_some() {
-                ParsedCsiAction::Resize(ResizeCsiAction::WindowLines(ps))
+                ParsedCsiAction::Resize(ResizeAction::WindowLines(ps))
             } else {
                 let Ok(ps) = WinManipulationAction::try_from(ps) else {
                     return ParsedCsiAction::Unsupported;
@@ -132,13 +78,13 @@ fn parse_main_plain_csi<'a>(
 
                 match ps {
                     WinManipulationAction::RequestGrid if params.len() == 3 => {
-                        ParsedCsiAction::Main(MainCsiAction::RequestGrid {
+                        ParsedCsiAction::Resize(ResizeAction::RequestGrid {
                             rows: params.group_first(1).unwrap_or(0),
                             cols: params.group_first(2).unwrap_or(0),
                         })
                     }
                     WinManipulationAction::ReportScreenSize if params.len() == 1 => {
-                        ParsedCsiAction::Main(MainCsiAction::ReportScreenSize)
+                        ParsedCsiAction::Query(QueryReport::ReportScreenSize)
                     }
                     WinManipulationAction::RequestGrid
                     | WinManipulationAction::ReportScreenSize => ParsedCsiAction::Unsupported,
@@ -148,25 +94,27 @@ fn parse_main_plain_csi<'a>(
                         else {
                             return ParsedCsiAction::Unsupported;
                         };
-                        ParsedCsiAction::Main(if matches!(ps, WinManipulationAction::TitlePush) {
-                            MainCsiAction::PushTitle(target)
-                        } else {
-                            MainCsiAction::PopTitle(target)
-                        })
+                        ParsedCsiAction::Extension(
+                            if matches!(ps, WinManipulationAction::TitlePush) {
+                                DecExtension::PushTitle(target)
+                            } else {
+                                DecExtension::PopTitle(target)
+                            },
+                        )
                     }
                     WinManipulationAction::ReportPixels => {
-                        ParsedCsiAction::Main(MainCsiAction::ReportPixelSize)
+                        ParsedCsiAction::Query(QueryReport::ReportPixelSize)
                     }
                     WinManipulationAction::ReportCellSize => {
-                        ParsedCsiAction::Main(MainCsiAction::ReportCellSize)
+                        ParsedCsiAction::Query(QueryReport::ReportCellSize)
                     }
                     WinManipulationAction::ReportTextSize => {
-                        ParsedCsiAction::Main(MainCsiAction::ReportTextSize)
+                        ParsedCsiAction::Query(QueryReport::ReportTextSize)
                     }
                 }
             }
         }
-        'b' => ParsedCsiAction::Main(MainCsiAction::RepeatLastChar {
+        'b' => ParsedCsiAction::Screen(ScreenEdit::RepeatLastChar {
             count: position_or_count(),
         }),
         'A' => move_cursor(CursorMove::Up(position_or_count())),
@@ -179,58 +127,58 @@ fn parse_main_plain_csi<'a>(
             row: position_or_count(),
             col: params.group_first(1).unwrap_or(1),
         }),
-        'J' => ParsedCsiAction::Main(MainCsiAction::EraseInDisplay { mode: mode() }),
-        'K' => ParsedCsiAction::Main(MainCsiAction::EraseInLine { mode: mode() }),
-        'm' => ParsedCsiAction::Main(MainCsiAction::SetGraphicsRendition { params }),
+        'J' => ParsedCsiAction::Screen(ScreenEdit::EraseInDisplay { mode: mode() }),
+        'K' => ParsedCsiAction::Screen(ScreenEdit::EraseInLine { mode: mode() }),
+        'm' => ParsedCsiAction::Screen(ScreenEdit::SetGraphicsRendition { params }),
         'd' => move_cursor(CursorMove::LineAbsolute(position_or_count())),
         'G' | '`' => move_cursor(CursorMove::HorizontalAbsolute(position_or_count())),
         'a' => move_cursor(CursorMove::ForwardRelative(position_or_count())),
         'e' => move_cursor(CursorMove::VerticalRelative(position_or_count())),
-        'L' => ParsedCsiAction::Main(MainCsiAction::InsertLines {
+        'L' => ParsedCsiAction::Screen(ScreenEdit::InsertLines {
             count: position_or_count(),
         }),
-        'M' => ParsedCsiAction::Main(MainCsiAction::DeleteLines {
+        'M' => ParsedCsiAction::Screen(ScreenEdit::DeleteLines {
             count: position_or_count(),
         }),
-        'P' => ParsedCsiAction::Main(MainCsiAction::DeleteChars {
+        'P' => ParsedCsiAction::Screen(ScreenEdit::DeleteChars {
             count: position_or_count(),
         }),
-        '@' => ParsedCsiAction::Main(MainCsiAction::InsertChars {
+        '@' => ParsedCsiAction::Screen(ScreenEdit::InsertChars {
             count: position_or_count(),
         }),
-        'X' => ParsedCsiAction::Main(MainCsiAction::EraseChars {
+        'X' => ParsedCsiAction::Screen(ScreenEdit::EraseChars {
             count: position_or_count(),
         }),
-        'S' => ParsedCsiAction::Main(MainCsiAction::ScrollUp {
+        'S' => ParsedCsiAction::Screen(ScreenEdit::ScrollUp {
             count: position_or_count(),
         }),
-        'T' => ParsedCsiAction::Main(MainCsiAction::ScrollDown {
+        'T' => ParsedCsiAction::Screen(ScreenEdit::ScrollDown {
             count: position_or_count(),
         }),
-        'r' => ParsedCsiAction::Main(MainCsiAction::SetScrollRegion {
+        'r' => ParsedCsiAction::Screen(ScreenEdit::SetScrollRegion {
             top: position_or_count(),
             bottom: params.group_first(1),
         }),
-        's' if modes.declrmm => ParsedCsiAction::Main(MainCsiAction::SetLeftRightMargins {
+        's' if modes.declrmm => ParsedCsiAction::Screen(ScreenEdit::SetLeftRightMargins {
             left: position_or_count(),
             right: params.group_first(1),
         }),
-        's' => ParsedCsiAction::Main(MainCsiAction::SaveCursor),
-        'u' => ParsedCsiAction::Main(MainCsiAction::RestoreCursor),
-        'U' => ParsedCsiAction::Main(MainCsiAction::NextPage {
+        's' => ParsedCsiAction::Cursor(CursorAction::SaveCursor),
+        'u' => ParsedCsiAction::Cursor(CursorAction::RestoreCursor),
+        'U' => ParsedCsiAction::Cursor(CursorAction::NextPageHome {
             count: position_or_count(),
         }),
-        'V' => ParsedCsiAction::Main(MainCsiAction::PrevPage {
+        'V' => ParsedCsiAction::Cursor(CursorAction::PrevPageHome {
             count: position_or_count(),
         }),
         'I' => move_cursor(CursorMove::ForwardTab(position_or_count())),
         'Z' => move_cursor(CursorMove::BackwardTab(position_or_count())),
-        'g' => ParsedCsiAction::Main(MainCsiAction::TabClear { mode: mode() }),
-        'h' => ParsedCsiAction::Main(MainCsiAction::SetAnsiModes {
+        'g' => ParsedCsiAction::Cursor(CursorAction::TabClear { mode: mode() }),
+        'h' => ParsedCsiAction::Mode(ModeAction::SetAnsiModes {
             enable: true,
             modes: params,
         }),
-        'l' => ParsedCsiAction::Main(MainCsiAction::SetAnsiModes {
+        'l' => ParsedCsiAction::Mode(ModeAction::SetAnsiModes {
             enable: false,
             modes: params,
         }),
@@ -263,41 +211,52 @@ pub(crate) fn csi_parse<'a>(
             if params.len() > 1 || slot > crate::dynamic_color::MAX_COLOR_STACK_SLOTS {
                 return ParsedCsiAction::Unsupported;
             }
-            return ParsedCsiAction::ColorStack(match action {
+            return ParsedCsiAction::Extension(DecExtension::ColorStack(match action {
                 'P' => StackAction::Push(slot),
                 'Q' => StackAction::Pop(slot),
                 _ if slot == 0 => StackAction::Report,
                 _ => return ParsedCsiAction::Unsupported,
-            });
+            }));
         }
-        (b"*", 'z') => return ParsedCsiAction::InvokeMacro(params.group_first(0).unwrap_or(0)),
+        (b"*", 'z') => {
+            return ParsedCsiAction::Extension(DecExtension::InvokeMacro(
+                params.group_first(0).unwrap_or(0),
+            ));
+        }
         (b",", '|') => {
             return match triplet() {
-                Some((item, fg, bg)) => ParsedCsiAction::AssignDecColor { item, fg, bg },
+                Some((item, fg, bg)) => {
+                    ParsedCsiAction::Extension(DecExtension::AssignDecColor { item, fg, bg })
+                }
                 None => ParsedCsiAction::Unsupported,
             };
         }
         (b",", '}') => {
             return match triplet() {
                 Some((item, fg, bg)) => {
-                    ParsedCsiAction::AssignDecAlternateTextColor { item, fg, bg }
+                    ParsedCsiAction::Extension(DecExtension::AssignDecAlternateTextColor {
+                        item,
+                        fg,
+                        bg,
+                    })
                 }
                 None => ParsedCsiAction::Unsupported,
             };
         }
         (b")", '{') => {
-            return ParsedCsiAction::SelectDecLookupTable(params.group_first(0).unwrap_or(0));
+            return ParsedCsiAction::Extension(DecExtension::SelectDecLookupTable(
+                params.group_first(0).unwrap_or(0),
+            ));
         }
         (b"$", 'u') => {
             return match params.group_first(0) {
-                Some(1) => ParsedCsiAction::ReportTerminalState,
+                Some(1) => ParsedCsiAction::Query(QueryReport::ReportTerminalState),
                 Some(2) => params
                     .group_first(1)
                     .and_then(|space| crate::DecColorSpace::from_param(Some(space)))
-                    .map_or(
-                        ParsedCsiAction::Unsupported,
-                        ParsedCsiAction::ReportColorTable,
-                    ),
+                    .map_or(ParsedCsiAction::Unsupported, |space| {
+                        ParsedCsiAction::Query(QueryReport::ReportColorTable(space))
+                    }),
                 _ => ParsedCsiAction::Unsupported,
             };
         }
@@ -305,73 +264,81 @@ pub(crate) fn csi_parse<'a>(
     }
     match intermediates {
         b"?" => match action {
-            'h' => ParsedCsiAction::SetPrivateModes {
+            'h' => ParsedCsiAction::Mode(ModeAction::SetPrivateModes {
                 enable: true,
                 modes: params,
-            },
-            'l' => ParsedCsiAction::SetPrivateModes {
+            }),
+            'l' => ParsedCsiAction::Mode(ModeAction::SetPrivateModes {
                 enable: false,
                 modes: params,
-            },
-            's' => ParsedCsiAction::SavePrivateModes { modes: params },
-            'r' => ParsedCsiAction::RestorePrivateModes { modes: params },
-            'J' => ParsedCsiAction::SelectiveEraseDisplay { mode: first(0) },
-            'K' => ParsedCsiAction::SelectiveEraseLine { mode: first(0) },
+            }),
+            's' => ParsedCsiAction::Mode(ModeAction::SavePrivateModes { modes: params }),
+            'r' => ParsedCsiAction::Mode(ModeAction::RestorePrivateModes { modes: params }),
+            'J' => ParsedCsiAction::Screen(ScreenEdit::SelectiveEraseDisplay { mode: first(0) }),
+            'K' => ParsedCsiAction::Screen(ScreenEdit::SelectiveEraseLine { mode: first(0) }),
             'm' if params.len() == 1 && params.get(0) == Some(&[4][..]) => {
-                ParsedCsiAction::ModifyOtherKeys(None)
+                ParsedCsiAction::Mode(ModeAction::ModifyOtherKeys(None))
             }
-            'u' => ParsedCsiAction::KittyKeyboard {
+            'u' => ParsedCsiAction::Mode(ModeAction::KittyKeyboard {
                 intermediate: b'?',
                 params,
-            },
+            }),
             'n' => match (params.get(0), params.get(1), params.len()) {
-                (Some(&[selector]), None, 1) => ParsedCsiAction::PrivateDeviceStatusReport {
-                    selector,
-                    request_id: 0,
-                },
+                (Some(&[selector]), None, 1) => {
+                    ParsedCsiAction::Query(QueryReport::PrivateDeviceStatusReport {
+                        selector,
+                        request_id: 0,
+                    })
+                }
                 (Some([63]), Some(&[request_id]), 2) => {
-                    ParsedCsiAction::PrivateDeviceStatusReport {
+                    ParsedCsiAction::Query(QueryReport::PrivateDeviceStatusReport {
                         selector: 63,
                         request_id,
-                    }
+                    })
                 }
                 _ => ParsedCsiAction::Unsupported,
             },
             _ => ParsedCsiAction::Unsupported,
         },
-        b"?$" if action == 'p' => ParsedCsiAction::QueryPrivateMode { mode: first(0) },
+        b"?$" if action == 'p' => {
+            ParsedCsiAction::Query(QueryReport::QueryPrivateMode { mode: first(0) })
+        }
         b"$" => match action {
-            '}' => ParsedCsiAction::SelectActiveDisplay { mode: first(0) },
-            '~' => ParsedCsiAction::Resize(ResizeCsiAction::StatusDisplay(first(0))),
-            'w' => ParsedCsiAction::ReportStatus { selector: first(0) },
-            'p' => ParsedCsiAction::QueryAnsiMode { mode: first(0) },
-            '|' => ParsedCsiAction::Resize(ResizeCsiAction::Columns(first(80))),
+            '}' => ParsedCsiAction::Extension(DecExtension::SelectActiveDisplay { mode: first(0) }),
+            '~' => ParsedCsiAction::Resize(ResizeAction::StatusDisplay(first(0))),
+            'w' => ParsedCsiAction::Query(QueryReport::ReportStatus { selector: first(0) }),
+            'p' => ParsedCsiAction::Query(QueryReport::QueryAnsiMode { mode: first(0) }),
+            '|' => ParsedCsiAction::Resize(ResizeAction::Columns(first(80))),
             _ => rect::parse(action, params)
                 .map_or(ParsedCsiAction::Unsupported, ParsedCsiAction::Rectangle),
         },
-        b"#" if action == 'y' && params.len() <= 1 => ParsedCsiAction::ChecksumFlags(first(0)),
+        b"#" if action == 'y' && params.len() <= 1 => {
+            ParsedCsiAction::Extension(DecExtension::ChecksumFlags(first(0)))
+        }
         b"*" => match action {
-            'y' if params.len() <= 6 => ParsedCsiAction::RectangleChecksum(params),
-            '|' => ParsedCsiAction::Resize(ResizeCsiAction::ScreenLines(first(24))),
-            '}' => ParsedCsiAction::SetLocalFunctionKeys { params },
+            'y' if params.len() <= 6 => {
+                ParsedCsiAction::Query(QueryReport::RectangleChecksum(params))
+            }
+            '|' => ParsedCsiAction::Resize(ResizeAction::ScreenLines(first(24))),
+            '}' => ParsedCsiAction::Extension(DecExtension::SetLocalFunctionKeys { params }),
             'x' => match first(0) {
-                2 => ParsedCsiAction::SetAttrChangeExtent {
+                2 => ParsedCsiAction::Extension(DecExtension::SetAttrChangeExtent {
                     extent: grid::AttrChangeExtent::Rectangle,
-                },
-                0 | 1 => ParsedCsiAction::SetAttrChangeExtent {
+                }),
+                0 | 1 => ParsedCsiAction::Extension(DecExtension::SetAttrChangeExtent {
                     extent: grid::AttrChangeExtent::Stream,
-                },
+                }),
                 _ => ParsedCsiAction::Unsupported,
             },
             _ => ParsedCsiAction::Unsupported,
         },
         b" " => match action {
-            'q' => ParsedCsiAction::SetCursorStyle { style: first(0) },
-            '@' => ParsedCsiAction::ScrollLeft { count: first(1) },
-            'A' => ParsedCsiAction::ScrollRight { count: first(1) },
-            'P' => ParsedCsiAction::SelectPage { page: first(1) },
-            'Q' => ParsedCsiAction::NextPage { count: first(1) },
-            'R' => ParsedCsiAction::PrevPage { count: first(1) },
+            'q' => ParsedCsiAction::Cursor(CursorAction::SetCursorStyle { style: first(0) }),
+            '@' => ParsedCsiAction::Screen(ScreenEdit::ScrollLeft { count: first(1) }),
+            'A' => ParsedCsiAction::Screen(ScreenEdit::ScrollRight { count: first(1) }),
+            'P' => ParsedCsiAction::Cursor(CursorAction::SelectPage { page: first(1) }),
+            'Q' => ParsedCsiAction::Cursor(CursorAction::NextPage { count: first(1) }),
+            'R' => ParsedCsiAction::Cursor(CursorAction::PrevPage { count: first(1) }),
             _ => ParsedCsiAction::Unsupported,
         },
         b"\"" => match action {
@@ -386,29 +353,39 @@ pub(crate) fn csi_parse<'a>(
                 } else {
                     C1Mode::SevenBit
                 };
-                ParsedCsiAction::SetConformanceLevel { level, c1_mode }
+                ParsedCsiAction::Reset(ResetAction::SetConformanceLevel { level, c1_mode })
             }
-            'q' => ParsedCsiAction::SetCharacterProtection { mode: first(0) },
+            'q' => {
+                ParsedCsiAction::Extension(DecExtension::SetCharacterProtection { mode: first(0) })
+            }
             _ => ParsedCsiAction::Unsupported,
         },
         b"'" => match action {
-            '}' => ParsedCsiAction::InsertColumns { count: first(1) },
-            '~' => ParsedCsiAction::DeleteColumns { count: first(1) },
+            '}' => ParsedCsiAction::Screen(ScreenEdit::InsertColumns { count: first(1) }),
+            '~' => ParsedCsiAction::Screen(ScreenEdit::DeleteColumns { count: first(1) }),
             _ => crate::locator::parse(action, params)
-                .map_or(ParsedCsiAction::Unsupported, ParsedCsiAction::Locator),
+                .map_or(ParsedCsiAction::Unsupported, |command| {
+                    ParsedCsiAction::Extension(DecExtension::Locator(command))
+                }),
         },
-        b"!" if action == 'p' => ParsedCsiAction::SoftReset,
-        b"&" if action == 'u' => ParsedCsiAction::ReportUserPreferredSupplementalSet,
-        b"+" if action == 'p' => ParsedCsiAction::ResetWithConfirmation {
+        b"!" if action == 'p' => ParsedCsiAction::Reset(ResetAction::SoftReset),
+        b"&" if action == 'u' => {
+            ParsedCsiAction::Query(QueryReport::ReportUserPreferredSupplementalSet)
+        }
+        b"+" if action == 'p' => ParsedCsiAction::Reset(ResetAction::ResetWithConfirmation {
             confirmation_param: params.get(0).and_then(|group| group.first().copied()),
-        },
-        b"+" if action == 'q' => ParsedCsiAction::SetLocalFunctions { params },
-        b"+" if action == 'r' => ParsedCsiAction::SetModifierKeyReporting { params },
+        }),
+        b"+" if action == 'q' => {
+            ParsedCsiAction::Extension(DecExtension::SetLocalFunctions { params })
+        }
+        b"+" if action == 'r' => {
+            ParsedCsiAction::Extension(DecExtension::SetModifierKeyReporting { params })
+        }
         [b'>' | b'<' | b'='] => match (intermediates[0], action) {
-            (b'>' | b'<' | b'=', 'u') => ParsedCsiAction::KittyKeyboard {
+            (b'>' | b'<' | b'=', 'u') => ParsedCsiAction::Mode(ModeAction::KittyKeyboard {
                 intermediate: intermediates[0],
                 params,
-            },
+            }),
             (b'>', 'm' | 'n') if params.get(0) == Some(&[4][..]) => {
                 use crate::ModifyOtherKeys;
                 let level = match (action, params.get(1)) {
@@ -417,567 +394,24 @@ pub(crate) fn csi_parse<'a>(
                     ('m', Some([2])) => ModifyOtherKeys::All,
                     _ => return ParsedCsiAction::Unsupported,
                 };
-                ParsedCsiAction::ModifyOtherKeys(Some(level))
+                ParsedCsiAction::Mode(ModeAction::ModifyOtherKeys(Some(level)))
             }
             (b'>', 's') => match (params.len(), params.get(0)) {
-                (0, None) | (1, Some([0])) => ParsedCsiAction::ShiftEscape(false),
-                (1, Some([1])) => ParsedCsiAction::ShiftEscape(true),
+                (0, None) | (1, Some([0])) => ParsedCsiAction::Mode(ModeAction::ShiftEscape(false)),
+                (1, Some([1])) => ParsedCsiAction::Mode(ModeAction::ShiftEscape(true)),
                 _ => ParsedCsiAction::Unsupported,
             },
-            (b'>', 'q') => ParsedCsiAction::ReportXtVersion,
+            (b'>', 'q') => ParsedCsiAction::Query(QueryReport::ReportXtVersion),
             (b'>', 'c') if is_device_attributes_request(&params) => {
-                ParsedCsiAction::ReportSecondaryDeviceAttrs
+                ParsedCsiAction::Query(QueryReport::ReportSecondaryDeviceAttrs)
             }
             (b'=', 'c') if is_device_attributes_request(&params) => {
-                ParsedCsiAction::ReportTertiaryDeviceAttrs
+                ParsedCsiAction::Query(QueryReport::ReportTertiaryDeviceAttrs)
             }
             _ => ParsedCsiAction::Unsupported,
         },
         b"" => parse_main_plain_csi(modes, params, action),
         _ => ParsedCsiAction::Unsupported,
-    }
-}
-
-enum PageNavigation {
-    Select(u16),
-    Next(u16),
-    Previous(u16),
-}
-
-fn navigate_page<'a>(
-    screen: &'a mut Screen,
-    viewport: &Viewport,
-    navigation: PageNavigation,
-) -> Option<&'a mut screen::PageMemory> {
-    screen::ensure_page_memory(screen, viewport);
-    let page = screen.page_memory.as_ref()?;
-    let target = match navigation {
-        PageNavigation::Select(number) => u32::from(number.saturating_sub(1)),
-        PageNavigation::Next(count) => page.active_page.saturating_add(u32::from(count.max(1))),
-        PageNavigation::Previous(count) => page.active_page.saturating_sub(u32::from(count.max(1))),
-    };
-    screen::select_page(screen, viewport, target)
-}
-
-fn navigate_page_and_home(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    navigation: PageNavigation,
-) {
-    if let Some(page) = navigate_page(screen, viewport, navigation) {
-        page.display_top = 0;
-    }
-    screen.cursor.row = 0;
-    screen.cursor.col = 0;
-}
-
-fn apply_main_csi(
-    state: crate::control::ControlState<'_>,
-    action: MainCsiAction<'_>,
-    effects: &mut crate::TerminalEffects,
-) {
-    let crate::control::ControlState {
-        screens,
-        colors,
-        modes,
-        metadata,
-        protocol,
-        ..
-    } = state;
-    let crate::control::ScreenBuffers {
-        active: screen,
-        viewport,
-        cell_width,
-        cell_height,
-        ..
-    } = screens;
-    let crate::control::TerminalColors {
-        palette,
-        dec: dec_color,
-        ..
-    } = colors;
-    let crate::metadata::TerminalMetadata {
-        title_stack,
-        current_title,
-        icon_title,
-        icon_title_stack,
-        ..
-    } = metadata;
-    let crate::TerminalEffects {
-        host_bytes: pending_output,
-        ..
-    } = effects;
-    let pending_output = &mut *pending_output;
-    let screen = &mut *screen;
-    let viewport = screen::screen_viewport(screen, viewport);
-    let preserve_top_origin_scrollback = !screen.is_alternate;
-
-    trace!("Applying main CSI action: {action:?}");
-
-    match action {
-        MainCsiAction::MoveCursor(movement) => move_main_cursor(screen, &viewport, movement),
-        MainCsiAction::ReportPrimaryDeviceAttrs => {
-            crate::report::write_primary_device_attributes(pending_output, modes, protocol);
-        }
-        MainCsiAction::DeviceStatusReport { selector } => {
-            let Ok(selector) = DsrParameters::try_from(selector) else {
-                return;
-            };
-
-            match selector {
-                DsrParameters::Ok => {
-                    conformance::write_csi(pending_output, modes.c1_mode, format_args!("0n"));
-                }
-                DsrParameters::Cpr => {
-                    let (row, col) = cursor_report_position(screen, &viewport);
-                    conformance::write_csi(
-                        pending_output,
-                        modes.c1_mode,
-                        format_args!("{row};{col}R"),
-                    );
-                }
-            }
-        }
-        MainCsiAction::PushTitle(target) => {
-            if target != TitleTarget::Icon && title_stack.len() < 16 {
-                title_stack.push(current_title.clone());
-            }
-            if target != TitleTarget::Window && icon_title_stack.len() < 16 {
-                icon_title_stack.push(icon_title.clone());
-            }
-        }
-        MainCsiAction::PopTitle(target) => {
-            if target != TitleTarget::Icon
-                && let Some(title) = title_stack.pop()
-            {
-                *current_title = title;
-            }
-            if target != TitleTarget::Window
-                && let Some(title) = icon_title_stack.pop()
-            {
-                *icon_title = title;
-            }
-        }
-        MainCsiAction::ReportPixelSize => {
-            let h = viewport.rows * cell_height;
-            let w = viewport.cols * cell_width;
-            conformance::write_csi(pending_output, modes.c1_mode, format_args!("4;{h};{w}t"));
-        }
-        MainCsiAction::ReportCellSize => {
-            conformance::write_csi(
-                pending_output,
-                modes.c1_mode,
-                format_args!("6;{};{}t", cell_height, cell_width),
-            );
-        }
-        MainCsiAction::RequestGrid { rows, cols } => {
-            // The host confirms the actual geometry asynchronously. Leave
-            // the grid and PTY unchanged until that confirmation arrives.
-            if protocol.feature_permissions.host_resize {
-                let monitor =
-                    resize::monitor_cells(protocol.monitor_pixels, cell_width, cell_height);
-                let status_rows = screen::configured_status_line_rows(screen);
-                if let Some(size) = resize::requested_grid(rows, cols, monitor, status_rows) {
-                    effects.resize_request = Some(size);
-                }
-            }
-        }
-        MainCsiAction::ReportScreenSize => {
-            if let Some((cols, rows)) =
-                resize::monitor_cells(protocol.monitor_pixels, cell_width, cell_height)
-            {
-                conformance::write_csi(
-                    pending_output,
-                    modes.c1_mode,
-                    format_args!("9;{rows};{cols}t"),
-                );
-            }
-        }
-        MainCsiAction::ReportTextSize => {
-            conformance::write_csi(
-                pending_output,
-                modes.c1_mode,
-                format_args!("8;{};{}t", viewport.rows, viewport.cols),
-            );
-        }
-        MainCsiAction::RepeatLastChar { .. } => unreachable!("REP is applied in slices"),
-        MainCsiAction::EraseInDisplay { mode: 22 } => {
-            screen::ensure_cursor_row_exists(screen, &viewport);
-            scroll::scroll_up(
-                screen,
-                &viewport,
-                ScrollRegion::Viewport,
-                viewport.rows,
-                true,
-            );
-        }
-        MainCsiAction::EraseInDisplay { mode } => {
-            if mode == 3 && screen::page_memory_active(screen) {
-                return;
-            }
-            screen::ensure_cursor_row_exists(screen, &viewport);
-            grid::erase_in_display(
-                &mut screen.grid,
-                &screen.cursor,
-                &viewport,
-                &mut screen.images,
-                mode,
-            );
-        }
-        MainCsiAction::EraseInLine { mode } => {
-            screen::ensure_cursor_row_exists(screen, &viewport);
-            grid::erase_in_line(
-                &mut screen.grid,
-                &screen.cursor,
-                &viewport,
-                &mut screen.images,
-                mode,
-            );
-        }
-        MainCsiAction::SetGraphicsRendition { params } => {
-            apply_sgr_groups(&mut screen.pen, params, palette);
-            sync_screen_erase_defaults(screen, dec_color);
-        }
-        MainCsiAction::InsertLines { count } => edit_lines(
-            screen,
-            &viewport,
-            LineEdit::Insert,
-            count,
-            modes.declrmm,
-            preserve_top_origin_scrollback,
-        ),
-        MainCsiAction::DeleteLines { count } => edit_lines(
-            screen,
-            &viewport,
-            LineEdit::Delete,
-            count,
-            modes.declrmm,
-            preserve_top_origin_scrollback,
-        ),
-        MainCsiAction::DeleteChars { count } => {
-            if !(screen.left_margin..=screen.right_margin).contains(&screen.cursor.col) {
-                return;
-            }
-            screen::ensure_cursor_row_exists(screen, &viewport);
-            grid::delete_chars(
-                &mut screen.grid,
-                &mut screen.cursor,
-                &viewport,
-                &mut screen.images,
-                count.max(1),
-                screen.right_margin + 1,
-            );
-        }
-        MainCsiAction::InsertChars { count } => {
-            if !(screen.left_margin..=screen.right_margin).contains(&screen.cursor.col) {
-                return;
-            }
-            screen::ensure_cursor_row_exists(screen, &viewport);
-            grid::shift_chars(
-                &mut screen.grid,
-                &mut screen.cursor,
-                &viewport,
-                &mut screen.images,
-                count.max(1),
-                screen.right_margin + 1,
-            );
-        }
-        MainCsiAction::EraseChars { count } => {
-            screen::ensure_cursor_row_exists(screen, &viewport);
-            grid::erase_chars(
-                &mut screen.grid,
-                &mut screen.cursor,
-                &viewport,
-                &mut screen.images,
-                count.max(1),
-            );
-        }
-        MainCsiAction::ScrollUp { count } => {
-            let n = u32::from(count.max(1)).min(screen.scroll_bottom - screen.scroll_top + 1);
-            let region = scroll::margin_scroll_region(screen, &viewport);
-            if let ScrollRegion::Rows { bottom, .. } = region {
-                screen.grid.clear_scroll_bottom_wrap(&viewport, bottom);
-            }
-            scroll::scroll_up(screen, &viewport, region, n, preserve_top_origin_scrollback);
-        }
-        MainCsiAction::ScrollDown { count } => {
-            let n = u32::from(count.max(1));
-            let region = scroll::margin_scroll_region(screen, &viewport);
-            scroll::scroll_down(screen, &viewport, region, n);
-        }
-        MainCsiAction::SetScrollRegion { top, bottom } => {
-            let top = top.max(1) as u32 - 1;
-            let bottom = bottom
-                .filter(|&bottom| bottom != 0)
-                .map_or(viewport.rows, u32::from)
-                - 1;
-            let bottom = bottom.min(viewport.rows - 1);
-            if top >= bottom {
-                return;
-            }
-            screen.scroll_top = top;
-            screen.scroll_bottom = bottom;
-            screen.last_char = None;
-            screen.cursor.row = if screen.origin_mode {
-                screen.scroll_top
-            } else {
-                0
-            };
-            screen.cursor.col =
-                horizontal_absolute(screen, 0, current_row_display_cols(screen, &viewport));
-        }
-        MainCsiAction::SetLeftRightMargins { left, right } => {
-            let left = left.max(1) as u32 - 1;
-            let right = right
-                .filter(|&right| right != 0)
-                .map_or(viewport.cols, u32::from)
-                - 1;
-            if left >= right || right >= viewport.cols {
-                return;
-            }
-            if right != screen.right_margin {
-                screen::cancel_saved_interior_margin_wrap(screen, &viewport);
-            }
-            screen.last_char = None;
-            screen.left_margin = left;
-            screen.right_margin = right;
-            (screen.cursor.row, _) = vertical_bounds(screen, &viewport);
-            screen::ensure_cursor_row_exists(screen, &viewport);
-            screen.cursor.col =
-                horizontal_absolute(screen, 0, current_row_display_cols(screen, &viewport));
-        }
-        MainCsiAction::SaveCursor => {
-            screen::save_cursor_slot(screen);
-        }
-        MainCsiAction::RestoreCursor => {
-            screen::restore_cursor_slot(screen, &viewport, palette);
-            sync_screen_erase_defaults(screen, dec_color);
-        }
-        MainCsiAction::NextPage { count } => {
-            navigate_page_and_home(screen, &viewport, PageNavigation::Next(count));
-        }
-        MainCsiAction::PrevPage { count } => {
-            navigate_page_and_home(screen, &viewport, PageNavigation::Previous(count));
-        }
-        MainCsiAction::TabClear { mode } => {
-            let Ok(mode) = TabClearMode::try_from(mode) else {
-                return;
-            };
-
-            match mode {
-                TabClearMode::Current => {
-                    let col = super::visible_cursor_column(screen, &viewport) as usize;
-                    if col < screen.tab_stops.len() {
-                        screen.tab_stops[col] = false;
-                    }
-                }
-                TabClearMode::All => screen.tab_stops.fill(false),
-            }
-        }
-        MainCsiAction::SetAnsiModes {
-            enable,
-            modes: mode_ids,
-        } => {
-            for m in mode_ids
-                .iter()
-                .filter_map(|group| mode::AnsiMode::try_from(group[0]).ok())
-            {
-                match m {
-                    mode::AnsiMode::Irm => modes.insert_mode = enable,
-                    mode::AnsiMode::Kam => modes.keyboard_locked = enable,
-                    mode::AnsiMode::Srm => modes.local_echo = !enable,
-                    mode::AnsiMode::Lnm => modes.newline_mode = enable,
-                }
-            }
-        }
-    }
-}
-
-fn move_main_cursor(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    movement: CursorMove,
-) {
-    match movement {
-        CursorMove::Up(count) | CursorMove::PreviousLine(count) => {
-            let n = u32::from(count.max(1));
-            let top = if screen.origin_mode || screen.cursor.row >= screen.scroll_top {
-                screen.scroll_top
-            } else {
-                0
-            };
-            screen.cursor.row = screen.cursor.row.saturating_sub(n).max(top);
-            finish_vertical_move(
-                screen,
-                viewport,
-                matches!(movement, CursorMove::PreviousLine(_)),
-            );
-        }
-        CursorMove::Down(count) | CursorMove::NextLine(count) => {
-            let n = u32::from(count.max(1));
-            let bottom = if screen.origin_mode || screen.cursor.row <= screen.scroll_bottom {
-                screen.scroll_bottom
-            } else {
-                viewport.rows - 1
-            };
-            screen.cursor.row = (screen.cursor.row + n).min(bottom);
-            finish_vertical_move(
-                screen,
-                viewport,
-                matches!(movement, CursorMove::NextLine(_)),
-            );
-        }
-        CursorMove::Forward(count) => {
-            let cols = row_display_cols(screen, viewport, screen.cursor.row);
-            let limit = if screen.cursor.col <= screen.right_margin {
-                screen.right_margin.min(cols - 1)
-            } else {
-                cols - 1
-            };
-            screen.cursor.col = (screen.cursor.col + u32::from(count.max(1))).min(limit);
-        }
-        CursorMove::Backward(count) => {
-            super::move_backward(screen, viewport, count);
-        }
-        CursorMove::Position { row, col } => {
-            let row = u32::from(row.max(1)) - 1;
-            let col = u32::from(col.max(1)) - 1;
-            let (top, bottom) = vertical_bounds(screen, viewport);
-            let target_row = (top + row).min(bottom);
-            let cols = row_display_cols(screen, viewport, target_row);
-            screen.cursor.row = target_row;
-            screen::ensure_cursor_row_exists(screen, viewport);
-            screen.cursor.col = horizontal_absolute(screen, col, cols);
-        }
-        CursorMove::LineAbsolute(row) => {
-            let row = u32::from(row.max(1)) - 1;
-            let (top, bottom) = vertical_bounds(screen, viewport);
-            screen.cursor.row = (top + row).min(bottom);
-            clamp_cursor_to_row_width(screen, viewport);
-        }
-        CursorMove::HorizontalAbsolute(col) => {
-            screen::ensure_cursor_row_exists(screen, viewport);
-            let col = u32::from(col.max(1)) - 1;
-            let cols = current_row_display_cols(screen, viewport);
-            screen.cursor.col = horizontal_absolute(screen, col, cols);
-        }
-        CursorMove::ForwardRelative(count) => {
-            screen::ensure_cursor_row_exists(screen, viewport);
-            let cols = row_display_cols(screen, viewport, screen.cursor.row);
-            let right = if screen.origin_mode {
-                screen.right_margin.min(cols - 1)
-            } else {
-                cols - 1
-            };
-            screen.cursor.col = (screen.cursor.col + u32::from(count.max(1))).min(right);
-        }
-        CursorMove::VerticalRelative(count) => {
-            let (_, bottom) = vertical_bounds(screen, viewport);
-            screen.cursor.row = (screen.cursor.row + u32::from(count.max(1))).min(bottom);
-            clamp_cursor_to_row_width(screen, viewport);
-        }
-        CursorMove::ForwardTab(count) => {
-            let (_, cols) = super::cursor_tab_columns(screen, viewport);
-            for _ in 0..count.max(1) {
-                screen.cursor.col = next_tab_stop(&screen.tab_stops, screen.cursor.col, cols);
-                if screen.cursor.col == cols - 1 {
-                    break;
-                }
-            }
-        }
-        CursorMove::BackwardTab(count) => {
-            let (left, _) = super::cursor_tab_columns(screen, viewport);
-            for _ in 0..count.max(1) {
-                screen.cursor.col = prev_tab_stop(&screen.tab_stops, screen.cursor.col, left);
-                if screen.cursor.col == left {
-                    break;
-                }
-            }
-        }
-    }
-}
-
-fn finish_vertical_move(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    home_column: bool,
-) {
-    if home_column {
-        screen.cursor.col = if screen.origin_mode {
-            screen.left_margin
-        } else {
-            0
-        };
-    }
-    clamp_cursor_to_row_width(screen, viewport);
-}
-
-enum LineEdit {
-    Insert,
-    Delete,
-}
-
-fn edit_lines(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    edit: LineEdit,
-    count: u16,
-    horizontal_margins: bool,
-    preserve_top_origin_scrollback: bool,
-) {
-    let top = screen.cursor.row;
-    let bottom = screen.scroll_bottom;
-    let left = screen.left_margin;
-    let right = screen.right_margin;
-    let col = super::visible_cursor_column(screen, viewport);
-    if !(screen.scroll_top..=bottom).contains(&top)
-        || (horizontal_margins && !(left..=right).contains(&col))
-    {
-        return;
-    }
-
-    // Homing the column cancels pending wrap only when the edit is eligible.
-    screen.cursor.col = if horizontal_margins { left } else { 0 };
-    screen.last_char = None;
-
-    let count = u32::from(count.max(1));
-    let region = if horizontal_margins {
-        ScrollRegion::Rectangle { top, bottom }
-    } else {
-        ScrollRegion::Rows { top, bottom }
-    };
-
-    match edit {
-        LineEdit::Insert => scroll::scroll_down(screen, viewport, region, count),
-        LineEdit::Delete => {
-            if !horizontal_margins {
-                screen.grid.clear_scroll_bottom_wrap(viewport, bottom);
-                if top == 0
-                    && scroll::preserves_top_origin_scrollback(
-                        screen,
-                        preserve_top_origin_scrollback,
-                    )
-                {
-                    let first = screen.grid.ensure_viewport_rows(viewport);
-                    let end = first + count.min(bottom + 1) as usize;
-                    for row in first..end {
-                        grid::sized::erase_intersecting(
-                            &mut screen.grid,
-                            row,
-                            0..usize::MAX,
-                            false,
-                        );
-                    }
-                }
-            }
-            scroll::scroll_up(
-                screen,
-                viewport,
-                region,
-                count,
-                preserve_top_origin_scrollback,
-            );
-        }
     }
 }
 
@@ -993,95 +427,20 @@ pub(crate) fn csi_preparation(action: &ParsedCsiAction<'_>) -> CsiPreparation {
     use CsiPreparation::None;
     use CsiPreparation::Resize;
     match action {
-        ParsedCsiAction::Main(action) => match action {
-            // CUB needs the pending wrap to count its first step.
-            MainCsiAction::MoveCursor(CursorMove::Backward(_)) => None,
-            MainCsiAction::MoveCursor(_)
-            | MainCsiAction::EraseInDisplay { .. }
-            | MainCsiAction::EraseInLine { .. }
-            | MainCsiAction::DeleteChars { .. }
-            | MainCsiAction::InsertChars { .. }
-            | MainCsiAction::EraseChars { .. } => CancelWrap,
-            MainCsiAction::ReportPrimaryDeviceAttrs
-            | MainCsiAction::DeviceStatusReport { .. }
-            | MainCsiAction::PushTitle(_)
-            | MainCsiAction::PopTitle(_)
-            | MainCsiAction::ReportPixelSize
-            | MainCsiAction::ReportCellSize
-            | MainCsiAction::ReportTextSize
-            | MainCsiAction::ReportScreenSize
-            | MainCsiAction::RequestGrid { .. }
-            | MainCsiAction::RepeatLastChar { .. }
-            | MainCsiAction::SetGraphicsRendition { .. }
-            | MainCsiAction::InsertLines { .. }
-            | MainCsiAction::DeleteLines { .. }
-            | MainCsiAction::ScrollUp { .. }
-            | MainCsiAction::ScrollDown { .. }
-            | MainCsiAction::SetScrollRegion { .. }
-            | MainCsiAction::SetLeftRightMargins { .. }
-            | MainCsiAction::SaveCursor
-            | MainCsiAction::RestoreCursor
-            | MainCsiAction::NextPage { .. }
-            | MainCsiAction::PrevPage { .. }
-            | MainCsiAction::TabClear { .. }
-            | MainCsiAction::SetAnsiModes { .. } => None,
-        },
-        ParsedCsiAction::SelectiveEraseDisplay { .. }
-        | ParsedCsiAction::SelectiveEraseLine { .. }
-        | ParsedCsiAction::InsertColumns { .. }
-        | ParsedCsiAction::DeleteColumns { .. } => CancelWrap,
+        ParsedCsiAction::Cursor(CursorAction::MoveCursor(CursorMove::Backward(_))) => None,
+        ParsedCsiAction::Cursor(CursorAction::MoveCursor(_)) => CancelWrap,
+        ParsedCsiAction::Screen(edit) if screen_edit::cancels_wrap(edit) => CancelWrap,
+        ParsedCsiAction::Resize(ResizeAction::RequestGrid { .. }) => None,
         ParsedCsiAction::Resize(_) => Resize,
-        ParsedCsiAction::SetPrivateModes { modes, .. }
-        | ParsedCsiAction::RestorePrivateModes { modes } => {
-            if modes
-                .iter()
-                .any(|param| param.first() == Some(&(mode::PrivateMode::Deccolm as u16)))
-            {
-                Resize
-            } else {
-                None
-            }
+        ParsedCsiAction::Mode(
+            ModeAction::SetPrivateModes { modes, .. } | ModeAction::RestorePrivateModes { modes },
+        ) if modes
+            .iter()
+            .any(|param| param.first() == Some(&(mode::PrivateMode::Deccolm as u16))) =>
+        {
+            Resize
         }
-        ParsedCsiAction::Unsupported
-        | ParsedCsiAction::SavePrivateModes { .. }
-        | ParsedCsiAction::KittyKeyboard { .. }
-        | ParsedCsiAction::ModifyOtherKeys(_)
-        | ParsedCsiAction::ShiftEscape(_)
-        | ParsedCsiAction::Locator(_)
-        | ParsedCsiAction::PrivateDeviceStatusReport { .. }
-        | ParsedCsiAction::QueryPrivateMode { .. }
-        | ParsedCsiAction::SelectActiveDisplay { .. }
-        | ParsedCsiAction::ReportStatus { .. }
-        | ParsedCsiAction::QueryAnsiMode { .. }
-        | ParsedCsiAction::Rectangle(_)
-        | ParsedCsiAction::RectangleChecksum(_)
-        | ParsedCsiAction::ChecksumFlags(_)
-        | ParsedCsiAction::SetAttrChangeExtent { .. }
-        | ParsedCsiAction::SetCursorStyle { .. }
-        | ParsedCsiAction::ScrollLeft { .. }
-        | ParsedCsiAction::ScrollRight { .. }
-        | ParsedCsiAction::SelectPage { .. }
-        | ParsedCsiAction::NextPage { .. }
-        | ParsedCsiAction::PrevPage { .. }
-        | ParsedCsiAction::SetConformanceLevel { .. }
-        | ParsedCsiAction::SetCharacterProtection { .. }
-        | ParsedCsiAction::SoftReset
-        | ParsedCsiAction::ReportUserPreferredSupplementalSet
-        | ParsedCsiAction::ResetWithConfirmation { .. }
-        | ParsedCsiAction::SelfTest { .. }
-        | ParsedCsiAction::SetLocalFunctions { .. }
-        | ParsedCsiAction::SetLocalFunctionKeys { .. }
-        | ParsedCsiAction::SetModifierKeyReporting { .. }
-        | ParsedCsiAction::ReportXtVersion
-        | ParsedCsiAction::ReportSecondaryDeviceAttrs
-        | ParsedCsiAction::ReportTertiaryDeviceAttrs
-        | ParsedCsiAction::ColorStack(_)
-        | ParsedCsiAction::InvokeMacro(_)
-        | ParsedCsiAction::AssignDecColor { .. }
-        | ParsedCsiAction::AssignDecAlternateTextColor { .. }
-        | ParsedCsiAction::SelectDecLookupTable(_)
-        | ParsedCsiAction::ReportTerminalState
-        | ParsedCsiAction::ReportColorTable(_) => None,
+        _ => None,
     }
 }
 
@@ -1115,419 +474,49 @@ pub(crate) fn apply_repeat(
 }
 
 pub(crate) fn csi_apply(
-    state: crate::control::ControlState<'_>,
-    mut action: ParsedCsiAction<'_>,
+    mut state: ControlState<'_>,
+    action: ParsedCsiAction<'_>,
     preparation: CsiPreparation,
     effects: &mut crate::TerminalEffects,
 ) -> PendingApplication {
-    if let ParsedCsiAction::Main(MainCsiAction::RepeatLastChar { count }) = action {
+    if let ParsedCsiAction::Screen(ScreenEdit::RepeatLastChar { count }) = action {
         return PendingApplication::Repeat {
             status_line: screen::status_line_selected(state.screens.active),
             remaining: count.max(1),
         };
     }
-    let screen = &mut *state.screens.active;
-    if screen::status_line_selected(screen) {
-        match action {
-            ParsedCsiAction::Main(action) => {
-                apply_status_line_csi(state, action);
-                return PendingApplication::None;
-            }
-            ParsedCsiAction::SelfTest { .. }
-            | ParsedCsiAction::Resize(ResizeCsiAction::WindowLines(_)) => {
-                return PendingApplication::None;
-            }
-            _ => {}
-        }
-    }
-    if let ParsedCsiAction::SelectiveEraseDisplay { mode }
-    | ParsedCsiAction::SelectiveEraseLine { mode } = action
-        && screen::status_line_selected(screen)
-        && let Some(status) = status_line_mut(screen)
-    {
-        erase_status_line(status, mode, true);
+    if status::route_csi(&mut state, &action) {
         return PendingApplication::None;
     }
-    if let ParsedCsiAction::Main(MainCsiAction::EraseInDisplay { mode }) = &mut action {
-        if *mode == 22 && !scroll::preserves_top_origin_scrollback(screen, !screen.is_alternate()) {
-            *mode = 2;
-        }
-        if *mode == 2 {
-            crate::graphics::erase_visible_kitty_placements(
-                state.images,
-                screen,
-                state.screens.viewport,
-                (state.screens.cell_width, state.screens.cell_height),
-            );
-        }
-    }
     if preparation == CsiPreparation::CancelWrap {
-        screen.cursor.col = super::visible_cursor_column(screen, state.screens.viewport);
+        let screen = &mut *state.screens.active;
+        screen.cursor.col = visible_cursor_column(screen, state.screens.viewport);
         screen.last_char = None;
     }
-    let screen = &mut *state.screens.active;
-    let stash = &mut *state.screens.stash;
-    let viewport = &mut *state.screens.viewport;
-    let on_alt_screen = screen.is_alternate;
-    let default_cursor_style = state.cursor.default;
-    let cursor_style = &mut *state.cursor.current;
-    let palette = &mut *state.colors.palette;
-    let base_palette = state.colors.base;
-    let dec_color = &mut *state.colors.dec;
-    let modes = &mut *state.modes;
-    let macros_enabled = state.protocol.macro_feature_enabled();
-    let crate::TerminalProtocolState {
-        udks,
-        feature_permissions,
-        drcs,
-        ..
-    } = &mut *state.protocol;
-    let crate::TerminalEffects {
-        host_bytes: pending_output,
-        resize_request: pending_resize,
-        ..
-    } = effects;
-
     match action {
-        ParsedCsiAction::Unsupported => (),
-        ParsedCsiAction::ColorStack(action) => {
-            crate::dynamic_color::apply_stack(action, state, effects)
-        }
-        ParsedCsiAction::InvokeMacro(id) => {
-            if macros_enabled {
-                return PendingApplication::Macro(id);
-            }
-        }
-        ParsedCsiAction::AssignDecColor { item, fg, bg } => {
-            crate::dynamic_color::assign_dec_color(state.colors, [screen, stash], (item, fg, bg));
-        }
-        ParsedCsiAction::AssignDecAlternateTextColor { item, fg, bg } => {
-            crate::dec_assign_alternate_text_color(
-                std::sync::Arc::make_mut(dec_color),
-                item,
-                fg,
-                bg,
-            );
-        }
-        ParsedCsiAction::SelectDecLookupTable(selection) => {
-            crate::dec_select_lookup_table(std::sync::Arc::make_mut(dec_color), selection);
-        }
-        ParsedCsiAction::ReportTerminalState => {
-            crate::report::write_terminal_state_report(screen, pending_output, modes.c1_mode);
-        }
-        ParsedCsiAction::ReportColorTable(space) => {
-            crate::report::write_color_table_report(
-                dec_color,
-                pending_output,
-                modes.c1_mode,
-                space,
-            );
-        }
-        ParsedCsiAction::Locator(command) => crate::locator::apply(
-            modes,
-            command,
-            crate::report::current_page_number(screen),
-            pending_output,
-        ),
-        ParsedCsiAction::Main(action) => apply_main_csi(state, action, effects),
-        ParsedCsiAction::SetPrivateModes { enable, modes } => {
-            apply_private_modes(state, modes, PrivateModeOperation::Set(enable), effects);
-        }
-        ParsedCsiAction::SavePrivateModes { modes } => {
-            apply_private_modes(state, modes, PrivateModeOperation::Save, effects);
-        }
-        ParsedCsiAction::RestorePrivateModes { modes } => {
-            apply_private_modes(state, modes, PrivateModeOperation::Restore, effects);
-        }
-        ParsedCsiAction::SelectiveEraseDisplay { mode } => {
-            screen::ensure_cursor_row_exists(screen, viewport);
-            let view = screen::screen_viewport(screen, viewport);
-            grid::erase_in_display_selective(
-                &mut screen.grid,
-                &screen.cursor,
-                &view,
-                &mut screen.images,
-                mode,
-            );
-        }
-        ParsedCsiAction::SelectiveEraseLine { mode } => {
-            screen::ensure_cursor_row_exists(screen, viewport);
-            let view = screen::screen_viewport(screen, viewport);
-            grid::erase_in_line_selective(
-                &mut screen.grid,
-                &screen.cursor,
-                &view,
-                &mut screen.images,
-                mode,
-            );
-        }
-        ParsedCsiAction::ShiftEscape(enable) => {
-            modes.shift_escape = modes.allow_shift_escape && enable;
-        }
-        ParsedCsiAction::ModifyOtherKeys(Some(level)) => {
-            modes.legacy_keys.modify_other_keys = level
-        }
-        ParsedCsiAction::ModifyOtherKeys(None) => {
-            let level = modes.legacy_keys.modify_other_keys as u8;
-            conformance::write_csi(pending_output, modes.c1_mode, format_args!(">4;{level}m"));
-        }
-        ParsedCsiAction::KittyKeyboard {
-            intermediate,
-            params,
-        } => {
-            handle_kitty_keyboard_groups(
-                intermediate,
-                params,
-                state.keyboard,
-                modes.c1_mode,
-                pending_output,
-            );
-        }
-        ParsedCsiAction::PrivateDeviceStatusReport {
-            selector,
-            request_id,
-        } => match selector {
-            6 => {
-                let (row, col) = cursor_report_position(screen, viewport);
-                let page = screen
-                    .page_memory
-                    .as_ref()
-                    .map(|page| page.active_page + 1)
-                    .unwrap_or(1);
-                conformance::write_csi(
-                    pending_output,
-                    modes.c1_mode,
-                    format_args!("?{row};{col};{page}R"),
-                );
-            }
-            996 => write_color_scheme_report(pending_output, modes.c1_mode, base_palette.bg),
-            998 => write_visibility_report(pending_output, modes.c1_mode, state.view_hidden),
-            _ => crate::report::write_device_status(
-                pending_output,
-                modes.c1_mode,
-                state.protocol,
-                selector,
-                request_id,
-            ),
-        },
-        ParsedCsiAction::QueryPrivateMode { mode: ps } => {
-            let pm =
-                query_private_mode_by_id(modes, screen, on_alt_screen, dec_color, cursor_style, ps);
-            conformance::write_csi(pending_output, modes.c1_mode, format_args!("?{ps};{pm}$y"));
-        }
-        ParsedCsiAction::SelectActiveDisplay { mode } => {
-            screen.active_display = match mode {
-                1 if screen::status_line_writable(screen) => ActiveDisplay::Status,
-                _ => ActiveDisplay::Main,
-            };
-        }
-        ParsedCsiAction::ReportStatus { selector } => match selector {
-            1 => {
-                if let Some(report) = crate::deccir_report(screen, viewport, modes, drcs) {
-                    conformance::write_dcs(
-                        pending_output,
-                        modes.c1_mode,
-                        format_args!("1$u{report}"),
-                    );
-                }
-            }
-            2 => {
-                let stops = crate::dectabsr_report(screen);
-                conformance::write_dcs(pending_output, modes.c1_mode, format_args!("2$u{stops}"));
-            }
-            _ => {}
-        },
-        ParsedCsiAction::QueryAnsiMode { mode: ps } => {
-            let pm = query_ansi_mode_by_id(modes, ps);
-            conformance::write_csi(pending_output, modes.c1_mode, format_args!("{ps};{pm}$y"));
-        }
-        ParsedCsiAction::Rectangle(action) => rect::apply(screen, viewport, action),
-        ParsedCsiAction::ChecksumFlags(flags) => {
-            if feature_permissions.screen_checksums {
-                modes.checksum_flags = flags;
-            }
-        }
-        ParsedCsiAction::RectangleChecksum(params) => {
-            if feature_permissions.screen_checksums {
-                let id = params.group_first(0).unwrap_or(0);
-                let sum = rect::checksum(screen, viewport, params, modes.checksum_flags);
-                conformance::write_dcs(
-                    pending_output,
-                    modes.c1_mode,
-                    format_args!("{id}!~{sum:04X}"),
-                );
-            }
-        }
+        ParsedCsiAction::Unsupported => {}
+        ParsedCsiAction::Screen(edit) => screen_edit::apply(state, edit),
+        ParsedCsiAction::Cursor(action) => cursor::apply(state, action),
+        ParsedCsiAction::Mode(action) => modes::apply(state, action, effects),
+        ParsedCsiAction::Query(report) => query::apply(state, report, effects),
         ParsedCsiAction::Resize(action) => {
             if let Some(size) = resize::apply(
                 action,
                 state.screens,
-                modes,
-                palette,
+                state.modes,
+                state.colors.palette,
                 state.metadata,
-                feature_permissions.host_resize,
+                state.protocol,
             ) {
-                *pending_resize = Some(size);
+                effects.resize_request = Some(size);
             }
         }
-        ParsedCsiAction::SetAttrChangeExtent { extent } => {
-            screen.attr_change_extent = extent;
+        ParsedCsiAction::Rectangle(action) => {
+            rect::apply(state.screens.active, state.screens.viewport, action)
         }
-        ParsedCsiAction::SetCursorStyle { style } => {
-            if style == 0 {
-                *cursor_style = default_cursor_style;
-            } else {
-                DecCusr::apply(style, cursor_style);
-            }
-        }
-        ParsedCsiAction::ScrollLeft { count } | ParsedCsiAction::ScrollRight { count } => {
-            let view = screen::screen_viewport(screen, viewport);
-            let columns = if modes.declrmm {
-                screen.left_margin..screen.right_margin.saturating_add(1).min(view.cols)
-            } else {
-                0..view.cols
-            };
-            let count = i64::from(count.max(1));
-            let delta = if matches!(action, ParsedCsiAction::ScrollLeft { .. }) {
-                -count
-            } else {
-                count
-            };
-            screen.grid.scroll_horizontally(
-                &view,
-                &mut screen.images,
-                screen.scroll_top,
-                screen.scroll_bottom,
-                columns,
-                delta,
-            );
-        }
-        ParsedCsiAction::SelectPage { page } => {
-            navigate_page(screen, viewport, PageNavigation::Select(page));
-        }
-        ParsedCsiAction::NextPage { count } => {
-            navigate_page(screen, viewport, PageNavigation::Next(count));
-        }
-        ParsedCsiAction::PrevPage { count } => {
-            navigate_page(screen, viewport, PageNavigation::Previous(count));
-        }
-        ParsedCsiAction::SetCharacterProtection { mode } => {
-            let status_selected = screen::status_line_selected(screen);
-            let attrs = match screen.status_line.as_mut().filter(|_| status_selected) {
-                Some(status) => &mut status.pen.attrs,
-                None => &mut screen.pen.attrs,
-            };
-            match mode {
-                1 => attrs.insert(CellAttrs::PROTECTED),
-                0 | 2 => attrs.remove(CellAttrs::PROTECTED),
-                _ => {}
-            }
-        }
-        ParsedCsiAction::InsertColumns { count } | ParsedCsiAction::DeleteColumns { count } => {
-            let (left, right) = if modes.declrmm {
-                (screen.left_margin, screen.right_margin)
-            } else {
-                (0, viewport.cols.saturating_sub(1))
-            };
-            if !(left..=right).contains(&screen.cursor.col)
-                || !(screen.scroll_top..=screen.scroll_bottom).contains(&screen.cursor.row)
-            {
-                return PendingApplication::None;
-            }
-            let view = screen::screen_viewport(screen, viewport);
-            let edit = if matches!(action, ParsedCsiAction::InsertColumns { .. }) {
-                grid::insert_cols
-            } else {
-                grid::delete_cols
-            };
-            edit(
-                &mut screen.grid,
-                &view,
-                &mut screen.images,
-                screen.cursor.col..right.saturating_add(1).min(view.cols),
-                screen.scroll_top,
-                screen.scroll_bottom,
-                count.max(1) as u32,
-            );
-        }
-        reset @ (ParsedCsiAction::SoftReset | ParsedCsiAction::SetConformanceLevel { .. }) => {
-            if matches!(reset, ParsedCsiAction::SoftReset)
-                && (modes.vt52_mode || !modes.conformance_level.supports_c1_negotiation())
-            {
-                return PendingApplication::None;
-            }
-            if !screen.autowrap {
-                // The insertion column past the edge was not a pending wrap.
-                screen.cursor.col = super::visible_cursor_column(screen, viewport);
-            }
-            screen::deactivate_page_memory(screen, viewport);
-            private_modes::set_left_right_margin_mode(modes, [screen, stash], viewport, false);
-            private_modes::set_national_replacement_mode(modes, [screen, stash], false);
-            screen::reset_soft_state(screen, viewport, palette, dec_color);
-            // DECAUPSS assigns the same set to both screens.
-            stash.upss = screen.upss;
-            modes.insert_mode = false;
-            modes.keyboard_locked = false;
-            modes.checksum_flags = 0;
-            crate::locator::reset(modes);
-            modes.legacy_keys.modify_other_keys = crate::ModifyOtherKeys::Off;
-            modes.shift_escape = false;
-            *cursor_style = default_cursor_style;
-            if let ParsedCsiAction::SetConformanceLevel { level, c1_mode } = reset {
-                modes.conformance_level = level;
-                modes.select_c1(c1_mode);
-                modes.vt52_mode = false;
-            }
-            return PendingApplication::ResetTextEncoding;
-        }
-        ParsedCsiAction::ReportUserPreferredSupplementalSet => {
-            conformance::write_dcs(
-                pending_output,
-                modes.c1_mode,
-                format_args!("{}", charset::decaupss_report(screen.upss)),
-            );
-        }
-        ParsedCsiAction::ResetWithConfirmation { confirmation_param } => {
-            let reset_mode = state.hard_reset();
-            if let Some(value) = confirmation_param {
-                conformance::write_csi(pending_output, reset_mode, format_args!("{value}*q"));
-            }
-            return PendingApplication::ResetTextEncoding;
-        }
-        ParsedCsiAction::SelfTest { requested_tests } => {
-            if requested_tests.is_empty()
-                || requested_tests.iter().any(|test| matches!(test, 0 | 1))
-            {
-                state.hard_reset();
-                return PendingApplication::ResetTextEncoding;
-            }
-        }
-        ParsedCsiAction::SetLocalFunctions { params } => {
-            if feature_permissions.udks.allow() {
-                udks.set_local_functions(params);
-            }
-        }
-        ParsedCsiAction::SetLocalFunctionKeys { params } => {
-            if feature_permissions.udks.allow() {
-                udks.set_local_function_keys(params);
-            }
-        }
-        ParsedCsiAction::SetModifierKeyReporting { params } => {
-            if feature_permissions.udks.allow() {
-                udks.set_modifier_keys(params);
-            }
-        }
-        ParsedCsiAction::ReportXtVersion => {
-            conformance::write_dcs(pending_output, modes.c1_mode, format_args!(">|term41"));
-        }
-        ParsedCsiAction::ReportSecondaryDeviceAttrs => {
-            conformance::write_csi(pending_output, modes.c1_mode, format_args!(">41;0;0c"));
-        }
-        ParsedCsiAction::ReportTertiaryDeviceAttrs => {
-            if modes.vt52_mode || !modes.conformance_level.supports_c1_negotiation() {
-                return PendingApplication::None;
-            }
-            conformance::write_dcs(pending_output, modes.c1_mode, format_args!("!|00000000"));
+        ParsedCsiAction::Extension(action) => return extension::apply(state, action, effects),
+        ParsedCsiAction::Reset(action) => {
+            return crate::control::apply_reset(state, action, &mut effects.host_bytes);
         }
     }
     PendingApplication::None

@@ -20,7 +20,7 @@ use crate::screen::visible_cursor_column;
 
 mod csi;
 mod esc;
-mod status;
+pub(crate) mod status;
 mod text;
 pub(crate) mod write;
 
@@ -40,7 +40,7 @@ pub(crate) fn requested_columns(
         return None;
     }
     match csi_parse(modes, params, b"$", '|') {
-        ParsedCsiAction::Resize(csi::resize::ResizeCsiAction::Columns(cols @ (80 | 132))) => {
+        ParsedCsiAction::Resize(csi::resize::ResizeAction::Columns(cols @ (80 | 132))) => {
             Some(cols)
         }
         _ => None,
@@ -52,10 +52,11 @@ pub(crate) use self::csi::apply_repeat;
 pub(crate) use self::csi::csi_apply;
 pub(crate) use self::csi::csi_parse;
 pub(crate) use self::csi::csi_preparation;
-pub(crate) use self::csi::resize::ResizeCsiAction;
+pub(crate) use self::csi::private_modes::set_left_right_margin_mode;
+pub(crate) use self::csi::private_modes::set_national_replacement_mode;
+pub(crate) use self::csi::resize::ResizeAction;
 pub(crate) use self::esc::esc_apply;
 pub(crate) use self::esc::esc_parse;
-pub(crate) use self::status::apply_status_line_csi;
 pub(crate) use self::status::execute_status;
 pub(crate) use self::text::execute_with_scrollback_policy;
 
@@ -157,21 +158,59 @@ impl Index<usize> for BorrowedParams<'_> {
 #[derive(Debug, Clone)]
 pub(super) enum ParsedCsiAction<'a> {
     Unsupported,
-    ColorStack(crate::dynamic_color::StackAction),
-    InvokeMacro(u16),
-    AssignDecColor {
-        item: u16,
-        fg: u16,
-        bg: u16,
+    Screen(ScreenEdit<'a>),
+    Cursor(CursorAction),
+    Mode(ModeAction<'a>),
+    Query(QueryReport<'a>),
+    Extension(DecExtension<'a>),
+    Reset(ResetAction),
+    Rectangle(csi::rect::RectAction),
+    Resize(ResizeAction),
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum ScreenEdit<'a> {
+    RepeatLastChar { count: u16 },
+    EraseInDisplay { mode: u16 },
+    EraseInLine { mode: u16 },
+    SetGraphicsRendition { params: BorrowedParams<'a> },
+    InsertLines { count: u16 },
+    DeleteLines { count: u16 },
+    DeleteChars { count: u16 },
+    InsertChars { count: u16 },
+    EraseChars { count: u16 },
+    ScrollUp { count: u16 },
+    ScrollDown { count: u16 },
+    SetScrollRegion { top: u16, bottom: Option<u16> },
+    SetLeftRightMargins { left: u16, right: Option<u16> },
+    SelectiveEraseDisplay { mode: u16 },
+    SelectiveEraseLine { mode: u16 },
+    ScrollLeft { count: u16 },
+    ScrollRight { count: u16 },
+    InsertColumns { count: u16 },
+    DeleteColumns { count: u16 },
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum CursorAction {
+    MoveCursor(CursorMove),
+    SaveCursor,
+    RestoreCursor,
+    NextPage { count: u16 },
+    PrevPage { count: u16 },
+    NextPageHome { count: u16 },
+    PrevPageHome { count: u16 },
+    TabClear { mode: u16 },
+    SelectPage { page: u16 },
+    SetCursorStyle { style: u16 },
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum ModeAction<'a> {
+    SetAnsiModes {
+        enable: bool,
+        modes: BorrowedParams<'a>,
     },
-    AssignDecAlternateTextColor {
-        item: u16,
-        fg: u16,
-        bg: u16,
-    },
-    SelectDecLookupTable(u16),
-    ReportTerminalState,
-    ReportColorTable(crate::DecColorSpace),
     SetPrivateModes {
         enable: bool,
         modes: BorrowedParams<'a>,
@@ -182,168 +221,66 @@ pub(super) enum ParsedCsiAction<'a> {
     RestorePrivateModes {
         modes: BorrowedParams<'a>,
     },
-    SelectiveEraseDisplay {
-        mode: u16,
-    },
-    SelectiveEraseLine {
-        mode: u16,
-    },
-    ModifyOtherKeys(Option<crate::ModifyOtherKeys>),
     ShiftEscape(bool),
-    ChecksumFlags(u16),
-    Locator(crate::locator::Command<'a>),
-    RectangleChecksum(BorrowedParams<'a>),
+    ModifyOtherKeys(Option<crate::ModifyOtherKeys>),
     KittyKeyboard {
         intermediate: u8,
         params: BorrowedParams<'a>,
     },
-    PrivateDeviceStatusReport {
-        selector: u16,
-        request_id: u16,
-    },
-    QueryPrivateMode {
-        mode: u16,
-    },
-    SelectActiveDisplay {
-        mode: u16,
-    },
-    ReportStatus {
-        selector: u16,
-    },
-    QueryAnsiMode {
-        mode: u16,
-    },
-    Rectangle(csi::rect::RectAction),
-    Resize(csi::resize::ResizeCsiAction),
-    SetAttrChangeExtent {
-        extent: grid::AttrChangeExtent,
-    },
-    SetCursorStyle {
-        style: u16,
-    },
-    ScrollLeft {
-        count: u16,
-    },
-    ScrollRight {
-        count: u16,
-    },
-    SelectPage {
-        page: u16,
-    },
-    NextPage {
-        count: u16,
-    },
-    PrevPage {
-        count: u16,
-    },
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum QueryReport<'a> {
+    ReportPrimaryDeviceAttrs,
+    DeviceStatusReport { selector: u16 },
+    ReportPixelSize,
+    ReportCellSize,
+    ReportTextSize,
+    ReportScreenSize,
+    ReportTerminalState,
+    ReportColorTable(crate::DecColorSpace),
+    PrivateDeviceStatusReport { selector: u16, request_id: u16 },
+    QueryPrivateMode { mode: u16 },
+    ReportStatus { selector: u16 },
+    QueryAnsiMode { mode: u16 },
+    RectangleChecksum(BorrowedParams<'a>),
+    ReportUserPreferredSupplementalSet,
+    ReportXtVersion,
+    ReportSecondaryDeviceAttrs,
+    ReportTertiaryDeviceAttrs,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum DecExtension<'a> {
+    PushTitle(crate::metadata::TitleTarget),
+    PopTitle(crate::metadata::TitleTarget),
+    ColorStack(crate::dynamic_color::StackAction),
+    InvokeMacro(u16),
+    AssignDecColor { item: u16, fg: u16, bg: u16 },
+    AssignDecAlternateTextColor { item: u16, fg: u16, bg: u16 },
+    SelectDecLookupTable(u16),
+    Locator(crate::locator::Command<'a>),
+    SelectActiveDisplay { mode: u16 },
+    ChecksumFlags(u16),
+    SetAttrChangeExtent { extent: grid::AttrChangeExtent },
+    SetCharacterProtection { mode: u16 },
+    SetLocalFunctions { params: BorrowedParams<'a> },
+    SetLocalFunctionKeys { params: BorrowedParams<'a> },
+    SetModifierKeyReporting { params: BorrowedParams<'a> },
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum ResetAction {
+    SoftReset,
     SetConformanceLevel {
         level: ConformanceLevel,
         c1_mode: C1Mode,
     },
-    SetCharacterProtection {
-        mode: u16,
-    },
-    InsertColumns {
-        count: u16,
-    },
-    DeleteColumns {
-        count: u16,
-    },
-    SoftReset,
-    ReportUserPreferredSupplementalSet,
     ResetWithConfirmation {
         confirmation_param: Option<u16>,
     },
     SelfTest {
         requested_tests: Vec<u16>,
-    },
-    SetLocalFunctions {
-        params: BorrowedParams<'a>,
-    },
-    SetLocalFunctionKeys {
-        params: BorrowedParams<'a>,
-    },
-    SetModifierKeyReporting {
-        params: BorrowedParams<'a>,
-    },
-    ReportXtVersion,
-    ReportSecondaryDeviceAttrs,
-    ReportTertiaryDeviceAttrs,
-    Main(MainCsiAction<'a>),
-}
-
-#[derive(Debug, Clone)]
-pub(super) enum MainCsiAction<'a> {
-    ReportPrimaryDeviceAttrs,
-    DeviceStatusReport {
-        selector: u16,
-    },
-    PushTitle(crate::metadata::TitleTarget),
-    PopTitle(crate::metadata::TitleTarget),
-    ReportPixelSize,
-    ReportCellSize,
-    ReportTextSize,
-    ReportScreenSize,
-    RequestGrid {
-        rows: u16,
-        cols: u16,
-    },
-    RepeatLastChar {
-        count: u16,
-    },
-    MoveCursor(CursorMove),
-    EraseInDisplay {
-        mode: u16,
-    },
-    EraseInLine {
-        mode: u16,
-    },
-    SetGraphicsRendition {
-        params: BorrowedParams<'a>,
-    },
-    InsertLines {
-        count: u16,
-    },
-    DeleteLines {
-        count: u16,
-    },
-    DeleteChars {
-        count: u16,
-    },
-    InsertChars {
-        count: u16,
-    },
-    EraseChars {
-        count: u16,
-    },
-    ScrollUp {
-        count: u16,
-    },
-    ScrollDown {
-        count: u16,
-    },
-    SetScrollRegion {
-        top: u16,
-        bottom: Option<u16>,
-    },
-    SetLeftRightMargins {
-        left: u16,
-        right: Option<u16>,
-    },
-    SaveCursor,
-    RestoreCursor,
-    NextPage {
-        count: u16,
-    },
-    PrevPage {
-        count: u16,
-    },
-    TabClear {
-        mode: u16,
-    },
-    SetAnsiModes {
-        enable: bool,
-        modes: BorrowedParams<'a>,
     },
 }
 

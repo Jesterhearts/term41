@@ -294,13 +294,7 @@ pub(super) fn apply(
                 bottom,
                 right,
                 text,
-                screen.pen.fg,
-                screen.pen.fg_index,
-                screen.pen.bg,
-                screen.pen.bg_index,
-                screen.pen.attrs,
-                screen.pen.underline_color,
-                screen.pen.underline_index,
+                &screen.pen,
             );
         }
         Operation::Copy { destination, .. } => {

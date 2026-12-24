@@ -16,6 +16,102 @@ pub(crate) enum SearchDirtyScope {
     None,
     CursorRows,
     Snapshot,
+    Document,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DirtyHint {
+    pub(crate) snapshot: SnapshotDirtyScope,
+    pub(crate) search: SearchDirtyScope,
+}
+
+impl DirtyHint {
+    pub(crate) const CURSOR_ROWS: Self = Self {
+        snapshot: SnapshotDirtyScope::CursorRows,
+        search: SearchDirtyScope::Snapshot,
+    };
+    pub(crate) const MARKS: Self = Self {
+        snapshot: SnapshotDirtyScope::All,
+        search: SearchDirtyScope::None,
+    };
+    pub(crate) const NONE: Self = Self {
+        snapshot: SnapshotDirtyScope::None,
+        search: SearchDirtyScope::None,
+    };
+    pub(crate) const PAGE: Self = Self {
+        snapshot: SnapshotDirtyScope::All,
+        search: SearchDirtyScope::Document,
+    };
+    pub(crate) const SCREEN: Self = Self {
+        snapshot: SnapshotDirtyScope::All,
+        search: SearchDirtyScope::Snapshot,
+    };
+}
+
+pub(crate) struct ReadingAnchor {
+    position: screen::ReadingPosition,
+    shape: screen::ReadingShape,
+}
+
+impl ReadingAnchor {
+    pub(crate) fn capture(terminal: &Terminal) -> Option<Self> {
+        Some(Self {
+            position: screen::reading_position(&terminal.active, &terminal.viewport)?,
+            shape: screen::reading_shape(&terminal.active, &terminal.viewport),
+        })
+    }
+
+    pub(crate) fn restore(
+        self,
+        terminal: &mut Terminal,
+    ) {
+        if !terminal.active.is_alternate()
+            && self
+                .shape
+                .may_have_changed(&terminal.active, &terminal.viewport)
+            && screen::restore_reading_position(
+                &mut terminal.active,
+                &terminal.viewport,
+                Some(self.position),
+            )
+        {
+            terminal.snapshot.mark_all();
+        }
+    }
+}
+
+pub(crate) struct ProtocolBaseline {
+    dirty: SnapshotDirtyBaseline,
+    reading: Option<ReadingAnchor>,
+}
+
+impl ProtocolBaseline {
+    pub(crate) fn capture(
+        terminal: &Terminal,
+        preserve_reading: bool,
+    ) -> Self {
+        let mut dirty = snapshot_dirty_baseline(terminal);
+        capture_cursor_row(terminal, &mut dirty);
+        Self {
+            dirty,
+            reading: preserve_reading
+                .then(|| ReadingAnchor::capture(terminal))
+                .flatten(),
+        }
+    }
+
+    pub(crate) fn reconcile(
+        self,
+        terminal: &mut Terminal,
+        hint: DirtyHint,
+    ) {
+        if hint.snapshot != SnapshotDirtyScope::None
+            && let Some(reading) = self.reading
+        {
+            reading.restore(terminal);
+        }
+        reconcile_after_action(terminal, self.dirty, hint.snapshot, hint.search);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,7 +256,9 @@ fn invalidate_after_action(
     }
     let mut after = snapshot_dirty_baseline(terminal);
     let predecessor = predecessor.and_then(|row| row.checked_sub(after.total_popped));
-    if terminal.search.is_active() && !terminal.search.query().is_empty() {
+    if matches!(search_scope, SearchDirtyScope::Document) {
+        terminal.search.invalidate();
+    } else if terminal.search.is_active() && !terminal.search.query().is_empty() {
         mark_search_dirty(
             terminal,
             before,

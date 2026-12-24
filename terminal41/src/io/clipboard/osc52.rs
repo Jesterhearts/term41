@@ -13,7 +13,7 @@ use vte_mode41::C1Mode;
 use super::ClipboardReply;
 use super::ClipboardReplyData;
 #[cfg(feature = "native-session")]
-use super::Foreground;
+use super::ForegroundGuard;
 use super::append_osc52_response;
 use super::queue::BUSY_RETRY_INTERVAL;
 use super::queue::ClipboardReads;
@@ -31,7 +31,7 @@ pub(super) const MAX_REPLY_TEXT_BYTES: usize = 1024 * 1024;
 pub(super) enum ClipboardReadOrigin {
     Automatic,
     #[cfg(feature = "native-session")]
-    Approved(Foreground, u32),
+    Approved(ForegroundGuard),
 }
 
 pub(crate) fn begin_clipboard_read(
@@ -66,8 +66,8 @@ pub(super) fn start_clipboard_read(
     let now = Instant::now();
     let deadline = *request.deadline.get_or_insert(now + REQUEST_TIMEOUT);
     #[cfg(feature = "native-session")]
-    if let ClipboardReadOrigin::Approved(foreground, group) = &request.origin
-        && foreground.process_group() != Some(*group)
+    if let ClipboardReadOrigin::Approved(guard) = &request.origin
+        && !guard.is_current()
     {
         reads.release_host_replies(request.following_replies, output);
         return;
@@ -146,11 +146,7 @@ pub(super) fn finish_queued_write(
     now: Instant,
     output: &mut crate::TerminalEffects,
 ) {
-    let permitted = match policy {
-        PermissionPolicy::Allow => true,
-        PermissionPolicy::Ask => request.write.completed.is_some(),
-        PermissionPolicy::Deny => false,
-    };
+    let permitted = super::clipboard_permitted(policy, request.write.completed.is_some());
     let deadline = request.deadline.unwrap_or(now + REQUEST_TIMEOUT);
     let failed = if permitted {
         match clipboard.try_write_text_before(request.write, deadline) {
@@ -180,11 +176,7 @@ pub(super) fn finish_clipboard_read(
     let foreground = match request.origin {
         ClipboardReadOrigin::Automatic => None,
         #[cfg(feature = "native-session")]
-        ClipboardReadOrigin::Approved(foreground, group)
-            if foreground.process_group() == Some(group) =>
-        {
-            Some((foreground, group))
-        }
+        ClipboardReadOrigin::Approved(guard) if guard.is_current() => Some(guard),
         #[cfg(feature = "native-session")]
         ClipboardReadOrigin::Approved(..) => {
             reads.release_host_replies(request.following_replies, output);

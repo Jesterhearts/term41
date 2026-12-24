@@ -1,115 +1,20 @@
 use font41::attrs::CellAttrs;
-use icu_properties::CodePointMapData;
 use icu_properties::props::BinaryProperty;
 use icu_properties::props::EmojiModifier;
 use icu_properties::props::EmojiModifierBase;
 use icu_properties::props::EmojiPresentation;
 use icu_properties::props::ExtendedPictographic;
-use icu_properties::props::GraphemeClusterBreak;
 use icu_properties::props::RegionalIndicator;
 use smol_str::SmolStr;
 use smol_str::SmolStrBuilder;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
-use super::GraphemeExtension;
-use super::WriteContext;
-use super::extend_grapheme;
-use super::extend_sized_and_record;
-use super::put_ascii_run_fast;
-use super::put_char_to_target;
-use super::target_last_char;
-use super::target_style;
-use super::translated_codepoint;
 use crate::Row;
-use crate::Screen;
 use crate::apply::EmojiPolicy;
-use crate::charset;
 use crate::screen::row::CellSpace;
 
 pub(super) const MAX_CELL_TEXT_BYTES: usize = 128;
-
-pub(super) fn put_grapheme_text(
-    screen: &mut Screen,
-    mut text: &str,
-    context: WriteContext,
-    mut widths: Option<&mut font41::GraphemeWidths>,
-) {
-    let WriteContext {
-        viewport,
-        target,
-        insert_mode,
-        ..
-    } = context;
-    let viewport = &viewport;
-    while let Some(ch) = text.chars().next() {
-        let ascii_can_batch = ch.is_ascii()
-            && screen.charset.single_shift.is_none()
-            && !charset::gl_charset_requires_translation(&screen.charset, screen.nrc_mode)
-            && (!screen.grapheme_continuation
-                || target_last_char(screen, target).is_some_and(|last| last.text.is_ascii()));
-        if ascii_can_batch {
-            let len = text.as_bytes().iter().take_while(|b| b.is_ascii()).count();
-            put_ascii_run_fast(
-                screen,
-                viewport,
-                target,
-                &text.as_bytes()[..len],
-                insert_mode,
-            );
-            screen.grapheme_continuation = true;
-            text = &text[len..];
-            continue;
-        }
-        let scalar = &text[..ch.len_utf8()];
-        text = &text[ch.len_utf8()..];
-        // GL designations still apply to ASCII. UTF-8 scalars are already
-        // decoded, so GR mappings apply only on the 8-bit write path.
-        let mapped = if ch.is_ascii() {
-            translated_codepoint(screen, ch)
-        } else {
-            // A single shift applies to one character. Do not carry it over
-            // to the next ASCII character if this scalar cannot use it.
-            screen.charset.single_shift = None;
-            None
-        };
-        if let Some(mapped) = mapped.filter(|mapped| mapped.as_str() != scalar) {
-            put_char_to_target(screen, viewport, target, mapped, insert_mode, Some(1));
-            screen.grapheme_continuation = true;
-        } else if screen.grapheme_continuation
-            && (extend_sized_and_record(screen, viewport, target, scalar, insert_mode, false)
-                || extend_grapheme(
-                    screen,
-                    viewport,
-                    target,
-                    scalar,
-                    insert_mode,
-                    GraphemeExtension::Unicode(widths.as_deref_mut()),
-                ))
-        {
-            screen.grapheme_continuation = true;
-        } else {
-            let attrs = target_style(screen, target).unwrap().attrs;
-            let mut width = grapheme_width(scalar, attrs, widths.as_deref_mut());
-            if width == 0
-                && CodePointMapData::<GraphemeClusterBreak>::new().get(ch)
-                    == GraphemeClusterBreak::Prepend
-            {
-                // A prepend mark needs an anchor until its base arrives.
-                width = 1;
-            }
-            screen.grapheme_continuation = width > 0;
-            put_char_to_target(
-                screen,
-                viewport,
-                target,
-                SmolStr::new_inline(scalar),
-                insert_mode,
-                Some(width),
-            );
-        }
-    }
-}
 
 pub(super) fn grapheme_width(
     text: &str,
@@ -126,11 +31,22 @@ pub(super) fn try_combine_cell_text(
     if font41::drcs_cell_text(previous) != previous {
         return None;
     }
+    combine_graphemes(previous, suffix)
+        .filter(|combined| font41::drcs_cell_text(combined) == combined)
+}
+
+pub(super) fn combine_graphemes(
+    previous: &str,
+    suffix: &str,
+) -> Option<SmolStr> {
     let mut builder = SmolStrBuilder::new();
     builder.push_str(previous);
     builder.push_str(suffix);
     let combined = builder.finish();
-    (combined.graphemes(true).nth(1).is_none() && font41::drcs_cell_text(&combined) == combined)
+    combined
+        .graphemes(true)
+        .nth(1)
+        .is_none()
         .then_some(combined)
 }
 

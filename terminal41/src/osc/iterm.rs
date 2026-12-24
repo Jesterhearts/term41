@@ -10,9 +10,9 @@ use palette::Srgb;
 
 use super::ParsedOscAction;
 use super::clipboard;
-use super::kitty_color::Assignment;
 use crate::C1Mode;
 use crate::conformance;
+use crate::dynamic_color::ColorMutation;
 
 const MAX_USER_VARS: usize = 256;
 
@@ -34,9 +34,9 @@ pub(super) fn prepare<'a>(
         Command::Notification(notification) => {
             ParsedOscAction::Notify(notification_text(notification))
         }
-        Command::SetColor(target, [red, green, blue]) => {
-            ParsedOscAction::ItermColor(Assignment::opaque(target, Srgb::new(red, green, blue)))
-        }
+        Command::SetColor(target, [red, green, blue]) => ParsedOscAction::RuntimeColor(
+            ColorMutation::color(target, Srgb::new(red, green, blue), Some(255)),
+        ),
         Command::Copy(data) => {
             clipboard::parse_write(data, vec![ClipboardKind::Clipboard], clipboard_permissions)
                 .map_or(ParsedOscAction::Unsupported, ParsedOscAction::Clipboard)

@@ -30,7 +30,7 @@ pub(super) enum TerminalAction<'a> {
     Vt52(Vt52Action<'a>),
     Csi(ParsedCsiAction<'a>),
     Esc(EscAction),
-    Osc(OscAction),
+    Osc(OscAction<'a>),
     Apc(ApcAction),
 }
 
@@ -59,28 +59,30 @@ pub(super) enum EscAction {
     Parsed(ParsedEscAction),
 }
 
-pub(super) enum OscAction {
-    Standard(Vec<u8>, vtepp::OscTerminator),
-    ItermGraphics(ItermGraphics),
-    TextSizing(Vec<u8>),
+pub(super) enum OscAction<'a> {
+    Shell(crate::osc::shell_integration::ShellAction<'a>),
+    Standard(&'a [u8], vtepp::OscTerminator),
+    ItermGraphics(ItermGraphics<'a>),
+    TextSizing(&'a [u8]),
 }
 
 const ITERM_OSC_PREFIX: &[u8] = b"1337;";
 
-pub(super) struct ItermGraphics(Vec<u8>);
+pub(super) struct ItermGraphics<'a>(&'a [u8]);
 
-impl ItermGraphics {
+impl ItermGraphics<'_> {
     pub(super) fn payload(&self) -> &[u8] {
         &self.0[ITERM_OSC_PREFIX.len()..]
     }
 }
 
-impl std::fmt::Debug for OscAction {
+impl std::fmt::Debug for OscAction<'_> {
     fn fmt(
         &self,
         f: &mut std::fmt::Formatter<'_>,
     ) -> std::fmt::Result {
         match self {
+            Self::Shell(_) => f.write_str("ShellMarker"),
             Self::Standard(bytes, terminator) => {
                 let (command, rest) = crate::osc::split_osc(bytes);
                 match crate::osc::osc_number(command) {
@@ -180,7 +182,7 @@ where
             *byte,
         ))),
         Action::OscDispatch(data, terminator) => {
-            TerminalAction::Osc(classify_osc_action(std::mem::take(data), *terminator))
+            TerminalAction::Osc(classify_osc_action(data, *terminator))
         }
         Action::ApcDispatch(data) if data.starts_with(b"25a1;") => {
             TerminalAction::Apc(ApcAction::Glyph(std::mem::take(data)))
@@ -287,9 +289,10 @@ pub(super) fn apply_vt52_action(
 }
 
 pub(super) fn apply_osc_action(
-    action: OscAction,
+    action: OscAction<'_>,
     access: &mut crate::processing::TerminalAccess<'_, '_>,
     effects: &mut TerminalEffects,
+    split: Option<&crate::osc::SplitOscRevisions>,
 ) {
     match action {
         OscAction::TextSizing(data) => {
@@ -300,15 +303,17 @@ pub(super) fn apply_osc_action(
             crate::parser::write::put_sized_text(
                 active,
                 &view,
-                &data,
+                data,
                 terminal.modes.insert_mode,
                 preserve_scrollback,
                 terminal.modes.grapheme_mode,
             );
         }
-        OscAction::Standard(data, terminator) => handle_osc(&data, terminator, access, effects),
-        OscAction::ItermGraphics(_) => {
-            unreachable!("image actions are dispatched before OSC application")
+        OscAction::Standard(data, terminator) => {
+            handle_osc(data, terminator, access, effects, split)
+        }
+        OscAction::ItermGraphics(_) | OscAction::Shell(_) => {
+            unreachable!("image and shell actions are dispatched before OSC application")
         }
     }
 }
@@ -369,13 +374,16 @@ fn classify_vt52_cursor_action<'a>(
 }
 
 fn classify_osc_action(
-    data: Vec<u8>,
+    data: &[u8],
     terminator: vtepp::OscTerminator,
-) -> OscAction {
+) -> OscAction<'_> {
+    if let Some(action) = crate::osc::shell_integration::classify_shell_marker(data) {
+        return OscAction::Shell(action);
+    }
     if data.starts_with(b"66;") {
         return OscAction::TextSizing(data);
     }
-    if classify_iterm_graphics(&data).is_some() {
+    if classify_iterm_graphics(data).is_some() {
         return OscAction::ItermGraphics(ItermGraphics(data));
     }
     OscAction::Standard(data, terminator)
@@ -388,7 +396,8 @@ pub(super) fn classify_iterm_graphics(data: &[u8]) -> Option<image41::iterm::Fil
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::MainCsiAction;
+    use crate::parser::QueryReport;
+    use crate::parser::ScreenEdit;
 
     #[test]
     fn classify_standard_csi_as_csi_dispatch() {
@@ -399,8 +408,8 @@ mod tests {
         let classified = classify_action(&modes, &drcs, &mut Vt52CursorAddr::Idle, &mut action);
         assert!(matches!(
             classified,
-            TerminalAction::Csi(ParsedCsiAction::Main(
-                MainCsiAction::SetGraphicsRendition { .. }
+            TerminalAction::Csi(ParsedCsiAction::Screen(
+                ScreenEdit::SetGraphicsRendition { .. }
             ))
         ));
     }
@@ -414,7 +423,7 @@ mod tests {
         let classified = classify_action(&modes, &drcs, &mut Vt52CursorAddr::Idle, &mut action);
         assert!(matches!(
             classified,
-            TerminalAction::Csi(ParsedCsiAction::ReportTerminalState)
+            TerminalAction::Csi(ParsedCsiAction::Query(QueryReport::ReportTerminalState))
         ));
     }
 
@@ -465,7 +474,7 @@ mod tests {
                     vtepp::OscTerminator::Esc,
                     vtepp::OscTerminator::C1,
                 ] {
-                    let action = classify_osc_action(bytes.clone(), terminator);
+                    let action = classify_osc_action(&bytes, terminator);
                     assert_eq!(format!("{action:?}"), expected);
                 }
             }

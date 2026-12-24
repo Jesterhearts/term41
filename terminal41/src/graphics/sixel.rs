@@ -5,9 +5,8 @@ use crate::Terminal;
 use crate::image::SixelPlan;
 use crate::processing::TerminalAccess;
 use crate::screen;
-use crate::snapshot_dirty;
-use crate::snapshot_dirty::SearchDirtyScope;
-use crate::snapshot_dirty::SnapshotDirtyScope;
+use crate::snapshot_dirty::DirtyHint;
+use crate::snapshot_dirty::ProtocolBaseline;
 
 fn sixel_placement(
     terminal: &Terminal,
@@ -43,47 +42,43 @@ pub(super) fn sixel_plan(
 pub(crate) fn render_and_place_sixel(
     access: &mut TerminalAccess<'_, '_>,
     raster: image41::sixel::SixelRaster<'_>,
-) {
-    let Some(mut plan) = sixel_plan(access.terminal(), &raster) else {
-        return;
-    };
-    // Allow one retry for a resize. Repeated changes must not stall PTY
-    // processing.
+) -> Option<(ProtocolBaseline, DirtyHint)> {
+    let mut plan = sixel_plan(access.terminal(), &raster)?;
+    // Allow one retry for a resize so repeated changes cannot stall the parser.
     for _ in 0..2 {
         let terminal = access.terminal();
-        let Some(_charge) = terminal.images.render_budget.reserve(
+        let _charge = terminal.images.render_budget.reserve(
             plan.output_bytes(&raster),
             terminal.protocol.limits.inline_graphics_decoded_bytes,
-        ) else {
-            return;
-        };
-        let Some(image) = access.without_lock(|| crate::image::render_sixel(raster.clone(), &plan))
-        else {
-            return;
-        };
-        let Some(retry) = try_place_sixel(access.terminal(), &raster, image, plan) else {
-            return;
-        };
-        plan = retry;
+        )?;
+        let image = access.without_lock(|| crate::image::render_sixel(raster.clone(), &plan))?;
+        let terminal = access.terminal();
+        let baseline = ProtocolBaseline::capture(terminal, true);
+        match try_place_sixel(terminal, &raster, image, plan) {
+            Ok(hint) => return Some((baseline, hint)),
+            Err(retry) => plan = retry,
+        }
     }
+    None
 }
 
-/// Return a new plan only when the pixels need to be rendered again.
+/// Return a new plan when the pixels need to be rendered again.
 pub(super) fn try_place_sixel(
     terminal: &mut Terminal,
     raster: &image41::sixel::SixelRaster<'_>,
     image: image41::DecodedImage,
     plan: SixelPlan,
-) -> Option<SixelPlan> {
+) -> Result<DirtyHint, SixelPlan> {
     if raster.transparent() {
         // Recheck the budget and base under the same lock as removal.
-        let current = sixel_plan(terminal, raster)?;
+        let Some(current) = sixel_plan(terminal, raster) else {
+            return Ok(DirtyHint::NONE);
+        };
         if !plan.same_source(&current) {
-            return Some(current);
+            return Err(current);
         }
     }
-    place_sixel_image(terminal, image, raster.size(), plan);
-    None
+    Ok(place_sixel_image(terminal, image, raster.size(), plan))
 }
 
 pub(crate) fn place_sixel_image(
@@ -91,11 +86,10 @@ pub(crate) fn place_sixel_image(
     image: image41::DecodedImage,
     patch_size: (u32, u32),
     plan: SixelPlan,
-) {
+) -> DirtyHint {
     let Some(((row, col), image_rows)) = sixel_placement(terminal, patch_size) else {
-        return;
+        return DirtyHint::NONE;
     };
-    let dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
     let limit = terminal.protocol.limits.inline_graphics_decoded_bytes;
     let (display_width, display_height) = (image.width, image.height);
     let retained = match plan {
@@ -115,7 +109,7 @@ pub(crate) fn place_sixel_image(
         }
     };
     let Some((image, placement_charge)) = retained else {
-        return;
+        return DirtyHint::NONE;
     };
 
     let id = terminal.images.next_image_id;
@@ -151,14 +145,9 @@ pub(crate) fn place_sixel_image(
         &terminal.viewport,
         image_rows,
     );
-    snapshot_dirty::reconcile_after_action(
-        terminal,
-        dirty_before,
-        if scrolled {
-            SnapshotDirtyScope::All
-        } else {
-            SnapshotDirtyScope::CursorRows
-        },
-        SearchDirtyScope::Snapshot,
-    );
+    if scrolled {
+        DirtyHint::SCREEN
+    } else {
+        DirtyHint::CURSOR_ROWS
+    }
 }

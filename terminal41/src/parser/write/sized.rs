@@ -1,10 +1,35 @@
 use sized_text41::parse;
+use smol_str::SmolStr;
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::*;
+use super::cell::clear_overlapping_cells;
+use super::cell::fill_row_style;
+use super::cell::screen_style;
+use super::cell::write_styled_glyph;
+use super::extend::ExtensionMode;
+use super::extend::ExtensionResult;
+use super::extend::extend_previous_cell;
+use super::target::WriteTarget;
+use super::target::insert_end_col;
+use super::target::set_target_last_char;
+use super::wrap::WriteFit;
+use super::wrap::early_wrap_end;
+use super::wrap::page_rows_below;
+use super::wrap::skip_lower_slices_in_row;
 use crate::LineAttr;
+use crate::Screen;
 use crate::TextSize;
 use crate::TextSlice;
+use crate::Viewport;
+use crate::screen::grid;
+use crate::screen::main_print_cols;
+use crate::screen::print_cols_at;
+use crate::screen::row::blank_cell;
+use crate::screen::scroll;
+use crate::screen::scroll::ScrollRegion;
+use crate::screen::{
+    self,
+};
 use crate::text_size::MAX_TEXT_BYTES;
 
 pub(crate) fn put_sized_text(
@@ -68,7 +93,16 @@ pub(crate) fn put_sized_text(
     while let Some((cluster, base_width)) = clusters.next() {
         if base_width == 0 {
             if (!grapheme_mode || screen.grapheme_continuation)
-                && extend_predecessor(&writer, screen, cluster, grapheme_mode)
+                && extend_previous_cell(
+                    screen,
+                    viewport,
+                    WriteTarget::Main {
+                        preserve_top_origin_scrollback: preserve_scrollback,
+                    },
+                    cluster,
+                    insert_mode,
+                    ExtensionMode::Sized { grapheme_mode },
+                ) == ExtensionResult::Extended
             {
                 screen.grapheme_continuation = true;
             }
@@ -105,43 +139,6 @@ pub(crate) fn put_sized_text(
         }
         writer.write_run(screen, top, &run);
     }
-}
-
-fn extend_predecessor(
-    writer: &SizedWriter<'_>,
-    screen: &mut Screen,
-    cluster: &str,
-    grapheme_mode: bool,
-) -> bool {
-    let target = WriteTarget::Main {
-        preserve_top_origin_scrollback: writer.preserve_scrollback,
-    };
-    let viewport = writer.viewport;
-    let insert_mode = writer.insert_mode;
-    if extend_sized_and_record(screen, viewport, target, cluster, insert_mode, true) {
-        return true;
-    }
-
-    let extension = if grapheme_mode {
-        Some(GraphemeExtension::Unicode(None))
-    } else if cluster.starts_with('\u{fe0f}') {
-        Some(GraphemeExtension::EmojiPresentation)
-    } else if cluster.starts_with(is_emoji_modifier) {
-        Some(GraphemeExtension::EmojiModifier)
-    } else {
-        None
-    };
-    if extension.is_some_and(|extension| {
-        extend_grapheme(screen, viewport, target, cluster, insert_mode, extension)
-    }) {
-        return true;
-    }
-
-    let Some((text, width)) = try_extend_prev_main_cell(screen, viewport, cluster, false) else {
-        return false;
-    };
-    set_target_last_char_after_in_place_extension(screen, viewport, target, text, width);
-    true
 }
 
 struct SizedWriter<'a> {
@@ -342,351 +339,6 @@ impl SizedWriter<'_> {
         );
         screen.grapheme_continuation = true;
     }
-}
-
-pub(super) fn extend_sized_predecessor(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    target: WriteTarget,
-    suffix: &str,
-    insert_mode: bool,
-) -> Option<(SmolStr, usize)> {
-    if !matches!(target, WriteTarget::Main { .. }) || suffix.is_ascii() {
-        return None;
-    }
-    let active_row = screen::active_row_index(screen, viewport);
-    let (row, col) = if let Some(col) = screen.cursor.col.checked_sub(1) {
-        (active_row, col as usize)
-    } else {
-        wrapped_predecessor(screen, active_row)?
-    };
-    let slice = screen.grid.rows.get(row)?.sized_text_at(col)?;
-    if slice.row_offset != 0
-        || slice.columns().end != col + 1
-        || slice.text.len().saturating_add(suffix.len()) > MAX_TEXT_BYTES
-    {
-        return None;
-    }
-    let previous = &slice.text[usize::from(slice.last_grapheme_start)..];
-    let extended = SmolStr::from_iter([previous, suffix]);
-    // A standalone prepend mark also has zero width, but belongs with the next
-    // base.
-    if extended.graphemes(true).nth(1).is_some() {
-        return None;
-    }
-    let text = if slice.last_grapheme_start == 0 {
-        extended.clone()
-    } else {
-        SmolStr::from_iter([slice.text.as_str(), suffix])
-    };
-    let width = crate::sized_grapheme_width(&extended);
-    let natural_width = width * usize::from(slice.size.columns_per_cell());
-    let col = slice.col;
-    let occupied_width = if slice.natural_width && natural_width > slice.width && row == active_row
-    {
-        grow_predecessor(
-            screen,
-            viewport,
-            row,
-            &slice.clone(),
-            natural_width,
-            insert_mode,
-        )
-    } else {
-        slice.width
-    };
-    grid::sized::replace_text(&mut screen.grid, row, col, occupied_width, text);
-    Some((extended, width))
-}
-
-/// Grow the block in place if its trailing cells fit. Otherwise keep its
-/// occupied width so the suffix can still be rendered on the existing block.
-fn grow_predecessor(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    top: usize,
-    slice: &TextSlice,
-    width: usize,
-    insert_mode: bool,
-) -> usize {
-    let viewport = &screen::screen_viewport(screen, viewport);
-    let extra = slice.columns().end..slice.col + width;
-    let display_cols = current_row_display_cols(screen, viewport);
-    let cols = if slice.col <= screen.right_margin as usize {
-        display_cols.min(screen.right_margin + 1)
-    } else {
-        display_cols
-    };
-    if extra.end > cols as usize
-        || screen.grid.rows[top]
-            .sized_text
-            .iter()
-            .any(|slice| slice.row_offset != 0 && slice.intersects(&extra))
-    {
-        return slice.width;
-    }
-
-    let rows = top..top + usize::from(slice.size.rows());
-    if insert_mode {
-        let end_col = insert_end_col(screen, viewport, slice.col as u32);
-        grid::sized::insert_columns(
-            &mut screen.grid,
-            &mut screen.images,
-            rows.clone(),
-            extra.start..end_col as usize,
-            extra.len(),
-        );
-    }
-    for (offset, row) in rows.enumerate() {
-        screen.grid.track_command_cell_edit(row, extra.clone());
-        grid::sized::erase_intersecting(&mut screen.grid, row, extra.clone(), false);
-        crate::image::clear_anchored_cells(
-            &mut screen.images,
-            row,
-            row + 1,
-            extra.start,
-            extra.end,
-        );
-        screen.grid.track_row_damage(row);
-        let row = &mut screen.grid.rows[row];
-        let style = cell_style(row, slice.col);
-        if row.has_wide_cells {
-            clear_overlapping_cells(row, extra.start, extra.end, style);
-        }
-        if offset == 0 {
-            if row.wrap_end.is_some_and(|end| extra.end > end) {
-                row.wrap_end = None;
-            }
-            row.cells[extra.clone()].fill(continuation_cell());
-            row.has_wide_cells = true;
-        } else {
-            row.cells[extra.clone()].fill_with(blank_cell);
-        }
-        fill_row_style(row, extra.start, extra.len(), style);
-    }
-    screen.cursor.col = extra.end as u32;
-    width
-}
-
-/// Locate a write before changing cells, wrap markers, or scrollback.
-/// The plan records only the columns from which to wrap and the destination.
-pub(super) struct WriteFit {
-    row: u32,
-    col: usize,
-    row_scrolls: u32,
-    rectangle_cleared: bool,
-    wraps: Vec<usize>,
-    skipped_slice: bool,
-}
-
-impl WriteFit {
-    fn new(screen: &Screen) -> Self {
-        Self {
-            row: screen.cursor.row,
-            col: screen.cursor.col as usize,
-            row_scrolls: 0,
-            rectangle_cleared: false,
-            wraps: Vec::new(),
-            skipped_slice: false,
-        }
-    }
-
-    pub(super) fn relocate_grapheme(
-        screen: &Screen,
-        viewport: &Viewport,
-        col: usize,
-        width: usize,
-        overhang: bool,
-    ) -> Option<(Self, usize)> {
-        let mut fit = Self::new(screen);
-        let mut width = width;
-        if overhang {
-            fit.wrap(screen, viewport);
-            width = width.min(fit.print_cols(screen, viewport).saturating_sub(fit.col));
-        } else {
-            fit.col = col;
-        }
-        (width > 0 && fit.skip_lower_slices(screen, viewport, width)).then_some((fit, width))
-    }
-
-    fn print_cols(
-        &self,
-        screen: &Screen,
-        viewport: &Viewport,
-    ) -> usize {
-        let attr = self
-            .source_row(screen, viewport, self.row)
-            .map_or(LineAttr::Normal, |row| row.line_attr);
-        print_cols_at(screen, attr.display_cols(viewport.cols), self.col as u32) as usize
-    }
-
-    fn source_row<'a>(
-        &self,
-        screen: &'a Screen,
-        viewport: &Viewport,
-        mut row: u32,
-    ) -> Option<&'a Row> {
-        // Whole-row scrolling maps each affected row back to its original
-        // position. The last rows are blank unless the page reveals more rows.
-        if self.row_scrolls != 0 && row >= screen.scroll_top {
-            let below = if matches!(
-                scroll::full_width_scroll_region(screen, viewport),
-                ScrollRegion::Viewport
-            ) {
-                page_rows_below(screen, viewport)
-            } else {
-                0
-            };
-            let last_source = screen.scroll_bottom + below;
-            if row <= last_source {
-                row += self.row_scrolls;
-                if row > last_source {
-                    return None;
-                }
-            }
-        }
-        screen
-            .grid
-            .rows
-            .get(screen::visible_row_index(screen, viewport, row))
-    }
-
-    fn wrap(
-        &mut self,
-        screen: &Screen,
-        viewport: &Viewport,
-    ) {
-        self.wraps.push(self.col);
-        let (col, region) = soft_wrap_destination(screen, viewport, self.col as u32);
-        self.col = col as usize;
-        if self.row == screen.scroll_bottom {
-            if matches!(region, ScrollRegion::Rectangle { .. }) {
-                self.rectangle_cleared = true;
-            } else {
-                self.row_scrolls += 1;
-                self.rectangle_cleared = false;
-            }
-        } else if self.row < viewport.rows - 1 {
-            self.row += 1;
-        }
-        self.col = self.col.min(self.print_cols(screen, viewport) - 1);
-    }
-
-    fn skip_lower_slices(
-        &mut self,
-        screen: &Screen,
-        viewport: &Viewport,
-        width: usize,
-    ) -> bool {
-        loop {
-            let cols = self.print_cols(screen, viewport);
-            if self.col + width > cols {
-                return false;
-            }
-            // A rectangular wrap starts at the left edge of the cleared
-            // interval, and the fit check keeps the write inside that interval.
-            if self.rectangle_cleared {
-                return true;
-            }
-            let Some(row) = self.source_row(screen, viewport, self.row) else {
-                return true;
-            };
-            let next = skip_lower_slices_in_row(row, self.col, width, cols);
-            self.skipped_slice |= next != self.col;
-            if next + width <= cols {
-                self.col = next;
-                return true;
-            }
-            if !can_wrap_past_row(screen, viewport, self.row) {
-                return false;
-            }
-            // The slice can extend beyond the margin that caused the wrap.
-            self.wrap(screen, viewport);
-        }
-    }
-
-    pub(super) fn apply(
-        self,
-        screen: &mut Screen,
-        viewport: &Viewport,
-        preserve_scrollback: bool,
-        mut wrap_end: Option<usize>,
-    ) {
-        for col in self.wraps {
-            screen.cursor.col = col as u32;
-            screen::ensure_cursor_row_exists(screen, viewport);
-            soft_wrap(screen, viewport, preserve_scrollback, wrap_end.take());
-        }
-        debug_assert_eq!(screen.cursor.row, self.row);
-        screen.cursor.col = self.col as u32;
-        screen.grid.edits.sized_text_changed |= self.skipped_slice;
-    }
-}
-
-fn page_rows_below(
-    screen: &Screen,
-    viewport: &Viewport,
-) -> u32 {
-    screen.page_memory.as_ref().map_or(0, |page| {
-        page.lines_per_page
-            .saturating_sub(viewport.rows + page.display_top)
-    })
-}
-
-/// Find enough contiguous cells for a write, skipping the reserved cells
-/// in lower slices even when DECAWM is off.
-pub(super) fn skip_lower_slices(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    width: usize,
-    preserve_scrollback: bool,
-) -> Option<usize> {
-    loop {
-        screen::ensure_cursor_row_exists(screen, viewport);
-        let row = screen::active_row_index(screen, viewport);
-        let col = screen.cursor.col as usize;
-        let cols = main_print_cols(screen, viewport) as usize;
-        if col + width > cols {
-            return None;
-        }
-        let next_col = skip_lower_slices_in_row(&screen.grid.rows[row], col, width, cols);
-        if next_col == col {
-            return Some(width);
-        }
-        screen.grid.edits.sized_text_changed = true;
-        if next_col + width > cols && can_wrap_past_row(screen, viewport, screen.cursor.row) {
-            // Wrap from the attempted write, not from the end of the slice.
-            soft_wrap(screen, viewport, preserve_scrollback, None);
-        } else {
-            screen.cursor.col = next_col as u32;
-            return (next_col + width <= cols).then_some(width);
-        }
-    }
-}
-
-fn can_wrap_past_row(
-    screen: &Screen,
-    viewport: &Viewport,
-    row: u32,
-) -> bool {
-    row < viewport.rows - 1 || row == screen.scroll_bottom
-}
-
-pub(super) fn skip_lower_slices_in_row(
-    row: &Row,
-    mut col: usize,
-    width: usize,
-    cols: usize,
-) -> usize {
-    for slice in &row.sized_text {
-        if slice.row_offset != 0 && slice.intersects(&(col..col + width)) {
-            col = slice.columns().end;
-            if col + width > cols {
-                break;
-            }
-        }
-    }
-    col
 }
 
 #[cfg(test)]

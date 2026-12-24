@@ -119,14 +119,8 @@ fn coverage(
     terminal: &Terminal,
 ) -> String {
     if let Some(cp) = field.strip_prefix("cp=").and_then(scalar) {
-        let registered = Slot::new(cp).is_some_and(|slot| {
-            terminal
-                .protocol
-                .drcs
-                .render_glyphs()
-                .registration(slot)
-                .is_some()
-        });
+        let registered =
+            Slot::new(cp).is_some_and(|slot| terminal.protocol.drcs.has_registration(slot));
         let system = terminal
             .metrics
             .grapheme_widths

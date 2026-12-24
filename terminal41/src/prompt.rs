@@ -1,6 +1,7 @@
 //! Helpers for shell-integration prompt metadata.
 
 mod command_document;
+pub(crate) mod trust;
 
 use std::collections::HashMap;
 use std::time::Duration;

@@ -61,7 +61,7 @@ const MAX_CONTROL_BYTES: usize = 4096;
 pub use self::file::KittyFileRequest;
 pub(crate) use self::file::PendingKittyFiles;
 pub use self::file::PreparedKittyFile;
-use self::file::apply_decoded_kitty_file_request;
+use self::file::apply_decoded_kitty_file;
 pub(crate) use self::file::apply_kitty_file_with_access;
 pub(crate) use self::file::deny_kitty_file_request;
 pub(crate) use self::file::reject_kitty_file;
@@ -582,7 +582,7 @@ fn apply_auto_approved(
 ) {
     for request in auto_approved {
         let decoded = access.without_lock(|| decode_kitty_file_request(&request));
-        apply_decoded_kitty_file_request(access, request, decoded, pending_output);
+        apply_decoded_kitty_file(access, request, decoded, pending_output);
     }
 }
 
@@ -1746,14 +1746,15 @@ mod tests {
         assert!(!empty.same_source(&original));
         let rendered = crate::image::render_sixel(raster.clone(), &original).unwrap();
         term.process(b"\x1bP7;1qA@\x1b\\\x1b[H");
-        let retry =
-            super::sixel::try_place_sixel(&mut term.inner, &raster, rendered, original).unwrap();
+        let retry = super::sixel::try_place_sixel(&mut term.inner, &raster, rendered, original)
+            .err()
+            .unwrap();
         assert!(retry.same_source(&plan(&term)));
         let rendered = crate::image::render_sixel(raster.clone(), &retry).unwrap();
         term.protocol.limits.inline_graphics_decoded_bytes =
             crate::image::PlacementCharge::BYTES + 16;
         let base = term.active.images.values().next().unwrap().clone();
-        assert!(super::sixel::try_place_sixel(&mut term.inner, &raster, rendered, retry).is_none());
+        assert!(super::sixel::try_place_sixel(&mut term.inner, &raster, rendered, retry).is_ok());
         assert!(term.active.images.contains_key(&base.id));
         assert_eq!(term.cursor(), (0, 0));
     }

@@ -2,13 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use font41::attrs::CellAttrs;
-use palette::Srgb;
 use smol_str::SmolStr;
 
 use super::sized;
 use crate::Viewport;
-use crate::color::ColorSource;
 use crate::color::PenState;
 use crate::screen::grid::AttrChangeExtent;
 use crate::screen::grid::Grid;
@@ -27,13 +24,7 @@ pub(crate) fn fill_rect(
     bottom: u32,
     right: u32,
     ch: SmolStr,
-    fg: Srgb<u8>,
-    fg_index: ColorSource,
-    bg: Srgb<u8>,
-    bg_index: ColorSource,
-    attrs: CellAttrs,
-    underline_color: Option<Srgb<u8>>,
-    underline_index: ColorSource,
+    pen: &PenState,
 ) {
     let first_visible = grid.ensure_viewport_rows(viewport);
     let left = left as usize;
@@ -54,17 +45,8 @@ pub(crate) fn fill_rect(
         }
         row.invalidate_kitty_placeholders();
         row.cells[left..right_excl].fill(ch.clone());
-        let pen = PenState {
-            fg,
-            fg_index,
-            bg,
-            bg_index,
-            attrs,
-            underline_color,
-            underline_index,
-        };
         row.meta[left..right_excl].fill(
-            crate::CellMeta::from_pen(pen, None)
+            crate::CellMeta::from_pen(*pen, None)
                 .with_space(CellSpace::from_printed_space(ch == " ")),
         );
     }

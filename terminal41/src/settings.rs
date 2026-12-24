@@ -241,7 +241,7 @@ pub(crate) fn set_feature_permissions(
             protocol.kitty_file_policy_generation.wrapping_add(1);
     }
     if protocol.feature_permissions.clipboard != permissions.clipboard {
-        protocol.kitty_clipboard = None;
+        protocol.kitty_clipboard.cancel();
         protocol.paste_grant = None;
     }
     if !permissions.notifications {

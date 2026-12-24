@@ -239,14 +239,11 @@ pub(crate) fn drain_clipboard_read(
     permissions: &ClipboardPermissions,
     output: &mut crate::TerminalEffects,
 ) {
-    let permitted = |request: &QueuedClipboardRead| match permissions.read {
-        PermissionPolicy::Allow => true,
-        PermissionPolicy::Ask => match request.origin {
-            ClipboardReadOrigin::Automatic => false,
-            #[cfg(feature = "native-session")]
-            ClipboardReadOrigin::Approved(..) => true,
-        },
-        PermissionPolicy::Deny => false,
+    let permitted = |request: &QueuedClipboardRead| {
+        super::clipboard_permitted(
+            permissions.read,
+            !matches!(request.origin, ClipboardReadOrigin::Automatic),
+        )
     };
     loop {
         let now = Instant::now();
@@ -435,7 +432,9 @@ impl ClipboardApproval {
                     job.write_completed = Some(Box::new(write_completed));
                 } else {
                     job.foreground = Some(
-                        foreground.ok_or("Clipboard read canceled: missing foreground process")?,
+                        foreground
+                            .ok_or("Clipboard read canceled: missing foreground process")?
+                            .into(),
                     );
                 }
                 QueuedClipboardRequest::Kitty(Box::new(job))
@@ -445,13 +444,13 @@ impl ClipboardApproval {
                 response_selector,
                 c1_mode,
             } => {
-                let (foreground, group) =
+                let foreground =
                     foreground.ok_or("Clipboard read canceled: missing foreground process")?;
                 QueuedClipboardRequest::Read(QueuedClipboardRead {
                     kind,
                     selector: response_selector,
                     c1_mode,
-                    origin: ClipboardReadOrigin::Approved(foreground, group),
+                    origin: ClipboardReadOrigin::Approved(foreground.into()),
                     deadline: None,
                     following_replies: Vec::new(),
                 })
@@ -476,10 +475,10 @@ impl ClipboardApproval {
 #[cfg(test)]
 mod tests {
     use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64;
     use clip41::Clipboard;
     use parking_lot::Mutex;
 
-    use super::super::BASE64;
     use super::super::osc52::INLINE_REPLY_TEXT_BYTES;
     use super::super::osc52::MAX_REPLY_TEXT_BYTES;
     use super::*;

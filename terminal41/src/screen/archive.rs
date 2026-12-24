@@ -78,7 +78,7 @@ pub(crate) struct ArchivedObservedCommand {
     pub capture: ObservedCommand,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ObservedCommand {
     pub(crate) text: Option<String>,
     pub(crate) rerunnable: bool,

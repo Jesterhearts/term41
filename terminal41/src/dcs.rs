@@ -184,8 +184,24 @@ pub(crate) fn dispatch_hook(
     access: &mut crate::processing::TerminalAccess<'_, '_>,
     effects: &mut TerminalEffects,
 ) {
+    use crate::snapshot_dirty::ProtocolBaseline;
     let action = parse_dcs_hook(hook, access.terminal().protocol.limits);
-    apply_dcs_action(action, access, effects);
+    if let ParsedDcsAction::Sixel { params, payload } = action {
+        let terminal = access.terminal();
+        let limit = terminal.protocol.limits.inline_graphics_decoded_bytes;
+        let background = terminal.colors.palette.bg;
+        if let Some(raster) = access
+            .without_lock(|| image41::sixel::measure_sixel(params, &payload, limit, background))
+            && let Some((baseline, hint)) = crate::graphics::render_and_place_sixel(access, raster)
+        {
+            baseline.reconcile(access.terminal(), hint);
+        }
+        return;
+    }
+    let terminal = access.terminal();
+    let baseline = ProtocolBaseline::capture(terminal, false);
+    let hint = apply_dcs_action(action, terminal, effects);
+    baseline.reconcile(terminal, hint);
 }
 
 fn parse_dcs_hook(
@@ -248,10 +264,10 @@ fn flat_params(params: &vtepp::Params) -> Vec<u16> {
 
 fn apply_dcs_action(
     action: ParsedDcsAction,
-    access: &mut crate::processing::TerminalAccess<'_, '_>,
+    terminal: &mut crate::Terminal,
     effects: &mut TerminalEffects,
-) {
-    let terminal = access.terminal();
+) -> crate::snapshot_dirty::DirtyHint {
+    use crate::snapshot_dirty::DirtyHint;
     match action {
         ParsedDcsAction::Ignore => {}
         ParsedDcsAction::XtGetTCaps { payload } => {
@@ -266,15 +282,7 @@ fn apply_dcs_action(
         ParsedDcsAction::RequestStatusString { payload } => {
             report::handle_decrqss(&payload, terminal, &mut effects.host_bytes);
         }
-        ParsedDcsAction::Sixel { params, payload } => {
-            let limit = terminal.protocol.limits.inline_graphics_decoded_bytes;
-            let background = terminal.colors.palette.bg;
-            if let Some(raster) = access
-                .without_lock(|| image41::sixel::measure_sixel(params, &payload, limit, background))
-            {
-                crate::graphics::render_and_place_sixel(access, raster);
-            }
-        }
+        ParsedDcsAction::Sixel { .. } => unreachable!("sixel is applied with off-lock rendering"),
         ParsedDcsAction::AssignUserPreferredSupplementalSet { ps, payload } => {
             if let Some(upss) = charset::parse_upss_assignment(ps, &payload) {
                 for screen in [&mut terminal.active, &mut terminal.stash] {
@@ -289,7 +297,7 @@ fn apply_dcs_action(
                     .drcs
                     .define(&params, &payload, terminal.protocol.limits)
             else {
-                return;
+                return DirtyHint::NONE;
             };
             // Designated slots still refer to this buffer after a reload.
             // Keep the size used for translation and cursor reports in sync.
@@ -313,7 +321,6 @@ fn apply_dcs_action(
                 &payload,
                 &mut terminal.active,
                 &terminal.viewport,
-                &mut terminal.modes,
                 &terminal.protocol.drcs,
             );
             let page_after = terminal
@@ -321,10 +328,11 @@ fn apply_dcs_action(
                 .page_memory
                 .as_ref()
                 .map(|page| page.active_page);
-            if page_before != page_after {
-                terminal.search.invalidate();
-                terminal.invalidate_snapshot_rows();
-            }
+            return if page_before != page_after {
+                DirtyHint::PAGE
+            } else {
+                DirtyHint::NONE
+            };
         }
         ParsedDcsAction::RestoreTabStopReport { payload } => {
             report::restore_dectabsr(&payload, &mut terminal.active);
@@ -333,12 +341,13 @@ fn apply_dcs_action(
             report::restore_dectsr(&payload, &mut terminal.active);
         }
         ParsedDcsAction::RestoreColorTable { payload } => {
-            apply::restore_dec_color_table(terminal, &payload);
+            return crate::dynamic_color::restore_dec_color_table(terminal, &payload);
         }
         ParsedDcsAction::DefineMacro { params, payload } => {
             apply::define_macro(terminal, params, &payload);
         }
     }
+    DirtyHint::NONE
 }
 
 #[cfg(test)]

@@ -4,17 +4,18 @@ use vtepp::Action;
 use crate::ShellIntegrationPhase;
 use crate::Terminal;
 use crate::TerminalEffects;
-use crate::dec::color::restore_color_table;
 use crate::dispatch;
-use crate::dynamic_color::effective_runtime_palette;
-use crate::dynamic_color::sync_effective_palette;
 use crate::graphics;
 use crate::mode::PrivateMode;
+use crate::osc::SplitOscRevisions;
 use crate::osc::shell_integration;
+use crate::osc::shell_integration::VscodeMetadataRevision;
 use crate::parser::BorrowedParams;
 use crate::parser::CsiPreparation;
-use crate::parser::MainCsiAction;
+use crate::parser::DecExtension;
+use crate::parser::ModeAction;
 use crate::parser::ParsedCsiAction;
+use crate::parser::ScreenEdit;
 use crate::parser::csi_preparation;
 use crate::processing::TerminalAccess;
 use crate::screen;
@@ -23,36 +24,6 @@ use crate::snapshot_dirty::SearchDirtyScope;
 use crate::snapshot_dirty::SnapshotDirtyScope;
 #[cfg(test)]
 use crate::test_support::TestTerm;
-
-pub(crate) fn restore_dec_color_table(
-    terminal: &mut Terminal,
-    payload: &[u8],
-) -> bool {
-    let old_table = terminal.colors.dec_color.table;
-    if !restore_color_table(
-        std::sync::Arc::make_mut(&mut terminal.colors.dec_color),
-        payload,
-    ) {
-        return false;
-    }
-    if old_table == terminal.colors.dec_color.table {
-        return true;
-    }
-    let palette = effective_runtime_palette(
-        &terminal.colors.base_palette,
-        &terminal.colors.runtime_colors,
-        &terminal.colors.dec_color,
-    );
-    sync_effective_palette(
-        [&mut terminal.active, &mut terminal.stash],
-        &mut terminal.colors.palette,
-        &terminal.colors.dec_color,
-        palette,
-        true,
-    );
-    terminal.snapshot.mark_all();
-    true
-}
 
 pub(crate) fn define_macro(
     terminal: &mut Terminal,
@@ -103,6 +74,7 @@ pub(crate) fn emoji_policy(terminal: &Terminal) -> EmojiPolicy {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScrollbackPreparation {
+    Unchanged,
     Preserve,
     Resize,
     Archive,
@@ -200,46 +172,31 @@ fn action_plan(
             if plan.csi == CsiPreparation::Resize {
                 plan.scrollback = ScrollbackPreparation::Resize;
             }
-            use ParsedCsiAction::Main;
             match action {
-                Main(MainCsiAction::SetGraphicsRendition { .. }) => {
+                ParsedCsiAction::Screen(ScreenEdit::SetGraphicsRendition { .. }) => {
                     plan.preserve_grapheme = true;
                     plan.snapshot = SnapshotDirtyScope::None;
                     plan.search = SearchDirtyScope::None;
                 }
                 ParsedCsiAction::Unsupported
-                | ParsedCsiAction::ReportTerminalState
-                | ParsedCsiAction::ReportColorTable(_)
-                | ParsedCsiAction::ColorStack(crate::dynamic_color::StackAction::Report)
-                | ParsedCsiAction::PrivateDeviceStatusReport { .. }
-                | ParsedCsiAction::ReportStatus { .. }
-                | ParsedCsiAction::QueryPrivateMode { .. }
-                | ParsedCsiAction::QueryAnsiMode { .. }
-                | ParsedCsiAction::RectangleChecksum(_)
-                | ParsedCsiAction::ReportUserPreferredSupplementalSet
-                | ParsedCsiAction::ReportXtVersion
-                | ParsedCsiAction::ReportSecondaryDeviceAttrs
-                | ParsedCsiAction::ReportTertiaryDeviceAttrs
-                | Main(
-                    MainCsiAction::ReportPrimaryDeviceAttrs
-                    | MainCsiAction::DeviceStatusReport { .. }
-                    | MainCsiAction::ReportPixelSize
-                    | MainCsiAction::ReportCellSize
-                    | MainCsiAction::ReportTextSize
-                    | MainCsiAction::ReportScreenSize,
-                ) => {
+                | ParsedCsiAction::Query(_)
+                | ParsedCsiAction::Extension(DecExtension::ColorStack(
+                    crate::dynamic_color::StackAction::Report,
+                )) => {
                     plan.snapshot = SnapshotDirtyScope::None;
                     plan.search = SearchDirtyScope::None;
                 }
-                Main(_) if status => {
+                action if status && crate::parser::status::targets_status(action) => {
                     plan.snapshot = CursorRows;
                     plan.search = SearchDirtyScope::None;
                 }
-                Main(MainCsiAction::EraseInDisplay { mode: 3 }) => {
+                ParsedCsiAction::Screen(ScreenEdit::EraseInDisplay { mode: 3 }) => {
                     plan.clear_history =
                         !screen.is_alternate() && !screen::page_memory_active(screen);
                 }
-                Main(MainCsiAction::RepeatLastChar { .. }) => plan.search = search_rows,
+                ParsedCsiAction::Screen(ScreenEdit::RepeatLastChar { .. }) => {
+                    plan.search = search_rows
+                }
                 _ => {}
             }
         }
@@ -255,14 +212,19 @@ fn action_plan(
         TerminalAction::Osc(action) => {
             plan.check_directory = true;
             match action {
-                OscAction::Standard(bytes, _)
-                    if shell_integration::is_prompt_start_marker(bytes) =>
-                {
-                    plan.scrollback = ScrollbackPreparation::Archive;
-                }
                 OscAction::ItermGraphics(_) => plan.scrollback = ScrollbackPreparation::Graphics,
                 OscAction::TextSizing(_) => plan.preserve_grapheme = true,
-                OscAction::Standard(..) => {}
+                OscAction::Standard(data, _) => {
+                    // A bookmark can create the row it marks.
+                    let bookmark = data
+                        .strip_suffix(b";SetMark")
+                        .and_then(crate::osc::osc_number)
+                        == Some(1337);
+                    if !bookmark {
+                        plan.scrollback = ScrollbackPreparation::Unchanged;
+                    }
+                }
+                OscAction::Shell(_) => {}
             }
         }
         TerminalAction::Apc(dispatch::ApcAction::Glyph(_)) => {}
@@ -289,7 +251,7 @@ impl Terminal {
         match bytes {
             b"\r" | b"\n" | b"\r\n" | b"\x08" | b"\t" => {
                 for &byte in bytes {
-                    let _ = apply(&mut access, Action::Execute(byte), &mut effects);
+                    let _ = apply(&mut access, Action::Execute(byte), &mut effects, None);
                 }
             }
             _ => {
@@ -299,7 +261,7 @@ impl Terminal {
                 if text.chars().any(char::is_control) {
                     return false;
                 }
-                let _ = apply(&mut access, Action::PrintText(text), &mut effects);
+                let _ = apply(&mut access, Action::PrintText(text), &mut effects, None);
             }
         }
         self.settle_scrollback();
@@ -316,6 +278,7 @@ pub(crate) fn apply(
     access: &mut TerminalAccess<'_, '_>,
     action: Action<'_>,
     effects: &mut TerminalEffects,
+    split: Option<&SplitOscRevisions>,
 ) -> dispatch::PendingApplication {
     // UTF-8 encoded C1 scalars are neither printable nor raw C1 commands.
     // Filter both contiguous text and scalars split across reads.
@@ -323,7 +286,7 @@ pub(crate) fn apply(
     match action {
         Action::PrintText(text) if text.contains(is_c1) => {
             for part in text.split(is_c1).filter(|part| !part.is_empty()) {
-                let _ = apply_action(access, Action::PrintText(part), effects);
+                let _ = apply_action(access, Action::PrintText(part), effects, None);
             }
             dispatch::PendingApplication::None
         }
@@ -331,7 +294,7 @@ pub(crate) fn apply(
         Action::CancelApc { identifier } if identifier != Some(b'G') => {
             dispatch::PendingApplication::None
         }
-        _ => apply_action(access, action, effects),
+        _ => apply_action(access, action, effects, split),
     }
 }
 
@@ -339,17 +302,10 @@ fn apply_action(
     access: &mut TerminalAccess<'_, '_>,
     mut action: Action<'_>,
     effects: &mut TerminalEffects,
+    split: Option<&SplitOscRevisions>,
 ) -> dispatch::PendingApplication {
     let terminal = access.terminal();
     let trusted_prompt_before = terminal.trusted_shell_prompt();
-    let private_prompt_marker = if let Action::OscDispatch(bytes, _) = &action {
-        if !shell_integration::observe_wire_marker(terminal, bytes, effects) {
-            return dispatch::PendingApplication::None;
-        }
-        shell_integration::is_private_prompt_marker(bytes)
-    } else {
-        false
-    };
     let action = dispatch::classify_action(
         &terminal.modes,
         &terminal.protocol.drcs,
@@ -362,17 +318,16 @@ fn apply_action(
             terminal.settle_scrollback();
         }
         dispatch::TerminalAction::Apc(_) => {}
-        _ if !private_prompt_marker => trace!("Classified action: {:?}", action),
-        _ => {}
+        _ => trace!("Classified action: {:?}", action),
     }
 
     use dispatch::TerminalAction::Csi;
     let (modes, restore) = match action {
-        Csi(ParsedCsiAction::SetPrivateModes {
+        Csi(ParsedCsiAction::Mode(ModeAction::SetPrivateModes {
             enable: true,
             modes,
-        }) => (modes, false),
-        Csi(ParsedCsiAction::RestorePrivateModes { modes })
+        })) => (modes, false),
+        Csi(ParsedCsiAction::Mode(ModeAction::RestorePrivateModes { modes }))
             if terminal
                 .saved_private_modes
                 .get(&PrivateMode::SynchronizedUpdate)
@@ -380,16 +335,16 @@ fn apply_action(
         {
             (modes, true)
         }
-        _ => return apply_classified(access, action, effects, trusted_prompt_before),
+        _ => return apply_classified(access, action, effects, trusted_prompt_before, split),
     };
     let private_modes_action = |modes| {
         Csi(if restore {
-            ParsedCsiAction::RestorePrivateModes { modes }
+            ParsedCsiAction::Mode(ModeAction::RestorePrivateModes { modes })
         } else {
-            ParsedCsiAction::SetPrivateModes {
+            ParsedCsiAction::Mode(ModeAction::SetPrivateModes {
                 enable: true,
                 modes,
-            }
+            })
         })
     };
     let mut remaining = modes;
@@ -401,6 +356,7 @@ fn apply_action(
                 private_modes_action(before),
                 effects,
                 trusted_prompt_before,
+                None,
             );
         }
         // The captured scene includes earlier modes in this CSI, after their
@@ -412,6 +368,7 @@ fn apply_action(
             private_modes_action(begin),
             effects,
             trusted_prompt_before,
+            None,
         );
         if after.is_empty() {
             return dispatch::PendingApplication::None;
@@ -423,6 +380,7 @@ fn apply_action(
         private_modes_action(remaining),
         effects,
         trusted_prompt_before,
+        None,
     )
 }
 
@@ -440,12 +398,13 @@ pub(crate) fn apply_columns(
     let terminal = access.terminal();
     let old_cols = terminal.viewport.cols;
     let trusted_prompt = terminal.trusted_shell_prompt();
-    let action = ParsedCsiAction::Resize(crate::parser::ResizeCsiAction::Columns(cols));
+    let action = ParsedCsiAction::Resize(crate::parser::ResizeAction::Columns(cols));
     apply_classified(
         access,
         dispatch::TerminalAction::Csi(action),
         effects,
         trusted_prompt,
+        None,
     );
     let changed = access.terminal().viewport.cols != old_cols;
     effects.text_area_changed |= changed;
@@ -460,7 +419,7 @@ struct ActionBaseline {
     input_context: snapshot_dirty::InputContextState,
     trusted_prompt_before: bool,
     directory: Option<(Option<std::path::PathBuf>, bool)>,
-    reading_position: Option<(screen::ReadingPosition, screen::ReadingShape)>,
+    reading_position: Option<snapshot_dirty::ReadingAnchor>,
     was_on_alt_screen: bool,
     old_cols: u32,
     had_selection_before_archive: bool,
@@ -497,12 +456,7 @@ fn begin_action(
             plan.scrollback,
             ScrollbackPreparation::Preserve | ScrollbackPreparation::Archive
         ) {
-        screen::reading_position(&terminal.active, &terminal.viewport).map(|position| {
-            (
-                position,
-                screen::reading_shape(&terminal.active, &terminal.viewport),
-            )
-        })
+        snapshot_dirty::ReadingAnchor::capture(terminal)
     } else {
         None
     };
@@ -526,8 +480,35 @@ fn apply_classified(
     action: dispatch::TerminalAction<'_>,
     effects: &mut TerminalEffects,
     trusted_prompt_before: bool,
+    split: Option<&SplitOscRevisions>,
 ) -> dispatch::PendingApplication {
     let terminal = access.terminal();
+    if let dispatch::TerminalAction::Osc(dispatch::OscAction::Shell(action)) = action {
+        let split_shell = split.and_then(|split| split.shell.as_deref());
+        match action {
+            shell_integration::ShellAction::Ready(marker) => {
+                if split_shell.is_some_and(|revision| !revision.accepts_marker(terminal, &marker)) {
+                    return dispatch::PendingApplication::None;
+                }
+                apply_shell_action(terminal, marker, effects, trusted_prompt_before);
+            }
+            shell_integration::ShellAction::Decode(metadata) => {
+                let captured;
+                let revision = if let Some(revision) = split_shell {
+                    revision
+                } else {
+                    captured = VscodeMetadataRevision::capture(terminal);
+                    &captured
+                };
+                if !metadata.is_current(terminal, revision) {
+                    return dispatch::PendingApplication::None;
+                }
+                let marker = access.without_lock(|| metadata.decode());
+                apply_decoded_shell_action(access.terminal(), revision, marker, effects);
+            }
+        }
+        return dispatch::PendingApplication::None;
+    }
     let plan = action_plan(&action, &terminal.active, &terminal.viewport);
     if matches!(
         plan.scrollback,
@@ -577,7 +558,10 @@ fn apply_classified(
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Csi(action) => {
-            let assigning_color = matches!(action, ParsedCsiAction::AssignDecColor { .. });
+            let assigning_color = matches!(
+                action,
+                ParsedCsiAction::Extension(DecExtension::AssignDecColor { .. })
+            );
             let text_before = terminal.colors.dec_color.text;
             let frame_before = terminal.colors.dec_color.window_frame;
             let pending = crate::parser::csi_apply(
@@ -605,7 +589,7 @@ fn apply_classified(
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Osc(action) => {
-            dispatch::apply_osc_action(action, access, effects);
+            dispatch::apply_osc_action(action, access, effects, split);
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Apc(dispatch::ApcAction::Glyph(data)) => {
@@ -629,6 +613,74 @@ fn apply_classified(
     pending
 }
 
+fn apply_decoded_shell_action(
+    terminal: &mut Terminal,
+    revision: &shell_integration::VscodeMetadataRevision,
+    marker: shell_integration::ShellMarker<'static>,
+    effects: &mut TerminalEffects,
+) {
+    if revision.accepts_marker(terminal, &marker) {
+        let trusted_prompt_before = terminal.trusted_shell_prompt();
+        apply_shell_action(terminal, marker, effects, trusted_prompt_before);
+    }
+}
+
+fn apply_shell_action(
+    terminal: &mut Terminal,
+    marker: shell_integration::ShellMarker<'_>,
+    effects: &mut TerminalEffects,
+    trusted_prompt_before: bool,
+) {
+    use shell_integration::ShellIntegrationAction;
+    use shell_integration::ShellMarker;
+
+    use crate::prompt::trust::MarkerObservation;
+
+    let transition = shell_integration::advance(terminal, &marker);
+    let archive = matches!(
+        marker,
+        ShellMarker::Lifecycle {
+            action: ShellIntegrationAction::PromptStart,
+            ..
+        }
+    ) && matches!(transition.observation, MarkerObservation::Apply);
+    if archive {
+        terminal.settle_scrollback();
+    }
+    let mut plan = ActionPlan {
+        csi: CsiPreparation::None,
+        scrollback: match marker {
+            _ if archive => ScrollbackPreparation::Archive,
+            ShellMarker::Lifecycle { .. } => ScrollbackPreparation::Preserve,
+            _ => ScrollbackPreparation::Unchanged,
+        },
+        snapshot: SnapshotDirtyScope::All,
+        search: SearchDirtyScope::Snapshot,
+        check_geometry: false,
+        clear_history: false,
+        preserve_grapheme: false,
+        check_directory: matches!(marker, ShellMarker::SetDirectory(_)),
+    };
+    if matches!(transition.observation, MarkerObservation::Ignore) {
+        if transition.right_prompt.is_none() {
+            return;
+        }
+        plan.snapshot = SnapshotDirtyScope::None;
+        plan.search = SearchDirtyScope::None;
+    }
+    let mut baseline = begin_action(terminal, &plan, trusted_prompt_before);
+    if !matches!(
+        transition.observation,
+        MarkerObservation::Ignore | MarkerObservation::ArchivedFinish { .. }
+    ) {
+        terminal.active.grapheme_continuation = false;
+    }
+    let hint = shell_integration::apply_transition(terminal, marker, transition, effects);
+    baseline.dirty_scope = hint.snapshot;
+    baseline.search_scope = hint.search;
+    finish_action(terminal, baseline, effects);
+}
+
 fn finish_action(
     terminal: &mut Terminal,
     baseline: ActionBaseline,
@@ -641,16 +693,8 @@ fn finish_action(
     {
         terminal.on_geometry_changed(terminal.viewport.cols != baseline.old_cols);
     }
-    if !terminal.active.is_alternate()
-        && let Some((position, before)) = baseline.reading_position
-        && before.may_have_changed(&terminal.active, &terminal.viewport)
-        && screen::restore_reading_position(
-            &mut terminal.active,
-            &terminal.viewport,
-            Some(position),
-        )
-    {
-        terminal.snapshot.mark_all();
+    if let Some(reading) = baseline.reading_position {
+        reading.restore(terminal);
     }
     if std::mem::take(&mut terminal.active.switched_or_reset) {
         terminal.images.screen_epoch = terminal.images.screen_epoch.wrapping_add(1);
@@ -659,6 +703,7 @@ fn finish_action(
         crate::osc::pointer::select(&mut terminal.modes, terminal.active.is_alternate);
         terminal.clear_selection();
         terminal.shell_prompt_trust.reset_prompt_for_screen_switch();
+        terminal.metadata.shell_revision += 1;
         terminal.metadata.right_prompt = Default::default();
     }
     if baseline.had_selection_before_archive {
@@ -690,6 +735,165 @@ fn finish_action(
 
 #[cfg(test)]
 #[test]
+fn stale_vscode_command_line_cannot_overwrite_a_new_prompt_or_command() {
+    use shell_integration::ShellAction;
+    use shell_integration::ShellMarker;
+
+    let packet = format!("633;E;{}", "\\x61".repeat(1200));
+    for (update, expected) in [
+        (b"\x1b]633;A\x07\x1b]633;B\x07".as_slice(), None),
+        (b"\x1bc\x1b]633;A\x07\x1b]633;B\x07".as_slice(), None),
+        (
+            b"\x1b]633;E;new command\x07".as_slice(),
+            Some("new command"),
+        ),
+    ] {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b]633;A\x07\x1b]633;B\x07");
+        let Some(ShellAction::Decode(metadata)) =
+            shell_integration::classify_shell_marker(packet.as_bytes())
+        else {
+            panic!("expected command-line metadata to decode off-lock");
+        };
+        let revision = VscodeMetadataRevision::capture(&term.inner);
+        term.process(update);
+        let decoded = metadata.decode();
+        assert!(matches!(decoded, ShellMarker::SetCommandLine(_)));
+        apply_decoded_shell_action(&mut term.inner, &revision, decoded, &mut term.effects);
+
+        let prompt = term.metadata.current_prompt_row.unwrap();
+        assert_eq!(
+            term.metadata
+                .command_metas
+                .get(&prompt)
+                .unwrap()
+                .untrusted_command_line
+                .as_deref(),
+            expected
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stale_vscode_directory_cannot_overwrite_a_directory_after_reset_or_update() {
+    use shell_integration::ShellAction;
+    use shell_integration::ShellMarker;
+
+    let root = if cfg!(windows) { "C:/tmp/" } else { "/tmp/" };
+    let packet = format!("633;P;Cwd={root}{}", "\\x61".repeat(1200));
+    let new_directory = format!(
+        "\x1b]7;file://localhost/{}new\x07",
+        root.trim_start_matches('/')
+    );
+    let initial = format!("\x1b]633;P;Cwd={root}initial\x07");
+    for update in [
+        b"\x1bc".as_slice(),
+        b"\x1b]633;A\x07",
+        new_directory.as_bytes(),
+    ] {
+        let mut term = TestTerm::new_80x24();
+        term.process(initial.as_bytes());
+        let Some(ShellAction::Decode(metadata)) =
+            shell_integration::classify_shell_marker(packet.as_bytes())
+        else {
+            panic!("expected directory metadata to decode off-lock");
+        };
+        let revision = VscodeMetadataRevision::capture(&term.inner);
+        term.process(update);
+        let expected = term.metadata.current_directory.clone().unwrap();
+        let local_uri = term.metadata.current_directory_is_local_uri;
+        let decoded = metadata.decode();
+        assert!(matches!(decoded, ShellMarker::SetDirectory(_)));
+        apply_decoded_shell_action(&mut term.inner, &revision, decoded, &mut term.effects);
+
+        assert_eq!(term.metadata.current_directory, Some(expected));
+        assert_eq!(term.metadata.current_directory_is_local_uri, local_uri);
+    }
+}
+
+#[test]
+fn off_lock_vscode_directory_checks_the_metadata_instance_and_path() {
+    let root = if cfg!(windows) { "C:/" } else { "/" };
+    let new_directory = std::path::PathBuf::from(format!("{root}new"));
+    let packet = format!("633;P;Cwd={root}{}", "\\x61".repeat(1200));
+    for replace in [false, true] {
+        let mut term = TestTerm::new_80x24();
+        if replace {
+            term.metadata.current_directory = Some(new_directory.clone());
+        }
+        let Some(shell_integration::ShellAction::Decode(metadata)) =
+            shell_integration::classify_shell_marker(packet.as_bytes())
+        else {
+            panic!("expected directory metadata to decode off-lock");
+        };
+        let revision = VscodeMetadataRevision::capture(&term.inner);
+        assert!(metadata.is_current(&term.inner, &revision));
+        let decoded = metadata.decode();
+        assert!(matches!(
+            decoded,
+            shell_integration::ShellMarker::SetDirectory(_)
+        ));
+
+        if replace {
+            term.metadata = Default::default();
+        }
+        term.metadata.current_directory = Some(new_directory.clone());
+        apply_decoded_shell_action(&mut term.inner, &revision, decoded, &mut term.effects);
+        assert_eq!(
+            term.metadata.current_directory.as_ref(),
+            Some(&new_directory)
+        );
+    }
+}
+
+#[test]
+fn off_lock_vscode_command_checks_the_metadata_instance_and_prompt_entry() {
+    let packet = format!("633;E;{}", "\\x61".repeat(1200));
+    for replace in [false, true] {
+        let mut term = TestTerm::new_80x24();
+        term.metadata.current_prompt_row = Some(0);
+        let mut command = crate::CommandMeta::new();
+        command.untrusted_command_line = Some(
+            if replace {
+                "new command"
+            } else {
+                "previous command"
+            }
+            .into(),
+        );
+        term.metadata.command_metas.insert(0, command.clone());
+        let Some(shell_integration::ShellAction::Decode(metadata)) =
+            shell_integration::classify_shell_marker(packet.as_bytes())
+        else {
+            panic!("expected command-line metadata to decode off-lock");
+        };
+        let revision = VscodeMetadataRevision::capture(&term.inner);
+        assert!(metadata.is_current(&term.inner, &revision));
+        let decoded = metadata.decode();
+        assert!(matches!(
+            decoded,
+            shell_integration::ShellMarker::SetCommandLine(_)
+        ));
+
+        if replace {
+            term.metadata = Default::default();
+            term.metadata.current_prompt_row = Some(0);
+        }
+        command.untrusted_command_line = Some("new command".into());
+        term.metadata.command_metas.insert(0, command);
+        apply_decoded_shell_action(&mut term.inner, &revision, decoded, &mut term.effects);
+        assert_eq!(
+            term.metadata.command_metas[&0]
+                .untrusted_command_line
+                .as_deref(),
+            Some("new command")
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn iterm_graphics_settle_scrollback_before_the_batch_ends() {
     let mut term = TestTerm::new(10, 2, 0, 16, 8);
     term.process(b"\x1b]133;A\x07");
@@ -697,7 +901,7 @@ fn iterm_graphics_settle_scrollback_before_the_batch_ends() {
     let mut access = TerminalAccess::Exclusive(&mut term.inner);
     let mut effects = TerminalEffects::default();
     for _ in 0..2 {
-        let _ = apply(&mut access, Action::Execute(b'\n'), &mut effects);
+        let _ = apply(&mut access, Action::Execute(b'\n'), &mut effects, None);
     }
     assert!(access.terminal().active.grid.total_popped as u64 > prompt);
     assert!(
@@ -710,7 +914,7 @@ fn iterm_graphics_settle_scrollback_before_the_batch_ends() {
     );
 
     let action = Action::OscDispatch(b"1337;File=:YQ==".to_vec(), vtepp::OscTerminator::Bell);
-    let _ = apply(&mut access, action, &mut effects);
+    let _ = apply(&mut access, action, &mut effects, None);
     assert!(
         access
             .terminal()
@@ -720,6 +924,41 @@ fn iterm_graphics_settle_scrollback_before_the_batch_ends() {
             .is_none()
     );
     assert_eq!(effects.iterm_downloads[0].bytes, b"a");
+}
+
+#[cfg(test)]
+#[test]
+fn transfer_and_clipboard_actions_preserve_user_scrolling_with_an_image() {
+    let mut term = TestTerm::new(10, 4, 100, 16, 8);
+    term.process(&b"line\r\n".repeat(12));
+    term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=9,C=1,q=2;/wAA/w==\x1b\\");
+    assert!(term.active.images.has_placements());
+    term.protocol.feature_permissions.clipboard.write = config41::PermissionPolicy::Allow;
+    term.process(b"\x1b]5522;type=write\x07");
+
+    for data in [
+        b"5113;id=test;ac=send;q=2".as_slice(),
+        b"5522;type=wdata:mime=dGV4dC9wbGFpbg==;YWJj",
+        b"52;c;YWJj",
+    ] {
+        term.set_viewport_offset(2);
+        let action = dispatch::OscAction::Standard(data, vtepp::OscTerminator::Bell);
+        let action = dispatch::TerminalAction::Osc(action);
+        let plan = action_plan(&action, &term.active, &term.viewport);
+        let trusted = term.trusted_shell_prompt();
+        let baseline = begin_action(&mut term, &plan, trusted);
+        let dispatch::TerminalAction::Osc(osc) = action else {
+            unreachable!()
+        };
+        let mut access = TerminalAccess::Exclusive(&mut term.inner);
+        dispatch::apply_osc_action(osc, &mut access, &mut term.effects, None);
+
+        // Model a scroll between capturing the baseline and reconciling the
+        // action.
+        term.set_viewport_offset(5);
+        finish_action(&mut term.inner, baseline, &mut term.effects);
+        assert_eq!(term.active.offset, 5, "{}", String::from_utf8_lossy(data));
+    }
 }
 
 #[cfg(test)]
@@ -790,10 +1029,10 @@ pub(crate) fn apply_repeat_slice(
     count: u16,
     effects: &mut TerminalEffects,
 ) {
-    use crate::parser::MainCsiAction;
     use crate::parser::ParsedCsiAction;
+    use crate::parser::ScreenEdit;
     let classified =
-        dispatch::TerminalAction::Csi(ParsedCsiAction::Main(MainCsiAction::RepeatLastChar {
+        dispatch::TerminalAction::Csi(ParsedCsiAction::Screen(ScreenEdit::RepeatLastChar {
             count,
         }));
     let plan = action_plan(&classified, &terminal.active, &terminal.viewport);

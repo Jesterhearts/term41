@@ -1,5 +1,6 @@
 use config41::default_bg;
 use config41::default_fg;
+use font41::attrs::CellAttrs;
 use palette::Srgb;
 
 use super::*;
@@ -322,7 +323,7 @@ fn invalid_horizontal_margins_preserve_pending_wrap() {
 fn csi_parse_maps_private_mode_query_semantically() {
     assert!(with_csi_action(b"\x1b[?7$p", |action| matches!(
         action,
-        ParsedCsiAction::QueryPrivateMode { mode: 7 }
+        ParsedCsiAction::Query(QueryReport::QueryPrivateMode { mode: 7 })
     )));
 }
 
@@ -330,7 +331,7 @@ fn csi_parse_maps_private_mode_query_semantically() {
 fn csi_parse_maps_ansi_mode_query_semantically() {
     assert!(with_csi_action(b"\x1b[4$p", |action| matches!(
         action,
-        ParsedCsiAction::QueryAnsiMode { mode: 4 }
+        ParsedCsiAction::Query(QueryReport::QueryAnsiMode { mode: 4 })
     )));
 }
 
@@ -338,7 +339,7 @@ fn csi_parse_maps_ansi_mode_query_semantically() {
 fn csi_parse_maps_private_mode_set_semantically() {
     assert!(with_csi_action(b"\x1b[?2004h", |action| matches!(
         action,
-        ParsedCsiAction::SetPrivateModes { enable: true, .. }
+        ParsedCsiAction::Mode(ModeAction::SetPrivateModes { enable: true, .. })
     )));
 }
 
@@ -346,9 +347,9 @@ fn csi_parse_maps_private_mode_set_semantically() {
 fn csi_parse_maps_attr_change_extent_semantically() {
     assert!(with_csi_action(b"\x1b[2*x", |action| matches!(
         action,
-        ParsedCsiAction::SetAttrChangeExtent {
+        ParsedCsiAction::Extension(DecExtension::SetAttrChangeExtent {
             extent: grid::AttrChangeExtent::Rectangle
-        }
+        })
     )));
 }
 
@@ -356,7 +357,7 @@ fn csi_parse_maps_attr_change_extent_semantically() {
 fn csi_parse_maps_cursor_style_semantically() {
     assert!(with_csi_action(b"\x1b[5 q", |action| matches!(
         action,
-        ParsedCsiAction::SetCursorStyle { style: 5 }
+        ParsedCsiAction::Cursor(CursorAction::SetCursorStyle { style: 5 })
     )));
 }
 
@@ -364,7 +365,7 @@ fn csi_parse_maps_cursor_style_semantically() {
 fn csi_parse_maps_soft_reset_semantically() {
     assert!(with_csi_action(b"\x1b[!p", |action| matches!(
         action,
-        ParsedCsiAction::SoftReset
+        ParsedCsiAction::Reset(ResetAction::SoftReset)
     )));
 }
 
@@ -377,7 +378,7 @@ fn csi_parse_uses_declrmm_to_disambiguate_csi_s() {
         &modes,
         |action| matches!(
             action,
-            ParsedCsiAction::Main(MainCsiAction::SetLeftRightMargins {
+            ParsedCsiAction::Screen(ScreenEdit::SetLeftRightMargins {
                 left: 2,
                 right: Some(8)
             })

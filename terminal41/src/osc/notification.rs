@@ -113,6 +113,7 @@ impl NotificationBatch {
     }
 }
 
+#[derive(Debug, PartialEq)]
 struct Header<'a> {
     id: &'a str,
     part: &'a str,
@@ -208,34 +209,67 @@ pub enum NotificationSupport {
     Interactive,
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) struct NotificationPacket<'a> {
+    header: Header<'a>,
+    payload: NotificationPayload<'a>,
+}
+
+#[derive(Debug, PartialEq)]
+enum NotificationPayload<'a> {
+    Control { empty: bool },
+    Part(Option<std::borrow::Cow<'a, [u8]>>),
+}
+
+pub(super) fn parse_notification(data: &[u8]) -> Option<NotificationPacket<'_>> {
+    use std::borrow::Cow;
+    let split = data.iter().position(|&byte| byte == b';')?;
+    let header = parse_header(&data[..split])?;
+    let payload = &data[split + 1..];
+    let parsed = match header.part {
+        "?" | "close" => NotificationPayload::Control {
+            empty: payload.is_empty(),
+        },
+        _ => NotificationPayload::Part(
+            (payload.len() <= 4096)
+                .then(|| {
+                    if header.encoded {
+                        decode_base64(payload).map(Cow::Owned)
+                    } else {
+                        Some(Cow::Borrowed(payload))
+                    }
+                })
+                .flatten()
+                .filter(|bytes| bytes.len() <= 2048),
+        ),
+    };
+    Some(NotificationPacket {
+        header,
+        payload: parsed,
+    })
+}
+
 pub(super) fn apply(
-    data: &[u8],
+    NotificationPacket { header, payload }: NotificationPacket<'_>,
     pending: &mut Pending,
     support: NotificationSupport,
     mode: C1Mode,
     effects: &mut TerminalEffects,
 ) {
-    let Some(split) = data.iter().position(|b| *b == b';') else {
-        return;
-    };
-    let Some(Header {
+    let Header {
         id,
         part,
         done,
-        encoded,
         urgency,
         occasion,
         report,
         close_report,
         timeout_ms,
         icon_name,
-    }) = parse_header(&data[..split])
-    else {
-        return;
-    };
-    let payload = &data[split + 1..];
+        ..
+    } = header;
     if part == "?" {
-        if !payload.is_empty() {
+        if !matches!(payload, NotificationPayload::Control { empty: true }) {
             return;
         }
         let support = match support {
@@ -259,29 +293,16 @@ pub(super) fn apply(
         .map(|(_, draft)| draft)
         .unwrap_or_default();
     if part == "close" {
-        if !id.is_empty() && payload.is_empty() {
+        if !id.is_empty() && matches!(payload, NotificationPayload::Control { empty: true }) {
             effects
                 .kitty_notifications
                 .push(DesktopNotification::Close(id.into()));
         }
         return;
     }
-    if payload.len() > 4096 {
+    let NotificationPayload::Part(Some(bytes)) = payload else {
         return;
-    }
-    let decoded;
-    let bytes = if encoded {
-        let Some(data) = decode_base64(payload) else {
-            return;
-        };
-        decoded = data;
-        &decoded[..]
-    } else {
-        payload
     };
-    if bytes.len() > 2048 {
-        return;
-    }
     let field = match part {
         "title" => &mut draft.title,
         "body" => &mut draft.body,
@@ -293,7 +314,7 @@ pub(super) fn apply(
     if field.len() + bytes.len() > limit {
         return;
     }
-    field.extend_from_slice(bytes);
+    field.extend_from_slice(&bytes);
     draft.urgency = urgency.or(draft.urgency);
     draft.occasion = occasion.unwrap_or(draft.occasion);
     let options = &mut draft.options;

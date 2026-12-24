@@ -15,43 +15,23 @@ use super::color_query::write_color_reply;
 use crate::BackgroundColor;
 use crate::Screen;
 use crate::control::TerminalColors;
+use crate::dynamic_color::ColorMutation;
 use crate::dynamic_color::RuntimeColorOverrides;
-use crate::dynamic_color::SpecialColor;
+use crate::dynamic_color::RuntimeSlotValue;
 use crate::dynamic_color::{
     self,
 };
 
 mod names;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct Assignment {
-    target: Target,
-    setting: Setting,
-}
+#[derive(Debug, PartialEq)]
+pub(super) struct ColorBatch<'a>(Vec<ColorField<'a>>);
 
-impl Assignment {
-    pub(super) fn opaque(
-        target: Target,
-        color: Srgb<u8>,
-    ) -> Self {
-        Self {
-            target,
-            setting: Setting::Color {
-                color,
-                opacity: Some(1.),
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Setting {
-    Inherit,
-    Dynamic,
-    Color {
-        color: Srgb<u8>,
-        opacity: Option<f64>,
-    },
+#[derive(Debug, PartialEq)]
+enum ColorField<'a> {
+    Mutation(ColorMutation),
+    Query { key: &'a str, target: Target },
+    Unknown(String),
 }
 
 fn target(key: &str) -> Option<Target> {
@@ -85,79 +65,29 @@ fn rgb(text: &str) -> Option<Srgb<u8>> {
     })
 }
 
-fn parse_setting(value: Option<&str>) -> Option<Setting> {
-    Some(match value {
-        None => Setting::Inherit,
-        Some("") => Setting::Dynamic,
+fn parse_setting(
+    target: Target,
+    value: Option<&str>,
+) -> Option<ColorMutation> {
+    let value = match value {
+        None => RuntimeSlotValue::Inherit,
+        Some("") => RuntimeSlotValue::Dynamic,
         Some(text) => {
             let (name, opacity) = match text.split_once('@') {
                 Some((name, opacity)) => (name, Some(parse_finite_intensity(opacity)?)),
                 None => (text, None),
             };
-            Setting::Color {
-                color: rgb(name)?,
-                opacity,
-            }
-        }
-    })
-}
-
-fn update(
-    colors: &mut RuntimeColorOverrides,
-    Assignment { target, setting }: Assignment,
-) {
-    let setting = match setting {
-        Setting::Inherit => SpecialColor::Inherit,
-        Setting::Dynamic => SpecialColor::Dynamic,
-        Setting::Color { color, opacity } => {
-            let rgba = Srgba::new(
-                color.red,
-                color.green,
-                color.blue,
-                clamp_intensity(opacity.unwrap_or(1.)),
-            );
-            if let Target::Transparent(i) = target {
-                let background = if opacity.is_none_or(f64::is_sign_negative) {
-                    BackgroundColor::Window(color)
-                } else {
-                    BackgroundColor::Explicit(rgba)
-                };
-                colors.transparent[i] = Some(background);
-                return;
-            }
-            SpecialColor::Color(rgba)
+            let alpha = if matches!(target, Target::Transparent(_)) {
+                opacity
+                    .filter(|alpha| !alpha.is_sign_negative())
+                    .map(clamp_intensity)
+            } else {
+                Some(clamp_intensity(opacity.unwrap_or(1.)))
+            };
+            return Some(ColorMutation::color(target, rgb(name)?, alpha));
         }
     };
-    match target {
-        Target::CursorBackground => colors.cursor = setting.into(),
-        Target::CursorForeground => colors.cursor_text = setting,
-        Target::SelectionForeground => colors.selection_fg = setting,
-        Target::SelectionBackground => colors.selection_bg = setting,
-        Target::Bell => colors.visual_bell = setting,
-        Target::Transparent(i) => colors.transparent[i] = None,
-        Target::Indexed(_) | Target::Foreground | Target::Background => {
-            let slot = match target {
-                Target::Indexed(i) => &mut colors.indexed[usize::from(i)],
-                Target::Foreground => &mut colors.foreground,
-                _ => &mut colors.background,
-            };
-            match setting {
-                SpecialColor::Color(color) => *slot = Some(color),
-                // These targets cannot be dynamic. Kitty clears the override.
-                _ => *slot = None,
-            }
-        }
-    }
-}
-
-pub(super) fn apply_assignment(
-    assignment: Assignment,
-    colors: TerminalColors<'_>,
-    screens: [&mut Screen; 2],
-) {
-    let mut next = (**colors.overrides).clone();
-    update(&mut next, assignment);
-    dynamic_color::commit(colors, screens, next);
+    Some(ColorMutation::Slot { target, value })
 }
 
 fn query(
@@ -175,7 +105,7 @@ fn query(
         Target::SelectionForeground => (p.selection_fg?, c.selection_fg()),
         Target::SelectionBackground => (p.selection_bg?, c.selection_bg()),
         Target::Bell => return c.visual_bell().map(BackgroundColor::Explicit),
-        Target::Transparent(i) => return c.transparent[i],
+        Target::Transparent(i) => return c.transparent(i),
     };
     Some(BackgroundColor::Explicit(Srgba::new(
         color.red,
@@ -185,23 +115,11 @@ fn query(
     )))
 }
 
-pub(super) fn apply(
-    data: &[u8],
-    colors: TerminalColors<'_>,
-    screens: [&mut Screen; 2],
-    c1_mode: crate::C1Mode,
-    terminator: vtepp::OscTerminator,
-    output: &mut Vec<u8>,
-) {
-    // OSC also carries large file transfers. Bound both work and reply size
-    // here.
+pub(super) fn parse_color_batch(data: &[u8]) -> Option<ColorBatch<'_>> {
     if data.len() > 64 * 1024 {
-        return;
+        return None;
     }
-    let mut next = None;
-    let mut reply = String::new();
-    let mut preview = None;
-    let mut dirty = false;
+    let mut fields = Vec::new();
     for field in data
         .split(|&b| b == b';')
         .take(1024)
@@ -215,9 +133,11 @@ pub(super) fn apply(
         if key == b"unknown" && value.is_some_and(|value| value != b"?") {
             continue;
         }
-        let Some(target) = std::str::from_utf8(key).ok().and_then(target) else {
-            reply.push_str(";unknown=");
-            STANDARD_NO_PAD.encode_string(key, &mut reply);
+        let Some((key, target)) = std::str::from_utf8(key)
+            .ok()
+            .and_then(|key| Some((key, target(key)?)))
+        else {
+            fields.push(ColorField::Unknown(STANDARD_NO_PAD.encode(key)));
             continue;
         };
         if value != Some(b"?".as_slice()) {
@@ -225,13 +145,45 @@ pub(super) fn apply(
                 Ok(value) => value,
                 Err(_) => continue,
             };
-            if let Some(setting) = parse_setting(value) {
-                let next = next.get_or_insert_with(|| (**colors.overrides).clone());
-                update(next, Assignment { target, setting });
-                dirty = true;
+            if let Some(mutation) = parse_setting(target, value) {
+                fields.push(ColorField::Mutation(mutation));
             }
-            continue;
+        } else {
+            fields.push(ColorField::Query { key, target });
         }
+    }
+    Some(ColorBatch(fields))
+}
+
+pub(super) fn apply(
+    ColorBatch(fields): ColorBatch<'_>,
+    colors: TerminalColors<'_>,
+    screens: [&mut Screen; 2],
+    c1_mode: crate::C1Mode,
+    terminator: vtepp::OscTerminator,
+    output: &mut Vec<u8>,
+) {
+    let mut next = None;
+    let mut reply = String::new();
+    let mut preview = None;
+    let mut dirty = false;
+    for field in fields {
+        let (key, target) = match field {
+            ColorField::Mutation(mutation) => {
+                dynamic_color::mutate(
+                    next.get_or_insert_with(|| (**colors.overrides).clone()),
+                    mutation,
+                );
+                dirty = true;
+                continue;
+            }
+            ColorField::Unknown(key) => {
+                reply.push_str(";unknown=");
+                reply.push_str(&key);
+                continue;
+            }
+            ColorField::Query { key, target } => (key, target),
+        };
         // Queries see earlier writes, but screens only see the final palette.
         if dirty {
             preview = next.as_ref().map(|next| {
@@ -245,7 +197,7 @@ pub(super) fn apply(
             dirty = false;
         }
         reply.push(';');
-        reply.push_str(std::str::from_utf8(key).expect("validated key"));
+        reply.push_str(key);
         reply.push('=');
         let palette = preview.as_ref().unwrap_or(colors.palette);
         let overrides = next.as_ref().unwrap_or(colors.overrides);

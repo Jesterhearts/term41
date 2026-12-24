@@ -31,7 +31,7 @@ pub struct TerminalProtocolState {
     pub(crate) kitty_file_policy_generation: u64,
     pub(crate) kitty_transfers: crate::osc::kitty_transfer::Transfers,
     pub(crate) notifications: crate::osc::notification::Pending,
-    pub(crate) kitty_clipboard: Option<crate::osc::kitty_clipboard::Transfer>,
+    pub(crate) kitty_clipboard: crate::osc::kitty_clipboard::ClipboardTransfer,
     pub(crate) paste_grant: Option<crate::osc::kitty_clipboard::PasteGrant>,
     /// Host-configured resource limits for protocol-owned state.
     pub limits: TerminalLimits,

@@ -15,7 +15,7 @@ use crate::parser::ParsedEscAction;
 use crate::parser::Vt52EscAction;
 use crate::parser::can_negotiate_c1;
 use crate::parser::clamp_cursor_to_row_width;
-use crate::parser::status::erase_status_line;
+use crate::parser::status;
 use crate::screen;
 use crate::screen::grid;
 use crate::screen::palette_sync::sync_screen_erase_defaults;
@@ -372,7 +372,7 @@ pub(crate) fn esc_apply(
     pending_output: &mut Vec<u8>,
     vt52_cursor_addr: &mut crate::Vt52CursorAddr,
 ) {
-    if screen::status_line_selected(screen) && apply_status_esc(screen, &action) {
+    if status::route_esc(screen, &action) {
         return;
     }
     match action {
@@ -479,79 +479,6 @@ pub(crate) fn esc_apply(
     }
 }
 
-fn apply_status_esc(
-    screen: &mut Screen,
-    action: &ParsedEscAction,
-) -> bool {
-    match action {
-        ParsedEscAction::SetTabStop => {
-            let Some(status) = screen.status_line.as_ref() else {
-                return true;
-            };
-            let col = status.cursor.col.min(status.row.len().saturating_sub(1));
-            if let Some(stop) = screen.tab_stops.get_mut(col as usize) {
-                *stop = true;
-            }
-            true
-        }
-        ParsedEscAction::SaveCursor
-        | ParsedEscAction::RestoreCursor
-        | ParsedEscAction::Index
-        | ParsedEscAction::NextLine
-        | ParsedEscAction::ReverseIndex
-        | ParsedEscAction::BackIndex
-        | ParsedEscAction::ForwardIndex
-        | ParsedEscAction::ScreenAlignmentTest
-        | ParsedEscAction::SetDoubleHeightTopLine
-        | ParsedEscAction::SetDoubleHeightBottomLine
-        | ParsedEscAction::SetDoubleWidthLine
-        | ParsedEscAction::SetSingleWidthLine
-        | ParsedEscAction::Vt52(
-            Vt52EscAction::CursorUp
-            | Vt52EscAction::CursorDown
-            | Vt52EscAction::CursorRight
-            | Vt52EscAction::CursorLeft
-            | Vt52EscAction::CursorHome
-            | Vt52EscAction::ReverseIndex
-            | Vt52EscAction::EraseToEndOfScreen
-            | Vt52EscAction::EraseToEndOfLine,
-        ) => {
-            if let Some(status) = screen.status_line.as_mut() {
-                let last_col = status.row.len().saturating_sub(1);
-                match action {
-                    ParsedEscAction::SaveCursor => status.saved_cursor = Some(status.cursor),
-                    ParsedEscAction::RestoreCursor => {
-                        if let Some(cursor) = status.saved_cursor {
-                            status.cursor = cursor;
-                            status.cursor.col = cursor.col.min(last_col);
-                        }
-                    }
-                    ParsedEscAction::NextLine
-                    | ParsedEscAction::Vt52(Vt52EscAction::CursorHome) => {
-                        status.cursor.col = 0;
-                    }
-                    ParsedEscAction::BackIndex
-                    | ParsedEscAction::Vt52(Vt52EscAction::CursorLeft) => {
-                        status.cursor.col = status.cursor.col.min(last_col).saturating_sub(1);
-                    }
-                    ParsedEscAction::ForwardIndex
-                    | ParsedEscAction::Vt52(Vt52EscAction::CursorRight) => {
-                        status.cursor.col = (status.cursor.col + 1).min(last_col);
-                    }
-                    ParsedEscAction::Vt52(
-                        Vt52EscAction::EraseToEndOfScreen | Vt52EscAction::EraseToEndOfLine,
-                    ) => {
-                        erase_status_line(status, 0, false);
-                    }
-                    _ => {}
-                }
-                status.last_char = None;
-            }
-            true
-        }
-        _ => false,
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;

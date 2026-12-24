@@ -15,8 +15,9 @@ use utils41::Instant;
 use super::ClipboardReply;
 use super::ClipboardReplyData;
 use super::ClipboardRequest;
-use super::Foreground;
+use super::ForegroundGuard;
 use super::KittyReply;
+use super::clipboard_permitted;
 use super::queue::ClipboardReads;
 use super::queue::QueuedClipboardRequest;
 use super::queue::REQUEST_TIMEOUT;
@@ -29,7 +30,7 @@ pub(super) struct KittyJob {
     kind: ClipboardKind,
     stage: KittyStage,
     pub(super) deadline: Option<Instant>,
-    pub(super) foreground: Option<(Foreground, u32)>,
+    pub(super) foreground: Option<ForegroundGuard>,
     pub(super) write_completed: Option<Box<dyn FnOnce(WriteOutcome) + Send>>,
     pub(super) write: bool,
     list: bool,
@@ -86,7 +87,7 @@ pub(crate) fn submit_kitty(
         Operation::Read(_) | Operation::List => permissions.read,
         Operation::Write(_) => permissions.write,
     };
-    if policy == PermissionPolicy::Deny {
+    if !clipboard_permitted(policy, true) {
         return reply.status(&mut output.host_bytes, "EPERM");
     }
     if reads.is_full() {
@@ -115,7 +116,7 @@ pub(crate) fn submit_kitty(
 pub(crate) struct PasteRead {
     pub(crate) kind: ClipboardKind,
     pub(crate) reply: KittyReply,
-    pub(crate) foreground: (Foreground, u32),
+    pub(crate) foreground: ForegroundGuard,
     pub(crate) parts: Formats,
 }
 
@@ -158,8 +159,10 @@ pub(super) fn advance_kitty(
     output: &mut crate::TerminalEffects,
 ) -> Poll<()> {
     #[cfg(feature = "native-session")]
-    if let Some((foreground, group)) = &job.foreground
-        && foreground.process_group() != Some(*group)
+    if job
+        .foreground
+        .as_ref()
+        .is_some_and(|guard| !guard.is_current())
     {
         reads.release_host_replies(job.following, output);
         return Poll::Ready(());
@@ -172,55 +175,54 @@ pub(super) fn advance_kitty(
     let approved = job.list || job.foreground.is_some() || job.write_completed.is_some();
     let now = Instant::now();
     let deadline = *job.deadline.get_or_insert(now + REQUEST_TIMEOUT);
-    let result =
-        if policy == PermissionPolicy::Deny || (policy == PermissionPolicy::Ask && !approved) {
-            Err("EPERM")
-        } else if now >= deadline {
-            Err(if job.write { "EIO" } else { "EBUSY" })
-        } else {
-            let receiver = match job.stage {
-                #[cfg(feature = "native-session")]
-                KittyStage::Paste(parts) => {
-                    output.clipboard_replies.push(ClipboardReply {
-                        data: ClipboardReplyData::Kitty {
-                            parts,
-                            reply: job.reply,
-                        },
-                        foreground: job.foreground,
-                    });
-                    reads.release_host_replies(job.following, output);
-                    return Poll::Ready(());
-                }
-                KittyStage::Start(operation) => {
-                    let wake = reads.wake_target();
-                    let (tx, rx) = mpsc::sync_channel(1);
-                    if clipboard.submit_formats(job.kind, operation, deadline, move |result| {
-                        let _ = tx.try_send(result);
-                        wake.notify();
-                    }) {
-                        Ok(rx)
-                    } else {
-                        Err("EBUSY")
-                    }
-                }
-                KittyStage::Pending(rx) => Ok(rx),
-            };
-            match receiver {
-                Err(status) => Err(status),
-                Ok(rx) => match rx.try_recv() {
-                    Ok(Response::Unsupported) => Err("ENOSYS"),
-                    Ok(Response::Failed) | Err(mpsc::TryRecvError::Disconnected) => {
-                        Err(if job.write { "EIO" } else { "EBUSY" })
-                    }
-                    Ok(response) => Ok(response),
-                    Err(mpsc::TryRecvError::Empty) => {
-                        job.stage = KittyStage::Pending(rx);
-                        reads.waiting.push_front(QueuedClipboardRequest::Kitty(job));
-                        return Poll::Pending;
-                    }
-                },
+    let result = if !clipboard_permitted(policy, approved) {
+        Err("EPERM")
+    } else if now >= deadline {
+        Err(if job.write { "EIO" } else { "EBUSY" })
+    } else {
+        let receiver = match job.stage {
+            #[cfg(feature = "native-session")]
+            KittyStage::Paste(parts) => {
+                output.clipboard_replies.push(ClipboardReply {
+                    data: ClipboardReplyData::Kitty {
+                        parts,
+                        reply: job.reply,
+                    },
+                    foreground: job.foreground,
+                });
+                reads.release_host_replies(job.following, output);
+                return Poll::Ready(());
             }
+            KittyStage::Start(operation) => {
+                let wake = reads.wake_target();
+                let (tx, rx) = mpsc::sync_channel(1);
+                if clipboard.submit_formats(job.kind, operation, deadline, move |result| {
+                    let _ = tx.try_send(result);
+                    wake.notify();
+                }) {
+                    Ok(rx)
+                } else {
+                    Err("EBUSY")
+                }
+            }
+            KittyStage::Pending(rx) => Ok(rx),
         };
+        match receiver {
+            Err(status) => Err(status),
+            Ok(rx) => match rx.try_recv() {
+                Ok(Response::Unsupported) => Err("ENOSYS"),
+                Ok(Response::Failed) | Err(mpsc::TryRecvError::Disconnected) => {
+                    Err(if job.write { "EIO" } else { "EBUSY" })
+                }
+                Ok(response) => Ok(response),
+                Err(mpsc::TryRecvError::Empty) => {
+                    job.stage = KittyStage::Pending(rx);
+                    reads.waiting.push_front(QueuedClipboardRequest::Kitty(job));
+                    return Poll::Pending;
+                }
+            },
+        }
+    };
     if let Some(complete) = job.write_completed {
         complete(match &result {
             Ok(Response::Written(outcome)) => *outcome,

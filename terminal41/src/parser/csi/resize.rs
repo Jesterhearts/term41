@@ -7,11 +7,12 @@ use crate::metadata::TerminalMetadata;
 use crate::screen;
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum ResizeCsiAction {
+pub(crate) enum ResizeAction {
     Columns(u16),
     ScreenLines(u16),
     WindowLines(u16),
     StatusDisplay(u16),
+    RequestGrid { rows: u16, cols: u16 },
 }
 
 const VALID_SCREEN_LINE_COUNTS: &[u16] = &[24, 25, 36, 48];
@@ -60,15 +61,15 @@ pub(super) fn valid_page_lines(lines: u16) -> Option<u32> {
 
 /// Apply a CSI geometry command and return the requested host size, if any.
 pub(super) fn apply(
-    action: ResizeCsiAction,
+    action: ResizeAction,
     mut screens: ScreenBuffers<'_>,
     modes: &mut TerminalModes,
     palette: &ColorPalette,
     metadata: &mut TerminalMetadata,
-    allow_host_resize: bool,
+    protocol: &crate::TerminalProtocolState,
 ) -> Option<(u32, u32)> {
     match action {
-        ResizeCsiAction::StatusDisplay(mode) => {
+        ResizeAction::StatusDisplay(mode) => {
             let status_display = match mode {
                 0 => StatusDisplayKind::None,
                 1 => StatusDisplayKind::Indicator,
@@ -90,8 +91,22 @@ pub(super) fn apply(
             );
             None
         }
-        _ if !allow_host_resize => None,
-        ResizeCsiAction::Columns(cols @ (80 | 132)) => {
+        _ if !protocol.feature_permissions.host_resize => None,
+        ResizeAction::RequestGrid { rows, cols } => {
+            // The host confirms geometry asynchronously.
+            let monitor = monitor_cells(
+                protocol.monitor_pixels,
+                screens.cell_width,
+                screens.cell_height,
+            );
+            requested_grid(
+                rows,
+                cols,
+                monitor,
+                screen::configured_status_line_rows(screens.active),
+            )
+        }
+        ResizeAction::Columns(cols @ (80 | 132)) => {
             let old_cols = screens.viewport.cols;
             // DECSCPP selects the column mode without DECCOLM's screen clear.
             let selection = if cols == 132 {
@@ -108,13 +123,13 @@ pub(super) fn apply(
             screens.active.cursor.col = screens.active.cursor.col.min(cols - 1);
             Some(size)
         }
-        ResizeCsiAction::ScreenLines(lines)
+        ResizeAction::ScreenLines(lines)
             if VALID_SCREEN_LINE_COUNTS.contains(&lines)
                 && u32::from(lines) != screens.viewport.rows =>
         {
             Some(resize_screen_lines(screens, metadata, u32::from(lines)))
         }
-        ResizeCsiAction::WindowLines(lines) => {
+        ResizeAction::WindowLines(lines) => {
             resize_window_lines(screens, metadata, valid_page_lines(lines)?)
         }
         _ => None,
@@ -446,7 +461,7 @@ mod tests {
     fn csi_parse_maps_status_display_semantically() {
         assert!(with_csi_action(b"\x1b[2$~", |action| matches!(
             action,
-            ParsedCsiAction::Resize(ResizeCsiAction::StatusDisplay(2))
+            ParsedCsiAction::Resize(ResizeAction::StatusDisplay(2))
         )));
     }
 
