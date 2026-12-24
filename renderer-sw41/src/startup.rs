@@ -62,7 +62,6 @@ use renderer41::compute_gutter_width;
 use renderer41::frame_state::FrameChrome;
 use renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
-#[cfg(feature = "window")]
 use renderer41::frame_state::TerminalFrame;
 use renderer41::frame_state::TerminalFrameMode;
 use renderer41::frame_state::blink_phase_off;
@@ -99,6 +98,7 @@ use softbuffer::Context;
 use softbuffer::Surface;
 use tab_bar::paint_tab_bar;
 use tab_bar::paint_tab_tooltip;
+use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
 use utils41::Instant;
@@ -360,12 +360,14 @@ impl Painter {
         let frame = self.draw(
             &mut pixels[..len],
             winit::dpi::PhysicalSize::new(width, height),
-            TabId(0),
-            snap,
-            images,
-            now,
-            TerminalFrameMode::Live,
-            None,
+            TerminalFrame {
+                tab_id: TabId(0),
+                snapshot: &snap,
+                images: &images,
+                mode: TerminalFrameMode::Live,
+                blink_sampled_at: now,
+                selection: None,
+            },
             &Overlays::default().resolve(),
             StartupChrome {
                 sampled_at: Some(now),
@@ -382,41 +384,30 @@ impl Painter {
         &mut self,
         buffer: &mut [u32],
         size: winit::dpi::PhysicalSize<u32>,
-        tab_id: TabId,
-        snap: TermSnapshot,
-        visible_images: Vec<VisibleImage>,
-        sampled_at: Instant,
-        mode: TerminalFrameMode,
-        captured_selection: Option<Arc<terminal41::selection::CapturedSelection>>,
+        terminal: TerminalFrame<'_>,
         overlays: &ResolvedOverlays<'_>,
         chrome: StartupChrome<'_>,
     ) -> PaintedFrame {
-        let frame = self.terminal.prepare_frame(
-            tab_id,
-            snap,
-            visible_images,
-            self.app_started,
-            sampled_at,
-            mode,
-            captured_selection.as_ref(),
-        );
-        let terminal_deadline = (!mode.is_frozen())
+        let frame = self.terminal.prepare_frame(&terminal, self.app_started);
+        let rows = self.terminal.rows.rows();
+        let terminal_deadline = (!terminal.mode.is_frozen())
             .then(|| {
                 next_startup_redraw_deadline(
                     &frame,
+                    rows,
                     &mut self.terminal.row_blinks,
                     self.app_started,
-                    sampled_at,
+                    terminal.blink_sampled_at,
                 )
             })
             .flatten();
-        let snap = &frame.snap;
+        let snap = frame.snap;
         if self.drcs_glyphs.as_ref().is_none_or(|glyphs| {
             !Arc::ptr_eq(glyphs, &snap.drcs_glyphs)
                 && !(glyphs.is_empty() && snap.drcs_glyphs.is_empty())
         }) {
             self.glyph_cache.clear();
-            self.terminal.shaped.clear();
+            self.terminal.paint.shaped.clear();
             self.drcs_glyphs = Some(snap.drcs_glyphs.clone());
         }
         let mut painted = paint_frame(
@@ -424,9 +415,10 @@ impl Painter {
             size,
             &mut self.font_system,
             &mut self.glyph_cache,
-            &mut self.terminal,
+            &mut self.terminal.paint,
+            rows,
             frame,
-            mode,
+            terminal.mode,
             self.app_started,
             self.gutter_enabled,
             self.background.as_mut(),
@@ -441,9 +433,9 @@ impl Painter {
         painted
     }
 }
-struct StartupFrame {
-    snap: TermSnapshot,
-    visible_images: Vec<VisibleImage>,
+struct StartupFrame<'a> {
+    snap: &'a TermSnapshot,
+    visible_images: &'a [VisibleImage],
     block_y_offset_rows: u32,
     cursor_blink_off: bool,
     blink_off: bool,
@@ -454,9 +446,23 @@ struct StartupFrame {
 struct TerminalFrameCache {
     frozen: bool,
     rows: SnapshotRows,
-    shaped: ShapedRows,
     row_blinks: Vec<Option<CellAttrs>>,
+    paint: TerminalPaintCache,
+}
+
+#[derive(Default)]
+struct TerminalPaintCache {
+    shaped: ShapedRows,
     images: ImageCache,
+}
+
+#[cfg(feature = "window")]
+fn present_buffer(
+    window: &Window,
+    buffer: softbuffer::Buffer<'_, Arc<Window>, Arc<Window>>,
+) -> Result<(), softbuffer::SoftBufferError> {
+    window.pre_present_notify();
+    buffer.present()
 }
 
 #[cfg(feature = "window")]
@@ -550,8 +556,7 @@ impl StartupPresenter {
             height.get() as usize,
             0,
         );
-        window.pre_present_notify();
-        buffer.present()?;
+        present_buffer(window, buffer)?;
         Ok(deadline)
     }
 
@@ -715,19 +720,14 @@ impl StartupPresenter {
         let painted = self.painter.draw(
             buffer.as_mut(),
             size,
-            terminal.tab_id,
-            terminal.snapshot.clone(),
-            terminal.images.to_vec(),
-            terminal.blink_sampled_at,
-            terminal.mode,
-            terminal.selection.cloned(),
+            terminal,
             &overlays,
             StartupChrome {
                 sampled_at: None,
                 frame: chrome,
             },
         );
-        let presented = buffer.present();
+        let presented = present_buffer(window, buffer);
         overlays.record_dialog_presentation(
             if presented.is_ok() {
                 DialogPresentation::Complete
@@ -781,8 +781,9 @@ fn paint_frame(
     size: winit::dpi::PhysicalSize<u32>,
     font_system: &mut FontSystem,
     glyph_cache: &mut GlyphCache,
-    terminal: &mut TerminalFrameCache,
-    mut frame: StartupFrame,
+    terminal: &mut TerminalPaintCache,
+    rows: &[Arc<RowSnapshot>],
+    frame: StartupFrame<'_>,
     mode: TerminalFrameMode,
     app_started: Instant,
     gutter_enabled: bool,
@@ -811,7 +812,7 @@ fn paint_frame(
     } else {
         0
     };
-    let snap = &frame.snap;
+    let snap = frame.snap;
     let chrome = overlays.resolve_chrome(
         snap,
         mode.is_frozen(),
@@ -822,11 +823,12 @@ fn paint_frame(
     let mut layout =
         FrameLayout::for_snapshot(font_system, gutter, !tabs.is_empty(), size.height, snap);
     layout.block_y_offset = frame.block_y_offset_rows as f32 * layout.cell_h;
-    let images = order_image_layers(&mut frame.visible_images, &layout);
+    let mut ordered_images: Vec<_> = frame.visible_images.iter().collect();
+    let images = order_image_layers(&mut ordered_images, &layout);
 
     let width = size.width.max(1) as usize;
     let height = size.height.max(1) as usize;
-    let image_clip = layout.terminal_image_clip(&frame.snap, width as f32, height as f32);
+    let image_clip = layout.terminal_image_clip(snap, width as f32, height as f32);
     let tab_bar_h = layout.tab_bar_h.round() as i32;
 
     let base = renderer41::paint::background_paint(
@@ -840,7 +842,7 @@ fn paint_frame(
     let tab_bar = paint_tab_bar(
         font_system,
         glyph_cache,
-        &frame.snap,
+        snap,
         buffer,
         tabs,
         new_tab_text,
@@ -868,6 +870,7 @@ fn paint_frame(
         .map(|cursor| rows::VisibleCursor::new(snap, cursor));
     let row_paint = RowPaint {
         snap,
+        rows,
         layout: &layout,
         width,
         height,
@@ -896,7 +899,7 @@ fn paint_frame(
     );
 
     if layout.gutter_px > 0.0 {
-        paint_gutter_markers(buffer, width, height, &frame.snap, &layout);
+        paint_gutter_markers(buffer, width, height, snap, rows, &layout);
     }
     rows::paint_cursor_overlay(buffer, &row_paint, cursor.as_ref());
     images::paint_images(
@@ -936,7 +939,7 @@ fn paint_frame(
     paint_status_line_chrome(
         font_system,
         glyph_cache,
-        &frame.snap,
+        snap,
         buffer,
         width,
         height,
@@ -950,12 +953,13 @@ fn paint_frame(
         height,
     };
     let terminal_anchor =
-        overlay_painter.paint_terminal(&frame.snap, &layout, overlays.terminal_preedit());
+        overlay_painter.paint_terminal(snap, &layout, overlays.terminal_preedit());
     if let Some(command_editor) = chrome.completion_editor {
         paint_command_editor(
             overlay_painter.font_system,
             overlay_painter.glyph_cache,
-            &frame.snap,
+            snap,
+            rows,
             command_editor,
             &layout,
             overlay_painter.buffer,
@@ -969,7 +973,7 @@ fn paint_frame(
         paint_tab_tooltip(
             overlay_painter.font_system,
             overlay_painter.glyph_cache,
-            &frame.snap,
+            snap,
             overlay_painter.buffer,
             width,
             height,
@@ -979,7 +983,7 @@ fn paint_frame(
     }
     if let Some(pointer) = chrome.image_tooltip_pointer
         && let Some(tooltip) = renderer41::overlay::image_tooltip(
-            &frame.visible_images,
+            frame.visible_images,
             pointer,
             &layout,
             &snap.palette,
@@ -996,7 +1000,7 @@ fn paint_frame(
         paint_gutter_popup(
             font_system,
             glyph_cache,
-            &frame.snap,
+            snap,
             buffer,
             width,
             height,
@@ -1011,7 +1015,7 @@ fn paint_frame(
         paint_tab_context_menu(
             font_system,
             glyph_cache,
-            &frame.snap,
+            snap,
             buffer,
             width,
             height,
@@ -1028,7 +1032,7 @@ fn paint_frame(
         width,
         height,
     }
-    .paint_top(overlays, &chrome_layout, &frame.snap.palette);
+    .paint_top(overlays, &chrome_layout, &snap.palette);
 
     #[cfg(feature = "window")]
     let consent_geometry = renderer41::card::ConsentGeometry {
@@ -1066,17 +1070,14 @@ pub fn startup_grid_dimensions(
 }
 
 impl TerminalFrameCache {
-    fn prepare_frame(
+    fn prepare_frame<'a>(
         &mut self,
-        tab: TabId,
-        mut snap: TermSnapshot,
-        images: Vec<VisibleImage>,
+        terminal: &TerminalFrame<'a>,
         started: Instant,
-        sampled_at: Instant,
-        mode: TerminalFrameMode,
-        selection: Option<&Arc<terminal41::selection::CapturedSelection>>,
-    ) -> StartupFrame {
-        self.images.set_tab(tab);
+    ) -> StartupFrame<'a> {
+        let snap = terminal.snapshot;
+        let mode = terminal.mode;
+        self.paint.images.set_tab(terminal.tab_id);
         let frozen = mode.is_frozen();
         if self.frozen != frozen || matches!(mode, TerminalFrameMode::Frozen { refresh_rows: true })
         {
@@ -1084,37 +1085,38 @@ impl TerminalFrameCache {
         }
         self.frozen = frozen;
         // Only the rows in the snapshot count toward command block height.
-        let block_y_offset_rows = terminal_block_y_offset_rows(&snap.rows, &snap);
-        match self.rows.update_with_selection(tab, &snap, selection) {
+        let block_y_offset_rows = terminal_block_y_offset_rows(&snap.rows, snap);
+        match self
+            .rows
+            .update_with_selection(terminal.tab_id, snap, terminal.selection)
+        {
             RowChanges::Reset => {
-                self.shaped.clear();
+                self.paint.shaped.clear();
                 self.row_blinks.clear();
                 self.row_blinks.resize(self.rows.rows().len(), None);
             }
             RowChanges::Updated(indices) => {
                 for &index in indices {
-                    self.shaped.invalidate(index);
+                    self.paint.shaped.invalidate(index);
                     self.row_blinks[index] = None;
                 }
             }
         }
-        snap.rows.clear();
-        snap.rows.extend_from_slice(self.rows.rows());
         build_startup_frame(
             snap,
-            images,
+            terminal.images,
             block_y_offset_rows,
-            sampled_at.duration_since(started),
+            terminal.blink_sampled_at.duration_since(started),
         )
     }
 }
 
-fn build_startup_frame(
-    snap: TermSnapshot,
-    visible_images: Vec<VisibleImage>,
+fn build_startup_frame<'a>(
+    snap: &'a TermSnapshot,
+    visible_images: &'a [VisibleImage],
     block_y_offset_rows: u32,
     elapsed: Duration,
-) -> StartupFrame {
+) -> StartupFrame<'a> {
     let blink_off = blink_phase_off(elapsed, TEXT_BLINK_HALF_PERIOD);
     let rapid_blink_off = blink_phase_off(elapsed, RAPID_TEXT_BLINK_HALF_PERIOD);
     let cursor_blink_off = cursor_blink_phase_off(elapsed);
@@ -1129,15 +1131,16 @@ fn build_startup_frame(
 }
 
 fn next_startup_redraw_deadline(
-    frame: &StartupFrame,
+    frame: &StartupFrame<'_>,
+    rows: &[Arc<RowSnapshot>],
     row_blinks: &mut [Option<CellAttrs>],
     started: Instant,
     frame_time: Instant,
 ) -> Option<Instant> {
     let elapsed = frame_time.duration_since(started);
     let cursor_deadline =
-        terminal_cursor_blinks(&frame.snap).then(|| cursor_blink_phase(frame_time, elapsed).1);
-    let text_blink = visible_blink_attrs(&frame.snap, row_blinks);
+        terminal_cursor_blinks(frame.snap).then(|| cursor_blink_phase(frame_time, elapsed).1);
+    let text_blink = visible_blink_attrs(frame.snap, rows, row_blinks);
     cursor_deadline
         .into_iter()
         .chain(next_text_blink_deadline(frame_time, elapsed, text_blink))
@@ -1153,9 +1156,10 @@ fn next_startup_redraw_deadline(
 
 fn visible_blink_attrs(
     snap: &TermSnapshot,
+    rows: &[Arc<RowSnapshot>],
     row_blinks: &mut [Option<CellAttrs>],
 ) -> CellAttrs {
-    debug_assert_eq!(snap.rows.len(), row_blinks.len());
+    debug_assert_eq!(rows.len(), row_blinks.len());
     let both = CellAttrs::BLINK | CellAttrs::RAPID_BLINK;
     let mut attrs = CellAttrs::empty();
     // DEC policy can change without replacing any rows. Cache only the raw
@@ -1163,7 +1167,7 @@ fn visible_blink_attrs(
     if !blink_animation_enabled(snap, both) {
         return attrs;
     }
-    for (row, cached) in snap.rows.iter().zip(row_blinks) {
+    for (row, cached) in rows.iter().zip(row_blinks) {
         attrs |= *cached.get_or_insert_with(|| row_blink_attrs(snap, row));
         if attrs == both {
             break;
@@ -1288,12 +1292,37 @@ fn paint_command_editor(
     font_system: &mut FontSystem,
     glyph_cache: &mut GlyphCache,
     snap: &TermSnapshot,
+    rows: &[Arc<RowSnapshot>],
     editor: &commands41::CommandLineView,
     layout: &FrameLayout,
     buffer: &mut [u32],
     width: usize,
     height: usize,
 ) {
+    // The shared completion painter checks the caret row's selection colors.
+    // A captured selection can change those colors even while the snapshot
+    // itself stays the same.
+    let adjusted = editor
+        .completion
+        .as_ref()
+        .filter(|text| !text.is_empty())
+        .filter(|_| editor.cursor == editor.text.len())
+        .and_then(|_| snap.input_caret)
+        .and_then(|(row, _)| {
+            let cached = rows
+                .get(row as usize)
+                .filter(|cached| cached.screen_row == row)?;
+            let incoming = snap.rows.iter().find(|incoming| incoming.screen_row == row);
+            if incoming.is_some_and(|incoming| Arc::ptr_eq(incoming, cached) || incoming == cached)
+            {
+                return None;
+            }
+            let mut adjusted = snap.clone();
+            adjusted.rows.clear();
+            adjusted.rows.push(cached.clone());
+            Some(adjusted)
+        });
+    let snap = adjusted.as_ref().unwrap_or(snap);
     let style = CardStyle::new(&snap.palette, font_system.cell_height as f32);
     for paint in command_completion(snap, editor, layout, &style, font_system) {
         match paint {
@@ -1383,9 +1412,10 @@ fn paint_gutter_markers(
     width: usize,
     height: usize,
     snap: &TermSnapshot,
+    rows: &[Arc<RowSnapshot>],
     layout: &FrameLayout,
 ) {
-    for row in &snap.rows {
+    for row in rows {
         if !row.prompt_start {
             continue;
         }
@@ -1428,6 +1458,21 @@ mod tests {
 
     use super::*;
 
+    pub(super) fn test_frame<'a>(
+        snapshot: &'a TermSnapshot,
+        images: &'a [VisibleImage],
+        blink_sampled_at: Instant,
+    ) -> TerminalFrame<'a> {
+        TerminalFrame {
+            tab_id: TabId(1),
+            snapshot,
+            images,
+            mode: TerminalFrameMode::Live,
+            blink_sampled_at,
+            selection: None,
+        }
+    }
+
     #[test]
     fn bell_expires_while_the_scene_time_is_unchanged() {
         let scene_time = Instant::now();
@@ -1439,12 +1484,7 @@ mod tests {
             let frame = painter.draw(
                 &mut pixels,
                 winit::dpi::PhysicalSize::new(9, 18),
-                TabId(0),
-                test_snapshot(1, 1, &[0]),
-                vec![],
-                scene_time,
-                TerminalFrameMode::Live,
-                None,
+                test_frame(&test_snapshot(1, 1, &[0]), &[], scene_time),
                 &Overlays::default().resolve(),
                 StartupChrome {
                     sampled_at: Some(now),
@@ -1473,12 +1513,7 @@ mod tests {
         let frame = window.draw(
             &mut expected,
             winit::dpi::PhysicalSize::new(width, height),
-            TabId(1),
-            snap.clone(),
-            vec![],
-            now,
-            TerminalFrameMode::Live,
-            None,
+            test_frame(&snap, &[], now),
             &Overlays::default().resolve(),
             StartupChrome::default(),
         );
@@ -1532,23 +1567,15 @@ mod tests {
             let mut warmup_misses = 0;
             for i in 0..110 {
                 let snap = if i % 2 == 0 { &first } else { &second };
-                let snap = snap.clone();
                 let start = Instant::now();
-                let frame = terminal.prepare_frame(
-                    TabId(1),
-                    snap,
-                    vec![],
-                    now,
-                    now,
-                    TerminalFrameMode::Live,
-                    None,
-                );
+                let frame = terminal.prepare_frame(&test_frame(snap, &[], now), now);
                 paint_frame(
                     &mut pixels,
                     size,
                     &mut fonts,
                     &mut rasters,
-                    &mut terminal,
+                    &mut terminal.paint,
+                    terminal.rows.rows(),
                     frame,
                     TerminalFrameMode::Live,
                     now,
@@ -1560,14 +1587,14 @@ mod tests {
                 );
                 std::hint::black_box(&pixels);
                 if i == 9 {
-                    warmup_misses = terminal.shaped.benchmark_stats().0;
+                    warmup_misses = terminal.paint.shaped.benchmark_stats().0;
                 }
                 if i >= 10 {
                     samples.push(start.elapsed());
                 }
             }
             samples.sort_unstable();
-            let (misses, bytes) = terminal.shaped.benchmark_stats();
+            let (misses, bytes) = terminal.paint.shaped.benchmark_stats();
             eprintln!(
                 "200x60 moving cursor, {changed} changed rows: median {:?}, p95 {:?}, {} rows \
                  shaped/frame, {bytes} glyph bytes retained",
@@ -1788,6 +1815,7 @@ mod tests {
                 &mut fonts,
                 &mut cache,
                 &snap,
+                &snap.rows,
                 &editor,
                 &layout,
                 &mut buffer,
@@ -2072,9 +2100,11 @@ mod tests {
         let mut snap = test_snapshot(4, 3, &[0]);
         snap.cursor = Some((0, 0));
         snap.cursor_style.blink = true;
-        let frame = build_startup_frame(snap, Vec::new(), 0, sampled.duration_since(started));
-        assert!(terminal_cursor(&frame.snap, None, frame.cursor_blink_off).is_some());
-        let deadline = next_startup_redraw_deadline(&frame, &mut [None], started, sampled).unwrap();
+        let frame = build_startup_frame(&snap, &[], 0, sampled.duration_since(started));
+        assert!(terminal_cursor(frame.snap, None, frame.cursor_blink_off).is_some());
+        let deadline =
+            next_startup_redraw_deadline(&frame, &snap.rows, &mut [None], started, sampled)
+                .unwrap();
         assert_eq!(deadline, started + Duration::from_millis(500));
         assert!(deadline < presented);
     }
@@ -2084,16 +2114,14 @@ mod tests {
         let started = Instant::now();
         let mut cache = TerminalFrameCache::default();
         let mut deadline = |snap: &TermSnapshot| {
-            let frame = cache.prepare_frame(
-                TabId(1),
-                snap.clone(),
-                Vec::new(),
+            let frame = cache.prepare_frame(&test_frame(snap, &[], started), started);
+            next_startup_redraw_deadline(
+                &frame,
+                cache.rows.rows(),
+                &mut cache.row_blinks,
                 started,
                 started,
-                TerminalFrameMode::Live,
-                None,
-            );
-            next_startup_redraw_deadline(&frame, &mut cache.row_blinks, started, started)
+            )
         };
         let mut snap = test_snapshot(4, 3, &[0, 2]);
         snap.cursor = None;
@@ -2133,16 +2161,14 @@ mod tests {
         let sampled = started + elapsed;
         let mut cache = TerminalFrameCache::default();
         let mut deadline = |snap: &TermSnapshot| {
-            let frame = cache.prepare_frame(
-                TabId(1),
-                snap.clone(),
-                Vec::new(),
+            let frame = cache.prepare_frame(&test_frame(snap, &[], sampled), started);
+            next_startup_redraw_deadline(
+                &frame,
+                cache.rows.rows(),
+                &mut cache.row_blinks,
                 started,
                 sampled,
-                TerminalFrameMode::Live,
-                None,
-            );
-            next_startup_redraw_deadline(&frame, &mut cache.row_blinks, started, sampled)
+            )
         };
 
         let snap = output.read();
@@ -2229,7 +2255,7 @@ mod tests {
             (now, 0xff0000, true),
             (now + Duration::from_secs(3), 0x0000ff, false),
         ] {
-            let images = terminal41::view::visible_images(
+            let images: Vec<_> = terminal41::view::visible_images(
                 term.active(),
                 term.viewport(),
                 term.cell_height(),
@@ -2239,13 +2265,14 @@ mod tests {
                 time,
             )
             .collect();
-            let frame = build_startup_frame(test_snapshot(80, 24, &[]), images, 0, Duration::ZERO);
+            let snap = test_snapshot(80, 24, &[]);
+            let frame = build_startup_frame(&snap, &images, 0, Duration::ZERO);
             let mut buffer = [0u32; 1];
-            let clip = layout.terminal_image_clip(&frame.snap, 1.0, 1.0);
-            paint_visible_images(&mut buffer, 1, 1, &frame.visible_images, &layout, clip);
+            let clip = layout.terminal_image_clip(frame.snap, 1.0, 1.0);
+            paint_visible_images(&mut buffer, 1, 1, frame.visible_images, &layout, clip);
             assert_eq!(buffer[0], expected);
             assert_eq!(
-                next_startup_redraw_deadline(&frame, &mut [], now, now).is_some(),
+                next_startup_redraw_deadline(&frame, &snap.rows, &mut [], now, now).is_some(),
                 animating
             );
         }
@@ -2324,15 +2351,16 @@ mod tests {
             image.cell_y_offset = y_offset;
             image.display_width = 8;
             image.display_height = image_height;
-            let frame =
-                build_startup_frame(snap.clone(), vec![image.clone(), image], 0, Duration::ZERO);
+            let images = [image.clone(), image];
+            let frame = build_startup_frame(&snap, &images, 0, Duration::ZERO);
             let mut pixels = [0; 16 * 8];
             paint_frame(
                 &mut pixels,
                 winit::dpi::PhysicalSize::new(16, 8),
                 &mut fonts,
                 &mut GlyphCache::new(),
-                &mut TerminalFrameCache::default(),
+                &mut TerminalPaintCache::default(),
+                &snap.rows,
                 frame,
                 TerminalFrameMode::Live,
                 Instant::now(),
@@ -2401,14 +2429,15 @@ mod tests {
             image(-1_073_741_825, 0, 32, [255, 0, 0, 255]),
             image(0, 3, 8, [0, 255, 0, 255]),
         ];
-        let frame = build_startup_frame(snap, images, 0, Duration::ZERO);
+        let frame = build_startup_frame(&snap, &images, 0, Duration::ZERO);
         let mut pixels = [0; 32 * 16];
         paint_frame(
             &mut pixels,
             winit::dpi::PhysicalSize::new(32, 16),
             &mut fonts,
             &mut GlyphCache::new(),
-            &mut TerminalFrameCache::default(),
+            &mut TerminalPaintCache::default(),
+            &snap.rows,
             frame,
             TerminalFrameMode::Live,
             Instant::now(),
@@ -2469,13 +2498,8 @@ mod tests {
         let mut glyphs = GlyphCache::new();
         let mut render = |terminal: &mut TerminalFrameCache, elapsed| {
             let frame = terminal.prepare_frame(
-                TabId(1),
-                snap.clone(),
-                vec![image.clone()],
+                &test_frame(&snap, std::slice::from_ref(&image), started + elapsed),
                 started,
-                started + elapsed,
-                TerminalFrameMode::Live,
-                None,
             );
             let mut pixels = [0; 8 * 16];
             paint_frame(
@@ -2483,7 +2507,8 @@ mod tests {
                 winit::dpi::PhysicalSize::new(8, 16),
                 &mut fonts,
                 &mut glyphs,
-                terminal,
+                &mut terminal.paint,
+                terminal.rows.rows(),
                 frame,
                 TerminalFrameMode::Live,
                 started,
@@ -2540,8 +2565,9 @@ mod tests {
                 size,
                 &mut fonts,
                 &mut glyph_cache,
-                &mut TerminalFrameCache::default(),
-                build_startup_frame(snap.clone(), Vec::new(), 0, Duration::ZERO),
+                &mut TerminalPaintCache::default(),
+                &snap.rows,
+                build_startup_frame(&snap, &[], 0, Duration::ZERO),
                 TerminalFrameMode::Live,
                 app_started,
                 false,
@@ -2583,8 +2609,9 @@ mod tests {
                 winit::dpi::PhysicalSize::new(WIDTH as u32, height as u32),
                 &mut fonts,
                 &mut glyph_cache,
-                &mut TerminalFrameCache::default(),
-                build_startup_frame(snap.as_ref().clone(), Vec::new(), 0, Duration::ZERO),
+                &mut TerminalPaintCache::default(),
+                &snap.rows,
+                build_startup_frame(snap, &[], 0, Duration::ZERO),
                 TerminalFrameMode::Live,
                 Instant::now(),
                 false,
@@ -2631,8 +2658,9 @@ mod tests {
             winit::dpi::PhysicalSize::new(WIDTH as u32, HEIGHT as u32),
             &mut fonts,
             &mut GlyphCache::new(),
-            &mut TerminalFrameCache::default(),
-            build_startup_frame(snap, Vec::new(), 0, Duration::ZERO),
+            &mut TerminalPaintCache::default(),
+            &snap.rows,
+            build_startup_frame(&snap, &[], 0, Duration::ZERO),
             TerminalFrameMode::Live,
             Instant::now(),
             true,
@@ -2685,8 +2713,9 @@ mod tests {
             winit::dpi::PhysicalSize::new(76, 32),
             &mut fonts,
             &mut GlyphCache::new(),
-            &mut TerminalFrameCache::default(),
-            build_startup_frame(snap, Vec::new(), 0, Duration::ZERO),
+            &mut TerminalPaintCache::default(),
+            &snap.rows,
+            build_startup_frame(&snap, &[], 0, Duration::ZERO),
             TerminalFrameMode::Live,
             Instant::now(),
             true,
@@ -2728,8 +2757,9 @@ mod tests {
             winit::dpi::PhysicalSize::new(WIDTH as u32, HEIGHT as u32),
             &mut fonts,
             &mut GlyphCache::new(),
-            &mut TerminalFrameCache::default(),
-            build_startup_frame(snap, Vec::new(), 0, Duration::ZERO),
+            &mut TerminalPaintCache::default(),
+            &snap.rows,
+            build_startup_frame(&snap, &[], 0, Duration::ZERO),
             TerminalFrameMode::Live,
             Instant::now(),
             true,
@@ -2780,8 +2810,9 @@ mod tests {
             winit::dpi::PhysicalSize::new(WIDTH as u32, HEIGHT as u32),
             &mut fonts,
             &mut GlyphCache::new(),
-            &mut TerminalFrameCache::default(),
-            build_startup_frame(snap, Vec::new(), 0, Duration::ZERO),
+            &mut TerminalPaintCache::default(),
+            &snap.rows,
+            build_startup_frame(&snap, &[], 0, Duration::ZERO),
             TerminalFrameMode::Live,
             Instant::now(),
             false,
@@ -2843,14 +2874,15 @@ mod tests {
             }),
             ..Default::default()
         };
-        let frame = build_startup_frame(snap, Vec::new(), 0, Duration::ZERO);
+        let frame = build_startup_frame(&snap, &[], 0, Duration::ZERO);
         let mut pixels = vec![0; width * height];
         paint_frame(
             &mut pixels,
             winit::dpi::PhysicalSize::new(width as u32, height as u32),
             &mut fonts,
             &mut GlyphCache::new(),
-            &mut TerminalFrameCache::default(),
+            &mut TerminalPaintCache::default(),
+            &snap.rows,
             frame,
             TerminalFrameMode::Live,
             Instant::now(),
@@ -2904,8 +2936,9 @@ mod tests {
                 winit::dpi::PhysicalSize::new(width as u32, height as u32),
                 &mut fonts,
                 &mut GlyphCache::new(),
-                &mut TerminalFrameCache::default(),
-                build_startup_frame(snap.clone(), Vec::new(), 0, Duration::ZERO),
+                &mut TerminalPaintCache::default(),
+                &snap.rows,
+                build_startup_frame(&snap, &[], 0, Duration::ZERO),
                 TerminalFrameMode::Live,
                 Instant::now(),
                 true,
@@ -2939,17 +2972,11 @@ mod tests {
         snap.status_line_row = Some(4);
         snap.cursor = Some((0, 0));
         let now = Instant::now();
-        let frame = cache.prepare_frame(
-            TabId(1),
-            snap,
-            Vec::new(),
-            now,
-            now,
-            TerminalFrameMode::Live,
-            None,
-        );
+        let frame = cache.prepare_frame(&test_frame(&snap, &[], now), now);
 
-        assert_eq!(frame.snap.rows.len(), 5);
+        assert!(std::ptr::eq(frame.snap, &snap));
+        assert_eq!(frame.snap.rows.len(), 2);
+        assert_eq!(cache.rows.rows().len(), 5);
         assert_eq!(frame.block_y_offset_rows, 3);
     }
 
@@ -2961,26 +2988,11 @@ mod tests {
         snap.status_line_row = Some(4);
         snap.reset_cached_rows = true;
         let now = Instant::now();
-        let tab = TabId(1);
-        let first = cache.prepare_frame(
-            tab,
-            snap.clone(),
-            Vec::new(),
-            now,
-            now,
-            TerminalFrameMode::Live,
-            None,
-        );
-        let second = cache.prepare_frame(
-            tab,
-            snap,
-            Vec::new(),
-            now,
-            now,
-            TerminalFrameMode::Live,
-            None,
-        );
-        assert!(Arc::ptr_eq(&first.snap.rows[2], &second.snap.rows[2]));
+        let frame = test_frame(&snap, &[], now);
+        cache.prepare_frame(&frame, now);
+        let first = cache.rows.rows()[2].clone();
+        cache.prepare_frame(&frame, now);
+        assert!(Arc::ptr_eq(&first, &cache.rows.rows()[2]));
     }
 
     #[test]
@@ -2999,73 +3011,91 @@ mod tests {
         let mut cache = TerminalFrameCache::default();
         let mut prepare = |selection| {
             cache.prepare_frame(
-                TabId(1),
-                snap.as_ref().clone(),
-                Vec::new(),
+                &TerminalFrame {
+                    selection,
+                    ..test_frame(&snap, &[], now)
+                },
                 now,
-                now,
-                TerminalFrameMode::Live,
-                selection,
-            )
+            );
+            cache.rows.rows().to_vec()
         };
         let selected = prepare(Some(&selection));
         let unchanged = prepare(Some(&selection));
-        assert_eq!(
-            &selected.snap.rows[0].selected[..4],
-            &[true, true, true, false]
-        );
-        assert!(Arc::ptr_eq(&selected.snap.rows[0], &unchanged.snap.rows[0]));
+        assert_eq!(&selected[0].selected[..4], &[true, true, true, false]);
+        assert!(Arc::ptr_eq(&selected[0], &unchanged[0]));
         let cleared = prepare(None);
-        assert!(Arc::ptr_eq(&cleared.snap.rows[0], &snap.rows[0]));
-        assert!(Arc::ptr_eq(&cleared.snap.rows[1], &selected.snap.rows[1]));
+        assert!(Arc::ptr_eq(&cleared[0], &snap.rows[0]));
+        assert!(Arc::ptr_eq(&cleared[1], &selected[1]));
+    }
+
+    #[test]
+    fn borrowed_frame_paints_captured_selection_without_changing_snapshot() {
+        use terminal41::selection::CapturedSelection;
+        use terminal41::selection::SelectionMode;
+
+        let now = Instant::now();
+        let fonts = FontSystem::embedded(16.0, 1);
+        let size = winit::dpi::PhysicalSize::new(8 * fonts.cell_width, 3 * fonts.cell_height);
+        let mut term =
+            terminal41::test_support::TestTerm::new(8, 3, 0, fonts.cell_height, fonts.cell_width);
+        term.process(b"\x1b[?25lselect\r\nother");
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.read().clone();
+        let capture = CapturedSelection::start(snap.clone(), 0, 0, SelectionMode::Char).unwrap();
+        let selection = Arc::new(capture.extend(snap.clone(), 0, 2, false).unwrap());
+        let mut painter = Painter::terminal(fonts, now);
+        let mut draw = |selection| {
+            let mut pixels = vec![0; (size.width * size.height) as usize];
+            painter.draw(
+                &mut pixels,
+                size,
+                TerminalFrame {
+                    selection,
+                    ..test_frame(&snap, &[], now)
+                },
+                &Overlays::default().resolve(),
+                StartupChrome::default(),
+            );
+            pixels
+        };
+        let before = draw(None);
+        assert_ne!(draw(Some(&selection)), before);
+        assert_eq!(draw(None), before);
+        assert!(snap.rows[0].selected.iter().all(|selected| !selected));
     }
 
     #[test]
     fn painting_uses_the_host_scene_even_when_its_rows_have_the_same_generation() {
         let started = Instant::now();
-        let tab = TabId(1);
         let mut cache = TerminalFrameCache::default();
         let mut snap = test_snapshot(10, 3, &[0, 1, 2]);
         snap.input_caret = Some((1, 0));
         snap.cursor = snap.input_caret;
         Arc::make_mut(&mut snap.rows[1]).cells[0] = SmolStr::new_inline("A");
-        let first = cache.prepare_frame(
-            tab,
-            snap.clone(),
-            Vec::new(),
-            started,
-            started,
-            TerminalFrameMode::Live,
-            None,
-        );
-        assert_eq!(first.snap.rows[1].cells[0], "A");
+        let first = cache.prepare_frame(&test_frame(&snap, &[], started), started);
+        assert_eq!(cache.rows.rows()[1].cells[0], "A");
 
-        Arc::make_mut(&mut snap.rows[1]).cells[0] = SmolStr::new_inline("B");
+        let mut held = snap.clone();
+        Arc::make_mut(&mut held.rows[1]).cells[0] = SmolStr::new_inline("B");
         let frozen = cache.prepare_frame(
-            tab,
-            snap.clone(),
-            Vec::new(),
+            &TerminalFrame {
+                mode: TerminalFrameMode::Frozen { refresh_rows: true },
+                ..test_frame(&held, &[], started)
+            },
             started,
-            started,
-            TerminalFrameMode::Frozen { refresh_rows: true },
-            None,
         );
-        assert_eq!(frozen.snap.rows[1].cells[0], "B");
+        assert_eq!(cache.rows.rows()[1].cells[0], "B");
         assert_eq!(frozen.snap.input_caret, Some((1, 0)));
         assert_eq!(frozen.blink_off, first.blink_off);
 
-        Arc::make_mut(&mut snap.rows[1]).cells[0] = SmolStr::new_inline("C");
-        snap.input_caret = Some((1, 1));
+        let mut incoming = held.clone();
+        Arc::make_mut(&mut incoming.rows[1]).cells[0] = SmolStr::new_inline("C");
+        incoming.input_caret = Some((1, 1));
         let resumed = cache.prepare_frame(
-            tab,
-            snap,
-            Vec::new(),
+            &test_frame(&incoming, &[], started + TEXT_BLINK_HALF_PERIOD),
             started,
-            started + TEXT_BLINK_HALF_PERIOD,
-            TerminalFrameMode::Live,
-            None,
         );
-        assert_eq!(resumed.snap.rows[1].cells[0], "C");
+        assert_eq!(cache.rows.rows()[1].cells[0], "C");
         assert_eq!(resumed.snap.input_caret, Some((1, 1)));
         assert_ne!(resumed.blink_off, first.blink_off);
 
@@ -3073,7 +3103,7 @@ mod tests {
         let height = fonts.cell_height * 3;
         let layout = FrameLayout::new(&fonts, 0, false, height);
         let positions = [&first, &frozen, &resumed].map(|frame| {
-            let snap = &frame.snap;
+            let snap = frame.snap;
             let anchor = renderer41::overlay::ime_anchor(snap, &layout, None, &mut fonts).unwrap();
             let preedit = renderer41::overlay::preedit(
                 snap,

@@ -182,6 +182,7 @@ mod tests {
     use super::super::StartupChrome;
     use super::super::TerminalFrameCache;
     use super::super::paint_frame;
+    use super::super::tests::test_frame;
     use super::super::tests::test_snapshot;
     use super::*;
 
@@ -201,13 +202,11 @@ mod tests {
         let mut draw = |snap: &TermSnapshot, fonts: &mut FontSystem, tab, slow, rapid| {
             let mut paint = |terminal: &mut TerminalFrameCache| {
                 let mut frame = terminal.prepare_frame(
-                    TabId(tab),
-                    snap.clone(),
-                    vec![],
+                    &renderer41::frame_state::TerminalFrame {
+                        tab_id: TabId(tab),
+                        ..test_frame(snap, &[], now)
+                    },
                     now,
-                    now,
-                    TerminalFrameMode::Live,
-                    None,
                 );
                 frame.blink_off = slow;
                 frame.rapid_blink_off = rapid;
@@ -219,7 +218,8 @@ mod tests {
                     size,
                     fonts,
                     &mut GlyphCache::new(),
-                    terminal,
+                    &mut terminal.paint,
+                    terminal.rows.rows(),
                     frame,
                     TerminalFrameMode::Live,
                     now,
@@ -231,12 +231,12 @@ mod tests {
                 );
                 pixels
             };
-            let before = terminal.shaped.misses;
+            let before = terminal.paint.shaped.misses;
             assert_eq!(
                 paint(&mut terminal),
                 paint(&mut TerminalFrameCache::default())
             );
-            terminal.shaped.misses - before
+            terminal.paint.shaped.misses - before
         };
         assert_eq!(draw(&snap, &mut fonts, 1, false, false), 3);
         assert_eq!(draw(&snap, &mut fonts, 1, false, false), 0);

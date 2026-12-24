@@ -44,6 +44,21 @@ fn ready_frame(renderer: &mut Renderer) -> AcquiredFrame {
 }
 
 #[cfg(target_os = "linux")]
+fn test_frame(
+    snapshot: &TermSnapshot,
+    blink_sampled_at: Instant,
+) -> TerminalFrame<'_> {
+    TerminalFrame {
+        tab_id: TabId(1),
+        snapshot,
+        images: &[],
+        mode: TerminalFrameMode::Live,
+        blink_sampled_at,
+        selection: None,
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires a Wayland compositor and graphics adapter"]
 fn wayland_frames() {
@@ -100,30 +115,20 @@ fn wallpaper_replays_presented_chrome(event_loop: &winit::event_loop::EventLoop<
         activity: None,
         drag_left: None,
     })];
-    let controls = WindowControls {
-        hovered: None,
-        maximized: false,
-        tab_menu: None,
-    };
     for _ in 0..2 {
         let frame = ready_frame(&mut renderer);
         assert!(
             renderer
-                .render(
+                .render_frame(
                     frame,
                     &mut fonts,
-                    TabId(1),
-                    &[],
-                    output.read(),
-                    &tabs,
-                    SmolStr::default(),
-                    &controls,
-                    None,
+                    test_frame(output.read(), start),
+                    FrameChrome {
+                        tabs: &tabs,
+                        ..FrameChrome::default()
+                    },
                     Overlays::default(),
-                    None,
                     false,
-                    start,
-                    None,
                 )
                 .is_some()
         );
@@ -142,7 +147,7 @@ fn wallpaper_replays_presented_chrome(event_loop: &winit::event_loop::EventLoop<
     assert!(renderer.render_wallpaper().is_some());
     if renderer.has_pending_frame() {
         renderer.acquisition.wait_until_ready();
-        assert!(renderer.present_pending().is_some());
+        assert!(renderer.present_pending_scene().is_some());
     }
     let replay = frame_pixels(&renderer, &renderer.reusable.as_ref().unwrap().source);
     for row in 0..chrome_height {
@@ -191,25 +196,13 @@ fn late_acquisition_presents_only_the_latest_dialog(event_loop: &winit::event_lo
         };
         assert!(
             renderer
-                .render(
+                .render_frame(
                     target,
                     &mut fonts,
-                    TabId(1),
-                    &[],
-                    &snap,
-                    &[],
-                    SmolStr::default(),
-                    &WindowControls {
-                        hovered: None,
-                        maximized: false,
-                        tab_menu: None
-                    },
-                    None,
+                    test_frame(&snap, started),
+                    FrameChrome::default(),
                     overlays,
-                    None,
                     false,
-                    started,
-                    None,
                 )
                 .is_none()
         );
@@ -218,10 +211,10 @@ fn late_acquisition_presents_only_the_latest_dialog(event_loop: &winit::event_lo
     }
     release.send(()).unwrap();
     renderer.acquisition.wait_until_ready();
-    assert!(renderer.present_pending().is_some());
+    assert!(renderer.present_pending_scene().is_some());
     assert!(!approved(&old));
     assert!(approved(&latest));
-    assert!(renderer.present_pending().is_none());
+    assert!(renderer.present_pending_scene().is_none());
 }
 
 #[cfg(target_os = "linux")]
@@ -239,27 +232,17 @@ fn discarded_selection_matches_clean_pixels(event_loop: &winit::event_loop::Even
     let snap = output.read().clone();
     let selection = CapturedSelection::start(snap.clone(), 0, 0, SelectionMode::Char).unwrap();
     let selection = Arc::new(selection.extend(snap.clone(), 0, 5, false).unwrap());
-    let controls = WindowControls {
-        hovered: None,
-        maximized: false,
-        tab_menu: None,
-    };
     let mut render = |renderer: &mut Renderer, frame: AcquiredFrame, suspend, selection| {
-        renderer.render(
+        renderer.render_frame(
             frame,
             &mut fonts,
-            TabId(1),
-            &[],
-            &snap,
-            &[],
-            SmolStr::default(),
-            &controls,
-            None,
+            TerminalFrame {
+                selection,
+                ..test_frame(&snap, started)
+            },
+            FrameChrome::default(),
             Overlays::default(),
-            None,
             suspend,
-            started,
-            selection,
         )
     };
     let clean_frame = ready_frame(&mut renderer);
@@ -640,11 +623,6 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
         next_frame_in: None,
         z_index: IMAGE_CELL_BACKGROUND_Z - 1,
     };
-    let controls = WindowControls {
-        hovered: None,
-        maximized: false,
-        tab_menu: None,
-    };
     let mut term = TestTerm::new(4, 1, 0, fonts.cell_height, fonts.cell_width);
     let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let default_bg = output.read().palette.bg;
@@ -658,21 +636,16 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
     let mut render_frame = |r: &mut Renderer, snap: &TermSnapshot, ms, images: &[VisibleImage]| {
         let frame = ready_frame(r);
-        let presented = r.render(
+        let presented = r.render_frame(
             frame,
             &mut fonts,
-            TabId(1),
-            images,
-            snap,
-            &[],
-            SmolStr::default(),
-            &controls,
-            None,
+            TerminalFrame {
+                images,
+                ..test_frame(snap, start + Duration::from_millis(ms))
+            },
+            FrameChrome::default(),
             Overlays::default(),
-            None,
             false,
-            start + Duration::from_millis(ms),
-            None,
         );
         assert!(presented.is_some());
     };
@@ -987,11 +960,6 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
     term.process(pin_text.as_bytes());
     let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let snap = snapshots.read();
-    let controls = WindowControls {
-        hovered: None,
-        maximized: false,
-        tab_menu: None,
-    };
     let overlays = Overlays {
         dialog: Some(Dialog::Permission(PermissionModal::new(
             "open this link".into(),
@@ -1015,24 +983,16 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
         let frame = ready_frame(renderer);
         assert!(
             renderer
-                .render(
+                .render_frame(
                     frame,
                     &mut fonts,
-                    TabId(1),
-                    &[],
-                    snap,
-                    &[],
-                    SmolStr::default(),
-                    &controls,
-                    None,
+                    test_frame(snap, started),
+                    FrameChrome::default(),
                     Overlays {
                         dialog: Some(Dialog::Permission(modal.clone())),
                         ..Default::default()
                     },
-                    None,
                     false,
-                    started,
-                    None,
                 )
                 .is_some()
         );
@@ -1086,25 +1046,22 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
         let source = frame.0.clone();
         assert!(
             renderer
-                .render(
+                .render_frame(
                     frame,
                     &mut fonts,
-                    TabId(1),
-                    &[],
-                    snap,
-                    &[],
-                    SmolStr::default(),
-                    &WindowControls {
-                        hovered: None,
-                        maximized: false,
-                        tab_menu: None,
+                    TerminalFrame {
+                        mode: if frozen {
+                            TerminalFrameMode::Frozen {
+                                refresh_rows: false,
+                            }
+                        } else {
+                            TerminalFrameMode::Live
+                        },
+                        ..test_frame(snap, started)
                     },
-                    None,
+                    FrameChrome::default(),
                     Overlays::default(),
-                    None,
                     frozen,
-                    started,
-                    None,
                 )
                 .is_some()
         );
@@ -1175,25 +1132,13 @@ fn terminal_rows_reuse_pixels_after_an_oversized_glyph(
         let frame = ready_frame(&mut renderer);
         assert!(
             renderer
-                .render(
+                .render_frame(
                     frame,
                     &mut fonts,
-                    TabId(1),
-                    &[],
-                    snap,
-                    &[],
-                    SmolStr::default(),
-                    &WindowControls {
-                        hovered: None,
-                        maximized: false,
-                        tab_menu: None,
-                    },
-                    None,
+                    test_frame(snap, started),
+                    FrameChrome::default(),
                     Overlays::default(),
-                    None,
                     false,
-                    started,
-                    None,
                 )
                 .is_some()
         );
@@ -1377,25 +1322,13 @@ fn changing_snapshots_and_completed_rows_keep_glyph_retries_scheduled(
         let frame = ready_frame(renderer);
         assert!(
             renderer
-                .render(
+                .render_frame(
                     frame,
                     &mut fonts,
-                    TabId(1),
-                    &[],
-                    snap,
-                    &[],
-                    SmolStr::default(),
-                    &WindowControls {
-                        hovered: None,
-                        maximized: false,
-                        tab_menu: None,
-                    },
-                    None,
+                    test_frame(snap, started),
+                    FrameChrome::default(),
                     Overlays::default(),
-                    None,
                     false,
-                    started,
-                    None,
                 )
                 .is_some()
         );

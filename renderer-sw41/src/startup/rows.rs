@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use config41::CursorShape;
 use font41::FontSystem;
 use font41::attrs::CellAttrs;
@@ -34,6 +36,7 @@ use super::shaped_rows::ShapedRows;
 
 pub(super) struct RowPaint<'a> {
     pub(super) snap: &'a TermSnapshot,
+    pub(super) rows: &'a [Arc<RowSnapshot>],
     pub(super) layout: &'a FrameLayout,
     pub(super) width: usize,
     pub(super) height: usize,
@@ -73,6 +76,7 @@ fn drawable_rows<'a>(
 ) -> impl Iterator<Item = DrawableRow<'a>> {
     let RowPaint {
         snap,
+        rows,
         layout,
         height,
         ..
@@ -82,7 +86,7 @@ fn drawable_rows<'a>(
         .status_line_row
         .map_or(surface_bottom, |row| snapshot_row_y(row, snap, layout));
     let block_cursor = cursor.filter(|cursor| cursor.shape == CursorShape::Block);
-    snap.rows.iter().filter_map(move |row| {
+    rows.iter().filter_map(move |row| {
         if row_hidden_by_sticky_prompt(row, snap, layout) {
             return None;
         }
@@ -124,6 +128,7 @@ pub(super) fn paint_backgrounds(
         width,
         height,
         has_wallpaper,
+        ..
     } = *paint;
     let gutter_w = layout.gutter_px;
     for drawable in drawable_rows(paint, cursor).filter(|drawable| !drawable.row.block_separator) {
@@ -197,6 +202,7 @@ pub(super) fn paint_content(
         width,
         height,
         has_wallpaper,
+        ..
     } = *paint;
     let baseline = font_system.baseline_offset();
     shaped.begin_frame(snap, font_system);
@@ -303,6 +309,7 @@ fn paint_decorations(
         width,
         height,
         has_wallpaper,
+        ..
     } = *paint;
     let DrawableRow {
         row,
@@ -400,8 +407,6 @@ pub(super) fn paint_cursor_overlay(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use palette::Srgb;
     use terminal41::ColorSource;
     use terminal41::LineAttr;
@@ -445,6 +450,7 @@ mod tests {
         let layout = layout(8.0, 16.0);
         let paint = RowPaint {
             snap: &snap,
+            rows: &snap.rows,
             layout: &layout,
             width: 40,
             height: 16,
@@ -476,6 +482,7 @@ mod tests {
         let layout = layout(8.0, 16.0);
         let paint = RowPaint {
             snap: &snap,
+            rows: &snap.rows,
             layout: &layout,
             width: 24,
             height: 16,
@@ -526,6 +533,7 @@ mod tests {
         };
         let paint = RowPaint {
             snap: &snap,
+            rows: &snap.rows,
             layout: &layout,
             width: WIDTH,
             height: HEIGHT,
@@ -571,6 +579,7 @@ mod tests {
             let mut buffer = [0x00ff00; 2];
             let paint = RowPaint {
                 snap: output.output_buffer(),
+                rows: &output.output_buffer().rows,
                 layout: &layout,
                 width: 2,
                 height: 1,
@@ -606,6 +615,7 @@ mod tests {
             let mut buffer = [0x00ff00; 10];
             let paint = RowPaint {
                 snap: &snap,
+                rows: &snap.rows,
                 layout: &layout,
                 width: 10,
                 height: 1,
@@ -634,6 +644,7 @@ mod tests {
             let mut buffer = vec![0; width];
             let paint = RowPaint {
                 snap: &snap,
+                rows: &snap.rows,
                 layout: &layout,
                 width,
                 height: 1,
@@ -658,6 +669,7 @@ mod tests {
         let paint_bar = |buffer: &mut [u32], snap: &TermSnapshot, shape| {
             let paint = RowPaint {
                 snap,
+                rows: &snap.rows,
                 layout: &layout,
                 width: 32,
                 height: 16,
@@ -688,6 +700,7 @@ mod tests {
         let layout = layout(8.0, 16.0);
         let paint = RowPaint {
             snap: &snap,
+            rows: &snap.rows,
             layout: &layout,
             width: WIDTH,
             height: HEIGHT,
@@ -735,6 +748,7 @@ mod tests {
         let layout = layout(8.0, 16.0);
         let paint = RowPaint {
             snap: &snap,
+            rows: &snap.rows,
             layout: &layout,
             width: 8,
             height: 16,

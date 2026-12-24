@@ -217,12 +217,13 @@ pub(super) fn paint_images(
     buffer: &mut [u32],
     width: usize,
     height: usize,
-    visible_images: &[VisibleImage],
+    visible_images: &[impl std::borrow::Borrow<VisibleImage>],
     layout: &FrameLayout,
     content_clip: ClipRect,
     mut coverage: Option<&mut Vec<ClipRect>>,
 ) {
     for image in visible_images {
+        let image = image.borrow();
         let Some(frame) = image.image.frames.get(image.frame_index) else {
             continue;
         };
