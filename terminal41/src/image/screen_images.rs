@@ -1376,6 +1376,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::lifecycle_ops::rendered_view_top;
     use crate::test_support::TestTerm;
     use crate::test_support::place_test_image;
 
