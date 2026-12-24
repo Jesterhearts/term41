@@ -10,7 +10,7 @@ use super::RenderRuntime;
 use super::StartupState;
 use super::TabId;
 use super::WindowHost;
-use crate::app::WindowLifecycleEvent;
+use crate::app_events::WindowLifecycleEvent;
 use crate::renderer::frame_prep::PreparedTerminalFrame;
 use crate::renderer::frame_prep::frame_chrome;
 use crate::renderer::frame_prep::prepare_pending_terminal_frame;

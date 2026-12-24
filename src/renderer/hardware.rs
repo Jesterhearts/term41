@@ -29,9 +29,9 @@ use super::tab_presentation::FramePresentationState;
 use super::tab_presentation::PresentedTabBar;
 #[cfg(all(test, unix))]
 use super::test_support;
-use crate::app::WindowLifecycleEvent;
+use crate::app_events::WindowLifecycleEvent;
 use crate::session;
-use crate::window_host::Tab;
+use crate::tab_transfer::Tab;
 use crate::window_host::TabId;
 use crate::window_host::WindowMessage;
 #[cfg(all(test, unix))]

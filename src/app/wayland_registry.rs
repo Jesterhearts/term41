@@ -12,9 +12,16 @@ use winit::event_loop::OwnedDisplayHandle;
 use winit::raw_window_handle::HasDisplayHandle;
 use winit::raw_window_handle::RawDisplayHandle;
 
-use super::AppHost;
 use super::lock_keys::WaylandLockKeys;
 use super::wayland_tab_drag::WaylandTabDrag;
+
+#[derive(Default)]
+pub(super) struct WaylandState {
+    pub(super) tab_drag: Option<WaylandTabDrag>,
+    pub(super) lock_keys: Option<WaylandLockKeys>,
+    // The registry owns the display handle, so it must drop after both queues.
+    registry: Option<WaylandRegistry>,
+}
 
 pub(super) struct WaylandRegistry {
     connection: Connection,
@@ -61,7 +68,7 @@ impl WaylandRegistry {
     }
 }
 
-impl AppHost {
+impl WaylandState {
     pub(super) fn connect_wayland_features(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -69,26 +76,26 @@ impl AppHost {
         let Some(registry) = WaylandRegistry::new(event_loop) else {
             return;
         };
-        self.wayland.tab_drag = WaylandTabDrag::new(&registry.connection, &registry.globals);
-        self.wayland.lock_keys = Some(WaylandLockKeys::new(&registry.connection));
-        self.wayland.registry = Some(registry);
+        self.tab_drag = WaylandTabDrag::new(&registry.connection, &registry.globals);
+        self.lock_keys = Some(WaylandLockKeys::new(&registry.connection));
+        self.registry = Some(registry);
         self.dispatch_wayland_registry();
     }
 
-    pub(super) fn dispatch_wayland_registry(&mut self) {
-        let Some(registry) = &mut self.wayland.registry else {
-            return;
+    pub(super) fn dispatch_wayland_registry(&mut self) -> bool {
+        let Some(registry) = &mut self.registry else {
+            return false;
         };
         // Process hotplug after the input queues have drained the current
         // batch. Removing a seat earlier can discard already buffered keys or
         // drops.
         if let Err(error) = registry.queue.dispatch_pending(&mut registry.pending) {
             warn!("Wayland registry: {error}");
-            return;
+            return false;
         }
         let changes = std::mem::take(&mut registry.pending.0);
         if changes.is_empty() {
-            return;
+            return false;
         }
         let globals = &registry.globals;
         let mut drag_cancelled = false;
@@ -104,19 +111,19 @@ impl AppHost {
                         })
                     });
                     if present {
-                        if let Some(drag) = &mut self.wayland.tab_drag {
+                        if let Some(drag) = &mut self.tab_drag {
                             drag.add_seat(globals.registry(), name, version);
                         }
-                        if let Some(keyboard) = &mut self.wayland.lock_keys {
+                        if let Some(keyboard) = &mut self.lock_keys {
                             keyboard.add_seat(globals.registry(), name, version);
                         }
                     }
                 }
                 SeatChange::Removed { name } => {
-                    if let Some(drag) = &mut self.wayland.tab_drag {
+                    if let Some(drag) = &mut self.tab_drag {
                         drag_cancelled |= drag.remove_seat(name);
                     }
-                    if let Some(keyboard) = &mut self.wayland.lock_keys {
+                    if let Some(keyboard) = &mut self.lock_keys {
                         keyboard.remove_seat(name);
                     }
                 }
@@ -125,9 +132,7 @@ impl AppHost {
         let _ = registry.connection.flush();
         // The drag queue already ran this batch, and cancellation stops
         // polling.
-        if drag_cancelled {
-            self.clear_tab_drop_slot();
-        }
+        drag_cancelled
     }
 }
 

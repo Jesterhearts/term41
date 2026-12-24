@@ -6,21 +6,13 @@ use config41::ConfigReload;
 #[cfg(test)]
 use config41::ConfigSnapshot;
 use font41::FontSystem;
-use pty_pipe41::PtyGeometry;
 use renderer_sw41::StartupPresenter;
-use terminal41::GridMetricsStamp;
 use terminal41::Terminal;
 use terminal41::settings::RuntimeSettings;
 
 use crate::session::pty_geometry;
-use crate::window_host::Tab;
-
-pub(crate) struct StartupTabGrid {
-    grid: (u32, u32),
-    fonts: Arc<()>,
-    terminal: GridMetricsStamp,
-    pty: PtyGeometry,
-}
+use crate::tab_transfer::StartupTabGrid;
+use crate::tab_transfer::Tab;
 
 /// Before handoff the window thread owns the PTY. Use the presenter's
 /// grid and font metrics even if fonts load while the GPU starts.
@@ -222,7 +214,6 @@ mod tests {
     use parking_lot::Mutex;
     use pty_pipe41::LaunchCommand;
     use pty_pipe41::Pty;
-    use pty_pipe41::PtyGeometry;
     use pty_pipe41::PtyLaunchOptions;
     use pty_pipe41::test_support::TEST_GEOMETRY;
     use terminal41::TerminalProcessor;
@@ -295,7 +286,7 @@ mod tests {
         assert!(!before.is_current());
 
         tab.pty
-            .resize_to(PtyGeometry {
+            .resize_to(pty_pipe41::PtyGeometry {
                 cols: 40,
                 rows: 10,
                 ..applied

@@ -13,14 +13,23 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::CustomCursor;
 use winit::window::WindowId;
 
-use super::AppHost;
 #[cfg(target_os = "linux")]
 use super::CapturedWindowEvent;
 use super::WindowAddress;
-use crate::window_host::TabDropSlot;
+use super::WindowTable;
+#[cfg(target_os = "linux")]
+use super::X11State;
+use super::tab_drop::resolve_drop_slot;
 use crate::window_host::TabId;
-use crate::window_host::tab_drop_before;
-use crate::window_host::tab_drop_in_bar;
+
+#[derive(Default)]
+pub(super) struct TabDragState {
+    drag_preview_fonts: Option<FontSystem>,
+    pub(super) desktop_tab_drag: Option<DesktopTabDrag>,
+    pub(super) drop_slot_window: Option<WindowAddress>,
+    #[cfg(target_os = "linux")]
+    x11_tab_motion: X11TabMotion,
+}
 
 pub(super) type DropTarget = (WindowId, (f64, f64));
 
@@ -85,70 +94,63 @@ impl X11TabMotion {
 }
 
 #[cfg(target_os = "linux")]
-impl AppHost {
+impl TabDragState {
     pub(super) fn coalesce_x11_tab_motion(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        windows: &WindowTable,
         id: WindowId,
         event: CapturedWindowEvent,
     ) -> Option<CapturedWindowEvent> {
         if matches!(event.event, WindowEvent::CursorMoved { .. })
-            && let Some(host) = self.window_table.by_id(id)
-            && let Some(drag) = host.render.input_state.lock().tab_drag
+            && let Some(host) = windows.by_id(id)
+            && let Some(drag) = host.active_tab_drag()
             && host
                 .window
                 .as_deref()
                 .and_then(super::linux_window::x11_window_id)
                 .is_some()
         {
-            // Both overlap detection and the desktop preview can query the X
-            // server.
-            self.drag.x11_tab_motion.record(
-                host.render.event_proxy.address,
-                drag.tab_id,
-                event,
-                Instant::now(),
-            );
+            // Overlap detection and the desktop preview can query the X server.
+            self.x11_tab_motion
+                .record(host.address(), drag.tab_id, event, Instant::now());
             return None;
-        }
-        if !matches!(
-            event.event,
-            WindowEvent::RedrawRequested | WindowEvent::Destroyed
-        ) && let Some(pending) = self.drag.x11_tab_motion.take_for_window(id)
-        {
-            // Release needs the latest pointer coordinates. It runs its own hit
-            // test.
-            self.deliver_x11_tab_motion(event_loop, pending);
         }
         Some(event)
     }
 
-    pub(super) fn flush_due_x11_tab_motion(
+    pub(super) fn take_x11_tab_motion_before_event(
         &mut self,
-        event_loop: &ActiveEventLoop,
-        now: Instant,
-    ) {
-        if let Some(pending) = self.drag.x11_tab_motion.take_due(now) {
-            self.deliver_x11_tab_motion(event_loop, pending);
+        windows: &WindowTable,
+        id: WindowId,
+        event: &WindowEvent,
+    ) -> Option<(WindowId, CapturedWindowEvent)> {
+        if matches!(event, WindowEvent::RedrawRequested | WindowEvent::Destroyed) {
+            return None;
         }
+        // Release needs the latest coordinates before its own hit test.
+        live_tab_motion(windows, self.x11_tab_motion.take_for_window(id)?)
     }
 
-    fn deliver_x11_tab_motion(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        pending: PendingX11TabMotion,
-    ) {
-        let id = pending.source.id;
-        if self.window_table.get(pending.source).is_some_and(|host| {
-            host.render
-                .input_state
-                .lock()
-                .tab_drag
-                .is_some_and(|drag| drag.tab_id == pending.tab)
-        }) {
-            self.dispatch_window_event(event_loop, id, pending.event);
-        }
+    pub(super) fn x11_tab_motion_deadline(&self) -> Option<Instant> {
+        self.x11_tab_motion.deadline()
     }
+
+    pub(super) fn take_due_x11_tab_motion(
+        &mut self,
+        windows: &WindowTable,
+        now: Instant,
+    ) -> Option<(WindowId, CapturedWindowEvent)> {
+        live_tab_motion(windows, self.x11_tab_motion.take_due(now)?)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn live_tab_motion(
+    windows: &WindowTable,
+    pending: PendingX11TabMotion,
+) -> Option<(WindowId, CapturedWindowEvent)> {
+    let drag = windows.get(pending.source)?.active_tab_drag()?;
+    (drag.tab_id == pending.tab).then_some((pending.source.id, pending.event))
 }
 
 pub(super) struct DesktopTabDrag {
@@ -163,19 +165,18 @@ struct DesktopTabDragCursors {
     showing_window: Option<bool>,
 }
 
-impl AppHost {
+impl TabDragState {
     pub(super) fn ensure_desktop_tab_drag(
         &mut self,
         source: WindowAddress,
         tab: TabId,
     ) {
         if self
-            .drag
             .desktop_tab_drag
             .as_ref()
             .is_none_or(|drag| drag.source != source || drag.tab != tab)
         {
-            self.drag.desktop_tab_drag = Some(DesktopTabDrag {
+            self.desktop_tab_drag = Some(DesktopTabDrag {
                 source,
                 tab,
                 cursors: None,
@@ -185,14 +186,14 @@ impl AppHost {
 
     pub(super) fn tab_drag_preview_images(
         &mut self,
+        windows: &WindowTable,
         source: WindowAddress,
         tab: TabId,
         include_pointer: bool,
     ) -> Option<DragPreviewImages> {
-        let host = self.window_table.get(source)?;
-        let endpoint = host.input.endpoints.get(&tab)?;
+        let host = windows.get(source)?;
+        let endpoint = host.tab_endpoint(tab)?;
         let fonts = self
-            .drag
             .drag_preview_fonts
             .get_or_insert_with(|| FontSystem::new(None, 12.0, 2));
         fonts.sync_loaded_fonts();
@@ -204,44 +205,39 @@ impl AppHost {
     pub(super) fn update_desktop_tab_drag(
         &mut self,
         event_loop: &ActiveEventLoop,
+        windows: &WindowTable,
+        #[cfg(target_os = "linux")] x11: &mut X11State,
         id: WindowId,
         overlapping_bar: Option<DropTarget>,
     ) {
-        let Some(host) = self.window_table.by_id(id) else {
+        let Some(host) = windows.by_id(id) else {
             return;
         };
-        let Some(drag) = host.render.input_state.lock().tab_drag else {
-            self.clear_desktop_tab_drag(id);
+        let Some(drag) = host.active_tab_drag() else {
+            self.clear_desktop_tab_drag(windows, id);
             return;
         };
-        let source = host.render.event_proxy.address;
+        let source = host.address();
         if drag.in_bar {
             if let Some(cursors) = self
-                .drag
                 .desktop_tab_drag
                 .as_mut()
                 .filter(|current| current.source == source)
                 .and_then(|current| current.cursors.as_mut())
             {
                 cursors.showing_window = None;
-                self.clear_tab_drop_slot();
+                self.clear_tab_drop_slot(windows);
             }
             return;
         }
         // Wayland has its own drag icon and surface-local motion events.
-        let Some(screen) = super::tab_drop::screen_position(host, host.mouse.pos) else {
+        let Some(screen) = super::tab_drop::screen_position(host, host.mouse_pos()) else {
             return;
         };
         self.ensure_desktop_tab_drag(source, drag.tab_id);
-        if self
-            .drag
-            .desktop_tab_drag
-            .as_ref()
-            .unwrap()
-            .cursors
-            .is_none()
-        {
-            let Some(images) = self.tab_drag_preview_images(source, drag.tab_id, true) else {
+        if self.desktop_tab_drag.as_ref().unwrap().cursors.is_none() {
+            let Some(images) = self.tab_drag_preview_images(windows, source, drag.tab_id, true)
+            else {
                 return;
             };
             let Some(tab_cursor) = create_cursor(event_loop, images.tab) else {
@@ -250,17 +246,23 @@ impl AppHost {
             let Some(window_cursor) = create_cursor(event_loop, images.window) else {
                 return;
             };
-            self.drag.desktop_tab_drag.as_mut().unwrap().cursors = Some(DesktopTabDragCursors {
+            self.desktop_tab_drag.as_mut().unwrap().cursors = Some(DesktopTabDragCursors {
                 tab_cursor,
                 window_cursor,
                 showing_window: None,
             });
         }
-        let target = overlapping_bar.or_else(|| self.tab_bar_at(id, screen));
-        self.update_tab_drop_slot(drag.tab_id, target);
+        let target = overlapping_bar.or_else(|| {
+            windows.tab_bar_at(
+                #[cfg(target_os = "linux")]
+                x11,
+                id,
+                screen,
+            )
+        });
+        self.update_tab_drop_slot(windows, drag.tab_id, target);
         let showing_window = target.is_none();
         let cursors = self
-            .drag
             .desktop_tab_drag
             .as_mut()
             .unwrap()
@@ -268,7 +270,7 @@ impl AppHost {
             .as_mut()
             .unwrap();
         if cursors.showing_window != Some(showing_window)
-            && let Some(window) = &self.window_table.windows[&id].window
+            && let Some(window) = &windows.windows[&id].window
         {
             let cursor = if showing_window {
                 &cursors.window_cursor
@@ -282,54 +284,44 @@ impl AppHost {
 
     pub(super) fn clear_desktop_tab_drag(
         &mut self,
+        windows: &WindowTable,
         id: WindowId,
     ) {
         #[cfg(target_os = "linux")]
-        self.drag.x11_tab_motion.take_for_window(id);
+        self.x11_tab_motion.take_for_window(id);
         if self
-            .drag
             .desktop_tab_drag
             .as_ref()
             .is_some_and(|drag| drag.source.id == id)
         {
-            self.drag.desktop_tab_drag = None;
-            self.clear_tab_drop_slot();
+            self.desktop_tab_drag = None;
+            self.clear_tab_drop_slot(windows);
         }
     }
 
     pub(super) fn update_tab_drop_slot(
         &mut self,
+        windows: &WindowTable,
         tab: TabId,
         target: Option<DropTarget>,
     ) -> bool {
-        let preview = target.and_then(|(id, position)| {
-            let host = self.window_table.by_id(id)?;
-            tab_drop_in_bar(host, position).then(|| {
-                (
-                    host.render.event_proxy.address,
-                    TabDropSlot {
-                        dragged: tab,
-                        before: tab_drop_before(host, tab, position.0),
-                    },
-                )
-            })
-        });
-        if preview.map(|(window, _)| window) != self.drag.drop_slot_window {
-            self.clear_tab_drop_slot();
+        let preview = resolve_drop_slot(windows, tab, target);
+        if preview.map(|(window, _)| window) != self.drop_slot_window {
+            self.clear_tab_drop_slot(windows);
         }
         if let Some((window, slot)) = preview {
-            self.window_table
-                .get(window)
-                .unwrap()
-                .set_tab_drop_slot(Some(slot));
-            self.drag.drop_slot_window = Some(window);
+            windows.get(window).unwrap().set_tab_drop_slot(Some(slot));
+            self.drop_slot_window = Some(window);
         }
         preview.is_some()
     }
 
-    pub(super) fn clear_tab_drop_slot(&mut self) {
-        if let Some(address) = self.drag.drop_slot_window.take()
-            && let Some(host) = self.window_table.get(address)
+    pub(super) fn clear_tab_drop_slot(
+        &mut self,
+        windows: &WindowTable,
+    ) {
+        if let Some(address) = self.drop_slot_window.take()
+            && let Some(host) = windows.get(address)
         {
             host.set_tab_drop_slot(None);
         }

@@ -1025,7 +1025,7 @@ mod tests {
     use super::super::test_support::write_pty_marker;
     use super::*;
     #[cfg(unix)]
-    use crate::app::AppEvent;
+    use crate::app_events::AppEvent;
     #[cfg(unix)]
     use crate::window_host::test_support::attach_echo_pty;
     #[cfg(unix)]
@@ -1707,7 +1707,7 @@ mod tests {
     #[cfg(unix)]
     fn dispatch_local_paste_reply(
         host: &mut WindowHost,
-        replies: &std::sync::mpsc::Receiver<crate::app::AppEvent>,
+        replies: &std::sync::mpsc::Receiver<crate::app_events::AppEvent>,
         timeout: Duration,
     ) {
         loop {
@@ -2213,7 +2213,7 @@ mod tests {
     struct EditorPastePty {
         host: WindowHost,
         tab: TabId,
-        replies: std::sync::mpsc::Receiver<crate::app::AppEvent>,
+        replies: std::sync::mpsc::Receiver<crate::app_events::AppEvent>,
         _pty: pty_pipe41::Pty,
         reader: pty_pipe41::PtyReader,
     }

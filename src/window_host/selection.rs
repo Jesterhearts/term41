@@ -197,7 +197,7 @@ pub(crate) enum CopySelection {
 
 pub(super) fn start_clipboard_copy(
     clipboard: &clip41::Clipboard,
-    proxy: &crate::app::WindowProxy,
+    proxy: &crate::app_events::WindowProxy,
     tab_id: TabId,
     kind: ClipboardKind,
     text: String,

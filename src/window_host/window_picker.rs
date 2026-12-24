@@ -10,8 +10,8 @@ use super::WindowHost;
 use super::interaction::advance_pending_modals;
 use super::interaction::layout_snapshot;
 use super::interaction::prepare_modal_open;
-use crate::app::WindowAddress;
-use crate::app::WindowLifecycleEvent;
+use crate::app_events::WindowAddress;
+use crate::app_events::WindowLifecycleEvent;
 
 pub(crate) struct WindowPicker {
     id: TabId,
@@ -187,7 +187,7 @@ fn enter_only_moves_the_tab_when_a_destination_is_visible() {
     ));
     assert!(matches!(
         events.try_recv(),
-        Ok(crate::app::AppEvent::WindowLifecycle(
+        Ok(crate::app_events::AppEvent::WindowLifecycle(
             _,
             WindowLifecycleEvent::MoveTab(..)
         ))

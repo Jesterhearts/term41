@@ -7,9 +7,9 @@ use log::LevelFilter;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Registry;
 use tracing_subscriber::reload;
-use winit::event_loop::EventLoopProxy;
 
-use crate::app::AppEvent;
+use crate::app_events::AppEvent;
+use crate::app_events::WindowEventSender;
 
 static FILTER: OnceLock<reload::Handle<EnvFilter, Registry>> = OnceLock::new();
 
@@ -49,7 +49,7 @@ fn replace_filter(filter: EnvFilter) -> Result<(), String> {
         .map_err(|error| format!("Could not change log level: {error}"))
 }
 
-static LOG_TOAST_PROXY: OnceLock<EventLoopProxy<AppEvent>> = OnceLock::new();
+static LOG_TOAST_PROXY: OnceLock<WindowEventSender> = OnceLock::new();
 static HAS_PENDING_LOG_TOAST: AtomicBool = AtomicBool::new(false);
 static PENDING_LOG_TOAST: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
@@ -128,12 +128,12 @@ fn enqueue_log_toast(mut message: String) {
         HAS_PENDING_LOG_TOAST.store(true, Ordering::Relaxed);
         notify
     };
-    if notify && proxy.send_event(AppEvent::LogToast).is_err() {
+    if notify && !proxy.try_send(AppEvent::LogToast) {
         take_log_toast();
     }
 }
 
-pub(crate) fn install_log_toast_forwarder(proxy: EventLoopProxy<AppEvent>) {
+pub(crate) fn install_log_toast_forwarder(proxy: WindowEventSender) {
     let _ = LOG_TOAST_PROXY.set(proxy);
 }
 

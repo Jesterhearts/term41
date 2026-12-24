@@ -14,6 +14,8 @@ use super::grid::update_terminal_cell_dimensions;
 use crate::session;
 use crate::session::LaunchFailure;
 use crate::session::SessionSpawn;
+use crate::session::SessionSpawnGuard;
+use crate::session::run_guarded_spawn;
 use crate::window_host::WindowMessage;
 
 #[derive(Default)]
@@ -49,15 +51,8 @@ fn acquire_tab_launch_worker(
 
 struct PendingTabLaunch {
     focus_request: u64,
-    deadline: Instant,
-    spawn: Arc<SessionSpawn>,
+    start: SessionSpawnGuard,
     result: mpsc::Receiver<(Instant, Result<session::Session, LaunchFailure>)>,
-}
-
-impl Drop for PendingTabLaunch {
-    fn drop(&mut self) {
-        self.spawn.cancel();
-    }
 }
 
 fn spawn_tab_launch_worker(
@@ -68,21 +63,12 @@ fn spawn_tab_launch_worker(
     prepare: impl FnOnce(&SessionSpawn) -> Result<session::Session, LaunchFailure> + Send + 'static,
 ) -> std::io::Result<PendingTabLaunch> {
     let (finished, result) = mpsc::sync_channel(1);
-    let spawn = Arc::new(SessionSpawn::default());
-    let worker_spawn = spawn.clone();
+    let start = SessionSpawnGuard::new(deadline);
+    let spawn = start.spawn.clone();
     runtime41::spawn_blocking(move || {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            worker_spawn
-                .check_running(deadline)
-                .map_err(|error| LaunchFailure::NotStarted(error.to_string()))?;
-            prepare(&worker_spawn)
-        }))
-        .unwrap_or_else(|_| {
-            Err(LaunchFailure::classify(
-                "tab setup panicked".into(),
-                worker_spawn.cancel(),
-            ))
-        });
+        let Some(result) = run_guarded_spawn(&spawn, deadline, || prepare(&spawn)) else {
+            return;
+        };
         let finished_at = Instant::now();
         if finished_at < deadline && finished.send((finished_at, result)).is_ok() {
             drop(worker);
@@ -91,8 +77,7 @@ fn spawn_tab_launch_worker(
     })?;
     Ok(PendingTabLaunch {
         focus_request,
-        deadline,
-        spawn,
+        start,
         result,
     })
 }
@@ -121,24 +106,30 @@ impl RenderHost {
 
     pub(super) fn tab_launch_wait(&self) -> Option<Duration> {
         let pending = self.tab_launches.pending.as_ref()?;
-        self.can_advance_tab_launches()
-            .then(|| pending.deadline.saturating_duration_since(Instant::now()))
+        self.can_advance_tab_launches().then(|| {
+            pending
+                .start
+                .deadline
+                .saturating_duration_since(Instant::now())
+        })
     }
 
     pub(super) fn advance_tab_launches(&mut self) {
         if let Some(pending) = &self.tab_launches.pending {
             let result = match pending.result.try_recv() {
-                Ok((finished_at, result)) if finished_at < pending.deadline => result,
-                Err(mpsc::TryRecvError::Empty) if Instant::now() < pending.deadline => return,
-                Err(mpsc::TryRecvError::Disconnected) if Instant::now() < pending.deadline => {
+                Ok((finished_at, result)) if finished_at < pending.start.deadline => result,
+                Err(mpsc::TryRecvError::Empty) if Instant::now() < pending.start.deadline => return,
+                Err(mpsc::TryRecvError::Disconnected)
+                    if Instant::now() < pending.start.deadline =>
+                {
                     Err(LaunchFailure::classify(
                         "tab setup worker stopped".into(),
-                        pending.spawn.cancel(),
+                        pending.start.spawn.cancel(),
                     ))
                 }
                 _ => Err(LaunchFailure::classify(
                     TAB_SETUP_TIMED_OUT.into(),
-                    pending.spawn.cancel(),
+                    pending.start.spawn.cancel(),
                 )),
             };
             let focus_request = pending.focus_request;
@@ -201,8 +192,8 @@ impl RenderHost {
         let grid = self.current_window_grid_size();
         let (cols, rows) = grid.unwrap_or_else(|| config41::WindowDimensions::default().grid());
         let mut session_config = self.config.clone();
-        session_config.command_editor.enabled =
-            self.input_state.lock().command_editor_config.enabled;
+        let configured_editor = session_config.command_editor.enabled;
+        let runtime_editor = self.input_state.lock().command_editor_config.enabled;
         let launch_directory = self.launch_directory.clone();
         let resize_epoch = grid.map(|_| self.window_resize_epoch);
         let fonts = self.font_system.fork();
@@ -220,6 +211,12 @@ impl RenderHost {
                 let cwd = launch.cwd.or_else(|| {
                     launch_directory.filter(|dir| session::usable_launch_directory(dir))
                 });
+                session::reconcile_pty_launch_config(&mut session_config);
+                // A local toggle survives until a config reload changes the
+                // configured value.
+                if session_config.command_editor.enabled == configured_editor {
+                    session_config.command_editor.enabled = runtime_editor;
+                }
                 session::spawn_session_before(
                     session::SessionRequest {
                         id,
@@ -342,8 +339,7 @@ mod tests {
             let (finish, result) = mpsc::channel();
             renderer.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request,
-                deadline: Instant::now() + TAB_LAUNCH_TIMEOUT,
-                spawn: Default::default(),
+                start: SessionSpawnGuard::new(Instant::now() + TAB_LAUNCH_TIMEOUT),
                 result,
             });
 
@@ -414,7 +410,7 @@ mod tests {
     #[cfg(all(test, unix))]
     #[test]
     fn last_shell_exit_waits_for_new_tab_launch_but_explicit_close_does_not() {
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
         use crate::renderer::test_support::connect_renderer;
         use crate::renderer::test_support::test_tab_pty;
         use crate::window_host::headless_host;
@@ -448,8 +444,10 @@ mod tests {
             let spawn = Arc::new(SessionSpawn::default());
             renderer.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request,
-                deadline: Instant::now() + TAB_LAUNCH_TIMEOUT,
-                spawn: spawn.clone(),
+                start: SessionSpawnGuard {
+                    deadline: Instant::now() + TAB_LAUNCH_TIMEOUT,
+                    spawn: spawn.clone(),
+                },
                 result,
             });
             renderer.drain_child_exit_notifications();
@@ -458,7 +456,13 @@ mod tests {
 
             if let Some(succeeded) = outcome {
                 let deadline = Instant::now();
-                renderer.tab_launches.pending.as_mut().unwrap().deadline = deadline;
+                renderer
+                    .tab_launches
+                    .pending
+                    .as_mut()
+                    .unwrap()
+                    .start
+                    .deadline = deadline;
                 let finished_at = if late {
                     deadline
                 } else {
@@ -543,11 +547,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn detaching_the_last_tab_waits_for_the_replacement_launch() {
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
         use crate::renderer::test_support::connect_renderer;
         use crate::renderer::test_support::deliver_window_messages;
         use crate::renderer::test_support::test_tab_pty;
-        use crate::window_host::TabTransfer;
+        use crate::tab_transfer::TabTransfer;
         use crate::window_host::headless_host;
 
         for (succeeds, focus_request) in [(true, 0), (true, 1), (false, 0)] {
@@ -570,8 +574,7 @@ mod tests {
             let (finish, result) = mpsc::channel();
             renderer.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request,
-                deadline: Instant::now() + TAB_LAUNCH_TIMEOUT,
-                spawn: Default::default(),
+                start: SessionSpawnGuard::new(Instant::now() + TAB_LAUNCH_TIMEOUT),
                 result,
             });
 
@@ -646,8 +649,7 @@ mod tests {
             let (finish, result) = mpsc::channel();
             renderer.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request,
-                deadline: Instant::now() + TAB_LAUNCH_TIMEOUT,
-                spawn: Default::default(),
+                start: SessionSpawnGuard::new(Instant::now() + TAB_LAUNCH_TIMEOUT),
                 result,
             });
             finish
@@ -732,7 +734,7 @@ mod tests {
     #[cfg(test)]
     #[test]
     fn stalled_tab_launch_releases_the_slot_without_releasing_the_worker() {
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
         use crate::window_host::headless_host;
 
         static WORKERS: runtime41::BoundedSlots =
@@ -779,7 +781,7 @@ mod tests {
         assert!(messages.try_recv().is_err());
 
         let pending = renderer.tab_launches.pending.as_mut().unwrap();
-        pending.deadline = Instant::now();
+        pending.start.deadline = Instant::now();
         assert_eq!(renderer.tab_launch_wait(), Some(Duration::ZERO));
         renderer.advance_tab_launches();
         assert!(renderer.tab_launches.pending.is_none());
@@ -810,7 +812,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_tab_launch_that_times_out_after_spawn_warns_and_drops_the_late_session() {
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
         use crate::renderer::test_support::connect_renderer;
         use crate::renderer::test_support::test_tab_pty;
         use crate::window_host::headless_host;
@@ -846,7 +848,7 @@ mod tests {
         .unwrap();
         let timeout = Duration::from_secs(5);
         running.recv_timeout(timeout).unwrap();
-        pending.deadline = Instant::now();
+        pending.start.deadline = Instant::now();
         renderer.tab_launches.pending = Some(pending);
         renderer.advance_tab_launches();
         assert!(renderer.tab_launches.pending.is_none());
@@ -886,7 +888,7 @@ mod tests {
     #[cfg(test)]
     #[test]
     fn software_renderer_wakes_for_a_tab_launch_timeout_without_a_worker_reply() {
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
         use crate::window_host::headless_host;
 
         let (window, messages) = headless_host();
@@ -910,8 +912,7 @@ mod tests {
             );
             renderer.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request: 7,
-                deadline: Instant::now() + Duration::from_millis(20),
-                spawn: Default::default(),
+                start: SessionSpawnGuard::new(Instant::now() + Duration::from_millis(20)),
                 result,
             });
             renderer.run_software_frames();
@@ -989,9 +990,10 @@ mod tests {
         let endpoint = events
             .try_iter()
             .find_map(|event| match event {
-                crate::app::AppEvent::Window(_, WindowMessage::OpenInputTab { endpoint, .. }) => {
-                    Some(endpoint)
-                }
+                crate::app_events::AppEvent::Window(
+                    _,
+                    WindowMessage::OpenInputTab { endpoint, .. },
+                ) => Some(endpoint),
                 _ => None,
             })
             .expect("new tab input endpoint");

@@ -1167,7 +1167,7 @@ mod tests {
     #[cfg(unix)]
     use super::super::test_support::test_pty;
     use super::*;
-    use crate::app::AppEvent;
+    use crate::app_events::AppEvent;
     use crate::history_runtime;
     use crate::renderer::RenderEvent;
     #[cfg(unix)]
@@ -2145,10 +2145,11 @@ mod tests {
             .unwrap();
         }
         let (mut host, events) = headless_host();
-        *host.command.history_writer.borrow_mut() = history_runtime::spawn_history_writer(
-            path,
-            crate::app::WindowEventSender::discarded_for_test(),
-        );
+        host.command.history_writer =
+            crate::history_runtime::SharedHistoryWriter::with_test_database(
+                path,
+                crate::app_events::WindowEventSender::discarded_for_test(),
+            );
         let load = |host: &mut WindowHost| {
             let AppEvent::Window(_, message @ WindowMessage::AllHistoryLoaded(..)) =
                 events.recv_timeout(Duration::from_secs(5)).unwrap()
@@ -2221,10 +2222,11 @@ mod tests {
             .unwrap();
         }
         let (mut host, events) = headless_host();
-        *host.command.history_writer.borrow_mut() = history_runtime::spawn_history_writer(
-            path,
-            crate::app::WindowEventSender::discarded_for_test(),
-        );
+        host.command.history_writer =
+            crate::history_runtime::SharedHistoryWriter::with_test_database(
+                path,
+                crate::app_events::WindowEventSender::discarded_for_test(),
+            );
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
@@ -2380,6 +2382,113 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn an_external_deletion_while_unfocused_is_not_recalled_on_refocus() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite3");
+        let external = history41::open(&path).unwrap();
+        for command in ["cargo check", "cargo test"] {
+            history41::store_command(
+                &external,
+                history_runtime::store_request(
+                    command.into(),
+                    dir.path().to_owned(),
+                    &config41::CommandEditorConfig::default(),
+                ),
+            )
+            .unwrap();
+        }
+        let deleted = history41::all_commands(&external)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.command == "cargo test")
+            .unwrap();
+
+        let (mut host, events) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("keyboard-test"));
+        term.process(
+            format!(
+                "\x1b[?2004h\x1b]133;A\x07$ \
+                 \x1b]133;P;term41=keyboard-test;file://{}\x07\
+                 \x1b]133;B;term41=keyboard-test\x07",
+                dir.path().display()
+            )
+            .as_bytes(),
+        );
+        let (_pty, _reader) = attach_echo_pty(&mut host, tab, term.inner);
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = true;
+        let (notify, changes) = std::sync::mpsc::channel();
+        host.command.history_writer = history_runtime::SharedHistoryWriter::with_test_database(
+            path,
+            crate::app_events::WindowEventSender::Headless(notify),
+        );
+
+        let timeout = Duration::from_secs(5);
+        let load_history = |host: &mut WindowHost, newest: &str| {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let event = events
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("expected recent history");
+                if let AppEvent::Window(_, message) = event {
+                    let loaded = matches!(
+                        &message,
+                        WindowMessage::RecentHistoryLoaded { entries: Some(entries), .. }
+                            if entries.last().is_some_and(|entry| entry.command == newest)
+                    );
+                    host.handle_message(message).unwrap();
+                    if loaded {
+                        break;
+                    }
+                }
+            }
+        };
+        let press = |host: &mut WindowHost, key, code| {
+            press_test_key(host, Key::Named(key), code, false);
+            handle_key_release(host, PhysicalKey::Code(code));
+        };
+        let text = |host: &WindowHost| {
+            host.render.input_state.lock().command_editor_views[&tab]
+                .text
+                .clone()
+        };
+
+        host.handle_window_event(WindowEvent::Focused(true), false);
+        handle_ime_commit(&mut host, "draft");
+        load_history(&mut host, "cargo test");
+        press(&mut host, NamedKey::ArrowUp, KeyCode::ArrowUp);
+        assert_eq!(text(&host), "cargo test");
+        press(&mut host, NamedKey::ArrowDown, KeyCode::ArrowDown);
+        assert_eq!(text(&host), "draft");
+
+        host.command
+            .history_writer
+            .set_watching(host.history_ui_active());
+        host.handle_window_event(WindowEvent::Focused(false), false);
+        assert!(!host.is_focused());
+        assert!(host.history_ui_active());
+        host.command
+            .history_writer
+            .set_watching(host.history_ui_active());
+        history41::delete_entries(&external, &[deleted.key]).unwrap();
+        assert!(matches!(
+            changes.recv_timeout(timeout).unwrap(),
+            AppEvent::HistoryChanged
+        ));
+        host.invalidate_persistent_history();
+
+        host.handle_window_event(WindowEvent::Focused(true), false);
+        press(&mut host, NamedKey::ArrowUp, KeyCode::ArrowUp);
+        assert_eq!(text(&host), "draft");
+        load_history(&mut host, "cargo check");
+        press(&mut host, NamedKey::ArrowUp, KeyCode::ArrowUp);
+        assert_eq!(text(&host), "cargo check");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn external_history_change_keeps_the_filter_and_pty_input_separate() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.sqlite3");
@@ -2404,8 +2513,11 @@ mod tests {
             state.tab_count = 1;
         }
         let proxy = host.render.event_proxy.clone();
-        *host.command.history_writer.borrow_mut() =
-            history_runtime::spawn_history_writer(path, proxy.event_sender());
+        host.command.history_writer =
+            crate::history_runtime::SharedHistoryWriter::with_test_database(
+                path,
+                proxy.event_sender(),
+            );
         let id = TabId(1);
         let timeout = std::time::Duration::from_secs(5);
         let (_pty, mut reader) = attach_echo_pty(&mut host, id, TestTerm::new_80x24().inner);
@@ -2426,6 +2538,10 @@ mod tests {
         };
         super::super::history_actions::open_history_deletion(&mut host);
         load_history(&mut host);
+        assert!(host.history_ui_active());
+        host.command
+            .history_writer
+            .set_watching(host.history_ui_active());
         handle_ime_commit(&mut host, "cargo");
         finish_pending_history_filters(&mut host, &events);
         store("cargo test");
@@ -3377,13 +3493,11 @@ mod tests {
                 hooks.prompt_token().unwrap()
             );
             let (mut host, _) = headless_host();
-            *host.command.history_writer.borrow_mut() = Some(
-                crate::history_runtime::spawn_history_writer(
+            host.command.history_writer =
+                crate::history_runtime::SharedHistoryWriter::with_test_database(
                     root.path().join("history.sqlite3"),
-                    crate::app::WindowEventSender::discarded_for_test(),
-                )
-                .unwrap(),
-            );
+                    crate::app_events::WindowEventSender::discarded_for_test(),
+                );
             {
                 let mut state = host.render.input_state.lock();
                 std::sync::Arc::make_mut(&mut state.command_editor_config).enabled = true;
@@ -3620,13 +3734,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let history_path = root.path().join("history.sqlite3");
         let (mut host, _) = headless_host();
-        *host.command.history_writer.borrow_mut() = Some(
-            crate::history_runtime::spawn_history_writer(
+        host.command.history_writer =
+            crate::history_runtime::SharedHistoryWriter::with_test_database(
                 history_path.clone(),
-                crate::app::WindowEventSender::discarded_for_test(),
-            )
-            .unwrap(),
-        );
+                crate::app_events::WindowEventSender::discarded_for_test(),
+            );
         std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
             .enabled = true;
         let id = TabId(1);
@@ -4226,7 +4338,7 @@ mod tests {
                 let (mut endpoint, pty, reader) = ready_echo_pty(id, TestTerm::new_80x24().inner);
                 let terminal_thread = Arc::new(terminal41::TerminalThread::new());
                 endpoint.terminal_worker = Arc::downgrade(&terminal_thread);
-                tabs.push(super::super::Tab {
+                tabs.push(crate::tab_transfer::Tab {
                     id,
                     terminal: endpoint.terminal.clone(),
                     snapshot_output: endpoint.snapshot_output.clone(),

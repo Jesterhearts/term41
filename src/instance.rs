@@ -63,8 +63,26 @@ pub(crate) struct ShellLaunch {
 #[derive(Clone, Copy, Serialize)]
 pub(crate) struct ShellLaunchRef<'a> {
     pub(crate) cwd: Option<&'a OsStr>,
-    pub(crate) environment: &'a [(OsString, OsString)],
+    #[serde(serialize_with = "serialize_launch_environment")]
+    pub(crate) environment: Option<&'a [(OsString, OsString)]>,
     pub(crate) umask: Option<u16>,
+}
+
+fn serialize_launch_environment<S>(
+    environment: &Option<&[(OsString, OsString)]>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match environment {
+        Some(environment) => environment.serialize(serializer),
+        // macOS windows launched here inherit their environment. Collect a
+        // snapshot only when the broker forwards the launch to another process.
+        None => std::env::vars_os()
+            .collect::<Vec<_>>()
+            .serialize(serializer),
+    }
 }
 
 // Keep the old request shape for interoperability. Only the wire type can
@@ -101,7 +119,7 @@ impl ShellLaunch {
     fn borrowed(&self) -> ShellLaunchRef<'_> {
         ShellLaunchRef {
             cwd: self.cwd.as_deref(),
-            environment: &self.environment,
+            environment: Some(&self.environment),
             umask: self.umask,
         }
     }

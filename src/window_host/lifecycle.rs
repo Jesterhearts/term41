@@ -1,0 +1,174 @@
+use std::sync::Arc;
+use std::time::Instant;
+
+use terminal41::KittyKeys;
+
+use super::ImeOwner;
+use super::InputEndpoint;
+use super::TabDrag;
+use super::TabId;
+use super::WindowHost;
+use crate::app_events::WindowAddress;
+use crate::app_events::WindowProxy;
+use crate::renderer::RenderEvent;
+use crate::session::SessionView;
+use crate::tab_transfer::TabTransfer;
+
+impl WindowHost {
+    pub(crate) fn address(&self) -> WindowAddress {
+        self.render.event_proxy.address()
+    }
+
+    pub(crate) fn event_proxy(&self) -> &WindowProxy {
+        &self.render.event_proxy
+    }
+
+    pub(crate) fn has_tab(
+        &self,
+        id: TabId,
+    ) -> bool {
+        self.input.endpoints.contains_key(&id)
+    }
+
+    pub(crate) fn tab_count(&self) -> usize {
+        self.input.endpoints.len()
+    }
+
+    pub(crate) fn tab_endpoint(
+        &self,
+        id: TabId,
+    ) -> Option<&InputEndpoint> {
+        self.input.endpoints.get(&id)
+    }
+
+    pub(crate) fn active_tab_drag(&self) -> Option<TabDrag> {
+        self.render.input_state.lock().tab_drag
+    }
+
+    pub(crate) fn mouse_pos(&self) -> (f64, f64) {
+        self.mouse.pos
+    }
+
+    pub(crate) fn install_moved_endpoint(
+        &mut self,
+        id: TabId,
+        endpoint: InputEndpoint,
+    ) {
+        // The receiving renderer owns the tab before its first frame.
+        *endpoint.route.view.lock() = SessionView {
+            renderer: self.render.thread_handle.clone(),
+            startup_redraw: None,
+        };
+        self.input.endpoints.insert(id, endpoint);
+    }
+
+    pub(crate) fn is_launch_presented(&self) -> bool {
+        self.startup.launch_presented
+    }
+
+    pub(crate) fn mark_launch_presented(&mut self) {
+        self.startup.launch_presented = true;
+    }
+
+    pub(crate) fn launch_presentation_failure(&self) -> Option<&'static str> {
+        (!self.is_launch_presented()
+            && self.startup.software_only
+            && self.startup.present_failures >= super::MAX_PRESENT_FAILURES)
+            .then_some("software: could not present the first frame")
+    }
+
+    pub(crate) fn is_toast_free(&self) -> bool {
+        self.toast_deadline().is_none()
+    }
+
+    pub(crate) fn toast_deadline(&self) -> Option<Instant> {
+        self.modals.toast_deadline
+    }
+
+    pub(crate) fn show_toast(
+        &mut self,
+        message: impl Into<String>,
+    ) {
+        super::show_toast(self, message);
+    }
+
+    pub(crate) fn set_lock_keys(
+        &mut self,
+        keys: KittyKeys,
+    ) {
+        self.keyboard.lock_keys = keys;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_keys(&self) -> KittyKeys {
+        self.keyboard.lock_keys
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keyboard_modifiers(&self) -> winit::keyboard::ModifiersState {
+        self.keyboard.modifiers
+    }
+
+    pub(crate) fn cancel_startup_preedit(
+        &mut self,
+        active: bool,
+    ) {
+        self.keyboard.ime_owner = Some(ImeOwner::Canceled);
+        self.keyboard.ime_preedit_active = active;
+    }
+
+    pub(crate) fn queue_config_reload(
+        &self,
+        change: config41::ConfigChange,
+    ) {
+        if self.render.config_reload.queue(change) {
+            self.notify_renderer();
+        }
+    }
+
+    pub(crate) fn send_to_renderer(
+        &self,
+        event: RenderEvent,
+    ) {
+        super::send(&self.render, event);
+    }
+
+    pub(crate) fn send_transfer(
+        &self,
+        transfer: TabTransfer,
+    ) -> bool {
+        if self.render.transfer_tx.send(transfer).is_err() {
+            return false;
+        }
+        self.notify_renderer();
+        true
+    }
+
+    pub(crate) fn renderer_wake(&self) -> &Arc<term41::RenderWake> {
+        &self.render.thread_handle
+    }
+
+    pub(crate) fn notify_renderer(&self) {
+        self.renderer_wake().notify();
+    }
+
+    pub(crate) fn is_focused(&self) -> bool {
+        self.input.window_focused
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn set_focused_for_test(
+        &mut self,
+        focused: bool,
+    ) {
+        self.input.window_focused = focused;
+    }
+
+    pub(crate) fn history_ui_active(&self) -> bool {
+        self.modals.history_deletion.is_some()
+            || super::command_editor_view_open_for_input_tab(
+                &self.render.input_state.lock(),
+                self.input.active_tab,
+            )
+    }
+}

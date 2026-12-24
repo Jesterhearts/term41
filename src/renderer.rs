@@ -47,9 +47,9 @@ use self::test_support::connect_renderer;
 #[cfg(all(test, unix))]
 use self::test_support::test_tab_pty;
 #[cfg(all(test, any(unix, feature = "hardware-accelerated")))]
-use crate::app::AppEvent;
-use crate::app::WindowLifecycleEvent;
-use crate::app::WindowProxy;
+use crate::app_events::AppEvent;
+use crate::app_events::WindowLifecycleEvent;
+use crate::app_events::WindowProxy;
 use crate::renderer::command_editor_config::CommandEditorConfigSync;
 use crate::renderer::command_editor_config::synced_command_editor_config;
 use crate::renderer::grid::resize_tab_to_grid;
@@ -65,12 +65,12 @@ use crate::scripting::ScriptOutput;
 #[cfg(all(test, unix))]
 use crate::scripting::StatusText;
 use crate::session;
+use crate::tab_transfer::Tab;
+use crate::tab_transfer::TabAttachment;
+use crate::tab_transfer::TabTransfer;
 use crate::window_host::InputState;
 use crate::window_host::RenderAction;
-use crate::window_host::Tab;
-use crate::window_host::TabAttachment;
 use crate::window_host::TabId;
-use crate::window_host::TabTransfer;
 use crate::window_host::WindowMessage;
 #[cfg(all(test, any(unix, feature = "hardware-accelerated")))]
 use crate::window_host::headless_host;
@@ -539,13 +539,13 @@ impl RenderHost {
                     }
                     let tab = self.tabs.iter().position(|tab| tab.id == id).map(|idx| {
                         self.pending_departures += 1;
-                        let restore = crate::window_host::TabRestore {
+                        let restore = crate::tab_transfer::TabRestore {
                             before: self.tabs.get(idx + 1).map(|tab| tab.id),
                             was_active: self.active_tab_id == id,
                         };
                         let tab = self.take_tab(idx, false);
                         self.sync_after_tabs_removed(idx);
-                        crate::window_host::DetachedTab { tab, restore }
+                        crate::tab_transfer::DetachedTab { tab, restore }
                     });
                     self.proxy
                         .send_lifecycle_event(WindowLifecycleEvent::TabDetached(id, tab));
@@ -1680,7 +1680,7 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
     finish_recording.send(()).unwrap();
     let result = result.recv_timeout(timeout).unwrap();
     assert!(result.end.is_complete());
-    crate::window_host::settle_close_recording(&mut window, &result);
+    crate::window_host::settle_close_recording(&mut window, &result, &result.summary_message());
     stopped.recv_timeout(timeout).unwrap();
     renderer.join().unwrap();
     assert_eq!(std::fs::read(path).unwrap(), b"recorded before closing");
@@ -2287,9 +2287,7 @@ fn terminal_output_outcome_reaches_the_title_and_recording() {
         let result = completed.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(result.end, RecordingEnd::TerminalOutput(recorded) if recorded == end));
         assert_eq!(result.end.is_complete(), complete);
-        assert!(
-            crate::window_host::recording_result_message(&result).starts_with(recording_message)
-        );
+        assert!(result.summary_message().starts_with(recording_message));
     }
 }
 
@@ -3259,7 +3257,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
     resume.send(()).unwrap();
     let result = completed.recv_timeout(timeout).unwrap();
     assert!(result.end.is_complete());
-    crate::window_host::settle_close_recording(&mut window, &result);
+    crate::window_host::settle_close_recording(&mut window, &result, &result.summary_message());
     renderer.config_reload.queue(ConfigChange::SETTINGS);
     assert!(!renderer.session_tick());
     assert!(renderer.should_exit);

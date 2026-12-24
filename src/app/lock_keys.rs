@@ -11,6 +11,62 @@ mod x11;
 #[cfg(target_os = "linux")]
 pub(super) use x11::X11LockKeys;
 
+#[cfg(target_os = "linux")]
+const MAX_PENDING: usize = 512;
+
+#[cfg(target_os = "linux")]
+struct LockKeyQueue<K: PartialEq>(std::collections::VecDeque<(K, KittyKeys)>);
+
+#[cfg(target_os = "linux")]
+impl<K: PartialEq> Default for LockKeyQueue<K> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<K: PartialEq> LockKeyQueue<K> {
+    fn record(
+        &mut self,
+        key: K,
+        locks: KittyKeys,
+    ) {
+        if self.0.len() == MAX_PENDING {
+            self.0.pop_front();
+        }
+        self.0.push_back((key, locks));
+    }
+
+    fn try_record(
+        &mut self,
+        key: K,
+        locks: KittyKeys,
+    ) -> bool {
+        if self.0.len() == MAX_PENDING {
+            return false;
+        }
+        self.0.push_back((key, locks));
+        true
+    }
+
+    fn take(
+        &mut self,
+        key: &K,
+    ) -> Option<KittyKeys> {
+        let index = self.0.iter().position(|(pending, _)| pending == key)?;
+        // Winit or the input method can filter earlier native keys.
+        self.0.drain(..=index).next_back().map(|(_, locks)| locks)
+    }
+
+    fn oldest(&self) -> Option<KittyKeys> {
+        self.0.front().map(|(_, locks)| *locks)
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 #[cfg(windows)]
 pub(super) fn native(_: &Window) -> KittyKeys {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;

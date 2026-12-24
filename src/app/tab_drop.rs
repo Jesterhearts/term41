@@ -3,53 +3,32 @@ use winit::dpi::PhysicalPosition;
 use winit::dpi::PhysicalSize;
 use winit::window::WindowId;
 
+#[cfg(all(test, target_os = "linux"))]
 use super::AppHost;
 use super::WindowAddress;
+use super::WindowTable;
+#[cfg(target_os = "linux")]
+use super::X11State;
 #[cfg(target_os = "linux")]
 use super::linux_window::x11_window_id;
 use super::tab_move::MoveDestination;
 use super::tab_preview::DropTarget;
+use crate::app_events::WindowPosition;
+use crate::window_host::TabDropSlot;
 use crate::window_host::TabId;
 use crate::window_host::WindowHost;
 use crate::window_host::tab_drop_before;
 use crate::window_host::tab_drop_in_bar;
 
 #[cfg(target_os = "macos")]
-type ScreenPosition = objc2_foundation::NSPoint;
+pub(super) type ScreenPosition = objc2_foundation::NSPoint;
 #[cfg(not(target_os = "macos"))]
-type ScreenPosition = PhysicalPosition<i32>;
+pub(super) type ScreenPosition = PhysicalPosition<i32>;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum WindowPosition {
-    Physical(PhysicalPosition<i32>),
-    #[cfg(target_os = "macos")]
-    AppKit(ScreenPosition),
-}
-
-impl AppHost {
-    pub(super) fn drop_tab(
-        &mut self,
-        source: WindowAddress,
-        tab: TabId,
-        position: (f64, f64),
-    ) {
-        let Some(host) = self.window_table.get(source) else {
-            return;
-        };
-        let Some(screen) = screen_position(host, position) else {
-            // Wayland can detach only through a compositor-confirmed drop.
-            return;
-        };
-        let target = self.tab_bar_at(source.id, screen);
-        #[cfg(target_os = "macos")]
-        let position = WindowPosition::AppKit(screen);
-        #[cfg(not(target_os = "macos"))]
-        let position = WindowPosition::Physical(screen);
-        self.complete_tab_drop(source, tab, target, Some(position));
-    }
-
+impl WindowTable {
     pub(super) fn tab_bar_at(
-        &mut self,
+        &self,
+        #[cfg(target_os = "linux")] x11: &mut X11State,
         source: WindowId,
         point: ScreenPosition,
     ) -> Option<DropTarget> {
@@ -57,7 +36,6 @@ impl AppHost {
             |id, host: &WindowHost| bar_position(host, point).map(|position| (id, position));
         // Avoid a server hit test while the pointer is away from all our bars.
         if !self
-            .window_table
             .windows
             .values()
             .any(|host| bar_position(host, point).is_some())
@@ -65,26 +43,25 @@ impl AppHost {
             return None;
         }
         #[cfg(target_os = "linux")]
-        if let Some(top) = self.x11_window_at(source, point) {
-            return top.and_then(|id| bar_at(id, &self.window_table.windows[&id]));
+        if let Some(top) = x11.window_at(self, source, point) {
+            return top.and_then(|id| bar_at(id, &self.windows[&id]));
         }
         #[cfg(windows)]
-        if let Some(top) = windows_window_at(&self.window_table.windows, point) {
-            return top.and_then(|id| bar_at(id, &self.window_table.windows[&id]));
+        if let Some(top) = windows_window_at(&self.windows, point) {
+            return top.and_then(|id| bar_at(id, &self.windows[&id]));
         }
         #[cfg(target_os = "macos")]
         {
             let _ = source;
-            let top = macos_window_at(&self.window_table.windows, point)?;
-            bar_at(top, &self.window_table.windows[&top])
+            let top = macos_window_at(&self.windows, point)?;
+            bar_at(top, &self.windows[&top])
         }
 
         // Some backends provide window positions without a native hit test.
         #[cfg(not(target_os = "macos"))]
         {
             let _ = source;
-            self.window_table
-                .windows
+            self.windows
                 .iter()
                 .filter_map(|(&id, host)| {
                     let window = host.window.as_ref()?;
@@ -99,64 +76,72 @@ impl AppHost {
                         && (0.0..f64::from(size.height)).contains(&y))
                     .then_some((id, host))
                 })
-                .max_by_key(|(id, host)| {
-                    (
-                        self.window_table.last_focused == Some(*id),
-                        host.render.event_proxy.address.generation,
-                    )
-                })
+                .max_by_key(|(_, host)| self.priority_key(host.address()))
                 .and_then(|(id, host)| bar_at(id, host))
         }
     }
 
-    pub(super) fn overlapping_tab_bar(
-        &mut self,
+    pub(super) fn overlapping_drag(
+        &self,
         source: WindowId,
         local: (f64, f64),
-    ) -> Option<DropTarget> {
-        let host = self.window_table.by_id(source)?;
-        let drag = host.render.input_state.lock().tab_drag?;
+    ) -> Option<(WindowAddress, TabId, ScreenPosition)> {
+        let host = self.by_id(source)?;
+        let drag = host.active_tab_drag()?;
         if !tab_drop_in_bar(host, local) {
             return None;
         }
         let point = screen_position(host, local)?;
         if !self
-            .window_table
             .windows
             .iter()
             .any(|(&id, host)| id != source && bar_position(host, point).is_some())
         {
             return None;
         }
-        self.ensure_desktop_tab_drag(host.render.event_proxy.address, drag.tab_id);
-        self.tab_bar_at(source, point)
-            .filter(|(id, _)| *id != source)
+        Some((host.address(), drag.tab_id, point))
     }
 
-    pub(super) fn complete_tab_drop(
-        &mut self,
+    pub(super) fn resolve_tab_drop(
+        &self,
         source: WindowAddress,
-        id: TabId,
+        tab: TabId,
         target: Option<DropTarget>,
         position: Option<WindowPosition>,
-    ) {
-        let destination = match target.and_then(|(id, position)| {
-            let host = self.window_table.by_id_mut(id)?;
-            tab_drop_in_bar(host, position).then_some((host, position.0))
-        }) {
-            Some((host, x)) => {
-                let window = host.render.event_proxy.address;
-                let before = tab_drop_before(host, id, x);
-                if window == source {
-                    host.reorder_dropped_tab(id, before);
-                    return;
-                }
-                MoveDestination::Existing { window, before }
-            }
-            None => MoveDestination::NewWindow(position),
-        };
-        self.begin_tab_move(source, id, destination);
+    ) -> TabDropAction {
+        match resolve_drop_slot(self, tab, target) {
+            Some((window, slot)) if window == source => TabDropAction::Reorder(slot),
+            Some((window, slot)) => TabDropAction::Move(MoveDestination::Existing {
+                window,
+                before: slot.before,
+            }),
+            None => TabDropAction::Move(MoveDestination::NewWindow(position)),
+        }
     }
+}
+
+pub(super) enum TabDropAction {
+    Reorder(TabDropSlot),
+    Move(MoveDestination),
+}
+
+pub(super) fn resolve_drop_slot(
+    windows: &WindowTable,
+    tab: TabId,
+    target: Option<DropTarget>,
+) -> Option<(WindowAddress, TabDropSlot)> {
+    let (id, position) = target?;
+    let host = windows.by_id(id)?;
+    tab_drop_in_bar(host, position).then(|| {
+        let before = tab_drop_before(host, tab, position.0);
+        (
+            host.address(),
+            TabDropSlot {
+                dragged: tab,
+                before,
+            },
+        )
+    })
 }
 
 pub(super) fn position_transfer_window(
@@ -436,23 +421,7 @@ fn bar_position(
     point: ScreenPosition,
 ) -> Option<(f64, f64)> {
     #[cfg(target_os = "macos")]
-    let local = {
-        let window = host.window.as_ref()?;
-        let view = macos_view(window)?;
-        let ns_window = view.window()?;
-        let in_window = ns_window.convertPointFromScreen(point);
-        let local = view.convertPoint_fromView(in_window, None);
-        let bounds = view.bounds();
-        let x = local.x - bounds.origin.x;
-        let y = local.y - bounds.origin.y;
-        let y = if view.isFlipped() {
-            y
-        } else {
-            bounds.size.height - y
-        };
-        let scale = window.scale_factor();
-        (x * scale, y * scale)
-    };
+    let local = MacViewCoordinates::new(host)?.pixels_at_screen_point(point);
     #[cfg(not(target_os = "macos"))]
     let local = {
         let origin = host.window.as_ref()?.inner_position().ok()?;
@@ -470,22 +439,66 @@ pub(super) fn screen_position(
 ) -> Option<ScreenPosition> {
     #[cfg(target_os = "macos")]
     {
-        let window = host.window.as_ref()?;
-        let view = macos_view(window)?;
-        let ns_window = view.window()?;
-        let bounds = view.bounds();
-        let scale = window.scale_factor();
-        let (x, y) = (position.0 / scale, position.1 / scale);
-        let y = if view.isFlipped() {
-            y
-        } else {
-            bounds.size.height - y
-        };
-        let local = ScreenPosition::new(bounds.origin.x + x, bounds.origin.y + y);
-        Some(ns_window.convertPointToScreen(view.convertPoint_toView(local, None)))
+        Some(MacViewCoordinates::new(host)?.to_screen(position))
     }
     #[cfg(not(target_os = "macos"))]
     physical_screen_position(host, position)
+}
+
+#[cfg(target_os = "macos")]
+struct MacViewCoordinates<'a> {
+    view: &'a objc2_app_kit::NSView,
+    window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+    bounds: objc2_foundation::NSRect,
+    scale: f64,
+}
+
+#[cfg(target_os = "macos")]
+impl<'a> MacViewCoordinates<'a> {
+    fn new(host: &'a WindowHost) -> Option<Self> {
+        let window = host.window.as_ref()?;
+        let view = macos_view(window)?;
+        Some(Self {
+            view,
+            window: view.window()?,
+            bounds: view.bounds(),
+            scale: window.scale_factor(),
+        })
+    }
+
+    fn view_y(
+        &self,
+        y: f64,
+    ) -> f64 {
+        if self.view.isFlipped() {
+            y
+        } else {
+            self.bounds.size.height - y
+        }
+    }
+
+    fn pixels_at_screen_point(
+        &self,
+        point: ScreenPosition,
+    ) -> (f64, f64) {
+        let point = self.window.convertPointFromScreen(point);
+        let local = self.view.convertPoint_fromView(point, None);
+        let x = local.x - self.bounds.origin.x;
+        let y = self.view_y(local.y - self.bounds.origin.y);
+        (x * self.scale, y * self.scale)
+    }
+
+    fn to_screen(
+        &self,
+        (x, y): (f64, f64),
+    ) -> ScreenPosition {
+        let local = ScreenPosition::new(
+            self.bounds.origin.x + x / self.scale,
+            self.bounds.origin.y + self.view_y(y / self.scale),
+        );
+        self.window
+            .convertPointToScreen(self.view.convertPoint_toView(local, None))
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -567,39 +580,39 @@ impl X11DropConnection {
 }
 
 #[cfg(target_os = "linux")]
-impl AppHost {
-    fn x11_window_at(
+impl X11State {
+    fn window_at(
         &mut self,
+        windows: &WindowTable,
         source: WindowId,
         point: PhysicalPosition<i32>,
     ) -> Option<Option<WindowId>> {
-        let host = self.window_table.by_id(source)?;
+        let host = windows.by_id(source)?;
         let source = x11_window_id(host.window.as_deref()?)?;
-        let address = host.render.event_proxy.address;
+        let address = host.address();
         let x = i16::try_from(point.x).ok()?;
         let y = i16::try_from(point.y).ok()?;
-        if self.x11.drop_connection.is_none() {
+        if self.drop_connection.is_none() {
             if self
-                .x11
                 .drop_retry_at
                 .is_some_and(|at| std::time::Instant::now() < at)
             {
                 return None;
             }
-            self.x11.drop_connection = X11DropConnection::connect();
+            self.drop_connection = X11DropConnection::connect();
         }
-        let hit = self.x11.drop_connection.as_ref().and_then(|connection| {
+        let hit = self.drop_connection.as_ref().and_then(|connection| {
             let root = connection.root(address, source)?;
-            connection.window_at(&self.window_table.windows, root, x, y)
+            connection.window_at(&windows.windows, root, x, y)
         });
         if hit.is_none() {
             // Give the server time to recover without reconnecting for every
             // pointer movement.
-            self.x11.drop_connection = None;
-            self.x11.drop_retry_at =
+            self.drop_connection = None;
+            self.drop_retry_at =
                 Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
         } else {
-            self.x11.drop_retry_at = None;
+            self.drop_retry_at = None;
         }
         hit
     }
@@ -618,7 +631,8 @@ fn headless_drop_hit_tests_do_not_initialize_the_x11_connection() {
     );
     app.window_table.windows.insert(source.id, host);
     assert_eq!(
-        app.x11_window_at(source.id, PhysicalPosition::new(0, 0)),
+        app.x11
+            .window_at(&app.window_table, source.id, PhysicalPosition::new(0, 0)),
         None
     );
     assert!(app.x11.drop_connection.is_none());

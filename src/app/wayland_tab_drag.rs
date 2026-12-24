@@ -2,6 +2,7 @@
 //! compositor's drag-and-drop protocol to find the surface under the drop.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -30,12 +31,13 @@ use winit::keyboard::NamedKey;
 use winit::window::Window;
 use winit::window::WindowId;
 
-use super::AppHost;
+use super::WaylandState;
 use super::WindowAddress;
+use super::WindowTable;
 use super::linux_window::wayland_surface_id;
 use super::tab_preview::DropTarget;
 use crate::window_host::TabId;
-use crate::window_host::finish_tab_drag;
+use crate::window_host::WindowHost;
 use crate::window_host::tab_drop_in_bar;
 
 mod icon;
@@ -91,10 +93,10 @@ struct ActiveDrag {
     transfer_deadline: Option<Instant>,
 }
 
-struct CompletedDrag {
-    source: WindowAddress,
-    tab: TabId,
-    target: Option<(usize, (f64, f64))>,
+pub(super) struct CompletedDrag {
+    pub(super) source: WindowAddress,
+    pub(super) tab: TabId,
+    pub(super) target: Option<(usize, (f64, f64))>,
 }
 
 impl WaylandTabDrag {
@@ -182,7 +184,7 @@ impl WaylandTabDrag {
         }
     }
 
-    fn begin(
+    pub(super) fn begin(
         &mut self,
         source: WindowAddress,
         tab: TabId,
@@ -247,7 +249,7 @@ impl WaylandTabDrag {
         Some((drag.tab, target))
     }
 
-    fn show_window_preview(
+    pub(super) fn show_window_preview(
         &mut self,
         showing_window: bool,
     ) {
@@ -263,70 +265,42 @@ impl WaylandTabDrag {
     }
 }
 
-impl AppHost {
-    pub(super) fn dispatch_wayland_tab_drag(&mut self) {
-        let Some(dnd) = &mut self.wayland.tab_drag else {
-            return;
+pub(super) enum WaylandDragUpdate {
+    Inactive,
+    Dropped(CompletedDrag),
+    Hover {
+        tab: TabId,
+        surface: Option<(usize, (f64, f64))>,
+    },
+    ClearPreview,
+}
+
+impl WaylandState {
+    pub(super) fn tab_drag_update(&mut self) -> WaylandDragUpdate {
+        let Some(drag) = &mut self.tab_drag else {
+            return WaylandDragUpdate::Inactive;
         };
-        if let Some(drop) = dnd.dispatch() {
-            self.clear_tab_drop_slot();
-            let target = self.wayland_drop_target(drop.target);
-            self.complete_tab_drop(drop.source, drop.tab, target, None);
-        } else if let Some((tab, surface)) = dnd.hovered_surface() {
-            let target = self.wayland_drop_target(surface);
-            let joining = self.update_tab_drop_slot(tab, target);
-            self.wayland
-                .tab_drag
-                .as_mut()
-                .unwrap()
-                .show_window_preview(!joining);
+        if let Some(drop) = drag.dispatch() {
+            WaylandDragUpdate::Dropped(drop)
+        } else if let Some((tab, surface)) = drag.hovered_surface() {
+            WaylandDragUpdate::Hover { tab, surface }
         } else {
-            self.clear_tab_drop_slot();
+            WaylandDragUpdate::ClearPreview
         }
     }
 
-    fn wayland_drop_target(
+    pub(super) fn drag_start(
         &self,
-        target: Option<(usize, (f64, f64))>,
-    ) -> Option<DropTarget> {
-        target.and_then(|(surface, (x, y))| {
-            self.window_table.windows.iter().find_map(|(&id, host)| {
-                let window = host.window.as_ref()?;
-                let scale = window.scale_factor();
-                (wayland_surface_id(window) == Some(surface))
-                    .then_some((id, (x * scale, y * scale)))
-            })
-        })
-    }
-
-    pub(super) fn maybe_start_wayland_tab_drag(
-        &mut self,
-        id: WindowId,
-    ) {
-        let Some(dnd) = &self.wayland.tab_drag else {
-            return;
-        };
-        let Some(host) = self.window_table.by_id_mut(id) else {
-            return;
-        };
-        let drag = host.render.input_state.lock().tab_drag;
-        if let (Some(drag), Some(window)) = (drag, host.window.clone())
-            && !tab_drop_in_bar(host, host.mouse.pos)
-            && dnd.state.owner().is_none()
-            && dnd.drag_origin(&window).is_some()
-        {
-            let source = host.render.event_proxy.address;
-            let images = self.tab_drag_preview_images(source, drag.tab_id, false);
-            if self
-                .wayland
-                .tab_drag
-                .as_mut()
-                .unwrap()
-                .begin(source, drag.tab_id, &window, images)
-            {
-                finish_tab_drag(self.window_table.by_id_mut(id).unwrap());
-            }
+        host: &WindowHost,
+    ) -> Option<(TabId, Arc<Window>)> {
+        let dnd = self.tab_drag.as_ref()?;
+        let drag = host.active_tab_drag()?;
+        let window = host.window.as_ref()?;
+        if tab_drop_in_bar(host, host.mouse_pos()) || dnd.state.owner().is_some() {
+            return None;
         }
+        dnd.drag_origin(window)?;
+        Some((drag.tab_id, window.clone()))
     }
 
     pub(super) fn handle_wayland_drag_input(
@@ -334,7 +308,7 @@ impl AppHost {
         id: WindowId,
         event: &WindowEvent,
     ) -> bool {
-        let Some(dnd) = &mut self.wayland.tab_drag else {
+        let Some(dnd) = &mut self.tab_drag else {
             return false;
         };
         if !dnd.state.owns_input(id) {
@@ -355,6 +329,21 @@ impl AppHost {
     }
 }
 
+impl WindowTable {
+    pub(super) fn wayland_drop_target(
+        &self,
+        target: Option<(usize, (f64, f64))>,
+    ) -> Option<DropTarget> {
+        target.and_then(|(surface, (x, y))| {
+            self.windows.iter().find_map(|(&id, host)| {
+                let window = host.window.as_ref()?;
+                let scale = window.scale_factor();
+                (wayland_surface_id(window) == Some(surface))
+                    .then_some((id, (x * scale, y * scale)))
+            })
+        })
+    }
+}
 impl DragState {
     fn owner(&self) -> Option<(WindowAddress, u32)> {
         self.active.as_ref().map(|drag| (drag.source, drag.seat))

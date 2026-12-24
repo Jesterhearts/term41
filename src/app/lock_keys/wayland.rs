@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 use std::ptr::NonNull;
@@ -22,6 +21,8 @@ use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::window::Window;
 use xkbcommon_dl as xkb;
 
+use super::LockKeyQueue;
+
 pub(crate) struct WaylandLockKeys {
     queue: EventQueue<Seats>,
     seats: Seats,
@@ -30,28 +31,45 @@ pub(crate) struct WaylandLockKeys {
 #[derive(Default)]
 struct Seats {
     seats: HashMap<u32, Seat>,
-    key_inputs: HashMap<usize, VecDeque<KeyInput>>,
+    key_inputs: HashMap<usize, PendingKeyInputs>,
 }
 
-struct KeyInput {
-    key: PhysicalKey,
-    state: ElementState,
-    locks: KittyKeys,
+#[derive(Default)]
+struct PendingKeyInputs {
+    snapshots: LockKeyQueue<(PhysicalKey, ElementState)>,
+    overflowed: bool,
 }
 
-fn queued_locks(
-    inputs: &mut VecDeque<KeyInput>,
-    key_event: Option<(PhysicalKey, ElementState)>,
-) -> Option<KittyKeys> {
-    if let Some(key_event) = key_event
-        && let Some(index) = inputs
-            .iter()
-            .position(|input| (input.key, input.state) == key_event)
-    {
-        // Winit can filter native keys before delivering keyboard input.
-        return inputs.drain(..=index).next_back().map(|input| input.locks);
+impl PendingKeyInputs {
+    fn record(
+        &mut self,
+        key: (PhysicalKey, ElementState),
+        locks: KittyKeys,
+    ) {
+        // Once a snapshot is dropped, recording later keys could let them
+        // match Winit events from the gap. Resume recording next batch.
+        self.overflowed = self.overflowed || !self.snapshots.try_record(key, locks);
     }
-    inputs.front().map(|input| input.locks)
+
+    fn locks_for(
+        &mut self,
+        key: Option<(PhysicalKey, ElementState)>,
+    ) -> Option<KittyKeys> {
+        if let Some(key) = key {
+            if let Some(locks) = self.snapshots.take(&key) {
+                return Some(locks);
+            }
+            if self.overflowed {
+                // Winit may have filtered the remaining saved keys.
+                self.snapshots.clear();
+                return Some(KittyKeys::empty());
+            }
+        }
+        self.snapshots
+            .oldest()
+            // The seat may already have dispatched modifiers from later keys.
+            .or_else(|| self.overflowed.then(KittyKeys::empty))
+    }
 }
 
 struct Seat {
@@ -89,7 +107,9 @@ impl WaylandLockKeys {
             if let Some(keyboard) = seat.keyboard {
                 keyboard.release();
             }
-            seat.seat.release();
+            if seat.seat.version() >= 5 {
+                seat.seat.release();
+            }
         }
     }
 
@@ -100,8 +120,8 @@ impl WaylandLockKeys {
 
     pub(crate) fn finish_batch(&mut self) {
         self.dispatch();
-        // Winit has delivered its buffered window events. Any unpaired native
-        // keys must not match a key delivered in the next batch.
+        // Winit has delivered its buffered window events. Discard unpaired
+        // native keys and resume recording for any overflowed surface.
         self.seats.key_inputs.clear();
     }
 
@@ -126,7 +146,7 @@ impl WaylandLockKeys {
             _ => None,
         };
         if let Some(inputs) = self.seats.key_inputs.get_mut(&surface)
-            && let Some(locks) = queued_locks(inputs, key_event)
+            && let Some(locks) = inputs.locks_for(key_event)
         {
             return locks;
         }
@@ -157,13 +177,13 @@ impl Seats {
         name: u32,
         version: u32,
     ) {
-        if version < 5 || self.seats.contains_key(&name) {
+        if version < 3 || self.seats.contains_key(&name) {
             return;
         }
         self.seats.insert(
             name,
             Seat {
-                seat: registry.bind(name, 5, qh, name),
+                seat: registry.bind(name, version.min(5), qh, name),
                 keyboard: None,
                 surface: None,
                 keymap: None,
@@ -260,11 +280,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, u32> for Seats {
                         .key_inputs
                         .entry(surface.id().as_ptr() as usize)
                         .or_default()
-                        .push_back(KeyInput {
-                            key: PhysicalKey::from_scancode(key),
-                            state: key_state,
-                            locks: seat.locks,
-                        });
+                        .record((PhysicalKey::from_scancode(key), key_state), seat.locks);
                 }
             }
             wl_keyboard::Event::Modifiers {
@@ -370,6 +386,7 @@ mod tests {
     use winit::keyboard::KeyCode;
 
     use super::*;
+    use crate::app::lock_keys::MAX_PENDING;
 
     #[test]
     fn keys_queued_on_both_sides_of_a_lock_toggle_keep_their_own_state() {
@@ -377,34 +394,21 @@ mod tests {
         let toggle = PhysicalKey::Code(KeyCode::CapsLock);
         let off = KittyKeys::empty();
         let on = KittyKeys::CAPS_LOCK;
-        let mut inputs = VecDeque::from([
-            KeyInput {
-                key: letter,
-                state: ElementState::Pressed,
-                locks: off,
-            },
-            KeyInput {
-                key: toggle,
-                state: ElementState::Pressed,
-                locks: off,
-            },
-            KeyInput {
-                key: letter,
-                state: ElementState::Released,
-                locks: on,
-            },
-        ]);
+        let mut inputs = PendingKeyInputs::default();
+        inputs.record((letter, ElementState::Pressed), off);
+        inputs.record((toggle, ElementState::Pressed), off);
+        inputs.record((letter, ElementState::Released), on);
 
         // A repeat does not consume an entry from the native key stream.
-        assert_eq!(queued_locks(&mut inputs, None), Some(off));
+        assert_eq!(inputs.locks_for(None), Some(off));
         for (key, state, locks) in [
             (letter, ElementState::Pressed, off),
             (toggle, ElementState::Pressed, off),
             (letter, ElementState::Released, on),
         ] {
-            assert_eq!(queued_locks(&mut inputs, Some((key, state))), Some(locks));
+            assert_eq!(inputs.locks_for(Some((key, state))), Some(locks));
         }
-        assert_eq!(queued_locks(&mut inputs, None), None);
+        assert_eq!(inputs.locks_for(None), None);
     }
 
     #[test]
@@ -415,23 +419,82 @@ mod tests {
         let pressed = ElementState::Pressed;
         let off = KittyKeys::empty();
         let on = KittyKeys::CAPS_LOCK;
-        let mut inputs = VecDeque::from([(filtered, off), (toggle, off), (delivered, on)].map(
-            |(key, locks)| KeyInput {
-                key,
-                state: pressed,
-                locks,
-            },
-        ));
+        let mut inputs = PendingKeyInputs::default();
+        inputs.record((filtered, pressed), off);
+        inputs.record((toggle, pressed), off);
+        inputs.record((delivered, pressed), on);
 
-        assert_eq!(
-            queued_locks(&mut inputs, Some((toggle, pressed))),
-            Some(off)
-        );
-        assert_eq!(
-            queued_locks(&mut inputs, Some((delivered, pressed))),
-            Some(on)
-        );
-        assert!(inputs.is_empty());
+        assert_eq!(inputs.locks_for(Some((toggle, pressed))), Some(off));
+        assert_eq!(inputs.locks_for(Some((delivered, pressed))), Some(on));
+        assert_eq!(inputs.locks_for(None), None);
+    }
+
+    #[test]
+    fn overflowing_a_wayland_batch_preserves_earlier_lock_states() {
+        let letter = PhysicalKey::Code(KeyCode::KeyA);
+        let caps_lock = PhysicalKey::Code(KeyCode::CapsLock);
+        let press = (letter, ElementState::Pressed);
+        let release = (letter, ElementState::Released);
+        let off = KittyKeys::empty();
+        let on = KittyKeys::CAPS_LOCK;
+        let mut events = [(press, on); 516];
+        events[0] = (press, off);
+        events[1] = (release, off);
+        events[2] = ((caps_lock, ElementState::Pressed), off);
+        events[3] = ((caps_lock, ElementState::Released), on);
+        let (pairs, _) = events[4..].as_chunks_mut::<2>();
+        for pair in pairs {
+            pair[1] = (release, on);
+        }
+
+        let mut inputs = PendingKeyInputs::default();
+        for &(key, locks) in &events[..515] {
+            inputs.record(key, locks);
+        }
+        for &(key, locks) in &events[..512] {
+            assert_eq!(inputs.locks_for(Some(key)), Some(locks));
+        }
+        // Another native event arrives after space has opened in the queue.
+        let (key, locks) = events[515];
+        inputs.record(key, locks);
+        for &(key, _) in &events[512..] {
+            assert_eq!(inputs.locks_for(Some(key)), Some(off));
+        }
+    }
+
+    #[test]
+    fn overflow_discards_filtered_tail_snapshots_on_the_first_unmatched_key() {
+        let letter = PhysicalKey::Code(KeyCode::KeyA);
+        let filtered = PhysicalKey::Code(KeyCode::KeyB);
+        let caps_lock = PhysicalKey::Code(KeyCode::CapsLock);
+        let press = (letter, ElementState::Pressed);
+        let release = (letter, ElementState::Released);
+        let filtered_press = (filtered, ElementState::Pressed);
+        let after_toggle = (PhysicalKey::Code(KeyCode::KeyC), ElementState::Pressed);
+        let on = KittyKeys::CAPS_LOCK;
+        let off = KittyKeys::empty();
+
+        let mut inputs = PendingKeyInputs::default();
+        for _ in 0..(MAX_PENDING - 2) / 2 {
+            inputs.record(press, on);
+            inputs.record(release, on);
+        }
+        inputs.record(filtered_press, on);
+        inputs.record((filtered, ElementState::Released), on);
+        inputs.record((caps_lock, ElementState::Pressed), on);
+        inputs.record((caps_lock, ElementState::Released), off);
+        inputs.record(after_toggle, off);
+
+        for _ in 0..(MAX_PENDING - 2) / 2 {
+            assert_eq!(inputs.locks_for(Some(press)), Some(on));
+            assert_eq!(inputs.locks_for(Some(release)), Some(on));
+        }
+        // Winit skips the saved tail and the Caps Lock events.
+        assert_eq!(inputs.locks_for(Some(after_toggle)), Some(off));
+
+        // A later press of the filtered key must not match its old snapshot.
+        inputs.record(filtered_press, off);
+        assert_eq!(inputs.locks_for(Some(filtered_press)), Some(off));
     }
 
     #[test]

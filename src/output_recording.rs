@@ -176,6 +176,44 @@ pub(crate) struct RecordingResult {
     pending: PendingRecordingResult,
 }
 
+impl RecordingResult {
+    pub(crate) fn summary_message(&self) -> String {
+        let path = self.path.display();
+        match &self.end {
+            RecordingEnd::Complete
+            | RecordingEnd::TerminalOutput(TerminalOutputEnd::Pty(PtyOutputEnd::Eof)) => {
+                format!("Recorded to {path}.")
+            }
+            RecordingEnd::Abandoned => format!("Recording abandoned. Partial recording: {path}."),
+            RecordingEnd::AbandonedBeforePublication => "Recording abandoned before saving.".into(),
+            RecordingEnd::SizeLimit => {
+                format!("Recording reached its size limit. Saved to {path}.")
+            }
+            RecordingEnd::WriterBehind => {
+                format!("Storage could not keep up. Partial recording: {path}.")
+            }
+            RecordingEnd::TerminalOutput(TerminalOutputEnd::Pty(PtyOutputEnd::DrainTimeout)) => {
+                format!("PTY output did not close in time. Partial recording: {path}.")
+            }
+            RecordingEnd::TerminalOutput(TerminalOutputEnd::Pty(PtyOutputEnd::ReadFailed)) => {
+                format!("PTY output read failed. Partial recording: {path}.")
+            }
+            RecordingEnd::TerminalOutput(TerminalOutputEnd::Closed) => {
+                format!("Terminal was closed. Partial recording: {path}.")
+            }
+            RecordingEnd::TerminalOutput(TerminalOutputEnd::WorkerFailed) => {
+                format!("Terminal worker stopped unexpectedly. Partial recording: {path}.")
+            }
+            RecordingEnd::StartFailed(error) => {
+                format!("Could not start output recording: {error}")
+            }
+            RecordingEnd::Io(error) => {
+                format!("Recording I/O failed: {error}. Partial recording: {path}.")
+            }
+        }
+    }
+}
+
 struct PendingRecordingResult {
     recorder: Weak<RecorderShared>,
     activity: RecordingActivity,
@@ -194,12 +232,12 @@ impl Drop for PendingRecordingResult {
 }
 
 #[derive(Clone)]
-pub(crate) struct RecordingActivity(Arc<ActiveRecording>);
+struct RecordingActivity(Arc<ActiveRecording>);
 
 struct ActiveRecording(AtomicBool);
 
 impl RecordingActivity {
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         PENDING_RECORDINGS.fetch_add(1, Ordering::AcqRel);
         Self(Arc::new(ActiveRecording(AtomicBool::new(true))))
     }
@@ -221,6 +259,20 @@ impl Drop for ActiveRecording {
     fn drop(&mut self) {
         self.finish();
     }
+}
+
+pub(crate) fn spawn_prepare(
+    path: PathBuf,
+    proxy: crate::app_events::WindowProxy,
+    id: renderer41::TabId,
+) -> io::Result<()> {
+    let preparation = RecordingActivity::new();
+    runtime41::spawn_blocking(move || {
+        let prepared = RecorderControl::prepare(path);
+        proxy.send_tab_event(id, crate::window_host::TabMessage::RecordingReady(prepared));
+        drop(preparation);
+    })?;
+    Ok(())
 }
 
 pub(crate) fn recordings_in_progress() -> bool {
@@ -1007,7 +1059,7 @@ mod tests {
             finishing.acknowledge_if_readable(geometry, 0.0, Instant::now());
             state.recording_popup = Some(crate::window_host::RecordingPopupSlot::Close(finishing));
         }
-        crate::window_host::settle_close_recording(&mut host, &result);
+        crate::window_host::settle_close_recording(&mut host, &result, &result.summary_message());
         let enter = Key::Named(NamedKey::Enter);
         assert!(crate::window_host::handle_recording_popup_key(
             &mut host, &enter,
@@ -1178,9 +1230,7 @@ mod tests {
             RecordingEnd::TerminalOutput(TerminalOutputEnd::Closed)
         ));
         assert_eq!(gate.bytes.snapshot(), expected);
-        assert!(
-            crate::window_host::recording_result_message(&result).contains("Partial recording")
-        );
+        assert!(result.summary_message().contains("Partial recording"));
     }
 
     #[cfg(unix)]
@@ -1468,7 +1518,8 @@ mod tests {
         let result = result.recv_timeout(TIMEOUT).unwrap();
         assert!(matches!(result.end, RecordingEnd::StartFailed(_)));
         assert!(
-            crate::window_host::recording_result_message(&result)
+            result
+                .summary_message()
                 .starts_with("Could not start output recording")
         );
         assert!(!recorder.is_busy());

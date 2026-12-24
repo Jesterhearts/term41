@@ -1,9 +1,7 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
@@ -41,15 +39,16 @@ use super::history_deletion::HistoryDeletionSelection;
 use super::paste::PasteTerminalState;
 use super::paste::PendingLocalPaste;
 use super::paste::PreparedLocalPaste;
-use crate::app::WindowAddress;
-use crate::app::WindowProxy;
+use crate::app_events::WindowProxy;
 use crate::command_catalog::CommandCatalog;
-use crate::history_runtime::HistoryWriter;
+use crate::history_runtime::SharedHistoryWriter;
 use crate::output_recording::RecorderControl;
 use crate::renderer;
 use crate::renderer::RenderEvent;
 use crate::session::LaunchEnvironment;
 use crate::session::SessionRoute;
+use crate::tab_transfer::Tab;
+use crate::tab_transfer::TabTransfer;
 
 /// Messages handled by a live window host on the event loop thread.
 pub(crate) enum WindowMessage {
@@ -170,136 +169,6 @@ pub(crate) enum TabMessage {
         requested_at: Instant,
         paste: PreparedLocalPaste,
     },
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum TabDestination {
-    NewWindow(Option<winit::dpi::PhysicalPosition<i32>>),
-    Existing {
-        window: WindowAddress,
-        before: Option<TabId>,
-    },
-}
-
-pub(crate) enum TabTransfer {
-    Detach(TabId),
-    Attach {
-        tab: Arc<TabAttachment>,
-        before: Option<TabId>,
-        focus_generation: Option<u64>,
-        recover_on_stop: bool,
-    },
-    FinishDetach,
-    Close(TabId),
-}
-
-/// Serializes the app's commit with the renderer returning a tab on shutdown.
-pub(crate) struct TabAttachment(Mutex<AttachmentState>);
-
-enum AttachmentState {
-    Available(Box<Tab>),
-    Attached,
-    Finished,
-}
-
-impl TabAttachment {
-    pub(crate) fn new(tab: Tab) -> Self {
-        Self(Mutex::new(AttachmentState::Available(Box::new(tab))))
-    }
-
-    pub(crate) fn attach(&self) -> Option<Tab> {
-        self.take_available(AttachmentState::Attached)
-    }
-
-    pub(crate) fn recover(&self) -> Option<Tab> {
-        self.take_available(AttachmentState::Finished)
-    }
-
-    fn take_available(
-        &self,
-        next: AttachmentState,
-    ) -> Option<Tab> {
-        let mut state = self.0.lock();
-        if !matches!(*state, AttachmentState::Available(_)) {
-            return None;
-        }
-        let AttachmentState::Available(tab) = std::mem::replace(&mut *state, next) else {
-            unreachable!();
-        };
-        Some(*tab)
-    }
-
-    pub(crate) fn commit(&self) -> bool {
-        let mut state = self.0.lock();
-        if !matches!(*state, AttachmentState::Attached) {
-            return false;
-        }
-        *state = AttachmentState::Finished;
-        true
-    }
-
-    pub(crate) fn return_from_renderer(
-        &self,
-        tab: Tab,
-    ) {
-        let mut state = self.0.lock();
-        if matches!(*state, AttachmentState::Attached) {
-            *state = AttachmentState::Available(Box::new(tab));
-        }
-    }
-}
-
-pub(crate) struct DetachedTab {
-    pub(crate) tab: Tab,
-    pub(crate) restore: TabRestore,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct TabRestore {
-    pub(crate) before: Option<TabId>,
-    pub(crate) was_active: bool,
-}
-
-pub(crate) struct Tab {
-    pub(crate) id: TabId,
-    pub(crate) terminal: Arc<Mutex<Terminal>>,
-    pub(crate) snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
-    /// Signal the terminal task to stop before dropping the PTY.
-    pub(crate) terminal_thread: Arc<TerminalThread>,
-    pub(crate) pty: Pty,
-    /// The window grid this tab matches, if it has been fitted in this window.
-    pub(crate) window_sync_epoch: Option<u64>,
-    pub(crate) startup_grid: Option<crate::renderer::grid::StartupTabGrid>,
-    pub(crate) route: Arc<SessionRoute>,
-}
-
-impl Tab {
-    pub(crate) fn new(
-        id: TabId,
-        terminal: Arc<Mutex<Terminal>>,
-        snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
-        terminal_thread: Arc<TerminalThread>,
-        pty: Pty,
-        window_sync_epoch: Option<u64>,
-        route: Arc<SessionRoute>,
-    ) -> Self {
-        Self {
-            id,
-            terminal,
-            snapshot_output,
-            terminal_thread,
-            pty,
-            window_sync_epoch,
-            startup_grid: None,
-            route,
-        }
-    }
-}
-
-impl Drop for Tab {
-    fn drop(&mut self) {
-        crate::perf_ctrl_c::forget_tab(self.id);
-    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -729,12 +598,12 @@ impl InputState {
 
 pub(crate) struct WindowHost {
     pub(crate) window: Option<Arc<Window>>,
-    pub(crate) window_occluded: bool,
+    pub(in crate::window_host) window_occluded: bool,
     pub(crate) startup: StartupState,
     pub(crate) input: InputRuntime,
     pub(in crate::window_host) command: CommandRuntime,
     pub(crate) render: RenderRuntime,
-    pub(crate) keyboard: KeyboardRuntime,
+    pub(in crate::window_host) keyboard: KeyboardRuntime,
     pub(crate) mouse: MouseRuntime,
     pub(crate) metrics: WindowMetrics,
     pub(crate) modals: ModalRuntime,
@@ -748,7 +617,7 @@ pub(crate) struct WindowHostInit {
     pub(crate) transferring_tab: Option<TabId>,
     pub(crate) launch_environment: Option<LaunchEnvironment>,
     pub(crate) launch_umask: Option<u16>,
-    pub(crate) history_writer: Rc<RefCell<Option<HistoryWriter>>>,
+    pub(crate) history_writer: SharedHistoryWriter,
     pub(crate) render: RenderRuntime,
     pub(crate) metrics: WindowMetrics,
 }
@@ -807,7 +676,7 @@ pub(crate) struct InputRuntime {
     pub(crate) pending_tab_focus: Option<u64>,
     pub(crate) new_tab_input: Option<NewTabInput>,
     pub(in crate::window_host) window_hidden: bool,
-    pub(crate) window_focused: bool,
+    pub(in crate::window_host) window_focused: bool,
     pub(in crate::window_host) launch_environment: Option<LaunchEnvironment>,
     pub(in crate::window_host) launch_umask: Option<u16>,
 }
@@ -885,12 +754,12 @@ pub(in crate::window_host) struct CommandRuntime {
     pub(super) merged_history: super::editor_history::MergedHistory,
     pub(in crate::window_host) path_completions: super::path_completion::PathCompletions,
     pub(in crate::window_host) catalogs: crate::command_catalog::CommandCatalogs,
-    pub(in crate::window_host) history_writer: Rc<RefCell<Option<HistoryWriter>>>,
+    pub(in crate::window_host) history_writer: SharedHistoryWriter,
     pub(in crate::window_host) recent_history: HashMap<RecentHistoryKey, RecentHistory>,
 }
 
 impl CommandRuntime {
-    pub(in crate::window_host) fn new(history_writer: Rc<RefCell<Option<HistoryWriter>>>) -> Self {
+    pub(in crate::window_host) fn new(history_writer: SharedHistoryWriter) -> Self {
         Self {
             merged_history: Default::default(),
             path_completions: Default::default(),
@@ -935,7 +804,7 @@ pub(crate) struct RenderRuntime {
 }
 
 #[derive(Default)]
-pub(crate) struct KeyboardRuntime {
+pub(in crate::window_host) struct KeyboardRuntime {
     pub(in crate::window_host) rejected_paste_submit: Option<(TabId, Instant)>,
     pub(crate) modifiers: ModifiersState,
     pub(crate) lock_keys: terminal41::KittyKeys,
@@ -1015,7 +884,7 @@ pub(crate) enum ForwardedKeyEncoding {
 pub(crate) struct MouseRuntime {
     #[cfg(test)]
     pub(crate) last_cursor: std::cell::Cell<Option<winit::window::CursorIcon>>,
-    pub(crate) pos: (f64, f64),
+    pub(in crate::window_host) pos: (f64, f64),
     pub(crate) position_known: bool,
     pub(in crate::window_host) mouse_buttons: MouseButtonState,
     pub(in crate::window_host) reported_presses: HashMap<MouseButton, ReportedMousePress>,

@@ -118,7 +118,7 @@ use super::selection::terminal_scene_is_frozen;
 use super::settle_permission_modal;
 use super::stop_selection_drag;
 use super::update_tab_context_menu;
-use crate::app::WindowLifecycleEvent;
+use crate::app_events::WindowLifecycleEvent;
 #[cfg(test)]
 use crate::renderer::RenderEvent;
 #[cfg(test)]

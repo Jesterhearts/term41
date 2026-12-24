@@ -362,9 +362,15 @@ fn collect_commands(
             }
             budget.bytes -= bytes;
             let candidate = (rank, path, command.to_owned());
-            let best = local.entry(key).or_insert_with(|| candidate.clone());
-            if candidate < *best {
-                *best = candidate;
+            use std::collections::btree_map::Entry;
+            match local.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert(candidate);
+                }
+                Entry::Occupied(mut entry) if candidate < *entry.get() => {
+                    entry.insert(candidate);
+                }
+                Entry::Occupied(_) => {}
             }
         }
     }

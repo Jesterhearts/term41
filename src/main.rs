@@ -2,6 +2,7 @@
 #![allow(clippy::type_complexity)]
 
 mod app;
+mod app_events;
 mod command_catalog;
 mod file_log;
 mod history_runtime;
@@ -11,6 +12,7 @@ mod output_recording;
 mod perf_ctrl_c;
 mod renderer;
 mod session;
+mod tab_transfer;
 mod window_host;
 
 use std::ffi::OsString;
@@ -338,10 +340,11 @@ fn run_launch(
         }
         Err(_) => None,
     };
+    let environment = (!cfg!(target_os = "macos")).then(|| std::env::vars_os().collect());
     let launch = app::InitialLaunch {
         cwd,
         command,
-        environment: std::env::vars_os().collect(),
+        environment,
         umask,
     };
     let election = match launch.broker_request() {

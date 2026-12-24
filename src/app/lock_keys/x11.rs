@@ -1,5 +1,4 @@
 use std::cell::OnceCell;
-use std::collections::VecDeque;
 
 use terminal41::KittyKeys;
 use winit::event::ElementState;
@@ -15,6 +14,7 @@ use x11rb::rust_connection::RustConnection;
 use xkb::ConnectionExt as _;
 use xproto::ConnectionExt as _;
 
+use super::LockKeyQueue;
 use crate::app::linux_window::x11_window_id;
 
 #[derive(Default)]
@@ -85,7 +85,7 @@ struct KeySnapshots {
     current: KittyKeys,
     delivered: KittyKeys,
     // Either connection can receive an event ahead of the other.
-    pending: VecDeque<(Input, KittyKeys)>,
+    pending: LockKeyQueue<Input>,
 }
 
 impl KeySnapshots {
@@ -93,23 +93,14 @@ impl KeySnapshots {
         &mut self,
         input: Input,
     ) {
-        const MAX_PENDING: usize = 512;
-        if self.pending.len() == MAX_PENDING {
-            self.pending.pop_front();
-        }
-        self.pending.push_back((input, self.current));
+        self.pending.record(input, self.current);
     }
 
     fn take(
         &mut self,
         input: &Input,
     ) -> Option<KittyKeys> {
-        let index = self
-            .pending
-            .iter()
-            .position(|(native, _)| native == input)?;
-        // The input method can filter earlier keys from Winit's stream.
-        let (_, locks) = self.pending.drain(..=index).next_back()?;
+        let locks = self.pending.take(input)?;
         self.delivered = locks;
         Some(locks)
     }
@@ -120,10 +111,7 @@ impl KeySnapshots {
     ) -> KittyKeys {
         // Do not publish a newer lock state ahead of input waiting to be
         // delivered.
-        let locks = self
-            .pending
-            .front()
-            .map_or(self.current, |(_, locks)| *locks);
+        let locks = self.pending.oldest().unwrap_or(self.current);
         if matches!(event, WindowEvent::Focused(true)) {
             // A key can reach Winit before its native event on our connection.
             self.delivered = locks;
@@ -199,7 +187,7 @@ impl Indicators {
             keys: KeySnapshots {
                 current: locks,
                 delivered: locks,
-                pending: VecDeque::new(),
+                pending: LockKeyQueue::default(),
             },
         })
     }
@@ -233,7 +221,7 @@ impl Indicators {
             };
             return self.snapshot(&input).unwrap_or(self.keys.delivered);
         }
-        if self.keys.pending.is_empty() {
+        if self.keys.pending.oldest().is_none() {
             self.drain(None);
         }
         self.keys.sample_without_matching_input(event)
@@ -299,7 +287,7 @@ fn later_lock_changes_do_not_affect_buffered_keys() {
     let mut keys = KeySnapshots {
         current: KittyKeys::NUM_LOCK,
         delivered: KittyKeys::empty(),
-        pending: VecDeque::new(),
+        pending: LockKeyQueue::default(),
     };
     let keypad = |window| Input::Key {
         window,
@@ -319,7 +307,7 @@ fn refocus_skips_filtered_key_and_preserves_new_key_snapshots() {
     let mut keys = KeySnapshots {
         current: KittyKeys::empty(),
         delivered: KittyKeys::empty(),
-        pending: VecDeque::new(),
+        pending: LockKeyQueue::default(),
     };
     let key = || Input::Key {
         window: 1,
@@ -343,7 +331,7 @@ fn refocus_updates_fallback_for_a_key_that_arrives_before_its_native_event() {
     let mut keys = KeySnapshots {
         current: KittyKeys::NUM_LOCK,
         delivered: KittyKeys::empty(),
-        pending: VecDeque::new(),
+        pending: LockKeyQueue::default(),
     };
     let key = Input::Key {
         window: 1,
@@ -366,7 +354,7 @@ fn refocus_uses_the_oldest_pending_snapshot_without_consuming_it() {
     let mut keys = KeySnapshots {
         current: KittyKeys::CAPS_LOCK,
         delivered: KittyKeys::empty(),
-        pending: VecDeque::new(),
+        pending: LockKeyQueue::default(),
     };
     let key = || Input::Key {
         window: 1,

@@ -5,12 +5,12 @@ use config41::Config;
 use renderer41::local_status_line_row;
 use terminal41::TermSnapshot;
 
-use crate::app::WindowProxy;
+use crate::app_events::WindowProxy;
 use crate::scripting::ScriptInput;
 use crate::scripting::ScriptOutput;
 use crate::scripting::ScriptRuntime;
 use crate::scripting::StatusText;
-use crate::window_host::Tab;
+use crate::tab_transfer::Tab;
 use crate::window_host::TabId;
 use crate::window_host::WindowMessage;
 

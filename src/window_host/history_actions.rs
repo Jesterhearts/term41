@@ -18,6 +18,7 @@ use super::show_toast;
 use super::state::Confirmation;
 use super::state::HistoryDeletionSlot;
 use super::update_history_confirmation_view;
+#[cfg(test)]
 use crate::history_runtime;
 
 #[cfg(test)]
@@ -257,22 +258,17 @@ fn queue_history_deletion_load(
     generation: u64,
 ) -> bool {
     let proxy = host.render.event_proxy.clone();
-    let mut writer = host.command.history_writer.borrow_mut();
-    history_runtime::shared_history_writer(&mut writer, proxy.event_sender()).is_some_and(
-        |writer| {
-            writer.submit(move |store| {
-                let preview = store
-                    .map_err(|error| format!("Persistent history is not available: {error}"))
-                    .and_then(|store| {
-                        history_deletion_preview(store).map_err(|error| {
-                            debug!("persistent command history query failed: {error}");
-                            "Could not load persistent history".to_owned()
-                        })
-                    });
-                proxy.send_event(WindowMessage::AllHistoryLoaded(generation, preview));
-            })
-        },
-    )
+    host.command.history_writer.submit(move |store| {
+        let preview = store
+            .map_err(|error| format!("Persistent history is not available: {error}"))
+            .and_then(|store| {
+                history_deletion_preview(store).map_err(|error| {
+                    debug!("persistent command history query failed: {error}");
+                    "Could not load persistent history".to_owned()
+                })
+            });
+        proxy.send_event(WindowMessage::AllHistoryLoaded(generation, preview));
+    })
 }
 
 pub(crate) fn refresh_history_deletion(host: &mut WindowHost) {
@@ -379,23 +375,16 @@ pub(crate) fn submit_history_mutation(
     confirmation: HistoryConfirmation,
 ) {
     let proxy = host.render.event_proxy.clone();
-    let queued = {
-        let mut writer = host.command.history_writer.borrow_mut();
-        history_runtime::shared_history_writer(&mut writer, proxy.event_sender()).is_some_and(
-            |writer| {
-                let cancel_cleanup = writer.cleanup_cancellation();
-                writer.submit(move |store| {
-                    let result = store
-                        .map_err(|error| format!("Persistent history is not available: {error}"))
-                        .and_then(|store| mutate_history(store, confirmation, cancel_cleanup));
-                    if result.is_ok() {
-                        proxy.history_changed();
-                    }
-                    proxy.send_event(WindowMessage::HistoryMutationFinished(result));
-                })
-            },
-        )
-    };
+    let cancel_cleanup = host.command.history_writer.cleanup_cancellation();
+    let queued = host.command.history_writer.submit(move |store| {
+        let result = store
+            .map_err(|error| format!("Persistent history is not available: {error}"))
+            .and_then(|store| mutate_history(store, confirmation, cancel_cleanup));
+        if result.is_ok() {
+            proxy.history_changed();
+        }
+        proxy.send_event(WindowMessage::HistoryMutationFinished(result));
+    });
     if !queued {
         show_toast(host, "Could not schedule persistent history change");
     }
@@ -491,13 +480,15 @@ pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
 #[cfg(test)]
 pub(super) fn finish_pending_history_filters(
     host: &mut WindowHost,
-    events: &std::sync::mpsc::Receiver<crate::app::AppEvent>,
+    events: &std::sync::mpsc::Receiver<crate::app_events::AppEvent>,
 ) {
     while host.modals.history_filter_in_flight.is_some() {
-        let crate::app::AppEvent::Window(_, message @ WindowMessage::HistoryDeletionFiltered(..)) =
-            events
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap()
+        let crate::app_events::AppEvent::Window(
+            _,
+            message @ WindowMessage::HistoryDeletionFiltered(..),
+        ) = events
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
         else {
             panic!("expected a history filter reply");
         };

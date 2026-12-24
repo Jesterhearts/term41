@@ -34,7 +34,10 @@ use super::state::RenderRuntime;
 use super::state::StartupState;
 use super::state::WindowMetrics;
 
-pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::app::AppEvent>) {
+pub(crate) fn headless_host() -> (
+    WindowHost,
+    std::sync::mpsc::Receiver<crate::app_events::AppEvent>,
+) {
     use std::sync::mpsc;
 
     let (app_tx, app_rx) = mpsc::channel();
@@ -59,7 +62,9 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
         transferring_tab: None,
         launch_environment: None,
         launch_umask: None,
-        history_writer: Default::default(),
+        history_writer: crate::history_runtime::SharedHistoryWriter::new(
+            crate::app_events::WindowEventSender::Headless(app_tx.clone()),
+        ),
         render: RenderRuntime {
             #[cfg(feature = "hardware-accelerated")]
             frame_ready: None,
@@ -67,7 +72,7 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             event_tx: mpsc::channel().0,
             transfer_tx: mpsc::channel().0,
             thread_handle: Default::default(),
-            event_proxy: crate::app::WindowProxy::headless(app_tx),
+            event_proxy: crate::app_events::WindowProxy::headless(app_tx),
             config_reload: Default::default(),
         },
         metrics: WindowMetrics {
@@ -83,12 +88,7 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
 }
 
 pub(super) fn drain_history_writer(host: &WindowHost) {
-    host.command
-        .history_writer
-        .borrow_mut()
-        .take()
-        .expect("history writer was not installed")
-        .drain_and_join_for_test();
+    host.command.history_writer.drain_and_join_for_test();
 }
 
 /// Send a press or repeat with the same logical and unmodified key and no
@@ -306,7 +306,7 @@ pub(super) fn echo_editor_pty(
     id: TabId
 ) -> (
     WindowHost,
-    std::sync::mpsc::Receiver<crate::app::AppEvent>,
+    std::sync::mpsc::Receiver<crate::app_events::AppEvent>,
     pty_pipe41::Pty,
     PtyReader,
 ) {

@@ -1,3 +1,5 @@
+use crate::tab_transfer::TabDestination;
+
 mod actions;
 mod command_editor;
 mod command_palette;
@@ -11,6 +13,7 @@ mod history_deletion;
 mod input;
 mod interaction;
 mod keyboard;
+mod lifecycle;
 mod mouse;
 mod notifications;
 mod paste;
@@ -94,7 +97,6 @@ pub(crate) use recording::RecordingModalState;
 pub(crate) use recording::confirm_recording_close;
 #[cfg(test)]
 pub(crate) use recording::handle_recording_popup_key;
-pub(crate) use recording::recording_result_message;
 pub(crate) use recording::reset_quit_recording_review;
 #[cfg(test)]
 pub(crate) use recording::set_test_finishing_recordings;
@@ -107,7 +109,6 @@ pub(crate) use startup::present_startup_frame;
 use startup::request_due_startup_redraw;
 #[cfg(all(test, unix, feature = "hardware-accelerated"))]
 pub(crate) use state::Confirmation;
-pub(crate) use state::DetachedTab;
 use state::ForwardedKey;
 use state::ForwardedKeyEncoding;
 use state::HistoryConfirmation;
@@ -147,15 +148,10 @@ pub(crate) use state::SessionLaunchData;
 use state::SessionShellHistory;
 use state::ShellHistoryProvider;
 pub(crate) use state::StartupState;
-pub(crate) use state::Tab;
-pub(crate) use state::TabAttachment;
-pub(crate) use state::TabDestination;
 pub(crate) use state::TabDrag;
 pub(crate) use state::TabId;
 pub(crate) use state::TabMessage;
 pub(crate) use state::TabRecordingClose;
-pub(crate) use state::TabRestore;
-pub(crate) use state::TabTransfer;
 use state::ToastView;
 use state::WindowButton;
 pub(crate) use state::WindowHost;

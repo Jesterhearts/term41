@@ -654,7 +654,8 @@ mod tests {
         let event = events
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
-        let crate::app::AppEvent::Window(_, message @ WindowMessage::ShowToast(_)) = event else {
+        let crate::app_events::AppEvent::Window(_, message @ WindowMessage::ShowToast(_)) = event
+        else {
             panic!("expected a browser failure toast");
         };
         host.handle_message(message).unwrap();

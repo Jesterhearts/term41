@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
+#[cfg(test)]
 use pty_pipe41::PtyOutputEnd;
+#[cfg(test)]
 use terminal41::TerminalOutputEnd;
 use winit::keyboard::Key;
 use winit::keyboard::NamedKey;
@@ -19,6 +21,7 @@ use super::state::TabRecordingClose;
 use crate::output_recording::ClosingRecording;
 use crate::output_recording::PreparedRecording;
 use crate::output_recording::RecorderControl;
+#[cfg(test)]
 use crate::output_recording::RecordingEnd;
 use crate::output_recording::RecordingResult;
 use crate::renderer::RenderEvent;
@@ -137,14 +140,9 @@ pub(crate) fn prepare_recording_start(
         return;
     }
     target.recording_start = RecordingStart::Preparing;
-    let preparation = crate::output_recording::RecordingActivity::new();
-    let proxy = host.render.event_proxy.clone();
-    let spawn = runtime41::spawn_blocking(move || {
-        let prepared = RecorderControl::prepare(path);
-        proxy.send_tab_event(id, TabMessage::RecordingReady(prepared));
-        drop(preparation);
-    });
-    if let Err(error) = spawn {
+    if let Err(error) =
+        crate::output_recording::spawn_prepare(path, host.render.event_proxy.clone(), id)
+    {
         finish_recording_start(host, id, Err(error));
     }
 }
@@ -197,12 +195,13 @@ pub(crate) fn finish_recording(
     host: &mut WindowHost,
     result: RecordingResult,
 ) {
-    super::show_toast(host, recording_result_message(&result));
+    super::show_toast(host, result.summary_message());
 }
 
 pub(crate) fn settle_close_recording(
     host: &mut WindowHost,
     result: &RecordingResult,
+    summary: &str,
 ) {
     match &mut host.modals.recording {
         RecordingModalState::Finishing(finishing) => {
@@ -214,7 +213,7 @@ pub(crate) fn settle_close_recording(
                 return;
             }
             if !result.end.is_complete() {
-                finishing.failures.push(recording_result_message(result));
+                finishing.failures.push(summary.to_owned());
                 show_failed_recording_close(host);
             } else if finishing.recordings.is_empty() {
                 if finishing.failures.len() == finishing.confirmed_failures {
@@ -231,7 +230,7 @@ pub(crate) fn settle_close_recording(
                     .iter()
                     .any(|(_, recorder)| recorder.owns_result(result)) =>
         {
-            session.failures.push(recording_result_message(result));
+            session.failures.push(summary.to_owned());
             show_pending_close_failure(host);
         }
         _ => {}
@@ -622,38 +621,6 @@ pub(crate) fn handle_recording_popup_key(
     true
 }
 
-pub(crate) fn recording_result_message(result: &RecordingResult) -> String {
-    let path = result.path.display();
-    match &result.end {
-        RecordingEnd::Complete
-        | RecordingEnd::TerminalOutput(TerminalOutputEnd::Pty(PtyOutputEnd::Eof)) => {
-            format!("Recorded to {path}.")
-        }
-        RecordingEnd::Abandoned => format!("Recording abandoned. Partial recording: {path}."),
-        RecordingEnd::AbandonedBeforePublication => "Recording abandoned before saving.".into(),
-        RecordingEnd::SizeLimit => format!("Recording reached its size limit. Saved to {path}."),
-        RecordingEnd::WriterBehind => {
-            format!("Storage could not keep up. Partial recording: {path}.")
-        }
-        RecordingEnd::TerminalOutput(TerminalOutputEnd::Pty(PtyOutputEnd::DrainTimeout)) => {
-            format!("PTY output did not close in time. Partial recording: {path}.")
-        }
-        RecordingEnd::TerminalOutput(TerminalOutputEnd::Pty(PtyOutputEnd::ReadFailed)) => {
-            format!("PTY output read failed. Partial recording: {path}.")
-        }
-        RecordingEnd::TerminalOutput(TerminalOutputEnd::Closed) => {
-            format!("Terminal was closed. Partial recording: {path}.")
-        }
-        RecordingEnd::TerminalOutput(TerminalOutputEnd::WorkerFailed) => {
-            format!("Terminal worker stopped unexpectedly. Partial recording: {path}.")
-        }
-        RecordingEnd::StartFailed(error) => format!("Could not start output recording: {error}"),
-        RecordingEnd::Io(error) => {
-            format!("Recording I/O failed: {error}. Partial recording: {path}.")
-        }
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn set_test_finishing_recordings(
     host: &mut WindowHost,
@@ -739,7 +706,7 @@ mod tests {
         use winit::keyboard::Key;
         use winit::keyboard::NamedKey;
 
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
         use crate::window_host::WindowMessage;
 
         for delivered_before_commit in [true, false] {
@@ -791,14 +758,15 @@ mod tests {
                 .unwrap();
             let mut result = Some(result);
             if delivered_before_commit {
-                settle_close_recording(&mut host, &result.take().unwrap());
+                let result = result.take().unwrap();
+                settle_close_recording(&mut host, &result, &result.summary_message());
                 assert!(host.render.input_state.lock().recording_popup.is_none());
             }
 
             host.handle_message(WindowMessage::FinalizeQuitRecordings(vec![remaining]))
                 .unwrap();
             if let Some(result) = result {
-                settle_close_recording(&mut host, &result);
+                settle_close_recording(&mut host, &result, &result.summary_message());
             }
             assert!(handle_recording_popup_key(&mut host, &enter));
             assert!(actions.try_recv().is_err());
@@ -826,7 +794,7 @@ mod tests {
     fn recording_preparation_is_canceled_or_finalized_when_the_window_closes() {
         use terminal41::test_support::TestTerm;
 
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
 
         for ready_first in [false, true] {
             let (mut host, events) = super::super::test_support::headless_host();
@@ -857,7 +825,7 @@ mod tests {
                     panic!("expected the active recording to finish");
                 };
                 assert!(matches!(result.end, RecordingEnd::Complete));
-                settle_close_recording(&mut host, &result);
+                settle_close_recording(&mut host, &result, &result.summary_message());
             } else {
                 finalize_recordings_before_close(&mut host, vec![id]);
                 assert!(host.input.endpoints[&id].recording_start == RecordingStart::Preparing);
@@ -876,7 +844,7 @@ mod tests {
 
         use terminal41::test_support::TestTerm;
 
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
 
         let (mut host, events) = super::super::test_support::headless_host();
         let (send, actions) = std::sync::mpsc::channel();
@@ -927,7 +895,7 @@ mod tests {
             panic!("expected the recording to finish");
         };
         assert!(matches!(result.end, RecordingEnd::Complete));
-        settle_close_recording(&mut host, &result);
+        settle_close_recording(&mut host, &result, &result.summary_message());
         assert!(
             matches!(actions.try_recv(), Ok(RenderEvent::CloseWindowAfterRecordings(tabs)) if tabs == [id])
         );
@@ -939,7 +907,7 @@ mod tests {
 
         use terminal41::test_support::TestTerm;
 
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
         use crate::output_recording::test_support::failing_flush;
 
         let (mut host, events) = super::super::test_support::headless_host();
@@ -969,7 +937,7 @@ mod tests {
 
         finalize_recordings_before_close(&mut host, vec![id]);
         assert!(actions.try_recv().is_err());
-        settle_close_recording(&mut host, &result);
+        settle_close_recording(&mut host, &result, &result.summary_message());
         assert!(matches!(
             host.modals.recording,
             RecordingModalState::Finishing(ref finishing) if finishing.recordings.is_empty()
@@ -986,7 +954,7 @@ mod tests {
 
         use terminal41::test_support::TestTerm;
 
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
         use crate::output_recording::test_support::blocked_flush;
         use crate::window_host::WindowMessage;
 
@@ -1026,7 +994,7 @@ mod tests {
             panic!("expected the recording to finish");
         };
         assert!(result.end.is_complete());
-        settle_close_recording(&mut host, &result);
+        settle_close_recording(&mut host, &result, &result.summary_message());
         assert!(
             matches!(actions.try_recv(), Ok(RenderEvent::CloseWindowAfterRecordings(tabs)) if tabs == [id])
         );
@@ -1040,7 +1008,7 @@ mod tests {
         use winit::keyboard::Key;
         use winit::keyboard::NamedKey;
 
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
         use crate::window_host::WindowMessage;
 
         let (mut host, events) = super::super::test_support::headless_host();
@@ -1074,7 +1042,7 @@ mod tests {
         else {
             panic!("expected the recording to finish");
         };
-        settle_close_recording(&mut host, &result);
+        settle_close_recording(&mut host, &result, &result.summary_message());
         drop(result);
         let enter = Key::Named(NamedKey::Enter);
         assert!(handle_recording_popup_key(&mut host, &enter));
@@ -1104,7 +1072,7 @@ mod tests {
 
         use terminal41::test_support::TestTerm;
 
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
         use crate::window_host::PermissionRequest;
         use crate::window_host::WindowMessage;
 
@@ -1163,7 +1131,7 @@ mod tests {
         else {
             panic!("expected the recording to finish");
         };
-        settle_close_recording(&mut host, &result);
+        settle_close_recording(&mut host, &result, &result.summary_message());
         drop(result);
         confirm_recording_close(&mut host);
         assert!(matches!(
@@ -1256,7 +1224,7 @@ mod tests {
 
         use terminal41::test_support::TestTerm;
 
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
 
         let (mut host, events) = super::super::test_support::headless_host();
         let (send, actions) = std::sync::mpsc::channel();
@@ -1289,7 +1257,7 @@ mod tests {
             else {
                 panic!("expected a recording to finish");
             };
-            settle_close_recording(host, &result);
+            settle_close_recording(host, &result, &result.summary_message());
         };
 
         finalize_recordings_before_close(&mut host, tabs.clone());
@@ -1446,7 +1414,7 @@ mod tests {
             let result = finished.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(matches!(result.end, RecordingEnd::Complete));
             assert_eq!(std::fs::read(path).unwrap(), b"before during after");
-            settle_close_recording(&mut host, &result);
+            settle_close_recording(&mut host, &result, &result.summary_message());
             let close = actions.try_recv().unwrap();
             if close_tab {
                 assert!(matches!(close, RenderEvent::CloseTabAfterRecordings(tab) if tab == id));
@@ -1527,7 +1495,7 @@ mod tests {
                 .unwrap();
             let failure = failure.recv_timeout(timeout).unwrap();
             assert!(matches!(failure.end, RecordingEnd::Io(_)));
-            settle_close_recording(&mut host, &failure);
+            settle_close_recording(&mut host, &failure, &failure.summary_message());
             let warning = view(&host);
             assert_eq!(
                 warning.lines(),
@@ -1552,7 +1520,7 @@ mod tests {
                 release.send(Ok(())).unwrap();
                 let result = finished.recv_timeout(timeout).unwrap();
                 assert!(matches!(result.end, RecordingEnd::Complete));
-                settle_close_recording(&mut host, &result);
+                settle_close_recording(&mut host, &result, &result.summary_message());
                 let updated = view(&host);
                 assert_eq!(
                     updated.lines(),

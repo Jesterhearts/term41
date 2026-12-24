@@ -245,37 +245,31 @@ fn persistent_history_entries(
     if recent.load == RecentHistoryLoad::Idle && recent.next_load.is_none_or(|at| at <= now) {
         let proxy = host.render.event_proxy.clone();
         let previous = Arc::clone(&recent.entries);
-        let writer = &mut *host.command.history_writer.borrow_mut();
-        let submitted = history_runtime::shared_history_writer(writer, proxy.event_sender())
-            .is_some_and(|writer| {
-                let key = owned_key();
-                writer.submit(move |store| {
-                    let entries = store
+        let key = owned_key();
+        let submitted = host.command.history_writer.submit(move |store| {
+            let entries = store
+                .ok()
+                .and_then(|store| {
+                    let query = history41::HistoryQuery::cwd(key.cwd.clone(), key.limit);
+                    let directory = if key.physical {
+                        history41::DirectoryKey::from_physical_path(&key.cwd)
+                    } else {
+                        history41::DirectoryKey::resolve(&key.cwd)
+                    };
+                    history41::recent_commands_for_replay(store, query, directory)
+                        .map_err(|error| debug!("persistent command history unavailable: {error}"))
                         .ok()
-                        .and_then(|store| {
-                            let query = history41::HistoryQuery::cwd(key.cwd.clone(), key.limit);
-                            let directory = if key.physical {
-                                history41::DirectoryKey::from_physical_path(&key.cwd)
-                            } else {
-                                history41::DirectoryKey::resolve(&key.cwd)
-                            };
-                            history41::recent_commands_for_replay(store, query, directory)
-                                .map_err(|error| {
-                                    debug!("persistent command history unavailable: {error}")
-                                })
-                                .ok()
-                        })
-                        .map(|entries| {
-                            let entries = entries
-                                .into_iter()
-                                .rev()
-                                .map(|entry| HistoryEntry::external(entry.command))
-                                .collect();
-                            reuse_history_entries(Some(previous), entries)
-                        });
-                    proxy.send_event(WindowMessage::RecentHistoryLoaded { key, entries });
                 })
-            });
+                .map(|entries| {
+                    let entries = entries
+                        .into_iter()
+                        .rev()
+                        .map(|entry| HistoryEntry::external(entry.command))
+                        .collect();
+                    reuse_history_entries(Some(previous), entries)
+                });
+            proxy.send_event(WindowMessage::RecentHistoryLoaded { key, entries });
+        });
         if submitted {
             recent.load = RecentHistoryLoad::Pending;
         } else {
@@ -308,19 +302,14 @@ pub(crate) fn enqueue_persistent_command_history(
             .max_persistent_history_per_dir,
     );
     let proxy = host.render.event_proxy.clone();
-    let queued = {
-        let mut writer = host.command.history_writer.borrow_mut();
-        history_runtime::shared_history_writer(&mut writer, proxy.event_sender()).is_some_and(
-            |writer| {
-                let proxy = proxy.clone();
-                writer.enqueue_for_directory(request, Some(key), move |error| {
-                    proxy.send_event(WindowMessage::ShowToast(format!(
-                        "Could not save command history: {error}"
-                    )));
-                })
-            },
-        )
-    };
+    let queued =
+        host.command
+            .history_writer
+            .enqueue_for_directory(request, Some(key), move |error| {
+                proxy.send_event(WindowMessage::ShowToast(format!(
+                    "Could not save command history: {error}"
+                )));
+            });
     if !queued {
         show_toast(host, "Could not schedule command history write");
     }
@@ -487,7 +476,7 @@ mod tests {
     #[cfg(all(test, unix))]
     #[test]
     fn forwarded_sessions_offer_only_their_own_shell_history() {
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
         use crate::session;
 
         let root = tempfile::tempdir().unwrap();
@@ -573,7 +562,7 @@ mod tests {
     fn reported_history_refresh_drops_deleted_file_entries() {
         use terminal41::test_support::TestTerm;
 
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
 
         let root = tempfile::tempdir().unwrap();
         let fallback = root.path().join("fallback.history");
@@ -664,7 +653,7 @@ mod tests {
         use commands41::apply_input;
         use terminal41::test_support::TestTerm;
 
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
 
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().canonicalize().unwrap();
@@ -695,11 +684,12 @@ mod tests {
 
         let (mut host, events) = super::super::test_support::headless_host();
         host.render.input_state.lock().command_editor_config = config.clone().into();
-        *host.command.history_writer.borrow_mut() = history_runtime::spawn_history_writer(
-            path,
-            crate::app::WindowEventSender::discarded_for_test(),
-        );
-        assert!(host.command.history_writer.borrow().is_some());
+        host.command.history_writer =
+            crate::history_runtime::SharedHistoryWriter::with_test_database(
+                path,
+                crate::app_events::WindowEventSender::discarded_for_test(),
+            );
+        assert!(host.command.history_writer.is_running());
         let id = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test"));
@@ -788,7 +778,7 @@ mod tests {
 
         use terminal41::test_support::TestTerm;
 
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
 
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -876,7 +866,7 @@ mod tests {
     fn bash_and_zsh_use_their_reported_history_files_and_formats() {
         use terminal41::test_support::TestTerm;
 
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
 
         let root = tempfile::tempdir().unwrap();
         let inherited = root.path().join("inherited.history");
@@ -1012,7 +1002,7 @@ mod tests {
     #[cfg(all(test, unix))]
     #[test]
     fn directory_history_loads_independently_and_failure_refreshes_the_active_editor() {
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
 
         let id = TabId(1);
         let (mut host, events, _pty, _reader) = super::super::test_support::echo_editor_pty(id);
@@ -1030,10 +1020,11 @@ mod tests {
             ..Default::default()
         };
         host.render.input_state.lock().command_editor_config = config.clone().into();
-        *host.command.history_writer.borrow_mut() = history_runtime::spawn_history_writer(
-            root.path().join("history.sqlite3"),
-            crate::app::WindowEventSender::discarded_for_test(),
-        );
+        host.command.history_writer =
+            crate::history_runtime::SharedHistoryWriter::with_test_database(
+                root.path().join("history.sqlite3"),
+                crate::app_events::WindowEventSender::discarded_for_test(),
+            );
         for cwd in [&first, &second] {
             let context = CommandEditorContext {
                 current_dir: Some(cwd.clone()),
@@ -1140,6 +1131,8 @@ mod tests {
         assert_eq!(startup.persistent_history_trim, None);
         let (mut host, _events) = super::super::test_support::headless_host();
         let mut save = |command: &str, expected_local, expected_global, expected_oldest: &str| {
+            host.command.history_writer =
+                crate::history_runtime::SharedHistoryWriter::new(host.event_proxy().event_sender());
             let request = history_runtime::store_request(command.into(), cwd.clone(), &defaults);
             enqueue_persistent_command_history(&mut host, request, key.clone());
             super::super::test_support::drain_history_writer(&host);

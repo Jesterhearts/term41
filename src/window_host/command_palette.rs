@@ -570,8 +570,8 @@ mod tests {
         use super::super::actions::dispatch_action;
         use super::super::test_support::headless_host;
         use super::super::test_support::test_pty;
-        use crate::app::AppEvent;
-        use crate::app::WindowLifecycleEvent;
+        use crate::app_events::AppEvent;
+        use crate::app_events::WindowLifecycleEvent;
 
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir(home.path().join("work")).unwrap();

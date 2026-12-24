@@ -15,8 +15,8 @@ use image41::background::BackgroundFrame;
 use image41::background::BackgroundPlayback;
 use renderer_sw41::StartupPresenter;
 
-use crate::app::AppEvent;
-use crate::app::WindowEventSender;
+use crate::app_events::AppEvent;
+use crate::app_events::WindowEventSender;
 
 // One raw RGBA frame avoids image decompression on the window thread.
 const MAX_SIDE: u32 = 1280;

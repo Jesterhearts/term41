@@ -8,9 +8,8 @@ pub(super) use windows::QuitStep;
 mod windows {
     use std::collections::VecDeque;
 
-    use winit::window::WindowId;
-
-    use crate::app::WindowAddress;
+    use crate::app::WindowTable;
+    use crate::app_events::WindowAddress;
 
     #[derive(Default)]
     pub(in crate::app) enum Quit {
@@ -45,21 +44,21 @@ mod windows {
 
         pub(in crate::app) fn next_step(
             &mut self,
-            windows: impl Iterator<Item = WindowAddress>,
-            live: impl Fn(WindowAddress) -> bool,
-            last_focused: Option<WindowId>,
+            windows: &WindowTable,
             moving_tabs: bool,
         ) -> Option<QuitStep> {
+            let live = |address| windows.get(address).is_some();
             match self {
                 Self::Reviewing { current, approved } => {
                     if current.is_some_and(live) || moving_tabs {
                         return None;
                     }
                     let next = windows
+                        .windows
+                        .values()
+                        .map(crate::window_host::WindowHost::address)
                         .filter(|address| !approved.contains(address))
-                        .max_by_key(|address| {
-                            (Some(address.id) == last_focused, address.generation)
-                        });
+                        .max_by_key(|&address| windows.priority_key(address));
                     if let Some(address) = next {
                         *current = Some(address);
                         return Some(QuitStep::Review(address));

@@ -419,7 +419,7 @@ mod ime_tests {
 
     #[test]
     fn ime_composition_waits_for_editor_paste_and_does_not_cross_prompts() {
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
         use crate::window_host::paste::request_editor_paste;
 
         let (mut host, replies) = headless_host();

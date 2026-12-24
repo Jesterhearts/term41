@@ -22,7 +22,7 @@ type Key = (TabId, String);
 
 struct Recipient {
     // A desktop banner can outlive its tab. Never retain the PTY here.
-    proxy: crate::app::WindowProxy,
+    proxy: crate::app_events::WindowProxy,
     group: u32,
 }
 
@@ -614,7 +614,7 @@ mod tests {
             assert!(bus.is_current(&ids[0].id));
         });
         for _ in 0..2 {
-            let crate::app::AppEvent::Tab(id, message) =
+            let crate::app_events::AppEvent::Tab(id, message) =
                 events.recv_timeout(Duration::from_secs(5)).unwrap()
             else {
                 panic!("expected tab reply")

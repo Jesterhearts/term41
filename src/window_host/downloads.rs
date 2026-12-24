@@ -343,13 +343,15 @@ mod tests {
     use super::*;
 
     fn receive_save_result(
-        events: &std::sync::mpsc::Receiver<crate::app::AppEvent>
+        events: &std::sync::mpsc::Receiver<crate::app_events::AppEvent>
     ) -> (Arc<AtomicBool>, io::Result<SaveOutcome>) {
         let event = events
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
-        let crate::app::AppEvent::Window(_, WindowMessage::DownloadFinished(approval, result)) =
-            event
+        let crate::app_events::AppEvent::Window(
+            _,
+            WindowMessage::DownloadFinished(approval, result),
+        ) = event
         else {
             panic!("expected the save worker result");
         };

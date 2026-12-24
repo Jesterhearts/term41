@@ -1,6 +1,36 @@
+use std::time::Instant;
+
 use winit::raw_window_handle::HasWindowHandle;
 use winit::raw_window_handle::RawWindowHandle;
 use winit::window::Window;
+
+use super::lock_keys::X11LockKeys;
+use super::tab_drop::X11DropConnection;
+use crate::app_events::WindowEventSender;
+
+#[derive(Default)]
+pub(super) struct X11State {
+    output_deadline: Option<Instant>,
+    pub(super) lock_keys: X11LockKeys,
+    pub(super) drop_connection: Option<X11DropConnection>,
+    pub(super) drop_retry_at: Option<Instant>,
+}
+
+impl X11State {
+    pub(super) fn next_output_check(
+        &mut self,
+        sender: &WindowEventSender,
+        now: Instant,
+    ) -> Option<Instant> {
+        match sender {
+            WindowEventSender::Native {
+                output: Some(output),
+                ..
+            } => output.next_check(&mut self.output_deadline, now),
+            _ => None,
+        }
+    }
+}
 
 pub(super) fn x11_window_id(window: &Window) -> Option<u32> {
     match window.window_handle().ok()?.as_raw() {

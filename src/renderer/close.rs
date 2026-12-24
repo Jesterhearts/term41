@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use super::RenderHost;
 use super::tab_ui::other_tab_ids;
 use super::tab_ui::window_close_needs_confirmation;
-use crate::app::WindowLifecycleEvent;
+use crate::app_events::WindowLifecycleEvent;
 use crate::window_host::TabId;
 use crate::window_host::TabRecordingClose;
 use crate::window_host::WindowMessage;
@@ -293,7 +293,7 @@ mod tests {
     use terminal41::test_support::TestTerm;
 
     use super::*;
-    use crate::app::AppEvent;
+    use crate::app_events::AppEvent;
     use crate::output_recording::PreparedRecording;
     use crate::output_recording::RecordingEnd;
     use crate::renderer::RenderEvent;
@@ -363,7 +363,7 @@ mod tests {
 
         let result = completed.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(result.end, RecordingEnd::Complete));
-        settle_close_recording(&mut window, &result);
+        settle_close_recording(&mut window, &result, &result.summary_message());
         renderer.drain_render_events();
         assert_eq!(renderer.tabs.len(), 1);
         assert_eq!(renderer.tabs[0].id, keep);

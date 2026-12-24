@@ -1775,11 +1775,12 @@ pub(super) mod tests {
         let timeout = Duration::from_secs(5);
         let terminal = endpoint.terminal.clone();
         let (mut host, _) = headless_host();
-        *host.command.history_writer.borrow_mut() = crate::history_runtime::spawn_history_writer(
-            path.clone(),
-            crate::app::WindowEventSender::discarded_for_test(),
-        );
-        assert!(host.command.history_writer.borrow().is_some());
+        host.command.history_writer =
+            crate::history_runtime::SharedHistoryWriter::with_test_database(
+                path.clone(),
+                crate::app_events::WindowEventSender::discarded_for_test(),
+            );
+        assert!(host.command.history_writer.is_running());
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         let mut processor = terminal41::TerminalProcessor::new();
@@ -1958,17 +1959,10 @@ pub(super) mod tests {
             assert_eq!(editor.view(&settings).text, most_recent);
         }
         let (send, receive) = std::sync::mpsc::channel();
-        assert!(
-            host.command
-                .history_writer
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .submit(move |store| {
-                    send.send(history41::all_commands(store.unwrap()).unwrap())
-                        .unwrap();
-                })
-        );
+        assert!(host.command.history_writer.submit(move |store| {
+            send.send(history41::all_commands(store.unwrap()).unwrap())
+                .unwrap();
+        }));
         let mut saved: Vec<_> = receive
             .recv_timeout(Duration::from_secs(30))
             .unwrap()

@@ -443,10 +443,11 @@ mod tests {
         let (mut endpoint, _pty, _reader) =
             super::super::test_support::test_pty(id, term.inner, "exec cat");
         endpoint.launch.environment = Some(vec![("PATH".into(), "bin".into())].into());
-        *host.command.history_writer.borrow_mut() = crate::history_runtime::spawn_history_writer(
-            root.path().join("history.sqlite3"),
-            crate::app::WindowEventSender::discarded_for_test(),
-        );
+        host.command.history_writer =
+            crate::history_runtime::SharedHistoryWriter::with_test_database(
+                root.path().join("history.sqlite3"),
+                crate::app_events::WindowEventSender::discarded_for_test(),
+            );
         commands41::apply_input(
             &mut endpoint.command_editor,
             commands41::EditorInput::Insert("cat ./file-".into()),
@@ -504,10 +505,13 @@ mod tests {
         let mut catalog = None;
         for _ in 0..2 {
             match events.recv_timeout(Duration::from_secs(5)).unwrap() {
-                crate::app::AppEvent::Window(_, WindowMessage::CommandCatalogLoaded(loaded)) => {
+                crate::app_events::AppEvent::Window(
+                    _,
+                    WindowMessage::CommandCatalogLoaded(loaded),
+                ) => {
                     catalog = Some(loaded);
                 }
-                crate::app::AppEvent::Window(
+                crate::app_events::AppEvent::Window(
                     _,
                     WindowMessage::RecentHistoryLoaded { key, entries },
                 ) => {

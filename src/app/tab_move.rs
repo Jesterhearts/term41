@@ -1,27 +1,34 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use winit::event_loop::ActiveEventLoop;
+use winit::window::WindowId;
 
+#[cfg(all(test, unix))]
 use super::AppHost;
 use super::WindowAddress;
-use super::launch::LOCAL_PREPARATION_TIMEOUT;
+use super::WindowTable;
 use super::launch::PreparationDeadline;
-use super::launch::PreparedWindow;
-use super::launch::presentation_failure;
-use super::tab_drop::WindowPosition;
+use crate::app_events::PreparedWindow;
+use crate::app_events::WindowPosition;
 use crate::session::LaunchFailure;
-use crate::session::SessionView;
-use crate::window_host::DetachedTab;
-use crate::window_host::Tab;
-use crate::window_host::TabAttachment;
-use crate::window_host::TabDestination;
+use crate::tab_transfer::DetachedTab;
+use crate::tab_transfer::Tab;
+use crate::tab_transfer::TabAttachment;
+use crate::tab_transfer::TabDestination;
+use crate::tab_transfer::TabRestore;
+use crate::tab_transfer::TabTransfer;
 use crate::window_host::TabId;
-use crate::window_host::TabRestore;
-use crate::window_host::TabTransfer;
 use crate::window_host::WindowHost;
 use crate::window_host::WindowMessage;
 use crate::window_host::open_window_picker;
+
+#[derive(Default)]
+pub(super) struct TabMoveState {
+    pub(super) pending_moves: HashMap<TabId, PendingMove>,
+    #[cfg(target_os = "linux")]
+    pub(super) move_focus_checks: HashMap<WindowAddress, (WindowAddress, Instant)>,
+}
 
 pub(super) enum MoveDestination {
     NewWindow(Option<WindowPosition>),
@@ -40,7 +47,7 @@ struct MovePreparation {
 }
 
 #[derive(Clone, Copy)]
-struct MoveOrigin {
+pub(super) struct MoveOrigin {
     source: WindowAddress,
     restore: TabRestore,
     focus: Option<u64>,
@@ -128,20 +135,27 @@ impl From<TabDestination> for MoveDestination {
     }
 }
 
-impl AppHost {
+pub(super) struct NewWindowMove {
+    pub(super) id: TabId,
+    origin: MoveOrigin,
+    tab: Tab,
+    pub(super) position: Option<WindowPosition>,
+    pub(super) launch: crate::window_host::SessionLaunchData,
+}
+
+impl WindowTable {
     pub(super) fn pick_tab_destination(
         &mut self,
         source: WindowAddress,
         id: TabId,
     ) {
         let mut windows: Vec<_> = self
-            .window_table
             .windows
             .values()
             .filter_map(|host| {
-                let address = host.render.event_proxy.address;
+                let address = host.address();
                 let window = host.window.as_ref()?;
-                (address != source && !host.input.endpoints.is_empty()).then(|| {
+                (address != source && host.tab_count() != 0).then(|| {
                     (
                         address,
                         format!("Window {}: {}", address.generation + 1, window.title()),
@@ -150,59 +164,67 @@ impl AppHost {
             })
             .collect();
         windows.sort_by_key(|(address, _)| address.generation);
-        if let Some(host) = self.window_table.get_mut(source) {
+        if let Some(host) = self.get_mut(source) {
             open_window_picker(host, id, windows);
         }
     }
 
-    fn send_transfer(
+    pub(super) fn send_transfer(
         &self,
         address: WindowAddress,
         transfer: TabTransfer,
     ) -> bool {
-        let Some(host) = self.window_table.get(address) else {
+        let Some(host) = self.get(address) else {
             return false;
         };
-        if host.render.transfer_tx.send(transfer).is_err() {
-            return false;
-        }
-        host.render.thread_handle.notify();
-        true
+        host.send_transfer(transfer)
     }
 
+    pub(super) fn remove_moved_endpoint(
+        &mut self,
+        address: WindowAddress,
+        id: TabId,
+    ) -> Option<crate::window_host::InputEndpoint> {
+        let host = self.get_mut(address)?;
+        host.take_input_endpoint(id)
+    }
+}
+
+impl TabMoveState {
     pub(super) fn begin_tab_move(
         &mut self,
+        windows: &mut WindowTable,
+        quit: &super::quit::Quit,
         source: WindowAddress,
         id: TabId,
         destination: MoveDestination,
     ) {
-        if !matches!(self.quit, super::quit::Quit::Idle) {
+        if !matches!(quit, super::quit::Quit::Idle) {
             return;
         }
         if let MoveDestination::Existing { window, .. } = destination
-            && (window == source || self.window_table.get(window).is_none())
+            && (window == source || windows.get(window).is_none())
         {
-            if let Some(host) = self.window_table.get_mut(source) {
+            if let Some(host) = windows.get_mut(source) {
                 let _ = host.handle_message(WindowMessage::ShowToast(
                     "That window is no longer open".into(),
                 ));
             }
             return;
         }
-        let Some(host) = self.window_table.get(source) else {
+        let Some(host) = windows.get(source) else {
             return;
         };
         let source_focus = host.tab_transfer_focus_generation();
         let target_focus = match destination {
-            MoveDestination::Existing { window, .. } => self
-                .window_table
+            MoveDestination::Existing { window, .. } => windows
                 .get(window)
                 .and_then(WindowHost::tab_transfer_focus_generation),
             MoveDestination::NewWindow(_) => None,
         };
-        if !self.moves.pending_moves.contains_key(&id)
-            && host.input.endpoints.contains_key(&id)
-            && self.send_transfer(source, TabTransfer::Detach(id))
+        if !self.pending_moves.contains_key(&id)
+            && host.has_tab(id)
+            && windows.send_transfer(source, TabTransfer::Detach(id))
         {
             self.set_move_phase(
                 id,
@@ -218,111 +240,100 @@ impl AppHost {
 
     pub(super) fn finish_tab_detach(
         &mut self,
+        windows: &WindowTable,
+        quit: &super::quit::Quit,
         source: WindowAddress,
         id: TabId,
         tab: Option<DetachedTab>,
-    ) {
-        if !matches!(self.moves.pending_moves.get(&id),
+    ) -> Option<NewWindowMove> {
+        if !matches!(self.pending_moves.get(&id),
             Some(PendingMove(MovePhase::Detaching { source: expected, .. })) if *expected == source)
         {
-            return;
+            return None;
         }
         let MovePhase::Detaching {
             destination,
             source_focus,
             target_focus,
             ..
-        } = self.moves.pending_moves.remove(&id).unwrap().0
+        } = self.pending_moves.remove(&id).unwrap().0
         else {
             unreachable!("checked detaching phase");
         };
-        let Some(DetachedTab { tab, restore }) = tab else {
-            return;
-        };
+        let DetachedTab { tab, restore } = tab?;
         let origin = MoveOrigin {
             source,
             restore,
             focus: source_focus,
         };
-        if !matches!(self.quit, super::quit::Quit::Idle) || !can_present_moved_tab(&tab) {
-            self.restore_tab(id, origin, Arc::new(TabAttachment::new(tab)));
-            return;
+        if !matches!(quit, super::quit::Quit::Idle) || !can_present_moved_tab(&tab) {
+            self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(tab)));
+            return None;
         }
         match destination {
             MoveDestination::Existing { window, before } => {
-                self.attach_moved_tab(id, origin, tab, window, before, target_focus);
+                self.attach_moved_tab(windows, id, origin, tab, window, before, target_focus);
             }
             MoveDestination::NewWindow(position) => {
-                let launch = self
-                    .window_table
+                let launch = windows
                     .get(source)
-                    .and_then(|host| host.input.endpoints.get(&id))
+                    .and_then(|host| host.tab_endpoint(id))
                     .map(|endpoint| endpoint.launch.clone())
                     .unwrap_or_default();
-                let request = self.launch.next_window_preparation;
-                self.launch.next_window_preparation += 1;
-                let start_time = Instant::now();
-                let task = PreparationDeadline::new(start_time + LOCAL_PREPARATION_TIMEOUT);
-                match self
-                    .start_transfer_preparation(request, id, position, launch, start_time, &task)
-                {
-                    Ok(()) => {
-                        self.set_move_phase(
-                            id,
-                            MovePhase::Preparing(MovePreparation {
-                                origin,
-                                request,
-                                task,
-                                tab: Box::new(tab),
-                            }),
-                        );
-                    }
-                    Err(error) => {
-                        warn!("failed to prepare window for moved tab: {error}");
-                        self.restore_tab(id, origin, Arc::new(TabAttachment::new(tab)));
-                    }
-                }
+                return Some(NewWindowMove {
+                    id,
+                    origin,
+                    tab,
+                    position,
+                    launch,
+                });
             }
         }
+        None
     }
 
-    pub(super) fn finish_move_preparation(
+    pub(super) fn track_new_window_move(
         &mut self,
-        event_loop: &ActiveEventLoop,
-        id: TabId,
-        request: u64,
-        start_time: Instant,
-        prepared: Result<Box<PreparedWindow>, LaunchFailure>,
+        windows: &WindowTable,
+        moved: NewWindowMove,
+        preparation: std::io::Result<(u64, PreparationDeadline)>,
     ) {
-        let Some((origin, tab, prepared)) =
-            self.resolve_move_preparation(id, request, Instant::now(), prepared)
-        else {
-            return;
-        };
-        match self.open_transfer_window(event_loop, *prepared, start_time) {
-            Ok(target) => self.attach_moved_tab(id, origin, tab, target, None, None),
+        let NewWindowMove {
+            id, origin, tab, ..
+        } = moved;
+        match preparation {
+            Ok((request, task)) => self.set_move_phase(
+                id,
+                MovePhase::Preparing(MovePreparation {
+                    origin,
+                    request,
+                    task,
+                    tab: Box::new(tab),
+                }),
+            ),
             Err(error) => {
-                warn!("failed to open window for moved tab: {error}");
-                self.restore_tab(id, origin, Arc::new(TabAttachment::new(tab)));
+                warn!("failed to prepare window for moved tab: {error}");
+                self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(tab)));
             }
         }
     }
 
-    fn resolve_move_preparation(
+    pub(super) fn resolve_move_preparation(
         &mut self,
+        windows: &WindowTable,
         id: TabId,
         request: u64,
         now: Instant,
         prepared: Result<Box<PreparedWindow>, LaunchFailure>,
     ) -> Option<(MoveOrigin, Tab, Box<PreparedWindow>)> {
-        let preparation = self.moves.pending_moves.get(&id)?.preparation()?;
+        let preparation = self.pending_moves.get(&id)?.preparation()?;
         if preparation.request != request {
             return None;
         }
         let MovePreparation {
             origin, task, tab, ..
         } = self.take_move_preparation(id);
-        if now >= task.deadline {
+        if now >= task.deadline() {
             warn!("timed out preparing window for moved tab");
         } else {
             match prepared {
@@ -335,7 +346,7 @@ impl AppHost {
                 }
             }
         }
-        self.restore_tab(id, origin, Arc::new(TabAttachment::new(*tab)));
+        self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(*tab)));
         None
     }
 
@@ -343,42 +354,41 @@ impl AppHost {
         &mut self,
         id: TabId,
     ) -> MovePreparation {
-        let MovePhase::Preparing(preparation) = self.moves.pending_moves.remove(&id).unwrap().0
-        else {
+        let MovePhase::Preparing(preparation) = self.pending_moves.remove(&id).unwrap().0 else {
             unreachable!("checked preparation phase");
         };
         preparation
     }
 
     pub(super) fn next_move_preparation_deadline(&self) -> Option<Instant> {
-        self.moves
-            .pending_moves
+        self.pending_moves
             .values()
-            .filter_map(|pending| Some(pending.preparation()?.task.deadline))
+            .filter_map(|pending| Some(pending.preparation()?.task.deadline()))
             .min()
     }
 
     pub(super) fn expire_move_preparations(
         &mut self,
+        windows: &WindowTable,
         now: Instant,
     ) {
         let expired: Vec<_> = self
-            .moves
             .pending_moves
             .iter()
             .filter_map(|(&id, pending)| {
-                (now >= pending.preparation()?.task.deadline).then_some(id)
+                (now >= pending.preparation()?.task.deadline()).then_some(id)
             })
             .collect();
         for id in expired {
             let MovePreparation { origin, tab, .. } = self.take_move_preparation(id);
             warn!("timed out preparing window for moved tab");
-            self.restore_tab(id, origin, Arc::new(TabAttachment::new(*tab)));
+            self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(*tab)));
         }
     }
 
-    fn attach_moved_tab(
+    pub(super) fn attach_moved_tab(
         &mut self,
+        windows: &WindowTable,
         id: TabId,
         origin: MoveOrigin,
         tab: Tab,
@@ -387,7 +397,7 @@ impl AppHost {
         focus_generation: Option<u64>,
     ) {
         let tab = Arc::new(TabAttachment::new(tab));
-        if self.send_transfer(
+        if windows.send_transfer(
             target,
             TabTransfer::Attach {
                 tab: tab.clone(),
@@ -405,17 +415,18 @@ impl AppHost {
                 }),
             );
         } else {
-            self.restore_tab(id, origin, tab);
+            self.restore_tab(windows, id, origin, tab);
         }
     }
 
-    fn restore_tab(
+    pub(super) fn restore_tab(
         &mut self,
+        windows: &WindowTable,
         id: TabId,
         origin: MoveOrigin,
         tab: Arc<TabAttachment>,
     ) {
-        if self.send_transfer(
+        if windows.send_transfer(
             origin.source,
             TabTransfer::Attach {
                 tab: tab.clone(),
@@ -439,15 +450,15 @@ impl AppHost {
         id: TabId,
         phase: MovePhase,
     ) {
-        self.moves.pending_moves.insert(id, PendingMove(phase));
+        self.pending_moves.insert(id, PendingMove(phase));
     }
 
     pub(super) fn recover_transfers_to(
         &mut self,
+        windows: &mut WindowTable,
         closed: WindowAddress,
     ) {
         let ids: Vec<_> = self
-            .moves
             .pending_moves
             .iter()
             .filter_map(|(&id, pending)| {
@@ -455,45 +466,44 @@ impl AppHost {
             })
             .collect();
         for id in ids {
-            let attachment = self.moves.pending_moves[&id]
-                .destination_attachment()
-                .unwrap();
+            let attachment = self.pending_moves[&id].destination_attachment().unwrap();
             let origin = attachment.origin;
             // Taking from the slot also prevents a closing renderer from
             // picking the tab up after we have decided to restore it.
             let tab = attachment.slot.recover();
             if let Some(tab) = tab {
-                self.moves.pending_moves.remove(&id);
-                self.restore_tab(id, origin, Arc::new(TabAttachment::new(tab)));
-            } else if self.window_table.running_renderers.contains(&closed) {
+                self.pending_moves.remove(&id);
+                self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(tab)));
+            } else if windows.running_renderers.contains(&closed) {
                 // Only the source can still have the endpoint. The closing
                 // renderer may hold the tab until it sends RenderStopped.
                 self.set_move_phase(id, MovePhase::Recovering(attachment.clone()));
             } else {
                 // RenderStopped is the last chance for the renderer to return
                 // the tab.
-                self.moves.pending_moves.remove(&id);
-                self.remove_moved_endpoint(origin.source, id);
-                self.send_transfer(origin.source, TabTransfer::FinishDetach);
+                self.pending_moves.remove(&id);
+                windows.remove_moved_endpoint(origin.source, id);
+                windows.send_transfer(origin.source, TabTransfer::FinishDetach);
             }
         }
     }
 
     pub(super) fn recover_transfer_endpoints(
         &mut self,
+        windows: &mut WindowTable,
         target: WindowAddress,
         closing: &mut WindowHost,
     ) {
-        for (&id, pending) in &self.moves.pending_moves {
+        for (&id, pending) in &self.pending_moves {
             let Some(attachment) = pending.destination_with_endpoint() else {
                 continue;
             };
             let source_address = attachment.origin.source;
             if attachment.target == target
-                && let Some(source) = self.window_table.get_mut(source_address)
+                && let Some(source) = windows.get_mut(source_address)
                 && let Some(endpoint) = closing.take_input_endpoint(id)
             {
-                install_moved_endpoint(source, id, endpoint);
+                source.install_moved_endpoint(id, endpoint);
                 let _ = source.handle_message(WindowMessage::ShowToast(
                     "The new window closed before displaying the tab. The tab was restored.".into(),
                 ));
@@ -503,10 +513,11 @@ impl AppHost {
 
     pub(super) fn cancel_moves_from(
         &mut self,
+        windows: &WindowTable,
         source: WindowAddress,
     ) {
         let mut canceled = Vec::new();
-        self.moves.pending_moves.retain(|&id, pending| {
+        self.pending_moves.retain(|&id, pending| {
             if pending.source() != source {
                 return true;
             }
@@ -532,26 +543,18 @@ impl AppHost {
             }
         });
         for (id, target) in canceled {
-            self.send_transfer(target, TabTransfer::Close(id));
+            windows.send_transfer(target, TabTransfer::Close(id));
         }
-    }
-
-    fn remove_moved_endpoint(
-        &mut self,
-        address: WindowAddress,
-        id: TabId,
-    ) -> Option<crate::window_host::InputEndpoint> {
-        let host = self.window_table.get_mut(address)?;
-        host.take_input_endpoint(id)
     }
 
     pub(super) fn finish_tab_attach(
         &mut self,
+        windows: &mut WindowTable,
         target: WindowAddress,
         id: TabId,
         activated_at: Option<u64>,
     ) {
-        let Some(pending) = self.moves.pending_moves.get(&id) else {
+        let Some(pending) = self.pending_moves.get(&id) else {
             return;
         };
         let source = pending.source();
@@ -560,30 +563,30 @@ impl AppHost {
             MovePhase::Restoring { slot, .. } if source == target => slot,
             _ => return,
         };
-        let Some(host) = self.window_table.get(target) else {
+        let Some(host) = windows.get(target) else {
             return;
         };
-        let waiting_for_presentation = source != target && !host.startup.launch_presented;
+        let waiting_for_presentation = source != target && !host.is_launch_presented();
         // If the renderer returned the tab, leave the move for RenderStopped
         // to recover. An already queued acknowledgment can outlive the
         // renderer.
         if !waiting_for_presentation && !slot.commit() {
             return;
         }
-        let pending = self.moves.pending_moves.remove(&id).unwrap();
+        let pending = self.pending_moves.remove(&id).unwrap();
         if source != target {
-            if let Some(endpoint) = self.remove_moved_endpoint(source, id) {
-                let host = self.window_table.get_mut(target).unwrap();
-                install_moved_endpoint(host, id, endpoint);
+            if let Some(endpoint) = windows.remove_moved_endpoint(source, id) {
+                let host = windows.get_mut(target).unwrap();
+                host.install_moved_endpoint(id, endpoint);
             } else {
                 // Explicitly closing the source during a move closes its tab.
-                self.send_transfer(target, TabTransfer::Close(id));
+                windows.send_transfer(target, TabTransfer::Close(id));
                 return;
             }
         }
-        let host = self.window_table.get_mut(target).unwrap();
+        let host = windows.get_mut(target).unwrap();
         host.finish_attached_tab(id, activated_at);
-        host.render.thread_handle.notify();
+        host.notify_renderer();
         if source != target
             && let Some(window) = &host.window
         {
@@ -603,28 +606,29 @@ impl AppHost {
             );
         } else {
             drop(pending);
-            host.render.thread_handle.notify();
-            self.complete_tab_move(source, target);
+            host.notify_renderer();
+            self.complete_tab_move(windows, source, target);
         }
     }
 
     fn complete_tab_move(
         &mut self,
+        windows: &WindowTable,
         source: WindowAddress,
         target: WindowAddress,
     ) {
         #[cfg(not(target_os = "linux"))]
         let _ = target;
-        self.send_transfer(source, TabTransfer::FinishDetach);
+        windows.send_transfer(source, TabTransfer::FinishDetach);
         #[cfg(target_os = "linux")]
         if source != target
-            && let Some(host) = self.window_table.get(target)
+            && let Some(host) = windows.get(target)
             && let Some(window) = &host.window
-            && !host.input.window_focused
+            && !host.is_focused()
             && !window.has_focus()
             && super::linux_window::wayland_surface_id(window).is_some()
         {
-            self.moves.move_focus_checks.insert(
+            self.move_focus_checks.insert(
                 target,
                 (
                     source,
@@ -637,16 +641,15 @@ impl AppHost {
     #[cfg(target_os = "linux")]
     pub(super) fn check_move_focus(
         &mut self,
+        windows: &mut WindowTable,
         now: Instant,
     ) -> Option<Instant> {
-        let windows = &mut self.window_table;
-        self.moves
-            .move_focus_checks
+        self.move_focus_checks
             .retain(|&target, &mut (source, deadline)| {
                 let Some(host) = windows.get_mut(target) else {
                     return false;
                 };
-                if host.input.window_focused
+                if host.is_focused()
                     || host
                         .window
                         .as_ref()
@@ -667,19 +670,15 @@ impl AppHost {
                 }
                 false
             });
-        self.moves
-            .move_focus_checks
-            .values()
-            .map(|entry| entry.1)
-            .min()
+        self.move_focus_checks.values().map(|entry| entry.1).min()
     }
 
     pub(super) fn finish_presented_moves(
         &mut self,
+        windows: &WindowTable,
         target: WindowAddress,
     ) {
         let ready: Vec<_> = self
-            .moves
             .pending_moves
             .iter()
             .filter_map(|(&id, pending)| {
@@ -696,28 +695,30 @@ impl AppHost {
         for id in ready {
             // A slot that could not be committed stays pending so closing the
             // window can return its endpoint.
-            let pending = self.moves.pending_moves.remove(&id).unwrap();
+            let pending = self.pending_moves.remove(&id).unwrap();
             let source = pending.source();
             drop(pending);
-            self.complete_tab_move(source, target);
+            self.complete_tab_move(windows, source, target);
         }
-        if let Some(host) = self.window_table.get(target) {
-            host.render.thread_handle.notify();
+        if let Some(host) = windows.get(target) {
+            host.notify_renderer();
         }
     }
 
-    pub(super) fn return_unpresented_moves_for_quit(&mut self) {
+    pub(super) fn return_unpresented_moves_for_quit(
+        &mut self,
+        windows: &mut WindowTable,
+    ) {
         let preparing: Vec<_> = self
-            .moves
             .pending_moves
             .iter()
             .filter_map(|(&id, pending)| pending.preparation().map(|_| id))
             .collect();
         for id in preparing {
             let MovePreparation { origin, tab, .. } = self.take_move_preparation(id);
-            self.restore_tab(id, origin, Arc::new(TabAttachment::new(*tab)));
+            self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(*tab)));
         }
-        for (&id, pending) in &mut self.moves.pending_moves {
+        for (&id, pending) in &mut self.pending_moves {
             let MovePhase::Presenting {
                 attachment,
                 presentation,
@@ -729,26 +730,24 @@ impl AppHost {
                 continue;
             }
             let target = attachment.target;
-            if let Some(host) = self.window_table.get_mut(target)
-                && !host.startup.launch_presented
+            if let Some(host) = windows.get_mut(target)
+                && !host.is_launch_presented()
             {
                 // A minimized window may never submit its first frame. Return
                 // just the moving tab so quit can review every live session.
                 *presentation = MovePresentation::Returning;
-                crate::window_host::send(
-                    &host.render,
-                    crate::renderer::RenderEvent::ReturnUnpresentedTab(id),
-                );
+                host.send_to_renderer(crate::renderer::RenderEvent::ReturnUnpresentedTab(id));
             }
         }
     }
 
     pub(super) fn finish_tab_return(
         &mut self,
+        windows: &mut WindowTable,
         target: WindowAddress,
         id: TabId,
     ) {
-        let Some(pending) = self.moves.pending_moves.get(&id) else {
+        let Some(pending) = self.pending_moves.get(&id) else {
             return;
         };
         let MovePhase::Presenting {
@@ -763,38 +762,39 @@ impl AppHost {
         }
         let origin = attachment.origin;
         let tab = attachment.slot.recover();
-        self.moves.pending_moves.remove(&id);
-        let endpoint = self.remove_moved_endpoint(target, id);
+        self.pending_moves.remove(&id);
+        let endpoint = windows.remove_moved_endpoint(target, id);
         if let (Some(tab), Some(endpoint)) = (tab, endpoint)
-            && let Some(source) = self.window_table.get_mut(origin.source)
+            && let Some(source) = windows.get_mut(origin.source)
         {
-            install_moved_endpoint(source, id, endpoint);
-            self.restore_tab(id, origin, Arc::new(TabAttachment::new(tab)));
+            source.install_moved_endpoint(id, endpoint);
+            self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(tab)));
         } else {
-            self.send_transfer(origin.source, TabTransfer::FinishDetach);
+            windows.send_transfer(origin.source, TabTransfer::FinishDetach);
         }
     }
 
-    pub(super) fn recover_unpresented_moves(&mut self) {
-        let failed: std::collections::HashMap<_, _> = self
-            .moves
-            .pending_moves
+    pub(super) fn recover_unpresented_moves(
+        &self,
+        windows: &WindowTable,
+    ) -> std::collections::HashMap<WindowId, Result<(), &'static str>> {
+        self.pending_moves
             .iter()
             .filter_map(|(&id, pending)| {
                 let target = pending.destination_with_endpoint()?.target;
-                let host = self.window_table.get(target)?;
-                if host.startup.launch_presented {
+                let host = windows.get(target)?;
+                if host.is_launch_presented() {
                     return None;
                 }
-                if let Some(error) = presentation_failure(&host.startup) {
+                if let Some(error) = host.launch_presentation_failure() {
                     return Some((target.id, Err(error)));
                 }
                 // A transfer window can close to restore its only tab. Leave
                 // other tabs in place so they can finish presenting.
-                if host.input.endpoints.len() != 1 {
+                if host.tab_count() != 1 {
                     return None;
                 }
-                let endpoint = host.input.endpoints.get(&id)?;
+                let endpoint = host.tab_endpoint(id)?;
                 let worker = endpoint.terminal_worker.upgrade()?;
                 // There is no publisher to finish the resize and no scene the
                 // presenter can fall back to. Closing returns the tab to its
@@ -802,29 +802,12 @@ impl AppHost {
                 (worker.has_failed() && endpoint.route.presented_scene().is_none())
                     .then_some((target.id, Ok(())))
             })
-            .collect();
-        for (id, result) in failed {
-            self.close_window(id, result);
-        }
+            .collect()
     }
 }
 
 fn can_present_moved_tab(tab: &Tab) -> bool {
     !tab.terminal_thread.has_failed() || tab.route.presented_scene().is_some()
-}
-
-fn install_moved_endpoint(
-    host: &mut WindowHost,
-    id: TabId,
-    endpoint: crate::window_host::InputEndpoint,
-) {
-    // The receiving renderer already owns the tab, even if its window is
-    // still presenting with the software surface.
-    *endpoint.route.view.lock() = SessionView {
-        renderer: host.render.thread_handle.clone(),
-        startup_redraw: None,
-    };
-    host.input.endpoints.insert(id, endpoint);
 }
 
 #[cfg(all(test, unix))]
@@ -833,13 +816,12 @@ mod tests {
     use std::time::Duration;
 
     use config41::keybindings::Action;
-    use winit::window::WindowId;
 
     use super::*;
-    use crate::app::AppEvent;
-    use crate::app::WindowEventSender;
-    use crate::app::WindowLifecycleEvent;
-    use crate::app::launch::WindowPreparation;
+    use crate::app_events::AppEvent;
+    use crate::app_events::WindowEventSender;
+    use crate::app_events::WindowLifecycleEvent;
+    use crate::app_events::WindowPreparation;
     use crate::renderer::RenderHost;
     use crate::renderer::test_support::connect_renderer;
     use crate::renderer::test_support::fail_terminal_worker;
@@ -898,7 +880,10 @@ mod tests {
             app.moves
                 .move_focus_checks
                 .insert(target_address, (source_address, deadline));
-            assert_eq!(app.check_move_focus(now), Some(deadline));
+            assert_eq!(
+                app.moves.check_move_focus(&mut app.window_table, now),
+                Some(deadline)
+            );
             assert!(
                 app.window_table
                     .windows
@@ -908,9 +893,11 @@ mod tests {
             app.window_table
                 .get_mut(target_address)
                 .unwrap()
-                .input
-                .window_focused = focused;
-            assert_eq!(app.check_move_focus(deadline), None);
+                .set_focused_for_test(focused);
+            assert_eq!(
+                app.moves.check_move_focus(&mut app.window_table, deadline),
+                None
+            );
             for host in app.window_table.windows.values() {
                 assert_eq!(host.modals.toast_deadline.is_some(), !focused);
             }
@@ -1052,7 +1039,8 @@ mod tests {
                 }
                 _ => selected,
             };
-            app.finish_tab_attach(destination, moved, focus);
+            app.moves
+                .finish_tab_attach(&mut app.window_table, destination, moved, focus);
             assert_eq!(
                 app.window_table.windows[&destination.id].input.active_tab,
                 Some(expected)
@@ -1142,13 +1130,24 @@ mod tests {
                 event,
                 AppEvent::WindowLifecycle(_, WindowLifecycleEvent::TabReturned(MOVED))
             )));
-            transfer.app.finish_tab_return(transfer.destination, MOVED);
+            transfer.app.moves.finish_tab_return(
+                &mut transfer.app.window_table,
+                transfer.destination,
+                MOVED,
+            );
             // Once restoration starts, queued destination events cannot
             // move the endpoint back or finish the source's departure.
-            transfer
-                .app
-                .finish_tab_attach(transfer.destination, MOVED, Some(0));
-            transfer.app.finish_tab_return(transfer.destination, MOVED);
+            transfer.app.moves.finish_tab_attach(
+                &mut transfer.app.window_table,
+                transfer.destination,
+                MOVED,
+                Some(0),
+            );
+            transfer.app.moves.finish_tab_return(
+                &mut transfer.app.window_table,
+                transfer.destination,
+                MOVED,
+            );
             assert!(matches!(
                 transfer.app.moves.pending_moves[&MOVED].0,
                 MovePhase::Restoring { .. }
@@ -1192,7 +1191,7 @@ mod tests {
         transfer
             .app
             .finish_tab_detach(transfer.origin, MOVED, Some(detached));
-        assert_eq!(transfer.app.next_move_preparation_deadline(), None);
+        assert_eq!(transfer.app.moves.next_move_preparation_deadline(), None);
         transfer.finish_restoration(MOVED);
     }
 
@@ -1206,12 +1205,15 @@ mod tests {
         transfer
             .app
             .finish_tab_detach(transfer.origin, MOVED, Some(detached));
-        let deadline = transfer.app.next_move_preparation_deadline().unwrap();
+        let deadline = transfer.app.moves.next_move_preparation_deadline().unwrap();
         let (expired, late_result) = transfer.take_prepared_window();
         transfer.assert_departure_pending();
 
-        transfer.app.expire_move_preparations(deadline);
-        assert_eq!(transfer.app.next_move_preparation_deadline(), None);
+        transfer
+            .app
+            .moves
+            .expire_move_preparations(&transfer.app.window_table, deadline);
+        assert_eq!(transfer.app.moves.next_move_preparation_deadline(), None);
         transfer.finish_restoration(MOVED);
         assert!(target_renderer.active_tab_for_test().is_none());
 
@@ -1225,17 +1227,37 @@ mod tests {
         assert!(
             transfer
                 .app
-                .resolve_move_preparation(MOVED, expired, Instant::now(), late_result)
+                .moves
+                .resolve_move_preparation(
+                    &transfer.app.window_table,
+                    MOVED,
+                    expired,
+                    Instant::now(),
+                    late_result
+                )
                 .is_none()
         );
         let (request, prepared) = transfer.take_prepared_window();
         let (origin, tab, _) = transfer
             .app
-            .resolve_move_preparation(MOVED, request, Instant::now(), prepared)
+            .moves
+            .resolve_move_preparation(
+                &transfer.app.window_table,
+                MOVED,
+                request,
+                Instant::now(),
+                prepared,
+            )
             .expect("retry preparation");
-        transfer
-            .app
-            .attach_moved_tab(MOVED, origin, tab, transfer.destination, None, None);
+        transfer.app.moves.attach_moved_tab(
+            &transfer.app.window_table,
+            MOVED,
+            origin,
+            tab,
+            transfer.destination,
+            None,
+            None,
+        );
         transfer.acknowledge_target_attachment(&mut target_renderer);
         transfer.present_target();
         transfer.assert_completed(transfer.destination, MOVED);
@@ -1256,11 +1278,18 @@ mod tests {
 
         transfer.app.quit.request();
         transfer.app.advance_quit();
-        assert_eq!(transfer.app.next_move_preparation_deadline(), None);
+        assert_eq!(transfer.app.moves.next_move_preparation_deadline(), None);
         assert!(
             transfer
                 .app
-                .resolve_move_preparation(MOVED, request, Instant::now(), prepared)
+                .moves
+                .resolve_move_preparation(
+                    &transfer.app.window_table,
+                    MOVED,
+                    request,
+                    Instant::now(),
+                    prepared
+                )
                 .is_none()
         );
         transfer.finish_restoration(MOVED);
@@ -1357,7 +1386,7 @@ mod tests {
             let detached = self.take_detached_tab();
             self.app
                 .finish_tab_detach(self.origin, MOVED, Some(detached));
-            assert_eq!(self.app.next_move_preparation_deadline(), None);
+            assert_eq!(self.app.moves.next_move_preparation_deadline(), None);
         }
 
         fn move_to_new_window(&mut self) {
@@ -1384,11 +1413,25 @@ mod tests {
             let (request, prepared) = self.take_prepared_window();
             let (origin, tab, prepared) = self
                 .app
-                .resolve_move_preparation(MOVED, request, Instant::now(), prepared)
+                .moves
+                .resolve_move_preparation(
+                    &self.app.window_table,
+                    MOVED,
+                    request,
+                    Instant::now(),
+                    prepared,
+                )
                 .expect("prepared window");
             assert_eq!(prepared.position(), position);
-            self.app
-                .attach_moved_tab(MOVED, origin, tab, self.destination, None, None);
+            self.app.moves.attach_moved_tab(
+                &self.app.window_table,
+                MOVED,
+                origin,
+                tab,
+                self.destination,
+                None,
+                None,
+            );
         }
 
         fn take_prepared_window(&self) -> (u64, Result<Box<PreparedWindow>, LaunchFailure>) {
@@ -1440,7 +1483,12 @@ mod tests {
         ) {
             target_renderer.drain_transfers();
             let focus = attachment_ack(&self.target_events, MOVED);
-            self.app.finish_tab_attach(self.destination, MOVED, focus);
+            self.app.moves.finish_tab_attach(
+                &mut self.app.window_table,
+                self.destination,
+                MOVED,
+                focus,
+            );
         }
 
         fn assert_departure_pending(&mut self) {
@@ -1487,7 +1535,9 @@ mod tests {
         ) {
             self.source_renderer.drain_transfers();
             let focus = attachment_ack(&self.source_events, MOVED);
-            self.app.finish_tab_attach(self.origin, MOVED, focus);
+            self.app
+                .moves
+                .finish_tab_attach(&mut self.app.window_table, self.origin, MOVED, focus);
             self.assert_completed(self.origin, expected_active);
             assert_eq!(
                 self.source_renderer.active_tab_for_test(),
@@ -1594,7 +1644,14 @@ mod tests {
         let (request, prepared) = transfer.take_prepared_window();
         let (origin, tab, prepared) = transfer
             .app
-            .resolve_move_preparation(MOVED, request, Instant::now(), prepared)
+            .moves
+            .resolve_move_preparation(
+                &transfer.app.window_table,
+                MOVED,
+                request,
+                Instant::now(),
+                prepared,
+            )
             .expect("prepared window");
         let launch = prepared.launch_data();
         assert_eq!(launch.directory.as_ref(), Some(&unavailable));
@@ -1604,9 +1661,15 @@ mod tests {
         ));
         assert_eq!(launch.umask, Some(0o077));
 
-        transfer
-            .app
-            .attach_moved_tab(MOVED, origin, tab, transfer.destination, None, None);
+        transfer.app.moves.attach_moved_tab(
+            &transfer.app.window_table,
+            MOVED,
+            origin,
+            tab,
+            transfer.destination,
+            None,
+            None,
+        );
         transfer.acknowledge_target_attachment(&mut target_renderer);
         transfer.present_target();
         transfer.assert_completed(transfer.destination, MOVED);
@@ -1632,9 +1695,12 @@ mod tests {
             target_renderer.drain_transfers();
             let activated_at = attachment_ack(&transfer.target_events, MOVED);
             if !already_presented {
-                transfer
-                    .app
-                    .finish_tab_attach(transfer.destination, MOVED, activated_at);
+                transfer.app.moves.finish_tab_attach(
+                    &mut transfer.app.window_table,
+                    transfer.destination,
+                    MOVED,
+                    activated_at,
+                );
                 transfer.assert_departure_pending();
             }
 
@@ -1642,9 +1708,12 @@ mod tests {
             // attachment or presentation event, and before RenderStopped.
             drop(target_renderer);
             if already_presented {
-                transfer
-                    .app
-                    .finish_tab_attach(transfer.destination, MOVED, activated_at);
+                transfer.app.moves.finish_tab_attach(
+                    &mut transfer.app.window_table,
+                    transfer.destination,
+                    MOVED,
+                    activated_at,
+                );
             } else {
                 transfer.present_target();
             }
@@ -1693,13 +1762,19 @@ mod tests {
             transfer.app.moves.pending_moves[&MOVED].0,
             MovePhase::Recovering(_)
         ));
-        transfer
-            .app
-            .finish_tab_attach(transfer.destination, MOVED, late_ack);
+        transfer.app.moves.finish_tab_attach(
+            &mut transfer.app.window_table,
+            transfer.destination,
+            MOVED,
+            late_ack,
+        );
         transfer.stop_target_renderer(target_renderer);
-        transfer
-            .app
-            .finish_tab_attach(transfer.destination, MOVED, late_ack);
+        transfer.app.moves.finish_tab_attach(
+            &mut transfer.app.window_table,
+            transfer.destination,
+            MOVED,
+            late_ack,
+        );
         transfer.finish_restoration(MOVED);
         transfer.app.advance_quit();
         assert!(transfer.app.cancel_quit(transfer.origin));
@@ -1751,9 +1826,12 @@ mod tests {
         transfer.app.close_window(transfer.origin.id, Ok(()));
 
         let activated_at = attachment_ack(&transfer.target_events, MOVED);
-        transfer
-            .app
-            .finish_tab_attach(transfer.destination, MOVED, activated_at);
+        transfer.app.moves.finish_tab_attach(
+            &mut transfer.app.window_table,
+            transfer.destination,
+            MOVED,
+            activated_at,
+        );
         target_renderer.drain_transfers();
 
         assert!(transfer.app.moves.pending_moves.is_empty());
@@ -2009,7 +2087,7 @@ mod tests {
         transfer
             .app
             .finish_tab_detach(transfer.origin, MOVED, Some(detached));
-        assert_eq!(transfer.app.next_move_preparation_deadline(), None);
+        assert_eq!(transfer.app.moves.next_move_preparation_deadline(), None);
         transfer.finish_restoration(MOVED);
     }
 

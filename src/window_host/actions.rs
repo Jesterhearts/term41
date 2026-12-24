@@ -28,7 +28,7 @@ use super::show_recording_start_popup;
 use super::show_toast;
 use super::stop_selection_drag;
 use super::toggle_command_editor;
-use crate::app::WindowLifecycleEvent;
+use crate::app_events::WindowLifecycleEvent;
 use crate::output_recording::next_recording_path;
 use crate::renderer::RenderEvent;
 
@@ -437,7 +437,7 @@ mod tests {
     #[test]
     fn relative_window_and_tab_launches_use_the_same_local_base() {
         use super::super::test_support::read_pty_until;
-        use crate::app::AppEvent;
+        use crate::app_events::AppEvent;
 
         let (mut host, replies) = headless_host();
         let tab = TabId(1);

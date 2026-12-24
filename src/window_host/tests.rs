@@ -25,6 +25,10 @@ use super::test_support::capture_pty_input;
 #[cfg(unix)]
 use super::test_support::ready_echo_pty;
 use super::*;
+#[cfg(unix)]
+use crate::tab_transfer::TabAttachment;
+#[cfg(unix)]
+use crate::tab_transfer::TabTransfer;
 
 #[test]
 fn osc52_trace_omits_allowed_and_denied_clipboard_contents() {
@@ -152,7 +156,7 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
     use winit::keyboard::PhysicalKey;
 
     use super::test_support::press_test_key;
-    use crate::app::AppEvent;
+    use crate::app_events::AppEvent;
     use crate::output_recording::RecorderControl;
     use crate::output_recording::RecordingEnd;
     use crate::renderer::test_support::connect_renderer;
@@ -458,7 +462,7 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
     use std::time::Duration;
     use std::time::Instant;
 
-    use crate::app::AppEvent;
+    use crate::app_events::AppEvent;
     use crate::output_recording::PreparedRecording;
     use crate::output_recording::RecorderControl;
     use crate::renderer::test_support::connect_renderer;
@@ -620,7 +624,7 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
         };
         assert!(result.end.is_complete());
         assert_eq!(std::fs::read(path).unwrap(), b"tail");
-        super::recording::settle_close_recording(&mut host, &result);
+        super::recording::settle_close_recording(&mut host, &result, &result.summary_message());
         renderer.drain_render_events();
         deliver_window_messages(&mut host, &events);
         assert!(!host.input.endpoints.contains_key(&closing));
@@ -718,8 +722,10 @@ fn canceled_paste_keeps_only_mouse_releases_the_child_is_owed() {
             expire_local_pastes(&mut host, Instant::now() + Duration::from_secs(2));
         }
         loop {
-            if let crate::app::AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
-                events.recv_timeout(timeout).unwrap()
+            if let crate::app_events::AppEvent::Tab(
+                id,
+                reply @ TabMessage::LocalPasteReady { .. },
+            ) = events.recv_timeout(timeout).unwrap()
             {
                 host.handle_tab_message(id, reply);
                 break;
@@ -800,7 +806,7 @@ fn tab_menu_presses_do_not_reach_the_terminal_below_it() {
 #[cfg(unix)]
 #[test]
 fn tab_and_gutter_menus_replace_each_other_and_route_the_visible_action() {
-    use crate::app::AppEvent;
+    use crate::app_events::AppEvent;
 
     let (mut host, actions) = headless_host();
     let tab = TabId(1);
@@ -877,7 +883,7 @@ fn tab_and_gutter_menus_replace_each_other_and_route_the_visible_action() {
     );
     assert!(matches!(
         actions.try_recv(),
-        Ok(AppEvent::WindowLifecycle(_, crate::app::WindowLifecycleEvent::MoveTab(id, TabDestination::NewWindow(None))))
+        Ok(AppEvent::WindowLifecycle(_, crate::app_events::WindowLifecycleEvent::MoveTab(id, TabDestination::NewWindow(None))))
             if id == tab
     ));
 }
@@ -1191,7 +1197,7 @@ fn selection_copy_waits_for_success_and_keeps_a_new_selection() {
 
     use clip41::WriteOutcome;
 
-    use crate::app::AppEvent;
+    use crate::app_events::AppEvent;
 
     let (mut host, replies) = headless_host();
     let tab = TabId(1);
@@ -1391,7 +1397,7 @@ fn a_new_transfer_window_delivers_queued_text_only_when_its_tab_attaches() {
 #[cfg(all(unix, feature = "hardware-accelerated"))]
 #[test]
 fn session_stops_posting_startup_redraws_at_gpu_handoff() {
-    use crate::app::AppEvent;
+    use crate::app_events::AppEvent;
     use crate::session::notify_snapshot_ready;
 
     let (mut host, events) = headless_host();
