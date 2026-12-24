@@ -1262,8 +1262,9 @@ mod tests {
             [17, 18, 19, 20, 21, 23, 24, 25, 26, 28, 29, 31, 32, 33, 34]
         );
         let snapshot = snapshot_terminal(&mut term.inner);
-        let indicator = snapshot.status_line_row.unwrap();
-        assert!(row_text(&indicator).ends_with(concat!(
+        assert!(snapshot.status_line_row.is_some());
+        let indicator = snapshot.rows.last().expect("status row");
+        assert!(row_text(indicator).ends_with(concat!(
             "UDK [F6] [F7] [F8] [F9] [F10] [F11] [F12] [F13]",
             " [F14] [F15] [F16] [F17] [F18] [F19] [F20]"
         )));
