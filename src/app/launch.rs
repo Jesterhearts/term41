@@ -123,6 +123,7 @@ impl WindowStart {
         matches!(self, Self::Shell | Self::Command(_))
     }
 
+    #[cfg(any(windows, target_os = "macos", all(test, unix)))]
     fn position(&self) -> Option<WindowPosition> {
         match self {
             Self::Transfer { position, .. } => *position,
@@ -396,7 +397,7 @@ pub(super) fn presentation_failure(startup: &StartupState) -> Option<&'static st
 }
 
 impl PreparedWindow {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn position(&self) -> Option<WindowPosition> {
         self.start.position()
     }
