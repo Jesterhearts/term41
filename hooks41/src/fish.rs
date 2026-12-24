@@ -40,7 +40,7 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
         set -l __term41_pwd_output (command $__term41_pwd -P | string collect -N)
         set -g __term41_physical (string split -r -m 1 -f 1 \n -- "$__term41_pwd_output")
         if test -n "$__term41_physical"
-            printf '\e]133;P;file://localhost%s\a' (__term41_percent_encode_path "$__term41_physical")
+            printf '\e]133;P;term41=@TERM41_PROMPT_TOKEN@;file://localhost%s\a' (__term41_percent_encode_path "$__term41_physical")
         end
     end
 
@@ -58,7 +58,7 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
 
     function __term41_emit_history
         if __term41_history_disabled
-            printf '\e]133;H;disabled\a'
+            printf '\e]133;H;term41=@TERM41_PROMPT_TOKEN@;disabled\a'
             return
         end
         if test -n "$ATUIN_SESSION$ATUIN_HISTORY_ID"
@@ -72,7 +72,7 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
                     end
                 end
                 if test -n "$__term41_atuin"
-                    printf '\e]133;H;atuin;file://localhost%s\a' (__term41_percent_encode_path "$__term41_atuin")
+                    printf '\e]133;H;term41=@TERM41_PROMPT_TOKEN@;atuin;file://localhost%s\a' (__term41_percent_encode_path "$__term41_atuin")
                     return
                 end
             end
@@ -83,7 +83,7 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
         end
         if test -n "$__fish_user_data_dir"
             set -l __term41_path "$__fish_user_data_dir/"$__term41_history"_history"
-            printf '\e]133;H;fish;file://localhost%s\a' (__term41_percent_encode_path "$__term41_path")
+            printf '\e]133;H;term41=@TERM41_PROMPT_TOKEN@;fish;file://localhost%s\a' (__term41_percent_encode_path "$__term41_path")
         end
     end
 
@@ -130,7 +130,7 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
         if set -q __term41_new_prompt
             set -g __term41_prompt_serial (math $__term41_prompt_serial + 1)
             set -l __term41_capability (__term41_abbreviation_capability | string collect)
-            printf '\e]133;A;fish=%s%s\a' $__term41_prompt_serial "$__term41_capability"
+            printf '\e]133;A;term41=@TERM41_PROMPT_TOKEN@;fish=%s%s\a' $__term41_prompt_serial "$__term41_capability"
             set -e __term41_new_prompt
             set -g __term41_history_filtered 0
             # A history filter can remove itself before fish_preexec runs.
@@ -139,13 +139,13 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
             end
         end
         __term41_emit_history
-        printf '%s\e]133;B\a' "$__term41_prompt"
+        printf '%s\e]133;B;term41=@TERM41_PROMPT_TOKEN@\a' "$__term41_prompt"
     end
     if functions -q fish_right_prompt
         functions -c fish_right_prompt __term41_original_fish_right_prompt
         function fish_right_prompt
             set -l __term41_prompt (__term41_original_fish_right_prompt | string collect -N)
-            printf '\e]133;R;start\a%s\e]133;R;end\a' "$__term41_prompt"
+            printf '\e]133;R;start;term41=@TERM41_PROMPT_TOKEN@\a%s\e]133;R;end;term41=@TERM41_PROMPT_TOKEN@\a' "$__term41_prompt"
         end
     end
 
@@ -170,7 +170,7 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
             set -g __term41_history_policy fish-history-disabled
         end
         __term41_latch_history_policy
-        printf '\e]133;C;term41=;fish-history-pending\a'
+        printf '\e]133;C;term41=@TERM41_PROMPT_TOKEN@;fish-history-pending\a'
     end
 
     function __term41_cancel --on-event fish_cancel
@@ -187,7 +187,7 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
         set -l __term41_status $status
         if test "$__term41_command_running" = 1
             __term41_latch_history_policy
-            printf '\e]133;D;%s;term41=;%s\a' $__term41_status $__term41_history_policy
+            printf '\e]133;D;%s;term41=@TERM41_PROMPT_TOKEN@;%s\a' $__term41_status $__term41_history_policy
         end
         __term41_emit_cwd
         set -g __term41_new_prompt 1
@@ -443,13 +443,14 @@ mod tests {
                 set -g term41_test_right ran
                 printf 'right %s:%s,%s' $term41_observed
             end
-            {FISH_HOOK}
+            {hook}
             false | true
             fish_prompt
             false | true
             fish_right_prompt
             test "$term41_test_left:$term41_test_right" = ran:ran
-            "#
+            "#,
+            hook = crate::render_hook(FISH_HOOK, "test-token"),
         );
         let output = std::process::Command::new("fish")
             .args(["--no-config", "-c", &script])
@@ -457,8 +458,10 @@ mod tests {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(stdout.contains("left 0:1,0\x1b]133;B\x07"));
-        assert!(stdout.contains("\x1b]133;R;start\x07right 0:1,0\x1b]133;R;end\x07"));
+        assert!(stdout.contains("left 0:1,0\x1b]133;B;term41=test-token\x07"));
+        assert!(stdout.contains(
+            "\x1b]133;R;start;term41=test-token\x07right 0:1,0\x1b]133;R;end;term41=test-token\x07"
+        ));
     }
 
     #[test]

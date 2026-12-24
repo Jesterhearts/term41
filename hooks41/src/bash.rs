@@ -102,14 +102,14 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
       if [ "$__term41_physical" != "$__term41_logical" ]; then
         __term41_percent_encode_path "$__term41_physical"
       fi
-      printf '\033]133;P;file://localhost%s\007' "$__term41_encoded"
+      printf '\033]133;P;term41=@TERM41_PROMPT_TOKEN@;file://localhost%s\007' "$__term41_encoded"
     fi
   }
 
   __term41_emit_history() {
     local __term41_encoded
     if [[ ${HISTFILE:-} == /dev/null || ${HISTFILE:-} -ef /dev/null ]]; then
-      printf '\033]133;H;disabled\007'
+      printf '\033]133;H;term41=@TERM41_PROMPT_TOKEN@;disabled\007'
       return
     fi
     if [[ -n ${ATUIN_SESSION:-}${ATUIN_HISTORY_ID:-} ]]; then
@@ -121,27 +121,27 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
         if [[ $__term41_atuin == /* ]] &&
            { [[ $OSTYPE != msys* ]] || __term41_atuin="/$(/usr/bin/cygpath -am -- "$__term41_atuin")"; }; then
           __term41_percent_encode_path "$__term41_atuin"
-          printf '\033]133;H;atuin;file://localhost%s\007' "$__term41_encoded"
+          printf '\033]133;H;term41=@TERM41_PROMPT_TOKEN@;atuin;file://localhost%s\007' "$__term41_encoded"
           return
         fi
       fi
     fi
     local __term41_history=${HISTFILE:-}
     if [[ ! -o history || -z $__term41_history || ${HISTSIZE:-} == 0 || ${HISTFILESIZE:-} == 0 ]]; then
-      printf '\033]133;H;disabled\007'
+      printf '\033]133;H;term41=@TERM41_PROMPT_TOKEN@;disabled\007'
       return
     fi
     # Without a physical base, an unresolved relative path must not fall back
     # to the inherited HISTFILE in the terminal.
     if [[ -z $1 && $__term41_history != /* ]] &&
        ! [[ $OSTYPE == msys* && ( $__term41_history == [a-zA-Z]:[/\\]* || $__term41_history == \\\\* ) ]]; then
-      printf '\033]133;H;disabled\007'
+      printf '\033]133;H;term41=@TERM41_PROMPT_TOKEN@;disabled\007'
       return
     fi
     if [[ $OSTYPE == msys* ]]; then
       # cygpath resolves relative paths from the actual process directory.
       if ! __term41_history="/$(/usr/bin/cygpath -am -- "$__term41_history")"; then
-        printf '\033]133;H;disabled\007'
+        printf '\033]133;H;term41=@TERM41_PROMPT_TOKEN@;disabled\007'
         return
       fi
     elif [[ $__term41_history != /* ]]; then
@@ -158,7 +158,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
       printf -v __term41_history_format '%s=%02X' "$__term41_history_format" "'$__term41_marker"
     fi
     __term41_percent_encode_path "$__term41_history"
-    printf '\033]133;H;%s;file://localhost%s\007' "$__term41_history_format" "$__term41_encoded"
+    printf '\033]133;H;term41=@TERM41_PROMPT_TOKEN@;%s;file://localhost%s\007' "$__term41_history_format" "$__term41_encoded"
   }
 
   __term41_prompt_command() {
@@ -168,7 +168,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     if [ "${__term41_prompt_seen:-0}" = 1 ] && {
       [ "${__term41_command_running:-0}" = 1 ] || [ "$__term41_histcmd" != "${__term41_last_histcmd:-0}" ]
     }; then
-      __term41_emit_osc133 "D;${__term41_status}"
+      __term41_emit_osc133 "D;${__term41_status};term41=@TERM41_PROMPT_TOKEN@"
     fi
     __term41_command_running=0
     __term41_prompt_seen=1
@@ -200,7 +200,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   __term41_wrap_prompt() {
     local __term41_prompt=${PS1-}
     local __term41_old_prefix=${__term41_ps1_prefix-}
-    local __term41_suffix='\[\033]133;B\007\]'
+    local __term41_suffix='\[\033]133;B;term41=@TERM41_PROMPT_TOKEN@\007\]'
     if [[ -n $__term41_old_prefix ]]; then
       __term41_prompt=${__term41_prompt//"$__term41_old_prefix"/}
     fi
@@ -209,7 +209,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     if __term41_bash_multiline_replay; then
       __term41_replay=';multiline-replay=1'
     fi
-    __term41_ps1_prefix='\[\033]133;A;bash='"$__term41_prompt_serial$__term41_replay"'\007\]'
+    __term41_ps1_prefix='\[\033]133;A;term41=@TERM41_PROMPT_TOKEN@;bash='"$__term41_prompt_serial$__term41_replay"'\007\]'
     PS1="$__term41_ps1_prefix${__term41_prompt//"$__term41_suffix"/}$__term41_suffix"
     # PROMPT_COMMAND can re-export PS1, and allexport can export our assignments.
     builtin export -n PS1 __term41_ps1_prefix
@@ -241,7 +241,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
       return
     fi
     __term41_command_running=1
-    __term41_emit_osc133 'C;term41=;bash-history-unknown'
+    __term41_emit_osc133 'C;term41=@TERM41_PROMPT_TOKEN@;bash-history-unknown'
   }
 
   __term41_after_user_debug() {
@@ -269,14 +269,14 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     local __term41_entry __term41_encoded
     local LC_ALL=C
     if [[ -n ${HISTIGNORE:-} ]]; then
-      __term41_emit_osc133 'C;term41=;bash-history-filtered'
+      __term41_emit_osc133 'C;term41=@TERM41_PROMPT_TOKEN@;bash-history-filtered'
     elif __term41_entry=$(HISTTIMEFORMAT= builtin history 1 && printf .) &&
          [[ ${__term41_entry%$'\n.'} =~ ^[[:space:]]*[0-9]+[[:space:]][[:space:]](.*)$ ]] &&
          (( ${#BASH_REMATCH[1]} <= 8192 )); then
       __term41_percent_encode_path "${BASH_REMATCH[1]}"
-      printf '\033]133;C;term41=;bash-history=%s\007' "$__term41_encoded"
+      printf '\033]133;C;term41=@TERM41_PROMPT_TOKEN@;bash-history=%s\007' "$__term41_encoded"
     else
-      __term41_emit_osc133 'C;term41=;bash-history-unknown'
+      __term41_emit_osc133 'C;term41=@TERM41_PROMPT_TOKEN@;bash-history-unknown'
     fi
   }
 
@@ -426,6 +426,10 @@ mod tests {
     use crate::detect_shell_path;
     use crate::install_shell_hooks_with_environment;
     use crate::tests::osc133_markers;
+
+    fn test_hook() -> String {
+        crate::render_hook(BASH_HOOK, "test-token")
+    }
 
     #[cfg(unix)]
     fn install_bash(environment: HookEnvironment<'_>) -> crate::InstalledHooks {
@@ -690,10 +694,11 @@ type -t __term41_prompt_command"#,
                 unset __TERM41_SHELL_INTEGRATION_INSTALLED
                 PS1='prompt> '
                 PROMPT_COMMAND='{command}'
-                {BASH_HOOK}
+                {hook}
                 eval "$PROMPT_COMMAND" || exit 1
                 printf '%s' "$PS1"
-                "#
+                "#,
+                hook = test_hook(),
             );
             let output = std::process::Command::new("bash")
                 .args(["--noprofile", "--norc", "-ic", &script])
@@ -717,13 +722,14 @@ type -t __term41_prompt_command"#,
             set -u
             PS1='prompt> '
             PROMPT_COMMAND='printf "status=%s pipeline=%s\n" "$?" "${{PIPESTATUS[*]}}"'
-            {BASH_HOOK}
+            {hook}
             false | true
             eval "$PROMPT_COMMAND"
             set -o pipefail
             false | true
             eval "$PROMPT_COMMAND"
-            "#
+            "#,
+            hook = test_hook(),
         );
         let output = std::process::Command::new("bash")
             .args(["--noprofile", "--norc", "-c", &script])
@@ -763,7 +769,8 @@ type -t __term41_prompt_command"#,
             .unwrap();
         write!(
             bash.stdin.take().unwrap(),
-            "{{\n{startup}\n{BASH_HOOK}\n}}\n{input}"
+            "{{\n{startup}\n{}\n}}\n{input}",
+            test_hook(),
         )
         .unwrap();
         bash.wait_with_output().unwrap()
@@ -782,10 +789,24 @@ type -t __term41_prompt_command"#,
         assert!(!stderr.contains("unbound variable"), "{stderr:?}");
         let prompts: Vec<_> = osc133_markers(&stderr)
             .into_iter()
-            .filter(|marker| marker.starts_with("A;") || *marker == "B")
+            .filter(|marker| marker.starts_with("A;") || marker.starts_with("B;"))
             .collect();
-        assert_eq!(prompts, ["A;bash=1", "B", "A;bash=2", "B", "A;bash=3", "B"]);
-        assert!(stderr.contains("\x1b]133;A;bash=2\x07visible prompt> \x1b]133;B\x07"));
+        let end = "B;term41=test-token";
+        assert_eq!(
+            prompts,
+            [
+                "A;term41=test-token;bash=1",
+                end,
+                "A;term41=test-token;bash=2",
+                end,
+                "A;term41=test-token;bash=3",
+                end
+            ]
+        );
+        assert!(stderr.contains(
+            "\x1b]133;A;term41=test-token;bash=2\x07visible prompt> \
+             \x1b]133;B;term41=test-token\x07"
+        ));
     }
 
     #[cfg(unix)]
@@ -812,12 +833,15 @@ type -t __term41_prompt_command"#,
                 if promptvars == "-u" {
                     assert_eq!(
                         stdout
-                            .matches("\x1b]133;C;term41=;bash-history-unknown\x07")
+                            .matches("\x1b]133;C;term41=test-token;bash-history-unknown\x07")
                             .count(),
                         3
                     );
                 }
-                assert_eq!(stdout.matches("\x1b]133;D;0\x07").count(), 2);
+                assert_eq!(
+                    stdout.matches("\x1b]133;D;0;term41=test-token\x07").count(),
+                    2
+                );
             }
         }
     }
@@ -836,9 +860,9 @@ type -t __term41_prompt_command"#,
         assert_eq!(
             osc133_markers(&stdout),
             [
-                "C;term41=;bash-history-unknown",
-                "D;0",
-                "C;term41=;bash-history-unknown"
+                "C;term41=test-token;bash-history-unknown",
+                "D;0;term41=test-token",
+                "C;term41=test-token;bash-history-unknown"
             ]
         );
     }
@@ -890,7 +914,10 @@ type -t __term41_prompt_command"#,
             assert!(stdout.contains("child-command\n"), "{label}: {stdout:?}");
             assert!(stdout.contains("child-env:unset\n"), "{label}: {stdout:?}");
             assert!(!stderr.contains("command not found"), "{label}: {stderr:?}");
-            assert!(stdout.contains("\x1b]133;D;0\x07"), "{label}: {stdout:?}");
+            assert!(
+                stdout.contains("\x1b]133;D;0;term41=test-token\x07"),
+                "{label}: {stdout:?}"
+            );
             if matches!(label, "exported scalar" | "exported array" | "allexport") {
                 assert!(
                     stdout.contains("parent-callback:0:1 0\n"),
@@ -955,7 +982,10 @@ type -t __term41_prompt_command"#,
             assert!(!stdout.contains("parent-preexec"), "{mode}: {stdout:?}");
             assert!(!stdout.contains("command not found"), "{mode}: {stdout:?}");
             assert!(stderr.contains("parent-prompt"), "{mode}: {stderr:?}");
-            assert!(stderr.contains("\x1b]133;A;bash="), "{mode}: {stderr:?}");
+            assert!(
+                stderr.contains("\x1b]133;A;term41=test-token;bash="),
+                "{mode}: {stderr:?}"
+            );
         }
     }
 
@@ -1006,7 +1036,12 @@ type -t __term41_prompt_command"#,
                 .collect();
             assert_eq!(
                 completed,
-                ["D;0", "D;1", "D;34", "D;0"],
+                [
+                    "D;0;term41=test-token",
+                    "D;1;term41=test-token",
+                    "D;34;term41=test-token",
+                    "D;0;term41=test-token"
+                ],
                 "{label}: {stdout:?}"
             );
         }
@@ -1068,7 +1103,7 @@ type -t __term41_prompt_command"#,
             PS1='test prompt> '
             unset HISTIGNORE
             PWD='/term41 test'
-            {BASH_HOOK}
+            {hook}
             __term41_prompt_command
             __term41_prompt_command_end
             printf '%s' "${{PS1@P}}"
@@ -1083,7 +1118,8 @@ type -t __term41_prompt_command"#,
             : another redraw
             __term41_prompt_command
             __term41_prompt_command_end
-            "#
+            "#,
+            hook = test_hook(),
         );
         let output = std::process::Command::new("bash")
             .args(["--noprofile", "--norc", "-c", &script])
@@ -1101,7 +1137,12 @@ type -t __term41_prompt_command"#,
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert_eq!(
             osc133_markers(&stdout),
-            ["A;bash=1", "B", "C;term41=;bash-history-unknown", "D;0"]
+            [
+                "A;term41=test-token;bash=1",
+                "B;term41=test-token",
+                "C;term41=test-token;bash-history-unknown",
+                "D;0;term41=test-token",
+            ]
         );
         assert!(stdout.contains("\x1b]7;file://localhost/term41%20test\x07"));
     }
@@ -1123,11 +1164,11 @@ type -t __term41_prompt_command"#,
         assert_eq!(
             markers,
             [
-                "C;term41=;bash-history=HISTIGNORE%3D%27echo%20sample%2A%27",
-                "C;term41=;bash-history-filtered",
-                "C;term41=;bash-history-filtered",
-                "C;term41=;bash-history=echo%20ordinary",
-                "C;term41=;bash-history=exit%200",
+                "C;term41=test-token;bash-history=HISTIGNORE%3D%27echo%20sample%2A%27",
+                "C;term41=test-token;bash-history-filtered",
+                "C;term41=test-token;bash-history-filtered",
+                "C;term41=test-token;bash-history=echo%20ordinary",
+                "C;term41=test-token;bash-history=exit%200",
             ]
         );
     }
@@ -1143,10 +1184,11 @@ type -t __term41_prompt_command"#,
             PS0=
             set -o history
             shopt -s promptvars
-            {BASH_HOOK}
+            {hook}
             {{ history -s -- "$1"; printf '%s' "${{PS0@P}}"; }}
             {{ history -s -- "$2"; printf '%s' "${{PS0@P}}"; }}
-            "#
+            "#,
+            hook = test_hook(),
         );
         let leading = "x".repeat(124);
         let safe = "A-Za_z09.~/-".repeat(22);
@@ -1168,12 +1210,12 @@ type -t __term41_prompt_command"#,
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         let encoded = format!(
-            "C;term41=;bash-history=%3A%20%27{leading}%C3%A9%25{safe}{}xxx%27",
+            "C;term41=test-token;bash-history=%3A%20%27{leading}%C3%A9%25{safe}{}xxx%27",
             "%C3%A9%25".repeat(2598)
         );
         assert_eq!(
             osc133_markers(&stdout),
-            [encoded.as_str(), "C;term41=;bash-history-unknown"]
+            [encoded.as_str(), "C;term41=test-token;bash-history-unknown"]
         );
     }
 
@@ -1195,7 +1237,7 @@ type -t __term41_prompt_command"#,
                      DEBUG\n",
                     "{}",
                 ),
-                BASH_HOOK
+                test_hook()
             ),
         )
         .unwrap();
@@ -1224,12 +1266,15 @@ type -t __term41_prompt_command"#,
         assert!(!stdout.contains("${__term41_command_running:"));
         assert!(!stderr.contains("${__term41_command_running:"));
         let markers = osc133_markers(&stdout);
-        assert!(markers.contains(&"C;term41=;bash-history-unknown"));
+        assert!(markers.contains(&"C;term41=test-token;bash-history-unknown"));
         let completed: Vec<_> = markers
             .into_iter()
             .filter(|marker| marker.starts_with("D;"))
             .collect();
-        assert_eq!(completed, ["D;0", "D;1"]);
+        assert_eq!(
+            completed,
+            ["D;0;term41=test-token", "D;1;term41=test-token"]
+        );
     }
     #[cfg(unix)]
     #[test]
@@ -1320,8 +1365,9 @@ type -t __term41_prompt_command"#,
         fs::create_dir(root.join("b")).unwrap();
         std::os::unix::fs::symlink("a", &logical).unwrap();
         let script = format!(
-            "unset __TERM41_SHELL_INTEGRATION_INSTALLED\n{BASH_HOOK}\ncd -- \"$1/current\" && ln \
-             -sfn b \"$1/current\" && __term41_emit_cwd"
+            "unset __TERM41_SHELL_INTEGRATION_INSTALLED\n{}\ncd -- \"$1/current\" && ln -sfn b \
+             \"$1/current\" && __term41_emit_cwd",
+            test_hook(),
         );
         let output = std::process::Command::new("bash")
             .args(["--noprofile", "--norc", "-c", &script, "bash"])
@@ -1332,7 +1378,7 @@ type -t __term41_prompt_command"#,
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(stdout.contains(&format!("\x1b]7;file://localhost{}\x07", logical.display())));
         assert!(stdout.contains(&format!(
-            "\x1b]133;P;file://localhost{}\x07",
+            "\x1b]133;P;term41=test-token;file://localhost{}\x07",
             physical.canonicalize().unwrap().display()
         )));
         fs::remove_dir_all(root).unwrap();
@@ -1370,11 +1416,11 @@ type -t __term41_prompt_command"#,
             .collect();
         assert_eq!(history.len(), 5, "{stdout:?}");
         assert!(history[0].ends_with("/inherited"), "{stdout:?}");
-        assert_eq!(history[1], "H;disabled");
-        assert!(history[2].starts_with("H;bash;file://localhost/"));
+        assert_eq!(history[1], "H;term41=test-token;disabled");
+        assert!(history[2].starts_with("H;term41=test-token;bash;file://localhost/"));
         assert!(history[2].ends_with("/absolute"));
-        assert_eq!(history[3], "H;disabled");
-        assert!(history[4].starts_with("H;atuin;file://localhost/"));
+        assert_eq!(history[3], "H;term41=test-token;disabled");
+        assert!(history[4].starts_with("H;term41=test-token;atuin;file://localhost/"));
         assert!(history[4].ends_with("/atuin"));
         assert_eq!(
             markers
@@ -1396,9 +1442,10 @@ type -t __term41_prompt_command"#,
         let root = create_temp_dir().unwrap();
         std::os::unix::fs::symlink("/dev/null", root.join("null-alias")).unwrap();
         let script = format!(
-            "{BASH_HOOK}\nset -o history\nHISTSIZE=100 HISTFILESIZE=100\nfor HISTFILE in \
-             /dev/null /dev/../dev/null null-alias ordinary; do __term41_emit_history \"$PWD\"; \
-             done\nunset HISTFILE"
+            "{}\nset -o history\nHISTSIZE=100 HISTFILESIZE=100\nfor HISTFILE in /dev/null \
+             /dev/../dev/null null-alias ordinary; do __term41_emit_history \"$PWD\"; done\nunset \
+             HISTFILE",
+            test_hook(),
         );
         let output = std::process::Command::new("bash")
             .args(["--noprofile", "--norc", "-c", &script])
@@ -1416,7 +1463,7 @@ type -t __term41_prompt_command"#,
             .skip(1)
             .filter_map(|part| part.split_once('\x07').map(|(marker, _)| marker))
             .collect();
-        assert_eq!(&markers[..3], ["H;disabled", "H;disabled", "H;disabled"]);
+        assert_eq!(&markers[..3], ["H;term41=test-token;disabled"; 3]);
         assert!(markers[3].ends_with("/ordinary"));
         fs::remove_dir_all(root).unwrap();
     }
@@ -1426,8 +1473,9 @@ type -t __term41_prompt_command"#,
     fn bash_native_history_is_encoded_without_evaluating_command_text() {
         let command = "printf '%s' '!! $(printf unsafe) [*] \\ !'\nsecond line\n";
         let script = format!(
-            "{BASH_HOOK}\nset -o history\nhistory -c\nHISTTIMEFORMAT='%s '\nbuiltin history -s -- \
-             \"$1\"; __term41_bash_history_start\nunset HISTFILE"
+            "{}\nset -o history\nhistory -c\nHISTTIMEFORMAT='%s '\nbuiltin history -s -- \"$1\"; \
+             __term41_bash_history_start\nunset HISTFILE",
+            test_hook(),
         );
         let output = std::process::Command::new("bash")
             .args(["--noprofile", "--norc", "-c", &script, "bash", command])
@@ -1441,8 +1489,8 @@ type -t __term41_prompt_command"#,
         assert_eq!(
             osc133_markers(&stdout),
             [
-                "C;term41=;bash-history=printf%20%27%25s%27%20%27%21%21%20%24%28printf%20unsafe%\
-                 29%20%5B%2A%5D%20%5C%20%21%27%0Asecond%20line%0A"
+                "C;term41=test-token;bash-history=printf%20%27%25s%27%20%27%21%21%20%24%28printf%\
+                 20unsafe%29%20%5B%2A%5D%20%5C%20%21%27%0Asecond%20line%0A"
             ]
         );
     }
@@ -1452,7 +1500,8 @@ type -t __term41_prompt_command"#,
     #[ignore = "requires Bash on PATH; run the shell integration tests explicitly"]
     fn bash_hook_distinguishes_unframed_history_from_timestamped_history() {
         let script = format!(
-            "{BASH_HOOK}\n{}",
+            "{}\n{}",
+            test_hook(),
             r#"
             set -o history
             HISTFILE=sample
@@ -1488,7 +1537,9 @@ type -t __term41_prompt_command"#,
             "bash-unframed=3B",
         ]
         .into_iter()
-        .map(|format| format!("\x1b]133;H;{format};file://localhost/work/sample\x07"))
+        .map(|format| {
+            format!("\x1b]133;H;term41=test-token;{format};file://localhost/work/sample\x07")
+        })
         .collect();
         assert_eq!(output.stdout, expected.as_bytes());
     }
@@ -1518,9 +1569,12 @@ type -t __term41_prompt_command"#,
             "{raw:?}"
         );
         assert!(
-            stdout.contains("\x1b]133;H;bash-unframed;file://localhost"),
+            stdout.contains("\x1b]133;H;term41=test-token;bash-unframed;file://localhost"),
             "{stdout:?}"
         );
-        assert!(!stdout.contains("\x1b]133;H;bash-lines"), "{stdout:?}");
+        assert!(
+            !stdout.contains("\x1b]133;H;term41=test-token;bash-lines"),
+            "{stdout:?}"
+        );
     }
 }

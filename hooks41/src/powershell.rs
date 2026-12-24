@@ -92,7 +92,7 @@ if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global 
         try {
             $term41Physical = __term41PhysicalDirectory ([System.IO.DirectoryInfo]::new($term41Logical)) 0
             if ($term41Physical) {
-                [Console]::Write("$([char]27)]133;P;$(__term41PathUri $term41Physical)`a")
+                [Console]::Write("$([char]27)]133;P;term41=@TERM41_PROMPT_TOKEN@;$(__term41PathUri $term41Physical)`a")
             }
         } catch {}
     }
@@ -102,11 +102,11 @@ if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global 
             $term41HistoryOptions = Get-PSReadLineOption
             $term41HistoryPath = $term41HistoryOptions.HistorySavePath
             if ($term41HistoryOptions.HistorySaveStyle -eq 'SaveNothing') {
-                [Console]::Write("$([char]27)]133;H;disabled`a")
+                [Console]::Write("$([char]27)]133;H;term41=@TERM41_PROMPT_TOKEN@;disabled`a")
                 return
             }
             if ($term41HistoryPath) {
-                [Console]::Write("$([char]27)]133;H;$(__term41PathUri $term41HistoryPath)`a")
+                [Console]::Write("$([char]27)]133;H;term41=@TERM41_PROMPT_TOKEN@;$(__term41PathUri $term41HistoryPath)`a")
             }
         }
     }
@@ -115,7 +115,7 @@ if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global 
         if (-not $global:__term41CommandRunning) {
             $global:__term41PreviousNativeExit = $ExecutionContext.SessionState.PSVariable.GetValue('global:LASTEXITCODE')
             $global:__term41PreviousError = if ($Error.Count -gt 0) { $Error[0] }
-            [Console]::Write("$([char]27)]133;C;term41=;powershell-history-unknown`a")
+            [Console]::Write("$([char]27)]133;C;term41=@TERM41_PROMPT_TOKEN@;powershell-history-unknown`a")
             $global:__term41CommandRunning = $true
         }
     }
@@ -159,7 +159,7 @@ if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global 
 
         if (-not $global:__term41ReadingLine -or -not $global:__term41PromptSeen) {
             if ($global:__term41PromptSeen -and $global:__term41CommandRunning) {
-                [Console]::Write("$([char]27)]133;D;$term41Exit`a")
+                [Console]::Write("$([char]27)]133;D;$term41Exit;term41=@TERM41_PROMPT_TOKEN@`a")
             }
             $global:__term41PromptSeen = $true
             $global:__term41CommandRunning = $false
@@ -167,8 +167,8 @@ if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global 
         }
         __term41EmitCwd
         __term41EmitHistoryPath
-        [Console]::Write("$([char]27)]133;A;powershell=$global:__term41PromptSerial`a")
-        "$term41PromptText$([char]27)]133;B`a"
+        [Console]::Write("$([char]27)]133;A;term41=@TERM41_PROMPT_TOKEN@;powershell=$global:__term41PromptSerial`a")
+        "$term41PromptText$([char]27)]133;B;term41=@TERM41_PROMPT_TOKEN@`a"
     }
 
 }
@@ -291,7 +291,7 @@ mod tests {
                 }}
                 'echo sample'
             }}
-            {POWERSHELL_HOOK}
+            {hook}
             [Console]::Write((prompt))
             $line = PSConsoleHostReadLine
             if ($line -cne 'echo sample') {{ throw 'Hook changed the input line' }}
@@ -320,7 +320,8 @@ mod tests {
             [Console]::Write((prompt))
             & $native -NoProfile -NonInteractive -Command 'exit 23'
             $line = PSConsoleHostReadLine
-            "#
+            "#,
+            hook = crate::render_hook(POWERSHELL_HOOK, "test-token"),
         );
         let output = std::process::Command::new("pwsh")
             .args([
@@ -335,43 +336,55 @@ mod tests {
             .expect("run PowerShell prompt hook test");
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert_eq!(stdout.matches("success prompt> \x1b]133;B\x07").count(), 4);
-        assert_eq!(stdout.matches("failure prompt> \x1b]133;B\x07").count(), 5);
+        assert_eq!(
+            stdout
+                .matches("success prompt> \x1b]133;B;term41=test-token\x07")
+                .count(),
+            4
+        );
+        assert_eq!(
+            stdout
+                .matches("failure prompt> \x1b]133;B;term41=test-token\x07")
+                .count(),
+            5
+        );
         assert_eq!(stdout.matches("readline failure;").count(), 1);
+        let end_prompt = "B;term41=test-token";
+        let start_command = "C;term41=test-token;powershell-history-unknown";
         assert_eq!(
             osc133_markers(&stdout),
             [
-                "A;powershell=1",
-                "B",
-                "A;powershell=1",
-                "B",
-                "A;powershell=1",
-                "B",
-                "C;term41=;powershell-history-unknown",
-                "D;0",
-                "A;powershell=2",
-                "B",
-                "C;term41=;powershell-history-unknown",
-                "D;23",
-                "A;powershell=3",
-                "B",
-                "C;term41=;powershell-history-unknown",
-                "D;1",
-                "A;powershell=4",
-                "B",
-                "C;term41=;powershell-history-unknown",
-                "D;23",
-                "A;powershell=5",
-                "B",
-                "C;term41=;powershell-history-unknown",
-                "D;1",
-                "A;powershell=6",
-                "B",
-                "C;term41=;powershell-history-unknown",
-                "D;23",
-                "A;powershell=7",
-                "B",
-                "C;term41=;powershell-history-unknown"
+                "A;term41=test-token;powershell=1",
+                end_prompt,
+                "A;term41=test-token;powershell=1",
+                end_prompt,
+                "A;term41=test-token;powershell=1",
+                end_prompt,
+                start_command,
+                "D;0;term41=test-token",
+                "A;term41=test-token;powershell=2",
+                end_prompt,
+                start_command,
+                "D;23;term41=test-token",
+                "A;term41=test-token;powershell=3",
+                end_prompt,
+                start_command,
+                "D;1;term41=test-token",
+                "A;term41=test-token;powershell=4",
+                end_prompt,
+                start_command,
+                "D;23;term41=test-token",
+                "A;term41=test-token;powershell=5",
+                end_prompt,
+                start_command,
+                "D;1;term41=test-token",
+                "A;term41=test-token;powershell=6",
+                end_prompt,
+                start_command,
+                "D;23;term41=test-token",
+                "A;term41=test-token;powershell=7",
+                end_prompt,
+                start_command,
             ]
         );
         assert!(stdout.split('\x07').any(|part| {
@@ -396,7 +409,7 @@ mod tests {
             }}
             $handler = (Get-PSReadLineOption).AddToHistoryHandler
             function global:PSConsoleHostReadLine {{ 'Write-Output sample' }}
-            {POWERSHELL_HOOK}
+            {hook}
             [Console]::Write((prompt))
             $line = PSConsoleHostReadLine
             if ($line -cne 'Write-Output sample' -or $global:term41TestHandlerCalls -ne 0 -or
@@ -406,7 +419,8 @@ mod tests {
             Set-PSReadLineOption -HistorySaveStyle SaveNothing
             [Console]::Write((prompt))
             [Console]::Write("`n$(__term41PathUri $env:TERM41_TEST_URI_PATH)")
-            "#
+            "#,
+            hook = crate::render_hook(POWERSHELL_HOOK, "test-token"),
         );
         let output = std::process::Command::new("pwsh")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -420,11 +434,11 @@ mod tests {
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(stdout.split('\x07').any(|marker| {
-            marker.contains("\x1b]133;H;file://localhost/")
+            marker.contains("\x1b]133;H;term41=test-token;file://localhost/")
                 && marker.ends_with("/profile%20history.txt")
         }));
-        assert!(stdout.contains("\x1b]133;C;term41=;powershell-history-unknown\x07"));
-        assert!(stdout.contains("\x1b]133;H;disabled\x07"));
+        assert!(stdout.contains("\x1b]133;C;term41=test-token;powershell-history-unknown\x07"));
+        assert!(stdout.contains("\x1b]133;H;term41=test-token;disabled\x07"));
         let expected = if cfg!(windows) {
             "file://localhost/C:/a/b"
         } else {

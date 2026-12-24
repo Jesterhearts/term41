@@ -17,9 +17,9 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
   typeset -g __term41_command_running=0
   typeset -g __term41_prompt_serial=0 __term41_prompt_prefix=
   typeset -g __term41_zsh_history_filtered=
-  typeset -g __term41_prompt_suffix="%{"$'\e]133;B\a'"%}"
-  typeset -g __term41_rprompt_prefix="%{"$'\e]133;R;start\a'"%}"
-  typeset -g __term41_rprompt_suffix="%{"$'\e]133;R;end\a'"%}"
+  typeset -g __term41_prompt_suffix="%{"$'\e]133;B;term41=@TERM41_PROMPT_TOKEN@\a'"%}"
+  typeset -g __term41_rprompt_prefix="%{"$'\e]133;R;start;term41=@TERM41_PROMPT_TOKEN@\a'"%}"
+  typeset -g __term41_rprompt_suffix="%{"$'\e]133;R;end;term41=@TERM41_PROMPT_TOKEN@\a'"%}"
   'builtin' 'typeset' -g +x __term41_prompt_prefix __term41_prompt_suffix \
     __term41_rprompt_prefix __term41_rprompt_suffix
 
@@ -62,7 +62,7 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
     local __term41_physical
     if __term41_physical=$(builtin pwd -P && printf .); then
       __term41_physical=${__term41_physical%$'\n.'}
-      printf '\e]133;P;file://localhost%s\a' "$(__term41_percent_encode "$__term41_physical")"
+      printf '\e]133;P;term41=@TERM41_PROMPT_TOKEN@;file://localhost%s\a' "$(__term41_percent_encode "$__term41_physical")"
       __term41_emit_history "$__term41_physical"
     fi
   }
@@ -71,7 +71,7 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
     local __term41_history=${HISTFILE:-}
     if [[ $__term41_history == /dev/null || $__term41_history -ef /dev/null ]]; then
       __term41_zsh_history_filtered=1
-      printf '\e]133;H;disabled\a'
+      printf '\e]133;H;term41=@TERM41_PROMPT_TOKEN@;disabled\a'
       return
     fi
     if [[ -n ${ATUIN_SESSION:-}${ATUIN_HISTORY_ID:-} ]]; then
@@ -80,19 +80,19 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
         if [[ $__term41_atuin != /* ]]; then
           __term41_atuin="$1/$__term41_atuin"
         fi
-        printf '\e]133;H;atuin;file://localhost%s\a' "$(__term41_percent_encode "$__term41_atuin")"
+        printf '\e]133;H;term41=@TERM41_PROMPT_TOKEN@;atuin;file://localhost%s\a' "$(__term41_percent_encode "$__term41_atuin")"
         return
       fi
     fi
     if [[ -z $__term41_history || ${SAVEHIST:-0} == 0 ]]; then
       __term41_zsh_history_filtered=1
-      printf '\e]133;H;disabled\a'
+      printf '\e]133;H;term41=@TERM41_PROMPT_TOKEN@;disabled\a'
       return
     fi
     if [[ $__term41_history != /* ]]; then
       __term41_history="$1/$__term41_history"
     fi
-    printf '\e]133;H;zsh;file://localhost%s\a' "$(__term41_percent_encode "$__term41_history")"
+    printf '\e]133;H;term41=@TERM41_PROMPT_TOKEN@;zsh;file://localhost%s\a' "$(__term41_percent_encode "$__term41_history")"
   }
 
   __term41_has_history_filter() {
@@ -106,7 +106,7 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
   __term41_precmd() {
     local __term41_status=$?
     if (( __term41_prompt_seen && __term41_command_running )); then
-      printf '\e]133;D;%d\a' "$__term41_status"
+      printf '\e]133;D;%d;term41=@TERM41_PROMPT_TOKEN@\a' "$__term41_status"
     fi
     __term41_command_running=0
     __term41_prompt_seen=1
@@ -114,7 +114,7 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
       PROMPT=${PROMPT//"$__term41_prompt_prefix"/}
     fi
     __term41_prompt_serial=$((__term41_prompt_serial + 1))
-    local __term41_start=$'\e]133;A;zsh='"$__term41_prompt_serial"$'\a'
+    local __term41_start=$'\e]133;A;term41=@TERM41_PROMPT_TOKEN@;zsh='"$__term41_prompt_serial"$'\a'
     'builtin' 'typeset' +x __term41_start
     if [[ -o prompt_percent ]]; then
       __term41_prompt_prefix="%{$__term41_start%}"
@@ -155,11 +155,11 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
     # The first preexec argument comes from history, after history expansion
     # but before alias expansion. Empty means there is no history text.
     if [[ -z ${1-} || -n $__term41_zsh_history_filtered ]] || __term41_has_history_filter; then
-      printf '\e]133;C;term41=;zsh-history-filtered\a'
+      printf '\e]133;C;term41=@TERM41_PROMPT_TOKEN@;zsh-history-filtered\a'
     elif (( ${#1} <= 8192 )); then
-      printf '\e]133;C;term41=;zsh-history=%s\a' "$(__term41_percent_encode "$1")"
+      printf '\e]133;C;term41=@TERM41_PROMPT_TOKEN@;zsh-history=%s\a' "$(__term41_percent_encode "$1")"
     else
-      printf '\e]133;C;term41=;zsh-history-unknown\a'
+      printf '\e]133;C;term41=@TERM41_PROMPT_TOKEN@;zsh-history-unknown\a'
     fi
     __term41_command_running=1
   }
@@ -169,7 +169,7 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
     # have replaced PROMPT since our hook appended the command marker.
     if [[ ${CONTEXT:-} == start && ${PROMPT:-} != *"$__term41_prompt_suffix" ]] &&
        [[ -o prompt_percent || -z $BUFFER ]]; then
-      printf '\e]133;B\a' >&2
+      printf '\e]133;B;term41=@TERM41_PROMPT_TOKEN@\a' >&2
     fi
   }
 
@@ -489,7 +489,7 @@ exit $?
         let script = format!(
             r#"
             unset __TERM41_SHELL_INTEGRATION_INSTALLED ATUIN_SESSION ATUIN_HISTORY_ID
-            {ZSH_HOOK}
+            {hook}
             SAVEHIST=100
             for HISTFILE in /dev/null /dev/../dev/null null-alias ordinary; do
               __term41_emit_history "$PWD"
@@ -498,7 +498,8 @@ exit $?
             for HISTFILE in /dev/null /dev/../dev/null null-alias ordinary; do
               __term41_emit_history "$PWD"
             done
-            "#
+            "#,
+            hook = crate::render_hook(ZSH_HOOK, "test-token"),
         );
         let output = std::process::Command::new(zsh_program())
             .args(["-fc", &script])
@@ -509,7 +510,7 @@ exit $?
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         let markers: Vec<_> = stdout
-            .split("\x1b]133;H;")
+            .split("\x1b]133;H;term41=test-token;")
             .skip(1)
             .filter_map(|part| part.split_once('\x07').map(|(marker, _)| marker))
             .collect();
@@ -576,7 +577,7 @@ exit $?
             unset __TERM41_SHELL_INTEGRATION_INSTALLED HISTORY_IGNORE
             HISTFILE=$HOME/history
             SAVEHIST=10
-            {ZSH_HOOK}
+            {hook}
             __term41_precmd
             __term41_preexec 'echo ordinary'
             HISTORY_IGNORE='synthetic-(sample|example)*'
@@ -591,7 +592,8 @@ exit $?
             __term41_precmd
             __term41_preexec 'echo ordinary'
             __term41_preexec "${{(l:8193::x:)HISTORY_IGNORE}}"
-            "#
+            "#,
+            hook = crate::render_hook(ZSH_HOOK, "test-token"),
         );
         let output = std::process::Command::new("zsh")
             .args(["-fc", &script])
@@ -608,12 +610,12 @@ exit $?
         assert_eq!(
             markers,
             [
-                "C;term41=;zsh-history=echo%20ordinary",
-                "C;term41=;zsh-history-filtered",
-                "C;term41=;zsh-history-filtered",
-                "C;term41=;zsh-history-filtered",
-                "C;term41=;zsh-history=echo%20ordinary",
-                "C;term41=;zsh-history-unknown",
+                "C;term41=test-token;zsh-history=echo%20ordinary",
+                "C;term41=test-token;zsh-history-filtered",
+                "C;term41=test-token;zsh-history-filtered",
+                "C;term41=test-token;zsh-history-filtered",
+                "C;term41=test-token;zsh-history=echo%20ordinary",
+                "C;term41=test-token;zsh-history-unknown",
             ]
         );
     }
@@ -627,10 +629,11 @@ exit $?
         let script = format!(
             r#"
             unset __TERM41_SHELL_INTEGRATION_INSTALLED HISTORY_IGNORE
-            {ZSH_HOOK}
+            {hook}
             __term41_preexec "$1"
             __term41_preexec "$2"
-            "#
+            "#,
+            hook = crate::render_hook(ZSH_HOOK, "test-token"),
         );
         let mut payload = vec![b'x'; 127];
         payload.extend_from_slice("é".as_bytes());
@@ -642,7 +645,7 @@ exit $?
                 .cycle()
                 .take(8192 - payload.len()),
         );
-        let mut expected = String::from("\x1b]133;C;term41=;zsh-history=");
+        let mut expected = String::from("\x1b]133;C;term41=test-token;zsh-history=");
         for &byte in &payload {
             if byte.is_ascii_alphanumeric() || b"._~/-".contains(&byte) {
                 expected.push(char::from(byte));
@@ -650,7 +653,7 @@ exit $?
                 write!(expected, "%{byte:02X}").unwrap();
             }
         }
-        expected.push_str("\x07\x1b]133;C;term41=;zsh-history-unknown\x07");
+        expected.push_str("\x07\x1b]133;C;term41=test-token;zsh-history-unknown\x07");
 
         let mut over_limit = payload.clone();
         over_limit.push(b'x');

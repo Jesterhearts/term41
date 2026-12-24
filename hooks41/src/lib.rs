@@ -423,41 +423,33 @@ fn write_hook(
     prompt_token: &str,
 ) -> io::Result<PathBuf> {
     let path = temp_dir.join(name);
-    let contents = contents
-        .trim_start()
-        .replace("133;R;start", &format!("133;R;start;term41={prompt_token}"))
-        .replace("133;R;end", &format!("133;R;end;term41={prompt_token}"))
-        .replace("133;P;", &format!("133;P;term41={prompt_token};"))
-        .replace("133;H;", &format!("133;H;term41={prompt_token};"))
-        .replace("133;A;bash=", &format!("133;A;term41={prompt_token};bash="))
-        .replace("133;A;zsh=", &format!("133;A;term41={prompt_token};zsh="))
-        .replace("133;A;fish=", &format!("133;A;term41={prompt_token};fish="))
-        .replace(
-            "D;${__term41_status}",
-            &format!("D;${{__term41_status}};term41={prompt_token}"),
-        )
-        .replace("133;D;%d", &format!("133;D;%d;term41={prompt_token}"))
-        .replace(
-            "133;D;$term41Exit",
-            &format!("133;D;$term41Exit;term41={prompt_token}"),
-        )
-        .replace(
-            "133;D;%s;term41=;",
-            &format!("133;D;%s;term41={prompt_token};"),
-        )
-        .replace(
-            "133;A;powershell=",
-            &format!("133;A;term41={prompt_token};powershell="),
-        )
-        .replace("133;B", &format!("133;B;term41={prompt_token}"))
-        .replace("C;term41=", &format!("C;term41={prompt_token}"));
-    fs::write(&path, contents)?;
+    fs::write(&path, render_hook(contents, prompt_token))?;
     Ok(path)
+}
+
+fn render_hook(
+    template: &str,
+    prompt_token: &str,
+) -> String {
+    // The installed token is hexadecimal and can be inserted into any shell's
+    // literals.
+    template
+        .trim_start()
+        .replace("@TERM41_PROMPT_TOKEN@", prompt_token)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rendering_a_hook_only_tags_markers_with_placeholders() {
+        let template = r"printf '\033]133;B\007\033]133;B;term41=@TERM41_PROMPT_TOKEN@\007'";
+        assert_eq!(
+            render_hook(template, "abc123"),
+            r"printf '\033]133;B\007\033]133;B;term41=abc123\007'"
+        );
+    }
 
     #[test]
     fn removes_unlocked_stale_hook_directories_and_preserves_active_ones() {
@@ -605,6 +597,7 @@ mod tests {
             ),
             ("zsh", zsh::ZSH_HOOK, "SAVEHIST=10", "zsh"),
         ] {
+            let hook = render_hook(hook, "test-token");
             let script = format!(
                 "{hook}\n{enable}\nHISTFILE='h\u{f6}ry selected'; __term41_emit_history \
                  /work\nunset HISTFILE; __term41_emit_history /work"
@@ -617,9 +610,9 @@ mod tests {
             assert!(output.status.success(), "{output:?}");
             let stdout = String::from_utf8(output.stdout).unwrap();
             assert!(stdout.contains(&format!(
-                "\x1b]133;H;{history_format};file://localhost/work/h%C3%B6ry%20selected\x07"
+                "\x1b]133;H;term41=test-token;{history_format};file://localhost/work/h%C3%B6ry%20selected\x07"
             )));
-            assert!(stdout.contains("\x1b]133;H;disabled\x07"));
+            assert!(stdout.contains("\x1b]133;H;term41=test-token;disabled\x07"));
         }
     }
 
