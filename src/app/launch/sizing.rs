@@ -68,15 +68,13 @@ impl WindowConfiguration {
         scale_factor: f64,
         now: Instant,
     ) -> Self {
-        // Wayland can send the tiled size after the first buffer is mapped.
-        // Settle before starting explicit commands or parsing shell output.
         Self {
             prepared,
             shell: None,
             sizing,
             scale_factor,
             scale_resize: None,
-            settle_at: now + CONFIGURE_SETTLE_TIME,
+            settle_at: now,
             settle_by: now + Duration::from_millis(250),
         }
     }
@@ -97,8 +95,8 @@ impl WindowConfiguration {
         now: Instant,
     ) {
         let confirmed_scale_resize = self.scale_resize.take() == Some(size);
-        // X11 confirms our own resize asynchronously. The window already
-        // settled before we requested it, so only other changes need a delay.
+        // The window already settled before we requested a font resize.
+        // Its asynchronous confirmation does not need another quiet period.
         if self.font_resize_target() == Some(size) {
             self.sizing = InitialSizing::Complete;
             self.settle_at = now;
@@ -264,6 +262,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stable_startup_is_ready_without_a_configure_delay() {
+        let now = Instant::now();
+        let mut config = test_configuration(now);
+        assert_eq!(config.settle_at, now);
+
+        let later = now + Duration::from_millis(10);
+        config.resized(PhysicalSize::new(1024, 768), later);
+        assert_eq!(config.settle_at, later + CONFIGURE_SETTLE_TIME);
+    }
+
+    #[test]
+    fn a_delayed_configure_can_extend_the_initial_wait_but_not_past_the_limit() {
+        let now = Instant::now();
+        let mut config = test_configuration(now);
+        config.extend_settle_time(now);
+        assert_eq!(config.settle_at, now + CONFIGURE_SETTLE_TIME);
+
+        let later = now + Duration::from_millis(40);
+        config.resized(PhysicalSize::new(1024, 768), later);
+        assert_eq!(config.settle_at, later + CONFIGURE_SETTLE_TIME);
+
+        for step in 2..=6 {
+            let resized_at = now + Duration::from_millis(step * 40);
+            assert!(resized_at < config.settle_at);
+            config.resized(PhysicalSize::new(1024 + step as u32, 768), resized_at);
+        }
+        assert_eq!(config.settle_at, config.settle_by);
+    }
+
+    #[test]
     fn fractional_dpi_rounds_cells_before_sizing_the_configured_grid() {
         let mut prepared = test_configuration(Instant::now()).prepared;
         prepared.window.config.dimensions =
@@ -366,6 +394,7 @@ mod tests {
         let now = Instant::now();
         let mut config = test_configuration(now);
         let target = PhysicalSize::new(1040, 651);
+        config.extend_settle_time(now);
         config.scale_resize = Some(target);
         config.resized(target, now + Duration::from_millis(25));
         assert_eq!(config.settle_at, now + CONFIGURE_SETTLE_TIME);

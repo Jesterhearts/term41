@@ -14,9 +14,7 @@ use wayland_client::EventQueue;
 use wayland_client::Proxy;
 use wayland_client::QueueHandle;
 use wayland_client::WEnum;
-use wayland_client::backend::Backend;
-use wayland_client::globals::GlobalListContents;
-use wayland_client::globals::registry_queue_init;
+use wayland_client::globals::GlobalList;
 use wayland_client::protocol::wl_data_device;
 use wayland_client::protocol::wl_data_device_manager;
 use wayland_client::protocol::wl_data_offer;
@@ -27,13 +25,9 @@ use wayland_client::protocol::wl_seat;
 use wayland_client::protocol::wl_surface;
 use winit::event::ElementState;
 use winit::event::WindowEvent;
-use winit::event_loop::ActiveEventLoop;
-use winit::event_loop::OwnedDisplayHandle;
 use winit::keyboard::Key;
 use winit::keyboard::NamedKey;
-use winit::raw_window_handle::HasDisplayHandle;
 use winit::raw_window_handle::HasWindowHandle;
-use winit::raw_window_handle::RawDisplayHandle;
 use winit::raw_window_handle::RawWindowHandle;
 use winit::window::Window;
 use winit::window::WindowId;
@@ -59,8 +53,6 @@ pub(super) struct WaylandTabDrag {
     state: DragState,
     connection: Connection,
     icons: Option<IconFactory>,
-    // Keeps winit's wl_display alive until the extra queue is dropped.
-    _display: OwnedDisplayHandle,
 }
 
 struct DragState {
@@ -113,38 +105,43 @@ impl WaylandTabDrag {
         self.state.dispatch_deadline(Instant::now())
     }
 
-    pub(super) fn new(event_loop: &ActiveEventLoop) -> Option<Self> {
-        let display = event_loop.owned_display_handle();
-        let RawDisplayHandle::Wayland(handle) = display.display_handle().ok()?.as_raw() else {
-            return None;
-        };
-        // The display comes from winit. The owned handle pins its connection;
-        // we dispatch only our own queue and winit still reads the socket.
-        let backend = unsafe { Backend::from_foreign_display(handle.display.as_ptr().cast()) };
-        let connection = Connection::from_backend(backend);
-        let (globals, queue) = registry_queue_init::<DragState>(&connection).ok()?;
+    pub(super) fn new(
+        connection: &Connection,
+        globals: &GlobalList,
+    ) -> Option<Self> {
+        let queue = connection.new_event_queue();
         let qh = queue.handle();
         let manager = globals.bind(&qh, 3..=3, ()).ok()?;
-        let icons = IconFactory::bind(&globals, &qh);
-        let mut state = DragState {
+        let icons = IconFactory::bind(globals, &qh);
+        let state = DragState {
             manager,
             seats: HashMap::new(),
             active: None,
             completed: None,
         };
-        for global in globals.contents().clone_list() {
-            if global.interface == "wl_seat" {
-                state.add_seat(globals.registry(), global.name, global.version, &qh);
-            }
-        }
-        let _ = connection.flush();
         Some(Self {
             queue,
             state,
-            connection,
+            connection: connection.clone(),
             icons,
-            _display: display,
         })
+    }
+
+    pub(super) fn add_seat(
+        &mut self,
+        registry: &wl_registry::WlRegistry,
+        name: u32,
+        version: u32,
+    ) {
+        self.state
+            .add_seat(registry, name, version, &self.queue.handle());
+    }
+
+    pub(super) fn remove_seat(
+        &mut self,
+        name: u32,
+    ) {
+        self.state.remove_seat(name);
     }
 
     fn dispatch(&mut self) -> Option<CompletedDrag> {
@@ -410,7 +407,7 @@ impl DragState {
         version: u32,
         qh: &QueueHandle<Self>,
     ) {
-        if version < 3 {
+        if version < 3 || self.seats.contains_key(&name) {
             return;
         }
         let seat = registry.bind(name, version.min(5), qh, name);
@@ -426,6 +423,27 @@ impl DragState {
                 offer: None,
             },
         );
+    }
+
+    fn remove_seat(
+        &mut self,
+        name: u32,
+    ) {
+        if self.owner().is_some_and(|(_, seat)| seat == name) {
+            self.cancel();
+        }
+        if let Some(seat) = self.seats.remove(&name) {
+            if let Some(pointer) = seat.pointer {
+                pointer.release();
+            }
+            if let Some(offer) = seat.offer {
+                offer.offer.destroy();
+            }
+            seat.device.release();
+            if seat.seat.version() >= 5 {
+                seat.seat.release();
+            }
+        }
     }
 
     fn complete(
@@ -452,45 +470,6 @@ impl DragState {
             {
                 offer.offer.destroy();
             }
-        }
-    }
-}
-
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for DragState {
-    fn event(
-        state: &mut Self,
-        registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        match event {
-            wl_registry::Event::Global {
-                name,
-                interface,
-                version,
-            } if interface == "wl_seat" => {
-                state.add_seat(registry, name, version, qh);
-            }
-            wl_registry::Event::GlobalRemove { name } => {
-                if state.owner().is_some_and(|(_, seat)| seat == name) {
-                    state.cancel();
-                }
-                if let Some(seat) = state.seats.remove(&name) {
-                    if let Some(pointer) = seat.pointer {
-                        pointer.release();
-                    }
-                    if let Some(offer) = seat.offer {
-                        offer.offer.destroy();
-                    }
-                    seat.device.release();
-                    if seat.seat.version() >= 5 {
-                        seat.seat.release();
-                    }
-                }
-            }
-            _ => {}
         }
     }
 }

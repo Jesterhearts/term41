@@ -615,8 +615,9 @@ fn create_pending_surface(
         tab_drop::position_windows_window(&window, point);
     }
     let native_scale = window.scale_factor();
+    let wayland = WindowHost::uses_whole_logical_pixels(&window);
     let mut initial_pixels = requested.to_physical(native_scale);
-    if matches!(requested, Size::Physical(_)) && WindowHost::uses_whole_logical_pixels(&window) {
+    if matches!(requested, Size::Physical(_)) && wayland {
         initial_pixels = initial_pixels
             .to_logical::<u32>(native_scale)
             .to_physical(native_scale);
@@ -658,6 +659,10 @@ fn create_pending_surface(
             .map_err(|error| format!("software: cannot present the initial surface: {error}")),
         Some(_) => Ok(()),
     };
+    // A maximization or async size request can still be pending. Wayland can
+    // also send the tiled size after the first startup buffer maps the window.
+    let expect_configure = needs_session
+        && (scale_resize.is_some() || config.fullscreen || (wayland && ready.is_ok()));
     check_launch_surface(
         ready,
         cfg!(feature = "hardware-accelerated"),
@@ -673,8 +678,11 @@ fn create_pending_surface(
         focus_serial,
         input: StartupInput::default(),
     };
-    let mut configuration =
-        WindowConfiguration::new(prepared, sizing, native_scale, Instant::now());
+    let now = Instant::now();
+    let mut configuration = WindowConfiguration::new(prepared, sizing, native_scale, now);
+    if expect_configure {
+        configuration.extend_settle_time(now);
+    }
     configuration.shell = shell;
     configuration.scale_resize = scale_resize;
     Ok((surface, configuration))

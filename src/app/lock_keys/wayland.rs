@@ -12,22 +12,15 @@ use wayland_client::EventQueue;
 use wayland_client::Proxy;
 use wayland_client::QueueHandle;
 use wayland_client::WEnum;
-use wayland_client::backend::Backend;
-use wayland_client::globals::GlobalListContents;
-use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::wl_keyboard;
 use wayland_client::protocol::wl_registry;
 use wayland_client::protocol::wl_seat;
 use wayland_client::protocol::wl_surface;
 use winit::event::ElementState;
 use winit::event::WindowEvent;
-use winit::event_loop::ActiveEventLoop;
-use winit::event_loop::OwnedDisplayHandle;
 use winit::keyboard::PhysicalKey;
 use winit::platform::scancode::PhysicalKeyExtScancode;
-use winit::raw_window_handle::HasDisplayHandle;
 use winit::raw_window_handle::HasWindowHandle;
-use winit::raw_window_handle::RawDisplayHandle;
 use winit::raw_window_handle::RawWindowHandle;
 use winit::window::Window;
 use xkbcommon_dl as xkb;
@@ -35,7 +28,6 @@ use xkbcommon_dl as xkb;
 pub(crate) struct WaylandLockKeys {
     queue: EventQueue<Seats>,
     seats: Seats,
-    _display: OwnedDisplayHandle,
 }
 
 #[derive(Default)]
@@ -72,33 +64,33 @@ struct Seat {
 }
 
 impl WaylandLockKeys {
-    pub(crate) fn new(event_loop: &ActiveEventLoop) -> Option<Self> {
-        let display = event_loop.owned_display_handle();
-        let RawDisplayHandle::Wayland(handle) = display.display_handle().ok()?.as_raw() else {
-            return None;
-        };
-        // SAFETY: The owned display pins winit's connection. This queue only
-        // dispatches its own objects; winit reads from the shared socket.
-        let backend = unsafe { Backend::from_foreign_display(handle.display.as_ptr().cast()) };
-        let connection = Connection::from_backend(backend);
-        let (globals, queue) = registry_queue_init::<Seats>(&connection).ok()?;
-        let mut seats = Seats::default();
-        for global in globals.contents().clone_list() {
-            if global.interface == "wl_seat" {
-                seats.add(
-                    globals.registry(),
-                    &queue.handle(),
-                    global.name,
-                    global.version,
-                );
-            }
+    pub(in crate::app) fn new(connection: &Connection) -> Self {
+        Self {
+            queue: connection.new_event_queue(),
+            seats: Seats::default(),
         }
-        let _ = queue.flush();
-        Some(Self {
-            queue,
-            seats,
-            _display: display,
-        })
+    }
+
+    pub(in crate::app) fn add_seat(
+        &mut self,
+        registry: &wl_registry::WlRegistry,
+        name: u32,
+        version: u32,
+    ) {
+        self.seats
+            .add(registry, &self.queue.handle(), name, version);
+    }
+
+    pub(in crate::app) fn remove_seat(
+        &mut self,
+        name: u32,
+    ) {
+        if let Some(seat) = self.seats.seats.remove(&name) {
+            if let Some(keyboard) = seat.keyboard {
+                keyboard.release();
+            }
+            seat.seat.release();
+        }
     }
 
     fn dispatch(&mut self) {
@@ -169,7 +161,7 @@ impl Seats {
         name: u32,
         version: u32,
     ) {
-        if version < 5 {
+        if version < 5 || self.seats.contains_key(&name) {
             return;
         }
         self.seats.insert(
@@ -183,36 +175,6 @@ impl Seats {
                 serial: 0,
             },
         );
-    }
-}
-
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Seats {
-    fn event(
-        state: &mut Self,
-        registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        match event {
-            wl_registry::Event::Global {
-                name,
-                interface,
-                version,
-            } if interface == "wl_seat" => {
-                state.add(registry, qh, name, version);
-            }
-            wl_registry::Event::GlobalRemove { name } => {
-                if let Some(seat) = state.seats.remove(&name) {
-                    if let Some(keyboard) = seat.keyboard {
-                        keyboard.release();
-                    }
-                    seat.seat.release();
-                }
-            }
-            _ => {}
-        }
     }
 }
 

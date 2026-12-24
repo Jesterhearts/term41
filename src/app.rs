@@ -52,6 +52,8 @@ mod tab_drop;
 mod tab_move;
 mod tab_preview;
 #[cfg(target_os = "linux")]
+mod wayland_registry;
+#[cfg(target_os = "linux")]
 mod wayland_tab_drag;
 
 use launch::LocalWindowPreparation;
@@ -357,6 +359,9 @@ struct AppHost {
     wayland_tab_drag: Option<wayland_tab_drag::WaylandTabDrag>,
     #[cfg(target_os = "linux")]
     wayland_lock_keys: Option<lock_keys::WaylandLockKeys>,
+    // The registry owns the display handle, so it must drop after both queues.
+    #[cfg(target_os = "linux")]
+    wayland_registry: Option<wayland_registry::WaylandRegistry>,
     #[cfg(target_os = "linux")]
     x11_lock_keys: lock_keys::X11LockKeys,
     next_window_generation: u64,
@@ -458,6 +463,8 @@ impl AppHost {
             wayland_tab_drag: None,
             #[cfg(target_os = "linux")]
             wayland_lock_keys: None,
+            #[cfg(target_os = "linux")]
+            wayland_registry: None,
             #[cfg(target_os = "linux")]
             x11_lock_keys: lock_keys::X11LockKeys::default(),
             next_window_generation: 0,
@@ -814,8 +821,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
     ) {
         #[cfg(target_os = "linux")]
         if self.initial_launch.is_some() {
-            self.wayland_tab_drag = wayland_tab_drag::WaylandTabDrag::new(event_loop);
-            self.wayland_lock_keys = lock_keys::WaylandLockKeys::new(event_loop);
+            self.connect_wayland_features(event_loop);
         }
         self.start_initial_window(event_loop);
     }
@@ -941,6 +947,8 @@ impl ApplicationHandler<AppEvent> for AppHost {
         if let Some(keyboard) = &mut self.wayland_lock_keys {
             keyboard.finish_batch();
         }
+        #[cfg(target_os = "linux")]
+        self.dispatch_wayland_registry();
         self.advance_quit();
         let now = Instant::now();
         #[cfg(target_os = "linux")]
