@@ -237,6 +237,19 @@ fn save_staged_download(
         .parent()
         .filter(|_| path.is_absolute())
         .ok_or_else(|| io::Error::other("The save location is not an absolute path"))?;
+    if !save_copy {
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {
+                return Ok(if approval.swap(false, Ordering::AcqRel) {
+                    SaveOutcome::ConfirmSaveCopy { path, bytes }
+                } else {
+                    SaveOutcome::Canceled
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
     let mut staged = tempfile::Builder::new()
         .prefix(".term41-download-")
         .tempfile_in(parent)?;
@@ -609,6 +622,49 @@ mod tests {
         ));
         assert!(!path.exists());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn an_existing_destination_does_not_stage_the_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("download");
+        fs::write(&path, b"original").unwrap();
+        let approval = AtomicBool::new(true);
+        let outcome = save_staged_download(
+            path.clone(),
+            b"incoming".to_vec(),
+            false,
+            &approval,
+            |_, _| panic!("an existing destination should skip staging"),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            SaveOutcome::ConfirmSaveCopy { path: found, bytes }
+                if found == path && bytes == b"incoming"
+        ));
+        assert!(!approval.load(Ordering::Acquire));
+        assert_eq!(fs::read(path).unwrap(), b"original");
+    }
+
+    #[test]
+    fn a_destination_created_while_staging_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("download");
+        let outcome = save_staged_download(
+            path.clone(),
+            b"incoming".to_vec(),
+            false,
+            &AtomicBool::new(true),
+            |staged, bytes| {
+                staged.write_all(bytes)?;
+                fs::write(&path, b"racing save")
+            },
+        )
+        .unwrap();
+        assert!(matches!(outcome, SaveOutcome::ConfirmSaveCopy { .. }));
+        assert_eq!(fs::read(path).unwrap(), b"racing save");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

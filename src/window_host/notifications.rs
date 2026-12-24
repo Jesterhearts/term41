@@ -171,16 +171,8 @@ async fn show_notification(
         .and_then(|key| ids.iter().position(|item| &item.key == key));
     let mut options = banner.options;
     let icon = std::mem::take(&mut options.icon);
-    let image = if options.icon_name.is_none()
-        && (icon.starts_with(b"\x89PNG\r\n\x1a\n") || icon.starts_with(b"\xff\xd8\xff"))
-        && let Some(image) = image41::decode_image_bounded(&icon, 1024 * 1024)
-        && let Some(frame) = image.frames.first()
-    {
-        Some(notify41::Icon {
-            width: image.width,
-            height: image.height,
-            rgba: frame.pixels.clone(),
-        })
+    let image = if options.icon_name.is_none() {
+        decode_notification_icon(icon).await
     } else {
         None
     };
@@ -214,6 +206,28 @@ async fn show_notification(
         });
     }
     Ok(())
+}
+
+async fn decode_notification_icon(icon: Vec<u8>) -> Option<notify41::Icon> {
+    if !icon.starts_with(b"\x89PNG\r\n\x1a\n") && !icon.starts_with(b"\xff\xd8\xff") {
+        return None;
+    }
+    match tokio::task::spawn_blocking(move || {
+        let (width, height, rgba) = image41::decode_static_rgba(&icon, 1024 * 1024)?;
+        Some(notify41::Icon {
+            width,
+            height,
+            rgba,
+        })
+    })
+    .await
+    {
+        Ok(icon) => icon,
+        Err(error) => {
+            log::warn!("Could not decode desktop notification icon: {error}");
+            None
+        }
+    }
 }
 
 fn window_allows_notifications(
@@ -352,6 +366,34 @@ fn enqueue(request: Request) {
     {
         log::debug!("Dropped command notification: {error}");
     }
+}
+
+#[test]
+fn notification_icons_decode_only_supported_images_within_the_budget() {
+    fn rgba_png(size: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, size, size);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[13, 42, 77, 120].repeat(size as usize * size as usize))
+            .unwrap();
+        writer.finish().unwrap();
+        bytes
+    }
+
+    runtime41::io_runtime().unwrap().block_on(async {
+        let icon = decode_notification_icon(rgba_png(1)).await.unwrap();
+        assert_eq!((icon.width, icon.height), (1, 1));
+        assert_eq!(icon.rgba, [13, 42, 77, 120]);
+        assert!(decode_notification_icon(rgba_png(513)).await.is_none());
+        assert!(
+            decode_notification_icon(b"\x89PNG\r\n\x1a\n".to_vec())
+                .await
+                .is_none()
+        );
+        assert!(decode_notification_icon(b"GIF89a".to_vec()).await.is_none());
+    });
 }
 
 #[test]

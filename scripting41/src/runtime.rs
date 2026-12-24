@@ -7,13 +7,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
 
 use arc_swap::ArcSwap;
 use config41::ScriptPermissions;
 use discovery::Discovery;
 use discovery::DiscoveryUpdate;
 use discovery::ScriptSource;
+use tokio::sync::mpsc;
 
 use crate::ScriptFile;
 use crate::ScriptInput;
@@ -47,7 +47,7 @@ struct ScriptHandle {
     source: Option<String>,
     live: Arc<AtomicBool>,
     permissions: ScriptPermissions,
-    tx: mpsc::SyncSender<ScriptInput>,
+    tx: mpsc::Sender<ScriptInput>,
     output: Arc<ArcSwap<ScriptOutput>>,
     delivered: Option<ScriptInput>,
     tab_status: BTreeMap<u64, (ScriptInput, StatusText)>,
@@ -298,7 +298,7 @@ fn spawn_script(
     permissions: ScriptPermissions,
     render_thread_handle: Arc<dyn crate::ScriptWake>,
 ) -> ScriptHandle {
-    let (tx, rx) = mpsc::sync_channel(1);
+    let (tx, rx) = mpsc::channel(1);
     let output = Arc::new(ArcSwap::from_pointee(ScriptOutput::default()));
     let thread_output = output.clone();
     let script_path = script.path.clone();
@@ -330,7 +330,7 @@ fn spawn_script(
                     &script_path,
                     source,
                     permissions,
-                    move || rx.try_recv(),
+                    rx,
                     &report,
                     &|| render_thread_handle.notify(),
                 )
@@ -394,6 +394,7 @@ impl crate::ScriptWake for NoopWake {
 mod tests {
     use std::fs;
     use std::path::Path;
+    use std::sync::mpsc as std_mpsc;
     use std::thread;
     use std::time::Duration;
     use std::time::Instant;
@@ -592,11 +593,11 @@ mod tests {
         let healthy = root.path().join("b-healthy.lua");
         fs::write(&stalled, "return 'first'").unwrap();
         fs::write(&healthy, "return 1").unwrap();
-        let (release, blocked) = mpsc::channel();
+        let (release, blocked) = std_mpsc::channel();
         let blocked = Arc::new(Mutex::new(Some(blocked)));
         let reads = Arc::new(AtomicUsize::new(0));
         let started = reads.clone();
-        let (captured, first_source) = mpsc::channel();
+        let (captured, first_source) = std_mpsc::channel();
         let read_source = move |path: &Path| {
             if path.file_name().unwrap() == "a-stalled.lua" {
                 started.fetch_add(1, Ordering::AcqRel);
@@ -699,7 +700,7 @@ mod tests {
             root: &Path,
             name: &str,
         ) -> (ScriptHandle, mpsc::Receiver<ScriptInput>) {
-            let (tx, rx) = mpsc::sync_channel(1);
+            let (tx, rx) = mpsc::channel(1);
             (
                 ScriptHandle {
                     script: ScriptFile {
@@ -720,10 +721,10 @@ mod tests {
         }
 
         let root = tempfile::tempdir().unwrap();
-        let (kept, kept_mailbox) = script(root.path(), "kept");
-        let (removed, removed_mailbox) = script(root.path(), "removed");
-        let (changed, changed_mailbox) = script(root.path(), "changed");
-        let (stopped, stopped_mailbox) = script(root.path(), "stopped");
+        let (kept, mut kept_mailbox) = script(root.path(), "kept");
+        let (removed, mut removed_mailbox) = script(root.path(), "removed");
+        let (changed, mut changed_mailbox) = script(root.path(), "changed");
+        let (stopped, mut stopped_mailbox) = script(root.path(), "stopped");
         stopped.live.store(false, Ordering::Release);
         fs::write(&kept.script.path, "return true").unwrap();
         fs::write(&changed.script.path, "return false").unwrap();
@@ -749,15 +750,15 @@ mod tests {
         assert_eq!(kept_mailbox.try_recv().unwrap(), input);
         assert!(matches!(
             removed_mailbox.try_recv(),
-            Err(mpsc::TryRecvError::Disconnected)
+            Err(mpsc::error::TryRecvError::Disconnected)
         ));
         assert!(matches!(
             changed_mailbox.try_recv(),
-            Err(mpsc::TryRecvError::Disconnected)
+            Err(mpsc::error::TryRecvError::Disconnected)
         ));
         assert!(matches!(
             stopped_mailbox.try_recv(),
-            Err(mpsc::TryRecvError::Disconnected)
+            Err(mpsc::error::TryRecvError::Disconnected)
         ));
         assert_eq!(runtime.scripts.len(), 3);
         assert_eq!(runtime.scripts[0].source.as_deref(), Some("return false"));
@@ -765,7 +766,7 @@ mod tests {
         runtime.update(input);
         assert!(matches!(
             kept_mailbox.try_recv(),
-            Err(mpsc::TryRecvError::Empty)
+            Err(mpsc::error::TryRecvError::Empty)
         ));
     }
 
@@ -786,7 +787,7 @@ mod tests {
 
     #[test]
     fn a_full_mailbox_retries_only_the_latest_snapshot_after_draining() {
-        let (mut runtime, rx, _) = status_runtime();
+        let (mut runtime, mut rx, _) = status_runtime();
         let first = ScriptInput {
             tab_id: 1,
             ..Default::default()
@@ -802,7 +803,7 @@ mod tests {
         });
         runtime.update(latest.clone());
         assert_eq!(rx.try_recv().unwrap(), first);
-        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 
         runtime.update(latest.clone());
         assert_eq!(
@@ -813,7 +814,7 @@ mod tests {
             }
         );
         runtime.update(latest);
-        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     }
 
     fn status_runtime() -> (
@@ -821,7 +822,7 @@ mod tests {
         mpsc::Receiver<ScriptInput>,
         Arc<ArcSwap<ScriptOutput>>,
     ) {
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::channel(1);
         let output = Arc::new(ArcSwap::from_pointee(ScriptOutput::default()));
         let runtime = ScriptRuntime {
             scripts: vec![ScriptHandle {
@@ -845,14 +846,14 @@ mod tests {
 
     #[test]
     fn closed_tabs_and_stopped_workers_discard_saved_status() {
-        let (mut runtime, rx, output) = status_runtime();
+        let (mut runtime, mut rx, output) = status_runtime();
         for tab_id in [1, 2] {
             let input = ScriptInput {
                 tab_id,
                 ..Default::default()
             };
             runtime.update(input.clone());
-            let request = rx.recv().unwrap();
+            let request = rx.blocking_recv().unwrap();
             output.store(Arc::new(ScriptOutput {
                 tab_id,
                 generation: request.generation,
@@ -871,7 +872,7 @@ mod tests {
                 .status_text,
             None
         );
-        rx.recv().unwrap();
+        rx.blocking_recv().unwrap();
         runtime.scripts[0].live.store(false, Ordering::Release);
         assert_eq!(
             runtime
@@ -886,13 +887,13 @@ mod tests {
 
     #[test]
     fn stopped_workers_discard_titles_for_the_current_snapshot() {
-        let (mut runtime, rx, output) = status_runtime();
+        let (mut runtime, mut rx, output) = status_runtime();
         let input = ScriptInput {
             tab_id: 1,
             ..Default::default()
         };
         runtime.update(input.clone());
-        let request = rx.recv().unwrap();
+        let request = rx.blocking_recv().unwrap();
         output.store(Arc::new(ScriptOutput {
             tab_id: request.tab_id,
             generation: request.generation,
@@ -910,7 +911,7 @@ mod tests {
 
     #[test]
     fn tab_switch_preserves_matching_status_until_the_worker_replies() {
-        let (mut runtime, rx, output) = status_runtime();
+        let (mut runtime, mut rx, output) = status_runtime();
         let a = ScriptInput {
             tab_id: 1,
             ..Default::default()
@@ -920,7 +921,7 @@ mod tests {
             ..Default::default()
         };
         runtime.update(a.clone());
-        let first = rx.recv().unwrap();
+        let first = rx.blocking_recv().unwrap();
         output.store(Arc::new(ScriptOutput {
             tab_id: first.tab_id,
             generation: first.generation,
@@ -933,7 +934,7 @@ mod tests {
             Some("Project A")
         );
         assert_eq!(runtime.update(b.clone()), ScriptOutput::default());
-        let second = rx.recv().unwrap();
+        let second = rx.blocking_recv().unwrap();
         output.store(Arc::new(ScriptOutput {
             tab_id: second.tab_id,
             generation: second.generation,
@@ -948,7 +949,7 @@ mod tests {
         let pending = runtime.update(a.clone());
         assert_eq!(pending.title, None);
         assert_eq!(pending.status_text, Some(StatusText::Replace("A".into())));
-        let refresh = rx.recv().unwrap();
+        let refresh = rx.blocking_recv().unwrap();
         output.store(Arc::new(ScriptOutput {
             tab_id: first.tab_id,
             generation: first.generation,

@@ -17,6 +17,7 @@ tokio                 = { workspace = true, features = ["io-util", "macros", "pr
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio              = { workspace = true, features = ["test-util"] }
 
 [target."cfg(unix)".dependencies]
 rustix = { workspace = true, features = ["event", "process"] }

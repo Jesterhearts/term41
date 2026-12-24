@@ -206,8 +206,9 @@ fn try_decode_png_or_jpeg_bounded(
     Ok(DecodedImage::single_frame(width, height, pixels))
 }
 
-#[cfg(feature = "file-media")]
-fn decode_static_rgba(
+/// Decode the first frame of a PNG or JPEG into owned RGBA pixels.
+/// Return its width, height, and pixels if it fits the decoded byte budget.
+pub fn decode_static_rgba(
     data: &[u8],
     max_bytes: usize,
 ) -> Option<(u32, u32, Vec<u8>)> {

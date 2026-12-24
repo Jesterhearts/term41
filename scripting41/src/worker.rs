@@ -25,6 +25,7 @@ use serde::de::DeserializeOwned;
 use tokio::process::ChildStdin;
 use tokio::process::ChildStdout;
 use tokio::sync::mpsc as pipe;
+use tokio::time::Instant as AsyncInstant;
 
 use super::ScriptFile;
 use super::ScriptInput;
@@ -46,10 +47,47 @@ const START_WORKER: u8 = b'\n';
 const WORKER_ARG: &str = "--internal-lua-worker";
 const WORKER_DEADLINE: Duration = Duration::from_secs(3);
 const IDLE_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
-const CHECK_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_MESSAGE_BYTES: u64 = 128 * 1024;
 
-type TimedReply = io::Result<(Instant, Option<ScriptOutput>)>;
+type TimedReply = io::Result<(AsyncInstant, Option<ScriptOutput>)>;
+
+pub(super) trait Updates {
+    async fn recv(&mut self) -> Option<ScriptInput>;
+    fn try_recv(&mut self) -> Result<ScriptInput, pipe::error::TryRecvError>;
+}
+
+impl Updates for pipe::Receiver<ScriptInput> {
+    async fn recv(&mut self) -> Option<ScriptInput> {
+        pipe::Receiver::recv(self).await
+    }
+
+    fn try_recv(&mut self) -> Result<ScriptInput, pipe::error::TryRecvError> {
+        pipe::Receiver::try_recv(self)
+    }
+}
+
+impl Updates for &mpsc::Receiver<ScriptInput> {
+    async fn recv(&mut self) -> Option<ScriptInput> {
+        loop {
+            match mpsc::Receiver::try_recv(self) {
+                Ok(input) => return Some(input),
+                Err(mpsc::TryRecvError::Disconnected) => return None,
+                Err(mpsc::TryRecvError::Empty) => {
+                    // The public blocking API borrows a std receiver, which
+                    // cannot wake an async task or move to a bridge thread.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+    }
+
+    fn try_recv(&mut self) -> Result<ScriptInput, pipe::error::TryRecvError> {
+        mpsc::Receiver::try_recv(self).map_err(|error| match error {
+            mpsc::TryRecvError::Empty => pipe::error::TryRecvError::Empty,
+            mpsc::TryRecvError::Disconnected => pipe::error::TryRecvError::Disconnected,
+        })
+    }
+}
 
 /// Run one worker until its input closes or supervision fails.
 /// This blocks the calling thread and must run outside a Tokio runtime.
@@ -67,7 +105,7 @@ pub fn supervise(
         script_path,
         source,
         permissions,
-        || updates.try_recv(),
+        updates,
         report,
         input_consumed,
     ))
@@ -78,7 +116,7 @@ pub(super) async fn supervise_async(
     script_path: &Path,
     source: String,
     permissions: ScriptPermissions,
-    updates: impl FnMut() -> Result<ScriptInput, mpsc::TryRecvError>,
+    updates: impl Updates,
     report: &impl Fn(ScriptOutput),
     input_consumed: &impl Fn(),
 ) -> io::Result<()> {
@@ -144,7 +182,7 @@ fn start_worker(
 async fn supervise_pipes(
     child: &mut ScriptChild,
     source: String,
-    updates: impl FnMut() -> Result<ScriptInput, mpsc::TryRecvError>,
+    updates: impl Updates,
     report: &impl Fn(ScriptOutput),
     input_consumed: &impl Fn(),
 ) -> io::Result<()> {
@@ -158,14 +196,7 @@ async fn supervise_pipes(
             let _ = output_tx.send(Err(error)).await;
         }
     };
-    let supervisor = supervise_channels(
-        updates,
-        &input_tx,
-        &mut output_rx,
-        report,
-        input_consumed,
-        Instant::now,
-    );
+    let supervisor = supervise_channels(updates, &input_tx, &mut output_rx, report, input_consumed);
     tokio::pin!(supervisor);
     tokio::select! {
         biased;
@@ -218,7 +249,7 @@ async fn read_outputs(
             ));
         }
         validate_frame(&line)?;
-        let received = Instant::now();
+        let received = AsyncInstant::now();
         let output: Option<ScriptOutput> = serde_json::from_slice(&line)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let finished = output.is_none();
@@ -229,102 +260,100 @@ async fn read_outputs(
 }
 
 async fn supervise_channels(
-    mut updates: impl FnMut() -> Result<ScriptInput, mpsc::TryRecvError>,
+    mut updates: impl Updates,
     input_tx: &pipe::Sender<ScriptInput>,
     output_rx: &mut pipe::Receiver<TimedReply>,
     report: &impl Fn(ScriptOutput),
     input_consumed: &impl Fn(),
-    mut now: impl FnMut() -> Instant,
 ) -> io::Result<()> {
     let mut next = None;
     let mut last_input: Option<ScriptInput> = None;
     let mut next_periodic_update = None;
     let mut deadline = None;
     loop {
-        let mut received = false;
-        loop {
-            match updates() {
-                Ok(input) => {
-                    next = Some(input);
-                    received = true;
+        let can_send = deadline.is_none() && next.is_some();
+        let wake_at = deadline.or(next_periodic_update.filter(|_| !can_send));
+        tokio::select! {
+            biased;
+            // A queued reply may have arrived on time even if the supervisor
+            // was not scheduled until after the deadline.
+            reply = output_rx.recv() => {
+                let (received_at, output) = reply.ok_or_else(|| io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "Lua worker reply channel closed",
+                ))??;
+                if deadline.is_some_and(|at| received_at > at) {
+                    return Err(worker_timeout());
                 }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
-            }
-        }
-        if received {
-            input_consumed();
-        }
-        let now = now();
-        // Send only one request at a time. The worker waits for the next
-        // snapshot between calls, so idle time never uses its execution budget.
-        if deadline.is_none() {
-            if next.is_none() && next_periodic_update.is_some_and(|at| at <= now) {
-                next.clone_from(&last_input);
-            }
-            if let Some(input) = next.take() {
-                match input_tx.try_send(input.clone()) {
-                    Ok(()) => {
-                        // The first request loads the script. Run its first
-                        // update immediately after it finishes loading.
-                        next_periodic_update = Some(if last_input.is_none() {
-                            now
-                        } else {
-                            now + IDLE_UPDATE_INTERVAL
-                        });
-                        last_input = Some(input);
-                        deadline = Some(now + WORKER_DEADLINE);
-                    }
-                    Err(pipe::error::TrySendError::Full(_)) => next = Some(input),
-                    Err(pipe::error::TrySendError::Closed(_)) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "Lua worker input channel closed",
-                        ));
-                    }
-                }
-            }
-        }
-        match receive_worker_output(output_rx, deadline, now).await? {
-            WorkerReply::Update(output) => {
+                let Some(output) = output else { return Ok(()) };
                 deadline = None;
                 report(output);
             }
-            WorkerReply::Finished => return Ok(()),
-            WorkerReply::Pending => {}
+            () = async {
+                let at = wake_at.unwrap();
+                if at > AsyncInstant::now() {
+                    tokio::time::sleep_until(at).await;
+                }
+            }, if wake_at.is_some() => {
+                if deadline.is_some() {
+                    return Err(worker_timeout());
+                }
+                next.clone_from(&last_input);
+            }
+            permit = input_tx.reserve(), if can_send => {
+                // Prefer the latest snapshot if it arrived while the worker
+                // was busy or as the periodic timer fired.
+                if !drain_updates(&mut updates, &mut next, false, input_consumed) {
+                    return Ok(());
+                }
+                let permit = permit.map_err(|_| io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "Lua worker input channel closed",
+                ))?;
+                let input = next.take().unwrap();
+                let now = AsyncInstant::now();
+                permit.send(input.clone());
+                // The first request loads the script. Run its first update
+                // immediately after it finishes loading.
+                next_periodic_update = Some(if last_input.is_none() {
+                    now
+                } else {
+                    now + IDLE_UPDATE_INTERVAL
+                });
+                last_input = Some(input);
+                deadline = Some(now + WORKER_DEADLINE);
+            }
+            input = updates.recv() => {
+                let Some(input) = input else { return Ok(()) };
+                next = Some(input);
+                if !drain_updates(&mut updates, &mut next, true, input_consumed) {
+                    return Ok(());
+                }
+            }
         }
     }
 }
 
-#[derive(Debug)]
-enum WorkerReply {
-    Update(ScriptOutput),
-    Finished,
-    Pending,
-}
-
-async fn receive_worker_output(
-    output: &mut pipe::Receiver<TimedReply>,
-    deadline: Option<Instant>,
-    now: Instant,
-) -> io::Result<WorkerReply> {
-    let remaining = deadline.map_or(CHECK_INTERVAL, |at| at.saturating_duration_since(now));
-    // A zero-duration receive still checks for replies that arrived while
-    // the supervisor was not scheduled.
-    match tokio::time::timeout(remaining.min(CHECK_INTERVAL), output.recv()).await {
-        Ok(Some(Ok((received_at, _)))) if deadline.is_some_and(|at| received_at > at) => {
-            Err(worker_timeout())
+fn drain_updates(
+    updates: &mut impl Updates,
+    next: &mut Option<ScriptInput>,
+    mut received: bool,
+    input_consumed: &impl Fn(),
+) -> bool {
+    loop {
+        match updates.try_recv() {
+            Ok(input) => {
+                *next = Some(input);
+                received = true;
+            }
+            Err(pipe::error::TryRecvError::Empty) => break,
+            Err(pipe::error::TryRecvError::Disconnected) => return false,
         }
-        Ok(Some(Ok((_, Some(output))))) => Ok(WorkerReply::Update(output)),
-        Ok(Some(Ok((_, None)))) => Ok(WorkerReply::Finished),
-        Ok(Some(Err(error))) => Err(error),
-        Err(_) if remaining.is_zero() => Err(worker_timeout()),
-        Err(_) => Ok(WorkerReply::Pending),
-        Ok(None) => Err(io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "Lua worker reply channel closed",
-        )),
     }
+    if received {
+        input_consumed();
+    }
+    true
 }
 
 fn worker_timeout() -> io::Error {
@@ -335,177 +364,123 @@ fn worker_timeout() -> io::Error {
 }
 
 #[cfg(test)]
-#[test]
-fn lua_execution_budget_starts_with_the_first_forwarded_snapshot() {
-    let startup = Instant::now();
-    let snapshot = startup + WORKER_DEADLINE * 2;
-    let deadline = snapshot + WORKER_DEADLINE;
-    for received_at in [deadline, deadline + Duration::from_nanos(1)] {
-        let (send_update, updates) = mpsc::channel();
-        let (input_tx, mut worker_inputs) = pipe::channel(1);
-        let (send_reply, mut replies) = pipe::channel(1);
-        let mut timestamps = [startup, snapshot, received_at].into_iter();
-        let result = runtime41::io_runtime()
-            .unwrap()
-            .block_on(supervise_channels(
-                || updates.try_recv(),
-                &input_tx,
-                &mut replies,
-                &|_| panic!("unexpected script output"),
-                &|| {},
-                || {
-                    let now = timestamps.next().expect("worker should have finished");
-                    if now == startup {
-                        // The first poll starts idle. The snapshot arrives
-                        // during that poll.
-                        send_update.send(ScriptInput::default()).unwrap();
-                    }
-                    if now == received_at {
-                        worker_inputs.try_recv().unwrap();
-                        send_reply.try_send(Ok((received_at, None))).unwrap();
-                    }
-                    now
-                },
-            ));
-        if received_at == deadline {
-            result.unwrap();
-        } else {
-            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
-        }
-    }
+#[tokio::test(start_paused = true)]
+async fn lua_execution_budget_starts_with_the_first_forwarded_snapshot() {
+    let (send_update, updates) = pipe::channel(1);
+    let (input_tx, mut worker_inputs) = pipe::channel(1);
+    let (send_reply, mut replies) = pipe::channel(1);
+    let consumed = std::cell::Cell::new(false);
+    let input_consumed = || consumed.set(true);
+    let supervisor = supervise_channels(
+        updates,
+        &input_tx,
+        &mut replies,
+        &|_| panic!("unexpected script output"),
+        &input_consumed,
+    );
+    let worker = async {
+        tokio::time::sleep(WORKER_DEADLINE * 2).await;
+        assert!(!consumed.get());
+        assert!(worker_inputs.is_empty());
+        send_update.send(ScriptInput::default()).await.unwrap();
+        assert_eq!(worker_inputs.recv().await.unwrap(), ScriptInput::default());
+        assert!(consumed.get());
+        send_reply
+            .try_send(Ok((AsyncInstant::now(), None)))
+            .unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(supervisor, worker)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
 }
 
 #[cfg(test)]
-#[test]
-fn periodic_lua_calls_get_a_full_budget_after_idle() {
-    let started = Instant::now();
-    let first_update = started + Duration::from_millis(20);
-    let periodic_update = first_update + IDLE_UPDATE_INTERVAL;
-    for duration in [
-        WORKER_DEADLINE - Duration::from_millis(500),
-        WORKER_DEADLINE + Duration::from_nanos(1),
-    ] {
-        let (send_update, updates) = mpsc::channel();
-        let (input_tx, mut worker_inputs) = pipe::channel(1);
-        let (send_reply, mut replies) = pipe::channel(1);
-        let initial = ScriptInput::default();
-        let changed = ScriptInput {
-            tab_id: 1,
-            ..ScriptInput::default()
+#[tokio::test(start_paused = true)]
+async fn periodic_lua_calls_get_a_full_budget_after_idle() {
+    let (send_update, updates) = pipe::channel(1);
+    let (input_tx, mut worker_inputs) = pipe::channel(1);
+    let (send_reply, mut replies) = pipe::channel(1);
+    let initial = ScriptInput::default();
+    let changed = ScriptInput {
+        tab_id: 1,
+        ..ScriptInput::default()
+    };
+    send_update.try_send(initial.clone()).unwrap();
+    let report_count = std::cell::Cell::new(0);
+    let report = |_| report_count.set(report_count.get() + 1);
+    let supervisor = supervise_channels(updates, &input_tx, &mut replies, &report, &|| {});
+    let worker = async {
+        let reply = || {
+            send_reply
+                .try_send(Ok((AsyncInstant::now(), Some(ScriptOutput::default()))))
+                .unwrap();
         };
-        send_update.send(initial.clone()).unwrap();
-        let report_count = std::cell::Cell::new(0);
-        let mut poll = 0;
-        let result = runtime41::io_runtime()
-            .unwrap()
-            .block_on(supervise_channels(
-                || updates.try_recv(),
-                &input_tx,
-                &mut replies,
-                &|_| report_count.set(report_count.get() + 1),
-                &|| {},
-                || {
-                    poll += 1;
-                    let reply = |at| {
-                        send_reply
-                            .try_send(Ok((at, Some(ScriptOutput::default()))))
-                            .unwrap();
-                        at
-                    };
-                    match poll {
-                        1 => started,
-                        2 => {
-                            assert_eq!(worker_inputs.try_recv().unwrap(), initial);
-                            reply(started + Duration::from_millis(10))
-                        }
-                        3 => first_update,
-                        4 => {
-                            assert_eq!(worker_inputs.try_recv().unwrap(), initial);
-                            reply(first_update + Duration::from_millis(10))
-                        }
-                        5 => periodic_update - Duration::from_millis(1),
-                        6 => {
-                            assert_eq!(
-                                worker_inputs.try_recv(),
-                                Err(pipe::error::TryRecvError::Empty)
-                            );
-                            periodic_update
-                        }
-                        7 => {
-                            assert_eq!(worker_inputs.try_recv().unwrap(), initial);
-                            send_update.send(changed.clone()).unwrap();
-                            periodic_update + Duration::from_millis(10)
-                        }
-                        8 => periodic_update + Duration::from_millis(20),
-                        9 => {
-                            assert_eq!(
-                                worker_inputs.try_recv(),
-                                Err(pipe::error::TryRecvError::Empty)
-                            );
-                            reply(periodic_update + duration)
-                        }
-                        10 => periodic_update + duration,
-                        11 => {
-                            assert_eq!(worker_inputs.try_recv().unwrap(), changed);
-                            let finished = periodic_update + duration + Duration::from_millis(10);
-                            send_reply.try_send(Ok((finished, None))).unwrap();
-                            finished
-                        }
-                        _ => panic!("worker should have finished"),
-                    }
-                },
-            ));
-        if duration <= WORKER_DEADLINE {
-            result.unwrap();
-            assert_eq!(report_count.get(), 3);
-        } else {
-            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
-            assert_eq!(report_count.get(), 2);
-        }
-    }
+        assert_eq!(worker_inputs.recv().await.unwrap(), initial);
+        reply();
+        let after_load = AsyncInstant::now();
+        assert_eq!(worker_inputs.recv().await.unwrap(), initial);
+        assert_eq!(AsyncInstant::now(), after_load);
+        reply();
+        assert_eq!(worker_inputs.recv().await.unwrap(), initial);
+        assert!(AsyncInstant::now() >= after_load + IDLE_UPDATE_INTERVAL);
+
+        send_update.try_send(changed.clone()).unwrap();
+        tokio::time::sleep(WORKER_DEADLINE - Duration::from_millis(500)).await;
+        assert!(worker_inputs.is_empty());
+        reply();
+        assert_eq!(worker_inputs.recv().await.unwrap(), changed);
+        send_reply
+            .try_send(Ok((AsyncInstant::now(), None)))
+            .unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(supervisor, worker)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert_eq!(report_count.get(), 3);
 }
 
 #[cfg(test)]
-#[test]
-fn a_late_supervisor_distinguishes_on_time_output_from_a_missed_deadline() {
-    let (send, mut replies) = pipe::channel(1);
-    let now = Instant::now();
-    let deadline = now - Duration::from_millis(10);
-    send.try_send(Ok((deadline, Some(ScriptOutput::default()))))
-        .unwrap();
-    assert!(matches!(
-        runtime41::io_runtime()
-            .unwrap()
-            .block_on(receive_worker_output(&mut replies, Some(deadline), now)),
-        Ok(WorkerReply::Update(_))
-    ));
-    send.try_send(Ok((now, Some(ScriptOutput::default()))))
-        .unwrap();
-    assert_eq!(
-        runtime41::io_runtime()
-            .unwrap()
-            .block_on(receive_worker_output(&mut replies, Some(deadline), now))
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::TimedOut
-    );
-    assert_eq!(
-        runtime41::io_runtime()
-            .unwrap()
-            .block_on(receive_worker_output(&mut replies, Some(deadline), now))
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::TimedOut
-    );
-    drop(send);
-    assert_eq!(
-        runtime41::io_runtime()
-            .unwrap()
-            .block_on(receive_worker_output(&mut replies, None, now))
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::BrokenPipe
-    );
+#[tokio::test(start_paused = true)]
+async fn a_late_supervisor_distinguishes_on_time_output_from_a_missed_deadline() {
+    for reply_offset in [Some(Duration::ZERO), Some(Duration::from_nanos(1)), None] {
+        let (send_update, updates) = pipe::channel(1);
+        let (input_tx, mut worker_inputs) = pipe::channel(1);
+        let (send_reply, mut replies) = pipe::channel(1);
+        send_update.try_send(ScriptInput::default()).unwrap();
+        let deadline = AsyncInstant::now() + WORKER_DEADLINE;
+        let supervisor = supervise_channels(
+            updates,
+            &input_tx,
+            &mut replies,
+            &|_| panic!("unexpected script output"),
+            &|| {},
+        );
+        tokio::pin!(supervisor);
+        // Forward the snapshot, then hold the supervisor until after the
+        // deadline.
+        std::future::poll_fn(|cx| {
+            assert!(supervisor.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        worker_inputs.try_recv().unwrap();
+        if let Some(offset) = reply_offset {
+            send_reply.try_send(Ok((deadline + offset, None))).unwrap();
+        }
+        tokio::time::advance(WORKER_DEADLINE + Duration::from_millis(10)).await;
+        let result = supervisor.await;
+        if reply_offset == Some(Duration::ZERO) {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -514,20 +489,19 @@ fn a_closed_worker_input_channel_fails_supervision() {
     let (input_tx, worker_inputs) = pipe::channel(1);
     drop(worker_inputs);
     let (_send_reply, mut replies) = pipe::channel(1);
-    let (send_update, updates) = mpsc::channel();
-    send_update.send(ScriptInput::default()).unwrap();
+    let (send_update, updates) = pipe::channel(1);
+    send_update.try_send(ScriptInput::default()).unwrap();
     let error = runtime41::io_runtime()
         .unwrap()
         .block_on(async {
             tokio::time::timeout(
                 Duration::from_secs(1),
                 supervise_channels(
-                    || updates.try_recv(),
+                    updates,
                     &input_tx,
                     &mut replies,
                     &|_| panic!("unexpected script output"),
                     &|| {},
-                    Instant::now,
                 ),
             )
             .await
