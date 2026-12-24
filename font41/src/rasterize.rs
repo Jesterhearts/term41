@@ -15,6 +15,7 @@ use crate::RasterizedGlyph;
 use crate::bitmap;
 use crate::colr;
 use crate::drcs;
+use crate::glyph_request::RasterRequest;
 use crate::legacy;
 use crate::loader::load_font_candidate;
 use crate::loader::loaded_font_ref;
@@ -28,15 +29,30 @@ pub(crate) const MISSING_FONT_INDEX: usize = usize::MAX - 2;
 
 pub(crate) fn rasterize_glyph(
     font_system: &FontSystem,
-    font_index: usize,
-    glyph_index: u16,
-    cells_wide: u32,
-    drcs: Option<drcs::Context<'_>>,
-    foreground: [u8; 3],
-    synthetic_bold: bool,
-    x_scale: f32,
-    layout_scale: [f32; 2],
+    request: RasterRequest<'_>,
 ) -> RasterizedGlyph {
+    let synthetic_bold = request.synthetic_bold;
+    let mut glyph = rasterize_glyph_bitmap(font_system, request);
+    if synthetic_bold && glyph.is_color {
+        embolden_color_bitmap(&mut glyph);
+    }
+    glyph
+}
+
+fn rasterize_glyph_bitmap(
+    font_system: &FontSystem,
+    request: RasterRequest<'_>,
+) -> RasterizedGlyph {
+    let RasterRequest {
+        font_index,
+        glyph_id: glyph_index,
+        cells_wide,
+        drcs,
+        foreground,
+        synthetic_bold,
+        x_scale,
+        raster_scale: layout_scale,
+    } = request;
     let [layout_x, layout_y] = layout_scale;
     if !layout_scale
         .into_iter()
@@ -533,7 +549,7 @@ const OUTLINE_INSET_SS_PX: f32 = 1.0;
 const SYNTHETIC_BOLD_PX: f32 = 0.45;
 
 /// Keep the existing one-pixel horizontal dilation for color glyphs.
-pub(crate) fn embolden_color_bitmap(glyph: &mut RasterizedGlyph) {
+fn embolden_color_bitmap(glyph: &mut RasterizedGlyph) {
     let stride = glyph.width as usize * 4;
     if stride == 0 {
         return;

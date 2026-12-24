@@ -4,6 +4,7 @@ use crate::DrcsGeometryClass;
 use crate::FontSystem;
 use crate::RasterizedGlyph;
 use crate::ShapedGlyph;
+use crate::rasterize::rasterize_glyph;
 
 /// Inputs shared by glyph cache lookup and rasterization.
 #[derive(Clone, Copy)]
@@ -17,6 +18,34 @@ pub struct GlyphRasterRequest<'a> {
     pub foreground: [u8; 3],
     pub x_scale: f32,
     pub raster_scale: [f32; 2],
+}
+
+/// The rasterizer also accepts spans from the public `FontSystem` methods,
+/// which are wider than the spans in shaped glyphs.
+pub(crate) struct RasterRequest<'a> {
+    pub(crate) font_index: usize,
+    pub(crate) glyph_id: u16,
+    pub(crate) cells_wide: u32,
+    pub(crate) synthetic_bold: bool,
+    pub(crate) drcs: Option<DrcsContext<'a>>,
+    pub(crate) foreground: [u8; 3],
+    pub(crate) x_scale: f32,
+    pub(crate) raster_scale: [f32; 2],
+}
+
+impl<'a> From<GlyphRasterRequest<'a>> for RasterRequest<'a> {
+    fn from(request: GlyphRasterRequest<'a>) -> Self {
+        Self {
+            font_index: request.font_index,
+            glyph_id: request.glyph_id,
+            cells_wide: u32::from(request.cells_wide),
+            synthetic_bold: request.synthetic_bold,
+            drcs: request.drcs_context(),
+            foreground: request.foreground,
+            x_scale: request.x_scale,
+            raster_scale: request.raster_scale,
+        }
+    }
 }
 
 /// Identifies a raster within one font generation and DRCS definition set.
@@ -88,16 +117,7 @@ impl<'a> GlyphRasterRequest<'a> {
         self,
         fonts: &FontSystem,
     ) -> RasterizedGlyph {
-        fonts.rasterize_styled_glyph_with_scale(
-            self.font_index,
-            self.glyph_id,
-            u32::from(self.cells_wide),
-            self.drcs_context(),
-            self.foreground,
-            self.synthetic_bold,
-            self.x_scale,
-            self.raster_scale,
-        )
+        rasterize_glyph(fonts, self.into())
     }
 }
 
@@ -108,6 +128,98 @@ mod tests {
     use super::*;
     use crate::DrcsGlyphMap;
     use crate::attrs::CellAttrs;
+    use crate::glyph::Glyph;
+    use crate::glyph::Placement;
+    use crate::glyph::Slot;
+
+    #[test]
+    fn raster_request_matches_the_styled_color_api() {
+        let mut fonts = FontSystem::embedded(16.0, 1);
+        fonts.final_font = Arc::new(
+            crate::loader::load_font(
+                Arc::new(include_bytes!("../resources/fonts/colr-clip-test.ttf")),
+                0,
+                false,
+                false,
+            )
+            .unwrap(),
+        );
+        let request = GlyphRasterRequest {
+            font_index: fonts.fonts.final_font_index(),
+            glyph_id: 1,
+            cells_wide: 2,
+            synthetic_bold: true,
+            drcs: None,
+            foreground: [0, 255, 0],
+            x_scale: 1.0,
+            raster_scale: [1.5, 2.0],
+        };
+        let raster = request.rasterize(&fonts);
+        let regular = GlyphRasterRequest {
+            synthetic_bold: false,
+            ..request
+        }
+        .rasterize(&fonts);
+        let styled = fonts.rasterize_styled_glyph_with_scale(
+            request.font_index,
+            request.glyph_id,
+            u32::from(request.cells_wide),
+            request.drcs,
+            request.foreground,
+            request.synthetic_bold,
+            request.x_scale,
+            request.raster_scale,
+        );
+
+        assert!(raster.is_color && styled.is_color);
+        assert_ne!(raster.bitmap, regular.bitmap);
+        assert_eq!(raster.bitmap, styled.bitmap);
+        assert_eq!(
+            (
+                raster.width,
+                raster.height,
+                raster.bearing_x,
+                raster.bearing_y
+            ),
+            (
+                styled.width,
+                styled.height,
+                styled.bearing_x,
+                styled.bearing_y
+            )
+        );
+    }
+
+    #[test]
+    fn styled_rasterization_preserves_spans_above_u8() {
+        let fonts = FontSystem::embedded(16.0, 1);
+        let slot = Slot::new('\u{100000}').unwrap();
+        // A square with one contour of four points and no hinting.
+        let square = [
+            0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0x31, 0x33, 0x35, 0x23, 100, 100, 100,
+        ];
+        let glyph = Glyph::decode(&square, Placement::default()).unwrap();
+        let mut glyphs = DrcsGlyphMap::default();
+        Arc::make_mut(&mut glyphs).register(slot, glyph);
+        let drcs = DrcsContext {
+            geometry: DrcsGeometryClass::Col80Line24,
+            glyphs: &glyphs,
+        };
+        let cells_wide = 256;
+        let raster = fonts.rasterize_styled_glyph_with_scale(
+            DRCS_FONT_INDEX,
+            slot.id(),
+            cells_wide,
+            Some(drcs),
+            [0; 3],
+            false,
+            1.0,
+            [0.25, 1.0],
+        );
+
+        assert_eq!(raster.width, fonts.cell_width * cells_wide / 4);
+        assert!(raster.ink_rows().is_some());
+    }
 
     #[test]
     fn raster_key_distinguishes_identity_span_style_and_scale() {
