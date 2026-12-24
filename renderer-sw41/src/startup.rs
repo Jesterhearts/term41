@@ -1307,7 +1307,7 @@ fn paint_command_editor(
         .as_ref()
         .filter(|text| !text.is_empty())
         .filter(|_| editor.cursor == editor.text.len())
-        .and_then(|_| snap.input_caret)
+        .and(snap.input_caret)
         .and_then(|(row, _)| {
             let cached = rows
                 .get(row as usize)
