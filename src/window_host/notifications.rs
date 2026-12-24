@@ -586,25 +586,23 @@ mod tests {
                 .any(|w| w == b"jobresumed")
         );
     }
+}
 
-    #[test]
-    fn notify_once_when_the_shell_regains_the_foreground_while_away() {
-        let mut watch = JobWatch::default();
-        let mut now = Instant::now();
-        let mut poll = |away, running| {
-            now += Duration::from_secs(1);
-            watch.poll(now, away, || running)
-        };
-        assert_eq!(poll(true, Some(false)), None);
-        assert_eq!(poll(true, Some(true)), None);
-        assert_eq!(poll(true, None), None);
-        assert_eq!(
-            poll(true, Some(false)),
-            Some("Shell regained the foreground")
-        );
-        assert_eq!(poll(true, Some(false)), None);
-        assert_eq!(poll(true, Some(true)), None);
-        assert_eq!(poll(false, Some(false)), None);
-        assert_eq!(poll(true, Some(false)), None);
-    }
+#[test]
+fn notify_once_when_the_shell_becomes_idle_while_away() {
+    use std::time::Duration;
+    let mut watch = JobWatch::default();
+    let mut now = Instant::now();
+    let mut poll = |away, running| {
+        now += Duration::from_secs(1);
+        watch.poll(now, away, || running)
+    };
+    assert_eq!(poll(true, Some(false)), None);
+    assert_eq!(poll(true, Some(true)), None);
+    assert_eq!(poll(true, None), None);
+    assert_eq!(poll(true, Some(false)), Some(pty_pipe41::JOB_ENDED));
+    assert_eq!(poll(true, Some(false)), None);
+    assert_eq!(poll(true, Some(true)), None);
+    assert_eq!(poll(false, Some(false)), None);
+    assert_eq!(poll(true, Some(false)), None);
 }

@@ -3,7 +3,7 @@
 use std::io;
 use std::path::PathBuf;
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod children;
 
 /// Advisory job observations for one window. These samples cannot identify
