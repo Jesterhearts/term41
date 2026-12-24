@@ -31,7 +31,7 @@ impl RecordingPopup {
         self
     }
 
-    pub(crate) fn lines(&self) -> &[String] {
+    pub fn lines(&self) -> &[String] {
         &self.lines
     }
 
@@ -92,7 +92,7 @@ impl HistoryConfirmationModal {
         &self.title
     }
 
-    pub(crate) fn message(&self) -> &str {
+    pub fn message(&self) -> &str {
         &self.message
     }
 
