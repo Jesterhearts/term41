@@ -102,6 +102,25 @@ function mount({ BrowserTerminal }) {
     input.value = "";
     request();
   });
+  listen(input, "beforeinput", (e) => {
+    // Deleting from the empty proxy does not produce an input event.
+    // A handled physical Backspace already cancels the browser edit.
+    if (
+      composing ||
+      e.isComposing ||
+      e.inputType !== "deleteContentBackward" ||
+      input.value !== ""
+    )
+      return;
+    if (
+      app.key(
+        new KeyboardEvent("keydown", { key: "Backspace", code: "Backspace" }),
+      )
+    ) {
+      e.preventDefault();
+      request();
+    }
+  });
   listen(input, "input", (e) => {
     if (composing || e.isComposing) return;
     // Some engines also send an input notification after compositionend.

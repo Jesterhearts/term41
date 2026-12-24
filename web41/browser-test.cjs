@@ -244,6 +244,41 @@ async function test(type) {
     const bitmap = () => canvas.evaluate((c) => c.toDataURL());
     await enter("help");
     const help = await bitmap();
+    for (const backspace of ["physical", "beforeinput", "keyCode 229"]) {
+      await enter("clear");
+      await page.keyboard.insertText("helpx");
+      if (backspace === "physical") {
+        await page.keyboard.press("Backspace");
+      } else {
+        const handled = await page
+          .locator("textarea")
+          .evaluate((el, method) => {
+            if (el.value !== "")
+              throw Error("proxy was not cleared after typing");
+            if (method === "keyCode 229") {
+              const unhandled = el.dispatchEvent(
+                new KeyboardEvent("keydown", {
+                  key: "Backspace",
+                  keyCode: 229,
+                  cancelable: true,
+                }),
+              );
+              if (!unhandled)
+                throw Error("keyCode 229 should defer to beforeinput");
+            }
+            return !el.dispatchEvent(
+              new InputEvent("beforeinput", {
+                inputType: "deleteContentBackward",
+                cancelable: true,
+              }),
+            );
+          }, backspace);
+        assert(handled);
+      }
+      await page.keyboard.press("Enter");
+      await frame();
+      assert.equal(await bitmap(), help, `${backspace} should delete just x`);
+    }
     for (const inputType of ["insertLineBreak", "insertParagraph"]) {
       await enter("clear");
       const proxyCleared = await page
