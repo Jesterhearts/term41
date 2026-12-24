@@ -12,6 +12,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use config41::CommandEditorConfig;
+use utils41::executable_search_dirs;
 
 const MAX_CATALOG_SCANS: usize = 8;
 const MAX_CACHED_CATALOGS: usize = 8;
@@ -221,7 +222,7 @@ impl CommandCatalog {
 
 fn has_relative_path_entry(path: Option<&OsStr>) -> bool {
     path.into_iter()
-        .flat_map(std::env::split_paths)
+        .flat_map(executable_search_dirs)
         .any(|dir| !dir.is_absolute())
 }
 
@@ -231,7 +232,7 @@ fn command_dirs<'a>(
     working_directory: Option<&'a Path>,
 ) -> impl Iterator<Item = PathBuf> + 'a {
     path.into_iter()
-        .flat_map(std::env::split_paths)
+        .flat_map(executable_search_dirs)
         .chain(binary_dirs.iter().cloned())
         .filter_map(move |dir| {
             if dir.is_absolute() {
@@ -501,7 +502,11 @@ mod tests {
             ..Default::default()
         };
 
-        for unresolved in ["", "bin"] {
+        #[cfg(unix)]
+        let unresolved_entries = ["", ".", "bin"];
+        #[cfg(windows)]
+        let unresolved_entries = [".", "bin"];
+        for unresolved in unresolved_entries {
             let path = std::env::join_paths([Path::new(unresolved), &known]).unwrap();
             let environment = [("PATH".into(), path)];
             let key = CatalogKey::new(&config, Some(&environment), None, None);
@@ -514,6 +519,32 @@ mod tests {
             assert_eq!(catalog.names().as_ref(), ["on-path", "tool"]);
             assert!(catalog.paths().contains_key("tool"));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trailing_empty_path_entry_allows_configured_executables_without_a_working_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let known = root.path().join("known");
+        let configured = root.path().join("configured");
+        for dir in [&known, &configured] {
+            fs::create_dir(dir).unwrap();
+        }
+        write_executable(known.join("on-path"));
+        write_executable(configured.join("tool"));
+        let config = CommandEditorConfig {
+            binary_dirs: vec![configured],
+            ..Default::default()
+        };
+        let mut path = std::env::join_paths([known]).unwrap();
+        path.push(";");
+        let environment = [("PATH".into(), path)];
+        let key = CatalogKey::new(&config, Some(&environment), None, None);
+        let known_cwd_key = CatalogKey::new(&config, Some(&environment), Some(root.path()), None);
+        assert_eq!(key, known_cwd_key);
+        let catalog = CommandCatalog::load(key);
+        assert_eq!(catalog.names().as_ref(), ["on-path", "tool"]);
+        assert!(catalog.paths().contains_key("tool"));
     }
 
     #[test]
@@ -647,21 +678,33 @@ mod tests {
     }
 
     #[test]
-    fn empty_path_components_and_relative_config_dirs_use_the_working_directory() {
+    fn relative_search_dirs_and_empty_path_entries_follow_platform_rules() {
         let root = tempfile::tempdir().unwrap();
         let config = CommandEditorConfig {
             binary_dirs: vec!["extra".into()],
             ..Default::default()
         };
         let empty_path = [("PATH".into(), OsString::new())];
+        let explicit_dot = [("PATH".into(), OsString::from("."))];
         for cwd in ["first", "second"] {
             let directory = root.path().join(cwd);
             fs::create_dir_all(directory.join("extra")).unwrap();
             write_executable(directory.join(format!("{cwd}-path-tool")));
             write_executable(directory.join("extra").join(format!("{cwd}-config-tool")));
-            let key = CatalogKey::new(&config, Some(&empty_path), Some(&directory), None);
             let expected = [format!("{cwd}-config-tool"), format!("{cwd}-path-tool")];
+            let key = CatalogKey::new(&config, Some(&explicit_dot), Some(&directory), None);
             assert_eq!(CommandCatalog::load(key).names().as_ref(), &expected);
+
+            let key = CatalogKey::new(&config, Some(&empty_path), Some(&directory), None);
+            let expected_empty_path = if cfg!(windows) {
+                &expected[..1]
+            } else {
+                &expected[..]
+            };
+            assert_eq!(
+                CommandCatalog::load(key).names().as_ref(),
+                expected_empty_path
+            );
 
             let key = CatalogKey::new(&config, Some(&[]), Some(&directory), None);
             assert_eq!(CommandCatalog::load(key).names().as_ref(), &expected[..1]);
@@ -670,7 +713,7 @@ mod tests {
                 binary_dirs: Vec::new(),
                 ..Default::default()
             };
-            let key = CatalogKey::new(&config, Some(&empty_path), Some(&directory), None);
+            let key = CatalogKey::new(&config, Some(&explicit_dot), Some(&directory), None);
             assert_eq!(CommandCatalog::load(key).names().as_ref(), &expected[1..]);
         }
     }
