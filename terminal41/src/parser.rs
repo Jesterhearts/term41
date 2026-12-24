@@ -1201,6 +1201,38 @@ mod integration_tests {
     }
 
     #[test]
+    fn zero_macro_storage_disables_macros_and_clears_definitions() {
+        let mut term = TestTerm::new_80x24();
+        term.protocol.feature_permissions.macros = ProgramAllowlist::AllowAll;
+        let limits = TerminalLimits {
+            macro_storage_bytes: 32,
+            ..TerminalLimits::default()
+        };
+        settings::set_terminal_limits(&mut term.inner.protocol, limits);
+        term.process(b"\x1bP1;0;0!zA\x1b\\\x1b[1*z\x1b[c");
+        assert_eq!(visible_text(&term).trim(), "A");
+        assert!(term.take_pending_output().ends_with(b";32c"));
+
+        settings::set_terminal_limits(
+            &mut term.inner.protocol,
+            TerminalLimits {
+                macro_storage_bytes: 0,
+                ..limits
+            },
+        );
+        term.process(b"\x1b[c");
+        assert!(!term.take_pending_output().ends_with(b";32c"));
+        term.process(b"\x1bP2;0;0!zB\x1b\\\x1b[?62n\x1b[?63n\x1b[1*z\x1b[2*z");
+        assert_eq!(term.take_pending_output(), b"\x1b[0*{\x1bP0!~0000\x1b\\");
+        assert_eq!(visible_text(&term).trim(), "A");
+
+        settings::set_terminal_limits(&mut term.inner.protocol, limits);
+        term.process(b"\x1b[?62n\x1b[?63n\x1b[1*z\x1b[2*z");
+        assert_eq!(term.take_pending_output(), b"\x1b[2*{\x1bP0!~0000\x1b\\");
+        assert_eq!(visible_text(&term).trim(), "A");
+    }
+
+    #[test]
     fn dec_keyboard_controls_are_default_denied() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b[1;3*}\x1b[1;2+r");

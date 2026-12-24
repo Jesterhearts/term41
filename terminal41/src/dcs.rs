@@ -185,11 +185,14 @@ pub(crate) fn dispatch_hook(
     access: &mut crate::processing::TerminalAccess<'_, '_>,
     effects: &mut TerminalEffects,
 ) {
-    let action = parse_dcs_hook(hook);
+    let action = parse_dcs_hook(hook, access.terminal().protocol.limits);
     apply_dcs_action(action, access, effects);
 }
 
-fn parse_dcs_hook(hook: HookState) -> ParsedDcsAction {
+fn parse_dcs_hook(
+    hook: HookState,
+    limits: TerminalLimits,
+) -> ParsedDcsAction {
     let HookState {
         bytes,
         params,
@@ -198,7 +201,8 @@ fn parse_dcs_hook(hook: HookState) -> ParsedDcsAction {
         truncated,
     } = hook;
 
-    if truncated {
+    // Limits can change between the last payload bytes and the terminator.
+    if truncated || bytes.len() > hook_payload_limit(action, intermediates.as_slice(), limits) {
         return ParsedDcsAction::Ignore;
     }
 

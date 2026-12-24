@@ -1269,6 +1269,32 @@ mod integration_tests {
     }
 
     #[test]
+    fn xtgettcap_rechecks_payload_limit_at_termination() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1bP+q436F");
+        assert!(term.take_pending_output().is_empty());
+        settings::set_terminal_limits(
+            &mut term.inner.protocol,
+            TerminalLimits {
+                xtgettcap_payload_bytes: 3,
+                ..TerminalLimits::default()
+            },
+        );
+        term.process(b"\x1b\\");
+        assert!(term.take_pending_output().is_empty());
+
+        settings::set_terminal_limits(
+            &mut term.inner.protocol,
+            TerminalLimits {
+                xtgettcap_payload_bytes: 4,
+                ..TerminalLimits::default()
+            },
+        );
+        term.process(b"\x1bP+q436F\x1b\\");
+        assert_eq!(term.take_pending_output(), b"\x1bP1+r436F=323536\x1b\\");
+    }
+
+    #[test]
     fn decrqss_reports_page_geometry_settings() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.allow_host_resize();

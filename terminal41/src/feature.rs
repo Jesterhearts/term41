@@ -29,7 +29,7 @@ pub(crate) fn define_macro(
     payload: &[u8],
     limits: TerminalLimits,
 ) {
-    if !enabled {
+    if !enabled || limits.macro_storage_bytes == 0 {
         return;
     }
     let Some(id) = params

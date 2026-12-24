@@ -847,6 +847,7 @@ impl TerminalProcessor {
                     }
                     let protocol = &access.terminal().protocol;
                     if self.remaining_macro_invocations > 0
+                        && protocol.can_use_macros()
                         && stack_depth <= protocol.limits.macro_invocation_depth.min(32)
                         && let Some(bytes) = protocol.macros.get(id)
                         && bytes.len() <= self.remaining_macro_bytes

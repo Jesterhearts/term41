@@ -263,10 +263,15 @@ pub fn set_feature_permissions(
 }
 
 /// Replace terminal resource limits for protocol-owned state.
+/// A zero macro storage budget clears definitions. Positive budgets keep
+/// existing definitions and constrain future writes.
 pub fn set_terminal_limits(
     protocol: &mut TerminalProtocolState,
     limits: TerminalLimits,
 ) {
+    if limits.macro_storage_bytes == 0 {
+        protocol.macros.clear();
+    }
     protocol.limits = limits;
 }
 
