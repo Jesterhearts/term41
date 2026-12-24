@@ -19,6 +19,7 @@ use crate::shell_words::is_path_separator;
 use crate::shell_words::powershell_single_quote;
 use crate::shell_words::shell_assignment_value;
 use crate::shell_words::shell_segment_words_before;
+use crate::shell_words::unquoted_escape_character;
 
 const POSIX_SINGLE_QUOTED_APOSTROPHE: &str = "'\\''";
 const POSIX_DOUBLE_QUOTED_BANG: &str = "\"'!'\"";
@@ -354,7 +355,7 @@ fn current_path_completion_word(
         });
     }
 
-    let escape = (syntax != PathCompletionSyntax::Nushell).then_some(escape_character);
+    let escape = unquoted_escape_character(escape_character, syntax);
     if has_unescaped_char(raw, escape, |_, ch| {
         matches!(ch, '\'' | '"') || (escape == Some('`') && ch == ',')
     }) {
@@ -414,9 +415,9 @@ fn decode_path_spelling(
     escape_character: char,
     syntax: PathCompletionSyntax,
 ) -> Option<(String, usize)> {
-    let escapes = match quote {
-        Some(quote) => quote == '"',
-        None => syntax != PathCompletionSyntax::Nushell,
+    let escape = match quote {
+        Some(quote) => (quote == '"').then_some(escape_character),
+        None => unquoted_escape_character(escape_character, syntax),
     };
     let powershell = syntax == PathCompletionSyntax::ShellEscapes && escape_character == '`';
     let bash_expansions = syntax == PathCompletionSyntax::ShellEscapes
@@ -455,7 +456,7 @@ fn decode_path_spelling(
             return None;
         }
         let mut escaped = false;
-        if escapes && ch == escape_character {
+        if Some(ch) == escape {
             let &(_, next) = chars.peek()?;
             let escapes_next =
                 quote != Some('"') || double_quoted_escape_consumes(next, ch, syntax);
@@ -663,7 +664,7 @@ fn path_has_active_glob(word: &PathCompletionWord) -> bool {
     if word.quote.is_some() {
         return false;
     }
-    let escape = (word.syntax != PathCompletionSyntax::Nushell).then_some(word.escape_character);
+    let escape = unquoted_escape_character(word.escape_character, word.syntax);
     has_unescaped_char(&word.raw, escape, |_, ch| is_glob_char(ch))
 }
 

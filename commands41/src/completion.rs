@@ -1624,7 +1624,7 @@ mod tests {
     }
 
     #[test]
-    fn quoted_executable_path_preserves_backslashes_for_structured_completion() {
+    fn executable_path_preserves_backslashes_for_structured_completion() {
         let mut settings = command_settings(&["cargo"]);
         settings.command_completions = [CommandCompletion {
             command: "cargo".into(),
@@ -1658,6 +1658,12 @@ mod tests {
                 '\\',
                 r#"^"/tools\\local/cargo""#,
                 r"/tools\local/cargo",
+            ),
+            (
+                PathCompletionSyntax::Nushell,
+                '\\',
+                r"^C:\tools\cargo.exe",
+                r"C:\tools\cargo.exe",
             ),
         ] {
             settings.path_completion_syntax = syntax;

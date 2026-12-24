@@ -9,6 +9,13 @@ pub(crate) fn powershell_single_quote(ch: char) -> bool {
     matches!(ch, '\'' | '\u{2018}'..='\u{201b}')
 }
 
+pub(crate) fn unquoted_escape_character(
+    escape_character: char,
+    syntax: PathCompletionSyntax,
+) -> Option<char> {
+    (syntax != PathCompletionSyntax::Nushell).then_some(escape_character)
+}
+
 pub(crate) fn double_quoted_char_needs_escape(
     ch: char,
     escape_character: char,
@@ -97,7 +104,9 @@ impl CompletionWordScan {
             Some('"') if ch == escape_character => self.escaping_next = true,
             Some(quote) if ch == quote => self.quote = None,
             Some(_) => {}
-            None if ch == escape_character => self.escaping_next = true,
+            None if Some(ch) == unquoted_escape_character(escape_character, syntax) => {
+                self.escaping_next = true;
+            }
             None if matches!(ch, '\'' | '"') => self.quote = Some(ch),
             None if shell_whitespace(ch, escape_character) || is_operator_char(ch) => return true,
             None => {}
@@ -430,7 +439,7 @@ pub(crate) fn shell_segment_words_before(
             }
             Some(_) => {}
             None => {
-                if ch == escape_character {
+                if Some(ch) == unquoted_escape_character(escape_character, syntax) {
                     escaped = true;
                 } else if ch == '\'' || ch == '"' {
                     quote = Some(ch);
@@ -571,8 +580,23 @@ pub(crate) fn is_path_separator(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::PathCompletionSyntax;
+    use super::current_completion_word;
     use super::first_command_word;
     use super::shell_segment_words_before;
+
+    #[test]
+    fn nushell_bare_backslash_does_not_escape_the_word_boundary() {
+        let path = "C:\\tools\\";
+        let command = format!("{path} argument");
+        assert_eq!(
+            first_command_word(&command, '\\', PathCompletionSyntax::Nushell),
+            Some(path),
+        );
+        let word =
+            current_completion_word(&command, path.len(), '\\', PathCompletionSyntax::Nushell)
+                .unwrap();
+        assert_eq!(word.prefix, path);
+    }
 
     #[test]
     fn history_command_words_skip_substitutions_in_leading_assignments_and_redirects() {
