@@ -1050,12 +1050,17 @@ mod tests {
 
     #[test]
     fn iterm_copy_uses_the_clipboard_limit_above_the_metadata_limit() {
-        let mut term = osc_terminal_with_clipboard();
-        term.process(format!("\x1b]1337;Copy=:{}\x07", "YWJj".repeat(40_000)).as_bytes());
-        assert_eq!(
-            term.clipboard.get(ClipboardKind::Clipboard).unwrap().len(),
-            120_000
-        );
+        let expected = "abc".repeat(40_000);
+        let encoded = "YWJj".repeat(40_000);
+        for command in ["1337", "01337", "+01337"] {
+            let mut term = osc_terminal_with_clipboard();
+            term.process(format!("\x1b]{command};Copy=:{encoded}\x07").as_bytes());
+            assert_eq!(
+                term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+                Some(expected.as_str()),
+                "OSC {command}"
+            );
+        }
     }
 
     #[test]

@@ -80,14 +80,14 @@ pub fn command_limit(
     if prefix.starts_with(b"1337;File=") || prefix.starts_with(b"1337;FilePart=") {
         return vtepp::MAX_OSC_LEN;
     }
-    if prefix.starts_with(b"1337;Copy=:") {
-        return b"1337;Copy=:".len() + MAX_ENCODED_WRITE_BYTES;
-    }
-    let (command, _) = split_osc(prefix);
+    let (command, rest) = split_osc(prefix);
     match osc_number(command) {
         Some(52) => command.len() + MAX_CLIPBOARD_FIELDS,
         Some(5113) => command.len() + 1 + 16384,
         Some(0..=2 | 7 | 8 | 66) => vtepp::STRING_PREFIX_LEN,
+        Some(1337) => iterm::copy_payload(rest).map_or(METADATA_LIMIT, |data| {
+            prefix.len() - data.len() + MAX_ENCODED_WRITE_BYTES
+        }),
         _ => METADATA_LIMIT,
     }
 }

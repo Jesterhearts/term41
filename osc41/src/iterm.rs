@@ -81,14 +81,14 @@ pub fn parse_command(rest: &[u8]) -> Command<'_> {
             None => UNSUPPORTED,
         };
     }
-    if let Some(data) = rest.strip_prefix(b"Copy=:") {
-        return if data.is_empty() {
-            UNSUPPORTED
-        } else {
-            Command::Copy(data)
-        };
+    if let Some(data) = copy_payload(rest) {
+        return Command::Copy(data);
     }
     Command::Metadata(parse(rest))
+}
+
+pub(super) fn copy_payload(rest: &[u8]) -> Option<&[u8]> {
+    rest.strip_prefix(b"Copy=:").filter(|data| !data.is_empty())
 }
 
 /// Parse OSC 1337 directory, mark, user variable and query commands.
