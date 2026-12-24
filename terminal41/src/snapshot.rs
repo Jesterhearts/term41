@@ -237,7 +237,6 @@ impl SnapshotVisuals {
 pub struct SynchronizedScene {
     pub snapshot: Arc<TermSnapshot>,
     pub images: Arc<[crate::VisibleImage]>,
-    pub sticky_prompt: Option<RowSnapshot>,
     pub sampled_at: utils41::Instant,
 }
 
@@ -256,7 +255,6 @@ pub(crate) fn capture_synchronized_scene(terminal: &mut Terminal) {
     let snapshot = Arc::new(snapshot_terminal(terminal));
     terminal.synchronized_scene = Some(Arc::new(SynchronizedScene {
         images: snapshot.visuals.images.clone(),
-        sticky_prompt: snapshot.visuals.sticky_prompt.as_deref().cloned(),
         snapshot,
         sampled_at: Instant::now(),
     }));

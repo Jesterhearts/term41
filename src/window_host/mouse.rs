@@ -10,6 +10,8 @@ use renderer41::GutterCopyAction;
 use renderer41::GutterMenuAction;
 use renderer41::GutterPopupLayout;
 use renderer41::GutterPopupText;
+use renderer41::PermissionChoice;
+use renderer41::TabContextMenu;
 use renderer41::TabMenuAction;
 use renderer41::TabMenuLayout;
 use renderer41::build_tab_bar_layout;
@@ -81,9 +83,7 @@ use super::update_permission_hover;
 use super::update_tab_context_menu;
 use crate::app::WindowLifecycleEvent;
 use crate::renderer;
-use crate::renderer::PermissionChoice;
 use crate::renderer::RenderEvent;
-use crate::renderer::TabContextMenu;
 use crate::renderer::TabReorderDestination;
 
 /// Maximum time between clicks that still count as part of a sequence.
@@ -1530,7 +1530,7 @@ fn open_gutter_popup(host: &mut WindowHost) -> bool {
     clear_command_editor_selection_for_tab(host, tab_id);
     update_gutter_popup(
         &host.render,
-        Some(renderer::GutterPopup {
+        Some(renderer41::GutterPopup {
             tab_id,
             text: Arc::new(GutterPopupText {
                 rerun,
@@ -2028,9 +2028,9 @@ pub(crate) fn window_button_at(
     metrics: &WindowMetrics,
 ) -> Option<WindowButton> {
     match tab_bar_hover_at(mouse, render, metrics) {
-        Some(renderer::TabBarHover::Minimize) => Some(WindowButton::Minimize),
-        Some(renderer::TabBarHover::Maximize) => Some(WindowButton::Maximize),
-        Some(renderer::TabBarHover::Close) => Some(WindowButton::Close),
+        Some(renderer41::TabBarHover::Minimize) => Some(WindowButton::Minimize),
+        Some(renderer41::TabBarHover::Maximize) => Some(WindowButton::Maximize),
+        Some(renderer41::TabBarHover::Close) => Some(WindowButton::Close),
         _ => None,
     }
 }
@@ -2178,7 +2178,7 @@ pub(crate) fn is_on_new_tab_button(
 ) -> bool {
     matches!(
         tab_bar_hover_at(mouse, render, metrics),
-        Some(renderer::TabBarHover::NewTab)
+        Some(renderer41::TabBarHover::NewTab)
     )
 }
 
@@ -2202,7 +2202,7 @@ pub(crate) fn tab_bar_hover_at(
     mouse: &MouseRuntime,
     render: &RenderRuntime,
     metrics: &WindowMetrics,
-) -> Option<renderer::TabBarHover> {
+) -> Option<renderer41::TabBarHover> {
     let state = render.input_state.lock();
     if mouse.pos.1 < 0.0 || !mouse_in_tab_bar(mouse, &state) {
         return None;
@@ -2420,8 +2420,8 @@ mod tab_drag_tests {
 
     #[test]
     fn middle_click_closes_the_tab_under_the_pointer_before_tab_removal_is_repainted() {
+        use crate::renderer::tab_presentation::FramePresentationState;
         use crate::renderer::tab_presentation::PresentedTabBar;
-        use crate::renderer::tab_presentation::TabBarPresentation;
 
         let (mut host, _) = super::super::test_support::headless_host();
         let (sender, events) = std::sync::mpsc::channel();
@@ -2433,11 +2433,8 @@ mod tab_drag_tests {
             state.cell_width = 8;
             state.cell_height = 16;
             state.last_presented_tab = Some(a);
-            let (slots, entries) = TabBarPresentation::capture(&state).entries(
-                [a, b, c].into_iter().map(|id| (id, None, None)),
-                a,
-                None,
-            );
+            let (slots, entries) = FramePresentationState::capture(&mut state, None, false)
+                .entries([a, b, c].into_iter().map(|id| (id, None, None)), a, None);
             state.presented_tab_bar = Some(PresentedTabBar::new(400, 8, 16, slots, &entries));
             state.tab_order = vec![b, c];
             state.tab_count = 2;
@@ -2446,7 +2443,7 @@ mod tab_drag_tests {
         let x = old_b.x + old_b.width * 0.9;
         assert_eq!(
             build_tab_bar_layout(2, 400.0, 8.0).hover_at(x),
-            Some(renderer::TabBarHover::Tab(1))
+            Some(renderer41::TabBarHover::Tab(1))
         );
 
         handle_cursor_moved(&mut host, 20.0, 10.0, false);

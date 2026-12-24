@@ -1,10 +1,14 @@
 mod close;
 mod command_editor_config;
+pub(crate) mod frame_prep;
 pub(crate) mod grid;
+#[cfg(feature = "hardware-accelerated")]
+mod hardware;
 mod pasted_background;
 pub(crate) mod script_status;
 pub(crate) mod startup_background;
-pub(crate) mod sticky_prompt;
+#[cfg(test)]
+mod sticky_prompt;
 pub(crate) mod tab_launch;
 pub(crate) mod tab_presentation;
 mod tab_ui;
@@ -13,13 +17,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Weak;
-#[cfg(any(feature = "hardware-accelerated", all(test, unix)))]
+#[cfg(all(test, feature = "hardware-accelerated"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-#[cfg(feature = "hardware-accelerated")]
-use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -32,28 +34,12 @@ use config41::config;
 use config41::keybindings::Action;
 use font41::FontSystem;
 use parking_lot::Mutex;
-pub(crate) use renderer41::GutterPopup;
-pub(crate) use renderer41::PermissionChoice;
-pub(crate) use renderer41::PermissionModal;
-pub(crate) use renderer41::PreeditState;
-pub(crate) use renderer41::TabBarHover;
-pub(crate) use renderer41::TabContextMenu;
-pub(crate) use renderer41::compute_gutter_width;
-use renderer41::frame_state::FrameChrome;
-use renderer41::frame_state::TerminalFrame;
-use renderer41::frame_state::TerminalFrameMode;
-#[cfg(not(any(feature = "hardware-accelerated", test)))]
-use renderer41::frame_state::apply_sticky_prompt;
-#[cfg(feature = "hardware-accelerated")]
-use renderer41::frame_state::terminal_cursor_blinks;
+use renderer41::compute_gutter_width;
 #[cfg(all(test, unix))]
 use terminal41::TerminalProcessor;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
-#[cfg(any(feature = "hardware-accelerated", test))]
-use self::sticky_prompt::apply_to_snapshot as apply_sticky_prompt;
-use self::tab_presentation::InteractionPresentation;
 #[cfg(all(test, unix))]
 use self::test_support::connect_renderer;
 #[cfg(all(test, unix))]
@@ -67,18 +53,14 @@ use crate::renderer::command_editor_config::synced_command_editor_config;
 use crate::renderer::grid::resize_tab_to_grid;
 use crate::renderer::grid::update_terminal_cell_dimensions;
 use crate::renderer::pasted_background::PreparedWallpaperPaste;
-#[cfg(feature = "hardware-accelerated")]
-use crate::renderer::pasted_background::ResolvedBackground;
 use crate::renderer::pasted_background::WallpaperPasteWorker;
-use crate::renderer::pasted_background::begin_wallpaper_paste;
 use crate::renderer::pasted_background::clear_pasted_backgrounds;
 use crate::renderer::pasted_background::effective_background;
-use crate::renderer::pasted_background::read_wallpaper_paste;
-use crate::renderer::script_status::SoftwareScriptOutput;
+use crate::renderer::script_status::ScriptPresentation;
 pub(crate) use crate::renderer::tab_ui::move_tab;
-use crate::scripting::ScriptInput;
+#[cfg(all(test, unix))]
 use crate::scripting::ScriptOutput;
-use crate::scripting::ScriptRuntime;
+#[cfg(all(test, unix))]
 use crate::scripting::StatusText;
 use crate::session;
 use crate::window_host::ActionOwner;
@@ -92,29 +74,6 @@ use crate::window_host::action_owner;
 #[cfg(all(test, any(unix, feature = "hardware-accelerated")))]
 use crate::window_host::headless_host;
 use crate::window_host::report_unhandled_action;
-
-cfg_if::cfg_if! {
-    if #[cfg(feature = "hardware-accelerated")] {
-        use renderer_hw41::{AcquiredFrame, PresentedScene, Renderer};
-        use renderer41::TAB_SPARK_INTERVAL;
-        use terminal41::VisibleImage;
-        use self::tab_presentation::{PresentedTabBar, TabBarPresentation};
-    }
-}
-
-#[cfg(feature = "hardware-accelerated")]
-const FRAME_DURATION: Duration = Duration::from_millis(1000 / 60);
-
-#[cfg(feature = "hardware-accelerated")]
-fn acquire_with_background(renderer: &mut Renderer) -> Option<(AcquiredFrame, Duration)> {
-    // Overlap swapchain acquisition with wallpaper upload and composition.
-    let acquired = renderer.acquire_frame()?;
-    let start =
-        tracing::enabled!(target: "term41_pacing", tracing::Level::TRACE).then(Instant::now);
-    tracing::trace_span!(target: "term41_render", "advance_background")
-        .in_scope(|| renderer.advance_background_frame());
-    Some((acquired, start.map_or(Duration::ZERO, |at| at.elapsed())))
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TabReorderDestination {
@@ -195,13 +154,6 @@ pub(crate) enum RenderEvent {
     },
 }
 
-#[derive(Default)]
-struct AppliedTitle {
-    title: Option<String>,
-    tab_position: Option<(usize, usize)>,
-    exit_status: Option<String>,
-}
-
 pub(crate) struct RenderRestartSettings {
     pub(crate) opacity: f32,
     power_preference: PowerPreference,
@@ -225,15 +177,6 @@ impl RenderRestartSettings {
         config.power_preference = self.power_preference;
         config.vsync = self.vsync;
     }
-}
-
-#[cfg(feature = "hardware-accelerated")]
-struct TabPresentation {
-    id: TabId,
-    route: Arc<session::SessionRoute>,
-    frame: PreparedTerminalFrame,
-    tab_bar: PresentedTabBar,
-    image_tooltips_possible: bool,
 }
 
 /// Coalesce watcher notifications until the render thread reads the live
@@ -298,9 +241,7 @@ fn config_reload_coalesces_categories_until_consumed() {
 
 pub struct RenderHost {
     #[cfg(feature = "hardware-accelerated")]
-    renderer: Option<Renderer>,
-    #[cfg(feature = "hardware-accelerated")]
-    pending_tab: Option<TabPresentation>,
+    hardware: hardware::HardwareState,
     event_rx: mpsc::Receiver<RenderEvent>,
     transfer_rx: mpsc::Receiver<TabTransfer>,
     config_reload: Arc<PendingConfigReload>,
@@ -318,20 +259,7 @@ pub struct RenderHost {
     requested_dpi_scale: Option<f32>,
     requested_render_settings: RenderRestartSettings,
 
-    applied_title: AppliedTitle,
-    scripts: ScriptRuntime,
-    last_script_status_text: Option<StatusText>,
-    script_status_generation: u64,
-    last_software_script: Option<SoftwareScriptOutput>,
-    #[cfg(feature = "hardware-accelerated")]
-    last_rendered_tab_id: Option<TabId>,
-    #[cfg(feature = "hardware-accelerated")]
-    // Whether the last presented scene freezes terminal contents.
-    terminal_area_suspended: bool,
-    #[cfg(feature = "hardware-accelerated")]
-    tab_spark_visible: bool,
-    #[cfg(feature = "hardware-accelerated")]
-    last_visible_images: Arc<[VisibleImage]>,
+    script_presentation: ScriptPresentation,
 
     /// Last known window size in physical pixels. Updated on Resized events.
     window_size: (u32, u32),
@@ -345,12 +273,6 @@ pub struct RenderHost {
     window: Option<Arc<Window>>,
     render_thread_handle: Arc<term41::RenderWake>,
 
-    /// Last pixel position/size we handed to `set_ime_cursor_area`. Used to
-    /// skip redundant calls - winit queues each one to the main thread, so
-    /// hammering it every frame would churn without value.
-    #[cfg(feature = "hardware-accelerated")]
-    ime_cursor_area: Option<(f32, f32, f32, f32)>,
-
     wallpaper_paste: Option<WallpaperPasteWorker>,
     pasted_background_generation: Option<u64>,
     tab_launches: tab_launch::TabLaunches,
@@ -358,485 +280,6 @@ pub struct RenderHost {
 
     should_exit: bool,
     close: close::WindowClose,
-    #[cfg(feature = "hardware-accelerated")]
-    launch_presented: bool,
-}
-
-#[cfg(feature = "hardware-accelerated")]
-static GPU_PREPARATION_WORKERS: runtime41::BoundedSlots = runtime41::BoundedSlots::new(8);
-
-#[cfg(feature = "hardware-accelerated")]
-struct GpuPreparationWorker {
-    slot: Option<runtime41::SlotPermit<'static>>,
-    waiter: Thread,
-}
-
-#[cfg(feature = "hardware-accelerated")]
-impl Drop for GpuPreparationWorker {
-    fn drop(&mut self) {
-        drop(self.slot.take());
-        self.waiter.unpark();
-    }
-}
-
-#[cfg(feature = "hardware-accelerated")]
-fn start_gpu_preparation<T: Send + 'static>(
-    prepare: impl FnOnce() -> Option<T> + Send + 'static
-) -> std::io::Result<mpsc::Receiver<Option<T>>> {
-    let slot = GPU_PREPARATION_WORKERS
-        .try_acquire()
-        .ok_or_else(|| std::io::Error::other("too many GPU preparations are still running"))?;
-    let worker = GpuPreparationWorker {
-        slot: Some(slot),
-        waiter: std::thread::current(),
-    };
-    let (finished, result) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("gpu-prepare".into())
-        .spawn(move || {
-            let _worker = worker;
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(prepare)).unwrap_or(None);
-            let _ = finished.send(result);
-        })?;
-    Ok(result)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TerminalFrameSource {
-    Live,
-    NewCapture,
-    PreviousPresentation,
-    ChromeOnly,
-    PendingSnapshot { reuse_rows: bool },
-    RetainedAfterWorkerFailure,
-}
-
-pub(crate) struct PreparedTerminalFrame {
-    pub(crate) scene: session::PresentedTerminalScene,
-    pub(crate) captured_selection: Option<Arc<terminal41::selection::CapturedSelection>>,
-    source: TerminalFrameSource,
-}
-
-pub(crate) fn frame_chrome<'a>(
-    interaction: &'a InteractionPresentation,
-    tabs: &'a [renderer41::TabBarEntry<'a>],
-    new_tab_text: smol_str::SmolStr,
-    maximized: bool,
-) -> FrameChrome<'a> {
-    FrameChrome {
-        tabs,
-        new_tab_text,
-        hovered_button: interaction.hovered_button,
-        maximized,
-        tab_menu: interaction
-            .tab_context_menu
-            .as_ref()
-            .map(|menu| (menu.x, menu.hovered_item)),
-        gutter_popup: interaction.gutter_popup.as_ref(),
-        command_editor: interaction.command_editor.as_ref(),
-    }
-}
-
-impl PreparedTerminalFrame {
-    fn new(
-        selection: Option<Arc<terminal41::selection::CapturedSelection>>,
-        scene: session::PresentedTerminalScene,
-        source: TerminalFrameSource,
-    ) -> Self {
-        let captured_selection =
-            selection.filter(|selection| selection.matches_scene(&scene.snapshot));
-        Self {
-            scene,
-            source,
-            captured_selection,
-        }
-    }
-
-    pub(crate) fn mode(&self) -> TerminalFrameMode {
-        match self.source {
-            TerminalFrameSource::Live => TerminalFrameMode::Live,
-            TerminalFrameSource::PreviousPresentation
-            | TerminalFrameSource::RetainedAfterWorkerFailure => TerminalFrameMode::Frozen {
-                refresh_rows: false,
-            },
-            TerminalFrameSource::NewCapture | TerminalFrameSource::ChromeOnly => {
-                TerminalFrameMode::Frozen { refresh_rows: true }
-            }
-            TerminalFrameSource::PendingSnapshot { reuse_rows } => TerminalFrameMode::Frozen {
-                refresh_rows: !reuse_rows,
-            },
-        }
-    }
-
-    pub(crate) fn render_input(
-        &self,
-        tab_id: TabId,
-    ) -> TerminalFrame<'_> {
-        TerminalFrame {
-            tab_id,
-            snapshot: &self.scene.snapshot,
-            images: &self.scene.images,
-            mode: self.mode(),
-            blink_sampled_at: self.scene.blink_sampled_at,
-            selection: self.captured_selection.as_ref(),
-        }
-    }
-
-    fn is_pending_snapshot(&self) -> bool {
-        matches!(self.source, TerminalFrameSource::PendingSnapshot { .. })
-    }
-
-    /// After a successful paint, mark the launch complete once terminal rows
-    /// have been presented.
-    pub(crate) fn acknowledge_launch(
-        &self,
-        launch_presented: &mut bool,
-    ) -> bool {
-        if *launch_presented
-            || self.is_pending_snapshot()
-            || self.source == TerminalFrameSource::ChromeOnly
-        {
-            return false;
-        }
-        *launch_presented = true;
-        true
-    }
-
-    pub(crate) fn filter_interaction(
-        &self,
-        interaction: &mut InteractionPresentation,
-    ) {
-        if self.is_pending_snapshot()
-            || self.source == TerminalFrameSource::RetainedAfterWorkerFailure
-        {
-            // Terminal-local input belongs to the new rows and cursor. Window
-            // controls and their dialogs can still update over the old scene.
-            interaction.command_editor = None;
-            interaction.overlays.image_hover_pointer = None;
-            if interaction
-                .overlays
-                .preedit
-                .as_ref()
-                .is_some_and(|preedit| {
-                    matches!(
-                        preedit.field,
-                        renderer41::PreeditField::Terminal | renderer41::PreeditField::Find
-                    )
-                })
-            {
-                interaction.overlays.preedit = None;
-            }
-        }
-    }
-
-    pub(crate) fn image_tooltips_possible(&self) -> bool {
-        !self.is_pending_snapshot()
-            && self.source != TerminalFrameSource::RetainedAfterWorkerFailure
-            && self.scene.images.iter().any(|image| image.name.is_some())
-    }
-
-    pub(crate) fn commit_if_presented(
-        &self,
-        route: &session::SessionRoute,
-        presented: bool,
-    ) {
-        if presented
-            && matches!(
-                self.source,
-                TerminalFrameSource::Live
-                    | TerminalFrameSource::NewCapture
-                    | TerminalFrameSource::PreviousPresentation
-            )
-        {
-            // A reused scene can still contain a freshly painted status row.
-            if self.source == TerminalFrameSource::Live
-                && let Some(published) = self.scene.snapshot.visuals.published_at
-            {
-                tracing::trace!(
-                    target: "term41_freshness",
-                    generation = self.scene.snapshot.generation,
-                    age_us = published.elapsed().as_micros() as u64,
-                    "snapshot presented"
-                );
-            }
-            route.commit_presentation(self.scene.clone());
-        }
-    }
-}
-
-fn chrome_only_scene(incoming: &terminal41::TermSnapshot) -> session::PresentedTerminalScene {
-    session::PresentedTerminalScene {
-        snapshot: Arc::new(renderer41::frame_state::initial_synchronized_snapshot(
-            incoming,
-        )),
-        images: Arc::new([]),
-        blink_sampled_at: Instant::now(),
-    }
-}
-
-pub(crate) fn prepare_pending_terminal_frame(
-    incoming: &terminal41::TermSnapshot,
-    route: &session::SessionRoute,
-    worker_failed: bool,
-) -> PreparedTerminalFrame {
-    let (previous, selection) = route.presentation_snapshot();
-    if worker_failed && let Some(scene) = previous {
-        // A failed worker can never publish the resized rows. The last scene
-        // is still safe to paint, including its images and frozen cursor.
-        return PreparedTerminalFrame::new(
-            selection,
-            scene,
-            TerminalFrameSource::RetainedAfterWorkerFailure,
-        );
-    }
-    let reuse_rows = previous.is_some();
-    let scene = previous.unwrap_or_else(|| {
-        let mut scene = chrome_only_scene(incoming);
-        let snapshot = Arc::make_mut(&mut scene.snapshot);
-        snapshot.rows.clear();
-        snapshot.status_line_row = None;
-        snapshot.status_display = terminal41::StatusDisplayKind::None;
-        snapshot.total_rows = snapshot.viewport_rows;
-        snapshot.search_active = false;
-        snapshot.search = None;
-        scene
-    });
-    PreparedTerminalFrame::new(
-        selection,
-        scene,
-        TerminalFrameSource::PendingSnapshot { reuse_rows },
-    )
-}
-
-pub(crate) fn prepare_terminal_frame(
-    incoming: &Arc<terminal41::TermSnapshot>,
-    route: &session::SessionRoute,
-    terminal: &Mutex<terminal41::Terminal>,
-    worker_failed: bool,
-    row_pitch: impl FnOnce(&terminal41::TermSnapshot) -> f32,
-    script_status: Option<(&StatusText, u64)>,
-) -> PreparedTerminalFrame {
-    let (mut scene, source, selection) = if incoming.synchronized_update_active {
-        let (previous, selection) = route.presentation_snapshot();
-        let (scene, is_new) = session::scene_for_synchronized_update(incoming, previous);
-        if let Some(mut scene) = scene {
-            scene.snapshot = Arc::new(renderer41::frame_state::suspended_terminal_snapshot(
-                &scene.snapshot,
-                incoming,
-            ));
-            let source = if is_new {
-                TerminalFrameSource::NewCapture
-            } else {
-                TerminalFrameSource::PreviousPresentation
-            };
-            (scene, source, selection)
-        } else {
-            (
-                chrome_only_scene(incoming),
-                TerminalFrameSource::ChromeOnly,
-                selection,
-            )
-        }
-    } else {
-        if incoming.visuals.resized() {
-            return prepare_pending_terminal_frame(incoming, route, worker_failed);
-        }
-        let sampled_at = Instant::now();
-        let pitch = std::cell::LazyCell::new(|| row_pitch(incoming));
-        // Only resample animations or pitch-dependent clipping when the
-        // producer still has this grid. Never wait for or mix in newer rows.
-        let images = if incoming.visuals.needs_image_sample(|| *pitch)
-            && let Some(terminal) = terminal.try_lock()
-            && terminal.matches_render_snapshot(incoming)
-        {
-            terminal41::view::visible_image_sources_at_pitch(
-                terminal.active(),
-                terminal.viewport(),
-                terminal.cell_height(),
-                terminal.cell_width(),
-                *pitch,
-                terminal.kitty_images(),
-                terminal.palette(),
-                sampled_at,
-            )
-            .collect()
-        } else {
-            incoming.visuals.images.clone()
-        };
-        let mut snapshot = incoming.clone();
-        if let Some(prompt) = &incoming.visuals.sticky_prompt {
-            apply_sticky_prompt(Arc::make_mut(&mut snapshot), Some(prompt.as_ref().clone()));
-        }
-        (
-            session::PresentedTerminalScene {
-                snapshot,
-                images,
-                blink_sampled_at: sampled_at,
-            },
-            TerminalFrameSource::Live,
-            route.captured_selection(),
-        )
-    };
-    if let Some((status, generation)) = script_status
-        && scene.snapshot.status_line_row.is_some()
-    {
-        script_status::apply_script_status_line(
-            Arc::make_mut(&mut scene.snapshot),
-            Some(status),
-            generation,
-        );
-    }
-    PreparedTerminalFrame::new(selection, scene, source)
-}
-
-#[cfg(all(test, unix))]
-#[test]
-fn synchronized_status_refresh_preserves_host_text_and_does_not_repeat_script_text() {
-    use terminal41::StatusDisplayKind;
-
-    let (tab, _endpoint, _reader) = test_support::test_tab_pty(TabId(1), "exec cat");
-    let mut processor = TerminalProcessor::new();
-    let mut publish = |bytes: &[u8], cols| {
-        let mut terminal = tab.terminal.lock();
-        terminal.resize(cols, 24);
-        processor.process_bytes(&mut terminal, bytes);
-        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal);
-        output.read().clone()
-    };
-    let script = StatusText::Append("SCRIPT".to_owned());
-    let prepare = |incoming: &Arc<terminal41::TermSnapshot>| {
-        prepare_terminal_frame(
-            incoming,
-            &tab.route,
-            &tab.terminal,
-            false,
-            |_| 16.0,
-            Some((&script, 1)),
-        )
-    };
-    let status_text = |frame: &PreparedTerminalFrame| {
-        let snapshot = &frame.scene.snapshot;
-        snapshot
-            .rows
-            .iter()
-            .find(|row| Some(row.screen_row) == snapshot.status_line_row)
-            .unwrap()
-            .cells
-            .concat()
-    };
-
-    let frozen = prepare(&publish(b"\x1b[1$~\x1b[?2026h", 80));
-    let original_status = status_text(&frozen);
-    assert_eq!(original_status.matches("SCRIPT").count(), 1);
-    frozen.commit_if_presented(&tab.route, true);
-
-    let resized = prepare(&publish(b"", 100));
-    assert!(resized.source == TerminalFrameSource::PreviousPresentation);
-    assert_eq!(status_text(&resized), original_status);
-
-    let host_writable = prepare(&publish(b"\x1b[2$~\x1b[1$}host status\x1b[0$}", 80));
-    assert!(host_writable.source == TerminalFrameSource::PreviousPresentation);
-    assert_eq!(
-        host_writable.scene.snapshot.status_display,
-        StatusDisplayKind::HostWritable
-    );
-    assert_eq!(status_text(&host_writable).trim_end(), "host status");
-    host_writable.commit_if_presented(&tab.route, true);
-
-    let failed = prepare(&publish(b"\x1b[1$}\rfailed draw\x1b[0$}", 80));
-    assert_eq!(status_text(&failed).trim_end(), "failed draw");
-    failed.commit_if_presented(&tab.route, false);
-
-    let resized = prepare(&publish(b"", 100));
-    assert!(resized.source == TerminalFrameSource::PreviousPresentation);
-    assert_eq!(
-        resized.scene.snapshot.status_display,
-        StatusDisplayKind::HostWritable
-    );
-    assert_eq!(status_text(&resized).trim_end(), "host status");
-}
-
-#[cfg(all(test, unix))]
-#[test]
-fn newer_parser_output_cannot_starve_published_rows_or_mix_image_generations() {
-    let (tab, _endpoint, _reader) = test_support::test_tab_pty(TabId(1), "exec cat");
-    let mut processor = terminal41::TerminalProcessor::new();
-    let mut publish = |bytes: &[u8]| {
-        let mut terminal = tab.terminal.lock();
-        processor.process_bytes(&mut terminal, bytes);
-        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal);
-        output.read().clone()
-    };
-    let prepare = |snapshot| {
-        prepare_terminal_frame(snapshot, &tab.route, &tab.terminal, false, |_| 15.5, None)
-    };
-    let initial = publish(b"first\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
-    let painted = prepare(&initial);
-    assert_eq!(painted.scene.images.len(), 1);
-    painted.commit_if_presented(&tab.route, true);
-
-    let next = publish(b" second");
-    publish(b"\x1b[2Jthird");
-    let busy = tab.terminal.lock();
-    let frame = prepare(&next);
-    drop(busy);
-    assert!(!frame.mode().is_frozen());
-    assert!(Arc::ptr_eq(&frame.scene.snapshot, &next));
-    assert!(
-        frame.scene.snapshot.rows[0]
-            .cells
-            .concat()
-            .contains("second")
-    );
-    assert_eq!(frame.scene.images.len(), 1);
-    assert_eq!(frame.scene.images[0].id, painted.scene.images[0].id);
-    frame.commit_if_presented(&tab.route, true);
-    assert!(Arc::ptr_eq(
-        &tab.route.presented_scene().as_ref().unwrap().snapshot,
-        &next
-    ));
-
-    let latest = publish(b"");
-    let resumed = prepare(&latest);
-    assert!(!resumed.mode().is_frozen());
-    assert!(resumed.scene.images.is_empty());
-    resumed.commit_if_presented(&tab.route, true);
-    assert!(Arc::ptr_eq(
-        &tab.route.presented_scene().as_ref().unwrap().snapshot,
-        &latest,
-    ));
-}
-
-#[cfg(all(test, unix, feature = "hardware-accelerated"))]
-#[test]
-fn resizing_without_a_live_publisher_stops_terminal_frame_wakeups() {
-    let (tab, _endpoint, _reader) = test_support::test_tab_pty(TabId(1), "exec cat");
-    let incoming = {
-        let mut terminal = tab.terminal.lock();
-        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal);
-        output.read().clone()
-    };
-    let prepare =
-        || prepare_terminal_frame(&incoming, &tab.route, &tab.terminal, false, |_| 16.0, None);
-    let painted = prepare();
-    painted.commit_if_presented(&tab.route, true);
-
-    tab.terminal.lock().resize(40, 10);
-    let resized = prepare();
-    assert!(Arc::ptr_eq(
-        &resized.scene.snapshot,
-        &painted.scene.snapshot
-    ));
-    let expired_deadline = Some(Duration::ZERO);
-    assert_eq!(
-        terminal_blink_wait(
-            resized.mode().is_frozen(),
-            expired_deadline,
-            expired_deadline
-        ),
-        None,
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -857,16 +300,10 @@ impl RenderHost {
         initial_tab_id: TabId,
         launch_directory: Option<PathBuf>,
     ) -> Self {
-        let scripts = ScriptRuntime::discover(
-            config41::scripts_dir_path(),
-            &config.script_permissions,
-            render_thread_handle.clone(),
-        );
+        let script_presentation = ScriptPresentation::new(&config, render_thread_handle.clone());
         Self {
             #[cfg(feature = "hardware-accelerated")]
-            renderer: None,
-            #[cfg(feature = "hardware-accelerated")]
-            pending_tab: None,
+            hardware: hardware::HardwareState::default(),
             event_rx,
             transfer_rx,
             config_reload,
@@ -881,34 +318,18 @@ impl RenderHost {
             requested_dpi_scale: config.dpi_scale,
             requested_render_settings: RenderRestartSettings::from_config(&config),
             config,
-            applied_title: AppliedTitle::default(),
-            scripts,
-            last_script_status_text: None,
-            script_status_generation: 1,
-            last_software_script: None,
-            #[cfg(feature = "hardware-accelerated")]
-            last_rendered_tab_id: None,
-            #[cfg(feature = "hardware-accelerated")]
-            terminal_area_suspended: false,
-            #[cfg(feature = "hardware-accelerated")]
-            tab_spark_visible: false,
-            #[cfg(feature = "hardware-accelerated")]
-            last_visible_images: Arc::new([]),
+            script_presentation,
             window_size: (0, 0),
             window_resize_epoch: 0,
             initial_font_pitch: None,
             window: None,
             render_thread_handle,
-            #[cfg(feature = "hardware-accelerated")]
-            ime_cursor_area: None,
             wallpaper_paste: None,
             pasted_background_generation: None,
             tab_launches: Default::default(),
             input_state,
             should_exit: false,
             close: close::WindowClose::default(),
-            #[cfg(feature = "hardware-accelerated")]
-            launch_presented: false,
         }
     }
 
@@ -956,247 +377,6 @@ impl RenderHost {
         }
     }
 
-    #[cfg(feature = "hardware-accelerated")]
-    fn run_hardware_loop(
-        &mut self,
-        window: Arc<Window>,
-        display: OwnedDisplayHandle,
-        startup_release_rx: mpsc::Receiver<Vec<Tab>>,
-        start_time: Instant,
-        app_started: Instant,
-        background: Option<startup_background::StartupBackground>,
-    ) -> Result<(), &'static str> {
-        let power_preference = self.config.power_preference;
-        let prepared = self.prepare_gpu(&startup_release_rx, move || {
-            tracing::debug_span!("prepare_renderer")
-                .in_scope(|| Renderer::prepare(display, power_preference, None, 1.0))
-        });
-        if self.should_exit {
-            return Ok(());
-        }
-        let Some(prepared) = prepared else {
-            drop(background);
-            error!("gpu: initialization failed; continuing with software rendering");
-            self.proxy.send_event(WindowMessage::UseSoftwareRenderer);
-            self.run_software_frames();
-            return Ok(());
-        };
-
-        prepared.subscribe_device_loss(self.render_thread_handle.thread_handle());
-        #[cfg(target_os = "macos")]
-        let surface = {
-            let (reply, result) = mpsc::sync_channel(1);
-            self.proxy.send_event(WindowMessage::PrepareStartupSurface {
-                factory: prepared.surface_factory(),
-                reply,
-            });
-            match result.recv() {
-                Ok(Some(surface)) => surface,
-                Ok(None) => {
-                    drop(background);
-                    self.proxy.send_event(WindowMessage::UseSoftwareRenderer);
-                    self.run_software_frames();
-                    return Ok(());
-                }
-                Err(_) => return Ok(()),
-            }
-        };
-        let wallpaper = effective_background(&self.config);
-        if let ResolvedBackground::Pasted { path, .. } = &wallpaper
-            && self.config.background_image.is_some()
-        {
-            info!(
-                "background: pasted image at {} overrides config background_image; clear it via \
-                 Ctrl+Shift+Backspace to revert",
-                path.display()
-            );
-        }
-        let (reply, released) = mpsc::sync_channel(1);
-        self.proxy
-            .send_event(WindowMessage::ReleaseStartupSurface { reply });
-        if released.recv().is_err() {
-            return Ok(());
-        }
-        let renderer = tracing::debug_span!("create_renderer").in_scope(|| {
-            #[cfg(not(target_os = "macos"))]
-            let surface = prepared.surface_factory().create(window.clone())?;
-            Renderer::from_prepared(
-                prepared,
-                surface,
-                window.inner_size(),
-                self.config.opacity,
-                self.config.gutter,
-                self.config.vsync,
-                app_started,
-            )
-        });
-        let Some(mut renderer) = renderer else {
-            drop(background);
-            self.restore_software_renderer();
-            return Ok(());
-        };
-        let (path, generation) = wallpaper.into_path_and_generation();
-        if let Some(background) =
-            background.filter(|bg| bg.matches(path.as_deref()) && bg.playback.is_usable())
-        {
-            renderer.set_startup_background(
-                background.path,
-                self.config.background_opacity,
-                background.playback,
-                background.preview,
-            );
-        } else {
-            renderer.set_background(path.as_deref(), self.config.background_opacity);
-        }
-        let frame_ready = Arc::new(AtomicBool::new(false));
-        self.renderer = Some(renderer);
-        self.pasted_background_generation = generation;
-
-        let mut frames = 0u64;
-        let mut first_frame = true;
-        let mut deferred_snapshot = false;
-        let mut last_frame_time = Instant::now();
-        loop {
-            if !first_frame {
-                let mut wait = self.next_render_wait(last_frame_time.elapsed());
-                if self.render_thread_handle.redraw_requested()
-                    || (self
-                        .renderer
-                        .as_ref()
-                        .is_some_and(Renderer::presentation_ready)
-                        && (!self.tabs.is_empty() || self.can_present_empty_window()))
-                {
-                    wait = Some(Duration::ZERO);
-                }
-                self.wait_for_work(wait);
-                if self
-                    .renderer
-                    .as_mut()
-                    .is_some_and(Renderer::take_frame_wait)
-                    && !self.wait_for_redraw(&frame_ready)
-                {
-                    break;
-                }
-            }
-            let start = Instant::now();
-            first_frame = false;
-            let request = self.render_thread_handle.take_request();
-            let fonts_changed = self.sync_loaded_font_metrics();
-            if !fonts_changed
-                && let Some(ready) = self.pending_surface_ready(last_frame_time.elapsed())
-            {
-                match pending_frame_action(request, deferred_snapshot, ready) {
-                    PendingFrameAction::Wait => {
-                        // present_pending polls acquisition and registers this
-                        // thread before leaving a frame pending. That wake must
-                        // read the latest snapshot even if output has stopped.
-                        deferred_snapshot = true;
-                        continue;
-                    }
-                    PendingFrameAction::Present => {
-                        self.finish_pending_frame();
-                        continue;
-                    }
-                    PendingFrameAction::Rebuild => {}
-                }
-            }
-            let redraw = request != term41::Redraw::None || deferred_snapshot;
-            deferred_snapshot = false;
-            last_frame_time = start;
-            let wallpaper_only = !redraw
-                && !fonts_changed
-                && self.pending_tab.is_none()
-                && !self.config_reload.is_pending()
-                && !self.tab_launches.has_pending();
-            self.pending_tab = None;
-            if let Some(renderer) = &mut self.renderer {
-                renderer.discard_pending_frame();
-            }
-
-            if !self.session_tick() {
-                break;
-            }
-            if self
-                .renderer
-                .as_ref()
-                .is_some_and(Renderer::lost_device_or_surface)
-            {
-                self.restore_software_renderer();
-                return Ok(());
-            }
-            let _frame = tracing::trace_span!(
-                target: "term41_render",
-                "hardware_frame",
-                thread = ?std::thread::current().id(),
-                frame = frames + 1,
-            )
-            .entered();
-            let timing = tracing::enabled!(target: "term41_pacing", tracing::Level::TRACE);
-            let render_start = timing.then(Instant::now);
-            let background = tracing::trace_span!(target: "term41_render", "render_frame")
-                .in_scope(|| {
-                    if wallpaper_only
-                        && self.last_rendered_tab_id == Some(self.active_tab_id)
-                        && !self.terminal_area_suspended
-                        && !self.tab_spark_visible
-                        && !self.render_thread_handle.redraw_requested()
-                        && let Some(renderer) = self.renderer.as_mut()
-                        && let Some(elapsed) = renderer.render_wallpaper()
-                    {
-                        return Some(elapsed);
-                    }
-                    self.render_frame()
-                })
-                .unwrap_or_default();
-            if let Some(render) = render_start {
-                let render_time = render.elapsed().saturating_sub(background);
-                tracing::trace!(
-                    target: "term41_pacing",
-                    session_us = (render - last_frame_time).as_micros() as u64,
-                    background_us = background.as_micros() as u64,
-                    render_us = render_time.as_micros() as u64,
-                    "hardware iteration"
-                );
-            }
-
-            frames += 1;
-            if frames.is_multiple_of(100) {
-                debug!(
-                    "rendering at {:0.0} fps",
-                    frames as f64 / start_time.elapsed().as_secs_f64()
-                );
-            }
-        }
-
-        Ok(())
-    }
-
-    // A covered window can wait indefinitely. Keep handling session events,
-    // but leave redraw requests queued until winit releases the frame.
-    #[cfg(feature = "hardware-accelerated")]
-    fn wait_for_redraw(
-        &mut self,
-        ready: &Arc<AtomicBool>,
-    ) -> bool {
-        ready.store(false, Ordering::Relaxed);
-        self.proxy
-            .send_event(WindowMessage::RequestHardwareRedraw(ready.clone()));
-        loop {
-            if !self.session_tick() {
-                return false;
-            }
-            if ready.load(Ordering::Acquire)
-                || self
-                    .renderer
-                    .as_ref()
-                    .is_some_and(Renderer::lost_device_or_surface)
-            {
-                return true;
-            }
-            self.wait_for_work(None);
-        }
-    }
-
     /// Manage sessions and scripts while the window thread presents frames.
     #[cfg(not(feature = "hardware-accelerated"))]
     fn run_software_loop(
@@ -1211,18 +391,6 @@ impl RenderHost {
         self.run_software_frames();
     }
 
-    #[cfg(feature = "hardware-accelerated")]
-    fn restore_software_renderer(&mut self) {
-        warn!("GPU surface or device unavailable; continuing with software rendering");
-        self.renderer = None;
-        self.last_visible_images = Arc::new([]);
-        self.proxy
-            .send_event(WindowMessage::RestoreSoftwareRenderer(Box::new(
-                self.font_system.fork(),
-            )));
-        self.run_software_frames();
-    }
-
     fn run_software_frames(&mut self) {
         self.sync_software_layout();
         let (path, generation) = effective_background(&self.config).into_path_and_generation();
@@ -1232,36 +400,6 @@ impl RenderHost {
         while self.software_tick() {
             self.wait_for_work(None);
         }
-    }
-
-    #[cfg(feature = "hardware-accelerated")]
-    fn prepare_gpu<T: Send + 'static>(
-        &mut self,
-        startup_release_rx: &mpsc::Receiver<Vec<Tab>>,
-        prepare: impl FnOnce() -> Option<T> + Send + 'static,
-    ) -> Option<T> {
-        let preparation = start_gpu_preparation(prepare);
-        self.proxy.send_event(WindowMessage::TakeStartupTabs);
-        let Ok(tabs) = startup_release_rx.recv() else {
-            self.should_exit = true;
-            return None;
-        };
-        self.accept_startup_tabs(tabs);
-        self.sync_software_layout();
-        let preparation = preparation
-            .inspect_err(|error| warn!("gpu: cannot start initialization: {error}"))
-            .ok()?;
-        while self.software_tick() {
-            if !self.close.blocks_gpu_startup() {
-                match preparation.try_recv() {
-                    Ok(result) => return result,
-                    Err(mpsc::TryRecvError::Disconnected) => return None,
-                    Err(mpsc::TryRecvError::Empty) => {}
-                }
-            }
-            self.wait_for_work(None);
-        }
-        None
     }
 
     fn wait_for_work(
@@ -1286,18 +424,12 @@ impl RenderHost {
             .position(|tab| tab.id == self.active_tab_id)
         {
             let snapshot = self.tabs[active_idx].snapshot_output.lock().read().clone();
-            let script = self.sync_active_tab_script(active_idx, &snapshot);
-            let display = SoftwareScriptOutput {
-                tab_id: self.active_tab_id,
-                title: script.title,
-                status: script.status_text,
-                generation: self.script_status_generation,
-            };
-            if self.last_software_script.as_ref() != Some(&display) {
-                self.proxy
-                    .send_event(WindowMessage::SoftwareScriptOutput(display.clone()));
-                self.last_software_script = Some(display);
-            }
+            self.script_presentation.sync_software_script(
+                &self.tabs,
+                active_idx,
+                &snapshot,
+                &self.proxy,
+            );
         }
         if let Some(window) = &self.window {
             window.request_redraw();
@@ -1370,8 +502,8 @@ impl RenderHost {
         if !self.tabs.iter().any(|tab| tab.id == self.active_tab_id) {
             self.active_tab_id = self.tabs[0].id;
         }
-        self.sync_tab_font_dimensions();
-        self.sync_snapshot_visibility();
+        self.update_unfitted_tab_cell_dimensions();
+        self.reconcile_active_tab_grid();
         self.sync_active_input_tab();
     }
 
@@ -1427,7 +559,7 @@ impl RenderHost {
                     let Some(mut attached) = tab.attach() else {
                         continue;
                     };
-                    attached.window_sync_epoch = self.window_resize_epoch;
+                    attached.window_sync_epoch = None;
                     let id = attached.id;
                     if recover_on_stop {
                         self.uncommitted_attachments
@@ -1460,7 +592,11 @@ impl RenderHost {
                         // the terminal and PTY need the destination cell size.
                         update_terminal_cell_dimensions(attached, &self.font_system);
                     }
-                    self.sync_active_tab_grid(grid_size);
+                    if self.active_tab_id == id {
+                        self.reconcile_active_tab_grid();
+                    } else {
+                        self.sync_input_state();
+                    }
                     self.proxy
                         .send_lifecycle_event(WindowLifecycleEvent::TabAttached {
                             id,
@@ -1536,70 +672,9 @@ impl RenderHost {
         true
     }
 
-    #[cfg(feature = "hardware-accelerated")]
-    fn next_render_wait(
-        &self,
-        last_frame_duration: Duration,
-    ) -> Option<Duration> {
-        if self.tabs.is_empty() && !self.can_present_empty_window() {
-            return None;
-        }
-        let Some(renderer) = self.renderer.as_ref() else {
-            return Some(Duration::ZERO);
-        };
-        let retry = renderer.frame_retry_wait();
-        if renderer.surface_occluded() || retry.is_some() {
-            return retry;
-        }
-        let bell = renderer.visual_bell_needs_frame();
-        let Some(tab) = self.active_tab() else {
-            // The empty window can still show wallpaper or a fading bell.
-            return animation_frame_wait(last_frame_duration, bell, false, None)
-                .into_iter()
-                .chain(renderer.background_frame_wait())
-                .min();
-        };
-        let output = tab.snapshot_output.lock();
-        let snap = output.output_buffer();
-        let cursor_blinks = terminal_cursor_blinks(snap);
-        let (suspended, spark, images) = match &self.pending_tab {
-            Some(tab) => (
-                tab.frame.mode().is_frozen(),
-                renderer.pending_tab_spark_animates(),
-                &tab.frame.scene.images,
-            ),
-            None => (
-                self.terminal_area_suspended,
-                self.tab_spark_visible,
-                &self.last_visible_images,
-            ),
-        };
-        let terminal_frozen = suspended || snap.synchronized_update_active;
-        drop(output);
-        let image = images
-            .iter()
-            .filter(|_| !suspended)
-            .filter_map(|image| image.next_frame_in)
-            .min();
-        terminal_blink_wait(
-            terminal_frozen,
-            cursor_blinks.then(|| renderer.cursor_blink_wait()),
-            renderer.text_blink_wait(),
-        )
-        .into_iter()
-        .chain(animation_frame_wait(
-            last_frame_duration,
-            bell,
-            spark,
-            image,
-        ))
-        .chain(renderer.background_frame_wait())
-        .min()
-    }
-
     fn sync_software_layout(&self) {
         #[cfg(feature = "hardware-accelerated")]
-        if self.renderer.is_some() {
+        if self.hardware.renderer.is_some() {
             return;
         }
         self.proxy.send_event(WindowMessage::SoftwareLayout {
@@ -1617,8 +692,11 @@ impl RenderHost {
     ) {
         match event {
             RenderEvent::Resized { width, height } => {
-                self.window_size = (*width, *height);
-                self.handle_resize();
+                let size = (*width, *height);
+                if self.window_size != size {
+                    self.window_size = size;
+                    self.handle_resize();
+                }
             }
             RenderEvent::Action(action) => {
                 self.run_action(*action);
@@ -1682,26 +760,6 @@ impl RenderHost {
         }
     }
 
-    #[cfg(feature = "hardware-accelerated")]
-    fn update_ime_cursor_area(
-        &mut self,
-        new_area: Option<(f32, f32, f32, f32)>,
-    ) {
-        let (Some(window), Some(new_area)) = (self.window.as_ref(), new_area) else {
-            return;
-        };
-        if self.ime_cursor_area == Some(new_area) {
-            return;
-        }
-        self.ime_cursor_area = Some(new_area);
-
-        let (x, y, cell_w, cell_h) = new_area;
-        window.set_ime_cursor_area(
-            winit::dpi::PhysicalPosition::new(x as f64, y as f64),
-            winit::dpi::PhysicalSize::new(cell_w as f64, cell_h as f64),
-        );
-    }
-
     // -- Actions ------------------------------------------------------------
 
     fn run_action(
@@ -1721,7 +779,7 @@ impl RenderHost {
             Action::CloseWindow if !self.close.quit_pending() => self.request_close_window(None),
             Action::CloseWindow => {}
             Action::PasteAsBackground => {
-                self.handle_paste_as_background(std::thread::Builder::spawn);
+                self.handle_paste_as_background();
             }
             Action::ClearPastedBackground => {
                 self.finish_clear_pasted_background(clear_pasted_backgrounds());
@@ -1733,46 +791,12 @@ impl RenderHost {
 
     // -- Background-image actions ------------------------------------------
 
-    fn handle_paste_as_background(
-        &mut self,
-        spawn: impl FnOnce(
-            std::thread::Builder,
-            Box<dyn FnOnce() + Send>,
-        ) -> std::io::Result<std::thread::JoinHandle<()>>,
-    ) {
+    fn handle_paste_as_background(&mut self) {
         if self.wallpaper_paste.is_some() {
             return;
         }
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let (release_staging, staging_released) = mpsc::channel();
-        let render_thread = self.render_thread_handle.clone();
-        let generation = begin_wallpaper_paste();
-        let canceled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let worker_canceled = canceled.clone();
-        let worker = spawn(
-            std::thread::Builder::new().name("wallpaper-paste".into()),
-            Box::new(move || {
-                let result = read_wallpaper_paste(generation, &worker_canceled);
-                let staging = result
-                    .as_ref()
-                    .ok()
-                    .map(|paste| paste.file.retain_staging());
-                let _ = sender.send(result);
-                render_thread.notify();
-                if let Some(staging) = staging {
-                    let _ = staging_released.recv();
-                    drop(staging);
-                }
-            }),
-        );
-        match worker {
-            Ok(_) => {
-                self.wallpaper_paste = Some(WallpaperPasteWorker {
-                    result: Some(receiver),
-                    canceled,
-                    _release_staging: release_staging,
-                });
-            }
+        match WallpaperPasteWorker::start(self.render_thread_handle.clone()) {
+            Ok(worker) => self.wallpaper_paste = Some(worker),
             Err(error) => {
                 warn!("paste-as-background: could not start wallpaper worker: {error}");
                 self.fire_ui_bell();
@@ -1781,18 +805,14 @@ impl RenderHost {
     }
 
     fn finish_wallpaper_paste(&mut self) {
-        let Some(worker) = &mut self.wallpaper_paste else {
+        let Some(paste) = self
+            .wallpaper_paste
+            .as_mut()
+            .and_then(WallpaperPasteWorker::try_finish)
+        else {
             return;
         };
-        let result = match worker.result.as_ref().unwrap().try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Err(std::io::Error::other("wallpaper worker stopped"))
-            }
-        };
-        worker.result = None;
-        if let Err(error) = result.and_then(|paste| self.commit_wallpaper_paste(paste)) {
+        if let Err(error) = paste.and_then(|paste| self.commit_wallpaper_paste(paste)) {
             warn!("paste-as-background: {error}");
             self.fire_ui_bell();
         }
@@ -1810,7 +830,7 @@ impl RenderHost {
         } = paste;
         let generation = file.generation();
         #[cfg(feature = "hardware-accelerated")]
-        if let Some(renderer) = self.renderer.as_mut() {
+        if let Some(renderer) = self.hardware.renderer.as_mut() {
             return renderer.commit_background(
                 file.destination().to_path_buf(),
                 self.config.background_opacity,
@@ -1877,7 +897,7 @@ impl RenderHost {
     ) {
         let opacity = self.config.background_opacity;
         #[cfg(feature = "hardware-accelerated")]
-        if let Some(renderer) = self.renderer.as_mut() {
+        if let Some(renderer) = self.hardware.renderer.as_mut() {
             if replace {
                 renderer.replace_background(path.as_deref(), opacity);
             } else {
@@ -1909,7 +929,7 @@ impl RenderHost {
     /// not UI errors that the user themselves initiated.
     fn fire_ui_bell(&mut self) {
         #[cfg(feature = "hardware-accelerated")]
-        if let Some(renderer) = self.renderer.as_mut() {
+        if let Some(renderer) = self.hardware.renderer.as_mut() {
             renderer.notify_bell();
             return;
         }
@@ -1918,7 +938,7 @@ impl RenderHost {
 
     fn reset_glyph_atlas(&mut self) {
         #[cfg(feature = "hardware-accelerated")]
-        if let Some(renderer) = self.renderer.as_mut() {
+        if let Some(renderer) = self.hardware.renderer.as_mut() {
             renderer.reset_glyph_atlas();
         }
     }
@@ -1933,7 +953,11 @@ impl RenderHost {
         if self.config.dpi_scale.is_some() {
             return;
         }
+        let generation = self.font_system.font_generation();
         self.font_system.set_scale_factor(scale_factor as f32);
+        if self.font_system.font_generation() == generation {
+            return;
+        }
         self.reset_glyph_atlas();
         self.sync_tab_font_dimensions();
         self.sync_software_layout();
@@ -1943,31 +967,31 @@ impl RenderHost {
 
     fn handle_resize(&mut self) {
         #[cfg(feature = "hardware-accelerated")]
-        if let Some(renderer) = self.renderer.as_mut() {
+        if let Some(renderer) = self.hardware.renderer.as_mut() {
             let (width, height) = self.window_size;
             renderer.resize(winit::dpi::PhysicalSize::new(width, height));
         }
-        self.recalculate_grid_size();
+        self.notify_window_grid_changed();
     }
 
-    fn recalculate_grid_size(&mut self) {
-        self.sync_active_tab_grid(self.current_window_grid_size());
+    fn notify_window_grid_changed(&mut self) {
+        self.window_resize_epoch += 1;
+        self.reconcile_active_tab_grid();
     }
 
-    fn sync_active_tab_grid(
-        &mut self,
-        grid_size: Option<(u32, u32)>,
-    ) {
-        if let Some((cols, rows)) = grid_size {
-            self.window_resize_epoch += 1;
-            let epoch = self.window_resize_epoch;
-            if let Some(tab) = self
+    fn reconcile_active_tab_grid(&mut self) {
+        if let Some((cols, rows)) = self.current_window_grid_size()
+            && let Some(tab) = self
                 .tabs
                 .iter_mut()
                 .find(|tab| tab.id == self.active_tab_id)
-            {
+        {
+            let epoch = Some(self.window_resize_epoch);
+            if tab.window_sync_epoch != epoch {
                 resize_tab_to_grid(tab, cols, rows, &self.font_system);
                 tab.window_sync_epoch = epoch;
+            } else {
+                grid::retry_tab_pty_size(tab, &self.font_system);
             }
         }
         self.sync_input_state();
@@ -2031,7 +1055,7 @@ impl RenderHost {
             let new_idx = fallback_idx.min(self.tabs.len() - 1);
             self.active_tab_id = self.tabs[new_idx].id;
         }
-        self.recalculate_grid_size();
+        self.reconcile_active_tab_grid();
         self.sync_active_input_tab();
     }
 
@@ -2056,16 +1080,11 @@ impl RenderHost {
     }
 
     fn reload_scripts(&mut self) {
-        self.scripts.reload(
-            config41::scripts_dir_path(),
-            &self.config.script_permissions,
-            self.render_thread_handle.clone(),
-        );
-        self.last_script_status_text = None;
-        self.script_status_generation = self.script_status_generation.wrapping_add(1).max(1);
+        self.script_presentation
+            .reload(&self.config, self.render_thread_handle.clone());
         #[cfg(feature = "hardware-accelerated")]
         {
-            self.last_rendered_tab_id = None;
+            self.hardware.last_rendered_tab_id = None;
         }
     }
 
@@ -2088,40 +1107,40 @@ impl RenderHost {
 
     fn apply_config(
         &mut self,
-        cfg: Config,
+        mut next: Config,
     ) {
-        for tab in &mut self.tabs {
-            grid::apply_tab_settings(tab, &cfg);
-        }
-        self.config.bell = cfg.bell;
-        self.config.scrollback_lines = cfg.scrollback_lines;
-        self.config.status_line = cfg.status_line;
-        self.config.cursor_style = cfg.cursor_style;
-        self.config.palette = cfg.palette.clone();
-        self.config.feature_permissions = cfg.feature_permissions.clone();
-        self.config.limits = cfg.limits;
-        self.config.script_permissions = cfg.script_permissions;
-        self.reload_scripts();
-        self.config.compatibility = cfg.compatibility;
-        self.config.shell_integration = cfg.shell_integration;
-        self.config.keybindings = cfg.keybindings;
-        let editor_sync = if self.config.command_editor.enabled != cfg.command_editor.enabled {
+        let editor_sync = if self.config.command_editor.enabled != next.command_editor.enabled {
             CommandEditorConfigSync::ApplyConfiguredEnabled
         } else {
             CommandEditorConfigSync::PreserveRuntimeEnabled
         };
-        let editor_changed = self.config.command_editor != cfg.command_editor;
-        self.config.command_editor = cfg.command_editor;
+        let editor_changed = self.config.command_editor != next.command_editor;
+        let gutter_changed = self.config.gutter != next.gutter;
+        let font_layout_changed = next.fonts != self.config.fonts
+            || (next.font_size - self.config.font_size).abs() > f32::EPSILON
+            || next.font_supersampling != self.config.font_supersampling;
+        let background_changed = next.background_image != self.config.background_image
+            || (next.background_opacity - self.config.background_opacity).abs() > f32::EPSILON
+            || (next.background_opacity == 0.0) != (self.config.background_opacity == 0.0);
+
+        self.warn_about_restart_settings(&next);
+        // The native window and GPU can still be starting while we reload.
+        let startup_render_settings = RenderRestartSettings::from_config(&self.config);
+        startup_render_settings.apply_to(&mut next);
+        next.dpi_scale = self.config.dpi_scale;
+        self.config = next;
+
+        for tab in &self.tabs {
+            grid::apply_tab_settings(tab, &self.config);
+        }
+        self.reload_scripts();
         self.sync_input_state_with_editor_config(editor_sync);
         if editor_changed {
             self.proxy
                 .send_event(WindowMessage::CommandEditorConfigChanged);
         }
-
-        let gutter_changed = cfg.gutter != self.config.gutter;
         if gutter_changed {
-            self.config.gutter = cfg.gutter;
-            if !cfg.gutter {
+            if !self.config.gutter {
                 let popup = self.input_state.lock().gutter_popup.take();
                 if let Some(popup) = popup
                     && let Some(tab) = self.tabs.iter().find(|tab| tab.id == popup.tab_id)
@@ -2131,79 +1150,27 @@ impl RenderHost {
                 }
             }
             #[cfg(feature = "hardware-accelerated")]
-            if let Some(renderer) = self.renderer.as_mut() {
-                renderer.set_gutter_enabled(cfg.gutter);
+            if let Some(renderer) = self.hardware.renderer.as_mut() {
+                renderer.set_gutter_enabled(self.config.gutter);
             }
         }
 
-        if cfg.dpi_scale != self.requested_dpi_scale {
-            warn!(
-                "config: dpi_scale changed ({:?} to {:?}); restart to apply",
-                self.requested_dpi_scale, cfg.dpi_scale
-            );
-            self.requested_dpi_scale = cfg.dpi_scale;
-        }
-
-        let fonts_changed = cfg.fonts != self.config.fonts;
-        let size_changed = (cfg.font_size - self.config.font_size).abs() > f32::EPSILON;
-        let ss_changed = cfg.font_supersampling != self.config.font_supersampling;
-        let font_layout_changed = fonts_changed || size_changed || ss_changed;
-        let new_tab_text_changed = cfg.new_tab_text != self.config.new_tab_text;
-        // Resize once with both changes: a narrower intermediate grid can
-        // reflow and evict scrollback even if the final grid is wider.
+        // Resize once with both changes to avoid reflowing through a narrower
+        // grid.
         if font_layout_changed {
             self.initial_font_pitch = None;
-            self.font_system
-                .reload(cfg.fonts.clone(), cfg.font_size, cfg.font_supersampling);
+            self.font_system.reload(
+                self.config.fonts.clone(),
+                self.config.font_size,
+                self.config.font_supersampling,
+            );
             self.reset_glyph_atlas();
-            self.config.fonts = cfg.fonts.clone();
-            self.config.font_size = cfg.font_size;
-            self.config.font_supersampling = cfg.font_supersampling;
             self.sync_tab_font_dimensions();
         } else if gutter_changed {
-            self.recalculate_grid_size();
-        }
-        if new_tab_text_changed {
-            self.config.new_tab_text = cfg.new_tab_text;
+            self.notify_window_grid_changed();
         }
         self.sync_software_layout();
-        // GPU preparation pumps reloads before creating the renderer. Keep
-        // using the settings captured when the native window was created.
-        let requested = &mut self.requested_render_settings;
-        if (cfg.opacity - requested.opacity).abs() > f32::EPSILON {
-            warn!(
-                "config: opacity changed ({} to {}); restart to apply",
-                requested.opacity, cfg.opacity
-            );
-            requested.opacity = cfg.opacity;
-        }
-        if requested.power_preference != cfg.power_preference {
-            warn!(
-                "config: power_preference changed ({:?} to {:?}); restart to apply",
-                requested.power_preference, cfg.power_preference
-            );
-            requested.power_preference = cfg.power_preference;
-        }
-        if requested.vsync != cfg.vsync {
-            warn!(
-                "config: vsync changed ({:?} to {:?}); restart to apply",
-                requested.vsync, cfg.vsync
-            );
-            requested.vsync = cfg.vsync;
-        }
-
-        // Background hot-reload. Path: pasted-on-disk always wins
-        // (Ctrl+Shift+B sets it; Ctrl+Shift+Backspace clears) - config
-        // edits below show through only when no pasted image exists.
-        // Opacity is unconditional because it's a UI dim factor, not
-        // bound to a specific image.
-        let bg_path_changed = cfg.background_image != self.config.background_image;
-        let bg_opacity_changed = (cfg.background_opacity - self.config.background_opacity).abs()
-            > f32::EPSILON
-            || (cfg.background_opacity == 0.0) != (self.config.background_opacity == 0.0);
-        if bg_path_changed || bg_opacity_changed {
-            self.config.background_image = cfg.background_image.clone();
-            self.config.background_opacity = cfg.background_opacity;
+        if background_changed {
             let (path, generation) = effective_background(&self.config).into_path_and_generation();
             let replace = generation.is_some() && generation != self.pasted_background_generation;
             self.update_background(path, replace);
@@ -2211,336 +1178,38 @@ impl RenderHost {
         }
     }
 
-    // -- Per-frame rendering ------------------------------------------------
-
-    #[cfg(feature = "hardware-accelerated")]
-    fn pending_surface_ready(
-        &self,
-        elapsed: Duration,
-    ) -> Option<bool> {
-        let renderer = self.renderer.as_ref()?;
-        // A single wake can cover both an acquisition and new work. Prefer a
-        // fresh scene when a deadline or an independent loader also fired.
-        if !renderer.has_pending_frame()
-            || renderer.loading_background()
-            || renderer.lost_device_or_surface()
-            || self.config_reload.is_pending()
-            || self.tab_launch_wait() == Some(Duration::ZERO)
-            || self.next_render_wait(elapsed) == Some(Duration::ZERO)
-        {
-            return None;
-        }
-        Some(renderer.presentation_ready())
-    }
-
-    #[cfg(feature = "hardware-accelerated")]
-    fn finish_pending_frame(&mut self) {
-        let _span = tracing::trace_span!(target: "term41_render", "present_pending").entered();
-        let tab = self.pending_tab.take();
-        if let Some(presented) = self
-            .renderer
-            .as_mut()
-            .and_then(Renderer::present_pending_scene)
-        {
-            if let Some(tab) = tab {
-                self.record_tab_presentation(tab, presented);
-            } else if self.tabs.is_empty() {
-                self.record_empty_presentation();
-            }
-        }
-    }
-
-    #[cfg(feature = "hardware-accelerated")]
-    fn can_present_empty_window(&self) -> bool {
-        // A software frame may have been shown before the GPU took over.
-        self.launch_presented || self.input_state.lock().last_presented_tab.is_some()
-    }
-
-    #[cfg(feature = "hardware-accelerated")]
-    fn render_empty_window(&mut self) -> Option<Duration> {
-        let renderer = self.renderer.as_mut()?;
-        let (acquired, background) = acquire_with_background(renderer)?;
-        let snapshot = empty_window_snapshot(&self.config);
-        let presented = renderer.render_frame(
-            acquired,
-            &mut self.font_system,
-            TerminalFrame {
-                tab_id: self.active_tab_id,
-                snapshot: &snapshot,
-                images: &[],
-                mode: TerminalFrameMode::Live,
-                blink_sampled_at: Instant::now(),
-                selection: None,
-            },
-            Default::default(),
-            Default::default(),
-        );
-        if presented.is_some() {
-            self.record_empty_presentation();
-        } else {
-            self.last_rendered_tab_id = None;
-        }
-        Some(background)
-    }
-
-    #[cfg(feature = "hardware-accelerated")]
-    fn record_empty_presentation(&mut self) {
-        self.terminal_area_suspended = false;
-        self.last_rendered_tab_id = None;
-        self.last_visible_images = Arc::new([]);
-        self.tab_spark_visible = false;
-        self.ime_cursor_area = None;
-        let mut state = self.input_state.lock();
-        state.last_presented_tab = None;
-        state.presented_tab_bar = None;
-        state.image_tooltips_possible = false;
-    }
-
-    #[cfg(feature = "hardware-accelerated")]
-    fn render_frame(&mut self) -> Option<Duration> {
-        if self.tabs.is_empty() {
-            if self.can_present_empty_window() {
-                return self.render_empty_window();
-            }
-            return None;
-        }
-
-        let prepare = tracing::trace_span!(target: "term41_render", "prepare_scene").entered();
-        let active_idx = self
-            .tabs
-            .iter()
-            .position(|t| t.id == self.active_tab_id)
-            .expect("active tab must exist");
-        let active_tab_id = self.tabs[active_idx].id;
-        let snapshots: Vec<_> = self
-            .tabs
-            .iter()
-            .map(|tab| tab.snapshot_output.lock().read().clone())
-            .collect();
-        let script_output = self.sync_active_tab_script(active_idx, &snapshots[active_idx]);
-        let renderer = self.renderer.as_mut()?;
-        let tab = &self.tabs[active_idx];
-
-        let tab_bar = TabBarPresentation::capture(&self.input_state.lock());
-        let (tab_slots, tab_infos) = tab_bar.entries(
-            self.tabs.iter().zip(&snapshots).map(|(tab, snapshot)| {
-                (
-                    tab.id,
-                    snapshot.current_title.as_deref(),
-                    snapshot.activity.as_ref(),
-                )
-            }),
-            active_tab_id,
-            script_output.title.as_deref(),
-        );
-
-        // Check for a newer publication after preparing chrome, without
-        // waiting for another snapshot reader.
-        let newest = tab
-            .snapshot_output
-            .try_lock()
-            .map(|mut output| output.read().clone());
-        let incoming = newest.as_ref().unwrap_or(&snapshots[active_idx]);
-        let mut frame = prepare_terminal_frame(
-            incoming,
-            &tab.route,
-            &tab.terminal,
-            tab.terminal_thread.has_failed(),
-            |snap| renderer.terminal_row_pitch(&self.font_system, !tab_infos.is_empty(), snap),
-            script_output
-                .status_text
-                .as_ref()
-                .map(|status| (status, self.script_status_generation)),
-        );
-        let image_tooltips_possible = frame.image_tooltips_possible();
-        let mut interaction = {
-            let mut state = self.input_state.lock();
-            // A pointer move after this capture must wake the renderer even
-            // before the first frame with a named image reaches the screen.
-            state.image_tooltips_possible |= image_tooltips_possible;
-            InteractionPresentation::capture(&state, Some(active_tab_id))
-        };
-        frame.filter_interaction(&mut interaction);
-        drop(prepare);
-        let (acquired, background) = acquire_with_background(renderer)?;
-
-        if !frame.mode().is_frozen() {
-            frame.scene.blink_sampled_at = Instant::now();
-        }
-        let overlays = std::mem::take(&mut interaction.overlays);
-        let chrome = frame_chrome(
-            &interaction,
-            &tab_infos,
-            self.config.new_tab_text.clone(),
-            self.window
-                .as_deref()
-                .is_some_and(crate::window_host::window_is_expanded),
-        );
-        let presented = renderer.render_frame(
-            acquired,
-            &mut self.font_system,
-            frame.render_input(active_tab_id),
-            chrome,
-            overlays,
-        );
-        let width = renderer.surface_width();
-        let presentation = TabPresentation {
-            id: active_tab_id,
-            route: tab.route.clone(),
-            frame,
-            image_tooltips_possible,
-            tab_bar: PresentedTabBar::new(
-                width,
-                self.font_system.cell_width(),
-                self.font_system.cell_height(),
-                tab_slots,
-                &tab_infos,
-            ),
-        };
-        if let Some(presented) = presented {
-            self.record_tab_presentation(presentation, presented);
-        } else {
-            // The cached layer may now differ from the last presented scene.
-            self.last_rendered_tab_id = None;
-            if renderer.has_pending_frame() {
-                self.pending_tab = Some(presentation);
-            }
-        }
-        Some(background)
-    }
-
-    #[cfg(feature = "hardware-accelerated")]
-    fn record_tab_presentation(
+    fn warn_about_restart_settings(
         &mut self,
-        tab: TabPresentation,
-        presented: PresentedScene,
+        next: &Config,
     ) {
-        let TabPresentation {
-            id: active_tab_id,
-            route,
-            frame,
-            tab_bar,
-            image_tooltips_possible,
-        } = tab;
-        frame.commit_if_presented(&route, true);
-        self.tab_spark_visible = presented.tab_spark_animates;
-        self.terminal_area_suspended = frame.mode().is_frozen();
-        self.last_rendered_tab_id = Some(active_tab_id);
-        self.input_state.lock().record_terminal_presentation(
-            active_tab_id,
-            tab_bar,
-            image_tooltips_possible,
-        );
-        if frame.acknowledge_launch(&mut self.launch_presented) {
-            tracing::debug!("Presented first GPU frame");
-            self.proxy
-                .send_lifecycle_event(WindowLifecycleEvent::LaunchPresented);
+        if next.dpi_scale != self.requested_dpi_scale {
+            warn!(
+                "config: dpi_scale changed ({:?} to {:?}); restart to apply",
+                self.requested_dpi_scale, next.dpi_scale
+            );
+            self.requested_dpi_scale = next.dpi_scale;
         }
-        self.last_visible_images = frame.scene.images;
-        self.update_ime_cursor_area(presented.frame.ime_anchor);
-    }
-
-    fn update_script_status(
-        &mut self,
-        output: &ScriptOutput,
-    ) {
-        if self.last_script_status_text != output.status_text {
-            self.script_status_generation = self.script_status_generation.wrapping_add(1).max(1);
-            self.last_script_status_text.clone_from(&output.status_text);
+        let requested = &mut self.requested_render_settings;
+        if (next.opacity - requested.opacity).abs() > f32::EPSILON {
+            warn!(
+                "config: opacity changed ({} to {}); restart to apply",
+                requested.opacity, next.opacity
+            );
+            requested.opacity = next.opacity;
         }
-    }
-
-    fn sync_window_title(
-        &mut self,
-        active_idx: usize,
-        published_title: Option<&str>,
-        script_output: &ScriptOutput,
-    ) {
-        use pty_pipe41::PtyOutputEnd;
-        use terminal41::TerminalOutputEnd;
-
-        let tab = &self.tabs[active_idx];
-        let position = (self.tabs.len() > 1).then_some((active_idx + 1, self.tabs.len()));
-        let exit_status = (tab.route.retain_on_exit && tab.route.exited.load(Ordering::Acquire))
-            .then(|| {
-                tab.route
-                    .exit_status
-                    .lock()
-                    .clone()
-                    .unwrap_or_else(|| "status unavailable".into())
-            });
-        // The worker can also fail after output ends while handling host
-        // changes.
-        let output_end = if tab.terminal_thread.has_failed() {
-            Some(TerminalOutputEnd::WorkerFailed)
-        } else {
-            tab.route.output_end.get().copied()
-        };
-        let status = match output_end {
-            Some(TerminalOutputEnd::WorkerFailed) => Some("Terminal worker failed".to_owned()),
-            Some(TerminalOutputEnd::Pty(PtyOutputEnd::ReadFailed)) => {
-                Some("Terminal output failed; input disabled".to_owned())
-            }
-            Some(TerminalOutputEnd::Pty(PtyOutputEnd::DrainTimeout)) => {
-                Some("PTY output did not close; final output may be incomplete".to_owned())
-            }
-            Some(TerminalOutputEnd::Pty(PtyOutputEnd::Eof) | TerminalOutputEnd::Closed) | None => {
-                exit_status.map(|status| format!("Command exited: {status}"))
-            }
-        };
-        let base = script_output.title.as_deref().or(published_title);
-        if self.applied_title.title.as_deref() == base
-            && self.applied_title.tab_position == position
-            && self.applied_title.exit_status == status
-        {
-            return;
+        if requested.power_preference != next.power_preference {
+            warn!(
+                "config: power_preference changed ({:?} to {:?}); restart to apply",
+                requested.power_preference, next.power_preference
+            );
+            requested.power_preference = next.power_preference;
         }
-        let current = AppliedTitle {
-            title: base.map(str::to_owned),
-            tab_position: position,
-            exit_status: status,
-        };
-        let label = current.title.as_deref().unwrap_or("term41");
-        let mut title = match position {
-            Some((index, count)) => format!("[{index}/{count}] {label}"),
-            None => label.to_owned(),
-        };
-        if let Some(status) = &current.exit_status {
-            title.push_str(&format!(" - {status}"));
-        }
-        self.proxy.send_event(WindowMessage::SetTitle(title));
-        self.applied_title = current;
-    }
-
-    fn sync_active_tab_script(
-        &mut self,
-        active_idx: usize,
-        snapshot: &terminal41::TermSnapshot,
-    ) -> ScriptOutput {
-        let output = if self.scripts.is_empty() {
-            ScriptOutput::default()
-        } else {
-            self.scripts.update(self.script_input(active_idx, snapshot))
-        };
-        self.sync_window_title(active_idx, snapshot.current_title.as_deref(), &output);
-        self.update_script_status(&output);
-        output
-    }
-
-    fn script_input(
-        &self,
-        active_idx: usize,
-        snapshot: &terminal41::TermSnapshot,
-    ) -> ScriptInput {
-        ScriptInput {
-            tab_id: self.tabs[active_idx].id.0,
-            tab_title: snapshot.current_title.clone(),
-            cwd: snapshot
-                .current_directory
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned()),
-            tab_count: self.tabs.len(),
-            active_tab_index: active_idx + 1,
+        if requested.vsync != next.vsync {
+            warn!(
+                "config: vsync changed ({:?} to {:?}); restart to apply",
+                requested.vsync, next.vsync
+            );
+            requested.vsync = next.vsync;
         }
     }
 
@@ -2622,14 +1291,18 @@ impl RenderHost {
     }
 
     fn sync_tab_font_dimensions(&mut self) {
-        let grid_size = self.current_window_grid_size();
+        self.update_unfitted_tab_cell_dimensions();
+        self.notify_window_grid_changed();
+    }
+
+    fn update_unfitted_tab_cell_dimensions(&self) {
+        let has_window_grid = self.current_window_grid_size().is_some();
         for tab in &self.tabs {
-            if grid_size.is_some() && tab.id == self.active_tab_id {
+            if has_window_grid && tab.id == self.active_tab_id {
                 continue;
             }
             update_terminal_cell_dimensions(tab, &self.font_system);
         }
-        self.sync_active_tab_grid(grid_size);
     }
 
     fn sync_active_input_tab(&self) {
@@ -2643,26 +1316,11 @@ impl RenderHost {
         &mut self,
         tab_idx: usize,
     ) {
-        let Some((cols, rows)) = self.current_window_grid_size() else {
-            if let Some(tab) = self.tabs.get(tab_idx) {
-                self.active_tab_id = tab.id;
-                self.sync_input_state();
-            }
+        let Some(tab) = self.tabs.get(tab_idx) else {
             return;
         };
-
-        let epoch = self.window_resize_epoch;
-        let Some(tab) = self.tabs.get_mut(tab_idx) else {
-            return;
-        };
-        if tab.window_sync_epoch != epoch {
-            resize_tab_to_grid(tab, cols, rows, &self.font_system);
-            tab.window_sync_epoch = epoch;
-        } else {
-            grid::retry_tab_pty_size(tab);
-        }
         self.active_tab_id = tab.id;
-        self.sync_input_state();
+        self.reconcile_active_tab_grid();
     }
 
     fn has_uncommitted_attachment(
@@ -2711,48 +1369,12 @@ impl RenderHost {
         let tab = self.tabs.remove(idx);
         tab.route
             .set_snapshot_foreground(true, &tab.snapshot_output);
-        self.scripts.forget_tab(tab.id.0);
+        self.script_presentation.forget_tab(tab.id);
         if close_endpoint {
             self.proxy
                 .send_event(WindowMessage::RemoveInputEndpoint(tab.id));
         }
         tab
-    }
-}
-
-#[cfg(feature = "hardware-accelerated")]
-fn empty_window_snapshot(config: &Config) -> terminal41::TermSnapshot {
-    terminal41::TermSnapshot {
-        visuals: Default::default(),
-        generation: 0,
-        rows: Vec::new(),
-        total_rows: 0,
-        viewport_rows: 0,
-        viewport_cols: 0,
-        viewport_offset: 0,
-        status_line_row: None,
-        status_display: terminal41::StatusDisplayKind::None,
-        drcs_glyphs: Default::default(),
-        drcs_generation: 0,
-        dec_color: terminal41::dec_color_state_from_palette(&config.palette).into(),
-        palette: config.palette.clone().into(),
-        runtime_colors: Default::default(),
-        search_active: false,
-        search: None,
-        cursor: None,
-        input_caret: None,
-        cursor_style: config.cursor_style,
-        screen_reverse: false,
-        on_alt_screen: false,
-        command_editor_hidden: true,
-        mouse_tracking: terminal41::MouseTracking::Off,
-        synchronized_update_active: false,
-        synchronized_scene: None,
-        current_title: None,
-        current_directory: None,
-        activity: None,
-        // The last terminal may still own the row cache under active_tab_id.
-        reset_cached_rows: true,
     }
 }
 
@@ -2878,92 +1500,6 @@ fn background_snapshots_wake_for_tab_header_changes_and_resume_on_activation() {
     assert_eq!(detached.id, second);
 }
 
-#[cfg(feature = "hardware-accelerated")]
-fn terminal_blink_wait(
-    terminal_frozen: bool,
-    cursor: Option<Duration>,
-    text: Option<Duration>,
-) -> Option<Duration> {
-    if terminal_frozen {
-        return None;
-    }
-    cursor.into_iter().chain(text).min()
-}
-
-#[cfg(all(test, unix, feature = "hardware-accelerated"))]
-#[test]
-fn first_paint_is_recorded_once_in_either_presenter_order() {
-    for software_first in [false, true] {
-        let (mut window, _) = headless_host();
-        let tab_id = TabId(1);
-        let mut renderer = test_support::connect_renderer(&mut window, tab_id);
-        let (tab, _, _reader) = test_support::test_tab_pty(tab_id, "exec cat");
-        let shared = window.render.input_state.clone();
-        shared.lock().first_paint_started_at = Some(Instant::now());
-
-        let trace = tempfile::NamedTempFile::new().unwrap();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::INFO)
-            .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(trace.reopen().unwrap()))
-            .finish();
-        let tab_bar = || PresentedTabBar::new(640, 8, 16, Vec::new(), &[]);
-        let software = || {
-            shared
-                .lock()
-                .record_terminal_presentation(tab_id, tab_bar(), false);
-        };
-        let samples = || {
-            std::fs::read_to_string(trace.path())
-                .unwrap()
-                .matches("TTFP: ")
-                .count()
-        };
-        let snapshot = tab.snapshot_output.lock().read().clone();
-        tracing::subscriber::with_default(subscriber, || {
-            assert_eq!(samples(), 0);
-            if software_first {
-                software();
-                assert_eq!(samples(), 1);
-            } else {
-                window.startup.present_failures = crate::window_host::MAX_PRESENT_FAILURES;
-            }
-            let (reply, released) = mpsc::sync_channel(1);
-            window
-                .handle_message(WindowMessage::ReleaseStartupSurface { reply })
-                .unwrap();
-            assert_eq!(released.try_recv(), Ok(()));
-            assert_eq!(samples(), usize::from(software_first));
-            renderer.record_tab_presentation(
-                TabPresentation {
-                    id: tab_id,
-                    route: tab.route.clone(),
-                    frame: prepare_terminal_frame(
-                        &snapshot,
-                        &tab.route,
-                        &tab.terminal,
-                        false,
-                        |_| 16.0,
-                        None,
-                    ),
-                    tab_bar: tab_bar(),
-                    image_tooltips_possible: false,
-                },
-                PresentedScene {
-                    frame: renderer_hw41::PresentedFrame {
-                        ime_anchor: None,
-                        surface_width: 640,
-                    },
-                    tab_spark_animates: false,
-                },
-            );
-            assert_eq!(samples(), 1);
-            software();
-            assert_eq!(samples(), 1);
-        });
-    }
-}
-
 #[cfg(all(test, unix, feature = "hardware-accelerated"))]
 #[test]
 fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
@@ -3040,7 +1576,7 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
             snapshot_output: endpoint.snapshot_output.clone(),
             route: endpoint.route.clone(),
             pty,
-            window_sync_epoch: 0,
+            window_sync_epoch: None,
             startup_grid: None,
             terminal_thread,
         });
@@ -3263,92 +1799,10 @@ fn gpu_startup_shutdown_leaves_a_pending_config_reload_unprocessed() {
     release_gpu.send(()).unwrap();
 }
 
-#[cfg(all(test, feature = "hardware-accelerated"))]
-#[test]
-fn an_expired_blink_deadline_does_not_wake_a_synchronized_frame() {
-    let expired = Some(Duration::ZERO);
-    assert_eq!(terminal_blink_wait(true, expired, expired), None);
-    assert_eq!(terminal_blink_wait(false, expired, expired), expired);
-}
-
-#[cfg(feature = "hardware-accelerated")]
-#[derive(Debug, PartialEq, Eq)]
-enum PendingFrameAction {
-    Wait,
-    Present,
-    Rebuild,
-}
-
-#[cfg(feature = "hardware-accelerated")]
-fn pending_frame_action(
-    request: term41::Redraw,
-    deferred_snapshot: bool,
-    surface_ready: bool,
-) -> PendingFrameAction {
-    match request {
-        term41::Redraw::Snapshot if !surface_ready => PendingFrameAction::Wait,
-        term41::Redraw::None if surface_ready && !deferred_snapshot => PendingFrameAction::Present,
-        // An unrelated wake can signal new work such as a background load.
-        _ => PendingFrameAction::Rebuild,
-    }
-}
-
-#[cfg(all(test, feature = "hardware-accelerated"))]
-#[test]
-fn only_snapshot_wakes_wait_for_a_pending_surface() {
-    use PendingFrameAction::*;
-    use term41::Redraw;
-    assert_eq!(pending_frame_action(Redraw::Snapshot, false, false), Wait);
-    assert_eq!(pending_frame_action(Redraw::Snapshot, true, false), Wait);
-    assert_eq!(
-        pending_frame_action(Redraw::Immediate, true, false),
-        Rebuild
-    );
-    assert_eq!(pending_frame_action(Redraw::None, true, false), Rebuild);
-    assert_eq!(pending_frame_action(Redraw::None, true, true), Rebuild);
-    assert_eq!(pending_frame_action(Redraw::Snapshot, false, true), Rebuild);
-    assert_eq!(pending_frame_action(Redraw::None, false, true), Present);
-}
-
-#[cfg(feature = "hardware-accelerated")]
-fn animation_frame_wait(
-    elapsed: Duration,
-    bell: bool,
-    spark: bool,
-    image: Option<Duration>,
-) -> Option<Duration> {
-    image
-        .into_iter()
-        .chain(bell.then_some(FRAME_DURATION))
-        .chain(spark.then_some(TAB_SPARK_INTERVAL))
-        .min()
-        .map(|delay| delay.saturating_sub(elapsed))
-}
-
-#[cfg(all(test, feature = "hardware-accelerated"))]
-#[test]
-fn render_wait_uses_the_earliest_pending_animation_frame() {
-    assert_eq!(
-        animation_frame_wait(Duration::ZERO, false, false, None),
-        None
-    );
-    let image = Duration::from_millis(8);
-    assert_eq!(
-        animation_frame_wait(Duration::from_millis(3), true, true, Some(image)),
-        Some(Duration::from_millis(5)),
-    );
-    assert_eq!(
-        animation_frame_wait(image, false, false, Some(image)),
-        Some(Duration::ZERO)
-    );
-    assert_eq!(
-        animation_frame_wait(Duration::ZERO, false, true, None),
-        Some(TAB_SPARK_INTERVAL)
-    );
-}
-
 #[cfg(all(test, unix))]
 pub(crate) mod test_support {
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
     use crate::window_host::InputEndpoint;
     use crate::window_host::WindowHost;
@@ -3406,7 +1860,7 @@ pub(crate) mod test_support {
             snapshot_output: endpoint.snapshot_output.clone(),
             route: endpoint.route.clone(),
             pty,
-            window_sync_epoch: 0,
+            window_sync_epoch: None,
             startup_grid: None,
             terminal_thread,
         }
@@ -3458,51 +1912,6 @@ pub(crate) mod test_support {
             terminal41::TerminalOutputEnd::WorkerFailed
         );
     }
-}
-
-#[cfg(all(test, unix))]
-#[test]
-fn wallpaper_paste_reports_worker_spawn_failure() {
-    let (mut window, messages) = crate::window_host::headless_host();
-    let mut renderer = test_support::connect_renderer(&mut window, TabId(1));
-
-    renderer.handle_paste_as_background(|_, _| Err(std::io::Error::other("spawn failed")));
-
-    assert!(renderer.wallpaper_paste.is_none());
-    assert!(
-        messages
-            .try_iter()
-            .any(|event| matches!(event, AppEvent::Window(_, WindowMessage::SoftwareBell)))
-    );
-}
-
-#[cfg(all(test, unix))]
-#[test]
-fn clearing_pasted_background_releases_the_pending_paste_slot() {
-    let (mut window, _messages) = crate::window_host::headless_host();
-    let mut renderer = test_support::connect_renderer(&mut window, TabId(1));
-    let (result, receiver) = mpsc::sync_channel(1);
-    let (release_staging, staging_released) = mpsc::channel();
-    let canceled = Arc::new(AtomicBool::new(false));
-    renderer.wallpaper_paste = Some(WallpaperPasteWorker {
-        result: Some(receiver),
-        canceled: canceled.clone(),
-        _release_staging: release_staging,
-    });
-
-    renderer.finish_clear_pasted_background(Ok(1));
-
-    assert!(renderer.wallpaper_paste.is_none());
-    assert!(canceled.load(Ordering::Acquire));
-    assert!(matches!(
-        staging_released.try_recv(),
-        Err(mpsc::TryRecvError::Disconnected)
-    ));
-    assert!(
-        result
-            .send(Err(std::io::ErrorKind::Interrupted.into()))
-            .is_err()
-    );
 }
 
 #[cfg(all(test, unix))]
@@ -3591,8 +2000,11 @@ fn completion_catalog_update_preserves_script_status() {
     let (mut window, messages) = headless_host();
     let mut renderer = connect_renderer(&mut window, TabId(1));
     let status = StatusText::Replace("script status".into());
-    renderer.last_script_status_text = Some(status.clone());
-    renderer.script_status_generation = 7;
+    renderer
+        .script_presentation
+        .update_script_status(&Some(status));
+    let script_before = renderer.script_presentation.status();
+    let expected = (script_before.0.cloned(), script_before.1);
     let runtime_enabled = !renderer.config.command_editor.enabled;
     renderer.input_state.lock().command_editor_config.enabled = runtime_enabled;
     let completions = Arc::from([config41::CommandCompletionConfig {
@@ -3601,8 +2013,10 @@ fn completion_catalog_update_preserves_script_status() {
     }]);
     renderer.apply_completion_catalog(completions);
 
-    assert_eq!(renderer.last_script_status_text, Some(status));
-    assert_eq!(renderer.script_status_generation, 7);
+    assert_eq!(
+        renderer.script_presentation.status(),
+        (expected.0.as_ref(), expected.1)
+    );
     assert_eq!(
         renderer.config.command_editor.command_completions[0].command,
         "example"
@@ -3702,7 +2116,12 @@ fn bench_frame_metadata() {
             ready.wait();
             let start = Instant::now();
             let snapshot = renderer.tabs[0].snapshot_output.lock().read().clone();
-            std::hint::black_box(renderer.sync_active_tab_script(0, &snapshot));
+            std::hint::black_box(renderer.script_presentation.sync_active_tab_script(
+                0,
+                &renderer.tabs,
+                &snapshot,
+                &renderer.proxy,
+            ));
             samples.push(start.elapsed());
             done.wait();
         }
@@ -3717,7 +2136,7 @@ fn bench_frame_metadata() {
 #[cfg(all(test, unix))]
 #[test]
 fn synchronized_output_publishes_script_metadata_before_the_grid_changes() {
-    let (mut window, _messages) = crate::window_host::headless_host();
+    let (mut window, messages) = crate::window_host::headless_host();
     let id = TabId(1);
     let (mut tab, endpoint, _reader) = test_support::test_tab_pty(id, "exec cat");
     let mut renderer = test_support::connect_renderer(&mut window, id);
@@ -3737,11 +2156,18 @@ fn synchronized_output_publishes_script_metadata_before_the_grid_changes() {
 
     let snapshot = renderer.tabs[0].snapshot_output.lock().read().clone();
     assert!(snapshot.synchronized_update_active);
-    let input = renderer.script_input(0, &snapshot);
+    let input = script_status::script_input(&renderer.tabs, 0, &snapshot);
     assert_eq!(input.tab_title.as_deref(), Some("Compiling"));
     assert_eq!(input.cwd.as_deref(), Some("project"));
-    renderer.sync_active_tab_script(0, &snapshot);
-    assert_eq!(renderer.applied_title.title.as_deref(), Some("Compiling"));
+    renderer.script_presentation.sync_active_tab_script(
+        0,
+        &renderer.tabs,
+        &snapshot,
+        &renderer.proxy,
+    );
+    assert!(messages.try_iter().any(|event| matches!(
+        event, AppEvent::Window(_, WindowMessage::SetTitle(title)) if title == "Compiling"
+    )));
 }
 
 #[cfg(all(test, unix))]
@@ -3763,11 +2189,23 @@ fn reloading_after_script_removal_restores_the_default_window_title() {
     };
     let mut output = ScriptOutput::default();
     output.title = Some("Script title".into());
-    renderer.sync_window_title(0, None, &output);
+    renderer.script_presentation.sync_window_title(
+        0,
+        &renderer.tabs,
+        None,
+        &renderer.proxy,
+        &output,
+    );
     assert_eq!(titles(), ["Script title"]);
 
     renderer.apply_config(Config::default());
-    renderer.sync_window_title(0, None, &ScriptOutput::default());
+    renderer.script_presentation.sync_window_title(
+        0,
+        &renderer.tabs,
+        None,
+        &renderer.proxy,
+        &ScriptOutput::default(),
+    );
     assert_eq!(titles(), ["term41"]);
 }
 
@@ -3812,7 +2250,7 @@ fn terminal_output_outcome_reaches_the_title_and_recording() {
             false,
         ),
     ] {
-        let (mut window, _) = headless_host();
+        let (mut window, messages) = headless_host();
         let id = TabId(1);
         let (tab, endpoint, _reader) = test_tab_pty(id, "exec cat");
         let mut renderer = connect_renderer(&mut window, id);
@@ -3829,8 +2267,24 @@ fn terminal_output_outcome_reaches_the_title_and_recording() {
         endpoint.route.finish_output(&endpoint.recorder, end);
 
         assert_eq!(endpoint.route.output_end.get(), Some(&end));
-        renderer.sync_window_title(0, None, &ScriptOutput::default());
-        assert_eq!(renderer.applied_title.exit_status.as_deref(), title_status);
+        renderer.script_presentation.sync_window_title(
+            0,
+            &renderer.tabs,
+            None,
+            &renderer.proxy,
+            &ScriptOutput::default(),
+        );
+        if let Some(status) = title_status {
+            assert!(messages.try_iter().any(|event| matches!(
+                event, AppEvent::Window(_, WindowMessage::SetTitle(title)) if title == format!("term41 - {status}")
+            )));
+        } else {
+            assert!(
+                !messages
+                    .try_iter()
+                    .any(|event| matches!(event, AppEvent::Window(_, WindowMessage::SetTitle(_))))
+            );
+        }
         let result = completed.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(result.end, RecordingEnd::TerminalOutput(recorded) if recorded == end));
         assert_eq!(result.end.is_complete(), complete);
@@ -4049,6 +2503,112 @@ fn combined_gutter_and_font_reload_keeps_scrollback() {
 
 #[cfg(all(test, unix))]
 #[test]
+fn config_reload_updates_allow_shift_escape() {
+    let (mut window, _) = headless_host();
+    let id = TabId(1);
+    let (tab, endpoint, _reader) = test_tab_pty(id, "exec cat");
+    let mut renderer = connect_renderer(&mut window, id);
+    renderer.accept_startup_tabs(vec![tab]);
+    let mut processor = TerminalProcessor::new();
+    for allow_shift_escape in [false, true] {
+        renderer.apply_config(Config {
+            allow_shift_escape,
+            ..renderer.config.clone()
+        });
+        assert_eq!(renderer.config.allow_shift_escape, allow_shift_escape);
+        let mut terminal = endpoint.terminal.lock();
+        processor.process_bytes(&mut terminal, b"\x1b[?1000h\x1b[>1s");
+        assert_eq!(terminal.modes.reports_shift_mouse(), allow_shift_escape);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn attaching_opening_and_closing_tabs_preserve_the_window_grid_epoch() {
+    let (mut window, _) = headless_host();
+    let [original, attached, opened] = [TabId(1), TabId(2), TabId(3)];
+    let mut renderer = connect_renderer(&mut window, original);
+    let (tab, original_endpoint, _original_reader) = test_tab_pty(original, "exec cat");
+    renderer.accept_startup_tabs(vec![tab]);
+    renderer.handle_render_event(&RenderEvent::Resized {
+        width: 480,
+        height: 240,
+    });
+    let epoch = renderer.window_resize_epoch;
+    let mut processor = TerminalProcessor::new();
+    let enable_reports = |processor: &mut TerminalProcessor,
+                          terminal: &Mutex<terminal41::Terminal>| {
+        let effects = processor.process_bytes(&mut terminal.lock(), b"\x1b[?2048h");
+        assert!(effects.host_bytes.starts_with(b"\x1b[48;"));
+    };
+    let check_no_report = |processor: &mut TerminalProcessor,
+                           terminal: &Mutex<terminal41::Terminal>| {
+        let (effects, _) = processor.tick(&mut terminal.lock(), Instant::now());
+        assert!(effects.host_bytes.is_empty());
+    };
+    enable_reports(&mut processor, &original_endpoint.terminal);
+
+    let (tab, _attached_endpoint, _attached_reader) = test_tab_pty(attached, "exec cat");
+    window
+        .render
+        .transfer_tx
+        .send(TabTransfer::Attach {
+            tab: Arc::new(TabAttachment::new(tab)),
+            before: None,
+            focus_generation: None,
+            recover_on_stop: false,
+        })
+        .unwrap();
+    renderer.drain_transfers();
+    assert_eq!(renderer.active_tab_id, original);
+    assert_eq!(renderer.window_resize_epoch, epoch);
+    assert_eq!(renderer.tabs[1].window_sync_epoch, None);
+    check_no_report(&mut processor, &original_endpoint.terminal);
+
+    let (mut tab, opened_endpoint, _opened_reader) = test_tab_pty(opened, "exec cat");
+    let (cols, rows) = renderer.current_window_grid_size().unwrap();
+    grid::apply_tab_settings(&tab, &config());
+    resize_tab_to_grid(&tab, cols, rows, &renderer.font_system);
+    tab.window_sync_epoch = Some(epoch);
+    let opened_terminal = opened_endpoint.terminal.clone();
+    // Like an in-flight launch when fallback fonts load, the tab has the
+    // current grid but an older grapheme resolver.
+    let launch_metrics = {
+        let mut terminal = opened_terminal.lock();
+        terminal.set_grapheme_fonts(&FontSystem::embedded(8.0, 1));
+        terminal.grid_metrics_stamp()
+    };
+    enable_reports(&mut processor, &opened_terminal);
+    let focus_request = renderer.input_state.lock().tab_focus_generation;
+    renderer.install_new_tab(
+        session::Session {
+            tab,
+            endpoint: opened_endpoint,
+            start_terminal: session::PendingTerminalWorker::for_test(
+                session::TestTerminalStart::Ready,
+            ),
+        },
+        focus_request,
+    );
+    assert_eq!(renderer.active_tab_id, opened);
+    assert_eq!(renderer.window_resize_epoch, epoch);
+    assert!(!launch_metrics.is_current());
+    check_no_report(&mut processor, &original_endpoint.terminal);
+    check_no_report(&mut processor, &opened_terminal);
+
+    renderer.close_tab(1);
+    assert_eq!(renderer.active_tab_id, opened);
+    assert_eq!(renderer.window_resize_epoch, epoch);
+    check_no_report(&mut processor, &opened_terminal);
+
+    renderer.close_tab(1);
+    assert_eq!(renderer.active_tab_id, original);
+    assert_eq!(renderer.window_resize_epoch, epoch);
+    check_no_report(&mut processor, &original_endpoint.terminal);
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
     let (mut window, messages) = headless_host();
     let original = TabId(1);
@@ -4064,7 +2624,7 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
     assert_ne!(expected_grid, (80, 24));
     let source_epoch = 100;
     let (mut tab, _moved_endpoint, _moved_reader) = test_tab_pty(moved, "exec cat");
-    tab.window_sync_epoch = source_epoch;
+    tab.window_sync_epoch = Some(source_epoch);
     let source_fonts = FontSystem::new(None, 8.0, 1);
     let destination_pitch = (
         renderer.font_system.cell_width(),
@@ -4117,7 +2677,7 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
     ));
     let tab = renderer.active_tab().unwrap();
     assert!(pty_matches_grid(tab, expected_grid));
-    assert_eq!(tab.window_sync_epoch, destination_epoch);
+    assert_eq!(tab.window_sync_epoch, Some(destination_epoch));
 }
 
 #[cfg(all(test, unix))]
@@ -4323,7 +2883,7 @@ fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
             snapshot_output: endpoint.snapshot_output.clone(),
             route: endpoint.route.clone(),
             pty,
-            window_sync_epoch: 0,
+            window_sync_epoch: None,
             terminal_thread: worker,
             startup_grid: None,
         });
@@ -4385,7 +2945,7 @@ fn confirmed_window_recording_close_does_not_reopen_confirmation_for_a_later_tab
             snapshot_output: endpoint.snapshot_output,
             route: endpoint.route,
             pty,
-            window_sync_epoch: 0,
+            window_sync_epoch: None,
             terminal_thread: Arc::new(terminal41::TerminalThread::new()),
             startup_grid: None,
         });
@@ -4549,7 +3109,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
                     ("HOME".into(), dir.path().as_os_str().to_owned()),
                 ])),
                 umask: None,
-                window_sync_epoch: 0,
+                window_sync_epoch: None,
             },
             &config,
             &renderer.font_system,
@@ -4570,7 +3130,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
             snapshot_output: endpoint.snapshot_output.clone(),
             route: endpoint.route.clone(),
             pty,
-            window_sync_epoch: 0,
+            window_sync_epoch: None,
             startup_grid: None,
             terminal_thread,
         };

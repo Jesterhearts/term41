@@ -1,16 +1,10 @@
-#[cfg(any(feature = "hardware-accelerated", test))]
-pub(super) use renderer41::frame_state::apply_sticky_prompt as apply_to_snapshot;
-#[cfg(test)]
-pub(crate) use terminal41::sticky_prompt_for_snapshot as row_snapshot;
-
-#[cfg(test)]
 mod tests {
+    use renderer41::frame_state::apply_sticky_prompt;
     use terminal41::RowSnapshot;
     use terminal41::TermSnapshot;
     use terminal41::Terminal;
+    use terminal41::sticky_prompt_for_snapshot;
     use terminal41::view;
-
-    use super::*;
 
     fn snapshot_row_text(row: &RowSnapshot) -> String {
         row.cells.concat()
@@ -77,8 +71,8 @@ mod tests {
         terminal.set_viewport_offset(max_top.saturating_sub(target_top));
 
         let mut snap = terminal_snapshot(&mut terminal);
-        let sticky_prompt = row_snapshot(&terminal, &snap);
-        apply_to_snapshot(&mut snap, sticky_prompt);
+        let sticky_prompt = sticky_prompt_for_snapshot(&terminal, &snap);
+        apply_sticky_prompt(&mut snap, sticky_prompt.map(Into::into));
 
         assert_eq!(snapshot_row_text(&snap.rows[0]), "$ abc   ");
         assert!(snap.rows[0].prompt_start);
@@ -95,7 +89,7 @@ mod tests {
                 .saturating_sub(terminal.viewport().rows);
             terminal.set_viewport_offset(max_top.saturating_sub(4));
             let snap = terminal_snapshot(&mut terminal);
-            let sticky = row_snapshot(&terminal, &snap).expect("prompt above output");
+            let sticky = sticky_prompt_for_snapshot(&terminal, &snap).expect("prompt above output");
             if status {
                 let mut processor = terminal41::TerminalProcessor::new();
                 processor.process_bytes(&mut terminal, b"\x1b[1$~");
@@ -108,8 +102,8 @@ mod tests {
             assert_eq!(snap.viewport_rows, 1);
             assert_eq!(snap.status_line_row, status.then_some(1));
             assert_eq!(snapshot_row_text(&snap.rows[0]), "out4    ");
-            assert!(row_snapshot(&terminal, &snap).is_none());
-            apply_to_snapshot(&mut snap, Some(sticky));
+            assert!(sticky_prompt_for_snapshot(&terminal, &snap).is_none());
+            apply_sticky_prompt(&mut snap, Some(sticky.into()));
             assert!(!snap.rows[0].sticky_prompt);
             assert_eq!(snapshot_row_text(&snap.rows[0]), "out4    ");
         }
@@ -124,9 +118,9 @@ mod tests {
         terminal.set_viewport_offset(max_top.saturating_sub(4));
         let mut snap = terminal_snapshot(&mut terminal);
         assert!(snap.rows[0].matched[0]);
-        let sticky_prompt = row_snapshot(&terminal, &snap);
+        let sticky_prompt = sticky_prompt_for_snapshot(&terminal, &snap);
         assert!(sticky_prompt.is_some());
-        apply_to_snapshot(&mut snap, sticky_prompt);
+        apply_sticky_prompt(&mut snap, sticky_prompt.map(Into::into));
         assert_eq!(snapshot_row_text(&snap.rows[0]), "out4    ");
         assert!(snap.rows[0].matched[0]);
     }
@@ -139,9 +133,9 @@ mod tests {
             .saturating_sub(terminal.viewport().rows);
         terminal.set_viewport_offset(max_top.saturating_sub(4));
         let mut snap = terminal_snapshot(&mut terminal);
-        let sticky = row_snapshot(&terminal, &snap);
+        let sticky = sticky_prompt_for_snapshot(&terminal, &snap);
         assert_eq!(snap.visuals.sticky_prompt.as_deref(), sticky.as_ref());
-        apply_to_snapshot(&mut snap, sticky);
+        apply_sticky_prompt(&mut snap, sticky.map(Into::into));
         assert!(snap.rows[0].sticky_prompt);
         assert_eq!(
             &snap.rows[0].matched[..5],
@@ -159,7 +153,7 @@ mod tests {
 
         let snap = terminal_snapshot(&mut terminal);
 
-        assert!(row_snapshot(&terminal, &snap).is_none());
+        assert!(sticky_prompt_for_snapshot(&terminal, &snap).is_none());
     }
 
     #[test]
@@ -169,12 +163,12 @@ mod tests {
         terminal.invalidate_snapshot_rows();
 
         let mut snap = terminal_snapshot(&mut terminal);
-        let sticky_prompt = row_snapshot(&terminal, &snap);
+        let sticky_prompt = sticky_prompt_for_snapshot(&terminal, &snap);
 
         assert!(snap.rows[0].block_separator);
         assert!(sticky_prompt.is_some());
 
-        apply_to_snapshot(&mut snap, sticky_prompt);
+        apply_sticky_prompt(&mut snap, sticky_prompt.map(Into::into));
 
         assert_eq!(snapshot_row_text(&snap.rows[0]), "$ abc   ");
         assert!(snap.rows[0].prompt_start);
@@ -188,13 +182,13 @@ mod tests {
         terminal.invalidate_snapshot_rows();
 
         let mut snap = terminal_snapshot(&mut terminal);
-        let sticky_prompt = row_snapshot(&terminal, &snap);
+        let sticky_prompt = sticky_prompt_for_snapshot(&terminal, &snap);
 
         assert!(sticky_prompt.is_some());
         assert_eq!(snap.cursor, Some((terminal.viewport().rows - 1, 2)));
         assert_eq!(snapshot_row_text(snap.rows.last().unwrap()).trim_end(), "$");
 
-        apply_to_snapshot(&mut snap, sticky_prompt);
+        apply_sticky_prompt(&mut snap, sticky_prompt.map(Into::into));
 
         assert_eq!(snapshot_row_text(&snap.rows[0]), "$ abc   ");
         assert!(snap.rows[0].prompt_start);
@@ -219,13 +213,14 @@ mod tests {
             terminal.update_search(view::SearchAction::Close);
             terminal.set_viewport_offset(0);
             let mut snap = terminal_snapshot(&mut terminal);
-            let sticky = row_snapshot(&terminal, &snap).expect("active prompt above output");
+            let sticky =
+                sticky_prompt_for_snapshot(&terminal, &snap).expect("active prompt above output");
             assert_eq!(snapshot_row_text(&sticky), "$ hit   ");
             assert_eq!(
                 sticky.selected, expected,
                 "selection from search for {query}"
             );
-            apply_to_snapshot(&mut snap, Some(sticky));
+            apply_sticky_prompt(&mut snap, Some(sticky.into()));
             assert_eq!(snap.rows[0].selected, expected);
         }
     }

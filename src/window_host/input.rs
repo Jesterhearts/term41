@@ -3895,7 +3895,7 @@ mod tests {
         type_text(&mut host);
         assert_eq!(draft(&mut host), expected);
 
-        host.render.input_state.lock().gutter_popup = Some(crate::renderer::GutterPopup {
+        host.render.input_state.lock().gutter_popup = Some(renderer41::GutterPopup {
             tab_id: id,
             text: Default::default(),
             anchor_x: 0.0,
@@ -4204,7 +4204,7 @@ mod tests {
                     terminal: endpoint.terminal.clone(),
                     snapshot_output: endpoint.snapshot_output.clone(),
                     pty,
-                    window_sync_epoch: 0,
+                    window_sync_epoch: None,
                     startup_grid: None,
                     terminal_thread,
                     route: endpoint.route.clone(),

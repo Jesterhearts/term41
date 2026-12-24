@@ -1930,7 +1930,7 @@ mod tests {
                 output.read().clone()
             };
             if source_presented {
-                crate::renderer::prepare_terminal_frame(
+                crate::renderer::frame_prep::prepare_terminal_frame(
                     &old_snapshot,
                     &transfer.route,
                     &detached.tab.terminal,
@@ -1964,7 +1964,7 @@ mod tests {
                 transfer.fail_worker_at(destination, &worker);
             }
 
-            let frame = crate::renderer::prepare_terminal_frame(
+            let frame = crate::renderer::frame_prep::prepare_terminal_frame(
                 &old_snapshot,
                 &transfer.route,
                 &terminal,

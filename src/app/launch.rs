@@ -19,6 +19,7 @@ use font41::FontSystem;
 use parking_lot::Mutex;
 use pty_pipe41::LaunchCommand;
 use renderer_sw41::StartupPresenter;
+use renderer41::compute_gutter_width;
 #[cfg(test)]
 use winit::dpi::PhysicalSize;
 use winit::dpi::Size;
@@ -52,7 +53,6 @@ use crate::instance::ShellLaunch;
 use crate::renderer::RenderEvent;
 use crate::renderer::RenderHost;
 use crate::renderer::RenderRestartSettings;
-use crate::renderer::compute_gutter_width;
 use crate::renderer::startup_background::StartupWallpaper;
 use crate::session;
 use crate::session::LaunchEnvironment;
@@ -874,7 +874,7 @@ fn session_request(
         command,
         environment: prepared.environment.clone(),
         umask: prepared.umask,
-        window_sync_epoch: 0,
+        window_sync_epoch: None,
     }
 }
 

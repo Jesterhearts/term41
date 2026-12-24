@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -10,11 +11,13 @@ use super::StartupState;
 use super::TabId;
 use super::WindowHost;
 use crate::app::WindowLifecycleEvent;
-use crate::renderer;
+use crate::renderer::frame_prep::PreparedTerminalFrame;
+use crate::renderer::frame_prep::frame_chrome;
+use crate::renderer::frame_prep::prepare_pending_terminal_frame;
+use crate::renderer::frame_prep::prepare_terminal_frame;
 use crate::renderer::grid::fit_startup_tab;
-use crate::renderer::tab_presentation::InteractionPresentation;
+use crate::renderer::tab_presentation::FramePresentationState;
 use crate::renderer::tab_presentation::PresentedTabBar;
-use crate::renderer::tab_presentation::TabBarPresentation;
 
 pub(crate) const MAX_PRESENT_FAILURES: u8 = 3;
 
@@ -65,7 +68,7 @@ fn prepare_software_terminal_frame(
     tab: &super::InputEndpoint,
     row_pitch: impl FnOnce(&terminal41::TermSnapshot) -> f32,
     script_status: Option<(&crate::scripting::StatusText, u64)>,
-) -> renderer::PreparedTerminalFrame {
+) -> PreparedTerminalFrame {
     let worker_failed = tab
         .terminal_worker
         .upgrade()
@@ -75,9 +78,9 @@ fn prepare_software_terminal_frame(
     {
         // No resized grid has been published yet. Pending frames can paint
         // controls even if the terminal worker has stopped publishing.
-        return renderer::prepare_pending_terminal_frame(snapshot, &tab.route, worker_failed);
+        return prepare_pending_terminal_frame(snapshot, &tab.route, worker_failed);
     }
-    renderer::prepare_terminal_frame(
+    prepare_terminal_frame(
         snapshot,
         &tab.route,
         &tab.terminal,
@@ -120,10 +123,7 @@ pub(crate) fn present_startup_frame(
                 tracing::warn!("Could not clear the software surface: {error}")
             });
             if delay.is_ok() {
-                let mut state = host.render.input_state.lock();
-                state.last_presented_tab = None;
-                state.presented_tab_bar = None;
-                state.image_tooltips_possible = false;
+                host.render.input_state.lock().clear_terminal_presentation();
             }
             return finish_software_presentation(&mut host.startup, window, delay);
         }
@@ -140,45 +140,36 @@ pub(crate) fn present_startup_frame(
         .script_output
         .as_ref()
         .filter(|output| output.tab_id == tab_id);
-    let (tab_order, tab_bar) = {
-        let state = host.render.input_state.lock();
-        (state.tab_order.clone(), TabBarPresentation::capture(&state))
-    };
-    let tab_labels: Vec<_> = tab_order
-        .into_iter()
-        .filter_map(|id| {
-            let tab = host.input.endpoints.get(&id)?;
-            let mut output = tab.snapshot_output.lock();
-            let snapshot = output.read();
-            Some((
-                id,
-                snapshot.current_title.clone(),
-                snapshot.activity.clone(),
-            ))
+    let snapshots: HashMap<_, _> = host
+        .input
+        .endpoints
+        .iter()
+        .map(|(&id, endpoint)| {
+            let snapshot = endpoint.snapshot_output.lock().read().clone();
+            (id, snapshot)
         })
         .collect();
-    let (tab_slots, tabs) = tab_bar.entries(
-        tab_labels
-            .iter()
-            .map(|(id, title, activity)| (*id, title.as_deref(), activity.as_ref())),
-        tab_id,
-        script.and_then(|output| output.title.as_deref()),
-    );
+    let mut snapshot = &snapshots[&tab_id];
     let startup_grid = host
         .startup
         .tabs
         .iter_mut()
         .find(|tab| tab.id == tab_id)
         .map(|tab| fit_startup_tab(tab, presenter, size));
-    let snapshot = tab.snapshot_output.lock().read().clone();
+    let refreshed = startup_grid
+        .and_then(|_| tab.snapshot_output.try_lock())
+        .map(|mut output| output.read().clone());
+    if let Some(refreshed) = &refreshed {
+        snapshot = refreshed;
+    }
     let frame = prepare_software_terminal_frame(
-        &snapshot,
+        snapshot,
         startup_grid,
         tab,
         |snap| {
             renderer41::layout::FrameLayout::snapshot_row_pitch(
                 presenter.painter().fonts().cell_height(),
-                !tabs.is_empty(),
+                true,
                 size.height,
                 snap,
             )
@@ -191,21 +182,45 @@ pub(crate) fn present_startup_frame(
         }),
     );
     let editing_tab = host.input.active_tab.filter(|active| *active == tab_id);
-    let mut interaction =
-        InteractionPresentation::capture(&host.render.input_state.lock(), editing_tab);
-    frame.filter_interaction(&mut interaction);
+    let image_tooltips_possible = frame.image_tooltips_possible();
+    let (mut presentation, mut tab_order) = {
+        let mut state = host.render.input_state.lock();
+        (
+            FramePresentationState::capture(&mut state, editing_tab, image_tooltips_possible),
+            state.tab_order.clone(),
+        )
+    };
+    frame.filter_interaction(&mut presentation);
+    tab_order.retain(|id| snapshots.contains_key(id));
+    if tab_order.is_empty() {
+        // The window can still present a retained endpoint after its order
+        // entry is gone.
+        tab_order.push(tab_id);
+    }
+    let (tab_slots, tabs) = presentation.entries(
+        tab_order.into_iter().map(|id| {
+            let labels = &snapshots[&id];
+            (
+                id,
+                labels.current_title.as_deref(),
+                labels.activity.as_ref(),
+            )
+        }),
+        tab_id,
+        script.and_then(|output| output.title.as_deref()),
+    );
     let maximized = super::window_is_expanded(window);
 
     let delay = presenter.present_frame(
         window,
         frame.render_input(tab_id),
-        renderer::frame_chrome(
-            &interaction,
+        frame_chrome(
+            &presentation,
             &tabs,
             host.metrics.new_tab_text.clone(),
             maximized,
         ),
-        &interaction.overlays,
+        &presentation.overlays,
     );
     let success = delay.is_ok();
     frame.commit_if_presented(&tab.route, success);
@@ -220,7 +235,7 @@ pub(crate) fn present_startup_frame(
         host.render.input_state.lock().record_terminal_presentation(
             tab_id,
             tab_bar,
-            frame.image_tooltips_possible(),
+            image_tooltips_possible,
         );
         if frame.acknowledge_launch(&mut host.startup.launch_presented) {
             host.render
@@ -480,8 +495,7 @@ fn synchronized_scene_survives_failed_presentation_handoff_and_resume() {
     let prepare = |snap: &Arc<terminal41::TermSnapshot>| {
         prepare_software_terminal_frame(snap, None, &tab, |_| 16.0, None)
     };
-    let text =
-        |frame: &renderer::PreparedTerminalFrame| frame.scene.snapshot.rows[0].cells.concat();
+    let text = |frame: &PreparedTerminalFrame| frame.scene.snapshot.rows[0].cells.concat();
     let live = prepare(&publish(
         b"\x1b[2$~\x1b[1$}old status\x1b[0$}first\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\",
     ));

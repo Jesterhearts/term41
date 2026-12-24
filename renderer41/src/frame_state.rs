@@ -210,7 +210,7 @@ pub fn sticky_prompt_can_cover_top_row(snap: &TermSnapshot) -> bool {
 /// Apply the pinned prompt after deciding whether to reuse the terminal area.
 pub fn apply_sticky_prompt(
     snap: &mut TermSnapshot,
-    row: Option<RowSnapshot>,
+    row: Option<Arc<RowSnapshot>>,
 ) {
     let Some(mut row) = row else {
         return;
@@ -219,15 +219,17 @@ pub fn apply_sticky_prompt(
         return;
     }
 
-    row.screen_row = 0;
+    if row.screen_row != 0 {
+        Arc::make_mut(&mut row).screen_row = 0;
+    }
     if let Some(first) = snap
         .rows
         .iter_mut()
         .find(|row| row.screen_row == 0 && snap.status_line_row != Some(row.screen_row))
     {
-        *first = row.into();
+        *first = row;
     } else {
-        snap.rows.push(row.into());
+        snap.rows.push(row);
         snap.rows.sort_by_key(|row| row.screen_row);
     }
 }
@@ -304,7 +306,7 @@ mod tests {
                 .expect("active prompt above output");
             assert_eq!(snap.rows[0].cells.concat().trim_end(), "out2");
 
-            apply_sticky_prompt(&mut snap, Some(sticky));
+            apply_sticky_prompt(&mut snap, Some(sticky.into()));
             assert!(!snap.rows[0].sticky_prompt);
             assert_eq!(snap.rows[0].cells.concat().trim_end(), "out2");
         }

@@ -1,7 +1,18 @@
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use config41::Config;
 use renderer41::local_status_line_row;
 use terminal41::TermSnapshot;
 
+use crate::app::WindowProxy;
+use crate::scripting::ScriptInput;
+use crate::scripting::ScriptOutput;
+use crate::scripting::ScriptRuntime;
 use crate::scripting::StatusText;
+use crate::window_host::Tab;
+use crate::window_host::TabId;
+use crate::window_host::WindowMessage;
 
 const SCRIPT_STATUS_GENERATION_BIT: u64 = 1 << 63;
 
@@ -13,8 +24,211 @@ pub(crate) struct SoftwareScriptOutput {
     pub generation: u64,
 }
 
+#[derive(Default)]
+struct AppliedTitle {
+    title: Option<String>,
+    tab_position: Option<(usize, usize)>,
+    exit_status: Option<String>,
+}
+
+pub(super) struct ScriptPresentation {
+    scripts: ScriptRuntime,
+    applied_title: AppliedTitle,
+    last_script_status_text: Option<StatusText>,
+    script_status_generation: u64,
+    last_software_script: Option<SoftwareScriptOutput>,
+}
+
+impl ScriptPresentation {
+    pub(super) fn new(
+        config: &Config,
+        wake: Arc<term41::RenderWake>,
+    ) -> Self {
+        Self {
+            scripts: ScriptRuntime::discover(
+                config41::scripts_dir_path(),
+                &config.script_permissions,
+                wake,
+            ),
+            applied_title: AppliedTitle::default(),
+            last_script_status_text: None,
+            script_status_generation: 1,
+            last_software_script: None,
+        }
+    }
+
+    pub(super) fn reload(
+        &mut self,
+        config: &Config,
+        wake: Arc<term41::RenderWake>,
+    ) {
+        self.scripts.reload(
+            config41::scripts_dir_path(),
+            &config.script_permissions,
+            wake,
+        );
+        self.last_script_status_text = None;
+        self.script_status_generation = self.script_status_generation.wrapping_add(1).max(1);
+    }
+
+    pub(super) fn forget_tab(
+        &mut self,
+        tab_id: TabId,
+    ) {
+        self.scripts.forget_tab(tab_id.0);
+    }
+
+    #[cfg(feature = "hardware-accelerated")]
+    pub(super) fn status_generation(&self) -> u64 {
+        self.script_status_generation
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn status(&self) -> (Option<&StatusText>, u64) {
+        (
+            self.last_script_status_text.as_ref(),
+            self.script_status_generation,
+        )
+    }
+
+    pub(super) fn sync_software_script(
+        &mut self,
+        tabs: &[Tab],
+        active_idx: usize,
+        snapshot: &TermSnapshot,
+        proxy: &WindowProxy,
+    ) {
+        let script = self.sync_active_tab_script(active_idx, tabs, snapshot, proxy);
+        let display = SoftwareScriptOutput {
+            tab_id: tabs[active_idx].id,
+            title: script.title,
+            status: script.status_text,
+            generation: self.script_status_generation,
+        };
+        if self.last_software_script.as_ref() != Some(&display) {
+            proxy.send_event(WindowMessage::SoftwareScriptOutput(display.clone()));
+            self.last_software_script = Some(display);
+        }
+    }
+
+    pub(super) fn update_script_status(
+        &mut self,
+        status: &Option<StatusText>,
+    ) {
+        if &self.last_script_status_text != status {
+            self.script_status_generation = self.script_status_generation.wrapping_add(1).max(1);
+            self.last_script_status_text.clone_from(status);
+        }
+    }
+
+    pub(super) fn sync_window_title(
+        &mut self,
+        active_idx: usize,
+        tabs: &[Tab],
+        published_title: Option<&str>,
+        proxy: &WindowProxy,
+        script_output: &ScriptOutput,
+    ) {
+        use pty_pipe41::PtyOutputEnd;
+        use terminal41::TerminalOutputEnd;
+
+        let tab = &tabs[active_idx];
+        let position = (tabs.len() > 1).then_some((active_idx + 1, tabs.len()));
+        let exit_status = (tab.route.retain_on_exit && tab.route.exited.load(Ordering::Acquire))
+            .then(|| {
+                tab.route
+                    .exit_status
+                    .lock()
+                    .clone()
+                    .unwrap_or_else(|| "status unavailable".into())
+            });
+        // The worker can also fail after output ends while handling host
+        // changes.
+        let output_end = if tab.terminal_thread.has_failed() {
+            Some(TerminalOutputEnd::WorkerFailed)
+        } else {
+            tab.route.output_end.get().copied()
+        };
+        let status = match output_end {
+            Some(TerminalOutputEnd::WorkerFailed) => Some("Terminal worker failed".to_owned()),
+            Some(TerminalOutputEnd::Pty(PtyOutputEnd::ReadFailed)) => {
+                Some("Terminal output failed; input disabled".to_owned())
+            }
+            Some(TerminalOutputEnd::Pty(PtyOutputEnd::DrainTimeout)) => {
+                Some("PTY output did not close; final output may be incomplete".to_owned())
+            }
+            Some(TerminalOutputEnd::Pty(PtyOutputEnd::Eof) | TerminalOutputEnd::Closed) | None => {
+                exit_status.map(|status| format!("Command exited: {status}"))
+            }
+        };
+        let base = script_output.title.as_deref().or(published_title);
+        if self.applied_title.title.as_deref() == base
+            && self.applied_title.tab_position == position
+            && self.applied_title.exit_status == status
+        {
+            return;
+        }
+        let current = AppliedTitle {
+            title: base.map(str::to_owned),
+            tab_position: position,
+            exit_status: status,
+        };
+        let label = current.title.as_deref().unwrap_or("term41");
+        let mut title = match position {
+            Some((index, count)) => format!("[{index}/{count}] {label}"),
+            None => label.to_owned(),
+        };
+        if let Some(status) = &current.exit_status {
+            title.push_str(&format!(" - {status}"));
+        }
+        proxy.send_event(WindowMessage::SetTitle(title));
+        self.applied_title = current;
+    }
+
+    pub(super) fn sync_active_tab_script(
+        &mut self,
+        active_idx: usize,
+        tabs: &[Tab],
+        snapshot: &TermSnapshot,
+        proxy: &WindowProxy,
+    ) -> ScriptOutput {
+        let output = if self.scripts.is_empty() {
+            ScriptOutput::default()
+        } else {
+            self.scripts
+                .update(script_input(tabs, active_idx, snapshot))
+        };
+        self.sync_window_title(
+            active_idx,
+            tabs,
+            snapshot.current_title.as_deref(),
+            proxy,
+            &output,
+        );
+        self.update_script_status(&output.status_text);
+        output
+    }
+}
+
+pub(super) fn script_input(
+    tabs: &[Tab],
+    active_idx: usize,
+    snapshot: &terminal41::TermSnapshot,
+) -> ScriptInput {
+    ScriptInput {
+        tab_id: tabs[active_idx].id.0,
+        tab_title: snapshot.current_title.clone(),
+        cwd: snapshot
+            .current_directory
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+        tab_count: tabs.len(),
+        active_tab_index: active_idx + 1,
+    }
+}
+
 pub(crate) fn apply_script_status_line(
-    snap: &mut TermSnapshot,
+    snap: &mut Arc<TermSnapshot>,
     status_text: Option<&StatusText>,
     generation: u64,
 ) {
@@ -27,6 +241,7 @@ pub(crate) fn apply_script_status_line(
     let Some(screen_row) = snap.status_line_row else {
         return;
     };
+    let snap = Arc::make_mut(snap);
     let existing = snap
         .rows
         .iter_mut()
@@ -97,7 +312,7 @@ mod tests {
 
     use super::*;
 
-    fn snapshot_with_status_row(generation: u64) -> TermSnapshot {
+    fn snapshot_with_status_row(generation: u64) -> Arc<TermSnapshot> {
         let mut snap = empty_snapshot(8, 2);
         snap.generation = generation;
         snap.total_rows = 3;
@@ -107,7 +322,7 @@ mod tests {
         let mut row = local_status_line_row("/dir", 8, 2, generation, &snap.palette);
         row.status_padding = 4..8;
         snap.rows.push(row.into());
-        snap
+        Arc::new(snap)
     }
 
     #[test]
@@ -117,10 +332,12 @@ mod tests {
         apply_script_status_line(&mut snap, Some(&status), 1);
         assert_eq!(snap.rows[0].cells.concat(), "script  ");
         let mut snap = snapshot_with_status_row(2);
-        snap.status_display = StatusDisplayKind::HostWritable;
+        Arc::make_mut(&mut snap).status_display = StatusDisplayKind::HostWritable;
+        let published = snap.clone();
         apply_script_status_line(&mut snap, Some(&status), 1);
+        assert!(Arc::ptr_eq(&snap, &published));
         assert_eq!(snap.rows[0].cells.concat(), "/dir    ");
-        snap.status_display = StatusDisplayKind::Indicator;
+        Arc::make_mut(&mut snap).status_display = StatusDisplayKind::Indicator;
         apply_script_status_line(&mut snap, Some(&status), 1);
         assert_eq!(snap.rows[0].cells.concat(), "script  ");
     }
@@ -178,7 +395,7 @@ mod tests {
         let mut terminal = terminal41::test_support::TestTerm::new(12, 4, 10, 16, 8);
         terminal.process(b"\x1b[1$~\x1b]7;file:///a%20%20%20%20b\x07");
         let (_, output) = terminal41::terminal_snapshot_buffer(&mut terminal.inner);
-        let mut snap = (**output.output_buffer()).clone();
+        let mut snap = output.output_buffer().clone();
 
         apply_script_status_line(&mut snap, Some(&StatusText::Append("X".to_owned())), 1);
 

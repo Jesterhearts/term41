@@ -19,6 +19,9 @@ use parking_lot::Mutex;
 use pty_pipe41::Pty;
 use pty_pipe41::PtyWriter;
 use renderer_sw41::StartupPresenter;
+use renderer41::PermissionModal;
+use renderer41::PreeditState;
+use renderer41::TabContextMenu;
 pub(crate) use renderer41::TabId;
 use smol_str::SmolStr;
 use terminal41::KittyFileRequest;
@@ -44,10 +47,7 @@ use crate::command_catalog::CommandCatalog;
 use crate::history_runtime::HistoryWriter;
 use crate::output_recording::RecorderControl;
 use crate::renderer;
-use crate::renderer::PermissionModal;
-use crate::renderer::PreeditState;
 use crate::renderer::RenderEvent;
-use crate::renderer::TabContextMenu;
 use crate::session::LaunchEnvironment;
 use crate::session::SessionRoute;
 
@@ -264,7 +264,8 @@ pub(crate) struct Tab {
     /// Signal the terminal task to stop before dropping the PTY.
     pub(crate) terminal_thread: Arc<TerminalThread>,
     pub(crate) pty: Pty,
-    pub(crate) window_sync_epoch: u64,
+    /// The window grid this tab matches, if it has been fitted in this window.
+    pub(crate) window_sync_epoch: Option<u64>,
     pub(crate) startup_grid: Option<crate::renderer::grid::StartupTabGrid>,
     pub(crate) route: Arc<SessionRoute>,
 }
@@ -276,7 +277,7 @@ impl Tab {
         snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
         terminal_thread: Arc<TerminalThread>,
         pty: Pty,
-        window_sync_epoch: u64,
+        window_sync_epoch: Option<u64>,
         route: Arc<SessionRoute>,
     ) -> Self {
         Self {
@@ -443,7 +444,7 @@ pub(crate) struct PermissionModalState {
     pub(crate) tab_id: TabId,
     pub(crate) request: PermissionRequest,
     pub(crate) pressed: Option<(
-        renderer::PermissionChoice,
+        renderer41::PermissionChoice,
         renderer41::card::ConsentGeometry,
     )>,
 }
@@ -503,13 +504,13 @@ pub(crate) struct InputState {
     pub(crate) cell_width: u32,
     pub(crate) cell_height: u32,
     pub(crate) gutter_width: u32,
-    pub(crate) hovered_tab_bar_button: Option<renderer::TabBarHover>,
+    pub(crate) hovered_tab_bar_button: Option<renderer41::TabBarHover>,
     pub(crate) image_hover_pointer: Option<(f32, f32)>,
     /// Keep tracking motion while either a visible or pending frame can show a
     /// tooltip.
     pub(crate) image_tooltips_possible: bool,
     pub(crate) tab_context_menu: Option<TabContextMenu>,
-    pub(crate) gutter_popup: Option<renderer::GutterPopup>,
+    pub(crate) gutter_popup: Option<renderer41::GutterPopup>,
     pub(crate) recording_popup: Option<RecordingPopupView>,
     pub(crate) recording_close_priority: bool,
     pub(crate) permission_modal: Option<PermissionModal>,
@@ -523,6 +524,12 @@ pub(crate) struct InputState {
 }
 
 impl InputState {
+    pub(crate) fn clear_terminal_presentation(&mut self) {
+        self.last_presented_tab = None;
+        self.presented_tab_bar = None;
+        self.image_tooltips_possible = false;
+    }
+
     pub(crate) fn record_terminal_presentation(
         &mut self,
         tab_id: TabId,
@@ -639,12 +646,12 @@ impl InputState {
         }
     }
 
-    pub(crate) fn tab_bar_hover(&self) -> Option<renderer::TabBarHover> {
+    pub(crate) fn tab_bar_hover(&self) -> Option<renderer41::TabBarHover> {
         if self.tab_drop_slot.is_some() {
             return None;
         }
         self.hovered_tab_bar_button.filter(|hover| {
-            !matches!(hover, renderer::TabBarHover::Tab(_)) || !self.popups_cover_terminal()
+            !matches!(hover, renderer41::TabBarHover::Tab(_)) || !self.popups_cover_terminal()
         })
     }
 
@@ -1301,7 +1308,7 @@ mod tests {
             cell_width: 10,
             cell_height: 20,
             gutter_width: 0,
-            hovered_tab_bar_button: Some(renderer::TabBarHover::Tab(0)),
+            hovered_tab_bar_button: Some(renderer41::TabBarHover::Tab(0)),
             image_hover_pointer: Some((12.0, 40.0)),
             image_tooltips_possible: true,
             tab_context_menu: None,
@@ -1317,18 +1324,18 @@ mod tests {
             preedit: None,
             pending_bell: None,
         };
-        assert_eq!(state.tab_bar_hover(), Some(renderer::TabBarHover::Tab(0)));
+        assert_eq!(state.tab_bar_hover(), Some(renderer41::TabBarHover::Tab(0)));
         assert_eq!(state.overlays().image_hover_pointer, Some((12.0, 40.0)));
 
         state.recording_popup = Some(RecordingPopupView::new(vec![]));
         assert_eq!(state.tab_bar_hover(), None);
         assert_eq!(state.overlays().image_hover_pointer, None);
-        state.hovered_tab_bar_button = Some(renderer::TabBarHover::Close);
-        assert_eq!(state.tab_bar_hover(), Some(renderer::TabBarHover::Close));
+        state.hovered_tab_bar_button = Some(renderer41::TabBarHover::Close);
+        assert_eq!(state.tab_bar_hover(), Some(renderer41::TabBarHover::Close));
 
         state.recording_popup = None;
-        state.hovered_tab_bar_button = Some(renderer::TabBarHover::Tab(0));
-        assert_eq!(state.tab_bar_hover(), Some(renderer::TabBarHover::Tab(0)));
+        state.hovered_tab_bar_button = Some(renderer41::TabBarHover::Tab(0));
+        assert_eq!(state.tab_bar_hover(), Some(renderer41::TabBarHover::Tab(0)));
         state.permission_modal = Some(PermissionModal::new("test".into()));
         assert_eq!(state.tab_bar_hover(), None);
 

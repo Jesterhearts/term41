@@ -260,7 +260,7 @@ pub(crate) struct SessionRequest {
     /// Launcher's environment for a window opened by another term41 process.
     pub(crate) environment: Option<LaunchEnvironment>,
     pub(crate) umask: Option<u16>,
-    pub(crate) window_sync_epoch: u64,
+    pub(crate) window_sync_epoch: Option<u64>,
 }
 
 /// The terminal and child watcher outlive changes in render ownership.
@@ -450,7 +450,10 @@ pub(crate) fn scene_for_synchronized_update(
     // Image-only changes do not have to advance a row generation. Track
     // the scene that was presented so a new capture still gets painted.
     snapshot.synchronized_scene = Some(committed.clone());
-    renderer41::frame_state::apply_sticky_prompt(&mut snapshot, committed.sticky_prompt.clone());
+    renderer41::frame_state::apply_sticky_prompt(
+        &mut snapshot,
+        committed.snapshot.visuals.sticky_prompt.clone(),
+    );
     (
         Some(PresentedTerminalScene {
             snapshot: Arc::new(snapshot),

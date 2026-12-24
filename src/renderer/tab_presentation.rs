@@ -14,9 +14,14 @@ use crate::window_host::TabId;
 use crate::window_host::command_editor_view_for_input_tab;
 use crate::window_host::tab_bar_entries;
 
-pub(crate) struct TabBarPresentation {
+pub(crate) struct FramePresentationState {
     drag: Option<TabDrag>,
     drop_slot: Option<TabDropSlot>,
+    pub(crate) hovered_button: Option<TabBarHover>,
+    pub(crate) tab_context_menu: Option<TabContextMenu>,
+    pub(crate) gutter_popup: Option<GutterPopup>,
+    pub(crate) command_editor: Option<CommandLineView>,
+    pub(crate) overlays: Overlays,
 }
 
 /// Hit-test inputs from the last successful presentation.
@@ -48,11 +53,25 @@ impl PresentedTabBar {
     }
 }
 
-impl TabBarPresentation {
-    pub(crate) fn capture(state: &InputState) -> Self {
+impl FramePresentationState {
+    pub(crate) fn capture(
+        state: &mut InputState,
+        editing_tab: Option<TabId>,
+        image_tooltips_possible: bool,
+    ) -> Self {
+        // A pointer move must wake the renderer even before a named image has
+        // reached the screen. Successful presentation records the exact value.
+        state.image_tooltips_possible |= image_tooltips_possible;
         Self {
             drag: state.tab_drag,
             drop_slot: state.tab_drop_slot,
+            hovered_button: state.tab_bar_hover(),
+            tab_context_menu: state.tab_context_menu.clone(),
+            gutter_popup: state.gutter_popup.clone(),
+            command_editor: editing_tab
+                .and_then(|id| command_editor_view_for_input_tab(state, id))
+                .cloned(),
+            overlays: state.overlays(),
         }
     }
 
@@ -84,31 +103,6 @@ impl TabBarPresentation {
     }
 }
 
-pub(crate) struct InteractionPresentation {
-    pub(crate) hovered_button: Option<TabBarHover>,
-    pub(crate) tab_context_menu: Option<TabContextMenu>,
-    pub(crate) gutter_popup: Option<GutterPopup>,
-    pub(crate) command_editor: Option<CommandLineView>,
-    pub(crate) overlays: Overlays,
-}
-
-impl InteractionPresentation {
-    pub(crate) fn capture(
-        state: &InputState,
-        editing_tab: Option<TabId>,
-    ) -> Self {
-        Self {
-            hovered_button: state.tab_bar_hover(),
-            tab_context_menu: state.tab_context_menu.clone(),
-            gutter_popup: state.gutter_popup.clone(),
-            command_editor: editing_tab
-                .and_then(|id| command_editor_view_for_input_tab(state, id))
-                .cloned(),
-            overlays: state.overlays(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,7 +110,7 @@ mod tests {
     #[test]
     fn tab_bar_uses_the_script_title_only_for_the_displayed_tab() {
         let [displayed, dragged, untitled, departing] = [TabId(1), TabId(2), TabId(3), TabId(4)];
-        let state = InputState {
+        let mut state = InputState {
             tab_drag: Some(TabDrag {
                 tab_id: dragged,
                 grab_offset: 0.0,
@@ -140,7 +134,7 @@ mod tests {
             (untitled, None, None),
             (departing, Some("departing title"), None),
         ];
-        let (slots, entries) = TabBarPresentation::capture(&state).entries(
+        let (slots, entries) = FramePresentationState::capture(&mut state, None, false).entries(
             tabs.into_iter(),
             displayed,
             Some("script title"),

@@ -3,6 +3,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use renderer41::PermissionChoice;
+use renderer41::PermissionModal;
 use terminal41::KittyFileRequest;
 use terminal41::PreparedKittyFile;
 use terminal41::io::clipboard::ClipboardApproval;
@@ -20,8 +22,6 @@ use super::paste::resolve_raw_paste;
 use super::show_toast;
 use super::stop_selection_drag;
 use super::update_tab_context_menu;
-use crate::renderer::PermissionChoice;
-use crate::renderer::PermissionModal;
 
 const UNVERIFIED_CLIPBOARD_READ: &str =
     "Clipboard read canceled: could not verify the foreground process";

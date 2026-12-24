@@ -207,16 +207,12 @@ impl RenderHost {
         self.close.waiting_for_recordings = false;
         // The targets were fixed before draining. The preferred tab can exit
         // while we wait, and newly attached tabs are outside those targets.
-        self.tabs.retain(|tab| {
-            if closing.contains(&tab.id) {
-                self.scripts.forget_tab(tab.id.0);
-                self.proxy
-                    .send_event(WindowMessage::RemoveInputEndpoint(tab.id));
-                false
-            } else {
-                true
+        for idx in (0..self.tabs.len()).rev() {
+            let id = self.tabs[idx].id;
+            if closing.contains(&id) && !self.has_uncommitted_attachment(id) {
+                self.take_tab(idx, true);
             }
-        });
+        }
         if self.tabs.iter().any(|tab| tab.id == keep) {
             self.active_tab_id = keep;
         }

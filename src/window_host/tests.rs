@@ -773,7 +773,7 @@ fn tab_menu_presses_do_not_reach_the_terminal_below_it() {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
             state.cell_height = 16;
-            state.tab_context_menu = Some(crate::renderer::TabContextMenu {
+            state.tab_context_menu = Some(renderer41::TabContextMenu {
                 tab_id: id,
                 x: 32.0,
                 hovered_item: None,
@@ -941,7 +941,7 @@ fn outside_middle_press_dismisses_tab_menu_without_reporting_the_click() {
         state.tab_order = vec![id];
         state.cell_width = 8;
         state.cell_height = 16;
-        state.tab_context_menu = Some(crate::renderer::TabContextMenu {
+        state.tab_context_menu = Some(renderer41::TabContextMenu {
             tab_id: id,
             x: 32.0,
             hovered_item: None,
@@ -985,7 +985,7 @@ fn outside_middle_press_dismisses_menus_without_pasting_primary_selection() {
         state.cell_width = 8;
         state.cell_height = 16;
         state.gutter_width = 12;
-        state.tab_context_menu = Some(crate::renderer::TabContextMenu {
+        state.tab_context_menu = Some(renderer41::TabContextMenu {
             tab_id: tab,
             x: 32.0,
             hovered_item: None,
@@ -998,7 +998,7 @@ fn outside_middle_press_dismisses_menus_without_pasting_primary_selection() {
     assert!(host.render.input_state.lock().tab_context_menu.is_none());
     assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
 
-    host.render.input_state.lock().gutter_popup = Some(crate::renderer::GutterPopup {
+    host.render.input_state.lock().gutter_popup = Some(renderer41::GutterPopup {
         tab_id: tab,
         text: Default::default(),
         anchor_x: 32.0,

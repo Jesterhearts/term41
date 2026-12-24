@@ -3,6 +3,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use config41::keybindings::Keybindings;
+use renderer41::PreeditState;
+use renderer41::TabContextMenu;
 use terminal41::view;
 use winit::window::Window;
 
@@ -16,10 +18,7 @@ use super::TabId;
 use super::ToastView;
 use super::WindowHost;
 use super::submit_history_mutation;
-use crate::renderer;
-use crate::renderer::PreeditState;
 use crate::renderer::RenderEvent;
-use crate::renderer::TabContextMenu;
 
 pub(crate) fn send(
     render: &mut RenderRuntime,
@@ -265,7 +264,7 @@ pub(crate) fn update_preedit(
 
 pub(crate) fn update_hovered_tab_bar_button(
     render: &RenderRuntime,
-    hovered_button: Option<renderer::TabBarHover>,
+    hovered_button: Option<renderer41::TabBarHover>,
 ) -> bool {
     let mut state = render.input_state.lock();
     let changed = state.hovered_tab_bar_button != hovered_button;
@@ -282,7 +281,7 @@ pub(crate) fn update_tab_context_menu(
 
 pub(crate) fn update_gutter_popup(
     render: &RenderRuntime,
-    popup: Option<renderer::GutterPopup>,
+    popup: Option<renderer41::GutterPopup>,
 ) {
     render.input_state.lock().gutter_popup = popup;
 }

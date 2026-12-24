@@ -198,14 +198,13 @@ impl RenderHost {
         let worker = acquire_tab_launch_worker(&TAB_LAUNCH_WORKERS)?;
         let deadline = Instant::now() + TAB_LAUNCH_TIMEOUT;
         let id = session::next_tab_id();
-        let (cols, rows) = self
-            .current_window_grid_size()
-            .unwrap_or_else(|| config41::WindowDimensions::default().grid());
+        let grid = self.current_window_grid_size();
+        let (cols, rows) = grid.unwrap_or_else(|| config41::WindowDimensions::default().grid());
         let mut session_config = self.config.clone();
         session_config.command_editor.enabled =
             self.input_state.lock().command_editor_config.enabled;
         let launch_directory = self.launch_directory.clone();
-        let resize_epoch = self.window_resize_epoch;
+        let resize_epoch = grid.map(|_| self.window_resize_epoch);
         let fonts = self.font_system.fork();
         let wake = self.render_thread_handle.clone();
         let events = self.proxy.event_sender();
@@ -244,7 +243,7 @@ impl RenderHost {
         )
     }
 
-    fn install_new_tab(
+    pub(super) fn install_new_tab(
         &mut self,
         session: session::Session,
         focus_request: u64,
@@ -252,9 +251,7 @@ impl RenderHost {
         let id = session.tab.id;
         let latest = config();
         grid::apply_tab_settings(&session.tab, &latest);
-        update_terminal_cell_dimensions(&session.tab, &self.font_system);
-        self.tabs.push(session.tab);
-        let first_tab = self.tabs.len() == 1;
+        let first_tab = self.tabs.is_empty();
         let requested_focus = {
             let state = self.input_state.lock();
             let requested_focus = state.tab_focus_generation == focus_request;
@@ -263,8 +260,13 @@ impl RenderHost {
             }
             requested_focus
         };
-        if first_tab || requested_focus {
-            self.recalculate_grid_size();
+        let active = first_tab || requested_focus;
+        if !active || self.current_window_grid_size().is_none() {
+            update_terminal_cell_dimensions(&session.tab, &self.font_system);
+        }
+        self.tabs.push(session.tab);
+        if active {
+            self.reconcile_active_tab_grid();
         } else {
             self.sync_input_state();
         }
@@ -558,8 +560,8 @@ mod tests {
                 rows.update(original, tab.snapshot_output.lock().read());
                 assert!(!rows.rows().is_empty());
                 renderer.input_state.lock().last_presented_tab = Some(original);
-                renderer.last_rendered_tab_id = Some(original);
-                renderer.terminal_area_suspended = true;
+                renderer.hardware.last_rendered_tab_id = Some(original);
+                renderer.hardware.terminal_area_suspended = true;
                 rows
             };
             renderer.accept_startup_tabs(vec![tab]);
@@ -581,7 +583,7 @@ mod tests {
             #[cfg(feature = "hardware-accelerated")]
             {
                 assert!(renderer.can_present_empty_window());
-                let snapshot = crate::renderer::empty_window_snapshot(&renderer.config);
+                let snapshot = crate::renderer::frame_prep::empty_window_snapshot(&renderer.config);
                 assert!(matches!(
                     painted_rows.update(original, &snapshot),
                     renderer41::row_cache::RowChanges::Reset
@@ -591,8 +593,8 @@ mod tests {
                 assert!(snapshot.status_line_row.is_none());
                 renderer.record_empty_presentation();
                 assert!(renderer.input_state.lock().last_presented_tab.is_none());
-                assert!(renderer.last_rendered_tab_id.is_none());
-                assert!(!renderer.terminal_area_suspended);
+                assert!(renderer.hardware.last_rendered_tab_id.is_none());
+                assert!(!renderer.hardware.terminal_area_suspended);
                 assert!(renderer.tab_launches.pending.is_some());
             }
 

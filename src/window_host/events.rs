@@ -10,6 +10,8 @@ use font41::FontSystem;
 #[cfg(feature = "hardware-accelerated")]
 use renderer_sw41::StartupPresenter;
 use renderer41::PreeditField;
+use renderer41::PreeditState;
+use renderer41::compute_gutter_width;
 use winit::dpi::PhysicalSize;
 use winit::error::OsError;
 use winit::event::ElementState;
@@ -60,10 +62,8 @@ use super::sync_modifier_key_from_keyboard_event;
 use super::update_hovered_tab_bar_button;
 use super::update_preedit;
 use super::update_toast_view;
-use crate::renderer::PreeditState;
 use crate::renderer::RenderEvent;
 use crate::renderer::TabReorderDestination;
-use crate::renderer::compute_gutter_width;
 
 fn initial_window_dimensions(
     dimensions: config41::WindowDimensions,
@@ -120,6 +120,19 @@ fn fit_whole_logical_size(
         whole_logical_extent(size.width, scale),
         whole_logical_extent(size.height, scale),
     )
+}
+
+fn finish_software_background_update(
+    startup: &mut super::StartupState,
+    window: Option<&winit::window::Window>,
+    opacity: f32,
+) {
+    if opacity == 0.0 && startup.present_failures == 0 {
+        startup.next_redraw = None;
+    }
+    if let Some(window) = window {
+        window.request_redraw();
+    }
 }
 
 impl WindowHost {
@@ -487,12 +500,11 @@ impl WindowHost {
                         .painter_mut()
                         .set_background(background, opacity, replace);
                 }
-                if opacity == 0.0 && self.startup.present_failures == 0 {
-                    self.startup.next_redraw = None;
-                }
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                finish_software_background_update(
+                    &mut self.startup,
+                    self.window.as_deref(),
+                    opacity,
+                );
             }
             WindowMessage::PreparedSoftwareBackground {
                 path,
@@ -505,12 +517,11 @@ impl WindowHost {
                         .painter_mut()
                         .set_prepared_background(path, opacity, playback, first);
                 }
-                if opacity == 0.0 && self.startup.present_failures == 0 {
-                    self.startup.next_redraw = None;
-                }
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                finish_software_background_update(
+                    &mut self.startup,
+                    self.window.as_deref(),
+                    opacity,
+                );
             }
             WindowMessage::SoftwareBell => {
                 if let Some(presenter) = &mut self.startup.presenter {
@@ -2440,7 +2451,7 @@ fn removing_a_tab_dismisses_only_its_menu_and_window_picker() {
     host.input.endpoints.insert(tab_id, tab);
     host.input.endpoints.insert(other_id, other);
     super::window_picker::open_window_picker(&mut host, tab_id, Vec::new());
-    host.render.input_state.lock().tab_context_menu = Some(crate::renderer::TabContextMenu {
+    host.render.input_state.lock().tab_context_menu = Some(renderer41::TabContextMenu {
         tab_id,
         x: 0.0,
         hovered_item: None,

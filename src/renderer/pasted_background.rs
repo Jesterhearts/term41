@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 
 use config41::Config;
 use image41::background::BackgroundFrame;
@@ -22,7 +23,7 @@ struct PasteFiles {
     saved_generation: Option<u64>,
 }
 
-pub(super) fn begin_wallpaper_paste() -> u64 {
+fn begin_wallpaper_paste() -> u64 {
     let mut files = PASTE_FILES.lock();
     files.generation = files.generation.wrapping_add(1);
     files.generation
@@ -173,9 +174,51 @@ pub(super) struct PreparedWallpaperPaste {
 }
 
 pub(super) struct WallpaperPasteWorker {
-    pub(super) result: Option<std::sync::mpsc::Receiver<std::io::Result<PreparedWallpaperPaste>>>,
-    pub(super) canceled: Arc<AtomicBool>,
-    pub(super) _release_staging: std::sync::mpsc::Sender<()>,
+    result: Option<mpsc::Receiver<std::io::Result<PreparedWallpaperPaste>>>,
+    canceled: Arc<AtomicBool>,
+    _release_staging: mpsc::Sender<()>,
+}
+
+impl WallpaperPasteWorker {
+    pub(super) fn start(render_thread: Arc<term41::RenderWake>) -> std::io::Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let (release_staging, staging_released) = mpsc::channel();
+        let generation = begin_wallpaper_paste();
+        let canceled = Arc::new(AtomicBool::new(false));
+        let worker_canceled = canceled.clone();
+        std::thread::Builder::new()
+            .name("wallpaper-paste".into())
+            .spawn(move || {
+                let result = read_wallpaper_paste(generation, &worker_canceled);
+                let staging = result
+                    .as_ref()
+                    .ok()
+                    .map(|paste| paste.file.retain_staging());
+                let _ = sender.send(result);
+                render_thread.notify();
+                if let Some(staging) = staging {
+                    let _ = staging_released.recv();
+                    drop(staging);
+                }
+            })?;
+        Ok(Self {
+            result: Some(receiver),
+            canceled,
+            _release_staging: release_staging,
+        })
+    }
+
+    pub(super) fn try_finish(&mut self) -> Option<std::io::Result<PreparedWallpaperPaste>> {
+        let result = match self.result.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(std::io::Error::other("wallpaper worker stopped"))
+            }
+        };
+        self.result = None;
+        Some(result)
+    }
 }
 
 impl Drop for WallpaperPasteWorker {
@@ -192,7 +235,7 @@ impl WallpaperPaste {
         self.generation
     }
 
-    pub(super) fn retain_staging(&self) -> Arc<StagedWallpaper> {
+    fn retain_staging(&self) -> Arc<StagedWallpaper> {
         self.staging.clone()
     }
 
@@ -218,7 +261,7 @@ impl WallpaperPaste {
     }
 }
 
-pub(super) fn read_wallpaper_paste(
+fn read_wallpaper_paste(
     generation: u64,
     canceled: &AtomicBool,
 ) -> std::io::Result<PreparedWallpaperPaste> {
@@ -370,4 +413,33 @@ fn dropping_a_pending_paste_does_not_wait_for_a_blocked_worker() {
     render.join().unwrap();
     assert!(promptly);
     assert!(canceled.load(Ordering::Acquire));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn clearing_pasted_background_releases_the_pending_worker() {
+    let (mut window, _messages) = crate::window_host::headless_host();
+    let mut renderer = super::test_support::connect_renderer(&mut window, renderer41::TabId(1));
+    let (result, receiver) = mpsc::sync_channel(1);
+    let (release_staging, staging_released) = mpsc::channel();
+    let canceled = Arc::new(AtomicBool::new(false));
+    renderer.wallpaper_paste = Some(WallpaperPasteWorker {
+        result: Some(receiver),
+        canceled: canceled.clone(),
+        _release_staging: release_staging,
+    });
+
+    renderer.finish_clear_pasted_background(Ok(1));
+
+    assert!(renderer.wallpaper_paste.is_none());
+    assert!(canceled.load(Ordering::Acquire));
+    assert!(matches!(
+        staging_released.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+    assert!(
+        result
+            .send(Err(std::io::ErrorKind::Interrupted.into()))
+            .is_err()
+    );
 }

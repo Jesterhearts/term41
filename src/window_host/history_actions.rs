@@ -221,7 +221,7 @@ fn forwarded_sessions_offer_only_their_own_shell_history() {
                     .into(),
                 ),
                 umask: None,
-                window_sync_epoch: 0,
+                window_sync_epoch: None,
             },
             &config,
             &fonts,

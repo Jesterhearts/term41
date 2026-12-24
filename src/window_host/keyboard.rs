@@ -677,7 +677,7 @@ mod tests {
                 cwd: None,
                 environment: None,
                 umask: None,
-                window_sync_epoch: 0,
+                window_sync_epoch: None,
             },
             &config41::Config::default(),
             &font41::FontSystem::new(None, 16.0, 1),
@@ -1385,7 +1385,7 @@ mod tests {
                     hovered_item: None,
                 });
             } else {
-                state.gutter_popup = Some(crate::renderer::GutterPopup {
+                state.gutter_popup = Some(renderer41::GutterPopup {
                     tab_id: tab,
                     text: Default::default(),
                     anchor_x: 0.0,

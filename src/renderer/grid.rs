@@ -72,8 +72,10 @@ pub(crate) fn resize_tab_to_grid(
     fonts: &FontSystem,
 ) {
     let mut terminal = tab.terminal.lock();
-    apply_grid(&mut terminal, cols, rows, fonts);
-    finish_tab_resize(tab, &mut terminal);
+    let resized = apply_grid(&mut terminal, cols, rows, fonts);
+    if resized || !tab.pty.is_current_geometry(pty_geometry(&terminal)) {
+        finish_tab_resize(tab, &mut terminal);
+    }
 }
 
 fn apply_grid(
@@ -134,8 +136,13 @@ fn finish_tab_resize(
     tab.terminal_thread.wake.notify_one();
 }
 
-pub(super) fn retry_tab_pty_size(tab: &Tab) {
+pub(super) fn retry_tab_pty_size(
+    tab: &Tab,
+    fonts: &FontSystem,
+) {
     let mut terminal = tab.terminal.lock();
+    // A fallback can load while a tab launches without changing the grid epoch.
+    terminal.set_grapheme_fonts(fonts);
     if !tab.pty.is_current_geometry(pty_geometry(&terminal)) {
         finish_tab_resize(tab, &mut terminal);
     }
@@ -326,7 +333,7 @@ mod tests {
             Arc::new(Mutex::new(snapshot_output)),
             terminal_thread,
             pty,
-            0,
+            None,
             Arc::new(crate::session::SessionRoute::new(Arc::default(), false)),
         );
         let (effects_tx, effects_rx) = mpsc::channel();
