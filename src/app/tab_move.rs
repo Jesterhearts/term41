@@ -736,7 +736,7 @@ impl AppHost {
                 // just the moving tab so quit can review every live session.
                 *presentation = MovePresentation::Returning;
                 crate::window_host::send(
-                    &mut host.render,
+                    &host.render,
                     crate::renderer::RenderEvent::ReturnUnpresentedTab(id),
                 );
             }
@@ -847,9 +847,9 @@ mod tests {
     use crate::window_host::TabMessage;
     use crate::window_host::TabRecordingClose;
     use crate::window_host::headless_host;
-    use crate::window_host::input::run_local_action;
     use crate::window_host::read_pty_until;
     use crate::window_host::request_close_other_tabs;
+    use crate::window_host::run_local_action;
 
     fn test_window(
         id: u64,
@@ -1517,7 +1517,7 @@ mod tests {
                 &owner.render.thread_handle
             ));
             let endpoint = owner.input.endpoints.get_mut(&MOVED).unwrap();
-            let launch = crate::window_host::input::launch_from_endpoint(endpoint, None);
+            let launch = crate::window_host::launch_from_endpoint(endpoint, None);
             assert_eq!(launch.prepare().unwrap().umask, Some(0o077));
             if let Some(reader) = &mut self.reader {
                 endpoint.writer.write(b"retained").unwrap();
@@ -2094,7 +2094,7 @@ mod tests {
         let source = transfer.app.window_table.get_mut(transfer.origin).unwrap();
         let effects = terminal41::TerminalProcessor::new()
             .process_bytes(&mut source.input.endpoints[&MOVED].terminal.lock(), b"");
-        crate::window_host::input::apply_terminal_effects(source, MOVED, effects);
+        crate::window_host::apply_terminal_effects(source, MOVED, effects);
         source
             .input
             .endpoints

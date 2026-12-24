@@ -7,7 +7,6 @@ use std::time::Instant;
 use commands41::CommandLineView;
 use commands41::EditorSettings;
 use commands41::PathCompletionCache;
-use commands41::PathCompletionContext;
 use commands41::PathCompletionRequest;
 use commands41::PathCompletionResult;
 use commands41::PathCompletionSource;
@@ -27,6 +26,7 @@ use super::command_editor_history_entries;
 use super::command_editor_view;
 use super::command_editor_view_context;
 use super::command_editor_view_open_for_input_tab;
+use super::command_palette::set_command_palette_query;
 use super::command_palette_selected_invocation;
 use super::command_palette_view;
 use super::complete_command_palette_selection;
@@ -38,14 +38,13 @@ use super::paste::EditorPasteOutcome;
 use super::paste::MAX_EDITOR_PASTE_BYTES;
 use super::paste::PasteTerminalState;
 use super::paste::pending_editor_actions;
-use super::set_command_palette_query;
 use super::shell_editing::ShellEditPolicy;
 use super::shell_editing::prepare_editor_paste;
 use super::show_toast;
 use crate::command_catalog::CatalogKey;
 
-pub(crate) fn command_editor_config(render: &RenderRuntime) -> CommandEditorConfig {
-    render.input_state.lock().command_editor_config.clone()
+pub(super) fn command_editor_config(render: &RenderRuntime) -> Arc<CommandEditorConfig> {
+    Arc::clone(&render.input_state.lock().command_editor_config)
 }
 
 pub(crate) fn command_palette_is_open(render: &RenderRuntime) -> bool {
@@ -159,6 +158,7 @@ pub(crate) fn set_command_editor_view(
     host: &mut WindowHost,
     tab_id: TabId,
     mut view: Option<CommandLineView>,
+    settings: Option<&EditorSettings>,
     policy: super::shell_editing::ShellEditPolicy,
     expected: Option<PasteTerminalState>,
 ) -> Result<bool, &'static str> {
@@ -169,22 +169,33 @@ pub(crate) fn set_command_editor_view(
     } else {
         Ok(false)
     };
-    match sync_result {
+    let restored_settings;
+    let settings = match sync_result {
         Ok(true)
             if host
                 .input
                 .endpoints
                 .get(&tab_id)
-                .is_some_and(super::shell_editing_active) => {}
-        Ok(_) => view = None,
-        Err(_) => view = command_editor_view_for_tab(host, tab_id),
-    }
+                .is_some_and(super::shell_editing_active) =>
+        {
+            settings
+        }
+        Ok(_) => {
+            view = None;
+            None
+        }
+        Err(_) => {
+            (view, restored_settings) = command_editor_view_and_settings(host, tab_id);
+            restored_settings.as_ref()
+        }
+    };
     if host.input.active_tab == Some(tab_id) {
         let request = view
             .as_ref()
-            .and_then(|_| path_completion_request(host, tab_id));
+            .and(settings)
+            .and_then(|settings| path_completion_request(host, tab_id, settings));
         host.command.path_completions.update(tab_id, request);
-        start_path_completion(host);
+        start_path_completion(host, Instant::now());
     }
     {
         let mut state = host.render.input_state.lock();
@@ -233,26 +244,30 @@ pub(crate) fn refresh_command_editor_view_for_tab(
     host: &mut WindowHost,
     tab_id: TabId,
 ) {
-    let view = command_editor_view_for_tab(host, tab_id);
+    let (view, settings) = command_editor_view_and_settings(host, tab_id);
     if let Err(error) = set_command_editor_view(
         host,
         tab_id,
         view,
-        super::shell_editing::ShellEditPolicy::Local,
+        settings.as_ref(),
+        ShellEditPolicy::Refresh,
         None,
     ) {
         show_toast(host, error);
     }
 }
 
-pub(crate) fn command_editor_view_for_tab(
+fn command_editor_view_and_settings(
     host: &mut WindowHost,
     tab_id: TabId,
-) -> Option<CommandLineView> {
+) -> (Option<CommandLineView>, Option<EditorSettings>) {
     let config = command_editor_config(&host.render);
-    let settings = command_editor_settings_for_view(host, tab_id, &config)?;
-    let target = host.input.endpoints.get_mut(&tab_id)?;
-    command_editor_view(&mut target.command_editor, &settings, config.vim_mode)
+    let settings = command_editor_settings_for_view(host, tab_id, &config);
+    let view = settings.as_ref().and_then(|settings| {
+        let target = host.input.endpoints.get_mut(&tab_id)?;
+        command_editor_view(&mut target.command_editor, settings, config.vim_mode)
+    });
+    (view, settings)
 }
 
 pub(super) fn command_editor_settings_for_view(
@@ -320,7 +335,14 @@ pub(super) fn insert_command_editor_paste(
         &settings,
     );
     let view = command_editor_view(&mut endpoint.command_editor, &settings, config.vim_mode);
-    if set_command_editor_view(host, tab_id, view, ShellEditPolicy::Paste, Some(target))? {
+    if set_command_editor_view(
+        host,
+        tab_id,
+        view,
+        Some(&settings),
+        ShellEditPolicy::Paste,
+        Some(target),
+    )? {
         Ok(EditorPasteOutcome::Applied)
     } else {
         Err(EDITOR_PASTE_UNAVAILABLE)
@@ -405,17 +427,13 @@ fn shell_syntax(shell: Option<hooks41::Shell>) -> ShellSyntax {
 fn path_completion_request(
     host: &WindowHost,
     id: TabId,
+    settings: &EditorSettings,
 ) -> Option<PathCompletionRequest> {
-    let target = host.input.endpoints.get(&id)?;
-    let context = command_editor_view_context(&target.terminal.lock())?;
-    let home_dir = session_completion_home(target);
-    target
+    host.input
+        .endpoints
+        .get(&id)?
         .command_editor
-        .path_completion_request(PathCompletionContext {
-            current_dir: context.filesystem_dir(),
-            home_dir: home_dir.as_deref(),
-            syntax: shell_syntax(target.hooked_shell),
-        })
+        .path_completion_request(settings.into())
 }
 
 #[cfg(all(test, unix))]
@@ -445,7 +463,6 @@ fn fish_path_completion_uses_the_same_quoting_for_the_scan_and_editor() {
     );
     host.input.endpoints.insert(id, endpoint);
 
-    let request = path_completion_request(&host, id).unwrap();
     let mut settings = prepare_command_editor_settings(
         &mut host,
         id,
@@ -454,6 +471,7 @@ fn fish_path_completion_uses_the_same_quoting_for_the_scan_and_editor() {
         false,
     )
     .unwrap();
+    let request = path_completion_request(&host, id, &settings).unwrap();
     settings.path_completion = PathCompletionSource::Background(Some(Arc::new(request.scan())));
     assert_eq!(
         host.input.endpoints[&id]
@@ -513,7 +531,16 @@ fn relative_completion_uses_the_directory_captured_before_a_link_swap() {
         &EditorSettings::default(),
     );
     host.input.endpoints.insert(id, endpoint);
-    let request = path_completion_request(&host, id).unwrap();
+    let context = command_editor_view_context(&host.input.endpoints[&id].terminal.lock()).unwrap();
+    let scan_settings = prepare_command_editor_settings(
+        &mut host,
+        id,
+        &CommandEditorConfig::default(),
+        context,
+        false,
+    )
+    .unwrap();
+    let request = path_completion_request(&host, id, &scan_settings).unwrap();
     let completions = request.scan();
     let context = command_editor_view_context(&host.input.endpoints[&id].terminal.lock()).unwrap();
     let settings = EditorSettings {
@@ -1039,9 +1066,11 @@ fn a_path_scan_refreshes_after_a_rename_without_resetting_an_active_cycle() {
     );
 }
 
-fn start_path_completion(host: &mut WindowHost) {
+fn start_path_completion(
+    host: &mut WindowHost,
+    now: Instant,
+) {
     let proxy = host.render.event_proxy.clone();
-    let now = Instant::now();
     if let Err(error) = host.command.path_completions.start(
         now,
         PathCompletionRequest::scan_until_cached,
@@ -1058,12 +1087,14 @@ fn start_path_completion(host: &mut WindowHost) {
     }
 }
 
-pub(crate) fn tick_path_completion(host: &mut WindowHost) -> Option<Instant> {
-    let now = Instant::now();
+pub(super) fn tick_path_completion(
+    host: &mut WindowHost,
+    now: Instant,
+) -> Option<Instant> {
     let paths = &mut host.command.path_completions;
     if paths.deadline().is_some_and(|at| at <= now) {
         let refresh = paths.expire(now) || paths.result.is_some();
-        start_path_completion(host);
+        start_path_completion(host, now);
         if refresh {
             refresh_command_editor_view(host);
         }
@@ -1089,7 +1120,8 @@ pub(crate) fn finish_path_completion(
 pub(crate) fn toggle_command_editor(host: &mut WindowHost) {
     let enabled = {
         let mut state = host.render.input_state.lock();
-        state.command_editor_config.enabled = !state.command_editor_config.enabled;
+        std::sync::Arc::make_mut(&mut state.command_editor_config).enabled =
+            !state.command_editor_config.enabled;
         if !state.command_editor_config.enabled {
             state.command_editor_views.clear();
         }
@@ -1228,7 +1260,8 @@ mod tests {
             endpoint.hooked_shell = hooked_shell;
             host.input.active_tab = Some(id);
             host.input.endpoints.insert(id, endpoint);
-            host.render.input_state.lock().command_editor_config.enabled = false;
+            std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+                .enabled = false;
 
             toggle_command_editor(&mut host);
 
@@ -1260,7 +1293,8 @@ mod tests {
         let (endpoint, _pty, _reader) = test_pty(id, terminal.inner, "exec cat");
         host.input.active_tab = Some(id);
         host.input.endpoints.insert(id, endpoint);
-        host.render.input_state.lock().command_editor_config.enabled = true;
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = true;
         refresh_command_editor_view(&mut host);
         assert!(command_editor_is_open_for_tab(&host.render, id));
 
@@ -1317,10 +1351,13 @@ mod tests {
         let (endpoint, _pty, _reader) = test_pty(tab, terminal.inner, "exec cat");
         host.input.active_tab = Some(tab);
         host.input.endpoints.insert(tab, endpoint);
-        host.render.input_state.lock().command_editor_config.enabled = true;
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = true;
 
         super::super::input::handle_ime_commit(&mut host, "cat ./foo");
-        let request = path_completion_request(&host, tab).unwrap();
+        let config = command_editor_config(&host.render);
+        let settings = command_editor_settings_for_view(&mut host, tab, &config).unwrap();
+        let request = path_completion_request(&host, tab, &settings).unwrap();
         host.command.path_completions = PathCompletions {
             desired: Some((tab, request.clone())),
             result: Some(Arc::new(request.scan())),

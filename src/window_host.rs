@@ -6,7 +6,7 @@ mod downloads;
 mod events;
 mod history_actions;
 mod history_deletion;
-pub(crate) mod input;
+mod input;
 mod interaction;
 mod keyboard;
 mod mouse;
@@ -25,9 +25,32 @@ mod window_picker;
 #[cfg(target_os = "linux")]
 const DESKTOP_APP_ID: &str = "com.jesterhearts.term41";
 
-pub(crate) use actions::*;
-pub(crate) use command_editor::*;
-pub(crate) use command_palette::*;
+pub(crate) use actions::RenderAction;
+#[cfg(test)]
+pub(crate) use actions::launch_from_endpoint;
+#[cfg(test)]
+pub(crate) use actions::run_local_action;
+use command_editor::CommandEditorContext;
+use command_editor::command_editor_input;
+use command_editor::command_editor_input_allowed;
+use command_editor::command_editor_input_context;
+use command_editor::command_editor_mouse_paste_kind;
+use command_editor::command_editor_view;
+use command_editor::command_editor_view_context;
+pub(crate) use command_editor::command_editor_view_for_input_tab;
+use command_editor::command_editor_view_open_for_input_tab;
+use command_editor::ignored_command_editor_input_falls_through;
+use command_editor::plain_control_character_key;
+use command_palette::CommandPaletteAccept;
+use command_palette::CommandPaletteArgument;
+use command_palette::CommandPaletteInvocation;
+use command_palette::CommandPaletteView;
+use command_palette::command_palette_selected_invocation;
+use command_palette::command_palette_view;
+use command_palette::complete_command_palette_selection;
+use command_palette::move_command_palette_selection;
+#[cfg(test)]
+pub(crate) use command_palette::set_command_palette_query;
 use command_runtime::*;
 pub(crate) use downloads::downloads_in_progress;
 #[cfg(test)]
@@ -35,7 +58,18 @@ pub(crate) use events::activate_input_tab;
 pub(crate) use events::create_window;
 pub(crate) use events::initial_window_size;
 use history_actions::*;
-pub(crate) use history_deletion::*;
+use history_deletion::HistoryDeletionView;
+#[cfg(test)]
+use history_deletion::history_deletion_view;
+use history_deletion::scroll_history_deletion_view;
+#[cfg(test)]
+use history_deletion::set_history_deletion_query;
+#[cfg(test)]
+pub(crate) use input::apply_terminal_effects;
+#[cfg(test)]
+pub(crate) use input::handle_ime_commit;
+#[cfg(test)]
+pub(crate) use input::handle_recording_popup_key;
 use input::*;
 #[cfg(all(test, unix, feature = "hardware-accelerated"))]
 pub(crate) use interaction::confirm_dialog;
@@ -59,10 +93,77 @@ pub(crate) use recording::settle_close_recording;
 use recording::*;
 use selection::*;
 use shell_editing::*;
-pub(crate) use startup::*;
-pub(crate) use state::*;
-pub(crate) use tab_preview::*;
-pub(crate) use window_picker::*;
+pub(crate) use startup::MAX_PRESENT_FAILURES;
+pub(crate) use startup::present_startup_frame;
+use startup::request_due_startup_redraw;
+#[cfg(test)]
+pub(crate) use state::Confirmation;
+pub(crate) use state::DetachedTab;
+use state::ForwardedKey;
+use state::ForwardedKeyEncoding;
+use state::HistoryConfirmation;
+use state::HistoryConfirmationView;
+pub(crate) use state::ImeOwner;
+pub(crate) use state::InputEndpoint;
+use state::InputOverlay;
+use state::InputRuntime;
+pub(crate) use state::InputState;
+use state::KeyboardRuntime;
+use state::LayoutMetrics;
+use state::LocalKeyOwner;
+use state::ModalInput;
+use state::ModalRuntime;
+use state::ModifierPress;
+use state::MouseDelivery;
+use state::MouseReportPosition;
+#[cfg(test)]
+pub(crate) use state::MouseRuntime;
+use state::NewTabEvent;
+use state::NewTabInput;
+use state::PermissionDecision;
+use state::PermissionModalState;
+use state::PermissionRequest;
+use state::PhysicalModifierState;
+use state::PopupRerunPasteTarget;
+use state::RecentHistoryKey;
+use state::RecentHistoryLoad;
+#[cfg(test)]
+pub(crate) use state::RecordingPopupState;
+use state::RecordingPopupView;
+use state::RecordingStart;
+pub(crate) use state::RenderRuntime;
+use state::ReportedMousePress;
+use state::SelectionAutoscroll;
+use state::SelectionCopySource;
+pub(crate) use state::SessionLaunchData;
+use state::SessionShellHistory;
+use state::ShellHistoryProvider;
+pub(crate) use state::StartupState;
+pub(crate) use state::Tab;
+pub(crate) use state::TabAttachment;
+pub(crate) use state::TabDestination;
+pub(crate) use state::TabDrag;
+pub(crate) use state::TabId;
+pub(crate) use state::TabMessage;
+pub(crate) use state::TabRecordingClose;
+pub(crate) use state::TabRestore;
+pub(crate) use state::TabTransfer;
+use state::ToastView;
+use state::WindowButton;
+pub(crate) use state::WindowHost;
+pub(crate) use state::WindowHostInit;
+pub(crate) use state::WindowMessage;
+pub(crate) use state::WindowMetrics;
+use state::active_modal;
+use state::input_overlay;
+use state::modal_input_owner;
+use state::permission_key_decision;
+pub(crate) use tab_preview::TabDropSlot;
+pub(crate) use tab_preview::tab_bar_entries;
+use window_picker::WindowPicker;
+use window_picker::handle_window_picker_key;
+use window_picker::handle_window_picker_mouse;
+pub(crate) use window_picker::open_window_picker;
 
 #[cfg(test)]
 mod test_support;

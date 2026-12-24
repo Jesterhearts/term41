@@ -319,7 +319,7 @@ impl AppHost {
         }
         if let Some((window, slot)) = preview {
             self.window_table
-                .get_mut(window)
+                .get(window)
                 .unwrap()
                 .set_tab_drop_slot(Some(slot));
             self.drag.drop_slot_window = Some(window);
@@ -329,7 +329,7 @@ impl AppHost {
 
     pub(super) fn clear_tab_drop_slot(&mut self) {
         if let Some(address) = self.drag.drop_slot_window.take()
-            && let Some(host) = self.window_table.get_mut(address)
+            && let Some(host) = self.window_table.get(address)
         {
             host.set_tab_drop_slot(None);
         }

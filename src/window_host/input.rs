@@ -1,3 +1,5 @@
+use crate::window_host::interaction::PtyWriteKind;
+use crate::window_host::interaction::show_pty_write_error;
 pub(super) mod editor;
 mod modal;
 
@@ -44,28 +46,20 @@ use super::LocalKeyOwner;
 use super::ModalInput;
 #[cfg(test)]
 use super::PermissionRequest;
-#[cfg(test)]
-use super::RecordingPopupState;
 use super::TabId;
 use super::WindowHost;
 use super::actions::dispatch_action;
-pub(crate) use super::actions::launch_from_endpoint;
-#[cfg(test)]
-pub(crate) use super::actions::run_local_action;
 #[cfg(test)]
 use super::close_history_deletion;
 use super::enqueue_persistent_command_history;
 #[cfg(test)]
 use super::history_deletion_is_open;
 use super::input_overlay;
-use super::keybindings;
-use super::keyboard::effective_keyboard_modifiers;
 use super::keyboard::forward_key_press;
 use super::keyboard::forward_recorded_repeat;
 use super::keyboard::handle_key_release;
 use super::keyboard::kitty_event_modifiers;
 use super::keyboard::native_option_text;
-use super::keyboard::show_pty_input_error;
 use super::paste::PASTE_TARGET_CHANGED;
 use super::paste::PasteTerminalState;
 use super::paste::cancel_paste_for_interrupt;
@@ -77,6 +71,8 @@ use super::plain_control_character_key;
 use super::refresh_command_editor_view_for_tab;
 use super::request_window_grid_size;
 use super::show_toast;
+#[cfg(test)]
+use crate::window_host::state::RecordingPopupState;
 
 pub(super) fn reset_viewport_and_invalidate(terminal: &mut Terminal) {
     terminal.set_viewport_offset(0);
@@ -152,7 +148,7 @@ pub(super) fn apply_window_effects(
         enqueue_persistent_command_history(host, request, key);
     }
     if let Some(error) = reply_error {
-        show_pty_reply_error(host, error);
+        show_pty_write_error(host, error, PtyWriteKind::Reply);
     }
     if let Some(message) = notification {
         super::notifications::terminal_message(message);
@@ -185,18 +181,6 @@ pub(super) fn apply_window_effects(
     if host.input.active_tab == Some(tab_id) || has_cached_editor_view {
         refresh_command_editor_view_for_tab(host, tab_id);
     }
-}
-
-pub(super) fn show_pty_reply_error(
-    host: &mut WindowHost,
-    error: io::Error,
-) {
-    let message = if error.kind() == io::ErrorKind::WouldBlock {
-        "Terminal replies were dropped: the input queue is full"
-    } else {
-        "Terminal replies were dropped: the writer is closed"
-    };
-    show_toast(host, message);
 }
 
 const FOCUS_RETRY_INTERVAL: Duration = Duration::from_millis(50);
@@ -252,7 +236,7 @@ pub(super) fn retry_focus_reports(
         }
     }
     if let Some(error) = error {
-        show_pty_reply_error(host, error);
+        show_pty_write_error(host, error, PtyWriteKind::Reply);
     }
     deadline
 }
@@ -332,7 +316,9 @@ fn handle_platform_key_press(
     {
         return;
     }
-    let text = if effective_keyboard_modifiers(&host.keyboard)
+    let text = if host
+        .keyboard
+        .effective_modifiers()
         .intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER)
     {
         modified_text
@@ -359,7 +345,8 @@ fn lookup_binding(
     latin_key: Option<&Key>,
     modifiers: ModifiersState,
 ) -> Option<Action> {
-    let bindings = keybindings(&host.render);
+    let state = host.render.input_state.lock();
+    let bindings = &state.keybindings;
     bindings.lookup(key, modifiers).or_else(|| {
         #[cfg(not(target_os = "macos"))]
         let _ = key_without_modifiers;
@@ -463,7 +450,7 @@ fn handle_key_press_with_preedit(
             if menu == InputOverlay::TabMenu {
                 super::update_tab_context_menu(&host.render, None);
             } else {
-                super::close_gutter_popup(&host.render, &mut host.input);
+                super::close_gutter_popup(&host.render, &host.input);
             }
             host.notify_interaction_changed();
         }
@@ -473,7 +460,7 @@ fn handle_key_press_with_preedit(
         return;
     }
     let owner = target.local_key_owner();
-    let modifiers = effective_keyboard_modifiers(&host.keyboard);
+    let modifiers = host.keyboard.effective_modifiers();
     let kitty_modifiers = kitty_event_modifiers(&key, &host.keyboard);
     let native_text = native_option_text(
         &key,
@@ -685,7 +672,7 @@ pub(crate) fn handle_modifiers_changed(
             {
                 match send_dec_modifier_press(target, tab_id, key) {
                     Ok(press) => host.keyboard.dec_modifier_owners[index] = press,
-                    Err(error) => show_pty_input_error(host, error),
+                    Err(error) => show_pty_write_error(host, error, PtyWriteKind::Input),
                 }
             }
         } else if let Some(press) = host.keyboard.dec_modifier_owners[index].take() {
@@ -742,7 +729,7 @@ fn send_dec_modifier_release(
             &press.release_bytes,
         )
     {
-        show_pty_input_error(host, error);
+        show_pty_write_error(host, error, PtyWriteKind::Input);
     }
 }
 
@@ -820,8 +807,8 @@ impl InputSource {
         keyboard: &KeyboardRuntime,
     ) -> ModifiersState {
         match self {
-            Self::Keyboard => effective_keyboard_modifiers(keyboard),
-            Self::NativeOption => effective_keyboard_modifiers(keyboard) - ModifiersState::ALT,
+            Self::Keyboard => keyboard.effective_modifiers(),
+            Self::NativeOption => keyboard.effective_modifiers() - ModifiersState::ALT,
             Self::Ime => ModifiersState::empty(),
         }
     }
@@ -1082,7 +1069,7 @@ pub(super) fn handle_ime_commit_for_target(
         writer.write(&bytes)
     });
     if let Err(error) = written {
-        show_pty_input_error(host, error);
+        show_pty_write_error(host, error, PtyWriteKind::Input);
         return;
     }
     {
@@ -1114,7 +1101,6 @@ mod tests {
     use super::super::TabMessage;
     use super::super::WindowMessage;
     use super::super::history_deletion::finish_pending_history_filters;
-    use super::super::mouse::effective_mouse_modifiers;
     #[cfg(unix)]
     use super::super::paste::request_editor_paste;
     use super::super::send;
@@ -1423,7 +1409,7 @@ mod tests {
             ElementState::Released,
         );
 
-        assert!(effective_mouse_modifiers(&keyboard).shift_key());
+        assert!(keyboard.effective_modifiers().shift_key());
 
         sync_modifier_key_from_keyboard_event(
             &mut keyboard,
@@ -1432,7 +1418,7 @@ mod tests {
             ElementState::Released,
         );
 
-        assert!(!effective_mouse_modifiers(&keyboard).shift_key());
+        assert!(!keyboard.effective_modifiers().shift_key());
     }
 
     #[test]
@@ -1444,7 +1430,7 @@ mod tests {
             &Key::Named(NamedKey::AltGraph),
             ElementState::Pressed,
         );
-        assert!(!effective_mouse_modifiers(&keyboard).alt_key());
+        assert!(!keyboard.effective_modifiers().alt_key());
 
         sync_modifier_key_from_keyboard_event(
             &mut keyboard,
@@ -1452,7 +1438,7 @@ mod tests {
             &Key::Named(NamedKey::Alt),
             ElementState::Pressed,
         );
-        assert!(effective_mouse_modifiers(&keyboard).alt_key());
+        assert!(keyboard.effective_modifiers().alt_key());
     }
 
     #[test]
@@ -1641,7 +1627,7 @@ mod tests {
 
         {
             let mut state = host.render.input_state.lock();
-            state.command_editor_config.enabled = true;
+            std::sync::Arc::make_mut(&mut state.command_editor_config).enabled = true;
             state.keybindings = config41::keybindings::Keybindings::defaults();
         }
 
@@ -1676,7 +1662,8 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=repeat-test\x07");
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
 
-        host.render.input_state.lock().command_editor_config.enabled = true;
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = true;
 
         let press_c = |host: &mut WindowHost, repeat| {
             press_test_key(host, Key::Character("c".into()), KeyCode::KeyC, repeat);
@@ -1785,7 +1772,7 @@ mod tests {
         host.input.active_tab = Some(tab);
         {
             let mut state = host.render.input_state.lock();
-            state.command_editor_config.enabled = true;
+            std::sync::Arc::make_mut(&mut state.command_editor_config).enabled = true;
             state.keybindings = config41::keybindings::Keybindings::defaults();
         }
         let up = |host: &mut WindowHost, repeat| {
@@ -1858,7 +1845,8 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=repeat-test\x07");
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
 
-        host.render.input_state.lock().command_editor_config.enabled = true;
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = true;
 
         let key = Key::Character("\u{44c}".into());
         press_test_key(&mut host, key.clone(), KeyCode::KeyM, false);
@@ -2030,7 +2018,8 @@ mod tests {
         assert!(super::super::shell_editing_active(&endpoint));
         let reservations = reserve_remaining_input(&mut endpoint.writer);
         let (mut host, _) = headless_host();
-        host.render.input_state.lock().command_editor_config.enabled = false;
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = false;
         host.input.endpoints.insert(id, endpoint);
         host.input.active_tab = Some(id);
 
@@ -2057,7 +2046,8 @@ mod tests {
         let terminal = endpoint.terminal.clone();
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        host.render.input_state.lock().command_editor_config.enabled = true;
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = true;
 
         handle_ime_commit(&mut host, "echo submitted");
         press_test_key(
@@ -2482,7 +2472,7 @@ mod tests {
         press(&mut host, NamedKey::Escape, KeyCode::Escape);
         assert!(matches!(
             host.modals.confirmation,
-            Some(super::super::Confirmation::CloseWindow(_))
+            Some(crate::window_host::state::Confirmation::CloseWindow(_))
         ));
         press(&mut host, NamedKey::Escape, KeyCode::Escape);
         handle_ime_commit(&mut host, "after");
@@ -2688,9 +2678,10 @@ mod tests {
             host.input.active_tab = Some(tab);
             {
                 let mut state = host.render.input_state.lock();
-                state.command_editor_config.enabled = true;
-                state.command_editor_config.vim_mode = vim_mode;
-                state.command_editor_config.deep_history_integration = false;
+                std::sync::Arc::make_mut(&mut state.command_editor_config).enabled = true;
+                std::sync::Arc::make_mut(&mut state.command_editor_config).vim_mode = vim_mode;
+                std::sync::Arc::make_mut(&mut state.command_editor_config)
+                    .deep_history_integration = false;
             }
 
             press_test_key(
@@ -2768,7 +2759,8 @@ mod tests {
             assert!(read_pty_until(&mut reader, ready, timeout).ends_with(ready));
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
-            host.render.input_state.lock().command_editor_config.enabled = true;
+            std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+                .enabled = true;
             let press = |host: &mut WindowHost, key, code| {
                 press_test_key(host, Key::Named(key), code, false);
                 handle_key_release(host, PhysicalKey::Code(code));
@@ -2857,7 +2849,8 @@ mod tests {
         let (mut host, _) = headless_host();
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        host.render.input_state.lock().command_editor_config.enabled = true;
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = true;
         let press = |host: &mut WindowHost, key, code| {
             press_test_key(host, Key::Named(key), code, false);
             handle_key_release(host, PhysicalKey::Code(code));
@@ -2949,7 +2942,8 @@ mod tests {
         assert!(term.shell_prompt_directory().is_some());
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
 
-        host.render.input_state.lock().command_editor_config.enabled = true;
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = true;
         let press = |host: &mut WindowHost, named, code| {
             handle_key_press(
                 host,
@@ -3122,7 +3116,8 @@ mod tests {
         let (mut host, _) = headless_host();
         host.input.active_tab = Some(tab);
         host.input.endpoints.insert(tab, endpoint);
-        host.render.input_state.lock().command_editor_config.enabled = true;
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = true;
 
         for draft in [
             "printf 'unexpected-%s\\n' café",
@@ -3202,10 +3197,7 @@ mod tests {
         let tab = TabId(1);
         let (mut host, _, _pty, mut reader) = echo_editor_pty(tab);
         let timeout = Duration::from_secs(5);
-        host.render
-            .input_state
-            .lock()
-            .command_editor_config
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
             .vim_mode = true;
         let press = |host: &mut WindowHost, key: Key, code| {
             press_test_key(host, key, code, false);
@@ -3360,8 +3352,9 @@ mod tests {
             );
             {
                 let mut state = host.render.input_state.lock();
-                state.command_editor_config.enabled = true;
-                state.command_editor_config.deep_history_integration = false;
+                std::sync::Arc::make_mut(&mut state.command_editor_config).enabled = true;
+                std::sync::Arc::make_mut(&mut state.command_editor_config)
+                    .deep_history_integration = false;
             }
             host.input.endpoints.insert(Self::TAB, endpoint);
             host.input.active_tab = Some(Self::TAB);
@@ -3600,7 +3593,8 @@ mod tests {
             )
             .unwrap(),
         );
-        host.render.input_state.lock().command_editor_config.enabled = true;
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = true;
         let id = TabId(1);
         host.input.active_tab = Some(id);
         let press = |host: &mut WindowHost, key: Key, code, text| {
@@ -3862,8 +3856,8 @@ mod tests {
         host.input.active_tab = Some(id);
         {
             let mut state = host.render.input_state.lock();
-            state.command_editor_config.enabled = true;
-            state.command_editor_config.vim_mode = false;
+            std::sync::Arc::make_mut(&mut state.command_editor_config).enabled = true;
+            std::sync::Arc::make_mut(&mut state.command_editor_config).vim_mode = false;
             state.keybindings = Keybindings::from_config(vec![Keybinding {
                 key: KeySpec::Char('k'),
                 mods: ModifiersState::CONTROL,
@@ -4132,7 +4126,8 @@ mod tests {
         endpoint.hooked_shell = Some(hooks41::Shell::Fish);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        host.render.input_state.lock().command_editor_config.enabled = true;
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = true;
 
         press_ctrl_c(&mut host);
         let endpoint = &host.input.endpoints[&tab];
@@ -4223,7 +4218,10 @@ mod tests {
             host.input.active_tab = Some(original);
 
             if with_confirmation {
-                send(&mut host.render, RenderEvent::Action(Action::CloseWindow));
+                send(
+                    &host.render,
+                    RenderEvent::Action(crate::window_host::RenderAction::CloseWindow),
+                );
             }
             super::super::events::request_close_other_tabs(&mut host, keeper);
             renderer.drain_render_events();
@@ -4454,7 +4452,7 @@ mod tests {
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
 
-        assert!(run_local_action(
+        assert!(super::super::run_local_action(
             &mut host,
             Action::ToggleOutputRecording,
             tab

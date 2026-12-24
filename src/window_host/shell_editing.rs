@@ -8,6 +8,7 @@ use terminal41::Terminal;
 
 use super::CommandEditorContext;
 use super::InputEndpoint;
+use super::command_editor_input_allowed;
 use super::command_editor_input_context;
 use super::input::reset_viewport_and_invalidate;
 use super::paste::PASTE_TARGET_CHANGED;
@@ -135,6 +136,7 @@ pub(super) fn invalidate_shell_submission(
 }
 
 pub(crate) enum ShellEditPolicy {
+    Refresh,
     Local,
     Paste,
     Handoff,
@@ -340,7 +342,7 @@ pub(super) fn interrupt_shell_editor(
     prompt: Option<u64>,
     expected: Option<PasteTerminalState>,
 ) -> Result<(), &'static str> {
-    let terminal = target.terminal.lock();
+    let mut terminal = target.terminal.lock();
     if paste_target_changed(expected, &terminal, target) {
         return Err(PASTE_TARGET_CHANGED);
     }
@@ -349,6 +351,7 @@ pub(super) fn interrupt_shell_editor(
         .write_interrupt(b"\x03", 0)
         .map_err(|_| "Could not cancel: terminal input is full or closed")?;
     invalidate_shell_submission(&mut target.shell_editing, &terminal);
+    reset_viewport_and_invalidate(&mut terminal);
     drop(terminal);
     interrupt_shell_editor_at(target, prompt);
     Ok(())
@@ -409,6 +412,25 @@ pub(super) fn write_shell_handoff<T>(
     Ok(result)
 }
 
+#[derive(Clone, Copy)]
+struct ShellSyncMode {
+    prompt: Option<u64>,
+    bracketed_paste: bool,
+    bash_multiline_replay: bool,
+    app_cursor: bool,
+}
+
+impl ShellSyncMode {
+    fn capture(terminal: &terminal41::Terminal) -> Self {
+        Self {
+            prompt: terminal.shell_prompt_id(),
+            bracketed_paste: terminal.modes.bracketed_paste,
+            bash_multiline_replay: terminal.bash_multiline_replay(),
+            app_cursor: terminal41::view::app_cursor_keys(terminal.active()),
+        }
+    }
+}
+
 pub(crate) fn sync_shell_input(
     target: &mut InputEndpoint,
     view: &mut CommandLineView,
@@ -424,7 +446,8 @@ pub(crate) fn sync_shell_input(
         restore_shell_editor(target);
         return Err(PASTE_TARGET_CHANGED);
     }
-    if terminal.shell_prompt_id() != target.shell_editing.prompt {
+    let mode = ShellSyncMode::capture(&terminal);
+    if mode.prompt != target.shell_editing.prompt {
         drop(terminal);
         restore_shell_editor(target);
         return match policy {
@@ -437,20 +460,26 @@ pub(crate) fn sync_shell_input(
             _ => Ok(false),
         };
     }
-    let Some(context) = command_editor_input_context(&terminal) else {
+    if !command_editor_input_allowed(&terminal) {
         return Ok(false);
-    };
-    let bracketed_paste = context.bracketed_paste;
+    }
+    drop(terminal);
+    let ShellSyncMode {
+        bracketed_paste,
+        bash_multiline_replay,
+        app_cursor,
+        ..
+    } = mode;
     let insertion_mode = match (bracketed_paste, target.hooked_shell, &policy) {
-        (true, Some(hooks41::Shell::Fish), ShellEditPolicy::Local) => {
+        (true, Some(hooks41::Shell::Fish), ShellEditPolicy::Local | ShellEditPolicy::Refresh) => {
             InsertionMode::BracketedNewline
         }
         (true, Some(hooks41::Shell::Fish), _) | (false, _, _) => InsertionMode::Plain,
         (true, _, _) => InsertionMode::Bracketed,
     };
-    let bash_replay = context.can_replay_multiline(target.hooked_shell);
-    let app_cursor = terminal41::view::app_cursor_keys(terminal.active());
-    drop(terminal);
+    let bash_replay = target.hooked_shell == Some(hooks41::Shell::Bash)
+        && bracketed_paste
+        && bash_multiline_replay;
     let (text, cursor) = target.shell_editing.sent.as_ref().unwrap();
     let text_changed = text != &view.text;
     let multiline = text.contains(['\n', '\t']) || view.text.contains(['\n', '\t']);
@@ -557,7 +586,7 @@ pub(crate) fn sync_shell_input(
                 terminal.clear_selection();
                 target.route.take_captured_selection();
             }
-            if has_bytes || paste {
+            if has_bytes || !matches!(policy, ShellEditPolicy::Refresh) {
                 reset_viewport_and_invalidate(&mut terminal);
             }
             drop(terminal);
@@ -586,6 +615,7 @@ pub(crate) fn sync_shell_input(
             // Escape can change modes without simulating a Unicode motion.
             // Keep both cursors at the byte boundary the shell already holds.
             keep_shell_cursor(&mut target.command_editor, view, *cursor);
+            reset_viewport_and_invalidate(&mut target.terminal.lock());
             confirm_shell_edit(target);
             Ok(true)
         }
@@ -1384,7 +1414,8 @@ pub(super) mod tests {
         let (mut host, _) = headless_host();
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        host.render.input_state.lock().command_editor_config.enabled = true;
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = true;
         let press = |host: &mut super::super::WindowHost, key: Key, code, text| {
             let physical = PhysicalKey::Code(code);
             handle_key_press(
@@ -1514,8 +1545,8 @@ pub(super) mod tests {
 
         {
             let mut state = host.render.input_state.lock();
-            state.command_editor_config.enabled = true;
-            state.command_editor_config.vim_mode = true;
+            std::sync::Arc::make_mut(&mut state.command_editor_config).enabled = true;
+            std::sync::Arc::make_mut(&mut state.command_editor_config).vim_mode = true;
         }
 
         let timeout = Duration::from_secs(5);
@@ -1580,7 +1611,8 @@ pub(super) mod tests {
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
 
-        host.render.input_state.lock().command_editor_config.enabled = true;
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = true;
 
         assert_eq!(
             insert_command_editor_text(&mut host, tab, "old draft".into()),
@@ -1645,7 +1677,8 @@ pub(super) mod tests {
             enabled: true,
             ..Default::default()
         };
-        host.render.input_state.lock().command_editor_config.enabled = true;
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = true;
         let mut most_recent = "";
         for (report, shell, policy, completion, command, save) in [
             ("", "", "", "D;0", "echo no history report", true),
@@ -1868,7 +1901,7 @@ pub(super) mod tests {
         let (mut host, _) = headless_host();
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        host.render.input_state.lock().command_editor_config = config;
+        host.render.input_state.lock().command_editor_config = config.into();
         handle_ime_commit(&mut host, "continued'");
         assert_eq!(
             read_pty_until(&mut reader, b"continued'", timeout),

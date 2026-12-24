@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use commands41::EditOutcome;
 use commands41::EditorInput;
 use commands41::VimKey;
@@ -11,7 +9,6 @@ use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
 
 use super::is_standalone_modifier;
-use super::reset_viewport_and_invalidate;
 use crate::window_host::InputEndpoint;
 use crate::window_host::LocalPasteDestination;
 use crate::window_host::TabId;
@@ -19,6 +16,7 @@ use crate::window_host::WindowHost;
 use crate::window_host::clear_terminal_selection_for_tab;
 use crate::window_host::command_editor_config;
 use crate::window_host::command_editor_input;
+use crate::window_host::command_editor_input_allowed;
 use crate::window_host::command_editor_input_context;
 use crate::window_host::command_editor_view;
 use crate::window_host::enqueue_persistent_command_history;
@@ -53,7 +51,7 @@ pub(super) fn editor_owns_input(
         .as_ref()
         .is_some_and(|paste| paste.destination() == LocalPasteDestination::Editor)
         || (enabled
-            && command_editor_input_context(terminal).is_some()
+            && command_editor_input_allowed(terminal)
             && shell_editing::shell_editing_available(target, terminal))
 }
 
@@ -91,16 +89,6 @@ fn resolve_editor_input(
     }
 }
 
-fn reset_tab_viewport_and_invalidate(
-    input_endpoints: &HashMap<TabId, InputEndpoint>,
-    tab_id: TabId,
-) {
-    let Some(target) = input_endpoints.get(&tab_id) else {
-        return;
-    };
-    reset_viewport_and_invalidate(&mut target.terminal.lock());
-}
-
 pub(in crate::window_host) fn handle_command_editor_input(
     host: &mut WindowHost,
     tab_id: TabId,
@@ -118,7 +106,6 @@ pub(in crate::window_host) fn handle_command_editor_input(
     {
         enqueue_persistent_command_history(host, request, key);
     }
-    let config = command_editor_config(&host.render);
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return Ok(false);
     };
@@ -145,6 +132,7 @@ pub(in crate::window_host) fn handle_command_editor_input(
         });
         return Ok(true);
     }
+    let config = command_editor_config(&host.render);
     if !config.enabled {
         return Ok(false);
     }
@@ -158,13 +146,16 @@ pub(in crate::window_host) fn handle_command_editor_input(
     ) else {
         return Ok(false);
     };
-    if let Some(expected) = expected {
-        if shell_editing::prepare_editor_paste(target, Some(expected))?.is_none() {
+    let paste_context = if let Some(expected) = expected {
+        let Some((state, context)) = shell_editing::prepare_editor_paste(target, Some(expected))?
+        else {
             return Ok(false);
-        }
+        };
+        Some((context, state.prompt()))
     } else {
         shell_editing::adopt_shell_input(target);
-    }
+        None
+    };
     if !shell_editing::shell_editing_active(target) {
         if matches!(input, EditorInput::Cancel) && !control_c {
             return shell_editing::cancel_fish_abbreviation_handoff(target);
@@ -178,7 +169,9 @@ pub(in crate::window_host) fn handle_command_editor_input(
             | EditorInput::Vim(VimKey::ArrowUp | VimKey::ArrowDown)
     );
     let multiline_arrow = history_arrow && shell_editing::has_multiline_draft(target);
-    let (context, prompt) = {
+    let (context, prompt) = if let Some(paste_context) = paste_context {
+        paste_context
+    } else {
         let terminal = host.input.endpoints[&tab_id].terminal.lock();
         let Some(context) = command_editor_input_context(&terminal) else {
             return if multiline_arrow {
@@ -260,12 +253,13 @@ pub(in crate::window_host) fn handle_command_editor_input(
             }
         }
     };
-    reset_tab_viewport_and_invalidate(&host.input.endpoints, tab_id);
     clear_terminal_selection_for_tab(host, tab_id);
     let allow_handoff = shell_handoff_allowed(origin, key, modifiers, multiline_arrow);
     let policy = editor_shell_policy(&input, control_c, history_arrow, allow_handoff);
     let has_edit = view.is_some();
-    if !set_command_editor_view(host, tab_id, view, policy, expected)? && has_edit && allow_handoff
+    if !set_command_editor_view(host, tab_id, view, Some(&settings), policy, expected)?
+        && has_edit
+        && allow_handoff
     {
         return Ok(false);
     }
@@ -367,7 +361,8 @@ mod tests {
         let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        host.render.input_state.lock().command_editor_config.enabled = true;
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = true;
 
         let timeout = Duration::from_secs(5);
         assert_eq!(

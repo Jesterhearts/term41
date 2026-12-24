@@ -588,7 +588,7 @@ impl AppHost {
             }
             window.focus_window();
         }
-        crate::window_host::send(&mut host.render, event);
+        crate::window_host::send(&host.render, event);
     }
 
     fn cancel_quit(
@@ -601,7 +601,7 @@ impl AppHost {
         for address in canceled {
             if let Some(host) = self.window_table.get_mut(address) {
                 host.modals.reset_quit_recording_review();
-                crate::window_host::send(&mut host.render, RenderEvent::CancelQuitWindow);
+                crate::window_host::send(&host.render, RenderEvent::CancelQuitWindow);
             }
         }
         true
@@ -965,7 +965,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
             AppEvent::PastedBackgroundCleared(generation) => {
                 for host in self.window_table.windows.values_mut() {
                     crate::window_host::send(
-                        &mut host.render,
+                        &host.render,
                         RenderEvent::RestoreConfiguredBackground(generation),
                     );
                 }

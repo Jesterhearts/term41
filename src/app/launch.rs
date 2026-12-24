@@ -57,18 +57,16 @@ use crate::renderer::startup_background::StartupWallpaper;
 use crate::session;
 use crate::session::LaunchEnvironment;
 use crate::session::LaunchFailure;
-use crate::window_host::CommandRuntime;
 use crate::window_host::ImeOwner;
-use crate::window_host::InputRuntime;
 use crate::window_host::InputState;
-use crate::window_host::KeyboardRuntime;
-use crate::window_host::ModalRuntime;
+#[cfg(test)]
 use crate::window_host::MouseRuntime;
 use crate::window_host::RenderRuntime;
 use crate::window_host::SessionLaunchData;
 use crate::window_host::StartupState;
 use crate::window_host::TabId;
 use crate::window_host::WindowHost;
+use crate::window_host::WindowHostInit;
 use crate::window_host::WindowMessage;
 use crate::window_host::WindowMetrics;
 use crate::window_host::create_window;
@@ -1635,7 +1633,7 @@ impl AppHost {
         let input_state = Arc::new(Mutex::new(InputState {
             first_paint_started_at: Some(start_time),
             keybindings: config.keybindings.clone(),
-            command_editor_config: config.command_editor.clone(),
+            command_editor_config: config.command_editor.clone().into(),
             tab_count: tabs.len(),
             tab_order: active_tab.into_iter().collect(),
             cell_width,
@@ -1647,9 +1645,8 @@ impl AppHost {
             },
             ..Default::default()
         }));
-        let mut host = WindowHost {
+        let mut host = WindowHost::new(WindowHostInit {
             window: Some(window.clone()),
-            window_occluded: false,
             startup: StartupState {
                 launch_presented: false,
                 software_only: !cfg!(feature = "hardware-accelerated"),
@@ -1664,24 +1661,12 @@ impl AppHost {
                 #[cfg(feature = "hardware-accelerated")]
                 app_started: self.start_time,
             },
-            input: InputRuntime {
-                job_monitor: Default::default(),
-                pending_tab_focus: None,
-                new_tab_input: active_tab
-                    .is_none()
-                    .then(|| crate::window_host::NewTabInput {
-                        transferring_tab: Some(tab_id),
-                        ..Default::default()
-                    }),
-                endpoints,
-                closing_tabs: Default::default(),
-                active_tab,
-                window_hidden: false,
-                window_focused: false,
-                launch_environment: prepared.environment.clone(),
-                launch_umask: prepared.umask,
-            },
-            command: CommandRuntime::new(self.history_writer.clone()),
+            endpoints,
+            active_tab,
+            transferring_tab: active_tab.is_none().then_some(tab_id),
+            launch_environment: prepared.environment.clone(),
+            launch_umask: prepared.umask,
+            history_writer: self.history_writer.clone(),
             render: RenderRuntime {
                 #[cfg(feature = "hardware-accelerated")]
                 frame_ready: None,
@@ -1692,8 +1677,6 @@ impl AppHost {
                 event_proxy: proxy,
                 config_reload,
             },
-            keyboard: KeyboardRuntime::default(),
-            mouse: MouseRuntime::default(),
             metrics: WindowMetrics {
                 monitor_pixels: None,
                 window_size: window.inner_size().into(),
@@ -1701,8 +1684,7 @@ impl AppHost {
                 initial_grid: config.dimensions,
                 new_tab_text: config.new_tab_text.clone(),
             },
-            modals: ModalRuntime::default(),
-        };
+        });
         host.update_monitor_size(true);
         if let Some(start_terminal) = start_terminal {
             start_terminal
@@ -2588,7 +2570,6 @@ mod tests {
 
     #[test]
     fn startup_click_cannot_activate_the_newly_visible_close_button() {
-        use config41::keybindings::Action;
         use winit::dpi::PhysicalPosition;
         use winit::event::DeviceId;
         use winit::event::ElementState;
@@ -2627,7 +2608,12 @@ mod tests {
         }
         assert!(host.mouse.position_known);
         assert_eq!(host.mouse.pos, (position.x, position.y));
-        let is_close = |event| matches!(event, RenderEvent::Action(Action::CloseWindow));
+        let is_close = |event| {
+            matches!(
+                event,
+                RenderEvent::Action(crate::window_host::RenderAction::CloseWindow)
+            )
+        };
         assert!(!rx.try_iter().any(is_close));
 
         CapturedWindowEvent::capture(click(ElementState::Pressed), |_| None)
@@ -3227,7 +3213,7 @@ mod tests {
         )
         .unwrap();
         running.recv_timeout(timeout).unwrap();
-        crate::window_host::input::handle_ime_commit(&mut open_window, "x");
+        crate::window_host::handle_ime_commit(&mut open_window, "x");
         assert_eq!(read_pty_until(&mut reader, b"x", timeout), b"x");
         assert!(matches!(replies.try_recv(), Err(mpsc::TryRecvError::Empty)));
         release.send(()).unwrap();
@@ -3706,7 +3692,7 @@ mod tests {
             let id = session.tab.id;
             host.input.endpoints.insert(id, session.endpoint);
             host.input.active_tab = Some(id);
-            assert!(crate::window_host::input::run_local_action(
+            assert!(crate::window_host::run_local_action(
                 &mut host,
                 config41::keybindings::Action::OpenWindow,
                 id,

@@ -1018,7 +1018,7 @@ mod tests {
         }
         crate::window_host::settle_close_recording(&mut host, &result);
         let enter = Key::Named(NamedKey::Enter);
-        assert!(crate::window_host::input::handle_recording_popup_key(
+        assert!(crate::window_host::handle_recording_popup_key(
             &mut host, &enter,
         ));
         assert!(render_events.try_recv().is_err());
@@ -1027,12 +1027,12 @@ mod tests {
             let view = state.recording_popup.as_ref().unwrap();
             view.acknowledge_if_readable(geometry, 0.0, Instant::now());
         }
-        assert!(crate::window_host::input::handle_recording_popup_key(
+        assert!(crate::window_host::handle_recording_popup_key(
             &mut host,
             &Key::Named(NamedKey::Escape),
         ));
         assert!(render_events.try_recv().is_err());
-        assert!(crate::window_host::input::handle_recording_popup_key(
+        assert!(crate::window_host::handle_recording_popup_key(
             &mut host, &enter,
         ));
         assert!(matches!(

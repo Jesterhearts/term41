@@ -2,16 +2,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use config41::keybindings::Keybindings;
 use renderer41::PreeditState;
 use renderer41::TabContextMenu;
 use terminal41::view;
 use winit::window::Window;
 
-use super::Confirmation;
 use super::HistoryConfirmationView;
-use super::InputEndpoint;
 use super::InputRuntime;
+use super::LayoutMetrics;
 use super::RenderRuntime;
 use super::StartupState;
 use super::TabId;
@@ -19,32 +17,18 @@ use super::ToastView;
 use super::WindowHost;
 use super::submit_history_mutation;
 use crate::renderer::RenderEvent;
+use crate::window_host::state::Confirmation;
 
 pub(crate) fn send(
-    render: &mut RenderRuntime,
+    render: &RenderRuntime,
     ev: RenderEvent,
 ) {
     let _ = render.event_tx.send(ev);
     render.thread_handle.notify();
 }
 
-pub(crate) fn active_input_target(input: &mut InputRuntime) -> Option<&mut InputEndpoint> {
-    let tab_id = input.active_tab?;
-    input.endpoints.get_mut(&tab_id)
-}
-
-pub(crate) fn layout_snapshot(render: &RenderRuntime) -> (u32, u32, u32, usize) {
-    let state = render.input_state.lock();
-    (
-        state.cell_width,
-        state.cell_height,
-        state.gutter_width,
-        state.tab_count,
-    )
-}
-
-pub(crate) fn keybindings(render: &RenderRuntime) -> Keybindings {
-    render.input_state.lock().keybindings.clone()
+pub(super) fn layout_snapshot(render: &RenderRuntime) -> LayoutMetrics {
+    LayoutMetrics::from(&*render.input_state.lock())
 }
 
 pub(crate) fn open_close_window_confirmation(
@@ -132,7 +116,7 @@ pub(crate) fn confirm_dialog(host: &mut WindowHost) {
             super::show_next_permission(host);
         }
         Confirmation::CloseWindow(tabs) => {
-            send(&mut host.render, RenderEvent::CloseWindowConfirmed(tabs))
+            send(&host.render, RenderEvent::CloseWindowConfirmed(tabs))
         }
         Confirmation::History(confirmation) => {
             if matches!(confirmation, super::HistoryConfirmation::DeleteEntries(_)) {
@@ -146,25 +130,14 @@ pub(crate) fn confirm_dialog(host: &mut WindowHost) {
 
 pub(crate) fn consent_geometry(
     state: &super::InputState,
-    (width, height): (u32, u32),
+    window_size: (u32, u32),
 ) -> renderer41::card::ConsentGeometry {
-    renderer41::card::ConsentGeometry {
-        cell: (state.cell_width as f32, state.cell_height as f32),
-        surface: (width as f32, height as f32),
-        tab_bar_h: if state.tab_count > 0 {
-            renderer41::layout::tab_bar_height(state.cell_height) as f32
-        } else {
-            0.0
-        },
-    }
+    LayoutMetrics::from(state).consent_geometry(window_size)
 }
 
 pub(crate) fn cancel_confirmation(host: &mut WindowHost) {
     if matches!(host.modals.confirmation, Some(Confirmation::CloseWindow(_))) {
-        send(
-            &mut host.render,
-            RenderEvent::CloseWindowConfirmationCanceled,
-        );
+        send(&host.render, RenderEvent::CloseWindowConfirmationCanceled);
     }
     if matches!(
         host.modals.confirmation,
@@ -195,12 +168,25 @@ pub(crate) fn request_window_grid_size(
     cols: u32,
     rows: u32,
 ) {
-    let (cell_width, cell_height, gutter_width, _) = layout_snapshot(&host.render);
-    let width = cols.saturating_mul(cell_width).saturating_add(gutter_width);
-    let height = rows
-        .saturating_mul(cell_height)
-        .saturating_add(renderer41::layout::tab_bar_height(cell_height));
-    host.request_inner_size(winit::dpi::PhysicalSize::new(width, height));
+    let layout = layout_snapshot(&host.render);
+    let size = grid_window_pixels(
+        (cols, rows),
+        (layout.cell_width, layout.cell_height),
+        layout.gutter_width,
+    );
+    host.request_inner_size(size.into());
+}
+
+pub(super) fn grid_window_pixels(
+    (cols, rows): (u32, u32),
+    (cell_width, cell_height): (u32, u32),
+    gutter_width: u32,
+) -> (u32, u32) {
+    (
+        cols.saturating_mul(cell_width).saturating_add(gutter_width),
+        rows.saturating_mul(cell_height)
+            .saturating_add(renderer41::layout::tab_bar_height(cell_height)),
+    )
 }
 
 pub(crate) fn request_window_size_for_tab(
@@ -220,7 +206,12 @@ pub(crate) fn request_window_size_for_tab(
             view::total_rows(terminal.active(), terminal.viewport()),
         )
     };
-    let (cell_width, cell_height, gutter_width, _) = layout_snapshot(&host.render);
+    let LayoutMetrics {
+        cell_width,
+        cell_height,
+        gutter_width,
+        ..
+    } = layout_snapshot(&host.render);
     if !window_fits_grid(
         host.metrics.window_size,
         (cols, rows),
@@ -255,7 +246,7 @@ fn switching_tabs_only_resizes_when_the_current_window_does_not_fit_the_grid() {
 }
 
 pub(crate) fn update_preedit(
-    host: &mut WindowHost,
+    host: &WindowHost,
     preedit: Option<PreeditState>,
 ) {
     host.render.input_state.lock().preedit = preedit;
@@ -316,10 +307,10 @@ impl WindowHost {
         );
     }
 
-    pub(super) fn notify_interaction_changed(&mut self) {
+    pub(super) fn notify_interaction_changed(&self) {
         notify_interaction_changed(
             &self.input,
-            &mut self.render,
+            &self.render,
             &self.startup,
             self.window.as_ref(),
         );
@@ -328,7 +319,7 @@ impl WindowHost {
 
 pub(crate) fn notify_interaction_changed(
     input: &InputRuntime,
-    render: &mut RenderRuntime,
+    render: &RenderRuntime,
     startup: &StartupState,
     window: Option<&Arc<Window>>,
 ) {
@@ -396,4 +387,24 @@ pub(crate) fn show_toast(
 ) {
     host.modals.toast_deadline = Some(Instant::now() + Duration::from_secs(2));
     update_toast_view(host, Some(ToastView { text: text.into() }));
+}
+
+pub(in crate::window_host) enum PtyWriteKind {
+    Input,
+    Reply,
+}
+
+pub(in crate::window_host) fn show_pty_write_error(
+    host: &mut WindowHost,
+    error: std::io::Error,
+    kind: PtyWriteKind,
+) {
+    let queue_full = error.kind() == std::io::ErrorKind::WouldBlock;
+    let message = match (kind, queue_full) {
+        (PtyWriteKind::Input, true) => "Terminal input was dropped: the queue is full",
+        (PtyWriteKind::Input, false) => "Terminal input was dropped: the writer is closed",
+        (PtyWriteKind::Reply, true) => "Terminal replies were dropped: the input queue is full",
+        (PtyWriteKind::Reply, false) => "Terminal replies were dropped: the writer is closed",
+    };
+    show_toast(host, message);
 }

@@ -18,23 +18,23 @@ use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
 use winit::keyboard::PhysicalKey;
 
-use super::MouseReportScene;
 use super::PointerHit;
 use super::active_mouse_tab_is_presented;
+use super::chrome::PointerChromeSnapshot;
+use super::chrome::capture_pointer_chrome;
 use super::close_gutter_popup;
-use super::is_in_tab_bar;
-use super::mouse_modifiers;
-use super::mouse_report_position_on_live_scene;
-use super::mouse_report_scene;
 use super::pointer_hit_at;
+use super::reporting::MouseReportScene;
+use super::reporting::mouse_modifiers;
+use super::reporting::mouse_report_position_on_live_scene;
+use super::reporting::mouse_report_scene;
+use crate::window_host::LayoutMetrics;
 use crate::window_host::ModalInput;
 use crate::window_host::TabId;
 use crate::window_host::WindowHost;
 use crate::window_host::history_actions::HistoryDeletionScroll;
-use crate::window_host::history_deletion_is_open;
-use crate::window_host::keyboard::show_pty_input_error;
-use crate::window_host::layout_snapshot;
-use crate::window_host::modal_input_owner;
+use crate::window_host::interaction::PtyWriteKind;
+use crate::window_host::interaction::show_pty_write_error;
 use crate::window_host::move_host_command_palette_selection;
 use crate::window_host::scroll_host_history_deletion;
 
@@ -76,22 +76,25 @@ impl WheelScroll {
     }
 }
 
-fn route_wheel(host: &mut WindowHost) -> Option<WheelDestination> {
+fn route_wheel(
+    host: &WindowHost,
+    chrome: PointerChromeSnapshot,
+) -> Option<WheelDestination> {
     if !host.mouse.position_known {
         return None;
     }
-    match modal_input_owner(host) {
+    match chrome.modal {
         Some(ModalInput::CommandPalette) => return Some(WheelDestination::CommandPalette),
-        Some(ModalInput::HistoryDeletion) if history_deletion_is_open(&host.render) => {
+        Some(ModalInput::HistoryDeletion) if chrome.history_deletion_open => {
             return Some(WheelDestination::HistoryDeletion);
         }
         Some(_) => return None,
         None => {}
     }
-    if is_in_tab_bar(&host.mouse, &host.render)
-        || !active_mouse_tab_is_presented(host)
+    if chrome.in_tab_bar
+        || !active_mouse_tab_is_presented(host, chrome.last_presented_tab)
         || matches!(
-            pointer_hit_at(host),
+            pointer_hit_at(host, chrome),
             PointerHit::Find(_) | PointerHit::Popup(_) | PointerHit::Status
         )
     {
@@ -169,16 +172,21 @@ pub(crate) fn handle_mouse_wheel(
     raw_y: f64,
     pixels: bool,
 ) {
-    let Some(destination) = route_wheel(host) else {
+    let chrome = capture_pointer_chrome(host);
+    let Some(destination) = route_wheel(host, chrome) else {
         host.mouse.wheel.reset();
         return;
     };
-    let layout = layout_snapshot(&host.render);
+    let layout = chrome.layout;
     if let WheelDestination::Terminal(tab) = destination {
-        scroll_terminal(host, tab, layout, (raw_x, raw_y), pixels);
+        scroll_terminal(host, tab, chrome, (raw_x, raw_y), pixels);
         return;
     }
-    let (cell_w, cell_h, _, _) = layout;
+    let LayoutMetrics {
+        cell_width: cell_w,
+        cell_height: cell_h,
+        ..
+    } = layout;
     let lines = host
         .mouse
         .wheel
@@ -203,10 +211,11 @@ pub(crate) fn handle_mouse_wheel(
 fn scroll_terminal(
     host: &mut WindowHost,
     tab: TabId,
-    layout: (u32, u32, u32, usize),
+    chrome: PointerChromeSnapshot,
     (raw_x, raw_y): (f64, f64),
     pixels: bool,
 ) {
+    let layout = chrome.layout;
     let mods = mouse_modifiers(&host.keyboard);
     let Some(target) = host.input.endpoints.get_mut(&tab) else {
         return;
@@ -246,7 +255,11 @@ fn scroll_terminal(
             (true, false) => WheelDestination::AlternateScroll(tab),
             (false, _) => WheelDestination::Terminal(tab),
         };
-        let (cell_w, cell_h, _, _) = layout;
+        let LayoutMetrics {
+            cell_width: cell_w,
+            cell_height: cell_h,
+            ..
+        } = layout;
         let (x_lines, y_lines) =
             host.mouse
                 .wheel
@@ -308,9 +321,11 @@ fn scroll_terminal(
     } else {
         target.writer.write(&bytes)
     };
-    close_gutter_popup(&host.render, &mut host.input);
+    if chrome.gutter_popup_tab.is_some() {
+        close_gutter_popup(&host.render, &host.input);
+    }
     if let Err(error) = write_result {
-        show_pty_input_error(host, error);
+        show_pty_write_error(host, error, PtyWriteKind::Input);
         return;
     }
     host.notify_interaction_changed();

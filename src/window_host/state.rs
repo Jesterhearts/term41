@@ -491,7 +491,7 @@ impl TabRecordingClose {
 #[derive(Default)]
 pub(crate) struct InputState {
     pub(crate) keybindings: Keybindings,
-    pub(crate) command_editor_config: CommandEditorConfig,
+    pub(crate) command_editor_config: Arc<CommandEditorConfig>,
     pub(crate) command_editor_views: HashMap<TabId, CommandLineView>,
     pub(crate) tab_count: usize,
     pub(crate) tab_order: Vec<TabId>,
@@ -521,6 +521,57 @@ pub(crate) struct InputState {
     pub(crate) toast: Option<ToastView>,
     pub(crate) preedit: Option<PreeditState>,
     pub(crate) pending_bell: Option<TabId>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LayoutMetrics {
+    pub(super) cell_width: u32,
+    pub(super) cell_height: u32,
+    pub(super) gutter_width: u32,
+    pub(super) tab_count: usize,
+}
+
+impl LayoutMetrics {
+    pub(super) fn tab_bar_height(self) -> u32 {
+        if self.tab_count == 0 {
+            0
+        } else {
+            renderer41::layout::tab_bar_height(self.cell_height)
+        }
+    }
+
+    pub(super) fn consent_geometry(
+        self,
+        (width, height): (u32, u32),
+    ) -> renderer41::card::ConsentGeometry {
+        renderer41::card::ConsentGeometry {
+            cell: (self.cell_width as f32, self.cell_height as f32),
+            surface: (width as f32, height as f32),
+            tab_bar_h: self.tab_bar_height() as f32,
+        }
+    }
+
+    pub(super) fn palette_geometry(
+        self,
+        (width, height): (u32, u32),
+    ) -> renderer41::card::ConsentGeometry {
+        renderer41::card::ConsentGeometry {
+            cell: (self.cell_width as f32, self.cell_height as f32),
+            surface: (width as f32, height as f32),
+            tab_bar_h: renderer41::layout::tab_bar_height(self.cell_height) as f32,
+        }
+    }
+}
+
+impl From<&InputState> for LayoutMetrics {
+    fn from(state: &InputState) -> Self {
+        Self {
+            cell_width: state.cell_width,
+            cell_height: state.cell_height,
+            gutter_width: state.gutter_width,
+            tab_count: state.tab_count,
+        }
+    }
 }
 
 impl InputState {
@@ -676,12 +727,56 @@ pub(crate) struct WindowHost {
     pub(crate) window_occluded: bool,
     pub(crate) startup: StartupState,
     pub(crate) input: InputRuntime,
-    pub(crate) command: CommandRuntime,
+    pub(in crate::window_host) command: CommandRuntime,
     pub(crate) render: RenderRuntime,
     pub(crate) keyboard: KeyboardRuntime,
     pub(crate) mouse: MouseRuntime,
     pub(crate) metrics: WindowMetrics,
     pub(crate) modals: ModalRuntime,
+}
+
+pub(crate) struct WindowHostInit {
+    pub(crate) window: Option<Arc<Window>>,
+    pub(crate) startup: StartupState,
+    pub(crate) endpoints: HashMap<TabId, InputEndpoint>,
+    pub(crate) active_tab: Option<TabId>,
+    pub(crate) transferring_tab: Option<TabId>,
+    pub(crate) launch_environment: Option<LaunchEnvironment>,
+    pub(crate) launch_umask: Option<u16>,
+    pub(crate) history_writer: Rc<RefCell<Option<HistoryWriter>>>,
+    pub(crate) render: RenderRuntime,
+    pub(crate) metrics: WindowMetrics,
+}
+
+impl WindowHost {
+    pub(crate) fn new(init: WindowHostInit) -> Self {
+        Self {
+            window: init.window,
+            window_occluded: false,
+            startup: init.startup,
+            input: InputRuntime {
+                job_monitor: Default::default(),
+                pending_tab_focus: None,
+                new_tab_input: init.transferring_tab.map(|tab| NewTabInput {
+                    transferring_tab: Some(tab),
+                    ..Default::default()
+                }),
+                endpoints: init.endpoints,
+                closing_tabs: Default::default(),
+                active_tab: init.active_tab,
+                window_hidden: false,
+                window_focused: false,
+                launch_environment: init.launch_environment,
+                launch_umask: init.launch_umask,
+            },
+            command: CommandRuntime::new(init.history_writer),
+            render: init.render,
+            keyboard: KeyboardRuntime::default(),
+            mouse: MouseRuntime::default(),
+            metrics: init.metrics,
+            modals: ModalRuntime::default(),
+        }
+    }
 }
 
 pub(crate) struct StartupState {
@@ -700,19 +795,23 @@ pub(crate) struct StartupState {
 }
 
 pub(crate) struct InputRuntime {
-    pub(crate) job_monitor: pty_pipe41::JobMonitor,
+    pub(in crate::window_host) job_monitor: pty_pipe41::JobMonitor,
     pub(crate) endpoints: HashMap<TabId, InputEndpoint>,
     pub(crate) closing_tabs: HashSet<TabId>,
     pub(crate) active_tab: Option<TabId>,
     pub(crate) pending_tab_focus: Option<u64>,
     pub(crate) new_tab_input: Option<NewTabInput>,
-    pub(crate) window_hidden: bool,
+    pub(in crate::window_host) window_hidden: bool,
     pub(crate) window_focused: bool,
-    pub(crate) launch_environment: Option<LaunchEnvironment>,
-    pub(crate) launch_umask: Option<u16>,
+    pub(in crate::window_host) launch_environment: Option<LaunchEnvironment>,
+    pub(in crate::window_host) launch_umask: Option<u16>,
 }
 
 impl InputRuntime {
+    pub(in crate::window_host) fn active_endpoint(&self) -> Option<&InputEndpoint> {
+        self.endpoints.get(&self.active_tab?)
+    }
+
     pub(super) fn can_select_tab(
         &self,
         tab: TabId,
@@ -777,16 +876,16 @@ impl NewTabInput {
     }
 }
 
-pub(crate) struct CommandRuntime {
+pub(in crate::window_host) struct CommandRuntime {
     pub(super) merged_history: super::history_actions::MergedHistory,
-    pub(crate) path_completions: super::command_runtime::PathCompletions,
-    pub(crate) catalogs: crate::command_catalog::CommandCatalogs,
-    pub(crate) history_writer: Rc<RefCell<Option<HistoryWriter>>>,
-    pub(crate) recent_history: HashMap<RecentHistoryKey, RecentHistory>,
+    pub(in crate::window_host) path_completions: super::command_runtime::PathCompletions,
+    pub(in crate::window_host) catalogs: crate::command_catalog::CommandCatalogs,
+    pub(in crate::window_host) history_writer: Rc<RefCell<Option<HistoryWriter>>>,
+    pub(in crate::window_host) recent_history: HashMap<RecentHistoryKey, RecentHistory>,
 }
 
 impl CommandRuntime {
-    pub(crate) fn new(history_writer: Rc<RefCell<Option<HistoryWriter>>>) -> Self {
+    pub(in crate::window_host) fn new(history_writer: Rc<RefCell<Option<HistoryWriter>>>) -> Self {
         Self {
             merged_history: Default::default(),
             path_completions: Default::default(),
@@ -832,16 +931,16 @@ pub(crate) struct RenderRuntime {
 
 #[derive(Default)]
 pub(crate) struct KeyboardRuntime {
-    pub(crate) rejected_paste_submit: Option<(TabId, Instant)>,
+    pub(in crate::window_host) rejected_paste_submit: Option<(TabId, Instant)>,
     pub(crate) modifiers: ModifiersState,
     pub(crate) lock_keys: terminal41::KittyKeys,
-    pub(crate) physical_modifiers: PhysicalModifierState,
+    pub(in crate::window_host) physical_modifiers: PhysicalModifierState,
     /// Press ownership and normalized encoding data for keys sent to a PTY.
     /// Releases stay paired with the original tab. Repeats reuse the original
     /// key only while its tab remains active.
-    pub(crate) forwarded_keys: HashMap<PhysicalKey, ForwardedKey>,
-    pub(crate) dec_modifier_owners: [Option<ModifierPress>; 3],
-    pub(crate) local_keys: HashMap<PhysicalKey, LocalKeyOwner>,
+    pub(in crate::window_host) forwarded_keys: HashMap<PhysicalKey, ForwardedKey>,
+    pub(in crate::window_host) dec_modifier_owners: [Option<ModifierPress>; 3],
+    pub(in crate::window_host) local_keys: HashMap<PhysicalKey, LocalKeyOwner>,
     pub(crate) ime_preedit_active: bool,
     pub(crate) ime_owner: Option<ImeOwner>,
 }
@@ -857,6 +956,16 @@ pub(crate) enum LocalKeyOwner {
     Find(TabId),
     Editor(TabId),
     Terminal(TabId),
+}
+
+impl LocalKeyOwner {
+    pub(super) fn tab_id(self) -> Option<TabId> {
+        match self {
+            Self::Modal(_) => None,
+            Self::Shortcut { tab, .. } => tab,
+            Self::Find(tab) | Self::Editor(tab) | Self::Terminal(tab) => Some(tab),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -903,20 +1012,20 @@ pub(crate) struct MouseRuntime {
     pub(crate) last_cursor: std::cell::Cell<Option<winit::window::CursorIcon>>,
     pub(crate) pos: (f64, f64),
     pub(crate) position_known: bool,
-    pub(crate) mouse_buttons: MouseButtonState,
-    pub(crate) reported_presses: HashMap<MouseButton, ReportedMousePress>,
-    pub(crate) last_motion_position: Option<(u32, u32)>,
-    pub(crate) last_click_time: Option<Instant>,
-    pub(crate) last_titlebar_click: Option<(Instant, (f64, f64))>,
-    pub(crate) last_click_cell: Option<(u32, u32)>,
+    pub(in crate::window_host) mouse_buttons: MouseButtonState,
+    pub(in crate::window_host) reported_presses: HashMap<MouseButton, ReportedMousePress>,
+    pub(in crate::window_host) last_motion_position: Option<(u32, u32)>,
+    pub(in crate::window_host) last_click_time: Option<Instant>,
+    pub(in crate::window_host) last_titlebar_click: Option<(Instant, (f64, f64))>,
+    pub(in crate::window_host) last_click_cell: Option<(u32, u32)>,
     pub(crate) palette_pressed_row: Option<super::command_palette::CommandPalettePress>,
-    pub(crate) live_drag_anchor: Option<terminal41::selection::CapturedSelection>,
-    pub(crate) click_count: u32,
-    pub(crate) left_drag_active: bool,
-    pub(crate) selection_drag_moved: bool,
-    pub(crate) selection_autoscroll_direction: Option<SelectionAutoscroll>,
-    pub(crate) selection_autoscroll_next: Option<Instant>,
-    pub(crate) wheel: super::mouse::WheelScroll,
+    pub(in crate::window_host) live_drag_anchor: Option<terminal41::selection::CapturedSelection>,
+    pub(in crate::window_host) click_count: u32,
+    pub(in crate::window_host) left_drag_active: bool,
+    pub(in crate::window_host) selection_drag_moved: bool,
+    pub(in crate::window_host) selection_autoscroll_direction: Option<SelectionAutoscroll>,
+    pub(in crate::window_host) selection_autoscroll_next: Option<Instant>,
+    pub(in crate::window_host) wheel: super::mouse::WheelScroll,
 }
 
 pub(crate) struct ReportedMousePress {
@@ -959,8 +1068,8 @@ pub(crate) struct WindowMetrics {
 
 #[derive(Default)]
 pub(crate) struct ModalRuntime {
-    pub(crate) history_lookup_generation: u64,
-    pub(crate) history_deletion_opening: bool,
+    pub(in crate::window_host) history_lookup_generation: u64,
+    pub(in crate::window_host) history_deletion_opening: bool,
     pub(super) history_filter_in_flight: Option<u64>,
     pub(crate) recording_popup: Option<RecordingPopupState>,
     pub(crate) permission_modal: Option<PermissionModalState>,
@@ -1027,10 +1136,7 @@ pub(super) enum InputOverlay {
 
 pub(super) fn input_overlay(host: &WindowHost) -> Option<InputOverlay> {
     let state = host.render.input_state.lock();
-    let modal = state.active_modal().or(host
-        .modals
-        .history_deletion_opening
-        .then_some(ModalInput::HistoryDeletion));
+    let modal = active_modal(&state, &host.modals);
     if let Some(modal) = modal {
         Some(InputOverlay::Modal(modal))
     } else if state.tab_context_menu.is_some() {
@@ -1040,6 +1146,15 @@ pub(super) fn input_overlay(host: &WindowHost) -> Option<InputOverlay> {
     } else {
         None
     }
+}
+
+pub(super) fn active_modal(
+    state: &InputState,
+    modals: &ModalRuntime,
+) -> Option<ModalInput> {
+    state.active_modal().or(modals
+        .history_deletion_opening
+        .then_some(ModalInput::HistoryDeletion))
 }
 
 pub(crate) fn modal_input_owner(host: &WindowHost) -> Option<ModalInput> {
@@ -1295,7 +1410,7 @@ mod tests {
     fn modal_suppresses_tooltips_but_not_window_button_hover() {
         let mut state = InputState {
             keybindings: Keybindings::default(),
-            command_editor_config: CommandEditorConfig::default(),
+            command_editor_config: Arc::default(),
             command_editor_views: HashMap::new(),
             tab_count: 1,
             tab_order: vec![TabId(0)],

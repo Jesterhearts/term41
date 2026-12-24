@@ -3,7 +3,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use renderer41::PermissionChoice;
 use renderer41::PermissionModal;
 use terminal41::KittyFileRequest;
 use terminal41::PreparedKittyFile;
@@ -17,11 +16,12 @@ use super::TabMessage;
 use super::WindowHost;
 use super::WindowMessage;
 use super::close_gutter_popup;
-use super::input::show_pty_reply_error;
 use super::paste::resolve_raw_paste;
 use super::show_toast;
 use super::stop_selection_drag;
 use super::update_tab_context_menu;
+use crate::window_host::interaction::PtyWriteKind;
+use crate::window_host::interaction::show_pty_write_error;
 
 const UNVERIFIED_CLIPBOARD_READ: &str =
     "Clipboard read canceled: could not verify the foreground process";
@@ -96,21 +96,6 @@ pub(crate) fn update_permission_modal_view(
     }
     host.render.input_state.lock().permission_modal = modal;
     host.notify_interaction_changed();
-}
-
-pub(crate) fn update_permission_hover(
-    host: &mut WindowHost,
-    hovered: Option<PermissionChoice>,
-) {
-    let mut state = host.render.input_state.lock();
-    let Some(modal) = state.permission_modal.as_mut() else {
-        return;
-    };
-    if modal.hovered != hovered {
-        modal.hovered = hovered;
-        drop(state);
-        host.redraw_pointer();
-    }
 }
 
 pub(super) fn receive_permission_requests(
@@ -314,7 +299,7 @@ pub(super) fn finish_kitty_file_request(
     };
     target.terminal_thread.notify();
     if let Err(error) = queued {
-        show_pty_reply_error(host, error);
+        show_pty_write_error(host, error, PtyWriteKind::Reply);
     }
 }
 
@@ -348,7 +333,7 @@ fn permission_modal_blocked(modals: &super::ModalRuntime) -> bool {
         || modals.recording_close_pending()
         || matches!(
             modals.confirmation,
-            Some(super::Confirmation::CloseWindow(_))
+            Some(crate::window_host::state::Confirmation::CloseWindow(_))
         )
 }
 
@@ -447,7 +432,7 @@ fn show_permission_modal(
         || "Active tab".to_owned(),
         |index| format!("Tab {}", index + 1),
     );
-    close_gutter_popup(&host.render, &mut host.input);
+    close_gutter_popup(&host.render, &host.input);
     update_tab_context_menu(&host.render, None);
     stop_selection_drag(&mut host.mouse);
     host.modals.permission_modal = Some(PermissionModalState {
@@ -618,8 +603,8 @@ mod tests {
 
     #[test]
     fn close_prompts_block_new_and_queued_permissions() {
-        use super::super::Confirmation;
-        use super::super::RecordingPopupState;
+        use crate::window_host::state::Confirmation;
+        use crate::window_host::state::RecordingPopupState;
 
         let id = TabId(1);
         for (recording, confirmation) in [

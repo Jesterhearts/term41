@@ -32,39 +32,11 @@ use crate::app::WindowLifecycleEvent;
 use crate::output_recording::next_recording_path;
 use crate::renderer::RenderEvent;
 
-/// The thread that runs an action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ActionOwner {
-    /// The window thread, which owns terminal input, selection, modal UI, and
-    /// per-tab command-editor state.
-    Window,
-    /// The render thread, which owns the tab list and the background image.
-    Render,
-}
-
-/// The thread responsible for running `action`.
-pub(crate) fn action_owner(action: Action) -> ActionOwner {
-    match action {
-        Action::CloseWindow | Action::PasteAsBackground | Action::ClearPastedBackground => {
-            ActionOwner::Render
-        }
-        _ => ActionOwner::Window,
-    }
-}
-
-/// Report an action that reached its owning thread with no handler.
-///
-/// Panics in debug builds so it surfaces during development, and warns in
-/// release so a shipped build leaves a trace instead of doing nothing.
-pub(crate) fn report_unhandled_action(
-    action: Action,
-    owner: ActionOwner,
-) {
-    debug_assert!(
-        false,
-        "{owner:?} thread owns {action:?} but has no handler for it"
-    );
-    warn!("action {action:?} is owned by the {owner:?} thread but has no handler");
+pub(crate) enum RenderAction {
+    CloseWindow,
+    PasteAsBackground,
+    ClearPastedBackground,
 }
 
 pub(super) fn dispatch_action(
@@ -72,23 +44,31 @@ pub(super) fn dispatch_action(
     invocation: CommandPaletteInvocation,
     tab_id: TabId,
 ) {
-    let action = invocation.action;
-    if run_local_command_palette_invocation(host, invocation, tab_id) {
-        host.notify_interaction_changed();
+    if let Some(action) = run_command_palette_invocation(host, invocation, tab_id) {
+        send(&host.render, RenderEvent::Action(action));
     } else {
-        send(&mut host.render, RenderEvent::Action(action));
+        host.notify_interaction_changed();
     }
 }
 
+#[cfg(test)]
 pub(crate) fn run_local_action(
     host: &mut WindowHost,
     action: Action,
     tab_id: TabId,
 ) -> bool {
+    run_action(host, action, tab_id).is_none()
+}
+
+fn run_action(
+    host: &mut WindowHost,
+    action: Action,
+    tab_id: TabId,
+) -> Option<RenderAction> {
     match action {
-        Action::CloseWindow | Action::PasteAsBackground | Action::ClearPastedBackground => {
-            return false;
-        }
+        Action::CloseWindow => return Some(RenderAction::CloseWindow),
+        Action::PasteAsBackground => return Some(RenderAction::PasteAsBackground),
+        Action::ClearPastedBackground => return Some(RenderAction::ClearPastedBackground),
         Action::NewTab => open_tab_in_current_directory(host),
         Action::QuitApplication => host
             .render
@@ -168,7 +148,7 @@ pub(crate) fn run_local_action(
             }
         }
     }
-    true
+    None
 }
 
 fn change_log_level(
@@ -276,18 +256,18 @@ fn toggle_output_recording(
     }
 }
 
-fn run_local_command_palette_invocation(
+fn run_command_palette_invocation(
     host: &mut WindowHost,
     invocation: CommandPaletteInvocation,
     tab_id: TabId,
-) -> bool {
+) -> Option<RenderAction> {
     match invocation.argument {
         Some(CommandPaletteArgument::WorkingDirectory(argument))
             if matches!(invocation.action, Action::NewTab | Action::OpenWindow) =>
         {
             let Some(endpoint) = host.input.endpoints.get(&tab_id) else {
                 show_toast(host, "The tab for this command is no longer available");
-                return true;
+                return None;
             };
             let launch = launch_from_endpoint(endpoint, Some(argument));
             if invocation.action == Action::OpenWindow {
@@ -297,15 +277,15 @@ fn run_local_command_palette_invocation(
             } else {
                 super::events::queue_input_tab(host, launch);
             }
-            true
+            None
         }
-        None => run_local_action(host, invocation.action, tab_id),
+        None => run_action(host, invocation.action, tab_id),
         Some(_) => {
             warn!(
                 "command-palette: unsupported argument for {:?}",
                 invocation.action
             );
-            true
+            None
         }
     }
 }
@@ -433,7 +413,9 @@ mod tests {
         );
         assert!(matches!(
             actions.try_recv(),
-            Ok(RenderEvent::Action(Action::CloseWindow))
+            Ok(RenderEvent::Action(
+                crate::window_host::RenderAction::CloseWindow
+            ))
         ));
         assert!(actions.try_recv().is_err());
     }
@@ -473,14 +455,17 @@ mod tests {
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         for action in [Action::OpenWindow, Action::NewTab] {
-            assert!(run_local_command_palette_invocation(
-                &mut host,
-                CommandPaletteInvocation {
-                    action,
-                    argument: Some(CommandPaletteArgument::WorkingDirectory("tmp".into())),
-                },
-                tab,
-            ));
+            assert!(
+                run_command_palette_invocation(
+                    &mut host,
+                    CommandPaletteInvocation {
+                        action,
+                        argument: Some(CommandPaletteArgument::WorkingDirectory("tmp".into())),
+                    },
+                    tab,
+                )
+                .is_none()
+            );
         }
         let AppEvent::WindowLifecycle(_, WindowLifecycleEvent::OpenWindow(window_dir)) =
             replies.recv_timeout(timeout).unwrap()
@@ -509,14 +494,17 @@ mod tests {
             .launch
             .environment = Some(vec![("HOME".into(), home.clone().into_os_string())].into());
         for action in [Action::OpenWindow, Action::NewTab] {
-            assert!(run_local_command_palette_invocation(
-                &mut host,
-                CommandPaletteInvocation {
-                    action,
-                    argument: Some(CommandPaletteArgument::WorkingDirectory("~/work".into())),
-                },
-                tab,
-            ));
+            assert!(
+                run_command_palette_invocation(
+                    &mut host,
+                    CommandPaletteInvocation {
+                        action,
+                        argument: Some(CommandPaletteArgument::WorkingDirectory("~/work".into())),
+                    },
+                    tab,
+                )
+                .is_none()
+            );
         }
         let AppEvent::WindowLifecycle(_, WindowLifecycleEvent::OpenWindow(window_dir)) =
             replies.recv_timeout(timeout).unwrap()

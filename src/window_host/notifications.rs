@@ -441,13 +441,15 @@ impl JobWatch {
     }
 }
 
-pub(super) fn tick(host: &mut WindowHost) -> Option<Instant> {
+pub(super) fn tick(
+    host: &mut WindowHost,
+    now: Instant,
+) -> Option<Instant> {
     let enabled = window_allows_notifications(
         &host.input,
         host.window.as_ref().map(|window| window.has_focus()),
         config41::shell_integration().notify_on_finish,
     );
-    let now = Instant::now();
     let mut deadline = None;
     for (id, endpoint) in &mut host.input.endpoints {
         let Some(watch) = &mut endpoint.job_watch else {

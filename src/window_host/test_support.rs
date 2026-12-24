@@ -29,11 +29,7 @@ use super::InputEndpoint;
 #[cfg(unix)]
 use super::TabId;
 use super::WindowHost;
-use super::state::CommandRuntime;
-use super::state::InputRuntime;
-use super::state::KeyboardRuntime;
-use super::state::ModalRuntime;
-use super::state::MouseRuntime;
+use super::WindowHostInit;
 use super::state::RenderRuntime;
 use super::state::StartupState;
 use super::state::WindowMetrics;
@@ -42,9 +38,8 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
     use std::sync::mpsc;
 
     let (app_tx, app_rx) = mpsc::channel();
-    let host = WindowHost {
+    let mut host = WindowHost::new(WindowHostInit {
         window: None,
-        window_occluded: false,
         startup: StartupState {
             launch_presented: false,
             software_only: true,
@@ -59,19 +54,12 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             #[cfg(feature = "hardware-accelerated")]
             app_started: std::time::Instant::now(),
         },
-        input: InputRuntime {
-            job_monitor: Default::default(),
-            pending_tab_focus: None,
-            new_tab_input: None,
-            endpoints: Default::default(),
-            closing_tabs: Default::default(),
-            active_tab: None,
-            window_hidden: false,
-            window_focused: false,
-            launch_environment: None,
-            launch_umask: None,
-        },
-        command: CommandRuntime::new(Default::default()),
+        endpoints: Default::default(),
+        active_tab: None,
+        transferring_tab: None,
+        launch_environment: None,
+        launch_umask: None,
+        history_writer: Default::default(),
         render: RenderRuntime {
             #[cfg(feature = "hardware-accelerated")]
             frame_ready: None,
@@ -82,11 +70,6 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             event_proxy: crate::app::WindowProxy::headless(app_tx),
             config_reload: Default::default(),
         },
-        keyboard: KeyboardRuntime::default(),
-        mouse: MouseRuntime {
-            position_known: true,
-            ..MouseRuntime::default()
-        },
         metrics: WindowMetrics {
             monitor_pixels: None,
             window_size: (640, 384),
@@ -94,8 +77,8 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             initial_grid: Default::default(),
             new_tab_text: Default::default(),
         },
-        modals: ModalRuntime::default(),
-    };
+    });
+    host.mouse.position_known = true;
     (host, app_rx)
 }
 
@@ -333,7 +316,8 @@ pub(super) fn echo_editor_pty(
     term.clipboard = clip41::Clipboard::in_memory();
     let (mut host, events) = headless_host();
     let (pty, reader) = attach_echo_pty(&mut host, id, term.inner);
-    host.render.input_state.lock().command_editor_config.enabled = true;
+    std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config).enabled =
+        true;
     (host, events, pty, reader)
 }
 

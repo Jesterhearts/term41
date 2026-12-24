@@ -576,11 +576,10 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
     use winit::keyboard::NamedKey;
 
     use crate::renderer::RenderEvent;
-    use crate::window_host::RecordingPopupState;
     use crate::window_host::RecordingStart;
     use crate::window_host::WindowMessage;
-    use crate::window_host::active_input_target;
     use crate::window_host::headless_host;
+    use crate::window_host::state::RecordingPopupState;
     use crate::window_host::test_pty;
 
     let (mut host, _) = headless_host();
@@ -614,7 +613,7 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
     ));
     assert!(host.input.closing_tabs.is_empty());
     assert_eq!(displayed_tab(&host), Some(recording));
-    assert!(active_input_target(&mut host.input).is_none());
+    assert!(host.input.active_endpoint().is_none());
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
     assert!(
         host.input
@@ -650,7 +649,7 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
         render_rx.try_recv(),
         Ok(RenderEvent::CancelWindowClose)
     ));
-    assert!(active_input_target(&mut host.input).is_none());
+    assert!(host.input.active_endpoint().is_none());
 
     host.render.input_state.lock().tab_order = vec![earlier];
     assert_eq!(displayed_tab(&host), Some(earlier));
@@ -658,7 +657,7 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
     host.handle_message(WindowMessage::RemoveInputEndpoint(recording))
         .unwrap();
     assert_eq!(displayed_tab(&host), Some(earlier));
-    assert!(active_input_target(&mut host.input).is_none());
+    assert!(host.input.active_endpoint().is_none());
     let focus_request = host.input.pending_tab_focus.unwrap();
     host.handle_message(WindowMessage::SetActiveInputTab {
         tab_id: Some(earlier),
@@ -675,6 +674,7 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
 pub(crate) fn request_due_startup_redraw(
     startup: &mut StartupState,
     window: Option<&Arc<Window>>,
+    now: Instant,
 ) {
     if startup.presenter.is_none() {
         return;
@@ -682,7 +682,7 @@ pub(crate) fn request_due_startup_redraw(
     let Some(when) = startup.next_redraw else {
         return;
     };
-    if Instant::now() < when {
+    if now < when {
         return;
     }
     startup.next_redraw = None;

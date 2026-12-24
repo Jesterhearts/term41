@@ -39,7 +39,7 @@ pub(crate) fn tab_bar_entries<'a>(
 
 impl WindowHost {
     pub(crate) fn set_tab_drop_slot(
-        &mut self,
+        &self,
         slot: Option<TabDropSlot>,
     ) {
         let mut state = self.render.input_state.lock();
@@ -48,10 +48,7 @@ impl WindowHost {
         }
         state.tab_drop_slot = slot;
         drop(state);
-        self.render.thread_handle.notify();
-        if let Some(window) = &self.window {
-            window.request_redraw();
-        }
+        self.redraw_pointer();
     }
 }
 

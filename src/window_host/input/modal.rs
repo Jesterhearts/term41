@@ -8,7 +8,6 @@ use crate::window_host as host;
 use crate::window_host::ModalInput;
 use crate::window_host::PermissionDecision;
 use crate::window_host::PermissionRequest;
-use crate::window_host::RecordingPopupState;
 use crate::window_host::TabId;
 use crate::window_host::WindowHost;
 use crate::window_host::accept_command_palette_selection;
@@ -28,6 +27,7 @@ use crate::window_host::permission_key_decision;
 use crate::window_host::plain_control_character_key;
 use crate::window_host::scroll_host_history_deletion;
 use crate::window_host::settle_permission_modal;
+use crate::window_host::state::RecordingPopupState;
 use crate::window_host::update_command_palette_query;
 use crate::window_host::update_history_deletion_query;
 
@@ -130,7 +130,7 @@ fn handle_permission_modal_key(
     {
         return;
     }
-    let modifiers = host.keyboard.modifiers | host.keyboard.physical_modifiers.modifiers();
+    let modifiers = host.keyboard.effective_modifiers();
     if modifiers.is_empty() {
         match key {
             Key::Named(NamedKey::ArrowRight | NamedKey::PageDown) => {

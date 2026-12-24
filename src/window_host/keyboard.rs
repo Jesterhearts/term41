@@ -20,20 +20,65 @@ use super::ForwardedKey;
 use super::ForwardedKeyEncoding;
 use super::InputEndpoint;
 use super::KeyboardRuntime;
-use super::MouseRuntime;
 use super::TabId;
 use super::WindowHost;
-use super::dec_local_function_key_selector;
-use super::dec_udk_selector;
 use super::paste::cancel_rejected_paste_submit;
 use super::paste::legacy_paste_submit_bytes;
-use super::show_toast;
+use crate::window_host::interaction::PtyWriteKind;
+use crate::window_host::interaction::show_pty_write_error;
+use crate::window_host::state::MouseRuntime;
 
 struct TerminalPress {
     encoding: ForwardedKeyEncoding,
     release: Option<KittyKeyIdentity>,
     interrupt: bool,
     ctrl_c_started: Option<Instant>,
+}
+
+fn dec_udk_selector(
+    key: &Key,
+    mods: ModifiersState,
+) -> Option<u16> {
+    if !mods.shift_key() {
+        return None;
+    }
+    match key {
+        Key::Named(named) => input_encoding41::function_key_tilde_code(*named),
+        _ => None,
+    }
+}
+
+fn dec_local_function_key_selector(
+    key: &Key,
+    mods: ModifiersState,
+) -> Option<u16> {
+    if mods.shift_key() || mods.control_key() || mods.alt_key() || mods.super_key() {
+        return None;
+    }
+    match key {
+        Key::Named(NamedKey::F1) => Some(1),
+        Key::Named(NamedKey::F2) => Some(2),
+        Key::Named(NamedKey::F3) => Some(3),
+        Key::Named(NamedKey::F4) => Some(4),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dec_udk_selectors_require_shift_and_exclude_f5() {
+    for (named, selector) in [
+        (NamedKey::F5, None),
+        (NamedKey::F6, Some(17)),
+        (NamedKey::F12, Some(24)),
+        (NamedKey::F13, Some(25)),
+        (NamedKey::F20, Some(34)),
+        (NamedKey::F21, None),
+    ] {
+        let key = Key::Named(named);
+        assert_eq!(dec_udk_selector(&key, ModifiersState::empty()), None);
+        assert_eq!(dec_udk_selector(&key, ModifiersState::SHIFT), selector);
+    }
 }
 
 pub(super) fn forward_key_press(
@@ -48,7 +93,7 @@ pub(super) fn forward_key_press(
         return;
     };
     let physical = event.physical;
-    let modifiers = effective_keyboard_modifiers(&host.keyboard);
+    let modifiers = host.keyboard.effective_modifiers();
     if let Some(selector) = dec_udk_selector(event.key, modifiers) {
         let bytes = target.terminal.lock().user_defined_key(selector);
         if let Some(bytes) = bytes {
@@ -136,7 +181,7 @@ fn deliver_press(
     let (delivery, reservation) = match written {
         Ok(result) => result,
         Err(error) => {
-            show_pty_input_error(host, error);
+            show_pty_write_error(host, error, PtyWriteKind::Input);
             return;
         }
     };
@@ -232,18 +277,6 @@ pub(super) fn discard_unforwarded_input(
         .retain(|_, press| press.tab != tab_id || !press.delivery.input.discarded());
 }
 
-pub(super) fn show_pty_input_error(
-    host: &mut WindowHost,
-    error: std::io::Error,
-) {
-    let message = if error.kind() == std::io::ErrorKind::WouldBlock {
-        "Terminal input was dropped: the queue is full"
-    } else {
-        "Terminal input was dropped: the writer is closed"
-    };
-    show_toast(host, message);
-}
-
 pub(crate) fn handle_key_release(
     host: &mut WindowHost,
     physical: PhysicalKey,
@@ -282,7 +315,7 @@ pub(crate) fn handle_key_release(
             .writer
             .write_reserved_followup(&forwarded.delivery, reservation, &bytes)
     {
-        show_pty_input_error(host, error);
+        show_pty_write_error(host, error, PtyWriteKind::Input);
         return;
     }
     host.redraw_after_forwarded_key(None);
@@ -302,12 +335,12 @@ pub(super) fn forward_recorded_repeat(
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return;
     };
-    {
-        let terminal = target.terminal.lock();
-        if !terminal.modes.decarm || terminal.modes.keyboard_locked {
-            return;
-        }
+    let terminal = target.terminal.lock();
+    if !terminal.modes.decarm || terminal.modes.keyboard_locked {
+        return;
     }
+    let modes = terminal.keyboard_modes();
+    drop(terminal);
     let bytes = match &forwarded.encoding {
         ForwardedKeyEncoding::Sequence(bytes) => Some(bytes.clone()),
         ForwardedKeyEncoding::Terminal {
@@ -316,7 +349,6 @@ pub(super) fn forward_recorded_repeat(
             location,
             native_option,
         } => {
-            let modes = target.terminal.lock().keyboard_modes();
             let key = forwarded_logical_key(press_key, current_key);
             let modifiers = kitty_event_modifiers(key, &host.keyboard);
             let native_text =
@@ -380,7 +412,7 @@ pub(super) fn forward_recorded_repeat(
         writer.write_followup(&forwarded.delivery, &bytes, forwarded.release.is_some())
     });
     if let Err(error) = written {
-        show_pty_input_error(host, error);
+        show_pty_write_error(host, error, PtyWriteKind::Input);
         return;
     }
     let snapshot_tab = accepted_key(tab_id, &mut target.terminal.lock(), &bytes);
@@ -403,7 +435,7 @@ fn desktop_legacy_input<'a>(
     native_key: Option<&'a Key>,
     keyboard: &KeyboardRuntime,
 ) -> KittyInput<'a> {
-    input.modifiers = effective_keyboard_modifiers(keyboard);
+    input.modifiers = keyboard.effective_modifiers();
     if let Some(native_key) = native_key {
         input.key = native_key;
         input.modifiers.remove(ModifiersState::ALT);
@@ -415,16 +447,19 @@ fn desktop_legacy_input<'a>(
     input
 }
 
-pub(super) fn effective_keyboard_modifiers(keyboard: &KeyboardRuntime) -> ModifiersState {
-    // A key event can arrive before the window reports its new modifier state.
-    keyboard.modifiers | keyboard.physical_modifiers.modifiers()
+impl KeyboardRuntime {
+    pub(in crate::window_host) fn effective_modifiers(&self) -> ModifiersState {
+        // A key event can arrive before the window reports its new modifier
+        // state.
+        self.modifiers | self.physical_modifiers.modifiers()
+    }
 }
 
 pub(super) fn kitty_event_modifiers(
     key: &Key,
     keyboard: &KeyboardRuntime,
 ) -> ModifiersState {
-    let mut modifiers = effective_keyboard_modifiers(keyboard);
+    let mut modifiers = keyboard.effective_modifiers();
     let Key::Named(named) = key else {
         return modifiers;
     };

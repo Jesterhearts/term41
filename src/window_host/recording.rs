@@ -8,7 +8,6 @@ use winit::window::Window;
 
 use super::InputRuntime;
 use super::ModalRuntime;
-use super::RecordingPopupState;
 use super::RecordingPopupView;
 use super::RenderRuntime;
 use super::StartupState;
@@ -25,6 +24,7 @@ use crate::output_recording::RecorderControl;
 use crate::output_recording::RecordingEnd;
 use crate::output_recording::RecordingResult;
 use crate::renderer::RenderEvent;
+use crate::window_host::state::RecordingPopupState;
 
 pub(crate) fn update_recording_popup_view(
     host: &mut WindowHost,
@@ -378,7 +378,7 @@ fn approve_quit_recordings(
     });
     host.modals.recording_popup = None;
     update_recording_popup_view(host, None);
-    super::send(&mut host.render, RenderEvent::QuitRecordingsApproved);
+    super::send(&host.render, RenderEvent::QuitRecordingsApproved);
     super::permissions::show_next_permission(host);
 }
 
@@ -512,7 +512,7 @@ pub(crate) fn cancel_recording_close(host: &mut WindowHost) {
     } else {
         event
     };
-    super::send(&mut host.render, event);
+    super::send(&host.render, event);
     dismiss_recording_popup(
         &mut host.modals,
         &host.input,
@@ -548,7 +548,7 @@ fn close_after_recordings(
         &host.startup,
         host.window.as_ref(),
     );
-    super::send(&mut host.render, close);
+    super::send(&host.render, close);
     // Removing an endpoint advances the queue, but the renderer may have
     // already removed every requested tab before completing this close.
     if active_tab_survives {

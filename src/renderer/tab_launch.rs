@@ -330,7 +330,7 @@ mod tests {
             deliver_window_messages(&mut window, &messages);
             assert_eq!(window.input.active_tab, Some(original));
 
-            assert!(crate::window_host::input::run_local_action(
+            assert!(crate::window_host::run_local_action(
                 &mut window,
                 Action::NewTab,
                 original
@@ -347,7 +347,7 @@ mod tests {
                 result,
             });
 
-            assert!(crate::window_host::input::run_local_action(
+            assert!(crate::window_host::run_local_action(
                 &mut window,
                 Action::NextTab,
                 original
@@ -513,7 +513,9 @@ mod tests {
                 window
                     .render
                     .event_tx
-                    .send(RenderEvent::Action(Action::CloseWindow))
+                    .send(RenderEvent::Action(
+                        crate::window_host::RenderAction::CloseWindow,
+                    ))
                     .unwrap();
                 renderer.drain_render_events();
             }
@@ -633,7 +635,7 @@ mod tests {
         use crate::renderer::test_support::deliver_window_messages;
         use crate::renderer::test_support::test_tab_pty;
         use crate::window_host::headless_host;
-        use crate::window_host::input::run_local_action;
+        use crate::window_host::run_local_action;
 
         let queue_launch = |renderer: &mut RenderHost| {
             let event @ RenderEvent::SpawnNewTab(..) = renderer.event_rx.try_recv().unwrap() else {
@@ -946,11 +948,7 @@ mod tests {
         let mut config = Config::default();
         config.shell_integration.hooks = false;
         config.command_editor.enabled = false;
-        window
-            .render
-            .input_state
-            .lock()
-            .command_editor_config
+        std::sync::Arc::make_mut(&mut window.render.input_state.lock().command_editor_config)
             .enabled = false;
         let mut renderer = RenderHost::new(
             mpsc::channel().1,
@@ -964,7 +962,7 @@ mod tests {
             id,
             None,
         );
-        crate::window_host::input::run_local_action(&mut window, Action::ToggleCommandEditor, id);
+        crate::window_host::run_local_action(&mut window, Action::ToggleCommandEditor, id);
         let home = tempfile::tempdir().unwrap();
         let pending = renderer
             .start_tab_launch(

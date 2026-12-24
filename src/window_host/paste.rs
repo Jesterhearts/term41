@@ -18,20 +18,20 @@ use winit::keyboard::PhysicalKey;
 use super::InputEndpoint;
 use super::InputRuntime;
 use super::KeyboardRuntime;
-use super::MouseRuntime;
 use super::PermissionDecision;
 use super::PermissionRequest;
 use super::TabId;
 use super::TabMessage;
 use super::WindowHost;
 use super::command_editor_config;
-use super::command_editor_input_context;
+use super::command_editor_input_allowed;
 use super::input::editor::EditorInputOrigin;
 use super::input::editor::handle_command_editor_input;
 use super::input::handle_search_key;
 use super::input::reset_viewport_and_invalidate;
 use super::keyboard::discard_unforwarded_input;
 use super::show_toast;
+use crate::window_host::state::MouseRuntime;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LocalPasteDestination {
@@ -122,6 +122,10 @@ pub(crate) struct PasteTerminalState {
 }
 
 impl PasteTerminalState {
+    pub(super) fn prompt(self) -> Option<u64> {
+        self.prompt
+    }
+
     pub(super) fn capture(
         terminal: &Terminal,
         endpoint: &InputEndpoint,
@@ -229,7 +233,7 @@ pub(crate) fn request_editor_paste(
     };
     super::adopt_shell_input(target);
     if !super::shell_editing_active(target)
-        || command_editor_input_context(&target.terminal.lock()).is_none()
+        || !command_editor_input_allowed(&target.terminal.lock())
     {
         return false;
     }
@@ -1919,7 +1923,8 @@ mod tests {
             endpoint.hooked_shell = Some(shell);
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
-            host.render.input_state.lock().command_editor_config.enabled = true;
+            std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+                .enabled = true;
 
             assert!(request_editor_paste(
                 &mut host,
@@ -1972,7 +1977,8 @@ mod tests {
             endpoint.hooked_shell = Some(hooks41::Shell::Fish);
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
-            host.render.input_state.lock().command_editor_config.enabled = true;
+            std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+                .enabled = true;
 
             let quote = |host: &mut WindowHost| {
                 press_test_key(host, Key::Character("'".into()), KeyCode::Quote, false);
@@ -2196,7 +2202,8 @@ mod tests {
             let tab = TabId(1);
             let (endpoint, pty, reader) = ready_echo_pty(tab, term.inner);
             let (mut host, replies) = headless_host();
-            host.render.input_state.lock().command_editor_config.enabled = true;
+            std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+                .enabled = true;
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
             let mut fixture = Self {
@@ -2569,7 +2576,8 @@ mod tests {
         term.clipboard.set(ClipboardKind::Clipboard, "stale");
         let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        host.render.input_state.lock().command_editor_config.enabled = true;
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = true;
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
 
@@ -2644,7 +2652,8 @@ mod tests {
             let (endpoint, _pty, mut reader) = test_pty(tab, term.inner, &script);
             let timeout = Duration::from_secs(5);
             assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
-            host.render.input_state.lock().command_editor_config.enabled = true;
+            std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+                .enabled = true;
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
             assert!(request_editor_paste(
@@ -2720,7 +2729,8 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07\x1b[?2004h");
         let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        host.render.input_state.lock().command_editor_config.enabled = true;
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = true;
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         let insert = super::super::insert_command_editor_text;

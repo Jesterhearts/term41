@@ -31,6 +31,7 @@ use config41::ConfigChange;
 use config41::PowerPreference;
 use config41::VSync;
 use config41::config;
+#[cfg(test)]
 use config41::keybindings::Action;
 use font41::FontSystem;
 use parking_lot::Mutex;
@@ -63,17 +64,15 @@ use crate::scripting::ScriptOutput;
 #[cfg(all(test, unix))]
 use crate::scripting::StatusText;
 use crate::session;
-use crate::window_host::ActionOwner;
 use crate::window_host::InputState;
+use crate::window_host::RenderAction;
 use crate::window_host::Tab;
 use crate::window_host::TabAttachment;
 use crate::window_host::TabId;
 use crate::window_host::TabTransfer;
 use crate::window_host::WindowMessage;
-use crate::window_host::action_owner;
 #[cfg(all(test, any(unix, feature = "hardware-accelerated")))]
 use crate::window_host::headless_host;
-use crate::window_host::report_unhandled_action;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TabReorderDestination {
@@ -116,7 +115,7 @@ pub(crate) enum RenderEvent {
         width: u32,
         height: u32,
     },
-    Action(Action),
+    Action(RenderAction),
     SpawnNewTab(session::SessionLaunch, u64),
     SetActiveTab(TabId, u64),
     ReorderTab {
@@ -764,28 +763,17 @@ impl RenderHost {
 
     fn run_action(
         &mut self,
-        action: Action,
+        action: RenderAction,
     ) {
-        // The window thread only forwards what it does not own, so anything
-        // arriving here should be render-owned. Checking rather than listing
-        // the window's actions in a do-nothing arm is what keeps a new action
-        // from falling between the two dispatch sites unnoticed.
-        if action_owner(action) != ActionOwner::Render {
-            report_unhandled_action(action, ActionOwner::Window);
-            return;
-        }
-
         match action {
-            Action::CloseWindow if !self.close.quit_pending() => self.request_close_window(None),
-            Action::CloseWindow => {}
-            Action::PasteAsBackground => {
-                self.handle_paste_as_background();
+            RenderAction::CloseWindow if !self.close.quit_pending() => {
+                self.request_close_window(None)
             }
-            Action::ClearPastedBackground => {
-                self.finish_clear_pasted_background(clear_pasted_backgrounds());
+            RenderAction::CloseWindow => {}
+            RenderAction::PasteAsBackground => self.handle_paste_as_background(),
+            RenderAction::ClearPastedBackground => {
+                self.finish_clear_pasted_background(clear_pasted_backgrounds())
             }
-            // Render-owned but without a handler yet.
-            unhandled => report_unhandled_action(unhandled, ActionOwner::Render),
         }
     }
 
@@ -1098,7 +1086,8 @@ impl RenderHost {
         self.config.command_editor.command_completions = completions.clone();
         {
             let mut input = self.input_state.lock();
-            input.command_editor_config.command_completions = completions;
+            std::sync::Arc::make_mut(&mut input.command_editor_config).command_completions =
+                completions;
             input.invalidate_command_editor_completion_views();
         }
         self.proxy
@@ -1252,8 +1241,10 @@ impl RenderHost {
             &input_state.command_editor_config,
             editor_sync,
         );
-        let editor_changed = input_state.command_editor_config != new_config;
-        input_state.command_editor_config = new_config;
+        let editor_changed = *input_state.command_editor_config != new_config;
+        if editor_changed {
+            input_state.command_editor_config = new_config.into();
+        }
         if editor_changed || !input_state.command_editor_config.enabled {
             input_state.invalidate_command_editor_completion_views();
         }
@@ -1653,7 +1644,7 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
         &|message| matches!(message, WindowMessage::FinalizeRecordingsBeforeClose { tabs } if tabs == &[first, second]),
     );
     let enter = Key::Named(NamedKey::Enter);
-    assert!(crate::window_host::input::handle_recording_popup_key(
+    assert!(crate::window_host::handle_recording_popup_key(
         &mut window,
         &enter
     ));
@@ -1670,7 +1661,7 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
             .unwrap()
             .acknowledge_if_readable(geometry, state.gutter_width as f32, Instant::now());
     }
-    assert!(crate::window_host::input::handle_recording_popup_key(
+    assert!(crate::window_host::handle_recording_popup_key(
         &mut window,
         &enter
     ));
@@ -2006,7 +1997,8 @@ fn completion_catalog_update_preserves_script_status() {
     let script_before = renderer.script_presentation.status();
     let expected = (script_before.0.cloned(), script_before.1);
     let runtime_enabled = !renderer.config.command_editor.enabled;
-    renderer.input_state.lock().command_editor_config.enabled = runtime_enabled;
+    std::sync::Arc::make_mut(&mut renderer.input_state.lock().command_editor_config).enabled =
+        runtime_enabled;
     let completions = Arc::from([config41::CommandCompletionConfig {
         command: "example".into(),
         subcommands: Vec::new(),
@@ -2703,7 +2695,7 @@ fn queued_close_ignores_a_tab_that_exits_before_the_event_is_delivered() {
         window.input.endpoints.insert(id, endpoint);
     }
     window.input.active_tab = Some(first);
-    assert!(crate::window_host::input::run_local_action(
+    assert!(crate::window_host::run_local_action(
         &mut window,
         Action::CloseActiveTab,
         first
@@ -2891,7 +2883,7 @@ fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
     }
 
     for requested in [
-        RenderEvent::Action(Action::CloseWindow),
+        RenderEvent::Action(crate::window_host::RenderAction::CloseWindow),
         RenderEvent::ReviewQuitWindow,
     ] {
         renderer.handle_render_event(&requested);
@@ -3179,7 +3171,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
     match trigger {
         RecordingCloseTrigger::ChildExit => renderer.drain_child_exit_notifications(),
         RecordingCloseTrigger::Tab => {
-            crate::window_host::input::run_local_action(&mut window, Action::CloseActiveTab, id);
+            crate::window_host::run_local_action(&mut window, Action::CloseActiveTab, id);
             renderer.drain_render_events();
         }
         RecordingCloseTrigger::Quit => renderer.handle_render_event(&RenderEvent::ReviewQuitWindow),
@@ -3191,7 +3183,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
     }
     assert!(window.modals.recording_popup.is_some());
     if matches!(trigger, RecordingCloseTrigger::Quit) {
-        assert!(crate::window_host::input::handle_recording_popup_key(
+        assert!(crate::window_host::handle_recording_popup_key(
             &mut window,
             &winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape),
         ));

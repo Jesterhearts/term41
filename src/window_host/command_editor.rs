@@ -38,13 +38,20 @@ impl CommandEditorContext {
     }
 }
 
-pub(crate) fn command_editor_view_context(terminal: &Terminal) -> Option<CommandEditorContext> {
-    if terminal.on_alt_screen()
-        || !matches!(
+pub(super) fn command_editor_view_allowed(terminal: &Terminal) -> bool {
+    !terminal.on_alt_screen()
+        && matches!(
             terminal.metadata.shell_integration_phase,
             terminal41::ShellIntegrationPhase::Command | terminal41::ShellIntegrationPhase::Prompt
         )
-    {
+}
+
+pub(super) fn command_editor_input_allowed(terminal: &Terminal) -> bool {
+    terminal.trusted_shell_prompt() && command_editor_view_allowed(terminal)
+}
+
+pub(crate) fn command_editor_view_context(terminal: &Terminal) -> Option<CommandEditorContext> {
+    if !command_editor_view_allowed(terminal) {
         return None;
     }
     let (current_dir, physical_dir) = match terminal.shell_prompt_directory() {
@@ -85,8 +92,7 @@ pub(crate) fn command_editor_view_open_for_input_tab(
 }
 
 pub(crate) fn command_editor_input_context(terminal: &Terminal) -> Option<CommandEditorContext> {
-    terminal
-        .trusted_shell_prompt()
+    command_editor_input_allowed(terminal)
         .then(|| command_editor_view_context(terminal))
         .flatten()
 }
@@ -113,19 +119,6 @@ pub(super) fn editor_paste_input(text: String) -> EditorInput {
         text
     };
     EditorInput::Paste(text)
-}
-
-pub(crate) fn dec_udk_selector(
-    key: &Key,
-    mods: ModifiersState,
-) -> Option<u16> {
-    if !mods.shift_key() {
-        return None;
-    }
-    match key {
-        Key::Named(named) => input_encoding41::function_key_tilde_code(*named),
-        _ => None,
-    }
 }
 
 pub(crate) fn command_editor_input(
@@ -319,41 +312,9 @@ pub(crate) fn command_editor_view(
     Some(view)
 }
 
-pub(crate) fn dec_local_function_key_selector(
-    key: &Key,
-    mods: ModifiersState,
-) -> Option<u16> {
-    if mods.shift_key() || mods.control_key() || mods.alt_key() || mods.super_key() {
-        return None;
-    }
-    match key {
-        Key::Named(NamedKey::F1) => Some(1),
-        Key::Named(NamedKey::F2) => Some(2),
-        Key::Named(NamedKey::F3) => Some(3),
-        Key::Named(NamedKey::F4) => Some(4),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod command_editor_input_tests {
     use super::*;
-
-    #[test]
-    fn dec_udk_selectors_require_shift_and_exclude_f5() {
-        for (named, selector) in [
-            (NamedKey::F5, None),
-            (NamedKey::F6, Some(17)),
-            (NamedKey::F12, Some(24)),
-            (NamedKey::F13, Some(25)),
-            (NamedKey::F20, Some(34)),
-            (NamedKey::F21, None),
-        ] {
-            let key = Key::Named(named);
-            assert_eq!(dec_udk_selector(&key, ModifiersState::empty()), None);
-            assert_eq!(dec_udk_selector(&key, ModifiersState::SHIFT), selector);
-        }
-    }
 
     #[test]
     fn command_editor_view_requires_enabled_editor_for_the_selected_tab() {
@@ -369,14 +330,14 @@ mod command_editor_input_tests {
             state.command_editor_views.insert(tab, view);
         }
 
-        state.command_editor_config.enabled = false;
+        std::sync::Arc::make_mut(&mut state.command_editor_config).enabled = false;
         assert!(command_editor_view_for_input_tab(&state, first_tab).is_none());
         assert!(!command_editor_view_open_for_input_tab(
             &state,
             Some(first_tab)
         ));
 
-        state.command_editor_config.enabled = true;
+        std::sync::Arc::make_mut(&mut state.command_editor_config).enabled = true;
         assert_eq!(
             command_editor_view_for_input_tab(&state, first_tab).map(|view| view.text.as_str()),
             Some("cargo test")
