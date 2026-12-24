@@ -3,14 +3,14 @@ use std::time::Duration;
 
 use font41::FontSystem;
 use font41::attrs::CellAttrs;
-use renderer41::GutterPopupLayout;
 use renderer41::Overlays;
 use renderer41::ResolvedOverlays;
 use renderer41::TAB_SPARK_INTERVAL;
 use renderer41::TabId;
-use renderer41::TabMenuLayout;
-use renderer41::card::CardStyle;
 use renderer41::compute_gutter_width;
+use renderer41::frame_overlay::FrameOverlayScene;
+use renderer41::frame_overlay::OverlayLayer;
+use renderer41::frame_overlay::OverlayPass;
 use renderer41::frame_state::FrameChrome;
 use renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
@@ -26,6 +26,7 @@ use renderer41::frame_state::terminal_cursor_blinks;
 use renderer41::layout::FrameLayout;
 use renderer41::layout::order_image_layers;
 use renderer41::layout::terminal_block_y_offset_rows;
+use renderer41::overlay::CompletionPaint;
 use renderer41::paint::blink_animation_enabled;
 use renderer41::paint::row_blink_attrs;
 use renderer41::row_cache::RowChanges;
@@ -35,7 +36,6 @@ use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
 use utils41::Instant;
 
-use super::chrome::paint_command_editor;
 use super::chrome::paint_gutter_markers;
 use super::chrome::paint_status_line_chrome;
 use super::glyph_cache::GlyphCache;
@@ -54,8 +54,8 @@ use super::rows::{
     self,
 };
 use super::shaped_rows::ShapedRows;
-use super::tab_bar::paint_tab_bar;
-use super::tab_bar::paint_tab_tooltip;
+use super::tab_bar::paint_planned_tab_tooltip;
+use super::tab_bar::paint_tab_bar_layer;
 use super::wallpaper::CachedBackground;
 use super::wallpaper::paint_background;
 
@@ -215,7 +215,7 @@ impl Painter {
             self.app_started,
             self.gutter_enabled,
             self.background.as_mut(),
-            self.bell_started,
+            &mut self.bell_started,
             overlays,
             chrome,
         );
@@ -334,7 +334,7 @@ pub(super) fn paint_frame(
     app_started: Instant,
     gutter_enabled: bool,
     background: Option<&mut CachedBackground>,
-    bell_started: Option<Instant>,
+    bell_started: &mut Option<Instant>,
     overlays: &ResolvedOverlays<'_>,
     chrome: StartupChrome<'_>,
 ) -> PaintedFrame {
@@ -342,30 +342,14 @@ pub(super) fn paint_frame(
         sampled_at,
         frame: chrome,
     } = chrome;
-    let FrameChrome {
-        tabs,
-        new_tab_text,
-        hovered_button,
-        tab_menu,
-        gutter_popup,
-        command_editor,
-        maximized,
-    } = chrome;
-    let cell_w = font_system.cell_width() as i32;
     let gutter = if gutter_enabled {
         compute_gutter_width(font_system.cell_width())
     } else {
         0
     };
     let snap = frame.snap;
-    let chrome = overlays.resolve_chrome(
-        snap,
-        mode.is_frozen(),
-        tab_menu,
-        gutter_popup,
-        command_editor,
-    );
-    let mut layout = FrameLayout::for_snapshot(font_system, gutter, !tabs.is_empty(), size.1, snap);
+    let mut layout =
+        FrameLayout::for_snapshot(font_system, gutter, !chrome.tabs.is_empty(), size.1, snap);
     layout.block_y_offset = frame.block_y_offset_rows as f32 * layout.cell_h;
     let mut ordered_images: Vec<_> = frame.visible_images.iter().collect();
     let images = order_image_layers(&mut ordered_images, &layout);
@@ -373,7 +357,7 @@ pub(super) fn paint_frame(
     let width = size.0.max(1) as usize;
     let height = size.1.max(1) as usize;
     let image_clip = layout.terminal_image_clip(snap, width as f32, height as f32);
-    let tab_bar_h = layout.tab_bar_h.round() as i32;
+    let surface = (width as f32, height as f32);
 
     let base = renderer41::paint::background_paint(
         renderer41::paint::terminal_base_paint(snap),
@@ -389,20 +373,20 @@ pub(super) fn paint_frame(
         pack_rgb(base.color),
         tab_sampled_at,
     );
-    let tab_bar = paint_tab_bar(
-        font_system,
-        glyph_cache,
+    let elapsed = tab_sampled_at.saturating_duration_since(app_started);
+    let mut scene = renderer41::build_frame_overlay_scene(
         snap,
-        buffer,
-        tabs,
-        new_tab_text,
-        cell_w,
-        width,
-        height,
-        tab_bar_h,
-        hovered_button,
-        maximized,
-        tab_sampled_at.duration_since(app_started),
+        frame.visible_images,
+        mode,
+        rows,
+        chrome,
+        overlays,
+        &layout,
+        gutter,
+        surface,
+        font_system,
+        tab_sampled_at,
+        bell_started,
     );
     let mut deep_image_rects = Vec::new();
     images::paint_images(
@@ -416,7 +400,7 @@ pub(super) fn paint_frame(
         (!has_wallpaper).then_some(&mut deep_image_rects),
     );
     let deep_image_coverage = renderer41::paint::ImageCoverage::new(deep_image_rects);
-    let cursor = terminal_cursor(snap, chrome.command_editor, frame.cursor_blink_off)
+    let cursor = terminal_cursor(snap, scene.command_editor, frame.cursor_blink_off)
         .map(|cursor| rows::VisibleCursor::new(snap, cursor));
     let row_paint = RowPaint {
         snap,
@@ -427,6 +411,9 @@ pub(super) fn paint_frame(
         has_wallpaper,
     };
     rows::paint_backgrounds(buffer, &row_paint, cursor.as_ref(), &deep_image_coverage);
+    if layout.gutter_px > 0.0 {
+        paint_gutter_markers(buffer, width, height, snap, rows, &layout);
+    }
     images::paint_images(
         &mut terminal.images,
         buffer,
@@ -448,10 +435,16 @@ pub(super) fn paint_frame(
         frame.rapid_blink_off,
     );
 
-    if layout.gutter_px > 0.0 {
-        paint_gutter_markers(buffer, width, height, snap, rows, &layout);
-    }
     rows::paint_cursor_overlay(buffer, &row_paint, cursor.as_ref());
+    if let Some(plan) = scene.tab_bar.as_ref() {
+        paint_tab_bar_layer(
+            &mut OverlayPainter::new(font_system, glyph_cache, buffer, (width, height)),
+            plan,
+            layout.tab_bar_h,
+            elapsed,
+            false,
+        );
+    }
     images::paint_images(
         &mut terminal.images,
         buffer,
@@ -462,115 +455,123 @@ pub(super) fn paint_frame(
         image_clip,
         None,
     );
-    let bell_deadline = bell_started.and_then(|started| {
-        let sampled_at = tab_sampled_at;
-        let alpha = renderer41::frame_state::bell_flash_alpha(
-            sampled_at.saturating_duration_since(started),
-        )?;
-        let bell = renderer41::paint::bell_color(snap, alpha);
-        fill_rect_rgba(
-            buffer,
-            width,
-            height,
-            rect_i32(0.0, 0.0, width as f32, height as f32),
-            bell.color,
-            bell.alpha,
-        );
-        Some(sampled_at + Duration::from_millis(16))
-    });
-
-    let chrome_layout = layout.chrome_layout(font_system, gutter);
-    paint_status_line_chrome(
-        font_system,
-        glyph_cache,
-        snap,
-        buffer,
-        width,
-        height,
-        &layout,
-    );
-    let mut overlay_painter =
-        OverlayPainter::new(font_system, glyph_cache, buffer, (width, height));
-    let terminal_anchor =
-        overlay_painter.paint_terminal(snap, &layout, overlays.terminal_preedit());
-    if let Some(command_editor) = chrome.completion_editor {
-        paint_command_editor(&mut overlay_painter, snap, rows, command_editor, &layout);
-    }
-    if chrome.show_tab_tooltip
-        && let Some(tooltip) = tab_bar.tooltip.as_ref()
-    {
-        paint_tab_tooltip(
-            overlay_painter.font_system,
-            overlay_painter.glyph_cache,
-            snap,
-            overlay_painter.surface.pixels,
-            width,
-            height,
-            tooltip,
-            tab_bar_h,
-        );
-    }
-    if let Some(pointer) = chrome.image_tooltip_pointer
-        && let Some(tooltip) = renderer41::overlay::image_tooltip(
-            frame.visible_images,
-            pointer,
-            &layout,
-            &snap.palette,
-            (width as f32, height as f32),
-            image_clip,
-            overlay_painter.font_system,
-        )
-    {
-        overlay_painter.paint(tooltip, &layout);
-    }
-    let surface = (width as f32, height as f32);
-    let style = CardStyle::new(&snap.palette, chrome_layout.cell_h);
-    if gutter > 0
-        && let Some(popup) = chrome.gutter_popup
-    {
-        let menu = GutterPopupLayout::new(
-            popup,
-            (chrome_layout.cell_w, chrome_layout.cell_h),
-            chrome_layout.tab_bar_h,
-            chrome_layout.gutter_px,
-            surface,
-        );
-        let overlay = menu.to_overlay(&style, overlay_painter.font_system);
-        overlay_painter.paint(overlay, &chrome_layout);
-    }
-    if let Some((x, hovered)) = chrome.tab_menu {
-        let menu = TabMenuLayout::new(
-            x,
-            (chrome_layout.cell_w, chrome_layout.cell_h),
-            chrome_layout.tab_bar_h,
-            surface,
-        );
-        let overlay = menu.to_overlay(hovered, &style, overlay_painter.font_system);
-        overlay_painter.paint(overlay, &chrome_layout);
-    }
-    let dialog_anchor = overlay_painter.paint_top(overlays, &chrome_layout, &snap.palette);
-
-    #[cfg(feature = "window")]
-    let consent_geometry =
-        renderer41::consent::ConsentGeometry::from_layout(&chrome_layout, surface);
-    let spark_deadline = tab_bar.spark_animates.then(|| {
-        tab_sampled_at
-            + duration_until_next_phase(
-                tab_sampled_at.duration_since(app_started),
-                TAB_SPARK_INTERVAL,
-            )
-    });
+    let mut painter = OverlayPainter::new(font_system, glyph_cache, buffer, (width, height));
+    paint_overlay_passes(&mut painter, &mut scene, snap, &layout, elapsed);
+    let bell_deadline = scene
+        .bell
+        .map(|_| tab_sampled_at + Duration::from_millis(16));
+    let spark_deadline = scene
+        .tab_spark_animates
+        .then(|| tab_sampled_at + duration_until_next_phase(elapsed, TAB_SPARK_INTERVAL));
     PaintedFrame {
-        ime_anchor: overlays.ime_anchor(dialog_anchor, terminal_anchor),
+        ime_anchor: scene.ime_anchor,
         #[cfg(feature = "window")]
-        consent_geometry,
+        consent_geometry: scene.consent_geometry,
         #[cfg(any(feature = "window", test))]
-        gutter_px: chrome_layout.gutter_px,
+        gutter_px: scene.chrome_layout.gutter_px,
         next_redraw: spark_deadline
             .into_iter()
             .chain(background_deadline)
             .chain(bell_deadline)
             .min(),
+    }
+}
+
+pub(super) fn paint_overlay_passes(
+    painter: &mut OverlayPainter<'_>,
+    scene: &mut FrameOverlayScene<'_>,
+    snap: &TermSnapshot,
+    layout: &FrameLayout,
+    elapsed: Duration,
+) {
+    let (width, height) = (painter.surface.width, painter.surface.height);
+    for pass in OverlayPass::ORDER {
+        match pass {
+            OverlayPass::BellAndStatus => {
+                if let Some(bell) = scene.bell {
+                    fill_rect_rgba(
+                        painter.surface.pixels,
+                        width,
+                        height,
+                        rect_i32(0.0, 0.0, width as f32, height as f32),
+                        bell.color,
+                        bell.alpha,
+                    );
+                }
+                if scene.status_line {
+                    paint_status_line_chrome(
+                        painter.font_system,
+                        painter.glyph_cache,
+                        snap,
+                        painter.surface.pixels,
+                        width,
+                        height,
+                        layout,
+                    );
+                }
+            }
+            OverlayPass::Layer(OverlayLayer::Terminal) => {
+                painter.paint(std::mem::take(&mut scene.terminal_overlay), layout);
+                for label in scene.terminal_ghost.drain(..) {
+                    painter.paint_label(label, layout, None);
+                }
+            }
+            OverlayPass::DraggedTab => {
+                if let Some(plan) = scene
+                    .tab_bar
+                    .as_ref()
+                    .filter(|plan| plan.dragged_tab.is_some())
+                {
+                    paint_tab_bar_layer(painter, plan, layout.tab_bar_h, elapsed, true);
+                }
+            }
+            OverlayPass::Layer(OverlayLayer::Overlay) => {
+                for paint in scene.overlay.completion.drain(..) {
+                    match paint {
+                        CompletionPaint::Rects(rects) => painter.surface.paint_spans(rects),
+                        CompletionPaint::Label { label, .. } => {
+                            painter.paint_label(label, layout, None)
+                        }
+                    }
+                }
+                if let Some(menu) = scene.overlay.tab_menu.take() {
+                    painter.paint(menu, &scene.chrome_layout);
+                }
+            }
+            OverlayPass::TabTooltip => {
+                if scene.top_overlay.tab_tooltip
+                    && let Some(tooltip) = scene
+                        .tab_bar
+                        .as_ref()
+                        .and_then(|plan| plan.tooltip.as_ref())
+                {
+                    paint_planned_tab_tooltip(
+                        painter,
+                        tooltip,
+                        layout.tab_bar_h,
+                        &scene.card_style,
+                    );
+                }
+            }
+            OverlayPass::Layer(OverlayLayer::Top) => {
+                if let Some(tooltip) = scene.top_overlay.image_tooltip.take() {
+                    painter.paint(tooltip, layout);
+                }
+                if let Some(popup) = scene.top_overlay.gutter_popup.take() {
+                    painter.paint(popup, &scene.chrome_layout);
+                }
+            }
+            OverlayPass::Layer(OverlayLayer::Toast) => {
+                if let Some(toast) = scene.toast.take() {
+                    painter.paint(toast, &scene.chrome_layout);
+                }
+            }
+            OverlayPass::Layer(OverlayLayer::Dialog) => {
+                if let Some(dialog) = scene.dialog.take() {
+                    painter.paint(dialog, &scene.chrome_layout);
+                }
+            }
+        }
     }
 }
 
@@ -679,4 +680,37 @@ fn visible_blink_attrs(
         }
     }
     attrs
+}
+
+#[cfg(test)]
+#[test]
+fn software_clears_the_bell_timer_when_the_flash_expires() {
+    let now = Instant::now();
+    let mut painter = Painter::terminal(FontSystem::embedded(16.0, 1), now);
+    let mut pixels = vec![0; 16 * 32];
+    let mut paint = |painter: &mut Painter, at| {
+        painter
+            .paint(
+                &mut pixels,
+                16,
+                32,
+                terminal41::test_support::empty_snapshot(1, 1),
+                Vec::new(),
+                at,
+            )
+            .unwrap()
+    };
+    painter.bell(now);
+    assert!(paint(&mut painter, now).next_redraw.is_some());
+    assert_eq!(painter.bell_started, Some(now));
+
+    assert_eq!(
+        paint(&mut painter, now + Duration::from_secs(1)).next_redraw,
+        None
+    );
+    assert_eq!(painter.bell_started, None);
+    assert_eq!(
+        paint(&mut painter, now + Duration::from_secs(2)).next_redraw,
+        None
+    );
 }

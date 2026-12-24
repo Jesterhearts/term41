@@ -11,7 +11,6 @@ use renderer41::layout::snapshot_row_clip_bottom;
 use renderer41::layout::snapshot_row_y_edges;
 use renderer41::layout::text_cursor;
 use renderer41::paint::ImageCoverage;
-use renderer41::paint::blink_animation_enabled;
 use renderer41::paint::block_cursor_columns;
 use renderer41::paint::cell_background_spans;
 use renderer41::paint::gutter_fill_bg_for_col0;
@@ -298,10 +297,12 @@ fn paint_decorations(
         {
             continue;
         }
-        if ((blink_off && attrs.contains(CellAttrs::BLINK))
-            || (rapid_blink_off && attrs.contains(CellAttrs::RAPID_BLINK)))
-            && blink_animation_enabled(snap, attrs)
-        {
+        if renderer41::decorations::decorations_hidden_by_blink(
+            snap,
+            attrs,
+            blink_off,
+            rapid_blink_off,
+        ) {
             continue;
         }
         let cell_x = layout.gutter_px + col as f32 * cell_w;

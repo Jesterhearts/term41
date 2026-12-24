@@ -2,7 +2,7 @@ use super::super::quit;
 use super::super::tests::add_quit_test_window;
 use super::sizing::CONFIGURE_SETTLE_TIME;
 use super::*;
-use crate::window_host::SoftwareMessage;
+use crate::window_host::SoftwareRendererUpdate;
 
 #[test]
 fn initial_launch_failures_write_one_diagnostic_without_tracing() {
@@ -543,7 +543,7 @@ fn a_launch_waits_for_a_first_frame_and_consumes_presentation_once() {
     assert_eq!(window.launch_presentation_failure(), None);
     assert!(
         window
-            .handle_message(WindowMessage::Software(SoftwareMessage::Use))
+            .handle_message(WindowMessage::Software(SoftwareRendererUpdate::Use))
             .is_err()
     );
 
@@ -588,7 +588,7 @@ fn software_restoration_failure_is_reported_after_the_first_frame() {
         .insert(address, PendingPresentation::Initial);
     window.startup.launch_presented = true;
     app.window_presented(address);
-    let result = window.handle_message(WindowMessage::Software(SoftwareMessage::Restore(
+    let result = window.handle_message(WindowMessage::Software(SoftwareRendererUpdate::Restore(
         Box::new(FontSystem::new(None, 14.0, 1)),
     )));
     app.window_table.windows.insert(address.id, window);

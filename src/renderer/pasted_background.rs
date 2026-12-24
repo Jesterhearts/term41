@@ -154,6 +154,8 @@ pub(super) struct PreparedWallpaperPaste {
     pub(super) first: std::sync::Arc<BackgroundFrame>,
 }
 
+static WALLPAPER_PASTE_SLOTS: runtime41::BoundedSlots = runtime41::BoundedSlots::new(4);
+
 pub(super) struct WallpaperPasteWorker {
     result: Option<mpsc::Receiver<std::io::Result<PreparedWallpaperPaste>>>,
     canceled: Arc<AtomicBool>,
@@ -162,26 +164,32 @@ pub(super) struct WallpaperPasteWorker {
 
 impl WallpaperPasteWorker {
     pub(super) fn start(render_thread: Arc<term41::RenderWake>) -> std::io::Result<Self> {
+        let slot = WALLPAPER_PASTE_SLOTS
+            .try_acquire()
+            .ok_or_else(|| std::io::Error::other("too many wallpaper pastes are running"))?;
         let (sender, receiver) = mpsc::sync_channel(1);
         let (release_staging, staging_released) = mpsc::channel();
         let generation = begin_wallpaper_paste();
         let canceled = Arc::new(AtomicBool::new(false));
         let worker_canceled = canceled.clone();
-        std::thread::Builder::new()
-            .name("wallpaper-paste".into())
-            .spawn(move || {
-                let result = read_wallpaper_paste(generation, &worker_canceled);
-                let staging = result
-                    .as_ref()
-                    .ok()
-                    .map(|paste| paste.file.retain_staging());
-                let _ = sender.send(result);
-                render_thread.notify();
-                if let Some(staging) = staging {
-                    let _ = staging_released.recv();
-                    drop(staging);
-                }
-            })?;
+        runtime41::spawn_blocking(move || {
+            let _slot = slot;
+            let result =
+                std::panic::catch_unwind(|| read_wallpaper_paste(generation, &worker_canceled))
+                    .unwrap_or_else(|_| {
+                        Err(std::io::Error::other("wallpaper paste worker stopped"))
+                    });
+            let staging = result
+                .as_ref()
+                .ok()
+                .map(|paste| paste.file.retain_staging());
+            let _ = sender.send(result);
+            render_thread.notify();
+            if let Some(staging) = staging {
+                let _ = staging_released.recv();
+                drop(staging);
+            }
+        })?;
         Ok(Self {
             result: Some(receiver),
             canceled,
@@ -410,7 +418,7 @@ fn clearing_pasted_background_releases_the_pending_worker() {
     let (result, receiver) = mpsc::sync_channel(1);
     let (release_staging, staging_released) = mpsc::channel();
     let canceled = Arc::new(AtomicBool::new(false));
-    renderer.wallpaper_paste = Some(WallpaperPasteWorker {
+    renderer.session.wallpaper_paste = Some(WallpaperPasteWorker {
         result: Some(receiver),
         canceled: canceled.clone(),
         _release_staging: release_staging,
@@ -418,7 +426,7 @@ fn clearing_pasted_background_releases_the_pending_worker() {
 
     renderer.finish_clear_pasted_background(Ok(1));
 
-    assert!(renderer.wallpaper_paste.is_none());
+    assert!(renderer.session.wallpaper_paste.is_none());
     assert!(canceled.load(Ordering::Acquire));
     assert!(matches!(
         staging_released.try_recv(),

@@ -1,7 +1,5 @@
 use palette::Srgb;
 
-use crate::renderer::glyph_atlas::GlyphSlot;
-
 /// Packed vertex for background quads: position + color.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -22,14 +20,6 @@ pub(super) struct FgVertex {
     pub(super) flags: u32,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct LabelGlyph {
-    pub(super) slot: GlyphSlot,
-    pub(super) col: u16,
-    pub(super) x_offset: f32,
-    pub(super) y_offset: f32,
-}
-
 /// Packed vertex for image quads: position + UV.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -44,40 +34,6 @@ pub(super) fn pack_color(
     alpha: u8,
 ) -> u32 {
     u32::from_be_bytes([c.red, c.green, c.blue, alpha])
-}
-
-pub(super) fn label_ink_bounds(
-    glyphs: &[LabelGlyph],
-    cell_w: f32,
-) -> Option<(f32, f32)> {
-    let mut left = f32::INFINITY;
-    let mut right = f32::NEG_INFINITY;
-
-    for glyph in glyphs {
-        let glyph_left = glyph.col as f32 * cell_w + glyph.slot.bearing_x as f32 + glyph.x_offset;
-        let glyph_right = glyph_left + glyph.slot.width() as f32;
-        left = left.min(glyph_left);
-        right = right.max(glyph_right);
-    }
-
-    left.is_finite().then_some((left, right))
-}
-
-pub(super) fn label_ink_y_bounds(
-    glyphs: &[LabelGlyph],
-    baseline: f32,
-) -> Option<(f32, f32)> {
-    let mut top = f32::INFINITY;
-    let mut bottom = f32::NEG_INFINITY;
-
-    for glyph in glyphs {
-        let glyph_top = baseline - glyph.slot.bearing_y as f32 - glyph.y_offset;
-        let glyph_bottom = glyph_top + glyph.slot.height() as f32;
-        top = top.min(glyph_top);
-        bottom = bottom.max(glyph_bottom);
-    }
-
-    top.is_finite().then_some((top, bottom))
 }
 
 /// Push a single axis-aligned rectangle into the background vertex/index

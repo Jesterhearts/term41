@@ -12,7 +12,7 @@ use terminal41::selection::CapturedSelection;
 use super::effects::PendingPermissions;
 use crate::app_events::WindowProxy;
 use crate::output_recording::RecorderControl;
-use crate::window_host::SoftwareMessage;
+use crate::window_host::SoftwareRendererUpdate;
 use crate::window_host::WindowMessage;
 
 /// The terminal and child watcher outlive changes in render ownership.
@@ -304,7 +304,9 @@ impl TabHeader {
 
 pub(crate) fn notify_snapshot_ready(view: &SessionView) {
     if let Some(proxy) = &view.startup_redraw {
-        proxy.send_event(WindowMessage::Software(SoftwareMessage::RequestRedraw));
+        proxy.send_event(WindowMessage::Software(
+            SoftwareRendererUpdate::RequestRedraw,
+        ));
     }
     view.renderer.notify_snapshot();
 }

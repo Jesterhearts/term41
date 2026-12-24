@@ -6,6 +6,7 @@ extern crate log;
 mod renderer;
 
 pub use renderer::AcquiredFrame;
+pub use renderer::PreparedBackground;
 pub use renderer::PreparedRenderer;
 pub use renderer::PreparedSurface;
 pub use renderer::PresentedFrame;

@@ -1,5 +1,8 @@
+use renderer41::frame_overlay::OverlayLayer;
+
 use super::FgVertex;
 use super::ImageGeometry;
+use super::ImageLayer;
 use super::ImageVertex;
 use super::geometry::PageGeometry;
 use super::geometry::PaintLayer;
@@ -239,14 +242,11 @@ pub(super) struct RendererUploads {
     pub(super) terminal_cursor: GeometryUpload,
     pub(super) chrome: PaintLayerUpload,
     pub(super) terminal: PaintLayerUpload,
-    pub(super) terminal_overlay: PaintLayerUpload,
-    pub(super) overlay: PaintLayerUpload,
-    pub(super) top_overlay: PaintLayerUpload,
-    pub(super) toast: PaintLayerUpload,
-    pub(super) dialog: PaintLayerUpload,
-    pub(super) under_image: PageGeometryUpload<ImageVertex>,
-    pub(super) middle_image: PageGeometryUpload<ImageVertex>,
-    pub(super) over_image: PageGeometryUpload<ImageVertex>,
+    pub(super) overlays: [PaintLayerUpload; OverlayLayer::COUNT],
+    pub(super) bell_and_status: PaintLayerUpload,
+    pub(super) dragged_tab: PaintLayerUpload,
+    pub(super) tab_tooltip: PaintLayerUpload,
+    pub(super) images: [PageGeometryUpload<ImageVertex>; ImageLayer::COUNT],
 }
 
 #[cfg(test)]

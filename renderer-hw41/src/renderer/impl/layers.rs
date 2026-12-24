@@ -207,9 +207,6 @@ impl TerminalLayer {
 
 #[test]
 fn ink_texture_follows_live_middle_images_across_removal_tab_switch_and_resize() {
-    use renderer41::TabId;
-    use renderer41::frame_state::should_suspend_terminal_area;
-
     let (device, _) = crate::graphics_device();
     let atlas = crate::renderer::image_atlas::ImageAtlas::new(&device);
     let layout = atlas.bind_group_layout();
@@ -221,16 +218,11 @@ fn ink_texture_follows_live_middle_images_across_removal_tab_switch_and_resize()
         8,
         8,
     );
-    let first = TabId(1);
-    let second = TabId(2);
-
     assert!(layer.update_ink(&device, layout, true, false));
     assert!(layer.ink.is_some());
     layer.needs_full_repaint = false;
     assert!(!layer.update_ink(&device, layout, true, false));
-    let frozen = should_suspend_terminal_area(first, Some(first), true, layer.needs_full_repaint);
-    assert!(frozen);
-    assert!(!layer.update_ink(&device, layout, false, frozen));
+    assert!(!layer.update_ink(&device, layout, false, true));
     assert!(layer.ink.is_some());
     assert!(!layer.needs_full_repaint);
 
@@ -240,9 +232,7 @@ fn ink_texture_follows_live_middle_images_across_removal_tab_switch_and_resize()
 
     assert!(layer.update_ink(&device, layout, true, false));
     layer.needs_full_repaint = false;
-    let frozen = should_suspend_terminal_area(second, Some(first), true, layer.needs_full_repaint);
-    assert!(!frozen);
-    assert!(layer.update_ink(&device, layout, false, frozen));
+    assert!(layer.update_ink(&device, layout, false, false));
     assert!(layer.ink.is_none());
 
     assert!(layer.update_ink(&device, layout, true, false));

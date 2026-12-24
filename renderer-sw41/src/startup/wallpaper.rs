@@ -23,6 +23,7 @@ pub(super) struct CachedBackground {
     // Keep one frame for repainting at a new size or over a new backing.
     // This owned frame can outlive its slot in the shared decoder.
     frame: Option<Arc<BackgroundFrame>>,
+    sequence: u64,
     dim: f32,
     startup: bool,
     scaled: ScaledWallpaper,
@@ -131,7 +132,12 @@ impl CachedBackground {
             });
             return (painted, None);
         }
-        if let Some(frame) = self.playback.advance() {
+        let advanced = self
+            .playback
+            .advance_numbered()
+            .map(|(sequence, frame)| (sequence, Arc::clone(&frame)));
+        if let Some((sequence, frame)) = advanced {
+            self.sequence = sequence;
             self.frame = Some(frame);
         } else if self.playback.last_sequence() == 0 && !self.playback.is_usable() {
             self.frame = None;
@@ -147,7 +153,7 @@ impl CachedBackground {
                 buffer,
                 frame,
                 WallpaperKey {
-                    sequence: self.playback.last_sequence(),
+                    sequence: self.sequence,
                     width,
                     height,
                     dim: self.dim,
@@ -199,6 +205,7 @@ impl super::Painter {
         playback.set_active(false);
         self.background = Some(CachedBackground {
             path,
+            sequence: playback.last_sequence(),
             playback,
             frame,
             dim,
@@ -229,6 +236,7 @@ impl super::Painter {
             playback.set_active(dim != 0.0);
             Some(CachedBackground {
                 path,
+                sequence: playback.last_sequence(),
                 playback,
                 frame: None,
                 dim,
@@ -244,11 +252,21 @@ impl super::Painter {
         dim: f32,
         mut playback: BackgroundPlayback,
         first: Arc<BackgroundFrame>,
+        replace: bool,
     ) {
         let dim = dim.clamp(0.0, 1.0);
+        if !replace
+            && let Some(current) = self.background.as_mut()
+            && current.path == path
+            && current.playback.is_usable()
+        {
+            current.set_dim(dim);
+            return;
+        }
         playback.set_active(dim != 0.0);
         self.background = Some(CachedBackground {
             path,
+            sequence: playback.last_sequence(),
             playback,
             frame: Some(first),
             dim,
@@ -363,6 +381,7 @@ mod tests {
         let playback = BackgroundPlayback::open_with_activity(&path, false, false).unwrap();
         let mut background = CachedBackground {
             path,
+            sequence: playback.last_sequence(),
             playback,
             frame: Some(Arc::new(BackgroundFrame {
                 known_opaque: false,
@@ -400,6 +419,7 @@ mod tests {
         let first = playback.first_frame().unwrap();
         let mut background = CachedBackground {
             path,
+            sequence: playback.last_sequence(),
             playback,
             frame: Some(first.clone()),
             dim: 0.0,
@@ -434,6 +454,7 @@ mod tests {
         let first = playback.first_frame().unwrap();
         let mut background = CachedBackground {
             path,
+            sequence: playback.last_sequence(),
             playback,
             frame: Some(first),
             dim: 1.0,

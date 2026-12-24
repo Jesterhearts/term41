@@ -32,6 +32,7 @@ fn filterable_texture_layout(
 }
 
 pub use r#impl::AcquiredFrame;
+pub use r#impl::PreparedBackground;
 pub use r#impl::PreparedRenderer;
 pub use r#impl::PreparedSurface;
 pub use r#impl::PresentedFrame;

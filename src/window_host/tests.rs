@@ -48,7 +48,7 @@ use crate::tab_transfer::TabAttachment;
 use crate::tab_transfer::TabTransfer;
 use crate::window_host::CommandMessage;
 #[cfg(feature = "hardware-accelerated")]
-use crate::window_host::SoftwareMessage;
+use crate::window_host::SoftwareRendererUpdate;
 #[cfg(feature = "hardware-accelerated")]
 use crate::window_host::SurfaceMessage;
 use crate::window_host::TabLifecycleMessage;
@@ -135,9 +135,9 @@ fn software_fallback_cancels_an_outstanding_hardware_redraw() {
     let fonts = font41::FontSystem::new(None, 16.0, 1);
     // A headless host cannot create the replacement surface.
     assert!(
-        host.handle_message(WindowMessage::Software(SoftwareMessage::Restore(Box::new(
-            fonts
-        ))))
+        host.handle_message(WindowMessage::Software(SoftwareRendererUpdate::Restore(
+            Box::new(fonts)
+        )))
         .is_err()
     );
     assert!(host.render.frame_ready.is_none());
@@ -252,8 +252,8 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
             overlays.dialog,
             Some(renderer41::Dialog::Confirmation(_))
         ));
-        overlays.resolve().acknowledge_presentation(
-            true,
+        overlays.resolve().record_dialog_presentation(
+            renderer41::DialogPresentation::Complete,
             geometry,
             state.gutter_width as f32,
             Instant::now(),
@@ -1426,7 +1426,10 @@ fn session_stops_posting_startup_redraws_at_gpu_handoff() {
             .try_iter()
             .filter(|event| matches!(
                 event,
-                AppEvent::Window(_, WindowMessage::Software(SoftwareMessage::RequestRedraw))
+                AppEvent::Window(
+                    _,
+                    WindowMessage::Software(SoftwareRendererUpdate::RequestRedraw)
+                )
             ))
             .count(),
         3

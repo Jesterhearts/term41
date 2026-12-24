@@ -4,13 +4,10 @@ use font41::FontSystem;
 use font41::GlyphRasterRequest;
 use palette::Srgb;
 use renderer41::card::CardPaint;
-use renderer41::card::CardStyle;
 use renderer41::layout::FrameLayout;
 use renderer41::layout::row_hidden_by_sticky_prompt;
 use renderer41::layout::snapshot_row_y;
 use renderer41::layout::snapshot_row_y_edges;
-use renderer41::overlay::CompletionPaint;
-use renderer41::overlay::command_completion;
 use renderer41::paint::gutter_marker_rect;
 use renderer41::paint::gutter_marker_rgb;
 use renderer41::paint::status_line_border_rects;
@@ -21,29 +18,12 @@ use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 
 use super::glyph_cache::GlyphCache;
-use super::overlays::OverlayPainter;
 use super::raster::blit_glyph_region;
 use super::raster::fill_rect;
 use super::raster::fill_rect_rgba;
 use super::raster::pack_rgb;
 use super::raster::pixel_span;
 use super::raster::rect_i32;
-
-pub(super) fn paint_command_editor(
-    painter: &mut OverlayPainter<'_>,
-    snap: &TermSnapshot,
-    rows: &[Arc<RowSnapshot>],
-    editor: &command_data41::CommandLineView,
-    layout: &FrameLayout,
-) {
-    let style = CardStyle::new(&snap.palette, painter.font_system.cell_height() as f32);
-    for paint in command_completion(snap, rows, editor, layout, &style, painter.font_system) {
-        match paint {
-            CompletionPaint::Rects(rects) => painter.surface.paint_spans(rects),
-            CompletionPaint::Label { label, .. } => painter.paint_label(label, layout, None),
-        }
-    }
-}
 
 pub(super) fn paint_status_line_chrome(
     font_system: &mut FontSystem,

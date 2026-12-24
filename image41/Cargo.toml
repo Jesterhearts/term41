@@ -34,6 +34,7 @@ oxideav-mov           = { version = "0.0.7", optional = true }
 oxideav-mp4           = { version = "0.0.11", optional = true }
 palette.workspace     = true
 parking_lot.workspace = true
+runtime41             = { workspace = true, optional = true }
 utils41               = { workspace = true, features = [
   "base64",
   "png",
@@ -58,6 +59,7 @@ file-media = [
   "dep:atomic_refcell",
   "dep:log",
   "dep:media-io41",
+  "dep:runtime41",
   "dep:rustix"
 ]
 oxideav    = [

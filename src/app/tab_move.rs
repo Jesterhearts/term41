@@ -21,7 +21,7 @@ use crate::tab_transfer::TabTransfer;
 #[cfg(test)]
 use crate::window_host::CloseMessage;
 #[cfg(test)]
-use crate::window_host::SoftwareMessage;
+use crate::window_host::SoftwareRendererUpdate;
 use crate::window_host::TabId;
 #[cfg(test)]
 use crate::window_host::TabLifecycleMessage;
@@ -1617,7 +1617,10 @@ mod tests {
         assert_eq!(target.take_request(), term41::Redraw::Snapshot);
         assert!(!transfer.target_events.try_iter().any(|event| matches!(
             event,
-            AppEvent::Window(_, WindowMessage::Software(SoftwareMessage::RequestRedraw))
+            AppEvent::Window(
+                _,
+                WindowMessage::Software(SoftwareRendererUpdate::RequestRedraw)
+            )
         )));
     }
 
@@ -2022,7 +2025,7 @@ mod tests {
                     &transfer.route,
                     &detached.tab.terminal,
                     false,
-                    |_| 16.0,
+                    crate::renderer::frame_prep::FrameRowPitch::Fixed(16.0),
                     None,
                 )
                 .commit_if_presented(&transfer.route, true);
@@ -2056,7 +2059,7 @@ mod tests {
                 &transfer.route,
                 &terminal,
                 worker.has_failed(),
-                |_| panic!("stale rows must not sample live images"),
+                crate::renderer::frame_prep::FrameRowPitch::Unavailable,
                 None,
             );
             let mut launch_presented = false;
@@ -2137,7 +2140,7 @@ mod tests {
             .window_table
             .get_mut(transfer.destination)
             .unwrap();
-        let result = target.handle_message(WindowMessage::Software(SoftwareMessage::Use));
+        let result = target.handle_message(WindowMessage::Software(SoftwareRendererUpdate::Use));
         assert!(result.is_err());
         transfer.app.close_window(transfer.destination.id, result);
         transfer.stop_target_renderer(target_renderer);

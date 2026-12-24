@@ -11,9 +11,13 @@ use smol_str::SmolStr;
 
 use crate::attrs::CellAttrs;
 
-pub(super) fn row_text_and_col_map(cells: &[SmolStr]) -> (String, Vec<u16>) {
-    let mut row_text = String::with_capacity(cells.len());
-    let mut col_map = Vec::with_capacity(cells.len());
+pub(super) fn row_text_and_col_map(
+    cells: &[SmolStr],
+    row_text: &mut String,
+    col_map: &mut Vec<u16>,
+) {
+    row_text.clear();
+    col_map.clear();
 
     for (col, cell) in cells.iter().enumerate() {
         let start = row_text.len();
@@ -32,8 +36,6 @@ pub(super) fn row_text_and_col_map(cells: &[SmolStr]) -> (String, Vec<u16>) {
             col_map.push(col as u16);
         }
     }
-
-    (row_text, col_map)
 }
 
 pub(super) fn is_orphaned_emoji_component(ch: char) -> bool {

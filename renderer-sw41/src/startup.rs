@@ -18,8 +18,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(test)]
-use chrome::paint_command_editor;
-#[cfg(test)]
 use chrome::paint_status_line_chrome;
 #[cfg(test)]
 use config41::ColorPalette;
@@ -54,6 +52,8 @@ use painter::next_startup_redraw_deadline;
 use painter::paint_frame;
 #[cfg(test)]
 use palette::Srgb;
+#[cfg(feature = "window")]
+pub use presenter::ImeCursorTracker;
 #[cfg(feature = "window")]
 pub use presenter::StartupPresenter;
 #[cfg(feature = "window")]
@@ -107,6 +107,32 @@ mod tests {
 
     use super::*;
 
+    pub(super) fn paint_test_overlay_scene(
+        painter: &mut OverlayPainter<'_>,
+        snap: &TermSnapshot,
+        layout: &FrameLayout,
+        chrome: FrameChrome<'_>,
+        overlays: &Overlays,
+    ) -> Option<renderer41::overlay::ImeAnchor> {
+        let surface = (painter.surface.width as f32, painter.surface.height as f32);
+        let mut scene = renderer41::build_frame_overlay_scene(
+            snap,
+            &[],
+            TerminalFrameMode::Live,
+            &snap.rows,
+            chrome,
+            &overlays.resolve(),
+            layout,
+            layout.gutter_px as u32,
+            surface,
+            painter.font_system,
+            Instant::now(),
+            &mut None,
+        );
+        super::painter::paint_overlay_passes(painter, &mut scene, snap, layout, Duration::ZERO);
+        scene.ime_anchor
+    }
+
     fn paint_tab_context_menu(
         fonts: &mut FontSystem,
         glyphs: &mut GlyphCache,
@@ -128,15 +154,17 @@ mod tests {
             block_y_offset: 0.0,
             sticky_prompt_at_top: false,
         };
-        let menu = TabMenuLayout::new(
-            x,
-            (layout.cell_w, layout.cell_h),
-            layout.tab_bar_h,
-            (width as f32, height as f32),
+        let mut painter = OverlayPainter::new(fonts, glyphs, buffer, (width, height));
+        paint_test_overlay_scene(
+            &mut painter,
+            snap,
+            &layout,
+            FrameChrome {
+                tab_menu: Some((x, hovered)),
+                ..Default::default()
+            },
+            &Overlays::default(),
         );
-        let style = CardStyle::new(&snap.palette, layout.cell_h);
-        let overlay = menu.to_overlay(hovered, &style, fonts);
-        OverlayPainter::new(fonts, glyphs, buffer, (width, height)).paint(overlay, &layout);
     }
 
     pub(super) fn test_frame<'a>(
@@ -176,6 +204,54 @@ mod tests {
         };
         assert!(draw(bell).is_some_and(|wake| wake > bell));
         assert_eq!(draw(bell + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn dragged_tab_paints_over_the_visual_bell() {
+        let now = Instant::now();
+        let fonts = FontSystem::embedded(16.0, 1);
+        let bar_h = renderer41::layout::tab_bar_height(fonts.cell_height());
+        let size = (480, 160);
+        let snapshot = test_snapshot(40, 4, &[0]);
+        let mut painter = Painter::terminal(fonts, now);
+        let mut draw = |drag_left, flash| {
+            if flash {
+                painter.bell(now);
+            }
+            let tabs = [renderer41::TabBarEntry::Tab(renderer41::TabInfo {
+                label: "",
+                active: true,
+                activity: None,
+                drag_left,
+            })];
+            let mut pixels = vec![0; (size.0 * size.1) as usize];
+            painter.draw(
+                &mut pixels,
+                size,
+                test_frame(&snapshot, &[], now),
+                &Overlays::default().resolve(),
+                StartupChrome {
+                    sampled_at: Some(if flash {
+                        now
+                    } else {
+                        now + Duration::from_secs(1)
+                    }),
+                    frame: FrameChrome {
+                        tabs: &tabs,
+                        ..FrameChrome::default()
+                    },
+                },
+            );
+            pixels
+        };
+        let pixel = (bar_h / 2 * size.0 + 100) as usize;
+        let dragged = draw(Some(24.0), false);
+        let flashed_drag = draw(Some(24.0), true);
+        let normal = draw(None, false);
+        let flashed_normal = draw(None, true);
+        assert_eq!(dragged[pixel], flashed_drag[pixel]);
+        assert_ne!(normal[pixel], flashed_normal[pixel]);
+        assert_ne!(dragged[0], flashed_drag[0]);
     }
 
     #[test]
@@ -267,7 +343,7 @@ mod tests {
                     now,
                     false,
                     None,
-                    None,
+                    &mut None,
                     &Overlays::default().resolve(),
                     StartupChrome::default(),
                 );
@@ -314,7 +390,16 @@ mod tests {
             layout.gutter_px = 4.0 + offset_x;
             layout.tab_bar_h = tab_bar_h + offset_y;
             let mut painter = OverlayPainter::new(&mut fonts, &mut cache, &mut buffer, (64, 64));
-            paint_command_editor(&mut painter, &snap, &snap.rows, &editor, &layout);
+            paint_test_overlay_scene(
+                &mut painter,
+                &snap,
+                &layout,
+                FrameChrome {
+                    command_editor: Some(&editor),
+                    ..Default::default()
+                },
+                &Overlays::default(),
+            );
             buffer
         };
         let whole = paint(0.0, 0.0);
@@ -450,8 +535,17 @@ mod tests {
         };
         let mut cache = GlyphCache::new();
         let mut pixels = [0; 32 * 16];
-        let anchor = OverlayPainter::new(&mut fonts, &mut cache, &mut pixels, (32, 16))
-            .paint_terminal(&snap, &layout, Some(&state));
+        let mut painter = OverlayPainter::new(&mut fonts, &mut cache, &mut pixels, (32, 16));
+        let anchor = paint_test_overlay_scene(
+            &mut painter,
+            &snap,
+            &layout,
+            FrameChrome::default(),
+            &Overlays {
+                preedit: Some(state),
+                ..Default::default()
+            },
+        );
         assert_eq!(anchor, Some((31.0, 0.0, 1.0, 16.0)));
         assert_eq!(pixels[15 * 32 + 15], 0);
         assert_eq!(pixels[15 * 32 + 16], pack_rgb(Srgb::new(180, 180, 220)));
@@ -850,7 +944,7 @@ mod tests {
                 Instant::now(),
                 false,
                 None,
-                None,
+                &mut None,
                 &Overlays::default().resolve(),
                 StartupChrome::default(),
             );
@@ -926,7 +1020,7 @@ mod tests {
             Instant::now(),
             false,
             None,
-            None,
+            &mut None,
             &Overlays::default().resolve(),
             StartupChrome::default(),
         );
@@ -996,7 +1090,7 @@ mod tests {
                 started,
                 false,
                 None,
-                None,
+                &mut None,
                 &Overlays::default().resolve(),
                 StartupChrome::default(),
             );
@@ -1053,7 +1147,7 @@ mod tests {
                 app_started,
                 false,
                 None,
-                None,
+                &mut None,
                 &Overlays::default().resolve(),
                 StartupChrome {
                     frame: FrameChrome {
@@ -1096,7 +1190,7 @@ mod tests {
                 Instant::now(),
                 false,
                 None,
-                None,
+                &mut None,
                 &Overlays::default().resolve(),
                 StartupChrome::default(),
             );
@@ -1144,7 +1238,7 @@ mod tests {
             Instant::now(),
             true,
             None,
-            None,
+            &mut None,
             &Overlays::default().resolve(),
             StartupChrome {
                 frame: FrameChrome {
@@ -1198,7 +1292,7 @@ mod tests {
             Instant::now(),
             true,
             None,
-            None,
+            &mut None,
             &Overlays::default().resolve(),
             StartupChrome::default(),
         );
@@ -1241,7 +1335,7 @@ mod tests {
             Instant::now(),
             true,
             None,
-            None,
+            &mut None,
             &Overlays::default().resolve(),
             StartupChrome::default(),
         );
@@ -1298,7 +1392,7 @@ mod tests {
             Instant::now(),
             true,
             None,
-            None,
+            &mut None,
             &Overlays::default().resolve(),
             StartupChrome::default(),
         );
@@ -1354,7 +1448,7 @@ mod tests {
             Instant::now(),
             false,
             None,
-            None,
+            &mut None,
             &Overlays::default().resolve(),
             StartupChrome {
                 frame: FrameChrome {
@@ -1424,7 +1518,7 @@ mod tests {
             Instant::now(),
             false,
             None,
-            None,
+            &mut None,
             &overlays.resolve(),
             StartupChrome::default(),
         );
@@ -1479,7 +1573,7 @@ mod tests {
                 Instant::now(),
                 true,
                 None,
-                None,
+                &mut None,
                 &Overlays::default().resolve(),
                 StartupChrome::default(),
             );

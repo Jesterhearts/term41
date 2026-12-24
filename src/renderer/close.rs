@@ -1,6 +1,8 @@
 use std::sync::atomic::Ordering;
 
+#[cfg(test)]
 use super::RenderHost;
+use super::SessionState;
 use super::tab_ui::other_tab_ids;
 use super::tab_ui::window_close_needs_confirmation;
 use crate::app_events::WindowLifecycleEvent;
@@ -43,7 +45,7 @@ impl WindowClose {
     }
 }
 
-impl RenderHost {
+impl SessionState {
     pub(super) fn request_close_tab(
         &mut self,
         id: TabId,
@@ -229,7 +231,7 @@ impl RenderHost {
     }
 }
 
-impl RenderHost {
+impl SessionState {
     pub(super) fn request_quit_review(&mut self) {
         self.close.quit = Some(QuitReview::Waiting);
         self.continue_quit_window();
@@ -370,16 +372,16 @@ mod tests {
 
         // Deliver the recording result after Quit arrives at the renderer.
         renderer.handle_render_event(&RenderEvent::ReviewQuitWindow);
-        assert_eq!(renderer.tabs.len(), 2);
+        assert_eq!(renderer.session.tabs.len(), 2);
         assert!(messages.try_recv().is_err());
 
         let result = completed.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(result.end, RecordingEnd::Complete));
         settle_close_recording(&mut window, &result, &result.summary_message());
         renderer.drain_render_events();
-        assert_eq!(renderer.tabs.len(), 1);
-        assert_eq!(renderer.tabs[0].id, keep);
-        assert!(!renderer.should_exit);
+        assert_eq!(renderer.session.tabs.len(), 1);
+        assert_eq!(renderer.session.tabs[0].id, keep);
+        assert!(!renderer.session.should_exit);
         assert!(matches!(
             messages.try_recv(),
             Ok(AppEvent::Window(_, WindowMessage::Tab(TabLifecycleMessage::Remove(id)))) if id == closing
@@ -424,7 +426,7 @@ mod tests {
     fn canceling_an_existing_close_review_cancels_quit_and_allows_a_fresh_review() {
         let ids = [TabId(1), TabId(2)];
         let (_window, mut renderer, messages) = window_with_tabs(&ids);
-        renderer.request_close_window(None);
+        renderer.session.request_close_window(None);
         assert!(matches!(
             messages.try_recv(),
             Ok(AppEvent::Window(_, WindowMessage::Close(CloseMessage::ShowWindowConfirmation(tabs)))) if tabs == ids
@@ -443,8 +445,8 @@ mod tests {
         renderer.handle_render_event(&RenderEvent::CloseWindowConfirmed(ids.to_vec()));
         renderer.handle_render_event(&RenderEvent::CommitQuitWindow);
         assert!(messages.try_recv().is_err());
-        assert!(!renderer.should_exit);
-        assert_eq!(renderer.tabs.len(), 2);
+        assert!(!renderer.session.should_exit);
+        assert_eq!(renderer.session.tabs.len(), 2);
 
         renderer.handle_render_event(&RenderEvent::CancelQuitWindow);
         renderer.handle_render_event(&RenderEvent::ReviewQuitWindow);

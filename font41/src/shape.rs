@@ -27,7 +27,6 @@ use crate::ShapedGlyph;
 use crate::attrs::CellAttrs;
 use crate::drcs;
 use crate::families;
-use crate::families::FamilyVariants;
 use crate::legacy;
 
 /// Key for the ShapePlan cache.
@@ -36,6 +35,16 @@ pub(crate) struct PlanKey {
     font_id: FontId,
     direction: Direction,
     script: Option<Script>,
+}
+
+#[derive(Default)]
+pub(crate) struct RowScratch {
+    has_glyph: Vec<bool>,
+    text: String,
+    col_map: Vec<u16>,
+    wants_color: Vec<bool>,
+    private_use: Vec<bool>,
+    preferred: Vec<Option<FontId>>,
 }
 
 pub(crate) fn shape_row(
@@ -73,38 +82,45 @@ pub(crate) fn shape_row(
         cells.iter().map(|cell| cell.as_str()).collect::<Vec<_>>()
     );
 
-    let mut has_glyph = vec![false; cells.len()];
+    let mut scratch = std::mem::take(&mut cache.row_scratch);
+    scratch.has_glyph.clear();
+    scratch.has_glyph.resize(cells.len(), false);
     let mut result = Vec::new();
-    add_synthetic_glyphs(cells, &mut has_glyph, &mut result, drcs);
-    if all_visible_cells_covered(cells, &has_glyph) {
+    add_synthetic_glyphs(cells, &mut scratch.has_glyph, &mut result, drcs);
+    if all_visible_cells_covered(cells, &scratch.has_glyph) {
+        cache.row_scratch = scratch;
         return result;
     }
 
     let fonts = &snapshot.fonts;
     let family_variants = &fonts.families;
 
-    let (row_text, col_map) = row_text_and_col_map(cells);
-    let wants_color: Vec<bool> = cells
-        .iter()
-        .map(|c| families::cluster_prefers_color(c))
-        .collect();
-    let private_use: Vec<bool> = cells
-        .iter()
-        .map(|c| families::cluster_has_private_use(c))
-        .collect();
+    row_text_and_col_map(cells, &mut scratch.text, &mut scratch.col_map);
+    scratch.wants_color.clear();
+    scratch
+        .wants_color
+        .extend(cells.iter().map(|c| families::cluster_prefers_color(c)));
+    scratch.private_use.clear();
+    scratch
+        .private_use
+        .extend(cells.iter().map(|c| families::cluster_has_private_use(c)));
     let nerd_symbol_font_id = fonts
         .faces
         .iter()
         .position(|font| font.is_nerd_symbol_hint)
         .map(|index| FontId::Face(u32::try_from(index).expect("too many configured font faces")));
-    let preferred = preferred_fonts_for_cells(
-        cells,
-        attrs,
-        family_variants,
-        &wants_color,
-        &private_use,
-        nerd_symbol_font_id,
-    );
+    scratch.preferred.clear();
+    scratch
+        .preferred
+        .extend(attrs.iter().enumerate().map(|(col, &attrs)| {
+            families::preferred_font_for_cell(
+                family_variants,
+                attrs,
+                scratch.wants_color[col],
+                scratch.private_use[col],
+                nerd_symbol_font_id,
+            )
+        }));
 
     result.reserve_exact(cells.len() - result.len());
     shape_with_font_fallback(
@@ -113,24 +129,28 @@ pub(crate) fn shape_row(
         fallback_misses,
         ShapeFallbackInputs {
             cells,
-            row_text: &row_text,
-            col_map: &col_map,
+            row_text: &scratch.text,
+            col_map: &scratch.col_map,
             fonts,
             final_font: &snapshot.final_font,
             metrics,
-            preferred: &preferred,
-            wants_color: &wants_color,
-            private_use: &private_use,
+            preferred: &scratch.preferred,
+            wants_color: &scratch.wants_color,
+            private_use: &scratch.private_use,
             attrs,
             foregrounds,
         },
         ShapeFallbackState {
-            has_glyph: &mut has_glyph,
+            has_glyph: &mut scratch.has_glyph,
             result: &mut result,
         },
     );
 
-    for (col, (cell, covered)) in cells.iter().zip(has_glyph).enumerate() {
+    for (col, (cell, covered)) in cells
+        .iter()
+        .zip(scratch.has_glyph.iter().copied())
+        .enumerate()
+    {
         if !covered
             && cell
                 .chars()
@@ -148,6 +168,7 @@ pub(crate) fn shape_row(
             });
         }
     }
+    cache.row_scratch = scratch;
     result
 }
 
@@ -157,29 +178,6 @@ pub(super) struct ShapingMetrics {
     pub(super) cell_width: u32,
     // Width measurement needs neither a vertical position nor a fitted outline.
     pub(super) vertical: Option<(u32, f32)>,
-}
-
-fn preferred_fonts_for_cells(
-    cells: &[SmolStr],
-    attrs: &[CellAttrs],
-    family_variants: &[FamilyVariants],
-    wants_color: &[bool],
-    private_use: &[bool],
-    nerd_symbol_font_id: Option<FontId>,
-) -> Vec<Option<FontId>> {
-    cells
-        .iter()
-        .enumerate()
-        .map(|(col, _)| {
-            families::preferred_font_for_cell(
-                family_variants,
-                attrs[col],
-                wants_color[col],
-                private_use[col],
-                nerd_symbol_font_id,
-            )
-        })
-        .collect()
 }
 
 fn add_synthetic_glyphs(

@@ -105,21 +105,33 @@ pub(super) struct RowPaintContext {
     pub bg_alpha: u8,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct RowRenderInput<'a> {
+    pub paint: RowPaintContext,
+    pub snap: &'a TermSnapshot,
+    pub layout: &'a FrameLayout,
+    pub deep_image_coverage: &'a ImageCoverage,
+    pub command_editor: Option<&'a command_data41::CommandLineView>,
+    pub suspend_terminal_area: bool,
+    pub frame_time: Instant,
+}
+
 pub(super) fn render_terminal_rows(
     cache: &mut TerminalCache,
     timers: &mut FrameTimers,
     uploader: &mut GlyphUploader<'_>,
-    paint: RowPaintContext,
     font_system: &mut FontSystem,
-    snap: &TermSnapshot,
-    layout: &FrameLayout,
-    deep_image_coverage: &ImageCoverage,
-    command_editor: Option<&command_data41::CommandLineView>,
-    suspend_terminal_area: bool,
-    frame_time: Instant,
+    input: RowRenderInput<'_>,
     geometry: &mut RenderGeometry,
 ) {
+    let RowRenderInput {
+        paint,
+        snap,
+        layout,
+        deep_image_coverage,
+        command_editor,
+        suspend_terminal_area,
+        frame_time,
+    } = input;
     let rows = cache.terminal_rows.rows();
     let elapsed = frame_time.duration_since(timers.app_started);
     let (cursor_off, cursor_deadline) = cursor_blink_phase(frame_time, elapsed);
@@ -630,9 +642,7 @@ fn append_cell_decorations(
     geometry: &mut BgGeometry,
 ) {
     let attrs = row.attrs[col];
-    if ((blink_off && attrs.contains(CellAttrs::BLINK))
-        || (rapid_blink_off && attrs.contains(CellAttrs::RAPID_BLINK)))
-        && blink_animation_enabled(snap, attrs)
+    if renderer41::decorations::decorations_hidden_by_blink(snap, attrs, blink_off, rapid_blink_off)
     {
         return;
     }

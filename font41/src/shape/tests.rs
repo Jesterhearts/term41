@@ -14,6 +14,7 @@ use super::runs::is_orphaned_emoji_component;
 use super::runs::script_runs;
 use super::*;
 use crate::FontSystem;
+use crate::families::FamilyVariants;
 use crate::loader::FontSet;
 use crate::loader::LazyFontFace;
 
@@ -433,7 +434,9 @@ fn unsupported_cluster_does_not_retry_the_selected_fallback_with_unchanged_cover
         ..Default::default()
     };
     let cells = [SmolStr::new("\u{0378}")];
-    let (row_text, col_map) = row_text_and_col_map(&cells);
+    let mut row_text = String::new();
+    let mut col_map = Vec::new();
+    row_text_and_col_map(&cells, &mut row_text, &mut col_map);
     let inputs = ShapeFallbackInputs {
         cells: &cells,
         row_text: &row_text,
@@ -477,7 +480,9 @@ fn unrestricted_fallback_preserves_the_glyphs_of_the_preferred_shape() {
         SmolStr::new("e\u{0301}"),
         SmolStr::new("V"),
     ];
-    let (row_text, col_map) = row_text_and_col_map(&cells);
+    let mut row_text = String::new();
+    let mut col_map = Vec::new();
+    row_text_and_col_map(&cells, &mut row_text, &mut col_map);
     let mut shape = |preferred: [Option<FontId>; 3]| {
         let mut result = Vec::new();
         let mut covered = [false; 3];

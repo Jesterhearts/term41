@@ -206,7 +206,7 @@ mod tests {
                     now,
                     false,
                     None,
-                    None,
+                    &mut None,
                     &Overlays::default().resolve(),
                     StartupChrome::default(),
                 );

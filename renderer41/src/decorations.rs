@@ -6,6 +6,17 @@ use terminal41::TermSnapshot;
 use crate::layout::FrameLayout;
 use crate::paint::underline_style_for_render;
 
+pub fn decorations_hidden_by_blink(
+    snap: &TermSnapshot,
+    attrs: CellAttrs,
+    blink_off: bool,
+    rapid_blink_off: bool,
+) -> bool {
+    ((blink_off && attrs.contains(CellAttrs::BLINK))
+        || (rapid_blink_off && attrs.contains(CellAttrs::RAPID_BLINK)))
+        && crate::paint::blink_animation_enabled(snap, attrs)
+}
+
 pub fn cell_decoration_spans(
     snap: &TermSnapshot,
     row: &RowSnapshot,

@@ -73,7 +73,7 @@ use crate::window_host::CloseMessage;
 use crate::window_host::CommandMessage;
 use crate::window_host::InputState;
 use crate::window_host::RenderAction;
-use crate::window_host::SoftwareMessage;
+use crate::window_host::SoftwareRendererUpdate;
 #[cfg(feature = "hardware-accelerated")]
 #[cfg(test)]
 use crate::window_host::SurfaceMessage;
@@ -160,6 +160,8 @@ pub(crate) enum RenderEvent {
     ScaleFactorChanged {
         scale_factor: f64,
     },
+    #[cfg(feature = "hardware-accelerated")]
+    InvalidateImeCursorArea,
 }
 
 pub(crate) struct RenderRestartSettings {
@@ -248,8 +250,15 @@ fn config_reload_coalesces_categories_until_consumed() {
 }
 
 pub struct RenderHost {
+    session: SessionState,
+    software: SoftwareDriver,
     #[cfg(feature = "hardware-accelerated")]
-    hardware: hardware::HardwareState,
+    hardware: hardware::HardwareDriver,
+    window: Option<Arc<Window>>,
+}
+
+struct SessionState {
+    render_updates: Vec<SessionRenderUpdate>,
     event_rx: mpsc::Receiver<RenderEvent>,
     transfer_rx: mpsc::Receiver<TabTransfer>,
     config_reload: Arc<PendingConfigReload>,
@@ -276,9 +285,6 @@ pub struct RenderHost {
     window_resize_epoch: u64,
     initial_font_pitch: Option<(u32, u32)>,
 
-    /// Window handle, persisted after the first frame so IME requests
-    /// (`set_ime_cursor_area`) can be issued from event handlers.
-    window: Option<Arc<Window>>,
     render_thread_handle: Arc<term41::RenderWake>,
 
     wallpaper_paste: Option<WallpaperPasteWorker>,
@@ -290,10 +296,34 @@ pub struct RenderHost {
     close: close::WindowClose,
 }
 
-// ---------------------------------------------------------------------------
-// PTY processing runs on a separate thread. Each byte chunk is parsed and
-// applied under the terminal lock; effects are delivered after releasing it.
-// ---------------------------------------------------------------------------
+enum SessionRenderUpdate {
+    #[cfg(feature = "hardware-accelerated")]
+    Resize(u32, u32),
+    Layout,
+    ResetGlyphAtlas,
+    #[cfg(feature = "hardware-accelerated")]
+    InvalidateFrame,
+    #[cfg(feature = "hardware-accelerated")]
+    InvalidateImeCursorArea,
+    Background {
+        path: Option<PathBuf>,
+        opacity: f32,
+        replace: bool,
+    },
+    PastedBackgroundCleared(u64),
+    Bell,
+}
+
+#[derive(Default)]
+struct SoftwareDriver {
+    background_load: Option<image41::background::BackgroundLoad>,
+}
+
+enum FrameTarget<'a> {
+    Software(&'a mut SoftwareDriver),
+    #[cfg(feature = "hardware-accelerated")]
+    Hardware(&'a mut hardware::HardwareDriver),
+}
 
 impl RenderHost {
     pub(crate) fn new(
@@ -311,33 +341,37 @@ impl RenderHost {
         let script_presentation = ScriptPresentation::new(&config, render_thread_handle.clone());
         Self {
             #[cfg(feature = "hardware-accelerated")]
-            hardware: hardware::HardwareState::default(),
-            event_rx,
-            transfer_rx,
-            config_reload,
-            proxy,
-            tabs: Vec::new(),
-            uncommitted_attachments: HashMap::new(),
-            pending_departures: 0,
-            startup_complete: false,
-            active_tab_id: initial_tab_id,
-            launch_directory,
-            font_system,
-            requested_dpi_scale: config.dpi_scale,
-            requested_render_settings: RenderRestartSettings::from_config(&config),
-            config,
-            script_presentation,
-            window_size: (0, 0),
-            window_resize_epoch: 0,
-            initial_font_pitch: None,
+            hardware: hardware::HardwareDriver::default(),
+            software: SoftwareDriver::default(),
             window: None,
-            render_thread_handle,
-            wallpaper_paste: None,
-            pasted_background_generation: None,
-            tab_launches: Default::default(),
-            input_state,
-            should_exit: false,
-            close: close::WindowClose::default(),
+            session: SessionState {
+                render_updates: Vec::new(),
+                event_rx,
+                transfer_rx,
+                config_reload,
+                proxy,
+                tabs: Vec::new(),
+                uncommitted_attachments: HashMap::new(),
+                pending_departures: 0,
+                startup_complete: false,
+                active_tab_id: initial_tab_id,
+                launch_directory,
+                font_system,
+                requested_dpi_scale: config.dpi_scale,
+                requested_render_settings: RenderRestartSettings::from_config(&config),
+                config,
+                script_presentation,
+                window_size: (0, 0),
+                window_resize_epoch: 0,
+                initial_font_pitch: None,
+                render_thread_handle,
+                wallpaper_paste: None,
+                pasted_background_generation: None,
+                tab_launches: Default::default(),
+                input_state,
+                should_exit: false,
+                close: close::WindowClose::default(),
+            },
         }
     }
 
@@ -357,21 +391,23 @@ impl RenderHost {
         // Apply DPI scale factor: honour the config override if set,
         // otherwise use the monitor's native scale.
         let scale = self
+            .session
             .config
             .dpi_scale
             .unwrap_or_else(|| window.scale_factor() as f32);
-        self.font_system.set_scale_factor(scale);
-        self.initial_font_pitch = fit_initial_fonts.then_some((
-            self.font_system.cell_width(),
-            self.font_system.cell_height(),
+        self.session.font_system.set_scale_factor(scale);
+        self.session.initial_font_pitch = fit_initial_fonts.then_some((
+            self.session.font_system.cell_width(),
+            self.session.font_system.cell_height(),
         ));
-        self.sync_input_state();
+        self.session.sync_input_state();
 
         let initial_size = window.inner_size();
-        self.window_size = (initial_size.width, initial_size.height);
-        self.font_system
+        self.session.window_size = (initial_size.width, initial_size.height);
+        self.session
+            .font_system
             .wake_when_fonts_ready(std::thread::current());
-        self.handle_resize();
+        self.session.notify_window_grid_changed();
 
         cfg_if::cfg_if! {
             if #[cfg(feature = "hardware-accelerated")] {
@@ -391,61 +427,392 @@ impl RenderHost {
         &mut self,
         startup_release_rx: &mpsc::Receiver<Vec<Tab>>,
     ) {
-        self.proxy
-            .send_event(WindowMessage::Software(SoftwareMessage::Use));
+        self.session
+            .proxy
+            .send_event(WindowMessage::Software(SoftwareRendererUpdate::Use));
         let Ok(tabs) = startup_release_rx.recv() else {
             return;
         };
-        self.accept_startup_tabs(tabs);
+        self.session.accept_startup_tabs(tabs);
         self.run_software_frames();
     }
 
     fn run_software_frames(&mut self) {
-        self.sync_software_layout();
-        let (path, generation) = effective_background(&self.config).into_path_and_generation();
-        self.update_background(path, false);
-        self.pasted_background_generation = generation;
+        let session = &mut self.session;
+        session.render_thread_handle.notify();
+        session.send_software_layout();
+        let (path, generation) = effective_background(&session.config).into_path_and_generation();
+        session.update_background(path, false);
+        session.pasted_background_generation = generation;
 
         while self.software_tick() {
-            self.wait_for_work(None);
-        }
-    }
-
-    fn wait_for_work(
-        &self,
-        frame_wait: Option<Duration>,
-    ) {
-        match frame_wait.into_iter().chain(self.tab_launch_wait()).min() {
-            Some(duration) => std::thread::park_timeout(duration),
-            None => std::thread::park(),
+            wait_for_work(&self.session, self.software.background_wait());
         }
     }
 
     fn software_tick(&mut self) -> bool {
-        if !self.session_tick() {
+        let session = &mut self.session;
+        // A notification posted after the event drain belongs to the next tick.
+        let redraw_requested = session.render_thread_handle.take_redraw();
+        let mut target = FrameTarget::Software(&mut self.software);
+        if !run_session_tick(session, &mut target) {
             return false;
         }
 
-        self.sync_loaded_font_metrics();
-        if let Some(active_idx) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.id == self.active_tab_id)
+        let fonts_changed = session.sync_loaded_font_metrics();
+        apply_render_updates(session, &mut target);
+        self.software.finish_background_load(&session.proxy);
+        let redraw = redraw_requested || fonts_changed;
+        if redraw
+            && let Some(active_idx) = session
+                .tabs
+                .iter()
+                .position(|tab| tab.id == session.active_tab_id)
         {
-            let snapshot = self.tabs[active_idx].snapshot_output.lock().read().clone();
-            self.script_presentation.sync_software_script(
-                &self.tabs,
+            let snapshot = frame_prep::read_snapshot(&session.tabs[active_idx].snapshot_output);
+            session.script_presentation.sync_software_script(
+                &session.tabs,
                 active_idx,
                 &snapshot,
-                &self.proxy,
+                &session.proxy,
             );
         }
-        if let Some(window) = &self.window {
+        if redraw && let Some(window) = &self.window {
             window.request_redraw();
         }
         true
     }
+}
 
+fn wait_for_work(
+    session: &SessionState,
+    frame_wait: Option<Duration>,
+) {
+    match frame_wait
+        .into_iter()
+        .chain(session.tab_launch_wait())
+        .min()
+    {
+        Some(duration) => std::thread::park_timeout(duration),
+        None => std::thread::park(),
+    }
+}
+
+fn run_session_tick(
+    session: &mut SessionState,
+    target: &mut FrameTarget<'_>,
+) -> bool {
+    finish_wallpaper_paste(session, target);
+    let running = session.session_tick();
+    apply_render_updates(session, target);
+    running
+}
+
+fn apply_render_updates(
+    session: &mut SessionState,
+    target: &mut FrameTarget<'_>,
+) {
+    for update in session.render_updates.drain(..) {
+        match &mut *target {
+            FrameTarget::Software(driver) => match update {
+                SessionRenderUpdate::Layout => {
+                    send_software_layout(&session.proxy, &session.font_system, &session.config)
+                }
+                SessionRenderUpdate::Background {
+                    path,
+                    opacity,
+                    replace,
+                } => {
+                    driver.update_background(&session.proxy, path, opacity, replace);
+                }
+                SessionRenderUpdate::PastedBackgroundCleared(generation) => {
+                    session.proxy.pasted_background_cleared(generation);
+                }
+                SessionRenderUpdate::Bell => {
+                    session
+                        .proxy
+                        .send_event(WindowMessage::Software(SoftwareRendererUpdate::Bell));
+                }
+                SessionRenderUpdate::ResetGlyphAtlas => {}
+                #[cfg(feature = "hardware-accelerated")]
+                SessionRenderUpdate::Resize(..)
+                | SessionRenderUpdate::InvalidateFrame
+                | SessionRenderUpdate::InvalidateImeCursorArea => {}
+            },
+            #[cfg(feature = "hardware-accelerated")]
+            FrameTarget::Hardware(driver) => match (driver.renderer.as_mut(), update) {
+                (_, SessionRenderUpdate::PastedBackgroundCleared(generation)) => {
+                    session.proxy.pasted_background_cleared(generation);
+                }
+                (Some(renderer), SessionRenderUpdate::Resize(width, height)) => {
+                    renderer.resize(winit::dpi::PhysicalSize::new(width, height));
+                }
+                (Some(renderer), SessionRenderUpdate::Layout) => {
+                    renderer.set_gutter_enabled(session.config.gutter);
+                }
+                (Some(renderer), SessionRenderUpdate::ResetGlyphAtlas) => {
+                    renderer.reset_glyph_atlas()
+                }
+                (Some(_), SessionRenderUpdate::InvalidateFrame) => {
+                    driver.last_rendered_tab_id = None
+                }
+                (_, SessionRenderUpdate::InvalidateImeCursorArea) => {
+                    driver.invalidate_ime_cursor_area();
+                }
+                (
+                    Some(renderer),
+                    SessionRenderUpdate::Background {
+                        path,
+                        opacity,
+                        replace,
+                    },
+                ) => {
+                    if replace {
+                        renderer.replace_background(path.as_deref(), opacity);
+                    } else {
+                        renderer.set_background(path.as_deref(), opacity);
+                    }
+                }
+                (Some(renderer), SessionRenderUpdate::Bell) => renderer.notify_bell(),
+                (None, _) => {}
+            },
+        }
+    }
+}
+
+fn send_software_layout(
+    proxy: &WindowProxy,
+    fonts: &FontSystem,
+    config: &Config,
+) {
+    proxy.send_event(WindowMessage::Software(SoftwareRendererUpdate::Layout {
+        fonts: Box::new(fonts.fork()),
+        gutter: config.gutter,
+        new_tab_text: config.new_tab_text.clone(),
+    }));
+}
+
+impl SoftwareDriver {
+    fn background_wait(&self) -> Option<Duration> {
+        self.background_load
+            .as_ref()
+            .and_then(image41::background::BackgroundLoad::retry_wait)
+    }
+
+    fn update_background(
+        &mut self,
+        proxy: &WindowProxy,
+        path: Option<PathBuf>,
+        opacity: f32,
+        replace: bool,
+    ) {
+        if !replace
+            && let Some(pending) = self.background_load.as_mut()
+            && path.as_ref() == Some(&pending.path)
+        {
+            pending.opacity = opacity;
+            return;
+        }
+        self.background_load =
+            path.map(|path| image41::background::BackgroundLoad::new(path, opacity, replace, None));
+        if self.background_load.is_none() {
+            proxy.send_event(WindowMessage::Software(
+                SoftwareRendererUpdate::Background {
+                    background: None,
+                    opacity,
+                    replace,
+                },
+            ));
+        }
+    }
+
+    fn finish_background_load(
+        &mut self,
+        proxy: &WindowProxy,
+    ) {
+        let Some(result) = self
+            .background_load
+            .as_mut()
+            .and_then(image41::background::BackgroundLoad::poll)
+        else {
+            return;
+        };
+        let load = self.background_load.take().expect("polled background load");
+        let path = load.path.clone();
+        let update = match result {
+            Ok(loaded) => SoftwareRendererUpdate::PreparedBackground {
+                path,
+                opacity: load.opacity,
+                playback: loaded.playback,
+                first: loaded.first,
+                replace: load.replace,
+            },
+            Err(error) => {
+                warn!("Cannot load background {}: {error}", path.display());
+                SoftwareRendererUpdate::Background {
+                    background: Some((path, None)),
+                    opacity: load.opacity,
+                    replace: load.replace,
+                }
+            }
+        };
+        proxy.send_event(WindowMessage::Software(update));
+    }
+}
+
+fn finish_wallpaper_paste(
+    session: &mut SessionState,
+    target: &mut FrameTarget<'_>,
+) {
+    let Some(result) = session
+        .wallpaper_paste
+        .as_mut()
+        .and_then(WallpaperPasteWorker::try_finish)
+    else {
+        return;
+    };
+    let result = result.and_then(|paste| commit_wallpaper_paste(session, target, paste));
+    if let Err(error) = result {
+        warn!("paste-as-background: {error}");
+        session.fire_ui_bell();
+    }
+    session.wallpaper_paste = None;
+}
+
+fn commit_wallpaper_paste(
+    session: &mut SessionState,
+    target: &mut FrameTarget<'_>,
+    paste: PreparedWallpaperPaste,
+) -> std::io::Result<()> {
+    let PreparedWallpaperPaste {
+        file,
+        playback,
+        first,
+    } = paste;
+    let generation = file.generation();
+    let opacity = session.config.background_opacity;
+    match target {
+        #[cfg(feature = "hardware-accelerated")]
+        FrameTarget::Hardware(driver) => {
+            let renderer = driver.renderer.as_mut().expect("active GPU renderer");
+            let background = renderer.prepare_background(
+                file.destination().to_path_buf(),
+                opacity,
+                playback.clone(),
+                first,
+            )?;
+            if file.save(&playback)?.is_some() {
+                session.pasted_background_generation = Some(generation);
+                background.install();
+            }
+        }
+        FrameTarget::Software(driver) => {
+            if let Some(path) = file.save(&playback)? {
+                driver.background_load = None;
+                session.pasted_background_generation = Some(generation);
+                session.proxy.send_event(WindowMessage::Software(
+                    SoftwareRendererUpdate::PreparedBackground {
+                        path,
+                        opacity,
+                        playback,
+                        first,
+                        replace: true,
+                    },
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+impl RenderHost {
+    pub(crate) fn accept_startup_tabs(
+        &mut self,
+        tabs: Vec<Tab>,
+    ) {
+        self.session.accept_startup_tabs(tabs);
+    }
+
+    pub(crate) fn drain_render_events(&mut self) {
+        let mut target = FrameTarget::Software(&mut self.software);
+        finish_wallpaper_paste(&mut self.session, &mut target);
+        self.session.drain_render_events();
+        apply_render_updates(&mut self.session, &mut target);
+    }
+
+    pub(crate) fn drain_transfers(&mut self) {
+        self.session.drain_transfers();
+    }
+
+    pub(crate) fn drain_child_exit_notifications(&mut self) {
+        self.session.drain_child_exit_notifications();
+    }
+
+    pub(crate) fn active_tab_for_test(&self) -> Option<TabId> {
+        self.session.active_tab_for_test()
+    }
+
+    pub(crate) fn pending_departures_for_test(&self) -> usize {
+        self.session.pending_departures_for_test()
+    }
+
+    pub(crate) fn is_stopping_for_test(&self) -> bool {
+        self.session.is_stopping_for_test()
+    }
+
+    fn session_tick(&mut self) -> bool {
+        run_session_tick(
+            &mut self.session,
+            &mut FrameTarget::Software(&mut self.software),
+        )
+    }
+
+    fn handle_render_event(
+        &mut self,
+        event: &RenderEvent,
+    ) {
+        self.session.handle_render_event(event);
+        apply_render_updates(
+            &mut self.session,
+            &mut FrameTarget::Software(&mut self.software),
+        );
+    }
+
+    fn apply_config(
+        &mut self,
+        config: Config,
+        trim: bool,
+    ) {
+        self.session.apply_config(config, trim);
+        apply_render_updates(
+            &mut self.session,
+            &mut FrameTarget::Software(&mut self.software),
+        );
+    }
+
+    fn finish_clear_pasted_background(
+        &mut self,
+        result: std::io::Result<u64>,
+    ) {
+        self.session.finish_clear_pasted_background(result);
+        apply_render_updates(
+            &mut self.session,
+            &mut FrameTarget::Software(&mut self.software),
+        );
+    }
+
+    fn sync_loaded_font_metrics(&mut self) -> bool {
+        let changed = self.session.sync_loaded_font_metrics();
+        apply_render_updates(
+            &mut self.session,
+            &mut FrameTarget::Software(&mut self.software),
+        );
+        changed
+    }
+}
+
+impl SessionState {
     fn session_tick(&mut self) -> bool {
         let launch_pending = self.tab_launches.has_pending();
         self.drain_render_events();
@@ -464,7 +831,6 @@ impl RenderHost {
     }
 
     pub(crate) fn drain_render_events(&mut self) {
-        self.finish_wallpaper_paste();
         let mut pending_resize = None;
         while !self.should_exit {
             match self.event_rx.try_recv() {
@@ -675,23 +1041,15 @@ impl RenderHost {
             }
             return true;
         }
-        self.reset_glyph_atlas();
+        self.render_updates
+            .push(SessionRenderUpdate::ResetGlyphAtlas);
         self.sync_tab_font_dimensions();
-        self.sync_software_layout();
+        self.render_updates.push(SessionRenderUpdate::Layout);
         true
     }
 
-    fn sync_software_layout(&self) {
-        #[cfg(feature = "hardware-accelerated")]
-        if self.hardware.renderer.is_some() {
-            return;
-        }
-        self.proxy
-            .send_event(WindowMessage::Software(SoftwareMessage::Layout {
-                fonts: Box::new(self.font_system.fork()),
-                gutter: self.config.gutter,
-                new_tab_text: self.config.new_tab_text.clone(),
-            }));
+    fn send_software_layout(&self) {
+        send_software_layout(&self.proxy, &self.font_system, &self.config);
     }
 
     // -- Event dispatch -----------------------------------------------------
@@ -705,7 +1063,10 @@ impl RenderHost {
                 let size = (*width, *height);
                 if self.window_size != size {
                     self.window_size = size;
-                    self.handle_resize();
+                    #[cfg(feature = "hardware-accelerated")]
+                    self.render_updates
+                        .push(SessionRenderUpdate::Resize(size.0, size.1));
+                    self.notify_window_grid_changed();
                 }
             }
             RenderEvent::Action(action) => {
@@ -768,6 +1129,11 @@ impl RenderHost {
             RenderEvent::ScaleFactorChanged { scale_factor } => {
                 self.handle_scale_factor_changed(*scale_factor);
             }
+            #[cfg(feature = "hardware-accelerated")]
+            RenderEvent::InvalidateImeCursorArea => {
+                self.render_updates
+                    .push(SessionRenderUpdate::InvalidateImeCursorArea);
+            }
         }
     }
 
@@ -804,61 +1170,6 @@ impl RenderHost {
         }
     }
 
-    fn finish_wallpaper_paste(&mut self) {
-        let Some(paste) = self
-            .wallpaper_paste
-            .as_mut()
-            .and_then(WallpaperPasteWorker::try_finish)
-        else {
-            return;
-        };
-        if let Err(error) = paste.and_then(|paste| self.commit_wallpaper_paste(paste)) {
-            warn!("paste-as-background: {error}");
-            self.fire_ui_bell();
-        }
-        self.wallpaper_paste = None;
-    }
-
-    fn commit_wallpaper_paste(
-        &mut self,
-        paste: PreparedWallpaperPaste,
-    ) -> std::io::Result<()> {
-        let PreparedWallpaperPaste {
-            file,
-            playback,
-            first,
-        } = paste;
-        let generation = file.generation();
-        #[cfg(feature = "hardware-accelerated")]
-        if let Some(renderer) = self.hardware.renderer.as_mut() {
-            return renderer.commit_background(
-                file.destination().to_path_buf(),
-                self.config.background_opacity,
-                playback.clone(),
-                first,
-                || {
-                    let saved = file.save(&playback)?.is_some();
-                    if saved {
-                        self.pasted_background_generation = Some(generation);
-                    }
-                    Ok(saved)
-                },
-            );
-        }
-        if let Some(path) = file.save(&playback)? {
-            self.pasted_background_generation = Some(generation);
-            self.proxy.send_event(WindowMessage::Software(
-                SoftwareMessage::PreparedBackground {
-                    path,
-                    opacity: self.config.background_opacity,
-                    playback,
-                    first,
-                },
-            ));
-        }
-        Ok(())
-    }
-
     fn finish_clear_pasted_background(
         &mut self,
         result: std::io::Result<u64>,
@@ -873,7 +1184,8 @@ impl RenderHost {
         };
         self.wallpaper_paste = None;
         self.restore_configured_background(generation);
-        self.proxy.pasted_background_cleared(generation);
+        self.render_updates
+            .push(SessionRenderUpdate::PastedBackgroundCleared(generation));
     }
 
     fn restore_configured_background(
@@ -896,54 +1208,15 @@ impl RenderHost {
         path: Option<PathBuf>,
         replace: bool,
     ) {
-        let opacity = self.config.background_opacity;
-        #[cfg(feature = "hardware-accelerated")]
-        if let Some(renderer) = self.hardware.renderer.as_mut() {
-            if replace {
-                renderer.replace_background(path.as_deref(), opacity);
-            } else {
-                renderer.set_background(path.as_deref(), opacity);
-            }
-            return;
-        }
-        let background = path.map(|path| {
-            let playback =
-                image41::background::BackgroundPlayback::open_with_activity(&path, replace, false)
-                    .inspect_err(|error| {
-                        warn!("background image: cannot open {}: {error}", path.display())
-                    })
-                    .ok();
-            (path, playback)
+        self.render_updates.push(SessionRenderUpdate::Background {
+            path,
+            opacity: self.config.background_opacity,
+            replace,
         });
-        self.proxy
-            .send_event(WindowMessage::Software(SoftwareMessage::Background {
-                background,
-                opacity,
-                replace,
-            }));
     }
 
-    /// Trigger the visual bell + urgent-attention paths that the configured
-    /// bell mode would normally only fire for app-emitted BELs. UI-driven
-    /// failures (paste-as-background with no image, etc.) get this
-    /// regardless of `bell = "off"`: the user clicked something and got no
-    /// feedback otherwise. The terminal bell config governs *app* bells,
-    /// not UI errors that the user themselves initiated.
     fn fire_ui_bell(&mut self) {
-        #[cfg(feature = "hardware-accelerated")]
-        if let Some(renderer) = self.hardware.renderer.as_mut() {
-            renderer.notify_bell();
-            return;
-        }
-        self.proxy
-            .send_event(WindowMessage::Software(SoftwareMessage::Bell));
-    }
-
-    fn reset_glyph_atlas(&mut self) {
-        #[cfg(feature = "hardware-accelerated")]
-        if let Some(renderer) = self.hardware.renderer.as_mut() {
-            renderer.reset_glyph_atlas();
-        }
+        self.render_updates.push(SessionRenderUpdate::Bell);
     }
 
     // -- DPI scaling ---------------------------------------------------------
@@ -961,21 +1234,13 @@ impl RenderHost {
         if self.font_system.font_generation() == generation {
             return;
         }
-        self.reset_glyph_atlas();
+        self.render_updates
+            .push(SessionRenderUpdate::ResetGlyphAtlas);
         self.sync_tab_font_dimensions();
-        self.sync_software_layout();
+        self.render_updates.push(SessionRenderUpdate::Layout);
     }
 
     // -- Resize -------------------------------------------------------------
-
-    fn handle_resize(&mut self) {
-        #[cfg(feature = "hardware-accelerated")]
-        if let Some(renderer) = self.hardware.renderer.as_mut() {
-            let (width, height) = self.window_size;
-            renderer.resize(winit::dpi::PhysicalSize::new(width, height));
-        }
-        self.notify_window_grid_changed();
-    }
 
     fn notify_window_grid_changed(&mut self) {
         self.window_resize_epoch += 1;
@@ -1090,9 +1355,8 @@ impl RenderHost {
         self.script_presentation
             .reload(&self.config, self.render_thread_handle.clone());
         #[cfg(feature = "hardware-accelerated")]
-        {
-            self.hardware.last_rendered_tab_id = None;
-        }
+        self.render_updates
+            .push(SessionRenderUpdate::InvalidateFrame);
     }
 
     fn apply_completion_catalog(
@@ -1148,19 +1412,13 @@ impl RenderHost {
             self.proxy
                 .send_event(WindowMessage::Command(CommandMessage::EditorConfigChanged));
         }
-        if gutter_changed {
-            if !self.config.gutter {
-                let popup = self.input_state.lock().gutter_popup.take();
-                if let Some(popup) = popup
-                    && let Some(tab) = self.tabs.iter().find(|tab| tab.id == popup.tab_id)
-                {
-                    tab.terminal.lock().clear_selection();
-                    tab.terminal_thread.wake.notify_one();
-                }
-            }
-            #[cfg(feature = "hardware-accelerated")]
-            if let Some(renderer) = self.hardware.renderer.as_mut() {
-                renderer.set_gutter_enabled(self.config.gutter);
+        if gutter_changed && !self.config.gutter {
+            let popup = self.input_state.lock().gutter_popup.take();
+            if let Some(popup) = popup
+                && let Some(tab) = self.tabs.iter().find(|tab| tab.id == popup.tab_id)
+            {
+                tab.terminal.lock().clear_selection();
+                tab.terminal_thread.wake.notify_one();
             }
         }
 
@@ -1173,12 +1431,13 @@ impl RenderHost {
                 self.config.font_size,
                 self.config.font_supersampling,
             );
-            self.reset_glyph_atlas();
+            self.render_updates
+                .push(SessionRenderUpdate::ResetGlyphAtlas);
             self.sync_tab_font_dimensions();
         } else if gutter_changed {
             self.notify_window_grid_changed();
         }
-        self.sync_software_layout();
+        self.render_updates.push(SessionRenderUpdate::Layout);
         if background_changed {
             let (path, generation) = effective_background(&self.config).into_path_and_generation();
             let replace = generation.is_some() && generation != self.pasted_background_generation;
@@ -1390,7 +1649,7 @@ impl RenderHost {
     }
 }
 
-impl Drop for RenderHost {
+impl Drop for SessionState {
     fn drop(&mut self) {
         // The attachment decides whether the app still needs the tab back.
         for (id, slot) in self.uncommitted_attachments.drain() {
@@ -1425,7 +1684,7 @@ fn startup_snapshot_redraws_switch_to_the_renderer_at_tab_handoff() {
         messages.try_recv(),
         Ok(AppEvent::Window(
             _,
-            WindowMessage::Software(SoftwareMessage::RequestRedraw)
+            WindowMessage::Software(SoftwareRendererUpdate::RequestRedraw)
         ))
     ));
     host.input.endpoints.insert(id, endpoint);
@@ -1435,7 +1694,7 @@ fn startup_snapshot_redraws_switch_to_the_renderer_at_tab_handoff() {
         let (release, tabs) = mpsc::sync_channel(1);
         assert!(release.send(vec![tab]).is_ok());
         assert_eq!(renderer.prepare_gpu::<()>(&tabs, || None), None);
-        assert!(!renderer.should_exit);
+        assert!(!renderer.session.should_exit);
     }
     #[cfg(not(feature = "hardware-accelerated"))]
     renderer.accept_startup_tabs(vec![tab]);
@@ -1450,7 +1709,10 @@ fn startup_snapshot_redraws_switch_to_the_renderer_at_tab_handoff() {
     );
     assert!(!messages.try_iter().any(|event| matches!(
         event,
-        AppEvent::Window(_, WindowMessage::Software(SoftwareMessage::RequestRedraw))
+        AppEvent::Window(
+            _,
+            WindowMessage::Software(SoftwareRendererUpdate::RequestRedraw)
+        )
     )));
 }
 
@@ -1494,7 +1756,7 @@ fn background_snapshots_wake_for_tab_header_changes_and_resume_on_activation() {
     assert_eq!(publish(b" output"), Redraw::None);
     assert_eq!(publish(b"\x1b]9;4;0\x07"), Redraw::Snapshot);
 
-    renderer.activate_tab_idx(1);
+    renderer.session.activate_tab_idx(1);
     {
         let mut snapshot = output.lock();
         let snapshot = snapshot.read();
@@ -1504,10 +1766,10 @@ fn background_snapshots_wake_for_tab_header_changes_and_resume_on_activation() {
     }
     assert_eq!(publish(b" now active"), Redraw::Snapshot);
 
-    renderer.activate_tab_idx(0);
+    renderer.session.activate_tab_idx(0);
     assert_eq!(publish(b" after switching away"), Redraw::None);
 
-    let detached = renderer.take_tab(1, false);
+    let detached = renderer.session.take_tab(1, false);
     let target_wake = Arc::new(term41::RenderWake::default());
     route.view.lock().renderer = target_wake.clone();
     assert_eq!(publish(b" during transfer"), Redraw::None);
@@ -1622,7 +1884,7 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
             }),
             None
         );
-        assert!(renderer.should_exit);
+        assert!(renderer.session.should_exit);
         drop(renderer);
         renderer_stopped.send(()).unwrap();
     });
@@ -1754,7 +2016,7 @@ fn reload_preserves_startup_settings_while_gpu_preparation_is_blocked() {
         loop {
             if matches!(
                 messages.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap(),
-                AppEvent::Window(_, WindowMessage::Software(SoftwareMessage::Layout { gutter, .. }))
+                AppEvent::Window(_, WindowMessage::Software(SoftwareRendererUpdate::Layout { gutter, .. }))
                     if gutter == reload_gutter
             ) {
                 break;
@@ -1769,12 +2031,12 @@ fn reload_preserves_startup_settings_while_gpu_preparation_is_blocked() {
     controller.join().unwrap();
 
     assert_eq!(prepared, Some(()));
-    assert_eq!(renderer.config.gutter, reloaded.gutter);
+    assert_eq!(renderer.session.config.gutter, reloaded.gutter);
     assert_eq!(
         (
-            renderer.config.opacity,
-            renderer.config.power_preference,
-            renderer.config.vsync
+            renderer.session.config.opacity,
+            renderer.session.config.power_preference,
+            renderer.session.config.vsync
         ),
         (initial.opacity, initial.power_preference, initial.vsync),
     );
@@ -1810,7 +2072,7 @@ fn gpu_startup_shutdown_leaves_a_pending_config_reload_unprocessed() {
     });
 
     assert_eq!(prepared, None);
-    assert!(renderer.should_exit);
+    assert!(renderer.session.should_exit);
     assert!(reload.is_pending());
     release_gpu.send(()).unwrap();
 }
@@ -1932,6 +2194,85 @@ pub(crate) mod test_support {
 
 #[cfg(all(test, unix))]
 #[test]
+fn software_tick_leaves_a_redraw_signaled_during_the_tick_pending() {
+    let (mut window, messages) = crate::window_host::headless_host();
+    let mut renderer = test_support::connect_renderer(&mut window, TabId(1));
+    let wake = renderer.session.render_thread_handle.clone();
+    let input_state = renderer.session.input_state.clone();
+    window
+        .render
+        .event_tx
+        .send(RenderEvent::SetActiveTab(TabId(1), 42))
+        .unwrap();
+
+    std::thread::scope(|scope| {
+        // The reply shows the tick started. The input lock keeps the tick
+        // from finishing its event drain until the snapshot wake is posted.
+        let input = input_state.lock();
+        let tick = scope.spawn(|| renderer.software_tick());
+        assert!(matches!(
+            messages.recv_timeout(Duration::from_secs(5)).unwrap(),
+            AppEvent::Window(
+                _,
+                WindowMessage::Tab(TabLifecycleMessage::SetActive {
+                    focus_request: Some(42),
+                    ..
+                })
+            )
+        ));
+        wake.notify_snapshot();
+        drop(input);
+        assert!(tick.join().unwrap());
+    });
+
+    assert!(wake.redraw_requested());
+    assert!(renderer.software_tick());
+    assert!(!wake.redraw_requested());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn software_wallpaper_opacity_update_preserves_pending_replacement() {
+    let (messages, updates) = mpsc::channel();
+    let proxy = WindowProxy::headless(messages);
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/icon.png");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("wallpaper.png");
+    std::fs::copy(fixture, &path).unwrap();
+    let mut driver = SoftwareDriver::default();
+
+    driver.update_background(&proxy, Some(path.clone()), 1.0, true);
+    driver.update_background(&proxy, Some(path.clone()), 0.5, false);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let update = loop {
+        driver.finish_background_load(&proxy);
+        if let Ok(update) = updates.try_recv() {
+            break update;
+        }
+        assert!(Instant::now() < deadline, "wallpaper load did not complete");
+        std::thread::park_timeout(Duration::from_millis(25));
+    };
+    match update {
+        AppEvent::Window(
+            _,
+            WindowMessage::Software(SoftwareRendererUpdate::PreparedBackground {
+                path: loaded_path,
+                opacity,
+                replace,
+                ..
+            }),
+        ) => {
+            assert_eq!(loaded_path, path);
+            assert_eq!(opacity, 0.5);
+            assert!(replace);
+        }
+        _ => panic!("expected a prepared wallpaper"),
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn delayed_clear_leaves_a_newer_committed_wallpaper_in_place() {
     let (mut window, messages) = crate::window_host::headless_host();
     let mut renderer = test_support::connect_renderer(&mut window, TabId(1));
@@ -1943,7 +2284,7 @@ fn delayed_clear_leaves_a_newer_committed_wallpaper_in_place() {
             _ => None,
         })
         .expect("clear broadcast");
-    renderer.pasted_background_generation = Some(2);
+    renderer.session.pasted_background_generation = Some(2);
 
     renderer.handle_render_event(&RenderEvent::RestoreConfiguredBackground(clear_generation));
 
@@ -1951,7 +2292,7 @@ fn delayed_clear_leaves_a_newer_committed_wallpaper_in_place() {
         event,
         AppEvent::Window(
             _,
-            WindowMessage::Software(SoftwareMessage::Background { .. })
+            WindowMessage::Software(SoftwareRendererUpdate::Background { .. })
         )
     )));
 
@@ -1961,7 +2302,7 @@ fn delayed_clear_leaves_a_newer_committed_wallpaper_in_place() {
         event,
         AppEvent::Window(
             _,
-            WindowMessage::Software(SoftwareMessage::Background { .. })
+            WindowMessage::Software(SoftwareRendererUpdate::Background { .. })
         )
     )));
 }
@@ -1980,7 +2321,7 @@ fn tab_reorder_resolves_the_drop_destination_after_an_exit() {
     renderer.accept_startup_tabs(tabs);
 
     window.reorder_dropped_tab(dragged, Some(anchor));
-    renderer.close_tab(0);
+    renderer.session.close_tab(0);
     renderer.drain_render_events();
     assert_eq!(
         window.render.input_state.lock().tab_order,
@@ -1988,7 +2329,7 @@ fn tab_reorder_resolves_the_drop_destination_after_an_exit() {
     );
 
     window.reorder_dropped_tab(tail, Some(anchor));
-    renderer.close_tab(2);
+    renderer.session.close_tab(2);
     renderer.drain_render_events();
     assert_eq!(
         window.render.input_state.lock().tab_order,
@@ -2008,12 +2349,12 @@ fn tab_reorder_resolves_the_drop_destination_after_an_exit() {
 fn session_tick_skips_config_reload_after_event_channel_disconnects() {
     let (mut window, _messages) = crate::window_host::headless_host();
     let mut renderer = test_support::connect_renderer(&mut window, TabId(1));
-    renderer.config_reload.queue(ConfigChange::SETTINGS);
+    renderer.session.config_reload.queue(ConfigChange::SETTINGS);
     drop(window);
 
     assert!(!renderer.session_tick());
-    assert!(renderer.should_exit);
-    assert!(renderer.config_reload.is_pending());
+    assert!(renderer.session.should_exit);
+    assert!(renderer.session.config_reload.is_pending());
 }
 
 #[cfg(all(test, unix))]
@@ -2023,28 +2364,29 @@ fn completion_catalog_update_preserves_script_status() {
     let mut renderer = connect_renderer(&mut window, TabId(1));
     let status = StatusText::Replace("script status".into());
     renderer
+        .session
         .script_presentation
         .update_script_status(&Some(status));
-    let script_before = renderer.script_presentation.status();
+    let script_before = renderer.session.script_presentation.status();
     let expected = (script_before.0.cloned(), script_before.1);
-    let runtime_enabled = !renderer.config.command_editor.enabled;
-    std::sync::Arc::make_mut(&mut renderer.input_state.lock().command_editor_config).enabled =
-        runtime_enabled;
+    let runtime_enabled = !renderer.session.config.command_editor.enabled;
+    std::sync::Arc::make_mut(&mut renderer.session.input_state.lock().command_editor_config)
+        .enabled = runtime_enabled;
     let completions = Arc::from([config41::CommandCompletionConfig {
         command: "example".into(),
         subcommands: Vec::new(),
     }]);
-    renderer.apply_completion_catalog(completions);
+    renderer.session.apply_completion_catalog(completions);
 
     assert_eq!(
-        renderer.script_presentation.status(),
+        renderer.session.script_presentation.status(),
         (expected.0.as_ref(), expected.1)
     );
     assert_eq!(
-        renderer.config.command_editor.command_completions[0].command,
+        renderer.session.config.command_editor.command_completions[0].command,
         "example"
     );
-    let input = renderer.input_state.lock();
+    let input = renderer.session.input_state.lock();
     assert_eq!(input.command_editor_config.enabled, runtime_enabled);
     assert_eq!(
         input.command_editor_config.command_completions[0].command,
@@ -2086,7 +2428,12 @@ fn a_redraw_releases_the_waiting_renderer_without_consuming_input() {
             None,
         );
         let ready = Arc::new(AtomicBool::new(false));
-        done.send(renderer.wait_for_redraw(&ready)).unwrap();
+        done.send(
+            renderer
+                .hardware
+                .wait_for_redraw(&mut renderer.session, &ready),
+        )
+        .unwrap();
     });
     let timeout = Duration::from_secs(5);
     let AppEvent::Window(_, request @ WindowMessage::Surface(SurfaceMessage::RequestRedraw(_))) =
@@ -2109,8 +2456,12 @@ fn a_covered_window_can_exit_without_a_frame_callback() {
     let mut renderer = connect_renderer(&mut window, TabId(1));
     drop(window);
     let ready = Arc::new(AtomicBool::new(false));
-    assert!(!renderer.wait_for_redraw(&ready));
-    assert!(renderer.should_exit);
+    assert!(
+        !renderer
+            .hardware
+            .wait_for_redraw(&mut renderer.session, &ready)
+    );
+    assert!(renderer.session.should_exit);
     assert!(!ready.load(Ordering::Acquire));
 }
 
@@ -2141,12 +2492,16 @@ fn bench_frame_metadata() {
         for _ in 0..1000 {
             ready.wait();
             let start = Instant::now();
-            let snapshot = renderer.tabs[0].snapshot_output.lock().read().clone();
-            std::hint::black_box(renderer.script_presentation.sync_active_tab_script(
+            let snapshot = renderer.session.tabs[0]
+                .snapshot_output
+                .lock()
+                .read()
+                .clone();
+            std::hint::black_box(renderer.session.script_presentation.sync_active_tab_script(
                 0,
-                &renderer.tabs,
+                &renderer.session.tabs,
                 &snapshot,
-                &renderer.proxy,
+                &renderer.session.proxy,
             ));
             samples.push(start.elapsed());
             done.wait();
@@ -2180,16 +2535,20 @@ fn synchronized_output_publishes_script_metadata_before_the_grid_changes() {
     terminal.metadata.current_title = Some("Unpublished".into());
     drop(terminal);
 
-    let snapshot = renderer.tabs[0].snapshot_output.lock().read().clone();
+    let snapshot = renderer.session.tabs[0]
+        .snapshot_output
+        .lock()
+        .read()
+        .clone();
     assert!(snapshot.synchronized_update_active);
-    let input = script_status::script_input(&renderer.tabs, 0, &snapshot);
+    let input = script_status::script_input(&renderer.session.tabs, 0, &snapshot);
     assert_eq!(input.tab_title.as_deref(), Some("Compiling"));
     assert_eq!(input.cwd.as_deref(), Some("project"));
-    renderer.script_presentation.sync_active_tab_script(
+    renderer.session.script_presentation.sync_active_tab_script(
         0,
-        &renderer.tabs,
+        &renderer.session.tabs,
         &snapshot,
-        &renderer.proxy,
+        &renderer.session.proxy,
     );
     assert!(messages.try_iter().any(|event| matches!(
         event, AppEvent::Window(_, WindowMessage::SetTitle(title)) if title == "Compiling"
@@ -2215,21 +2574,21 @@ fn reloading_after_script_removal_restores_the_default_window_title() {
     };
     let mut output = ScriptOutput::default();
     output.title = Some("Script title".into());
-    renderer.script_presentation.sync_window_title(
+    renderer.session.script_presentation.sync_window_title(
         0,
-        &renderer.tabs,
+        &renderer.session.tabs,
         None,
-        &renderer.proxy,
+        &renderer.session.proxy,
         &output,
     );
     assert_eq!(titles(), ["Script title"]);
 
     renderer.apply_config(Config::default(), false);
-    renderer.script_presentation.sync_window_title(
+    renderer.session.script_presentation.sync_window_title(
         0,
-        &renderer.tabs,
+        &renderer.session.tabs,
         None,
-        &renderer.proxy,
+        &renderer.session.proxy,
         &ScriptOutput::default(),
     );
     assert_eq!(titles(), ["term41"]);
@@ -2293,11 +2652,11 @@ fn terminal_output_outcome_reaches_the_title_and_recording() {
         endpoint.route.finish_output(&endpoint.recorder, end);
 
         assert_eq!(endpoint.route.output_end.get(), Some(&end));
-        renderer.script_presentation.sync_window_title(
+        renderer.session.script_presentation.sync_window_title(
             0,
-            &renderer.tabs,
+            &renderer.session.tabs,
             None,
-            &renderer.proxy,
+            &renderer.session.proxy,
             &ScriptOutput::default(),
         );
         if let Some(status) = title_status {
@@ -2325,22 +2684,23 @@ fn final_discovery_fits_to_the_window_startup_pitch() {
     let mut renderer = connect_renderer(&mut window, TabId(1));
     let deadline = Instant::now() + Duration::from_secs(5);
     renderer
+        .session
         .font_system
         .wake_when_fonts_ready(std::thread::current());
     loop {
-        renderer.font_system.sync_loaded_fonts();
-        if !renderer.font_system.font_discovery_pending() {
+        renderer.session.font_system.sync_loaded_fonts();
+        if !renderer.session.font_system.font_discovery_pending() {
             break;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(!remaining.is_zero(), "font discovery did not finish");
         std::thread::park_timeout(remaining);
     }
-    let cell_width = renderer.font_system.cell_width();
-    let cell_height = renderer.font_system.cell_height();
+    let cell_width = renderer.session.font_system.cell_width();
+    let cell_height = renderer.session.font_system.cell_height();
     // The installed pitch can match the last provisional pitch even when it
     // differs from the pitch that sized the window.
-    renderer.initial_font_pitch = Some((cell_width + 1, cell_height));
+    renderer.session.initial_font_pitch = Some((cell_width + 1, cell_height));
     renderer.sync_loaded_font_metrics();
     renderer.sync_loaded_font_metrics();
 
@@ -2358,7 +2718,10 @@ fn final_discovery_fits_to_the_window_startup_pitch() {
             _ => None,
         })
         .collect();
-    assert_eq!(fits, [(cell_width, cell_height, renderer.config.gutter)]);
+    assert_eq!(
+        fits,
+        [(cell_width, cell_height, renderer.session.config.gutter)]
+    );
 }
 
 #[cfg(all(test, unix))]
@@ -2366,12 +2729,12 @@ fn final_discovery_fits_to_the_window_startup_pitch() {
 fn font_reload_cancels_a_pending_initial_fit() {
     let (mut window, _) = headless_host();
     let mut renderer = connect_renderer(&mut window, TabId(1));
-    renderer.initial_font_pitch = Some((
-        renderer.font_system.cell_width(),
-        renderer.font_system.cell_height(),
+    renderer.session.initial_font_pitch = Some((
+        renderer.session.font_system.cell_width(),
+        renderer.session.font_system.cell_height(),
     ));
-    let config = renderer.config.clone();
-    let width = renderer.font_system.cell_width();
+    let config = renderer.session.config.clone();
+    let width = renderer.session.font_system.cell_width();
     renderer.apply_config(
         Config {
             font_size: 8.0,
@@ -2380,8 +2743,8 @@ fn font_reload_cancels_a_pending_initial_fit() {
         false,
     );
 
-    assert!(renderer.font_system.cell_width() < width);
-    assert_eq!(renderer.initial_font_pitch, None);
+    assert!(renderer.session.font_system.cell_width() < width);
+    assert_eq!(renderer.session.initial_font_pitch, None);
 }
 
 #[cfg(all(test, unix))]
@@ -2417,7 +2780,7 @@ fn consent_requires_repaint_after_font_gutter_or_window_geometry_round_trip() {
         LayoutChange::WindowSize,
     ] {
         let (geometry, gutter, confirmation, recording) = {
-            let mut state = renderer.input_state.lock();
+            let mut state = renderer.session.input_state.lock();
             let geometry = consent_geometry(&state, size);
             let gutter = state.gutter_width as f32;
             let confirmation = HistoryConfirmationModal::new("Close?".into(), "Enter".into());
@@ -2444,7 +2807,7 @@ fn consent_requires_repaint_after_font_gutter_or_window_geometry_round_trip() {
                     },
                     false,
                 );
-                assert!(consent_geometry(&renderer.input_state.lock(), size) != geometry);
+                assert!(consent_geometry(&renderer.session.input_state.lock(), size) != geometry);
                 renderer.apply_config(config.clone(), false);
             }
             LayoutChange::Gutter => {
@@ -2455,7 +2818,7 @@ fn consent_requires_repaint_after_font_gutter_or_window_geometry_round_trip() {
                     },
                     false,
                 );
-                assert_eq!(renderer.input_state.lock().gutter_width, 0);
+                assert_eq!(renderer.session.input_state.lock().gutter_width, 0);
                 renderer.apply_config(config.clone(), false);
             }
             LayoutChange::WindowSize => {
@@ -2473,7 +2836,7 @@ fn consent_requires_repaint_after_font_gutter_or_window_geometry_round_trip() {
         let now = Instant::now();
         confirmation.acknowledge_if_readable(geometry, now);
         recording.acknowledge_if_readable(geometry, gutter, now);
-        let state = renderer.input_state.lock();
+        let state = renderer.session.input_state.lock();
         assert!(consent_geometry(&state, window.metrics.window_size) == geometry);
         assert_eq!(state.gutter_width as f32, gutter);
         let confirmation = state.history_confirmation.as_ref().unwrap();
@@ -2503,13 +2866,13 @@ fn combined_gutter_and_font_reload_keeps_scrollback() {
         scrollback_lines,
         ..Config::default()
     };
-    renderer.config = config.clone();
+    renderer.session.config = config.clone();
     let (tab, _endpoint, _reader) = test_tab_pty(id, "exec cat");
     grid::apply_tab_settings(&tab, &config, false);
     renderer.accept_startup_tabs(vec![tab]);
 
-    let old_cell_width = renderer.font_system.cell_width();
-    let old_cell_height = renderer.font_system.cell_height();
+    let old_cell_width = renderer.session.font_system.cell_width();
+    let old_cell_height = renderer.session.font_system.cell_height();
     renderer.handle_render_event(&RenderEvent::Resized {
         width: 10 * old_cell_width,
         height: 4 * old_cell_height + renderer41::layout::tab_bar_height(old_cell_height),
@@ -2518,7 +2881,7 @@ fn combined_gutter_and_font_reload_keeps_scrollback() {
     let retained_rows =
         |terminal: &terminal41::Terminal| rendered_rows_len(terminal.active(), terminal.viewport());
     {
-        let mut terminal = renderer.tabs[0].terminal.lock();
+        let mut terminal = renderer.session.tabs[0].terminal.lock();
         let mut processor = TerminalProcessor::new();
         let output = vec!["0123456789"; document_rows].join("\r\n");
         processor.process_bytes(&mut terminal, output.as_bytes());
@@ -2534,7 +2897,7 @@ fn combined_gutter_and_font_reload_keeps_scrollback() {
         false,
     );
 
-    let terminal = renderer.tabs[0].terminal.lock();
+    let terminal = renderer.session.tabs[0].terminal.lock();
     assert!(terminal.viewport().cols >= 10);
     assert_eq!(retained_rows(&terminal), document_rows);
 }
@@ -2552,11 +2915,14 @@ fn config_reload_updates_allow_shift_escape() {
         renderer.apply_config(
             Config {
                 allow_shift_escape,
-                ..renderer.config.clone()
+                ..renderer.session.config.clone()
             },
             false,
         );
-        assert_eq!(renderer.config.allow_shift_escape, allow_shift_escape);
+        assert_eq!(
+            renderer.session.config.allow_shift_escape,
+            allow_shift_escape
+        );
         let mut terminal = endpoint.terminal.lock();
         processor.process_bytes(&mut terminal, b"\x1b[?1000h\x1b[>1s");
         assert_eq!(terminal.modes.reports_shift_mouse(), allow_shift_escape);
@@ -2575,7 +2941,7 @@ fn attaching_opening_and_closing_tabs_preserve_the_window_grid_epoch() {
         width: 480,
         height: 240,
     });
-    let epoch = renderer.window_resize_epoch;
+    let epoch = renderer.session.window_resize_epoch;
     let mut processor = TerminalProcessor::new();
     let enable_reports = |processor: &mut TerminalProcessor,
                           terminal: &Mutex<terminal41::Terminal>| {
@@ -2601,16 +2967,16 @@ fn attaching_opening_and_closing_tabs_preserve_the_window_grid_epoch() {
         })
         .unwrap();
     renderer.drain_transfers();
-    assert_eq!(renderer.active_tab_id, original);
-    assert_eq!(renderer.window_resize_epoch, epoch);
-    assert_eq!(renderer.tabs[1].window_sync_epoch, None);
+    assert_eq!(renderer.session.active_tab_id, original);
+    assert_eq!(renderer.session.window_resize_epoch, epoch);
+    assert_eq!(renderer.session.tabs[1].window_sync_epoch, None);
     check_no_report(&mut processor, &original_endpoint.terminal);
 
     let (mut tab, opened_endpoint, _opened_reader) = test_tab_pty(opened, "exec cat");
-    let (cols, rows) = renderer.current_window_grid_size().unwrap();
+    let (cols, rows) = renderer.session.current_window_grid_size().unwrap();
     let snapshot = config_snapshot();
     grid::apply_tab_settings(&tab, &snapshot, snapshot.allows_scrollback_trim());
-    resize_tab_to_grid(&tab, cols, rows, &renderer.font_system);
+    resize_tab_to_grid(&tab, cols, rows, &renderer.session.font_system);
     tab.window_sync_epoch = Some(epoch);
     let opened_terminal = opened_endpoint.terminal.clone();
     // Like an in-flight launch when fallback fonts load, the tab has the
@@ -2621,8 +2987,8 @@ fn attaching_opening_and_closing_tabs_preserve_the_window_grid_epoch() {
         terminal.grid_metrics_stamp()
     };
     enable_reports(&mut processor, &opened_terminal);
-    let focus_request = renderer.input_state.lock().tab_focus_generation;
-    renderer.install_new_tab(
+    let focus_request = renderer.session.input_state.lock().tab_focus_generation;
+    renderer.session.install_new_tab(
         session::Session {
             tab,
             endpoint: opened_endpoint,
@@ -2632,20 +2998,20 @@ fn attaching_opening_and_closing_tabs_preserve_the_window_grid_epoch() {
         },
         focus_request,
     );
-    assert_eq!(renderer.active_tab_id, opened);
-    assert_eq!(renderer.window_resize_epoch, epoch);
+    assert_eq!(renderer.session.active_tab_id, opened);
+    assert_eq!(renderer.session.window_resize_epoch, epoch);
     assert!(!launch_metrics.is_current());
     check_no_report(&mut processor, &original_endpoint.terminal);
     check_no_report(&mut processor, &opened_terminal);
 
-    renderer.close_tab(1);
-    assert_eq!(renderer.active_tab_id, opened);
-    assert_eq!(renderer.window_resize_epoch, epoch);
+    renderer.session.close_tab(1);
+    assert_eq!(renderer.session.active_tab_id, opened);
+    assert_eq!(renderer.session.window_resize_epoch, epoch);
     check_no_report(&mut processor, &opened_terminal);
 
-    renderer.close_tab(1);
-    assert_eq!(renderer.active_tab_id, original);
-    assert_eq!(renderer.window_resize_epoch, epoch);
+    renderer.session.close_tab(1);
+    assert_eq!(renderer.session.active_tab_id, original);
+    assert_eq!(renderer.session.window_resize_epoch, epoch);
     check_no_report(&mut processor, &original_endpoint.terminal);
 }
 
@@ -2662,15 +3028,15 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
         width: 480,
         height: 240,
     });
-    let expected_grid = renderer.current_window_grid_size().unwrap();
+    let expected_grid = renderer.session.current_window_grid_size().unwrap();
     assert_ne!(expected_grid, (80, 24));
     let source_epoch = 100;
     let (mut tab, _moved_endpoint, _moved_reader) = test_tab_pty(moved, "exec cat");
     tab.window_sync_epoch = Some(source_epoch);
     let source_fonts = FontSystem::new(None, 8.0, 1);
     let destination_pitch = (
-        renderer.font_system.cell_width(),
-        renderer.font_system.cell_height(),
+        renderer.session.font_system.cell_width(),
+        renderer.session.font_system.cell_height(),
     );
     assert_ne!(
         (source_fonts.cell_width(), source_fonts.cell_height()),
@@ -2688,7 +3054,7 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
         })
         .unwrap();
     renderer.drain_transfers();
-    assert_eq!(renderer.active_tab_id, original);
+    assert_eq!(renderer.session.active_tab_id, original);
     assert!(messages.try_iter().any(|event| matches!(
         event,
         AppEvent::WindowLifecycle(_, WindowLifecycleEvent::TabAttached { id, activated_at: None }) if id == moved
@@ -2706,9 +3072,9 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
                 cell_height: destination_pitch.1,
             })
     };
-    let destination_epoch = renderer.window_resize_epoch;
+    let destination_epoch = renderer.session.window_resize_epoch;
     assert!(source_epoch > destination_epoch);
-    assert!(pty_matches_grid(&renderer.tabs[1], (80, 24)));
+    assert!(pty_matches_grid(&renderer.session.tabs[1], (80, 24)));
 
     renderer.handle_render_event(&RenderEvent::SetActiveTab(moved, 1));
     assert!(matches!(
@@ -2717,7 +3083,7 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
             tab_id: Some(id), focus_request: Some(1),
         }))) if id == moved
     ));
-    let tab = renderer.active_tab().unwrap();
+    let tab = renderer.session.active_tab().unwrap();
     assert!(pty_matches_grid(tab, expected_grid));
     assert_eq!(tab.window_sync_epoch, Some(destination_epoch));
 }
@@ -2740,7 +3106,7 @@ fn queued_close_ignores_a_tab_that_exits_before_the_event_is_delivered() {
     ] {
         let (tab, endpoint, mut reader) = test_tab_pty(id, script);
         assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
-        renderer.tabs.push(tab);
+        renderer.session.tabs.push(tab);
         readers.push(reader);
         window.input.endpoints.insert(id, endpoint);
     }
@@ -2760,11 +3126,11 @@ fn queued_close_ignores_a_tab_that_exits_before_the_event_is_delivered() {
         .unwrap();
     read_pty_until(&mut readers[0], b"", timeout);
     assert!(readers[0].output_ended());
-    renderer.handle_child_exited(first);
+    renderer.session.handle_child_exited(first);
     renderer.drain_render_events();
     deliver_window_messages(&mut window, &messages);
-    assert_eq!(renderer.active_tab_id, second);
-    assert_eq!(renderer.tabs.len(), 1);
+    assert_eq!(renderer.session.active_tab_id, second);
+    assert_eq!(renderer.session.tabs.len(), 1);
     assert!(!window.input.endpoints.contains_key(&first));
     window
         .input
@@ -2807,7 +3173,7 @@ fn palette_close_click_does_not_follow_the_active_tab_after_exit() {
     window.input.endpoints.insert(first, first_endpoint);
     window.input.endpoints.insert(second, second_endpoint);
     renderer.accept_startup_tabs(vec![first_tab, second_tab]);
-    renderer.sync_input_state();
+    renderer.session.sync_input_state();
     deliver_window_messages(&mut window, &messages);
     assert_eq!(window.input.active_tab, Some(first));
 
@@ -2853,7 +3219,7 @@ fn palette_close_click_does_not_follow_the_active_tab_after_exit() {
         .unwrap();
     read_pty_until(&mut first_reader, b"", timeout);
     assert!(first_reader.output_ended());
-    renderer.handle_child_exited(first);
+    renderer.session.handle_child_exited(first);
     deliver_window_messages(&mut window, &messages);
     assert_eq!(window.input.active_tab, Some(second));
 
@@ -2918,7 +3284,7 @@ fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
             assert!(worker.has_failed());
             assert!(worker.failed_after_start());
         }
-        renderer.tabs.push(Tab {
+        renderer.session.tabs.push(Tab {
             id,
             terminal: endpoint.terminal.clone(),
             snapshot_output: endpoint.snapshot_output.clone(),
@@ -2952,7 +3318,7 @@ fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
             renderer.handle_render_event(&RenderEvent::CancelQuitWindow);
         }
         assert!(messages.try_recv().is_err());
-        assert!(!renderer.should_exit);
+        assert!(!renderer.session.should_exit);
     }
     drop(endpoints);
 }
@@ -2980,7 +3346,7 @@ fn confirmed_window_recording_close_does_not_reopen_confirmation_for_a_later_tab
     );
     for id in [closing, later] {
         let (endpoint, pty, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
-        renderer.tabs.push(Tab {
+        renderer.session.tabs.push(Tab {
             id,
             terminal: endpoint.terminal,
             snapshot_output: endpoint.snapshot_output,
@@ -2991,7 +3357,7 @@ fn confirmed_window_recording_close_does_not_reopen_confirmation_for_a_later_tab
             startup_grid: None,
         });
         if id == closing {
-            renderer.request_close_window(None);
+            renderer.session.request_close_window(None);
             assert!(matches!(
                 messages.try_recv(),
                 Ok(AppEvent::Window(_, WindowMessage::Close(CloseMessage::FinalizeWindowRecordings { tabs })))
@@ -3000,11 +3366,11 @@ fn confirmed_window_recording_close_does_not_reopen_confirmation_for_a_later_tab
         }
     }
     renderer.handle_render_event(&RenderEvent::CloseWindowAfterRecordings(vec![closing]));
-    assert!(!renderer.should_exit);
-    assert!(!renderer.close.recordings_pending());
-    assert_eq!(renderer.tabs.len(), 1);
-    assert_eq!(renderer.tabs[0].id, later);
-    assert_eq!(renderer.active_tab_id, later);
+    assert!(!renderer.session.should_exit);
+    assert!(!renderer.session.close.recordings_pending());
+    assert_eq!(renderer.session.tabs.len(), 1);
+    assert_eq!(renderer.session.tabs[0].id, later);
+    assert_eq!(renderer.session.active_tab_id, later);
     assert!(messages.try_iter().all(|message| !matches!(
         message,
         AppEvent::Window(
@@ -3023,7 +3389,9 @@ fn frame_wait_pauses_until_a_replacement_tab_arrives() {
     let (tab, _endpoint, _reader) = test_support::test_tab_pty(id, "exec cat");
     renderer.accept_startup_tabs(vec![tab]);
     assert_eq!(
-        renderer.next_render_wait(Duration::ZERO),
+        renderer
+            .hardware
+            .next_render_wait(&renderer.session, Duration::ZERO),
         Some(Duration::ZERO)
     );
 
@@ -3033,8 +3401,13 @@ fn frame_wait_pauses_until_a_replacement_tab_arrives() {
         .send(TabTransfer::Detach(id))
         .unwrap();
     assert!(renderer.session_tick());
-    assert_eq!(renderer.pending_departures, 1);
-    assert_eq!(renderer.next_render_wait(Duration::ZERO), None);
+    assert_eq!(renderer.session.pending_departures, 1);
+    assert_eq!(
+        renderer
+            .hardware
+            .next_render_wait(&renderer.session, Duration::ZERO),
+        None
+    );
 
     let replacement = TabId(2);
     let (tab, _endpoint, _reader) = test_support::test_tab_pty(replacement, "exec cat");
@@ -3051,7 +3424,9 @@ fn frame_wait_pauses_until_a_replacement_tab_arrives() {
     assert!(renderer.session_tick());
     assert_eq!(renderer.active_tab_for_test(), Some(replacement));
     assert_eq!(
-        renderer.next_render_wait(Duration::ZERO),
+        renderer
+            .hardware
+            .next_render_wait(&renderer.session, Duration::ZERO),
         Some(Duration::ZERO)
     );
 }
@@ -3156,8 +3531,8 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
                 window_sync_epoch: None,
             },
             &config,
-            &renderer.font_system,
-            renderer.render_thread_handle.clone(),
+            &renderer.session.font_system,
+            renderer.session.render_thread_handle.clone(),
             window.render.event_proxy.event_sender(),
         )
         .unwrap();
@@ -3181,7 +3556,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
         (tab, endpoint, None)
     };
     let route = tab.route.clone();
-    renderer.tabs.push(tab);
+    renderer.session.tabs.push(tab);
     let path = dir.path().join("session.rec");
     let (writing, write_started) = mpsc::channel();
     let (resume, resume_write) = mpsc::channel();
@@ -3244,7 +3619,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
             event,
             AppEvent::WindowLifecycle(_, WindowLifecycleEvent::QuitWindowCanceled)
         )));
-        assert!(!renderer.should_exit);
+        assert!(!renderer.session.should_exit);
         assert!(window.input.endpoints[&id].recorder.is_capturing());
         crate::window_host::reset_quit_recording_review(&mut window);
         renderer.handle_render_event(&RenderEvent::CancelQuitWindow);
@@ -3265,8 +3640,8 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
             AppEvent::WindowLifecycle(_, WindowLifecycleEvent::QuitWindowApproved)
         )));
         assert!(window.input.endpoints[&id].recorder.is_capturing());
-        assert!(!renderer.close.recordings_pending());
-        assert!(!renderer.should_exit);
+        assert!(!renderer.session.close.recordings_pending());
+        assert!(!renderer.session.should_exit);
         renderer.handle_render_event(&RenderEvent::CommitQuitWindow);
         for event in messages.try_iter() {
             if let AppEvent::Window(_, message) = event {
@@ -3283,15 +3658,15 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
         Err(mpsc::RecvTimeoutError::Timeout)
     ));
     renderer.drain_render_events();
-    assert!(!renderer.should_exit);
+    assert!(!renderer.session.should_exit);
     resume.send(()).unwrap();
     let result = completed.recv_timeout(timeout).unwrap();
     assert!(result.end.is_complete());
     crate::window_host::settle_close_recording(&mut window, &result, &result.summary_message());
-    renderer.config_reload.queue(ConfigChange::SETTINGS);
+    renderer.session.config_reload.queue(ConfigChange::SETTINGS);
     assert!(!renderer.session_tick());
-    assert!(renderer.should_exit);
-    assert!(renderer.config_reload.is_pending());
+    assert!(renderer.session.should_exit);
+    assert!(renderer.session.config_reload.is_pending());
     assert_eq!(
         std::fs::read(path).unwrap(),
         b"accepted before close with a queued tail"

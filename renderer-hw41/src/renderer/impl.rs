@@ -30,6 +30,7 @@ use renderer41::paint::gutter_fill_bg_for_col0;
 use renderer41::paint::visible_row_cols;
 use renderer41::row_cache::SnapshotRows;
 use renderer41::text::collect_row_glyphs;
+#[cfg(test)]
 use terminal41::TermSnapshot;
 #[cfg(feature = "vulkan")]
 use wgpu::TextureFormat;
@@ -127,7 +128,7 @@ pub struct Renderer {
     timers: FrameTimers,
     terminal: TerminalCache,
     geometry: RenderGeometry,
-    image_geometry: FrameImages,
+    image_geometry: [ImageGeometry; ImageLayer::COUNT],
 }
 
 struct PresentationState {
@@ -147,7 +148,7 @@ struct PresentationState {
 
 struct WallpaperState {
     background: Option<Background>,
-    background_load: Option<background::BackgroundLoad>,
+    background_load: Option<image41::background::BackgroundLoad>,
     bg_alpha: u8,
 }
 
@@ -170,11 +171,17 @@ struct TerminalCache {
     terminal_layer: TerminalLayer,
 }
 
-#[derive(Default)]
-struct FrameImages {
-    under: ImageGeometry,
-    middle: ImageGeometry,
-    over: ImageGeometry,
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum ImageLayer {
+    Under,
+    Middle,
+    Over,
+}
+
+impl ImageLayer {
+    const COUNT: usize = 3;
+    const ORDER: [Self; Self::COUNT] = [Self::Under, Self::Middle, Self::Over];
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -204,11 +211,22 @@ fn surface_size_supported(
     true
 }
 
+pub struct PreparedBackground<'a> {
+    renderer: &'a mut Renderer,
+    background: Background,
+}
+
+impl PreparedBackground<'_> {
+    pub fn install(self) {
+        self.renderer.wallpaper.background_load = None;
+        self.renderer.install_background(Some(self.background));
+    }
+}
+
 pub struct PreparedRenderer {
     gpu: Arc<SharedGpu>,
     screen_size_buffer: wgpu::Buffer,
     screen_size_bind_group: wgpu::BindGroup,
-    background_load: Option<background::BackgroundLoad>,
 }
 
 pub struct SurfaceFactory(wgpu::Instance);
@@ -366,8 +384,6 @@ impl Renderer {
     pub fn prepare(
         display: OwnedDisplayHandle,
         power_preference: PowerPreference,
-        background_image: Option<PathBuf>,
-        background_opacity: f32,
     ) -> Option<PreparedRenderer> {
         let gpu = shared_gpu(display, power_preference)?;
         let device = &gpu.device;
@@ -389,15 +405,11 @@ impl Renderer {
                 resource: screen_size_buffer.as_entire_binding(),
             }],
         });
-        let background_load = background_image.and_then(|path| {
-            background::start_load(path, background_opacity.clamp(0.0, 1.0), false, None)
-        });
 
         Some(PreparedRenderer {
             gpu,
             screen_size_buffer,
             screen_size_bind_group,
-            background_load,
         })
     }
 }
@@ -567,7 +579,6 @@ impl Renderer {
             gpu,
             screen_size_buffer,
             screen_size_bind_group,
-            background_load,
         } = prepared;
         let device = gpu.device.clone();
         let device_lost = gpu.failed.clone();
@@ -685,7 +696,7 @@ impl Renderer {
             },
             wallpaper: WallpaperState {
                 background: None,
-                background_load,
+                background_load: None,
                 bg_alpha: (effective_opacity * 255.0) as u8,
             },
             timers: FrameTimers {
@@ -706,7 +717,7 @@ impl Renderer {
                 terminal_layer,
             },
             geometry: RenderGeometry::default(),
-            image_geometry: FrameImages::default(),
+            image_geometry: Default::default(),
         };
         renderer.update_screen_size();
 
@@ -757,20 +768,6 @@ impl Renderer {
         }
     }
 
-    pub fn terminal_row_pitch(
-        &self,
-        fonts: &FontSystem,
-        tab_bar_visible: bool,
-        snap: &TermSnapshot,
-    ) -> f32 {
-        FrameLayout::snapshot_row_pitch(
-            fonts.cell_height(),
-            tab_bar_visible,
-            self.presentation.surface_config.height,
-            snap,
-        )
-    }
-
     pub fn terminal_layer_needs_repaint(&self) -> bool {
         self.terminal.terminal_layer.needs_full_repaint
     }
@@ -807,7 +804,7 @@ impl Renderer {
             .as_mut()
             .filter(|pending| Some(pending.path.as_path()) == path)
         {
-            pending.dim = opacity;
+            pending.opacity = opacity;
             return;
         }
         if let (Some(path), Some(bg)) = (path, self.wallpaper.background.as_ref())
@@ -858,7 +855,12 @@ impl Renderer {
         // A cached frame is not evidence that decoding succeeded. Keep the
         // normal completion path for failures and changes in frame dimensions.
         self.wallpaper.background_load = if pending {
-            background::start_load(path, dim, false, Some(playback))
+            Some(image41::background::BackgroundLoad::new(
+                path,
+                dim,
+                false,
+                Some(playback),
+            ))
         } else {
             None
         };
@@ -886,15 +888,14 @@ impl Renderer {
         self.invalidate_on_wallpaper_visibility_change(had_wallpaper);
     }
 
-    /// Build the new background before committing its saved file.
-    pub fn commit_background(
+    /// Prepare GPU resources before the caller commits a pasted wallpaper.
+    pub fn prepare_background(
         &mut self,
-        path: std::path::PathBuf,
+        path: PathBuf,
         opacity: f32,
         playback: image41::background::BackgroundPlayback,
         first: Arc<image41::background::BackgroundFrame>,
-        save: impl FnOnce() -> std::io::Result<bool>,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<PreparedBackground<'_>> {
         let background = Background::from_loaded(
             &self.device,
             &self.queue,
@@ -910,11 +911,10 @@ impl Renderer {
             first,
         )
         .ok_or_else(|| std::io::Error::other("could not prepare wallpaper pixels for upload"))?;
-        if save()? {
-            self.wallpaper.background_load = None;
-            self.install_background(Some(background));
-        }
-        Ok(())
+        Ok(PreparedBackground {
+            renderer: self,
+            background,
+        })
     }
 
     fn load_background(
@@ -923,8 +923,13 @@ impl Renderer {
         opacity: f32,
         reload: bool,
     ) {
-        self.wallpaper.background_load = path.and_then(|path| {
-            background::start_load(path.to_path_buf(), opacity.clamp(0.0, 1.0), reload, None)
+        self.wallpaper.background_load = path.map(|path| {
+            image41::background::BackgroundLoad::new(
+                path.to_path_buf(),
+                opacity.clamp(0.0, 1.0),
+                reload,
+                None,
+            )
         });
         if self.wallpaper.background_load.is_none() {
             self.install_background(None);
@@ -961,38 +966,39 @@ impl Renderer {
     /// is animated (caller should keep the render loop ticking instead of
     /// blocking on input idleness).
     pub fn advance_background_frame(&mut self) -> bool {
-        if let Some(pending) = &self.wallpaper.background_load {
-            match pending.result.try_recv() {
-                Ok(result) => {
-                    let pending = self
-                        .wallpaper
-                        .background_load
-                        .take()
-                        .expect("pending background");
-                    let background = result.and_then(|(playback, first)| {
-                        Background::from_loaded(
-                            &self.device,
-                            &self.queue,
-                            (&self.gpu.bg_image_layout, &self.gpu.linear_sampler),
-                            &self.gpu.background_textures,
-                            pending.path.clone(),
-                            pending.dim,
-                            (
-                                self.presentation.surface_config.width,
-                                self.presentation.surface_config.height,
-                            ),
-                            playback,
-                            first,
-                        )
-                    });
-                    self.install_background(background);
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.wallpaper.background_load = None;
-                    self.install_background(None);
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
+        if let Some(result) = self
+            .wallpaper
+            .background_load
+            .as_mut()
+            .and_then(image41::background::BackgroundLoad::poll)
+        {
+            let pending = self
+                .wallpaper
+                .background_load
+                .take()
+                .expect("polled background load");
+            let background = result
+                .inspect_err(|error| {
+                    warn!("Cannot load background {}: {error}", pending.path.display());
+                })
+                .ok()
+                .and_then(|loaded| {
+                    Background::from_loaded(
+                        &self.device,
+                        &self.queue,
+                        (&self.gpu.bg_image_layout, &self.gpu.linear_sampler),
+                        &self.gpu.background_textures,
+                        pending.path.clone(),
+                        pending.opacity,
+                        (
+                            self.presentation.surface_config.width,
+                            self.presentation.surface_config.height,
+                        ),
+                        loaded.playback,
+                        loaded.first,
+                    )
+                });
+            self.install_background(background);
         }
         let Some(bg) = self.wallpaper.background.as_mut() else {
             return false;
@@ -1005,7 +1011,10 @@ impl Renderer {
     }
 
     pub fn has_animated_background(&self) -> bool {
-        self.background_frame_wait().is_some()
+        self.wallpaper
+            .background
+            .as_ref()
+            .is_some_and(Background::is_animated)
     }
 
     pub fn background_frame_wait(&self) -> Option<Duration> {
@@ -1013,6 +1022,14 @@ impl Renderer {
             .background
             .as_ref()
             .and_then(Background::next_frame_in)
+            .into_iter()
+            .chain(
+                self.wallpaper
+                    .background_load
+                    .as_ref()
+                    .and_then(image41::background::BackgroundLoad::retry_wait),
+            )
+            .min()
     }
 
     pub fn visual_bell_needs_frame(&self) -> bool {
@@ -1306,7 +1323,7 @@ impl Renderer {
             &layout,
             image_clip,
             (!has_wallpaper).then_some(&mut deep_image_rects),
-            &mut self.image_geometry.under,
+            &mut self.image_geometry[ImageLayer::Under as usize],
         );
         let deep_image_coverage = renderer41::paint::ImageCoverage::new(deep_image_rects);
         frame::fill_image_geometry(
@@ -1318,12 +1335,14 @@ impl Renderer {
             &layout,
             image_clip,
             None,
-            &mut self.image_geometry.middle,
+            &mut self.image_geometry[ImageLayer::Middle as usize],
         );
         if self.terminal.terminal_layer.update_ink(
             &self.device,
             self.image_atlas.bind_group_layout(),
-            !self.image_geometry.middle.batches.is_empty(),
+            !self.image_geometry[ImageLayer::Middle as usize]
+                .batches
+                .is_empty(),
             reuse_terminal_layer,
         ) {
             self.terminal
@@ -1340,7 +1359,7 @@ impl Renderer {
             &layout,
             image_clip,
             None,
-            &mut self.image_geometry.over,
+            &mut self.image_geometry[ImageLayer::Over as usize],
         );
         let replay_chrome_free = chrome.gutter_popup.is_none()
             && chrome.tab_menu.is_none()
@@ -1349,6 +1368,8 @@ impl Renderer {
             ime_anchor,
             dialog_text_complete,
             tab_spark_animates,
+            consent_geometry,
+            gutter,
         } = frame::build_render_geometry(
             self,
             font_system,
@@ -1363,14 +1384,6 @@ impl Renderer {
         drop(prepare);
         let submitted = frame::submit_render_passes(self, &acquired.0);
         self.presentation.surface_failed |= !submitted;
-        let gutter = self.gutter_width_px(font_system.cell_width());
-        let consent_geometry = renderer41::consent::ConsentGeometry::from_layout(
-            &layout.chrome_layout(font_system, gutter),
-            (
-                self.presentation.surface_config.width as f32,
-                self.presentation.surface_config.height as f32,
-            ),
-        );
         // Image tiles may expire on submission. Dialogs and transient UI
         // also have independent presentation and interaction lifetimes.
         let replay = (self.has_wallpaper()
@@ -1407,7 +1420,7 @@ impl Renderer {
                 tab_spark_animates,
             },
             geometry: consent_geometry,
-            gutter: gutter as f32,
+            gutter,
             dialog_text_complete,
         });
         self.present_pending_scene()
@@ -1460,6 +1473,10 @@ impl Renderer {
 
     pub fn surface_width(&self) -> u32 {
         self.presentation.surface_config.width
+    }
+
+    pub fn surface_height(&self) -> u32 {
+        self.presentation.surface_config.height
     }
 
     pub fn has_pending_frame(&self) -> bool {

@@ -3,7 +3,9 @@ use std::time::Instant;
 use font41::FontSystem;
 use renderer41::ResolvedOverlays;
 use renderer41::TabId;
-use renderer41::card::CardStyle;
+use renderer41::consent::ConsentGeometry;
+use renderer41::frame_overlay::OverlayLayer;
+use renderer41::frame_overlay::OverlayPass;
 use renderer41::overlay::ImeAnchor;
 use renderer41::paint::ImageCoverage;
 use terminal41::TermSnapshot;
@@ -14,21 +16,20 @@ use super::FgVertex;
 use super::FrameLayout;
 use super::GeometryUpload;
 use super::ImageGeometry;
+use super::ImageLayer;
 use super::ImageQuad;
 use super::ImageVertex;
 use super::PageGeometryUpload;
-use super::RenderGeometry;
 use super::Renderer;
 use super::RendererUploads;
 use super::TabBarEntry;
 use super::TerminalLayer;
 use super::chrome::GlyphUploader;
 use super::chrome::render_command_editor;
-use super::chrome::render_gutter_popup;
 use super::chrome::render_overlay;
+use super::chrome::render_overlay_label;
 use super::chrome::render_status_line_chrome;
-use super::chrome::render_tab_bar;
-use super::chrome::render_tab_context_menu;
+use super::chrome::render_tab_bar_layer;
 use super::chrome::render_tab_tooltip;
 use super::clip_image_quad;
 use super::dirty_rect_clear_geometry;
@@ -36,6 +37,7 @@ use super::geometry::push_page_quad;
 use super::pipelines::BgPipeline;
 use super::push_rect;
 use super::row_cache::RowPaintContext;
+use super::row_cache::RowRenderInput;
 use super::row_cache::render_terminal_rows;
 use super::upload_image_geometry;
 use crate::renderer::background::Background;
@@ -197,6 +199,8 @@ pub(super) struct FrameGeometry {
     pub ime_anchor: Option<ImeAnchor>,
     pub dialog_text_complete: bool,
     pub tab_spark_animates: bool,
+    pub consent_geometry: ConsentGeometry,
+    pub gutter: f32,
 }
 
 pub(super) fn build_render_geometry(
@@ -211,22 +215,6 @@ pub(super) fn build_render_geometry(
     reuse_terminal_layer: bool,
 ) -> FrameGeometry {
     let snap = terminal.snapshot;
-    let super::FrameChrome {
-        tabs,
-        new_tab_text,
-        hovered_button,
-        maximized,
-        tab_menu,
-        gutter_popup,
-        command_editor,
-    } = chrome;
-    let chrome = overlays.resolve_chrome(
-        snap,
-        terminal.mode.is_frozen(),
-        tab_menu,
-        gutter_popup,
-        command_editor,
-    );
     if !reuse_terminal_layer {
         renderer.terminal.terminal_layer.surface_clear_color =
             surface_clear_color(snap, renderer.wallpaper.bg_alpha);
@@ -241,7 +229,20 @@ pub(super) fn build_render_geometry(
     };
     let surface_size = (row_paint.surface.0 as f32, row_paint.surface.1 as f32);
     let gutter = renderer.gutter_width_px(font_system.cell_width());
-    let chrome_layout = layout.chrome_layout(font_system, gutter);
+    let scene = renderer41::build_frame_overlay_scene(
+        snap,
+        terminal.images,
+        terminal.mode,
+        renderer.terminal.terminal_rows.rows(),
+        chrome,
+        overlays,
+        layout,
+        gutter,
+        surface_size,
+        font_system,
+        now,
+        &mut renderer.timers.bell_started,
+    );
     let geometry = &mut renderer.geometry;
     geometry.clear();
     let mut uploader = GlyphUploader {
@@ -249,223 +250,147 @@ pub(super) fn build_render_geometry(
         queue: &renderer.queue,
         atlas: &mut renderer.glyph_atlas,
     };
-    let card_style = CardStyle::new(&snap.palette, chrome_layout.cell_h);
-    // Pin dialog glyphs before terminal and chrome glyphs compete for space.
-    // This only changes allocation order; the dialog still draws on top.
-    let (dialog_anchor, dialog_text_complete) = overlays
-        .dialog_overlay(&chrome_layout, &card_style, surface_size, font_system)
-        .map_or((None, true), |dialog| {
-            let anchor = dialog.ime_anchor;
-            let text_complete = render_overlay(
-                &mut uploader,
-                font_system,
-                dialog,
-                &chrome_layout,
-                &mut geometry.dialog.bg.vertices,
-                &mut geometry.dialog.bg.indices,
-                &mut geometry.dialog.fg,
-            );
-            (anchor, text_complete)
-        });
+    // Pin dialog glyphs before the terminal and chrome consume atlas space.
+    let dialog_text_complete = scene.dialog.is_none_or(|dialog| {
+        render_overlay(
+            &mut uploader,
+            font_system,
+            dialog,
+            &scene.chrome_layout,
+            &mut geometry.overlays[OverlayLayer::Dialog as usize],
+        )
+    });
     render_terminal_rows(
         &mut renderer.terminal,
         &mut renderer.timers,
         &mut uploader,
-        row_paint,
         font_system,
-        snap,
-        layout,
-        deep_image_coverage,
-        chrome.command_editor,
-        reuse_terminal_layer,
-        terminal.blink_sampled_at,
+        RowRenderInput {
+            paint: row_paint,
+            snap,
+            layout,
+            deep_image_coverage,
+            command_editor: scene.command_editor,
+            suspend_terminal_area: reuse_terminal_layer,
+            frame_time: terminal.blink_sampled_at,
+        },
         geometry,
     );
 
-    append_visual_bell_overlay(
-        &mut renderer.timers.bell_started,
-        now,
-        surface_size,
-        snap,
-        geometry,
-    );
-
-    render_status_line_chrome(
-        &mut uploader,
-        font_system,
-        snap,
-        surface_size.0,
-        layout,
-        &mut geometry.terminal_overlay.bg.vertices,
-        &mut geometry.terminal_overlay.bg.indices,
-        &mut geometry.terminal_overlay.fg,
-    );
-
-    let tab_bar = render_tab_bar(
-        &mut uploader,
-        font_system,
-        tabs,
-        &snap.palette,
-        new_tab_text,
-        (hovered_button, maximized),
-        surface_size,
-        now.saturating_duration_since(renderer.timers.app_started),
-        layout.tab_bar_h,
-        &mut geometry.chrome.bg.vertices,
-        &mut geometry.chrome.bg.indices,
-        &mut geometry.chrome.fg,
-        &mut geometry.overlay.bg.vertices,
-        &mut geometry.overlay.bg.indices,
-        &mut geometry.overlay.fg,
-    );
-    let terminal_overlay = renderer41::overlay::terminal_overlay(
-        snap,
-        layout,
-        surface_size.0,
-        overlays.terminal_preedit(),
-        font_system,
-    );
-    let terminal_anchor = terminal_overlay.ime_anchor;
-    render_overlay(
-        &mut uploader,
-        font_system,
-        terminal_overlay,
-        layout,
-        &mut geometry.terminal_overlay.bg.vertices,
-        &mut geometry.terminal_overlay.bg.indices,
-        &mut geometry.terminal_overlay.fg,
-    );
-
-    if chrome.show_tab_tooltip
-        && let Some(tooltip) = &tab_bar.tooltip
-    {
-        render_tab_tooltip(
-            &mut uploader,
-            font_system,
-            tooltip,
-            layout.tab_bar_h,
+    if let Some(bell) = scene.bell {
+        let bg = &mut geometry.bell_and_status.bg;
+        push_rect(
+            0.0,
+            0.0,
+            surface_size.0,
             surface_size.1,
-            &card_style,
-            &mut geometry.top_overlay.bg.vertices,
-            &mut geometry.top_overlay.bg.indices,
-            &mut geometry.top_overlay.fg,
+            super::pack_color(&bell.color, bell.alpha),
+            &mut bg.vertices,
+            &mut bg.indices,
         );
     }
-
-    if let Some(pointer) = chrome.image_tooltip_pointer
-        && let Some(tooltip) = renderer41::overlay::image_tooltip(
-            terminal.images,
-            pointer,
-            layout,
-            &snap.palette,
-            surface_size,
-            layout.terminal_image_clip(snap, surface_size.0, surface_size.1),
-            font_system,
-        )
-    {
-        render_overlay(
-            &mut uploader,
-            font_system,
-            tooltip,
-            layout,
-            &mut geometry.top_overlay.bg.vertices,
-            &mut geometry.top_overlay.bg.indices,
-            &mut geometry.top_overlay.fg,
-        );
-    }
-
-    if let Some(toast) = overlays.toast {
-        let overlay = renderer41::overlay::toast(
-            toast,
-            &chrome_layout,
-            &card_style,
-            surface_size,
-            font_system,
-        );
-        render_overlay(
-            &mut uploader,
-            font_system,
-            overlay,
-            &chrome_layout,
-            &mut geometry.toast.bg.vertices,
-            &mut geometry.toast.bg.indices,
-            &mut geometry.toast.fg,
-        );
-    }
-
-    let ime_anchor = overlays.ime_anchor(dialog_anchor, terminal_anchor);
-
-    if let Some(command_editor) = chrome.completion_editor {
-        render_command_editor(
+    if scene.status_line {
+        render_status_line_chrome(
             &mut uploader,
             font_system,
             snap,
-            renderer.terminal.terminal_rows.rows(),
-            command_editor,
+            surface_size.0,
             layout,
-            &mut geometry.overlay.bg.vertices,
-            &mut geometry.overlay.bg.indices,
-            &mut geometry.overlay.fg,
-            &mut geometry.terminal_overlay.fg,
+            &mut geometry.bell_and_status,
         );
     }
-
-    if let Some(menu) = chrome.tab_menu {
-        render_tab_context_menu(
+    let elapsed = now.saturating_duration_since(renderer.timers.app_started);
+    if let Some(plan) = scene.tab_bar.as_ref() {
+        render_tab_bar_layer(
+            &mut uploader,
+            font_system,
+            plan,
+            surface_size.0,
+            layout.tab_bar_h,
+            elapsed,
+            false,
+            &mut geometry.chrome,
+        );
+        render_tab_bar_layer(
+            &mut uploader,
+            font_system,
+            plan,
+            surface_size.0,
+            layout.tab_bar_h,
+            elapsed,
+            true,
+            &mut geometry.dragged_tab,
+        );
+        if scene.top_overlay.tab_tooltip
+            && let Some(tooltip) = plan.tooltip.as_ref()
+        {
+            render_tab_tooltip(
+                &mut uploader,
+                font_system,
+                tooltip,
+                layout.tab_bar_h,
+                surface_size.1,
+                &scene.card_style,
+                &mut geometry.tab_tooltip,
+            );
+        }
+    }
+    let terminal_overlay = &mut geometry.overlays[OverlayLayer::Terminal as usize];
+    render_overlay(
+        &mut uploader,
+        font_system,
+        scene.terminal_overlay,
+        layout,
+        terminal_overlay,
+    );
+    for label in scene.terminal_ghost {
+        render_overlay_label(
+            &mut uploader,
+            font_system,
+            &label,
+            layout,
+            &mut terminal_overlay.fg,
+        );
+    }
+    let overlay = &mut geometry.overlays[OverlayLayer::Overlay as usize];
+    render_command_editor(
+        &mut uploader,
+        font_system,
+        scene.overlay.completion,
+        layout,
+        overlay,
+    );
+    if let Some(menu) = scene.overlay.tab_menu {
+        render_overlay(
             &mut uploader,
             font_system,
             menu,
-            &chrome_layout,
-            surface_size,
-            &card_style,
-            &mut geometry.overlay,
+            &scene.chrome_layout,
+            overlay,
         );
     }
-    if chrome_layout.gutter_px > 0.0
-        && let Some(popup) = chrome.gutter_popup
-    {
-        render_gutter_popup(
+    let top = &mut geometry.overlays[OverlayLayer::Top as usize];
+    if let Some(tooltip) = scene.top_overlay.image_tooltip {
+        render_overlay(&mut uploader, font_system, tooltip, layout, top);
+    }
+    if let Some(popup) = scene.top_overlay.gutter_popup {
+        render_overlay(&mut uploader, font_system, popup, &scene.chrome_layout, top);
+    }
+    if let Some(toast) = scene.toast {
+        render_overlay(
             &mut uploader,
             font_system,
-            popup,
-            &chrome_layout,
-            surface_size,
-            &card_style,
-            &mut geometry.top_overlay,
+            toast,
+            &scene.chrome_layout,
+            &mut geometry.overlays[OverlayLayer::Toast as usize],
         );
     }
-
     FrameGeometry {
-        ime_anchor,
+        ime_anchor: scene.ime_anchor,
         dialog_text_complete,
-        tab_spark_animates: tab_bar.spark_animates,
-    }
-}
-
-fn append_visual_bell_overlay(
-    started: &mut Option<Instant>,
-    now: Instant,
-    (surface_w, surface_h): (f32, f32),
-    snap: &TermSnapshot,
-    geometry: &mut RenderGeometry,
-) {
-    if let Some(start) = *started {
-        let elapsed = now.saturating_duration_since(start);
-        if let Some(alpha) = renderer41::frame_state::bell_flash_alpha(elapsed) {
-            let bell = renderer41::paint::bell_color(snap, alpha);
-            let color = super::pack_color(&bell.color, bell.alpha);
-            push_rect(
-                0.0,
-                0.0,
-                surface_w,
-                surface_h,
-                color,
-                &mut geometry.terminal_overlay.bg.vertices,
-                &mut geometry.terminal_overlay.bg.indices,
-            );
-        } else {
-            *started = None;
-        }
+        tab_spark_animates: scene.tab_spark_animates,
+        consent_geometry: scene.consent_geometry,
+        gutter: scene.chrome_layout.gutter_px,
     }
 }
 
@@ -515,7 +440,7 @@ pub(super) fn upload_render_geometry(renderer: &mut Renderer) {
         &mut renderer.uploads.surface_clear,
         &mut renderer.terminal.terminal_layer,
         renderer.wallpaper.bg_alpha,
-        !images.under.batches.is_empty(),
+        !images[ImageLayer::Under as usize].batches.is_empty(),
     );
     renderer.uploads.terminal_decorations.upload(
         device,
@@ -543,54 +468,32 @@ pub(super) fn upload_render_geometry(renderer: &mut Renderer) {
         .uploads
         .chrome
         .upload(device, queue, &geometry.chrome, ("bg_verts", "bg_idx"));
-    renderer.uploads.terminal_overlay.upload(
-        device,
-        queue,
-        &geometry.terminal_overlay,
-        ("terminal_overlay_bg_verts", "terminal_overlay_bg_idx"),
-    );
-    renderer.uploads.overlay.upload(
-        device,
-        queue,
-        &geometry.overlay,
-        ("overlay_bg_verts", "overlay_bg_idx"),
-    );
-    renderer.uploads.top_overlay.upload(
-        device,
-        queue,
-        &geometry.top_overlay,
-        ("top_overlay_bg_verts", "top_overlay_bg_idx"),
-    );
-    renderer.uploads.dialog.upload(
-        device,
-        queue,
-        &geometry.dialog,
-        ("dialog_bg_verts", "dialog_bg_idx"),
-    );
-    renderer.uploads.toast.upload(
-        device,
-        queue,
-        &geometry.toast,
-        ("toast_bg_verts", "toast_bg_idx"),
-    );
-    upload_image_geometry(
-        device,
-        queue,
-        &mut renderer.uploads.under_image,
-        &images.under,
-    );
-    upload_image_geometry(
-        device,
-        queue,
-        &mut renderer.uploads.middle_image,
-        &images.middle,
-    );
-    upload_image_geometry(
-        device,
-        queue,
-        &mut renderer.uploads.over_image,
-        &images.over,
-    );
+    for layer in OverlayLayer::ORDER {
+        renderer.uploads.overlays[layer as usize].upload(
+            device,
+            queue,
+            &geometry.overlays[layer as usize],
+            ("overlay_bg", "overlay_indices"),
+        );
+    }
+    for (upload, paint) in [
+        (
+            &mut renderer.uploads.bell_and_status,
+            &geometry.bell_and_status,
+        ),
+        (&mut renderer.uploads.dragged_tab, &geometry.dragged_tab),
+        (&mut renderer.uploads.tab_tooltip, &geometry.tab_tooltip),
+    ] {
+        upload.upload(device, queue, paint, ("chrome_bg", "chrome_indices"));
+    }
+    for layer in ImageLayer::ORDER {
+        upload_image_geometry(
+            device,
+            queue,
+            &mut renderer.uploads.images[layer as usize],
+            &images[layer as usize],
+        );
+    }
 }
 
 pub(super) fn submit_render_passes(
@@ -621,48 +524,75 @@ pub(super) fn submit_scene(
         return false;
     }
 
-    // Finish drawing each layer's text before the next layer's backgrounds
-    // so an opaque popup can cover a terminal overlay completely.
-    let overlay_layers = [
-        (
-            &renderer.uploads.terminal_overlay.bg,
-            &renderer.uploads.terminal_overlay.fg,
-        ),
-        (&renderer.uploads.overlay.bg, &renderer.uploads.overlay.fg),
-        (
-            &renderer.uploads.top_overlay.bg,
-            &renderer.uploads.top_overlay.fg,
-        ),
-        (&renderer.uploads.toast.bg, &renderer.uploads.toast.fg),
-        (&renderer.uploads.dialog.bg, &renderer.uploads.dialog.fg),
-    ];
-    if overlay_layers
-        .iter()
-        .any(|(bg, fg)| bg.has_indices || fg.is_drawable())
-    {
-        let mut pass = color_pass(&mut encoder, view, "overlay_pass", wgpu::LoadOp::Load);
-        for (bg, fg) in overlay_layers {
-            draw_bg_upload(
-                &mut pass,
-                &renderer.pipelines.bg_pipeline.overlay,
-                &renderer.screen_size_bind_group,
-                bg,
-            );
-            draw_fg_upload(
-                &mut pass,
-                &renderer.pipelines.fg_pipeline,
-                &renderer.screen_size_bind_group,
-                &renderer.glyph_atlas,
-                fg,
-            );
-        }
-    }
+    encode_overlays(renderer, &mut encoder, view);
 
     drop(encode);
     let commands = tracing::trace_span!(target: "term41_render", "finish_encoder")
         .in_scope(|| encoder.finish());
     tracing::trace_span!(target: "term41_render", "queue_submit")
         .in_scope(|| renderer.queue.submit(Some(commands)).is_some())
+}
+
+fn encode_overlays(
+    renderer: &Renderer,
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+) {
+    let uploads = &renderer.uploads;
+    let layers = overlay_uploads(uploads);
+    if layers
+        .iter()
+        .any(|layer| layer.bg.has_indices || layer.fg.is_drawable())
+    {
+        let mut pass = color_pass(encoder, view, "overlay_pass", wgpu::LoadOp::Load);
+        for layer in layers {
+            draw_bg_upload(
+                &mut pass,
+                &renderer.pipelines.bg_pipeline.overlay,
+                &renderer.screen_size_bind_group,
+                &layer.bg,
+            );
+            draw_fg_upload(
+                &mut pass,
+                &renderer.pipelines.fg_pipeline,
+                &renderer.screen_size_bind_group,
+                &renderer.glyph_atlas,
+                &layer.fg,
+            );
+        }
+    }
+}
+
+fn overlay_uploads(uploads: &RendererUploads) -> [&super::uploads::PaintLayerUpload; 8] {
+    OverlayPass::ORDER.map(|pass| match pass {
+        OverlayPass::BellAndStatus => &uploads.bell_and_status,
+        OverlayPass::Layer(layer) => &uploads.overlays[layer as usize],
+        OverlayPass::DraggedTab => &uploads.dragged_tab,
+        OverlayPass::TabTooltip => &uploads.tab_tooltip,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn hardware_orders_overlay_uploads_back_to_front() {
+    let uploads = RendererUploads::default();
+    let layers = overlay_uploads(&uploads);
+    let expected = [
+        &uploads.bell_and_status,
+        &uploads.overlays[OverlayLayer::Terminal as usize],
+        &uploads.dragged_tab,
+        &uploads.overlays[OverlayLayer::Overlay as usize],
+        &uploads.tab_tooltip,
+        &uploads.overlays[OverlayLayer::Top as usize],
+        &uploads.overlays[OverlayLayer::Toast as usize],
+        &uploads.overlays[OverlayLayer::Dialog as usize],
+    ];
+    assert!(
+        layers
+            .into_iter()
+            .zip(expected)
+            .all(|(actual, expected)| std::ptr::eq(actual, expected))
+    );
 }
 
 pub(super) struct TerminalScene<'a> {
@@ -710,7 +640,8 @@ pub(super) fn encode_terminal_scene(
     view: &wgpu::TextureView,
     scene: &TerminalScene<'_>,
 ) -> bool {
-    let draw_middle_image = scene.layer.ink.is_some() && scene.uploads.middle_image.is_drawable();
+    let draw_middle_image = scene.layer.ink.is_some()
+        && scene.uploads.images[ImageLayer::Middle as usize].is_drawable();
 
     {
         let mut pass = color_pass(
@@ -724,7 +655,12 @@ pub(super) fn encode_terminal_scene(
         }
     }
 
-    if !submit_image_pass(scene, encoder, view, &scene.uploads.under_image) {
+    if !submit_image_pass(
+        scene,
+        encoder,
+        view,
+        &scene.uploads.images[ImageLayer::Under as usize],
+    ) {
         return false;
     }
 
@@ -732,7 +668,12 @@ pub(super) fn encode_terminal_scene(
         let mut pass = surface_content_pass(encoder, view);
         draw_cell_backgrounds(&mut pass, scene);
         drop(pass);
-        if !submit_image_pass(scene, encoder, view, &scene.uploads.middle_image) {
+        if !submit_image_pass(
+            scene,
+            encoder,
+            view,
+            &scene.uploads.images[ImageLayer::Middle as usize],
+        ) {
             return false;
         }
     }
@@ -766,7 +707,12 @@ pub(super) fn encode_terminal_scene(
         );
     }
 
-    submit_image_pass(scene, encoder, view, &scene.uploads.over_image)
+    submit_image_pass(
+        scene,
+        encoder,
+        view,
+        &scene.uploads.images[ImageLayer::Over as usize],
+    )
 }
 
 fn draw_cell_backgrounds<'pass>(

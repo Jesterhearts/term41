@@ -9,6 +9,7 @@ use terminal41::ActivityState;
 use terminal41::TabActivity;
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::ChromeLabelSpec;
 use crate::TabBarEntry;
 use crate::TabBarHover;
 use crate::card::card_gap;
@@ -61,19 +62,62 @@ pub struct TabTooltip {
     pub x: f32,
     pub width: f32,
     pub lines: Vec<String>,
-    pub bold_title_lines: usize,
+    label_specs: Vec<ChromeLabelSpec>,
 }
 
 impl TabTooltip {
+    pub fn new(
+        x: f32,
+        width: f32,
+        lines: Vec<String>,
+        bold_title_lines: usize,
+        cell: (f32, f32),
+    ) -> Self {
+        let (cell_w, cell_h) = cell;
+        let label_specs = (0..lines.len())
+            .map(|index| ChromeLabelSpec {
+                x: x + cell_w * 0.5,
+                y: cell_h * (0.25 + index as f32),
+                centered_width: None,
+                fitted_height: Some(cell_h),
+                attrs: if index < bold_title_lines {
+                    CellAttrs::BOLD
+                } else {
+                    CellAttrs::empty()
+                },
+            })
+            .collect();
+        Self {
+            x,
+            width,
+            lines,
+            label_specs,
+        }
+    }
+
     pub fn line_attrs(
         &self,
         index: usize,
     ) -> CellAttrs {
-        if index < self.bold_title_lines {
-            CellAttrs::BOLD
-        } else {
-            CellAttrs::empty()
-        }
+        self.label_specs[index].attrs
+    }
+
+    pub fn labels(
+        &self,
+        panel_y: f32,
+    ) -> impl Iterator<Item = (&str, ChromeLabelSpec)> {
+        self.lines
+            .iter()
+            .zip(&self.label_specs)
+            .map(move |(line, &spec)| {
+                (
+                    line.as_str(),
+                    ChromeLabelSpec {
+                        y: panel_y + spec.y,
+                        ..spec
+                    },
+                )
+            })
     }
 }
 
@@ -121,7 +165,7 @@ pub struct TabVisual {
     bg: Srgb<u8>,
     active: bool,
     pub label: String,
-    pub label_x: f32,
+    pub label_spec: ChromeLabelSpec,
     activity: Option<ActivityVisual>,
 }
 
@@ -541,6 +585,7 @@ pub struct TabBarButtonVisual {
     pub width: f32,
     pub bg: Option<Srgb<u8>>,
     pub label: SmolStr,
+    pub label_spec: ChromeLabelSpec,
 }
 
 pub struct WindowButtonVisual {
@@ -548,6 +593,7 @@ pub struct WindowButtonVisual {
     pub width: f32,
     pub bg: Option<Srgb<u8>>,
     pub label: &'static str,
+    pub label_spec: ChromeLabelSpec,
 }
 
 fn tab_bar_backgrounds(
@@ -594,6 +640,16 @@ pub fn build_tab_bar_plan(
         (fg, tab_bar_backgrounds(config41::default_bg(), fg))
     };
     let layout = build_tab_bar_layout(entries.len(), surface_w, cell_w);
+    let cell_h = fonts.cell_height() as f32;
+    let bar_h = crate::layout::tab_bar_height(fonts.cell_height()) as f32;
+    let label_y = ((bar_h - cell_h) * 0.5).round();
+    let control = ChromeLabelSpec {
+        x: 0.0,
+        y: label_y,
+        centered_width: None,
+        fitted_height: Some(cell_h),
+        attrs: CellAttrs::empty(),
+    };
     let mut tooltip = None;
     let mut dragged_tab = None;
     let mut drop_slot = None;
@@ -634,7 +690,11 @@ pub fn build_tab_bar_plan(
                 width: region.width,
                 bg,
                 active: tab.active,
-                label_x: x + label_inset,
+                label_spec: ChromeLabelSpec {
+                    x: x + label_inset,
+                    y: label_y + tab_title_offset(cell_h),
+                    ..control
+                },
                 label,
                 activity: tab
                     .activity
@@ -651,6 +711,11 @@ pub fn build_tab_bar_plan(
 
     let new_tab_button = TabBarButtonVisual {
         x: layout.new_tab_button.x,
+        label_spec: ChromeLabelSpec {
+            x: layout.new_tab_button.x,
+            centered_width: Some(layout.new_tab_button.width),
+            ..control
+        },
         width: layout.new_tab_button.width,
         bg: Some(match hovered_button {
             Some(TabBarHover::NewTab) => hover_bg,
@@ -672,6 +737,7 @@ pub fn build_tab_bar_plan(
         label_fg,
         base_bg,
         hover_bg,
+        control,
     );
 
     TabBarPlan {
@@ -734,6 +800,7 @@ fn window_buttons(
     label_fg: Srgb<u8>,
     base_bg: Srgb<u8>,
     hover_bg: Srgb<u8>,
+    control: ChromeLabelSpec,
 ) -> [WindowButtonVisual; 3] {
     let button_labels = [
         "\u{1F5D5}",
@@ -759,6 +826,11 @@ fn window_buttons(
                 }
             }),
         label: button_labels[i],
+        label_spec: ChromeLabelSpec {
+            x: layout.buttons[i].x,
+            centered_width: Some(layout.buttons[i].width),
+            ..control
+        },
     })
 }
 
@@ -860,12 +932,14 @@ fn build_tab_tooltip(
         }
     }
     let width = ((width_cells + 1) as f32 * cell_w).min(available_w);
-    TabTooltip {
-        x: tab_x.clamp(edge, (surface_w - edge - width).max(edge)),
+    let x = tab_x.clamp(edge, (surface_w - edge - width).max(edge));
+    TabTooltip::new(
+        x,
         width,
         lines,
         bold_title_lines,
-    }
+        (cell_w, fonts.cell_height() as f32),
+    )
 }
 
 pub fn build_tab_bar_layout(
@@ -970,7 +1044,7 @@ pub fn shape_chrome_label(
     attrs: CellAttrs,
 ) -> Vec<font41::ShapedGlyph> {
     let cells = measured_cells(text, usize::MAX, |g| label_columns(font_system, attrs, g));
-    font_system.shape_row(&cells, &vec![attrs; cells.len()])
+    font_system.shape_uniform_row(&cells, attrs)
 }
 
 pub fn fitted_ink_origin_y(
@@ -1324,7 +1398,7 @@ mod tests {
             assert_eq!(plan.tabs[0].x, neighbor_x);
             let dragged = plan.dragged_tab.unwrap();
             assert_eq!(dragged.x, 45.0);
-            assert_eq!(dragged.label_x, 55.0);
+            assert_eq!(dragged.label_spec.x, 55.0);
         };
 
         check_drag(&tabs, 100.0);

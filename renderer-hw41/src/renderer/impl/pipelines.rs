@@ -880,7 +880,12 @@ mod tests {
         let over = image_geometry(layers.above_text);
         assert_eq!(over.batches.len(), if stream_images { 8 } else { 1 });
         let mut uploads = RendererUploads::default();
-        upload_image_geometry(&device, &queue, &mut uploads.under_image, &deep);
+        upload_image_geometry(
+            &device,
+            &queue,
+            &mut uploads.images[super::super::ImageLayer::Under as usize],
+            &deep,
+        );
 
         let upload_bg = |upload: &mut GeometryUpload, geometry: &BgGeometry| {
             upload.upload(
@@ -895,8 +900,18 @@ mod tests {
         for (split_ink, draw_ink) in [(false, false), (true, true), (false, true)] {
             if split_ink {
                 assert!(layer.update_ink(&device, image_atlas.bind_group_layout(), true, false));
-                upload_image_geometry(&device, &queue, &mut uploads.middle_image, &middle);
-                upload_image_geometry(&device, &queue, &mut uploads.over_image, &over);
+                upload_image_geometry(
+                    &device,
+                    &queue,
+                    &mut uploads.images[super::super::ImageLayer::Middle as usize],
+                    &middle,
+                );
+                upload_image_geometry(
+                    &device,
+                    &queue,
+                    &mut uploads.images[super::super::ImageLayer::Over as usize],
+                    &over,
+                );
                 let mut chrome = BgGeometry::default();
                 push_rect(
                     5.0,
@@ -916,8 +931,18 @@ mod tests {
                 }
                 assert!(layer.update_ink(&device, image_atlas.bind_group_layout(), false, false));
                 let empty = Default::default();
-                upload_image_geometry(&device, &queue, &mut uploads.middle_image, &empty);
-                upload_image_geometry(&device, &queue, &mut uploads.over_image, &empty);
+                upload_image_geometry(
+                    &device,
+                    &queue,
+                    &mut uploads.images[super::super::ImageLayer::Middle as usize],
+                    &empty,
+                );
+                upload_image_geometry(
+                    &device,
+                    &queue,
+                    &mut uploads.images[super::super::ImageLayer::Over as usize],
+                    &empty,
+                );
                 upload_bg(&mut uploads.chrome.bg, &BgGeometry::default());
             }
             for opacity in [0, 128, 255] {

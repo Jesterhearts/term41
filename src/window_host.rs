@@ -126,7 +126,7 @@ use state::ReportedMousePress;
 use state::SelectionAutoscroll;
 use state::SelectionCopySource;
 pub(crate) use state::SessionLaunchData;
-pub(crate) use state::SoftwareMessage;
+pub(crate) use state::SoftwareRendererUpdate;
 pub(crate) use state::StartupState;
 #[cfg(feature = "hardware-accelerated")]
 pub(crate) use state::SurfaceMessage;

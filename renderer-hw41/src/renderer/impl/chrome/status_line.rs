@@ -7,9 +7,8 @@ use renderer41::paint::status_line_marker_glyph;
 use renderer41::paint::status_line_marker_rect;
 use terminal41::TermSnapshot;
 
-use super::super::geometry::FgGeometry;
+use super::super::geometry::PaintLayer;
 use super::super::geometry::push_fg_quad;
-use super::super::vertices::BgVertex;
 use super::super::vertices::pack_color;
 use super::super::vertices::push_rect;
 use super::GlyphUploader;
@@ -20,9 +19,7 @@ pub(in crate::renderer::r#impl) fn render_status_line_chrome(
     snap: &TermSnapshot,
     surface_w: f32,
     layout: &FrameLayout,
-    bg_vertices: &mut Vec<BgVertex>,
-    bg_indices: &mut Vec<u32>,
-    fg: &mut FgGeometry,
+    layer: &mut PaintLayer,
 ) {
     let Some(row) = snap.status_line_row else {
         return;
@@ -30,7 +27,15 @@ pub(in crate::renderer::r#impl) fn render_status_line_chrome(
     let (y, bottom) = snapshot_row_y_edges(row, snap, layout);
     let border = pack_color(&status_line_chrome_color(snap), 255);
     for (x, y, w, h) in status_line_border_rects(y, bottom, surface_w, layout.cell_h) {
-        push_rect(x, y, w, h, border, bg_vertices, bg_indices);
+        push_rect(
+            x,
+            y,
+            w,
+            h,
+            border,
+            &mut layer.bg.vertices,
+            &mut layer.bg.indices,
+        );
     }
 
     if layout.gutter_px <= 0.0 {
@@ -54,7 +59,7 @@ pub(in crate::renderer::r#impl) fn render_status_line_chrome(
     };
     let (u, v) = (slot.x(), slot.y());
     push_fg_quad(
-        fg,
+        &mut layer.fg,
         slot.page_index,
         [
             [rect.left, rect.top],

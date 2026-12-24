@@ -144,6 +144,79 @@ pub fn chrome_label_raster_request<'a>(
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct ChromeLabelSpec {
+    pub x: f32,
+    pub y: f32,
+    pub centered_width: Option<f32>,
+    pub fitted_height: Option<f32>,
+    pub attrs: CellAttrs,
+}
+
+pub struct ChromeGlyphInk {
+    pub origin: (f32, f32),
+    pub size: (u32, u32),
+}
+
+impl ChromeGlyphInk {
+    pub fn new(
+        glyph: &font41::ShapedGlyph,
+        bearing: (i32, i32),
+        size: (u32, u32),
+        cell: (f32, f32),
+    ) -> Self {
+        Self {
+            origin: (
+                glyph.col as f32 * cell.0 + bearing.0 as f32 + glyph.x_offset,
+                cell.1 - bearing.1 as f32 - glyph.y_offset,
+            ),
+            size,
+        }
+    }
+}
+
+pub struct ChromeLabelLayout {
+    origin: (f32, f32),
+    clip: Option<(f32, f32)>,
+}
+
+impl ChromeLabelLayout {
+    pub fn place(
+        &self,
+        ink: &ChromeGlyphInk,
+    ) -> Option<crate::text::GlyphPlacement> {
+        place_chrome_label_glyph(self.origin, ink.origin, ink.size, self.clip)
+    }
+}
+
+pub fn layout_chrome_label<'a>(
+    spec: ChromeLabelSpec,
+    glyphs: impl Iterator<Item = &'a ChromeGlyphInk>,
+) -> Option<ChromeLabelLayout> {
+    let mut ink = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for glyph in glyphs {
+        let (x, y) = glyph.origin;
+        ink[0] = ink[0].min(x);
+        ink[1] = ink[1].min(y);
+        ink[2] = ink[2].max(x + glyph.size.0 as f32);
+        ink[3] = ink[3].max(y + glyph.size.1 as f32);
+    }
+    ink[0].is_finite().then(|| ChromeLabelLayout {
+        origin: chrome_label_origin(
+            (spec.x, spec.y),
+            spec.centered_width,
+            spec.fitted_height,
+            ink,
+        ),
+        clip: spec.centered_width.map(|width| (spec.x, spec.x + width)),
+    })
+}
+
 pub fn chrome_label_origin(
     (x, y): (f32, f32),
     centered_width: Option<f32>,

@@ -14,10 +14,14 @@ use terminal41::TerminalProcessor;
 
 use super::script_status;
 use super::tab_presentation::FramePresentationState;
+use super::tab_presentation::PresentedTabBar;
 #[cfg(all(test, unix))]
 use super::test_support;
+use crate::app_events::WindowLifecycleEvent;
+use crate::app_events::WindowProxy;
 use crate::scripting::StatusText;
 use crate::session;
+use crate::window_host::InputState;
 use crate::window_host::TabId;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,24 +40,239 @@ pub(crate) struct PreparedTerminalFrame {
     source: TerminalFrameSource,
 }
 
-pub(crate) fn frame_chrome<'a>(
-    interaction: &'a FramePresentationState,
-    tabs: &'a [renderer41::TabBarEntry<'a>],
-    new_tab_text: smol_str::SmolStr,
-    maximized: bool,
-) -> FrameChrome<'a> {
-    FrameChrome {
-        tabs,
-        new_tab_text,
-        hovered_button: interaction.hovered_button,
-        maximized,
-        tab_menu: interaction
-            .tab_context_menu
-            .as_ref()
-            .map(|menu| (menu.x, menu.hovered_item)),
-        gutter_popup: interaction.gutter_popup.as_ref(),
-        command_editor: interaction.command_editor.as_ref(),
+pub(crate) struct WindowFrameSource<'a> {
+    pub id: TabId,
+    pub route: &'a Arc<session::SessionRoute>,
+    pub terminal: &'a Mutex<terminal41::Terminal>,
+    pub worker_failed: bool,
+    pub startup_grid: Option<(u32, u32)>,
+}
+
+pub(crate) struct PreparedWindowFrame {
+    pub terminal: PreparedTerminalFrame,
+    pub interaction: FramePresentationState,
+    snapshots: Vec<(TabId, Arc<terminal41::TermSnapshot>)>,
+    id: TabId,
+    route: Arc<session::SessionRoute>,
+}
+
+pub(crate) struct PendingWindowFrame {
+    pub id: TabId,
+    pub terminal: PreparedTerminalFrame,
+    pub route: Arc<session::SessionRoute>,
+    pub tab_bar: PresentedTabBar,
+}
+
+pub(crate) fn read_snapshot(
+    output: &Mutex<terminal41::TermSnapshotOutput>
+) -> Arc<terminal41::TermSnapshot> {
+    output.lock().read().clone()
+}
+
+pub(crate) struct WindowSnapshots {
+    tabs: Vec<(TabId, Arc<terminal41::TermSnapshot>)>,
+    active: Arc<terminal41::TermSnapshot>,
+}
+
+#[cfg(feature = "hardware-accelerated")]
+impl WindowSnapshots {
+    pub(crate) fn active(&self) -> &terminal41::TermSnapshot {
+        &self.active
     }
+}
+
+pub(crate) fn collect_window_snapshots<'a>(
+    snapshots: impl Iterator<Item = (TabId, &'a Mutex<terminal41::TermSnapshotOutput>)>,
+    active: TabId,
+    active_output: &Mutex<terminal41::TermSnapshotOutput>,
+) -> WindowSnapshots {
+    let mut tabs: Vec<_> = snapshots
+        .map(|(id, output)| (id, read_snapshot(output)))
+        .collect();
+    let active_snapshot = tabs.iter().find(|(id, _)| *id == active).map_or_else(
+        || read_snapshot(active_output),
+        |(_, snapshot)| snapshot.clone(),
+    );
+    if tabs.is_empty() {
+        // The software host can still paint a retained endpoint after its
+        // entry is removed from the window's tab order.
+        tabs.push((active, active_snapshot.clone()));
+    }
+    WindowSnapshots {
+        tabs,
+        active: active_snapshot,
+    }
+}
+
+pub(crate) fn prepare_window_frame(
+    source: WindowFrameSource<'_>,
+    snapshots: WindowSnapshots,
+    active_output: &Mutex<terminal41::TermSnapshotOutput>,
+    row_pitch: FrameRowPitch,
+    editing_tab: Option<TabId>,
+    script_status: Option<(&StatusText, u64)>,
+    input: &Mutex<InputState>,
+) -> PreparedWindowFrame {
+    // Scripts and startup sizing can take time. Use a newer active snapshot
+    // if it is ready, without waiting for a reader or the parser.
+    let refreshed = active_output
+        .try_lock()
+        .map(|mut output| output.read().clone());
+    let incoming = refreshed.as_ref().unwrap_or(&snapshots.active);
+    let terminal = prepare_window_terminal(incoming, &source, row_pitch, script_status);
+    let mut interaction = FramePresentationState::capture(
+        &mut input.lock(),
+        editing_tab,
+        terminal.image_tooltips_possible(),
+    );
+    terminal.filter_interaction(&mut interaction);
+    PreparedWindowFrame {
+        terminal,
+        interaction,
+        snapshots: snapshots.tabs,
+        id: source.id,
+        route: source.route.clone(),
+    }
+}
+
+impl PreparedWindowFrame {
+    pub(crate) fn tabs<'a>(
+        &'a self,
+        script_title: Option<&'a str>,
+        surface_width: u32,
+        cell: (u32, u32),
+    ) -> (PresentedTabBar, Vec<renderer41::TabBarEntry<'a>>) {
+        let (slots, entries) = self.interaction.entries(
+            self.snapshots.iter().map(|(id, snapshot)| {
+                (
+                    *id,
+                    snapshot.current_title.as_deref(),
+                    snapshot.activity.as_ref(),
+                )
+            }),
+            self.id,
+            script_title,
+        );
+        (
+            PresentedTabBar::new(surface_width, cell.0, cell.1, slots, &entries),
+            entries,
+        )
+    }
+
+    pub(crate) fn chrome<'a>(
+        &'a self,
+        tabs: &'a [renderer41::TabBarEntry<'a>],
+        new_tab_text: smol_str::SmolStr,
+        maximized: bool,
+    ) -> FrameChrome<'a> {
+        let interaction = &self.interaction;
+        FrameChrome {
+            tabs,
+            new_tab_text,
+            hovered_button: interaction.hovered_button,
+            maximized,
+            tab_menu: interaction
+                .tab_context_menu
+                .as_ref()
+                .map(|menu| (menu.x, menu.hovered_item)),
+            gutter_popup: interaction.gutter_popup.as_ref(),
+            command_editor: interaction.command_editor.as_ref(),
+        }
+    }
+
+    pub(crate) fn into_pending(
+        self,
+        tab_bar: PresentedTabBar,
+    ) -> PendingWindowFrame {
+        PendingWindowFrame {
+            id: self.id,
+            terminal: self.terminal,
+            route: self.route,
+            tab_bar,
+        }
+    }
+}
+
+pub(crate) fn commit_window_frame(
+    frame: PendingWindowFrame,
+    presented: bool,
+    input: &Mutex<InputState>,
+    launch_presented: &mut bool,
+    proxy: &WindowProxy,
+) {
+    let PendingWindowFrame {
+        id,
+        terminal,
+        route,
+        tab_bar,
+    } = frame;
+    terminal.commit_if_presented(&route, presented);
+    if presented {
+        input
+            .lock()
+            .record_terminal_presentation(id, tab_bar, terminal.image_tooltips_possible());
+        if terminal.acknowledge_launch(launch_presented) {
+            proxy.send_lifecycle_event(WindowLifecycleEvent::LaunchPresented);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum FrameRowPitch {
+    Fit {
+        cell_height: u32,
+        surface_height: u32,
+    },
+    #[cfg(test)]
+    Fixed(f32),
+    #[cfg(test)]
+    Unavailable,
+}
+
+impl FrameRowPitch {
+    fn resolve(
+        self,
+        snapshot: &terminal41::TermSnapshot,
+    ) -> f32 {
+        match self {
+            Self::Fit {
+                cell_height,
+                surface_height,
+            } => renderer41::layout::FrameLayout::snapshot_row_pitch(
+                cell_height,
+                true,
+                surface_height,
+                snapshot,
+            ),
+            #[cfg(test)]
+            Self::Fixed(pitch) => pitch,
+            #[cfg(test)]
+            Self::Unavailable => panic!("the retained scene must not sample live images"),
+        }
+    }
+}
+
+pub(crate) fn prepare_window_terminal(
+    snapshot: &Arc<terminal41::TermSnapshot>,
+    source: &WindowFrameSource<'_>,
+    pitch: FrameRowPitch,
+    script_status: Option<(&StatusText, u64)>,
+) -> PreparedTerminalFrame {
+    if !snapshot.synchronized_update_active
+        && source
+            .startup_grid
+            .is_some_and(|grid| grid != (snapshot.viewport_cols, snapshot.total_rows))
+    {
+        return prepare_pending_terminal_frame(snapshot, source.route, source.worker_failed);
+    }
+    prepare_terminal_frame(
+        snapshot,
+        source.route,
+        source.terminal,
+        source.worker_failed,
+        pitch,
+        script_status,
+    )
 }
 
 impl PreparedTerminalFrame {
@@ -193,7 +412,7 @@ fn chrome_only_scene(incoming: &terminal41::TermSnapshot) -> session::PresentedT
     }
 }
 
-pub(crate) fn prepare_pending_terminal_frame(
+fn prepare_pending_terminal_frame(
     incoming: &terminal41::TermSnapshot,
     route: &session::SessionRoute,
     worker_failed: bool,
@@ -232,7 +451,7 @@ pub(crate) fn prepare_terminal_frame(
     route: &session::SessionRoute,
     terminal: &Mutex<terminal41::Terminal>,
     worker_failed: bool,
-    row_pitch: impl FnOnce(&terminal41::TermSnapshot) -> f32,
+    row_pitch: FrameRowPitch,
     script_status: Option<(&StatusText, u64)>,
 ) -> PreparedTerminalFrame {
     let (mut scene, source, selection) = if incoming.synchronized_update_active {
@@ -261,7 +480,7 @@ pub(crate) fn prepare_terminal_frame(
             return prepare_pending_terminal_frame(incoming, route, worker_failed);
         }
         let sampled_at = Instant::now();
-        let pitch = std::cell::LazyCell::new(|| row_pitch(incoming));
+        let pitch = std::cell::LazyCell::new(|| row_pitch.resolve(incoming));
         // Only resample animations or pitch-dependent clipping when the
         // producer still has this grid. Never wait for or mix in newer rows.
         let images = if incoming.visuals.needs_image_sample(|| *pitch)
@@ -315,7 +534,14 @@ fn sticky_prompt_reuses_the_published_row_and_skips_cloning_when_covered() {
     snapshot.visuals.sticky_prompt = Some(prompt.clone());
     let mut snapshot = Arc::new(snapshot);
     let prepare = |snapshot: &Arc<terminal41::TermSnapshot>| {
-        prepare_terminal_frame(snapshot, &tab.route, &tab.terminal, false, |_| 16.0, None)
+        prepare_terminal_frame(
+            snapshot,
+            &tab.route,
+            &tab.terminal,
+            false,
+            FrameRowPitch::Fixed(16.0),
+            None,
+        )
     };
 
     for _ in 0..2 {
@@ -349,7 +575,7 @@ fn synchronized_status_refresh_preserves_host_text_and_does_not_repeat_script_te
             &tab.route,
             &tab.terminal,
             false,
-            |_| 16.0,
+            FrameRowPitch::Fixed(16.0),
             Some((&script, 1)),
         )
     };
@@ -407,7 +633,14 @@ fn newer_parser_output_cannot_starve_published_rows_or_mix_image_generations() {
         output.read().clone()
     };
     let prepare = |snapshot| {
-        prepare_terminal_frame(snapshot, &tab.route, &tab.terminal, false, |_| 15.5, None)
+        prepare_terminal_frame(
+            snapshot,
+            &tab.route,
+            &tab.terminal,
+            false,
+            FrameRowPitch::Fixed(15.5),
+            None,
+        )
     };
     let initial = publish(b"first\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
     let painted = prepare(&initial);

@@ -5,6 +5,7 @@
 pub mod card;
 pub mod consent;
 pub mod decorations;
+pub mod frame_overlay;
 pub mod frame_state;
 mod gutter_popup;
 pub mod image;
@@ -17,8 +18,9 @@ mod tab_ui;
 pub mod text;
 mod ui_state;
 
+pub use frame_overlay::FrameOverlayScene;
+pub use frame_overlay::build_frame_overlay_scene;
 pub use frame_state::CURSOR_BLINK_HALF_PERIOD;
-pub use frame_state::should_suspend_terminal_area;
 pub use gutter_popup::GUTTER_MENU_ITEMS;
 pub use gutter_popup::GutterCopyAction;
 pub use gutter_popup::GutterMenuAction;

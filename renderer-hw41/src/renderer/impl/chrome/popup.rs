@@ -1,10 +1,9 @@
 #[cfg(test)]
 use config41::ColorPalette;
 use font41::FontSystem;
-use font41::attrs::CellAttrs;
 use renderer41::card::CardPaint;
+#[cfg(test)]
 use renderer41::card::CardStyle;
-use renderer41::card::card_paint;
 use renderer41::layout::FrameLayout;
 use renderer41::overlay::Label;
 use renderer41::overlay::Overlay;
@@ -13,9 +12,10 @@ use renderer41::text::place_overlay_glyph;
 #[cfg(test)]
 use smol_str::SmolStr;
 
+use super::super::geometry::BgGeometry;
 use super::super::geometry::FgGeometry;
+use super::super::geometry::PaintLayer;
 use super::super::geometry::push_fg_quad;
-use super::super::vertices::BgVertex;
 use super::super::vertices::pack_color;
 use super::super::vertices::push_rect;
 use super::GlyphUploader;
@@ -29,11 +29,9 @@ pub(in crate::renderer::r#impl) fn render_overlay(
     font_system: &mut FontSystem,
     overlay: Overlay,
     layout: &FrameLayout,
-    bg_vertices: &mut Vec<BgVertex>,
-    bg_indices: &mut Vec<u32>,
-    fg: &mut FgGeometry,
+    layer: &mut PaintLayer,
 ) -> bool {
-    push_card_paint(overlay.rects, bg_vertices, bg_indices);
+    push_card_paint(overlay.rects, &mut layer.bg);
     let mut text_complete = true;
     for label in overlay.labels {
         text_complete &= render_banded_overlay_label(
@@ -42,13 +40,13 @@ pub(in crate::renderer::r#impl) fn render_overlay(
             &label,
             layout,
             overlay.text_band,
-            fg,
+            &mut layer.fg,
         );
     }
     text_complete
 }
 
-pub(super) fn render_overlay_label(
+pub(in crate::renderer::r#impl) fn render_overlay_label(
     uploader: &mut GlyphUploader<'_>,
     font_system: &mut FontSystem,
     label: &Label,
@@ -66,8 +64,7 @@ fn render_banded_overlay_label(
     text_band: Option<(f32, f32)>,
     fg: &mut FgGeometry,
 ) -> bool {
-    let attrs = vec![CellAttrs::default(); label.cells.len()];
-    let shaped = font_system.shape_row(&label.cells, &attrs);
+    let shaped = font_system.shape_plain_row(&label.cells);
     let color = pack_color(&label.color, 255);
     let [red, green, blue, _] = color.to_be_bytes();
 
@@ -305,19 +302,9 @@ fn gpu_shapes_the_last_page_of_long_permission_details() {
     atlas.end_frame();
 }
 
-pub(super) fn push_card(
-    panel: (f32, f32, f32, f32),
-    style: &CardStyle,
-    bg_vertices: &mut Vec<BgVertex>,
-    bg_indices: &mut Vec<u32>,
-) {
-    push_card_paint(card_paint(panel, style), bg_vertices, bg_indices);
-}
-
 pub(super) fn push_card_paint(
     paint: Vec<CardPaint>,
-    bg_vertices: &mut Vec<BgVertex>,
-    bg_indices: &mut Vec<u32>,
+    bg: &mut BgGeometry,
 ) {
     for CardPaint {
         rect: (x, y, w, h),
@@ -331,8 +318,8 @@ pub(super) fn push_card_paint(
             w,
             h,
             pack_color(&color, alpha),
-            bg_vertices,
-            bg_indices,
+            &mut bg.vertices,
+            &mut bg.indices,
         );
     }
 }

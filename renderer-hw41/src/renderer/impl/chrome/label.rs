@@ -1,15 +1,12 @@
 use font41::FontSystem;
-use font41::attrs::CellAttrs;
-use renderer41::paint::chrome_label_origin;
+use renderer41::paint::ChromeGlyphInk;
+use renderer41::paint::ChromeLabelSpec;
 use renderer41::paint::chrome_label_raster_request;
-use renderer41::paint::place_chrome_label_glyph;
+use renderer41::paint::layout_chrome_label;
 use renderer41::paint::shape_chrome_label;
 
 use super::super::geometry::FgGeometry;
 use super::super::geometry::push_fg_quad;
-use super::super::vertices::LabelGlyph;
-use super::super::vertices::label_ink_bounds;
-use super::super::vertices::label_ink_y_bounds;
 use super::GlyphUploader;
 
 /// Shape a short text string and emit foreground glyph quads at the
@@ -19,17 +16,15 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
     uploader: &mut GlyphUploader<'_>,
     font_system: &mut FontSystem,
     text: &str,
-    attrs: CellAttrs,
-    x: f32,
-    y: f32,
-    baseline: f32,
-    cell_w: f32,
-    centered_width: Option<f32>,
-    fitted_height: Option<f32>,
+    spec: ChromeLabelSpec,
     color: u32,
     fg: &mut FgGeometry,
 ) {
-    let shaped = shape_chrome_label(font_system, text, attrs);
+    let shaped = shape_chrome_label(font_system, text, spec.attrs);
+    let cell = (
+        font_system.cell_width() as f32,
+        font_system.baseline_offset(),
+    );
     let mut glyphs = Vec::with_capacity(shaped.len());
     let [red, green, blue, _] = color.to_be_bytes();
 
@@ -38,7 +33,7 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
             uploader.device,
             uploader.queue,
             font_system,
-            chrome_label_raster_request(font_system, sg, attrs, [red, green, blue]),
+            chrome_label_raster_request(font_system, sg, spec.attrs, [red, green, blue]),
         ) else {
             continue;
         };
@@ -46,35 +41,19 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
             continue;
         }
 
-        glyphs.push(LabelGlyph {
-            slot,
-            col: sg.col,
-            x_offset: sg.x_offset,
-            y_offset: sg.y_offset,
-        });
+        let ink = ChromeGlyphInk::new(
+            sg,
+            (slot.bearing_x, slot.bearing_y),
+            (slot.width(), slot.height()),
+            cell,
+        );
+        glyphs.push((ink, slot));
     }
-
-    let control = centered_width.map(|width| (x, x + width));
-    let Some((left, right)) = label_ink_bounds(&glyphs, cell_w) else {
+    let Some(layout) = layout_chrome_label(spec, glyphs.iter().map(|(ink, _)| ink)) else {
         return;
     };
-    let Some((top, bottom)) = label_ink_y_bounds(&glyphs, baseline) else {
-        return;
-    };
-    let origin = chrome_label_origin(
-        (x, y),
-        centered_width,
-        fitted_height,
-        [left, top, right, bottom],
-    );
-
-    for glyph in glyphs {
-        let slot = glyph.slot;
-        let gx = glyph.col as f32 * cell_w + slot.bearing_x as f32 + glyph.x_offset;
-        let gy = baseline - slot.bearing_y as f32 - glyph.y_offset;
-        let Some(placed) =
-            place_chrome_label_glyph(origin, (gx, gy), (slot.width(), slot.height()), control)
-        else {
+    for (ink, slot) in glyphs {
+        let Some(placed) = layout.place(&ink) else {
             continue;
         };
         let (u, v) = (slot.x() as f32, slot.y() as f32);

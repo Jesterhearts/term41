@@ -24,16 +24,9 @@ const MAX_PREVIEW_WORKERS: usize = 4;
 const CAPTURE_RETRY: Duration = Duration::from_millis(16);
 const DECODER_RETRY: Duration = Duration::from_millis(100);
 
-static PREVIEW_WORKERS: parking_lot::Mutex<PreviewWorkers> =
-    parking_lot::Mutex::new(PreviewWorkers {
-        queued: VecDeque::new(),
-        running: 0,
-    });
-
-struct PreviewWorkers {
-    queued: VecDeque<PreviewRequest>,
-    running: usize,
-}
+static PREVIEW_SLOTS: runtime41::BoundedSlots = runtime41::BoundedSlots::new(MAX_PREVIEW_WORKERS);
+static PREVIEW_QUEUE: parking_lot::Mutex<VecDeque<PreviewRequest>> =
+    parking_lot::Mutex::new(VecDeque::new());
 
 struct PreviewRequest {
     path: PathBuf,
@@ -50,9 +43,8 @@ struct PendingPreview {
 impl Drop for PendingPreview {
     fn drop(&mut self) {
         self.canceled.store(true, Ordering::Release);
-        PREVIEW_WORKERS
+        PREVIEW_QUEUE
             .lock()
-            .queued
             .retain(|request| !Arc::ptr_eq(&self.canceled, &request.canceled));
     }
 }
@@ -150,61 +142,61 @@ fn prepare(
     let path = path?.to_path_buf();
     let (sender, result) = mpsc::channel();
     let canceled = Arc::new(AtomicBool::new(false));
-    let mut workers = PREVIEW_WORKERS.lock();
+    let mut queued = PREVIEW_QUEUE.lock();
     // Each live window can queue one request. Closing the window or replacing
     // its wallpaper removes that request and cancels any in-flight wait.
-    workers.queued.push_back(PreviewRequest {
+    queued.push_back(PreviewRequest {
         path,
         events,
         sender,
         canceled: canceled.clone(),
     });
-    if workers.running < MAX_PREVIEW_WORKERS {
-        match std::thread::Builder::new()
-            .name("wallpaper-preview".into())
-            .spawn(prepare_queued_previews)
-        {
-            Ok(_) => workers.running += 1,
-            Err(error) => {
-                tracing::warn!("Could not start wallpaper preview worker: {error}");
-                if workers.running == 0 {
-                    workers.queued.pop_back();
-                    return None;
-                }
-            }
+    if let Some(slot) = PREVIEW_SLOTS.try_acquire()
+        && let Err(error) = runtime41::spawn_blocking(move || prepare_queued_previews(slot))
+    {
+        tracing::warn!("Could not start wallpaper preview worker: {error}");
+        if !PREVIEW_SLOTS.has_active() {
+            queued.pop_back();
+            return None;
         }
     }
     Some(PendingPreview { result, canceled })
 }
 
-fn prepare_queued_previews() {
+fn prepare_queued_previews(slot: runtime41::SlotPermit<'static>) {
     loop {
         let request = {
-            let mut workers = PREVIEW_WORKERS.lock();
-            let Some(request) = workers.queued.pop_front() else {
-                workers.running -= 1;
+            let mut queued = PREVIEW_QUEUE.lock();
+            let Some(request) = queued.pop_front() else {
+                // Release the permit while holding the queue lock. A new
+                // request must either find a running worker or start one.
+                drop(slot);
                 return;
             };
             request
         };
-        let PreviewRequest {
-            path,
-            events,
-            sender,
-            canceled,
-        } = request;
-        // Do not persist clipboard contents or cover a pasted wallpaper.
-        if canceled.load(Ordering::Acquire)
-            || super::pasted_background::find_pasted_background().is_some()
-        {
-            continue;
-        }
-        let cache = config41::cache_dir_path().map(|dir| dir.join("startup-v1.rgba"));
-        if let Err(error) = prepare_preview(path, cache.as_deref(), &canceled, |background| {
-            !canceled.load(Ordering::Acquire) && publish_preview(&sender, &events, background)
-        }) {
-            tracing::debug!("Could not prepare startup wallpaper: {error}");
-        }
+        utils41::run_isolated(|| prepare_queued_preview(request));
+    }
+}
+
+fn prepare_queued_preview(request: PreviewRequest) {
+    let PreviewRequest {
+        path,
+        events,
+        sender,
+        canceled,
+    } = request;
+    // Startup previews must not persist clipboard contents or cover a paste.
+    if canceled.load(Ordering::Acquire)
+        || super::pasted_background::find_pasted_background().is_some()
+    {
+        return;
+    }
+    let cache = config41::cache_dir_path().map(|dir| dir.join("startup-v1.rgba"));
+    if let Err(error) = prepare_preview(path, cache.as_deref(), &canceled, |background| {
+        !canceled.load(Ordering::Acquire) && publish_preview(&sender, &events, background)
+    }) {
+        tracing::debug!("Could not prepare startup wallpaper: {error}");
     }
 }
 

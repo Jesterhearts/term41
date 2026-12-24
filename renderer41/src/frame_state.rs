@@ -151,17 +151,6 @@ pub fn next_text_blink_deadline(
     Some(frame_time + duration_until_next_phase(elapsed, half_period))
 }
 
-pub fn should_suspend_terminal_area(
-    active_tab_id: TabId,
-    last_rendered_tab_id: Option<TabId>,
-    synchronized_update_active: bool,
-    terminal_layer_needs_repaint: bool,
-) -> bool {
-    synchronized_update_active
-        && !terminal_layer_needs_repaint
-        && last_rendered_tab_id == Some(active_tab_id)
-}
-
 /// Keep the last painted terminal geometry and paint settings, with a live
 /// status row when it still occupies the same space.
 pub fn suspended_terminal_snapshot(
@@ -423,46 +412,6 @@ mod tests {
         assert!(Arc::ptr_eq(
             resized.rows.last().unwrap(),
             presented.rows.last().unwrap()
-        ));
-    }
-
-    #[test]
-    fn synchronized_update_suspends_previously_rendered_terminal_area() {
-        assert!(should_suspend_terminal_area(
-            TabId(7),
-            Some(TabId(7)),
-            true,
-            false
-        ));
-    }
-
-    #[test]
-    fn synchronized_update_does_not_reuse_another_tabs_terminal_area() {
-        assert!(!should_suspend_terminal_area(
-            TabId(7),
-            Some(TabId(6)),
-            true,
-            false
-        ));
-    }
-
-    #[test]
-    fn terminal_area_not_suspended_when_synchronized_update_is_inactive() {
-        assert!(!should_suspend_terminal_area(
-            TabId(7),
-            Some(TabId(7)),
-            false,
-            false
-        ));
-    }
-
-    #[test]
-    fn terminal_area_is_repainted_after_texture_replacement_during_sync() {
-        assert!(!should_suspend_terminal_area(
-            TabId(7),
-            Some(TabId(7)),
-            true,
-            true
         ));
     }
 }

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -16,17 +15,19 @@ use super::InputState;
 use super::StartupState;
 use super::TabId;
 use super::WindowHost;
-use super::state::SoftwareMessage;
+use super::state::SoftwareRendererUpdate;
 #[cfg(feature = "hardware-accelerated")]
 use super::state::SurfaceMessage;
-use crate::app_events::WindowLifecycleEvent;
+use crate::renderer::frame_prep::FrameRowPitch;
+#[cfg(all(test, unix))]
 use crate::renderer::frame_prep::PreparedTerminalFrame;
-use crate::renderer::frame_prep::frame_chrome;
-use crate::renderer::frame_prep::prepare_pending_terminal_frame;
-use crate::renderer::frame_prep::prepare_terminal_frame;
+use crate::renderer::frame_prep::WindowFrameSource;
+use crate::renderer::frame_prep::collect_window_snapshots;
+use crate::renderer::frame_prep::commit_window_frame;
+use crate::renderer::frame_prep::prepare_window_frame;
+#[cfg(all(test, unix))]
+use crate::renderer::frame_prep::prepare_window_terminal;
 use crate::renderer::grid::fit_startup_tab;
-use crate::renderer::tab_presentation::FramePresentationState;
-use crate::renderer::tab_presentation::PresentedTabBar;
 #[cfg(test)]
 use crate::window_host::CloseMessage;
 #[cfg(test)]
@@ -74,31 +75,34 @@ fn startup_displayed_tab(
         .or_else(|| retained().next())
 }
 
+fn software_frame_source(
+    tab_id: TabId,
+    tab: &super::InputEndpoint,
+    startup_grid: Option<(u32, u32)>,
+) -> WindowFrameSource<'_> {
+    WindowFrameSource {
+        id: tab_id,
+        route: &tab.route,
+        terminal: &tab.terminal,
+        worker_failed: tab
+            .terminal_worker
+            .upgrade()
+            .is_some_and(|worker| worker.has_failed()),
+        startup_grid,
+    }
+}
+
+#[cfg(all(test, unix))]
 fn prepare_software_terminal_frame(
     snapshot: &Arc<terminal41::TermSnapshot>,
     startup_grid: Option<(u32, u32)>,
     tab: &super::InputEndpoint,
-    row_pitch: impl FnOnce(&terminal41::TermSnapshot) -> f32,
-    script_status: Option<(&crate::scripting::StatusText, u64)>,
 ) -> PreparedTerminalFrame {
-    let worker_failed = tab
-        .terminal_worker
-        .upgrade()
-        .is_some_and(|worker| worker.has_failed());
-    if !snapshot.synchronized_update_active
-        && startup_grid.is_some_and(|grid| grid != (snapshot.viewport_cols, snapshot.total_rows))
-    {
-        // No resized grid has been published yet. Pending frames can paint
-        // controls even if the terminal worker has stopped publishing.
-        return prepare_pending_terminal_frame(snapshot, &tab.route, worker_failed);
-    }
-    prepare_terminal_frame(
+    prepare_window_terminal(
         snapshot,
-        &tab.route,
-        &tab.terminal,
-        worker_failed,
-        row_pitch,
-        script_status,
+        &software_frame_source(TabId(0), tab, startup_grid),
+        FrameRowPitch::Fixed(16.0),
+        None,
     )
 }
 
@@ -124,21 +128,12 @@ pub(crate) fn present_startup_frame(
     if size.width == 0 || size.height == 0 {
         return false;
     }
-    let (scene, presentation) = {
-        let mut state = host.render.input_state.lock();
+    let (scene, tab_order) = {
+        let state = host.render.input_state.lock();
         let Some(scene) = software_scene(&host.input, host.startup.launch_presented, &state) else {
             return false;
         };
-        let presentation = if let SoftwareScene::Terminal(tab_id) = scene {
-            let editing_tab = host.input.active_tab.filter(|active| *active == tab_id);
-            Some((
-                FramePresentationState::capture(&mut state, editing_tab, false),
-                state.tab_order.clone(),
-            ))
-        } else {
-            None
-        };
-        (scene, presentation)
+        (scene, state.tab_order.clone())
     };
     let tab_id = match scene {
         SoftwareScene::Terminal(tab_id) => tab_id,
@@ -165,109 +160,62 @@ pub(crate) fn present_startup_frame(
         .script_output
         .as_ref()
         .filter(|output| output.tab_id == tab_id);
-    let snapshots: HashMap<_, _> = host
-        .input
-        .endpoints
-        .iter()
-        .map(|(&id, endpoint)| {
-            let snapshot = endpoint.snapshot_output.lock().read().clone();
-            (id, snapshot)
-        })
-        .collect();
-    let Some(mut snapshot) = snapshots.get(&tab_id) else {
-        return false;
-    };
     let startup_grid = host
         .startup
         .tabs
         .iter_mut()
         .find(|tab| tab.id == tab_id)
         .map(|tab| fit_startup_tab(tab, presenter, size));
-    let refreshed = startup_grid
-        .and_then(|_| tab.snapshot_output.try_lock())
-        .map(|mut output| output.read().clone());
-    if let Some(refreshed) = &refreshed {
-        snapshot = refreshed;
-    }
-    let frame = prepare_software_terminal_frame(
-        snapshot,
-        startup_grid,
-        tab,
-        |snap| {
-            renderer41::layout::FrameLayout::snapshot_row_pitch(
-                presenter.painter().fonts().cell_height(),
-                true,
-                size.height,
-                snap,
-            )
-        },
-        script.and_then(|script| {
-            script
-                .status
-                .as_ref()
-                .map(|status| (status, script.generation))
-        }),
-    );
-    let image_tooltips_possible = frame.image_tooltips_possible();
-    let Some((mut presentation, mut tab_order)) = presentation else {
-        return false;
-    };
-    frame.filter_interaction(&mut presentation);
-    tab_order.retain(|id| snapshots.contains_key(id));
-    if tab_order.is_empty() {
-        // The window can still present a retained endpoint after its order
-        // entry is gone.
-        tab_order.push(tab_id);
-    }
-    let (tab_slots, tabs) = presentation.entries(
-        tab_order.into_iter().map(|id| {
-            let labels = &snapshots[&id];
-            (
-                id,
-                labels.current_title.as_deref(),
-                labels.activity.as_ref(),
-            )
+    let fonts = presenter.painter().fonts();
+    let cell = (fonts.cell_width(), fonts.cell_height());
+    let snapshots = collect_window_snapshots(
+        tab_order.into_iter().filter_map(|id| {
+            let endpoint = host.input.endpoints.get(&id)?;
+            Some((id, endpoint.snapshot_output.as_ref()))
         }),
         tab_id,
-        script.and_then(|output| output.title.as_deref()),
+        &tab.snapshot_output,
     );
-    let maximized = super::window_is_expanded(window);
-
+    let frame = prepare_window_frame(
+        software_frame_source(tab_id, tab, startup_grid),
+        snapshots,
+        &tab.snapshot_output,
+        FrameRowPitch::Fit {
+            cell_height: cell.1,
+            surface_height: size.height,
+        },
+        host.input.active_tab.filter(|active| *active == tab_id),
+        script.and_then(|output| {
+            output
+                .status
+                .as_ref()
+                .map(|status| (status, output.generation))
+        }),
+        &host.render.input_state,
+    );
+    let (tab_bar, tabs) = frame.tabs(
+        script.and_then(|output| output.title.as_deref()),
+        size.width,
+        cell,
+    );
+    let chrome = frame.chrome(
+        &tabs,
+        host.metrics.new_tab_text.clone(),
+        super::window_is_expanded(window),
+    );
     let delay = presenter.present_frame(
         window,
-        frame.render_input(tab_id),
-        frame_chrome(
-            &presentation,
-            &tabs,
-            host.metrics.new_tab_text.clone(),
-            maximized,
-        ),
-        &presentation.overlays,
+        frame.terminal.render_input(tab_id),
+        chrome,
+        &frame.interaction.overlays,
     );
-    let success = delay.is_ok();
-    frame.commit_if_presented(&tab.route, success);
-    if success {
-        let tab_bar = PresentedTabBar::new(
-            size.width,
-            presenter.painter().fonts().cell_width(),
-            presenter.painter().fonts().cell_height(),
-            tab_slots,
-            &tabs,
-        );
-        host.render.input_state.lock().record_terminal_presentation(
-            tab_id,
-            tab_bar,
-            image_tooltips_possible,
-        );
-        if frame.acknowledge_launch(&mut host.startup.launch_presented) {
-            host.render
-                .event_proxy
-                .send_lifecycle_event(WindowLifecycleEvent::LaunchPresented);
-        }
-    }
-    if !success && image_tooltips_possible {
-        host.render.input_state.lock().image_tooltips_possible = true;
-    }
+    commit_window_frame(
+        frame.into_pending(tab_bar),
+        delay.is_ok(),
+        &host.render.input_state,
+        &mut host.startup.launch_presented,
+        &host.render.event_proxy,
+    );
     finish_software_presentation(&mut host.startup, window, delay)
 }
 
@@ -336,17 +284,17 @@ pub(crate) fn request_due_startup_redraw(
 impl WindowHost {
     pub(in crate::window_host) fn handle_software_message(
         &mut self,
-        message: SoftwareMessage,
+        message: SoftwareRendererUpdate,
     ) -> Result<(), &'static str> {
         match message {
-            SoftwareMessage::RequestRedraw => {
+            SoftwareRendererUpdate::RequestRedraw => {
                 if self.startup.presenter.is_some()
                     && let Some(window) = &self.window
                 {
                     window.request_redraw();
                 }
             }
-            SoftwareMessage::Use => {
+            SoftwareRendererUpdate::Use => {
                 self.startup.software_only = true;
                 if self.startup.presenter.is_none()
                     || (!self.startup.launch_presented
@@ -359,7 +307,7 @@ impl WindowHost {
                 }
             }
             #[cfg(feature = "hardware-accelerated")]
-            SoftwareMessage::Restore(fonts) => {
+            SoftwareRendererUpdate::Restore(fonts) => {
                 // Device loss can interrupt a wait for the next GPU frame.
                 self.render.frame_ready = None;
                 self.startup.software_only = true;
@@ -370,13 +318,13 @@ impl WindowHost {
                     return Err("software: cannot restore a drawing surface");
                 }
             }
-            SoftwareMessage::ScriptOutput(output) => {
+            SoftwareRendererUpdate::ScriptOutput(output) => {
                 self.startup.script_output = Some(output);
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
             }
-            SoftwareMessage::Background {
+            SoftwareRendererUpdate::Background {
                 background,
                 opacity,
                 replace,
@@ -388,20 +336,21 @@ impl WindowHost {
                 }
                 finish_background_update(&mut self.startup, self.window.as_deref(), opacity);
             }
-            SoftwareMessage::PreparedBackground {
+            SoftwareRendererUpdate::PreparedBackground {
                 path,
                 opacity,
                 playback,
                 first,
+                replace,
             } => {
                 if let Some(presenter) = &mut self.startup.presenter {
                     presenter
                         .painter_mut()
-                        .set_prepared_background(path, opacity, playback, first);
+                        .set_prepared_background(path, opacity, playback, first, replace);
                 }
                 finish_background_update(&mut self.startup, self.window.as_deref(), opacity);
             }
-            SoftwareMessage::Bell => {
+            SoftwareRendererUpdate::Bell => {
                 if let Some(presenter) = &mut self.startup.presenter {
                     presenter.painter_mut().bell(Instant::now());
                 }
@@ -409,7 +358,7 @@ impl WindowHost {
                     window.request_redraw();
                 }
             }
-            SoftwareMessage::Layout {
+            SoftwareRendererUpdate::Layout {
                 fonts,
                 gutter,
                 new_tab_text,
@@ -645,8 +594,7 @@ fn software_can_paint_controls_while_the_resized_grid_is_unpublished() {
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut tab.terminal.lock());
         output.read().clone()
     };
-    let prepare =
-        |snapshot, grid| prepare_software_terminal_frame(snapshot, grid, &tab, |_| 16.0, None);
+    let prepare = |snapshot, grid| prepare_software_terminal_frame(snapshot, grid, &tab);
     let stale = publish();
     tab.terminal.lock().resize(40, 10);
     let mut launch_presented = false;
@@ -698,14 +646,14 @@ fn software_presents_retained_rows_after_a_failed_worker_cannot_publish_the_new_
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal);
         output.read().clone()
     };
-    let first = prepare_software_terminal_frame(&saved, None, &endpoint, |_| 16.0, None);
+    let first = prepare_software_terminal_frame(&saved, None, &endpoint);
     assert_eq!(first.scene.images.len(), 1);
     first.commit_if_presented(&tab.route, true);
     fail_terminal_worker(&tab.terminal_thread, &mut endpoint, reader);
     tab.terminal.lock().resize(40, 10);
 
     for grid in [Some((40, 10)), None] {
-        let frame = prepare_software_terminal_frame(&saved, grid, &endpoint, |_| 16.0, None);
+        let frame = prepare_software_terminal_frame(&saved, grid, &endpoint);
         let mut launch_presented = false;
         assert!(frame.mode().is_frozen());
         assert!(Arc::ptr_eq(&frame.scene.snapshot, &first.scene.snapshot));
@@ -713,7 +661,7 @@ fn software_presents_retained_rows_after_a_failed_worker_cannot_publish_the_new_
         assert!(frame.acknowledge_launch(&mut launch_presented));
 
         let previous = tab.route.take_presented_scene();
-        let frame = prepare_software_terminal_frame(&saved, grid, &endpoint, |_| 16.0, None);
+        let frame = prepare_software_terminal_frame(&saved, grid, &endpoint);
         assert!(frame.scene.snapshot.rows.is_empty());
         let mut launch_presented = false;
         assert!(!frame.acknowledge_launch(&mut launch_presented));
@@ -740,9 +688,8 @@ fn synchronized_scene_survives_failed_presentation_handoff_and_resume() {
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal);
         output.read().clone()
     };
-    let prepare = |snap: &Arc<terminal41::TermSnapshot>| {
-        prepare_software_terminal_frame(snap, None, &tab, |_| 16.0, None)
-    };
+    let prepare =
+        |snap: &Arc<terminal41::TermSnapshot>| prepare_software_terminal_frame(snap, None, &tab);
     let text = |frame: &PreparedTerminalFrame| frame.scene.snapshot.rows[0].cells.concat();
     let live = prepare(&publish(
         b"\x1b[2$~\x1b[1$}old status\x1b[0$}first\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\",
@@ -751,7 +698,7 @@ fn synchronized_scene_survives_failed_presentation_handoff_and_resume() {
     live.commit_if_presented(&tab.route, true);
 
     let incoming = publish(b" ready\x1b[?2026h partial");
-    let capture = prepare_software_terminal_frame(&incoming, Some((40, 10)), &tab, |_| 16.0, None);
+    let capture = prepare_software_terminal_frame(&incoming, Some((40, 10)), &tab);
     let mut launch_presented = false;
     assert!(capture.acknowledge_launch(&mut launch_presented));
     assert!(matches!(

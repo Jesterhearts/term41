@@ -1,15 +1,7 @@
-use config41::ColorPalette;
 use font41::FontSystem;
-use font41::attrs::CellAttrs;
-#[cfg(test)]
-use renderer41::Overlays;
-use renderer41::PreeditState;
-use renderer41::ResolvedOverlays;
-use renderer41::card::CardStyle;
 use renderer41::layout::FrameLayout;
 use renderer41::overlay;
 use renderer41::overlay::Overlay;
-use terminal41::TermSnapshot;
 
 use super::chrome::paint_card_spans;
 use super::glyph_cache::GlyphCache;
@@ -17,8 +9,8 @@ use super::raster::blit_glyph_region;
 
 pub(super) struct PixelSurface<'a> {
     pub pixels: &'a mut [u32],
-    width: usize,
-    height: usize,
+    pub(super) width: usize,
+    pub(super) height: usize,
 }
 
 impl PixelSurface<'_> {
@@ -54,42 +46,6 @@ impl<'a> OverlayPainter<'a> {
         }
     }
 
-    pub(super) fn paint_terminal(
-        &mut self,
-        snap: &TermSnapshot,
-        layout: &FrameLayout,
-        preedit: Option<&PreeditState>,
-    ) -> Option<overlay::ImeAnchor> {
-        let overlay = overlay::terminal_overlay(
-            snap,
-            layout,
-            self.surface.width as f32,
-            preedit,
-            self.font_system,
-        );
-        let anchor = overlay.ime_anchor;
-        self.paint(overlay, layout);
-        anchor
-    }
-
-    pub(super) fn paint_top(
-        &mut self,
-        overlays: &ResolvedOverlays<'_>,
-        layout: &FrameLayout,
-        palette: &ColorPalette,
-    ) -> Option<overlay::ImeAnchor> {
-        let style = CardStyle::new(palette, layout.cell_h);
-        let size = (self.surface.width as f32, self.surface.height as f32);
-        if let Some(toast) = overlays.toast {
-            let overlay = overlay::toast(toast, layout, &style, size, self.font_system);
-            self.paint(overlay, layout);
-        }
-        let dialog = overlays.dialog_overlay(layout, &style, size, self.font_system)?;
-        let anchor = dialog.ime_anchor;
-        self.paint(dialog, layout);
-        anchor
-    }
-
     pub(super) fn paint(
         &mut self,
         overlay: Overlay,
@@ -107,8 +63,7 @@ impl<'a> OverlayPainter<'a> {
         layout: &FrameLayout,
         text_band: Option<(f32, f32)>,
     ) {
-        let attrs = vec![CellAttrs::default(); label.cells.len()];
-        let glyphs = self.font_system.shape_row(&label.cells, &attrs);
+        let glyphs = self.font_system.shape_plain_row(&label.cells);
         for glyph in glyphs {
             let raster = self.glyph_cache.get_or_rasterize(
                 self.font_system,
@@ -123,7 +78,7 @@ impl<'a> OverlayPainter<'a> {
                 renderer41::text::GlyphRaster {
                     size: [raster.width, raster.height],
                     bearing: [raster.bearing_x, raster.bearing_y],
-                    ink_rows: None,
+                    ink_rows: raster.ink_rows,
                     is_color: raster.is_color,
                 },
                 layout,
@@ -147,46 +102,48 @@ impl<'a> OverlayPainter<'a> {
 }
 
 #[cfg(test)]
-#[test]
-fn software_toast_paints_the_truncated_wide_path() {
-    let mut fonts = FontSystem::embedded(16.0, 1);
-    let mut glyph_cache = GlyphCache::new();
-    let (width, height) = (56, 120);
-    let layout = FrameLayout {
-        cell_w: 8.0,
-        cell_h: 16.0,
-        baseline: 12.0,
-        gutter_px: 0.0,
-        tab_bar_h: 24.0,
-        block_y_offset: 0.0,
-        sticky_prompt_at_top: false,
-    };
-    let mut paint = |text| {
-        let mut buffer = vec![0; width * height];
-        OverlayPainter::new(&mut fonts, &mut glyph_cache, &mut buffer, (width, height)).paint_top(
-            &Overlays {
-                toast: Some(renderer41::Toast { text }),
-                ..Default::default()
-            }
-            .resolve(),
-            &layout,
-            &ColorPalette::default(),
-        );
-        buffer
-    };
-    let pixels = paint(format!("/{}.rec", "\u{754c}".repeat(24)));
-    assert!(pixels.iter().any(|&pixel| pixel != 0));
-    assert_eq!(pixels, paint("/\u{754c}\u{2026}".to_owned()));
-}
-
-#[cfg(test)]
 mod tests {
     use renderer41::Dialog;
+    use renderer41::Overlays;
     use renderer41::PermissionChoice;
     use renderer41::PermissionModal;
+    use renderer41::PreeditState;
+    use renderer41::card::CardStyle;
     use renderer41::card::ConsentGeometry;
+    use renderer41::frame_state::FrameChrome;
+    use terminal41::test_support::empty_snapshot;
 
+    use super::super::tests::paint_test_overlay_scene;
     use super::*;
+
+    #[test]
+    fn software_toast_paints_the_truncated_wide_path() {
+        let mut fonts = FontSystem::embedded(16.0, 1);
+        fonts.set_cell_dimensions(8, 16).unwrap();
+        let mut glyph_cache = GlyphCache::new();
+        let (width, height) = (56, 120);
+        let layout = FrameLayout::new(&fonts, 0, true, height as u32);
+        let snap = empty_snapshot(1, 1);
+        let mut paint = |text| {
+            let mut buffer = vec![0; width * height];
+            let mut painter =
+                OverlayPainter::new(&mut fonts, &mut glyph_cache, &mut buffer, (width, height));
+            paint_test_overlay_scene(
+                &mut painter,
+                &snap,
+                &layout,
+                FrameChrome::default(),
+                &Overlays {
+                    toast: Some(renderer41::Toast { text }),
+                    ..Default::default()
+                },
+            );
+            buffer
+        };
+        let pixels = paint(format!("/{}.rec", "\u{754c}".repeat(24)));
+        assert!(pixels.iter().any(|&pixel| pixel != 0));
+        assert_eq!(pixels, paint("/\u{754c}\u{2026}".to_owned()));
+    }
 
     #[test]
     fn modal_ime_underline_is_painted_beside_the_candidate_anchor() {
@@ -195,7 +152,7 @@ mod tests {
         let mut fonts = FontSystem::embedded(16.0, 1);
         let (width, height) = (320, 240);
         let layout = FrameLayout::new(&fonts, 0, true, height as u32);
-        let palette = ColorPalette::default();
+        let snap = empty_snapshot(1, 1);
         let mut glyph_cache = GlyphCache::new();
         for field in [PreeditField::CommandPalette, PreeditField::HistoryFilter] {
             let mut buffer = vec![0; width * height];
@@ -221,10 +178,16 @@ mod tests {
                 }),
                 ..Overlays::default()
             };
-            let (x, y, _, h) =
-                OverlayPainter::new(&mut fonts, &mut glyph_cache, &mut buffer, (width, height))
-                    .paint_top(&overlays.resolve(), &layout, &palette)
-                    .unwrap();
+            let mut painter =
+                OverlayPainter::new(&mut fonts, &mut glyph_cache, &mut buffer, (width, height));
+            let (x, y, _, h) = paint_test_overlay_scene(
+                &mut painter,
+                &snap,
+                &layout,
+                FrameChrome::default(),
+                &overlays,
+            )
+            .unwrap();
             let pixel = buffer[((y + h) as usize - 1) * width + x as usize - 1];
             assert_eq!(
                 pixel,
@@ -238,7 +201,7 @@ mod tests {
         let mut fonts = FontSystem::embedded(18.0, 4);
         let (width, height) = (800, 600);
         let layout = FrameLayout::new(&fonts, 0, true, height as u32);
-        let palette = ColorPalette::default();
+        let snap = empty_snapshot(1, 1);
         let mut overlays = Overlays {
             dialog: Some(Dialog::Confirmation(
                 renderer41::HistoryConfirmationModal::new(
@@ -250,13 +213,16 @@ mod tests {
         };
         let mut paint = |overlays: &Overlays| {
             let mut buffer = vec![0; width * height];
-            OverlayPainter::new(
-                &mut fonts,
-                &mut GlyphCache::new(),
-                &mut buffer,
-                (width, height),
-            )
-            .paint_top(&overlays.resolve(), &layout, &palette);
+            let mut cache = GlyphCache::new();
+            let mut painter =
+                OverlayPainter::new(&mut fonts, &mut cache, &mut buffer, (width, height));
+            paint_test_overlay_scene(
+                &mut painter,
+                &snap,
+                &layout,
+                FrameChrome::default(),
+                overlays,
+            );
             buffer
         };
         let confirmation = paint(&overlays);
@@ -271,12 +237,9 @@ mod tests {
     fn long_permission_prompt_paints_the_final_detail_and_allow_control() {
         let mut fonts = FontSystem::embedded(16.0, 1);
         let (width, height) = (640, 320);
-        let layout = FrameLayout::new(&fonts, 0, true, height as u32);
-        let geometry = ConsentGeometry {
-            cell: (layout.cell_w, layout.cell_h),
-            surface: (width as f32, height as f32),
-            tab_bar_h: layout.tab_bar_h,
-        };
+        let layout = FrameLayout::new(&fonts, 0, true, height as u32).chrome_layout(&fonts, 0);
+        let geometry = ConsentGeometry::from_layout(&layout, (width as f32, height as f32));
+        let snap = empty_snapshot(1, 1);
         let feature = format!(
             "Open link in browser\nhttps://example.test/{}REVIEW",
             "x".repeat(4000)
@@ -284,17 +247,23 @@ mod tests {
         let mut modal = PermissionModal::new(feature);
         let now = utils41::Instant::now();
         let mut cache = GlyphCache::new();
-        let mut paint =
-            |modal: &PermissionModal| {
-                let mut buffer = vec![0; width * height];
-                let overlays = Overlays {
-                    dialog: Some(Dialog::Permission(modal.clone())),
-                    ..Overlays::default()
-                };
-                OverlayPainter::new(&mut fonts, &mut cache, &mut buffer, (width, height))
-                    .paint_top(&overlays.resolve(), &layout, &ColorPalette::default());
-                buffer
+        let mut paint = |modal: &PermissionModal| {
+            let mut buffer = vec![0; width * height];
+            let overlays = Overlays {
+                dialog: Some(Dialog::Permission(modal.clone())),
+                ..Overlays::default()
             };
+            let mut painter =
+                OverlayPainter::new(&mut fonts, &mut cache, &mut buffer, (width, height));
+            paint_test_overlay_scene(
+                &mut painter,
+                &snap,
+                &layout,
+                FrameChrome::default(),
+                &overlays,
+            );
+            buffer
+        };
         let first = paint(&modal);
         let (_, total) = modal.layout(geometry).page.unwrap();
         assert!(total > 1);
@@ -334,13 +303,13 @@ mod tests {
     fn permission_prompt_paints_buttons_in_their_hit_regions() {
         let mut font_system = FontSystem::embedded(18.0, 4);
         let (width, height) = (800, 600);
-        let layout = FrameLayout::new(&font_system, 0, true, height as u32);
+        let layout =
+            FrameLayout::new(&font_system, 0, true, height as u32).chrome_layout(&font_system, 0);
         let mut buffer = vec![0; width * height];
-        let palette = ColorPalette {
-            fg: palette::Srgb::new(42, 42, 42),
-            bg: palette::Srgb::new(42, 42, 42),
-            ..ColorPalette::default()
-        };
+        let mut snap = empty_snapshot(1, 1);
+        let palette = std::sync::Arc::make_mut(&mut snap.palette);
+        palette.fg = palette::Srgb::new(42, 42, 42);
+        palette.bg = palette.fg;
         let style = CardStyle::consent(layout.cell_h);
         let mut modal = PermissionModal::new("the clipboard".to_owned());
         modal.hovered = Some(PermissionChoice::Allow);
@@ -360,13 +329,16 @@ mod tests {
             dialog: Some(Dialog::Permission(modal)),
             ..Overlays::default()
         };
-        OverlayPainter::new(
-            &mut font_system,
-            &mut GlyphCache::new(),
-            &mut buffer,
-            (width, height),
-        )
-        .paint_top(&overlays.resolve(), &layout, &palette);
+        let mut cache = GlyphCache::new();
+        let mut painter =
+            OverlayPainter::new(&mut font_system, &mut cache, &mut buffer, (width, height));
+        paint_test_overlay_scene(
+            &mut painter,
+            &snap,
+            &layout,
+            FrameChrome::default(),
+            &overlays,
+        );
 
         let fill = |(x, y, w, h): (f32, f32, f32, f32)| {
             // Sample past the label, inside the control.

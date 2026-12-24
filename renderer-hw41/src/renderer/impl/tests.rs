@@ -1,5 +1,6 @@
 use font41::attrs::CellAttrs;
 use renderer41::GutterPopup;
+use renderer41::frame_overlay::OverlayLayer;
 use terminal41::VisibleImage;
 #[cfg(target_os = "linux")]
 use terminal41::test_support::TestTerm;
@@ -76,6 +77,7 @@ fn wayland_frames() {
         .expect("connect to a running Wayland compositor");
     initial_screen_uniform_matches_the_configured_surface(&event_loop);
     frame_waits_are_local_to_each_window(&event_loop);
+    dragged_tab_paints_over_the_visual_bell(&event_loop);
     #[cfg(feature = "oxideav")]
     wallpaper_replays_presented_chrome(&event_loop);
     resize_during_acquisition(&event_loop);
@@ -95,6 +97,71 @@ fn wayland_frames() {
     changing_snapshots_and_completed_rows_keep_glyph_retries_scheduled(&event_loop);
 }
 
+#[cfg(target_os = "linux")]
+fn dragged_tab_paints_over_the_visual_bell(event_loop: &winit::event_loop::EventLoop<()>) {
+    let started = Instant::now();
+    let size = PhysicalSize::new(480, 160);
+    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
+    renderer.resize(size);
+    let mut fonts = FontSystem::embedded(16.0, 1);
+    let bar_h = renderer41::layout::tab_bar_height(fonts.cell_height());
+    let snap = snapshot(40, 4);
+    let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: size.width,
+            height: size.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: renderer.presentation.surface_config.format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = target.create_view(&Default::default());
+    let mut draw = |drag_left, flash: bool| {
+        renderer.timers.bell_started = flash.then_some(started);
+        let tabs = [TabBarEntry::Tab(renderer41::TabInfo {
+            label: "",
+            active: true,
+            activity: None,
+            drag_left,
+        })];
+        let layout = frame::frame_layout(&renderer, &fonts, &tabs, &snap);
+        row_cache::apply_terminal_snapshot_rows(&mut renderer.terminal, TabId(1), &snap, 0, None);
+        renderer.glyph_atlas.begin_frame(snap.drcs_generation);
+        frame::build_render_geometry(
+            &mut renderer,
+            &mut fonts,
+            &test_frame(&snap, started),
+            started,
+            FrameChrome {
+                tabs: &tabs,
+                ..FrameChrome::default()
+            },
+            &Overlays::default().resolve(),
+            &layout,
+            &Default::default(),
+            false,
+        );
+        assert!(frame::submit_render_passes(&mut renderer, &view));
+        renderer.glyph_atlas.end_frame();
+        let encoder = renderer.device.create_command_encoder(&Default::default());
+        read_terminal_pixels(&renderer, encoder, &target)
+    };
+    let dragged = draw(Some(24.0), false);
+    let flashed_drag = draw(Some(24.0), true);
+    let normal = draw(None, false);
+    let flashed_normal = draw(None, true);
+    let y = (bar_h / 2) as usize;
+    assert_eq!(dragged[y][100], flashed_drag[y][100]);
+    assert_ne!(normal[y][100], flashed_normal[y][100]);
+    assert_ne!(dragged[0][0], flashed_drag[0][0]);
+}
+
 #[cfg(all(target_os = "linux", feature = "oxideav"))]
 fn wallpaper_replays_presented_chrome(event_loop: &winit::event_loop::EventLoop<()>) {
     let mut fonts = FontSystem::new(None, 16.0, 1);
@@ -109,9 +176,10 @@ fn wallpaper_replays_presented_chrome(event_loop: &winit::event_loop::EventLoop<
         .join("../image41/tests/fixtures/vp8-25fps.webm");
     let mut playback = image41::background::BackgroundPlayback::open(&path).unwrap();
     let first = playback.first_frame().unwrap();
-    renderer
-        .commit_background(path, 1.0, playback, first, || Ok(true))
+    let wallpaper = renderer
+        .prepare_background(path, 1.0, playback, first)
         .unwrap();
+    wallpaper.install();
     let mut term =
         terminal41::test_support::TestTerm::new(30, 8, 0, fonts.cell_height(), fonts.cell_width());
     term.process(b"\x1b[?25lStatic text");
@@ -803,8 +871,6 @@ fn initial_screen_uniform_matches_the_configured_surface(
     let prepared = Renderer::prepare(
         event_loop.owned_display_handle(),
         PowerPreference::default(),
-        None,
-        1.0,
     )
     .unwrap();
     let surface = prepared.surface_factory().create(window).unwrap();
@@ -862,8 +928,6 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     let prepared = Renderer::prepare(
         event_loop.owned_display_handle(),
         PowerPreference::default(),
-        None,
-        1.0,
     )
     .expect("prepare Wayland renderer");
     eprintln!(
@@ -928,7 +992,7 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
         assert!(presented.is_some());
     };
     render_frame(&mut renderer, output.read(), 0, &[]);
-    assert!(!renderer.uploads.under_image.is_drawable());
+    assert!(!renderer.uploads.images[ImageLayer::Under as usize].is_drawable());
 
     let mut check_frame = |r: &mut Renderer, snap: &TermSnapshot, ms, col: Option<u32>, repaint| {
         render_frame(r, snap, ms, std::slice::from_ref(&deep_image));
@@ -939,7 +1003,7 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
             assert!((masks[0].x - left).abs() < 1e-5);
             assert!((masks[0].w - width).abs() < 1e-5);
         }
-        assert!(r.uploads.under_image.is_drawable());
+        assert!(r.uploads.images[ImageLayer::Under as usize].is_drawable());
         assert_eq!(r.uploads.surface_clear.has_indices, col.is_some());
         assert_eq!(r.uploads.terminal_clear.has_indices, repaint);
     };
@@ -980,15 +1044,10 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
         pixels: vec![0, 0, 255, 255],
         delay: None,
     };
-    renderer
-        .commit_background(
-            wallpaper_path.clone(),
-            0.0,
-            playback,
-            Arc::new(first),
-            || Ok(true),
-        )
+    let wallpaper = renderer
+        .prepare_background(wallpaper_path.clone(), 0.0, playback, Arc::new(first))
         .unwrap();
+    wallpaper.install();
     check_frame(&mut renderer, snap, 1001, Some(2), false);
     for (elapsed_ms, dim, repaint) in [(1002, 0.5, true), (1003, 1.0, false), (1004, 0.0, true)] {
         renderer.set_background(Some(&wallpaper_path), dim);
@@ -997,10 +1056,10 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     }
     renderer.resize(PhysicalSize::new(size.width + 1, size.height));
     render_frame(&mut renderer, snap, 1005, std::slice::from_ref(&deep_image));
-    assert!(renderer.uploads.under_image.is_drawable());
+    assert!(renderer.uploads.images[ImageLayer::Under as usize].is_drawable());
 
     render_frame(&mut renderer, snap, 1006, &[]);
-    assert!(!renderer.uploads.under_image.is_drawable());
+    assert!(!renderer.uploads.images[ImageLayer::Under as usize].is_drawable());
 
     term.process(
         b"\x1b[?25l\x1b]11;#ff0000\x07\
@@ -1073,8 +1132,7 @@ fn wayland_renderer(
     let window = event_loop
         .create_window(Window::default_attributes().with_inner_size(size))
         .unwrap();
-    let prepared =
-        Renderer::prepare(event_loop.owned_display_handle(), preference, None, 1.0).unwrap();
+    let prepared = Renderer::prepare(event_loop.owned_display_handle(), preference).unwrap();
     let size = window.inner_size();
     let surface = prepared.surface_factory().create(Arc::new(window)).unwrap();
     Renderer::from_prepared(prepared, surface, size, 1.0, true, VSync::Off, started).unwrap()
@@ -1162,8 +1220,16 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
             .collect()
     };
     let open = build(None, None, Some(&editor));
-    assert!(!open.overlay.bg.vertices.is_empty());
-    for fg in [&open.overlay.fg, &open.terminal_overlay.fg] {
+    assert!(
+        !open.overlays[OverlayLayer::Overlay as usize]
+            .bg
+            .vertices
+            .is_empty()
+    );
+    for fg in [
+        &open.overlays[OverlayLayer::Overlay as usize].fg,
+        &open.overlays[OverlayLayer::Terminal as usize].fg,
+    ] {
         assert!(foreground(fg).iter().any(|([x, y], _)| {
             *x >= layout.gutter_px
                 && *x < POPUP_WIDTH_CELLS * layout.cell_w
@@ -1175,30 +1241,49 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
         let menu = build(tab_menu, gutter_popup, None);
         let actual = build(tab_menu, gutter_popup, Some(&editor));
         let menu_fg = if tab_menu.is_some() {
-            &actual.overlay.fg
+            &actual.overlays[OverlayLayer::Overlay as usize].fg
         } else {
-            &actual.top_overlay.fg
+            &actual.overlays[OverlayLayer::Top as usize].fg
         };
         assert!(!foreground(menu_fg).is_empty());
         for (actual, expected) in [
-            (&actual.overlay.fg, &menu.overlay.fg),
-            (&actual.terminal_overlay.fg, &menu.terminal_overlay.fg),
-            (&actual.top_overlay.fg, &menu.top_overlay.fg),
+            (
+                &actual.overlays[OverlayLayer::Overlay as usize].fg,
+                &menu.overlays[OverlayLayer::Overlay as usize].fg,
+            ),
+            (
+                &actual.overlays[OverlayLayer::Terminal as usize].fg,
+                &menu.overlays[OverlayLayer::Terminal as usize].fg,
+            ),
+            (
+                &actual.overlays[OverlayLayer::Top as usize].fg,
+                &menu.overlays[OverlayLayer::Top as usize].fg,
+            ),
         ] {
             assert_eq!(foreground(actual), foreground(expected));
         }
         assert_eq!(
-            bytemuck::cast_slice::<_, u8>(&actual.overlay.bg.vertices),
-            bytemuck::cast_slice::<_, u8>(&menu.overlay.bg.vertices)
+            bytemuck::cast_slice::<_, u8>(
+                &actual.overlays[OverlayLayer::Overlay as usize].bg.vertices
+            ),
+            bytemuck::cast_slice::<_, u8>(
+                &menu.overlays[OverlayLayer::Overlay as usize].bg.vertices
+            )
         );
     }
     let closed = build(None, None, Some(&editor));
-    assert_eq!(foreground(&closed.overlay.fg), foreground(&open.overlay.fg));
     assert_eq!(
-        foreground(&closed.terminal_overlay.fg),
-        foreground(&open.terminal_overlay.fg)
+        foreground(&closed.overlays[OverlayLayer::Overlay as usize].fg),
+        foreground(&open.overlays[OverlayLayer::Overlay as usize].fg)
     );
-    assert_eq!(closed.overlay.bg.indices, open.overlay.bg.indices);
+    assert_eq!(
+        foreground(&closed.overlays[OverlayLayer::Terminal as usize].fg),
+        foreground(&open.overlays[OverlayLayer::Terminal as usize].fg)
+    );
+    assert_eq!(
+        closed.overlays[OverlayLayer::Overlay as usize].bg.indices,
+        open.overlays[OverlayLayer::Overlay as usize].bg.indices
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -1276,7 +1361,11 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
     };
     for retry_expected in [true, true, true, false, false] {
         assert!(!render(&mut renderer));
-        assert!(renderer.uploads.dialog.fg.is_drawable());
+        assert!(
+            renderer.uploads.overlays[OverlayLayer::Dialog as usize]
+                .fg
+                .is_drawable()
+        );
         assert_eq!(renderer.frame_retry_wait().is_some(), retry_expected);
     }
     competing_atlas.end_frame();

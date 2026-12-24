@@ -36,6 +36,19 @@ fn preedit_field(owner: ImeOwner) -> Option<PreeditField> {
 }
 
 impl WindowHost {
+    pub(super) fn invalidate_ime_cursor_area(&mut self) {
+        if let Some(presenter) = &mut self.startup.presenter {
+            presenter.invalidate_ime_cursor_area();
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+        #[cfg(feature = "hardware-accelerated")]
+        if !self.startup.software_only {
+            self.send_to_renderer(crate::renderer::RenderEvent::InvalidateImeCursorArea);
+        }
+    }
+
     pub(in crate::window_host) fn cancel_stale_ime_owner(
         &mut self,
         recipient: ImeOwner,
@@ -81,8 +94,9 @@ impl WindowHost {
         self.cancel_stale_ime_owner(recipient);
 
         match event {
-            Ime::Enabled => {}
+            Ime::Enabled => self.invalidate_ime_cursor_area(),
             Ime::Disabled => {
+                self.invalidate_ime_cursor_area();
                 self.keyboard.ime_preedit_active = false;
                 self.keyboard.ime_owner = None;
                 self.update_ime_preedit(None);

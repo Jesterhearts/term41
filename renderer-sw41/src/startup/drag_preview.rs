@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use config41::CursorShape;
 use font41::FontSystem;
 use font41::attrs::CellAttrs;
+use renderer41::paint::ChromeLabelSpec;
 use renderer41::paint::background_paint;
 use renderer41::paint::block_cursor_columns;
 use renderer41::paint::resolve_painted_row_cell;
@@ -12,9 +13,10 @@ use renderer41::text::truncate_label;
 use terminal41::TermSnapshot;
 use utils41::blend_colors;
 
+use super::overlays::OverlayPainter;
 use super::raster::fill_rect;
 use super::raster::pack_rgb;
-use super::tab_bar::paint_tab_label;
+use super::tab_bar::paint_chrome_label;
 
 const WIDTH: usize = 144;
 const TITLE_HEIGHT: usize = 22;
@@ -62,17 +64,22 @@ pub fn drag_preview(
         .unwrap_or("Shell");
     let title = truncate_label(fonts, CellAttrs::empty(), title, text_width);
     let title_y = (TITLE_HEIGHT.saturating_sub(fonts.cell_height() as usize) / 2) as f32;
-    paint_tab_label(
-        fonts,
-        &mut super::glyph_cache::GlyphCache::new(),
-        &mut pixels,
-        WIDTH,
-        TITLE_HEIGHT,
+    let fitted_height = Some(fonts.cell_height() as f32);
+    paint_chrome_label(
+        &mut OverlayPainter::new(
+            fonts,
+            &mut super::glyph_cache::GlyphCache::new(),
+            &mut pixels,
+            (WIDTH, TITLE_HEIGHT),
+        ),
         &title,
-        CellAttrs::empty(),
-        7.0,
-        None,
-        title_y,
+        ChromeLabelSpec {
+            attrs: CellAttrs::empty(),
+            x: 7.0,
+            y: title_y,
+            centered_width: None,
+            fitted_height,
+        },
         palette.fg,
     );
     let tab = preview_image(&pixels, TITLE_HEIGHT, include_pointer);

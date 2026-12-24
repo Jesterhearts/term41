@@ -11,6 +11,8 @@ mod startup;
 pub use startup::DragPreviewImage;
 pub use startup::DragPreviewImages;
 pub use startup::FrameResult;
+#[cfg(feature = "window")]
+pub use startup::ImeCursorTracker;
 pub use startup::Painter;
 #[cfg(feature = "window")]
 pub use startup::StartupPresenter;

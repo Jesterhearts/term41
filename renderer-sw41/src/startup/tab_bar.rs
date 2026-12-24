@@ -1,144 +1,136 @@
 use std::time::Duration;
 
+#[cfg(test)]
 use font41::FontSystem;
+#[cfg(test)]
 use font41::attrs::CellAttrs;
 use palette::Srgb;
-use renderer41::TabBarEntry;
-use renderer41::TabBarHover;
 use renderer41::card::CardStyle;
 use renderer41::card::card_paint;
-use renderer41::paint::PaintedTabBar;
+use renderer41::paint::ChromeGlyphInk;
+use renderer41::paint::ChromeLabelSpec;
+use renderer41::paint::TabBarPlan;
 use renderer41::paint::TabTooltip;
-use renderer41::paint::build_tab_bar_plan;
-use renderer41::paint::chrome_label_origin;
 use renderer41::paint::chrome_label_raster_request;
 use renderer41::paint::dragged_tab_rects;
-use renderer41::paint::place_chrome_label_glyph;
+use renderer41::paint::layout_chrome_label;
 use renderer41::paint::shape_chrome_label;
 use renderer41::paint::tab_bar_rects;
-use renderer41::paint::tab_title_offset;
 use renderer41::paint::tab_tooltip_layout;
-use smol_str::SmolStr;
-use terminal41::TermSnapshot;
 
-use super::chrome::paint_card_spans;
-use super::glyph_cache::GlyphCache;
+use super::overlays::OverlayPainter;
 use super::raster::blit_glyph_region;
-use super::raster::fill_rect;
-use super::raster::pack_rgb;
 
-pub(super) fn paint_tab_bar(
-    font_system: &mut FontSystem,
-    glyph_cache: &mut GlyphCache,
-    snap: &TermSnapshot,
-    buffer: &mut [u32],
-    tabs: &[TabBarEntry<'_>],
-    new_tab_text: SmolStr,
-    cell_w: i32,
-    width: usize,
-    height: usize,
-    tab_bar_h: i32,
-    hovered_button: Option<TabBarHover>,
-    maximized: bool,
+pub(super) fn paint_tab_bar_layer(
+    painter: &mut OverlayPainter<'_>,
+    plan: &TabBarPlan,
+    bar_h: f32,
     elapsed: Duration,
-) -> PaintedTabBar {
-    if tab_bar_h == 0 {
-        return PaintedTabBar::default();
-    }
-    let plan = build_tab_bar_plan(
-        tabs,
-        &snap.palette,
-        new_tab_text,
-        hovered_button,
-        maximized,
-        width as f32,
-        font_system,
-    );
-    let fg = plan.label_fg;
-    let cell_h = font_system.cell_height() as f32;
-    let label_y = ((tab_bar_h as f32 - cell_h) * 0.5).round();
-    let title_y = label_y + tab_title_offset(cell_h);
-
-    let bar_rects = tab_bar_rects(
-        &plan,
-        width as f32,
-        cell_w as f32,
-        tab_bar_h as f32,
-        elapsed,
-    );
-    let drag_rects = dragged_tab_rects(&plan, cell_w as f32, tab_bar_h as f32, elapsed);
-    for (rects, tabs) in [
-        (bar_rects, plan.tabs.as_slice()),
-        (drag_rects, plan.dragged_tab.as_slice()),
-    ] {
-        for rect in rects {
-            fill_rect(
-                buffer,
-                width,
-                height,
-                rect.x as i32,
-                rect.y as i32,
-                rect.width as i32,
-                rect.height as i32,
-                pack_rgb(rect.color),
-            );
-        }
-        for tab in tabs {
-            paint_tab_label(
-                font_system,
-                glyph_cache,
-                buffer,
-                width,
-                height,
-                &tab.label,
-                CellAttrs::empty(),
-                tab.label_x,
-                None,
-                title_y,
-                fg,
-            );
-        }
-    }
-
-    paint_tab_label(
-        font_system,
-        glyph_cache,
-        buffer,
-        width,
-        height,
-        &plan.new_tab_button.label,
-        CellAttrs::empty(),
-        plan.new_tab_button.x,
-        Some(plan.new_tab_button.width),
-        label_y,
-        fg,
-    );
-
-    for button in &plan.buttons {
-        paint_tab_label(
-            font_system,
-            glyph_cache,
-            buffer,
+    dragged: bool,
+) {
+    let width = painter.surface.width;
+    let cell_w = painter.font_system.cell_width() as f32;
+    let (rects, tabs) = if dragged {
+        (
+            dragged_tab_rects(plan, cell_w, bar_h, elapsed),
+            plan.dragged_tab.as_slice(),
+        )
+    } else {
+        (
+            tab_bar_rects(plan, width as f32, cell_w, bar_h, elapsed),
+            plan.tabs.as_slice(),
+        )
+    };
+    for rect in rects {
+        super::raster::fill_rect(
+            painter.surface.pixels,
             width,
-            height,
-            button.label,
-            CellAttrs::empty(),
-            button.x,
-            Some(button.width),
-            label_y,
-            fg,
+            painter.surface.height,
+            rect.x as i32,
+            rect.y as i32,
+            rect.width as i32,
+            rect.height as i32,
+            super::raster::pack_rgb(rect.color),
         );
     }
-
-    PaintedTabBar {
-        spark_animates: plan.spark_animates((width as f32, height as f32), tab_bar_h as f32),
-        tooltip: plan.tooltip,
+    for tab in tabs {
+        paint_chrome_label(painter, &tab.label, tab.label_spec, plan.label_fg);
+    }
+    if !dragged {
+        let button = &plan.new_tab_button;
+        paint_chrome_label(painter, &button.label, button.label_spec, plan.label_fg);
+        for button in &plan.buttons {
+            paint_chrome_label(painter, button.label, button.label_spec, plan.label_fg);
+        }
     }
 }
 
+pub(super) fn paint_chrome_label(
+    painter: &mut OverlayPainter<'_>,
+    text: &str,
+    spec: ChromeLabelSpec,
+    color: Srgb<u8>,
+) {
+    let fonts = &mut *painter.font_system;
+    let shaped = shape_chrome_label(fonts, text, spec.attrs);
+    let cell = (fonts.cell_width() as f32, fonts.baseline_offset());
+    let mut glyphs = Vec::with_capacity(shaped.len());
+    for glyph in shaped {
+        let request = chrome_label_raster_request(
+            fonts,
+            &glyph,
+            spec.attrs,
+            [color.red, color.green, color.blue],
+        );
+        let raster = painter.glyph_cache.get_or_rasterize(fonts, request);
+        if raster.width != 0 && raster.height != 0 {
+            let ink = ChromeGlyphInk::new(
+                &glyph,
+                (raster.bearing_x as i32, raster.bearing_y as i32),
+                (raster.width, raster.height),
+                cell,
+            );
+            glyphs.push((ink, raster));
+        }
+    }
+    let Some(layout) = layout_chrome_label(spec, glyphs.iter().map(|(ink, _)| ink)) else {
+        return;
+    };
+    for (ink, raster) in glyphs {
+        let Some(placed) = layout.place(&ink) else {
+            continue;
+        };
+        blit_glyph_region(
+            painter.surface.pixels,
+            painter.surface.width,
+            painter.surface.height,
+            (placed.x, placed.sample_x),
+            (placed.y, placed.sample_y),
+            &raster,
+            color,
+            (0.0, 0.0),
+        );
+    }
+}
+
+pub(super) fn paint_planned_tab_tooltip(
+    painter: &mut OverlayPainter<'_>,
+    tooltip: &TabTooltip,
+    tab_bar_h: f32,
+    style: &CardStyle,
+) {
+    let cell_h = painter.font_system.cell_height() as f32;
+    let panel = tab_tooltip_layout(tooltip, tab_bar_h, painter.surface.height as f32, cell_h);
+    painter.surface.paint_spans(card_paint(panel, style));
+    for (line, spec) in tooltip.labels(panel.1) {
+        paint_chrome_label(painter, line, spec, style.text);
+    }
+}
+
+#[cfg(test)]
 pub(super) fn paint_tab_label(
-    font_system: &mut FontSystem,
-    glyph_cache: &mut GlyphCache,
+    fonts: &mut FontSystem,
+    glyphs: &mut super::glyph_cache::GlyphCache,
     buffer: &mut [u32],
     width: usize,
     height: usize,
@@ -149,104 +141,84 @@ pub(super) fn paint_tab_label(
     y: f32,
     color: Srgb<u8>,
 ) {
-    let shaped = shape_chrome_label(font_system, text, attrs);
-    let baseline = font_system.baseline_offset();
-    let cell_w = font_system.cell_width() as f32;
-    let mut left = f32::INFINITY;
-    let mut top = f32::INFINITY;
-    let mut right = f32::NEG_INFINITY;
-    let mut bottom = f32::NEG_INFINITY;
-    let mut glyphs = Vec::with_capacity(shaped.len());
-    for glyph in shaped {
-        let raster = glyph_cache.get_or_rasterize(
-            font_system,
-            chrome_label_raster_request(
-                font_system,
-                &glyph,
-                attrs,
-                [color.red, color.green, color.blue],
-            ),
-        );
-        if raster.width == 0 || raster.height == 0 {
-            continue;
-        }
-        let gx = glyph.col as f32 * cell_w + raster.bearing_x as f32 + glyph.x_offset;
-        let gy = baseline - raster.bearing_y as f32 - glyph.y_offset;
-        left = left.min(gx);
-        top = top.min(gy);
-        right = right.max(gx + raster.width as f32);
-        bottom = bottom.max(gy + raster.height as f32);
-        glyphs.push((gx, gy, raster));
-    }
-    if glyphs.is_empty() {
-        return;
-    }
-    let control = centered_width.map(|width| (x, x + width));
-    let origin = chrome_label_origin(
-        (x, y),
-        centered_width,
-        Some(font_system.cell_height() as f32),
-        [left, top, right, bottom],
+    let fitted_height = Some(fonts.cell_height() as f32);
+    paint_chrome_label(
+        &mut OverlayPainter::new(fonts, glyphs, buffer, (width, height)),
+        text,
+        ChromeLabelSpec {
+            x,
+            y,
+            centered_width,
+            fitted_height,
+            attrs,
+        },
+        color,
     );
-    for (gx, gy, raster) in glyphs {
-        let Some(placed) =
-            place_chrome_label_glyph(origin, (gx, gy), (raster.width, raster.height), control)
-        else {
-            continue;
-        };
-        blit_glyph_region(
-            buffer,
-            width,
-            height,
-            (placed.x, placed.sample_x),
-            (placed.y, placed.sample_y),
-            &raster,
-            color,
-            (0.0, 0.0),
-        );
-    }
-}
-
-pub(super) fn paint_tab_tooltip(
-    font_system: &mut FontSystem,
-    glyph_cache: &mut GlyphCache,
-    snap: &TermSnapshot,
-    buffer: &mut [u32],
-    width: usize,
-    height: usize,
-    tooltip: &TabTooltip,
-    tab_bar_h: i32,
-) {
-    let cell_w = font_system.cell_width() as f32;
-    let cell_h = font_system.cell_height() as f32;
-    let panel = tab_tooltip_layout(tooltip, tab_bar_h as f32, height as f32, cell_h);
-    let (_, panel_y, _, _) = panel;
-    let style = CardStyle::new(&snap.palette, cell_h);
-    paint_card_spans(buffer, width, height, card_paint(panel, &style));
-
-    for (idx, line) in tooltip.lines.iter().enumerate() {
-        paint_tab_label(
-            font_system,
-            glyph_cache,
-            buffer,
-            width,
-            height,
-            line,
-            tooltip.line_attrs(idx),
-            tooltip.x + cell_w * 0.5,
-            None,
-            panel_y + cell_h * (0.25 + idx as f32),
-            style.text,
-        );
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use renderer41::TabBarEntry;
+    use renderer41::TabBarHover;
     use renderer41::build_tab_bar_layout;
     use renderer41::layout::tab_bar_height;
+    use renderer41::paint::build_tab_bar_plan;
+    use smol_str::SmolStr;
+    use terminal41::TermSnapshot;
 
     use super::*;
+    use crate::startup::glyph_cache::GlyphCache;
+    use crate::startup::raster::pack_rgb;
+
+    fn paint_tab_bar(
+        fonts: &mut FontSystem,
+        glyphs: &mut GlyphCache,
+        snap: &TermSnapshot,
+        buffer: &mut [u32],
+        tabs: &[TabBarEntry<'_>],
+        text: SmolStr,
+        _cell_w: i32,
+        width: usize,
+        height: usize,
+        bar_h: i32,
+        hovered: Option<TabBarHover>,
+        maximized: bool,
+        elapsed: Duration,
+    ) -> TabBarPlan {
+        let plan = build_tab_bar_plan(
+            tabs,
+            &snap.palette,
+            text,
+            hovered,
+            maximized,
+            width as f32,
+            fonts,
+        );
+        let mut painter = OverlayPainter::new(fonts, glyphs, buffer, (width, height));
+        paint_tab_bar_layer(&mut painter, &plan, bar_h as f32, elapsed, false);
+        paint_tab_bar_layer(&mut painter, &plan, bar_h as f32, elapsed, true);
+        plan
+    }
+
+    fn paint_tab_tooltip(
+        fonts: &mut FontSystem,
+        glyphs: &mut GlyphCache,
+        snap: &TermSnapshot,
+        buffer: &mut [u32],
+        width: usize,
+        height: usize,
+        tooltip: &TabTooltip,
+        bar_h: i32,
+    ) {
+        let style = CardStyle::new(&snap.palette, fonts.cell_height() as f32);
+        paint_planned_tab_tooltip(
+            &mut OverlayPainter::new(fonts, glyphs, buffer, (width, height)),
+            tooltip,
+            bar_h as f32,
+            &style,
+        );
+    }
+
     use crate::startup::tests::test_snapshot;
 
     #[test]
@@ -510,12 +482,13 @@ mod tests {
         std::sync::Arc::make_mut(&mut snap.palette).bg = Srgb::new(240, 238, 232);
         std::sync::Arc::make_mut(&mut snap.palette).fg = Srgb::new(35, 40, 45);
         let style = CardStyle::new(&snap.palette, cell_h as f32);
-        let tooltip = TabTooltip {
-            x: (2 * cell_w) as f32,
-            width: (5 * cell_w) as f32,
-            lines: vec!["AAAA".into(), "BBBB".into()],
-            bold_title_lines: 0,
-        };
+        let tooltip = TabTooltip::new(
+            (2 * cell_w) as f32,
+            (5 * cell_w) as f32,
+            vec!["AAAA".into(), "BBBB".into()],
+            0,
+            (cell_w as f32, cell_h as f32),
+        );
         let mut buffer = vec![0x123456; width * height];
         paint_tab_tooltip(
             &mut font_system,
@@ -576,10 +549,13 @@ mod tests {
         );
 
         let mut bold_buffer = vec![0x123456; width * height];
-        let tooltip = TabTooltip {
-            bold_title_lines: 1,
-            ..tooltip
-        };
+        let tooltip = TabTooltip::new(
+            tooltip.x,
+            tooltip.width,
+            tooltip.lines,
+            1,
+            (cell_w as f32, cell_h as f32),
+        );
         paint_tab_tooltip(
             &mut font_system,
             &mut GlyphCache::new(),

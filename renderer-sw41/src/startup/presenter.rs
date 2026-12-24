@@ -7,6 +7,7 @@ use renderer41::Overlays;
 use renderer41::frame_state::FrameChrome;
 use renderer41::frame_state::TerminalFrame;
 use renderer41::layout::window_grid_dimensions;
+use renderer41::overlay::ImeAnchor;
 use softbuffer::Context;
 use softbuffer::Surface;
 use utils41::Instant;
@@ -23,11 +24,60 @@ fn present_buffer(
     buffer.present()
 }
 
+#[derive(Default)]
+pub struct ImeCursorTracker {
+    area: Option<ImeCursorArea>,
+}
+
+#[derive(PartialEq)]
+struct ImeCursorArea {
+    anchor: ImeAnchor,
+    scale_bits: u64,
+}
+
+impl ImeCursorTracker {
+    pub fn update(
+        &mut self,
+        window: &Window,
+        anchor: Option<ImeAnchor>,
+    ) {
+        let Some((x, y, width, height)) = self.take_update(anchor, window.scale_factor()) else {
+            return;
+        };
+        window.set_ime_cursor_area(
+            winit::dpi::PhysicalPosition::new(x as f64, y as f64),
+            winit::dpi::PhysicalSize::new(width as f64, height as f64),
+        );
+    }
+
+    fn take_update(
+        &mut self,
+        anchor: Option<ImeAnchor>,
+        scale_factor: f64,
+    ) -> Option<ImeAnchor> {
+        // The platform can map the same physical area to different logical
+        // pixels.
+        let next = anchor.map(|anchor| ImeCursorArea {
+            anchor,
+            scale_bits: scale_factor.to_bits(),
+        });
+        if self.area == next {
+            return None;
+        }
+        self.area = next;
+        anchor
+    }
+
+    pub fn clear(&mut self) {
+        self.area = None;
+    }
+}
+
 pub struct StartupPresenter {
     _context: Context<Arc<Window>>,
     surface: Surface<Arc<Window>, Arc<Window>>,
     painter: Painter,
-    ime_cursor_area: Option<(f32, f32, f32, f32)>,
+    ime_cursor: ImeCursorTracker,
 }
 
 impl StartupPresenter {
@@ -63,7 +113,7 @@ impl StartupPresenter {
             _context: context,
             surface,
             painter: Painter::new(font_system, app_started, gutter_enabled),
-            ime_cursor_area: None,
+            ime_cursor: ImeCursorTracker::default(),
         })
     }
 
@@ -73,6 +123,10 @@ impl StartupPresenter {
 
     pub fn painter_mut(&mut self) -> &mut Painter {
         &mut self.painter
+    }
+
+    pub fn invalidate_ime_cursor_area(&mut self) {
+        self.ime_cursor.clear();
     }
 
     pub fn recreate_surface(
@@ -108,6 +162,7 @@ impl StartupPresenter {
             Instant::now(),
         );
         present_buffer(window, buffer)?;
+        self.invalidate_ime_cursor_area();
         Ok(deadline)
     }
 
@@ -162,19 +217,27 @@ impl StartupPresenter {
             return Err(err);
         }
 
-        if let Some(area) = painted.ime_anchor
-            && self.ime_cursor_area != Some(area)
-        {
-            let (x, y, cell_w, cell_h) = area;
-            window.set_ime_cursor_area(
-                winit::dpi::PhysicalPosition::new(x as f64, y as f64),
-                winit::dpi::PhysicalSize::new(cell_w as f64, cell_h as f64),
-            );
-            self.ime_cursor_area = Some(area);
-        }
+        self.ime_cursor.update(window, painted.ime_anchor);
 
         Ok(painted.next_redraw)
     }
+}
+
+#[test]
+fn ime_cursor_area_is_resent_after_scale_change_or_missing_anchor() {
+    let mut tracker = ImeCursorTracker::default();
+    let anchor = Some((8.0, 16.0, 8.0, 16.0));
+
+    assert_eq!(tracker.take_update(anchor, 1.0), anchor);
+    assert_eq!(tracker.take_update(anchor, 1.0), None);
+    assert_eq!(tracker.take_update(anchor, 1.5), anchor);
+    assert_eq!(tracker.take_update(anchor, 1.5), None);
+
+    assert_eq!(tracker.take_update(None, 1.5), None);
+    assert_eq!(tracker.take_update(anchor, 1.5), anchor);
+
+    tracker.clear();
+    assert_eq!(tracker.take_update(anchor, 1.5), anchor);
 }
 
 pub fn startup_grid_dimensions(

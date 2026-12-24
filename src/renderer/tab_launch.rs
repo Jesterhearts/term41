@@ -8,7 +8,9 @@ use std::time::Instant;
 
 use config41::config_snapshot;
 
+#[cfg(test)]
 use super::RenderHost;
+use super::SessionState;
 use super::grid;
 use super::grid::update_terminal_cell_dimensions;
 use crate::session;
@@ -85,7 +87,7 @@ fn spawn_tab_launch_worker(
     })
 }
 
-impl RenderHost {
+impl SessionState {
     pub(super) fn enqueue_tab_launch(
         &mut self,
         launch: &session::SessionLaunch,
@@ -338,11 +340,11 @@ mod tests {
                 original
             ));
             window.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
-            let event = renderer.event_rx.try_recv().unwrap();
+            let event = renderer.session.event_rx.try_recv().unwrap();
             renderer.handle_render_event(&event);
-            let (_, focus_request) = renderer.tab_launches.queued.pop_front().unwrap();
+            let (_, focus_request) = renderer.session.tab_launches.queued.pop_front().unwrap();
             let (finish, result) = mpsc::channel();
-            renderer.tab_launches.pending = Some(PendingTabLaunch {
+            renderer.session.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request,
                 start: SessionSpawnGuard::new(Instant::now() + TAB_LAUNCH_TIMEOUT),
                 result,
@@ -373,9 +375,9 @@ mod tests {
                     }),
                 ))
                 .unwrap();
-            renderer.advance_tab_launches();
+            renderer.session.advance_tab_launches();
             assert_eq!(
-                renderer.active_tab_id,
+                renderer.session.active_tab_id,
                 if selection_reaches_renderer_first {
                     selected
                 } else {
@@ -388,7 +390,7 @@ mod tests {
 
             renderer.drain_render_events();
             deliver_window_messages(&mut window, &messages);
-            assert_eq!(renderer.active_tab_id, selected);
+            assert_eq!(renderer.session.active_tab_id, selected);
             assert_eq!(window.input.active_tab, Some(selected));
             assert!(window.input.pending_tab_focus.is_none());
             assert_eq!(
@@ -437,17 +439,17 @@ mod tests {
                     pty_pipe41::PtyOutputEnd::Eof,
                 ))
                 .unwrap();
-            renderer.tabs.push(tab);
+            renderer.session.tabs.push(tab);
 
             renderer.handle_render_event(&RenderEvent::SpawnNewTab(Default::default(), 0));
             renderer.drain_child_exit_notifications();
             assert!(!route.reported_exit.load(Ordering::Acquire));
             assert!(messages.try_recv().is_err());
 
-            let (_, focus_request) = renderer.tab_launches.queued.pop_front().unwrap();
+            let (_, focus_request) = renderer.session.tab_launches.queued.pop_front().unwrap();
             let (finish, result) = mpsc::channel();
             let spawn = Arc::new(SessionSpawn::default());
-            renderer.tab_launches.pending = Some(PendingTabLaunch {
+            renderer.session.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request,
                 start: SessionSpawnGuard {
                     deadline: Instant::now() + TAB_LAUNCH_TIMEOUT,
@@ -462,6 +464,7 @@ mod tests {
             if let Some(succeeded) = outcome {
                 let deadline = Instant::now();
                 renderer
+                    .session
                     .tab_launches
                     .pending
                     .as_mut()
@@ -492,11 +495,11 @@ mod tests {
                     .unwrap();
                 renderer.drain_render_events();
                 renderer.drain_child_exit_notifications();
-                assert!(!renderer.should_exit);
+                assert!(!renderer.session.should_exit);
                 if succeeded && !late {
                     assert!(route.reported_exit.load(Ordering::Acquire));
-                    assert_eq!(renderer.tabs.len(), 1);
-                    assert_eq!(renderer.active_tab_id, replacement);
+                    assert_eq!(renderer.session.tabs.len(), 1);
+                    assert_eq!(renderer.session.active_tab_id, replacement);
                     assert!(messages.try_iter().all(|message| !matches!(
                         message,
                         AppEvent::Window(
@@ -544,7 +547,7 @@ mod tests {
                 .send(RenderEvent::CloseWindowAfterRecordings(vec![original]))
                 .unwrap();
             renderer.drain_render_events();
-            assert!(renderer.should_exit);
+            assert!(renderer.session.should_exit);
             drop(renderer);
             assert!(
                 spawn
@@ -571,18 +574,22 @@ mod tests {
             let (tab, _endpoint, _reader) = test_tab_pty(original, "exec cat");
             #[cfg(feature = "hardware-accelerated")]
             let mut painted_rows = {
-                assert!(!renderer.can_present_empty_window());
+                assert!(
+                    !renderer
+                        .hardware
+                        .can_present_empty_window(&renderer.session)
+                );
                 let mut rows = renderer41::row_cache::SnapshotRows::default();
                 rows.update(original, tab.snapshot_output.lock().read());
                 assert!(!rows.rows().is_empty());
-                renderer.input_state.lock().last_presented_tab = Some(original);
+                renderer.session.input_state.lock().last_presented_tab = Some(original);
                 renderer.hardware.last_rendered_tab_id = Some(original);
                 renderer.hardware.terminal_area_suspended = true;
                 rows
             };
             renderer.accept_startup_tabs(vec![tab]);
             let (finish, result) = mpsc::channel();
-            renderer.tab_launches.pending = Some(PendingTabLaunch {
+            renderer.session.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request,
                 start: SessionSpawnGuard::new(Instant::now() + TAB_LAUNCH_TIMEOUT),
                 result,
@@ -592,13 +599,18 @@ mod tests {
                 window.render.transfer_tx.send(transfer).unwrap();
             }
             assert!(renderer.session_tick());
-            assert!(renderer.tabs.is_empty());
-            assert_eq!(renderer.pending_departures, 0);
+            assert!(renderer.session.tabs.is_empty());
+            assert_eq!(renderer.session.pending_departures, 0);
 
             #[cfg(feature = "hardware-accelerated")]
             {
-                assert!(renderer.can_present_empty_window());
-                let snapshot = crate::renderer::frame_prep::empty_window_snapshot(&renderer.config);
+                assert!(
+                    renderer
+                        .hardware
+                        .can_present_empty_window(&renderer.session)
+                );
+                let snapshot =
+                    crate::renderer::frame_prep::empty_window_snapshot(&renderer.session.config);
                 assert!(matches!(
                     painted_rows.update(original, &snapshot),
                     renderer41::row_cache::RowChanges::Reset
@@ -606,11 +618,20 @@ mod tests {
                 assert!(painted_rows.rows().is_empty());
                 assert!(snapshot.cursor.is_none());
                 assert!(snapshot.status_line_row.is_none());
-                renderer.record_empty_presentation();
-                assert!(renderer.input_state.lock().last_presented_tab.is_none());
+                renderer
+                    .hardware
+                    .record_empty_presentation(&renderer.session);
+                assert!(
+                    renderer
+                        .session
+                        .input_state
+                        .lock()
+                        .last_presented_tab
+                        .is_none()
+                );
                 assert!(renderer.hardware.last_rendered_tab_id.is_none());
                 assert!(!renderer.hardware.terminal_area_suspended);
-                assert!(renderer.tab_launches.pending.is_some());
+                assert!(renderer.session.tab_launches.pending.is_some());
             }
 
             let result = if succeeds {
@@ -628,7 +649,7 @@ mod tests {
             finish.send((Instant::now(), result)).unwrap();
             assert!(renderer.session_tick());
             if succeeds {
-                assert_eq!(renderer.active_tab_id, replacement);
+                assert_eq!(renderer.session.active_tab_id, replacement);
                 assert!(messages.try_iter().any(|message| matches!(
                     message,
                     AppEvent::Window(_, WindowMessage::Tab(TabLifecycleMessage::Open { tab_id, .. }))
@@ -651,13 +672,15 @@ mod tests {
         use crate::window_host::run_local_action;
 
         let queue_launch = |renderer: &mut RenderHost| {
-            let event @ RenderEvent::SpawnNewTab(..) = renderer.event_rx.try_recv().unwrap() else {
+            let event @ RenderEvent::SpawnNewTab(..) =
+                renderer.session.event_rx.try_recv().unwrap()
+            else {
                 panic!("expected a replacement launch");
             };
             renderer.handle_render_event(&event);
-            let (_, focus_request) = renderer.tab_launches.queued.pop_front().unwrap();
+            let (_, focus_request) = renderer.session.tab_launches.queued.pop_front().unwrap();
             let (finish, result) = mpsc::channel();
-            renderer.tab_launches.pending = Some(PendingTabLaunch {
+            renderer.session.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request,
                 start: SessionSpawnGuard::new(Instant::now() + TAB_LAUNCH_TIMEOUT),
                 result,
@@ -704,11 +727,11 @@ mod tests {
                 // The renderer can finish a quick replacement before it
                 // receives the separate event that removes the failed tab.
                 fail_replacement();
-                renderer.advance_tab_launches();
+                renderer.session.advance_tab_launches();
             }
             assert!(renderer.session_tick());
             deliver_window_messages(&mut window, &messages);
-            assert!(renderer.tabs.is_empty());
+            assert!(renderer.session.tabs.is_empty());
             assert!(!window.input.endpoints.contains_key(&failed));
 
             if succeeds {
@@ -728,7 +751,7 @@ mod tests {
                     .unwrap();
                 assert!(renderer.session_tick());
                 deliver_window_messages(&mut window, &messages);
-                assert_eq!(renderer.active_tab_id, replacement);
+                assert_eq!(renderer.session.active_tab_id, replacement);
                 assert_eq!(window.input.active_tab, Some(replacement));
             } else {
                 fail_replacement();
@@ -766,7 +789,7 @@ mod tests {
         let (release, blocked) = mpsc::channel();
         let (checked, cancellation) = mpsc::channel();
         let deadline = Instant::now() + TAB_LAUNCH_TIMEOUT;
-        renderer.tab_launches.pending = Some(
+        renderer.session.tab_launches.pending = Some(
             spawn_tab_launch_worker(
                 acquire_tab_launch_worker(&WORKERS).unwrap(),
                 7,
@@ -784,17 +807,18 @@ mod tests {
         running.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(
             renderer
+                .session
                 .tab_launch_wait()
                 .is_some_and(|wait| !wait.is_zero())
         );
-        renderer.advance_tab_launches();
+        renderer.session.advance_tab_launches();
         assert!(messages.try_recv().is_err());
 
-        let pending = renderer.tab_launches.pending.as_mut().unwrap();
+        let pending = renderer.session.tab_launches.pending.as_mut().unwrap();
         pending.start.deadline = Instant::now();
-        assert_eq!(renderer.tab_launch_wait(), Some(Duration::ZERO));
-        renderer.advance_tab_launches();
-        assert!(renderer.tab_launches.pending.is_none());
+        assert_eq!(renderer.session.tab_launch_wait(), Some(Duration::ZERO));
+        renderer.session.advance_tab_launches();
+        assert!(renderer.session.tab_launches.pending.is_none());
         assert!(matches!(
             messages.try_recv().unwrap(),
             AppEvent::Window(_, WindowMessage::Tab(TabLifecycleMessage::LaunchFailed {
@@ -859,9 +883,9 @@ mod tests {
         let timeout = Duration::from_secs(5);
         running.recv_timeout(timeout).unwrap();
         pending.start.deadline = Instant::now();
-        renderer.tab_launches.pending = Some(pending);
-        renderer.advance_tab_launches();
-        assert!(renderer.tab_launches.pending.is_none());
+        renderer.session.tab_launches.pending = Some(pending);
+        renderer.session.advance_tab_launches();
+        assert!(renderer.session.tab_launches.pending.is_none());
         let AppEvent::Window(
             _,
             failure @ WindowMessage::Tab(TabLifecycleMessage::LaunchFailed { .. }),
@@ -892,8 +916,8 @@ mod tests {
             discarded.recv_timeout(timeout),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
-        renderer.advance_tab_launches();
-        assert!(renderer.tabs.is_empty());
+        renderer.session.advance_tab_launches();
+        assert!(renderer.session.tabs.is_empty());
         assert!(messages.try_recv().is_err());
     }
 
@@ -922,7 +946,7 @@ mod tests {
                 TabId(1),
                 None,
             );
-            renderer.tab_launches.pending = Some(PendingTabLaunch {
+            renderer.session.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request: 7,
                 start: SessionSpawnGuard::new(Instant::now() + Duration::from_millis(20)),
                 result,
@@ -978,6 +1002,7 @@ mod tests {
         crate::window_host::run_local_action(&mut window, Action::ToggleCommandEditor, id);
         let home = tempfile::tempdir().unwrap();
         let pending = renderer
+            .session
             .start_tab_launch(
                 session::SessionLaunch {
                     environment: Some(
@@ -997,8 +1022,10 @@ mod tests {
         let (_, session) = pending.result.recv_timeout(Duration::from_secs(5)).unwrap();
         let session = session.unwrap();
         let id = session.tab.id;
-        renderer.install_new_tab(session, pending.focus_request);
-        assert_eq!(renderer.active_tab_id, id);
+        renderer
+            .session
+            .install_new_tab(session, pending.focus_request);
+        assert_eq!(renderer.session.active_tab_id, id);
         let endpoint = events
             .try_iter()
             .find_map(|event| match event {

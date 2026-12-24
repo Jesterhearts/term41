@@ -288,6 +288,8 @@ struct DiscoveryState {
 #[derive(Default)]
 struct ShapeCache {
     plan_cache: HashMap<shape::PlanKey, ShapePlan>,
+    row_scratch: shape::RowScratch,
+    uniform_attrs: Vec<CellAttrs>,
     missing_system_coverage: shape::MissingSystemCoverage,
     width_cache: HashMap<(SmolStr, CellAttrs, u32), CachedWidth>,
 }
@@ -881,6 +883,28 @@ impl FontSystem {
         attrs: &[CellAttrs],
     ) -> Vec<ShapedGlyph> {
         self.shape_row_with_drcs(cells, attrs, None)
+    }
+
+    /// Shape a row whose cells all use the default style.
+    pub fn shape_plain_row(
+        &mut self,
+        cells: &[SmolStr],
+    ) -> Vec<ShapedGlyph> {
+        self.shape_uniform_row(cells, CellAttrs::default())
+    }
+
+    /// Shape a row with the same style in every cell.
+    pub fn shape_uniform_row(
+        &mut self,
+        cells: &[SmolStr],
+        attrs: CellAttrs,
+    ) -> Vec<ShapedGlyph> {
+        let mut scratch = std::mem::take(&mut self.shape_cache.uniform_attrs);
+        scratch.clear();
+        scratch.resize(cells.len(), attrs);
+        let glyphs = self.shape_row(cells, &scratch);
+        self.shape_cache.uniform_attrs = scratch;
+        glyphs
     }
 
     /// Shape with the session's explicit downloadable-font context.

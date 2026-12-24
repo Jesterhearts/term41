@@ -294,6 +294,7 @@ impl ResolvedOverlays<'_> {
         }
     }
 
+    #[cfg(test)]
     pub fn acknowledge_presentation(
         &self,
         presented: bool,

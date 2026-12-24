@@ -422,6 +422,9 @@ impl WindowHost {
             }
 
             WindowEvent::Focused(f) => {
+                if self.input.window_focused != f {
+                    self.invalidate_ime_cursor_area();
+                }
                 sync_window_visibility(self);
                 if !f {
                     super::paste::note_input_after_paste(self);

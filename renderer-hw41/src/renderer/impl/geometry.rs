@@ -1,3 +1,5 @@
+use renderer41::frame_overlay::OverlayLayer;
+
 use super::BgVertex;
 use super::FgVertex;
 use super::push_rect;
@@ -172,11 +174,10 @@ pub(super) struct RenderGeometry {
     pub(super) terminal_cursor: BgGeometry,
     pub(super) chrome: PaintLayer,
     pub(super) terminal: PaintLayer,
-    pub(super) terminal_overlay: PaintLayer,
-    pub(super) overlay: PaintLayer,
-    pub(super) top_overlay: PaintLayer,
-    pub(super) toast: PaintLayer,
-    pub(super) dialog: PaintLayer,
+    pub(super) overlays: [PaintLayer; OverlayLayer::COUNT],
+    pub(super) bell_and_status: PaintLayer,
+    pub(super) dragged_tab: PaintLayer,
+    pub(super) tab_tooltip: PaintLayer,
 }
 
 impl RenderGeometry {
@@ -187,12 +188,13 @@ impl RenderGeometry {
         for layer in [
             &mut self.terminal,
             &mut self.chrome,
-            &mut self.terminal_overlay,
-            &mut self.overlay,
-            &mut self.top_overlay,
-            &mut self.toast,
-            &mut self.dialog,
-        ] {
+            &mut self.bell_and_status,
+            &mut self.dragged_tab,
+            &mut self.tab_tooltip,
+        ]
+        .into_iter()
+        .chain(self.overlays.iter_mut())
+        {
             layer.bg.clear();
             layer.fg.clear();
         }

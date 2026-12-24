@@ -55,7 +55,7 @@ use crate::tab_transfer::TabTransfer;
 
 /// Messages handled by a live window host on the event loop thread.
 pub(crate) enum WindowMessage {
-    Software(SoftwareMessage),
+    Software(SoftwareRendererUpdate),
     #[cfg(feature = "hardware-accelerated")]
     Surface(SurfaceMessage),
     Tab(TabLifecycleMessage),
@@ -75,12 +75,13 @@ pub(crate) enum WindowMessage {
     ),
 }
 
-pub(crate) enum SoftwareMessage {
+pub(crate) enum SoftwareRendererUpdate {
     PreparedBackground {
         path: PathBuf,
         opacity: f32,
         playback: image41::background::BackgroundPlayback,
         first: Arc<image41::background::BackgroundFrame>,
+        replace: bool,
     },
     RequestRedraw,
     Use,
@@ -1109,9 +1110,12 @@ mod tests {
         assert_eq!(modal_input_owner(&host), Some(ModalInput::Permission));
         let permission = overlays(&host);
         assert!(matches!(permission.dialog, Some(Dialog::Permission(_))));
-        permission
-            .resolve()
-            .acknowledge_presentation(true, geometry, 0.0, now);
+        permission.resolve().record_dialog_presentation(
+            renderer41::DialogPresentation::Complete,
+            geometry,
+            0.0,
+            now,
+        );
         assert!(!confirmation.was_presented_at(geometry));
         assert!(!recording.was_presented_at(geometry, 0.0));
         host.modals.permissions.settle(PermissionDecision::Deny);
@@ -1120,9 +1124,12 @@ mod tests {
         assert_eq!(modal_input_owner(&host), Some(ModalInput::Confirmation));
         let close = overlays(&host);
         assert!(matches!(close.dialog, Some(Dialog::Confirmation(_))));
-        close
-            .resolve()
-            .acknowledge_presentation(true, geometry, 0.0, now);
+        close.resolve().record_dialog_presentation(
+            renderer41::DialogPresentation::Complete,
+            geometry,
+            0.0,
+            now,
+        );
         assert!(confirmation.was_presented_at(geometry));
         assert!(!recording.was_presented_at(geometry, 0.0));
         host.modals.confirmation = None;
