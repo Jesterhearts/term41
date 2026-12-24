@@ -44,6 +44,7 @@ pub(crate) struct CommandArchive {
     // after its last image or placeholder is erased.
     first_block: usize,
     image_blocks: VecDeque<usize>,
+    relative_images: VecDeque<(usize, u64)>,
     placeholder_blocks: VecDeque<usize>,
     has_images: OnceLock<bool>,
     /// Sum of retained block heights, including one separator per block.
@@ -106,6 +107,47 @@ impl CommandArchive {
     pub(crate) fn blocks_with_images(&self) -> impl Iterator<Item = (usize, &CommandBlock)> {
         self.indexed_blocks(self.image_blocks.iter())
             .filter(|(_, block)| !block.images.is_empty())
+    }
+
+    pub(crate) fn image_candidates(
+        &self,
+        (top, bottom): (usize, usize),
+    ) -> impl Iterator<Item = (usize, &CommandBlock, &PlacedImage)> {
+        let top = self.row_base + top as u64;
+        let bottom = self.row_base + bottom as u64;
+        let block_at = move |number: usize| &self.blocks[number - self.first_block];
+        let before_top = |number| {
+            let block = block_at(number);
+            block.base + command_block_rendered_rows_len(block) as u64 <= top
+        };
+        let before_bottom = |number| block_at(number).base < bottom;
+        let image_start = self
+            .image_blocks
+            .partition_point(|&number| before_top(number));
+        let image_end = self
+            .image_blocks
+            .partition_point(|&number| before_bottom(number));
+        let in_view = self
+            .indexed_blocks(self.image_blocks.range(image_start..image_end))
+            .flat_map(|(base, block)| block.images.values().map(move |image| (base, block, image)));
+
+        // Only relative placements can escape their block's clipping bounds.
+        let relative_start = self
+            .relative_images
+            .partition_point(|&(number, _)| before_top(number));
+        let relative_end = self
+            .relative_images
+            .partition_point(|&(number, _)| before_bottom(number));
+        let outside_view = self
+            .relative_images
+            .range(..relative_start)
+            .chain(self.relative_images.range(relative_end..))
+            .filter_map(move |&(number, id)| {
+                let block = block_at(number);
+                let image = block.images.get(&id)?;
+                Some(((block.base - self.row_base) as usize, block, image))
+            });
+        in_view.chain(outside_view)
     }
 
     pub(crate) fn blocks_with_placeholders(&self) -> impl Iterator<Item = (usize, &CommandBlock)> {
@@ -178,6 +220,8 @@ impl CommandArchive {
         let number = self.first_block + self.blocks.len();
         if !images.is_empty() {
             self.image_blocks.push_back(number);
+            self.relative_images
+                .extend(relative_image_ids(number, &images));
             self.has_images = OnceLock::from(true);
         }
         if has_placeholders(&grid) {
@@ -235,6 +279,11 @@ impl CommandArchive {
                 .image_blocks
                 .partition_point(|&number| number < self.first_block),
         );
+        self.relative_images.drain(
+            ..self
+                .relative_images
+                .partition_point(|&(number, _)| number < self.first_block),
+        );
         self.placeholder_blocks.drain(
             ..self
                 .placeholder_blocks
@@ -248,6 +297,7 @@ impl CommandArchive {
         self.blocks.clear();
         self.first_block = 0;
         self.image_blocks.clear();
+        self.relative_images.clear();
         self.placeholder_blocks.clear();
         self.has_images.take();
         self.rendered_rows = 0;
@@ -339,6 +389,7 @@ impl CommandArchive {
         self.row_base = new_base;
         self.first_block = 0;
         self.image_blocks.clear();
+        self.relative_images.clear();
         self.placeholder_blocks.clear();
         let mut base = new_base;
         for (number, block) in self.blocks.iter_mut().enumerate() {
@@ -346,6 +397,8 @@ impl CommandArchive {
             block.base = base;
             if !block.images.is_empty() {
                 self.image_blocks.push_back(number);
+                self.relative_images
+                    .extend(relative_image_ids(number, &block.images));
             }
             if has_placeholders(&block.grid) {
                 self.placeholder_blocks.push_back(number);
@@ -361,7 +414,8 @@ impl CommandArchive {
         *self.kitty_anchors.get_mut() = None;
     }
 
-    /// Edit existing image maps. New image-bearing blocks enter via `append`.
+    /// Remove images or update their geometry without changing their parent.
+    /// New placements enter via `append`.
     pub(crate) fn images_mut(
         &mut self
     ) -> impl DoubleEndedIterator<Item = &mut BTreeMap<u64, PlacedImage>> {
@@ -402,6 +456,16 @@ impl CommandArchive {
             .filter_map(|parent| cached.anchors.get(parent).map(|&anchor| (*parent, anchor)))
             .collect()
     }
+}
+
+fn relative_image_ids(
+    number: usize,
+    images: &BTreeMap<u64, PlacedImage>,
+) -> impl Iterator<Item = (usize, u64)> {
+    images
+        .iter()
+        .filter(|(_, image)| image.relative_to.is_some())
+        .map(move |(&id, _)| (number, id))
 }
 
 fn has_placeholders(grid: &Grid) -> bool {
@@ -489,6 +553,19 @@ mod tests {
                 .map(|(base, _)| base)
                 .collect();
             assert_eq!(actual, expected);
+
+            let visible_images: Vec<_> = archive
+                .image_candidates((row, row + 1))
+                .map(|(base, _, _)| base)
+                .collect();
+            let overlapping_images: Vec<_> = archive
+                .blocks_with_images()
+                .filter(|(base, block)| {
+                    *base <= row && base + command_block_rendered_rows_len(block) > row
+                })
+                .flat_map(|(base, block)| block.images.values().map(move |_| base))
+                .collect();
+            assert_eq!(visible_images, overlapping_images);
         }
     }
 

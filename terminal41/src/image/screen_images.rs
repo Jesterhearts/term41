@@ -2,7 +2,6 @@
 
 #![allow(clippy::too_many_arguments)]
 
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -130,7 +129,7 @@ fn visible_physical_images<'a>(
     screen: &Screen,
     cell_size: (u32, u32),
     row_pitch: f32,
-    viewport_rows: (usize, usize),
+    (viewport_top, viewport_bottom): (usize, usize),
     viewport_cols: u32,
     presentations: &mut KittyPresentations<'_>,
     index: &KittyPlacementIndex,
@@ -138,100 +137,22 @@ fn visible_physical_images<'a>(
 ) -> Vec<VisibleImage> {
     let mut visible = Vec::new();
     let viewport_width = viewport_cols as f32 * cell_size.0 as f32;
-    if !command_blocks_rendered_for_images(screen) {
-        append_visible_physical_images(
-            &mut visible,
-            &screen.images,
-            |row, col| image_screen_column(&screen.grid.rows, row, col),
-            0,
-            None,
-            cell_size,
-            row_pitch,
-            viewport_rows,
-            viewport_width,
-            presentations,
-            index,
-            &virtual_anchors,
-        );
-        return visible;
-    }
-
-    for (rendered_base, block) in screen.archive.blocks_with_images() {
-        let block_bottom = rendered_base + screen::command_block_rendered_rows_len(block);
-        append_visible_physical_images(
-            &mut visible,
-            &block.images,
-            |row, col| image_screen_column(&block.grid.rows, row, col),
-            rendered_base,
-            Some(block_bottom),
-            cell_size,
-            row_pitch,
-            viewport_rows,
-            viewport_width,
-            presentations,
-            index,
-            &virtual_anchors,
-        );
-    }
-    let rendered_base = screen.archive.rendered_rows();
-    append_visible_physical_images(
-        &mut visible,
-        &screen.images,
-        |row, col| active_image_screen_column(screen, rendered_base, row, col),
-        rendered_base,
-        None,
-        cell_size,
-        row_pitch,
-        viewport_rows,
-        viewport_width,
-        presentations,
-        index,
-        virtual_anchors,
-    );
-    visible
-}
-
-pub(crate) fn active_image_screen_column(
-    screen: &Screen,
-    rendered_base: usize,
-    row: i64,
-    col: i64,
-) -> i64 {
-    if row >= 0 {
-        return image_screen_column(&screen.grid.rows, row, col);
-    }
-    let rendered_row = rendered_base as i64 + row;
-    if rendered_row < 0 {
-        return col;
-    }
-    // Virtual descendants stay in the active image map even if the text
-    // that anchors them has moved into a completed command block.
-    let document_row = screen.archive.row_base() + rendered_row as u64;
-    screen
-        .archive
-        .blocks_from(document_row)
-        .next()
-        .map_or(col, |(base, block)| {
-            image_screen_column(&block.grid.rows, (document_row - base) as i64, col)
+    let active_base = image_active_rendered_base(screen);
+    let archived = (active_base != 0)
+        .then(|| {
+            screen
+                .archive
+                .image_candidates((viewport_top, viewport_bottom))
         })
-}
+        .into_iter()
+        .flatten()
+        .map(|(base, block, img)| (base, Some(block), &block.images, img));
+    let active = screen
+        .images
+        .values()
+        .map(|img| (active_base, None, &*screen.images, img));
 
-#[allow(clippy::too_many_arguments)]
-fn append_visible_physical_images<'a>(
-    visible: &mut Vec<VisibleImage>,
-    images: &BTreeMap<u64, PlacedImage>,
-    screen_column: impl Fn(i64, i64) -> i64,
-    rendered_base: usize,
-    block_bottom: Option<usize>,
-    cell_size: (u32, u32),
-    row_pitch: f32,
-    (viewport_top, viewport_bottom): (usize, usize),
-    viewport_width: f32,
-    presentations: &mut KittyPresentations<'_>,
-    index: &KittyPlacementIndex,
-    virtual_anchors: impl Fn() -> Option<&'a VirtualAnchors>,
-) {
-    for img in images.values() {
+    for (rendered_base, block, images, img) in archived.chain(active) {
         if img.display_width == 0 || img.display_height == 0 {
             continue;
         }
@@ -244,8 +165,9 @@ fn append_visible_physical_images<'a>(
             continue;
         };
         let rendered_row = rendered_base as i64 + row;
-        let clip_bottom = block_bottom
+        let clip_bottom = block
             .filter(|_| img.relative_to.is_none())
+            .map(|block| rendered_base + screen::command_block_rendered_rows_len(block))
             .into_iter()
             .chain(
                 protocol
@@ -260,7 +182,10 @@ fn append_visible_physical_images<'a>(
             continue;
         }
         let screen_row = rendered_row - viewport_top as i64;
-        let col = screen_column(row, col);
+        let col = match block {
+            Some(block) => image_screen_column(&block.grid.rows, row, col),
+            None => active_image_screen_column(screen, rendered_base, row, col),
+        };
         let cell_fit = protocol.render_fit(cell_size);
         let bottom = clip_bottom.unwrap_or(viewport_bottom).min(viewport_bottom);
         if !physical_image_reaches_viewport(
@@ -342,6 +267,32 @@ fn append_visible_physical_images<'a>(
             z_index: img.z_index,
         });
     }
+    visible
+}
+
+pub(crate) fn active_image_screen_column(
+    screen: &Screen,
+    rendered_base: usize,
+    row: i64,
+    col: i64,
+) -> i64 {
+    if row >= 0 {
+        return image_screen_column(&screen.grid.rows, row, col);
+    }
+    let rendered_row = rendered_base as i64 + row;
+    if rendered_row < 0 {
+        return col;
+    }
+    // Virtual descendants stay in the active image map even if the text
+    // that anchors them has moved into a completed command block.
+    let document_row = screen.archive.row_base() + rendered_row as u64;
+    screen
+        .archive
+        .blocks_from(document_row)
+        .next()
+        .map_or(col, |(base, block)| {
+            image_screen_column(&block.grid.rows, (document_row - base) as i64, col)
+        })
 }
 
 fn physical_image_reaches_viewport(
@@ -1540,6 +1491,54 @@ mod tests {
             .find(|image| image.id == image_id)
             .expect("completed block image visible after scrolling back");
         assert_eq!(image.screen_row, 0);
+    }
+
+    #[test]
+    fn archived_relative_image_can_reach_a_viewport_beyond_its_block() {
+        let mut term = TestTerm::new(10, 4, 100, 16, 8);
+        term.process(b"old");
+        let parent = place_test_image(&mut term, 0, 0, 16);
+        let child = place_test_image(&mut term, 0, 0, 16);
+        term.active.images.get_mut(&child).unwrap().relative_to =
+            Some(crate::image::RelativePlacement {
+                parent: PlacementParent::Physical(parent),
+                row_offset: 0,
+                col_offset: 1,
+            });
+        term.process(b"\x1b]133;A\x07new\r\n1\r\n2\r\n3");
+        assert_eq!(term.active.archive.rendered_rows(), 2);
+        assert_eq!(rendered_view_top(&term.active, &term.viewport, 4), 2);
+        assert_eq!(
+            term.active
+                .archive
+                .image_candidates((2, 6))
+                .map(|(_, _, image)| image.id)
+                .collect::<Vec<_>>(),
+            [child],
+        );
+        let images = crate::view::visible_image_sources_at_pitch(
+            term.active(),
+            term.viewport(),
+            term.cell_height(),
+            term.cell_width(),
+            6.0,
+            term.kitty_images(),
+            term.palette(),
+            Instant::now(),
+        )
+        .collect::<Vec<_>>();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].id, child);
+        assert_eq!((images[0].screen_row, images[0].screen_col), (-2, 1));
+        assert_eq!(images[0].clip_bottom_row, None);
+        assert_eq!(
+            term.active
+                .archive
+                .image_candidates((0, 4))
+                .map(|(_, _, image)| image.id)
+                .collect::<Vec<_>>(),
+            [parent, child],
+        );
     }
 
     #[test]

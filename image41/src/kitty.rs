@@ -184,7 +184,7 @@ impl KittyPlacementIndex {
                 self.mark_virtual_placements_changed();
             }
         } else {
-            self.remove_matching_virtual_placements(|id| id == image_id);
+            self.remove_virtual_placements_range(image_id, image_id);
         }
     }
 
@@ -193,7 +193,15 @@ impl KittyPlacementIndex {
         lo: u32,
         hi: u32,
     ) {
-        self.remove_matching_virtual_placements(|id| (lo..=hi).contains(&id));
+        if lo <= hi
+            && self
+                .virtual_placements
+                .extract_if((lo, 0)..=(hi, u32::MAX), |_, _| true)
+                .count()
+                != 0
+        {
+            self.mark_virtual_placements_changed();
+        }
     }
 
     fn remove_matching_virtual_placements(
@@ -501,10 +509,7 @@ impl KittyImageStore {
     ) -> bool {
         let index = self.placements.read();
         index.virtual_placements.len() < MAX_VIRTUAL_PLACEMENTS
-            || index
-                .virtual_placements
-                .keys()
-                .any(|(id, _)| *id == image_id)
+            || index.virtual_placement(image_id, 0).is_some()
     }
 
     pub fn has_virtual_placements(&self) -> bool {
@@ -814,6 +819,32 @@ mod tests {
         assert_eq!(surviving_placement.generation, placement.generation);
         assert_eq!(store.image_generation(3), generation);
         assert_eq!(store.get(3).unwrap().frames[0].pixels, [255; 4]);
+    }
+
+    #[test]
+    fn retransmission_clears_only_the_target_virtual_placements() {
+        let mut store = KittyImageStore::new();
+        let pixel = DecodedImage::single_frame(1, 1, vec![255; 4]);
+        let budget = 32;
+        for id in [6, 7, 8] {
+            store.store(id, pixel.clone(), budget).unwrap();
+            for placement in [b"p=0".as_slice(), b"p=4294967295"] {
+                store
+                    .store_virtual_placement(id, &parse_command(placement))
+                    .unwrap();
+            }
+        }
+        let revision = store.virtual_placement_revision();
+        store.store(9, pixel.clone(), budget).unwrap();
+        assert_eq!(store.virtual_placement_revision(), revision);
+
+        store.store(7, pixel, budget).unwrap();
+        assert_ne!(store.virtual_placement_revision(), revision);
+        assert!(store.virtual_placement(7, 0).is_none());
+        for id in [6, 8] {
+            assert_eq!(store.virtual_placement(id, 0).unwrap().placement_id, 0);
+            assert!(store.virtual_placement(id, u32::MAX).is_some());
+        }
     }
 
     #[test]
