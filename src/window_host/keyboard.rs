@@ -398,8 +398,7 @@ fn desktop_legacy_input<'a>(
     native_key: Option<&'a Key>,
     keyboard: &KeyboardRuntime,
 ) -> KittyInput<'a> {
-    // A key event can arrive before the window reports its new modifier state.
-    input.modifiers = keyboard.modifiers | keyboard.physical_modifiers.modifiers();
+    input.modifiers = effective_keyboard_modifiers(keyboard);
     if let Some(native_key) = native_key {
         input.key = native_key;
         input.modifiers.remove(ModifiersState::ALT);
@@ -409,6 +408,11 @@ fn desktop_legacy_input<'a>(
         input.text = None;
     }
     input
+}
+
+pub(super) fn effective_keyboard_modifiers(keyboard: &KeyboardRuntime) -> ModifiersState {
+    // A key event can arrive before the window reports its new modifier state.
+    keyboard.modifiers | keyboard.physical_modifiers.modifiers()
 }
 
 pub(super) fn kitty_event_modifiers(

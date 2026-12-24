@@ -59,6 +59,7 @@ use super::enqueue_persistent_command_history;
 use super::history_deletion_is_open;
 use super::input_overlay;
 use super::keybindings;
+use super::keyboard::effective_keyboard_modifiers;
 use super::keyboard::forward_key_press;
 use super::keyboard::forward_recorded_repeat;
 use super::keyboard::handle_key_release;
@@ -484,8 +485,15 @@ fn handle_key_press_with_preedit(
     );
     let latin_key =
         latin_shortcut_letter(&key, physical).map(|ch| Key::Character(ch.to_string().into()));
+    let control_key = latin_key.as_ref().unwrap_or(&key);
+    let interrupt_key = plain_control_character_key(
+        control_key,
+        effective_keyboard_modifiers(&host.keyboard),
+        "c",
+    )
+    .then_some(control_key);
     let local_key = if modifiers.control_key() && !modifiers.alt_key() {
-        latin_key.as_ref().unwrap_or(&key)
+        control_key
     } else {
         &key
     };
@@ -552,6 +560,7 @@ fn handle_key_press_with_preedit(
             },
             text_with_all_modifiers.as_ref(),
             queued_preedit,
+            interrupt_key,
         )
     };
     let Some(active_tab_id) = active_tab_id else {
@@ -596,7 +605,7 @@ fn handle_key_press_with_preedit(
             event_type: KittyKeyEventType::Press,
         },
         native_text,
-        plain_control_character_key(local_key, modifiers, "c"),
+        interrupt_key.is_some(),
         reject_paste_submit,
     );
 }
@@ -831,7 +840,17 @@ pub(super) fn route_local_input(
     produced_text: Option<&smol_str::SmolStr>,
 ) -> Option<TabId> {
     let target = resolve_input_target(host);
-    route_input(host, target, key, source, produced_text, None)
+    let interrupt_key =
+        plain_control_character_key(key, source.modifiers(&host.keyboard), "c").then_some(key);
+    route_input(
+        host,
+        target,
+        key,
+        source,
+        produced_text,
+        None,
+        interrupt_key,
+    )
 }
 
 fn route_input(
@@ -841,6 +860,7 @@ fn route_input(
     source: InputSource,
     produced_text: Option<&smol_str::SmolStr>,
     queued_preedit: Option<bool>,
+    interrupt_key: Option<&Key>,
 ) -> Option<TabId> {
     let modifiers = source.modifiers(&host.keyboard);
     if source != InputSource::Ime
@@ -884,7 +904,7 @@ fn route_input(
     if endpoint.terminal.lock().modes.keyboard_locked {
         return None;
     }
-    if plain_control_character_key(key, modifiers, "c")
+    if interrupt_key.is_some()
         && cancel_paste_for_interrupt(endpoint, (&mut host.keyboard, &mut host.mouse), tab_id)
     {
         super::permissions::discard_stale_raw_paste_permissions(host);
@@ -895,6 +915,10 @@ fn route_input(
     };
     // The interrupt may have canceled the paste that was keeping the editor
     // in control. The editor also confirms submissions before handling input.
+    let (key, modifiers, produced_text) = match interrupt_key {
+        Some(key) => (key, ModifiersState::CONTROL, None),
+        None => (key, modifiers, produced_text),
+    };
     match handle_command_editor_input(
         host,
         tab_id,
@@ -1039,7 +1063,7 @@ pub(super) fn handle_ime_commit_for_target(
     }
     host.keyboard.rejected_paste_submit = None;
     let key = Key::Character(text.into());
-    let Some(tab_id) = route_input(host, target, &key, InputSource::Ime, None, None) else {
+    let Some(tab_id) = route_input(host, target, &key, InputSource::Ime, None, None, None) else {
         return;
     };
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
@@ -1202,8 +1226,65 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn press_physical_ctrl_c(host: &mut WindowHost) {
+        assert!(host.keyboard.modifiers.is_empty());
+        let control = PhysicalKey::Code(KeyCode::ControlLeft);
+        let control_key = Key::Named(NamedKey::Control);
+        sync_modifier_key_from_keyboard_event(
+            &mut host.keyboard,
+            control,
+            &control_key,
+            ElementState::Pressed,
+        );
+        press_test_key(host, Key::Character("c".into()), KeyCode::KeyC, false);
+        handle_key_release(host, PhysicalKey::Code(KeyCode::KeyC));
+        sync_modifier_key_from_keyboard_event(
+            &mut host.keyboard,
+            control,
+            &control_key,
+            ElementState::Released,
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn ctrl_c_interrupts_a_rerun_paste_and_closes_its_bracketed_frame() {
+    fn physical_ctrl_c_cancels_pending_clipboard_paste_in_legacy_and_kitty_modes() {
+        use super::super::paste::LocalPasteDestination;
+        use super::super::paste::request_local_paste;
+
+        for (mode, expected) in [
+            (b"".as_slice(), b"\x03|".as_slice()),
+            (b"\x1b[>11u", b"\x1b[99;5:1u\x1b[99;5:3u|"),
+        ] {
+            let (mut host, _replies) = headless_host();
+            let tab = TabId(1);
+            let mut term = TestTerm::new_80x24();
+            term.clipboard = clip41::Clipboard::in_memory();
+            term.clipboard.set(ClipboardKind::Clipboard, "stale");
+            term.process(mode);
+            let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+            request_local_paste(
+                &mut host,
+                tab,
+                ClipboardKind::Clipboard,
+                LocalPasteDestination::Terminal,
+            );
+            assert!(host.input.endpoints[&tab].pending_local_paste.is_some());
+            handle_ime_commit(&mut host, "discarded");
+
+            press_physical_ctrl_c(&mut host);
+            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+            assert!(endpoint.pending_local_paste.is_none());
+            assert_eq!(
+                capture_pty_input(&mut endpoint.writer, &mut reader, Duration::from_secs(5)),
+                expected
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn physical_ctrl_c_interrupts_a_rerun_paste_and_closes_its_bracketed_frame() {
         let gate = tempfile::tempdir().unwrap();
         let resume = gate.path().join("resume");
         let script = format!(
@@ -1228,7 +1309,7 @@ mod tests {
             read_pty_until(&mut reader, b"paused", timeout),
             b"\x1bpaused"
         );
-        press_ctrl_c(&mut host);
+        press_physical_ctrl_c(&mut host);
         std::fs::write(resume, b"").unwrap();
 
         let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
