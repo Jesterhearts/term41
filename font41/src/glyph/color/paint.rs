@@ -1,5 +1,3 @@
-use std::f32::consts::PI;
-
 use read_fonts::tables::colr::ColorLine;
 use read_fonts::tables::colr::CompositeMode;
 use read_fonts::tables::colr::Extend;
@@ -13,6 +11,7 @@ use super::Clip;
 use super::Gradient;
 use super::MAX_DEPTH;
 use super::Shape;
+use crate::colr_math::paint_affine;
 
 impl<'a> Builder<'a> {
     pub(super) fn validate_lists(&self) -> Option<()> {
@@ -183,21 +182,14 @@ impl<'a> Builder<'a> {
                 self.fill(transform, Brush::Solid(color))
             }
             Paint::LinearGradient(p) => {
-                let x = f32::from(p.x0().to_i16());
-                let y = f32::from(p.y0().to_i16());
-                let nx = f32::from(p.y2().to_i16()) - y;
-                let ny = x - f32::from(p.x2().to_i16());
-                let span =
-                    nx * (f32::from(p.x1().to_i16()) - x) + ny * (f32::from(p.y1().to_i16()) - y);
-                if span == 0. {
-                    return None;
-                }
+                let points = [
+                    [p.x0().to_i16().into(), p.y0().to_i16().into()],
+                    [p.x1().to_i16().into(), p.y1().to_i16().into()],
+                    [p.x2().to_i16().into(), p.y2().to_i16().into()],
+                ];
                 self.gradient(
                     transform,
-                    Gradient::Linear {
-                        origin: [x, y],
-                        normal: [nx / span, ny / span],
-                    },
+                    Gradient::linear(points, false)?,
                     p.color_line().ok()?,
                 )
             }
@@ -223,27 +215,35 @@ impl<'a> Builder<'a> {
             }
             Paint::SweepGradient(p) => {
                 let center = [p.center_x().to_i16().into(), p.center_y().to_i16().into()];
-                let start = (p.start_angle().to_f32() + 1.) * PI;
-                let span = (p.end_angle().to_f32() + 1.) * PI - start;
-                if span == 0. {
+                let gradient =
+                    Gradient::sweep(center, p.start_angle().to_f32(), p.end_angle().to_f32());
+                if matches!(gradient, Gradient::Sweep { span: 0., .. }) {
                     return None;
                 }
-                self.gradient(
-                    transform,
-                    Gradient::Sweep {
-                        center,
-                        start,
-                        span,
-                    },
-                    p.color_line().ok()?,
-                )
+                self.gradient(transform, gradient, p.color_line().ok()?)
             }
             Paint::Composite(p) if p.composite_mode() == CompositeMode::SrcOver => {
                 self.walk(p.backdrop_paint().ok()?, transform)?;
                 self.walk(p.source_paint().ok()?, transform)
             }
             _ => {
-                let (local, child) = affine(paint)?;
+                if matches!(
+                    paint,
+                    Paint::VarTransform(_)
+                        | Paint::VarTranslate(_)
+                        | Paint::VarScale(_)
+                        | Paint::VarScaleAroundCenter(_)
+                        | Paint::VarScaleUniform(_)
+                        | Paint::VarScaleUniformAroundCenter(_)
+                        | Paint::VarRotate(_)
+                        | Paint::VarRotateAroundCenter(_)
+                        | Paint::VarSkew(_)
+                        | Paint::VarSkewAroundCenter(_)
+                ) {
+                    return None;
+                }
+                let ([xx, yx, xy, yy, dx, dy], child) = paint_affine(&paint)?;
+                let local = Transform::from_row(xx, yx, xy, yy, dx, dy);
                 let next = transform.pre_concat(local);
                 let inverse = next.invert()?;
                 for t in [next, inverse] {
@@ -274,92 +274,4 @@ impl<'a> Builder<'a> {
         self.clips.pop();
         Some(())
     }
-}
-
-fn around(
-    t: Transform,
-    x: i16,
-    y: i16,
-) -> Transform {
-    let (x, y) = (f32::from(x), f32::from(y));
-    t.pre_translate(-x, -y).post_translate(x, y)
-}
-
-fn skew(
-    x: f32,
-    y: f32,
-) -> Transform {
-    Transform::from_row(1., (y * PI).tan(), -(x * PI).tan(), 1., 0., 0.)
-}
-
-fn affine(paint: Paint<'_>) -> Option<(Transform, Paint<'_>)> {
-    Some(match paint {
-        Paint::Transform(p) => {
-            let a = p.transform().ok()?;
-            (
-                Transform::from_row(
-                    a.xx().to_f32(),
-                    a.yx().to_f32(),
-                    a.xy().to_f32(),
-                    a.yy().to_f32(),
-                    a.dx().to_f32(),
-                    a.dy().to_f32(),
-                ),
-                p.paint().ok()?,
-            )
-        }
-        Paint::Translate(p) => (
-            Transform::from_translate(p.dx().to_i16().into(), p.dy().to_i16().into()),
-            p.paint().ok()?,
-        ),
-        Paint::Scale(p) => (
-            Transform::from_scale(p.scale_x().to_f32(), p.scale_y().to_f32()),
-            p.paint().ok()?,
-        ),
-        Paint::ScaleUniform(p) => (
-            Transform::from_scale(p.scale().to_f32(), p.scale().to_f32()),
-            p.paint().ok()?,
-        ),
-        Paint::Rotate(p) => (
-            Transform::from_rotate(p.angle().to_f32() * 180.),
-            p.paint().ok()?,
-        ),
-        Paint::Skew(p) => (
-            skew(p.x_skew_angle().to_f32(), p.y_skew_angle().to_f32()),
-            p.paint().ok()?,
-        ),
-        Paint::ScaleAroundCenter(p) => (
-            around(
-                Transform::from_scale(p.scale_x().to_f32(), p.scale_y().to_f32()),
-                p.center_x().to_i16(),
-                p.center_y().to_i16(),
-            ),
-            p.paint().ok()?,
-        ),
-        Paint::ScaleUniformAroundCenter(p) => (
-            around(
-                Transform::from_scale(p.scale().to_f32(), p.scale().to_f32()),
-                p.center_x().to_i16(),
-                p.center_y().to_i16(),
-            ),
-            p.paint().ok()?,
-        ),
-        Paint::RotateAroundCenter(p) => (
-            around(
-                Transform::from_rotate(p.angle().to_f32() * 180.),
-                p.center_x().to_i16(),
-                p.center_y().to_i16(),
-            ),
-            p.paint().ok()?,
-        ),
-        Paint::SkewAroundCenter(p) => (
-            around(
-                skew(p.x_skew_angle().to_f32(), p.y_skew_angle().to_f32()),
-                p.center_x().to_i16(),
-                p.center_y().to_i16(),
-            ),
-            p.paint().ok()?,
-        ),
-        _ => return None,
-    })
 }

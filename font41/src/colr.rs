@@ -1,9 +1,9 @@
-//! COLR paint-graph rasterisation on top of raqote.
+//! COLR paint-graph rasterisation using tiny-skia.
 //!
 //! COLRv0 glyphs are simple ordered layer lists. COLRv1 glyphs are paint
 //! graphs; we walk those graphs for a single base glyph, compose accumulated
 //! transforms eagerly onto path and gradient coordinates, and fill into a
-//! pixel-space [`raqote::DrawTarget`]. Variation paint nodes render their
+//! pixel-space pixmap. Variation paint nodes render their
 //! default-instance values; this keeps variable COLR fonts visible even
 //! though term41 does not thread variation coordinates through font41 yet.
 
@@ -11,20 +11,7 @@
 
 use std::collections::HashSet;
 
-use raqote::BlendMode;
-use raqote::DrawOptions;
-use raqote::DrawTarget;
-use raqote::Gradient;
-use raqote::GradientStop;
-use raqote::Image;
-use raqote::Path;
-use raqote::PathBuilder;
-use raqote::SolidSource;
-use raqote::Source;
-use raqote::Spread;
-use raqote::Transform;
 use read_fonts::FontRef;
-use read_fonts::ReadError;
 use read_fonts::TableProvider;
 use read_fonts::tables::colr::ColorLine;
 use read_fonts::tables::colr::ColorStop;
@@ -36,10 +23,33 @@ use read_fonts::tables::colr::VarColorLine;
 use read_fonts::tables::cpal::ColorRecord;
 use read_fonts::tables::loca::Loca;
 use read_fonts::types::GlyphId;
+use resvg::tiny_skia::BlendMode;
+use resvg::tiny_skia::FillRule;
+use resvg::tiny_skia::Mask;
+use resvg::tiny_skia::Paint as SkiaPaint;
+use resvg::tiny_skia::Path;
+use resvg::tiny_skia::PathBuilder;
+use resvg::tiny_skia::Pixmap;
+use resvg::tiny_skia::PixmapPaint;
+use resvg::tiny_skia::Point;
+use resvg::tiny_skia::Rect;
+use resvg::tiny_skia::Transform;
 
 use super::RasterizedGlyph;
+use crate::color_math::ColrStop;
+use crate::color_math::apply_alpha;
+use crate::color_raster::composite_gradient;
+use crate::colr_math::Gradient;
+use crate::colr_math::match_paint;
+use crate::colr_math::paint_affine;
+use crate::colr_math::palette_records;
+use crate::colr_math::record_rgba;
+use crate::outline::collect_outline;
+use crate::outline::map_point;
+use crate::outline::outline_path;
 use crate::rasterize::ColorRasterSize;
-use crate::rasterize::color_raster_dimensions;
+use crate::rasterize::centered_color_origin;
+use crate::rasterize::hhea_vertical_metrics;
 
 const MAX_COLR_PIXELS: u32 = 1024 * 1024;
 
@@ -51,7 +61,11 @@ pub(crate) fn has_color_glyph(
         (colr.v1_base_glyph(glyph).is_some() || colr.v0_base_glyph(glyph).is_some())
             && font.loca(None).is_ok()
             && font.glyf().is_ok()
-            && palette_records(font).is_some()
+            && font
+                .cpal()
+                .ok()
+                .and_then(|cpal| palette_records(&cpal))
+                .is_some()
     })
 }
 
@@ -69,61 +83,65 @@ pub fn rasterize_colr(
     supersample: u32,
     foreground: [u8; 3],
     layout_scale: [f32; 2],
+    ascent: f32,
 ) -> Option<RasterizedGlyph> {
     let colr = font.colr().ok()?;
+    let glyph = GlyphId::new(glyph_id.into());
+    let root = colr.v1_base_glyph(glyph);
+    let layers = if root.is_none() {
+        Some(colr.v0_base_glyph(glyph)?)
+    } else {
+        None
+    };
     let loca = font.loca(None).ok()?;
     let glyf = font.glyf().ok()?;
     let [red, green, blue] = foreground;
     let palette = ColrPalette {
-        entries: load_palette(font)?,
+        entries: palette_records(&font.cpal().ok()?)?,
         foreground: [red, green, blue, 255],
     };
-    let layout = colr_layout(font, cell_width, cell_height, supersample, layout_scale)?;
-
-    let width = layout.size.sample_width;
-    let height = layout.size.sample_height;
-
-    let new_painter = |colr| Painter {
+    let layout = colr_layout(
+        font,
+        cell_width,
+        cell_height,
+        supersample,
+        layout_scale,
+        ascent,
+    )?;
+    let mut painter = Painter {
         colr,
         palette,
         loca,
         glyf,
-        dt: DrawTarget::new(width, height),
-        width,
-        height,
+        pixmap: Pixmap::new(
+            layout.size.sample_width as u32,
+            layout.size.sample_height as u32,
+        )?,
         transform: layout.base_transform,
-        layout_scale: layout.layout_scale,
+        layout_scale,
         current_path: None,
         outer_paths: Vec::new(),
         visited: HashSet::new(),
         paint_depth: 0,
         paints_left: 1024,
     };
-
-    // Delay allocating the draw target until a base glyph is found.
-    let glyph = GlyphId::new(glyph_id.into());
-    let mut painter;
-    if let Some((root, id)) = colr.v1_base_glyph(glyph) {
-        painter = new_painter(colr);
+    if let Some((root, id)) = root {
         painter.current_path = clip_box_path(&painter.colr, glyph, layout.base_transform);
         painter.visited.insert(id);
         painter.paint(&root);
-    } else {
-        let layers = colr.v0_base_glyph(glyph)?;
-        painter = new_painter(colr);
+    } else if let Some(layers) = layers {
         for index in layers {
             if let Some((layer, palette_index)) = painter.colr.v0_layer(index) {
                 painter.paint_colr_v0_layer(layer.to_u16(), palette_index);
             }
         }
     }
-    Some(finish_colr(&layout.size, painter.dt.get_data()))
+    Some(layout.size.finish(painter.pixmap))
 }
 
 struct ColrLayout {
     size: ColorRasterSize,
     base_transform: Transform,
-    layout_scale: [f32; 2],
 }
 
 fn colr_layout(
@@ -132,6 +150,7 @@ fn colr_layout(
     cell_height: u32,
     supersample: u32,
     layout_scale: [f32; 2],
+    ascent: f32,
 ) -> Option<ColrLayout> {
     // Emoji font's own horizontal metrics. We fit the emoji's natural line
     // height (ascent + |descent|) to `cell_height`, and additionally cap the
@@ -140,10 +159,7 @@ fn colr_layout(
     // emoji occupy the above-baseline region and the descender area stays
     // empty - so width/height centering uses the ascent box rather than the
     // em box.
-    let hhea = font.hhea().ok()?;
-    let ascent_units = hhea.ascender().to_i16() as f32;
-    let descent_units = -hhea.descender().to_i16() as f32;
-    let line_height_units = (ascent_units + descent_units).max(1.0);
+    let (ascent_units, line_height_units) = hhea_vertical_metrics(font)?;
     let scale_h = cell_height as f32 / line_height_units;
     let scale_w = cell_width as f32 / ascent_units.max(1.0);
     let scale = scale_h.min(scale_w);
@@ -154,8 +170,8 @@ fn colr_layout(
         supersample,
         MAX_COLR_PIXELS,
         layout_scale,
+        ascent,
     )?;
-    let (_, _, pad_x, pad_y) = color_raster_dimensions(cell_width, cell_height, layout_scale)?;
 
     // Base transform: font units (y-up) -> pixel coords (y-down). Center the
     // approximate ink box (ascent-sized, square) inside the cell. The em
@@ -163,17 +179,15 @@ fn colr_layout(
     // upward; the ascent box is a better fit for where the ink actually is.
     let ink_box = ascent_units * scale;
     let [layout_x, layout_y] = layout_scale;
-    let x_center = ((cell_width as f32 - ink_box) * 0.5).max(0.0);
-    let y_center = ((cell_height as f32 - ink_box) * 0.5).max(0.0);
-    let x_origin = pad_x as f32 + x_center * layout_x;
-    let y_origin = pad_y as f32 + y_center * layout_y + ink_box * layout_y;
+    let [x_origin, y_top] =
+        centered_color_origin([cell_width, cell_height], [ink_box; 2], layout_scale, &size);
+    let y_origin = y_top + ink_box * layout_y;
     let samples = size.samples_per_axis as f32;
-    let base_transform = Transform::scale(scale * layout_x * samples, -scale * layout_y * samples)
-        .then_translate(raqote::Vector::new(x_origin * samples, y_origin * samples));
+    let base_transform = Transform::from_translate(x_origin * samples, y_origin * samples)
+        .pre_scale(scale * layout_x * samples, -scale * layout_y * samples);
     Some(ColrLayout {
         size,
         base_transform,
-        layout_scale,
     })
 }
 
@@ -187,35 +201,15 @@ fn clip_box_path(
     let right = bounds.x_max().to_i16() as f32;
     let bottom = bounds.y_min().to_i16() as f32;
     let top = bounds.y_max().to_i16() as f32;
-    let points = [(left, bottom), (right, bottom), (right, top), (left, top)]
-        .map(|(x, y)| transform.transform_point(raqote::Point::new(x, y)));
-    let mut path = PathBuilder::new();
-    path.move_to(points[0].x, points[0].y);
-    for point in &points[1..] {
-        path.line_to(point.x, point.y);
-    }
-    path.close();
-    Some(path.finish())
-}
-
-fn finish_colr(
-    size: &ColorRasterSize,
-    pixels: &[u32],
-) -> RasterizedGlyph {
-    size.finish(|index| {
-        let [a, r, g, b] = pixels[index].to_be_bytes();
-        [r, g, b, a]
-    })
+    PathBuilder::from_rect(Rect::from_ltrb(left, bottom, right, top)?).transform(transform)
 }
 
 struct Painter<'a> {
     colr: Colr<'a>,
-    palette: ColrPalette,
+    palette: ColrPalette<'a>,
     loca: Loca<'a>,
     glyf: read_fonts::tables::glyf::Glyf<'a>,
-    dt: DrawTarget,
-    width: i32,
-    height: i32,
+    pixmap: Pixmap,
     transform: Transform,
     layout_scale: [f32; 2],
     /// Base clip box or the current `PaintGlyph` outline.
@@ -227,30 +221,7 @@ struct Painter<'a> {
     paints_left: usize,
 }
 
-// Fixed and variable records have distinct Rust types but expose the same
-// default values. Expand a separate match arm for each record type.
-macro_rules! match_paint {
-    ($paint:expr, $($($kind:ident)|+ => |$p:ident| $body:block)*) => {
-        match $paint {
-            $($(Paint::$kind($p) => $body,)+)*
-        }
-    };
-}
-
-impl<'a> Painter<'a> {
-    fn paint_transformed(
-        &mut self,
-        local: Transform,
-        child: Result<Paint<'_>, ReadError>,
-    ) {
-        let Ok(child) = child else { return };
-        let parent = self.transform;
-        // Child coordinates pass through the local transform first.
-        self.transform = local.then(&parent);
-        self.paint(&child);
-        self.transform = parent;
-    }
-
+impl Painter<'_> {
     fn paint(
         &mut self,
         paint: &Paint<'_>,
@@ -269,7 +240,7 @@ impl<'a> Painter<'a> {
         paint: &Paint<'_>,
     ) {
         match_paint! {
-            paint,
+            paint, self.paint_transformed(paint);
             ColrLayers => |p| {
                 let first = p.first_layer_index() as usize;
                 let count = p.num_layers() as usize;
@@ -314,17 +285,13 @@ impl<'a> Painter<'a> {
                     None => return,
                 };
                 let Ok(line) = p.color_line() else { return };
-                self.fill_radial_gradient(
-                    &path,
-                    line.stops(&self.palette),
-                    line.extend(),
-                    p.x0().to_i16() as f32,
-                    p.y0().to_i16() as f32,
-                    p.radius0().to_u16() as f32,
-                    p.x1().to_i16() as f32,
-                    p.y1().to_i16() as f32,
-                    p.radius1().to_u16() as f32,
-                );
+                if let Some(inverse) = self.transform.invert() {
+                    let gradient = Gradient::Radial {
+                        start: [p.x0().to_i16().into(), p.y0().to_i16().into(), p.radius0().to_u16().into()],
+                        end: [p.x1().to_i16().into(), p.y1().to_i16().into(), p.radius1().to_u16().into()],
+                    };
+                    self.fill_gradient(&path, &line.stops(&self.palette), line.extend(), &gradient, inverse);
+                }
             }
             SweepGradient | VarSweepGradient => |p| {
                 let path = match &self.current_path {
@@ -332,15 +299,13 @@ impl<'a> Painter<'a> {
                     None => return,
                 };
                 let Ok(line) = p.color_line() else { return };
-                self.fill_sweep_gradient(
-                    &path,
-                    line.stops(&self.palette),
-                    line.extend(),
-                    p.center_x().to_i16() as f32,
-                    p.center_y().to_i16() as f32,
-                    p.start_angle().to_f32(),
-                    p.end_angle().to_f32(),
-                );
+                if let Some(inverse) = self.transform.invert() {
+                    let gradient = Gradient::sweep(
+                        [p.center_x().to_i16().into(), p.center_y().to_i16().into()],
+                        p.start_angle().to_f32(), p.end_angle().to_f32(),
+                    );
+                    self.fill_gradient(&path, &line.stops(&self.palette), line.extend(), &gradient, inverse);
+                }
             }
             Glyph => |p| {
                 if let Ok(sub) = p.paint() {
@@ -367,78 +332,6 @@ impl<'a> Painter<'a> {
                 }
                 self.visited.remove(&id);
             }
-            Transform | VarTransform => |p| {
-                let Ok(a) = p.transform() else { return };
-                let t = affine_transform(
-                    a.xx().to_f32(),
-                    a.yx().to_f32(),
-                    a.xy().to_f32(),
-                    a.yy().to_f32(),
-                    a.dx().to_f32(),
-                    a.dy().to_f32(),
-                );
-                self.paint_transformed(t, p.paint());
-            }
-            Translate | VarTranslate => |p| {
-                let t = Transform::translation(p.dx().to_i16() as f32, p.dy().to_i16() as f32);
-                self.paint_transformed(t, p.paint());
-            }
-            Scale | VarScale => |p| {
-                let t = Transform::scale(p.scale_x().to_f32(), p.scale_y().to_f32());
-                self.paint_transformed(t, p.paint());
-            }
-            ScaleAroundCenter | VarScaleAroundCenter => |p| {
-                let cx = p.center_x().to_i16() as f32;
-                let cy = p.center_y().to_i16() as f32;
-                let t = Transform::translation(-cx, -cy)
-                    .then_scale(p.scale_x().to_f32(), p.scale_y().to_f32())
-                    .then_translate(raqote::Vector::new(cx, cy));
-                self.paint_transformed(t, p.paint());
-            }
-            ScaleUniform | VarScaleUniform => |p| {
-                let s = p.scale().to_f32();
-                let t = Transform::scale(s, s);
-                self.paint_transformed(t, p.paint());
-            }
-            ScaleUniformAroundCenter | VarScaleUniformAroundCenter => |p| {
-                let s = p.scale().to_f32();
-                let cx = p.center_x().to_i16() as f32;
-                let cy = p.center_y().to_i16() as f32;
-                let t = Transform::translation(-cx, -cy)
-                    .then_scale(s, s)
-                    .then_translate(raqote::Vector::new(cx, cy));
-                self.paint_transformed(t, p.paint());
-            }
-            Rotate | VarRotate => |p| {
-                // A COLR angle of 1.0 represents 180 degrees.
-                let radians = p.angle().to_f32() * std::f32::consts::PI;
-                self.paint_transformed(rotation(radians), p.paint());
-            }
-            RotateAroundCenter | VarRotateAroundCenter => |p| {
-                let radians = p.angle().to_f32() * std::f32::consts::PI;
-                let cx = p.center_x().to_i16() as f32;
-                let cy = p.center_y().to_i16() as f32;
-                let t = Transform::translation(-cx, -cy)
-                    .then(&rotation(radians))
-                    .then_translate(raqote::Vector::new(cx, cy));
-                self.paint_transformed(t, p.paint());
-            }
-            Skew | VarSkew => |p| {
-                let xk = p.x_skew_angle().to_f32() * std::f32::consts::PI;
-                let yk = p.y_skew_angle().to_f32() * std::f32::consts::PI;
-                let t = skew(xk, yk);
-                self.paint_transformed(t, p.paint());
-            }
-            SkewAroundCenter | VarSkewAroundCenter => |p| {
-                let xk = p.x_skew_angle().to_f32() * std::f32::consts::PI;
-                let yk = p.y_skew_angle().to_f32() * std::f32::consts::PI;
-                let cx = p.center_x().to_i16() as f32;
-                let cy = p.center_y().to_i16() as f32;
-                let t = Transform::translation(-cx, -cy)
-                    .then(&skew(xk, yk))
-                    .then_translate(raqote::Vector::new(cx, cy));
-                self.paint_transformed(t, p.paint());
-            }
             Composite => |p| {
                 let Ok(backdrop) = p.backdrop_paint() else {
                     return;
@@ -449,6 +342,19 @@ impl<'a> Painter<'a> {
                 self.paint_composite(&backdrop, &source, p.composite_mode());
             }
         }
+    }
+
+    fn paint_transformed(
+        &mut self,
+        paint: &Paint<'_>,
+    ) {
+        let Some(([xx, yx, xy, yy, dx, dy], child)) = paint_affine(paint) else {
+            return;
+        };
+        let parent = self.transform;
+        self.transform = parent.pre_concat(Transform::from_row(xx, yx, xy, yy, dx, dy));
+        self.paint(&child);
+        self.transform = parent;
     }
 
     fn paint_glyph(
@@ -496,37 +402,36 @@ impl<'a> Painter<'a> {
         path: &Path,
         rgba: [u8; 4],
     ) {
-        let src = Source::Solid(SolidSource::from_unpremultiplied_argb(
-            rgba[3], rgba[0], rgba[1], rgba[2],
-        ));
-        self.fill_clipped(path, &src);
+        let mut paint = SkiaPaint::default();
+        let [r, g, b, a] = rgba;
+        paint.set_color_rgba8(r, g, b, a);
+        let mask = path_mask(&self.pixmap, self.outer_paths.iter());
+        self.pixmap.fill_path(
+            path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            mask.as_ref(),
+        );
     }
 
     fn fill_current_solid(
         &mut self,
         rgba: [u8; 4],
     ) {
+        // A composite can use an unbounded source and a glyph-shaped mask.
         let path = self.current_path.clone().unwrap_or_else(|| {
-            // A composite can use an unbounded source and a glyph-shaped mask.
-            let mut path = PathBuilder::new();
-            path.rect(0.0, 0.0, self.width as f32, self.height as f32);
-            path.finish()
+            PathBuilder::from_rect(
+                Rect::from_xywh(
+                    0.,
+                    0.,
+                    self.pixmap.width() as f32,
+                    self.pixmap.height() as f32,
+                )
+                .expect("pixmap has positive dimensions"),
+            )
         });
         self.fill_solid(&path, rgba);
-    }
-
-    fn fill_clipped(
-        &mut self,
-        path: &Path,
-        source: &Source<'_>,
-    ) {
-        for parent in &self.outer_paths {
-            self.dt.push_clip(parent);
-        }
-        self.dt.fill(path, source, &DrawOptions::default());
-        for _ in &self.outer_paths {
-            self.dt.pop_clip();
-        }
     }
 
     fn fill_linear_gradient(
@@ -536,144 +441,52 @@ impl<'a> Painter<'a> {
         extend: Extend,
         points: [[f32; 2]; 3],
     ) {
-        if stops.is_empty() {
-            return;
-        }
         let [layout_x, layout_y] = self.layout_scale;
         let unstretch = if layout_x == layout_y {
             Transform::identity()
         } else {
-            Transform::scale(layout_x.recip(), layout_y.recip())
+            Transform::from_scale(layout_x.recip(), layout_y.recip())
         };
-        let tfm = self.transform.then(&unstretch);
-        let [p0, p1, p2] = points.map(|[x, y]| tfm.transform_point(raqote::Point::new(x, y)));
-        // Project p1 onto the normal of the constant-color line p0–p2 in
-        // unstretched device space.
-        let normal = raqote::Point::new(p2.y - p0.y, p0.x - p2.x);
-        let length_squared = normal.x * normal.x + normal.y * normal.y;
-        let end = if length_squared == 0.0 {
-            p1
-        } else {
-            let projection = ((p1.x - p0.x) * normal.x + (p1.y - p0.y) * normal.y) / length_squared;
-            raqote::Point::new(p0.x + projection * normal.x, p0.y + projection * normal.y)
+        // Project in device space before applying the terminal's stretch.
+        let tfm = self.transform.post_concat(unstretch);
+        let points = points.map(|[x, y]| {
+            let point = map_point(tfm, Point::from_xy(x, y));
+            [point.x, point.y]
+        });
+        if let Some(gradient) = Gradient::linear(points, true) {
+            self.fill_gradient(path, &stops, extend, &gradient, unstretch);
+        }
+    }
+
+    fn fill_gradient(
+        &mut self,
+        path: &Path,
+        stops: &[ColrStop],
+        extend: Extend,
+        gradient: &Gradient,
+        to_gradient: Transform,
+    ) {
+        let Some(first) = stops.first() else {
+            return;
         };
-        if end == p0 {
+        if matches!(extend, Extend::Repeat | Extend::Reflect)
+            && (matches!(gradient, Gradient::Sweep { span: 0., .. })
+                || stops.len() > 1 && stops.last().unwrap().position == first.position)
+        {
             return;
         }
-        let (first, last) = gradient_domain(&stops, extend);
-        if last <= first {
-            return;
-        }
-        let grad = raqote_gradient(&stops, first, last);
-        let spread = extend_spread(extend);
-        let Source::LinearGradient(grad, spread, to_gradient) =
-            Source::new_linear_gradient(grad, p0.lerp(end, first), p0.lerp(end, last), spread)
+        let Some(mask) = path_mask(&self.pixmap, std::iter::once(path).chain(&self.outer_paths))
         else {
-            unreachable!();
-        };
-        let src = Source::LinearGradient(grad, spread, unstretch.then(&to_gradient));
-        self.fill_clipped(path, &src);
-    }
-
-    fn fill_radial_gradient(
-        &mut self,
-        path: &Path,
-        stops: Vec<ColrStop>,
-        extend: Extend,
-        x0: f32,
-        y0: f32,
-        radius0: f32,
-        x1: f32,
-        y1: f32,
-        radius1: f32,
-    ) {
-        if stops.is_empty() {
-            return;
-        }
-        let Some(to_paint) = self.transform.inverse() else {
             return;
         };
-        let (first, last) = gradient_domain(&stops, extend);
-        if last <= first {
-            return;
-        }
-        let grad = raqote_gradient(&stops, first, last);
-        let c0 = raqote::Point::new(x0, y0);
-        let c1 = raqote::Point::new(x1, y1);
-        let src = Source::TwoCircleRadialGradient(
-            grad,
-            extend_spread(extend),
-            c0.lerp(c1, first),
-            lerp(radius0, radius1, first),
-            c0.lerp(c1, last),
-            lerp(radius0, radius1, last),
-            to_paint,
+        composite_gradient(
+            self.pixmap.data_mut(),
+            &mask,
+            gradient,
+            to_gradient,
+            stops,
+            extend,
         );
-        self.fill_clipped(path, &src);
-    }
-
-    fn fill_sweep_gradient(
-        &mut self,
-        path: &Path,
-        stops: Vec<ColrStop>,
-        extend: Extend,
-        center_x: f32,
-        center_y: f32,
-        start_angle: f32,
-        end_angle: f32,
-    ) {
-        if stops.is_empty() {
-            return;
-        }
-        let start = (start_angle + 1.0) * std::f32::consts::PI;
-        let end = (end_angle + 1.0) * std::f32::consts::PI;
-        let span = end - start;
-        if matches!(extend, Extend::Repeat | Extend::Reflect) {
-            let (first, last) = gradient_domain(&stops, extend);
-            if span == 0.0 || first == last {
-                return;
-            }
-        }
-        let Some(to_paint) = self.transform.inverse() else {
-            return;
-        };
-        let mut mask = DrawTarget::new(self.width, self.height);
-        for parent in &self.outer_paths {
-            mask.push_clip(parent);
-        }
-        mask.fill(
-            path,
-            &Source::Solid(SolidSource::from_unpremultiplied_argb(255, 255, 255, 255)),
-            &DrawOptions {
-                blend_mode: BlendMode::Src,
-                ..DrawOptions::default()
-            },
-        );
-
-        let mask_pixels = mask.get_data();
-        let dst = self.dt.get_data_mut();
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let idx = (y * self.width + x) as usize;
-                let coverage = ((mask_pixels[idx] >> 24) & 0xFF) as u8;
-                if coverage == 0 {
-                    continue;
-                }
-                let point =
-                    to_paint.transform_point(raqote::Point::new(x as f32 + 0.5, y as f32 + 0.5));
-                let px = point.x - center_x;
-                let py = point.y - center_y;
-                let angle = py.atan2(px).rem_euclid(std::f32::consts::TAU);
-                let offset = if span.abs() < f32::EPSILON {
-                    1.0
-                } else {
-                    (angle - start) / span
-                };
-                let rgba = sample_color_line(&stops, offset, extend);
-                let src = premul_rgba_to_argb(apply_alpha(rgba, coverage as f32 / 255.0));
-                dst[idx] = src_over(src, dst[idx]);
-            }
-        }
     }
 
     fn paint_composite(
@@ -682,103 +495,82 @@ impl<'a> Painter<'a> {
         source: &Paint<'_>,
         mode: CompositeMode,
     ) {
-        let mut composed = self.paint_to_layer(backdrop);
-        let source = self.paint_to_layer(source);
-        let source_data = source.into_vec();
-        let image = Image {
-            width: self.width,
-            height: self.height,
-            data: &source_data,
+        let Some(mut composed) = self.paint_to_layer(backdrop) else {
+            return;
         };
-        composed.draw_image_at(
-            0.0,
-            0.0,
-            &image,
-            &DrawOptions {
+        let Some(source) = self.paint_to_layer(source) else {
+            return;
+        };
+        composed.draw_pixmap(
+            0,
+            0,
+            source.as_ref(),
+            &PixmapPaint {
                 blend_mode: composite_blend_mode(mode),
-                ..DrawOptions::default()
+                ..Default::default()
             },
+            Transform::identity(),
+            None,
         );
 
-        let composed_data = composed.into_vec();
-        let image = Image {
-            width: self.width,
-            height: self.height,
-            data: &composed_data,
-        };
-        for path in self.outer_paths.iter().chain(&self.current_path) {
-            self.dt.push_clip(path);
-        }
-        self.dt
-            .draw_image_at(0.0, 0.0, &image, &DrawOptions::default());
-        for _ in self.outer_paths.iter().chain(&self.current_path) {
-            self.dt.pop_clip();
-        }
+        let mask = path_mask(
+            &self.pixmap,
+            self.outer_paths.iter().chain(&self.current_path),
+        );
+        self.pixmap.draw_pixmap(
+            0,
+            0,
+            composed.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            mask.as_ref(),
+        );
     }
 
     fn paint_to_layer(
         &mut self,
         paint: &Paint<'_>,
-    ) -> DrawTarget {
-        let parent = std::mem::replace(&mut self.dt, DrawTarget::new(self.width, self.height));
+    ) -> Option<Pixmap> {
+        let layer = Pixmap::new(self.pixmap.width(), self.pixmap.height())?;
+        let parent = std::mem::replace(&mut self.pixmap, layer);
         self.paint(paint);
-        std::mem::replace(&mut self.dt, parent)
+        Some(std::mem::replace(&mut self.pixmap, parent))
     }
 
     fn extract_outline(
         &self,
         glyph_id: u16,
     ) -> Option<Path> {
-        let gid = GlyphId::new(glyph_id as u32);
-        let glyph = self.loca.get_glyf(gid, &self.glyf).ok().flatten()?;
-        let mut pb = PathBuilder::new();
-        let outline = crate::outline::collect_outline(glyph, &self.loca, &self.glyf)?;
-        for contour in outline.contours() {
-            let points = contour
-                .iter()
-                .map(|p| (p.position.x, p.position.y, p.on_curve));
-            crate::rasterize::append_contour(&mut pb, points, 0.0);
-        }
-        let raw = pb.finish();
-        // Transform the raw outline (in font units, y-up) into the current
-        // pixel-space coordinate system. raqote fills with the DrawTarget's
-        // identity transform, so we bake our transform into the geometry.
-        Some(raw.transform(&self.transform))
+        let glyph = self
+            .loca
+            .get_glyf(GlyphId::new(glyph_id.into()), &self.glyf)
+            .ok()??;
+        let outline = collect_outline(glyph, &self.loca, &self.glyf)?;
+        outline_path(&outline, self.transform)
     }
 }
 
-fn load_palette(font: &FontRef) -> Option<Vec<[u8; 4]>> {
-    Some(
-        palette_records(font)?
-            .iter()
-            .map(|r| [r.red(), r.green(), r.blue(), r.alpha()])
-            .collect(),
-    )
+fn path_mask<'a>(
+    pixmap: &Pixmap,
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> Option<Mask> {
+    let mut paths = paths.into_iter();
+    let first = paths.next()?;
+    let mut mask = Mask::new(pixmap.width(), pixmap.height())?;
+    mask.fill_path(first, FillRule::Winding, true, Transform::identity());
+    for path in paths {
+        mask.intersect_path(path, FillRule::Winding, true, Transform::identity());
+    }
+    Some(mask)
 }
 
-fn palette_records<'a>(font: &FontRef<'a>) -> Option<&'a [ColorRecord]> {
-    let cpal = font.cpal().ok()?;
-    let records = cpal.color_records_array()?.ok()?;
-    // Take the first palette (index 0). CPAL supports multiple palettes for
-    // light/dark theme variants but we don't thread a theme choice through
-    // yet.
-    let num_entries = cpal.num_palette_entries() as usize;
-    let palette_start = cpal
-        .color_record_indices()
-        .first()
-        .map(|idx| idx.get() as usize)
-        .unwrap_or(0);
-    let end = (palette_start + num_entries).min(records.len());
-    records.get(palette_start..end)
-}
-
-struct ColrPalette {
-    entries: Vec<[u8; 4]>,
+struct ColrPalette<'a> {
+    entries: &'a [ColorRecord],
     foreground: [u8; 4],
 }
 
 fn palette_color(
-    palette: &ColrPalette,
+    palette: &ColrPalette<'_>,
     index: u16,
 ) -> [u8; 4] {
     if index == 0xFFFF {
@@ -787,49 +579,20 @@ fn palette_color(
     palette
         .entries
         .get(index as usize)
-        .copied()
-        .unwrap_or([0, 0, 0, 0xFF])
-}
-
-#[test]
-fn foreground_changes_only_the_foreground_palette_index() {
-    let entries = vec![[10, 20, 30, 255]];
-    for foreground in [[25, 125, 225, 255], [225, 125, 25, 255]] {
-        let palette = ColrPalette {
-            entries: entries.clone(),
-            foreground,
-        };
-        assert_eq!(palette_color(&palette, 0xFFFF), foreground);
-        assert_eq!(palette_color(&palette, 0), entries[0]);
-    }
-}
-
-pub(crate) fn apply_alpha(
-    mut rgba: [u8; 4],
-    multiplier: f32,
-) -> [u8; 4] {
-    let a = (rgba[3] as f32 * multiplier).clamp(0.0, 255.0);
-    rgba[3] = a as u8;
-    rgba
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct ColrStop {
-    pub(crate) position: f32,
-    pub(crate) rgba: [u8; 4],
+        .map_or([0, 0, 0, 0xFF], record_rgba)
 }
 
 trait GradientStops {
     fn stops(
         &self,
-        palette: &ColrPalette,
+        palette: &ColrPalette<'_>,
     ) -> Vec<ColrStop>;
 }
 
 impl GradientStops for ColorLine<'_> {
     fn stops(
         &self,
-        palette: &ColrPalette,
+        palette: &ColrPalette<'_>,
     ) -> Vec<ColrStop> {
         convert_color_stops(self.color_stops().iter().copied(), palette)
     }
@@ -838,7 +601,7 @@ impl GradientStops for ColorLine<'_> {
 impl GradientStops for VarColorLine<'_> {
     fn stops(
         &self,
-        palette: &ColrPalette,
+        palette: &ColrPalette<'_>,
     ) -> Vec<ColrStop> {
         let default_stops = self.color_stops().iter().map(|stop| ColorStop {
             stop_offset: stop.stop_offset,
@@ -851,7 +614,7 @@ impl GradientStops for VarColorLine<'_> {
 
 fn convert_color_stops(
     stops: impl Iterator<Item = ColorStop>,
-    palette: &ColrPalette,
+    palette: &ColrPalette<'_>,
 ) -> Vec<ColrStop> {
     let mut stops: Vec<_> = stops
         .map(|stop| ColrStop {
@@ -867,237 +630,21 @@ fn convert_color_stops(
     stops
 }
 
-fn gradient_domain(
-    stops: &[ColrStop],
-    extend: Extend,
-) -> (f32, f32) {
-    let first = stops[0].position;
-    let last = stops[stops.len() - 1].position;
-    if matches!(extend, Extend::Repeat | Extend::Reflect) && stops.len() > 1 {
-        (first, last)
-    } else {
-        (first.min(0.0), last.max(1.0))
-    }
-}
-
-fn raqote_gradient(
-    stops: &[ColrStop],
-    first: f32,
-    last: f32,
-) -> Gradient {
-    let mut result = Vec::with_capacity(stops.len());
-    let mut push = |position, [r, g, b, a]: [u8; 4]| {
-        result.push(GradientStop {
-            position: (position - first) / (last - first),
-            color: raqote::Color::new(a, r, g, b),
-        })
-    };
-    push(stops[0].position, stops[0].rgba);
-    for pair in stops.windows(2) {
-        let [left, right] = [pair[0], pair[1]];
-        // Raqote uses an 8-bit gradient lookup table. Sample the linear-light
-        // curve before handing it stops in the target's sRGB color space.
-        let segments = (((right.position - left.position) / (last - first)) * 128.0)
-            .ceil()
-            .clamp(1.0, 128.0) as u32;
-        for step in 1..segments {
-            let t = step as f32 / segments as f32;
-            push(
-                lerp(left.position, right.position, t),
-                lerp_rgba(left.rgba, right.rgba, t),
-            );
-        }
-        push(right.position, right.rgba);
-    }
-    Gradient { stops: result }
-}
-
-fn extend_spread(extend: Extend) -> Spread {
-    use Extend as E;
-    match extend {
-        E::Pad => Spread::Pad,
-        E::Repeat => Spread::Repeat,
-        E::Reflect => Spread::Reflect,
-        _ => Spread::Pad,
-    }
-}
-
-pub(crate) fn sample_color_line(
-    stops: &[ColrStop],
-    offset: f32,
-    extend: Extend,
-) -> [u8; 4] {
-    let (Some(&first), Some(last)) = (stops.first(), stops.last()) else {
-        return [0, 0, 0, 0];
-    };
-    let start = first.position;
-    let span = last.position - start;
-    let offset = if span > 0.0 {
-        match extend {
-            Extend::Repeat => start + (offset - start).rem_euclid(span),
-            Extend::Reflect => {
-                let reflected = (offset - start).rem_euclid(2.0 * span);
-                start + reflected.min(2.0 * span - reflected)
-            }
-            _ => offset,
-        }
-    } else {
-        offset
-    };
-    if offset <= first.position {
-        return first.rgba;
-    }
-    let mut prev = first;
-    for &next in &stops[1..] {
-        if offset <= next.position {
-            let span = (next.position - prev.position).max(f32::EPSILON);
-            let t = ((offset - prev.position) / span).clamp(0.0, 1.0);
-            return lerp_rgba(prev.rgba, next.rgba, t);
-        }
-        prev = next;
-    }
-    prev.rgba
-}
-
-#[cfg(test)]
-#[test]
-fn sweep_extensions_use_the_interval_between_the_color_stops() {
-    for start in [0.0, 0.125] {
-        let stops = [
-            ColrStop {
-                position: start,
-                rgba: [0, 0, 0, 255],
-            },
-            ColrStop {
-                position: start + 0.5,
-                rgba: [200, 0, 0, 255],
-            },
-        ];
-        let offset = start + 0.625;
-        assert_eq!(
-            sample_color_line(&stops, offset, Extend::Repeat),
-            [106, 0, 0, 255]
-        );
-        assert_eq!(
-            sample_color_line(&stops, offset, Extend::Reflect),
-            [176, 0, 0, 255]
-        );
-    }
-}
-
-#[test]
-#[cfg(test)]
-fn transparent_stop_does_not_add_color_to_a_fade() {
-    assert_eq!(
-        lerp_rgba([255, 0, 0, 255], [0, 0, 255, 0], 0.5),
-        [255, 0, 0, 128]
-    );
-    let stops = [
-        ColrStop {
-            position: 0.25,
-            rgba: [255, 0, 0, 255],
-        },
-        ColrStop {
-            position: 0.75,
-            rgba: [0, 0, 255, 0],
-        },
-    ];
-    let (first, last) = gradient_domain(&stops, Extend::Repeat);
-    assert_eq!((first, last), (0.25, 0.75));
-    let gradient = raqote_gradient(&stops, first, last);
-    assert_eq!(gradient.stops.first().unwrap().position, 0.0);
-    assert_eq!(gradient.stops.last().unwrap().position, 1.0);
-}
-
-fn lerp_rgba(
-    a: [u8; 4],
-    b: [u8; 4],
-    t: f32,
-) -> [u8; 4] {
-    let a_alpha = f32::from(a[3]) / 255.0;
-    let b_alpha = f32::from(b[3]) / 255.0;
-    let alpha = lerp(a_alpha, b_alpha, t);
-    if alpha <= 0.0 {
-        return [0; 4];
-    }
-    let mut rgba = [0, 0, 0, (alpha * 255.0).round() as u8];
-    for channel in 0..3 {
-        let from = srgb_to_linear(a[channel]) * a_alpha;
-        let to = srgb_to_linear(b[channel]) * b_alpha;
-        rgba[channel] = linear_to_srgb(lerp(from, to, t) / alpha);
-    }
-    rgba
-}
-
-fn lerp(
-    a: f32,
-    b: f32,
-    t: f32,
-) -> f32 {
-    a + (b - a) * t
-}
-
-fn srgb_to_linear(channel: u8) -> f32 {
-    let value = f32::from(channel) / 255.0;
-    if value <= 0.04045 {
-        value / 12.92
-    } else {
-        ((value + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-fn linear_to_srgb(value: f32) -> u8 {
-    let encoded = if value <= 0.003_130_8 {
-        value * 12.92
-    } else {
-        1.055 * value.powf(1.0 / 2.4) - 0.055
-    };
-    (encoded * 255.0).round() as u8
-}
-
-pub(crate) fn premul_rgba_to_argb(rgba: [u8; 4]) -> u32 {
-    let a = rgba[3] as u32;
-    let r = (rgba[0] as u32 * a + 127) / 255;
-    let g = (rgba[1] as u32 * a + 127) / 255;
-    let b = (rgba[2] as u32 * a + 127) / 255;
-    (a << 24) | (r << 16) | (g << 8) | b
-}
-
-pub(crate) fn src_over(
-    src: u32,
-    dst: u32,
-) -> u32 {
-    let sa = (src >> 24) & 0xFF;
-    let inv_sa = 255 - sa;
-    let da = (dst >> 24) & 0xFF;
-    let sr = (src >> 16) & 0xFF;
-    let sg = (src >> 8) & 0xFF;
-    let sb = src & 0xFF;
-    let dr = (dst >> 16) & 0xFF;
-    let dg = (dst >> 8) & 0xFF;
-    let db = dst & 0xFF;
-    let a = sa + (da * inv_sa + 127) / 255;
-    let r = sr + (dr * inv_sa + 127) / 255;
-    let g = sg + (dg * inv_sa + 127) / 255;
-    let b = sb + (db * inv_sa + 127) / 255;
-    (a << 24) | (r << 16) | (g << 8) | b
-}
-
 fn composite_blend_mode(mode: CompositeMode) -> BlendMode {
     match mode {
         CompositeMode::Clear => BlendMode::Clear,
-        CompositeMode::Src => BlendMode::Src,
-        CompositeMode::Dest => BlendMode::Dst,
-        CompositeMode::SrcOver => BlendMode::SrcOver,
-        CompositeMode::DestOver => BlendMode::DstOver,
-        CompositeMode::SrcIn => BlendMode::SrcIn,
-        CompositeMode::DestIn => BlendMode::DstIn,
-        CompositeMode::SrcOut => BlendMode::SrcOut,
-        CompositeMode::DestOut => BlendMode::DstOut,
-        CompositeMode::SrcAtop => BlendMode::SrcAtop,
-        CompositeMode::DestAtop => BlendMode::DstAtop,
+        CompositeMode::Src => BlendMode::Source,
+        CompositeMode::Dest => BlendMode::Destination,
+        CompositeMode::SrcOver => BlendMode::SourceOver,
+        CompositeMode::DestOver => BlendMode::DestinationOver,
+        CompositeMode::SrcIn => BlendMode::SourceIn,
+        CompositeMode::DestIn => BlendMode::DestinationIn,
+        CompositeMode::SrcOut => BlendMode::SourceOut,
+        CompositeMode::DestOut => BlendMode::DestinationOut,
+        CompositeMode::SrcAtop => BlendMode::SourceAtop,
+        CompositeMode::DestAtop => BlendMode::DestinationAtop,
         CompositeMode::Xor => BlendMode::Xor,
-        CompositeMode::Plus => BlendMode::Add,
+        CompositeMode::Plus => BlendMode::Plus,
         CompositeMode::Screen => BlendMode::Screen,
         CompositeMode::Overlay => BlendMode::Overlay,
         CompositeMode::Darken => BlendMode::Darken,
@@ -1113,33 +660,8 @@ fn composite_blend_mode(mode: CompositeMode) -> BlendMode {
         CompositeMode::HslSaturation => BlendMode::Saturation,
         CompositeMode::HslColor => BlendMode::Color,
         CompositeMode::HslLuminosity => BlendMode::Luminosity,
-        CompositeMode::Unknown => BlendMode::SrcOver,
+        CompositeMode::Unknown => BlendMode::SourceOver,
     }
-}
-
-fn affine_transform(
-    xx: f32,
-    yx: f32,
-    xy: f32,
-    yy: f32,
-    dx: f32,
-    dy: f32,
-) -> Transform {
-    Transform::new(xx, yx, xy, yy, dx, dy)
-}
-
-fn skew(
-    xk: f32,
-    yk: f32,
-) -> Transform {
-    // COLR Skew is `x' = x + tan(-xSkew)*y`, `y' = tan(ySkew)*x + y`. Our
-    // angles came in as radians.
-    Transform::new(1.0, yk.tan(), -xk.tan(), 1.0, 0.0, 0.0)
-}
-
-fn rotation(radians: f32) -> Transform {
-    let (s, c) = radians.sin_cos();
-    Transform::new(c, s, -s, c, 0.0, 0.0)
 }
 
 #[cfg(test)]
@@ -1149,21 +671,41 @@ mod tests {
 
     use super::*;
 
+    fn color_record([red, green, blue, alpha]: [u8; 4]) -> ColorRecord {
+        ColorRecord {
+            red,
+            green,
+            blue,
+            alpha,
+        }
+    }
+
+    #[test]
+    fn foreground_changes_only_the_foreground_palette_index() {
+        let entries = [color_record([10, 20, 30, 255])];
+        for foreground in [[25, 125, 225, 255], [225, 125, 25, 255]] {
+            let palette = ColrPalette {
+                entries: &entries,
+                foreground,
+            };
+            assert_eq!(palette_color(&palette, 0xFFFF), foreground);
+            assert_eq!(palette_color(&palette, 0), record_rgba(&entries[0]));
+        }
+    }
+
     #[test]
     fn nested_transforms_restore_the_parent_before_painting_siblings() {
         let font = FontRef::new(include_bytes!("../resources/fonts/colr-clip-test.ttf")).unwrap();
         let mut painter = Painter {
             colr: font.colr().unwrap(),
             palette: ColrPalette {
-                entries: vec![[255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]],
+                entries: &[[255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]].map(color_record),
                 foreground: [0; 4],
             },
             loca: font.loca(None).unwrap(),
             glyf: font.glyf().unwrap(),
-            dt: DrawTarget::new(64, 32),
-            width: 64,
-            height: 32,
-            transform: Transform::scale(0.04, 0.04),
+            pixmap: Pixmap::new(64, 32).unwrap(),
+            transform: Transform::from_scale(0.04, 0.04),
             layout_scale: [1.0; 2],
             current_path: None,
             outer_paths: Vec::new(),
@@ -1187,16 +729,16 @@ mod tests {
         painter.paint(&Paint::read(FontData::new(&layered)).unwrap());
         painter.paint(&Paint::read(FontData::new(&untransformed)).unwrap());
 
-        for (index, &pixel) in painter.dt.get_data().iter().enumerate() {
+        for (index, &pixel) in painter.pixmap.data().as_chunks::<4>().0.iter().enumerate() {
             let (x, y) = (index % 64, index / 64);
             let expected = if (38..60).contains(&x) && (8..30).contains(&y) {
-                0xff00_00ff
+                [0, 0, 255, 255]
             } else if (35..46).contains(&x) && (4..15).contains(&y) {
-                0xffff_0000
+                [255, 0, 0, 255]
             } else if (6..28).contains(&x) && (8..30).contains(&y) {
-                0xff00_ff00
+                [0, 255, 0, 255]
             } else {
-                0
+                [0; 4]
             };
             assert_eq!(pixel, expected, "pixel at ({x}, {y})");
         }
@@ -1220,7 +762,7 @@ mod tests {
         let fixed = ColorLine::read(FontData::new(&fixed)).unwrap();
         let variable = VarColorLine::read(FontData::new(&variable)).unwrap();
         let palette = ColrPalette {
-            entries: vec![[255, 0, 0, 255], [0, 0, 255, 255]],
+            entries: &[[255, 0, 0, 255], [0, 0, 255, 255]].map(color_record),
             foreground: [0, 255, 0, 200],
         };
         for stops in [fixed.stops(&palette), variable.stops(&palette)] {
@@ -1243,21 +785,19 @@ mod tests {
     fn degenerate_repeating_sweeps_leave_the_paint_layer_transparent() {
         let font = FontRef::new(include_bytes!("../resources/fonts/colr-clip-test.ttf")).unwrap();
         let mut path = PathBuilder::new();
-        path.rect(0.0, 0.0, 2.0, 2.0);
-        let path = path.finish();
+        path.push_rect(Rect::from_xywh(0.0, 0.0, 2.0, 2.0).unwrap());
+        let path = path.finish().unwrap();
         for extend in [Extend::Pad, Extend::Repeat, Extend::Reflect] {
             for (end_angle, end_stop) in [(0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
                 let mut painter = Painter {
                     colr: font.colr().unwrap(),
                     palette: ColrPalette {
-                        entries: Vec::new(),
+                        entries: &[],
                         foreground: [0; 4],
                     },
                     loca: font.loca(None).unwrap(),
                     glyf: font.glyf().unwrap(),
-                    dt: DrawTarget::new(2, 2),
-                    width: 2,
-                    height: 2,
+                    pixmap: Pixmap::new(2, 2).unwrap(),
                     transform: Transform::identity(),
                     layout_scale: [1.0; 2],
                     current_path: None,
@@ -1276,8 +816,15 @@ mod tests {
                         rgba: [0, 0, 255, 255],
                     },
                 ];
-                painter.fill_sweep_gradient(&path, stops, extend, 1.0, 1.0, 0.0, end_angle);
-                let transparent = painter.dt.get_data().iter().all(|&pixel| pixel == 0);
+                let gradient = Gradient::sweep([1.0; 2], 0.0, end_angle);
+                painter.fill_gradient(&path, &stops, extend, &gradient, Transform::identity());
+                let transparent = painter
+                    .pixmap
+                    .data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|&pixel| pixel == [0; 4]);
                 let degenerate = end_angle == 0.0 || end_stop == 0.0;
                 assert_eq!(transparent, extend != Extend::Pad && degenerate);
             }
@@ -1289,8 +836,8 @@ mod tests {
         // Both glyphs use the same solid paint and rectangle in font units.
         // Glyph 1 defines the rectangle as a ClipBox; glyph 2 uses PaintGlyph.
         let font = FontRef::new(include_bytes!("../resources/fonts/colr-clip-test.ttf")).unwrap();
-        let clipped = rasterize_colr(&font, 1, 16, 16, 2, [0; 3], [1.0; 2]).unwrap();
-        let outlined = rasterize_colr(&font, 2, 16, 16, 2, [0; 3], [1.0; 2]).unwrap();
+        let clipped = rasterize_colr(&font, 1, 16, 16, 2, [0; 3], [1.0; 2], 0.0).unwrap();
+        let outlined = rasterize_colr(&font, 2, 16, 16, 2, [0; 3], [1.0; 2], 0.0).unwrap();
         assert_eq!(clipped.bitmap, outlined.bitmap);
         let pixel = |x, y| {
             let offset = ((y * clipped.width + x) * 4) as usize;
@@ -1311,15 +858,13 @@ mod tests {
             let mut painter = Painter {
                 colr: font.colr().unwrap(),
                 palette: ColrPalette {
-                    entries: Vec::new(),
+                    entries: &[],
                     foreground: [0; 4],
                 },
                 loca: font.loca(None).unwrap(),
                 glyf: font.glyf().unwrap(),
-                dt: DrawTarget::new(width, height),
-                width,
-                height,
-                transform: Transform::scale(sx, sy),
+                pixmap: Pixmap::new(width as u32, height as u32).unwrap(),
+                transform: Transform::from_scale(sx, sy),
                 layout_scale,
                 current_path: None,
                 outer_paths: Vec::new(),
@@ -1328,7 +873,7 @@ mod tests {
                 paints_left: 1024,
             };
             let mut path = PathBuilder::new();
-            path.rect(0.0, 0.0, width as f32, height as f32);
+            path.push_rect(Rect::from_xywh(0.0, 0.0, width as f32, height as f32).unwrap());
             let stops = vec![
                 ColrStop {
                     position: 0.0,
@@ -1340,15 +885,17 @@ mod tests {
                 },
             ];
             painter.fill_linear_gradient(
-                &path.finish(),
+                &path.finish().unwrap(),
                 stops,
                 Extend::Pad,
                 [[0.0, 0.0], [4.0, 0.0], [-4.0, 4.0]],
             );
-            painter.dt.into_vec()
+            painter.pixmap.take()
         };
         let base = render([1.0, 1.0]);
         let scaled = render([3.0, 1.0]);
+        let base = base.as_chunks::<4>().0;
+        let scaled = scaled.as_chunks::<4>().0;
         for y in 0..4 {
             for x in 0..4 {
                 assert_eq!(base[y * 4 + x], scaled[y * 12 + x * 3 + 1]);
@@ -1359,16 +906,16 @@ mod tests {
     #[test]
     fn colr_scales_clips_and_outlines_at_target_resolution() {
         let font = FontRef::new(include_bytes!("../resources/fonts/colr-clip-test.ttf")).unwrap();
-        let native = colr_layout(&font, 16, 16, 1, [1.0; 2]).unwrap();
-        let scaled = colr_layout(&font, 16, 16, 1, [1.25, 2.0]).unwrap();
-        let point = raqote::Point::new(250.0, 350.0);
-        let base_point = native.base_transform.transform_point(point);
-        let scaled_point = scaled.base_transform.transform_point(point);
+        let native = colr_layout(&font, 16, 16, 1, [1.0; 2], 0.0).unwrap();
+        let scaled = colr_layout(&font, 16, 16, 1, [1.25, 2.0], 0.0).unwrap();
+        let point = Point::from_xy(250.0, 350.0);
+        let base_point = map_point(native.base_transform, point);
+        let scaled_point = map_point(scaled.base_transform, point);
         assert!((scaled_point.x - ((base_point.x - 2.0) * 1.25 + 3.0)).abs() < 0.0001);
         assert!((scaled_point.y - base_point.y * 2.0).abs() < 0.0001);
 
-        let clipped = rasterize_colr(&font, 1, 16, 16, 2, [0; 3], [1.25, 2.0]).unwrap();
-        let outlined = rasterize_colr(&font, 2, 16, 16, 2, [0; 3], [1.25, 2.0]).unwrap();
+        let clipped = rasterize_colr(&font, 1, 16, 16, 2, [0; 3], [1.25, 2.0], 0.0).unwrap();
+        let outlined = rasterize_colr(&font, 2, 16, 16, 2, [0; 3], [1.25, 2.0], 0.0).unwrap();
         assert_eq!((clipped.width, clipped.height), (26, 40));
         assert_eq!(clipped.bitmap, outlined.bitmap);
         let pixels = clipped.bitmap.as_chunks::<4>().0;

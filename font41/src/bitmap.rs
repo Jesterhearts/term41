@@ -25,8 +25,11 @@ use resvg::tiny_skia::PixmapPaint;
 use resvg::tiny_skia::Transform;
 
 use super::RasterizedGlyph;
+use crate::color_math::premul_rgba;
+use crate::rasterize::ColorRasterSize;
 use crate::rasterize::MAX_GLYPH_PIXELS;
-use crate::rasterize::color_raster_dimensions;
+use crate::rasterize::centered_color_origin;
+use crate::rasterize::hhea_vertical_metrics;
 
 pub(crate) fn has_png_bitmap(
     font: &FontRef<'_>,
@@ -84,18 +87,17 @@ pub fn rasterize_sbix(
     cell_width: u32,
     cell_height: u32,
     layout_scale: [f32; 2],
+    ascent: f32,
 ) -> Option<RasterizedGlyph> {
     let sbix = font.sbix().ok()?;
-    let strikes = sbix.strikes();
-    let mut ranked: Vec<_> = (0..strikes.len())
-        .filter_map(|i| strikes.get(i).ok())
-        .collect();
     let target_height = (cell_height as f32 * layout_scale[1]).ceil() as u32;
-    ranked.sort_by_key(|strike| strike_rank(strike.ppem().into(), target_height));
-    let pixmap = ranked
-        .iter()
-        .find_map(|strike| decode_png(sbix_png(strike, GlyphId::new(glyph_id.into()))?))?;
-    place_emoji(font, pixmap, cell_width, cell_height, layout_scale)
+    let glyph = GlyphId::new(glyph_id.into());
+    let strikes = sbix.strikes();
+    let candidates = (0..strikes.len())
+        .filter_map(|index| strikes.get(index).ok())
+        .filter_map(|strike| Some((strike.ppem().into(), sbix_png(&strike, glyph)?)));
+    let pixmap = decode_best_strike(candidates, target_height)?;
+    place_emoji(font, pixmap, cell_width, cell_height, layout_scale, ascent)
 }
 
 /// Rasterise a glyph via the font's `CBDT`/`CBLC` tables. Falls through to
@@ -107,25 +109,52 @@ pub fn rasterize_cbdt(
     cell_width: u32,
     cell_height: u32,
     layout_scale: [f32; 2],
+    ascent: f32,
 ) -> Option<RasterizedGlyph> {
     let cblc = font.cblc().ok()?;
     let cbdt = font.cbdt().ok()?;
-    let mut ranked: Vec<_> = cblc.bitmap_sizes().iter().collect();
     let target_height = (cell_height as f32 * layout_scale[1]).ceil() as u32;
-    ranked.sort_by_key(|size| strike_rank(size.ppem_y().into(), target_height));
-    let pixmap = ranked.into_iter().find_map(|size| {
-        let location = size
-            .location(cblc.offset_data(), GlyphId::new(glyph_id.into()))
-            .ok()?;
+    let glyph = GlyphId::new(glyph_id.into());
+    let candidates = cblc.bitmap_sizes().iter().filter_map(|size| {
+        let location = size.location(cblc.offset_data(), glyph).ok()?;
         if location.is_empty() {
             return None;
         }
         match cbdt.data(&location).ok()?.content {
-            BitmapContent::Data(BitmapDataFormat::Png, bytes) => decode_png(bytes),
+            BitmapContent::Data(BitmapDataFormat::Png, bytes) => {
+                Some((size.ppem_y().into(), bytes))
+            }
             _ => None,
         }
-    })?;
-    place_emoji(font, pixmap, cell_width, cell_height, layout_scale)
+    });
+    let pixmap = decode_best_strike(candidates, target_height)?;
+    place_emoji(font, pixmap, cell_width, cell_height, layout_scale, ascent)
+}
+
+fn decode_best_strike<'a>(
+    candidates: impl Iterator<Item = (u32, &'a [u8])> + Clone,
+    target_height: u32,
+) -> Option<Pixmap> {
+    let ranked = candidates
+        .enumerate()
+        .map(|(index, (ppem, png))| ((strike_rank(ppem, target_height), index), png));
+    let (preferred, png) = ranked.clone().min_by_key(|&(rank, _)| rank)?;
+    if let Some(pixmap) = decode_png(png) {
+        return Some(pixmap);
+    }
+
+    // A corrupt PNG should not hide another strike. Only decode candidates
+    // that outrank the best usable strike found so far.
+    let mut best = None;
+    for (rank, png) in ranked {
+        if rank != preferred
+            && best.as_ref().is_none_or(|&(best_rank, _)| rank < best_rank)
+            && let Some(pixmap) = decode_png(png)
+        {
+            best = Some((rank, pixmap));
+        }
+    }
+    best.map(|(_, pixmap)| pixmap)
 }
 
 // Prefer downscaling to upscaling, then the nearest strike on that side.
@@ -139,15 +168,10 @@ fn strike_rank(
 fn decode_png(bytes: &[u8]) -> Option<Pixmap> {
     let (width, height, mut rgba) = utils41::decode_png_rgba(bytes, MAX_GLYPH_PIXELS as usize * 4)?;
 
-    // png gives us straight (non-premultiplied) RGBA. The atlas (and shader)
-    // expect premultiplied RGBA on the color path - matches what raqote
-    // produces for the COLR path - so multiply the color channels by alpha
-    // before handing the buffer to tiny_skia.
-    for px in rgba.as_chunks_mut::<4>().0 {
-        let a = px[3] as u32;
-        px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
-        px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
-        px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+    // PNG channels are straight RGBA, while the atlas stores premultiplied
+    // RGBA.
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        *pixel = premul_rgba(*pixel);
     }
 
     Pixmap::from_vec(rgba, resvg::tiny_skia::IntSize::from_wh(width, height)?)
@@ -156,30 +180,31 @@ fn decode_png(bytes: &[u8]) -> Option<Pixmap> {
 /// Place the decoded emoji pixmap inside a cell-sized bitmap. Scale is
 /// derived from the emoji font's own `hhea` metrics so the bitmap lands at
 /// the same visual size as COLR-rasterised emoji - see the parallel block in
-/// `colr::rasterize_colr_v1`.
+/// `colr::colr_layout`.
 fn place_emoji(
     font: &FontRef<'_>,
     src: Pixmap,
     cell_width: u32,
     cell_height: u32,
     layout_scale: [f32; 2],
+    ascent: f32,
 ) -> Option<RasterizedGlyph> {
-    let (out_w, out_h, pad_x, pad_y) =
-        color_raster_dimensions(cell_width, cell_height, layout_scale)?;
-    if out_w.checked_mul(out_h)? > MAX_GLYPH_PIXELS {
-        return None;
-    }
+    let size = ColorRasterSize::new(
+        cell_width,
+        cell_height,
+        1,
+        MAX_GLYPH_PIXELS,
+        layout_scale,
+        ascent,
+    )?;
 
     // Pick the source -> pixel scale. Start from the font-metric ratio that
     // fits the emoji's natural line height into `cell_height`, then cap it
     // by both cell dimensions so the glyph fits. The height fallback (no
     // `hhea`) keeps the emoji at
     // cell height - better than collapsing.
-    let scale = match font.hhea() {
-        Ok(hhea) => {
-            let ascent_units = hhea.ascender().to_i16() as f32;
-            let descent_units = -hhea.descender().to_i16() as f32;
-            let line_h = (ascent_units + descent_units).max(1.0);
+    let scale = match hhea_vertical_metrics(font) {
+        Some((_, line_h)) => {
             let upem = font
                 .head()
                 .ok()
@@ -188,7 +213,7 @@ fn place_emoji(
             let font_scale = (cell_height as f32 / line_h).min(cell_width as f32 / upem);
             font_scale * (upem / src.width() as f32).max(line_h / src.height() as f32)
         }
-        Err(_) => cell_height as f32 / src.height() as f32,
+        None => cell_height as f32 / src.height() as f32,
     };
     let scale = scale
         .min(cell_width as f32 / src.width() as f32)
@@ -198,13 +223,15 @@ fn place_emoji(
     let scaled_h = src.height() as f32 * scale;
 
     let [layout_x, layout_y] = layout_scale;
-    let x_center = ((cell_width as f32 - scaled_w) * 0.5).max(0.0);
-    let y_center = ((cell_height as f32 - scaled_h) * 0.5).max(0.0);
-    let x_off = pad_x as f32 + x_center * layout_x;
-    let y_off = pad_y as f32 + y_center * layout_y;
+    let [x_off, y_off] = centered_color_origin(
+        [cell_width, cell_height],
+        [scaled_w, scaled_h],
+        layout_scale,
+        &size,
+    );
     let scale_x = scale * layout_x;
     let scale_y = scale * layout_y;
-    let mut dst = Pixmap::new(out_w, out_h)?;
+    let mut dst = Pixmap::new(size.sample_width as u32, size.sample_height as u32)?;
 
     if scale_x > 0.0
         && scale_y > 0.0
@@ -227,14 +254,7 @@ fn place_emoji(
         );
     }
 
-    Some(RasterizedGlyph {
-        bitmap: dst.take(),
-        width: out_w,
-        height: out_h,
-        bearing_x: -(pad_x as i32),
-        bearing_y: 0,
-        is_color: true,
-    })
+    Some(size.finish(dst))
 }
 
 fn downscale_bitmap(
@@ -285,13 +305,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn malformed_preferred_png_falls_back_to_the_next_ranked_strike() {
+        let near = Pixmap::new(2, 2).unwrap().encode_png().unwrap();
+        let far = Pixmap::new(3, 3).unwrap().encode_png().unwrap();
+        let candidates = [
+            (20, far.as_slice()),
+            (16, b"invalid"),
+            (18, near.as_slice()),
+        ];
+        assert_eq!(
+            decode_best_strike(candidates.into_iter(), 16)
+                .unwrap()
+                .width(),
+            2
+        );
+    }
+
+    #[test]
     fn scaled_bitmap_uses_base_fit_and_averages_axes_independently() {
         let font = FontRef::new(include_bytes!("../resources/fonts/colr-clip-test.ttf")).unwrap();
         let mut source = Pixmap::new(8, 8).unwrap();
         for row in source.data_mut().as_chunks_mut::<32>().0 {
             row[..4].copy_from_slice(&[255, 0, 0, 255]);
         }
-        let glyph = place_emoji(&font, source, 4, 4, [2.0, 1.0]).unwrap();
+        let glyph = place_emoji(&font, source, 4, 4, [2.0, 1.0], 0.0).unwrap();
         assert_eq!((glyph.width, glyph.height, glyph.bearing_x), (16, 8, -4));
         let pixel = |x: usize, y: usize| glyph.bitmap.as_chunks::<4>().0[y * 16 + x];
         assert_eq!(pixel(3, 2), [0; 4]);

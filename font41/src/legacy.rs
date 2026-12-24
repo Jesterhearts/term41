@@ -85,7 +85,7 @@ pub fn rasterize(
     let Ok((width, height)) =
         i32::try_from(cell_width).and_then(|w| i32::try_from(cell_height).map(|h| (w, h)))
     else {
-        return empty();
+        return RasterizedGlyph::empty();
     };
     let Some((w, h, supersample)) = super::rasterize::supersampled_dimensions(
         width,
@@ -93,7 +93,7 @@ pub fn rasterize(
         supersample,
         super::rasterize::MAX_GLYPH_PIXELS,
     ) else {
-        return empty();
+        return RasterizedGlyph::empty();
     };
     let (w, h) = (w as usize, h as usize);
     let mut alpha = vec![0u8; w * h];
@@ -125,17 +125,6 @@ pub fn rasterize(
         height: cell_height,
         bearing_x: 0,
         bearing_y: ascent_px.floor() as i32,
-        is_color: false,
-    }
-}
-
-fn empty() -> RasterizedGlyph {
-    RasterizedGlyph {
-        bitmap: vec![],
-        width: 0,
-        height: 0,
-        bearing_x: 0,
-        bearing_y: 0,
         is_color: false,
     }
 }

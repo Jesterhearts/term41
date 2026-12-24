@@ -1,11 +1,11 @@
 use super::*;
 use crate::families::FamilyVariants;
-use crate::families::NERD_SYMBOL_FAMILY;
-use crate::families::NERD_SYMBOL_FAMILY_MONO;
 use crate::families::cluster_has_private_use;
 use crate::families::cluster_prefers_color;
-use crate::families::nerd_symbol_family_priority;
 use crate::families::preferred_font_for_cell;
+use crate::loader::NERD_SYMBOL_FAMILY;
+use crate::loader::NERD_SYMBOL_FAMILY_MONO;
+use crate::loader::nerd_symbol_family_priority;
 use crate::metrics::ScaledCellMetrics;
 use crate::metrics::aggregate_cell_metrics;
 use crate::shape::cell_centering_y_offset;

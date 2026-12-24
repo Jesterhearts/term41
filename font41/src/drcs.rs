@@ -260,10 +260,10 @@ pub fn rasterize(
     context: Option<Context<'_>>,
 ) -> RasterizedGlyph {
     let Some(context) = context else {
-        return empty();
+        return RasterizedGlyph::empty();
     };
     let Some(glyph) = resolve_glyph(context.glyphs, context.geometry, glyph_id) else {
-        return empty();
+        return RasterizedGlyph::empty();
     };
 
     let gw = glyph.width.max(1) as u32;
@@ -378,17 +378,6 @@ fn geometry_lines(geometry: GeometryClass) -> u32 {
         GeometryClass::Col80Line24 | GeometryClass::Col132Line24 => 24,
         GeometryClass::Col80Line36 | GeometryClass::Col132Line36 => 36,
         GeometryClass::Col80Line48 | GeometryClass::Col132Line48 => 48,
-    }
-}
-
-fn empty() -> RasterizedGlyph {
-    RasterizedGlyph {
-        bitmap: vec![],
-        width: 0,
-        height: 0,
-        bearing_x: 0,
-        bearing_y: 0,
-        is_color: false,
     }
 }
 

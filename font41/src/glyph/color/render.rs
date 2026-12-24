@@ -1,7 +1,6 @@
 use read_fonts::tables::colr::Extend;
 use resvg::tiny_skia::FillRule;
 use resvg::tiny_skia::Mask;
-use resvg::tiny_skia::Point;
 use resvg::tiny_skia::Transform;
 
 use super::Brush;
@@ -9,11 +8,11 @@ use super::Color;
 use super::ColorGlyph;
 use super::Gradient;
 use super::Shape;
-use crate::colr::ColrStop;
-use crate::colr::apply_alpha;
-use crate::colr::premul_rgba_to_argb;
-use crate::colr::sample_color_line;
-use crate::colr::src_over;
+use crate::color_math::ColrStop;
+use crate::color_math::apply_alpha;
+use crate::color_math::premul_rgba;
+use crate::color_math::src_over_rgba;
+use crate::color_raster::composite_gradient;
 use crate::glyph::Point as OutlinePoint;
 use crate::glyph::raster::outline_path;
 
@@ -66,37 +65,23 @@ impl ResolvedBrush<'_> {
         bitmap: &mut [u8],
         mask: &Mask,
     ) {
-        let width = mask.width() as usize;
-        for (i, (&coverage, pixel)) in mask
-            .data()
-            .iter()
-            .zip(bitmap.as_chunks_mut::<4>().0)
-            .enumerate()
-        {
-            if coverage == 0 {
-                continue;
-            }
-            let rgba = match self {
-                Self::Solid(rgba) => *rgba,
-                Self::Gradient {
-                    kind,
-                    extend,
-                    stops,
-                    inverse,
-                } => {
-                    let mut point =
-                        Point::from_xy((i % width) as f32 + 0.5, (i / width) as f32 + 0.5);
-                    inverse.map_point(&mut point);
-                    let Some(offset) = kind.offset(point) else {
-                        continue;
-                    };
-                    sample_color_line(stops, offset, *extend)
+        match self {
+            Self::Solid(rgba) => {
+                for (&coverage, pixel) in mask.data().iter().zip(bitmap.as_chunks_mut::<4>().0) {
+                    if coverage != 0 {
+                        let src = premul_rgba(apply_alpha(*rgba, f32::from(coverage) / 255.));
+                        *pixel = src_over_rgba(src, *pixel);
+                    }
                 }
-            };
-            let src = premul_rgba_to_argb(apply_alpha(rgba, f32::from(coverage) / 255.));
-            let [r, g, b, a] = *pixel;
-            let [a, r, g, b] = src_over(src, u32::from_be_bytes([a, r, g, b])).to_be_bytes();
-            *pixel = [r, g, b, a];
+            }
+            Self::Gradient {
+                kind,
+                extend,
+                stops,
+                inverse,
+            } => {
+                composite_gradient(bitmap, mask, kind, *inverse, stops, *extend);
+            }
         }
     }
 }
@@ -168,48 +153,4 @@ impl ColorGlyph {
         }
         Some(bitmap)
     }
-}
-
-impl Gradient {
-    fn offset(
-        &self,
-        p: Point,
-    ) -> Option<f32> {
-        let t = match *self {
-            Self::Linear {
-                origin: [x, y],
-                normal: [nx, ny],
-            } => (p.x - x) * nx + (p.y - y) * ny,
-            Self::Sweep {
-                center: [x, y],
-                start,
-                span,
-            } => ((p.y - y).atan2(p.x - x).rem_euclid(std::f32::consts::TAU) - start) / span,
-            Self::Radial { start, end } => radial(p, start, end)?,
-        };
-        t.is_finite().then_some(t)
-    }
-}
-
-// Solve |p - center(t)| = radius(t). The last positive-radius circle
-// through this pixel wins. Outside the cone the paint is transparent.
-fn radial(
-    p: Point,
-    start: [f32; 3],
-    end: [f32; 3],
-) -> Option<f32> {
-    let [x, y, r] = start.map(f64::from);
-    let [x1, y1, r1] = end.map(f64::from);
-    let (dx, dy, dr) = (x1 - x, y1 - y, r1 - r);
-    let (px, py) = (f64::from(p.x) - x, f64::from(p.y) - y);
-    let a = dx * dx + dy * dy - dr * dr;
-    let b = px * dx + py * dy + r * dr;
-    let c = px * px + py * py - r * r;
-    let valid = |t: f64| (r + t * dr >= 0. && t.is_finite()).then_some(t as f32);
-    if a == 0. {
-        return valid(c / (2. * b));
-    }
-    let root = (b * b - a * c).sqrt();
-    let (s, t) = ((b - root) / a, (b + root) / a);
-    valid(s.max(t)).or_else(|| valid(s.min(t)))
 }

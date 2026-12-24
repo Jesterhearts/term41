@@ -20,8 +20,11 @@ use crate::attrs::CellAttrs;
 pub mod attrs;
 mod bitmap;
 mod charmap;
+mod color_math;
+mod color_raster;
 mod color_tables;
 mod colr;
+mod colr_math;
 mod drcs;
 mod families;
 pub mod glyph;
@@ -65,6 +68,17 @@ pub struct RasterizedGlyph {
 }
 
 impl RasterizedGlyph {
+    pub(crate) fn empty() -> Self {
+        Self {
+            bitmap: Vec::new(),
+            width: 0,
+            height: 0,
+            bearing_x: 0,
+            bearing_y: 0,
+            is_color: false,
+        }
+    }
+
     pub fn ink_rows(&self) -> Option<(u32, u32)> {
         if self.width == 0 {
             return None;

@@ -19,6 +19,9 @@ use super::MAX_POINTS;
 use super::Placement;
 use super::decode_outline;
 use super::word;
+use crate::colr_math::Gradient;
+use crate::colr_math::palette_records;
+use crate::colr_math::record_rgba;
 
 const MAX_PAINTS: usize = 1024;
 const MAX_LAYERS: usize = 256;
@@ -104,23 +107,6 @@ enum Brush {
     Gradient(Gradient, Extend, Box<[(f32, Color)]>),
 }
 
-#[derive(Debug, PartialEq)]
-enum Gradient {
-    Linear {
-        origin: [f32; 2],
-        normal: [f32; 2],
-    },
-    Radial {
-        start: [f32; 3],
-        end: [f32; 3],
-    },
-    Sweep {
-        center: [f32; 2],
-        start: f32,
-        span: f32,
-    },
-}
-
 impl ColorGlyph {
     pub(super) fn storage_bytes(&self) -> usize {
         let mut total = 128;
@@ -156,13 +142,8 @@ fn palette(data: &[u8]) -> Option<Vec<[u8; 4]>> {
     {
         return None;
     }
-    let start = usize::from(indices.first()?.get());
-    Some(
-        records[start..start + entries]
-            .iter()
-            .map(|r| [r.red(), r.green(), r.blue(), r.alpha()])
-            .collect(),
-    )
+    indices.first()?;
+    Some(palette_records(&table)?.iter().map(record_rgba).collect())
 }
 
 pub(super) fn decode(

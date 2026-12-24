@@ -9,6 +9,8 @@ use resvg::tiny_skia::Transform;
 use super::Glyph;
 use super::Size;
 use crate::RasterizedGlyph;
+use crate::outline::append_contour;
+use crate::outline::map_point;
 
 const MAX_SIDE: u32 = 1024;
 const MAX_COORDINATE: f32 = 8192.;
@@ -174,53 +176,40 @@ pub(super) fn outline_path(
         edge_changes: vec![0; height as usize + 1],
     };
     for contour in points.split_inclusive(|point| point.end) {
-        let map = |pt: &super::Point| {
-            let mut pos = Point::from_xy(pt.x.into(), pt.y.into());
-            transform.map_point(&mut pos);
-            pos
-        };
-        let first = contour.first()?;
-        let last = contour.last()?;
-        let start = if first.flags != 0 {
-            map(first)
-        } else if last.flags != 0 {
-            map(last)
+        let points: Vec<_> = contour
+            .iter()
+            .map(|pt| {
+                (
+                    map_point(transform, Point::from_xy(pt.x.into(), pt.y.into())),
+                    pt.flags != 0,
+                )
+            })
+            .collect();
+        let &(first, first_on_curve) = points.first()?;
+        let &(last, last_on_curve) = points.last()?;
+        let start = if first_on_curve {
+            first
+        } else if last_on_curve {
+            last
         } else {
-            midpoint(map(first), map(last))
+            Point::from_xy((first.x + last.x) * 0.5, (first.y + last.y) * 0.5)
         };
-        path.move_to(start.x, start.y);
         let mut previous = start;
-        let mut control = None;
-        for pt in contour {
-            let pos = map(pt);
+        for &(pos, _) in &points {
             budget.edge(previous, pos)?;
             previous = pos;
-            if pt.flags == 0 {
-                if let Some(c) = control.replace(pos) {
-                    let mid = midpoint(c, pos);
-                    path.quad_to(c.x, c.y, mid.x, mid.y);
-                }
-            } else if let Some(c) = control.take() {
-                path.quad_to(c.x, c.y, pos.x, pos.y);
-            } else {
-                path.line_to(pos.x, pos.y);
-            }
         }
         budget.edge(previous, start)?;
-        if let Some(c) = control {
-            path.quad_to(c.x, c.y, start.x, start.y);
-        }
-        path.close();
+        append_contour(
+            &mut path,
+            points
+                .into_iter()
+                .map(|(pos, on_curve)| (pos.x, pos.y, on_curve)),
+            0.,
+        );
     }
     if !budget.within_row_limit() {
         return None;
     }
     path.finish()
-}
-
-fn midpoint(
-    a: Point,
-    b: Point,
-) -> Point {
-    Point::from_xy((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
 }
