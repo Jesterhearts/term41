@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use commands41::CommandLineView;
 use terminal41::TermSnapshot;
 
@@ -6,15 +8,15 @@ use crate::layout::visible_command_editor;
 
 #[derive(Clone)]
 pub struct RecordingPopup {
-    pub lines: Vec<String>,
-    pub(crate) detail: Option<String>,
+    lines: Arc<[String]>,
+    detail: Option<Arc<str>>,
     presented: crate::card::ConsentPresentation,
 }
 
 impl RecordingPopup {
     pub fn new(lines: Vec<String>) -> Self {
         Self {
-            lines,
+            lines: lines.into(),
             detail: None,
             presented: Default::default(),
         }
@@ -24,8 +26,17 @@ impl RecordingPopup {
         mut self,
         detail: String,
     ) -> Self {
-        self.detail = Some(detail);
+        self.detail = Some(detail.into());
+        self.invalidate_presentation();
         self
+    }
+
+    pub(crate) fn lines(&self) -> &[String] {
+        &self.lines
+    }
+
+    pub(crate) fn detail(&self) -> Option<&str> {
+        self.detail.as_deref()
     }
 
     pub fn acknowledge_if_readable(
@@ -54,14 +65,14 @@ impl RecordingPopup {
     }
 
     pub fn invalidate_presentation(&mut self) {
-        self.presented = Default::default();
+        self.presented.invalidate();
     }
 }
 
 #[derive(Clone)]
 pub struct HistoryConfirmationModal {
-    pub title: String,
-    pub message: String,
+    title: Arc<str>,
+    message: Arc<str>,
     presented: crate::card::ConsentPresentation,
 }
 
@@ -71,10 +82,18 @@ impl HistoryConfirmationModal {
         message: String,
     ) -> Self {
         Self {
-            title,
-            message,
+            title: title.into(),
+            message: message.into(),
             presented: crate::card::ConsentPresentation::default(),
         }
+    }
+
+    pub(crate) fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.message
     }
 
     pub fn acknowledge_if_readable(
@@ -102,7 +121,7 @@ impl HistoryConfirmationModal {
     }
 
     pub fn invalidate_presentation(&mut self) {
-        self.presented = Default::default();
+        self.presented.invalidate();
     }
 }
 
@@ -162,19 +181,20 @@ impl HistoryDeletionRow {
 /// History deletion results in display order, shared between redraws.
 #[derive(Clone)]
 pub struct HistoryDeletionView {
-    pub ready: bool,
-    pub query: String,
-    pub rows: std::sync::Arc<[std::sync::Arc<HistoryDeletionRow>]>,
+    ready: bool,
+    query: String,
+    rows: Arc<[Arc<HistoryDeletionRow>]>,
+    // Scrolling changes the visible slice of the same reviewed results.
     pub scroll: usize,
     pub(crate) text_scroll: usize,
-    pub(crate) max_columns: (usize, usize),
+    max_columns: (usize, usize),
     presented: crate::card::ConsentPresentation,
 }
 
 impl HistoryDeletionView {
     pub fn new(
         query: String,
-        rows: std::sync::Arc<[std::sync::Arc<HistoryDeletionRow>]>,
+        rows: Arc<[Arc<HistoryDeletionRow>]>,
     ) -> Self {
         let max_columns = rows.iter().fold((0, 0), |(command, cwd), row| {
             (command.max(row.command.width()), cwd.max(row.cwd.width()))
@@ -188,6 +208,40 @@ impl HistoryDeletionView {
             max_columns,
             presented: Default::default(),
         }
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    pub fn rows(&self) -> &[Arc<HistoryDeletionRow>] {
+        &self.rows
+    }
+
+    pub fn mark_pending(&mut self) {
+        if self.ready {
+            self.ready = false;
+            self.invalidate_presentation();
+        }
+    }
+
+    /// Show the edited query while awaiting results. Only a new view can pair
+    /// the query with reviewable rows and their measured widths.
+    pub fn set_pending_query(
+        &mut self,
+        query: String,
+    ) {
+        self.query = query;
+        self.ready = false;
+        self.invalidate_presentation();
+    }
+
+    pub(crate) fn max_columns(&self) -> (usize, usize) {
+        self.max_columns
     }
 
     pub fn acknowledge_if_reviewable(
@@ -212,7 +266,7 @@ impl HistoryDeletionView {
     }
 
     pub fn invalidate_presentation(&mut self) {
-        self.presented = Default::default();
+        self.presented.invalidate();
     }
 }
 
@@ -644,6 +698,56 @@ mod tests {
     }
 
     #[test]
+    fn changing_recording_detail_requires_presenting_the_new_prompt() {
+        let old = RecordingPopup::new(vec!["Save recording?".into()]);
+        let geometry = crate::card::ConsentGeometry {
+            cell: (8.0, 16.0),
+            surface: (800.0, 600.0),
+            tab_bar_h: 16.0,
+        };
+        let now = Instant::now();
+        old.acknowledge_if_readable(geometry, 0.0, now);
+        let updated = old.clone().with_detail("New recording path".into());
+        assert!(!updated.was_presented_at(geometry, 0.0));
+        old.acknowledge_if_readable(geometry, 0.0, now);
+        assert!(!updated.was_presented_at(geometry, 0.0));
+        updated.clone().acknowledge_if_readable(geometry, 0.0, now);
+        assert!(updated.was_presented_at(geometry, 0.0));
+    }
+
+    #[test]
+    fn changed_history_review_ignores_frames_for_older_results() {
+        let geometry = crate::card::ConsentGeometry {
+            cell: (8.0, 16.0),
+            surface: (800.0, 130.0),
+            tab_bar_h: 16.0,
+        };
+        let now = Instant::now();
+        let rows = [
+            HistoryDeletionRow::new("find .", "/tmp").into(),
+            HistoryDeletionRow::new("find /", "/tmp").into(),
+            HistoryDeletionRow::new("find /home -print", "/tmp").into(),
+        ];
+        let mut review = HistoryDeletionView::new("find".into(), rows.into());
+        let initial = review.clone();
+        initial.acknowledge_if_reviewable(geometry, now);
+        assert!(review.was_presented_at(geometry));
+
+        review.set_pending_query("find /home".into());
+        initial.acknowledge_if_reviewable(geometry, now);
+        assert!(!review.was_presented_at(geometry));
+        let replacement = HistoryDeletionView::new(
+            review.query().to_owned(),
+            [HistoryDeletionRow::new("find /home", "/tmp").into()].into(),
+        );
+        assert_eq!(replacement.max_columns(), (10, 4));
+        assert!(replacement.max_columns().0 < review.max_columns().0);
+        assert!(!replacement.was_presented_at(geometry));
+        replacement.clone().acknowledge_if_reviewable(geometry, now);
+        assert!(replacement.was_presented_at(geometry));
+    }
+
+    #[test]
     fn a_presented_incomplete_dialog_revokes_the_previous_review() {
         let permission = crate::PermissionModal::new("Access clipboard?".into());
         let recording = RecordingPopup::new(vec!["Save recording?".into()]);
@@ -724,11 +828,10 @@ mod tests {
             "find".into(),
             [HistoryDeletionRow::new("find .", "/tmp").into()].into(),
         );
+        let mut pending = history.clone();
+        pending.mark_pending();
         let mut overlays = Overlays {
-            dialog: Some(Dialog::HistoryDeletion(HistoryDeletionView {
-                ready: false,
-                ..history.clone()
-            })),
+            dialog: Some(Dialog::HistoryDeletion(pending)),
             ..Overlays::default()
         };
         let geometry = crate::card::ConsentGeometry {
@@ -742,7 +845,15 @@ mod tests {
             .acknowledge_presentation(true, geometry, 0.0, now);
         assert!(!history.was_presented_at(geometry));
 
-        overlays.dialog = Some(Dialog::HistoryDeletion(history.clone()));
+        let pending = overlays
+            .dialog
+            .replace(Dialog::HistoryDeletion(history.clone()));
+        overlays
+            .resolve()
+            .acknowledge_presentation(true, geometry, 0.0, now);
+        assert!(history.was_presented_at(geometry));
+
+        overlays.dialog = pending;
         overlays
             .resolve()
             .acknowledge_presentation(true, geometry, 0.0, now);

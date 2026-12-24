@@ -93,8 +93,8 @@ pub fn history_confirmation_modal(
     fonts: &mut font41::FontSystem,
 ) -> Overlay {
     let Some(lines) = fitting_confirmation_lines(
-        &modal.title,
-        &modal.message,
+        modal.title(),
+        modal.message(),
         (layout.cell_w, layout.cell_h),
         (surface_w, surface_h),
         layout.tab_bar_h,

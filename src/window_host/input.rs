@@ -1556,7 +1556,13 @@ mod tests {
             assert_eq!(page(&host).0, expected);
         }
         let (modal, geometry) = view(&host);
-        assert!(modal.layout(geometry).lines.concat().ends_with("?tail=END"));
+        assert!(
+            modal
+                .layout(geometry)
+                .lines()
+                .concat()
+                .ends_with("?tail=END")
+        );
         allow(&mut host, false);
         mouse(&mut host, PermissionChoice::Allow, true);
         acknowledge(&host, Duration::from_secs(1));

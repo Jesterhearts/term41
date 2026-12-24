@@ -137,7 +137,7 @@ impl HistoryDeletionView {
         panel_width: usize,
     ) -> usize {
         let (command_columns, cwd_columns) = text_columns(panel_width);
-        let (command, cwd) = self.max_columns;
+        let (command, cwd) = self.max_columns();
         command
             .saturating_sub(command_columns)
             .max(cwd.saturating_sub(cwd_columns))
@@ -206,14 +206,15 @@ pub fn history_deletion(
     let panel_w = panel.width as f32 * layout.cell_w;
     let panel_x = ((surface_w - panel_w) * 0.5).floor();
     let panel_y = panel.top;
-    let visible_rows = if history_view.ready {
-        history_view.rows.len().min(panel.result_rows)
+    let rows = history_view.rows();
+    let visible_rows = if history_view.is_ready() {
+        rows.len().min(panel.result_rows)
     } else {
         0
     };
     let first_row = history_view
         .scroll
-        .min(history_view.rows.len().saturating_sub(visible_rows));
+        .min(rows.len().saturating_sub(visible_rows));
     let panel_h = (visible_rows + panel.header_rows) as f32 * layout.cell_h;
 
     let border = style.border;
@@ -251,14 +252,14 @@ pub fn history_deletion(
         }
         .paint(
             &mut overlay,
-            &history_view.query,
+            history_view.query(),
             preedit.filter(|state| state.field == PreeditField::HistoryFilter),
             layout,
             text_fg,
             fonts,
         );
     }
-    let count = history_view.rows.len();
+    let count = rows.len();
     let max_text_scroll = history_view.max_text_scroll(panel.width);
     let text_scroll = history_view.text_scroll.min(max_text_scroll);
     let pan_hint = if max_text_scroll > 0 {
@@ -269,13 +270,13 @@ pub fn history_deletion(
     if panel.header_rows == HEADER_ROWS {
         let instructions = if resize {
             "Resize to review results. Escape cancels.".to_owned()
-        } else if history_view.ready {
+        } else if history_view.is_ready() {
             format!("{pan_hint}Enter reviews deletion. Escape cancels.")
         } else {
             "Results unavailable. Escape cancels.".to_owned()
         };
         label(&mut overlay, fonts, &instructions, 2);
-        if history_view.ready {
+        if history_view.is_ready() {
             let status = if max_text_scroll > 0 {
                 format!(
                     "{count} matches · Pan {text_scroll}/{max_text_scroll} · Shift: page · \
@@ -298,7 +299,7 @@ pub fn history_deletion(
     } else if panel.header_rows >= 3 {
         let instructions = if resize {
             "Resize to see results. Esc cancels.".to_owned()
-        } else if history_view.ready {
+        } else if history_view.is_ready() {
             format!("{pan_hint}{count} matches. Enter reviews. Esc cancels.")
         } else {
             "Results unavailable. Esc cancels.".to_owned()
@@ -307,13 +308,7 @@ pub fn history_deletion(
     }
 
     let (command_cells, cwd_cells) = text_columns(panel.width);
-    for (visible_idx, entry) in history_view
-        .rows
-        .iter()
-        .skip(first_row)
-        .take(visible_rows)
-        .enumerate()
-    {
+    for (visible_idx, entry) in rows.iter().skip(first_row).take(visible_rows).enumerate() {
         let row_y = panel_y + (visible_idx + panel.header_rows) as f32 * layout.cell_h;
         overlay.item(
             (panel_x, row_y, panel_w, layout.cell_h),
@@ -364,7 +359,7 @@ fn render_history_deletion_scrollbar(
     overlay: &mut Overlay,
 ) {
     let visible = visible_rows;
-    let total = history_view.rows.len();
+    let total = history_view.rows().len();
     if visible == 0 || total <= visible {
         return;
     }

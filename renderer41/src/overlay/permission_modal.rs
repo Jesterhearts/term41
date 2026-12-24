@@ -19,7 +19,7 @@ pub fn permission_modal(
     });
     let panel = view.panel;
     overlay.card(panel, style);
-    for button in view.buttons {
+    for button in &view.buttons {
         let fill = if modal.hovered == Some(button.choice) {
             style.highlight
         } else {
@@ -33,7 +33,7 @@ pub fn permission_modal(
             style.text,
         );
     }
-    for (row, line) in view.lines.iter().enumerate() {
+    for (row, line) in view.lines().iter().enumerate() {
         overlay.label(
             super::cells(fonts, line, usize::MAX),
             panel.0 + 2.0 * layout.cell_w,

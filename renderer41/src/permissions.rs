@@ -1,3 +1,6 @@
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -21,18 +24,40 @@ const APPROVAL_DELAY: Duration = Duration::from_millis(300);
 
 #[derive(Clone)]
 pub struct PermissionModal {
-    feature: String,
+    prompt: Arc<PermissionPrompt>,
     pub hovered: Option<PermissionChoice>,
     page: Option<(ConsentGeometry, usize)>,
     presented: ConsentPresentation,
 }
 
+struct PermissionPrompt {
+    feature: String,
+    // Keep the last width shared by the host and render snapshots, even when
+    // the height or current page changes. Resizing cannot grow the cache.
+    wrapped: Mutex<Option<Arc<WrappedPermission>>>,
+}
+
+struct WrappedPermission {
+    columns: usize,
+    lines: Arc<[String]>,
+    max_cells: usize,
+    // Progress counts bytes of visible text, without line separators.
+    reviewed_bytes: Vec<usize>,
+}
+
 pub struct PermissionLayout {
     pub panel: Rect,
-    pub lines: Vec<String>,
+    lines: Arc<[String]>,
+    visible_lines: Range<usize>,
     pub page: Option<(usize, usize)>,
-    page_start: usize,
+    reviewed_bytes: usize,
     pub buttons: Vec<PermissionButton>,
+}
+
+impl PermissionLayout {
+    pub fn lines(&self) -> &[String] {
+        &self.lines[self.visible_lines.clone()]
+    }
 }
 
 pub struct PermissionButton {
@@ -44,7 +69,10 @@ pub struct PermissionButton {
 impl PermissionModal {
     pub fn new(feature: String) -> Self {
         Self {
-            feature,
+            prompt: Arc::new(PermissionPrompt {
+                feature,
+                wrapped: Mutex::new(None),
+            }),
             hovered: None,
             page: None,
             presented: ConsentPresentation::default(),
@@ -52,7 +80,7 @@ impl PermissionModal {
     }
 
     pub fn feature(&self) -> &str {
-        &self.feature
+        &self.prompt.feature
     }
 
     pub fn layout(
@@ -73,7 +101,7 @@ impl PermissionModal {
             };
             let can_deny = cw > 0.0 && sw >= 6.0 * cw && height >= 2;
             let text_rows = height.saturating_sub(if can_deny { 3 } else { 1 });
-            let lines = if cw > 0.0 && columns > 0 && text_rows > 0 {
+            let lines: Vec<_> = if cw > 0.0 && columns > 0 && text_rows > 0 {
                 permission_lines("Resize to see details", columns)
                     .into_iter()
                     .take(text_rows)
@@ -86,29 +114,25 @@ impl PermissionModal {
                 rect: ((sw - 6.0 * cw) * 0.5, sh - 1.5 * ch, 6.0 * cw, ch),
                 label: "[n]o",
             });
+            let visible_lines = 0..lines.len();
             return PermissionLayout {
                 panel,
-                lines,
+                lines: lines.into(),
+                visible_lines,
                 page: None,
-                page_start: 0,
+                reviewed_bytes: 0,
                 buttons: buttons.into_iter().collect(),
             };
         }
 
-        let lines = permission_lines(&self.feature, columns);
-        let pages = lines.len().div_ceil(rows).max(1);
+        let wrapped = self.prompt.wrapped(columns);
+        let pages = wrapped.lines.len().div_ceil(rows).max(1);
         let page = self
             .page
             .filter(|(g, _)| *g == geometry)
             .map_or(0, |(_, p)| p);
-        let count = lines.len().min(rows);
-        let max_cells = lines
-            .iter()
-            .map(|line| line.graphemes(true).map(reserved_columns).sum::<usize>())
-            .max()
-            .unwrap_or_default()
-            .max(19);
-        let panel_w = (max_cells + 4) as f32 * cw;
+        let count = wrapped.lines.len().min(rows);
+        let panel_w = (wrapped.max_cells.max(19) + 4) as f32 * cw;
         let panel_h = (count + 4) as f32 * ch;
         let x = (sw - panel_w) * 0.5;
         let y = geometry.tab_bar_h + (available_h - panel_h) * 0.5;
@@ -150,12 +174,14 @@ impl PermissionModal {
                 6.0,
             );
         }
-        let page_start = lines.iter().take(page * rows).map(String::len).sum();
+        let start = page * rows;
+        let end = start.saturating_add(rows).min(wrapped.lines.len());
         PermissionLayout {
             panel: (x, y, panel_w, panel_h),
-            lines: lines.into_iter().skip(page * rows).take(rows).collect(),
+            lines: Arc::clone(&wrapped.lines),
+            visible_lines: start..end,
             page: Some((page, pages)),
-            page_start,
+            reviewed_bytes: wrapped.reviewed_bytes[end],
             buttons,
         }
     }
@@ -233,21 +259,50 @@ impl PermissionModal {
         } else {
             page.checked_sub(1)?
         };
-        let reviewed_bytes = if forward {
-            layout.page_start + layout.lines.iter().map(String::len).sum::<usize>()
-        } else {
-            0
-        };
+        let reviewed_bytes = if forward { layout.reviewed_bytes } else { 0 };
         self.page = Some((geometry, next));
         self.hovered = None;
-        self.presented = ConsentPresentation::default();
+        self.presented.invalidate();
         Some(reviewed_bytes)
     }
 
     pub fn invalidate_presentation(&mut self) {
         self.page = None;
         self.hovered = None;
-        self.presented = ConsentPresentation::default();
+        self.presented.invalidate();
+    }
+}
+
+impl PermissionPrompt {
+    fn wrapped(
+        &self,
+        columns: usize,
+    ) -> Arc<WrappedPermission> {
+        let mut cache = self.wrapped.lock().unwrap();
+        if let Some(wrapped) = cache.as_ref().filter(|wrapped| wrapped.columns == columns) {
+            return Arc::clone(wrapped);
+        }
+
+        let lines = permission_lines(&self.feature, columns);
+        let mut reviewed_bytes = Vec::with_capacity(lines.len() + 1);
+        reviewed_bytes.push(0);
+        let mut total = 0;
+        let mut max_cells = 0;
+        for line in &lines {
+            let cells = line.graphemes(true).map(reserved_columns).sum();
+            max_cells = max_cells.max(cells);
+            total += line.len();
+            reviewed_bytes.push(total);
+        }
+
+        let wrapped = Arc::new(WrappedPermission {
+            columns,
+            lines: lines.into(),
+            max_cells,
+            reviewed_bytes,
+        });
+        *cache = Some(Arc::clone(&wrapped));
+        wrapped
     }
 }
 
@@ -337,7 +392,7 @@ mod tests {
             let view = modal.layout(geometry);
             assert_eq!(view.page, Some((page, pages)));
             assert!(
-                view.lines
+                view.lines()
                     .iter()
                     .all(|line| crate::text::chrome_cells(line, 76)
                         == crate::text::chrome_cells(line, usize::MAX))
@@ -348,7 +403,7 @@ mod tests {
                     .any(|b| b.choice == PermissionChoice::Allow),
                 page + 1 == pages
             );
-            details.extend(view.lines);
+            details.extend_from_slice(view.lines());
             assert!(!modal.approval_ready(geometry, now));
             assert!(!modal.navigate(geometry, true, now));
             if page > 0 {
@@ -407,6 +462,57 @@ mod tests {
         stale.acknowledge_if_readable(narrow, now);
         assert_eq!(modal.layout(narrow).page.unwrap().0, 0);
         assert!(!modal.navigate(narrow, true, now));
+    }
+
+    #[test]
+    fn pagination_reuses_wrapping_and_preserves_reviewed_bytes_across_resize() {
+        let feature = format!("Details:\n{}\nTail", "界a".repeat(60));
+        let mut modal = PermissionModal::new(feature.clone());
+        let narrow = ConsentGeometry {
+            cell: (8.0, 16.0),
+            surface: (192.0, 110.0),
+            tab_bar_h: 16.0,
+        };
+        let taller = ConsentGeometry {
+            surface: (narrow.surface.0, 144.0),
+            ..narrow
+        };
+        let wider = ConsentGeometry {
+            surface: (280.0, taller.surface.1),
+            ..taller
+        };
+        let now = Instant::now();
+        let first = modal.layout(narrow);
+        modal.clone().acknowledge_if_readable(narrow, now);
+        assert_eq!(
+            modal.navigate_with_review_progress(narrow, true, now),
+            Some(first.lines().concat().len())
+        );
+        let second = modal.layout(narrow);
+        assert!(Arc::ptr_eq(&first.lines, &second.lines));
+        modal.acknowledge_if_readable(narrow, now);
+        assert_eq!(
+            modal.navigate_with_review_progress(narrow, true, now),
+            Some(first.lines().concat().len() + second.lines().concat().len())
+        );
+
+        let resized = modal.layout(taller);
+        assert_eq!(resized.page.unwrap().0, 0);
+        assert!(resized.lines().len() > first.lines().len());
+        assert!(Arc::ptr_eq(&first.lines, &resized.lines));
+        let rewrapped = modal.layout(wider);
+        assert_eq!(rewrapped.page.unwrap().0, 0);
+        assert!(!Arc::ptr_eq(&first.lines, &rewrapped.lines));
+        assert_eq!(
+            rewrapped.lines(),
+            &permission_lines(&feature, 31)[..rewrapped.lines().len()]
+        );
+        assert_eq!(modal.navigate_with_review_progress(wider, true, now), None);
+        modal.acknowledge_if_readable(wider, now);
+        assert_eq!(
+            modal.navigate_with_review_progress(wider, true, now),
+            Some(rewrapped.lines().concat().len())
+        );
     }
 
     #[test]

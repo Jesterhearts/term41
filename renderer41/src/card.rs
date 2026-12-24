@@ -22,6 +22,12 @@ pub struct ConsentGeometry {
 pub(crate) struct ConsentPresentation(Arc<Mutex<Option<(ConsentGeometry, Instant)>>>);
 
 impl ConsentPresentation {
+    /// Give a changed prompt a new acknowledgment so frames in flight can only
+    /// acknowledge the prompt they captured.
+    pub(crate) fn invalidate(&mut self) {
+        *self = Self::default();
+    }
+
     pub(crate) fn clear(&self) {
         *self.0.lock().unwrap() = None;
     }

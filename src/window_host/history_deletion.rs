@@ -71,20 +71,21 @@ impl HistoryDeletionView {
 
     pub(crate) fn render_view(&self) -> renderer41::HistoryDeletionView {
         let mut render = self.render.clone();
-        render.ready = self.load == HistoryDeletionLoad::Ready;
+        if self.load != HistoryDeletionLoad::Ready {
+            render.mark_pending();
+        }
         render
     }
 
     pub(crate) fn query(&self) -> &str {
-        &self.render.query
+        self.render.query()
     }
 
     pub(super) fn set_pending_query(
         &mut self,
         query: String,
     ) {
-        self.render.query = query;
-        self.invalidate_presentation();
+        self.render.set_pending_query(query);
     }
 
     pub(crate) fn was_presented_at(
@@ -328,8 +329,8 @@ mod tests {
         scroll_history_deletion_view(&mut view, 10, 4);
         let scrolled = view.render_view();
         assert_eq!(scrolled.scroll, 10);
-        assert!(Arc::ptr_eq(&scrolled.rows, &first.rows));
-        assert_eq!(scrolled.rows.len(), 10_000);
+        assert!(std::ptr::eq(scrolled.rows(), first.rows()));
+        assert_eq!(scrolled.rows().len(), 10_000);
         assert_eq!(view.displayed.len(), 10_000);
         assert_eq!(view.entries[view.displayed[4_999]].command, "cargo build");
         assert_eq!(view.entries[view.displayed[5_000]].command, "cargo test");
@@ -349,8 +350,8 @@ mod tests {
         let filtered = view.render_view();
         assert!(Arc::ptr_eq(&entries, &view.entries));
         assert_eq!(view.displayed.len(), 5_000);
-        assert_eq!(filtered.rows.len(), view.displayed.len());
-        for (row, &idx) in filtered.rows.iter().zip(view.displayed.iter()) {
+        assert_eq!(filtered.rows().len(), view.displayed.len());
+        for (row, &idx) in filtered.rows().iter().zip(view.displayed.iter()) {
             assert_eq!(view.entries[idx].command, "cargo build");
             assert!(Arc::ptr_eq(row, &view.entries[idx].row));
         }

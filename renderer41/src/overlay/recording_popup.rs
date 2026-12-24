@@ -23,7 +23,7 @@ fn required_lines(
     width: usize,
 ) -> impl Iterator<Item = String> + '_ {
     popup
-        .lines
+        .lines()
         .iter()
         .flat_map(move |line| permission_lines(line, width))
 }
@@ -99,7 +99,7 @@ pub fn recording_popup(
     if lines.len() > rows {
         return resize_hint(layout, style, (surface_w, surface_h), fonts);
     }
-    if let Some(detail) = &popup.detail
+    if let Some(detail) = popup.detail()
         && let detail_rows = rows - lines.len()
         && detail_rows > 0
     {
