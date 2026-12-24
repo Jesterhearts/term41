@@ -7,11 +7,13 @@
 
 use std::ffi::OsString;
 use std::io;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use commands41::CommandEditor;
 use config41::Config;
@@ -41,6 +43,104 @@ use crate::window_host::TabMessage;
 use crate::window_host::WindowMessage;
 
 pub(crate) type LaunchEnvironment = Arc<[(OsString, OsString)]>;
+
+#[derive(Debug)]
+pub(crate) enum LaunchFailure {
+    NotStarted(String),
+    PossiblyStarted(String),
+}
+
+impl LaunchFailure {
+    pub(crate) fn classify(
+        message: String,
+        possibly_started: bool,
+    ) -> Self {
+        if possibly_started {
+            Self::PossiblyStarted(message)
+        } else {
+            Self::NotStarted(message)
+        }
+    }
+
+    pub(crate) fn from_pty_error(error: io::Error) -> Self {
+        let child_started = error
+            .get_ref()
+            .is_some_and(|error| error.is::<pty_pipe41::ChildStartedError>());
+        Self::classify(error.to_string(), child_started)
+    }
+
+    pub(crate) fn user_message(self) -> String {
+        match self {
+            Self::NotStarted(message) => message,
+            Self::PossiblyStarted(message) => format!(
+                "The requested process may have run. Check its effects before retrying: {message}"
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for LaunchFailure {
+    fn fmt(
+        &self,
+        formatter: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        match self {
+            Self::NotStarted(message) | Self::PossiblyStarted(message) => {
+                formatter.write_str(message)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SessionSpawn(Mutex<SpawnState>);
+
+#[derive(Default)]
+enum SpawnState {
+    #[default]
+    Waiting,
+    Canceled,
+    Starting,
+}
+
+impl SessionSpawn {
+    pub(crate) fn check_running(
+        &self,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        if Instant::now() >= deadline || matches!(*self.0.lock(), SpawnState::Canceled) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn begin(
+        &self,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let mut state = self.0.lock();
+        if Instant::now() >= deadline || matches!(*state, SpawnState::Canceled) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        *state = SpawnState::Starting;
+        Ok(())
+    }
+
+    /// Prevent a pending spawn and report whether one may already be in
+    /// progress.
+    pub(crate) fn cancel(&self) -> bool {
+        let mut state = self.0.lock();
+        if matches!(*state, SpawnState::Starting) {
+            return true;
+        }
+        *state = SpawnState::Canceled;
+        false
+    }
+}
+
+pub(crate) fn usable_launch_directory(path: &Path) -> bool {
+    path.is_absolute() && path.is_dir()
+}
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SessionLaunch {
@@ -75,7 +175,7 @@ impl LaunchDirectorySource {
         ]
         .into_iter()
         .flatten()
-        .find(|dir| dir.is_absolute() && dir.is_dir())
+        .find(|dir| usable_launch_directory(dir))
         .map(std::path::Path::to_owned)
     }
 
@@ -573,6 +673,36 @@ pub(crate) fn spawn_session(
     render_thread_handle: Arc<term41::RenderWake>,
     events: WindowEventSender,
 ) -> io::Result<Session> {
+    spawn_session_inner(request, config, fonts, render_thread_handle, events, None)
+}
+
+pub(crate) fn spawn_session_before(
+    request: SessionRequest,
+    config: &Config,
+    fonts: &FontSystem,
+    render_thread_handle: Arc<term41::RenderWake>,
+    events: WindowEventSender,
+    spawn: &SessionSpawn,
+    deadline: Instant,
+) -> io::Result<Session> {
+    spawn_session_inner(
+        request,
+        config,
+        fonts,
+        render_thread_handle,
+        events,
+        Some((spawn, deadline)),
+    )
+}
+
+fn spawn_session_inner(
+    request: SessionRequest,
+    config: &Config,
+    fonts: &FontSystem,
+    render_thread_handle: Arc<term41::RenderWake>,
+    events: WindowEventSender,
+    spawn: Option<(&SessionSpawn, Instant)>,
+) -> io::Result<Session> {
     let SessionRequest {
         id,
         cols,
@@ -642,6 +772,9 @@ pub(crate) fn spawn_session(
     let launch_line = command.as_ref().map(launch_command_line);
     let (pty, writer, pty_reader) = tracing::debug_span!("spawn_pty").in_scope(|| {
         let term_features = terminal41::iterm_features::term_features(&config.feature_permissions);
+        if let Some((spawn, deadline)) = spawn {
+            spawn.begin(deadline)?;
+        }
         Pty::spawn_with_options(
             id,
             pty_geometry(&terminal),

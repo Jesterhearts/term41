@@ -104,7 +104,7 @@ pub(crate) enum WindowMessage {
     NewInputTabFailed {
         focus_request: u64,
         tab_id: Option<TabId>,
-        error: std::io::Error,
+        error: crate::session::LaunchFailure,
     },
     UseSoftwareRenderer,
     #[cfg(feature = "hardware-accelerated")]
@@ -303,7 +303,7 @@ pub(crate) struct InputEndpoint {
     pub(crate) route: Arc<SessionRoute>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct SessionLaunchData {
     pub(crate) environment: Option<LaunchEnvironment>,
     pub(crate) directory: Option<PathBuf>,

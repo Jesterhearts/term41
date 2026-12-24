@@ -560,7 +560,11 @@ impl WindowHost {
                 let input = self.finish_tab_focus(focus_request, Some(tab_id));
                 sync_tab_visibility(&self.input, tab_id);
                 if let Err(error) = start_terminal() {
-                    self.handle_tab_launch_failure("Could not start terminal", error, input);
+                    self.handle_tab_launch_failure(
+                        "Could not start terminal",
+                        crate::session::LaunchFailure::PossiblyStarted(error.to_string()),
+                        input,
+                    );
                     // The renderer must see replacement requests before the
                     // failed tab is removed, which can leave the window empty.
                     send(&mut self.render, RenderEvent::DiscardFailedTab(tab_id));
@@ -737,10 +741,10 @@ impl WindowHost {
     fn handle_tab_launch_failure(
         &mut self,
         message: &str,
-        error: std::io::Error,
+        error: crate::session::LaunchFailure,
         mut input: Option<super::NewTabInput>,
     ) {
-        let mut message = format!("{message}: {error}");
+        let mut message = format!("{message}: {}", error.user_message());
         if let Some(input) = &mut input {
             if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
                 self.keyboard.ime_owner = Some(ImeOwner::Canceled);
@@ -1486,7 +1490,7 @@ fn a_failed_tab_launch_reports_the_discarded_input() {
     host.handle_message(WindowMessage::NewInputTabFailed {
         focus_request: host.input.pending_tab_focus.unwrap(),
         tab_id: None,
-        error: std::io::Error::other("test launch error"),
+        error: crate::session::LaunchFailure::NotStarted("test launch error".into()),
     })
     .unwrap();
     assert!(host.input.pending_tab_focus.is_none());
@@ -2206,7 +2210,10 @@ mod ime_tests {
         assert_eq!(host.keyboard.ime_owner, Some(ImeOwner::Canceled));
         assert_eq!(
             host.render.input_state.lock().toast.as_ref().unwrap().text,
-            "Could not start terminal: worker unavailable. Queued actions canceled."
+            concat!(
+                "Could not start terminal: The requested process may have run. ",
+                "Check its effects before retrying: worker unavailable. Queued actions canceled."
+            )
         );
         let writer = &mut host.input.endpoints.get_mut(&failed).unwrap().writer;
         assert_eq!(
@@ -2572,7 +2579,7 @@ fn a_timed_out_tab_launch_retries_queued_opens_but_not_terminal_input() {
         host.handle_message(WindowMessage::NewInputTabFailed {
             focus_request,
             tab_id: None,
-            error: std::io::Error::from(std::io::ErrorKind::TimedOut),
+            error: crate::session::LaunchFailure::NotStarted("tab setup timed out".into()),
         })
         .unwrap();
     };

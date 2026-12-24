@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -13,6 +12,8 @@ use super::RenderHost;
 use super::grid;
 use super::grid::update_terminal_cell_dimensions;
 use crate::session;
+use crate::session::LaunchFailure;
+use crate::session::SessionSpawn;
 use crate::window_host::WindowMessage;
 
 #[derive(Default)]
@@ -29,6 +30,7 @@ impl TabLaunches {
 }
 
 const TAB_LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
+const TAB_SETUP_TIMED_OUT: &str = "tab setup timed out";
 const MAX_TAB_LAUNCH_WORKERS: usize = 8;
 static TAB_LAUNCH_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
@@ -58,13 +60,13 @@ impl Drop for TabLaunchWorker<'_> {
 struct PendingTabLaunch {
     focus_request: u64,
     deadline: Instant,
-    canceled: Arc<AtomicBool>,
-    result: mpsc::Receiver<(Instant, std::io::Result<session::Session>)>,
+    spawn: Arc<SessionSpawn>,
+    result: mpsc::Receiver<(Instant, Result<session::Session, LaunchFailure>)>,
 }
 
 impl Drop for PendingTabLaunch {
     fn drop(&mut self) {
-        self.canceled.store(true, Ordering::Release);
+        self.spawn.cancel();
     }
 }
 
@@ -73,29 +75,26 @@ fn spawn_tab_launch_worker(
     focus_request: u64,
     deadline: Instant,
     wake: Arc<term41::RenderWake>,
-    prepare: impl FnOnce(&dyn Fn() -> std::io::Result<()>) -> std::io::Result<session::Session>
-    + Send
-    + 'static,
+    prepare: impl FnOnce(&SessionSpawn) -> Result<session::Session, LaunchFailure> + Send + 'static,
 ) -> std::io::Result<PendingTabLaunch> {
     let (finished, result) = mpsc::sync_channel(1);
-    let canceled = Arc::new(AtomicBool::new(false));
-    let worker_canceled = canceled.clone();
+    let spawn = Arc::new(SessionSpawn::default());
+    let worker_spawn = spawn.clone();
     runtime41::spawn_blocking(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let check_running = || {
-                if worker_canceled.load(Ordering::Acquire) || Instant::now() >= deadline {
-                    Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
-                } else {
-                    Ok(())
-                }
-            };
-            check_running()?;
-            prepare(&check_running)
+            worker_spawn
+                .check_running(deadline)
+                .map_err(|error| LaunchFailure::NotStarted(error.to_string()))?;
+            prepare(&worker_spawn)
         }))
-        .unwrap_or_else(|_| Err(std::io::Error::other("tab setup panicked")));
+        .unwrap_or_else(|_| {
+            Err(LaunchFailure::classify(
+                "tab setup panicked".into(),
+                worker_spawn.cancel(),
+            ))
+        });
         let finished_at = Instant::now();
-        if finished_at < deadline && !worker_canceled.load(Ordering::Acquire) {
-            let _ = finished.send((finished_at, result));
+        if finished_at < deadline && finished.send((finished_at, result)).is_ok() {
             drop(worker);
             wake.notify();
         }
@@ -103,7 +102,7 @@ fn spawn_tab_launch_worker(
     Ok(PendingTabLaunch {
         focus_request,
         deadline,
-        canceled,
+        spawn,
         result,
     })
 }
@@ -121,7 +120,7 @@ impl RenderHost {
         } else {
             self.report_tab_launch_failure(
                 focus_request,
-                std::io::Error::other("too many pending tabs"),
+                LaunchFailure::NotStarted("too many pending tabs".into()),
             );
         }
     }
@@ -142,11 +141,14 @@ impl RenderHost {
                 Ok((finished_at, result)) if finished_at < pending.deadline => result,
                 Err(mpsc::TryRecvError::Empty) if Instant::now() < pending.deadline => return,
                 Err(mpsc::TryRecvError::Disconnected) if Instant::now() < pending.deadline => {
-                    Err(std::io::Error::other("tab setup worker stopped"))
+                    Err(LaunchFailure::classify(
+                        "tab setup worker stopped".into(),
+                        pending.spawn.cancel(),
+                    ))
                 }
-                _ => Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "tab setup timed out",
+                _ => Err(LaunchFailure::classify(
+                    TAB_SETUP_TIMED_OUT.into(),
+                    pending.spawn.cancel(),
                 )),
             };
             let focus_request = pending.focus_request;
@@ -162,7 +164,10 @@ impl RenderHost {
                     self.tab_launches.pending = Some(pending);
                     break;
                 }
-                Err(error) => self.report_tab_launch_failure(focus_request, error),
+                Err(error) => self.report_tab_launch_failure(
+                    focus_request,
+                    LaunchFailure::NotStarted(error.to_string()),
+                ),
             }
         }
     }
@@ -170,7 +175,7 @@ impl RenderHost {
     fn report_tab_launch_failure(
         &mut self,
         focus_request: u64,
-        error: std::io::Error,
+        error: LaunchFailure,
     ) {
         let tab_id = self.active_tab().map(|tab| tab.id);
         // The window thread replays queued opens before acknowledging each
@@ -219,15 +224,19 @@ impl RenderHost {
             focus_request,
             deadline,
             wake.clone(),
-            move |check_running| {
-                let launch = launch.prepare()?;
-                check_running()?;
-                session::spawn_session(
+            move |spawn| {
+                let launch = launch
+                    .prepare()
+                    .map_err(|error| LaunchFailure::NotStarted(error.to_string()))?;
+                let cwd = launch.cwd.or_else(|| {
+                    launch_directory.filter(|dir| session::usable_launch_directory(dir))
+                });
+                session::spawn_session_before(
                     session::SessionRequest {
                         id,
                         cols,
                         rows,
-                        cwd: launch.cwd.or(launch_directory),
+                        cwd,
                         command: None,
                         environment: launch.environment,
                         umask: launch.umask,
@@ -237,7 +246,10 @@ impl RenderHost {
                     &fonts,
                     wake,
                     events,
+                    spawn,
+                    deadline,
                 )
+                .map_err(LaunchFailure::from_pty_error)
             },
         )
     }
@@ -339,7 +351,7 @@ mod tests {
             renderer.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request,
                 deadline: Instant::now() + TAB_LAUNCH_TIMEOUT,
-                canceled: Default::default(),
+                spawn: Default::default(),
                 result,
             });
 
@@ -437,11 +449,11 @@ mod tests {
 
             let (_, focus_request) = renderer.tab_launches.queued.pop_front().unwrap();
             let (finish, result) = mpsc::channel();
-            let canceled = Arc::new(AtomicBool::new(false));
+            let spawn = Arc::new(SessionSpawn::default());
             renderer.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request,
                 deadline: Instant::now() + TAB_LAUNCH_TIMEOUT,
-                canceled: canceled.clone(),
+                spawn: spawn.clone(),
                 result,
             });
             renderer.drain_child_exit_notifications();
@@ -467,7 +479,7 @@ mod tests {
                                 start_terminal: Box::new(|| Ok(())),
                             })
                         } else {
-                            Err(std::io::Error::other("test launch failure"))
+                            Err(LaunchFailure::NotStarted("test launch failure".into()))
                         },
                     ))
                     .unwrap();
@@ -493,7 +505,7 @@ mod tests {
                 assert!(matches!(
                     &failure,
                     WindowMessage::NewInputTabFailed { error, .. }
-                        if (error.kind() == std::io::ErrorKind::TimedOut) == late
+                        if (error.to_string() == TAB_SETUP_TIMED_OUT) == late
                 ));
                 window.handle_message(failure).unwrap();
                 renderer.drain_render_events();
@@ -520,7 +532,11 @@ mod tests {
             renderer.drain_render_events();
             assert!(renderer.should_exit);
             drop(renderer);
-            assert!(canceled.load(Ordering::Acquire));
+            assert!(
+                spawn
+                    .check_running(Instant::now() + TAB_LAUNCH_TIMEOUT)
+                    .is_err()
+            );
         }
     }
 
@@ -555,7 +571,7 @@ mod tests {
             renderer.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request,
                 deadline: Instant::now() + TAB_LAUNCH_TIMEOUT,
-                canceled: Default::default(),
+                spawn: Default::default(),
                 result,
             });
 
@@ -592,7 +608,7 @@ mod tests {
                     start_terminal: Box::new(|| Ok(())),
                 })
             } else {
-                Err(std::io::Error::other("test launch failure"))
+                Err(LaunchFailure::NotStarted("test launch failure".into()))
             };
             finish.send((Instant::now(), result)).unwrap();
             assert!(renderer.session_tick());
@@ -629,7 +645,7 @@ mod tests {
             renderer.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request,
                 deadline: Instant::now() + TAB_LAUNCH_TIMEOUT,
-                canceled: Default::default(),
+                spawn: Default::default(),
                 result,
             });
             finish
@@ -664,7 +680,10 @@ mod tests {
             let finish = queue_launch(&mut renderer);
             let fail_replacement = || {
                 finish
-                    .send((Instant::now(), Err(std::io::Error::other("setup failed"))))
+                    .send((
+                        Instant::now(),
+                        Err(LaunchFailure::NotStarted("setup failed".into())),
+                    ))
                     .unwrap();
             };
             if succeeds {
@@ -736,11 +755,11 @@ mod tests {
                 7,
                 deadline,
                 Default::default(),
-                move |check_running| {
+                move |spawn| {
                     started.send(()).unwrap();
                     blocked.recv().unwrap();
-                    checked.send(check_running()).unwrap();
-                    Err(std::io::Error::other("late result"))
+                    checked.send(spawn.begin(deadline)).unwrap();
+                    Err(LaunchFailure::NotStarted("late result".into()))
                 },
             )
             .unwrap(),
@@ -755,16 +774,15 @@ mod tests {
         assert!(messages.try_recv().is_err());
 
         let pending = renderer.tab_launches.pending.as_mut().unwrap();
-        let canceled = pending.canceled.clone();
         pending.deadline = Instant::now();
         assert_eq!(renderer.tab_launch_wait(), Some(Duration::ZERO));
         renderer.advance_tab_launches();
         assert!(renderer.tab_launches.pending.is_none());
-        assert!(canceled.load(Ordering::Acquire));
         assert!(matches!(
             messages.try_recv().unwrap(),
-            AppEvent::Window(_, WindowMessage::NewInputTabFailed { focus_request: 7, error, .. })
-                if error.kind() == std::io::ErrorKind::TimedOut
+            AppEvent::Window(_, WindowMessage::NewInputTabFailed {
+                focus_request: 7, error: LaunchFailure::NotStarted(message), ..
+            }) if message == TAB_SETUP_TIMED_OUT
         ));
         let permits: Vec<_> = (1..MAX_TAB_LAUNCH_WORKERS)
             .map(|_| TabLaunchWorker::acquire(&WORKERS).unwrap())
@@ -781,6 +799,82 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::Interrupted
         );
+        assert!(messages.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tab_launch_that_times_out_after_spawn_warns_and_drops_the_late_session() {
+        use crate::app::AppEvent;
+        use crate::renderer::test_support::connect_renderer;
+        use crate::renderer::test_support::test_tab_pty;
+        use crate::window_host::headless_host;
+
+        static WORKERS: AtomicUsize = AtomicUsize::new(0);
+        let (mut window, messages) = headless_host();
+        let id = TabId(1);
+        let mut renderer = connect_renderer(&mut window, id);
+        let (started, running) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (late, discarded) = mpsc::channel::<()>();
+        let deadline = Instant::now() + TAB_LAUNCH_TIMEOUT;
+        let mut pending = spawn_tab_launch_worker(
+            TabLaunchWorker::acquire(&WORKERS).unwrap(),
+            7,
+            deadline,
+            Default::default(),
+            move |spawn| {
+                spawn.begin(deadline).unwrap();
+                let (tab, endpoint, _reader) = test_tab_pty(id, "exec cat");
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+                Ok(session::Session {
+                    tab,
+                    endpoint,
+                    start_terminal: Box::new(move || {
+                        late.send(()).unwrap();
+                        Ok(())
+                    }),
+                })
+            },
+        )
+        .unwrap();
+        let timeout = Duration::from_secs(5);
+        running.recv_timeout(timeout).unwrap();
+        pending.deadline = Instant::now();
+        renderer.tab_launches.pending = Some(pending);
+        renderer.advance_tab_launches();
+        assert!(renderer.tab_launches.pending.is_none());
+        let AppEvent::Window(_, failure @ WindowMessage::NewInputTabFailed { .. }) =
+            messages.try_recv().unwrap()
+        else {
+            panic!("expected a tab launch failure");
+        };
+        assert!(matches!(
+            &failure,
+            WindowMessage::NewInputTabFailed {
+                focus_request: 7, error: LaunchFailure::PossiblyStarted(message), ..
+            } if message == TAB_SETUP_TIMED_OUT
+        ));
+        window.handle_message(failure).unwrap();
+        assert!(
+            window
+                .render
+                .input_state
+                .lock()
+                .toast
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("Check its effects before retrying")
+        );
+        release.send(()).unwrap();
+        assert_eq!(
+            discarded.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        renderer.advance_tab_launches();
+        assert!(renderer.tabs.is_empty());
         assert!(messages.try_recv().is_err());
     }
 
@@ -812,7 +906,7 @@ mod tests {
             renderer.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request: 7,
                 deadline: Instant::now() + Duration::from_millis(20),
-                canceled: Default::default(),
+                spawn: Default::default(),
                 result,
             });
             renderer.run_software_frames();
@@ -828,7 +922,7 @@ mod tests {
                         ..
                     },
                 )) => {
-                    break error.kind() == std::io::ErrorKind::TimedOut;
+                    break matches!(error, LaunchFailure::NotStarted(message) if message == TAB_SETUP_TIMED_OUT);
                 }
                 Ok(_) => continue,
                 Err(_) => break false,

@@ -54,7 +54,6 @@ mod wayland_registry;
 #[cfg(target_os = "linux")]
 mod wayland_tab_drag;
 
-use launch::LaunchFailure;
 use launch::LocalWindowPreparation;
 use launch::PendingPresentation;
 use launch::PendingWindow;
@@ -62,8 +61,9 @@ use launch::PreparationDeadline;
 use launch::PreparedWindow;
 use launch::SpawnedSession;
 use launch::WindowPreparation;
-use tab_move::MoveDestination;
 use tab_move::PendingMove;
+
+use crate::session::LaunchFailure;
 
 struct CapturedWindowEvent {
     event: WindowEvent,

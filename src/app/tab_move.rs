@@ -6,11 +6,11 @@ use winit::event_loop::ActiveEventLoop;
 use super::AppHost;
 use super::WindowAddress;
 use super::launch::LOCAL_PREPARATION_TIMEOUT;
-use super::launch::LaunchFailure;
 use super::launch::PreparationDeadline;
 use super::launch::PreparedWindow;
 use super::launch::presentation_failure;
 use super::tab_drop::WindowPosition;
+use crate::session::LaunchFailure;
 use crate::session::SessionView;
 use crate::window_host::DetachedTab;
 use crate::window_host::Tab;
@@ -265,7 +265,7 @@ impl AppHost {
                 let launch = self
                     .live_window(source)
                     .and_then(|host| host.input.endpoints.get(&id))
-                    .map(|endpoint| crate::window_host::input::launch_from_endpoint(endpoint, None))
+                    .map(|endpoint| endpoint.launch.clone())
                     .unwrap_or_default();
                 let request = self.next_window_preparation;
                 self.next_window_preparation += 1;
@@ -1555,6 +1555,61 @@ mod tests {
             event,
             AppEvent::Window(_, WindowMessage::RequestStartupRedraw)
         )));
+    }
+
+    #[test]
+    fn a_new_window_keeps_the_moved_tabs_unavailable_launch_directory() {
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        let root = tempfile::tempdir().unwrap();
+        let unavailable = root.path().join("removed");
+        let environment: crate::session::LaunchEnvironment =
+            Arc::new([("HOME".into(), root.path().as_os_str().to_owned())]);
+        let endpoint = transfer
+            .app
+            .windows
+            .get_mut(&transfer.origin.id)
+            .unwrap()
+            .input
+            .endpoints
+            .get_mut(&MOVED)
+            .unwrap();
+        endpoint.launch.directory = Some(unavailable.clone());
+        endpoint.launch.environment = Some(environment.clone());
+
+        transfer
+            .app
+            .begin_tab_move(transfer.origin, MOVED, MoveDestination::NewWindow(None));
+        let detached = transfer.take_detached_tab();
+        transfer
+            .app
+            .finish_tab_detach(transfer.origin, MOVED, Some(detached));
+        let (request, prepared) = transfer.take_prepared_window();
+        let (origin, tab, prepared) = transfer
+            .app
+            .resolve_move_preparation(MOVED, request, Instant::now(), prepared)
+            .expect("prepared window");
+        let launch = prepared.launch_data();
+        assert_eq!(launch.directory.as_ref(), Some(&unavailable));
+        assert!(Arc::ptr_eq(
+            launch.environment.as_ref().unwrap(),
+            &environment
+        ));
+        assert_eq!(launch.umask, Some(0o077));
+
+        transfer
+            .app
+            .attach_moved_tab(MOVED, origin, tab, transfer.destination, None, None);
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        transfer.present_target();
+        transfer.assert_completed(transfer.destination, MOVED);
+        let endpoint = &transfer.app.windows[&transfer.destination.id]
+            .input
+            .endpoints[&MOVED];
+        assert_eq!(endpoint.launch.directory.as_ref(), Some(&unavailable));
+        assert!(Arc::ptr_eq(
+            endpoint.launch.environment.as_ref().unwrap(),
+            &environment
+        ));
     }
 
     #[test]

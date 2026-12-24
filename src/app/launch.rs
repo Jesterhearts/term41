@@ -58,6 +58,7 @@ use crate::renderer::compute_gutter_width;
 use crate::renderer::startup_background::StartupWallpaper;
 use crate::session;
 use crate::session::LaunchEnvironment;
+use crate::session::LaunchFailure;
 use crate::window_host::CommandRuntime;
 use crate::window_host::ImeOwner;
 use crate::window_host::InputRuntime;
@@ -66,6 +67,7 @@ use crate::window_host::KeyboardRuntime;
 use crate::window_host::ModalRuntime;
 use crate::window_host::MouseRuntime;
 use crate::window_host::RenderRuntime;
+use crate::window_host::SessionLaunchData;
 use crate::window_host::StartupState;
 use crate::window_host::TabId;
 use crate::window_host::WindowHost;
@@ -77,26 +79,6 @@ pub(crate) enum WindowPreparation {
     Broker(LaunchId),
     Local(u64),
     Transfer { tab: TabId, request: u64 },
-}
-
-#[derive(Debug)]
-pub(crate) enum LaunchFailure {
-    NotStarted(String),
-    // The child may have had side effects even if the window never opened.
-    PossiblyStarted(String),
-}
-
-impl std::fmt::Display for LaunchFailure {
-    fn fmt(
-        &self,
-        formatter: &mut std::fmt::Formatter<'_>,
-    ) -> std::fmt::Result {
-        match self {
-            Self::NotStarted(message) | Self::PossiblyStarted(message) => {
-                formatter.write_str(message)
-            }
-        }
-    }
 }
 
 pub(super) enum WindowRequester {
@@ -528,6 +510,15 @@ impl PreparedWindow {
     pub(super) fn position(&self) -> Option<WindowPosition> {
         self.start.position()
     }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn launch_data(&self) -> SessionLaunchData {
+        SessionLaunchData {
+            directory: self.window.cwd.clone(),
+            environment: self.window.environment.clone(),
+            umask: self.window.umask,
+        }
+    }
 }
 
 impl WindowSetup {
@@ -729,7 +720,7 @@ fn create_pending_surface(
         #[cfg(target_os = "linux")]
         std::mem::take(&mut prepared.window.activation).for_window(event_loop),
     )
-    .map_err(|error| launch_failure(error.to_string(), shell.is_some()))?;
+    .map_err(|error| LaunchFailure::classify(error.to_string(), shell.is_some()))?;
     #[cfg(target_os = "macos")]
     if let Some(WindowPosition::AppKit(point)) = prepared.start.position() {
         tab_drop::position_macos_window(&window, point);
@@ -812,27 +803,11 @@ fn create_pending_surface(
     Ok((surface, configuration))
 }
 
-fn launch_failure(
-    error: String,
-    child_started: bool,
-) -> LaunchFailure {
-    if child_started {
-        LaunchFailure::PossiblyStarted(error)
-    } else {
-        LaunchFailure::NotStarted(error)
-    }
-}
-
 fn report_initial_launch_failure(
     mut diagnostic: impl io::Write,
     failure: LaunchFailure,
 ) {
-    let error = match failure {
-        LaunchFailure::NotStarted(error) => error,
-        LaunchFailure::PossiblyStarted(error) => format!(
-            "The requested process may have run. Check its effects before retrying: {error}"
-        ),
-    };
+    let error = failure.user_message();
     let _ = writeln!(diagnostic, "term41: failed to open initial window: {error}");
 }
 
@@ -844,7 +819,7 @@ fn check_launch_surface(
     if hardware_available {
         return Ok(());
     }
-    software_result.map_err(|error| launch_failure(error, child_started))
+    software_result.map_err(|error| LaunchFailure::classify(error, child_started))
 }
 
 fn session_request(
@@ -887,13 +862,6 @@ fn spawn_prepared_session(
         session: Some(session),
         position: None,
     })
-}
-
-fn pty_launch_error(error: io::Error) -> LaunchFailure {
-    let child_started = error
-        .get_ref()
-        .is_some_and(|error| error.is::<pty_pipe41::ChildStartedError>());
-    launch_failure(error.to_string(), child_started)
 }
 
 fn run_session_worker(
@@ -983,7 +951,7 @@ fn start_shell_worker(
             Err(mpsc::TryRecvError::Empty) => {
                 let session = session_result(|| {
                     session::spawn_session(request, &config, &fonts, renderer, events.clone())
-                        .map_err(pty_launch_error)
+                        .map_err(LaunchFailure::from_pty_error)
                 });
                 let Ok(window) = window.recv() else { return };
                 (window, Some(session))
@@ -1001,7 +969,7 @@ fn start_shell_worker(
             let Some(session) = provisional else {
                 return spawn_prepared_session(prepared, grid, events.clone())
                     .map(Box::new)
-                    .map_err(pty_launch_error);
+                    .map_err(LaunchFailure::from_pty_error);
             };
             let session = session?;
             let prepared = prepared.window;
@@ -1363,7 +1331,7 @@ impl AppHost {
         request: u64,
         id: TabId,
         position: Option<WindowPosition>,
-        launch: session::SessionLaunch,
+        launch: SessionLaunchData,
         start_time: Instant,
         task: &PreparationDeadline,
     ) -> io::Result<()> {
@@ -1379,13 +1347,14 @@ impl AppHost {
             task,
             lifetime,
             self.proxy.clone(),
-            move |stopped| {
-                prepare_local_window(
-                    launch,
+            move |_| {
+                Ok(prepare_window(
+                    launch.directory,
                     WindowStart::Transfer { id, position },
-                    stopped,
+                    launch.environment,
+                    launch.umask,
                     events,
-                )
+                ))
             },
         )
     }
@@ -1628,7 +1597,7 @@ impl AppHost {
                 .unwrap_or(Err("render thread panicked"));
                 proxy.send_lifecycle_event(WindowLifecycleEvent::RenderStopped(result));
             })
-            .map_err(|error| launch_failure(error.to_string(), child_started))?;
+            .map_err(|error| LaunchFailure::classify(error.to_string(), child_started))?;
         self.running_renderers.insert(address);
         self.windows.insert(id, host);
         if self.reconcile_startup_focus(id, focus_serial, focused, &input) {
@@ -1708,7 +1677,7 @@ impl AppHost {
             start_session_worker(setup.clone(), self.proxy.clone(), lifetime, move || {
                 spawn_prepared_session(prepared, grid, proxy)
                     .map(Box::new)
-                    .map_err(pty_launch_error)
+                    .map_err(LaunchFailure::from_pty_error)
             })
             .map_err(|error| LaunchFailure::NotStarted(error.to_string()))
         };
