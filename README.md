@@ -5,8 +5,7 @@
 # term41
 
 <p align="center">
-  <video src="https://github.com/user-attachments/assets/13ff206f-2e1a-4c82-b629-9257f3d9cf4d">
-  </video>
+  <img src="resources/demo.png" alt="term41 demo image" />
 </p>
 
 A GPU-accelerated terminal emulator written in Rust. It features fast startup times (target \<100ms
