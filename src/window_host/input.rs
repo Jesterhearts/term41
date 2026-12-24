@@ -60,17 +60,17 @@ use super::keyboard::forward_recorded_repeat;
 use super::keyboard::handle_key_release;
 use super::keyboard::kitty_event_modifiers;
 use super::keyboard::native_option_text;
-use super::paste::PASTE_TARGET_CHANGED;
-use super::paste::PasteTerminalState;
 use super::paste::cancel_paste_for_interrupt;
-use super::paste::cancel_rejected_paste_submit;
-use super::paste::is_paste_submit_key;
 use super::paste::note_input_after_paste;
 use super::paste::queue_search_key_during_paste;
+use super::paste::submit_guard::cancel_rejected_paste_submit;
+use super::paste::submit_guard::is_paste_submit_key;
 use super::plain_control_character_key;
 #[cfg(test)]
 pub(crate) use super::recording::handle_recording_popup_key;
 use super::state::InputState;
+use super::terminal_state::PASTE_TARGET_CHANGED;
+use super::terminal_state::PasteTerminalState;
 use crate::window_host::command_palette::CommandPaletteInvocation;
 use crate::window_host::command_runtime::refresh_command_editor_view_for_tab;
 use crate::window_host::events::sizing::request_window_grid_size;
@@ -91,7 +91,7 @@ pub(super) fn emit_popup_rerun_paste(
     mode: PasteMode,
 ) -> Result<(), &'static str> {
     let mut terminal = target.terminal.lock();
-    if !expected.matches(&terminal, target) {
+    if !target.paste_target_matches(expected, &terminal) {
         return Err(PASTE_TARGET_CHANGED);
     }
     let bracketed = match mode {
@@ -109,11 +109,11 @@ pub(super) fn emit_popup_rerun_paste(
         .writer
         .write_edit_paste(bytes, 0..len, bracketed)
         .map_err(|_| "Could not paste: terminal input is full or closed")?;
-    super::shell_editing::invalidate_shell_submission(&mut target.shell_editing, &terminal);
+    super::shell_editing::invalidate_shell_submission(&mut target.shell_editor.editing, &terminal);
     let prompt = terminal.shell_prompt_id();
     reset_viewport_and_invalidate(&mut terminal);
     drop(terminal);
-    super::shell_editing::suspend_shell_editing_at(&mut target.shell_editing, prompt);
+    super::shell_editing::suspend_shell_editing_at(&mut target.shell_editor.editing, prompt);
     target.terminal_thread.notify();
     Ok(())
 }
@@ -656,7 +656,7 @@ fn prepare_key_paste_guard(
     physical: PhysicalKey,
     modifiers: ModifiersState,
     binding: Option<Action>,
-    rejected_paste_submit: Option<(TabId, Instant)>,
+    rejected_paste_submit: Option<super::paste::submit_guard::RejectedPasteSubmit>,
     fresh_non_modifier: bool,
 ) -> Option<bool> {
     let editor = matches!(owner, Some(LocalKeyOwner::Editor(_)));
@@ -666,9 +666,7 @@ fn prepare_key_paste_guard(
     };
     let submit = is_paste_submit_key(key, physical, modifiers, editor);
     let reject_paste_submit = binding.is_none()
-        && rejected_paste_submit.is_some_and(|(tab_id, deadline)| {
-            command_tab == Some(tab_id) && Instant::now() < deadline
-        });
+        && rejected_paste_submit.is_some_and(|guard| guard.blocks(command_tab, Instant::now()));
     if reject_paste_submit && submit {
         cancel_rejected_paste_submit(host, physical);
         return None;
@@ -1018,7 +1016,7 @@ fn route_input(
         && let Some(endpoint) = host.input.endpoints.get_mut(&tab_id)
         && cancel_paste_for_interrupt(endpoint, (&mut host.keyboard, &mut host.mouse), tab_id)
     {
-        super::permissions::discard_stale_raw_paste_permissions(host);
+        super::permission_dispatch::discard_stale_raw_paste_permissions(host);
     }
     if matches!(owner, LocalKeyOwner::Terminal(_)) && !shell_handoff {
         return Some(tab_id);
@@ -1190,7 +1188,7 @@ fn resolve_target(
             owner,
             editor_prompt: terminal.editor_prompt,
             keyboard_locked: terminal.keyboard_locked,
-            shell_handoff: target.shell_editing.needs_editor_input(),
+            shell_handoff: target.shell_editor.editing.needs_editor_input(),
         },
         Some(terminal),
     )
@@ -1252,7 +1250,11 @@ pub(super) fn handle_ime_commit_for_target(
         host.show_pty_write_error(error, PtyWriteKind::Input);
         return;
     }
-    super::shell_editing::accept_forwarded_shell_input(&mut target.shell_editing, &terminal, bytes);
+    super::shell_editing::accept_forwarded_shell_input(
+        &mut target.shell_editor.editing,
+        &terminal,
+        bytes,
+    );
     terminal.echo_keyboard_input(bytes);
     reset_viewport_and_invalidate(&mut terminal);
     drop(terminal);
@@ -1359,7 +1361,7 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?2004h");
         let (mut endpoint, _pty, mut reader) = ready_echo_pty(TabId(1), term.inner);
-        let expected = PasteTerminalState::capture(&endpoint.terminal.lock(), &endpoint);
+        let expected = endpoint.paste_target(&endpoint.terminal.lock());
         let text = "first\nsecond";
         let timeout = Duration::from_secs(5);
 
@@ -1463,7 +1465,7 @@ mod tests {
         assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
 
         let text = "p".repeat(1024 * 1024);
-        let expected = PasteTerminalState::capture(&endpoint.terminal.lock(), &endpoint);
+        let expected = endpoint.paste_target(&endpoint.terminal.lock());
         emit_popup_rerun_paste(&mut endpoint, expected, &text, PasteMode::Bracketed).unwrap();
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -1490,7 +1492,7 @@ mod tests {
     fn a_rerun_does_not_consume_a_deferred_clipboard_paste() {
         let (mut endpoint, _pty, mut reader) =
             ready_echo_pty(TabId(1), TestTerm::new_80x24().inner);
-        let expected = PasteTerminalState::capture(&endpoint.terminal.lock(), &endpoint);
+        let expected = endpoint.paste_target(&endpoint.terminal.lock());
         endpoint.writer.begin_deferred_write().unwrap();
         endpoint.writer.write(b"held").unwrap();
 
@@ -1636,7 +1638,7 @@ mod tests {
             state.tab_count = 1;
         }
         let url = format!("https://example.test/{}?tail=END", "a".repeat(4030));
-        crate::window_host::permissions::request_permission(
+        crate::window_host::permission_dispatch::request_permission(
             &mut host,
             tab,
             PermissionRequest::OpenLink(url),
@@ -1737,12 +1739,12 @@ mod tests {
         mouse(&mut host, PermissionChoice::Allow, false);
         allow(&mut host, true);
         handle_ime_commit(&mut host, "y");
-        assert!(host.modals.permission_modal.is_some());
+        assert!(host.modals.permissions.active().is_some());
         mouse(&mut host, PermissionChoice::Allow, true);
         host.handle_window_event(WindowEvent::Focused(false), false);
         host.handle_window_event(WindowEvent::Focused(true), false);
         mouse(&mut host, PermissionChoice::Allow, false);
-        assert!(host.modals.permission_modal.is_some());
+        assert!(host.modals.permissions.active().is_some());
         mouse(&mut host, PermissionChoice::Allow, true);
         host.handle_window_event(
             WindowEvent::CursorLeft {
@@ -1751,10 +1753,10 @@ mod tests {
             false,
         );
         mouse(&mut host, PermissionChoice::Allow, false);
-        assert!(host.modals.permission_modal.is_some());
+        assert!(host.modals.permissions.active().is_some());
         release(&mut host, KeyCode::KeyY);
         allow(&mut host, false);
-        assert!(host.modals.permission_modal.is_none());
+        assert!(host.modals.permissions.active().is_none());
     }
 
     #[cfg(unix)]
@@ -1829,7 +1831,8 @@ mod tests {
         let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
         assert_eq!(
             endpoint
-                .command_editor
+                .shell_editor
+                .editor
                 .view(&commands41::EditorSettings::default())
                 .text,
             "draft"
@@ -1869,7 +1872,8 @@ mod tests {
         let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
         assert_eq!(
             endpoint
-                .command_editor
+                .shell_editor
+                .editor
                 .view(&commands41::EditorSettings::default())
                 .text,
             "draftcc"
@@ -1954,7 +1958,8 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=scroll-test\x07");
         let (mut endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
         endpoint
-            .command_editor
+            .shell_editor
+            .editor
             .record_submission("older command", 20);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -2014,7 +2019,8 @@ mod tests {
         let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
         assert_eq!(
             endpoint
-                .command_editor
+                .shell_editor
+                .editor
                 .view(&commands41::EditorSettings::default())
                 .text,
             "draft\n"
@@ -2044,7 +2050,8 @@ mod tests {
         let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
         assert_eq!(
             endpoint
-                .command_editor
+                .shell_editor
+                .editor
                 .view(&commands41::EditorSettings::default())
                 .text,
             "\u{44c}"
@@ -2273,7 +2280,8 @@ mod tests {
         );
         assert_eq!(
             host.input.endpoints[&tab]
-                .command_editor
+                .shell_editor
+                .editor
                 .view(&commands41::EditorSettings::default())
                 .text,
             "echo submitted"
@@ -2948,7 +2956,7 @@ mod tests {
         ] {
             let (mut host, replies, _pty, mut reader) = echo_editor_pty(tab);
             let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
-            endpoint.hooked_shell = shell;
+            endpoint.shell_editor.shell = shell;
             endpoint
                 .terminal
                 .lock()
@@ -3052,12 +3060,12 @@ mod tests {
             term.set_shell_prompt_token(Some("keyboard-test"));
             term.process(prompt);
             let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
-            endpoint.hooked_shell = Some(shell);
+            endpoint.shell_editor.shell = Some(shell);
             crate::window_host::shell_editing::adopt_shell_input(&mut endpoint);
             assert!(crate::window_host::shell_editing::shell_editing_active(
                 &endpoint
             ));
-            assert!(endpoint.command_editor.is_empty());
+            assert!(endpoint.shell_editor.editor.is_empty());
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
             {
@@ -3089,9 +3097,9 @@ mod tests {
         let tab = TabId(1);
         let (mut host, _, _pty, mut reader) = echo_editor_pty(tab);
         let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
-        endpoint.hooked_shell = Some(hooks41::Shell::Zsh);
+        endpoint.shell_editor.shell = Some(hooks41::Shell::Zsh);
         for command in ["older", "tab\tentry", "new", "multi\nline"] {
-            endpoint.command_editor.record_submission(command, 20);
+            endpoint.shell_editor.editor.record_submission(command, 20);
         }
         let press = |host: &mut WindowHost, key, code| {
             press_test_key(host, Key::Named(key), code, false);
@@ -3134,7 +3142,7 @@ mod tests {
             }
             let (mut endpoint, _pty, mut reader) =
                 ready_bash_pty(tab, term.inner, home.path(), "C");
-            endpoint.hooked_shell = Some(hooks41::Shell::Bash);
+            endpoint.shell_editor.shell = Some(hooks41::Shell::Bash);
             let ready = BASH_PTY_PROMPT.as_bytes();
             endpoint
                 .writer
@@ -3223,13 +3231,16 @@ mod tests {
             );
             return;
         }
-        endpoint.hooked_shell = Some(hooks41::Shell::Bash);
+        endpoint.shell_editor.shell = Some(hooks41::Shell::Bash);
         let multiline = format!(": 'cafe\u{301}'\n\t: > {}\n", quote_shell_path(&marker));
         let draft = ": abcd";
         let draft_cursor = 3;
         let single = ": older";
-        endpoint.command_editor.record_submission(single, 20);
-        endpoint.command_editor.record_submission(&multiline, 20);
+        endpoint.shell_editor.editor.record_submission(single, 20);
+        endpoint
+            .shell_editor
+            .editor
+            .record_submission(&multiline, 20);
         let (mut host, _) = headless_host();
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -3456,7 +3467,7 @@ mod tests {
                 press(&mut host, NamedKey::Escape, KeyCode::Escape);
             }
             let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
-            assert!(endpoint.command_editor.is_empty());
+            assert!(endpoint.shell_editor.editor.is_empty());
             assert!(!crate::window_host::shell_editing::shell_editing_active(
                 endpoint
             ));
@@ -3879,7 +3890,7 @@ mod tests {
             bash.wait_for_primary_prompt();
             bash.recall_previous();
             assert!(
-                bash.endpoint().command_editor.is_empty(),
+                bash.endpoint().shell_editor.editor.is_empty(),
                 "{prefix:?} was recalled"
             );
         }
@@ -3892,7 +3903,7 @@ mod tests {
         let mut bash = BashHistoryFixture::new();
         bash.submit(" echo private");
         bash.recall_previous();
-        assert!(bash.endpoint().command_editor.is_empty());
+        assert!(bash.endpoint().shell_editor.editor.is_empty());
 
         bash.submit_directly_to_bash("HISTIGNORE='echo private*'");
         for command in [
@@ -3903,7 +3914,7 @@ mod tests {
             bash.submit(command);
             bash.recall_previous();
             assert!(
-                bash.endpoint().command_editor.is_empty(),
+                bash.endpoint().shell_editor.editor.is_empty(),
                 "{command:?} was recalled"
             );
         }
@@ -3966,7 +3977,8 @@ mod tests {
         bash.recall_previous();
         assert_eq!(
             bash.endpoint()
-                .command_editor
+                .shell_editor
+                .editor
                 .view(&commands41::EditorSettings::default())
                 .text,
             accepted
@@ -4274,7 +4286,8 @@ mod tests {
                 .endpoints
                 .get_mut(&id)
                 .unwrap()
-                .command_editor
+                .shell_editor
+                .editor
                 .view(&commands41::EditorSettings::default())
                 .text
         };
@@ -4527,7 +4540,7 @@ mod tests {
         let prompt = term.shell_prompt_id();
         let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        endpoint.hooked_shell = Some(hooks41::Shell::Fish);
+        endpoint.shell_editor.shell = Some(hooks41::Shell::Fish);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
@@ -4540,11 +4553,7 @@ mod tests {
             endpoint
         ));
         assert_eq!(
-            crate::window_host::command_runtime::insert_command_editor_text(
-                &mut host,
-                tab,
-                "draft".into()
-            ),
+            crate::window_host::paste::insert_command_editor_text(&mut host, tab, "draft".into()),
             Ok(super::super::paste::EditorPasteOutcome::Applied)
         );
         assert_eq!(read_pty_until(&mut reader, b"draft", timeout), b"draft");

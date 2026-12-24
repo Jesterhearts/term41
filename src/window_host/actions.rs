@@ -1,14 +1,11 @@
 //! Dispatch keybinding and command palette actions from the window thread.
 
-use std::sync::atomic::Ordering;
-
 use clip41::ClipboardKind;
 use config41::keybindings::Action;
 use terminal41::view::ScrollTarget;
 use terminal41::view::SearchAction;
 
 use super::InputEndpoint;
-use super::RecordingStart;
 use super::TabId;
 use super::WindowHost;
 use super::paste::LocalPasteDestination;
@@ -16,7 +13,6 @@ use super::paste::discard_search_paste;
 use super::paste::request_editor_paste;
 use super::paste::request_local_paste;
 use crate::app_events::WindowLifecycleEvent;
-use crate::output_recording::next_recording_path;
 use crate::renderer::RenderEvent;
 use crate::window_host::command_palette::CommandPaletteArgument;
 use crate::window_host::command_palette::CommandPaletteInvocation;
@@ -28,7 +24,7 @@ use crate::window_host::history_actions::open_clear_directory_history_confirmati
 use crate::window_host::history_actions::open_history_deletion;
 use crate::window_host::interaction::send;
 use crate::window_host::interaction::show_toast;
-use crate::window_host::recording::show_recording_start_popup;
+use crate::window_host::recording::toggle_output_recording;
 use crate::window_host::selection::copy_active_selection_to_clipboard;
 use crate::window_host::selection::stop_selection_drag;
 
@@ -228,31 +224,6 @@ fn scroll_to(
 ) {
     if let Some(endpoint) = host.input.endpoints.get(&tab_id) {
         endpoint.terminal.lock().scroll_to(target);
-    }
-}
-
-fn toggle_output_recording(
-    host: &mut WindowHost,
-    tab_id: TabId,
-) {
-    let Some(endpoint) = host.input.endpoints.get_mut(&tab_id) else {
-        return;
-    };
-    if endpoint.recording_start == RecordingStart::Canceled {
-        show_toast(host, "Waiting for canceled recording setup to finish");
-    } else if endpoint.recording_start == RecordingStart::Preparing {
-        show_toast(host, "Preparing output recording");
-    } else if let Some(recording) = endpoint.recorder.begin_finish() {
-        recording.drain(endpoint.terminal_worker.upgrade().as_deref());
-        show_toast(host, "Finishing output recording");
-    } else if endpoint.route.exited.load(Ordering::Acquire)
-        || endpoint.route.output_end.get().is_some()
-    {
-        show_toast(host, "Terminal output has closed");
-    } else if let Some(path) = next_recording_path() {
-        show_recording_start_popup(host, tab_id, path);
-    } else {
-        show_toast(host, "No cache directory is available for the recording");
     }
 }
 

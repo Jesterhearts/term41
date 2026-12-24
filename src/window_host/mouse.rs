@@ -128,7 +128,7 @@ use crate::window_host::geometry::LayoutMetrics;
 use crate::window_host::interaction::layout_snapshot;
 use crate::window_host::interaction::update_tab_context_menu;
 use crate::window_host::paste::LocalPasteDestination;
-use crate::window_host::permissions::settle_permission_modal;
+use crate::window_host::permission_dispatch::settle_permission_modal;
 use crate::window_host::selection::copy_active_selection_to_clipboard;
 use crate::window_host::selection::stop_selection_drag;
 
@@ -438,7 +438,7 @@ pub(crate) fn handle_mouse_input(
                             || scheme.eq_ignore_ascii_case("http"))
                 })
             {
-                super::permissions::request_permission(
+                super::permission_dispatch::request_permission(
                     host,
                     tab,
                     super::PermissionRequest::OpenLink(url),
@@ -553,7 +553,7 @@ fn handle_permission_mouse(
 
     let button = chrome
         .permission_button
-        .filter(|_| super::permissions::permission_input_focused(host));
+        .filter(|_| super::permission_dispatch::permission_input_focused(host));
     if pressed {
         host.mouse.overlay_mouse_press =
             button.map(|(choice, geometry)| OverlayMousePress::Permission(choice, geometry));
@@ -570,8 +570,10 @@ fn handle_permission_mouse(
     match choice {
         PermissionChoice::Allow => settle_permission_modal(host, PermissionDecision::Allow),
         PermissionChoice::Deny => settle_permission_modal(host, PermissionDecision::Deny),
-        PermissionChoice::Previous => super::permissions::navigate_permission_modal(host, false),
-        PermissionChoice::Next => super::permissions::navigate_permission_modal(host, true),
+        PermissionChoice::Previous => {
+            super::permission_dispatch::navigate_permission_modal(host, false)
+        }
+        PermissionChoice::Next => super::permission_dispatch::navigate_permission_modal(host, true),
     }
 }
 

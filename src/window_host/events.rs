@@ -29,6 +29,7 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 #[cfg(target_os = "linux")]
 use winit::window::Window;
 
+use super::CommandMessage;
 use super::ImeOwner;
 use super::NewTabEvent;
 use super::PhysicalModifierState;
@@ -36,10 +37,12 @@ use super::TabId;
 use super::TabMessage;
 use super::WindowHost;
 use super::WindowMessage;
+use super::command_runtime::command_editor_config;
+use super::command_runtime::refresh_command_editor_view;
 use super::handle_key_release;
 use super::input::retry_focus_reports;
-use super::permissions::finish_kitty_file_request;
-use super::permissions::receive_permission_requests;
+use super::kitty_files::finish_kitty_file_request;
+use super::permission_dispatch::receive_permission_requests;
 use super::present_startup_frame;
 use super::request_due_startup_redraw;
 use crate::renderer::RenderEvent;
@@ -58,7 +61,78 @@ use crate::window_host::mouse::handle_mouse_input;
 use crate::window_host::mouse::handle_mouse_wheel;
 use crate::window_host::selection::run_selection_autoscroll;
 
+pub(super) fn expire_local_pastes(
+    host: &mut WindowHost,
+    now: Instant,
+) -> Option<Instant> {
+    let (deadline, expired_review) = super::paste::expire_pastes(host, now);
+    if expired_review {
+        super::permission_dispatch::discard_stale_raw_paste_permissions(host);
+    }
+    deadline
+}
+
 impl WindowHost {
+    fn handle_command_message(
+        &mut self,
+        message: CommandMessage,
+    ) {
+        match message {
+            CommandMessage::RecentHistoryLoaded { key, entries } => {
+                self.command
+                    .recent_history
+                    .finish(key, entries, Instant::now());
+                refresh_command_editor_view(self);
+            }
+            CommandMessage::AllHistoryLoaded(generation, entries) => {
+                super::history_actions::show_history_deletion(self, generation, entries);
+            }
+            CommandMessage::HistoryDeletionFiltered(generation, view) => {
+                super::history_actions::finish_history_deletion_filter(self, generation, view);
+            }
+            CommandMessage::HistoryMutationFinished(result) => {
+                let message = result.unwrap_or_else(|message| message);
+                show_toast(self, message);
+            }
+            CommandMessage::CatalogLoaded(catalog) => {
+                self.command.catalogs.finish(catalog);
+                refresh_command_editor_view(self);
+            }
+            CommandMessage::EditorConfigChanged => {
+                for endpoint in self.input.endpoints.values_mut() {
+                    endpoint.shell_editor.editor.invalidate_completions();
+                }
+                // An input event may have published a view using the old config
+                // after the renderer cleared the candidates.
+                self.render
+                    .input_state
+                    .lock()
+                    .invalidate_command_editor_completion_views();
+                refresh_command_editor_view(self);
+            }
+            CommandMessage::PathCompletionLoaded {
+                tab_id,
+                generation,
+                result,
+            } => {
+                super::path_completion::finish_path_completion(self, tab_id, generation, result);
+            }
+        }
+    }
+
+    pub(crate) fn invalidate_persistent_history(&mut self) {
+        super::history_actions::refresh_history_deletion(self);
+        self.command.recent_history.invalidate();
+        self.command.merged_history = Default::default();
+        for endpoint in self.input.endpoints.values_mut() {
+            endpoint
+                .shell_editor
+                .editor
+                .invalidate_history_completions();
+        }
+        refresh_command_editor_view(self);
+    }
+
     pub(crate) fn handle_tab_message(
         &mut self,
         id: TabId,
@@ -122,15 +196,23 @@ impl WindowHost {
                 provider,
                 entries,
             } => {
-                super::editor_history::finish_shell_history_load(
-                    self, id, limit, provider, entries,
-                );
+                let config = command_editor_config(&self.render);
+                if let Some(endpoint) = self.input.endpoints.get_mut(&id)
+                    && super::editor_history::finish_shell_history_load(
+                        endpoint, &config, limit, provider, entries,
+                    )
+                    && self.input.active_tab == Some(id)
+                {
+                    refresh_command_editor_view(self);
+                }
             }
             TabMessage::LocalPasteReady {
-                requested_at,
+                id: paste_id,
                 paste,
             } => {
-                crate::window_host::paste::finish_local_paste(self, id, requested_at, paste);
+                if let Some(request) = super::paste::finish_local_paste(self, id, paste_id, paste) {
+                    super::permission_dispatch::request_permission(self, id, request);
+                }
             }
         }
     }
@@ -139,7 +221,7 @@ impl WindowHost {
         let now = Instant::now();
         request_due_startup_redraw(&mut self.startup, self.window.as_ref(), now);
         run_selection_autoscroll(self, now);
-        let clipboard_deadline = crate::window_host::paste::expire_local_pastes(self, now);
+        let clipboard_deadline = expire_local_pastes(self, now);
         let focus_deadline = retry_focus_reports(self, now);
         let path_completion_deadline = super::path_completion::tick_path_completion(self, now);
         let job_deadline = super::notifications::tick(self, now);
@@ -208,7 +290,16 @@ impl WindowHost {
                 show_toast(self, message);
             }
             WindowMessage::DownloadFinished(approval, result) => {
-                super::downloads::finish_save(self, &approval, result);
+                match super::downloads::finish_save(self, &approval, result) {
+                    Some(super::downloads::SaveFollowup::ConfirmCopy(tab, request)) => {
+                        super::permission_dispatch::request_permission(self, tab, request);
+                        super::modals::advance_pending_modals(self);
+                    }
+                    Some(super::downloads::SaveFollowup::AdvanceModals) => {
+                        super::modals::advance_pending_modals(self);
+                    }
+                    None => {}
+                }
             }
         }
         Ok(())

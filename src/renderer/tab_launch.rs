@@ -1009,7 +1009,7 @@ mod tests {
                 _ => None,
             })
             .expect("new tab input endpoint");
-        assert_eq!(endpoint.hooked_shell, Some(hooks41::Shell::Bash));
+        assert_eq!(endpoint.shell_editor.shell, Some(hooks41::Shell::Bash));
         assert_eq!(endpoint.launch.umask, Some(0o077));
     }
 }

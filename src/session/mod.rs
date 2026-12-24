@@ -111,7 +111,7 @@ mod tests {
     }
 
     #[test]
-    fn session_kitty_file_overflow_waits_behind_clipboard_read() {
+    fn kitty_file_overflow_from_the_parser_and_session_waits_for_permission_dispatch() {
         use terminal41::TerminalProcessor;
         use terminal41::test_support::TestTerm;
 
@@ -119,6 +119,7 @@ mod tests {
         let mut config = Config::default();
         config.feature_permissions.clipboard.read = config41::PermissionPolicy::Ask;
         terminal.apply_settings((&config).into());
+        terminal.defer_kitty_file_denials();
         let terminal = Mutex::new(terminal);
         let pending = Mutex::new(PendingPermissions::default());
         let mut processor = TerminalProcessor::new();
@@ -133,38 +134,40 @@ mod tests {
         let file_query = |id| format!("\x1b_Ga=q,t=f,f=32,s=1,v=1,i={id};{encoded}\x1b\\");
 
         let mut first_batch = b"\x1b[5n\x1b]52;c;?\x07\x1b[6n".to_vec();
-        for id in 1..=terminal41::MAX_PERMISSION_REQUESTS {
+        for id in 1..=3 {
             first_batch.extend_from_slice(file_query(id).as_bytes());
         }
         let mut first = processor.process_bytes(&mut terminal.lock(), &first_batch);
-        assert!(queue_permission_requests(
-            &pending,
-            &terminal,
-            &mut first,
-            Some(3)
-        ));
+        assert!(queue_permission_requests(&pending, &mut first, Some(3)));
         assert_eq!(first.host_bytes, b"\x1b[0n");
 
-        let mut second = processor.process_bytes(&mut terminal.lock(), file_query(5).as_bytes());
-        assert!(!queue_permission_requests(
-            &pending,
-            &terminal,
-            &mut second,
-            None
-        ));
+        let next_batch: String = (4..=9).map(file_query).collect();
+        let mut second = processor.process_bytes(&mut terminal.lock(), next_batch.as_bytes());
+        assert!(!queue_permission_requests(&pending, &mut second, None));
         assert!(second.is_empty());
+        let mut pending = pending.into_inner();
         assert_eq!(
-            pending.lock().files.kitty_file_requests.len(),
+            pending.files.kitty_file_requests.len(),
             terminal41::MAX_PERMISSION_REQUESTS
+        );
+        let denials = pending
+            .files
+            .kitty_file_denials
+            .take()
+            .unwrap()
+            .into_replies();
+        assert_eq!(
+            denials.concat(),
+            (5..=9)
+                .map(|id| format!("\x1b_Gi={id};EPERM\x1b\\"))
+                .collect::<String>()
+                .into_bytes()
         );
 
         // Drop the unapproved read as the permission UI would on denial.
-        pending.lock().clipboard.clear();
+        pending.clipboard.clear();
         let released = processor.process_bytes(&mut terminal.lock(), b"\x1b[5n");
-        assert_eq!(
-            released.host_bytes,
-            b"\x1b[1;1R\x1b_Gi=5;EPERM\x1b\\\x1b[0n"
-        );
+        assert_eq!(released.host_bytes, b"\x1b[1;1R\x1b[0n");
     }
 
     #[test]

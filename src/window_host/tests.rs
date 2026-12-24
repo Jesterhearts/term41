@@ -22,17 +22,17 @@ use winit::keyboard::NamedKey;
 
 use super::command_palette::close_command_palette;
 use super::command_palette::open_command_palette;
+#[cfg(unix)]
+use super::events::expire_local_pastes;
 use super::mouse::handle_cursor_moved;
 use super::mouse::handle_mouse_input;
 use super::mouse::handle_mouse_wheel;
 #[cfg(unix)]
 use super::paste::LocalPasteDestination;
 #[cfg(unix)]
-use super::paste::expire_local_pastes;
-#[cfg(unix)]
 use super::paste::request_local_paste;
 #[cfg(unix)]
-use super::permissions::request_permission;
+use super::permission_dispatch::request_permission;
 #[cfg(unix)]
 use super::recording::show_recording_start_popup;
 #[cfg(unix)]
@@ -367,65 +367,6 @@ fn a_late_history_reply_cannot_open_over_the_palette() {
         Some(renderer41::Dialog::HistoryDeletion(_))
     ));
     assert_eq!(modal_input_owner(&host), Some(ModalInput::HistoryDeletion));
-}
-
-#[test]
-fn a_failed_history_read_keeps_cached_entries_and_delays_retries() {
-    let (mut host, _) = headless_host();
-    let key = super::RecentHistoryKey {
-        cwd: "directory".into(),
-        limit: 10,
-        physical: false,
-    };
-    host.handle_message(WindowMessage::Command(
-        CommandMessage::RecentHistoryLoaded {
-            key: key.clone(),
-            entries: None,
-        },
-    ))
-    .unwrap();
-    let recent = &host.command.recent_history[&key];
-    assert!(recent.entries.is_empty());
-    assert!(recent.load == super::RecentHistoryLoad::Idle);
-    assert!(recent.next_load.unwrap() > std::time::Instant::now());
-
-    for entries in [
-        Some([commands41::HistoryEntry::external("retained")].into()),
-        None,
-    ] {
-        host.handle_message(WindowMessage::Command(
-            CommandMessage::RecentHistoryLoaded {
-                key: key.clone(),
-                entries,
-            },
-        ))
-        .unwrap();
-    }
-    assert_eq!(
-        host.command.recent_history[&key].entries[0].command,
-        "retained"
-    );
-    host.handle_message(WindowMessage::Command(
-        CommandMessage::RecentHistoryLoaded {
-            key: key.clone(),
-            entries: Some(Default::default()),
-        },
-    ))
-    .unwrap();
-    assert!(host.command.recent_history[&key].entries.is_empty());
-
-    host.command.recent_history.get_mut(&key).unwrap().load = super::RecentHistoryLoad::Pending;
-    host.invalidate_persistent_history();
-    host.handle_message(WindowMessage::Command(
-        CommandMessage::RecentHistoryLoaded {
-            key: key.clone(),
-            entries: Some([commands41::HistoryEntry::external("stale")].into()),
-        },
-    ))
-    .unwrap();
-    let recent = &host.command.recent_history[&key];
-    assert!(recent.entries.is_empty());
-    assert!(recent.next_load.is_none());
 }
 
 #[cfg(unix)]
@@ -1217,7 +1158,7 @@ fn history_mutation_removes_selected_completions_from_every_tab() {
     for id in [TabId(1), TabId(2)] {
         let (mut endpoint, pty, reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
         ptys.push((pty, reader));
-        let editor = &mut endpoint.command_editor;
+        let editor = &mut endpoint.shell_editor.editor;
         commands41::apply_input(editor, EditorInput::Insert("cargo".into()), &settings);
         commands41::apply_input(editor, EditorInput::HistoryNext, &settings);
         assert_eq!(
@@ -1231,7 +1172,7 @@ fn history_mutation_removes_selected_completions_from_every_tab() {
     assert!(query().is_empty());
     let settings = EditorSettings::default();
     for endpoint in host.input.endpoints.values_mut() {
-        let editor = &mut endpoint.command_editor;
+        let editor = &mut endpoint.shell_editor.editor;
         assert!(editor.displayed_view(&settings).candidates.is_empty());
         commands41::apply_input(editor, EditorInput::MoveRight, &settings);
         assert_eq!(editor.view(&settings).text, "cargo");
@@ -1253,7 +1194,7 @@ fn selection_copy_waits_for_success_and_keeps_a_new_selection() {
     term.clipboard = clip41::Clipboard::in_memory();
     let (mut endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
     commands41::apply_input(
-        &mut endpoint.command_editor,
+        &mut endpoint.shell_editor.editor,
         EditorInput::Insert("copy me".into()),
         &EditorSettings::default(),
     );
@@ -1267,7 +1208,13 @@ fn selection_copy_waits_for_success_and_keeps_a_new_selection() {
         (WriteOutcome::System, false),
     ] {
         commands41::select_range(
-            &mut host.input.endpoints.get_mut(&tab).unwrap().command_editor,
+            &mut host
+                .input
+                .endpoints
+                .get_mut(&tab)
+                .unwrap()
+                .shell_editor
+                .editor,
             0,
             4,
         );
@@ -1282,7 +1229,7 @@ fn selection_copy_waits_for_success_and_keeps_a_new_selection() {
             .is_some()
         );
         assert_eq!(
-            selected_text(&host.input.endpoints[&tab].command_editor).as_deref(),
+            selected_text(&host.input.endpoints[&tab].shell_editor.editor).as_deref(),
             Some("copy")
         );
         let clear = loop {
@@ -1296,14 +1243,20 @@ fn selection_copy_waits_for_success_and_keeps_a_new_selection() {
         };
         if reselect {
             commands41::select_range(
-                &mut host.input.endpoints.get_mut(&tab).unwrap().command_editor,
+                &mut host
+                    .input
+                    .endpoints
+                    .get_mut(&tab)
+                    .unwrap()
+                    .shell_editor
+                    .editor,
                 0,
                 4,
             );
         }
         host.handle_tab_message(tab, TabMessage::SelectionCopied { outcome, clear });
         assert_eq!(
-            selected_text(&host.input.endpoints[&tab].command_editor).as_deref(),
+            selected_text(&host.input.endpoints[&tab].shell_editor.editor).as_deref(),
             (outcome != WriteOutcome::System || reselect).then_some("copy"),
         );
     }
@@ -1382,13 +1335,13 @@ fn canceling_recording_close_resumes_pending_permissions() {
             bytes: vec![b'x'],
         }),
     );
-    assert!(host.modals.permission_modal.is_none());
+    assert!(host.modals.permissions.active().is_none());
     assert!(handle_recording_popup_key(
         &mut host,
         &Key::Named(NamedKey::Escape)
     ));
-    assert!(host.modals.permission_modal.is_some());
-    assert!(host.modals.queued_permission_requests.is_empty());
+    assert!(host.modals.permissions.active().is_some());
+    assert!(host.modals.permissions.queued().is_empty());
 }
 
 #[cfg(unix)]
@@ -1559,7 +1512,7 @@ fn ctrl_click_routes_full_osc8_url_to_permission_review() {
     handle_mouse_input(&mut host, true, MouseButton::Left, false);
     handle_mouse_input(&mut host, false, MouseButton::Left, false);
     assert!(
-        matches!(host.modals.permission_modal.as_ref().map(|modal| &modal.request),
+        matches!(host.modals.permissions.active().as_ref().map(|modal| &modal.request),
         Some(PermissionRequest::OpenLink(link)) if link == &url)
     );
     let state = host.render.input_state.lock();

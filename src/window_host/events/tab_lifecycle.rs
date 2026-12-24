@@ -20,7 +20,7 @@ use crate::window_host::interaction::InteractionResetScope;
 use crate::window_host::interaction::PtyWriteKind;
 use crate::window_host::interaction::send;
 use crate::window_host::interaction::show_toast;
-use crate::window_host::permissions::discard_tab_permissions;
+use crate::window_host::permission_dispatch::discard_tab_permissions;
 use crate::window_host::state::TabLifecycleMessage;
 
 impl WindowHost {
@@ -274,7 +274,7 @@ impl WindowHost {
         if cancel_preedit {
             self.keyboard.ime_owner = Some(ImeOwner::Canceled);
         }
-        let (picker_closed, cancel_recording) = self.modals.on_tab_removed(tab_id);
+        let picker_closed = self.modals.remove_tab_picker(tab_id);
         if self.input.window_focused
             && self.input.active_tab == Some(tab_id)
             && let Some(endpoint) = endpoint.as_mut()
@@ -299,9 +299,9 @@ impl WindowHost {
             crate::window_host::selection::clear_endpoint_selection(endpoint);
         }
         self.startup.tabs.retain(|tab| tab.id != tab_id);
-        if cancel_recording {
-            crate::window_host::recording::dismiss_recording_popup(self);
-        } else if dismissed_overlay {
+        if !crate::window_host::recording::dismiss_pending_start_for_tab(self, tab_id)
+            && dismissed_overlay
+        {
             crate::window_host::mouse::cancel_overlay_mouse_press(&mut self.mouse);
             self.notify_interaction_changed();
         }
@@ -415,12 +415,7 @@ pub(super) fn set_input_tab(
     if previous != tab_id {
         crate::window_host::paste::note_input_after_paste(host);
         host.reset_transient_interaction(InteractionResetScope::TabSwitch);
-        if matches!(
-            host.modals.recording,
-            crate::window_host::recording::RecordingModalState::PendingStart { .. }
-        ) {
-            crate::window_host::recording::dismiss_recording_popup(host);
-        }
+        crate::window_host::recording::dismiss_pending_start(host);
     }
     host.input.active_tab = tab_id;
     if previous != tab_id {

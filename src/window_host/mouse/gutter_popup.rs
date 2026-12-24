@@ -23,16 +23,16 @@ use crate::window_host::TabId;
 use crate::window_host::WindowHost;
 use crate::window_host::WindowMetrics;
 use crate::window_host::command_runtime::command_editor_config;
-use crate::window_host::command_runtime::insert_command_editor_paste;
 use crate::window_host::input::emit_popup_rerun_paste;
 use crate::window_host::interaction::show_toast;
 use crate::window_host::interaction::update_gutter_popup;
 use crate::window_host::paste::EditorPasteOutcome;
-use crate::window_host::paste::PasteTerminalState;
+use crate::window_host::paste::insert_command_editor_paste;
 use crate::window_host::selection::clear_command_editor_selection_for_tab;
 use crate::window_host::selection::terminal_mouse_position;
 use crate::window_host::selection::terminal_scene_is_frozen;
 use crate::window_host::shell_editing::command_editor_ready;
+use crate::window_host::terminal_state::PasteTerminalState;
 
 pub(crate) fn close_gutter_popup(
     render: &RenderRuntime,
@@ -151,7 +151,7 @@ fn prepare_popup_rerun(
 ) -> Option<PasteTerminalState> {
     let target = host.input.endpoints.get_mut(&tab_id)?;
     let mut terminal = target.terminal.lock();
-    let state = PasteTerminalState::capture(&terminal, target);
+    let state = target.paste_target(&terminal);
     terminal.clear_selection();
     target.route.take_captured_selection();
     Some(state)

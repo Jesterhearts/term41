@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -11,17 +13,224 @@ use terminal41::ShellHistoryFile;
 
 use super::CommandEditorContext;
 use super::InputEndpoint;
-use super::RecentHistoryKey;
-use super::RecentHistoryLoad;
-use super::ShellHistoryProvider;
 use super::TabId;
 use super::TabMessage;
 use super::WindowHost;
 use super::WindowMessage;
 use crate::history_runtime;
 use crate::window_host::CommandMessage;
-use crate::window_host::command_runtime::refresh_command_editor_view;
 use crate::window_host::interaction::show_toast;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RecentHistoryKey {
+    pub(super) cwd: PathBuf,
+    limit: usize,
+    pub(super) physical: bool,
+}
+
+#[derive(Default)]
+struct RecentHistory {
+    entries: Arc<[HistoryEntry]>,
+    load: RecentHistoryLoad,
+    next_load: Option<Instant>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum RecentHistoryLoad {
+    #[default]
+    Idle,
+    Pending,
+    Invalidated,
+}
+
+#[derive(Default)]
+pub(super) struct RecentHistoryCache {
+    entries: HashMap<RecentHistoryKey, RecentHistory>,
+}
+
+impl RecentHistoryCache {
+    fn lookup(
+        &mut self,
+        cwd: &Path,
+        limit: usize,
+        physical: bool,
+        now: Instant,
+    ) -> (Arc<[HistoryEntry]>, Option<RecentHistoryKey>) {
+        let matches = |key: &RecentHistoryKey| {
+            key.cwd == cwd && key.limit == limit && key.physical == physical
+        };
+        let owned_key = || RecentHistoryKey {
+            cwd: cwd.to_owned(),
+            limit,
+            physical,
+        };
+        // Keep other directories only while they are loading or in cooldown.
+        self.entries.retain(|key, recent| {
+            matches(key)
+                || recent.load != RecentHistoryLoad::Idle
+                || recent.next_load.is_some_and(|at| at > now)
+        });
+        let recent = match self.entries.iter_mut().find(|(key, _)| matches(key)) {
+            Some((_, recent)) => recent,
+            None => self.entries.entry(owned_key()).or_default(),
+        };
+        let load = if recent.load == RecentHistoryLoad::Idle
+            && recent.next_load.is_none_or(|at| at <= now)
+        {
+            recent.load = RecentHistoryLoad::Pending;
+            Some(owned_key())
+        } else {
+            None
+        };
+        (Arc::clone(&recent.entries), load)
+    }
+
+    fn defer_retry(
+        &mut self,
+        key: &RecentHistoryKey,
+        now: Instant,
+    ) {
+        if let Some(recent) = self.entries.get_mut(key) {
+            recent.load = RecentHistoryLoad::Idle;
+            recent.next_load = Some(now + RECENT_HISTORY_REFRESH);
+        }
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        key: RecentHistoryKey,
+        entries: Option<Arc<[HistoryEntry]>>,
+        now: Instant,
+    ) {
+        let recent = self.entries.entry(key).or_default();
+        if std::mem::take(&mut recent.load) == RecentHistoryLoad::Invalidated {
+            recent.next_load = None;
+        } else {
+            recent.next_load = Some(now + RECENT_HISTORY_REFRESH);
+            if let Some(entries) = entries {
+                recent.entries = entries;
+            }
+        }
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.entries.retain(|_, recent| {
+            if recent.load == RecentHistoryLoad::Idle {
+                return false;
+            }
+            // Let the pending reply retire without restoring stale entries.
+            recent.entries = Arc::default();
+            recent.load = RecentHistoryLoad::Invalidated;
+            true
+        });
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SessionShellHistory {
+    provider: ShellHistoryProvider,
+    loaded: Option<(usize, Arc<[HistoryEntry]>)>,
+    loading: bool,
+    next_load: Option<(usize, Instant)>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct ShellHistoryProvider {
+    reported: Option<terminal41::ShellHistoryFile>,
+    directory: Option<PathBuf>,
+}
+
+impl SessionShellHistory {
+    fn set_provider(
+        &mut self,
+        reported: Option<&terminal41::ShellHistoryFile>,
+        physical: Option<&Path>,
+        launch_dir: Option<&Path>,
+    ) {
+        use terminal41::ShellHistoryFile;
+
+        let directory = match reported {
+            Some(ShellHistoryFile::Fish(_) | ShellHistoryFile::Atuin(_)) => physical.or(launch_dir),
+            _ => launch_dir,
+        };
+        if self.provider.reported.as_ref() != reported
+            || self.provider.directory.as_deref() != directory
+        {
+            self.provider = ShellHistoryProvider {
+                reported: reported.cloned(),
+                directory: directory.map(Path::to_owned),
+            };
+            self.clear();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.loaded = None;
+        self.next_load = None;
+    }
+
+    fn entries(
+        &self,
+        limit: usize,
+    ) -> Option<&Arc<[HistoryEntry]>> {
+        self.loaded
+            .as_ref()
+            .filter(|(max, _)| *max == limit)
+            .map(|(_, entries)| entries)
+    }
+
+    fn can_load(
+        &self,
+        limit: usize,
+        now: Instant,
+    ) -> bool {
+        !self.loading
+            && self
+                .next_load
+                .is_none_or(|(max, at)| max != limit || now >= at)
+    }
+
+    fn mark_loading(&mut self) {
+        self.loading = true;
+    }
+
+    fn defer_retry(
+        &mut self,
+        limit: usize,
+        now: Instant,
+    ) {
+        self.next_load = Some((limit, now + Duration::from_secs(5)));
+    }
+
+    fn finish(
+        &mut self,
+        config: &CommandEditorConfig,
+        limit: usize,
+        provider: ShellHistoryProvider,
+        entries: Option<Arc<[HistoryEntry]>>,
+        now: Instant,
+    ) -> bool {
+        self.loading = false;
+        if provider != self.provider {
+            return true;
+        }
+        if !config.deep_history_integration {
+            self.clear();
+            return false;
+        }
+        if config.max_history != limit {
+            self.next_load = None;
+            return false;
+        }
+        if entries.is_some() {
+            self.next_load = Some((limit, now + Duration::from_secs(30)));
+        } else {
+            self.defer_retry(limit, now);
+        }
+        self.loaded = entries.map(|entries| (limit, entries));
+        true
+    }
+}
 
 /// Keep one merged snapshot for the active pair of history sources.
 #[derive(Default)]
@@ -69,36 +278,9 @@ fn update_shell_history_provider(endpoint: &mut InputEndpoint) {
     let directory = terminal
         .shell_prompt_directory()
         .map(|(_, physical)| physical);
-    set_shell_history_provider(
-        &mut endpoint.shell_history,
-        reported,
-        directory,
-        endpoint.launch.directory.as_deref(),
-    );
-}
-
-fn set_shell_history_provider(
-    history: &mut super::SessionShellHistory,
-    reported: Option<&terminal41::ShellHistoryFile>,
-    physical: Option<&Path>,
-    launch_dir: Option<&Path>,
-) {
-    use terminal41::ShellHistoryFile;
-
-    let directory = match reported {
-        Some(ShellHistoryFile::Fish(_) | ShellHistoryFile::Atuin(_)) => physical.or(launch_dir),
-        _ => launch_dir,
-    };
-    if history.provider.reported.as_ref() != reported
-        || history.provider.directory.as_deref() != directory
-    {
-        history.provider = ShellHistoryProvider {
-            reported: reported.cloned(),
-            directory: directory.map(Path::to_owned),
-        };
-        history.loaded = None;
-        history.next_load = None;
-    }
+    endpoint
+        .shell_history
+        .set_provider(reported, directory, endpoint.launch.directory.as_deref());
 }
 
 fn shell_history_entries(
@@ -113,14 +295,12 @@ fn shell_history_entries(
         return Arc::default();
     };
     if !config.deep_history_integration {
-        endpoint.shell_history.loaded = None;
-        endpoint.shell_history.next_load = None;
+        endpoint.shell_history.clear();
         return Arc::default();
     }
 
     let history = &mut endpoint.shell_history;
-    set_shell_history_provider(
-        history,
+    history.set_provider(
         context.shell_history_file.as_ref(),
         context.physical_dir.as_deref(),
         endpoint.launch.directory.as_deref(),
@@ -128,7 +308,7 @@ fn shell_history_entries(
     let reported = &history.provider.reported;
     let prefer_atuin = reported.is_none()
         || matches!(reported, Some(ShellHistoryFile::Atuin(_)))
-        || endpoint.hooked_shell == Some(hooks41::Shell::PowerShell);
+        || endpoint.shell_editor.shell == Some(hooks41::Shell::PowerShell);
     if *reported == Some(ShellHistoryFile::Disabled)
         && (!prefer_atuin
             || !(shellhist41::ShellHistoryContext {
@@ -140,23 +320,15 @@ fn shell_history_entries(
         return Arc::default();
     }
     let limit = config.max_history;
-    if !history.loading
-        && history
-            .next_load
-            .is_none_or(|(max, at)| max != limit || Instant::now() >= at)
-    {
+    if history.can_load(limit, Instant::now()) {
         let proxy = host.render.event_proxy.clone();
         let environment = endpoint.launch.environment.clone();
         let executable = endpoint.foreground.executable().to_owned();
         let provider = history.provider.clone();
-        let previous = history
-            .loaded
-            .as_ref()
-            .filter(|(max, _)| *max == limit)
-            .map(|(_, entries)| Arc::clone(entries));
+        let previous = history.entries(limit).cloned();
         let replay_headroom = commands41::replay_retention::shell_replay_headroom(
             limit,
-            endpoint.command_editor.retained_history_len(),
+            endpoint.shell_editor.editor.retained_history_len(),
         );
         let worker = runtime41::spawn_blocking(move || {
             let context = shellhist41::ShellHistoryContext {
@@ -198,19 +370,15 @@ fn shell_history_entries(
             );
         });
         match worker {
-            Ok(_) => history.loading = true,
+            Ok(_) => history.mark_loading(),
             Err(error) => {
                 debug!("could not start shell history loader: {error}");
-                history.next_load = Some((limit, Instant::now() + Duration::from_secs(5)));
+                history.defer_retry(limit, Instant::now());
             }
         }
     }
 
-    history
-        .loaded
-        .as_ref()
-        .filter(|(max, _)| *max == limit)
-        .map_or_else(Arc::default, |(_, entries)| entries.clone())
+    history.entries(limit).cloned().unwrap_or_default()
 }
 
 fn persistent_history_entries(
@@ -222,32 +390,17 @@ fn persistent_history_entries(
         return Arc::default();
     };
     let physical = context.physical_dir.is_some();
-    let matches = |key: &RecentHistoryKey| {
-        key.cwd == current_dir && key.limit == limit && key.physical == physical
-    };
-    let owned_key = || RecentHistoryKey {
-        cwd: current_dir.to_owned(),
-        limit,
-        physical,
-    };
-    let history = &mut host.command.recent_history;
     let now = Instant::now();
-    // Keep the current directory's last good entries through a failed refresh.
-    // Other directories need cache space only while loading or during cooldown.
-    history.retain(|cached, recent| {
-        matches(cached)
-            || recent.load != RecentHistoryLoad::Idle
-            || recent.next_load.is_some_and(|at| at > now)
-    });
-    let recent = match history.iter_mut().find(|(key, _)| matches(key)) {
-        Some((_, recent)) => recent,
-        None => history.entry(owned_key()).or_default(),
-    };
-    if recent.load == RecentHistoryLoad::Idle && recent.next_load.is_none_or(|at| at <= now) {
+    let (entries, load) = host
+        .command
+        .recent_history
+        .lookup(current_dir, limit, physical, now);
+    if let Some(key) = load {
         let proxy = host.render.event_proxy.clone();
-        let previous = Arc::clone(&recent.entries);
-        let key = owned_key();
+        let previous = Arc::clone(&entries);
+        let job_key = key.clone();
         let submitted = host.command.history_writer.submit(move |store| {
+            let key = job_key;
             let entries = store
                 .ok()
                 .and_then(|store| {
@@ -273,13 +426,11 @@ fn persistent_history_entries(
                 CommandMessage::RecentHistoryLoaded { key, entries },
             ));
         });
-        if submitted {
-            recent.load = RecentHistoryLoad::Pending;
-        } else {
-            recent.next_load = Some(now + RECENT_HISTORY_REFRESH);
+        if !submitted {
+            host.command.recent_history.defer_retry(&key, now);
         }
     }
-    recent.entries.clone()
+    entries
 }
 
 fn reuse_history_entries(
@@ -364,87 +515,88 @@ fn reported_shell_history<'a>(
         },
     }
 }
-impl WindowHost {
-    pub(crate) fn invalidate_persistent_history(&mut self) {
-        super::history_actions::refresh_history_deletion(self);
-        self.command.recent_history.retain(|_, recent| {
-            if recent.load == RecentHistoryLoad::Idle {
-                return false;
-            }
-            // Let the pending reply retire the request without restoring stale
-            // entries.
-            recent.entries = Arc::default();
-            recent.load = RecentHistoryLoad::Invalidated;
-            true
-        });
-        self.command.merged_history = Default::default();
-        for endpoint in self.input.endpoints.values_mut() {
-            endpoint.command_editor.invalidate_history_completions();
-        }
-        refresh_command_editor_view(self);
-    }
-}
-
 pub(super) fn finish_shell_history_load(
-    host: &mut WindowHost,
-    id: TabId,
+    endpoint: &mut InputEndpoint,
+    config: &CommandEditorConfig,
     limit: usize,
     provider: ShellHistoryProvider,
     entries: Option<Arc<[HistoryEntry]>>,
-) {
-    if let Some(endpoint) = host.input.endpoints.get_mut(&id) {
-        endpoint.shell_history.loading = false;
-        update_shell_history_provider(endpoint);
-        if provider != endpoint.shell_history.provider {
-            if host.input.active_tab == Some(id) {
-                refresh_command_editor_view(host);
-            }
-            return;
-        }
-        let config = crate::window_host::command_runtime::command_editor_config(&host.render);
-        if !config.deep_history_integration || config.max_history != limit {
-            endpoint.shell_history.next_load = None;
-            if !config.deep_history_integration {
-                endpoint.shell_history.loaded = None;
-            }
-            return;
-        }
-        endpoint.shell_history.next_load = Some((
-            limit,
-            Instant::now()
-                + if entries.is_some() {
-                    Duration::from_secs(30)
-                } else {
-                    Duration::from_secs(5)
-                },
-        ));
-        endpoint.shell_history.loaded = entries.map(|entries| (limit, entries));
-        if host.input.active_tab == Some(id) {
-            refresh_command_editor_view(host);
-        }
-    }
-}
-
-pub(super) fn finish_recent_history_load(
-    host: &mut WindowHost,
-    key: RecentHistoryKey,
-    entries: Option<Arc<[HistoryEntry]>>,
-) {
-    let recent = host.command.recent_history.entry(key).or_default();
-    if std::mem::take(&mut recent.load) == RecentHistoryLoad::Invalidated {
-        recent.next_load = None;
-    } else {
-        recent.next_load = Some(Instant::now() + RECENT_HISTORY_REFRESH);
-        if let Some(entries) = entries {
-            recent.entries = entries;
-        }
-    }
-    refresh_command_editor_view(host);
+) -> bool {
+    update_shell_history_provider(endpoint);
+    endpoint
+        .shell_history
+        .finish(config, limit, provider, entries, Instant::now())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::window_host::headless_host;
+
+    #[test]
+    fn a_failed_history_read_keeps_cached_entries_and_delays_retries() {
+        let (mut host, _) = headless_host();
+        let key = RecentHistoryKey {
+            cwd: "directory".into(),
+            limit: 10,
+            physical: false,
+        };
+        host.handle_message(WindowMessage::Command(
+            CommandMessage::RecentHistoryLoaded {
+                key: key.clone(),
+                entries: None,
+            },
+        ))
+        .unwrap();
+        let recent = &host.command.recent_history.entries[&key];
+        assert!(recent.entries.is_empty());
+        assert!(recent.load == RecentHistoryLoad::Idle);
+        assert!(recent.next_load.unwrap() > std::time::Instant::now());
+
+        for entries in [
+            Some([commands41::HistoryEntry::external("retained")].into()),
+            None,
+        ] {
+            host.handle_message(WindowMessage::Command(
+                CommandMessage::RecentHistoryLoaded {
+                    key: key.clone(),
+                    entries,
+                },
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            host.command.recent_history.entries[&key].entries[0].command,
+            "retained"
+        );
+        host.handle_message(WindowMessage::Command(
+            CommandMessage::RecentHistoryLoaded {
+                key: key.clone(),
+                entries: Some(Default::default()),
+            },
+        ))
+        .unwrap();
+        assert!(host.command.recent_history.entries[&key].entries.is_empty());
+
+        host.command
+            .recent_history
+            .entries
+            .get_mut(&key)
+            .unwrap()
+            .load = RecentHistoryLoad::Pending;
+        host.invalidate_persistent_history();
+        host.handle_message(WindowMessage::Command(
+            CommandMessage::RecentHistoryLoaded {
+                key: key.clone(),
+                entries: Some([commands41::HistoryEntry::external("stale")].into()),
+            },
+        ))
+        .unwrap();
+        let recent = &host.command.recent_history.entries[&key];
+        assert!(recent.entries.is_empty());
+        assert!(recent.next_load.is_none());
+    }
+
     #[cfg(all(test, unix))]
     fn test_history_entries(
         host: &mut WindowHost,
@@ -591,7 +743,7 @@ mod tests {
         let id = TabId(1);
         let (mut endpoint, _pty, _reader) =
             super::super::test_support::test_pty(id, term.inner, "exec cat");
-        endpoint.hooked_shell = Some(hooks41::Shell::PowerShell);
+        endpoint.shell_editor.shell = Some(hooks41::Shell::PowerShell);
         endpoint.launch.environment = Some(
             vec![
                 ("SHELL".into(), "/bin/bash".into()),
@@ -706,7 +858,7 @@ mod tests {
         );
         let (mut endpoint, _pty, _reader) =
             super::super::test_support::test_pty(id, term.inner, "exec cat");
-        endpoint.hooked_shell = Some(hooks41::Shell::PowerShell);
+        endpoint.shell_editor.shell = Some(hooks41::Shell::PowerShell);
         endpoint.launch.environment = Some(Arc::default());
         host.input.endpoints.insert(id, endpoint);
 
@@ -738,7 +890,7 @@ mod tests {
             .unwrap()
             .shell_history
             .next_load = None;
-        for recent in host.command.recent_history.values_mut() {
+        for recent in host.command.recent_history.entries.values_mut() {
             recent.next_load = None;
         }
         test_history_entries(&mut host, id, &config, Some(&cwd));
@@ -1044,6 +1196,7 @@ mod tests {
         assert_eq!(
             host.command
                 .recent_history
+                .entries
                 .values()
                 .filter(|recent| recent.load == RecentHistoryLoad::Pending)
                 .count(),
@@ -1076,7 +1229,9 @@ mod tests {
             limit: config.max_history,
             physical: true,
         };
-        assert!(host.command.recent_history[&active_key].load == RecentHistoryLoad::Pending);
+        assert!(
+            host.command.recent_history.entries[&active_key].load == RecentHistoryLoad::Pending
+        );
         host.handle_message(WindowMessage::Command(
             CommandMessage::RecentHistoryLoaded {
                 key: active_key.clone(),
@@ -1084,7 +1239,7 @@ mod tests {
             },
         ))
         .unwrap();
-        assert!(host.command.recent_history[&active_key].load == RecentHistoryLoad::Idle);
+        assert!(host.command.recent_history.entries[&active_key].load == RecentHistoryLoad::Idle);
     }
 
     #[cfg(all(test, target_os = "linux"))]

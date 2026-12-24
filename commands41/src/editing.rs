@@ -243,9 +243,7 @@ fn apply_editor_input(
             }
             begin_text_edit(editor);
             editor.kill_buffer = editor.line.text[start..editor.line.cursor].to_owned();
-            editor.line.text.drain(start..editor.line.cursor);
-            editor.line.cursor = start;
-            editor.line.selection = None;
+            replace_text(editor, start..editor.line.cursor, "");
             EditOutcome::Updated
         }
         EditorInput::KillToEnd => {
@@ -255,8 +253,7 @@ fn apply_editor_input(
             }
             begin_text_edit(editor);
             editor.kill_buffer = editor.line.text[editor.line.cursor..end].to_owned();
-            editor.line.text.drain(editor.line.cursor..end);
-            editor.line.selection = None;
+            replace_text(editor, editor.line.cursor..end, "");
             EditOutcome::Updated
         }
         EditorInput::Yank => {

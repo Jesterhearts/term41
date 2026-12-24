@@ -198,13 +198,8 @@ pub enum ShellHistoryError {
     HistoryFileRead { path: PathBuf, error: io::Error },
 }
 
-pub fn load_current_shell_history(
-    options: &ShellHistoryOptions
-) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
-    load_shell_history(ShellHistoryContext::default(), options)
-}
-
-pub fn load_shell_history(
+#[cfg(test)]
+fn load_shell_history(
     context: ShellHistoryContext<'_>,
     options: &ShellHistoryOptions,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
@@ -329,10 +324,6 @@ fn active_atuin_history(
     }
     let program = context.find_on_path(OsStr::new("atuin"))?;
     Some(load_atuin_history(context, &program, options))
-}
-
-pub fn detect_current_shell() -> Option<ShellHistorySource> {
-    detect_shell_provider(ShellHistoryContext::default().shell().as_deref())
 }
 
 fn detect_shell_provider(shell: Option<&OsStr>) -> Option<ShellHistorySource> {
@@ -627,21 +618,6 @@ fn load_powershell_history(
         .and_then(|line| context.resolve(Path::new(line)))
         .ok_or(ShellHistoryError::HistoryFileMissing)?;
     load_history_file(&history_file, ShellHistorySource::PowerShell, options)
-}
-
-/// Read an effective PSReadLine history path reported by the running shell.
-pub fn load_powershell_history_file(
-    path: &Path,
-    limit: usize,
-) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
-    load_history_file(
-        path,
-        ShellHistorySource::PowerShell,
-        &ShellHistoryOptions {
-            max_entries: limit,
-            ..Default::default()
-        },
-    )
 }
 
 fn load_atuin_history(

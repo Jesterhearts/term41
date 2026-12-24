@@ -25,8 +25,8 @@ use super::InputEndpoint;
 use super::KeyboardRuntime;
 use super::TabId;
 use super::WindowHost;
-use super::paste::cancel_rejected_paste_submit;
-use super::paste::legacy_paste_submit_bytes;
+use super::paste::submit_guard::cancel_rejected_paste_submit;
+use super::paste::submit_guard::legacy_paste_submit_bytes;
 use crate::window_host::interaction::PtyWriteKind;
 use crate::window_host::state::MouseRuntime;
 
@@ -306,7 +306,7 @@ fn write_key_press(
     })
     .map(|(delivery, reservation)| {
         super::shell_editing::accept_forwarded_shell_input(
-            &mut target.shell_editing,
+            &mut target.shell_editor.editing,
             &guard,
             bytes,
         );
@@ -497,7 +497,7 @@ pub(super) fn forward_recorded_repeat(
         return;
     }
     super::shell_editing::accept_forwarded_shell_input(
-        &mut target.shell_editing,
+        &mut target.shell_editor.editing,
         &terminal,
         &bytes,
     );

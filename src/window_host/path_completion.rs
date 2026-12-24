@@ -24,7 +24,8 @@ pub(super) fn path_completion_request(
     host.input
         .endpoints
         .get(&id)?
-        .command_editor
+        .shell_editor
+        .editor
         .path_completion_request(settings.into())
 }
 
@@ -379,9 +380,9 @@ mod tests {
         let id = TabId(1);
         let (mut endpoint, _pty, _reader) =
             super::super::test_support::test_pty(id, term.inner, "exec cat");
-        endpoint.hooked_shell = Some(hooks41::Shell::Fish);
+        endpoint.shell_editor.shell = Some(hooks41::Shell::Fish);
         commands41::apply_input(
-            &mut endpoint.command_editor,
+            &mut endpoint.shell_editor.editor,
             commands41::EditorInput::Insert("cat 'file-".into()),
             &EditorSettings::default(),
         );
@@ -399,7 +400,8 @@ mod tests {
         settings.path_completion = PathCompletionSource::Background(Some(Arc::new(request.scan())));
         assert_eq!(
             host.input.endpoints[&id]
-                .command_editor
+                .shell_editor
+                .editor
                 .view(&settings)
                 .completion
                 .as_deref(),
@@ -452,7 +454,7 @@ mod tests {
                 crate::app_events::WindowEventSender::discarded_for_test(),
             );
         commands41::apply_input(
-            &mut endpoint.command_editor,
+            &mut endpoint.shell_editor.editor,
             commands41::EditorInput::Insert("cat ./file-".into()),
             &EditorSettings::default(),
         );
@@ -478,7 +480,8 @@ mod tests {
         };
         assert_eq!(
             host.input.endpoints[&id]
-                .command_editor
+                .shell_editor
+                .editor
                 .view(&settings)
                 .completion
                 .as_deref(),

@@ -35,6 +35,7 @@ impl PendingPermissions {
                 dropped_clipboard_request = true;
             }
         }
+        self.files.kitty_file_denials.get_or_insert_default();
         self.files.extend(requests);
         dropped_clipboard_request
     }
@@ -44,13 +45,13 @@ impl PendingPermissions {
 /// requests.
 pub(super) fn queue_permission_requests(
     pending: &Mutex<PendingPermissions>,
-    terminal: &Mutex<Terminal>,
     effects: &mut TerminalEffects,
     process_group: Option<u32>,
 ) -> bool {
     let requests = TerminalEffects {
         clipboard_requests: std::mem::take(&mut effects.clipboard_requests),
         kitty_file_requests: std::mem::take(&mut effects.kitty_file_requests),
+        kitty_file_denials: effects.kitty_file_denials.take(),
         iterm_downloads: std::mem::take(&mut effects.iterm_downloads),
         dropped_iterm_downloads: std::mem::take(&mut effects.dropped_iterm_downloads),
         ..TerminalEffects::default()
@@ -61,13 +62,6 @@ pub(super) fn queue_permission_requests(
     let mut pending = pending.lock();
     let notify = pending.clipboard.is_empty() && pending.files.is_empty();
     effects.bell |= pending.extend(requests, process_group);
-    let denied_file_replies = std::mem::take(&mut pending.files.host_bytes);
-    drop(pending);
-    if !denied_file_replies.is_empty() {
-        terminal
-            .lock()
-            .append_pty_replies(effects, denied_file_replies);
-    }
     notify
 }
 
@@ -109,6 +103,7 @@ impl PendingEffects {
         debug_assert!(
             effects.clipboard_requests.is_empty()
                 && effects.kitty_file_requests.is_empty()
+                && effects.kitty_file_denials.is_none()
                 && effects.iterm_downloads.is_empty()
                 && effects.dropped_iterm_downloads == 0
                 && !effects.text_area_changed
@@ -170,7 +165,6 @@ pub(super) fn handle_terminal_effects(
         .flatten();
     let notify_permissions = queue_permission_requests(
         &state.route.pending_permissions,
-        &state.terminal,
         &mut effects,
         process_group,
     );

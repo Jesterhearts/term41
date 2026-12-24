@@ -26,7 +26,7 @@ pub(super) fn handle_frame(
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
     limits: TerminalLimits,
-    file_requests: &mut Vec<KittyFileRequest>,
+    file_requests: &mut KittyFileRequests<'_>,
     file_policy: KittyFilePolicy,
 ) {
     let store = &access.terminal().images.kitty_images;

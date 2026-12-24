@@ -26,12 +26,12 @@ use crate::window_host::ignored_command_editor_input_falls_through;
 use crate::window_host::keyboard::discard_unforwarded_input;
 use crate::window_host::paste::DeferredEditorAction;
 use crate::window_host::paste::LocalPasteDestination;
-use crate::window_host::paste::PasteTerminalState;
 use crate::window_host::paste::pending_editor_actions;
 use crate::window_host::plain_control_character_key;
 use crate::window_host::selection::clear_terminal_selection_for_tab;
 use crate::window_host::shell_editing;
 use crate::window_host::shell_editing::ShellEditPolicy;
+use crate::window_host::terminal_state::PasteTerminalState;
 
 #[derive(Clone, Copy)]
 pub(in crate::window_host) enum EditorInputOrigin {
@@ -157,7 +157,7 @@ pub(in crate::window_host) fn handle_command_editor_input_with_config(
         produced_text.map(SmolStr::as_str),
         origin,
         config.vim_mode,
-        target.command_editor.is_vim_insert_mode(),
+        target.shell_editor.editor.is_vim_insert_mode(),
     ) else {
         return Ok(false);
     };
@@ -299,14 +299,18 @@ fn apply_editor_key(
     config: &CommandEditorConfig,
     settings: &EditorSettings,
 ) -> AppliedEditorKey {
-    let editor_was_empty = target.command_editor.is_empty();
+    let editor_was_empty = target.shell_editor.editor.is_empty();
     let outcome = if matches!(
         edit.input,
         EditorInput::Enter | EditorInput::Vim(VimKey::Enter)
     ) {
-        EditOutcome::Submitted(target.command_editor.take_submission())
+        EditOutcome::Submitted(target.shell_editor.editor.take_submission())
     } else {
-        apply_input(&mut target.command_editor, edit.input.clone(), settings)
+        apply_input(
+            &mut target.shell_editor.editor,
+            edit.input.clone(),
+            settings,
+        )
     };
     let write = match outcome {
         EditOutcome::Submitted(command) => Some(shell_editing::submit_shell_input(
@@ -352,7 +356,7 @@ fn apply_editor_key(
     }
     AppliedEditorKey::Continue {
         view: Some(command_editor_view(
-            &mut target.command_editor,
+            &mut target.shell_editor.editor,
             settings,
             config.vim_mode,
         )),
@@ -376,7 +380,7 @@ fn editor_input_falls_through(
         && edit.history_arrow
         && event.modifiers.is_empty()
         && matches!(event.key, Key::Named(NamedKey::ArrowUp))
-        && (target.hooked_shell == Some(hooks41::Shell::PowerShell)
+        && (target.shell_editor.shell == Some(hooks41::Shell::PowerShell)
             || target.terminal.lock().shell_prompt_history_file()
                 == Some(&terminal41::ShellHistoryFile::Disabled)))
 }
@@ -443,7 +447,7 @@ mod tests {
 
         use terminal41::test_support::TestTerm;
 
-        use crate::window_host::command_runtime::insert_command_editor_text;
+        use crate::window_host::paste::insert_command_editor_text;
         use crate::window_host::test_support::headless_host;
         use crate::window_host::test_support::read_pty_until;
         use crate::window_host::test_support::ready_echo_pty;
@@ -484,7 +488,8 @@ mod tests {
         let settings = commands41::EditorSettings::default();
         assert_eq!(
             host.input.endpoints[&tab]
-                .command_editor
+                .shell_editor
+                .editor
                 .view(&settings)
                 .text,
             "draft"

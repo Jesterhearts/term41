@@ -8,6 +8,7 @@ use commands41::EditorSettings;
 use commands41::ShellSyntax;
 use config41::CommandEditorConfig;
 
+use super::CommandMessage;
 use super::RenderRuntime;
 use super::TabId;
 use super::WindowHost;
@@ -15,65 +16,13 @@ use super::WindowMessage;
 use super::command_editor_history_entries;
 use super::command_editor_view;
 use super::command_editor_view_open_for_input_tab;
-use super::paste::DeferredEditorAction;
-use super::paste::EDITOR_PASTE_UNAVAILABLE;
-use super::paste::EditorPasteOutcome;
-use super::paste::MAX_EDITOR_PASTE_BYTES;
-use super::paste::PasteTerminalState;
-use super::paste::pending_editor_actions;
 use super::path_completion::path_completion_request;
 use super::path_completion::start_path_completion;
 use super::shell_editing::ShellEditPolicy;
 use super::shell_editing::prepare_editor_paste;
+use super::terminal_state::PasteTerminalState;
 use crate::command_catalog::CatalogKey;
-use crate::window_host::CommandMessage;
 use crate::window_host::interaction::show_toast;
-
-impl WindowHost {
-    pub(in crate::window_host) fn handle_command_message(
-        &mut self,
-        message: CommandMessage,
-    ) {
-        match message {
-            CommandMessage::RecentHistoryLoaded { key, entries } => {
-                super::editor_history::finish_recent_history_load(self, key, entries);
-            }
-            CommandMessage::AllHistoryLoaded(generation, entries) => {
-                super::history_actions::show_history_deletion(self, generation, entries);
-            }
-            CommandMessage::HistoryDeletionFiltered(generation, view) => {
-                super::history_actions::finish_history_deletion_filter(self, generation, view);
-            }
-            CommandMessage::HistoryMutationFinished(result) => {
-                let message = result.unwrap_or_else(|message| message);
-                show_toast(self, message);
-            }
-            CommandMessage::CatalogLoaded(catalog) => {
-                self.command.catalogs.finish(catalog);
-                refresh_command_editor_view(self);
-            }
-            CommandMessage::EditorConfigChanged => {
-                for endpoint in self.input.endpoints.values_mut() {
-                    endpoint.command_editor.invalidate_completions();
-                }
-                // An input event may have published a view using the old config
-                // after the renderer cleared the candidates.
-                self.render
-                    .input_state
-                    .lock()
-                    .invalidate_command_editor_completion_views();
-                refresh_command_editor_view(self);
-            }
-            CommandMessage::PathCompletionLoaded {
-                tab_id,
-                generation,
-                result,
-            } => {
-                super::path_completion::finish_path_completion(self, tab_id, generation, result);
-            }
-        }
-    }
-}
 
 pub(super) fn command_editor_config(render: &RenderRuntime) -> Arc<CommandEditorConfig> {
     Arc::clone(&render.input_state.lock().command_editor_config)
@@ -176,7 +125,7 @@ fn command_editor_view_and_settings(
     let view = settings.as_ref().and_then(|settings| {
         let target = host.input.endpoints.get_mut(&tab_id)?;
         Some(command_editor_view(
-            &mut target.command_editor,
+            &mut target.shell_editor.editor,
             settings,
             config.vim_mode,
         ))
@@ -201,21 +150,23 @@ pub(super) fn command_editor_settings_for_view(
     prepare_command_editor_settings(host, tab_id, config, context, false)
 }
 
-#[cfg(test)]
-pub(super) fn insert_command_editor_text(
-    host: &mut WindowHost,
-    tab_id: TabId,
-    text: String,
-) -> Result<EditorPasteOutcome, &'static str> {
-    insert_command_editor_paste(host, tab_id, text, None)
+pub(super) const EDITOR_PASTE_UNAVAILABLE: &str =
+    "Paste canceled because the command editor closed";
+
+// The editor rebuilds syntax spans for the whole draft on the window thread.
+pub(super) const MAX_EDITOR_PASTE_BYTES: usize = 64 * 1024;
+
+pub(super) struct EditorPasteTarget {
+    pub(super) terminal: PasteTerminalState,
+    context: super::CommandEditorContext,
+    config: Arc<CommandEditorConfig>,
 }
 
-pub(super) fn insert_command_editor_paste(
+pub(super) fn editor_paste_target(
     host: &mut WindowHost,
     tab_id: TabId,
-    text: String,
     expected: Option<PasteTerminalState>,
-) -> Result<EditorPasteOutcome, &'static str> {
+) -> Result<EditorPasteTarget, &'static str> {
     let config = command_editor_config(&host.render);
     if !config.enabled {
         return Err(EDITOR_PASTE_UNAVAILABLE);
@@ -225,15 +176,43 @@ pub(super) fn insert_command_editor_paste(
         .endpoints
         .get_mut(&tab_id)
         .ok_or(EDITOR_PASTE_UNAVAILABLE)?;
-    let (target, context) =
+    let (terminal, context) =
         prepare_editor_paste(endpoint, expected)?.ok_or(EDITOR_PASTE_UNAVAILABLE)?;
-    if let Some(actions) = pending_editor_actions(endpoint) {
-        actions.push(DeferredEditorAction::Paste { text, target });
-        return Ok(EditorPasteOutcome::Queued);
-    }
+    Ok(EditorPasteTarget {
+        terminal,
+        context,
+        config,
+    })
+}
 
+pub(super) fn apply_command_editor_paste(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    text: String,
+    expected: Option<PasteTerminalState>,
+) -> Result<(), &'static str> {
+    let target = editor_paste_target(host, tab_id, expected)?;
+    apply_prepared_editor_paste(host, tab_id, text, target)
+}
+
+pub(super) fn apply_prepared_editor_paste(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    text: String,
+    target: EditorPasteTarget,
+) -> Result<(), &'static str> {
+    let EditorPasteTarget {
+        terminal,
+        context,
+        config,
+    } = target;
+    let endpoint = host
+        .input
+        .endpoints
+        .get(&tab_id)
+        .ok_or(EDITOR_PASTE_UNAVAILABLE)?;
     // Count the original bytes so newline normalization also stays bounded.
-    if endpoint.command_editor.len_after_insert(text.len()) > MAX_EDITOR_PASTE_BYTES {
+    if endpoint.shell_editor.editor.len_after_insert(text.len()) > MAX_EDITOR_PASTE_BYTES {
         return Err("Paste exceeds the command editor size limit");
     }
     let settings = prepare_command_editor_settings(host, tab_id, &config, context, false)
@@ -244,20 +223,24 @@ pub(super) fn insert_command_editor_paste(
         .get_mut(&tab_id)
         .ok_or(EDITOR_PASTE_UNAVAILABLE)?;
     commands41::apply_input(
-        &mut endpoint.command_editor,
+        &mut endpoint.shell_editor.editor,
         super::command_editor::editor_paste_input(text),
         &settings,
     );
-    let view = command_editor_view(&mut endpoint.command_editor, &settings, config.vim_mode);
+    let view = command_editor_view(
+        &mut endpoint.shell_editor.editor,
+        &settings,
+        config.vim_mode,
+    );
     if set_command_editor_view(
         host,
         tab_id,
         Some(view),
         Some(&settings),
         ShellEditPolicy::Paste,
-        Some(target),
+        Some(terminal),
     )? {
-        Ok(EditorPasteOutcome::Applied)
+        Ok(())
     } else {
         Err(EDITOR_PASTE_UNAVAILABLE)
     }
@@ -276,7 +259,7 @@ fn editor_command_words(
         config,
         endpoint.launch.environment.as_deref(),
         current_dir,
-        endpoint.hooked_shell,
+        endpoint.shell_editor.shell,
     );
     let proxy = host.render.event_proxy.clone();
     host.command.catalogs.get_or_load(key, |key| {
@@ -305,7 +288,7 @@ pub(super) fn prepare_command_editor_settings(
             .retry_exhausted_request(tab_id);
     }
     let target = host.input.endpoints.get(&tab_id)?;
-    let shell = target.hooked_shell;
+    let shell = target.shell_editor.shell;
     let allow_multiline_history = context.can_replay_multiline(shell);
     Some(EditorSettings {
         completion_words: config.completions.clone(),
@@ -364,7 +347,8 @@ pub(crate) fn toggle_command_editor(host: &mut WindowHost) {
         "Command editor: off"
     } else if active_target.is_some_and(|target| {
         target
-            .hooked_shell
+            .shell_editor
+            .shell
             .is_none_or(|shell| shell == hooks41::Shell::Nushell)
             && !target.terminal.lock().has_seen_authenticated_shell_prompt()
     }) {
@@ -477,7 +461,7 @@ mod tests {
             terminal.process(markers);
             let (mut endpoint, _pty, _reader) =
                 super::super::test_support::test_pty(id, terminal.inner, "exec cat");
-            endpoint.hooked_shell = hooked_shell;
+            endpoint.shell_editor.shell = hooked_shell;
             host.input.active_tab = Some(id);
             host.input.endpoints.insert(id, endpoint);
             std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)

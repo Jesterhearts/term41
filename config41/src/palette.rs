@@ -232,6 +232,28 @@ struct AnsiColors {
     white: Option<String>,
 }
 
+impl AnsiColors {
+    fn apply(
+        &self,
+        palette: &mut [Srgb<u8>],
+        group: &str,
+    ) {
+        let colors = [
+            ("black", &self.black),
+            ("red", &self.red),
+            ("green", &self.green),
+            ("yellow", &self.yellow),
+            ("blue", &self.blue),
+            ("magenta", &self.magenta),
+            ("cyan", &self.cyan),
+            ("white", &self.white),
+        ];
+        for (color, (name, field)) in palette.iter_mut().zip(colors) {
+            *color = parse_color_or_default(field, *color, &format!("colors.{group}.{name}"));
+        }
+    }
+}
+
 /// Try to parse a hex color, logging a warning on failure and returning the
 /// provided fallback.
 fn parse_color_or_default(
@@ -323,30 +345,12 @@ pub(crate) fn build_palette(colors: Option<ColorsConfig>) -> ColorPalette {
             .and_then(|s| parse_color_optional(s, "colors.selection.text"));
     }
 
-    if let Some(ref n) = c.normal {
-        let names = [
-            "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
-        ];
-        let fields = [
-            &n.black, &n.red, &n.green, &n.yellow, &n.blue, &n.magenta, &n.cyan, &n.white,
-        ];
-        for (i, (field, name)) in fields.iter().zip(names.iter()).enumerate() {
-            pal.ansi[i] =
-                parse_color_or_default(field, pal.ansi[i], &format!("colors.normal.{name}"));
-        }
+    let (normal, bright) = pal.ansi.split_at_mut(8);
+    if let Some(colors) = &c.normal {
+        colors.apply(normal, "normal");
     }
-
-    if let Some(ref b) = c.bright {
-        let names = [
-            "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
-        ];
-        let fields = [
-            &b.black, &b.red, &b.green, &b.yellow, &b.blue, &b.magenta, &b.cyan, &b.white,
-        ];
-        for (i, (field, name)) in fields.iter().zip(names.iter()).enumerate() {
-            pal.ansi[8 + i] =
-                parse_color_or_default(field, pal.ansi[8 + i], &format!("colors.bright.{name}"));
-        }
+    if let Some(colors) = &c.bright {
+        colors.apply(bright, "bright");
     }
 
     pal

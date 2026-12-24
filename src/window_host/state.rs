@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -22,11 +22,9 @@ use renderer41::PreeditState;
 use renderer41::TabContextMenu;
 pub(crate) use renderer41::TabId;
 use smol_str::SmolStr;
-use terminal41::KittyFileRequest;
 use terminal41::TermSnapshotOutput;
 use terminal41::Terminal;
 use terminal41::TerminalThread;
-use terminal41::io::clipboard::ClipboardApproval;
 use winit::event::MouseButton;
 use winit::keyboard::Key;
 use winit::keyboard::KeyLocation;
@@ -34,10 +32,16 @@ use winit::keyboard::ModifiersState;
 use winit::keyboard::PhysicalKey;
 use winit::window::Window;
 
+use super::editor_history::RecentHistoryCache;
+use super::editor_history::RecentHistoryKey;
+use super::editor_history::SessionShellHistory;
+use super::editor_history::ShellHistoryProvider;
 use super::history_deletion::HistoryDeletionSelection;
-use super::paste::PasteTerminalState;
+use super::kitty_files::PendingKittyFileReplies;
 use super::paste::PendingLocalPaste;
 use super::paste::PreparedLocalPaste;
+use super::terminal_state::PasteId;
+use super::terminal_state::PasteTerminalState;
 use crate::app_events::WindowProxy;
 use crate::command_catalog::CommandCatalog;
 use crate::history_runtime::SharedHistoryWriter;
@@ -183,7 +187,7 @@ pub(crate) enum TabMessage {
         entries: Option<Arc<[HistoryEntry]>>,
     },
     LocalPasteReady {
-        requested_at: Instant,
+        id: PasteId,
         paste: PreparedLocalPaste,
     },
 }
@@ -203,20 +207,46 @@ pub(crate) struct InputEndpoint {
     pub(crate) terminal_worker: std::sync::Weak<terminal41::TerminalThread>,
     pub(crate) writer: PtyWriter,
     pub(crate) pending_focus_report: Option<super::input::PendingFocusReport>,
+    pub(super) pending_kitty_file_replies: PendingKittyFileReplies,
     pub(crate) foreground: pty_pipe41::PtyForeground,
     pub(crate) job_watch: Option<super::notifications::JobWatch>,
     pub(crate) recorder: RecorderControl,
     pub(crate) recording_start: RecordingStart,
-    pub(crate) command_editor: CommandEditor,
-    pub(crate) hooked_shell: Option<hooks41::Shell>,
-    pub(crate) shell_editing: super::shell_editing::ShellEditing,
+    pub(crate) shell_editor: TabShellEditor,
     pub(crate) pending_local_paste: Option<PendingLocalPaste>,
     pub(crate) shell_history: SessionShellHistory,
     pub(crate) launch: SessionLaunchData,
     pub(crate) route: Arc<SessionRoute>,
 }
 
+pub(crate) struct TabShellEditor {
+    pub(crate) editor: CommandEditor,
+    pub(crate) shell: Option<hooks41::Shell>,
+    pub(super) editing: super::shell_editing::ShellEditing,
+}
+
 impl InputEndpoint {
+    pub(super) fn paste_target(
+        &self,
+        terminal: &Terminal,
+    ) -> PasteTerminalState {
+        PasteTerminalState::capture(terminal, self.foreground.process_group())
+    }
+
+    pub(super) fn paste_target_matches(
+        &self,
+        target: PasteTerminalState,
+        terminal: &Terminal,
+    ) -> bool {
+        !self.route.exited.load(Ordering::Acquire) && self.paste_target(terminal) == target
+    }
+
+    pub(super) fn terminal_paste_pending(&self) -> bool {
+        self.pending_local_paste.as_ref().is_some_and(|paste| {
+            paste.destination() == super::paste::LocalPasteDestination::Terminal
+        })
+    }
+
     pub(crate) fn new(
         terminal: Arc<Mutex<Terminal>>,
         snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
@@ -235,14 +265,17 @@ impl InputEndpoint {
             terminal_worker,
             writer,
             pending_focus_report: None,
+            pending_kitty_file_replies: PendingKittyFileReplies::default(),
             foreground: pty.foreground(),
             job_watch: (!route.retain_on_exit && pty.shell_prompt_token().is_none())
                 .then(Default::default),
             recorder,
             recording_start: RecordingStart::Idle,
-            command_editor: CommandEditor::new(),
-            hooked_shell: pty.hooked_shell(),
-            shell_editing: Default::default(),
+            shell_editor: TabShellEditor {
+                editor: CommandEditor::new(),
+                shell: pty.hooked_shell(),
+                editing: Default::default(),
+            },
             pending_local_paste: None,
             shell_history: Default::default(),
             launch,
@@ -257,20 +290,6 @@ pub(crate) struct SessionLaunchData {
     pub(crate) directory: Option<PathBuf>,
     /// The original launcher's mask for follow-up tabs and windows.
     pub(crate) umask: Option<u16>,
-}
-
-#[derive(Default)]
-pub(crate) struct SessionShellHistory {
-    pub(crate) provider: ShellHistoryProvider,
-    pub(crate) loaded: Option<(usize, Arc<[HistoryEntry]>)>,
-    pub(crate) loading: bool,
-    pub(crate) next_load: Option<(usize, Instant)>,
-}
-
-#[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct ShellHistoryProvider {
-    pub(crate) reported: Option<terminal41::ShellHistoryFile>,
-    pub(crate) directory: Option<PathBuf>,
 }
 
 pub(crate) use renderer41::RecordingPopup as RecordingPopupView;
@@ -292,46 +311,6 @@ pub(crate) enum HistoryConfirmation {
     ClearAll,
     ClearDirectory(history41::DirectoryKey),
     DeleteEntries(HistoryDeletionSelection),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PermissionDecision {
-    Allow,
-    Deny,
-}
-
-pub(crate) enum PermissionRequest {
-    Clipboard(ClipboardApproval, Option<u32>),
-    KittyFile(Box<KittyFileRequest>),
-    ItermDownload(terminal41::ItermDownload),
-    SaveDownloadCopy {
-        path: PathBuf,
-        bytes: Vec<u8>,
-    },
-    OpenLink(String),
-    RawPaste {
-        requested_at: Instant,
-        target: PasteTerminalState,
-        text: String,
-    },
-}
-
-impl PermissionRequest {
-    pub(crate) fn coalesces_with(
-        &self,
-        other: &Self,
-    ) -> bool {
-        match (self, other) {
-            (Self::KittyFile(a), Self::KittyFile(b)) => a.coalesces_with(b),
-            (Self::OpenLink(a), Self::OpenLink(b)) => a == b,
-            _ => false,
-        }
-    }
-}
-
-pub(crate) struct PermissionModalState {
-    pub(crate) tab_id: TabId,
-    pub(crate) request: PermissionRequest,
 }
 
 pub(crate) enum OverlayMousePress {
@@ -457,9 +436,7 @@ impl InputState {
             return;
         }
         for view in self.command_editor_views.values_mut() {
-            view.completion = None;
-            view.candidates.clear();
-            view.candidate_index = 0;
+            super::command_editor::clear_view_completions(view);
         }
     }
 
@@ -727,7 +704,7 @@ pub(in crate::window_host) struct CommandRuntime {
     pub(in crate::window_host) path_completions: super::path_completion::PathCompletions,
     pub(in crate::window_host) catalogs: crate::command_catalog::CommandCatalogs,
     pub(in crate::window_host) history_writer: SharedHistoryWriter,
-    pub(in crate::window_host) recent_history: HashMap<RecentHistoryKey, RecentHistory>,
+    pub(in crate::window_host) recent_history: RecentHistoryCache,
 }
 
 impl CommandRuntime {
@@ -740,28 +717,6 @@ impl CommandRuntime {
             recent_history: Default::default(),
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct RecentHistoryKey {
-    pub(crate) cwd: PathBuf,
-    pub(crate) limit: usize,
-    pub(crate) physical: bool,
-}
-
-#[derive(Default)]
-pub(crate) struct RecentHistory {
-    pub(crate) entries: Arc<[HistoryEntry]>,
-    pub(crate) load: RecentHistoryLoad,
-    pub(crate) next_load: Option<Instant>,
-}
-
-#[derive(Default, PartialEq, Eq)]
-pub(crate) enum RecentHistoryLoad {
-    #[default]
-    Idle,
-    Pending,
-    Invalidated,
 }
 
 pub(crate) struct RenderRuntime {
@@ -777,7 +732,8 @@ pub(crate) struct RenderRuntime {
 
 #[derive(Default)]
 pub(in crate::window_host) struct KeyboardRuntime {
-    pub(in crate::window_host) rejected_paste_submit: Option<(TabId, Instant)>,
+    pub(in crate::window_host) rejected_paste_submit:
+        Option<super::paste::submit_guard::RejectedPasteSubmit>,
     pub(crate) modifiers: ModifiersState,
     pub(crate) lock_keys: terminal41::KittyKeys,
     pub(in crate::window_host) physical_modifiers: PhysicalModifierState,
@@ -922,11 +878,11 @@ pub(crate) struct ModalRuntime {
     pub(super) history_filter_in_flight: Option<u64>,
     pub(super) history_filter_scorer: Option<super::fuzzy::FuzzyScorer>,
     pub(crate) recording: super::recording::RecordingModalState,
-    pub(crate) permission_modal: Option<PermissionModalState>,
+    pub(crate) permissions: super::permissions::PermissionQueue,
     pub(crate) pending_download: Option<super::downloads::PendingDownload>,
     pub(crate) confirmation: Option<Confirmation>,
     pub(super) pending_close_confirmation: Option<PendingCloseConfirmation>,
-    pub(crate) queued_permission_requests: VecDeque<(TabId, PermissionRequest)>,
+
     pub(crate) toast_deadline: Option<Instant>,
 }
 
@@ -938,7 +894,7 @@ pub(super) struct PendingCloseConfirmation {
 impl ModalRuntime {
     pub(super) fn active_modal(&self) -> Option<ModalInput> {
         modal_priority(
-            self.permission_modal.is_some(),
+            self.permissions.active().is_some(),
             self.confirmation.is_some(),
             self.recording_popup,
             self.window_picker.is_some(),
@@ -947,17 +903,13 @@ impl ModalRuntime {
         )
     }
 
-    pub(super) fn on_tab_removed(
+    pub(super) fn remove_tab_picker(
         &mut self,
         tab_id: TabId,
-    ) -> (bool, bool) {
-        let picker_closed = self
-            .window_picker
+    ) -> bool {
+        self.window_picker
             .take_if(|picker| picker.tab_id() == tab_id)
-            .is_some();
-        let recording_closed = matches!(self.recording,
-            super::recording::RecordingModalState::PendingStart { tab_id: owner, .. } if owner == tab_id);
-        (picker_closed, recording_closed)
+            .is_some()
     }
 
     pub(crate) fn invalidate_history_lookup(&mut self) -> u64 {
@@ -1119,6 +1071,8 @@ impl PhysicalModifierState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::window_host::PermissionDecision;
+    use crate::window_host::PermissionRequest;
 
     #[test]
     fn pending_dialogs_take_focus_and_render_in_priority_order() {
@@ -1137,10 +1091,12 @@ mod tests {
         crate::window_host::command_palette::open_command_palette(&mut host);
         host.modals.confirmation = Some(Confirmation::CloseWindow(vec![TabId(1), TabId(2)]));
         host.set_history_confirmation_view(Some(confirmation.clone()));
-        host.modals.permission_modal = Some(PermissionModalState {
-            tab_id: TabId(1),
-            request: PermissionRequest::OpenLink("https://example.com".into()),
-        });
+        host.modals.permissions.enqueue(
+            Some(TabId(1)),
+            TabId(1),
+            PermissionRequest::OpenLink("https://example.com".into()),
+        );
+        host.modals.permissions.show_next();
         host.set_permission_view(PermissionModal::new("Access clipboard?".into()));
         let geometry = renderer41::card::ConsentGeometry {
             cell: (8.0, 16.0),
@@ -1158,7 +1114,7 @@ mod tests {
             .acknowledge_presentation(true, geometry, 0.0, now);
         assert!(!confirmation.was_presented_at(geometry));
         assert!(!recording.was_presented_at(geometry, 0.0));
-        host.modals.permission_modal = None;
+        host.modals.permissions.settle(PermissionDecision::Deny);
         host.dismiss_permission_view();
 
         assert_eq!(modal_input_owner(&host), Some(ModalInput::Confirmation));

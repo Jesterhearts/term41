@@ -2,6 +2,7 @@ use std::io;
 use std::io::Write;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -111,6 +112,11 @@ pub(super) fn permission_details(download: &ItermDownload) -> String {
     let size = download.bytes.len();
     let unit = if size == 1 { "byte" } else { "bytes" };
     format!("Save incoming file?\n{name} ({size} {unit})")
+}
+
+pub(super) fn save_copy_permission_details(path: &Path) -> String {
+    let path = super::permissions::escape_debug_inline(&path.to_string_lossy());
+    format!("Save a numbered copy?\n{path}")
 }
 
 pub(super) fn start_save(
@@ -295,41 +301,40 @@ fn save_staged_download(
     ))
 }
 
+pub(super) enum SaveFollowup {
+    AdvanceModals,
+    ConfirmCopy(TabId, PermissionRequest),
+}
+
 pub(super) fn finish_save(
     host: &mut WindowHost,
     approval: &Arc<AtomicBool>,
     result: io::Result<SaveOutcome>,
-) {
-    if host
+) -> Option<SaveFollowup> {
+    let Some(download) = host
         .modals
         .pending_download
-        .as_ref()
-        .is_none_or(|pending| !Arc::ptr_eq(&pending.approval, approval))
-    {
+        .take_if(|pending| Arc::ptr_eq(&pending.approval, approval))
+    else {
         if let Ok(SaveOutcome::Saved(path)) = result {
             show_toast(host, format!("File saved to {}", path.display()));
         }
-        return;
-    }
-    if let Some(download) = host.modals.pending_download.take() {
-        match result {
-            Ok(SaveOutcome::Saved(path)) => {
-                show_toast(host, format!("File saved to {}", path.display()));
-            }
-            Ok(SaveOutcome::ConfirmSaveCopy { path, bytes }) => {
-                crate::window_host::permissions::request_permission(
-                    host,
-                    download.tab_id,
-                    PermissionRequest::SaveDownloadCopy { path, bytes },
-                );
-            }
-            Err(error) => {
-                show_toast(host, format!("Could not save file: {error}"));
-            }
-            _ => {}
+        return None;
+    };
+    match result {
+        Ok(SaveOutcome::Saved(path)) => {
+            show_toast(host, format!("File saved to {}", path.display()));
         }
+        Ok(SaveOutcome::ConfirmSaveCopy { path, bytes }) => {
+            return Some(SaveFollowup::ConfirmCopy(
+                download.tab_id,
+                PermissionRequest::SaveDownloadCopy { path, bytes },
+            ));
+        }
+        Err(error) => show_toast(host, format!("Could not save file: {error}")),
+        Ok(SaveOutcome::Canceled) => {}
     }
-    crate::window_host::modals::advance_pending_modals(host);
+    Some(SaveFollowup::AdvanceModals)
 }
 
 #[cfg(test)]
@@ -407,13 +412,15 @@ mod tests {
             match mode.to_str().unwrap() {
                 "missing" | "failed" => {
                     assert!(result.is_err());
-                    finish_save(&mut host, &approval, result);
+                    host.handle_message(WindowMessage::DownloadFinished(approval, result))
+                        .unwrap();
                     let state = host.render.input_state.lock();
                     assert!(state.toast.as_ref().unwrap().text.contains("Zenity"));
                 }
                 "cancel" | "revoked" => {
                     assert!(matches!(result, Ok(SaveOutcome::Canceled)));
-                    finish_save(&mut host, &approval, result);
+                    host.handle_message(WindowMessage::DownloadFinished(approval, result))
+                        .unwrap();
                     assert!(host.render.input_state.lock().toast.is_none());
                     if let Some(pid) = revoked_pid {
                         assert!(!PathBuf::from(format!("/proc/{pid}")).exists());
@@ -422,7 +429,8 @@ mod tests {
                 "saved" => {
                     let path = std::env::current_dir().unwrap().join("download");
                     assert!(matches!(&result, Ok(SaveOutcome::Saved(saved)) if saved == &path));
-                    finish_save(&mut host, &approval, result);
+                    host.handle_message(WindowMessage::DownloadFinished(approval, result))
+                        .unwrap();
                     assert_eq!(fs::read(path).unwrap(), b"incoming");
                 }
                 _ => panic!("unexpected picker test mode: {mode:?}"),
@@ -482,27 +490,28 @@ mod tests {
         let id = TabId(1);
         host.input.active_tab = Some(id);
         run_save_worker(&mut host, id, |_, _| panic!("test worker failure"));
-        crate::window_host::permissions::request_permission(
+        crate::window_host::permission_dispatch::request_permission(
             &mut host,
             id,
             PermissionRequest::OpenLink("https://example.org".to_owned()),
         );
         crate::window_host::modals::advance_pending_modals(&mut host);
-        assert!(host.modals.permission_modal.is_none());
-        assert_eq!(host.modals.queued_permission_requests.len(), 1);
+        assert!(host.modals.permissions.active().is_none());
+        assert_eq!(host.modals.permissions.queued().len(), 1);
 
         let (approval, result) = receive_save_result(&events);
         assert!(result.is_err());
-        finish_save(&mut host, &approval, result);
+        host.handle_message(WindowMessage::DownloadFinished(approval, result))
+            .unwrap();
         assert!(host.modals.pending_download.is_none());
-        assert!(host.modals.permission_modal.is_some());
+        assert!(host.modals.permissions.active().is_some());
     }
 
     #[cfg(unix)]
     #[test]
     fn an_existing_file_requires_approval_to_save_a_copy() {
         use super::super::PermissionDecision;
-        use crate::window_host::permissions::settle_permission_modal;
+        use crate::window_host::permission_dispatch::settle_permission_modal;
 
         let (mut host, events) = super::super::headless_host();
         let id = TabId(1);
@@ -521,10 +530,11 @@ mod tests {
             save_download(destination, b"incoming".to_vec(), false, approval)
         });
         let (approval, result) = receive_save_result(&events);
-        finish_save(&mut host, &approval, result);
+        host.handle_message(WindowMessage::DownloadFinished(approval, result))
+            .unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"original");
         assert!(matches!(
-            &host.modals.permission_modal.as_ref().unwrap().request,
+            &host.modals.permissions.active().as_ref().unwrap().request,
             PermissionRequest::SaveDownloadCopy { path: offered, .. } if offered == &path
         ));
 
@@ -534,7 +544,8 @@ mod tests {
         let (approval, result) = receive_save_result(&events);
         let expected_copy = dir.path().join("download (2)");
         assert!(matches!(&result, Ok(SaveOutcome::Saved(copy)) if copy == &expected_copy));
-        finish_save(&mut host, &approval, result);
+        host.handle_message(WindowMessage::DownloadFinished(approval, result))
+            .unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"intervening save");
         assert_eq!(
             fs::read(dir.path().join("download (1)")).unwrap(),
@@ -592,7 +603,7 @@ mod tests {
             Ok(SaveOutcome::Canceled)
         });
         super::super::events::activate_input_tab(&mut host, Some(new));
-        crate::window_host::permissions::request_permission(
+        crate::window_host::permission_dispatch::request_permission(
             &mut host,
             new,
             PermissionRequest::ItermDownload(ItermDownload {
@@ -600,7 +611,10 @@ mod tests {
                 bytes: vec![1],
             }),
         );
-        assert_eq!(host.modals.permission_modal.as_ref().unwrap().tab_id, new);
+        assert_eq!(
+            host.modals.permissions.active().as_ref().unwrap().tab_id,
+            new
+        );
         assert!(host.modals.pending_download.is_none());
         let (resume_new, wait_new) = mpsc::channel();
         run_save_worker(&mut host, new, move |approval, _| {
@@ -610,11 +624,13 @@ mod tests {
         });
         resume.send(()).unwrap();
         let (old_approval, result) = receive_save_result(&events);
-        finish_save(&mut host, &old_approval, result);
+        host.handle_message(WindowMessage::DownloadFinished(old_approval, result))
+            .unwrap();
         assert_eq!(host.modals.pending_download.as_ref().unwrap().tab_id, new);
         resume_new.send(()).unwrap();
         let (approval, result) = receive_save_result(&events);
-        finish_save(&mut host, &approval, result);
+        host.handle_message(WindowMessage::DownloadFinished(approval, result))
+            .unwrap();
         assert!(host.modals.pending_download.is_none());
     }
 

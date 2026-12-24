@@ -91,6 +91,8 @@ pub use crate::dynamic_color::BackgroundColor;
 #[doc(hidden)]
 pub use crate::dynamic_color::RuntimeColorOverrides;
 pub use crate::effects::ItermDownload;
+pub use crate::effects::KittyFileDenials;
+pub use crate::effects::MAX_PENDING_KITTY_FILE_REPLIES;
 pub use crate::effects::MAX_PERMISSION_REQUESTS;
 pub use crate::effects::TerminalEffects;
 pub use crate::graphics::KittyFileRequest;

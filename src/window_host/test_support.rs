@@ -379,7 +379,7 @@ fn test_pty_with_options(
         Arc::new(crate::session::SessionRoute::new(Default::default(), false)),
     );
     endpoint.job_watch = None;
-    endpoint.hooked_shell = None;
+    endpoint.shell_editor.shell = None;
     (endpoint, pty, reader)
 }
 

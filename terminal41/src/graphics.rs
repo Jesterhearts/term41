@@ -9,6 +9,7 @@ use self::deletion::kitty_delete_selector_supported;
 use self::deletion::reclaim_kitty_images;
 use self::deletion::remove_detached_screen_placements;
 use self::file::KittyFileAction;
+use self::file::KittyFileRequests;
 use self::file::decode_kitty_file_request;
 use self::file::display_target;
 use self::file::handle_file_request;
@@ -232,10 +233,15 @@ fn dispatch_kitty_command(
         generation: terminal.protocol.kitty_file_policy_generation,
     };
     let mut auto_approved = Vec::new();
-    let file_requests = if file_policy.permission == PermissionPolicy::Allow {
-        &mut auto_approved
-    } else {
-        &mut effects.kitty_file_requests
+    let mut file_requests = KittyFileRequests {
+        pending: if file_policy.permission == PermissionPolicy::Allow {
+            &mut auto_approved
+        } else {
+            &mut effects.kitty_file_requests
+        },
+        denials: terminal
+            .defer_kitty_file_denials
+            .then(|| effects.kitty_file_denials.get_or_insert_default()),
     };
     if matches!(cmd.action, b'a' | b'c') {
         animation::handle_control(&cmd, access, c1_mode, pending_output);
@@ -249,7 +255,7 @@ fn dispatch_kitty_command(
             c1_mode,
             pending_output,
             limits,
-            file_requests,
+            &mut file_requests,
             file_policy,
         );
         apply_auto_approved(access, auto_approved, pending_output);
@@ -258,7 +264,7 @@ fn dispatch_kitty_command(
     let screen_epoch = terminal.images.screen_epoch;
     let reading_position = screen::reading_position(&terminal.active, &terminal.viewport);
     let cell_size = CellDimensions::from_terminal(terminal);
-    let request_start = file_requests.len();
+    let request_start = file_requests.pending.len();
     let store = &mut terminal.images.kitty_images;
     let previous_identity = file::replacement_identity(store, &cmd);
     let replaced_virtual = (cmd.action == b'p' && !cmd.virtual_placement && cmd.placement_id != 0)
@@ -272,7 +278,7 @@ fn dispatch_kitty_command(
             c1_mode,
             pending_output,
             limits,
-            file_requests,
+            &mut file_requests,
             file_policy,
         ),
         b't' | b'T' => handle_kitty_transmit(
@@ -281,7 +287,7 @@ fn dispatch_kitty_command(
             KittyTransmissionState::borrow(terminal),
             c1_mode,
             pending_output,
-            file_requests,
+            &mut file_requests,
             file_policy,
             screen_epoch,
         ),
@@ -299,7 +305,7 @@ fn dispatch_kitty_command(
         cell_size,
         &cmd,
         previous_identity,
-        &mut file_requests[request_start..],
+        &mut file_requests.pending[request_start..],
     );
     let store = &mut terminal.images.kitty_images;
     if replaced_virtual.is_some_and(|id| store.virtual_placement(id, cmd.placement_id).is_none()) {
@@ -923,7 +929,7 @@ fn handle_kitty_query(
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
     limits: TerminalLimits,
-    file_requests: &mut Vec<KittyFileRequest>,
+    file_requests: &mut KittyFileRequests<'_>,
     file_policy: KittyFilePolicy,
 ) {
     let id = response_image_id(cmd);
@@ -972,7 +978,7 @@ fn handle_kitty_transmit(
     state: KittyTransmissionState<'_>,
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
-    file_requests: &mut Vec<KittyFileRequest>,
+    file_requests: &mut KittyFileRequests<'_>,
     file_policy: KittyFilePolicy,
     screen_epoch: u64,
 ) {

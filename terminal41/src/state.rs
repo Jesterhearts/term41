@@ -86,6 +86,7 @@ pub struct Terminal {
 
     /// Permission replies awaiting delivery by the terminal thread.
     pub(crate) pending_host_replies: Vec<u8>,
+    pub(crate) defer_kitty_file_denials: bool,
 
     /// Configured palette change reports awaiting delivery by the terminal
     /// thread.
@@ -320,6 +321,7 @@ impl Terminal {
             modes: TerminalModes::new(),
             pending_resize_report: Vec::new(),
             pending_host_replies: Vec::new(),
+            defer_kitty_file_denials: false,
             pending_color_scheme_reports: Vec::new(),
             view_hidden: false,
             pending_visibility_reports: Vec::new(),

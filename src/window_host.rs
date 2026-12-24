@@ -14,12 +14,14 @@ mod history_deletion;
 mod input;
 mod interaction;
 mod keyboard;
+mod kitty_files;
 mod lifecycle;
 mod modals;
 mod mouse;
 mod notifications;
 mod paste;
 mod path_completion;
+mod permission_dispatch;
 mod permissions;
 mod recording;
 mod selection;
@@ -28,6 +30,7 @@ mod shell_editing;
 mod startup;
 mod state;
 mod tab_preview;
+mod terminal_state;
 mod window_picker;
 
 #[cfg(target_os = "linux")]
@@ -73,6 +76,8 @@ pub(crate) use modals::confirm_dialog;
 pub(crate) use mouse::finish_tab_drag;
 pub(crate) use mouse::tab_drop_before;
 pub(crate) use mouse::tab_drop_in_bar;
+use permissions::PermissionDecision;
+use permissions::PermissionRequest;
 #[cfg(test)]
 pub(crate) use recording::RecordingModalState;
 #[cfg(test)]
@@ -109,24 +114,18 @@ use state::MouseReportPosition;
 pub(crate) use state::MouseRuntime;
 use state::NewTabEvent;
 use state::NewTabInput;
-use state::PermissionDecision;
-use state::PermissionModalState;
-use state::PermissionRequest;
 use state::PhysicalModifierState;
 use state::PopupRerunPasteTarget;
-use state::RecentHistoryKey;
-use state::RecentHistoryLoad;
 #[cfg(test)]
 pub(crate) use state::RecordingPopupSlot;
 use state::RecordingPopupView;
+#[cfg(test)]
 use state::RecordingStart;
 pub(crate) use state::RenderRuntime;
 use state::ReportedMousePress;
 use state::SelectionAutoscroll;
 use state::SelectionCopySource;
 pub(crate) use state::SessionLaunchData;
-use state::SessionShellHistory;
-use state::ShellHistoryProvider;
 pub(crate) use state::SoftwareMessage;
 pub(crate) use state::StartupState;
 #[cfg(feature = "hardware-accelerated")]

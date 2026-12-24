@@ -150,6 +150,7 @@ impl App {
             clipboard_replies,
             clipboard_requests,
             kitty_file_requests: _,
+            kitty_file_denials: _,
             bell,
             input_context_changed: _,
             text_area_changed: _,

@@ -219,7 +219,7 @@ fn append_word_piece(
     while let Some(ch) = text.chars().next() {
         let rest = &text[ch.len_utf8()..];
         let escaped = match quote {
-            Some(quote) => quoted_escape(text, quote, syntax),
+            Some(quote) => quoted_escape(ch, text, quote, syntax),
             None if Some(ch) == syntax.unquoted_escape() => rest
                 .chars()
                 .next()
@@ -238,7 +238,7 @@ fn append_word_piece(
     }
 }
 
-fn is_redirect_fd(
+pub(crate) fn is_redirect_fd(
     operator: &str,
     word: &str,
 ) -> bool {

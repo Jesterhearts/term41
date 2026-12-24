@@ -2172,8 +2172,8 @@ mod tests {
             .get_mut(transfer.destination)
             .unwrap();
         target.handle_tab_message(MOVED, TabMessage::PermissionRequestsReady);
-        assert!(target.modals.permission_modal.is_some());
-        assert_eq!(target.modals.queued_permission_requests.len(), 1);
+        assert!(target.modals.permissions.active().is_some());
+        assert_eq!(target.modals.permissions.queued().len(), 1);
 
         let mut reader = transfer.reader.take().unwrap();
         transfer.stop_target_renderer(target_renderer);

@@ -94,13 +94,6 @@ pub(crate) fn double_quoted_escape_consumes(
     }
 }
 
-pub(crate) fn fish_single_quoted_escape(text: &str) -> Option<char> {
-    text.strip_prefix('\\')?
-        .chars()
-        .next()
-        .filter(|ch| matches!(ch, '\\' | '\''))
-}
-
 pub(crate) fn is_operator_char(ch: char) -> bool {
     matches!(ch, '|' | '&' | ';' | '<' | '>' | '(' | ')')
 }
@@ -252,7 +245,7 @@ impl<'a> ShellLexer<'a> {
                 self.position += 2;
                 continue;
             }
-            if let Some((_, bytes)) = quoted_escape(remaining, quote, self.syntax) {
+            if let Some((_, bytes)) = quoted_escape(ch, remaining, quote, self.syntax) {
                 self.position += bytes;
             } else {
                 self.position += ch.len_utf8();
@@ -469,27 +462,35 @@ fn variable_len(
 
 /// Decode an escape at the start of quoted content, if it consumes a literal.
 pub(crate) fn quoted_escape(
+    ch: char,
     text: &str,
     quote: char,
     syntax: ShellSyntax,
 ) -> Option<(char, usize)> {
-    let mut chars = text.chars();
-    let ch = chars.next()?;
-    let next = chars.next()?;
-    let escaped = if quote == '\'' && syntax == ShellSyntax::Fish {
-        fish_single_quoted_escape(text)?
-    } else if syntax == ShellSyntax::PowerShell
-        && syntax.closes_quote(quote, ch)
-        && syntax.closes_quote(quote, next)
-    {
-        ch
-    } else if quote == '"'
-        && ch == syntax.escape_character()
-        && double_quoted_escape_consumes(next, syntax)
-    {
-        next
-    } else {
-        return None;
+    // Only an escape prefix needs a lookahead. Callers already decoded ch.
+    let (escaped, next) = match (quote, syntax) {
+        ('\'', ShellSyntax::Fish) if ch == '\\' => {
+            let next = text[1..]
+                .chars()
+                .next()
+                .filter(|next| matches!(next, '\\' | '\''))?;
+            (next, next)
+        }
+        (_, ShellSyntax::PowerShell) if syntax.closes_quote(quote, ch) => {
+            let next = text[ch.len_utf8()..]
+                .chars()
+                .next()
+                .filter(|&next| syntax.closes_quote(quote, next))?;
+            (ch, next)
+        }
+        ('"', _) if ch == syntax.escape_character() => {
+            let next = text[1..]
+                .chars()
+                .next()
+                .filter(|&next| double_quoted_escape_consumes(next, syntax))?;
+            (next, next)
+        }
+        _ => return None,
     };
     Some((escaped, ch.len_utf8() + next.len_utf8()))
 }

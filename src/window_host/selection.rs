@@ -75,7 +75,7 @@ pub(crate) fn clear_command_editor_selection_for_tab(
         let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
             return false;
         };
-        clear_editor_selection(&mut target.command_editor) == EditOutcome::Updated
+        clear_editor_selection(&mut target.shell_editor.editor) == EditOutcome::Updated
     };
     if changed && host.input.active_tab == Some(tab_id) {
         refresh_command_editor_view(host);
@@ -118,48 +118,48 @@ pub(crate) fn copy_active_selection_to_clipboard(
                 .iter()
                 .any(|row| row.selected.contains(&true))
         });
-    let editor_selection = selected_text(&target.command_editor);
+    let editor_selection = selected_text(&target.shell_editor.editor);
     let source = selection_copy_source(
         terminal_has_selection,
         editor_selection.is_some(),
         editor_open,
     )?;
 
-    let payload =
-        match source {
-            SelectionCopySource::Terminal => {
-                if let Some(captured) = captured {
-                    captured
-                        .text()
-                        .map(str::to_owned)
-                        .map(|text| (CopySelection::Captured(captured), text))
-                } else {
-                    terminal.selection().cloned().and_then(|selection| {
-                        let text = captured_or_live_text(target, &terminal, presented)?;
-                        Some((
-                            CopySelection::Terminal {
-                                selection,
-                                revision: terminal.selection_revision(),
-                            },
-                            text,
-                        ))
-                    })
-                }
-            }
-            SelectionCopySource::Editor => target
-                .command_editor
-                .selection()
-                .zip(editor_selection)
-                .map(|(selection, text)| {
-                    (
-                        CopySelection::Editor {
+    let payload = match source {
+        SelectionCopySource::Terminal => {
+            if let Some(captured) = captured {
+                captured
+                    .text()
+                    .map(str::to_owned)
+                    .map(|text| (CopySelection::Captured(captured), text))
+            } else {
+                terminal.selection().cloned().and_then(|selection| {
+                    let text = captured_or_live_text(target, &terminal, presented)?;
+                    Some((
+                        CopySelection::Terminal {
                             selection,
-                            revision: target.command_editor.selection_revision(),
+                            revision: terminal.selection_revision(),
                         },
                         text,
-                    )
-                }),
-        };
+                    ))
+                })
+            }
+        }
+        SelectionCopySource::Editor => target
+            .shell_editor
+            .editor
+            .selection()
+            .zip(editor_selection)
+            .map(|(selection, text)| {
+                (
+                    CopySelection::Editor {
+                        selection,
+                        revision: target.shell_editor.editor.selection_revision(),
+                    },
+                    text,
+                )
+            }),
+    };
     let Some((selection, text)) = payload else {
         drop(terminal);
         show_toast(host, "Could not copy the selection");
@@ -259,10 +259,10 @@ pub(crate) fn finish_copy_selection(
             selection,
             revision,
         } => {
-            target.command_editor.selection_revision() == revision
-                && target.command_editor.selection() == Some(selection)
-                && selected_text(&target.command_editor).as_deref() == Some(&text)
-                && clear_editor_selection(&mut target.command_editor) == EditOutcome::Updated
+            target.shell_editor.editor.selection_revision() == revision
+                && target.shell_editor.editor.selection() == Some(selection)
+                && selected_text(&target.shell_editor.editor).as_deref() == Some(&text)
+                && clear_editor_selection(&mut target.shell_editor.editor) == EditOutcome::Updated
         }
     };
     if cleared && host.input.active_tab == Some(tab_id) {

@@ -5,6 +5,7 @@ use crate::shell_lexer::MAX_SUBSTITUTION_DEPTH;
 use crate::shell_lexer::ShellLexer;
 use crate::shell_lexer::SpanKind;
 use crate::shell_lexer::shell_assignment_value;
+use crate::shell_words::is_redirect_fd;
 
 pub fn highlight_shell(text: &str) -> Vec<HighlightSpan> {
     highlight_shell_with_syntax(text, ShellSyntax::Posix)
@@ -83,9 +84,8 @@ pub fn highlight_shell_with_syntax(
                 {
                     context.assignment_word = shell_assignment_value(raw, syntax).is_some();
                 }
-                let redirect_fd = token.word_start.is_none()
-                    && raw.bytes().all(|byte| byte.is_ascii_digit())
-                    && text[token.range.end..].starts_with(['<', '>']);
+                let redirect_fd =
+                    token.word_start.is_none() && is_redirect_fd(&text[token.range.end..], raw);
                 let preserves_command =
                     context.redirect_target || context.assignment_word || redirect_fd;
                 let kind = if preserves_command {

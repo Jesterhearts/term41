@@ -114,21 +114,6 @@ fn apply_vim_normal_text(
         }
         'o' => vim_open_line(editor, OpenLinePlacement::Below),
         'O' => vim_open_line(editor, OpenLinePlacement::Above),
-        'h' => apply_vim_motion(editor, VimMotion::Left),
-        'j' => apply_vim_motion(editor, VimMotion::LineDown),
-        'k' => apply_vim_motion(editor, VimMotion::LineUp),
-        'l' => apply_vim_motion(editor, VimMotion::Right),
-        '{' => apply_vim_motion(editor, VimMotion::ParagraphPrevious),
-        '}' => apply_vim_motion(editor, VimMotion::ParagraphNext),
-        'w' => apply_vim_motion(editor, VimMotion::WordStart),
-        'b' => apply_vim_motion(editor, VimMotion::WordBack),
-        'e' => apply_vim_motion(editor, VimMotion::WordEnd),
-        'W' => apply_vim_motion(editor, VimMotion::WhitespaceWordStart),
-        'B' => apply_vim_motion(editor, VimMotion::WhitespaceWordBack),
-        'E' => apply_vim_motion(editor, VimMotion::WhitespaceWordEnd),
-        '0' => apply_vim_motion(editor, VimMotion::LineStart),
-        '^' => apply_vim_motion(editor, VimMotion::LineFirstNonBlank),
-        '$' => apply_vim_motion(editor, VimMotion::LineEnd),
         'u' => restore_text_edit(editor, true, UndoDirection::Undo),
         'x' => vim_delete_under_cursor(editor),
         'D' => apply_vim_operator_motion(editor, VimOperator::Delete, VimMotion::LineEnd),
@@ -146,8 +131,9 @@ fn apply_vim_normal_text(
             editor.vim_pending = Some(VimPending::G);
             EditOutcome::Updated
         }
-        'G' => apply_vim_motion(editor, VimMotion::End),
-        _ => EditOutcome::Ignored,
+        _ => vim_motion_from_char(ch).map_or(EditOutcome::Ignored, |motion| {
+            apply_vim_motion(editor, motion)
+        }),
     }
 }
 
@@ -279,13 +265,7 @@ fn apply_vim_operator_motion(
         VimMotion::LineUp | VimMotion::LineDown | VimMotion::Start | VimMotion::End
     ) {
         let (first, last) = ordered_range(editor.line.cursor, target);
-        let (mut start, _) = current_line_range(&editor.line.text, first);
-        let (_, mut end) = current_line_range(&editor.line.text, last);
-        if end < editor.line.text.len() {
-            end += 1;
-        } else {
-            start = start.saturating_sub(1);
-        }
+        let (start, end) = line_span_delete_range(&editor.line.text, first, last);
         return match operator {
             VimOperator::Delete => vim_delete_range(editor, start, end),
             VimOperator::Yank => {
@@ -374,7 +354,8 @@ fn vim_motion_target(
 }
 
 fn vim_delete_current_line(editor: &mut CommandEditor) -> EditOutcome {
-    let (start, end) = current_line_delete_range(&editor.line.text, editor.line.cursor);
+    let (start, end) =
+        line_span_delete_range(&editor.line.text, editor.line.cursor, editor.line.cursor);
     vim_delete_range(editor, start, end)
 }
 
@@ -501,11 +482,13 @@ fn current_line_first_nonblank(
         .unwrap_or(start)
 }
 
-fn current_line_delete_range(
+fn line_span_delete_range(
     text: &str,
-    cursor: usize,
+    first: usize,
+    last: usize,
 ) -> (usize, usize) {
-    let (mut start, mut end) = current_line_range(text, cursor);
+    let (mut start, _) = current_line_range(text, first);
+    let (_, mut end) = current_line_range(text, last);
     if end < text.len() {
         end += '\n'.len_utf8();
     } else if start > 0 {

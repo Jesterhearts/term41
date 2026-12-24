@@ -210,7 +210,7 @@ fn insert_text(
         return Ok(start..start);
     }
     // Without bracketed paste, newline and tab can submit or complete input.
-    if !bracketed_paste && text.contains(['\n', '\t']) {
+    if !bracketed_paste && has_multiline_or_tab(text) {
         return Err(ShellEditError::Invalid(
             "Multiline input and literal tabs require shell bracketed paste",
         ));
@@ -223,6 +223,18 @@ fn insert_text(
         bytes.extend_from_slice(b"\x1b[201~");
     }
     Ok(start..bytes.len())
+}
+
+pub(super) fn can_replay_bash_multiline(
+    shell: Option<hooks41::Shell>,
+    bracketed_paste: bool,
+    bash_multiline_replay: bool,
+) -> bool {
+    shell == Some(hooks41::Shell::Bash) && bracketed_paste && bash_multiline_replay
+}
+
+pub(super) fn has_multiline_or_tab(text: &str) -> bool {
+    text.contains(['\n', '\t'])
 }
 
 fn has_portable_editing_units(text: &str) -> bool {

@@ -28,6 +28,7 @@ use crate::Terminal;
 use crate::TerminalEffects;
 use crate::TerminalLimits;
 use crate::Viewport;
+use crate::effects::KittyFileDenials;
 use crate::image::KittyPlacementGeometry;
 use crate::image::PendingKittyRoot;
 use crate::image::PlacementAnchor;
@@ -71,9 +72,10 @@ pub(crate) fn apply_kitty_file_with_access(
 }
 
 pub(crate) fn reject_kitty_file(request: KittyFileRequest) -> TerminalEffects {
-    let mut effects = TerminalEffects::default();
-    deny_kitty_file_request(request, &mut effects.host_bytes);
-    effects
+    TerminalEffects {
+        host_bytes: request.denial_reply(),
+        ..TerminalEffects::default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +157,13 @@ impl KittyFileRequest {
             image: Err(image41::DecodeError::InvalidData),
             denied: true,
         }
+    }
+
+    /// Encode the denial and release any pending image or placement.
+    pub fn denial_reply(self) -> Vec<u8> {
+        let mut reply = Vec::new();
+        deny_kitty_file_request(self, &mut reply);
+        reply
     }
 
     pub fn coalesces_with(
@@ -528,29 +537,33 @@ pub(super) fn make_file_request(
     }))
 }
 
+pub(super) struct KittyFileRequests<'a> {
+    pub(super) pending: &'a mut Vec<KittyFileRequest>,
+    pub(super) denials: Option<&'a mut KittyFileDenials>,
+}
+
 pub(super) fn handle_file_request(
     request: KittyFileRequest,
     permission: PermissionPolicy,
     pending_output: &mut Vec<u8>,
-    file_requests: &mut Vec<KittyFileRequest>,
+    file_requests: &mut KittyFileRequests<'_>,
 ) {
+    let pending = &mut *file_requests.pending;
     match permission {
-        PermissionPolicy::Allow => file_requests.push(request),
+        PermissionPolicy::Allow => pending.push(request),
         PermissionPolicy::Ask
-            if file_requests
+            if pending
                 .iter()
                 .any(|pending| pending.coalesces_with(&request)) => {}
-        PermissionPolicy::Ask if file_requests.len() < crate::effects::MAX_PERMISSION_REQUESTS => {
-            file_requests.push(request);
+        PermissionPolicy::Ask if pending.len() < crate::effects::MAX_PERMISSION_REQUESTS => {
+            pending.push(request);
         }
-        PermissionPolicy::Ask | PermissionPolicy::Deny => send_kitty_response(
-            &request.cmd,
-            response_image_id(&request.cmd),
-            false,
-            "EPERM",
-            request.c1_mode,
-            pending_output,
-        ),
+        PermissionPolicy::Ask if let Some(denials) = &mut file_requests.denials => {
+            denials.push(request.denial_reply());
+        }
+        PermissionPolicy::Ask | PermissionPolicy::Deny => {
+            deny_kitty_file_request(request, pending_output);
+        }
     }
 }
 

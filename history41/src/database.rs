@@ -18,7 +18,36 @@ use utils41::FileIdentity;
 use crate::HistoryError;
 use crate::HistoryStore;
 
-const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+pub(super) const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+
+pub(super) struct ZeroBusyTimeout<'a> {
+    connection: &'a mut Connection,
+    previous_timeout: Duration,
+}
+
+impl<'a> ZeroBusyTimeout<'a> {
+    pub(super) fn new(connection: &'a mut Connection) -> rusqlite::Result<Self> {
+        let previous_millis: u32 =
+            connection.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+        let previous_timeout = Duration::from_millis(u64::from(previous_millis));
+        connection.busy_timeout(Duration::ZERO)?;
+        Ok(Self {
+            connection,
+            previous_timeout,
+        })
+    }
+
+    pub(super) fn connection(&mut self) -> &mut Connection {
+        self.connection
+    }
+}
+
+impl Drop for ZeroBusyTimeout<'_> {
+    fn drop(&mut self) {
+        // SQLite's built-in busy handler always accepts a timeout.
+        let _ = self.connection.busy_timeout(self.previous_timeout);
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct DatabaseFile {
@@ -443,6 +472,34 @@ mod tests {
     use rusqlite::params;
 
     use super::*;
+
+    #[test]
+    fn zero_busy_timeout_restores_the_configured_timeout_after_unwind() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        let configured_timeout = Duration::from_secs(10);
+        connection.busy_timeout(configured_timeout).unwrap();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut guard = ZeroBusyTimeout::new(&mut connection).unwrap();
+            let timeout: u32 = guard
+                .connection()
+                .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+                .unwrap();
+            assert_eq!(timeout, 0);
+            std::panic::panic_any("interrupt write");
+        }));
+        assert_eq!(
+            unwound.unwrap_err().downcast_ref::<&str>(),
+            Some(&"interrupt write")
+        );
+        let timeout: u32 = connection
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            Duration::from_millis(u64::from(timeout)),
+            configured_timeout
+        );
+    }
+
     use crate::DirectoryKey;
     use crate::HistoryQuery;
     use crate::all_commands;

@@ -23,8 +23,8 @@ use crate::window_host::history_actions::scroll_host_history_deletion;
 use crate::window_host::history_actions::update_history_deletion_query;
 use crate::window_host::modals::cancel_confirmation;
 use crate::window_host::modals::confirm_dialog;
+use crate::window_host::permission_dispatch::settle_permission_modal;
 use crate::window_host::permissions::permission_key_decision;
-use crate::window_host::permissions::settle_permission_modal;
 use crate::window_host::plain_control_character_key;
 use crate::window_host::recording::handle_recording_popup_key;
 
@@ -65,7 +65,8 @@ fn handle_permission_modal_key(
     host: &mut WindowHost,
     key: &Key,
 ) {
-    if host.modals.permission_modal.is_none() || !host::permissions::permission_input_focused(host)
+    if host.modals.permissions.active().is_none()
+        || !host::permission_dispatch::permission_input_focused(host)
     {
         return;
     }
@@ -73,11 +74,11 @@ fn handle_permission_modal_key(
     if modifiers.is_empty() {
         match key {
             Key::Named(NamedKey::ArrowRight | NamedKey::PageDown) => {
-                host::permissions::navigate_permission_modal(host, true);
+                host::permission_dispatch::navigate_permission_modal(host, true);
                 return;
             }
             Key::Named(NamedKey::ArrowLeft | NamedKey::PageUp) => {
-                host::permissions::navigate_permission_modal(host, false);
+                host::permission_dispatch::navigate_permission_modal(host, false);
                 return;
             }
             _ => {}
@@ -86,8 +87,8 @@ fn handle_permission_modal_key(
     let decision = if plain_control_character_key(key, modifiers, "c")
         && host
             .modals
-            .permission_modal
-            .as_ref()
+            .permissions
+            .active()
             .is_some_and(|modal| matches!(modal.request, PermissionRequest::RawPaste { .. }))
     {
         PermissionDecision::Deny
@@ -96,7 +97,8 @@ fn handle_permission_modal_key(
     } else {
         return;
     };
-    if decision == PermissionDecision::Allow && !host::permissions::permission_approval_ready(host)
+    if decision == PermissionDecision::Allow
+        && !host::permission_dispatch::permission_approval_ready(host)
     {
         return;
     }

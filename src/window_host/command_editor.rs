@@ -32,7 +32,11 @@ impl CommandEditorContext {
         &self,
         shell: Option<hooks41::Shell>,
     ) -> bool {
-        shell == Some(hooks41::Shell::Bash) && self.bracketed_paste && self.bash_multiline_replay
+        super::shell_edit::can_replay_bash_multiline(
+            shell,
+            self.bracketed_paste,
+            self.bash_multiline_replay,
+        )
     }
 }
 
@@ -93,6 +97,12 @@ pub(crate) fn command_editor_input_context(terminal: &Terminal) -> Option<Comman
     command_editor_input_allowed(terminal)
         .then(|| command_editor_view_context(terminal))
         .flatten()
+}
+
+pub(super) fn clear_view_completions(view: &mut CommandLineView) {
+    view.completion = None;
+    view.candidates.clear();
+    view.candidate_index = 0;
 }
 
 pub(super) fn editor_paste_input(text: String) -> EditorInput {
@@ -199,34 +209,18 @@ fn modified_command_editor_input(
     if mods.shift_key() {
         return None;
     }
+    let control = mods.control_key();
+    let alt = mods.alt_key();
+    if control == alt {
+        return None;
+    }
     match key {
-        Key::Character(text) if mods.control_key() && !mods.alt_key() => {
-            control_command_editor_input(text)
-        }
-        Key::Character(text) if mods.alt_key() && !mods.control_key() => {
-            alt_command_editor_input(text)
-        }
-        Key::Named(NamedKey::ArrowLeft) if mods.control_key() && !mods.alt_key() => {
-            Some(EditorInput::MoveWordLeft)
-        }
-        Key::Named(NamedKey::ArrowRight) if mods.control_key() && !mods.alt_key() => {
-            Some(EditorInput::MoveWordRight)
-        }
-        Key::Named(NamedKey::Backspace) if mods.control_key() && !mods.alt_key() => {
-            Some(EditorInput::DeleteWordLeft)
-        }
-        Key::Named(NamedKey::Delete) if mods.control_key() && !mods.alt_key() => {
-            Some(EditorInput::DeleteWordRight)
-        }
-        Key::Named(NamedKey::ArrowLeft) if mods.alt_key() && !mods.control_key() => {
-            Some(EditorInput::MoveWordLeft)
-        }
-        Key::Named(NamedKey::ArrowRight) if mods.alt_key() && !mods.control_key() => {
-            Some(EditorInput::MoveWordRight)
-        }
-        Key::Named(NamedKey::Backspace) if mods.alt_key() && !mods.control_key() => {
-            Some(EditorInput::DeleteWordLeft)
-        }
+        Key::Character(text) if control => control_command_editor_input(text),
+        Key::Character(text) => alt_command_editor_input(text),
+        Key::Named(NamedKey::ArrowLeft) => Some(EditorInput::MoveWordLeft),
+        Key::Named(NamedKey::ArrowRight) => Some(EditorInput::MoveWordRight),
+        Key::Named(NamedKey::Backspace) => Some(EditorInput::DeleteWordLeft),
+        Key::Named(NamedKey::Delete) if control => Some(EditorInput::DeleteWordRight),
         _ => None,
     }
 }

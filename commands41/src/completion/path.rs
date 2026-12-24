@@ -14,8 +14,7 @@ use crate::CommandEditor;
 use crate::EditorSettings;
 use crate::ShellSyntax;
 use crate::shell_lexer::double_quoted_char_needs_escape;
-use crate::shell_lexer::double_quoted_escape_consumes;
-use crate::shell_lexer::fish_single_quoted_escape;
+use crate::shell_lexer::quoted_escape;
 use crate::shell_lexer::shell_assignment_value;
 use crate::shell_words::current_completion_word;
 use crate::shell_words::is_path_separator;
@@ -314,8 +313,14 @@ fn current_path_completion_word(
     {
         let quote_len = open.len_utf8();
         let inner = &raw[quote_len..];
-        if quoted_literal_escape(&buffer[cursor..], quote, syntax).is_some() {
-            // The cursor is before an escaped quote, inside the word.
+        let suffix = &buffer[cursor..];
+        let fish_single_quote = syntax == ShellSyntax::Fish && quote == '\'';
+        if let Some(ch) = suffix.chars().next()
+            && (syntax.closes_quote(quote, ch) || fish_single_quote)
+            && quoted_path_escape(ch, suffix, quote, syntax).is_some()
+        {
+            // A quoted escape can make the apparent closing quote part of the
+            // word.
             return None;
         }
         let (decoded, raw_dir_end) = decode_path_spelling(inner, Some(quote), syntax)?;
@@ -397,7 +402,7 @@ fn decode_path_spelling(
     let mut chars = raw.char_indices().peekable();
     while let Some((mut offset, mut ch)) = chars.next() {
         if let Some(quote) = quote {
-            if let Some((literal, len)) = quoted_literal_escape(&raw[offset..], quote, syntax) {
+            if let Some((literal, len)) = quoted_path_escape(ch, &raw[offset..], quote, syntax) {
                 let end = offset + len;
                 while chars.peek().is_some_and(|&(next, _)| next < end) {
                     chars.next();
@@ -405,7 +410,9 @@ fn decode_path_spelling(
                 if is_path_separator(literal) {
                     raw_dir_end = end;
                 }
-                out.push(literal);
+                if literal != '\n' {
+                    out.push(literal);
+                }
                 continue;
             }
             if syntax.closes_quote(quote, ch) {
@@ -423,13 +430,12 @@ fn decode_path_spelling(
         let mut escaped = false;
         if Some(ch) == escape {
             let &(_, next) = chars.peek()?;
-            let escapes_next = quote != Some('"') || double_quoted_escape_consumes(next, syntax);
             if quote == Some('"') && bash_expansions && next == '!' {
                 // Bash suppresses history expansion here but keeps the
                 // backslash.
                 out.push(ch);
                 (offset, ch) = chars.next()?;
-            } else if escapes_next {
+            } else if quote.is_none() {
                 (offset, ch) = chars.next()?;
                 if ch == '\n' {
                     continue;
@@ -502,34 +508,21 @@ fn is_bash_brace_range(text: &str) -> bool {
         && parts.next().is_none()
 }
 
-fn quoted_literal_escape(
+fn quoted_path_escape(
+    ch: char,
     text: &str,
     quote: char,
     syntax: ShellSyntax,
 ) -> Option<(char, usize)> {
-    if syntax == ShellSyntax::Nushell {
-        return None;
-    }
-    if syntax == ShellSyntax::Fish && quote == '\'' {
-        return fish_single_quoted_escape(text).map(|literal| (literal, 2));
-    }
-    match (quote, syntax.escape_character()) {
-        ('\'', '\\') if text.starts_with(POSIX_SINGLE_QUOTED_APOSTROPHE) => {
+    // Our path completions can close and reopen a quote around these literals.
+    match (ch, quote, syntax) {
+        ('\'', '\'', ShellSyntax::Posix) if text.starts_with(POSIX_SINGLE_QUOTED_APOSTROPHE) => {
             Some(('\'', POSIX_SINGLE_QUOTED_APOSTROPHE.len()))
         }
-        ('"', '\\')
-            if syntax == ShellSyntax::Posix && text.starts_with(POSIX_DOUBLE_QUOTED_BANG) =>
-        {
+        ('"', '"', ShellSyntax::Posix) if text.starts_with(POSIX_DOUBLE_QUOTED_BANG) => {
             Some(('!', POSIX_DOUBLE_QUOTED_BANG.len()))
         }
-        (_, '`') => {
-            let mut chars = text.chars();
-            let ch = chars.next()?;
-            let next = chars.next()?;
-            (syntax.closes_quote(quote, ch) && syntax.closes_quote(quote, next))
-                .then_some((ch, ch.len_utf8() + next.len_utf8()))
-        }
-        _ => None,
+        _ => quoted_escape(ch, text, quote, syntax),
     }
 }
 
@@ -795,7 +788,9 @@ fn encode_path_completion_text(
             }
             encoded
         }
-        Some('\'') if escape_character == '`' => super::escape_powershell_single_quoted(text),
+        Some('\'') if escape_character == '`' => {
+            super::quoting::escape_powershell_single_quoted(text)
+        }
         Some('\'') => text.replace('\'', POSIX_SINGLE_QUOTED_APOSTROPHE),
         None if escape_character == '\\' => {
             let mut output = String::new();

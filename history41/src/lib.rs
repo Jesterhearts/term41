@@ -299,12 +299,8 @@ fn store_command_attempt(
         store_command_once(&mut conn, request, &cwd, submitted_at_sql)?;
     } else {
         let mut conn = store.writer.try_lock().ok_or(HistoryError::WriterBusy)?;
-        // Other operations on this connection still use its configured timeout.
-        let timeout: u32 = conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
-        conn.busy_timeout(Duration::ZERO)?;
-        let result = store_command_once(&mut conn, request, &cwd, submitted_at_sql);
-        conn.busy_timeout(Duration::from_millis(u64::from(timeout)))?;
-        result?;
+        let mut immediate = database::ZeroBusyTimeout::new(&mut conn)?;
+        store_command_once(immediate.connection(), request, &cwd, submitted_at_sql)?;
     }
     Ok(true)
 }
@@ -1383,13 +1379,22 @@ mod tests {
         let root = temp_root("single_attempt_write");
         let path = root.join("history.sqlite3");
         let store = open(&path).unwrap();
-        let other = Connection::open(&path).unwrap();
-        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let configured_timeout = Duration::from_secs(10);
         store
             .writer
             .lock()
-            .busy_timeout(Duration::from_secs(10))
+            .busy_timeout(configured_timeout)
             .unwrap();
+        let writer_timeout = || {
+            let millis: u32 = store
+                .writer
+                .lock()
+                .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+                .unwrap();
+            Duration::from_millis(u64::from(millis))
+        };
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
         let mut request = StoreCommandRequest {
             command: " private".into(),
             cwd: root.clone(),
@@ -1405,16 +1410,12 @@ mod tests {
                 .is_busy()
         );
         assert!(started.elapsed() < Duration::from_secs(5));
-        let timeout: u32 = store
-            .writer
-            .lock()
-            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
-            .unwrap();
-        assert_eq!(timeout, 10000);
+        assert_eq!(writer_timeout(), configured_timeout);
         assert!(all_commands(&store).unwrap().is_empty());
 
         other.execute_batch("COMMIT").unwrap();
         assert!(try_store_command_if_allowed(&store, &request, &key).unwrap());
+        assert_eq!(writer_timeout(), configured_timeout);
         assert_eq!(stored_commands(&all_commands(&store).unwrap()), ["visible"]);
         drop(other);
         drop(store);

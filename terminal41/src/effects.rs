@@ -7,7 +7,43 @@ use crate::io::clipboard::ClipboardReply;
 /// Maximum queued requests of each permission kind in a terminal batch.
 pub const MAX_PERMISSION_REQUESTS: usize = 4;
 
+/// Maximum number of deferred Kitty file replies in a batch or tab queue.
+pub const MAX_PENDING_KITTY_FILE_REPLIES: usize = 64;
+
 const MAX_PENDING_HOST_REPLY_BYTES: usize = 64 * 1024;
+
+/// Overflow replies waiting to follow earlier Kitty file requests.
+#[derive(Debug, Default)]
+pub struct KittyFileDenials {
+    replies: Vec<Vec<u8>>,
+    warned_full: bool,
+}
+
+impl KittyFileDenials {
+    /// Take the denials in the order in which the requests were rejected.
+    pub fn into_replies(self) -> Vec<Vec<u8>> {
+        self.replies
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.replies.is_empty()
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        reply: Vec<u8>,
+    ) {
+        if reply.is_empty() {
+            return;
+        }
+        if self.replies.len() < MAX_PENDING_KITTY_FILE_REPLIES {
+            self.replies.push(reply);
+        } else if !self.warned_full {
+            self.warned_full = true;
+            warn!("Dropping Kitty file replies because the pending denial batch is full");
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct ItermDownload {
@@ -43,6 +79,9 @@ pub struct TerminalEffects {
     pub clipboard_requests: Vec<ClipboardApproval>,
     /// Host-driven kitty graphics file reads that need app-level approval.
     pub kitty_file_requests: Vec<KittyFileRequest>,
+    /// When enabled by the host, deliver these denials after the file requests
+    /// in this batch instead of writing them directly to the PTY.
+    pub kitty_file_denials: Option<KittyFileDenials>,
     /// Host-driven downloads that need app-level approval.
     pub iterm_downloads: Vec<ItermDownload>,
     /// Completed downloads dropped because a pending request batch was full.
@@ -108,6 +147,10 @@ impl TerminalEffects {
             && self.command_finished.is_none()
             && self.clipboard_requests.is_empty()
             && self.kitty_file_requests.is_empty()
+            && self
+                .kitty_file_denials
+                .as_ref()
+                .is_none_or(KittyFileDenials::is_empty)
             && self.iterm_downloads.is_empty()
             && self.dropped_iterm_downloads == 0
     }
@@ -181,21 +224,8 @@ impl TerminalEffects {
         for request in other.clipboard_requests {
             self.offer_clipboard_approval(request);
         }
-        let mut denied_file_replies = Vec::new();
-        for request in other.kitty_file_requests {
-            if self
-                .kitty_file_requests
-                .iter()
-                .any(|pending| pending.coalesces_with(&request))
-            {
-                continue;
-            }
-            if self.kitty_file_requests.len() < MAX_PERMISSION_REQUESTS {
-                self.kitty_file_requests.push(request);
-            } else {
-                crate::graphics::deny_kitty_file_request(request, &mut denied_file_replies);
-            }
-        }
+        let denied_file_replies =
+            self.merge_kitty_file_requests(other.kitty_file_requests, other.kitty_file_denials);
         let available = MAX_PERMISSION_REQUESTS.saturating_sub(self.iterm_downloads.len());
         self.dropped_iterm_downloads = self
             .dropped_iterm_downloads
@@ -205,9 +235,50 @@ impl TerminalEffects {
             .extend(other.iterm_downloads.into_iter().take(available));
         denied_file_replies
     }
+
+    fn merge_kitty_file_requests(
+        &mut self,
+        requests: Vec<KittyFileRequest>,
+        denials: Option<KittyFileDenials>,
+    ) -> Vec<u8> {
+        if denials.is_some() {
+            self.kitty_file_denials.get_or_insert_default();
+        }
+        let mut denied_file_replies = Vec::new();
+        for request in requests {
+            if self
+                .kitty_file_requests
+                .iter()
+                .any(|pending| pending.coalesces_with(&request))
+            {
+                continue;
+            }
+            if self.kitty_file_requests.len() < MAX_PERMISSION_REQUESTS {
+                self.kitty_file_requests.push(request);
+            } else if let Some(pending) = &mut self.kitty_file_denials {
+                pending.push(request.denial_reply());
+            } else {
+                crate::graphics::deny_kitty_file_request(request, &mut denied_file_replies);
+            }
+        }
+        if let Some(denials) = denials {
+            // The parser reached its limit after the requests merged above.
+            let pending = self.kitty_file_denials.get_or_insert_default();
+            for reply in denials.into_replies() {
+                pending.push(reply);
+            }
+        }
+        denied_file_replies
+    }
 }
 
 impl Terminal {
+    /// Keep Kitty file overflow replies with the permission requests so a
+    /// host that settles requests asynchronously can deliver them in order.
+    pub fn defer_kitty_file_denials(&mut self) {
+        self.defer_kitty_file_denials = true;
+    }
+
     /// Queue a reply from a host permission decision. The caller must wake
     /// the terminal worker so it can deliver the reply after earlier effects.
     /// Returns `WouldBlock` if the pending bytes would exceed the queue limit.

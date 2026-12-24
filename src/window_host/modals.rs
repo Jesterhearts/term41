@@ -42,7 +42,7 @@ pub(super) fn prepare_modal_open(host: &mut WindowHost) {
 }
 
 pub(super) fn advance_pending_modals(host: &mut WindowHost) {
-    if host.modals.permission_modal.is_some() || host.modals.recording.close_pending() {
+    if host.modals.permissions.active().is_some() || host.modals.recording.close_pending() {
         return;
     }
     if matches!(
@@ -58,9 +58,8 @@ pub(super) fn advance_pending_modals(host: &mut WindowHost) {
     }
     if host.modals.pending_download.is_none()
         && !matches!(host.modals.confirmation, Some(Confirmation::CloseWindow(_)))
-        && let Some((tab_id, request)) = host.modals.queued_permission_requests.pop_front()
     {
-        super::permissions::show_permission_modal(host, tab_id, request);
+        super::permission_dispatch::show_next_permission_modal(host);
     }
 }
 

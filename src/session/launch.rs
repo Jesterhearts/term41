@@ -569,6 +569,7 @@ fn spawn_session_inner(
         cell_width,
         config.palette.clone(),
     );
+    terminal.defer_kitty_file_denials();
     terminal.protocol.notification_support = match notify41::capabilities() {
         notify41::Capabilities::Text => terminal41::NotificationSupport::Text,
         notify41::Capabilities::ImagesAndClose => terminal41::NotificationSupport::ImagesAndClose,

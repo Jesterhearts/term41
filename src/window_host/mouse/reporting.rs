@@ -228,7 +228,7 @@ pub(super) fn send_reported_mouse_button(
         let sent = target.writer.write_tracked(&bytes);
         if sent.is_ok() {
             crate::window_host::shell_editing::accept_shell_handoff(
-                &mut target.shell_editing,
+                &mut target.shell_editor.editing,
                 terminal,
             );
         }
