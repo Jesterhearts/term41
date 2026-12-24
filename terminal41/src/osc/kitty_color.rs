@@ -167,7 +167,7 @@ pub(super) fn apply_assignment(
     colors: TerminalColors<'_>,
     screens: [&mut Screen; 2],
 ) {
-    let mut next = colors.overrides.clone();
+    let mut next = (**colors.overrides).clone();
     update(&mut next, assignment);
     dynamic_color::commit(colors, screens, next);
 }
@@ -238,7 +238,7 @@ pub(super) fn apply(
                 Err(_) => continue,
             };
             if let Some(setting) = parse_setting(value) {
-                let next = next.get_or_insert_with(|| colors.overrides.clone());
+                let next = next.get_or_insert_with(|| (**colors.overrides).clone());
                 update(next, Assignment { target, setting });
                 dirty = true;
             }
@@ -249,7 +249,7 @@ pub(super) fn apply(
             preview = next.as_ref().map(|next| {
                 dynamic_color::rebase_palette(
                     colors.base,
-                    &mut colors.dec.clone(),
+                    &mut (**colors.dec).clone(),
                     colors.overrides,
                     next,
                 )
@@ -358,7 +358,7 @@ mod tests {
         term.process(
             b"\x1b]21;foreground=red;background=blue;5=green;foreground=;background=;5=\x07",
         );
-        assert_eq!(term.palette, term.base_palette);
+        assert_eq!(*term.palette, term.base_palette);
     }
 
     #[test]

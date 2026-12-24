@@ -414,7 +414,7 @@ fn unchanged_rows_repaint_when_color_inputs_change(event_loop: &winit::event_loo
     let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let initial = output.read().as_ref().clone();
     let mut palette = initial.clone();
-    palette.palette.cursor = Some(palette::Srgb::new(7, 43, 83));
+    std::sync::Arc::make_mut(&mut palette.palette).cursor = Some(palette::Srgb::new(7, 43, 83));
 
     term.process(b"\x1b]21;1=red@0.5\x07");
     let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
@@ -422,9 +422,10 @@ fn unchanged_rows_repaint_when_color_inputs_change(event_loop: &winit::event_loo
     runtime.runtime_colors = output.read().runtime_colors.clone();
 
     let mut dec = runtime.clone();
-    dec.dec_color.lookup_table = terminal41::DecColorLookupTable::Alternate;
-    dec.dec_color.alternate_text[0].fg = 42;
-    dec.dec_color.table[42] = palette::Srgb::new(64, 128, 192);
+    let dec_color = std::sync::Arc::make_mut(&mut dec.dec_color);
+    dec_color.lookup_table = terminal41::DecColorLookupTable::Alternate;
+    dec_color.alternate_text[0].fg = 42;
+    dec_color.table[42] = palette::Srgb::new(64, 128, 192);
 
     let mut render = |snap| {
         let frame = ready_frame(&mut renderer);
@@ -520,7 +521,7 @@ fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loo
     fonts.set_cell_dimensions(8, 16).unwrap();
     let mut snap = snapshot(2, 24);
     snap.cursor = None;
-    snap.palette.bg = palette::Srgb::new(0, 0, 0);
+    std::sync::Arc::make_mut(&mut snap.palette).bg = palette::Srgb::new(0, 0, 0);
     let row = Arc::make_mut(&mut snap.rows[1]);
     row.prompt_start = true;
     row.exit_status = Some(0);
@@ -634,7 +635,7 @@ fn italic_and_osc66_cell_graphics_tile_at_fractional_pitch(
     );
     let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let mut snap = snapshots.read().as_ref().clone();
-    snap.palette.bg = palette::Srgb::new(0, 0, 0);
+    std::sync::Arc::make_mut(&mut snap.palette).bg = palette::Srgb::new(0, 0, 0);
     let layout = frame::frame_layout(&renderer, &fonts, &[], &snap);
     assert_eq!(layout.cell_h, 16.75);
     assert_eq!(layout.gutter_px, 12.0);
@@ -1425,8 +1426,8 @@ mod geometry_tests {
     #[test]
     fn surface_base_uses_the_palette_and_window_opacity() {
         let mut snap = snapshot(4, 1);
-        snap.palette.bg = Srgb::new(30, 60, 90);
-        snap.palette.fg = Srgb::new(90, 60, 30);
+        std::sync::Arc::make_mut(&mut snap.palette).bg = Srgb::new(30, 60, 90);
+        std::sync::Arc::make_mut(&mut snap.palette).fg = Srgb::new(90, 60, 30);
 
         for (reverse, expected) in [(false, [10, 20, 30, 85]), (true, [30, 20, 10, 85])] {
             snap.screen_reverse = reverse;

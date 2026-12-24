@@ -3,6 +3,180 @@ use super::Screen;
 use super::Viewport;
 use super::active_block_rendered_rows_len_for_viewport;
 
+/// The retained document and the window onto it. Local indices are dense,
+/// while document IDs can have a gap before the active rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RenderedLayout {
+    pub archive_base: u64,
+    pub archive_rows: usize,
+    pub active_rows: usize,
+    pub total_popped: usize,
+    pub viewport_rows: usize,
+    pub visible_rows: usize,
+    pub row_offset: usize,
+    pub view_top: usize,
+    pub active_view_top: usize,
+    fixed_view: bool,
+}
+
+impl RenderedLayout {
+    pub(crate) fn compute(
+        screen: &Screen,
+        viewport: &Viewport,
+        viewport_rows: u32,
+        on_alt_screen: bool,
+    ) -> Self {
+        let active_rows = if on_alt_screen || super::page_memory_active(screen) {
+            screen.grid.rows.len()
+        } else {
+            active_block_rendered_rows_len_for_viewport(screen, viewport)
+        };
+        Self::from_active_rows(screen, viewport, viewport_rows, on_alt_screen, active_rows)
+    }
+
+    pub(crate) fn from_active_rows(
+        screen: &Screen,
+        viewport: &Viewport,
+        viewport_rows: u32,
+        on_alt_screen: bool,
+        active_rows: usize,
+    ) -> Self {
+        let fixed_view = on_alt_screen || super::page_memory_active(screen);
+        let (archive_base, archive_rows) = if on_alt_screen {
+            (0, 0)
+        } else {
+            (screen.archive.row_base(), screen.archive.rendered_rows())
+        };
+        let active_view_top =
+            super::screen_viewport(screen, viewport).top_index(screen.grid.rows.len());
+        let viewport_rows = viewport_rows as usize;
+        let total_rows = archive_rows + active_rows;
+        let visible_rows = if fixed_view {
+            viewport_rows
+        } else {
+            total_rows.max(1).min(viewport_rows)
+        };
+        let view_top = if fixed_view {
+            archive_rows + active_view_top
+        } else {
+            total_rows
+                .saturating_sub(viewport_rows)
+                .saturating_sub(screen.offset as usize)
+        };
+        Self {
+            archive_base,
+            archive_rows,
+            active_rows,
+            total_popped: screen.grid.total_popped,
+            viewport_rows,
+            visible_rows,
+            row_offset: viewport_rows - visible_rows,
+            view_top,
+            active_view_top,
+            fixed_view,
+        }
+    }
+
+    pub(crate) fn total_rows(self) -> usize {
+        self.archive_rows + self.active_rows
+    }
+
+    pub(crate) fn viewport_row_to_local(
+        self,
+        row: u32,
+    ) -> Option<usize> {
+        let row = row as usize;
+        let displayed = row.checked_sub(self.row_offset)?;
+        (displayed < self.visible_rows).then_some(self.view_top + displayed)
+    }
+
+    pub(crate) fn active_document_origin(self) -> u64 {
+        self.archive_base + self.archive_rows as u64 + self.total_popped as u64
+    }
+
+    pub(crate) fn local_to_document_row(
+        self,
+        row: usize,
+    ) -> Option<u64> {
+        if row < self.archive_rows {
+            return Some(self.archive_base + row as u64);
+        }
+        let active = row - self.archive_rows;
+        (active < self.active_rows).then(|| self.active_document_origin() + active as u64)
+    }
+
+    pub(crate) fn document_row_to_local(
+        self,
+        row: u64,
+    ) -> Option<usize> {
+        let retained = row.checked_sub(self.archive_base)?;
+        if retained < self.archive_rows as u64 {
+            return Some(retained as usize);
+        }
+        let active = usize::try_from(row.checked_sub(self.active_document_origin())?).ok()?;
+        (active < self.active_rows).then(|| self.archive_rows + active)
+    }
+
+    pub(crate) fn max_offset(self) -> u32 {
+        if self.fixed_view {
+            return 0;
+        }
+        u32::try_from(self.total_rows().saturating_sub(self.viewport_rows)).unwrap_or(u32::MAX)
+    }
+
+    pub(crate) fn offset_for_document_row(
+        self,
+        row: u64,
+    ) -> Option<u32> {
+        let local = u32::try_from(self.document_row_to_local(row)?).unwrap_or(u32::MAX);
+        Some(self.max_offset().saturating_sub(local))
+    }
+
+    pub(crate) fn cursor_viewport_row(
+        self,
+        cursor_row: u32,
+        view_top: usize,
+    ) -> u32 {
+        let cursor = self.archive_rows + self.active_view_top + cursor_row as usize;
+        (self.row_offset + cursor.saturating_sub(view_top))
+            .min(self.viewport_rows.saturating_sub(1)) as u32
+    }
+}
+
+pub(crate) enum DocumentRowRef<'a> {
+    Archived {
+        base: u64,
+        block: &'a CommandBlock,
+        local: usize,
+    },
+    Separator,
+    Active {
+        local: usize,
+        absolute: u64,
+    },
+}
+
+/// Resolve a retained document ID. Implicit blank rows have no stored row.
+pub(crate) fn resolve_document_row(
+    screen: &Screen,
+    doc_row: u64,
+) -> Option<DocumentRowRef<'_>> {
+    if doc_row < screen.archive.row_base() + screen.archive.rendered_rows() as u64 {
+        let (base, block) = screen.archive.blocks_from(doc_row).next()?;
+        let local = usize::try_from(doc_row.checked_sub(base)?).ok()?;
+        return Some(if local < block.grid.rows.len() {
+            DocumentRowRef::Archived { base, block, local }
+        } else {
+            DocumentRowRef::Separator
+        });
+    }
+    let local = usize::try_from(doc_row.checked_sub(active_block_document_base(screen))?).ok()?;
+    (local < screen.grid.rows.len()).then_some(DocumentRowRef::Active {
+        local,
+        absolute: screen.grid.total_popped as u64 + local as u64,
+    })
+}
+
 /// Document row of the first retained active row. Recycled active rows leave
 /// a gap after the completed blocks so surviving active rows keep their IDs.
 pub(crate) fn active_block_document_base(screen: &Screen) -> u64 {
@@ -20,6 +194,7 @@ pub(crate) fn completed_document_blocks(
 
 /// Convert a retained document index to an active block index. Completed rows
 /// and separators return `None`; the caller checks the active upper bound.
+#[cfg(test)]
 pub(crate) fn active_row_for_local_row(
     screen: &Screen,
     local_row: usize,
@@ -28,33 +203,26 @@ pub(crate) fn active_row_for_local_row(
 }
 
 /// Convert a zero-based index into retained rows to its document row ID.
+#[cfg(test)]
 pub(crate) fn document_row_for_local_row(
     screen: &Screen,
     viewport: &Viewport,
     local_row: usize,
 ) -> Option<u64> {
-    let Some(active_row) = active_row_for_local_row(screen, local_row) else {
-        return Some(screen.archive.row_base() + local_row as u64);
-    };
-    (active_row < active_block_rendered_rows_len_for_viewport(screen, viewport))
-        .then(|| active_block_document_base(screen) + active_row as u64)
+    RenderedLayout::compute(screen, viewport, viewport.rows, screen.is_alternate)
+        .local_to_document_row(local_row)
 }
 
 /// Convert a document row ID to its current index. Evicted rows, recycled
 /// active rows, and rows past the rendered end return `None`.
-pub(crate) fn local_row_for_document_row(
+#[cfg(test)]
+fn local_row_for_document_row(
     screen: &Screen,
     viewport: &Viewport,
     document_row: u64,
 ) -> Option<usize> {
-    let retained_offset = document_row.checked_sub(screen.archive.row_base())?;
-    if retained_offset < screen.archive.rendered_rows() as u64 {
-        return Some(retained_offset as usize);
-    }
-    let active_row =
-        usize::try_from(document_row.checked_sub(active_block_document_base(screen))?).ok()?;
-    (active_row < active_block_rendered_rows_len_for_viewport(screen, viewport))
-        .then(|| screen.archive.rendered_rows() + active_row)
+    RenderedLayout::compute(screen, viewport, viewport.rows, screen.is_alternate)
+        .document_row_to_local(document_row)
 }
 
 #[cfg(test)]

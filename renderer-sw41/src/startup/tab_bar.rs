@@ -258,8 +258,8 @@ mod tests {
         let bar_h = tab_bar_height(fonts.cell_height()) as usize;
         let width = 60 * cell_w;
         let mut snap = test_snapshot(60, 1, &[0]);
-        snap.palette.bg = Srgb::new(0, 0, 0);
-        snap.palette.fg = snap.palette.bg;
+        std::sync::Arc::make_mut(&mut snap.palette).bg = Srgb::new(0, 0, 0);
+        std::sync::Arc::make_mut(&mut snap.palette).fg = snap.palette.bg;
         let tabs = [TabBarEntry::Tab(renderer41::TabInfo {
             label: "Shell",
             active: true,
@@ -509,8 +509,8 @@ mod tests {
         let width = 10 * cell_w;
         let height = bar_h + 4 * cell_h;
         let mut snap = test_snapshot(10, 3, &[0]);
-        snap.palette.bg = Srgb::new(240, 238, 232);
-        snap.palette.fg = Srgb::new(35, 40, 45);
+        std::sync::Arc::make_mut(&mut snap.palette).bg = Srgb::new(240, 238, 232);
+        std::sync::Arc::make_mut(&mut snap.palette).fg = Srgb::new(35, 40, 45);
         let style = CardStyle::new(&snap.palette, cell_h as f32);
         let tooltip = TabTooltip {
             x: (2 * cell_w) as f32,

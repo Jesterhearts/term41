@@ -49,7 +49,7 @@ fn erase_block(
             grid.default_bg_source,
         );
     }
-    grid.sized_text_changed = true;
+    grid.edits.sized_text_changed = true;
     Some(())
 }
 
@@ -162,7 +162,7 @@ fn prepare_column_shift_in_rows(
         for slice in &mut grid.rows[row].sized_text {
             if kept.contains(&slice.col) {
                 slice.col = dest + (slice.col - kept.start);
-                grid.sized_text_changed = true;
+                grid.edits.sized_text_changed = true;
             }
         }
     }
@@ -192,5 +192,5 @@ pub(crate) fn replace_text(
         slice.text = text.clone();
         slice.width = width;
     }
-    grid.sized_text_changed = true;
+    grid.edits.sized_text_changed = true;
 }

@@ -4451,15 +4451,18 @@ mod tests {
             Action::ToggleOutputRecording,
             tab
         ));
-        worker.spawn(
-            "recording-toggle-test".into(),
-            terminal,
-            output,
-            publisher,
-            Box::new(|| {}),
-            Box::new(move |bytes| recorder.write_chunk(bytes)),
-            Box::new(|_| {}),
-        );
+        worker
+            .spawn(terminal41::TerminalTaskSpec {
+                name: "recording-toggle-test".into(),
+                terminal,
+                pty_reader: output,
+                snapshot_publisher: publisher,
+                snapshot_ready: Box::new(|| {}),
+                tee_read: Box::new(move |bytes| recorder.write_chunk(bytes)),
+                deliver_effects: Box::new(|_| {}),
+                output_drained: Box::new(|_| {}),
+            })
+            .unwrap();
         assert!(matches!(
             completed.recv_timeout(timeout).unwrap().end,
             crate::output_recording::RecordingEnd::Complete

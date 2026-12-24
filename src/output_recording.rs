@@ -831,16 +831,16 @@ mod tests {
         let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut terminal);
         let record_output = recorder.clone();
         terminal_worker
-            .spawn_with_shutdown(
-                "recording-test".into(),
-                Arc::new(Mutex::new(terminal)),
-                output,
-                publisher,
-                Box::new(|| {}),
-                Box::new(move |bytes| record_output.write_chunk(bytes)),
-                Box::new(|_| {}),
-                Box::new(move |end| recorder.finish_session(end)),
-            )
+            .spawn(terminal41::TerminalTaskSpec {
+                name: "recording-test".into(),
+                terminal: Arc::new(Mutex::new(terminal)),
+                pty_reader: output,
+                snapshot_publisher: publisher,
+                snapshot_ready: Box::new(|| {}),
+                tee_read: Box::new(move |bytes| record_output.write_chunk(bytes)),
+                deliver_effects: Box::new(|_| {}),
+                output_drained: Box::new(move |end| recorder.finish_session(end)),
+            })
             .unwrap();
         assert!(matches!(
             completed.recv_timeout(TIMEOUT).unwrap().end,
@@ -1123,22 +1123,22 @@ mod tests {
         let resume = Mutex::new(Some(resume));
         let tee = recorder.clone();
         worker
-            .spawn_with_shutdown(
-                "recording-close-test".into(),
-                Arc::new(Mutex::new(terminal)),
-                reader,
-                publisher,
-                Box::new(|| {}),
-                Box::new(move |chunk| {
+            .spawn(terminal41::TerminalTaskSpec {
+                name: "recording-close-test".into(),
+                terminal: Arc::new(Mutex::new(terminal)),
+                pty_reader: reader,
+                snapshot_publisher: publisher,
+                snapshot_ready: Box::new(|| {}),
+                tee_read: Box::new(move |chunk| {
                     tee.write_chunk(chunk);
                     if let Some(resume) = resume.lock().take() {
                         captured.send(()).unwrap();
                         resume.recv_timeout(TIMEOUT).unwrap();
                     }
                 }),
-                Box::new(|_| {}),
-                Box::new(move |end| recorder.finish_session(end)),
-            )
+                deliver_effects: Box::new(|_| {}),
+                output_drained: Box::new(move |end| recorder.finish_session(end)),
+            })
             .unwrap();
         wait.recv_timeout(TIMEOUT).unwrap();
         gate.started.recv_timeout(TIMEOUT).unwrap();
@@ -1204,16 +1204,16 @@ mod tests {
         let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut terminal);
         let tee = recorder.clone();
         worker
-            .spawn_with_shutdown(
-                "recording-drain-test".into(),
-                Arc::new(Mutex::new(terminal)),
-                reader,
-                publisher,
-                Box::new(|| {}),
-                Box::new(move |bytes| tee.write_chunk(bytes)),
-                Box::new(|_| {}),
-                Box::new(move |end| recorder.finish_session(end)),
-            )
+            .spawn(terminal41::TerminalTaskSpec {
+                name: "recording-drain-test".into(),
+                terminal: Arc::new(Mutex::new(terminal)),
+                pty_reader: reader,
+                snapshot_publisher: publisher,
+                snapshot_ready: Box::new(|| {}),
+                tee_read: Box::new(move |bytes| tee.write_chunk(bytes)),
+                deliver_effects: Box::new(|_| {}),
+                output_drained: Box::new(move |end| recorder.finish_session(end)),
+            })
             .unwrap();
         writer.write(
             b"printf '\\n%s\\n' 'recording-start'; i=0; while [ \"$i\" -lt 4 ]; do /usr/bin/yes line | /usr/bin/head -c 45000; i=$((i+1)); done; printf '%s\\n' 'recording-end'; exit\n",

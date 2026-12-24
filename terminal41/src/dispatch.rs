@@ -293,7 +293,7 @@ pub(super) fn apply_osc_action(
             let terminal = access.terminal();
             let active = &mut terminal.active;
             let view = screen::screen_viewport(active, &terminal.viewport);
-            let preserve_scrollback = !terminal.on_alt_screen;
+            let preserve_scrollback = !active.is_alternate;
             crate::parser::write::put_sized_text(
                 active,
                 &view,

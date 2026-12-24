@@ -3,7 +3,6 @@ use std::time::Duration;
 use parking_lot::MutexGuard;
 use utils41::Instant;
 
-use crate::ItermDownload;
 use crate::MouseButton;
 use crate::MouseEventKind;
 use crate::MouseModifiers;
@@ -229,7 +228,7 @@ pub fn apply_host_input(
 
     // A single-shot DEC locator can stop tracking in response to host input.
     if tracking != terminal.modes.mouse_tracking {
-        crate::osc::pointer::select(&mut terminal.modes, terminal.on_alt_screen);
+        crate::osc::pointer::select(&mut terminal.modes, terminal.active.is_alternate);
     }
     effects
 }
@@ -608,329 +607,175 @@ impl TerminalProcessor {
         data: &[u8],
         budget: Option<&mut BatchBudget<'_>>,
     ) -> (usize, TerminalEffects) {
-        self.process_with_downloads(access, data, budget, Vec::new())
+        let mut effects = TerminalEffects::default();
+        let consumed = self.process_into(access, data, budget, &mut effects);
+        (consumed, effects)
     }
 
-    pub(crate) fn process_with_downloads(
+    pub(crate) fn process_into(
         &mut self,
         mut access: TerminalAccess<'_, '_>,
         data: &[u8],
         mut budget: Option<&mut BatchBudget<'_>>,
-        iterm_downloads: Vec<ItermDownload>,
-    ) -> (usize, TerminalEffects) {
+        effects: &mut TerminalEffects,
+    ) -> usize {
         let standalone = matches!(access, TerminalAccess::Exclusive(_));
         let terminal = access.terminal();
         if self.payload_deadline(terminal).is_some() {
             self.expire_payloads(terminal, Instant::now());
         }
-        let viewport_before = (terminal.viewport.cols, terminal.viewport.rows);
-        let pointer_before = terminal.modes.pointer;
-        let scroll_before = terminal.scroll_generation();
-        // Committed host changes precede the commands in this PTY batch,
-        // including commands that disable future reports. Keep their effects
-        // separate so later PTY replies cannot bypass guarded clipboard
-        // replies.
+        let baseline = BatchBaseline {
+            standalone,
+            viewport: (terminal.viewport.cols, terminal.viewport.rows),
+            pointer: terminal.modes.pointer,
+            scroll: terminal.scroll_generation(),
+            pace_scroll: budget.as_ref().is_some_and(|budget| budget.pace_scroll),
+        };
+        // Keep committed host replies and earlier slices ahead of this slice.
+        // Commands write directly to an empty reply stream, since an earlier
+        // guarded reply or pending encoding must not affect their dispatch.
+        let mut earlier_replies = take_pty_replies(effects);
         let mut host_effects = TerminalEffects::default();
         drain_host_reports(terminal, &mut host_effects);
         if standalone {
             host_effects.encode_clipboard_replies();
         }
-        let mut effects = TerminalEffects {
-            iterm_downloads,
-            ..TerminalEffects::default()
-        };
+        earlier_replies.extend(take_pty_replies(&mut host_effects));
+        effects.extend_in_pty_order(host_effects, &mut terminal.pending_clipboard_read);
+        let earlier_resize = std::mem::take(&mut effects.text_area_changed);
         let mut root_offset = 0;
-        let pace_scroll = budget.as_ref().is_some_and(|budget| budget.pace_scroll);
 
-        loop {
-            if budget.as_ref().is_some_and(|budget| budget.exhausted()) {
-                break;
-            }
-            if let Some((status_line, remaining)) = self.repeat.take() {
-                let terminal = access.terminal();
-                let limit = if pace_scroll && terminal.modes.smooth_scroll && !status_line {
-                    terminal.viewport.cols.clamp(1, 256) as u16
-                } else {
-                    256
-                };
-                let count = budget.as_ref().map_or(remaining, |budget| {
-                    remaining.min(limit).min(budget.remaining_repeats)
-                });
-                if count > 0 {
-                    apply::apply_repeat_slice(access.terminal(), status_line, count, &mut effects);
-                }
-                if let Some(budget) = &mut budget {
-                    budget.remaining_repeats -= count;
-                }
-                if count < remaining {
-                    self.repeat = Some((status_line, remaining - count));
-                }
-                if pace_scroll && access.terminal().pace_scroll_since(scroll_before) {
+        while !budget.as_ref().is_some_and(|budget| budget.exhausted()) {
+            if self.repeat.is_some() {
+                self.run_repeat_slice(
+                    access.terminal(),
+                    budget.as_deref_mut(),
+                    effects,
+                    baseline.pace_scroll,
+                );
+                if baseline.pace_scroll && access.terminal().pace_scroll_since(baseline.scroll) {
                     break;
                 }
                 continue;
             }
-            let terminal = access.terminal();
-            let stack_depth = self.frames.len();
             let frame = self.frames.last_mut().expect("parser frame");
-            let mut hook_limits = terminal.protocol.limits;
-            if !crate::feature::macro_feature_enabled(&terminal.protocol.feature_permissions) {
-                hook_limits.macro_storage_bytes = 0;
-            }
-            frame.dcs.set_limits(hook_limits);
-            let (bytes, offset) = match self.macro_inputs.last_mut() {
-                Some(input) => (input.bytes.as_slice(), &mut input.offset),
-                None => (data, &mut root_offset),
+            let (bytes, offset, is_macro) = match self.macro_inputs.last_mut() {
+                Some(input) => (input.bytes.as_slice(), &mut input.offset, true),
+                None => (data, &mut root_offset, false),
             };
             let remaining = &bytes[*offset..];
-            let slice = if stack_depth > 1 && budget.is_some() {
+            let slice = if is_macro && budget.is_some() {
                 &remaining[..remaining.len().min(PARSE_SLICE)]
             } else {
                 remaining
             };
-            let mut parser = frame.parser.parse(slice);
-            let mut pending = dispatch::PendingApplication::None;
-            let mut actions = 0_u8;
-            let mut yielded = false;
-            let mut column_run_start = None;
-            let mut check_deadline = false;
-            let mut unapplied_print_bytes = 0;
-
-            loop {
-                // Limit how many slow actions can run past the batch deadline
-                // while still sharing each clock read across several actions.
-                if actions == 8 || check_deadline {
-                    actions = 0;
-                    check_deadline = false;
-                    if budget
-                        .as_ref()
-                        .is_some_and(|budget| budget.deadline_reached())
-                    {
-                        yielded = true;
-                        break;
-                    }
-                }
-                parser
-                    .set_accept_c1(access.terminal().modes.c1_mode == vte_mode41::C1Mode::EightBit);
-                let Some(action) = parser.next() else {
-                    break;
-                };
-                actions += 1;
-                let terminal = access.terminal();
-                if terminal.protocol.feature_permissions.host_resize
-                    && let Some(cols) = crate::parser::requested_columns(&action, &terminal.modes)
-                {
-                    let (initial_cols, prior_request) = *column_run_start
-                        .get_or_insert((terminal.viewport.cols, effects.resize_request));
-                    check_deadline = apply::apply_columns(&mut access, cols, &mut effects);
-                    // Each width affects the screen. Only drop the host
-                    // request when adjacent commands return to their initial
-                    // width.
-                    if u32::from(cols) == initial_cols {
-                        effects.resize_request = prior_request;
-                    }
-                    continue;
-                }
-                column_run_start = None;
-                let reply_start = effects.host_bytes.len();
-                match frame.dcs.consume(action) {
-                    dcs::HookAccumulation::Pending => {}
-                    dcs::HookAccumulation::Complete(hook) => {
-                        check_deadline = true;
-                        access.terminal().settle_scrollback();
-                        dcs::dispatch_hook(hook, &mut access, &mut effects);
-                    }
-                    dcs::HookAccumulation::NotDcs(action) => {
-                        use vtepp::Action;
-                        check_deadline |= match &action {
-                            Action::OscDispatch(..) | Action::ApcDispatch(_) => true,
-                            Action::PrintAscii(run) => run.len() >= 1024,
-                            Action::PrintText(run) => run.len() >= 256,
-                            Action::CsiDispatch { action, .. } => matches!(
-                                action,
-                                'J' | 'S' | 'T' | 'L' | 'M' | 'h' | 'l' | 't' | 'x' | 'v' | 'z'
-                            ),
-                            _ => false,
-                        };
-                        if matches!(&action, Action::ApcDispatch(data) if data.starts_with(b"G")) {
-                            access.terminal().settle_scrollback();
-                        }
-                        let can_resize = matches!(
-                            &action,
-                            Action::CsiDispatch { .. } | Action::EscDispatch { .. }
-                        );
-                        if matches!(action, Action::CancelOsc) {
-                            crate::osc::cancel(
-                                access.terminal(),
-                                parser.discarded_osc_command(),
-                                parser.discarded_osc_prefix(),
-                                parser.osc_interrupted(),
-                            );
-                        } else if pace_scroll
-                            && matches!(action, Action::PrintAscii(_) | Action::PrintText(_))
-                            && access.terminal().smooth_scroll_pacing()
-                            && let Some(budget) = budget.as_deref()
-                        {
-                            unapplied_print_bytes = apply_paced_print(
-                                &mut access,
-                                action,
-                                &mut effects,
-                                budget,
-                                scroll_before,
-                            );
-                            if unapplied_print_bytes != 0 {
-                                yielded = true;
-                                break;
-                            }
-                        } else if !matches!(action, Action::CancelApc)
-                            || parser.discarded_apc_identifier() == Some(b'G')
-                        {
-                            pending = apply::apply(&mut access, action, &mut effects);
-                        }
-                        if can_resize && !effects.text_area_changed {
-                            let viewport = &access.terminal().viewport;
-                            effects.text_area_changed =
-                                viewport_before != (viewport.cols, viewport.rows);
-                        }
-                        if matches!(pending, dispatch::PendingApplication::ResetTextEncoding) {
-                            parser.reset_text_encoding();
-                            frame.reset_caller_encoding = true;
-                            pending = dispatch::PendingApplication::None;
-                        }
-                    }
-                }
-                // Keep bytes from earlier actions in this batch eligible for
-                // delivery when the current action starts a clipboard read.
-                if effects.host_bytes.len() != reply_start {
-                    access
-                        .terminal()
-                        .pending_clipboard_read
-                        .defer_host_replies(&mut effects, reply_start);
-                }
-                if effects
-                    .clipboard_replies
-                    .last()
-                    .is_some_and(io::clipboard::ClipboardReply::needs_encoding)
-                {
-                    // Later actions write directly to host_bytes. Encode
-                    // before resuming so they cannot overtake this reply.
-                    if standalone {
-                        effects.encode_clipboard_replies();
-                    } else {
-                        yielded = true;
-                        break;
-                    }
-                }
-                if !matches!(pending, dispatch::PendingApplication::None) {
-                    break;
-                }
-                let terminal = access.terminal();
-                if pace_scroll && terminal.pace_scroll_since(scroll_before) {
-                    yielded = true;
-                    break;
-                }
-            }
-            // Both print runs borrow ground-state input and leave the parser
-            // in ground state. An unapplied tail starts on a character
-            // boundary.
-            let consumed = parser.tell() - unapplied_print_bytes;
-            *offset += consumed;
-            let pending_string = frame.parser.pending_string();
-            if pending_string.is_none() && !frame.dcs.receiving_payload() {
-                frame.string_deadline = None;
-            } else if consumed != 0 {
-                let deadline = Instant::now() + PAYLOAD_IDLE_TIMEOUT;
-                frame.string_deadline = Some(deadline);
-                if let Some((kind, bytes)) = pending_string {
-                    refresh_upload_deadline(&mut access.terminal().images, kind, bytes, deadline);
-                }
-            }
-            if yielded {
+            let outcome = parse_frame_slice(
+                frame,
+                &mut access,
+                slice,
+                budget.as_deref(),
+                effects,
+                baseline,
+            );
+            *offset += outcome.consumed;
+            let input_finished = *offset == bytes.len();
+            if outcome.yielded
+                || !self.apply_pending_application(
+                    access.terminal(),
+                    outcome.pending,
+                    input_finished,
+                )
+            {
                 break;
             }
-            match pending {
-                dispatch::PendingApplication::ResetTextEncoding => unreachable!(),
-                dispatch::PendingApplication::Repeat {
-                    status_line,
-                    remaining,
-                } => {
-                    self.repeat = Some((status_line, remaining));
+        }
+        finalize_batch(access.terminal(), effects, baseline);
+        effects.text_area_changed |= earlier_resize;
+        earlier_replies.extend(take_pty_replies(effects));
+        effects.host_bytes = earlier_replies.host_bytes;
+        effects.clipboard_replies = earlier_replies.clipboard_replies;
+        root_offset
+    }
+
+    fn run_repeat_slice(
+        &mut self,
+        terminal: &mut Terminal,
+        budget: Option<&mut BatchBudget<'_>>,
+        effects: &mut TerminalEffects,
+        pace_scroll: bool,
+    ) {
+        let (status_line, remaining) = self.repeat.take().expect("pending repeat");
+        let limit = if pace_scroll && terminal.modes.smooth_scroll && !status_line {
+            terminal.viewport.cols.clamp(1, 256) as u16
+        } else {
+            256
+        };
+        let count = budget.map_or(remaining, |budget| {
+            let count = remaining.min(limit).min(budget.remaining_repeats);
+            budget.remaining_repeats -= count;
+            count
+        });
+        if count > 0 {
+            apply::apply_repeat_slice(terminal, status_line, count, effects);
+        }
+        self.repeat = (count < remaining).then_some((status_line, remaining - count));
+    }
+
+    fn apply_pending_application(
+        &mut self,
+        terminal: &Terminal,
+        pending: dispatch::PendingApplication,
+        input_finished: bool,
+    ) -> bool {
+        let stack_depth = self.frames.len();
+        let frame = self.frames.last_mut().expect("parser frame");
+        match pending {
+            dispatch::PendingApplication::ResetTextEncoding => unreachable!(),
+            dispatch::PendingApplication::Repeat {
+                status_line,
+                remaining,
+            } => {
+                self.repeat = Some((status_line, remaining));
+            }
+            dispatch::PendingApplication::Macro(id) => {
+                if stack_depth == 1 {
+                    self.remaining_macro_bytes = 1024 * 1024;
+                    self.remaining_macro_invocations = 256;
                 }
-                dispatch::PendingApplication::Macro(id) => {
-                    if stack_depth == 1 {
-                        self.remaining_macro_bytes = 1024 * 1024;
-                        self.remaining_macro_invocations = 256;
-                    }
-                    let protocol = &access.terminal().protocol;
-                    if self.remaining_macro_invocations > 0
-                        && protocol.can_use_macros()
-                        && stack_depth <= protocol.limits.macro_invocation_depth.min(32)
-                        && let Some(bytes) = protocol.macros.get(id)
-                        && bytes.len() <= self.remaining_macro_bytes
-                    {
-                        self.remaining_macro_invocations -= 1;
-                        self.remaining_macro_bytes -= bytes.len();
-                        let text_mode = frame.parser.text_mode();
-                        self.frames.push(ParserFrame::new(text_mode));
-                        self.macro_inputs.push(MacroInput {
-                            bytes: bytes.to_owned(),
-                            offset: 0,
-                        });
-                    }
-                }
-                dispatch::PendingApplication::None if stack_depth == 1 || *offset < bytes.len() => {
-                    break;
-                }
-                // Macro input is finite. Drain any trailing legacy bytes
-                // through the usual action path before returning to the caller.
-                dispatch::PendingApplication::None if frame.parser.finish_input() => {}
-                dispatch::PendingApplication::None => {
-                    let reset = self.frames.pop().unwrap().reset_caller_encoding;
-                    if reset {
-                        let caller = self.frames.last_mut().unwrap();
-                        caller.parser.parse(&[]).reset_text_encoding();
-                        caller.reset_caller_encoding = true;
-                    }
-                    self.macro_inputs.pop();
+                let protocol = &terminal.protocol;
+                if self.remaining_macro_invocations > 0
+                    && protocol.can_use_macros()
+                    && stack_depth <= protocol.limits.macro_invocation_depth.min(32)
+                    && let Some(bytes) = protocol.macros.get(id)
+                    && bytes.len() <= self.remaining_macro_bytes
+                {
+                    self.remaining_macro_invocations -= 1;
+                    self.remaining_macro_bytes -= bytes.len();
+                    let text_mode = frame.parser.text_mode();
+                    self.frames.push(ParserFrame::new(text_mode));
+                    self.macro_inputs.push(MacroInput {
+                        bytes: bytes.to_owned(),
+                        offset: 0,
+                    });
                 }
             }
+            dispatch::PendingApplication::None if stack_depth == 1 || !input_finished => {
+                return false;
+            }
+            // Macro input is finite. Drain any trailing legacy bytes
+            // through the usual action path before returning to the caller.
+            dispatch::PendingApplication::None if frame.parser.finish_input() => {}
+            dispatch::PendingApplication::None => {
+                let reset = self.frames.pop().unwrap().reset_caller_encoding;
+                if reset {
+                    let caller = self.frames.last_mut().unwrap();
+                    caller.parser.parse(&[]).reset_text_encoding();
+                    caller.reset_caller_encoding = true;
+                }
+                self.macro_inputs.pop();
+            }
         }
-        let terminal = access.terminal();
-        terminal.settle_scrollback();
-        if standalone {
-            crate::screen::palette_sync::flush_palette_rows(terminal);
-        }
-        let resized = viewport_before != (terminal.viewport.cols, terminal.viewport.rows);
-        crate::osc::pointer::select(&mut terminal.modes, terminal.on_alt_screen);
-        effects.pointer_changed |= pointer_before != terminal.modes.pointer;
-        // Resizing back to the original dimensions can still change the
-        // placement of content captured by an older snapshot.
-        if resized || effects.text_area_changed {
-            terminal.snapshot.invalidate_grid();
-        }
-        // A VT command can change the text area even if the host cannot
-        // honor the accompanying window-size request.
-        // Mode 2048 may also have reported an intermediate size even if the
-        // final viewport matches the one at the start of the batch.
-        effects.text_area_changed = resized
-            || (effects.text_area_changed && terminal.unreported_text_area_size().is_some());
-        // A live session publishes mode 2048 only after the PTY confirms
-        // the new size. Standalone parser users have no PTY to synchronize.
-        if effects.text_area_changed
-            && standalone
-            && let Some(size) = terminal.record_text_area_resize()
-        {
-            let reply_start = effects.host_bytes.len();
-            size.write_resize_report(terminal.modes.c1_mode, &mut effects.host_bytes);
-            terminal
-                .pending_clipboard_read
-                .defer_host_replies(&mut effects, reply_start);
-        }
-        if !host_effects.is_empty() {
-            host_effects.extend_in_pty_order(effects, &mut terminal.pending_clipboard_read);
-            effects = host_effects;
-        }
-        (root_offset, effects)
+        true
     }
 
     pub(crate) fn has_pending_work(&self) -> bool {
@@ -956,6 +801,233 @@ impl TerminalProcessor {
             return TerminalEffects::default();
         }
         self.process(access, &[], None).1
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BatchBaseline {
+    standalone: bool,
+    viewport: (u32, u32),
+    pointer: cursor_icon::CursorIcon,
+    scroll: u64,
+    pace_scroll: bool,
+}
+
+struct SliceOutcome {
+    pending: dispatch::PendingApplication,
+    yielded: bool,
+    consumed: usize,
+}
+
+fn take_pty_replies(effects: &mut TerminalEffects) -> TerminalEffects {
+    TerminalEffects {
+        host_bytes: std::mem::take(&mut effects.host_bytes),
+        clipboard_replies: std::mem::take(&mut effects.clipboard_replies),
+        ..TerminalEffects::default()
+    }
+}
+
+fn parse_frame_slice(
+    frame: &mut ParserFrame,
+    access: &mut TerminalAccess<'_, '_>,
+    slice: &[u8],
+    budget: Option<&BatchBudget<'_>>,
+    effects: &mut TerminalEffects,
+    baseline: BatchBaseline,
+) -> SliceOutcome {
+    let protocol = &access.terminal().protocol;
+    let mut hook_limits = protocol.limits;
+    if !protocol.macro_feature_enabled() {
+        hook_limits.macro_storage_bytes = 0;
+    }
+    frame.dcs.set_limits(hook_limits);
+    let mut parser = frame.parser.parse(slice);
+    let mut pending = dispatch::PendingApplication::None;
+    let mut actions = 0_u8;
+    let mut yielded = false;
+    let mut column_run_start = None;
+    let mut check_deadline = false;
+    let mut unapplied_print_bytes = 0;
+
+    loop {
+        // Limit how many slow actions can run past the batch deadline
+        // while still sharing each clock read across several actions.
+        if actions == 8 || check_deadline {
+            actions = 0;
+            check_deadline = false;
+            if budget.is_some_and(|budget| budget.deadline_reached()) {
+                yielded = true;
+                break;
+            }
+        }
+        parser.set_accept_c1(access.terminal().modes.c1_mode == vte_mode41::C1Mode::EightBit);
+        let Some(action) = parser.next() else {
+            break;
+        };
+        actions += 1;
+        let terminal = access.terminal();
+        if terminal.protocol.feature_permissions.host_resize
+            && let Some(cols) = crate::parser::requested_columns(&action, &terminal.modes)
+        {
+            let (initial_cols, prior_request) =
+                *column_run_start.get_or_insert((terminal.viewport.cols, effects.resize_request));
+            check_deadline = apply::apply_columns(access, cols, effects);
+            // Each width affects the screen. Only drop the host
+            // request when adjacent commands return to their initial
+            // width.
+            if u32::from(cols) == initial_cols {
+                effects.resize_request = prior_request;
+            }
+            continue;
+        }
+        column_run_start = None;
+        let reply_start = effects.host_bytes.len();
+        match frame.dcs.consume(action) {
+            dcs::HookAccumulation::Pending => {}
+            dcs::HookAccumulation::Complete(hook) => {
+                check_deadline = true;
+                access.terminal().settle_scrollback();
+                dcs::dispatch_hook(hook, access, effects);
+            }
+            dcs::HookAccumulation::NotDcs(action) => {
+                use vtepp::Action;
+                check_deadline |= match &action {
+                    Action::OscDispatch(..) | Action::ApcDispatch(_) => true,
+                    Action::PrintAscii(run) => run.len() >= 1024,
+                    Action::PrintText(run) => run.len() >= 256,
+                    Action::CsiDispatch { action, .. } => matches!(
+                        action,
+                        'J' | 'S' | 'T' | 'L' | 'M' | 'h' | 'l' | 't' | 'x' | 'v' | 'z'
+                    ),
+                    _ => false,
+                };
+                if matches!(&action, Action::ApcDispatch(data) if data.starts_with(b"G")) {
+                    access.terminal().settle_scrollback();
+                }
+                let can_resize = matches!(
+                    &action,
+                    Action::CsiDispatch { .. } | Action::EscDispatch { .. }
+                );
+                if matches!(action, Action::CancelOsc) {
+                    crate::osc::cancel(
+                        access.terminal(),
+                        parser.discarded_osc_command(),
+                        parser.discarded_osc_prefix(),
+                        parser.osc_interrupted(),
+                    );
+                } else if baseline.pace_scroll
+                    && matches!(action, Action::PrintAscii(_) | Action::PrintText(_))
+                    && access.terminal().smooth_scroll_pacing()
+                    && let Some(budget) = budget
+                {
+                    unapplied_print_bytes =
+                        apply_paced_print(access, action, effects, budget, baseline.scroll);
+                    if unapplied_print_bytes != 0 {
+                        yielded = true;
+                        break;
+                    }
+                } else if !matches!(action, Action::CancelApc)
+                    || parser.discarded_apc_identifier() == Some(b'G')
+                {
+                    pending = apply::apply(access, action, effects);
+                }
+                if can_resize && !effects.text_area_changed {
+                    let viewport = &access.terminal().viewport;
+                    effects.text_area_changed = baseline.viewport != (viewport.cols, viewport.rows);
+                }
+                if matches!(pending, dispatch::PendingApplication::ResetTextEncoding) {
+                    parser.reset_text_encoding();
+                    frame.reset_caller_encoding = true;
+                    pending = dispatch::PendingApplication::None;
+                }
+            }
+        }
+        // Keep bytes from earlier actions in this batch eligible for
+        // delivery when the current action starts a clipboard read.
+        if effects.host_bytes.len() != reply_start {
+            access
+                .terminal()
+                .pending_clipboard_read
+                .defer_host_replies(effects, reply_start);
+        }
+        if effects
+            .clipboard_replies
+            .last()
+            .is_some_and(io::clipboard::ClipboardReply::needs_encoding)
+        {
+            // Later actions write directly to host_bytes. Encode
+            // before resuming so they cannot overtake this reply.
+            if baseline.standalone {
+                effects.encode_clipboard_replies();
+            } else {
+                yielded = true;
+                break;
+            }
+        }
+        if !matches!(pending, dispatch::PendingApplication::None) {
+            break;
+        }
+        let terminal = access.terminal();
+        if baseline.pace_scroll && terminal.pace_scroll_since(baseline.scroll) {
+            yielded = true;
+            break;
+        }
+    }
+    // Both print runs borrow ground-state input and leave the parser
+    // in ground state. An unapplied tail starts on a character
+    // boundary.
+    let consumed = parser.tell() - unapplied_print_bytes;
+    let pending_string = frame.parser.pending_string();
+    if pending_string.is_none() && !frame.dcs.receiving_payload() {
+        frame.string_deadline = None;
+    } else if consumed != 0 {
+        let deadline = Instant::now() + PAYLOAD_IDLE_TIMEOUT;
+        frame.string_deadline = Some(deadline);
+        if let Some((kind, bytes)) = pending_string {
+            refresh_upload_deadline(&mut access.terminal().images, kind, bytes, deadline);
+        }
+    }
+    SliceOutcome {
+        pending,
+        yielded,
+        consumed,
+    }
+}
+
+fn finalize_batch(
+    terminal: &mut Terminal,
+    effects: &mut TerminalEffects,
+    baseline: BatchBaseline,
+) {
+    terminal.settle_scrollback();
+    if baseline.standalone {
+        crate::screen::palette_sync::flush_palette_rows(terminal);
+    }
+    let resized = baseline.viewport != (terminal.viewport.cols, terminal.viewport.rows);
+    crate::osc::pointer::select(&mut terminal.modes, terminal.active.is_alternate);
+    effects.pointer_changed |= baseline.pointer != terminal.modes.pointer;
+    // Resizing back to the original dimensions can still change the
+    // placement of content captured by an older snapshot.
+    if resized || effects.text_area_changed {
+        terminal.snapshot.invalidate_grid();
+    }
+    // A VT command can change the text area even if the host cannot
+    // honor the accompanying window-size request.
+    // Mode 2048 may also have reported an intermediate size even if the
+    // final viewport matches the one at the start of the batch.
+    effects.text_area_changed =
+        resized || (effects.text_area_changed && terminal.unreported_text_area_size().is_some());
+    // A live session publishes mode 2048 only after the PTY confirms
+    // the new size. Standalone parser users have no PTY to synchronize.
+    if effects.text_area_changed
+        && baseline.standalone
+        && let Some(size) = terminal.record_text_area_resize()
+    {
+        let reply_start = effects.host_bytes.len();
+        size.write_resize_report(terminal.modes.c1_mode, &mut effects.host_bytes);
+        terminal
+            .pending_clipboard_read
+            .defer_host_replies(effects, reply_start);
     }
 }
 
@@ -1718,7 +1790,7 @@ mod tests {
         assert_eq!(term.active.status_line.as_ref().unwrap().cursor.col, 3);
 
         let terminal = &mut term.inner;
-        crate::lifecycle_ops::set_default_status_display(
+        crate::screen::set_default_status_display(
             &mut terminal.active,
             &mut terminal.stash,
             &mut terminal.viewport,
@@ -1820,7 +1892,7 @@ mod tests {
 
             term.process(input);
 
-            assert!(!term.on_alt_screen);
+            assert!(!term.on_alt_screen());
             assert_eq!(term.viewport.rows, 23);
             assert_eq!(
                 term.take_pending_output(),
@@ -1845,7 +1917,7 @@ mod tests {
             assert_eq!(consumed, input.len());
             assert!(effects.text_area_changed);
             assert_eq!(effects.host_bytes, b"\x1b[48;24;80;384;640t");
-            assert!(!terminal.on_alt_screen);
+            assert!(!terminal.active.is_alternate);
             assert_eq!(terminal.viewport.rows, 23);
 
             terminal.queue_resize_report();

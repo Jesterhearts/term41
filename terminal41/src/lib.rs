@@ -22,7 +22,6 @@ mod dispatch;
 mod drcs;
 mod dynamic_color;
 mod effects;
-mod feature;
 mod glyph;
 mod graphics;
 mod hex;
@@ -32,10 +31,10 @@ mod image;
 /// Host clipboard helpers plus keyboard/mouse protocol state reexports.
 pub mod io;
 pub mod iterm_features;
-mod lifecycle_ops;
 mod locator;
 mod metadata;
 mod mode;
+mod navigation;
 mod osc;
 mod parser;
 mod processing;
@@ -88,14 +87,12 @@ pub use crate::dec::color::table_color as dec_table_color;
 pub use crate::dec::udk::DecModifierKey;
 pub use crate::dec::udk::LocalFunctionKeyControl;
 pub use crate::dec::udk::ModifierKeyControl;
-pub(crate) use crate::drcs::DrcsStore;
 pub use crate::dynamic_color::BackgroundColor;
 #[doc(hidden)]
 pub use crate::dynamic_color::RuntimeColorOverrides;
 pub use crate::effects::ItermDownload;
 pub use crate::effects::MAX_PERMISSION_REQUESTS;
 pub use crate::effects::TerminalEffects;
-pub(crate) use crate::feature::apply_status_display_mode;
 pub use crate::graphics::KittyFileRequest;
 pub use crate::graphics::PreparedKittyFile;
 pub use crate::image::ImageCellFit;
@@ -138,9 +135,9 @@ pub(crate) use crate::report::deccir_report;
 pub(crate) use crate::report::dectabsr_report;
 pub use crate::screen::Screen;
 pub use crate::screen::StatusDisplayKind;
+pub(crate) use crate::screen::apply_status_display_mode;
 pub use crate::screen::grid::Viewport;
 pub use crate::screen::hyperlink::HyperlinkRegistry;
-pub(crate) use crate::screen::resize_screen;
 pub use crate::screen::row::LineAttr;
 pub use crate::text_size::TextSize;
 pub use crate::text_size::TextSlice;
@@ -166,6 +163,8 @@ pub use crate::state::Terminal;
 #[cfg(feature = "native-session")]
 pub use crate::thread::TerminalOutputEnd;
 #[cfg(feature = "native-session")]
+pub use crate::thread::TerminalTaskSpec;
+#[cfg(feature = "native-session")]
 pub use crate::thread::TerminalThread;
 
 #[cfg(test)]
@@ -189,7 +188,7 @@ mod terminal_effects_tests {
 
         term.process(b"\x1b[?1049h");
 
-        assert!(term.on_alt_screen);
+        assert!(term.on_alt_screen());
         assert!(term.effects.input_context_changed);
     }
 

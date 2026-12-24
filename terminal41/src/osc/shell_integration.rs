@@ -208,10 +208,11 @@ pub(crate) fn observe_wire_marker(
         return false;
     }
     let executed_prompt_before = terminal.last_executed_shell_prompt();
-    match terminal
-        .shell_prompt_trust
-        .observe(bytes, &terminal.metadata, terminal.on_alt_screen)
-    {
+    match terminal.shell_prompt_trust.observe(
+        bytes,
+        &terminal.metadata,
+        terminal.active.is_alternate,
+    ) {
         MarkerObservation::Ignore => return false,
         MarkerObservation::Apply => {}
         MarkerObservation::ArchivedFinish { id, exit, started } => {
@@ -1036,7 +1037,7 @@ pub(super) fn apply(
     terminal: &mut Terminal,
     action: ShellIntegrationAction,
 ) {
-    if terminal.on_alt_screen {
+    if terminal.active.is_alternate {
         return;
     }
     if matches!(

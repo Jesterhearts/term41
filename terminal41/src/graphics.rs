@@ -27,7 +27,6 @@ use crate::image::PlacementParent;
 use crate::image::RelativePlacement;
 use crate::image::VirtualAnchors;
 use crate::image::screen_images;
-use crate::lifecycle_ops;
 use crate::processing::PARSE_SLICE;
 use crate::processing::TerminalAccess;
 use crate::protocol_state::TerminalImageState;
@@ -617,8 +616,10 @@ fn store_kitty_image(
     let replaces_image = store.image_generation(id) != 0;
     let needs_space = !store.can_store(id, &image, limits.kitty_graphics_storage_bytes);
     let result = if needs_space {
-        let mut referenced = lifecycle_ops::referenced_kitty_image_ids(screen, store);
-        referenced.extend(lifecycle_ops::referenced_kitty_image_ids(stash, store));
+        let mut referenced = crate::image::screen_images::referenced_kitty_image_ids(screen, store);
+        referenced.extend(crate::image::screen_images::referenced_kitty_image_ids(
+            stash, store,
+        ));
         protected.extend(store.resolve_existing_id(cmd));
         store.store_with_eviction(
             id,
@@ -2709,8 +2710,11 @@ mod tests {
         term.process(kitty_placeholder(1).as_bytes());
         assert_eq!(visible_images(&term).len(), 1);
         assert!(
-            crate::lifecycle_ops::referenced_kitty_image_ids(term.active(), term.kitty_images())
-                .contains(&1)
+            crate::image::screen_images::referenced_kitty_image_ids(
+                term.active(),
+                term.kitty_images()
+            )
+            .contains(&1)
         );
 
         term.process(b"\r \r");

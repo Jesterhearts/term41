@@ -223,7 +223,7 @@ mod tests {
         assert!(matches!(cache.update(tab, &snap), RowChanges::Updated([])));
         assert!(Arc::ptr_eq(&cache.rows()[2], &blank));
 
-        snap.palette.bg = Srgb::new(2, 3, 4);
+        std::sync::Arc::make_mut(&mut snap.palette).bg = Srgb::new(2, 3, 4);
         assert!(matches!(
             cache.update(tab, &snap),
             RowChanges::Updated([2, 3, 4])

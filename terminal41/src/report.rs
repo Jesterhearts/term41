@@ -1789,7 +1789,7 @@ mod integration_tests {
     #[test]
     fn ris_resets_dec_color_state() {
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
-        let mut custom = term.inner.palette.clone();
+        let mut custom = term.inner.palette().clone();
         custom.bg = Srgb::new(24, 32, 48);
         custom.fg = Srgb::new(220, 210, 200);
         term.set_palette(custom.clone());

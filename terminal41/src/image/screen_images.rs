@@ -23,7 +23,6 @@ use crate::Screen;
 use crate::Viewport;
 use crate::VisibleImage;
 use crate::screen;
-use crate::selection;
 
 pub(crate) fn visible_images(
     screen: &Screen,
@@ -32,12 +31,30 @@ pub(crate) fn visible_images(
     row_pitch: f32,
     kitty_images: &KittyImageStore,
     now: Instant,
+    layout: Option<screen::RenderedLayout>,
 ) -> impl Iterator<Item = VisibleImage> {
-    let view = selection::active_viewport(screen, viewport);
     let index = kitty_images.placement_index();
     let virtual_anchors =
-        std::cell::LazyCell::new(|| virtual_placement_anchors(screen, view.cols, &index));
-    let bounds = image_viewport_bounds(screen, view, &index, || Some(&virtual_anchors));
+        std::cell::LazyCell::new(|| virtual_placement_anchors(screen, viewport.cols, &index));
+    let layout = layout.unwrap_or_else(|| {
+        let active_rows = if screen.is_alternate || screen::page_memory_active(screen) {
+            screen.grid.rows.len()
+        } else {
+            screen::active_block_rows_with_image_anchors(screen, viewport, &index, || {
+                Some(&virtual_anchors)
+            })
+        };
+        screen::RenderedLayout::from_active_rows(
+            screen,
+            viewport,
+            viewport.rows,
+            screen.is_alternate,
+            active_rows,
+        )
+    });
+    // Page memory draws active images in page coordinates without archive rows.
+    let top = layout.view_top - (layout.archive_rows - image_active_rendered_base(screen));
+    let bounds = (top, top + layout.visible_rows);
     let mut presentations = KittyPresentations {
         store: kitty_images,
         now,
@@ -48,7 +65,7 @@ pub(crate) fn visible_images(
         cell_size,
         row_pitch,
         bounds,
-        view.cols,
+        viewport.cols,
         &mut presentations,
         &index,
         || Some(&virtual_anchors),
@@ -56,7 +73,7 @@ pub(crate) fn visible_images(
     append_unicode_placeholder_images(
         &mut visible,
         screen,
-        view.cols,
+        viewport.cols,
         bounds,
         cell_size,
         row_pitch,
@@ -303,25 +320,6 @@ fn physical_image_reaches_viewport(
     // A trimmed fit can extend above its anchor, but that portion is cropped.
     left.max(0.0) < (left + width).min(viewport_width)
         && (anchor_y + y.max(0.0)).max(0.0) < (anchor_y + y + height).min(viewport_bottom)
-}
-
-fn image_viewport_bounds<'a>(
-    screen: &Screen,
-    viewport: Viewport,
-    index: &KittyPlacementIndex,
-    virtual_anchors: impl Fn() -> Option<&'a VirtualAnchors>,
-) -> (usize, usize) {
-    if screen::page_memory_active(screen) || screen.is_alternate {
-        let top = viewport.top_index(screen.grid.rows.len());
-        return (top, top + viewport.rows as usize);
-    }
-
-    let rendered_len = screen.archive.rendered_rows()
-        + screen::active_block_rows_with_image_anchors(screen, &viewport, index, virtual_anchors);
-    let visible_rows = rendered_len.min(viewport.rows as usize).max(1);
-    let max_top = rendered_len.saturating_sub(visible_rows);
-    let top = max_top.saturating_sub(screen.offset as usize);
-    (top, top + visible_rows)
 }
 
 fn append_placeholder_references(
@@ -1323,7 +1321,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::lifecycle_ops::rendered_view_top;
+    use crate::navigation::rendered_view_top;
     use crate::test_support::TestTerm;
     use crate::test_support::place_test_image;
 
@@ -1404,10 +1402,12 @@ mod tests {
             let image = &images[0];
             assert_eq!(image.display_height, height);
             let image_bottom = image.screen_row * 16 + image.display_height as i32;
-            let prompt_top =
-                crate::view::cursor_viewport_row(&term.active, &term.viewport, term.on_alt_screen)
-                    as i32
-                    * 16;
+            let prompt_top = crate::view::cursor_viewport_row(
+                &term.active,
+                &term.viewport,
+                term.on_alt_screen(),
+            ) as i32
+                * 16;
             assert!(
                 image_bottom <= prompt_top,
                 "height {height}: image ends at pixel {image_bottom}, prompt starts at \
@@ -1754,6 +1754,7 @@ mod tests {
                 16.0,
                 term.kitty_images(),
                 now + Duration::from_millis(elapsed_ms),
+                None,
             )
             .collect::<Vec<_>>()
         };

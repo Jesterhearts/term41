@@ -60,13 +60,13 @@ pub(crate) fn apply_kitty_file_with_access(
         &mut effects.host_bytes,
     );
     let terminal = access.terminal();
-    terminal.settle_scrollback();
-    snapshot_dirty::mark_snapshot_dirty_after(
+    snapshot_dirty::reconcile_after_action(
         terminal,
         dirty_before,
         SnapshotDirtyScope::All,
         SearchDirtyScope::Snapshot,
     );
+    terminal.settle_scrollback();
     effects
 }
 

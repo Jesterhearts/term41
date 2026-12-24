@@ -154,7 +154,7 @@ fn write_recycled_ascii_row(
             ScrollRegion::Viewport
         )
         || screen.page_memory.is_some()
-        || screen.grid.selection_edit.is_some()
+        || screen.grid.edits.selection_edit.is_some()
         || !screen.grid.can_recycle_row(viewport)
         || screen.grid.rows[0].len() != viewport.cols
     {

@@ -2729,8 +2729,8 @@ fn empty_window_snapshot(config: &Config) -> terminal41::TermSnapshot {
         status_display: terminal41::StatusDisplayKind::None,
         drcs_glyphs: Default::default(),
         drcs_generation: 0,
-        dec_color: terminal41::dec_color_state_from_palette(&config.palette),
-        palette: config.palette.clone(),
+        dec_color: terminal41::dec_color_state_from_palette(&config.palette).into(),
+        palette: config.palette.clone().into(),
         runtime_colors: Default::default(),
         search_active: false,
         search: None,
@@ -3429,22 +3429,22 @@ pub(crate) mod test_support {
         let (finished, failure) = mpsc::channel();
         let publication_attempted = AtomicBool::new(false);
         worker
-            .spawn_with_shutdown(
-                "failed-render-test-worker".into(),
-                endpoint.terminal.clone(),
-                reader,
-                publisher,
-                Box::new(move || {
+            .spawn(terminal41::TerminalTaskSpec {
+                name: "failed-render-test-worker".into(),
+                terminal: endpoint.terminal.clone(),
+                pty_reader: reader,
+                snapshot_publisher: publisher,
+                snapshot_ready: Box::new(move || {
                     // The worker calls this again to report its failure.
                     assert!(
                         publication_attempted.swap(true, Ordering::Relaxed),
                         "first snapshot callback failed"
                     );
                 }),
-                Box::new(|_| {}),
-                Box::new(|_| {}),
-                Box::new(move |end| finished.send(end).unwrap()),
-            )
+                tee_read: Box::new(|_| {}),
+                deliver_effects: Box::new(|_| {}),
+                output_drained: Box::new(move |end| finished.send(end).unwrap()),
+            })
             .unwrap();
         assert_eq!(
             failure
@@ -4294,16 +4294,16 @@ fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
         if id == ids[0] {
             let (finished, timeout) = mpsc::channel();
             worker
-                .spawn_with_shutdown(
-                    "failed-display-test".into(),
-                    endpoint.terminal.clone(),
-                    reader,
-                    publisher,
-                    Box::new(|| {}),
-                    Box::new(|_| panic!("output callback failed")),
-                    Box::new(|_| {}),
-                    Box::new(move |end| finished.send(end).unwrap()),
-                )
+                .spawn(terminal41::TerminalTaskSpec {
+                    name: "failed-display-test".into(),
+                    terminal: endpoint.terminal.clone(),
+                    pty_reader: reader,
+                    snapshot_publisher: publisher,
+                    snapshot_ready: Box::new(|| {}),
+                    tee_read: Box::new(|_| panic!("output callback failed")),
+                    deliver_effects: Box::new(|_| {}),
+                    output_drained: Box::new(move |end| finished.send(end).unwrap()),
+                })
                 .unwrap();
             assert_eq!(
                 timeout.recv_timeout(Duration::from_secs(5)).unwrap(),

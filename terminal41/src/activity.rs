@@ -74,6 +74,7 @@ pub(crate) struct TerminalActivity {
     records: Vec<Reported<ProgramRecord>>,
     progress: Option<Reported<TabActivity>>,
     last_percent: Option<u8>,
+    tab: Option<TabActivity>,
     sequence: u64,
 }
 
@@ -85,7 +86,7 @@ impl TerminalActivity {
         report: ProgramReport,
     ) {
         match report {
-            ProgramReport::Query => {}
+            ProgramReport::Query => return,
             ProgramReport::Clear(id) => self.records.retain(|record| {
                 let record = &record.value;
                 !id.is_empty()
@@ -112,6 +113,7 @@ impl TerminalActivity {
                 });
             }
         }
+        self.tab = self.select_for_tab();
     }
 
     pub(crate) fn apply_progress(
@@ -122,6 +124,7 @@ impl TerminalActivity {
             ProgressReport::Clear => {
                 self.progress = None;
                 self.last_percent = None;
+                self.tab = self.select_for_tab();
                 return;
             }
             ProgressReport::Working(value) => (ActivityState::Working, Some(value)),
@@ -139,6 +142,7 @@ impl TerminalActivity {
             },
             sequence: self.sequence,
         });
+        self.tab = self.select_for_tab();
     }
 
     pub(crate) fn clear_transient_activity(&mut self) {
@@ -148,7 +152,8 @@ impl TerminalActivity {
                 ActivityState::Working | ActivityState::Paused
             )
         }) {
-            self.apply_progress(ProgressReport::Clear);
+            self.progress = None;
+            self.last_percent = None;
         }
         self.records.retain(|record| {
             !matches!(
@@ -156,9 +161,14 @@ impl TerminalActivity {
                 ProgramState::Active(ActivityState::Working | ActivityState::Blocked)
             )
         });
+        self.tab = self.select_for_tab();
     }
 
     pub(crate) fn for_tab(&self) -> Option<TabActivity> {
+        self.tab.clone()
+    }
+
+    fn select_for_tab(&self) -> Option<TabActivity> {
         let selected = self
             .records
             .iter()

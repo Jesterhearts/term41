@@ -45,9 +45,9 @@ pub fn empty_snapshot(
         status_display: StatusDisplayKind::None,
         drcs_glyphs: Default::default(),
         drcs_generation: 0,
-        dec_color: dec_color_state_from_palette(&palette),
+        dec_color: dec_color_state_from_palette(&palette).into(),
         runtime_colors: Default::default(),
-        palette,
+        palette: palette.into(),
         search_active: false,
         search: None,
         cursor: None,
@@ -392,11 +392,10 @@ impl TestTerm {
         let Terminal {
             active,
             stash,
-            on_alt_screen,
             viewport,
             ..
         } = &mut self.inner;
-        settings::set_scrollback_policy(active, stash, *on_alt_screen, viewport, limit)
+        settings::set_scrollback_policy(active, stash, viewport, limit)
     }
 
     pub fn set_default_status_display(

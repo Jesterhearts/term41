@@ -1,6 +1,7 @@
 //! Borrowed state groups for terminal control-sequence application.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::Terminal;
 use crate::TerminalEffects;
@@ -14,7 +15,6 @@ pub(crate) struct ScreenBuffers<'a> {
     pub active: &'a mut crate::Screen,
     pub stash: &'a mut crate::Screen,
     pub viewport: &'a mut crate::Viewport,
-    pub on_alt_screen: &'a mut bool,
     pub default_status_display: &'a mut crate::StatusDisplayKind,
     pub cell_width: u32,
     pub cell_height: u32,
@@ -28,10 +28,10 @@ pub(crate) struct CursorStyles<'a> {
 
 pub(crate) struct TerminalColors<'a> {
     pub stack: &'a mut crate::dynamic_color::ColorStack,
-    pub palette: &'a mut crate::ColorPalette,
+    pub palette: &'a mut Arc<crate::ColorPalette>,
     pub base: &'a crate::ColorPalette,
-    pub dec: &'a mut crate::DecColorState,
-    pub overrides: &'a mut crate::RuntimeColorOverrides,
+    pub dec: &'a mut Arc<crate::DecColorState>,
+    pub overrides: &'a mut Arc<crate::RuntimeColorOverrides>,
 }
 
 pub(crate) struct ControlState<'a> {
@@ -59,7 +59,6 @@ impl<'a> ControlState<'a> {
                 active: &mut terminal.active,
                 stash: &mut terminal.stash,
                 viewport: &mut terminal.viewport,
-                on_alt_screen: &mut terminal.on_alt_screen,
                 default_status_display: &mut terminal.default_status_display,
                 cell_width: terminal.cell_width,
                 cell_height: terminal.cell_height,
@@ -110,7 +109,6 @@ impl<'a> ControlState<'a> {
             active,
             stash,
             viewport,
-            on_alt_screen,
             default_status_display,
             ..
         } = self.screens;
@@ -121,14 +119,13 @@ impl<'a> ControlState<'a> {
             overrides,
             ..
         } = self.colors;
-        crate::dynamic_color::clear_indexed(overrides);
+        crate::dynamic_color::clear_indexed(Arc::make_mut(overrides));
         let reset_palette = crate::dynamic_color::runtime_palette(base, overrides);
-        *dec = crate::dec_color_state_from_palette(&reset_palette);
-        *palette = crate::dec::color::effective_palette(&reset_palette, dec);
+        *dec = Arc::new(crate::dec_color_state_from_palette(&reset_palette));
+        *palette = Arc::new(crate::dec::color::effective_palette(&reset_palette, dec));
         let total_rows = viewport.rows + screen::status_line_rows(active);
-        if *on_alt_screen {
+        if active.is_alternate {
             std::mem::swap(active, stash);
-            *on_alt_screen = false;
         }
         for screen in [&mut *active, stash] {
             screen::palette_sync::apply_screen_palette(screen, palette, dec);
@@ -195,11 +192,12 @@ pub(crate) fn apply_esc(
         ControlState::new(terminal).hard_reset();
         return crate::dispatch::PendingApplication::ResetTextEncoding;
     }
+    let on_alt_screen = terminal.on_alt_screen();
     crate::parser::esc_apply(
         action,
         &mut terminal.active,
         &terminal.viewport,
-        terminal.on_alt_screen,
+        on_alt_screen,
         &mut terminal.modes,
         &terminal.palette,
         &terminal.dec_color,

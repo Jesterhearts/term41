@@ -905,10 +905,11 @@ mod tests {
             both.enabled(&snap),
             CellAttrs::BLINK | CellAttrs::RAPID_BLINK
         );
-        snap.dec_color.lookup_table = terminal41::DecColorLookupTable::AlternateWithAttrs;
-        snap.dec_color.alternate_blink_text = false;
+        std::sync::Arc::make_mut(&mut snap.dec_color).lookup_table =
+            terminal41::DecColorLookupTable::AlternateWithAttrs;
+        std::sync::Arc::make_mut(&mut snap.dec_color).alternate_blink_text = false;
         assert!(both.enabled(&snap).is_empty());
-        snap.dec_color.alternate_blink_text = true;
+        std::sync::Arc::make_mut(&mut snap.dec_color).alternate_blink_text = true;
         Arc::make_mut(&mut snap.rows[0]).line_attr = LineAttr::DoubleWidth;
         let narrow = RowBlinkAttrs::resolve(&snap, &snap.rows[0], Some(both));
         assert_eq!(narrow.enabled(&snap), CellAttrs::BLINK);
@@ -992,8 +993,8 @@ mod tests {
     #[test]
     fn block_separator_leaves_the_surface_base_visible() {
         let mut snap = snapshot(4, 1);
-        snap.palette.bg = Srgb::new(32, 64, 96);
-        snap.palette.fg = Srgb::new(255, 255, 255);
+        std::sync::Arc::make_mut(&mut snap.palette).bg = Srgb::new(32, 64, 96);
+        std::sync::Arc::make_mut(&mut snap.palette).fg = Srgb::new(255, 255, 255);
         let layout = FrameLayout {
             cell_w: 10.0,
             cell_h: 20.0,
@@ -1028,7 +1029,7 @@ mod tests {
     #[test]
     fn block_cursor_at_col0_does_not_fill_gutter_with_cursor_color() {
         let mut snap = snapshot(4, 5);
-        snap.palette.cursor = Some(Srgb::new(255, 0, 0));
+        std::sync::Arc::make_mut(&mut snap.palette).cursor = Some(Srgb::new(255, 0, 0));
         Arc::make_mut(&mut snap.rows[0]).bg[0] = Srgb::new(0, 32, 64);
 
         let fill = gutter_fill_bg_for_col0(&snap, &snap.rows[0], 0, Some((0, 0)), false);
@@ -1051,7 +1052,7 @@ mod tests {
     #[test]
     fn reverse_video_cursor_bars_emit_contrasting_geometry_only_when_visible() {
         let mut snap = snapshot(1, 1);
-        snap.palette.cursor = None;
+        std::sync::Arc::make_mut(&mut snap.palette).cursor = None;
         let row = Arc::make_mut(&mut snap.rows[0]);
         row.attrs[0] = CellAttrs::REVERSE;
         row.fg[0] = Srgb::new(255, 0, 0);

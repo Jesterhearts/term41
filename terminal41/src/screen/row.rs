@@ -191,6 +191,13 @@ impl RowText<'_> {
         physical_col: u32,
     ) -> (u8, u32) {
         let col = physical_col / u32::from(self.line_attr.text_layout().0.columns_per_cell());
+        self.logical_text_hit(col)
+    }
+
+    pub(crate) fn logical_text_hit(
+        &self,
+        col: u32,
+    ) -> (u8, u32) {
         TextSlice::at(self.sized_text, col as usize).map_or_else(
             || (0, self.grapheme_start(col as usize) as u32),
             |slice| (slice.row_offset, slice.col as u32),
@@ -490,6 +497,17 @@ impl Row {
             return content;
         }
         self.extend_through_printed_spaces(content)
+    }
+
+    pub(super) fn printed_len_in(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> usize {
+        self.cells[range.clone()]
+            .iter()
+            .zip(&self.spaces[range])
+            .rposition(|(cell, space)| cell != " " || *space == CellSpace::Printed)
+            .map_or(0, |col| col + 1)
     }
 
     pub(super) fn extend_through_printed_spaces(

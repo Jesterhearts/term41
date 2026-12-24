@@ -7,8 +7,7 @@ use crate::StatusDisplayKind;
 use crate::TerminalMetadata;
 use crate::Viewport;
 use crate::VisibleImage;
-use crate::lifecycle_ops;
-use crate::lifecycle_ops::PromptTarget;
+use crate::navigation::PromptTarget;
 use crate::prompt;
 use crate::screen;
 use crate::screen::row::CellSpace;
@@ -92,28 +91,34 @@ impl crate::Terminal {
             ScrollTarget::PreviousSuccessfulCommand => Some(PromptTarget::PreviousSuccessful),
         };
         if let Some(target) = prompt_target {
-            lifecycle_ops::scroll_to_prompt(&mut self.active, &self.viewport, target, None);
-        } else if let Some(row) = self.bookmark_target(matches!(target, ScrollTarget::NextMark)) {
-            lifecycle_ops::scroll_document_row_to_viewport_top(
-                &mut self.active,
-                &self.viewport,
-                row,
-            );
+            crate::navigation::scroll_to_prompt(&mut self.active, &self.viewport, target, None);
+        } else if let Some(offset) = self.bookmark_offset(matches!(target, ScrollTarget::NextMark))
+        {
+            self.active.offset = offset;
         }
         self.invalidate_snapshot_rows();
     }
 
-    fn bookmark_target(
+    fn bookmark_offset(
         &self,
         forward: bool,
-    ) -> Option<u64> {
-        let top = lifecycle_ops::document_viewport_top(&self.active, &self.viewport);
+    ) -> Option<u32> {
         let screen = &self.active;
+        if screen::page_memory_active(screen) {
+            return None;
+        }
+        let layout = screen::RenderedLayout::compute(
+            screen,
+            &self.viewport,
+            self.viewport.rows,
+            screen.is_alternate,
+        );
+        let top = crate::navigation::document_viewport_top(layout);
         let marks = screen::completed_document_blocks(screen)
             .map(|(base, block)| (base, &block.grid.rows))
             .chain(std::iter::once((
                 screen::active_block_document_base(screen),
-                &screen.grid.rows,
+                &*screen.grid.rows,
             )))
             .flat_map(|(base, rows)| {
                 rows.iter()
@@ -121,7 +126,7 @@ impl crate::Terminal {
                     .filter(|(_, row)| row.bookmark)
                     .map(move |(i, _)| base + i as u64)
             });
-        lifecycle_ops::navigation_row(marks, top, forward)
+        layout.offset_for_document_row(crate::navigation::navigation_row(marks, top, forward)?)
     }
 
     /// Update search, selection, and viewport as one presentation change.
@@ -195,7 +200,7 @@ impl crate::Terminal {
         let changed = self.search.refresh_if_dirty(
             &self.active,
             &self.viewport,
-            self.on_alt_screen,
+            self.active.is_alternate,
             deadline,
         );
         if let Some(offset) = selection::search::apply_pending_navigation(
@@ -235,7 +240,7 @@ impl crate::Terminal {
     }
 
     pub(crate) fn invalidate_scrolled_selection(&mut self) {
-        let rows = &self.active.grid.scrolled_rows;
+        let rows = &self.active.grid.edits.scrolled_rows;
         if rows.is_empty() {
             return;
         }
@@ -254,7 +259,7 @@ impl crate::Terminal {
                     || (first..end_exclusive).contains(&selection.origin.row)
             })
         });
-        self.active.grid.scrolled_rows.clear();
+        self.active.grid.edits.scrolled_rows.clear();
         if intersects {
             self.clear_selection();
         }
@@ -264,12 +269,19 @@ impl crate::Terminal {
         self.invalidate_scrolled_selection();
         self.invalidate_edited_selection();
         if self.selection.as_ref().is_some_and(|selection| {
+            let layout = selection.rendered.then(|| {
+                screen::RenderedLayout::compute(
+                    &self.active,
+                    &self.viewport,
+                    self.viewport.rows,
+                    self.active.is_alternate,
+                )
+            });
             [selection.anchor, selection.head, selection.origin]
                 .iter()
                 .any(|point| {
-                    if selection.rendered {
-                        screen::local_row_for_document_row(&self.active, &self.viewport, point.row)
-                            .is_none()
+                    if let Some(layout) = layout {
+                        layout.document_row_to_local(point.row).is_none()
                     } else {
                         selection::absolute_row_to_local(&self.active, point.row).is_none()
                     }
@@ -319,12 +331,12 @@ pub fn total_rows(
     screen: &Screen,
     viewport: &Viewport,
 ) -> u32 {
-    lifecycle_ops::total_rows(screen, viewport)
+    crate::screen::total_rows(screen, viewport)
 }
 
 /// Return whether the given screen currently shows a status line row.
 pub fn status_line_visible(screen: &Screen) -> bool {
-    lifecycle_ops::status_line_visible(screen)
+    crate::screen::status_line_visible(screen)
 }
 
 /// Return the active status-display mode for the given screen.
@@ -334,7 +346,7 @@ pub fn status_display_kind(screen: &Screen) -> StatusDisplayKind {
 
 /// Return the visible status line row, if any.
 pub fn status_line_row(screen: &Screen) -> Option<std::borrow::Cow<'_, Row>> {
-    let row = lifecycle_ops::status_line_row(screen)?;
+    let row = crate::screen::status_line_row(screen)?;
     Some(screen::palette_sync::resolved_row(screen, row, true))
 }
 
@@ -358,7 +370,7 @@ pub fn indicator_status_text(
 /// Return the visible status-line cursor column when the status line owns the
 /// active cursor; otherwise `None`.
 pub fn status_line_cursor_col(screen: &Screen) -> Option<u32> {
-    lifecycle_ops::status_line_input_caret_col(screen).filter(|_| screen.cursor_visible)
+    crate::screen::status_line_input_caret_col(screen).filter(|_| screen.cursor_visible)
 }
 
 /// Return the cursor row as a physical viewport row (`0` = top).
@@ -425,18 +437,6 @@ pub fn rendered_hyperlink_at<'a>(
     if col >= viewport.cols {
         return None;
     }
-    if on_alt_screen {
-        let row =
-            selection::rendered_screen_row_at_viewport_row(screen, viewport, true, viewport_row)?;
-        let base = selection::active_viewport(screen, viewport).top_index(screen.grid.rows.len());
-        let local = base + row as usize;
-        let (row_offset, col) = screen.grid.rows.get(local)?.text_hit(col);
-        let anchor = screen
-            .grid
-            .rows
-            .get(local.checked_sub(row_offset as usize)?)?;
-        return hyperlinks.get(anchor.links.get(col as usize).copied().flatten()?);
-    }
     let row = selection::rendered_document_row_at_viewport_row(
         screen,
         viewport,
@@ -464,35 +464,44 @@ pub fn scroll_viewport_up(
     viewport: &Viewport,
     lines: u32,
 ) -> u32 {
-    lifecycle_ops::scroll_viewport_up(screen, viewport, lines)
+    if screen::page_memory_active(screen) {
+        return 0;
+    }
+    let max = screen::rendered_scrollback_len(screen, viewport);
+    let delta = lines.min(max.saturating_sub(screen.offset));
+    screen.offset += delta;
+    delta
 }
 
 /// Move the viewport to the previous prompt above the current viewport top.
-pub fn scroll_to_prev_prompt(
+#[cfg(test)]
+pub(crate) fn scroll_to_prev_prompt(
     screen: &mut Screen,
     viewport: &Viewport,
     document: &prompt::CommandBlockDocument,
 ) {
-    lifecycle_ops::scroll_to_prompt(screen, viewport, PromptTarget::Previous, Some(document))
+    crate::navigation::scroll_to_prompt(screen, viewport, PromptTarget::Previous, Some(document))
 }
 
 /// Move the viewport to the next prompt below the current viewport top.
-pub fn scroll_to_next_prompt(
+#[cfg(test)]
+pub(crate) fn scroll_to_next_prompt(
     screen: &mut Screen,
     viewport: &Viewport,
     document: &prompt::CommandBlockDocument,
 ) {
-    lifecycle_ops::scroll_to_prompt(screen, viewport, PromptTarget::Next, Some(document))
+    crate::navigation::scroll_to_prompt(screen, viewport, PromptTarget::Next, Some(document))
 }
 
 /// Move the viewport to the previous failed command above the current
 /// viewport top.
-pub fn scroll_to_prev_failed_command(
+#[cfg(test)]
+pub(crate) fn scroll_to_prev_failed_command(
     screen: &mut Screen,
     viewport: &Viewport,
     document: &prompt::CommandBlockDocument,
 ) {
-    lifecycle_ops::scroll_to_prompt(
+    crate::navigation::scroll_to_prompt(
         screen,
         viewport,
         PromptTarget::PreviousFailed,
@@ -501,7 +510,8 @@ pub fn scroll_to_prev_failed_command(
 }
 
 /// Move the viewport to the previous command above the current viewport top.
-pub fn scroll_to_prev_command(
+#[cfg(test)]
+pub(crate) fn scroll_to_prev_command(
     screen: &mut Screen,
     viewport: &Viewport,
     document: &prompt::CommandBlockDocument,
@@ -511,12 +521,13 @@ pub fn scroll_to_prev_command(
 
 /// Move the viewport to the previous successful command above the current
 /// viewport top.
-pub fn scroll_to_prev_successful_command(
+#[cfg(test)]
+pub(crate) fn scroll_to_prev_successful_command(
     screen: &mut Screen,
     viewport: &Viewport,
     document: &prompt::CommandBlockDocument,
 ) {
-    lifecycle_ops::scroll_to_prompt(
+    crate::navigation::scroll_to_prompt(
         screen,
         viewport,
         PromptTarget::PreviousSuccessful,
@@ -530,12 +541,20 @@ pub fn scroll_viewport_down(
     screen: &mut Screen,
     lines: u32,
 ) -> u32 {
-    lifecycle_ops::scroll_viewport_down(screen, lines)
+    if screen::page_memory_active(screen) {
+        return 0;
+    }
+    let delta = lines.min(screen.offset);
+    screen.offset -= delta;
+    delta
 }
 
 /// Reset the viewport to the live bottom.
 pub fn reset_viewport(screen: &mut Screen) {
-    lifecycle_ops::reset_viewport(screen)
+    if screen::page_memory_active(screen) {
+        return;
+    }
+    screen.offset = 0;
 }
 
 /// Current scrollback offset. `0` means the live bottom is showing.
@@ -549,7 +568,8 @@ pub fn rendered_rows_len(
     screen: &Screen,
     viewport: &Viewport,
 ) -> usize {
-    screen::rendered_rows_len_for_viewport(screen, viewport)
+    screen::RenderedLayout::compute(screen, viewport, viewport.rows, screen.is_alternate)
+        .total_rows()
 }
 
 /// Whether DECCKM application cursor-key mode is active.
@@ -584,7 +604,7 @@ pub fn sticky_prompt_above_view<'a>(
     viewport: &Viewport,
     viewport_rows: u32,
 ) -> Option<StickyPrompt<'a>> {
-    let found = lifecycle_ops::sticky_prompt_above_view(screen, viewport, viewport_rows)?;
+    let found = crate::navigation::sticky_prompt_above_view(screen, viewport, viewport_rows)?;
     Some(StickyPrompt {
         row: screen::palette_sync::resolved_row(screen, found.row, false),
         rendered_row: found.rendered_row,
@@ -680,6 +700,7 @@ pub fn visible_image_sources_at_pitch(
         row_pitch,
         kitty_images,
         now,
+        None,
     )
 }
 

@@ -187,3 +187,46 @@ fn append_repeat_sequence(
     }
     Some(body_end + 1)
 }
+
+pub(crate) fn define_macro(
+    enabled: bool,
+    macros: &mut MacroStore,
+    params: vtepp::Params,
+    payload: &[u8],
+    limits: config41::TerminalLimits,
+) {
+    if !enabled || limits.macro_storage_bytes == 0 {
+        return;
+    }
+    let Some(id) = params
+        .iter()
+        .next()
+        .and_then(|group| group.first().copied())
+    else {
+        return;
+    };
+    let delete_existing = match params
+        .iter()
+        .nth(1)
+        .and_then(|group| group.first().copied())
+    {
+        Some(1) => true,
+        Some(0) | None => false,
+        _ => return,
+    };
+    let Some(encoding) = params
+        .iter()
+        .nth(2)
+        .and_then(|group| group.first().copied())
+        .and_then(MacroEncoding::from_param)
+    else {
+        return;
+    };
+    macros.define(
+        id,
+        delete_existing,
+        encoding,
+        payload,
+        limits.macro_storage_bytes,
+    );
+}

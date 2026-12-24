@@ -621,7 +621,7 @@ impl WriteFit {
         }
         debug_assert_eq!(screen.cursor.row, self.row);
         screen.cursor.col = self.col as u32;
-        screen.grid.sized_text_changed |= self.skipped_slice;
+        screen.grid.edits.sized_text_changed |= self.skipped_slice;
     }
 }
 
@@ -655,7 +655,7 @@ pub(super) fn skip_lower_slices(
         if next_col == col {
             return Some(width);
         }
-        screen.grid.sized_text_changed = true;
+        screen.grid.edits.sized_text_changed = true;
         if next_col + width > cols && can_wrap_past_row(screen, viewport, screen.cursor.row) {
             // Wrap from the attempted write, not from the end of the slice.
             soft_wrap(screen, viewport, preserve_scrollback, None);

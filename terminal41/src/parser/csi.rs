@@ -487,7 +487,6 @@ fn apply_main_csi(
     let crate::control::ScreenBuffers {
         active: screen,
         viewport,
-        on_alt_screen,
         cell_width,
         cell_height,
         ..
@@ -511,7 +510,7 @@ fn apply_main_csi(
     let pending_output = &mut *pending_output;
     let screen = &mut *screen;
     let viewport = screen::screen_viewport(screen, viewport);
-    let preserve_top_origin_scrollback = !*on_alt_screen;
+    let preserve_top_origin_scrollback = !screen.is_alternate;
 
     trace!("Applying main CSI action: {action:?}");
 
@@ -1110,7 +1109,7 @@ pub(crate) fn apply_repeat(
             &viewport,
             count,
             state.modes.insert_mode,
-            !*state.screens.on_alt_screen,
+            !screen.is_alternate,
             state.modes.grapheme_mode,
             state.legacy_emoji_compatibility,
         );
@@ -1158,13 +1157,14 @@ pub(crate) fn csi_apply(
     let screen = &mut *state.screens.active;
     let stash = &mut *state.screens.stash;
     let viewport = &mut *state.screens.viewport;
-    let on_alt_screen = *state.screens.on_alt_screen;
+    let on_alt_screen = screen.is_alternate;
     let default_cursor_style = state.cursor.default;
     let cursor_style = &mut *state.cursor.current;
     let palette = &mut *state.colors.palette;
     let base_palette = state.colors.base;
     let dec_color = &mut *state.colors.dec;
     let modes = &mut *state.modes;
+    let macros_enabled = state.protocol.macro_feature_enabled();
     let crate::TerminalProtocolState {
         udks,
         feature_permissions,
@@ -1183,7 +1183,7 @@ pub(crate) fn csi_apply(
             crate::dynamic_color::apply_stack(action, state, effects)
         }
         ParsedCsiAction::InvokeMacro(id) => {
-            if crate::feature::macro_feature_enabled(feature_permissions) {
+            if macros_enabled {
                 return PendingApplication::Macro(id);
             }
         }
@@ -1191,10 +1191,15 @@ pub(crate) fn csi_apply(
             crate::dynamic_color::assign_dec_color(state.colors, [screen, stash], (item, fg, bg));
         }
         ParsedCsiAction::AssignDecAlternateTextColor { item, fg, bg } => {
-            crate::dec_assign_alternate_text_color(dec_color, item, fg, bg);
+            crate::dec_assign_alternate_text_color(
+                std::sync::Arc::make_mut(dec_color),
+                item,
+                fg,
+                bg,
+            );
         }
         ParsedCsiAction::SelectDecLookupTable(selection) => {
-            crate::dec_select_lookup_table(dec_color, selection);
+            crate::dec_select_lookup_table(std::sync::Arc::make_mut(dec_color), selection);
         }
         ParsedCsiAction::ReportTerminalState => {
             crate::report::write_terminal_state_report(screen, pending_output, modes.c1_mode);

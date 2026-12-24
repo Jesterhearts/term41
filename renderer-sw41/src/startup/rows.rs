@@ -535,7 +535,7 @@ mod tests {
         const ROWS: u32 = 36;
         let mut snap = test_snapshot(2, ROWS, &[17, 18]);
         snap.cursor = Some((17, 1));
-        snap.palette.cursor = Some(Srgb::new(0, 255, 0));
+        std::sync::Arc::make_mut(&mut snap.palette).cursor = Some(Srgb::new(0, 255, 0));
         let row = Arc::make_mut(&mut snap.rows[0]);
         row.attrs[0] = CellAttrs::SINGLE_UNDERLINE;
         row.fg[0] = Srgb::new(255, 0, 0);
@@ -610,7 +610,7 @@ mod tests {
     fn last_column_block_cursor_leaves_the_margins_background_visible() {
         let mut snap = test_snapshot(2, 1, &[0]);
         snap.cursor = Some((0, 1));
-        snap.palette.cursor = Some(Srgb::new(255, 0, 0));
+        std::sync::Arc::make_mut(&mut snap.palette).cursor = Some(Srgb::new(255, 0, 0));
         let layout = layout(4.0, 1.0);
         for (has_background_image, explicit, right_color) in [
             (false, false, pack_rgb(snap.palette.bg)),
@@ -676,7 +676,7 @@ mod tests {
     fn bar_cursor_uses_double_width_cell_geometry_and_foreground() {
         let mut snap = test_snapshot(4, 1, &[0]);
         snap.cursor = Some((0, 1));
-        snap.palette.cursor = None;
+        std::sync::Arc::make_mut(&mut snap.palette).cursor = None;
         let row = Arc::make_mut(&mut snap.rows[0]);
         row.line_attr = LineAttr::DoubleWidth;
         row.fg[1] = Srgb::new(0, 255, 0);
@@ -697,7 +697,7 @@ mod tests {
         paint_bar(&mut buffer, &snap, CursorShape::Beam);
         assert_eq!(&buffer[16..18], &[0x00ff00; 2]);
         assert_eq!(buffer[8], 0);
-        snap.palette.cursor = Some(Srgb::new(255, 0, 0));
+        std::sync::Arc::make_mut(&mut snap.palette).cursor = Some(Srgb::new(255, 0, 0));
         paint_bar(&mut buffer, &snap, CursorShape::Underline);
         assert_eq!(&buffer[15 * 32 + 16..], &[0xff0000; 16]);
     }
@@ -712,7 +712,7 @@ mod tests {
         let (_, output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let mut snap = output.output_buffer().as_ref().clone();
         assert_eq!(snap.cursor, Some((1, 2)));
-        snap.palette.cursor = Some(Srgb::new(255, 0, 0));
+        std::sync::Arc::make_mut(&mut snap.palette).cursor = Some(Srgb::new(255, 0, 0));
         let layout = layout(8.0, 16.0);
         let paint = RowPaint {
             snap: &snap,
@@ -756,7 +756,7 @@ mod tests {
     fn reverse_video_cursor_bars_change_the_painted_pixels() {
         let mut snap = test_snapshot(1, 1, &[0]);
         snap.cursor = Some((0, 0));
-        snap.palette.cursor = None;
+        std::sync::Arc::make_mut(&mut snap.palette).cursor = None;
         let row = Arc::make_mut(&mut snap.rows[0]);
         row.attrs[0] = CellAttrs::REVERSE;
         row.fg[0] = Srgb::new(255, 0, 0);

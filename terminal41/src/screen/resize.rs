@@ -23,6 +23,57 @@ use crate::metadata::restore_command_meta_positions;
 use crate::metadata::track_command_meta_positions;
 use crate::parser::current_row_display_cols;
 
+/// Resize both buffers to the host window, including their status lines.
+pub(crate) fn resize(
+    active: &mut Screen,
+    stash: &mut Screen,
+    viewport: &mut Viewport,
+    cols: u32,
+    rows: u32,
+    metadata: &mut TerminalMetadata,
+) {
+    let old_cols = viewport.cols;
+    let old_total_rows = super::total_rows(active, viewport);
+    let (old_active_rows, new_active_rows) = super::fit_resize_rows(active, old_total_rows, rows);
+    let (old_stash_rows, new_stash_rows) = super::fit_resize_rows(stash, old_total_rows, rows);
+
+    let (active_metadata, stash_metadata) = if active.is_alternate {
+        (None, Some(metadata))
+    } else {
+        (Some(metadata), None)
+    };
+    resize_screen(
+        active,
+        old_cols,
+        old_active_rows,
+        cols,
+        new_active_rows,
+        active_metadata,
+    );
+    resize_screen(
+        stash,
+        old_cols,
+        old_stash_rows,
+        cols,
+        new_stash_rows,
+        stash_metadata,
+    );
+    viewport.cols = cols;
+    viewport.rows = new_active_rows;
+
+    // Reflowing to a narrower window turns one stored row into several, so the
+    // retained blocks can land over budget even though no new output arrived.
+    super::trim_scrollback_blocks(active, viewport);
+    super::trim_scrollback_blocks(
+        stash,
+        &Viewport {
+            rows: new_stash_rows,
+            cols,
+            top: 0,
+        },
+    );
+}
+
 /// Resize a single screen to new dimensions.
 ///
 /// Reflows history and wrapped screens on width changes. Page-memory rows
@@ -284,7 +335,10 @@ fn resize_without_autowrap(
     grid::sized::erase_split_at(grid, visible_start);
     // Erasing sized text records selection edits using full grid indices.
     super::page_memory::resize_fixed_rows(grid, visible_start, new_cols);
-    let mut live = grid.rows.split_off(visible_start);
+    let mut live = grid
+        .rows
+        .as_deque_mut_reset_index()
+        .split_off(visible_start);
     let mut history_positions: Vec<_> = positions
         .iter()
         .copied()
@@ -293,7 +347,7 @@ fn resize_without_autowrap(
     let before = grid.total_popped;
     grid::reflow_rows(grid, new_cols, &mut history_positions, max_rows);
     let new_start = grid.rows.len() + (grid.total_popped - before);
-    grid.rows.append(&mut live);
+    grid.rows.as_deque_mut_reset_index().append(&mut live);
     let mut history = history_positions.into_iter();
     for position in positions {
         if position.row < visible_start {

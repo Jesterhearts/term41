@@ -33,43 +33,26 @@ pub fn rendered_screen_row_at_viewport_row(
     on_alt_screen: bool,
     viewport_row: u32,
 ) -> Option<u32> {
-    if viewport_row >= viewport.rows {
-        return None;
-    }
-    if on_alt_screen || screen.offset != 0 || screen::page_memory_active(screen) {
-        return Some(viewport_row);
-    }
-
-    let rendered_rows = screen::rendered_rows_len_for_viewport(screen, viewport) as u32;
-    let visible_rows = rendered_rows.min(viewport.rows).max(1);
-    let row_offset = viewport.rows.saturating_sub(visible_rows);
-    if viewport_row < row_offset {
-        return None;
-    }
-    Some(viewport_row - row_offset)
+    let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows, on_alt_screen);
+    let local = layout.viewport_row_to_local(viewport_row)?;
+    Some((local - layout.view_top) as u32)
 }
 
-/// Map a physical viewport row to a row relative to the active grid's viewport
-/// top. Completed command blocks own separate grids and do not have active
-/// rows.
+/// Map a physical viewport row to a row relative to the active grid viewport.
 pub fn active_screen_row_at_viewport_row(
     screen: &Screen,
     viewport: &Viewport,
     on_alt_screen: bool,
     viewport_row: u32,
 ) -> Option<u32> {
-    let screen_row =
-        rendered_screen_row_at_viewport_row(screen, viewport, on_alt_screen, viewport_row)?;
-    if on_alt_screen || screen.archive.blocks().is_empty() || screen::page_memory_active(screen) {
-        return Some(screen_row);
+    let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows, on_alt_screen);
+    let local = layout.viewport_row_to_local(viewport_row)?;
+    if on_alt_screen || screen::page_memory_active(screen) {
+        return Some(viewport_row);
     }
-
-    let rendered_len = screen::rendered_rows_len_for_viewport(screen, viewport);
-    let max_top = rendered_len.saturating_sub(viewport.rows as usize);
-    let top = max_top.saturating_sub(screen.offset as usize);
-    let grid_row = screen::active_row_for_local_row(screen, top + screen_row as usize)?;
-    let grid_top = active_viewport(screen, viewport).top_index(screen.grid.rows.len());
-    grid_row.checked_sub(grid_top).map(|row| row as u32)
+    let grid_row = local.checked_sub(layout.archive_rows)?;
+    let top = active_viewport(screen, viewport).top_index(screen.grid.rows.len());
+    grid_row.checked_sub(top).map(|row| row as u32)
 }
 
 impl Terminal {
@@ -79,24 +62,16 @@ impl Terminal {
     ) -> Option<u32> {
         let screen = &self.active;
         let viewport = &self.viewport;
-        if viewport_row >= viewport.rows {
-            return None;
-        }
-        if self.on_alt_screen || screen::page_memory_active(screen) {
+        let layout =
+            screen::RenderedLayout::compute(screen, viewport, viewport.rows, self.on_alt_screen());
+        let local = layout.viewport_row_to_local(viewport_row)?;
+        if self.on_alt_screen() || screen::page_memory_active(screen) {
             return Some(viewport_row);
         }
-
-        let rendered_len = screen::rendered_rows_len_for_viewport(screen, viewport);
-        let viewport_rows = viewport.rows as usize;
-        let padding = viewport_rows.saturating_sub(rendered_len);
-        let rendered_row = (viewport_row as usize).checked_sub(padding)?;
-        let rendered_top = rendered_len
-            .saturating_sub(viewport_rows)
-            .saturating_sub(screen.offset as usize);
-        let grid_row = screen::active_row_for_local_row(screen, rendered_top + rendered_row)?;
-        let live_top = screen::screen_viewport(screen, viewport).top_index(screen.grid.rows.len());
-        let live_row = grid_row.checked_sub(live_top)?;
-        (grid_row < screen.grid.rows.len() && live_row < viewport_rows).then_some(live_row as u32)
+        let grid_row = local.checked_sub(layout.archive_rows)?;
+        let live_row = grid_row.checked_sub(layout.active_view_top)?;
+        (grid_row < screen.grid.rows.len() && live_row < layout.viewport_rows)
+            .then_some(live_row as u32)
     }
 }
 

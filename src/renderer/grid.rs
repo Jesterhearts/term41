@@ -341,19 +341,22 @@ mod tests {
         };
         let (effects_tx, effects_rx) = mpsc::channel();
         let (output_tx, output_rx) = mpsc::channel();
-        tab.terminal_thread.spawn(
-            "resize-test".into(),
-            tab.terminal.clone(),
-            reader,
-            publisher,
-            Box::new(|| {}),
-            Box::new(move |bytes| {
-                let _ = output_tx.send(bytes.to_vec());
-            }),
-            Box::new(move |effects| {
-                let _ = effects_tx.send(effects.host_bytes);
-            }),
-        );
+        tab.terminal_thread
+            .spawn(terminal41::TerminalTaskSpec {
+                name: "resize-test".into(),
+                terminal: tab.terminal.clone(),
+                pty_reader: reader,
+                snapshot_publisher: publisher,
+                snapshot_ready: Box::new(|| {}),
+                tee_read: Box::new(move |bytes| {
+                    let _ = output_tx.send(bytes.to_vec());
+                }),
+                deliver_effects: Box::new(move |effects| {
+                    let _ = effects_tx.send(effects.host_bytes);
+                }),
+                output_drained: Box::new(|_| {}),
+            })
+            .unwrap();
         let timeout = Duration::from_secs(5);
         assert_eq!(
             effects_rx.recv_timeout(timeout).unwrap(),

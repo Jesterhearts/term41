@@ -97,6 +97,17 @@ pub struct Grid {
     /// tracking).
     pub total_popped: usize,
     pub(crate) last_popped_wrapped: bool,
+    pub(crate) edits: GridEditJournal,
+    /// Default foreground color for new / cleared cells (from palette).
+    pub default_fg: Srgb<u8>,
+    pub(crate) default_fg_source: ColorSource,
+    /// Default background color for new / cleared cells (from palette).
+    pub default_bg: Srgb<u8>,
+    pub(crate) default_bg_source: ColorSource,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct GridEditJournal {
     /// A write can touch sized text outside the cursor row.
     pub(crate) sized_text_changed: bool,
     pub(crate) combined_predecessor_row: Option<usize>,
@@ -107,12 +118,6 @@ pub struct Grid {
     pub(crate) scrolled_rows: Vec<Range<usize>>,
     pub(crate) selection_edit: Option<SelectionEdit>,
     pub(crate) command_cell_watch: Option<CommandCellWatch>,
-    /// Default foreground color for new / cleared cells (from palette).
-    pub default_fg: Srgb<u8>,
-    pub(crate) default_fg_source: ColorSource,
-    /// Default background color for new / cleared cells (from palette).
-    pub default_bg: Srgb<u8>,
-    pub(crate) default_bg_source: ColorSource,
 }
 
 #[derive(Debug)]
@@ -157,7 +162,7 @@ impl Grid {
         local: usize,
         mut columns: Range<usize>,
     ) {
-        let Some(watch) = self.command_cell_watch.as_mut() else {
+        let Some(watch) = self.edits.command_cell_watch.as_mut() else {
             return;
         };
         let row = (self.total_popped + local) as u64;
@@ -183,7 +188,7 @@ impl Grid {
         &mut self,
         rows: Range<usize>,
     ) {
-        let Some(watch) = self.command_cell_watch.as_mut() else {
+        let Some(watch) = self.edits.command_cell_watch.as_mut() else {
             return;
         };
         let first = (self.total_popped + rows.start) as u64;
@@ -197,7 +202,7 @@ impl Grid {
         selection: Option<Selection>,
         document_origin: u64,
     ) {
-        self.selection_edit =
+        self.edits.selection_edit =
             selection
                 .filter(|selection| !selection.is_empty())
                 .map(|selection| SelectionEdit {
@@ -227,7 +232,10 @@ impl Grid {
             self.rows[prev].wrapped = false;
             self.rows[prev].wrap_end = None;
             let absolute = self.total_popped + prev;
-            let changed = self.changed_wrap_rows.get_or_insert(absolute..absolute + 1);
+            let changed = self
+                .edits
+                .changed_wrap_rows
+                .get_or_insert(absolute..absolute + 1);
             changed.start = changed.start.min(absolute);
             changed.end = changed.end.max(absolute + 1);
         }
@@ -237,7 +245,7 @@ impl Grid {
         &mut self,
         local: usize,
     ) {
-        let Some(edit) = &mut self.selection_edit else {
+        let Some(edit) = &mut self.edits.selection_edit else {
             return;
         };
         let absolute = self.total_popped + local;
@@ -255,7 +263,7 @@ impl Grid {
     }
 
     pub(crate) fn selection_text_changed(&mut self) -> bool {
-        let Some(edit) = &mut self.selection_edit else {
+        let Some(edit) = &mut self.edits.selection_edit else {
             return false;
         };
         let (start, end) = edit.selection.ordered();
@@ -284,14 +292,14 @@ impl Grid {
             return;
         }
         let rows = self.total_popped + rows.start..self.total_popped + rows.end;
-        if let Some(last) = self.scrolled_rows.last_mut()
+        if let Some(last) = self.edits.scrolled_rows.last_mut()
             && last.start <= rows.end
             && rows.start <= last.end
         {
             last.start = last.start.min(rows.start);
             last.end = last.end.max(rows.end);
         } else {
-            self.scrolled_rows.push(rows);
+            self.edits.scrolled_rows.push(rows);
         }
     }
 
@@ -307,7 +315,7 @@ impl Grid {
         let rows = (self.total_popped + rows.start) as u64..(self.total_popped + rows.end) as u64;
         // A print run can scroll repeatedly. Keep a single entry for each
         // repeated scroll of the same region or insertion before the same tail.
-        if let Some(last) = self.row_shifts.last_mut()
+        if let Some(last) = self.edits.row_shifts.last_mut()
             && last.clipped == clipped
             && last.delta.signum() == delta.signum()
             && ((clipped && last.rows == rows)
@@ -317,7 +325,7 @@ impl Grid {
         {
             last.delta += delta;
         } else {
-            self.row_shifts.push(RowShift {
+            self.edits.row_shifts.push(RowShift {
                 rows,
                 delta,
                 clipped,
@@ -502,13 +510,7 @@ mod tests {
             scrollback_limit: 1000,
             total_popped: 0,
             last_popped_wrapped: false,
-            sized_text_changed: false,
-            combined_predecessor_row: None,
-            changed_wrap_rows: None,
-            row_shifts: Vec::new(),
-            scrolled_rows: Vec::new(),
-            selection_edit: None,
-            command_cell_watch: None,
+            edits: Default::default(),
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -908,13 +910,7 @@ mod tests {
             scrollback_limit: 1000,
             total_popped: 0,
             last_popped_wrapped: false,
-            sized_text_changed: false,
-            combined_predecessor_row: None,
-            changed_wrap_rows: None,
-            row_shifts: Vec::new(),
-            scrolled_rows: Vec::new(),
-            selection_edit: None,
-            command_cell_watch: None,
+            edits: Default::default(),
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -1320,13 +1316,7 @@ mod tests {
             scrollback_limit: 1000,
             total_popped: 0,
             last_popped_wrapped: false,
-            sized_text_changed: false,
-            combined_predecessor_row: None,
-            changed_wrap_rows: None,
-            row_shifts: Vec::new(),
-            scrolled_rows: Vec::new(),
-            selection_edit: None,
-            command_cell_watch: None,
+            edits: Default::default(),
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -1385,13 +1375,7 @@ mod tests {
             scrollback_limit: 2,
             total_popped: 0,
             last_popped_wrapped: false,
-            sized_text_changed: false,
-            combined_predecessor_row: None,
-            changed_wrap_rows: None,
-            row_shifts: Vec::new(),
-            scrolled_rows: Vec::new(),
-            selection_edit: None,
-            command_cell_watch: None,
+            edits: Default::default(),
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -1419,13 +1403,7 @@ mod tests {
             scrollback_limit: 0,
             total_popped: 0,
             last_popped_wrapped: false,
-            sized_text_changed: false,
-            combined_predecessor_row: None,
-            changed_wrap_rows: None,
-            row_shifts: Vec::new(),
-            scrolled_rows: Vec::new(),
-            selection_edit: None,
-            command_cell_watch: None,
+            edits: Default::default(),
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),

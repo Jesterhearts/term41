@@ -160,9 +160,9 @@ pub struct TermSnapshot {
     /// Identity of the glyph definitions, shared by snapshots with the same
     /// map.
     pub drcs_generation: u64,
-    pub dec_color: crate::DecColorState,
-    pub palette: ColorPalette,
-    pub runtime_colors: crate::RuntimeColorOverrides,
+    pub dec_color: Arc<crate::DecColorState>,
+    pub palette: Arc<ColorPalette>,
+    pub runtime_colors: Arc<crate::RuntimeColorOverrides>,
     pub search_active: bool,
     pub search: Option<SearchSnapshot>,
     /// Cursor position (row, col) if visible and not scrolled off.
@@ -264,11 +264,12 @@ pub(crate) fn capture_synchronized_scene(terminal: &mut Terminal) {
 
 fn capture_visuals(
     now: Instant,
-    terminal: &Terminal,
+    terminal: &mut Terminal,
     snapshot: &mut TermSnapshot,
+    layout: crate::screen::RenderedLayout,
 ) {
+    snapshot.visuals.sticky_prompt = cached_sticky_prompt(terminal, layout);
     let screen = terminal.active();
-    snapshot.visuals.sticky_prompt = sticky_prompt_for_snapshot(terminal, snapshot).map(Arc::new);
     if screen.images.is_empty()
         && !terminal.kitty_images().has_virtual_placements()
         && !screen.archive.has_images()
@@ -283,15 +284,14 @@ fn capture_visuals(
         nominal_height as f32
     };
     snapshot.visuals.image_pitch = Some(row_pitch);
-    snapshot.visuals.images = view::visible_image_sources_at_pitch(
-        terminal.active(),
+    snapshot.visuals.images = crate::image::screen_images::visible_images(
+        screen,
         terminal.viewport(),
-        nominal_height,
-        terminal.cell_width(),
+        (terminal.cell_width(), nominal_height),
         row_pitch,
         terminal.kitty_images(),
-        terminal.palette(),
         now,
+        Some(layout),
     )
     .collect();
 }
@@ -331,8 +331,12 @@ pub(crate) struct SnapshotState {
     // synthesized separately and can depend on state outside the grid.
     cached_rows: Vec<Arc<RowSnapshot>>,
     current_directory: Option<Arc<std::path::Path>>,
+    cached_status_row: Option<CachedStatusRow>,
+    cached_sticky_prompt: Option<CachedStickyPrompt>,
+    sticky_generation: u64,
     generation: u64,
     shape: Option<SnapshotShape>,
+    published_layout: Option<crate::screen::RenderedLayout>,
 }
 
 impl SnapshotState {
@@ -385,17 +389,31 @@ impl SnapshotState {
 
     pub(crate) fn mark_all(&mut self) {
         // Live geometry checks must reject the old snapshot immediately.
-        self.next_generation();
+        self.sticky_generation = self.next_generation();
         self.row_generations.clear();
     }
 
-    pub(crate) fn published_row(
+    pub(crate) fn published_active_row(
         &self,
-        rendered_row: u32,
+        local: usize,
     ) -> Option<u32> {
-        let shape = self.shape?;
-        let row = rendered_row.checked_sub(shape.rendered_view_top)?;
-        (row < shape.rendered_terminal_rows).then_some(row)
+        let layout = self.published_layout?;
+        let row = (layout.archive_rows + local).checked_sub(layout.view_top)?;
+        (row < layout.visible_rows).then_some(row as u32)
+    }
+
+    pub(crate) fn mark_sticky_prompt_if_touched(
+        &mut self,
+        first: u64,
+        last: u64,
+    ) {
+        if self.cached_sticky_prompt.as_ref().is_some_and(|cached| {
+            cached
+                .active_absolute_row
+                .is_some_and(|row| (first..=last).contains(&row))
+        }) {
+            self.sticky_generation = self.next_generation();
+        }
     }
 }
 
@@ -444,29 +462,19 @@ pub fn snapshot_at(
     let vp_rows = terminal.viewport.rows;
     let vp_cols = terminal.viewport.cols;
     let search_active = search_active(&terminal.search);
-    let status_line_row = crate::lifecycle_ops::status_line_row(&terminal.active).map(|_| vp_rows);
-    let page_view = crate::screen::page_memory_active(&terminal.active)
-        .then(|| crate::screen::screen_viewport(&terminal.active, &terminal.viewport));
-    let rendered_len = if terminal.on_alt_screen || page_view.is_some() {
-        vp_rows
-    } else {
-        (crate::screen::rendered_rows_len_for_viewport(&terminal.active, &terminal.viewport) as u32)
-            .max(1)
-    };
-    let rendered_terminal_rows = rendered_len.min(vp_rows);
-    let rendered_view_top = if let Some(page) = &page_view {
-        active_block_rendered_top(terminal) + page.top as u32
-    } else if terminal.on_alt_screen {
-        0
-    } else {
-        rendered_len
-            .saturating_sub(rendered_terminal_rows)
-            .saturating_sub(terminal.active.offset)
-    };
+    let status_line_row = crate::screen::status_line_row(&terminal.active).map(|_| vp_rows);
+    let layout = crate::screen::RenderedLayout::compute(
+        &terminal.active,
+        &terminal.viewport,
+        vp_rows,
+        terminal.on_alt_screen(),
+    );
+    let rendered_terminal_rows = layout.visible_rows as u32;
+    let rendered_view_top = layout.view_top as u32;
     let terminal_rows = vp_rows;
     let total_rows = terminal_rows + u32::from(status_line_row.is_some());
     let shape = SnapshotShape {
-        on_alt_screen: terminal.on_alt_screen,
+        on_alt_screen: terminal.on_alt_screen(),
         total_rows,
         viewport_rows: terminal_rows,
         rendered_terminal_rows,
@@ -480,15 +488,11 @@ pub fn snapshot_at(
         terminal.snapshot.cached_rows.clear();
         terminal.snapshot.shape = Some(shape);
     }
+    terminal.snapshot.published_layout = Some(layout);
     ensure_snapshot_len(&mut terminal.snapshot, total_rows as usize);
 
     let mut rows = Vec::with_capacity(total_rows as usize);
     debug_span!("copying visible rows").in_scope(|| {
-        let archive = &terminal.active.archive;
-        let first = archive.row_base() + u64::from(rendered_view_top);
-        let mut blocks = archive.blocks_from(first).peekable();
-        // rendered_row adds recycled grid rows when computing the document ID.
-        let active_base = archive.row_base() + archive.rendered_rows() as u64;
         for row in 0..rendered_terminal_rows {
             let generation = row_generation(&terminal.snapshot, row);
             if let Some(cached) = terminal.snapshot.cached_rows.get(row as usize)
@@ -497,23 +501,8 @@ pub fn snapshot_at(
                 rows.push(Arc::clone(cached));
                 continue;
             }
-            let snapshot = if terminal.on_alt_screen {
-                let view = page_view.as_ref().unwrap_or(&terminal.viewport);
-                snapshot_alternate_row(terminal, view, row, generation)
-            } else {
-                let document_row = first + u64::from(row);
-                while let Some(&(base, block)) = blocks.peek() {
-                    let next =
-                        base + crate::screen::command_block_rendered_rows_len(block) as u64 + 1;
-                    if document_row < next {
-                        break;
-                    }
-                    blocks.next();
-                }
-                let rendered =
-                    rendered_row(terminal, document_row, active_base, blocks.peek().copied());
-                snapshot_rendered_row(terminal, row, generation, rendered)
-            };
+            let document_row = layout.local_to_document_row(layout.view_top + row as usize);
+            let snapshot = snapshot_rendered_row(terminal, row, generation, document_row);
             let snapshot = Arc::new(snapshot);
             let cache = &mut terminal.snapshot.cached_rows;
             if let Some(slot) = cache.get_mut(row as usize) {
@@ -526,13 +515,9 @@ pub fn snapshot_at(
     });
 
     if status_line_row.is_some()
-        && let Some(status_row) = snapshot_status_line_row(
-            terminal,
-            vp_cols,
-            row_generation(&terminal.snapshot, terminal_rows),
-        )
+        && let Some(status_row) = cached_status_line_row(terminal, vp_cols)
     {
-        rows.push(Arc::new(status_row));
+        rows.push(status_row);
     }
 
     let search = search_state(&terminal.search).map(|s| SearchSnapshot {
@@ -553,15 +538,13 @@ pub fn snapshot_at(
 
     let input_caret = if terminal.active.offset == 0 {
         if terminal.active.active_display == ActiveDisplay::Status {
-            crate::lifecycle_ops::status_line_input_caret_col(&terminal.active)
+            crate::screen::status_line_input_caret_col(&terminal.active)
                 .map(|col| (terminal_rows, col.min(vp_cols.saturating_sub(1))))
         } else {
             Some((
-                if page_view.is_some() {
-                    terminal.active.cursor.row
-                } else {
-                    active_cursor_snapshot_row(terminal, rendered_view_top)
-                },
+                layout
+                    .cursor_viewport_row(terminal.active.cursor.row, layout.view_top)
+                    .saturating_sub(layout.row_offset as u32),
                 crate::parser::visible_cursor_column(&terminal.active, &terminal.viewport),
             ))
         }
@@ -605,16 +588,16 @@ pub fn snapshot_at(
         status_display: view::status_display_kind(&terminal.active),
         drcs_glyphs: terminal.drcs_render_glyphs(),
         drcs_generation: terminal.protocol.drcs.render_generation(),
-        dec_color: terminal.dec_color_state().clone(),
-        palette: terminal.palette.clone(),
-        runtime_colors: terminal.runtime_colors.clone(),
+        dec_color: Arc::clone(&terminal.dec_color),
+        palette: Arc::clone(&terminal.palette),
+        runtime_colors: Arc::clone(&terminal.runtime_colors),
         search_active,
         search,
         cursor: input_caret.filter(|_| terminal.active.cursor_visible),
         input_caret,
         cursor_style: terminal.cursor_style,
         screen_reverse: terminal.modes.screen_reverse,
-        on_alt_screen: terminal.on_alt_screen,
+        on_alt_screen: terminal.on_alt_screen(),
         command_editor_hidden: command_editor_hidden(terminal),
         mouse_tracking: terminal.modes.mouse_tracking,
         synchronized_update_active,
@@ -625,7 +608,7 @@ pub fn snapshot_at(
         reset_cached_rows,
     };
     if !synchronized_update_active {
-        capture_visuals(now, terminal, &mut snapshot);
+        capture_visuals(now, terminal, &mut snapshot, layout);
     }
     snapshot
 }
@@ -657,71 +640,44 @@ fn row_generation(
     snapshot.row_generations[idx]
 }
 
-fn snapshot_alternate_row(
-    terminal: &Terminal,
-    viewport: &crate::Viewport,
-    row: u32,
-    generation: u64,
-) -> RowSnapshot {
-    let base = viewport.top_index(terminal.active.grid.rows.len());
-    match terminal.active.grid.rows.get(base + row as usize) {
-        Some(grid_row) => {
-            let absolute_row = (terminal.active.grid.total_popped + base) as u64 + u64::from(row);
-            snapshot_grid_row(
-                terminal,
-                row,
-                grid_row,
-                generation,
-                Some(absolute_row),
-                None,
-            )
-        }
-        None => blank_terminal_row(row, terminal.viewport.cols, &terminal.palette, generation),
-    }
-}
-
 fn snapshot_rendered_row(
     terminal: &Terminal,
     row: u32,
     generation: u64,
-    rendered: RenderedRow<'_>,
+    document_row: Option<u64>,
 ) -> RowSnapshot {
-    match rendered {
-        RenderedRow::Blank => {
-            blank_terminal_row(row, terminal.viewport.cols, &terminal.palette, generation)
-        }
-        RenderedRow::Separator(index) => {
-            let mut row =
-                blank_terminal_row(row, terminal.viewport.cols, &terminal.palette, generation);
+    use crate::screen::DocumentRowRef;
+    let blank = || blank_terminal_row(row, terminal.viewport.cols, &terminal.palette, generation);
+    let screen = &terminal.active;
+    let Some(id) = document_row else {
+        return blank();
+    };
+    match crate::screen::resolve_document_row(screen, id) {
+        None => blank(),
+        Some(DocumentRowRef::Separator) => {
+            let mut row = blank();
             row.block_separator = true;
             row.selection_row = Some(crate::selection::CapturedRow::new(
                 &crate::Row::default(),
-                index,
+                id,
             ));
             row
         }
-        RenderedRow::Active {
-            rendered_row,
-            absolute_row,
-            grid_row,
-        } => snapshot_grid_row(
+        Some(DocumentRowRef::Active { local, absolute }) => snapshot_grid_row(
             terminal,
             row,
-            grid_row,
+            &screen.grid.rows[local],
             generation,
-            Some(absolute_row),
-            Some(rendered_row),
+            Some(absolute),
+            (!terminal.on_alt_screen()).then_some(id),
         ),
-        RenderedRow::History {
-            rendered_row,
-            grid_row,
-        } => snapshot_grid_row(
+        Some(DocumentRowRef::Archived { block, local, .. }) => snapshot_grid_row(
             terminal,
             row,
-            grid_row,
+            &block.grid.rows[local],
             generation,
             None,
-            Some(rendered_row),
+            Some(id),
         ),
     }
 }
@@ -749,7 +705,7 @@ fn snapshot_grid_row(
         } else {
             cols
         };
-        let columns_per_cell = u32::from(grid_row.line_attr.text_layout().0.columns_per_cell());
+        let text = grid_row.text();
         // Ordinary rows visit anchors in column order. Lower slices of sized
         // text can jump back to earlier rows, so keep point lookups for those.
         let sequential = grid_row.sized_text.is_empty();
@@ -762,7 +718,7 @@ fn snapshot_grid_row(
         };
         let mut matches = search.matches().range(first..).peekable();
         for index in 0..cols {
-            let (offset, col) = grid_row.text_hit(index * columns_per_cell);
+            let (offset, col) = text.logical_text_hit(index);
             let offset = u64::from(offset);
             let index = index as usize;
             let searchable = offset != 0 || col < limit;
@@ -840,96 +796,141 @@ pub fn snapshot_sticky_prompt(
     snapshot
 }
 
-enum RenderedRow<'a> {
-    Blank,
-    Separator(u64),
-    History {
-        rendered_row: u64,
-        grid_row: &'a crate::Row,
-    },
-    Active {
-        rendered_row: u64,
-        absolute_row: u64,
-        grid_row: &'a crate::Row,
-    },
+#[derive(Debug, PartialEq, Eq)]
+struct StickyPromptKey {
+    rendered_row: u64,
+    row_version: u64,
+    palette_generation: u64,
+    selection_revision: u64,
+    search_active: bool,
 }
 
-fn rendered_row<'a>(
-    terminal: &'a Terminal,
-    document_row: u64,
-    active_base: u64,
-    block: Option<(u64, &'a crate::screen::CommandBlock)>,
-) -> RenderedRow<'a> {
-    if let Some((base, block)) = block {
-        let local = (document_row - base) as usize;
-        if local < crate::screen::command_block_rendered_rows_len(block) {
-            return RenderedRow::History {
-                rendered_row: document_row,
-                grid_row: &block.grid.rows[local],
-            };
-        }
-        return RenderedRow::Separator(document_row);
-    }
-    let local = document_row - active_base;
-    let Some(grid_row) = terminal.active.grid.rows.get(local as usize) else {
-        return RenderedRow::Blank;
+#[derive(Debug)]
+struct CachedStickyPrompt {
+    key: StickyPromptKey,
+    active_absolute_row: Option<u64>,
+    row: Arc<RowSnapshot>,
+}
+
+fn cached_sticky_prompt(
+    terminal: &mut Terminal,
+    layout: crate::screen::RenderedLayout,
+) -> Option<Arc<RowSnapshot>> {
+    let prompt = crate::navigation::sticky_prompt_in_layout(&terminal.active, layout)?;
+    let key = StickyPromptKey {
+        rendered_row: prompt.rendered_row,
+        row_version: terminal.snapshot.sticky_generation,
+        palette_generation: terminal.active.palette_generation,
+        selection_revision: terminal.selection_revision(),
+        search_active: search_active(&terminal.search),
     };
-    let absolute_row = terminal.active.grid.total_popped as u64 + local;
-    let rendered_row = active_base + absolute_row;
-    RenderedRow::Active {
-        rendered_row,
-        absolute_row,
-        grid_row,
+    if let Some(cached) = &terminal.snapshot.cached_sticky_prompt
+        && cached.key == key
+    {
+        return Some(Arc::clone(&cached.row));
     }
+    let generation = terminal
+        .snapshot
+        .generation()
+        .wrapping_mul(1_099_511_628_211)
+        .wrapping_add(key.rendered_row)
+        .wrapping_add(1);
+    let prompt = view::StickyPrompt {
+        row: std::borrow::Cow::Borrowed(prompt.row),
+        rendered_row: prompt.rendered_row,
+        active_absolute_row: prompt.active_absolute_row,
+    };
+    let active_absolute_row = prompt.active_absolute_row;
+    let row = Arc::new(snapshot_sticky_prompt(terminal, prompt, generation));
+    terminal.snapshot.cached_sticky_prompt = Some(CachedStickyPrompt {
+        key,
+        active_absolute_row,
+        row: Arc::clone(&row),
+    });
+    Some(row)
 }
 
-fn active_cursor_snapshot_row(
-    terminal: &Terminal,
-    rendered_view_top: u32,
-) -> u32 {
-    let rendered_cursor =
-        active_block_rendered_top(terminal)
-            .saturating_add(
-                crate::screen::active_row_index(&terminal.active, &terminal.viewport) as u32,
-            );
-    rendered_cursor.saturating_sub(rendered_view_top)
+#[derive(Debug, PartialEq, Eq)]
+enum StatusRowKey {
+    HostWritable {
+        generation: u64,
+    },
+    Indicator {
+        text: String,
+        udks: UdkIndicator,
+        cols: u32,
+        row: u32,
+        palette_generation: u64,
+    },
 }
 
-fn active_block_rendered_top(terminal: &Terminal) -> u32 {
-    crate::screen::completed_block_rendered_rows_len(&terminal.active) as u32
+#[derive(Debug)]
+struct CachedStatusRow {
+    key: StatusRowKey,
+    row: Arc<RowSnapshot>,
 }
 
-fn snapshot_status_line_row(
+fn cached_status_line_row(
+    terminal: &mut Terminal,
+    cols: u32,
+) -> Option<Arc<RowSnapshot>> {
+    let row = terminal.viewport.rows;
+    let key = if terminal.active.status_display == StatusDisplayKind::Indicator {
+        StatusRowKey::Indicator {
+            text: prompt::format_indicator_status(
+                terminal.metadata.current_directory.as_deref(),
+                terminal.metadata.current_prompt_row,
+                &terminal.metadata.command_metas,
+                terminal.primary_screen(),
+            ),
+            udks: UdkIndicator {
+                enabled: terminal.udk_feature_enabled(),
+                locked: terminal.udks_locked(),
+                keys: terminal.programmed_udk_selectors(),
+            },
+            cols,
+            row,
+            palette_generation: terminal.active.palette_generation,
+        }
+    } else {
+        StatusRowKey::HostWritable {
+            generation: row_generation(&terminal.snapshot, row),
+        }
+    };
+    if let Some(cached) = &terminal.snapshot.cached_status_row
+        && cached.key == key
+    {
+        return Some(Arc::clone(&cached.row));
+    }
+    let snapshot = match &key {
+        StatusRowKey::HostWritable { generation } => {
+            snapshot_host_status_row(terminal, cols, *generation)?
+        }
+        StatusRowKey::Indicator { text, udks, .. } => {
+            terminal.snapshot.mark_row(row);
+            status_line_indicator_row(
+                text,
+                udks,
+                cols,
+                &terminal.palette,
+                row,
+                row_generation(&terminal.snapshot, row),
+            )
+        }
+    };
+    let row = Arc::new(snapshot);
+    terminal.snapshot.cached_status_row = Some(CachedStatusRow {
+        key,
+        row: Arc::clone(&row),
+    });
+    Some(row)
+}
+
+fn snapshot_host_status_row(
     terminal: &Terminal,
     vp_cols: u32,
     generation: u64,
 ) -> Option<RowSnapshot> {
-    if view::status_display_kind(&terminal.active) == StatusDisplayKind::Indicator {
-        let status_source = indicator_status_source_screen(terminal);
-        let text = prompt::format_indicator_status(
-            terminal.metadata.current_directory.as_deref(),
-            terminal.metadata.current_prompt_row,
-            &terminal.metadata.command_metas,
-            status_source,
-        );
-        return Some(status_line_indicator_row(
-            &text,
-            UdkIndicator {
-                enabled: terminal.udk_feature_enabled(),
-                locked: terminal.udks_locked(),
-                keys: terminal
-                    .programmed_udk_selectors()
-                    .into_iter()
-                    .filter_map(vte_mode41::udk_selector_label)
-                    .map(str::to_string)
-                    .collect(),
-            },
-            vp_cols,
-            &terminal.palette,
-            terminal.viewport.rows,
-            generation,
-        ));
-    }
     let grid_row = view::status_line_row(&terminal.active)?;
     let mut snapshot = RowSnapshot {
         screen_row: terminal.viewport.rows,
@@ -957,14 +958,6 @@ fn snapshot_status_line_row(
     };
     normalize_snapshot_row(&mut snapshot, vp_cols, &terminal.palette);
     Some(snapshot)
-}
-
-fn indicator_status_source_screen(terminal: &Terminal) -> &crate::Screen {
-    if terminal.on_alt_screen {
-        &terminal.stash
-    } else {
-        &terminal.active
-    }
 }
 
 fn normalize_snapshot_row(
@@ -1004,15 +997,16 @@ fn blank_cell() -> smol_str::SmolStr {
     smol_str::SmolStr::new_inline(" ")
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct UdkIndicator {
     enabled: bool,
     locked: bool,
-    keys: Vec<String>,
+    keys: Vec<u16>,
 }
 
 fn status_line_indicator_row(
     text: &str,
-    udks: UdkIndicator,
+    udks: &UdkIndicator,
     cols: u32,
     palette: &ColorPalette,
     screen_row: u32,
@@ -1074,7 +1068,7 @@ fn set_status_cell(
     end
 }
 
-fn format_udk_indicator(udks: UdkIndicator) -> String {
+fn format_udk_indicator(udks: &UdkIndicator) -> String {
     if !udks.enabled {
         return String::new();
     }
@@ -1086,10 +1080,15 @@ fn format_udk_indicator(udks: UdkIndicator) -> String {
     } else {
         "UDK".to_string()
     };
-    for key in udks.keys {
+    for key in udks
+        .keys
+        .iter()
+        .copied()
+        .filter_map(vte_mode41::udk_selector_label)
+    {
         out.push(' ');
         out.push('[');
-        out.push_str(&key);
+        out.push_str(key);
         out.push(']');
     }
     out
@@ -1275,10 +1274,10 @@ mod tests {
         let palette = ColorPalette::default();
         let row = status_line_indicator_row(
             "cwd",
-            UdkIndicator {
+            &UdkIndicator {
                 enabled: true,
                 locked: false,
-                keys: vec!["F6".to_string(), "F12".to_string()],
+                keys: vec![17, 24],
             },
             36,
             &palette,
@@ -1298,7 +1297,7 @@ mod tests {
         let palette = ColorPalette::default();
         let row = status_line_indicator_row(
             "",
-            UdkIndicator {
+            &UdkIndicator {
                 enabled: true,
                 locked: false,
                 keys: vec![],
@@ -1316,10 +1315,10 @@ mod tests {
     fn status_line_indicator_clips_left_text_with_ascii_dots() {
         let row = status_line_indicator_row(
             "/home/user/project",
-            UdkIndicator {
+            &UdkIndicator {
                 enabled: true,
                 locked: false,
-                keys: vec!["F6".to_string()],
+                keys: vec![17],
             },
             15,
             &ColorPalette::default(),
@@ -1335,7 +1334,7 @@ mod tests {
     fn status_line_indicator_reserves_cells_for_wide_graphemes() {
         let row = status_line_indicator_row(
             "\u{754c}A",
-            UdkIndicator {
+            &UdkIndicator {
                 enabled: false,
                 locked: false,
                 keys: vec![],
@@ -1704,6 +1703,10 @@ mod tests {
         let before = snapshot_terminal(&mut term.inner);
         term.process(b"\x1b[31m");
         let after = snapshot_terminal(&mut term.inner);
+        assert!(Arc::ptr_eq(
+            before.rows.last().unwrap(),
+            after.rows.last().unwrap()
+        ));
         assert_eq!(before.generation, after.generation);
         assert_eq!(before.rows.len(), after.rows.len());
         for (before, after) in before.rows.iter().zip(&after.rows) {
@@ -1719,6 +1722,53 @@ mod tests {
                 .fg_index[6],
             crate::ColorSource::Indexed(1)
         );
+    }
+
+    #[test]
+    fn indicator_reuses_its_row_until_its_text_or_colors_change() {
+        let mut term = crate::test_support::TestTerm::new_80x24();
+        term.process(b"\x1b[1$~\x1b]7;file:///before\x07");
+        let before = snapshot_terminal(&mut term.inner);
+        term.process(b"main screen text");
+        let unchanged = snapshot_terminal(&mut term.inner);
+        assert!(Arc::ptr_eq(
+            before.rows.last().unwrap(),
+            unchanged.rows.last().unwrap()
+        ));
+        assert!(Arc::ptr_eq(&before.palette, &unchanged.palette));
+        assert!(Arc::ptr_eq(&before.dec_color, &unchanged.dec_color));
+        assert!(Arc::ptr_eq(
+            &before.runtime_colors,
+            &unchanged.runtime_colors
+        ));
+
+        term.process(b"\x1b]7;file:///after\x07\x1b]11;#123456\x07");
+        let after = snapshot_terminal(&mut term.inner);
+        assert!(!Arc::ptr_eq(
+            unchanged.rows.last().unwrap(),
+            after.rows.last().unwrap()
+        ));
+        assert!(snapshot_row_text(after.rows.last().unwrap()).contains("after"));
+        assert_ne!(before.palette.bg, after.palette.bg);
+        assert_eq!(after.palette.bg, Srgb::new(0x12, 0x34, 0x56));
+    }
+
+    #[test]
+    fn pinned_prompt_is_shared_during_output_on_other_rows() {
+        let mut term = crate::test_support::TestTerm::new(16, 3, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ command\r\none\r\ntwo\r\nthree\r\nfour");
+        let before = snapshot_terminal(&mut term.inner);
+        let prompt = before
+            .visuals
+            .sticky_prompt
+            .as_ref()
+            .expect("pinned prompt");
+        term.process(b"!");
+        let after = snapshot_terminal(&mut term.inner);
+        assert!(Arc::ptr_eq(
+            prompt,
+            after.visuals.sticky_prompt.as_ref().unwrap()
+        ));
     }
 
     #[test]
@@ -2209,7 +2259,7 @@ mod tests {
 
         terminal.resize(5, 5);
 
-        assert!(terminal.on_alt_screen);
+        assert!(terminal.on_alt_screen());
         assert!(terminal.active.grid.rows.len() < terminal.viewport.rows as usize);
         let snap = snapshot_terminal(&mut terminal);
 
@@ -2400,7 +2450,7 @@ mod tests {
         terminal.selection = start_rendered_selection(
             &terminal.active,
             &terminal.viewport,
-            terminal.on_alt_screen,
+            terminal.on_alt_screen(),
             0,
             0,
             SelectionMode::Char,
@@ -2409,7 +2459,7 @@ mod tests {
             &terminal.selection.clone().unwrap(),
             &terminal.active,
             &terminal.viewport,
-            terminal.on_alt_screen,
+            terminal.on_alt_screen(),
             2,
             2,
         );
@@ -2479,13 +2529,13 @@ mod tests {
         let snap = snapshot_terminal(&mut terminal);
         let status_row = snap.rows.last().expect("status row");
 
-        assert!(terminal.on_alt_screen);
+        assert!(terminal.on_alt_screen());
         assert_eq!(snap.status_line_row, Some(terminal.viewport.rows));
         assert_eq!(snapshot_row_text(status_row).trim_end(), "vim");
 
         processor.process_bytes(&mut terminal, b"\x1b[?1049l");
         let snap = snapshot_terminal(&mut terminal);
-        assert!(!terminal.on_alt_screen);
+        assert!(!terminal.on_alt_screen());
         assert_eq!(terminal.metadata.current_prompt_row, prompt_row);
         assert_eq!(
             snapshot_row_text(snap.rows.last().unwrap()).trim_end(),
@@ -2524,7 +2574,7 @@ mod tests {
     }
 
     #[test]
-    fn indicator_status_row_generation_advances_during_command_output() {
+    fn indicator_status_row_is_shared_during_command_output() {
         let mut terminal = Terminal::new(
             20,
             4,
@@ -2550,7 +2600,7 @@ mod tests {
 
         assert_eq!(snap.status_line_row, Some(terminal.viewport.rows));
         assert_eq!(snapshot_row_text(status_row).trim_end(), "cargo");
-        assert_ne!(status_row.generation, first_status.generation);
+        assert!(Arc::ptr_eq(status_row, first_status));
     }
 
     fn snapshot_row_text(row: &RowSnapshot) -> String {

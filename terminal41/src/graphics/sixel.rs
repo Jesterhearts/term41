@@ -151,9 +151,7 @@ pub(crate) fn place_sixel_image(
         &terminal.viewport,
         image_rows,
     );
-    terminal.invalidate_scrolled_selection();
-    terminal.invalidate_edited_selection();
-    snapshot_dirty::mark_snapshot_dirty_after(
+    snapshot_dirty::reconcile_after_action(
         terminal,
         dirty_before,
         if scrolled {

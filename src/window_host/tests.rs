@@ -599,16 +599,16 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
         };
         let output_recorder = recorder.clone();
         worker
-            .spawn_with_shutdown(
-                "test-recording-close".into(),
+            .spawn(terminal41::TerminalTaskSpec {
+                name: "test-recording-close".into(),
                 terminal,
-                output,
-                publisher,
-                Box::new(|| {}),
-                Box::new(move |bytes| output_recorder.write_chunk(bytes)),
-                Box::new(|_| {}),
-                Box::new(move |end| recorder.finish_session(end)),
-            )
+                pty_reader: output,
+                snapshot_publisher: publisher,
+                snapshot_ready: Box::new(|| {}),
+                tee_read: Box::new(move |bytes| output_recorder.write_chunk(bytes)),
+                deliver_effects: Box::new(|_| {}),
+                output_drained: Box::new(move |end| recorder.finish_session(end)),
+            })
             .unwrap();
         let result = loop {
             if let AppEvent::Tab(id, TabMessage::RecordingFinished(result)) =

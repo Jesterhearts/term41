@@ -17,7 +17,7 @@ pub(super) fn reflow(
     max_rows: usize,
 ) {
     debug_assert!(positions.is_sorted_by_key(|p| (p.row, p.col)));
-    let mut source = std::mem::take(&mut grid.rows);
+    let mut source = std::mem::take(&mut grid.rows).into_deque();
     let source = source.make_contiguous();
     grid.ensure_row_count(1, width);
     let popped_before = grid.total_popped;

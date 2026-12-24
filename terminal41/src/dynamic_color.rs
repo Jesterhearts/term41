@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use config41::ColorPalette;
 use palette::Srgb;
 use palette::Srgba;
@@ -19,7 +21,8 @@ pub(crate) fn assign_dec_color(
     use crate::dec::color::TEXT_COLOR_ASSIGNMENT_CLASS;
     use crate::dec::color::assign_color;
 
-    if assign_color(colors.dec, item, fg, bg) && item == TEXT_COLOR_ASSIGNMENT_CLASS {
+    if assign_color(Arc::make_mut(colors.dec), item, fg, bg) && item == TEXT_COLOR_ASSIGNMENT_CLASS
+    {
         let updated = effective_runtime_palette(colors.base, colors.overrides, colors.dec);
         sync_effective_palette(screens, colors.palette, colors.dec, updated, false);
     }
@@ -27,13 +30,16 @@ pub(crate) fn assign_dec_color(
 
 pub(crate) fn sync_effective_palette(
     [active, stash]: [&mut Screen; 2],
-    palette: &mut ColorPalette,
+    palette: &mut Arc<ColorPalette>,
     dec: &DecColorState,
     updated: ColorPalette,
     table_changed: bool,
 ) {
-    if *palette != updated || table_changed {
-        *palette = updated;
+    let changed = **palette != updated;
+    if changed {
+        *palette = Arc::new(updated);
+    }
+    if changed || table_changed {
         apply_palette_to_screens(active, stash, palette, dec);
     }
 }
@@ -215,7 +221,7 @@ pub(crate) fn apply_mutations(
     let Some(first) = mutations.next() else {
         return;
     };
-    let mut next = colors.overrides.clone();
+    let mut next = (**colors.overrides).clone();
     mutate(&mut next, first);
     for mutation in mutations {
         mutate(&mut next, mutation);
@@ -235,12 +241,12 @@ pub(crate) fn commit(
         overrides,
         ..
     } = colors;
-    if *overrides == next {
+    if **overrides == next {
         return;
     }
     let old_table = dec.table;
-    let updated = rebase_palette(base, dec, overrides, &next);
-    *overrides = next;
+    let updated = rebase_palette(base, Arc::make_mut(dec), overrides, &next);
+    *overrides = Arc::new(next);
     sync_effective_palette(screens, palette, dec, updated, old_table != dec.table);
 }
 
@@ -398,7 +404,7 @@ pub(crate) fn apply_stack(
             if stack.slots.len() <= index {
                 stack.slots.resize_with(index + 1, || None);
             }
-            stack.slots[index] = Some(colors.overrides.clone());
+            stack.slots[index] = Some((**colors.overrides).clone());
         }
         StackAction::Pop(slot) if slot <= MAX_COLOR_STACK_SLOTS => {
             let saved = if slot == 0 {

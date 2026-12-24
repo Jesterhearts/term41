@@ -1,5 +1,7 @@
 //! Runtime settings mutation helpers.
 
+use std::sync::Arc;
+
 use crate::ColorPalette;
 use crate::CursorStyle;
 use crate::DecColorState;
@@ -14,7 +16,6 @@ use crate::dec::color::effective_palette;
 use crate::dec::color::rebase_theme_entries;
 use crate::dynamic_color::RuntimeColorOverrides;
 use crate::dynamic_color::runtime_palette;
-use crate::lifecycle_ops;
 use crate::report::write_color_scheme_report;
 use crate::screen;
 use crate::screen::palette_sync::apply_palette_to_screens;
@@ -68,11 +69,7 @@ impl crate::Terminal {
         &mut self,
         mut settings: RuntimeSettings<'_>,
     ) {
-        let primary = if self.on_alt_screen {
-            &self.stash
-        } else {
-            &self.active
-        };
+        let primary = self.primary_screen();
         settings.scrollback_lines = settings.scrollback_lines.max(primary.grid.scrollback_limit);
         self.apply_settings(settings);
     }
@@ -95,7 +92,7 @@ impl crate::Terminal {
         self.sgr_pixel_origin = settings.sgr_pixel_origin;
         self.modes.default_pointer = settings.default_pointer;
         self.modes.grabbed_pointer = settings.grabbed_pointer;
-        crate::osc::pointer::select(&mut self.modes, self.on_alt_screen);
+        crate::osc::pointer::select(&mut self.modes, self.active.is_alternate);
         self.modes.allow_shift_escape = settings.allow_shift_escape;
         if !settings.allow_shift_escape {
             self.modes.shift_escape = false;
@@ -109,7 +106,7 @@ impl crate::Terminal {
         }
         if self.default_status_display != settings.status_display {
             let grid_before = self.grid_shape();
-            lifecycle_ops::set_default_status_display(
+            crate::screen::set_default_status_display(
                 &mut self.active,
                 &mut self.stash,
                 &mut self.viewport,
@@ -125,15 +122,10 @@ impl crate::Terminal {
         set_scrollback_policy(
             &mut self.active,
             &mut self.stash,
-            self.on_alt_screen,
             &self.viewport,
             settings.scrollback_lines,
         );
-        let primary = if self.on_alt_screen {
-            &self.stash
-        } else {
-            &self.active
-        };
+        let primary = self.primary_screen();
         self.metadata
             .command_metas
             .retire_before(primary.grid.total_popped as u64);
@@ -196,7 +188,7 @@ impl crate::Terminal {
 }
 
 /// Replace the default cursor style.
-pub fn set_default_cursor_style(
+pub(crate) fn set_default_cursor_style(
     default_cursor_style: &mut CursorStyle,
     cursor_style: &mut CursorStyle,
     style: CursorStyle,
@@ -206,7 +198,7 @@ pub fn set_default_cursor_style(
 }
 
 /// Replace the default legacy emoji compatibility mode.
-pub fn set_emoji_compatibility_mode(
+pub(crate) fn set_emoji_compatibility_mode(
     emoji_compatibility_mode: &mut EmojiCompatibilityMode,
     mode: EmojiCompatibilityMode,
 ) {
@@ -215,12 +207,12 @@ pub fn set_emoji_compatibility_mode(
 
 /// Replace the base palette and rebase DEC color-table entries that still
 /// matched the old theme defaults.
-pub fn set_palette(
+pub(crate) fn set_palette(
     active: &mut Screen,
     stash: &mut Screen,
-    palette: &mut ColorPalette,
+    palette: &mut Arc<ColorPalette>,
     base_palette: &mut ColorPalette,
-    dec_color: &mut DecColorState,
+    dec_color: &mut Arc<DecColorState>,
     runtime_colors: &RuntimeColorOverrides,
     new_palette: ColorPalette,
 ) {
@@ -230,18 +222,22 @@ pub fn set_palette(
     let old_table = dec_color.table;
     let old_runtime_palette = runtime_palette(base_palette, runtime_colors);
     let new_runtime_palette = runtime_palette(&new_palette, runtime_colors);
-    rebase_theme_entries(dec_color, &old_runtime_palette, &new_runtime_palette);
+    rebase_theme_entries(
+        Arc::make_mut(dec_color),
+        &old_runtime_palette,
+        &new_runtime_palette,
+    );
     *base_palette = new_palette;
     let updated = effective_palette(&new_runtime_palette, dec_color);
-    if updated == *palette && old_table == dec_color.table {
+    if updated == **palette && old_table == dec_color.table {
         return;
     }
-    *palette = updated;
+    *palette = Arc::new(updated);
     apply_palette_to_screens(active, stash, palette, dec_color);
 }
 
 /// Replace terminal feature-permission gates.
-pub fn set_feature_permissions(
+pub(crate) fn set_feature_permissions(
     protocol: &mut TerminalProtocolState,
     permissions: FeaturePermissions,
 ) {
@@ -265,7 +261,7 @@ pub fn set_feature_permissions(
 /// Replace terminal resource limits for protocol-owned state.
 /// A zero macro storage budget clears definitions. Positive budgets keep
 /// existing definitions and constrain future writes.
-pub fn set_terminal_limits(
+pub(crate) fn set_terminal_limits(
     protocol: &mut TerminalProtocolState,
     limits: TerminalLimits,
 ) {
@@ -275,43 +271,25 @@ pub fn set_terminal_limits(
     protocol.limits = limits;
 }
 
-/// Replace the stored cell pixel dimensions.
-pub fn set_cell_dimensions(
-    cell_width: &mut u32,
-    cell_height: &mut u32,
-    new_cell_width: u32,
-    new_cell_height: u32,
-) {
-    *cell_width = new_cell_width;
-    *cell_height = new_cell_height;
-}
-
 /// Apply a new scrollback row limit to the primary screen.
 ///
 /// The budget belongs to the primary screen specifically. An alternate screen
 /// is a fixed-size page with no history by definition, so it keeps its zero --
 /// and while one is up it is `active`, which is why the caller has to say which
 /// screen is which rather than handing over whichever one is on display.
-pub fn set_scrollback_policy(
+pub(crate) fn set_scrollback_policy(
     active: &mut Screen,
     stash: &mut Screen,
-    on_alt_screen: bool,
     viewport: &Viewport,
     limit: u32,
 ) {
-    let (primary, rows) = if on_alt_screen {
-        let rows = lifecycle_ops::total_rows(active, viewport)
-            .saturating_sub(screen::status_line_rows(stash));
-        (stash, rows)
-    } else {
-        (active, viewport.rows)
-    };
+    let (primary, viewport) = screen::primary_screen_and_viewport_mut(active, stash, viewport);
     primary.grid.scrollback_limit = limit;
-    primary.trim_scrollback(&Viewport { rows, ..*viewport });
+    primary.trim_scrollback(&viewport);
 }
 
 /// Replace the default status-line display mode and resize screens as needed.
-pub fn set_default_status_display(
+pub(crate) fn set_default_status_display(
     active: &mut Screen,
     stash: &mut Screen,
     viewport: &mut Viewport,
@@ -319,7 +297,7 @@ pub fn set_default_status_display(
     default_status_display: &mut StatusDisplayKind,
     status_display: StatusDisplayKind,
 ) {
-    lifecycle_ops::set_default_status_display(
+    crate::screen::set_default_status_display(
         active,
         stash,
         viewport,
@@ -443,7 +421,7 @@ mod tests {
             term.process(format!("line{i}\n").as_bytes());
         }
         term.process(b"\x1b[?1049h");
-        assert!(term.on_alt_screen);
+        assert!(term.on_alt_screen());
 
         term.set_scrollback_policy(7);
 
@@ -489,7 +467,7 @@ mod tests {
     fn set_palette_updates_grid_defaults_and_existing_default_cells() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"ab");
-        let old = term.palette.clone();
+        let old = term.palette().clone();
         let mut new = old.clone();
         new.fg = Srgb::new(10, 20, 30);
         new.bg = Srgb::new(40, 50, 60);
@@ -511,7 +489,7 @@ mod tests {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"\x1b[31mx");
         let old_fg = term.active.grid.rows[0].fg[0];
-        let mut new = term.palette.clone();
+        let mut new = term.palette().clone();
         new.fg = Srgb::new(10, 20, 30);
         new.bg = Srgb::new(40, 50, 60);
 
@@ -524,7 +502,7 @@ mod tests {
     fn set_palette_updates_existing_ansi_colors() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"\x1b[31;41;58;5;1mX");
-        let mut new = term.palette.clone();
+        let mut new = term.palette().clone();
         let new_red = Srgb::new(9, 10, 11);
         new.ansi[1] = new_red;
 
@@ -544,7 +522,7 @@ mod tests {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         let explicit = Srgb::new(1, 2, 3);
         term.process(b"\x1b[38;2;1;2;3;48;2;4;5;6;58;2;7;8;9mX");
-        let mut new = term.palette.clone();
+        let mut new = term.palette().clone();
         new.fg = Srgb::new(10, 20, 30);
         new.bg = Srgb::new(40, 50, 60);
         new.ansi[1] = Srgb::new(70, 80, 90);
@@ -561,7 +539,7 @@ mod tests {
     fn set_palette_distinguishes_equal_indexed_and_truecolor_values() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"\x1b[31mA\x1b[38;2;205;0;0mB");
-        let mut new = term.palette.clone();
+        let mut new = term.palette().clone();
         let new_red = Srgb::new(9, 10, 11);
         new.set_indexed_color(1, new_red);
 

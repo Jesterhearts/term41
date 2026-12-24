@@ -56,7 +56,7 @@ pub(crate) fn reflow_rows(
 }
 
 fn discard_hidden_cells(grid: &mut Grid) {
-    for row in grid.rows.iter_mut() {
+    for row in grid.rows.as_deque_mut_reset_index().iter_mut() {
         let len = row.len() as usize;
         let visible_end = row.line_attr.display_cols(row.len()) as usize;
         if visible_end >= len {
@@ -141,7 +141,9 @@ fn reflow_mixed_rows(
     let mut remaining = ordered.as_mut_slice();
     let mut segment_positions = Vec::new();
     for (end, has_multiline) in segments {
-        grid.rows.extend(source.by_ref().take(end - start));
+        grid.rows
+            .as_deque_mut_reset_index()
+            .extend(source.by_ref().take(end - start));
         let count = remaining.partition_point(|p| p.row < end);
         let (segment, rest) = std::mem::take(&mut remaining).split_at_mut(count);
         remaining = rest;
@@ -167,16 +169,16 @@ fn reflow_mixed_rows(
 
         // Keep both the completed output and the current segment bounded,
         // then free any displaced rows before appending the segment.
-        let mut segment = std::mem::replace(&mut grid.rows, output);
+        let mut segment = std::mem::replace(&mut grid.rows, output).into_deque();
         if segment_popped > 0 {
             // The segment already filled the budget. Its last popped row is
             // newer than any of the rows it now displaces.
             grid.total_popped += grid.rows.len();
-            grid.rows.clear();
+            grid.rows.as_deque_mut_reset_index().clear();
         } else {
             trim_reflowed_rows(grid, max_rows - segment.len());
         }
-        grid.rows.append(&mut segment);
+        grid.rows.as_deque_mut_reset_index().append(&mut segment);
         output = std::mem::take(&mut grid.rows);
         start = end;
     }
@@ -193,7 +195,12 @@ fn trim_reflowed_rows(
     max_rows: usize,
 ) {
     let excess = grid.rows.len().saturating_sub(max_rows);
-    if let Some(last) = grid.rows.drain(..excess).next_back() {
+    if let Some(last) = grid
+        .rows
+        .as_deque_mut_reset_index()
+        .drain(..excess)
+        .next_back()
+    {
         grid.total_popped += excess;
         grid.last_popped_wrapped = last.wrapped;
     }
@@ -214,7 +221,7 @@ fn grow(
         }
     }
     let mut positions = OrderedPositions::new(positions);
-    for row in grid.rows.iter_mut() {
+    for row in grid.rows.as_deque_mut_reset_index().iter_mut() {
         if row.clipped_wide {
             row.resize_styled(2, fg, fg_source, bg, bg_source);
         }
@@ -242,7 +249,9 @@ fn grow(
             continue;
         }
 
-        let (d, s) = split_current_next(grid, dst, src);
+        // Reflow also moves shell markers out of the source row.
+        let (d, s) =
+            super::content::deque_row_pair_mut(grid.rows.as_deque_mut_reset_index(), dst, src);
         dst_is_scratch = false;
         if dst_col == 0 {
             d.line_attr = s.line_attr;
@@ -314,10 +323,10 @@ fn grow(
     }
 
     if dst_is_scratch {
-        grid.rows.truncate(dst);
+        grid.rows.as_deque_mut_reset_index().truncate(dst);
     } else {
         grid.rows[dst].resize_styled(new_width as u32, fg, fg_source, bg, bg_source);
-        grid.rows.truncate(dst + 1);
+        grid.rows.as_deque_mut_reset_index().truncate(dst + 1);
     }
 }
 
@@ -673,26 +682,5 @@ fn shift_markers_left(
             row.output_start = false;
             row.output_start_col = None;
         }
-    }
-}
-
-fn split_current_next(
-    grid: &mut Grid,
-    row: usize,
-    next: usize,
-) -> (&mut Row, &mut Row) {
-    let (front, back) = grid.rows.as_mut_slices();
-
-    if row < front.len() && next >= front.len() {
-        let next = next - front.len();
-        (&mut front[row], &mut back[next])
-    } else if next < front.len() && row >= front.len() {
-        (&mut back[row - front.len()], &mut front[next])
-    } else if next < front.len() {
-        let (first, second) = front.split_at_mut(next);
-        (&mut first[row], &mut second[0])
-    } else {
-        let (first, second) = back.split_at_mut(next - front.len());
-        (&mut first[row - front.len()], &mut second[0])
     }
 }

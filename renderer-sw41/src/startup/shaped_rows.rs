@@ -234,9 +234,11 @@ mod tests {
         assert_eq!(draw(&snap, &mut fonts, 1, true, true), 1);
         snap.screen_reverse = true;
         assert_eq!(draw(&snap, &mut fonts, 1, true, true), 3);
-        snap.palette.cursor_text = Some(palette::Srgb::new(23, 45, 67));
+        std::sync::Arc::make_mut(&mut snap.palette).cursor_text =
+            Some(palette::Srgb::new(23, 45, 67));
         assert_eq!(draw(&snap, &mut fonts, 1, true, true), 3);
-        snap.dec_color.lookup_table = terminal41::DecColorLookupTable::Alternate;
+        std::sync::Arc::make_mut(&mut snap.dec_color).lookup_table =
+            terminal41::DecColorLookupTable::Alternate;
         assert_eq!(draw(&snap, &mut fonts, 1, true, true), 3);
         assert_eq!(draw(&snap, &mut fonts, 1, false, false), 0);
         fonts.set_scale_factor(1.0001);

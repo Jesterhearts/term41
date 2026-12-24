@@ -287,11 +287,10 @@ fn copy_scrolled_columns(
     left: usize,
     right: usize,
 ) {
-    let cells = grid.rows[src].snap_range(left, right);
-    let row = &mut grid.rows[dst];
-    row.paste_range(&cells, left, cells.cells.len());
+    let (source, row) = grid.rows.row_pair_mut(src, dst);
+    row.copy_cells_from(source, left..right, left);
     if row.wrap_end.is_some_and(|end| end < right) {
-        let printed = cells.printed_len();
+        let printed = source.printed_len_in(left..right);
         if printed != 0 {
             row.extend_wrap_end(left + printed);
         }

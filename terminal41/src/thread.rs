@@ -1,5 +1,3 @@
-#![allow(clippy::too_many_arguments, clippy::type_complexity)]
-
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
@@ -84,6 +82,23 @@ pub enum TerminalOutputEnd {
     WorkerFailed,
 }
 
+pub type SnapshotReady = Box<dyn Fn() + Send + Sync>;
+pub type TeeRead = Box<dyn Fn(&[u8]) + Send + Sync>;
+pub type DeliverEffects = Box<dyn Fn(TerminalEffects) + Send + Sync>;
+pub type OutputDrained = Box<dyn FnOnce(TerminalOutputEnd) + Send>;
+
+/// Inputs and host callbacks for one terminal worker.
+pub struct TerminalTaskSpec {
+    pub name: String,
+    pub terminal: Arc<Mutex<Terminal>>,
+    pub pty_reader: PtyReader,
+    pub snapshot_publisher: TermSnapshotPublisher,
+    pub snapshot_ready: SnapshotReady,
+    pub tee_read: TeeRead,
+    pub deliver_effects: DeliverEffects,
+    pub output_drained: OutputDrained,
+}
+
 impl Default for TerminalThread {
     fn default() -> Self {
         Self::new()
@@ -143,71 +158,13 @@ impl TerminalThread {
         self.wake.notify_one();
     }
 
-    /// Spawn the terminal task for the PTY launched with this handle.
+    /// Start the worker. Report output completion, closure, or failure once.
+    /// Startup errors are returned to the caller rather than to the callback.
     pub fn spawn(
         &self,
-        name: String,
-        terminal: Arc<Mutex<Terminal>>,
-        pty_reader: PtyReader,
-        snapshot_publisher: TermSnapshotPublisher,
-        snapshot_ready: Box<dyn Fn() + Send + Sync>,
-        tee_read: Box<dyn Fn(&[u8]) + Send + Sync>,
-        deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
-    ) {
-        self.spawn_with_drain(
-            name,
-            terminal,
-            pty_reader,
-            snapshot_publisher,
-            snapshot_ready,
-            tee_read,
-            deliver_effects,
-            Box::new(|_| {}),
-        );
-    }
-
-    /// Also report once when PTY output has been processed, with a flag
-    /// indicating whether the post-exit drain timed out. Dropping the handle
-    /// or a worker failure does not invoke this callback.
-    pub fn spawn_with_drain(
-        &self,
-        name: String,
-        terminal: Arc<Mutex<Terminal>>,
-        pty_reader: PtyReader,
-        snapshot_publisher: TermSnapshotPublisher,
-        snapshot_ready: Box<dyn Fn() + Send + Sync>,
-        tee_read: Box<dyn Fn(&[u8]) + Send + Sync>,
-        deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
-        output_drained: Box<dyn FnOnce(bool) + Send>,
-    ) {
-        if let Err(error) = self.spawn_with_output_end(
-            name,
-            terminal,
-            pty_reader,
-            snapshot_publisher,
-            snapshot_ready,
-            tee_read,
-            deliver_effects,
-            Box::new(move |end| output_drained(end == PtyOutputEnd::DrainTimeout)),
-        ) {
-            error!("Could not start terminal task: {error}");
-        }
-    }
-
-    /// Start the worker and report the reason PTY output ended after draining.
-    /// Dropping the handle or a worker failure does not invoke this callback.
-    pub fn spawn_with_output_end(
-        &self,
-        name: String,
-        terminal: Arc<Mutex<Terminal>>,
-        pty_reader: PtyReader,
-        snapshot_publisher: TermSnapshotPublisher,
-        snapshot_ready: Box<dyn Fn() + Send + Sync>,
-        tee_read: Box<dyn Fn(&[u8]) + Send + Sync>,
-        deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
-        output_drained: Box<dyn FnOnce(PtyOutputEnd) + Send>,
+        spec: TerminalTaskSpec,
     ) -> std::io::Result<()> {
-        self.spawn_with_shutdown(
+        let TerminalTaskSpec {
             name,
             terminal,
             pty_reader,
@@ -215,27 +172,8 @@ impl TerminalThread {
             snapshot_ready,
             tee_read,
             deliver_effects,
-            Box::new(move |end| {
-                if let TerminalOutputEnd::Pty(end) = end {
-                    output_drained(end);
-                }
-            }),
-        )
-    }
-
-    /// Report PTY output completion, explicit closure, or worker failure once.
-    /// Startup errors are returned to the caller rather than reported here.
-    pub fn spawn_with_shutdown(
-        &self,
-        name: String,
-        terminal: Arc<Mutex<Terminal>>,
-        pty_reader: PtyReader,
-        snapshot_publisher: TermSnapshotPublisher,
-        snapshot_ready: Box<dyn Fn() + Send + Sync>,
-        tee_read: Box<dyn Fn(&[u8]) + Send + Sync>,
-        deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
-        output_drained: Box<dyn FnOnce(TerminalOutputEnd) + Send>,
-    ) -> std::io::Result<()> {
+            output_drained,
+        } = spec;
         if self.starting.swap(true, Ordering::AcqRel) {
             return Err(std::io::Error::other("terminal task already running"));
         }
@@ -261,17 +199,21 @@ impl TerminalThread {
             let mut output_drained = Some(output_drained);
             let mut prefix = None;
             let task = runtime::run_terminal_task(
-                &wake,
-                terminal,
-                pty_reader,
-                stop,
-                snapshot_publisher,
-                &*snapshot_ready,
-                tee_read,
-                deliver_effects,
-                &output_prefix,
-                &mut prefix,
-                &mut output_drained,
+                runtime::TaskIo {
+                    terminal,
+                    pty_reader,
+                    snapshot_publisher,
+                    snapshot_ready: &*snapshot_ready,
+                    tee_read,
+                    deliver_effects,
+                },
+                runtime::TaskControl {
+                    wake: &wake,
+                    stop: &stop,
+                    output_prefix: &output_prefix,
+                    prefix: &mut prefix,
+                    output_drained: &mut output_drained,
+                },
                 Instant::now,
             );
             if AssertUnwindSafe(task).catch_unwind().await.is_err() {

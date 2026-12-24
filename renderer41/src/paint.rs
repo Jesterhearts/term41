@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::sync::Arc;
 
 use config41::ColorPalette;
 use config41::CursorShape;
@@ -60,9 +61,9 @@ pub struct PaintedCell {
 
 /// Snapshot color inputs that can change the rendering of an unchanged row.
 pub struct RowColorInputs {
-    palette: ColorPalette,
-    runtime: RuntimeColorOverrides,
-    dec: DecColorState,
+    palette: Arc<ColorPalette>,
+    runtime: Arc<RuntimeColorOverrides>,
+    dec: Arc<DecColorState>,
     reverse: bool,
 }
 
@@ -84,13 +85,14 @@ impl RowColorInputs {
         self.reverse == snap.screen_reverse
             && self.palette == snap.palette
             && self.runtime == snap.runtime_colors
-            && self.dec.lookup_table == dec.lookup_table
-            && self.dec.text == dec.text
-            && self.dec.alternate_text == dec.alternate_text
-            && self.dec.alternate_blink_text == dec.alternate_blink_text
-            && self.dec.alternate_underline_text == dec.alternate_underline_text
-            && self.dec.bold_blink_affects_background == dec.bold_blink_affects_background
-            && self.dec.table == dec.table
+            && (Arc::ptr_eq(&self.dec, dec)
+                || (self.dec.lookup_table == dec.lookup_table
+                    && self.dec.text == dec.text
+                    && self.dec.alternate_text == dec.alternate_text
+                    && self.dec.alternate_blink_text == dec.alternate_blink_text
+                    && self.dec.alternate_underline_text == dec.alternate_underline_text
+                    && self.dec.bold_blink_affects_background == dec.bold_blink_affects_background
+                    && self.dec.table == dec.table))
     }
 }
 
@@ -848,9 +850,11 @@ mod tests {
 
     fn test_snapshot(dec_color: terminal41::DecColorState) -> TermSnapshot {
         let mut snap = empty_snapshot(1, 1);
-        snap.palette.fg = terminal41::dec_table_color(&dec_color, dec_color.text.fg);
-        snap.palette.bg = terminal41::dec_table_color(&dec_color, dec_color.text.bg);
-        snap.dec_color = dec_color;
+        std::sync::Arc::make_mut(&mut snap.palette).fg =
+            terminal41::dec_table_color(&dec_color, dec_color.text.fg);
+        std::sync::Arc::make_mut(&mut snap.palette).bg =
+            terminal41::dec_table_color(&dec_color, dec_color.text.bg);
+        snap.dec_color = dec_color.into();
         snap
     }
 
@@ -988,8 +992,8 @@ mod tests {
         let mut dec = terminal41::dec_color_state_from_palette(&ColorPalette::default());
         terminal41::dec_select_lookup_table(&mut dec, 0);
         let mut snap = test_snapshot(dec);
-        snap.palette.fg = Srgb::new(255, 0, 0);
-        snap.palette.bg = Srgb::new(0, 0, 255);
+        std::sync::Arc::make_mut(&mut snap.palette).fg = Srgb::new(255, 0, 0);
+        std::sync::Arc::make_mut(&mut snap.palette).bg = Srgb::new(0, 0, 255);
         let row = RowSnapshot {
             fg: vec![snap.palette.fg],
             bg: vec![snap.palette.bg],
@@ -1011,7 +1015,7 @@ mod tests {
     fn block_cursor_uses_configured_cursor_text_color() {
         let dec = terminal41::dec_color_state_from_palette(&ColorPalette::default());
         let mut snap = test_snapshot(dec);
-        snap.palette.cursor_text = Some(Srgb::new(1, 2, 3));
+        std::sync::Arc::make_mut(&mut snap.palette).cursor_text = Some(Srgb::new(1, 2, 3));
         let row = test_row(&snap.palette);
 
         let painted = resolve_painted_cell(&snap, &row, 0, 0, Some((0, 0)), false);

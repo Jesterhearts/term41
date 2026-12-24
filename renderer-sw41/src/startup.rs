@@ -2124,13 +2124,14 @@ mod tests {
         let rapid = Some(started + RAPID_TEXT_BLINK_HALF_PERIOD);
         assert_eq!(deadline(&snap), slow);
         assert_eq!(deadline(&snap), slow);
-        snap.dec_color.lookup_table = terminal41::DecColorLookupTable::Alternate;
+        std::sync::Arc::make_mut(&mut snap.dec_color).lookup_table =
+            terminal41::DecColorLookupTable::Alternate;
         assert_eq!(deadline(&snap), None);
         let bottom = Arc::make_mut(&mut snap.rows[1]);
         bottom.generation += 1;
         bottom.attrs[0] = CellAttrs::RAPID_BLINK;
         assert_eq!(deadline(&snap), None);
-        snap.dec_color.lookup_table = policy;
+        std::sync::Arc::make_mut(&mut snap.dec_color).lookup_table = policy;
         assert_eq!(deadline(&snap), rapid);
         snap.rows.pop();
         assert_eq!(deadline(&snap), slow);
@@ -2680,7 +2681,7 @@ mod tests {
         let mut snap = test_snapshot(8, 2, &[0, 1]);
         snap.on_alt_screen = true;
         snap.cursor = None;
-        snap.palette.bg = Srgb::new(0, 0, 0);
+        std::sync::Arc::make_mut(&mut snap.palette).bg = Srgb::new(0, 0, 0);
         let row = Arc::make_mut(&mut snap.rows[0]);
         row.attrs[0] = CellAttrs::REVERSE;
         row.fg[0] = Srgb::new(255, 0, 0);
@@ -2725,7 +2726,7 @@ mod tests {
         fonts.set_cell_dimensions(8, 16).unwrap();
         let mut snap = test_snapshot(2, ROWS, &(0..ROWS).collect::<Vec<_>>());
         snap.cursor = None;
-        snap.palette.bg = Srgb::new(0, 0, 0);
+        std::sync::Arc::make_mut(&mut snap.palette).bg = Srgb::new(0, 0, 0);
         let row = Arc::make_mut(&mut snap.rows[1]);
         row.prompt_start = true;
         row.exit_status = Some(0);
@@ -2789,7 +2790,7 @@ mod tests {
         );
         let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let mut snap = snapshots.read().as_ref().clone();
-        snap.palette.bg = Srgb::new(0, 0, 0);
+        std::sync::Arc::make_mut(&mut snap.palette).bg = Srgb::new(0, 0, 0);
 
         let mut pixels = vec![0; WIDTH * HEIGHT];
         let painted = paint_frame(
@@ -2965,8 +2966,8 @@ mod tests {
         snap.cursor = None;
         let fg = Srgb::new(240, 240, 240);
         let bg = Srgb::new(32, 32, 32);
-        snap.palette.status_line_fg_override = Some(fg);
-        snap.palette.status_line_bg_override = Some(bg);
+        std::sync::Arc::make_mut(&mut snap.palette).status_line_fg_override = Some(fg);
+        std::sync::Arc::make_mut(&mut snap.palette).status_line_bg_override = Some(bg);
         snap.rows
             .push(renderer41::paint::local_status_line_row("", 4, 1, 2, &snap.palette).into());
 

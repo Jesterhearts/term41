@@ -71,7 +71,7 @@ pub(crate) fn remap_command_metadata(
 }
 
 pub(crate) fn watch_command_cells(terminal: &mut crate::Terminal) {
-    terminal.active.grid.command_cell_watch = if terminal.on_alt_screen {
+    terminal.active.grid.edits.command_cell_watch = if terminal.active.is_alternate {
         None
     } else {
         command_cell_watch(&terminal.active, &terminal.metadata)
@@ -542,29 +542,28 @@ fn rendered_row_info(
     screen: &Screen,
     rendered_row: u64,
 ) -> Option<RenderedRowInfo<'_>> {
-    if let Some((base, block)) = screen.archive.blocks_from(rendered_row).next() {
-        let block_rows = screen::command_block_rendered_rows_len(block) as u64;
-        let local = rendered_row.checked_sub(base)? as usize;
-        return Some(RenderedRowInfo {
-            row: block.grid.rows.get(local)?,
-            rows: &block.grid.rows,
-            local,
-            len: block_rows as usize,
-            archived_finish: block.finished.map(|point| TextPoint {
-                row: base + point.row as u64,
-                col: point.col as u32,
-            }),
-            archived_duration: block.duration,
-            archived_command: block
-                .observed_command
-                .as_ref()
-                .filter(|observed| observed.prompt_row == local)
-                .map(|observed| &observed.capture),
-        });
-    }
-
-    let active_base = screen::active_block_document_base(screen);
-    let local = rendered_row.checked_sub(active_base)? as usize;
+    let local = match screen::resolve_document_row(screen, rendered_row)? {
+        screen::DocumentRowRef::Archived { base, block, local } => {
+            return Some(RenderedRowInfo {
+                row: block.grid.rows.get(local)?,
+                rows: &block.grid.rows,
+                local,
+                len: block.grid.rows.len(),
+                archived_finish: block.finished.map(|point| TextPoint {
+                    row: base + point.row as u64,
+                    col: point.col as u32,
+                }),
+                archived_duration: block.duration,
+                archived_command: block
+                    .observed_command
+                    .as_ref()
+                    .filter(|observed| observed.prompt_row == local)
+                    .map(|observed| &observed.capture),
+            });
+        }
+        screen::DocumentRowRef::Active { local, .. } => local,
+        screen::DocumentRowRef::Separator => return None,
+    };
     let active_rows = screen::active_block_rendered_rows_len(screen);
     if local >= active_rows {
         return None;

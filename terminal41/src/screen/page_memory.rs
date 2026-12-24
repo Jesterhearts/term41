@@ -91,7 +91,7 @@ pub(crate) fn deactivate_page_memory(
         screen
             .grid
             .record_scrolled_rows(keep..screen.grid.rows.len());
-        screen.grid.rows.truncate(keep);
+        screen.grid.rows.as_deque_mut_reset_index().truncate(keep);
     }
     screen
         .grid
@@ -128,10 +128,12 @@ pub(crate) fn resize_page_memory_with_metadata(
         let grid = &mut screen.grid;
         let first_moved_row = page0_start + retained_rows;
         grid.record_scrolled_rows(first_moved_row..grid.rows.len());
-        let mut old_rows = grid.rows.split_off(page0_start);
+        let mut old_rows = grid.rows.as_deque_mut_reset_index().split_off(page0_start);
         for index in 0..page_count {
             if index < retained_pages {
-                grid.rows.extend(old_rows.drain(..retained_rows));
+                grid.rows
+                    .as_deque_mut_reset_index()
+                    .extend(old_rows.drain(..retained_rows));
                 old_rows.drain(..old_stride - retained_rows);
             }
             grid.ensure_row_count(page0_start + (index + 1) * new_stride, viewport.cols);
@@ -298,7 +300,12 @@ pub(super) fn resize_fixed_rows(
     new_cols: u32,
 ) {
     grid::sized::erase_outside_size(grid, first_row, new_cols as usize, u32::MAX);
-    for row in grid.rows.iter_mut().skip(first_row) {
+    for row in grid
+        .rows
+        .as_deque_mut_reset_index()
+        .iter_mut()
+        .skip(first_row)
+    {
         let cols = row.line_attr.display_cols(row.len());
         let new_display_cols = row.line_attr.display_cols(new_cols);
         if new_cols < row.len() && row.has_wide_cells {
@@ -342,9 +349,9 @@ pub(super) fn resize_fixed_rows(
 
 #[cfg(test)]
 mod tests {
-    use crate::lifecycle_ops::reset_viewport;
-    use crate::lifecycle_ops::scroll_viewport_up;
     use crate::test_support::TestTerm;
+    use crate::view::reset_viewport;
+    use crate::view::scroll_viewport_up;
 
     #[test]
     fn hard_reset_restores_scrolling_after_page_memory_activation() {

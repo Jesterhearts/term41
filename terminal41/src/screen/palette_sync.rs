@@ -6,7 +6,6 @@ use crate::ColorPalette;
 use crate::DecColorState;
 use crate::Row;
 use crate::Screen;
-use crate::Viewport;
 use crate::color::ColorSource;
 use crate::dec::color::DEC_COLOR_TABLE_SIZE;
 use crate::dec::color::DEFAULT_TEXT_BG_INDEX;
@@ -153,10 +152,7 @@ pub(crate) fn flush_palette_rows(terminal: &mut crate::Terminal) {
         if !std::mem::take(&mut screen.palette_rows_dirty) {
             continue;
         }
-        let viewport = Viewport {
-            rows: total.saturating_sub(super::status_line_rows(screen)),
-            ..terminal.viewport
-        };
+        let viewport = super::viewport_for_screen(screen, &terminal.viewport, total);
         let len = screen.grid.rows.len();
         let start = super::screen_viewport(screen, &viewport).top_index(len);
         let end = len.min(start + viewport.rows as usize);

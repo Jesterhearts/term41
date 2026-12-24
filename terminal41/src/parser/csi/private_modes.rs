@@ -16,7 +16,6 @@ use crate::control::ControlState;
 use crate::control::ScreenBuffers;
 use crate::io::mouse::set_encoding_mode;
 use crate::io::mouse::set_tracking_mode;
-use crate::lifecycle_ops;
 use crate::mode;
 use crate::mode::PrivateMode;
 use crate::parser::BorrowedParams;
@@ -90,7 +89,7 @@ fn private_mode_enabled(
     is_private_mode_enabled(
         state.modes,
         state.screens.active,
-        *state.screens.on_alt_screen,
+        state.screens.active.is_alternate,
         state.colors.dec,
         state.cursor.current,
         mode,
@@ -122,7 +121,7 @@ pub(super) fn set_left_right_margin_mode(
 ) {
     modes.declrmm = enable;
     if !enable {
-        let total_rows = lifecycle_ops::total_rows(active, viewport);
+        let total_rows = crate::screen::total_rows(active, viewport);
         for screen in [active, stash] {
             let view = Viewport {
                 rows: total_rows.saturating_sub(screen::status_line_rows(screen)),
@@ -235,11 +234,15 @@ fn apply_private_mode(
             }
         }
         PrivateMode::AllowDeccolm => modes.allow_deccolm = enable,
-        PrivateMode::Decatcum => dec_color.alternate_underline_text = enable,
-        PrivateMode::Decatcbm => dec_color.alternate_blink_text = enable,
-        PrivateMode::Decbbsm => dec_color.bold_blink_affects_background = enable,
+        PrivateMode::Decatcum => {
+            std::sync::Arc::make_mut(dec_color).alternate_underline_text = enable
+        }
+        PrivateMode::Decatcbm => std::sync::Arc::make_mut(dec_color).alternate_blink_text = enable,
+        PrivateMode::Decbbsm => {
+            std::sync::Arc::make_mut(dec_color).bold_blink_affects_background = enable
+        }
         PrivateMode::Dececm => {
-            dec_color.erase_to_screen = enable;
+            std::sync::Arc::make_mut(dec_color).erase_to_screen = enable;
             sync_erase_defaults(screens, dec_color);
         }
         PrivateMode::X10Mouse => set_tracking_mode(modes, MouseTracking::X10, enable),
@@ -302,10 +305,10 @@ fn apply_screen_private_mode(
 ) {
     let screens = &mut state.screens;
     let switching_with_cursor_save = mode == ScreenPrivateMode::AltScreenSave;
-    if switching_with_cursor_save && enable && !*screens.on_alt_screen {
+    if switching_with_cursor_save && enable && !screens.active.is_alternate {
         *state.cursor.saved_alt = Some(*state.cursor.current);
     }
-    let saved = if switching_with_cursor_save && !enable && *screens.on_alt_screen {
+    let saved = if switching_with_cursor_save && !enable && screens.active.is_alternate {
         state.cursor.saved_alt.take()
     } else {
         None
@@ -317,7 +320,6 @@ fn apply_screen_private_mode(
         screens.active,
         screens.stash,
         screens.viewport,
-        screens.on_alt_screen,
         state.colors.palette,
     );
     if let Some(style) = saved {

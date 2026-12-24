@@ -2,12 +2,10 @@ use crate::MainCsiAction;
 use crate::MouseTracking;
 use crate::ParsedCsiAction;
 use crate::ShellIntegrationPhase;
-use crate::StatusDisplayKind;
 use crate::Terminal;
 use crate::dispatch;
 use crate::screen;
 use crate::snapshot::SnapshotState;
-use crate::view;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SnapshotDirtyScope {
@@ -75,21 +73,9 @@ fn mark_snapshot_cursor_rows(
     }
 }
 
-fn mark_indicator_status_row(
-    terminal: &mut Terminal,
-    after: SnapshotDirtyBaseline,
-) {
-    if view::status_display_kind(&terminal.active) != StatusDisplayKind::Indicator {
-        return;
-    }
-    if let Some(row) = after.status_line_row {
-        terminal.snapshot.mark_row(row);
-    }
-}
-
 pub(crate) fn snapshot_dirty_baseline(terminal: &Terminal) -> SnapshotDirtyBaseline {
     let status_line_row =
-        crate::lifecycle_ops::status_line_row(&terminal.active).map(|_| terminal.viewport.rows);
+        crate::screen::status_line_row(&terminal.active).map(|_| terminal.viewport.rows);
     SnapshotDirtyBaseline {
         active_display: terminal.active.active_display,
         cursor_row: terminal.active.cursor.row,
@@ -103,7 +89,7 @@ pub(crate) fn snapshot_dirty_baseline(terminal: &Terminal) -> SnapshotDirtyBasel
         screen_epoch: terminal.images.screen_epoch,
         grid_rows_len: terminal.active.grid.rows.len(),
         total_popped: terminal.active.grid.total_popped,
-        document_origin: if terminal.on_alt_screen {
+        document_origin: if terminal.active.is_alternate {
             0
         } else {
             screen::active_block_document_base(&terminal.active)
@@ -125,19 +111,16 @@ pub(crate) fn capture_cursor_row(
     baseline: &mut SnapshotDirtyBaseline,
 ) {
     if baseline.active_display == screen::ActiveDisplay::Main {
-        let row = screen::active_row_index(&terminal.active, &terminal.viewport) as u32;
-        let completed = screen::completed_block_rendered_rows_len(&terminal.active) as u32;
+        let row = baseline.viewport_top + baseline.cursor_row as usize;
         // Mark coordinates in the consumer's current layout. Publishing will
         // invalidate all rows if its dimensions or viewport top changed.
-        baseline.cursor_snapshot_row = terminal
-            .snapshot
-            .published_row(completed.saturating_add(row));
+        baseline.cursor_snapshot_row = terminal.snapshot.published_active_row(row);
     }
 }
 
 pub(crate) fn input_context_state(terminal: &Terminal) -> InputContextState {
     InputContextState {
-        on_alt_screen: terminal.on_alt_screen,
+        on_alt_screen: terminal.active.is_alternate,
         app_cursor_keys: terminal.active.app_cursor_keys,
         app_keypad: terminal.active.app_keypad,
         bracketed_paste: terminal.modes.bracketed_paste,
@@ -277,33 +260,49 @@ pub(crate) fn search_dirty_scope(
     }
 }
 
-pub(crate) fn mark_snapshot_dirty_after(
+pub(crate) fn reconcile_after_action(
     terminal: &mut Terminal,
     before: SnapshotDirtyBaseline,
     scope: SnapshotDirtyScope,
     search_scope: SearchDirtyScope,
 ) {
-    let sized_text_changed = std::mem::take(&mut terminal.active.grid.sized_text_changed);
-    let predecessor = terminal.active.grid.combined_predecessor_row.take();
-    let changed_wrap_rows = terminal.active.grid.changed_wrap_rows.take();
+    reconcile_command_metadata(terminal);
+    terminal.invalidate_scrolled_selection();
+    terminal.invalidate_edited_selection();
+    invalidate_after_action(terminal, before, scope, search_scope);
+}
+
+fn reconcile_command_metadata(terminal: &mut Terminal) {
     let mut overwritten = terminal
         .active
         .grid
+        .edits
         .command_cell_watch
         .take()
         .filter(|watch| watch.overwritten)
         .map(|watch| watch.prompt_row);
-    for shift in terminal.active.grid.row_shifts.drain(..) {
-        if !terminal.on_alt_screen {
+    for shift in terminal.active.grid.edits.row_shifts.drain(..) {
+        if !terminal.active.is_alternate {
             crate::prompt::shift_command_metadata(&mut terminal.metadata, &shift);
             overwritten = overwritten.and_then(|row| shift.map(row));
         }
     }
-    if !terminal.on_alt_screen
+    if !terminal.active.is_alternate
         && let Some(prompt_row) = overwritten
     {
         crate::prompt::invalidate_overwritten_command_cells(terminal, prompt_row);
     }
+}
+
+fn invalidate_after_action(
+    terminal: &mut Terminal,
+    before: SnapshotDirtyBaseline,
+    scope: SnapshotDirtyScope,
+    search_scope: SearchDirtyScope,
+) {
+    let sized_text_changed = std::mem::take(&mut terminal.active.grid.edits.sized_text_changed);
+    let predecessor = terminal.active.grid.edits.combined_predecessor_row.take();
+    let changed_wrap_rows = terminal.active.grid.edits.changed_wrap_rows.take();
     if scope == SnapshotDirtyScope::None {
         return;
     }
@@ -339,7 +338,6 @@ pub(crate) fn mark_snapshot_dirty_after(
     if sized_text_changed
         // Captured selections depend on wrap metadata outside the cursor row.
         || changed_wrap_rows.is_some()
-        || ((before.page_memory || after.page_memory) && scope == SnapshotDirtyScope::All)
         || before.grid_rows_len != after.grid_rows_len
         || before.total_popped != after.total_popped
         || before.viewport_top != after.viewport_top
@@ -354,17 +352,24 @@ pub(crate) fn mark_snapshot_dirty_after(
     }
     capture_cursor_row(terminal, &mut after);
     if let Some(row) = predecessor {
-        let completed = screen::completed_block_rendered_rows_len(&terminal.active) as u32;
-        if let Some(row) = terminal
+        let absolute = (after.total_popped + row) as u64;
+        terminal
             .snapshot
-            .published_row(completed.saturating_add(row as u32))
-        {
-            terminal.snapshot.mark_row(row);
+            .mark_sticky_prompt_if_touched(absolute, absolute);
+        if let Some(published) = terminal.snapshot.published_active_row(row) {
+            terminal.snapshot.mark_row(published);
         }
     }
 
     match before.active_display {
         screen::ActiveDisplay::Main => {
+            let first =
+                (before.total_popped + before.viewport_top) as u64 + u64::from(before.cursor_row);
+            let last =
+                (after.total_popped + after.viewport_top) as u64 + u64::from(after.cursor_row);
+            terminal
+                .snapshot
+                .mark_sticky_prompt_if_touched(first.min(last), first.max(last));
             mark_snapshot_cursor_rows(&mut terminal.snapshot, before, after);
         }
         screen::ActiveDisplay::Status => {
@@ -373,7 +378,6 @@ pub(crate) fn mark_snapshot_dirty_after(
             }
         }
     }
-    mark_indicator_status_row(terminal, after);
 
     if after.active_display != before.active_display {
         terminal.snapshot.mark_all();

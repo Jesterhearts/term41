@@ -1038,7 +1038,7 @@ fn try_extend_prev_main_cell(
         .grid
         .track_command_cell_edit(prev_row, prev_col..prev_col + 1);
     if prev_row != active_row {
-        screen.grid.combined_predecessor_row = Some(screen.grid.total_popped + prev_row);
+        screen.grid.edits.combined_predecessor_row = Some(screen.grid.total_popped + prev_row);
     }
     Some(result)
 }

@@ -41,8 +41,6 @@ pub use search::is_cell_active_match;
 pub use search::is_cell_match;
 pub use search::open_search;
 pub use search::search_active;
-pub use search::search_append;
-pub use search::search_backspace;
 pub use search::search_state;
 pub use search::search_step_next;
 pub use search::search_step_prev;
@@ -404,7 +402,7 @@ mod integration_tests {
             rendered_screen_row_at_viewport_row(
                 &term.inner.active,
                 &term.inner.viewport,
-                term.inner.on_alt_screen,
+                term.inner.active.is_alternate,
                 0,
             ),
             None
@@ -413,7 +411,7 @@ mod integration_tests {
             rendered_screen_row_at_viewport_row(
                 &term.inner.active,
                 &term.inner.viewport,
-                term.inner.on_alt_screen,
+                term.inner.active.is_alternate,
                 2,
             ),
             Some(0)
@@ -421,7 +419,7 @@ mod integration_tests {
         let row = active_screen_row_at_viewport_row(
             &term.inner.active,
             &term.inner.viewport,
-            term.inner.on_alt_screen,
+            term.inner.active.is_alternate,
             2,
         )
         .unwrap();
@@ -457,7 +455,7 @@ mod integration_tests {
             rendered_screen_row_at_viewport_row(
                 &term.inner.active,
                 &term.inner.viewport,
-                term.inner.on_alt_screen,
+                term.inner.active.is_alternate,
                 1,
             ),
             Some(0)
@@ -466,7 +464,7 @@ mod integration_tests {
             active_screen_row_at_viewport_row(
                 &term.inner.active,
                 &term.inner.viewport,
-                term.inner.on_alt_screen,
+                term.inner.active.is_alternate,
                 1,
             ),
             None
@@ -475,7 +473,7 @@ mod integration_tests {
             active_screen_row_at_viewport_row(
                 &term.inner.active,
                 &term.inner.viewport,
-                term.inner.on_alt_screen,
+                term.inner.active.is_alternate,
                 3,
             ),
             Some(0)
@@ -493,7 +491,7 @@ mod integration_tests {
             active_screen_row_at_viewport_row(
                 &term.inner.active,
                 &term.inner.viewport,
-                term.inner.on_alt_screen,
+                term.inner.active.is_alternate,
                 4,
             ),
             Some(0)
@@ -540,7 +538,7 @@ mod integration_tests {
         term.inner.selection = start_rendered_selection(
             &term.inner.active,
             &term.inner.viewport,
-            term.inner.on_alt_screen,
+            term.inner.active.is_alternate,
             0,
             0,
             SelectionMode::Char,
@@ -549,7 +547,7 @@ mod integration_tests {
             &term.inner.selection.unwrap(),
             &term.inner.active,
             &term.inner.viewport,
-            term.inner.on_alt_screen,
+            term.inner.active.is_alternate,
             2,
             2,
         );
@@ -588,7 +586,7 @@ mod integration_tests {
         term.inner.selection = start_rendered_selection(
             &term.inner.active,
             &term.inner.viewport,
-            term.inner.on_alt_screen,
+            term.inner.active.is_alternate,
             0,
             3,
             SelectionMode::Char,
@@ -597,7 +595,7 @@ mod integration_tests {
             &term.inner.selection.unwrap(),
             &term.inner.active,
             &term.inner.viewport,
-            term.inner.on_alt_screen,
+            term.inner.active.is_alternate,
             2,
             5,
         );
@@ -620,7 +618,7 @@ mod integration_tests {
         term.inner.selection = start_rendered_selection(
             &term.inner.active,
             &term.inner.viewport,
-            term.inner.on_alt_screen,
+            term.inner.active.is_alternate,
             0,
             0,
             SelectionMode::Char,
@@ -629,7 +627,7 @@ mod integration_tests {
             &term.inner.selection.unwrap(),
             &term.inner.active,
             &term.inner.viewport,
-            term.inner.on_alt_screen,
+            term.inner.active.is_alternate,
             3,
             1,
         );
@@ -700,7 +698,7 @@ mod integration_tests {
         term.inner.selection = start_rendered_selection(
             &term.inner.active,
             &term.inner.viewport,
-            term.inner.on_alt_screen,
+            term.inner.active.is_alternate,
             0,
             bottom_row,
             SelectionMode::Char,
@@ -709,7 +707,7 @@ mod integration_tests {
             &term.inner.selection.unwrap(),
             &term.inner.active,
             &term.inner.viewport,
-            term.inner.on_alt_screen,
+            term.inner.active.is_alternate,
             3,
             bottom_row,
         );

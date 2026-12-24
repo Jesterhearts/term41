@@ -1,6 +1,5 @@
 use super::active::extend_selection;
 use super::active::start_selection;
-use super::coords::rendered_screen_row_at_viewport_row;
 use super::endpoints::extend_to_hit;
 use super::endpoints::start_at_hit;
 use super::model::Selection;
@@ -11,44 +10,27 @@ use crate::Screen;
 use crate::Viewport;
 use crate::screen;
 
-pub(super) fn rendered_view_top(
-    screen: &Screen,
-    viewport: &Viewport,
-) -> u32 {
-    if screen::page_memory_active(screen) {
-        let page = screen::screen_viewport(screen, viewport);
-        return (screen::completed_block_rendered_rows_len(screen) as usize + page.top) as u32;
-    }
-    crate::lifecycle_ops::rendered_view_top(screen, viewport, viewport.rows)
-}
-
 pub fn rendered_document_row_at_viewport_row(
     screen: &Screen,
     viewport: &Viewport,
     on_alt_screen: bool,
     viewport_row: u32,
 ) -> Option<u64> {
-    let screen_row =
-        rendered_screen_row_at_viewport_row(screen, viewport, on_alt_screen, viewport_row)?;
-    if on_alt_screen {
-        return Some(screen_row as u64);
-    }
-    let local_row = rendered_view_top(screen, viewport) + screen_row;
-    screen::document_row_for_local_row(screen, viewport, local_row as usize)
+    let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows, on_alt_screen);
+    let local = layout.viewport_row_to_local(viewport_row)?;
+    layout.local_to_document_row(local)
 }
 
 pub(super) fn rendered_row_ref(
     screen: &Screen,
     rendered_row: u64,
 ) -> Option<&Row> {
-    if let Some((base, block)) = screen.archive.blocks_from(rendered_row).next() {
-        return block
-            .grid
-            .rows
-            .get(rendered_row.checked_sub(base)? as usize);
+    use screen::DocumentRowRef;
+    match screen::resolve_document_row(screen, rendered_row)? {
+        DocumentRowRef::Archived { block, local, .. } => Some(&block.grid.rows[local]),
+        DocumentRowRef::Active { local, .. } => Some(&screen.grid.rows[local]),
+        DocumentRowRef::Separator => None,
     }
-    let local = rendered_row.checked_sub(screen::active_block_document_base(screen))? as usize;
-    screen.grid.rows.get(local)
 }
 
 pub(crate) fn rendered_selection_point(

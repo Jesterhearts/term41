@@ -51,7 +51,7 @@ impl TerminalProtocolState {
     }
 
     pub(crate) fn can_use_macros(&self) -> bool {
-        self.feature_permissions.macros.allow()
+        self.macro_feature_enabled()
             && self.limits.macro_storage_bytes > 0
             && self.limits.macro_invocation_depth > 0
     }
@@ -291,5 +291,15 @@ impl TerminalModes {
             s8c1t: config41::S8C1T::Auto,
             vt52_mode: false,
         }
+    }
+}
+
+impl TerminalProtocolState {
+    pub(crate) fn macro_feature_enabled(&self) -> bool {
+        self.feature_permissions.macros.allow()
+    }
+
+    pub(crate) fn udk_feature_enabled(&self) -> bool {
+        self.feature_permissions.udks.allow()
     }
 }

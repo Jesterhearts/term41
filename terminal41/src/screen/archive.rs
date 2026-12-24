@@ -18,11 +18,53 @@ use crate::image::screen_images::PlaceholderScan;
 use crate::selection::Selection;
 use crate::selection::SelectionMode;
 
+/// Completed rows retain only the state needed by reflow.
+#[derive(Debug)]
+pub(crate) struct ArchivedGrid {
+    pub rows: VecDeque<crate::Row>,
+    pub total_popped: usize,
+    last_popped_wrapped: bool,
+    default_fg: palette::Srgb<u8>,
+    default_fg_source: crate::ColorSource,
+    pub(crate) default_bg: palette::Srgb<u8>,
+    pub(crate) default_bg_source: crate::ColorSource,
+}
+
+impl From<Grid> for ArchivedGrid {
+    fn from(grid: Grid) -> Self {
+        Self {
+            rows: grid.rows.into_deque(),
+            total_popped: grid.total_popped,
+            last_popped_wrapped: grid.last_popped_wrapped,
+            default_fg: grid.default_fg,
+            default_fg_source: grid.default_fg_source,
+            default_bg: grid.default_bg,
+            default_bg_source: grid.default_bg_source,
+        }
+    }
+}
+
+impl ArchivedGrid {
+    fn take_grid(&mut self) -> Grid {
+        Grid {
+            rows: std::mem::take(&mut self.rows).into(),
+            scrollback_limit: 0,
+            total_popped: self.total_popped,
+            last_popped_wrapped: self.last_popped_wrapped,
+            default_fg: self.default_fg,
+            default_fg_source: self.default_fg_source,
+            default_bg: self.default_bg,
+            default_bg_source: self.default_bg_source,
+            edits: Default::default(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct CommandBlock {
     // Absolute starts survive front eviction. Width reflow recomputes them.
     base: u64,
-    pub grid: Grid,
+    pub grid: ArchivedGrid,
     pub images: BTreeMap<u64, PlacedImage>,
     pub duration: Option<Duration>,
     pub observed_command: Option<ArchivedObservedCommand>,
@@ -90,10 +132,9 @@ impl CommandArchive {
             };
             if prompt.id == id && prompt.exit_status.is_none() {
                 prompt.exit_status = Some(exit);
-                block.grid.rows.edit_shell_marks(*index, |row| {
-                    row.authenticated_prompt = Some(prompt);
-                    row.exit_status = Some(exit);
-                });
+                let row = &mut block.grid.rows[*index];
+                row.authenticated_prompt = Some(prompt);
+                row.exit_status = Some(exit);
                 *status = Some(exit);
                 block.duration = Some(duration);
                 return;
@@ -219,7 +260,7 @@ impl CommandArchive {
 
     pub(super) fn append(
         &mut self,
-        grid: Grid,
+        grid: ArchivedGrid,
         images: BTreeMap<u64, PlacedImage>,
         duration: Option<Duration>,
         finished: Option<ReflowPosition>,
@@ -341,7 +382,9 @@ impl CommandArchive {
                 .watched_selection
                 .as_ref()
                 .is_some_and(|selection| selects_unfit_text(block, base, selection, new_rows));
-            grid::sized::erase_outside_size(&mut block.grid, 0, usize::MAX, new_rows);
+            let mut grid = block.grid.take_grid();
+            grid::sized::erase_outside_size(&mut grid, 0, usize::MAX, new_rows);
+            block.grid = grid.into();
             base += command_block_rendered_rows_len(block) as u64 + 1;
         }
     }
@@ -376,8 +419,9 @@ impl CommandArchive {
                 .map(|row| row as usize);
             let reading_row = row_here.filter(|&row| row < old_rows);
             let popped_before = block.grid.total_popped;
+            let mut grid = block.grid.take_grid();
             let mapped_row = reflow_archived_grid(
-                &mut block.grid,
+                &mut grid,
                 &mut block.images,
                 new_cols,
                 max_rows,
@@ -385,6 +429,7 @@ impl CommandArchive {
                 &mut block.finished,
                 &mut block.observed_command,
             );
+            block.grid = grid.into();
             let popped = block.grid.total_popped - popped_before;
             // A marker on an evicted row no longer points to retained text.
             block.prompt_markers = command_block_prompt_markers(&block.grid);
@@ -480,7 +525,7 @@ fn relative_image_ids(
         .map(move |(&id, _)| (number, id))
 }
 
-fn has_placeholders(grid: &Grid) -> bool {
+fn has_placeholders(grid: &ArchivedGrid) -> bool {
     grid.rows.iter().any(|row| row.may_have_kitty_placeholder)
 }
 
@@ -519,7 +564,7 @@ fn selects_unfit_text(
     })
 }
 
-fn command_block_prompt_markers(grid: &Grid) -> Vec<(usize, Option<i32>)> {
+fn command_block_prompt_markers(grid: &ArchivedGrid) -> Vec<(usize, Option<i32>)> {
     grid.rows
         .iter()
         .enumerate()

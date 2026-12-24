@@ -411,7 +411,9 @@ fn apply_parsed_osc(
             }
         }
         SetMark => {
-            if !terminal.on_alt_screen && !crate::screen::status_line_selected(&terminal.active) {
+            if !terminal.active.is_alternate
+                && !crate::screen::status_line_selected(&terminal.active)
+            {
                 let screen = &mut terminal.active;
                 crate::screen::ensure_cursor_row_exists(screen, &terminal.viewport);
                 let index = crate::screen::active_row_index(screen, &terminal.viewport);
@@ -468,7 +470,7 @@ fn apply_parsed_osc(
             shell_integration::apply(terminal, action);
         }
         VscodeShellIntegration(SetCommandLine(command_line)) => {
-            if !terminal.on_alt_screen {
+            if !terminal.active.is_alternate {
                 shell_integration::apply_command_line_metadata(
                     command_line,
                     metadata.current_prompt_row,
@@ -490,7 +492,7 @@ fn apply_parsed_osc(
         Pointer(request) => pointer::apply(
             request,
             &mut terminal.modes,
-            terminal.on_alt_screen,
+            terminal.active.is_alternate,
             &mut effects.host_bytes,
         ),
         Notify(message) => {

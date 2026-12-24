@@ -8,7 +8,6 @@ use crate::dec::color::restore_color_table;
 use crate::dispatch;
 use crate::dynamic_color::effective_runtime_palette;
 use crate::dynamic_color::sync_effective_palette;
-use crate::feature;
 use crate::graphics;
 use crate::mode::PrivateMode;
 use crate::osc::shell_integration;
@@ -31,7 +30,7 @@ pub(crate) fn restore_dec_color_table(
     payload: &[u8],
 ) -> bool {
     let old_table = terminal.dec_color.table;
-    if !restore_color_table(&mut terminal.dec_color, payload) {
+    if !restore_color_table(std::sync::Arc::make_mut(&mut terminal.dec_color), payload) {
         return false;
     }
     if old_table == terminal.dec_color.table {
@@ -58,7 +57,7 @@ pub(crate) fn define_macro(
     params: vtepp::Params,
     payload: &[u8],
 ) {
-    feature::define_macro(
+    crate::dec::r#macro::define_macro(
         terminal.macro_feature_enabled(),
         &mut terminal.protocol.macros,
         params,
@@ -72,23 +71,11 @@ pub(crate) fn define_udk(
     params: vtepp::Params,
     payload: &[u8],
 ) {
-    let before = (
-        terminal.protocol.udks.locked(),
-        terminal.protocol.udks.programmed_selectors(),
-    );
-    feature::define_udk(
-        terminal.udk_feature_enabled(),
-        &mut terminal.protocol.udks,
-        params,
-        payload,
-        terminal.protocol.limits,
-    );
-    let after = (
-        terminal.protocol.udks.locked(),
-        terminal.protocol.udks.programmed_selectors(),
-    );
-    if before != after && terminal.active.status_display == crate::StatusDisplayKind::Indicator {
-        terminal.snapshot.mark_row(terminal.viewport.rows);
+    if terminal.protocol.udk_feature_enabled() {
+        terminal
+            .protocol
+            .udks
+            .define(params, payload, terminal.protocol.limits.udk_storage_bytes);
     }
 }
 
@@ -375,7 +362,7 @@ fn begin_action(
             terminal.metadata.current_directory_is_local_uri,
         )
     });
-    let was_on_alt_screen = terminal.on_alt_screen;
+    let was_on_alt_screen = terminal.active.is_alternate;
     let old_cols = terminal.viewport.cols;
     let had_selection_before_archive =
         scrollback == ScrollbackPreparation::Archive && terminal.selection.is_some();
@@ -417,7 +404,7 @@ fn apply_classified(
     }
     let terminal = access.terminal();
     let mut baseline = begin_action(terminal, &action, scrollback, trusted_prompt_before);
-    if !terminal.on_alt_screen
+    if !terminal.active.is_alternate
         && !screen::status_line_selected(&terminal.active)
         && !screen::page_memory_active(&terminal.active)
         && action_clears_history_blocks(&action)
@@ -443,7 +430,7 @@ fn apply_classified(
     let pending = match action {
         dispatch::TerminalAction::Ignore => dispatch::PendingApplication::None,
         dispatch::TerminalAction::Basic(action) => {
-            let preserve_top_origin_scrollback = !terminal.on_alt_screen;
+            let preserve_top_origin_scrollback = !terminal.active.is_alternate;
             let legacy_emoji_compatibility = emoji_policy(terminal);
             dispatch::apply_basic_action(
                 action,
@@ -460,7 +447,7 @@ fn apply_classified(
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Vt52(action) => {
-            let preserve_top_origin_scrollback = !terminal.on_alt_screen;
+            let preserve_top_origin_scrollback = !terminal.active.is_alternate;
             dispatch::apply_vt52_action(
                 action,
                 &mut terminal.active,
@@ -479,7 +466,7 @@ fn apply_classified(
                 if *mode == 22
                     && !screen::scroll::preserves_top_origin_scrollback(
                         &terminal.active,
-                        !terminal.on_alt_screen,
+                        !terminal.active.is_alternate,
                     )
                 {
                     *mode = 2;
@@ -557,7 +544,7 @@ fn finish_action(
     {
         terminal.invalidate_grid_metrics();
     }
-    if !terminal.on_alt_screen
+    if !terminal.active.is_alternate
         && screen::restore_reading_position(
             &mut terminal.active,
             &terminal.viewport,
@@ -573,8 +560,8 @@ fn finish_action(
     if std::mem::take(&mut terminal.active.switched_or_reset) {
         terminal.images.screen_epoch = terminal.images.screen_epoch.wrapping_add(1);
     }
-    if terminal.on_alt_screen != baseline.was_on_alt_screen {
-        crate::osc::pointer::select(&mut terminal.modes, terminal.on_alt_screen);
+    if terminal.active.is_alternate != baseline.was_on_alt_screen {
+        crate::osc::pointer::select(&mut terminal.modes, terminal.active.is_alternate);
         terminal.clear_selection();
         terminal.shell_prompt_trust.reset_prompt_for_screen_switch();
     }
@@ -585,11 +572,15 @@ fn finish_action(
             terminal.watch_selected_text();
         }
     }
-    terminal.invalidate_scrolled_selection();
-    terminal.invalidate_edited_selection();
+    snapshot_dirty::reconcile_after_action(
+        terminal,
+        baseline.dirty,
+        baseline.dirty_scope,
+        baseline.search_scope,
+    );
     terminal
         .kitty_keyboard
-        .set_alternate_screen(terminal.on_alt_screen);
+        .set_alternate_screen(terminal.active.is_alternate);
     if snapshot_dirty::input_context_state(terminal) != baseline.input_context
         || terminal.trusted_shell_prompt() != baseline.trusted_prompt_before
         || baseline.directory.is_some_and(|(path, local_uri)| {
@@ -599,12 +590,6 @@ fn finish_action(
     {
         effects.input_context_changed = true;
     }
-    snapshot_dirty::mark_snapshot_dirty_after(
-        terminal,
-        baseline.dirty,
-        baseline.dirty_scope,
-        baseline.search_scope,
-    );
 }
 
 #[cfg(test)]

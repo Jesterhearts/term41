@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::ops::Deref;
-use std::ops::DerefMut;
 use std::ops::Index;
 use std::ops::IndexMut;
 use std::ops::Range;
@@ -17,8 +16,6 @@ use crate::screen::row_has_visible_style;
 #[derive(Debug, Default)]
 pub(crate) struct GridRows {
     rows: VecDeque<Row>,
-    // Archived grids release the index when truncated. Keep their inline
-    // footprint small even when history holds many short commands.
     index: Mutex<Option<Box<ContentIndex>>>,
 }
 
@@ -130,7 +127,9 @@ impl ContentIndex {
             let Some(local) = absolute.checked_sub(self.origin) else {
                 continue;
             };
-            let row = &rows[local];
+            let Some(row) = rows.get(local) else {
+                continue;
+            };
             #[cfg(test)]
             {
                 self.classifications += 1;
@@ -279,6 +278,46 @@ impl GridRows {
         Some(row)
     }
 
+    pub(crate) fn pop_back(&mut self) -> Option<Row> {
+        let row = self.rows.pop_back()?;
+        let local = self.rows.len();
+        if let Some(index) = self.index.get_mut() {
+            index.replace(local, RowState::default());
+            index.states.pop_back();
+            if index.dirty.len() > 2 * self.rows.len() {
+                let end = index.origin + self.rows.len();
+                index.dirty.retain(|&row| row < end);
+            }
+        }
+        Some(row)
+    }
+
+    pub(crate) fn back_mut(&mut self) -> Option<&mut Row> {
+        self.len().checked_sub(1).map(|local| &mut self[local])
+    }
+
+    pub(super) fn row_pair_mut(
+        &mut self,
+        src: usize,
+        dst: usize,
+    ) -> (&Row, &mut Row) {
+        assert_ne!(src, dst);
+        if let Some(index) = self.index.get_mut() {
+            index.invalidate(dst);
+        }
+        let (src, dst) = deque_row_pair_mut(&mut self.rows, src, dst);
+        (src, dst)
+    }
+
+    pub(crate) fn as_deque_mut_reset_index(&mut self) -> &mut VecDeque<Row> {
+        *self.index.get_mut() = None;
+        &mut self.rows
+    }
+
+    pub(crate) fn into_deque(self) -> VecDeque<Row> {
+        self.rows
+    }
+
     // Copy in scroll order before the deque rotates. Pending edits stay queued
     // by position, so a dirty source or destination needs a fresh
     // classification.
@@ -354,12 +393,31 @@ impl Deref for GridRows {
     }
 }
 
-// Bulk operations such as reflow can replace the entire row layout.
-impl DerefMut for GridRows {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        *self.index.get_mut() = None;
-        &mut self.rows
+pub(super) fn deque_row_pair_mut(
+    rows: &mut VecDeque<Row>,
+    a: usize,
+    b: usize,
+) -> (&mut Row, &mut Row) {
+    assert_ne!(a, b);
+    let (front, back) = rows.as_mut_slices();
+    let split = front.len();
+    match (a < split, b < split) {
+        (true, true) => slice_row_pair_mut(front, a, b),
+        (false, false) => slice_row_pair_mut(back, a - split, b - split),
+        (true, false) => (&mut front[a], &mut back[b - split]),
+        (false, true) => (&mut back[a - split], &mut front[b]),
     }
+}
+
+fn slice_row_pair_mut(
+    rows: &mut [Row],
+    a: usize,
+    b: usize,
+) -> (&mut Row, &mut Row) {
+    let [a, b] = rows
+        .get_disjoint_mut([a, b])
+        .expect("distinct retained rows");
+    (a, b)
 }
 
 impl Index<usize> for GridRows {
@@ -490,6 +548,19 @@ mod tests {
         term.process(b"\x1b[15Hpending\x1b[T");
         check(&term.active.grid.rows);
         assert_eq!(term.active.grid.rows.content_len(), 16);
+    }
+
+    #[test]
+    fn height_only_resize_keeps_classifications_for_retained_rows() {
+        let mut term = TestTerm::new(80, 24, 10, 16, 8);
+        term.process(b"text");
+        let before = term.active.grid.rows.index_content().classifications;
+        term.resize(80, 12);
+        check(&term.active.grid.rows);
+        assert_eq!(
+            term.active.grid.rows.index_content().classifications,
+            before
+        );
     }
 
     #[test]

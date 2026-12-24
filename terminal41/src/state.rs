@@ -21,9 +21,7 @@ use crate::activity::TerminalActivity;
 use crate::dec::color::effective_palette;
 use crate::dec::color::state_from_palette as dec_color_state_from_palette;
 use crate::dynamic_color::RuntimeColorOverrides;
-use crate::feature;
 use crate::io::keyboard::KittyKeyboardState;
-use crate::lifecycle_ops;
 use crate::metadata::TerminalMetadata;
 use crate::mode;
 use crate::protocol_state::TerminalImageState;
@@ -64,7 +62,6 @@ pub struct Terminal {
     /// `true` when the alt screen is active, `false` when the primary
     /// screen is active. Initialized to `false`; `stash` starts as the alt
     /// screen.
-    pub(crate) on_alt_screen: bool,
 
     /// Cell height in pixels, used to convert sixel image pixel height to rows.
     pub(crate) cell_height: u32,
@@ -144,14 +141,14 @@ pub struct Terminal {
 
     /// Runtime color palette. Stored here so SGR resets, OSC color queries,
     /// and the renderer can all resolve themed colors.
-    pub(crate) palette: ColorPalette,
+    pub(crate) palette: Arc<ColorPalette>,
     /// User/theme palette before DEC color-table overrides are applied.
     pub(crate) base_palette: ColorPalette,
     /// DEC color-table and lookup-mode state.
-    pub(crate) dec_color: DecColorState,
+    pub(crate) dec_color: Arc<DecColorState>,
     /// Per-session OSC indexed and dynamic-color overrides.
     #[doc(hidden)]
-    pub(crate) runtime_colors: RuntimeColorOverrides,
+    pub(crate) runtime_colors: Arc<RuntimeColorOverrides>,
     pub(crate) color_stack: crate::dynamic_color::ColorStack,
 
     /// State machine for the VT52 `ESC Y Pr Pc` direct cursor address. After
@@ -186,7 +183,15 @@ impl Terminal {
     }
 
     pub fn on_alt_screen(&self) -> bool {
-        self.on_alt_screen
+        self.active.is_alternate
+    }
+
+    pub(crate) fn primary_screen(&self) -> &Screen {
+        if self.on_alt_screen() {
+            &self.stash
+        } else {
+            &self.active
+        }
     }
 
     pub fn palette(&self) -> &ColorPalette {
@@ -227,7 +232,7 @@ impl Terminal {
 
     pub(crate) fn selection_removed(&mut self) {
         self.search_selection_cells = None;
-        self.stash.grid.selection_edit = None;
+        self.stash.grid.edits.selection_edit = None;
         self.selection_changed();
     }
 
@@ -309,7 +314,6 @@ impl Terminal {
                 palette.status_line_bg(),
             ),
             viewport: Viewport { rows, cols, top: 0 },
-            on_alt_screen: false,
             cell_height,
             clipboard,
             pending_clipboard_read: Default::default(),
@@ -336,10 +340,10 @@ impl Terminal {
             cell_width,
             grapheme_widths: None,
             grid_metrics_stamp: None,
-            palette,
+            palette: Arc::new(palette),
             base_palette,
-            dec_color,
-            runtime_colors: RuntimeColorOverrides::default(),
+            dec_color: Arc::new(dec_color),
+            runtime_colors: Arc::default(),
             color_stack: Default::default(),
             vt52_cursor_addr: Vt52CursorAddr::Idle,
             default_status_display,
@@ -393,7 +397,7 @@ impl Terminal {
     /// Whether the current command prompt came from the local shell hooks.
     pub fn trusted_shell_prompt(&self) -> bool {
         self.shell_prompt_trust.draft.authenticated
-            && !self.on_alt_screen
+            && !self.active.is_alternate
             && self.metadata.shell_integration_phase == crate::ShellIntegrationPhase::Command
     }
 
@@ -503,24 +507,28 @@ impl Terminal {
 
     /// Return DRCS glyphs in the format expected by the font rasterizer.
     pub fn drcs_render_glyphs(&self) -> font41::DrcsGlyphMap {
-        feature::drcs_render_glyphs(&self.protocol.drcs)
+        self.protocol.drcs.render_glyphs()
     }
 
     /// Whether VT macro definition/invocation is allowed for this terminal.
     pub fn macro_feature_enabled(&self) -> bool {
-        feature::macro_feature_enabled(&self.protocol.feature_permissions)
+        self.protocol.macro_feature_enabled()
     }
 
     /// Whether DEC user-defined keys and related keyboard controls are allowed.
     pub fn udk_feature_enabled(&self) -> bool {
-        feature::udk_feature_enabled(&self.protocol.feature_permissions)
+        self.protocol.udk_feature_enabled()
     }
 
     pub fn user_defined_key(
         &self,
         selector: u16,
     ) -> Option<Vec<u8>> {
-        feature::lookup_udk(self.udk_feature_enabled(), &self.protocol.udks, selector)
+        self.udk_feature_enabled().then_some(())?;
+        self.protocol
+            .udks
+            .definition(selector)
+            .map(ToOwned::to_owned)
     }
 
     pub fn programmed_udk_selectors(&self) -> Vec<u16> {
@@ -539,18 +547,19 @@ impl Terminal {
         &self,
         selector: u16,
     ) -> Option<LocalFunctionKeyControl> {
-        feature::local_function_key_control(
-            self.udk_feature_enabled(),
-            &self.protocol.udks,
-            selector,
-        )
+        self.udk_feature_enabled().then_some(())?;
+        self.protocol.udks.local_function_key(selector)
     }
 
     pub fn modifier_key_control(
         &self,
         key: DecModifierKey,
     ) -> ModifierKeyControl {
-        feature::modifier_key_control(self.udk_feature_enabled(), &self.protocol.udks, key)
+        if self.udk_feature_enabled() {
+            self.protocol.udks.modifier_key(key)
+        } else {
+            ModifierKeyControl::Modifier
+        }
     }
 
     pub fn dec_modifier_key_report(
@@ -614,7 +623,7 @@ impl Terminal {
         (
             self.viewport.cols,
             self.viewport.rows,
-            lifecycle_ops::status_line_visible(&self.active),
+            crate::screen::status_line_visible(&self.active),
         )
     }
 
@@ -698,7 +707,7 @@ impl Terminal {
         let cols = cols.max(1);
         let rows = rows.max(MIN_MAIN_ROWS);
         if self.viewport.cols == cols
-            && lifecycle_ops::total_rows(&self.active, &self.viewport) == rows
+            && crate::screen::total_rows(&self.active, &self.viewport) == rows
         {
             return;
         }
@@ -710,14 +719,13 @@ impl Terminal {
             // Width reflow changes both row boundaries and cell positions.
             self.clear_selection();
         }
-        lifecycle_ops::resize(
+        crate::screen::resize::resize(
             &mut self.active,
             &mut self.stash,
             &mut self.viewport,
             cols,
             rows,
             &mut self.metadata,
-            self.on_alt_screen,
         );
         self.search.invalidate();
         self.validate_retained_selection();
@@ -764,32 +772,20 @@ impl Terminal {
             && self.viewport.cols == snapshot.viewport_cols
             && self.viewport.rows == snapshot.viewport_rows
             && self.active.offset == snapshot.viewport_offset
-            && self.on_alt_screen == snapshot.on_alt_screen
+            && self.active.is_alternate == snapshot.on_alt_screen
     }
 
     /// Enforce scrollback limits and retire metadata and selections that are no
     /// longer retained.
     pub(crate) fn settle_scrollback(&mut self) {
-        let (primary, alternate) = if self.on_alt_screen {
-            (&mut self.stash, &mut self.active)
-        } else {
-            (&mut self.active, &mut self.stash)
-        };
-        let min_abs = primary.grid.total_popped as u64;
+        let min_abs = self.primary_screen().grid.total_popped as u64;
         self.metadata.command_metas.retire_before(min_abs);
-        let total_rows = self.viewport.rows
-            + screen::status_line_rows(if self.on_alt_screen {
-                alternate
-            } else {
-                primary
-            });
-        let primary_viewport = Viewport {
-            rows: total_rows
-                .saturating_sub(screen::status_line_rows(primary))
-                .max(1),
-            ..self.viewport
-        };
-        screen::trim_scrollback_blocks(primary, &primary_viewport);
+        let (primary, viewport) = screen::primary_screen_and_viewport_mut(
+            &mut self.active,
+            &mut self.stash,
+            &self.viewport,
+        );
+        screen::trim_scrollback_blocks(primary, &viewport);
         self.validate_retained_selection();
     }
 }

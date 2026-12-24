@@ -444,16 +444,16 @@ pub(crate) fn test_running_pty(
     let finish = endpoint.recorder.clone();
     let route = endpoint.route.clone();
     worker
-        .spawn_with_shutdown(
-            format!("test-terminal-{}", id.0),
-            endpoint.terminal.clone(),
-            reader,
-            publisher,
-            Box::new(|| {}),
-            Box::new(move |bytes| output.write_chunk(bytes)),
-            Box::new(|_| {}),
-            Box::new(move |end| route.finish_output(&finish, end)),
-        )
+        .spawn(terminal41::TerminalTaskSpec {
+            name: format!("test-terminal-{}", id.0),
+            terminal: endpoint.terminal.clone(),
+            pty_reader: reader,
+            snapshot_publisher: publisher,
+            snapshot_ready: Box::new(|| {}),
+            tee_read: Box::new(move |bytes| output.write_chunk(bytes)),
+            deliver_effects: Box::new(|_| {}),
+            output_drained: Box::new(move |end| route.finish_output(&finish, end)),
+        })
         .unwrap();
     (endpoint, pty, worker)
 }

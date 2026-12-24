@@ -65,13 +65,7 @@ pub(crate) fn start_command_block(
         scrollback_limit: screen.grid.scrollback_limit,
         total_popped: 0,
         last_popped_wrapped: false,
-        sized_text_changed: false,
-        combined_predecessor_row: None,
-        changed_wrap_rows: None,
-        row_shifts: Vec::new(),
-        scrolled_rows: Vec::new(),
-        selection_edit: None,
-        command_cell_watch: None,
+        edits: Default::default(),
         default_fg: screen.grid.default_fg,
         default_fg_source: screen.grid.default_fg_source,
         default_bg: screen.grid.default_bg,
@@ -107,8 +101,9 @@ pub(crate) fn start_command_block(
     if let Some(selection) = selection.as_mut().filter(|s| s.rendered) {
         rebase_archived_selection(screen, selection);
     }
-    screen.grid.selection_edit = None;
-    let mut completed = std::mem::replace(&mut screen.grid, replacement);
+    screen.grid.edits.selection_edit = None;
+    let mut completed =
+        super::archive::ArchivedGrid::from(std::mem::replace(&mut screen.grid, replacement));
     completed.rows.truncate(completed_rows);
     let images = completed_block_images(&mut screen.images, completed_rows);
     let duration = previous
@@ -196,7 +191,7 @@ fn reset_active_command_block(
     screen: &mut Screen,
     viewport: &Viewport,
 ) {
-    screen.grid.rows.clear();
+    screen.grid.rows.as_deque_mut_reset_index().clear();
     screen.grid.rows.push_back(Row::new_styled(
         viewport.cols,
         screen.grid.default_fg,

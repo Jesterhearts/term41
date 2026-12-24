@@ -14,7 +14,6 @@ use super::coords::absolute_row_to_local;
 use super::model::Selection;
 use super::model::SelectionMode;
 use super::model::SelectionPoint;
-use super::rendered::rendered_view_top;
 use crate::Row;
 use crate::Screen;
 use crate::Viewport;
@@ -456,16 +455,16 @@ pub(crate) fn search_selection_cells<'a>(
 ) -> Option<impl Iterator<Item = &'a SmolStr> + use<'a>> {
     let (start, end) = selection.ordered();
     let (rows, local) = if selection.rendered {
-        if let Some((base, block)) = screen.archive.blocks_from(start.row).next() {
-            let local = start.row.checked_sub(base)? as usize;
-            return selection_cells(&block.grid.rows, local, start, end, cols);
+        match screen::resolve_document_row(screen, start.row)? {
+            screen::DocumentRowRef::Archived { block, local, .. } => (&block.grid.rows, local),
+            screen::DocumentRowRef::Active { local, .. } => (&*screen.grid.rows, local),
+            screen::DocumentRowRef::Separator => return None,
         }
-        let local = start
-            .row
-            .checked_sub(screen::active_block_document_base(screen))?;
-        (&screen.grid.rows, local as usize)
     } else {
-        (&screen.grid.rows, absolute_row_to_local(screen, start.row)?)
+        (
+            &*screen.grid.rows,
+            absolute_row_to_local(screen, start.row)?,
+        )
     };
     selection_cells(rows, local, start, end, cols)
 }
@@ -523,7 +522,8 @@ pub fn search_state(search: &SearchState) -> Option<&SearchState> {
 ///
 /// This scans synchronously. For incremental scanning on a terminal, use
 /// [`crate::Terminal::update_search`].
-pub fn search_append(
+#[cfg(test)]
+fn search_append(
     search: &mut SearchState,
     screen: &Screen,
     viewport: &Viewport,
@@ -533,24 +533,6 @@ pub fn search_append(
         return screen.offset;
     }
     search.query.push_str(s);
-    refresh_search(search, screen, viewport)
-}
-
-#[must_use]
-/// Remove one character from the search query and return the next viewport
-/// offset.
-///
-/// This scans synchronously. For incremental scanning on a terminal, use
-/// [`crate::Terminal::update_search`].
-pub fn search_backspace(
-    search: &mut SearchState,
-    screen: &Screen,
-    viewport: &Viewport,
-) -> u32 {
-    if !search.active {
-        return screen.offset;
-    }
-    search.query.pop();
     refresh_search(search, screen, viewport)
 }
 
@@ -679,8 +661,7 @@ fn searchable_position(
     if col >= row.line_attr.display_cols(viewport.cols) {
         return None;
     }
-    let columns_per_cell = u32::from(row.line_attr.text_layout().0.columns_per_cell());
-    let (offset, col) = row.text_hit(col * columns_per_cell);
+    let (offset, col) = row.text().logical_text_hit(col);
     if offset == 0 && col as usize >= searchable_cells(row, viewport.cols).len() {
         return None;
     }
@@ -696,13 +677,10 @@ fn search_row(
     viewport: &Viewport,
     row: u32,
 ) -> Option<u64> {
-    if search.on_alt_screen {
-        let viewport = screen::screen_viewport(screen, viewport);
-        let top = viewport.top_index(screen.grid.rows.len());
-        return Some((screen.grid.total_popped + top) as u64 + u64::from(row));
-    }
-    let top = rendered_view_top(screen, viewport);
-    screen::document_row_for_local_row(screen, viewport, top as usize + row as usize)
+    let layout =
+        screen::RenderedLayout::compute(screen, viewport, viewport.rows, search.on_alt_screen);
+    (row < layout.visible_rows as u32).then_some(())?;
+    layout.local_to_document_row(layout.view_top + row as usize)
 }
 
 /// Test the focused match in the same row coordinates as
@@ -721,6 +699,7 @@ pub(crate) fn is_absolute_cell_active_match(
     active.contains(absolute_row, col)
 }
 
+#[cfg(test)]
 #[must_use]
 fn refresh_search(
     search: &mut SearchState,
@@ -776,6 +755,7 @@ fn is_reserved_cell(
         .is_some_and(|slice| slice.row_offset != 0)
 }
 
+#[cfg(test)]
 fn recompute_matches(
     search: &mut SearchState,
     screen: &Screen,
@@ -831,38 +811,34 @@ impl SearchLayout {
         viewport: &Viewport,
         on_alt_screen: bool,
     ) -> Self {
-        let popped = screen.grid.total_popped as u64;
+        let layout =
+            screen::RenderedLayout::compute(screen, viewport, viewport.rows, on_alt_screen);
+        let active_base = layout.active_document_origin();
         if on_alt_screen || screen::page_memory_active(screen) {
-            let viewport = screen::screen_viewport(screen, viewport);
-            let top = viewport.top_index(screen.grid.rows.len());
-            let base = if on_alt_screen {
-                popped
-            } else {
-                screen::active_block_document_base(screen)
-            };
-            let first = base + top as u64;
+            let top = layout.active_view_top;
+            let first = active_base + top as u64;
             return Self {
                 first,
                 active_start: first,
                 active_base: first,
                 active_local_start: top,
-                end: first + (screen.grid.rows.len() - top).min(viewport.rows as usize) as u64,
+                end: first
+                    + layout
+                        .active_rows
+                        .saturating_sub(top)
+                        .min(layout.visible_rows) as u64,
             };
         }
-        let active_base = screen::active_block_document_base(screen);
-        let active_start = active_base - popped;
         Self {
-            first: if screen.archive.blocks().is_empty() {
+            first: if layout.archive_rows == 0 {
                 active_base
             } else {
-                screen.archive.row_base()
+                layout.archive_base
             },
-            active_start,
+            active_start: active_base - layout.total_popped as u64,
             active_base,
             active_local_start: 0,
-            end: active_base
-                + screen::active_block_rendered_rows_len_for_viewport(screen, viewport)
-                    .min(screen.grid.rows.len()) as u64,
+            end: active_base + layout.active_rows.min(screen.grid.rows.len()) as u64,
         }
     }
 
@@ -876,7 +852,7 @@ impl SearchLayout {
             .into_iter()
             .flatten()
             .filter(move |(base, block)| *base + block.grid.rows.len() as u64 > start)
-            .map(|(base, block)| (base, &*block.grid.rows, 0..block.grid.rows.len()));
+            .map(|(base, block)| (base, &block.grid.rows, 0..block.grid.rows.len()));
         completed.chain(std::iter::once((
             self.active_base,
             &*screen.grid.rows,
@@ -1110,10 +1086,12 @@ fn scroll_to_active_match(
     if search.on_alt_screen || screen::page_memory_active(screen) {
         return screen.offset;
     }
-    let Some(local) = screen::local_row_for_document_row(screen, viewport, m.row) else {
+    let layout =
+        screen::RenderedLayout::compute(screen, viewport, viewport.rows, search.on_alt_screen);
+    let Some(local) = layout.document_row_to_local(m.row) else {
         return screen.offset;
     };
-    let max_top = screen::rendered_scrollback_len(screen, viewport);
+    let max_top = layout.max_offset();
     let centered_top = local.saturating_sub(viewport.rows as usize / 2);
     max_top.saturating_sub(centered_top as u32)
 }

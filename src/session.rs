@@ -900,15 +900,15 @@ fn spawn_session_inner(
             return Err(std::io::Error::other("terminal session was closed"));
         };
         let disable_finished_input = disable_input.clone();
-        let result = worker.spawn_with_shutdown(
-            format!("terminal-{}", id.0),
-            worker_terminal,
+        let result = worker.spawn(terminal41::TerminalTaskSpec {
+            name: format!("terminal-{}", id.0),
+            terminal: worker_terminal,
             pty_reader,
             snapshot_publisher,
-            Box::new(move || {
+            snapshot_ready: Box::new(move || {
                 snapshot_route.notify_published_snapshot(&published_snapshots);
             }),
-            Box::new(move |bytes| {
+            tee_read: Box::new(move |bytes| {
                 #[cfg(target_os = "linux")]
                 if bytes.len() >= 1024 {
                     output_events.note_output();
@@ -916,7 +916,7 @@ fn spawn_session_inner(
                 crate::perf_ctrl_c::observe_pty_output(id, bytes);
                 record_output.write_chunk(bytes);
             }),
-            Box::new(move |mut effects| {
+            deliver_effects: Box::new(move |mut effects| {
                 if std::mem::take(&mut effects.text_area_changed) {
                     // Read under the same lock as window-driven resizes so an
                     // older VT update cannot overwrite newer PTY dimensions.
@@ -942,12 +942,12 @@ fn spawn_session_inner(
                     events.send(AppEvent::Tab(id, TabMessage::PermissionRequestsReady));
                 }
             }),
-            Box::new(move |end| {
+            output_drained: Box::new(move |end| {
                 disable_finished_input();
                 crate::perf_ctrl_c::forget_tab(id);
                 drain_route.finish_output(&finish_recording, end);
             }),
-        );
+        });
         if result.is_err() {
             disable_input();
             start_failure.finish_session(TerminalOutputEnd::WorkerFailed);

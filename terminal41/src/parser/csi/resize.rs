@@ -3,7 +3,6 @@ use crate::StatusDisplayKind;
 use crate::TerminalModes;
 use crate::Viewport;
 use crate::control::ScreenBuffers;
-use crate::lifecycle_ops;
 use crate::metadata::TerminalMetadata;
 use crate::screen;
 
@@ -77,19 +76,17 @@ pub(super) fn apply(
                 _ => return None,
             };
             let ScreenBuffers {
-                active,
-                viewport,
-                on_alt_screen,
-                ..
+                active, viewport, ..
             } = screens;
-            let total_rows = lifecycle_ops::total_rows(active, viewport);
+            let alternate = active.is_alternate;
+            let total_rows = crate::screen::total_rows(active, viewport);
             viewport.rows = crate::apply_status_display_mode(
                 active,
                 total_rows,
                 viewport.cols,
                 status_display,
                 palette,
-                (!*on_alt_screen).then_some(metadata),
+                (!alternate).then_some(metadata),
             );
             None
         }
@@ -169,15 +166,12 @@ fn resize_host_columns(
         active,
         stash,
         viewport,
-        on_alt_screen,
         ..
     } = screens;
     let old_cols = viewport.cols;
-    let host_rows = lifecycle_ops::total_rows(active, viewport);
-    for (screen, primary) in [
-        (&mut **active, !**on_alt_screen),
-        (&mut **stash, **on_alt_screen),
-    ] {
+    let alternate = active.is_alternate;
+    let host_rows = crate::screen::total_rows(active, viewport);
+    for (screen, primary) in [(&mut **active, !alternate), (&mut **stash, alternate)] {
         let rows = host_rows.saturating_sub(screen::status_line_rows(screen));
         screen::resize_screen(
             screen,
@@ -211,16 +205,16 @@ fn resize_screen_lines(
         active,
         stash,
         viewport,
-        on_alt_screen,
         ..
     } = screens;
     let cols = viewport.cols;
     let page_rows = screen::page_rows(active).unwrap_or(rows.max(viewport.rows));
-    let old_total_rows = lifecycle_ops::total_rows(active, viewport);
+    let alternate = active.is_alternate;
+    let old_total_rows = crate::screen::total_rows(active, viewport);
     // DECSNLS requests main rows. Reserve room for a configured status line
     // even if it is currently hidden.
     let new_total_rows = rows + screen::configured_status_line_rows(active);
-    for (screen, primary) in [(active, !*on_alt_screen), (stash, *on_alt_screen)] {
+    for (screen, primary) in [(active, !alternate), (stash, alternate)] {
         let (old_rows, new_rows) = screen::fit_resize_rows(screen, old_total_rows, new_total_rows);
         // Without page memory, the old viewport locates the first row of
         // page one. For existing pages, the new height limits display_top.
@@ -254,16 +248,13 @@ fn resize_window_lines(
         active,
         stash,
         viewport,
-        on_alt_screen,
         ..
     } = screens;
     // A page can be taller than the window without changing the host size.
     if screen::page_memory_active(active) && rows >= viewport.rows {
-        let total_rows = lifecycle_ops::total_rows(active, viewport);
-        for (screen, primary) in [
-            (&mut *active, !*on_alt_screen),
-            (&mut *stash, *on_alt_screen),
-        ] {
+        let alternate = active.is_alternate;
+        let total_rows = crate::screen::total_rows(active, viewport);
+        for (screen, primary) in [(&mut *active, !alternate), (&mut *stash, alternate)] {
             let view = Viewport {
                 rows: total_rows.saturating_sub(screen::status_line_rows(screen)),
                 ..*viewport
@@ -283,15 +274,7 @@ fn resize_window_lines(
 
     let cols = viewport.cols;
     let total_rows = rows + screen::configured_status_line_rows(active);
-    lifecycle_ops::resize(
-        active,
-        stash,
-        viewport,
-        cols,
-        total_rows,
-        metadata,
-        *on_alt_screen,
-    );
+    crate::screen::resize::resize(active, stash, viewport, cols, total_rows, metadata);
     Some((cols, total_rows))
 }
 
