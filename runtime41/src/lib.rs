@@ -1,7 +1,9 @@
 //! Process-wide workers shared by windows and tabs.
 use std::io;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::PoisonError;
 
 use tokio::runtime::Builder;
 use tokio::runtime::Runtime;
@@ -27,15 +29,20 @@ pub fn worker_executable() -> io::Result<PathBuf> {
 // Windows can close and reopen while PTY drains and launch requests are
 // outstanding. The reactor must outlive every individual window.
 pub fn io_runtime() -> io::Result<&'static Runtime> {
-    static IO: OnceLock<io::Result<Runtime>> = OnceLock::new();
-    IO.get_or_init(|| {
-        Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("term-io")
-            .enable_io()
-            .enable_time()
-            .build()
-    })
-    .as_ref()
-    .map_err(|err| io::Error::new(err.kind(), err.to_string()))
+    static IO: OnceLock<Runtime> = OnceLock::new();
+    static INIT: Mutex<()> = Mutex::new(());
+    if let Some(runtime) = IO.get() {
+        return Ok(runtime);
+    }
+    let _init = INIT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(runtime) = IO.get() {
+        return Ok(runtime);
+    }
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("term-io")
+        .enable_io()
+        .enable_time()
+        .build()?;
+    Ok(IO.get_or_init(|| runtime))
 }
