@@ -23,6 +23,7 @@ use crate::window_host::enqueue_persistent_command_history;
 use crate::window_host::ignored_command_editor_input_falls_through;
 use crate::window_host::keyboard::discard_unforwarded_input;
 use crate::window_host::paste::DeferredEditorAction;
+use crate::window_host::paste::PasteTerminalState;
 use crate::window_host::paste::pending_editor_actions;
 use crate::window_host::plain_control_character_key;
 use crate::window_host::prepare_command_editor_settings;
@@ -95,6 +96,7 @@ pub(in crate::window_host) fn handle_command_editor_input(
     modifiers: ModifiersState,
     produced_text: Option<&SmolStr>,
     origin: EditorInputOrigin,
+    expected: Option<PasteTerminalState>,
 ) -> Result<bool, &'static str> {
     if let Some((request, key)) = host
         .input
@@ -145,7 +147,13 @@ pub(in crate::window_host) fn handle_command_editor_input(
     ) else {
         return Ok(false);
     };
-    shell_editing::adopt_shell_input(target);
+    if let Some(expected) = expected {
+        if shell_editing::prepare_editor_paste(target, Some(expected))?.is_none() {
+            return Ok(false);
+        }
+    } else {
+        shell_editing::adopt_shell_input(target);
+    }
     if !shell_editing::shell_editing_active(target) {
         if matches!(input, EditorInput::Cancel) && !control_c {
             return shell_editing::cancel_fish_abbreviation_handoff(target);
@@ -189,24 +197,29 @@ pub(in crate::window_host) fn handle_command_editor_input(
         };
         match outcome {
             EditOutcome::Submitted(command) => {
-                if shell_editing::submit_shell_input(target, prompt, command, &config) {
-                    None
-                } else {
-                    write_error = Some("Could not submit: terminal input is full or closed");
-                    shell_editing::restore_shell_editor(target);
-                    command_editor_view(&mut target.command_editor, &settings, config.vim_mode)
+                match shell_editing::submit_shell_input(target, prompt, command, &config, expected)
+                {
+                    Ok(()) => None,
+                    Err(error) => {
+                        write_error = Some(error);
+                        shell_editing::restore_shell_editor(target);
+                        command_editor_view(&mut target.command_editor, &settings, config.vim_mode)
+                    }
                 }
             }
             EditOutcome::Canceled if control_c => {
-                let result = shell_editing::interrupt_shell_editor(target, prompt);
+                let result = shell_editing::interrupt_shell_editor(target, prompt, expected);
                 discard_unforwarded_input((&mut host.keyboard, &mut host.mouse), tab_id);
-                if result.is_ok() {
-                    target.terminal_thread.notify();
-                    None
-                } else {
-                    write_error = Some("Could not cancel: terminal input is full or closed");
-                    shell_editing::restore_shell_editor(target);
-                    command_editor_view(&mut target.command_editor, &settings, config.vim_mode)
+                match result {
+                    Ok(()) => {
+                        target.terminal_thread.notify();
+                        None
+                    }
+                    Err(error) => {
+                        write_error = Some(error);
+                        shell_editing::restore_shell_editor(target);
+                        command_editor_view(&mut target.command_editor, &settings, config.vim_mode)
+                    }
                 }
             }
             EditOutcome::NoCompletion => return Ok(false),
@@ -241,7 +254,8 @@ pub(in crate::window_host) fn handle_command_editor_input(
     let allow_handoff = shell_handoff_allowed(origin, key, modifiers, multiline_arrow);
     let policy = editor_shell_policy(&input, control_c, history_arrow, allow_handoff);
     let has_edit = view.is_some();
-    if !set_command_editor_view(host, tab_id, view, policy)? && has_edit && allow_handoff {
+    if !set_command_editor_view(host, tab_id, view, policy, expected)? && has_edit && allow_handoff
+    {
         return Ok(false);
     }
     write_error.map_or(Ok(true), Err)
@@ -345,7 +359,10 @@ mod tests {
         host.render.input_state.lock().command_editor_config.enabled = true;
 
         let timeout = Duration::from_secs(5);
-        assert!(insert_command_editor_text(&mut host, tab, "draft".into()).unwrap());
+        assert_eq!(
+            insert_command_editor_text(&mut host, tab, "draft".into()),
+            Ok(crate::window_host::paste::EditorPasteOutcome::Applied)
+        );
         assert_eq!(read_pty_until(&mut reader, b"draft", timeout), b"draft");
         host.input.endpoints[&tab].writer.input_shutdown()();
         assert_eq!(
@@ -356,6 +373,7 @@ mod tests {
                 ModifiersState::CONTROL,
                 None,
                 EditorInputOrigin::Keyboard,
+                None,
             ),
             Err("Could not cancel: terminal input is full or closed")
         );

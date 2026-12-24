@@ -111,7 +111,7 @@ fn prepare_local_paste(
     PreparedLocalPaste::Terminal(target, text.into_bytes(), None)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PasteTerminalState {
     alternate: bool,
     bracketed: bool,
@@ -144,9 +144,21 @@ impl PasteTerminalState {
     ) -> bool {
         !endpoint.route.exited.load(Ordering::Acquire) && Self::capture(terminal, endpoint) == self
     }
+
+    pub(super) fn bracketed(self) -> bool {
+        self.bracketed
+    }
 }
 
 pub(super) const PASTE_TARGET_CHANGED: &str = "Paste canceled because the terminal state changed";
+pub(super) const EDITOR_PASTE_UNAVAILABLE: &str =
+    "Paste canceled because the command editor closed";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EditorPasteOutcome {
+    Applied,
+    Queued,
+}
 
 pub(crate) struct PendingLocalPaste {
     requested_at: Instant,
@@ -189,7 +201,10 @@ pub(super) enum DeferredEditorAction {
         modifiers: ModifiersState,
         origin: EditorInputOrigin,
     },
-    Paste(String),
+    Paste {
+        text: String,
+        target: PasteTerminalState,
+    },
 }
 
 pub(super) fn pending_editor_actions(
@@ -663,11 +678,11 @@ pub(crate) fn finish_local_paste(
             }
             (PreparedLocalPaste::Editor(target, text), PendingPasteInput::Editor(actions)) => {
                 match super::insert_command_editor_paste(host, tab_id, text, Some(target)) {
-                    Ok(true) => {
+                    Ok(EditorPasteOutcome::Applied) => {
                         replay_editor_actions(host, tab_id, target, std::mem::take(actions));
                         return;
                     }
-                    Ok(false) => Err("Paste canceled because the command editor closed"),
+                    Ok(EditorPasteOutcome::Queued) => Err(EDITOR_PASTE_UNAVAILABLE),
                     Err(reason) => Err(reason),
                 }
             }
@@ -899,9 +914,15 @@ fn replay_editor_actions(
                 modifiers,
                 produced_text.as_ref(),
                 origin.replayed(),
+                Some(target),
             ),
-            DeferredEditorAction::Paste(text) => {
-                super::insert_command_editor_paste(host, tab_id, text, Some(target))
+            DeferredEditorAction::Paste { text, target } => {
+                super::insert_command_editor_paste(host, tab_id, text, Some(target)).and_then(
+                    |outcome| match outcome {
+                        EditorPasteOutcome::Applied => Ok(true),
+                        EditorPasteOutcome::Queued => Err(EDITOR_PASTE_UNAVAILABLE),
+                    },
+                )
             }
         };
         match result {
@@ -2348,6 +2369,38 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn queued_editor_paste_keeps_its_own_target() {
+        let mut fixture = EditorPastePty::with_draft();
+        fixture.request_paste("one");
+        let terminal = fixture.endpoint().terminal.clone();
+        let mut processor = terminal41::TerminalProcessor::new();
+        processor.process_bytes(&mut terminal.lock(), b"\x1b[?2004h");
+        let target = PasteTerminalState::capture(&terminal.lock(), fixture.endpoint());
+        assert_eq!(
+            super::super::insert_command_editor_paste(
+                &mut fixture.host,
+                fixture.tab,
+                "two".into(),
+                Some(target),
+            ),
+            Ok(EditorPasteOutcome::Queued)
+        );
+        fixture.type_key(Key::Named(NamedKey::Enter));
+        processor.process_bytes(&mut terminal.lock(), b"\x1b[?2004l");
+
+        fixture.deliver_clipboard_reply();
+        fixture.expect_toast(
+            "Paste canceled because the terminal state changed; queued input canceled",
+        );
+        assert_eq!(fixture.capture_input(), b"one|");
+        assert_eq!(
+            fixture.host.render.input_state.lock().command_editor_views[&fixture.tab].text,
+            "echo one"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn oversized_deferred_editor_paste_cancels_the_queued_submit() {
         let mut fixture = EditorPastePty::with_draft();
         fixture.request_paste("one");
@@ -2357,7 +2410,7 @@ mod tests {
                 fixture.tab,
                 "a ".repeat(MAX_EDITOR_PASTE_BYTES / 2 + 1),
             ),
-            Ok(false)
+            Ok(EditorPasteOutcome::Queued)
         );
         fixture.type_key(Key::Named(NamedKey::Enter));
         fixture.deliver_clipboard_reply();
@@ -2672,7 +2725,10 @@ mod tests {
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         let insert = super::super::insert_command_editor_text;
-        assert!(insert(&mut host, tab, "draft".into()).unwrap());
+        assert_eq!(
+            insert(&mut host, tab, "draft".into()),
+            Ok(EditorPasteOutcome::Applied)
+        );
         let draft = b"\x1b[200~draft\x1b[201~";
         assert_eq!(read_pty_until(&mut reader, b"\x1b[201~", timeout), draft);
         let reserved =
@@ -2686,7 +2742,10 @@ mod tests {
             "draft"
         );
         drop(reserved);
-        assert!(insert(&mut host, tab, " next".into()).unwrap());
+        assert_eq!(
+            insert(&mut host, tab, " next".into()),
+            Ok(EditorPasteOutcome::Applied)
+        );
         assert_eq!(
             read_pty_until(&mut reader, b"\x1b[201~", timeout),
             b"\x1b[200~ next\x1b[201~"

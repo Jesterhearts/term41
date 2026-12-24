@@ -31,6 +31,8 @@ use super::complete_command_palette_selection;
 use super::move_command_palette_selection;
 use super::notify_interaction_changed;
 use super::paste::DeferredEditorAction;
+use super::paste::EDITOR_PASTE_UNAVAILABLE;
+use super::paste::EditorPasteOutcome;
 use super::paste::MAX_EDITOR_PASTE_BYTES;
 use super::paste::PasteTerminalState;
 use super::paste::pending_editor_actions;
@@ -156,11 +158,12 @@ pub(crate) fn set_command_editor_view(
     tab_id: TabId,
     mut view: Option<CommandLineView>,
     policy: super::shell_editing::ShellEditPolicy,
+    expected: Option<PasteTerminalState>,
 ) -> Result<bool, &'static str> {
     let sync_result = if let Some(view) = &mut view
         && let Some(target) = host.input.endpoints.get_mut(&tab_id)
     {
-        super::sync_shell_input(target, view, policy)
+        super::sync_shell_input(target, view, policy, expected)
     } else {
         Ok(false)
     };
@@ -226,6 +229,7 @@ pub(crate) fn refresh_command_editor_view_for_tab(
         tab_id,
         view,
         super::shell_editing::ShellEditPolicy::Local,
+        None,
     ) {
         show_toast(host, error);
     }
@@ -258,11 +262,12 @@ pub(super) fn command_editor_settings_for_view(
     prepare_command_editor_settings(host, tab_id, config, context, false)
 }
 
-pub(crate) fn insert_command_editor_text(
+#[cfg(test)]
+pub(super) fn insert_command_editor_text(
     host: &mut WindowHost,
     tab_id: TabId,
     text: String,
-) -> Result<bool, &'static str> {
+) -> Result<EditorPasteOutcome, &'static str> {
     insert_command_editor_paste(host, tab_id, text, None)
 }
 
@@ -271,17 +276,21 @@ pub(super) fn insert_command_editor_paste(
     tab_id: TabId,
     text: String,
     expected: Option<PasteTerminalState>,
-) -> Result<bool, &'static str> {
-    let unavailable = "Paste canceled because the command editor closed";
+) -> Result<EditorPasteOutcome, &'static str> {
     let config = command_editor_config(&host.render);
     if !config.enabled {
-        return Err(unavailable);
+        return Err(EDITOR_PASTE_UNAVAILABLE);
     }
-    let endpoint = host.input.endpoints.get_mut(&tab_id).ok_or(unavailable)?;
-    let (target, context) = prepare_editor_paste(endpoint, expected)?.ok_or(unavailable)?;
+    let endpoint = host
+        .input
+        .endpoints
+        .get_mut(&tab_id)
+        .ok_or(EDITOR_PASTE_UNAVAILABLE)?;
+    let (target, context) =
+        prepare_editor_paste(endpoint, expected)?.ok_or(EDITOR_PASTE_UNAVAILABLE)?;
     if let Some(actions) = pending_editor_actions(endpoint) {
-        actions.push(DeferredEditorAction::Paste(text));
-        return Ok(false);
+        actions.push(DeferredEditorAction::Paste { text, target });
+        return Ok(EditorPasteOutcome::Queued);
     }
 
     // Count the original bytes so newline normalization also stays bounded.
@@ -289,15 +298,23 @@ pub(super) fn insert_command_editor_paste(
         return Err("Paste exceeds the command editor size limit");
     }
     let settings = prepare_command_editor_settings(host, tab_id, &config, context, false)
-        .ok_or(unavailable)?;
-    let endpoint = host.input.endpoints.get_mut(&tab_id).ok_or(unavailable)?;
+        .ok_or(EDITOR_PASTE_UNAVAILABLE)?;
+    let endpoint = host
+        .input
+        .endpoints
+        .get_mut(&tab_id)
+        .ok_or(EDITOR_PASTE_UNAVAILABLE)?;
     commands41::apply_input(
         &mut endpoint.command_editor,
         super::command_editor::editor_paste_input(text),
         &settings,
     );
     let view = command_editor_view(&mut endpoint.command_editor, &settings, config.vim_mode);
-    set_command_editor_view(host, tab_id, view, ShellEditPolicy::Paste(target))
+    if set_command_editor_view(host, tab_id, view, ShellEditPolicy::Paste, Some(target))? {
+        Ok(EditorPasteOutcome::Applied)
+    } else {
+        Err(EDITOR_PASTE_UNAVAILABLE)
+    }
 }
 
 fn editor_command_words(

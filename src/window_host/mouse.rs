@@ -58,11 +58,13 @@ use super::command_editor_mouse_paste_kind;
 use super::command_editor_settings_for_view;
 use super::command_editor_view_open_for_input_tab;
 use super::copy_active_selection_to_clipboard;
-use super::emit_host_input;
 use super::extend_selection_to_mouse;
-use super::insert_command_editor_text;
+use super::input::emit_popup_rerun_paste;
+use super::insert_command_editor_paste;
 use super::keyboard::show_pty_input_error;
 use super::layout_snapshot;
+use super::paste::EditorPasteOutcome;
+use super::paste::PasteTerminalState;
 use super::refresh_selection_autoscroll_direction;
 use super::request_permission;
 use super::send;
@@ -1511,13 +1513,13 @@ fn open_gutter_popup(host: &mut WindowHost) -> bool {
 fn prepare_popup_rerun(
     host: &mut WindowHost,
     tab_id: TabId,
-) -> Option<bool> {
+) -> Option<PasteTerminalState> {
     let target = host.input.endpoints.get_mut(&tab_id)?;
     let mut terminal = target.terminal.lock();
-    let bracketed_paste_enabled = terminal.modes.bracketed_paste;
+    let state = PasteTerminalState::capture(&terminal, target);
     terminal.clear_selection();
     target.route.captured_selection.lock().take();
-    Some(bracketed_paste_enabled)
+    Some(state)
 }
 
 fn execute_popup_action(
@@ -1535,7 +1537,7 @@ fn execute_popup_action(
     let text = &popup.text;
     match action {
         GutterMenuAction::Rerun => {
-            let Some(bracketed_paste_enabled) = prepare_popup_rerun(host, tab_id) else {
+            let Some(expected) = prepare_popup_rerun(host, tab_id) else {
                 return;
             };
             let Some(cmd) = text.rerun.clone() else {
@@ -1546,29 +1548,32 @@ fn execute_popup_action(
             let editor_available =
                 command_editor_settings_for_view(host, tab_id, &config).is_some();
             if let Some((text, target)) =
-                popup_rerun_paste(cmd, editor_available, bracketed_paste_enabled)
+                popup_rerun_paste(cmd, editor_available, expected.bracketed())
             {
                 match target {
                     PopupRerunPasteTarget::Editor => {
-                        let message = match insert_command_editor_text(host, tab_id, text) {
-                            Ok(true) => "Pasted command into editor; review before Enter",
-                            Ok(false) => {
-                                "Command paste queued; wait for the prompt before pressing Enter"
-                            }
-                            Err(error) => error,
-                        };
+                        let message =
+                            match insert_command_editor_paste(host, tab_id, text, Some(expected)) {
+                                Ok(EditorPasteOutcome::Applied) => {
+                                    "Pasted command into editor; review before Enter"
+                                }
+                                Ok(EditorPasteOutcome::Queued) => {
+                                    "Command paste queued; wait for the prompt before pressing \
+                                     Enter"
+                                }
+                                Err(error) => error,
+                            };
                         show_toast(host, message);
                     }
                     PopupRerunPasteTarget::Terminal(mode) => {
                         let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
                             return;
                         };
-                        if emit_host_input(target, HostInput::PasteText { text: &text, mode }, true)
-                        {
-                            show_toast(host, "Pasted command; review before Enter");
-                        } else {
-                            show_toast(host, "Could not paste: terminal input is full or closed");
-                        }
+                        let message = match emit_popup_rerun_paste(target, expected, &text, mode) {
+                            Ok(()) => "Pasted command; review before Enter",
+                            Err(error) => error,
+                        };
+                        show_toast(host, message);
                     }
                 }
             } else {

@@ -11,6 +11,7 @@ use input_encoding41::KittyKeyEventType;
 use input_encoding41::kitty_encode_ime_commit;
 use input_encoding41::latin_shortcut_letter;
 use terminal41::HostInput;
+use terminal41::PasteMode;
 use terminal41::apply_host_input;
 use terminal41::selection::search_active;
 use terminal41::view::SearchAction;
@@ -64,6 +65,8 @@ use super::keyboard::handle_key_release;
 use super::keyboard::kitty_event_modifiers;
 use super::keyboard::native_option_text;
 use super::keyboard::show_pty_input_error;
+use super::paste::PASTE_TARGET_CHANGED;
+use super::paste::PasteTerminalState;
 use super::paste::cancel_paste_for_interrupt;
 use super::paste::cancel_rejected_paste_submit;
 use super::paste::is_paste_submit_key;
@@ -75,29 +78,31 @@ use super::request_window_grid_size;
 use super::show_toast;
 use crate::reset_viewport_and_invalidate;
 
-pub(crate) fn emit_host_input(
+pub(super) fn emit_popup_rerun_paste(
     target: &mut InputEndpoint,
-    input: HostInput<'_>,
-    reset_viewport: bool,
-) -> bool {
-    let effects = {
-        let mut terminal = target.terminal.lock();
-        apply_host_input(&mut terminal, input)
-    };
-    target.terminal_thread.notify();
-    let bytes = effects.host_bytes;
+    expected: PasteTerminalState,
+    text: &str,
+    mode: PasteMode,
+) -> Result<(), &'static str> {
+    let mut terminal = target.terminal.lock();
+    if !expected.matches(&terminal, target) {
+        return Err(PASTE_TARGET_CHANGED);
+    }
+    let bytes = apply_host_input(&mut terminal, HostInput::PasteText { text, mode }).host_bytes;
     if bytes.is_empty() {
-        return true;
+        return Ok(());
     }
-    let written = super::shell_editing::write_shell_handoff(target, |writer| writer.write(&bytes));
-    if written.is_err() {
-        return false;
-    }
-    if reset_viewport {
-        reset_viewport_and_invalidate(&mut target.terminal.lock());
-        target.terminal_thread.notify();
-    }
-    true
+    target
+        .writer
+        .write(&bytes)
+        .map_err(|_| "Could not paste: terminal input is full or closed")?;
+    super::shell_editing::invalidate_shell_submission(&mut target.shell_editing, &terminal);
+    let prompt = terminal.shell_prompt_id();
+    reset_viewport_and_invalidate(&mut terminal);
+    drop(terminal);
+    super::shell_editing::suspend_shell_editing_at(target, prompt);
+    target.terminal_thread.notify();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -886,7 +891,15 @@ fn route_input(
     };
     // The interrupt may have canceled the paste that was keeping the editor
     // in control. The editor also confirms submissions before handling input.
-    match handle_command_editor_input(host, tab_id, key, modifiers, produced_text, editor_origin) {
+    match handle_command_editor_input(
+        host,
+        tab_id,
+        key,
+        modifiers,
+        produced_text,
+        editor_origin,
+        None,
+    ) {
         Ok(handled) => (!handled).then_some(tab_id),
         Err(error) => {
             show_toast(host, error);
@@ -1112,6 +1125,39 @@ mod tests {
     use crate::window_host::test_support::attach_echo_pty;
     #[cfg(unix)]
     use crate::window_host::test_support::ready_echo_pty;
+
+    #[cfg(unix)]
+    #[test]
+    fn popup_rerun_rejects_stale_bracketed_paste_framing() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?2004h");
+        let (mut endpoint, _pty, mut reader) = ready_echo_pty(TabId(1), term.inner);
+        let expected = PasteTerminalState::capture(&endpoint.terminal.lock(), &endpoint);
+        let text = "first\nsecond";
+        let timeout = Duration::from_secs(5);
+
+        terminal41::TerminalProcessor::new()
+            .process_bytes(&mut endpoint.terminal.lock(), b"\x1b[?2004l");
+        assert_eq!(
+            emit_popup_rerun_paste(&mut endpoint, expected, text, PasteMode::Bracketed),
+            Err(PASTE_TARGET_CHANGED)
+        );
+        assert_eq!(
+            capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
+            b"|"
+        );
+
+        terminal41::TerminalProcessor::new()
+            .process_bytes(&mut endpoint.terminal.lock(), b"\x1b[?2004h");
+        assert_eq!(
+            emit_popup_rerun_paste(&mut endpoint, expected, text, PasteMode::Bracketed),
+            Ok(())
+        );
+        assert_eq!(
+            capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
+            b"\x1b[200~first\nsecond\x1b[201~|"
+        );
+    }
 
     #[cfg(unix)]
     #[test]
@@ -3831,7 +3877,10 @@ mod tests {
         let endpoint = &host.input.endpoints[&tab];
         assert_eq!(endpoint.terminal.lock().shell_prompt_id(), prompt);
         assert!(super::super::shell_editing_active(endpoint));
-        assert!(super::super::insert_command_editor_text(&mut host, tab, "draft".into()).unwrap());
+        assert_eq!(
+            super::super::insert_command_editor_text(&mut host, tab, "draft".into()),
+            Ok(super::super::paste::EditorPasteOutcome::Applied)
+        );
         assert_eq!(read_pty_until(&mut reader, b"draft", timeout), b"draft");
 
         press_ctrl_c(&mut host);
