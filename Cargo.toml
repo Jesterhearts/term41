@@ -50,6 +50,7 @@ dirs                 = "7.0.0"
 flate2               = "1.1.11"
 font41               = { path = "font41", default-features = false }
 fontdb               = "0.24.0"
+foreground41         = { path = "foreground41" }
 getrandom            = "0.4.4"
 harfrust             = "0.16.2"
 history41            = { path = "history41" }
@@ -60,6 +61,7 @@ infer                = { version = "0.22.0", default-features = false }
 input-encoding41     = { path = "input-encoding41" }
 libc                 = "0.2.191"
 log                  = "0.4.35"
+notify41             = { path = "notify41" }
 nucleo-matcher       = "0.3.1"
 osc41                = { path = "osc41" }
 palette              = {
@@ -140,7 +142,7 @@ image41                        = { workspace = true, features = ["file-media"] }
 infer.workspace                = true
 input-encoding41.workspace     = true
 log.workspace                  = true
-notify41                       = { path = "notify41", version = "0.3.1" }
+notify41.workspace             = true
 nucleo-matcher.workspace       = true
 open                           = "5.4.5"
 osc41.workspace                = true
