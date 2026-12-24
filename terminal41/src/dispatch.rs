@@ -619,12 +619,14 @@ fn classify_osc_action(
     if data.starts_with(b"66;") {
         return OscAction::TextSizing(data);
     }
-    if let Some(rest) = data.strip_prefix(ITERM_OSC_PREFIX)
-        && image41::iterm::classify_file_command(rest).is_some()
-    {
+    if classify_iterm_graphics(&data).is_some() {
         return OscAction::ItermGraphics(ItermGraphics(data));
     }
     OscAction::Standard(data, terminator)
+}
+
+pub(super) fn classify_iterm_graphics(data: &[u8]) -> Option<image41::iterm::FileCommand<'_>> {
+    image41::iterm::classify_file_command(data.strip_prefix(ITERM_OSC_PREFIX)?)
 }
 
 fn write_terminal_state_report(

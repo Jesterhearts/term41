@@ -281,13 +281,10 @@ fn refresh_upload_deadline(
             images.kitty_upload.deadline = Some(deadline);
         }
         vtepp::StringKind::Osc if images.iterm_upload.deadline.is_some() => {
-            let (command, rest) = osc41::split_osc(bytes);
-            if osc41::osc_number(command) == Some(1337)
-                && matches!(
-                    image41::iterm::classify_file_command(rest),
-                    Some(image41::iterm::FileCommand::Part(_) | image41::iterm::FileCommand::End)
-                )
-            {
+            if matches!(
+                dispatch::classify_iterm_graphics(bytes),
+                Some(image41::iterm::FileCommand::Part(_) | image41::iterm::FileCommand::End)
+            ) {
                 images.iterm_upload.deadline = Some(deadline);
             }
         }
@@ -967,7 +964,7 @@ mod tests {
         for (prefix, tail, kitty) in [
             (b"\x1b_Gm=0;/w".as_slice(), b"==\x1b\\".as_slice(), true),
             (
-                b"\x1b]01337;FilePart=Q",
+                b"\x1b]1337;FilePart=Q",
                 b"==\x07\x1b]1337;FileEnd\x07",
                 false,
             ),
@@ -1006,6 +1003,7 @@ mod tests {
                     assert_eq!(effects.host_bytes, b"\x1b_Gi=7;OK\x1b\\");
                     assert!(term.kitty_images().get(7).is_some());
                 } else {
+                    assert_eq!(effects.iterm_downloads.len(), 1);
                     assert_eq!(effects.iterm_downloads[0].bytes, b"a");
                 }
                 assert!(processor.payload_deadline(&term.inner).is_none());
@@ -1018,6 +1016,7 @@ mod tests {
         for unrelated in [
             b"\x1b_Ga=q,e=T,i=13;AAAA".as_slice(),
             b"\x1b]1337;File=:YQ==",
+            b"\x1b]01337;FilePart=AAAA",
         ] {
             let mut term = TestTerm::new_80x24();
             let mut processor = TerminalProcessor::new();
