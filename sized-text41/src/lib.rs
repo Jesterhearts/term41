@@ -3,6 +3,7 @@ use std::borrow::Cow;
 
 /// Match the terminal framing limit, including the metadata before the text.
 pub const MAX_PAYLOAD_BYTES: usize = 16 * 1024;
+/// Maximum text length in bytes, before and after lossy UTF-8 decoding.
 pub const MAX_TEXT_BYTES: usize = 4096;
 const _: () = assert!(MAX_TEXT_BYTES <= u16::MAX as usize);
 
@@ -137,6 +138,9 @@ pub fn parse(payload: &[u8]) -> Option<SizedText<'_>> {
         size.vertical = vertical;
     }
     let text = String::from_utf8_lossy(text);
+    if text.len() > MAX_TEXT_BYTES {
+        return None;
+    }
     let text = if text.chars().any(invalid_text_char) {
         Cow::Owned(text.chars().filter(|&ch| !invalid_text_char(ch)).collect())
     } else {
@@ -198,5 +202,24 @@ mod tests {
         assert!(parse(text.as_bytes()).is_some());
         text.push('x');
         assert!(parse(text.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn bounds_lossy_text_in_both_width_modes() {
+        let replacements = MAX_TEXT_BYTES / 3;
+        let expected = format!("{}x", "\u{fffd}".repeat(replacements));
+        assert_eq!(expected.len(), MAX_TEXT_BYTES);
+
+        for (width, prefix) in [(0, b"66;w=0;"), (3, b"66;w=3;")] {
+            let mut payload = prefix.to_vec();
+            payload.extend(std::iter::repeat_n(0xff, replacements));
+            payload.push(b'x');
+            let command = parse(&payload).unwrap();
+            assert_eq!(command.width, width);
+            assert_eq!(command.text, expected);
+
+            payload.push(b'x');
+            assert!(parse(&payload).is_none(), "width {width}");
+        }
     }
 }
