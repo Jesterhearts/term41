@@ -102,7 +102,7 @@ fn native_names(kind: ClipboardKind) -> Formats {
             ]))
             && let Ok(targets) = std::str::from_utf8(&bytes)
         {
-            return x11_names(targets);
+            return x11_names(targets.split_ascii_whitespace());
         }
     }
     let _ = kind;
@@ -110,9 +110,9 @@ fn native_names(kind: ClipboardKind) -> Formats {
 }
 
 #[cfg(target_os = "linux")]
-fn x11_names(targets: &str) -> Formats {
+fn x11_names<'a>(targets: impl Iterator<Item = &'a str>) -> Formats {
     let mut names = Vec::new();
-    for target in targets.split_ascii_whitespace() {
+    for target in targets {
         let name = match target {
             "UTF8_STRING" | "STRING" | "TEXT" | mime::TEXT | mime::UTF8 => mime::TEXT,
             _ if transferable(target) => target,
@@ -120,6 +120,9 @@ fn x11_names(targets: &str) -> Formats {
         };
         if !names.contains(&name) {
             names.push(name);
+            if names.len() == mime::MAX_TYPES {
+                break;
+            }
         }
     }
     mime::list(names.into_iter().map(String::from))
@@ -518,12 +521,35 @@ fn mixed_x11_selection_round_trip() {
 #[test]
 fn x11_lists_only_readable_targets() {
     let names = x11_names(
-        "TARGETS\nUTF8_STRING\ntext/plain\ntext/html\nimage/png\nDELETE\napplication/json",
+        "TARGETS\nUTF8_STRING\ntext/plain\ntext/html\nimage/png\nDELETE\napplication/json"
+            .split_ascii_whitespace(),
     );
     assert_eq!(
         names[0].1.as_ref(),
         b"text/plain text/html image/png application/json"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn x11_stops_scanning_after_collecting_the_supported_target_limit() {
+    let targets: Vec<_> = (0..4000)
+        .map(|index| format!("application/x-{index}"))
+        .collect();
+    let mut scanned = 0;
+    let names = x11_names(
+        ["TARGETS", "UTF8_STRING", "TEXT"]
+            .into_iter()
+            .chain(targets.iter().map(String::as_str))
+            .inspect(|_| scanned += 1),
+    );
+
+    let expected = std::iter::once(mime::TEXT)
+        .chain(targets.iter().map(String::as_str).take(mime::MAX_TYPES - 1))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(names[0].1.as_ref(), expected.as_bytes());
+    assert_eq!(scanned, mime::MAX_TYPES + 2);
 }
 
 #[cfg(all(target_os = "linux", feature = "wayland-data-control"))]
