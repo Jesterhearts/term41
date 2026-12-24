@@ -1,17 +1,19 @@
 use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use rusqlite::OptionalExtension;
 use rusqlite::Statement;
 use rusqlite::params;
 
-use crate::COMMAND_LIST_SQL;
 use crate::HistoryEntryKey;
 use crate::HistoryError;
 use crate::HistoryStore;
 use crate::StoredHistoryEntry;
 use crate::database::open_scan_reader;
-use crate::stored_history_entry;
-use crate::stored_text;
+use crate::sql_millis_to_system_time;
 
 const SCAN_PAGE_SIZE: usize = 256;
 
@@ -81,4 +83,91 @@ fn latest_order(
         Ok((row.get(0)?, row.get(1)?, Reverse(source_order)))
     })
     .optional()
+}
+
+pub fn all_commands(store: &HistoryStore) -> Result<Vec<StoredHistoryEntry>, HistoryError> {
+    list_commands(store, usize::MAX)
+}
+
+const COMMAND_LIST_SQL: &str = "\
+    SELECT cwd_key, display_cwd, command, submitted_millis, submission_order, id,
+           0 AS source_order
+    FROM commands_global
+    UNION ALL
+    SELECT cwd_key, display_cwd, command, submitted_millis, submission_order, id,
+           1 AS source_order
+    FROM commands_by_cwd
+    ORDER BY submission_order DESC, id DESC, source_order";
+
+/// List up to `limit` distinct directory and command pairs, newest first.
+pub fn list_commands(
+    store: &HistoryStore,
+    limit: usize,
+) -> Result<Vec<StoredHistoryEntry>, HistoryError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let conn = store.reader.lock();
+    // SQLite merges the listing-order indexes so a limited query can stop
+    // without sorting or reading the remaining entries.
+    let mut stmt = conn.prepare(COMMAND_LIST_SQL)?;
+    let mut rows = stmt.query([])?;
+    let mut seen = HashMap::<Arc<str>, HashSet<Arc<str>>>::new();
+    let mut out = Vec::new();
+    // Read keys from SQLite's row buffer so duplicate rows need no allocations.
+    while let Some(row) = rows.next()? {
+        let cwd_key = stored_text(row, 0)?;
+        let command = stored_text(row, 2)?;
+        let cwd_key = if let Some((key, commands)) = seen.get_key_value(cwd_key) {
+            if commands.contains(command) {
+                continue;
+            }
+            Arc::clone(key)
+        } else {
+            Arc::from(cwd_key)
+        };
+        let command_key = Arc::<str>::from(command);
+        seen.entry(Arc::clone(&cwd_key))
+            .or_default()
+            .insert(Arc::clone(&command_key));
+
+        out.push(stored_history_entry(
+            row,
+            command,
+            HistoryEntryKey {
+                cwd_key,
+                command: command_key,
+            },
+        )?);
+        if out.len() == limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn stored_text<'row>(
+    row: &'row rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<&'row str> {
+    let value = row.get_ref(column)?;
+    value.as_str().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(column, value.data_type(), Box::new(error))
+    })
+}
+
+fn stored_history_entry(
+    row: &rusqlite::Row<'_>,
+    command: &str,
+    key: HistoryEntryKey,
+) -> rusqlite::Result<StoredHistoryEntry> {
+    let display_cwd: String = row.get(1)?;
+    let submitted_millis: i64 = row.get(3)?;
+    Ok(StoredHistoryEntry {
+        command: command.to_owned(),
+        cwd: PathBuf::from(display_cwd),
+        submitted_at: sql_millis_to_system_time(submitted_millis),
+        key,
+    })
 }

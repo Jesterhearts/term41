@@ -51,7 +51,7 @@ pub fn open(path: &Path) -> Result<HistoryStore, HistoryError> {
 fn open_store(database: &DatabaseFile) -> Result<(Connection, Connection), HistoryError> {
     let writer = open_connection(database)?;
     initialize_schema(&writer)?;
-    let reader = open_connection(database)?;
+    let reader = open_scan_reader(database)?;
     Ok((reader, writer))
 }
 
@@ -357,6 +357,9 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
     if version > SCHEMA_VERSION {
         return Err(HistoryError::UnsupportedSchema(version));
     }
+    if version == SCHEMA_VERSION && schema_ready(conn)? {
+        return Ok(());
+    }
     let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let version = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version > SCHEMA_VERSION {
@@ -398,11 +401,7 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
     if version < 3 {
         transaction.execute_batch(
             "ALTER TABLE commands_by_cwd ADD COLUMN submission_order INTEGER;
-             ALTER TABLE commands_global ADD COLUMN submission_order INTEGER;
-             CREATE UNIQUE INDEX commands_global_submission_order
-                 ON commands_global (submission_order) WHERE submission_order IS NOT NULL;
-             DROP INDEX IF EXISTS commands_by_cwd_recent;
-             DROP INDEX IF EXISTS commands_global_recent;",
+             ALTER TABLE commands_global ADD COLUMN submission_order INTEGER;",
         )?;
         // Rewriting the same version changes data_version on other connections.
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -410,7 +409,11 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
     // These indexes also apply to existing version 3 databases. Older builds
     // can still use the same tables and schema version.
     transaction.execute_batch(
-        "CREATE INDEX IF NOT EXISTS commands_by_cwd_entry_listing_order
+        "CREATE UNIQUE INDEX IF NOT EXISTS commands_global_submission_order
+             ON commands_global (submission_order) WHERE submission_order IS NOT NULL;
+         DROP INDEX IF EXISTS commands_by_cwd_recent;
+         DROP INDEX IF EXISTS commands_global_recent;
+         CREATE INDEX IF NOT EXISTS commands_by_cwd_entry_listing_order
              ON commands_by_cwd (cwd_key, command, submission_order DESC, id DESC);
          CREATE INDEX IF NOT EXISTS commands_global_entry_listing_order
              ON commands_global (cwd_key, command, submission_order DESC, id DESC);
@@ -424,6 +427,25 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
     transaction.commit()?;
     conn.execute_batch("PRAGMA journal_mode = WAL;")?;
     Ok(())
+}
+
+fn schema_ready(conn: &Connection) -> rusqlite::Result<bool> {
+    let journal_mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    if journal_mode != "wal" {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT count(*) FILTER (WHERE name IN (
+             'commands_by_cwd_insertion_order', 'commands_global_submission_order',
+             'commands_by_cwd_entry_listing_order', 'commands_global_entry_listing_order',
+             'commands_by_cwd_listing_order', 'commands_global_listing_order'
+         )) = 6 AND count(*) FILTER (WHERE name IN (
+             'commands_by_cwd_recent', 'commands_global_recent',
+             'commands_by_cwd_entry_key', 'commands_global_entry_key'
+         )) = 0 FROM sqlite_master WHERE type = 'index'",
+        [],
+        |row| row.get(0),
+    )
 }
 
 #[cfg(test)]
@@ -445,6 +467,33 @@ mod tests {
     use crate::tests::temp_root;
     #[cfg(unix)]
     use crate::visit_command_pages;
+
+    #[test]
+    fn initialized_store_opens_with_a_read_only_reader_while_a_writer_is_active() {
+        let root = temp_root("open_initialized_store_with_active_writer");
+        let path = root.join("history.sqlite3");
+        let store = open(&path).unwrap();
+        let mut writer = store.writer.lock();
+        let writing = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+
+        let reopened = open(&path).unwrap();
+        assert!(
+            reopened
+                .reader
+                .lock()
+                .is_readonly(rusqlite::MAIN_DB)
+                .unwrap()
+        );
+        assert!(all_commands(&reopened).unwrap().is_empty());
+
+        drop(reopened);
+        drop(writing);
+        drop(writer);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

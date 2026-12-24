@@ -2,6 +2,7 @@ use std::path::Path;
 
 use rusqlite::Connection;
 use rusqlite::Transaction;
+use rusqlite::TransactionBehavior;
 use rusqlite::params;
 
 use crate::DirectoryKey;
@@ -48,7 +49,7 @@ fn delete_with_cleanup(
     cleanup: impl FnOnce(&mut Connection) -> Result<(), HistoryError>,
 ) -> Result<DeletionOutcome, HistoryError> {
     let mut conn = store.writer.lock();
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let deleted_rows = delete_rows(&tx)?;
     tx.commit()?;
     Ok(DeletionOutcome {
@@ -104,10 +105,14 @@ pub fn delete_entries(
     let mut outcome = delete_with_cleanup(
         store,
         |tx| {
+            let mut cwd =
+                tx.prepare("DELETE FROM commands_by_cwd WHERE cwd_key = ?1 AND command = ?2")?;
+            let mut global =
+                tx.prepare("DELETE FROM commands_global WHERE cwd_key = ?1 AND command = ?2")?;
             let mut deleted = 0;
             for key in keys {
-                let rows = delete_cwd_command_rows(tx, &key.cwd_key, &key.command)?
-                    + delete_global_command_rows(tx, &key.cwd_key, &key.command)?;
+                let params = params![key.cwd_key, key.command];
+                let rows = cwd.execute(params)? + global.execute(params)?;
                 deleted += rows;
                 deleted_entries += usize::from(rows != 0);
             }
@@ -129,28 +134,6 @@ fn delete_directory_rows(
     )? + tx.execute(
         "DELETE FROM commands_global WHERE cwd_key = ?1",
         params![cwd_key],
-    )?)
-}
-
-fn delete_cwd_command_rows(
-    tx: &Transaction<'_>,
-    cwd_key: &str,
-    command: &str,
-) -> Result<usize, HistoryError> {
-    Ok(tx.execute(
-        "DELETE FROM commands_by_cwd WHERE cwd_key = ?1 AND command = ?2",
-        params![cwd_key, command],
-    )?)
-}
-
-fn delete_global_command_rows(
-    tx: &Transaction<'_>,
-    cwd_key: &str,
-    command: &str,
-) -> Result<usize, HistoryError> {
-    Ok(tx.execute(
-        "DELETE FROM commands_global WHERE cwd_key = ?1 AND command = ?2",
-        params![cwd_key, command],
     )?)
 }
 
