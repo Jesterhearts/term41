@@ -513,7 +513,8 @@ fn main() -> ExitCode {
             #[cfg(windows)]
             println!(
                 "  --cmd COMMAND_STRING  Run one command string in system cmd.exe in a dedicated \
-                 process"
+                 process\n\nEnvironment: TERM41_PROFILE_DIR sets an absolute directory for \
+                 configuration, data and logs."
             );
             #[cfg(unix)]
             println!(

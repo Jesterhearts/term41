@@ -100,13 +100,28 @@ pub(crate) fn expand_path(path: PathBuf) -> PathBuf {
     }
 }
 
+/// Optional absolute root for this process's configuration, data and logs.
+pub fn profile_dir() -> Option<PathBuf> {
+    std::env::var_os("TERM41_PROFILE_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
 /// Directory for Term41's local application data.
 pub fn data_dir_path() -> Option<PathBuf> {
-    dirs::data_dir().map(|d| d.join("term41"))
+    profile_dir()
+        .map(|dir| dir.join("data"))
+        .or_else(|| dirs::data_dir().map(|dir| dir.join("term41")))
+}
+
+fn config_dir_path() -> Option<PathBuf> {
+    profile_dir()
+        .map(|dir| dir.join("config"))
+        .or_else(|| dirs::config_dir().map(|dir| dir.join("term41")))
 }
 
 pub fn scripts_dir_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("term41").join("scripts"))
+    config_dir_path().map(|dir| dir.join("scripts"))
 }
 
 /// Load configuration and notify the caller when config or scripts change.
@@ -201,7 +216,7 @@ pub fn shell_integration() -> crate::ShellIntegrationConfig {
 }
 
 fn config_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("term41").join("config.toml"))
+    config_dir_path().map(|dir| dir.join("config.toml"))
 }
 
 fn watch_config_dir(

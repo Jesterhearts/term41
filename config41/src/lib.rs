@@ -56,6 +56,8 @@ pub(crate) use runtime::expand_path;
 #[cfg(feature = "file-config")]
 pub use runtime::init_config;
 #[cfg(feature = "file-config")]
+pub use runtime::profile_dir;
+#[cfg(feature = "file-config")]
 pub use runtime::scripts_dir_path;
 #[cfg(feature = "file-config")]
 pub use runtime::shell_integration;

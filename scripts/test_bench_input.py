@@ -1,4 +1,4 @@
-"""Test benchmark shutdown without a terminal or X11 server."""
+"""Test benchmark isolation and shutdown without a terminal or X11 server."""
 
 import os
 import signal
@@ -38,6 +38,7 @@ class NativeInputTests(unittest.TestCase):
 
 
 class BenchmarkIsolationTests(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "win32", "requires XDG state directory")
     def test_launch_keeps_logs_out_of_inherited_state_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory) / "home"
@@ -48,13 +49,18 @@ class BenchmarkIsolationTests(unittest.TestCase):
 import os
 from pathlib import Path
 
+assert "TERM41_PROFILE_DIR" not in os.environ
 state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
 log = state / "term41/logs/benchmark.log"
 log.parent.mkdir(parents=True)
 log.write_text("benchmark", encoding="ascii")
 """
             with (
-                mock.patch.dict(os.environ, XDG_STATE_HOME=str(inherited_state)),
+                mock.patch.dict(
+                    os.environ,
+                    XDG_STATE_HOME=str(inherited_state),
+                    TERM41_PROFILE_DIR=str(inherited_state),
+                ),
                 bench_input.launch(sys.executable, home, "-c", write_log) as proc,
             ):
                 output = proc.communicate(timeout=5)[0]
@@ -63,6 +69,62 @@ log.write_text("benchmark", encoding="ascii")
             self.assertEqual(list(inherited_state.iterdir()), [])
             log = home / ".local/state/term41/logs/benchmark.log"
             self.assertEqual(log.read_text(encoding="ascii"), "benchmark")
+
+    def test_windows_launch_replaces_the_inherited_profile(self):
+        run_benchmark = """
+import os
+from pathlib import Path
+
+profile = Path(os.environ["TERM41_PROFILE_DIR"])
+(profile / "data/startup_background_.png").unlink()
+(profile / "logs/benchmark.log").write_text("benchmark", encoding="ascii")
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            inherited = Path(directory) / "inherited"
+            home = Path(directory) / "benchmark"
+            for profile in (inherited, home):
+                (profile / "data").mkdir(parents=True)
+                (profile / "logs").mkdir()
+                (profile / "data/startup_background_.png").write_bytes(b"wallpaper")
+            with (
+                mock.patch.object(sys, "platform", "win32"),
+                mock.patch.dict(os.environ, TERM41_PROFILE_DIR=str(inherited)),
+                mock.patch.object(
+                    bench_input.subprocess,
+                    "check_output",
+                    return_value=b"TERM41_PROFILE_DIR",
+                ) as probe,
+                bench_input.launch(sys.executable, home, "-c", run_benchmark) as proc,
+            ):
+                output = proc.communicate(timeout=5)[0]
+                self.assertEqual(proc.returncode, 0, output)
+
+            self.assertEqual(probe.call_args.args, ([sys.executable, "--help"],))
+            self.assertEqual(
+                probe.call_args.kwargs["env"]["TERM41_PROFILE_DIR"], str(home.resolve())
+            )
+            self.assertFalse((home / "data/startup_background_.png").exists())
+            self.assertEqual(
+                (home / "logs/benchmark.log").read_text(encoding="ascii"), "benchmark"
+            )
+            self.assertEqual(
+                (inherited / "data/startup_background_.png").read_bytes(), b"wallpaper"
+            )
+            self.assertEqual(list((inherited / "logs").iterdir()), [])
+
+    def test_windows_rejects_unisolated_binaries_before_launch(self):
+        with (
+            tempfile.TemporaryDirectory() as home,
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(
+                bench_input.subprocess, "check_output", return_value=b"--help"
+            ),
+            mock.patch.object(bench_input.subprocess, "Popen") as popen,
+            self.assertRaisesRegex(RuntimeError, "requires TERM41_PROFILE_DIR support"),
+            bench_input.launch("old-term41.exe", home, "cmd.exe"),
+        ):
+            self.fail("launched an old build under the real Windows profile")
+        popen.assert_not_called()
 
 
 @unittest.skipUnless(bench_input.X11, "requires X11 mocks and POSIX signals")

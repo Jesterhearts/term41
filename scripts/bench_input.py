@@ -6,6 +6,7 @@ Run after cargo build --release, with no builds or tests running:
 Uses events addressed only to the benchmark PID. Latency includes event
 dispatch, the terminal and the foreground process. It excludes physical
 keyboard and display latency. Windows measures ordinary keys only.
+On Windows, use a term41 build that supports TERM41_PROFILE_DIR.
 On X11 use --visual for a separate five-second snapshot and window pixel check.
 The trace measures live frames from ordinary output without synchronized updates.
 """
@@ -68,10 +69,10 @@ def flood(path, visual):
 
 @contextmanager
 def launch(binary, home, *args, output=subprocess.PIPE, log="info"):
+    home = str(Path(home).resolve())
     env = dict(os.environ, RUST_LOG=log, HOME=home, XDG_RUNTIME_DIR=home)
-    if sys.platform == "win32":
-        env["USERPROFILE"] = str(home)
     for name in (
+        "TERM41_PROFILE_DIR",
         "WAYLAND_DISPLAY",
         "WAYLAND_SOCKET",
         "XDG_CONFIG_HOME",
@@ -81,6 +82,15 @@ def launch(binary, home, *args, output=subprocess.PIPE, log="info"):
     ):
         env.pop(name, None)
     env.setdefault("XAUTHORITY", str(Path.home() / ".Xauthority"))
+    if sys.platform == "win32":
+        env.update(USERPROFILE=home, TERM41_PROFILE_DIR=home)
+        # Older builds ignore the override. Check before they can touch the
+        # Known Folders for the actual Windows profile.
+        help_output = subprocess.check_output(
+            [binary, "--help"], env=env, stderr=subprocess.STDOUT, timeout=5
+        )
+        if b"TERM41_PROFILE_DIR" not in help_output:
+            raise RuntimeError("Windows benchmark requires TERM41_PROFILE_DIR support")
     proc = subprocess.Popen(
         [binary, *args], env=env, stderr=subprocess.STDOUT, stdout=output
     )
