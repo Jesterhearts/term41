@@ -235,18 +235,24 @@ fn recording_failure_title(
     }
 }
 
+const ABANDON_RECORDING_WARNING: &str = "Unsaved recordings may be lost";
+
 fn show_failed_recording_close(
     host: &mut WindowHost,
     still_finishing: bool,
 ) {
-    let confirm = if still_finishing {
-        "Enter: abort & close"
-    } else {
-        "Enter: close anyway"
-    };
     let title =
         recording_failure_title(host.modals.recording_close_failures.len(), still_finishing);
-    show_recording_failures(host, vec![title, confirm.into()]);
+    let lines = if still_finishing {
+        vec![
+            title,
+            ABANDON_RECORDING_WARNING.into(),
+            "Enter: close now".into(),
+        ]
+    } else {
+        vec![title, "Enter: close anyway".into()]
+    };
+    show_recording_failures(host, lines);
 }
 
 fn show_recording_failures(
@@ -463,7 +469,8 @@ fn finalize_recordings(
         Some(
             RecordingPopupView::new(vec![
                 "Finishing recordings".into(),
-                "Enter: close now with partial files".into(),
+                ABANDON_RECORDING_WARNING.into(),
+                "Enter: close now".into(),
             ])
             .with_detail(close_message.into()),
         ),
@@ -778,6 +785,20 @@ fn close_waits_for_a_manual_stop_already_draining_output() {
         host.modals.recording_popup,
         Some(RecordingPopupState::FinishingWindow { .. })
     ));
+    assert_eq!(
+        host.render
+            .input_state
+            .lock()
+            .recording_popup
+            .as_ref()
+            .unwrap()
+            .lines,
+        [
+            "Finishing recordings",
+            "Unsaved recordings may be lost",
+            "Enter: close now",
+        ]
+    );
     assert!(actions.try_recv().is_err());
 
     recorder.stop();
@@ -1350,7 +1371,7 @@ fn failed_recording_close_warns_until_the_remaining_flush_finishes() {
         let (mut host, _) = super::test_support::headless_host();
         let (send, actions) = mpsc::channel();
         host.render.event_tx = send;
-        host.metrics.window_size = (176, 48);
+        host.metrics.window_size = (272, 64);
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
@@ -1388,7 +1409,11 @@ fn failed_recording_close_warns_until_the_remaining_flush_finishes() {
         let warning = view(&host);
         assert_eq!(
             warning.lines,
-            ["Failed; still saving", "Enter: abort & close"]
+            [
+                "Failed; still saving",
+                "Unsaved recordings may be lost",
+                "Enter: close now",
+            ]
         );
         close_key(&mut host);
         assert!(actions.try_recv().is_err());

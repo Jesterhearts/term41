@@ -730,11 +730,14 @@ term41 shows a notification when output recording starts. Saved recordings use t
 directory. A recording stops at 128 MiB or when the storage cannot keep up with terminal output.
 When you stop a recording, it includes output already buffered when the terminal worker handles the
 stop request. Output received after that cutoff is excluded. term41 indicates whether the recording
-finished, reached the limit, or contains only partial output. Starting a recording removes the
-oldest completed recordings as needed to keep retained recordings within 1 GiB and 64 files. Active
-recordings reserve up to 128 MiB each and are never removed by this cleanup. If a retired file
-cannot be deleted, it can temporarily use disk space beyond the retention budget. The next recording
-start retries the deletion.
+finished, reached the limit, or contains only partial output. If you press **Enter** to close
+immediately while recordings are still finishing, term41 may discard recordings that do not yet have
+a final file. Recordings that already have files may be incomplete.
+
+Starting a recording removes the oldest completed recordings as needed to keep retained recordings
+within 1 GiB and 64 files. Active recordings reserve up to 128 MiB each and are never removed by
+this cleanup. If a retired file cannot be deleted, it can temporarily use disk space beyond the
+retention budget. The next recording start retries the deletion.
 
 </details>
 

@@ -151,8 +151,9 @@ mod tests {
     #[test]
     fn compact_recording_hint_does_not_unlock_confirmation() {
         let popup = RecordingPopup::new(vec![
-            "Recording incomplete".into(),
-            "Enter: close with partial files".into(),
+            "Finishing recordings".into(),
+            "Unsaved recordings may be lost".into(),
+            "Enter: close now".into(),
         ]);
         let layout = FrameLayout {
             cell_w: 8.0,
@@ -200,8 +201,9 @@ mod tests {
     #[test]
     fn required_prompt_precedes_elided_details() {
         let popup = RecordingPopup::new(vec![
-            "Recording incomplete".into(),
-            "Enter: close with partial files".into(),
+            "Finishing recordings".into(),
+            "Unsaved recordings may be lost".into(),
+            "Enter: close now".into(),
         ])
         .with_detail("界e\u{301}".repeat(40));
         let layout = FrameLayout {
@@ -233,28 +235,32 @@ mod tests {
             })
             .collect::<Vec<_>>()
         };
-        let compact = labels(72.0);
+        let compact = labels(88.0);
         assert_eq!(
             compact,
-            ["Recording incomplete", "Enter: close with partial files"]
+            [
+                "Finishing recordings",
+                "Unsaved recordings may be lost",
+                "Enter: close now",
+            ]
         );
-        let with_detail = labels(88.0);
-        assert_eq!(&with_detail[..2], compact);
-        assert_eq!(with_detail[2], format!("{}…", "界e\u{301}".repeat(10)));
-        assert_eq!(labels(152.0)[2..].concat(), "界e\u{301}".repeat(40));
+        let with_detail = labels(104.0);
+        assert_eq!(&with_detail[..3], compact);
+        assert_eq!(with_detail[3], format!("{}…", "界e\u{301}".repeat(10)));
+        assert_eq!(labels(168.0)[3..].concat(), "界e\u{301}".repeat(40));
 
         let mut geometry = ConsentGeometry {
             cell: (layout.cell_w, layout.cell_h),
-            surface: (284.0, 72.0),
+            surface: (284.0, 88.0),
             tab_bar_h: layout.tab_bar_h,
         };
         assert!(!popup.was_presented_at(geometry, layout.gutter_px));
         popup.acknowledge_if_readable(geometry, layout.gutter_px, Instant::now());
         assert!(popup.was_presented_at(geometry, layout.gutter_px));
-        geometry.surface.0 -= 16.0;
+        geometry.surface.0 -= 24.0;
         assert!(!popup.was_presented_at(geometry, layout.gutter_px));
         popup.acknowledge_if_readable(geometry, layout.gutter_px, Instant::now());
         assert!(!popup.was_presented_at(geometry, layout.gutter_px));
-        assert!(labels(56.0).iter().all(|line| !line.contains("Enter")));
+        assert!(labels(72.0).iter().all(|line| !line.contains("Enter")));
     }
 }
