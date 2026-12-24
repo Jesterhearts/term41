@@ -28,10 +28,12 @@ use crate::TerminalLimits;
 use crate::Viewport;
 use crate::image::KittyPlacementGeometry;
 use crate::image::PendingKittyRoot;
+use crate::image::PlacementAnchor;
 use crate::image::PlacementParent;
 use crate::image::RelativePlacement;
 use crate::image::positioned_kitty_anchor;
-use crate::lifecycle_ops;
+use crate::image::resolve_placement_anchor;
+use crate::image::screen_images;
 use crate::screen;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,10 +273,26 @@ pub(super) fn record_spatial_delete(
     }
     let screen = &terminal.active;
     let index = terminal.images.kitty_images.placement_index();
-    let rendered_base = lifecycle_ops::image_active_rendered_base(screen);
-    let virtual_anchors = std::cell::OnceCell::new();
+    let rendered_base = screen_images::image_active_rendered_base(screen);
     let epoch = terminal.images.screen_epoch;
     let document_base = screen::active_block_document_base(screen);
+    // A pending child has no entry in the screen's physical placement map.
+    let virtual_parents = displays.iter().filter_map(|display| {
+        let target = display.target.upgrade()?;
+        if target.screen_epoch != epoch || target.document_base != document_base {
+            return None;
+        }
+        match resolve_placement_anchor(&screen.images, &index, target.relative?, None).ok()? {
+            PlacementAnchor::Virtual(parent, ..) => Some(parent),
+            PlacementAnchor::Grid(..) => None,
+        }
+    });
+    let virtual_anchors = screen_images::virtual_placement_anchors_for(
+        screen,
+        terminal.viewport.cols,
+        &index,
+        virtual_parents,
+    );
     displays.retain_mut(|display| {
         let Some(target) = display.target.upgrade() else {
             return false;
@@ -290,16 +308,12 @@ pub(super) fn record_spatial_delete(
             (anchor.row as i64, i64::from(anchor.col)),
             &screen.images,
             &index,
-            || {
-                Some(virtual_anchors.get_or_init(|| {
-                    lifecycle_ops::virtual_placement_anchors(screen, terminal.viewport.cols, &index)
-                }))
-            },
+            || Some(&virtual_anchors),
             rendered_base,
         ) else {
             return true;
         };
-        let col = lifecycle_ops::active_image_screen_column(screen, rendered_base, row, col);
+        let col = screen_images::active_image_screen_column(screen, rendered_base, row, col);
         // Approval must use the position and cell size at deletion time.
         let Some(hit) = spatial.at_anchor((row, col), display.z_index, cell_size) else {
             return true;
@@ -694,6 +708,8 @@ pub(super) mod tests {
     use config41::PermissionPolicy;
     use config41::TerminalLimits;
 
+    use crate::graphics::tests::kitty_placeholder;
+    use crate::graphics::tests::kitty_virtual_rgba;
     use crate::graphics::tests::visible_images;
     use crate::settings;
     use crate::test_support::TestTerm;
@@ -1222,6 +1238,42 @@ pub(super) mod tests {
                 ],
                 "{format}"
             );
+        }
+        std::fs::remove_file(raw).unwrap();
+        std::fs::remove_file(png).unwrap();
+    }
+
+    #[test]
+    fn spatial_delete_matches_pending_children_of_a_virtual_parent() {
+        let raw = write_temp_payload("virtual-child-raw", &[255, 0, 0, 255]);
+        let png = write_temp_payload("virtual-child-png", &BASE64.decode(PNG_PIXEL).unwrap());
+        for (path, format) in [(&raw, "f=32,s=1,v=1"), (&png, "f=100")] {
+            let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+            for (column, status) in [(6, "ENOENT"), (7, "OK")] {
+                let mut term = TestTerm::new_80x24();
+                term.process(&kitty_virtual_rgba(7, &[255; 8]));
+                term.process(b"\x1b[1;4H");
+                term.process(kitty_placeholder(7).as_bytes());
+                term.process(
+                    format!("\x1b_Ga=T,t=f,{format},i=47,P=7,H=2,C=1;{encoded}\x1b\\").as_bytes(),
+                );
+                let request = term.effects.kitty_file_requests.pop().unwrap();
+
+                term.process(format!("\x1b_Ga=d,d=p,x={column},y=1\x1b\\").as_bytes());
+                let response = term.inner.apply_kitty_file_request(request);
+                assert_eq!(
+                    response.host_bytes,
+                    format!("\x1b_Gi=47;{status}\x1b\\").as_bytes(),
+                    "{format}: column {column}"
+                );
+                assert_eq!(
+                    visible_images(&term)
+                        .into_iter()
+                        .find(|image| image.kitty_image_id == Some(47))
+                        .map(|image| image.screen_col),
+                    (status == "OK").then_some(5)
+                );
+            }
         }
         std::fs::remove_file(raw).unwrap();
         std::fs::remove_file(png).unwrap();
