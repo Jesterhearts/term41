@@ -36,6 +36,27 @@ pub struct TabBarPlan {
     pub tooltip: Option<TabTooltip>,
 }
 
+impl TabBarPlan {
+    pub fn spark_animates(
+        &self,
+        surface: (f32, f32),
+        tab_bar_h: f32,
+    ) -> bool {
+        self.tabs.iter().chain(&self.dragged_tab).any(|tab| {
+            tab.activity
+                .as_ref()
+                .is_some_and(|activity| activity.state == ActivityState::Working)
+                && tab_spark_bounds_visible(tab.x, tab.width, tab.active, surface, tab_bar_h)
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct PaintedTabBar {
+    pub tooltip: Option<TabTooltip>,
+    pub spark_animates: bool,
+}
+
 pub struct TabTooltip {
     pub x: f32,
     pub width: f32,
@@ -397,24 +418,40 @@ pub fn activity_animates(activity: Option<&TabActivity>) -> bool {
     activity.is_some_and(|activity| activity.state == ActivityState::Working)
 }
 
+/// Check spark visibility when the caller has not built a tab bar paint plan.
 pub fn tab_spark_animates(
     entries: &[TabBarEntry<'_>],
-    (surface_w, surface_h): (f32, f32),
+    surface: (f32, f32),
     cell_w: f32,
     tab_bar_h: f32,
 ) -> bool {
-    let layout = build_tab_bar_layout(entries.len(), surface_w, cell_w);
+    let layout = build_tab_bar_layout(entries.len(), surface.0, cell_w);
     entries.iter().zip(&layout.tabs).any(|(entry, region)| {
         let TabBarEntry::Tab(tab) = entry else {
             return false;
         };
-        if !activity_animates(tab.activity) {
-            return false;
-        }
-        let x = tab_left(tab.drag_left, region, &layout);
-        let (top, bottom) = tab_vertical_bounds(tab_bar_h, tab.active);
-        (x + region.width).round() > x.round() && bottom.min(surface_h) > top
+        activity_animates(tab.activity)
+            && tab_spark_bounds_visible(
+                tab_left(tab.drag_left, region, &layout),
+                region.width,
+                tab.active,
+                surface,
+                tab_bar_h,
+            )
     })
+}
+
+fn tab_spark_bounds_visible(
+    x: f32,
+    width: f32,
+    active: bool,
+    (surface_w, surface_h): (f32, f32),
+    tab_bar_h: f32,
+) -> bool {
+    let left = x.round().max(0.0);
+    let right = (x + width).round().min(surface_w);
+    let (top, bottom) = tab_vertical_bounds(tab_bar_h, active);
+    right > left && bottom.min(surface_h) > top
 }
 
 fn tab_vertical_bounds(
@@ -1007,6 +1044,45 @@ mod tests {
     #[test]
     fn label_fit_prefers_top_inset_when_ink_is_taller_than_row() {
         assert_eq!(fitted_ink_origin_y(0.0, 10.0, -3.0, 12.0), 4.0);
+    }
+
+    #[test]
+    fn spark_visibility_uses_the_clipped_dragged_tab_in_the_plan() {
+        let activity = TabActivity {
+            state: ActivityState::Working,
+            progress: None,
+            detail: None,
+        };
+        let tabs = [
+            TabBarEntry::DropSlot,
+            TabBarEntry::Tab(crate::TabInfo {
+                label: "Build",
+                active: true,
+                activity: Some(&activity),
+                drag_left: Some(20.0),
+            }),
+        ];
+        let mut fonts = test_fonts();
+        let plan = build_tab_bar_plan(
+            &tabs,
+            &ColorPalette::default(),
+            "+".into(),
+            None,
+            false,
+            400.0,
+            &mut fonts,
+        );
+        assert!(plan.tabs.is_empty());
+        let dragged = plan.dragged_tab.as_ref().unwrap();
+        let left = dragged.x.round();
+        let top = tab_vertical_bounds(20.0, true).0;
+        assert!(left > 0.0);
+        assert!(!plan.spark_animates((left, 400.0), 20.0));
+        assert!(!plan.spark_animates((400.0, top), 20.0));
+        assert!(plan.spark_animates((left + 20.0, top + 1.0), 20.0));
+        let cell_w = fonts.cell_width as f32;
+        assert!(!tab_spark_animates(&tabs, (400.0, top), cell_w, 20.0));
+        assert!(tab_spark_animates(&tabs, (400.0, top + 1.0), cell_w, 20.0));
     }
 
     #[test]

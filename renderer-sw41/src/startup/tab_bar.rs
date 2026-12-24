@@ -7,6 +7,7 @@ use renderer41::TabBarEntry;
 use renderer41::TabBarHover;
 use renderer41::card::CardStyle;
 use renderer41::card::card_paint;
+use renderer41::paint::PaintedTabBar;
 use renderer41::paint::TabTooltip;
 use renderer41::paint::build_tab_bar_plan;
 use renderer41::paint::centered_ink_origin_x;
@@ -39,9 +40,9 @@ pub(super) fn paint_tab_bar(
     hovered_button: Option<TabBarHover>,
     maximized: bool,
     elapsed: Duration,
-) -> Option<TabTooltip> {
+) -> PaintedTabBar {
     if tab_bar_h == 0 {
-        return None;
+        return PaintedTabBar::default();
     }
     let plan = build_tab_bar_plan(
         tabs,
@@ -128,7 +129,10 @@ pub(super) fn paint_tab_bar(
         );
     }
 
-    plan.tooltip
+    PaintedTabBar {
+        spark_animates: plan.spark_animates((width as f32, height as f32), tab_bar_h as f32),
+        tooltip: plan.tooltip,
+    }
 }
 
 pub(super) fn paint_tab_label(
@@ -428,7 +432,8 @@ mod tests {
                 hovered,
                 false,
                 Duration::ZERO,
-            );
+            )
+            .tooltip;
 
             assert_eq!(tooltip.is_some(), hovered.is_some());
             if let Some(tooltip) = tooltip {

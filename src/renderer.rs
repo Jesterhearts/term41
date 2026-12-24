@@ -38,6 +38,8 @@ pub(crate) use renderer41::PreeditState;
 pub(crate) use renderer41::TabBarHover;
 pub(crate) use renderer41::TabContextMenu;
 pub(crate) use renderer41::compute_gutter_width;
+use renderer41::frame_state::FrameChrome;
+use renderer41::frame_state::TerminalFrame;
 use renderer41::frame_state::TerminalFrameMode;
 #[cfg(not(any(feature = "hardware-accelerated", test)))]
 use renderer41::frame_state::apply_sticky_prompt;
@@ -92,9 +94,8 @@ use crate::window_host::report_unhandled_action;
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "hardware-accelerated")] {
-        use renderer_hw41::{AcquiredFrame, PresentedFrame, Renderer, WindowControls};
+        use renderer_hw41::{AcquiredFrame, PresentedScene, Renderer};
         use renderer41::{TAB_SPARK_INTERVAL, should_suspend_terminal_area};
-        use renderer41::paint::tab_spark_animates;
         use terminal41::VisibleImage;
         use self::tab_presentation::{PresentedTabBar, TabBarPresentation};
     }
@@ -231,7 +232,6 @@ struct TabPresentation {
     route: Arc<session::SessionRoute>,
     frame: PreparedTerminalFrame,
     tab_bar: PresentedTabBar,
-    spark: bool,
     image_tooltips_possible: bool,
 }
 
@@ -265,6 +265,7 @@ pub struct RenderHost {
     #[cfg(feature = "hardware-accelerated")]
     last_rendered_tab_id: Option<TabId>,
     #[cfg(feature = "hardware-accelerated")]
+    // Whether the last presented scene freezes terminal contents.
     terminal_area_suspended: bool,
     #[cfg(feature = "hardware-accelerated")]
     tab_spark_visible: bool,
@@ -355,6 +356,26 @@ pub(crate) struct PreparedTerminalFrame {
     source: TerminalFrameSource,
 }
 
+pub(crate) fn frame_chrome<'a>(
+    interaction: &'a InteractionPresentation,
+    tabs: &'a [renderer41::TabBarEntry<'a>],
+    new_tab_text: smol_str::SmolStr,
+    maximized: bool,
+) -> FrameChrome<'a> {
+    FrameChrome {
+        tabs,
+        new_tab_text,
+        hovered_button: interaction.hovered_button,
+        maximized,
+        tab_menu: interaction
+            .tab_context_menu
+            .as_ref()
+            .map(|menu| (menu.x, menu.hovered_item)),
+        gutter_popup: interaction.gutter_popup.as_ref(),
+        command_editor: interaction.command_editor.as_ref(),
+    }
+}
+
 impl PreparedTerminalFrame {
     fn new(
         route: &session::SessionRoute,
@@ -382,6 +403,20 @@ impl PreparedTerminalFrame {
             TerminalFrameSource::PendingSnapshot { reuse_rows } => TerminalFrameMode::Frozen {
                 refresh_rows: !reuse_rows,
             },
+        }
+    }
+
+    pub(crate) fn render_input(
+        &self,
+        tab_id: TabId,
+    ) -> TerminalFrame<'_> {
+        TerminalFrame {
+            tab_id,
+            snapshot: &self.scene.snapshot,
+            images: &self.scene.images,
+            mode: self.mode(),
+            blink_sampled_at: self.scene.blink_sampled_at,
+            selection: self.captured_selection.as_ref(),
         }
     }
 
@@ -1461,7 +1496,7 @@ impl RenderHost {
         let (suspended, spark, images) = match &self.pending_tab {
             Some(tab) => (
                 tab.frame.mode().is_frozen(),
-                tab.spark,
+                renderer.pending_tab_spark_animates(),
                 &tab.frame.scene.images,
             ),
             None => (
@@ -2098,7 +2133,11 @@ impl RenderHost {
     fn finish_pending_frame(&mut self) {
         let _span = tracing::trace_span!(target: "term41_render", "present_pending").entered();
         let tab = self.pending_tab.take();
-        if let Some(presented) = self.renderer.as_mut().and_then(Renderer::present_pending) {
+        if let Some(presented) = self
+            .renderer
+            .as_mut()
+            .and_then(Renderer::present_pending_scene)
+        {
             if let Some(tab) = tab {
                 self.record_tab_presentation(tab, presented);
             } else if self.tabs.is_empty() {
@@ -2118,26 +2157,20 @@ impl RenderHost {
         let renderer = self.renderer.as_mut()?;
         let (acquired, background) = acquire_with_background(renderer)?;
         let snapshot = empty_window_snapshot(&self.config);
-        let controls = WindowControls {
-            hovered: None,
-            maximized: false,
-            tab_menu: None,
-        };
-        let presented = renderer.render(
+        let presented = renderer.render_frame(
             acquired,
             &mut self.font_system,
-            self.active_tab_id,
-            &[],
-            &snapshot,
-            &[],
-            self.config.new_tab_text.clone(),
-            &controls,
-            None,
+            TerminalFrame {
+                tab_id: self.active_tab_id,
+                snapshot: &snapshot,
+                images: &[],
+                mode: TerminalFrameMode::Live,
+                blink_sampled_at: Instant::now(),
+                selection: None,
+            },
             Default::default(),
-            None,
+            Default::default(),
             false,
-            Instant::now(),
-            None,
         );
         if presented.is_some() {
             self.record_empty_presentation();
@@ -2224,24 +2257,13 @@ impl RenderHost {
             state.image_tooltips_possible |= image_tooltips_possible;
             InteractionPresentation::capture(&state, Some(active_tab_id))
         };
-        let controls = WindowControls {
-            hovered: interaction.hovered_button,
-            maximized: self
-                .window
-                .as_deref()
-                .is_some_and(crate::window_host::window_is_expanded),
-            tab_menu: interaction
-                .tab_context_menu
-                .as_ref()
-                .map(|m| (m.x, m.hovered_item)),
-        };
         frame.filter_interaction(&mut interaction);
         let mode = frame.mode();
         let frozen = mode.is_frozen();
         drop(prepare);
         // Installing a new wallpaper can invalidate the terminal layer.
         let (acquired, background) = acquire_with_background(renderer)?;
-        let suspend_terminal_area = should_suspend_terminal_area(
+        let reuse_terminal_layer = should_suspend_terminal_area(
             active_tab_id,
             self.last_rendered_tab_id,
             matches!(
@@ -2256,24 +2278,25 @@ impl RenderHost {
         if !frozen {
             frame.scene.blink_sampled_at = Instant::now();
         }
-        if !suspend_terminal_area && (frozen || self.terminal_area_suspended) {
+        if !reuse_terminal_layer && (frozen || self.terminal_area_suspended) {
             renderer.invalidate_terminal_rows();
         }
-        let presented = renderer.render(
-            acquired,
-            &mut self.font_system,
-            active_tab_id,
-            &frame.scene.images,
-            &frame.scene.snapshot,
+        let overlays = std::mem::take(&mut interaction.overlays);
+        let chrome = frame_chrome(
+            &interaction,
             &tab_infos,
             self.config.new_tab_text.clone(),
-            &controls,
-            interaction.gutter_popup.as_ref(),
-            interaction.overlays,
-            interaction.command_editor.as_ref(),
-            suspend_terminal_area,
-            frame.scene.blink_sampled_at,
-            frame.captured_selection.as_ref(),
+            self.window
+                .as_deref()
+                .is_some_and(crate::window_host::window_is_expanded),
+        );
+        let presented = renderer.render_frame(
+            acquired,
+            &mut self.font_system,
+            frame.render_input(active_tab_id),
+            chrome,
+            overlays,
+            reuse_terminal_layer,
         );
         let width = renderer.surface_width();
         let presentation = TabPresentation {
@@ -2281,12 +2304,6 @@ impl RenderHost {
             route: tab.route.clone(),
             frame,
             image_tooltips_possible,
-            spark: tab_spark_animates(
-                &tab_infos,
-                (width as f32, self.window_size.1 as f32),
-                self.font_system.cell_width as f32,
-                renderer41::layout::tab_bar_height(self.font_system.cell_height) as f32,
-            ),
             tab_bar: PresentedTabBar::new(
                 width,
                 self.font_system.cell_width,
@@ -2311,18 +2328,17 @@ impl RenderHost {
     fn record_tab_presentation(
         &mut self,
         tab: TabPresentation,
-        presented: PresentedFrame,
+        presented: PresentedScene,
     ) {
         let TabPresentation {
             id: active_tab_id,
             route,
             frame,
             tab_bar,
-            spark,
             image_tooltips_possible,
         } = tab;
         frame.commit_if_presented(&route, true);
-        self.tab_spark_visible = spark;
+        self.tab_spark_visible = presented.tab_spark_animates;
         self.terminal_area_suspended = frame.mode().is_frozen();
         self.last_rendered_tab_id = Some(active_tab_id);
         {
@@ -2337,7 +2353,7 @@ impl RenderHost {
                 .send_lifecycle_event(WindowLifecycleEvent::LaunchPresented);
         }
         self.last_visible_images = frame.scene.images;
-        self.update_ime_cursor_area(presented.ime_anchor);
+        self.update_ime_cursor_area(presented.frame.ime_anchor);
     }
 
     fn update_script_status(

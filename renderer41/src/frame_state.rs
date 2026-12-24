@@ -10,6 +10,9 @@ use terminal41::selection::CapturedSelection;
 use utils41::Instant;
 
 use super::TabId;
+use crate::GutterPopup;
+use crate::TabBarEntry;
+use crate::TabBarHover;
 use crate::layout::command_cursor_shape;
 
 /// Half-period of the cursor blink. xterm uses 530 ms by default.
@@ -59,6 +62,28 @@ impl TerminalFrameMode {
     pub fn is_frozen(self) -> bool {
         matches!(self, Self::Frozen { .. })
     }
+}
+
+/// The scene to paint, independent of any backend's cached pixels.
+pub struct TerminalFrame<'a> {
+    pub tab_id: TabId,
+    pub snapshot: &'a TermSnapshot,
+    pub images: &'a [terminal41::VisibleImage],
+    pub mode: TerminalFrameMode,
+    pub blink_sampled_at: Instant,
+    pub selection: Option<&'a Arc<CapturedSelection>>,
+}
+
+#[derive(Default)]
+pub struct FrameChrome<'a> {
+    pub tabs: &'a [TabBarEntry<'a>],
+    pub new_tab_text: smol_str::SmolStr,
+    pub hovered_button: Option<TabBarHover>,
+    pub maximized: bool,
+    /// Horizontal anchor and hovered item of the open tab menu.
+    pub tab_menu: Option<(f32, Option<usize>)>,
+    pub gutter_popup: Option<&'a GutterPopup>,
+    pub command_editor: Option<&'a CommandLineView>,
 }
 
 /// A capture stays unchanged only while both frames share the same selection,

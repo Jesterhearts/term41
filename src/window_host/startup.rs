@@ -116,12 +116,9 @@ pub(crate) fn present_startup_frame(
         SoftwareScene::Terminal(tab_id) => tab_id,
         SoftwareScene::Background => {
             // A background-only paint does not count as a terminal frame.
-            let delay = presenter
-                .present_initial_surface(window)
-                .inspect_err(|error| {
-                    tracing::warn!("Could not clear the software surface: {error}")
-                })
-                .map(|()| None);
+            let delay = presenter.present_background(window).inspect_err(|error| {
+                tracing::warn!("Could not clear the software surface: {error}")
+            });
             if delay.is_ok() {
                 let mut state = host.render.input_state.lock();
                 state.last_presented_tab = None;
@@ -199,22 +196,16 @@ pub(crate) fn present_startup_frame(
     frame.filter_interaction(&mut interaction);
     let maximized = super::window_is_expanded(window);
 
-    let delay = presenter.present(
+    let delay = presenter.present_frame(
         window,
-        tab_id,
-        frame.scene.snapshot.as_ref().clone(),
-        frame.scene.images.to_vec(),
-        frame.scene.blink_sampled_at,
-        frame.mode(),
-        &tabs,
-        host.metrics.new_tab_text.clone(),
-        interaction.hovered_button,
-        interaction.tab_context_menu.as_ref(),
-        interaction.gutter_popup.as_ref(),
-        interaction.command_editor.as_ref(),
+        frame.render_input(tab_id),
+        renderer::frame_chrome(
+            &interaction,
+            &tabs,
+            host.metrics.new_tab_text.clone(),
+            maximized,
+        ),
         &interaction.overlays,
-        maximized,
-        frame.captured_selection.clone(),
     );
     let success = delay.is_ok();
     frame.commit_if_presented(&tab.route, success);
@@ -352,6 +343,58 @@ fn software_draws_background_between_tabs_only_after_launch_presentation() {
     host.startup.launch_presented = true;
     assert_eq!(software_scene(&host), Some(SoftwareScene::Background));
     assert_eq!(host.input.pending_tab_focus, Some(1));
+}
+
+#[cfg(all(test, target_os = "linux", feature = "oxideav"))]
+#[test]
+#[ignore = "requires a Wayland compositor"]
+fn software_background_only_frame_schedules_live_wallpaper_redraw() {
+    use image41::background::BackgroundPlayback;
+    use winit::event_loop::EventLoop;
+    use winit::platform::wayland::EventLoopBuilderExtWayland;
+
+    let event_loop = EventLoop::builder()
+        .with_any_thread(true)
+        .with_wayland()
+        .build()
+        .unwrap();
+    #[allow(deprecated)]
+    let window = Arc::new(
+        event_loop
+            .create_window(
+                Window::default_attributes()
+                    .with_inner_size(winit::dpi::PhysicalSize::new(128, 96)),
+            )
+            .unwrap(),
+    );
+    let mut presenter = renderer_sw41::StartupPresenter::new(
+        window.clone(),
+        font41::FontSystem::embedded(16.0, 1),
+        window.scale_factor(),
+        false,
+        Instant::now(),
+    )
+    .unwrap();
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("image41/tests/fixtures/vp8-25fps.webm");
+    let mut playback = BackgroundPlayback::open_with_activity(&path, false, false).unwrap();
+    let first = playback.first_frame().unwrap();
+    presenter.set_startup_background(path.clone(), 1.0, playback, Some(first));
+    let (mut host, _) = super::headless_host();
+    host.startup.launch_presented = true;
+    host.startup.presenter = Some(presenter);
+
+    assert!(present_startup_frame(&mut host, &window));
+    assert_eq!(host.startup.next_redraw, None);
+
+    host.startup
+        .presenter
+        .as_mut()
+        .unwrap()
+        .set_background(Some((path, None)), 1.0, false);
+    assert!(present_startup_frame(&mut host, &window));
+    assert!(host.startup.next_redraw.is_some());
+    assert!(host.render.input_state.lock().last_presented_tab.is_none());
 }
 
 #[cfg(all(test, unix))]

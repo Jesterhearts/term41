@@ -22,6 +22,10 @@ pub struct ConsentGeometry {
 pub(crate) struct ConsentPresentation(Arc<Mutex<Option<(ConsentGeometry, Instant)>>>);
 
 impl ConsentPresentation {
+    pub(crate) fn clear(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+
     pub(crate) fn acknowledge(
         &self,
         geometry: ConsentGeometry,

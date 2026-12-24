@@ -1,14 +1,11 @@
 use std::sync::Arc;
-use std::time::Instant;
 
 use font41::FontSystem;
-use renderer41::GutterPopup;
 use renderer41::ResolvedOverlays;
 use renderer41::TabId;
 use renderer41::card::CardStyle;
 use renderer41::overlay::ImeAnchor;
 use renderer41::paint::ImageCoverage;
-use smol_str::SmolStr;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
@@ -170,31 +167,42 @@ pub(super) fn surface_clear_color(
     }
 }
 
+pub(super) struct FrameGeometry {
+    pub geometry: RenderGeometry,
+    pub ime_anchor: Option<ImeAnchor>,
+    pub dialog_text_complete: bool,
+    pub tab_spark_animates: bool,
+}
+
 pub(super) fn build_render_geometry(
     renderer: &mut Renderer,
     font_system: &mut FontSystem,
-    snap: &TermSnapshot,
+    terminal: &super::TerminalFrame<'_>,
     rows: &[Arc<RowSnapshot>],
-    tabs: &[TabBarEntry],
-    new_tab_text: SmolStr,
-    controls: &WindowControls,
-    visible_images: &[VisibleImage],
-    gutter_popup: Option<&GutterPopup>,
+    chrome: super::FrameChrome<'_>,
     overlays: &ResolvedOverlays<'_>,
-    command_editor: Option<&commands41::CommandLineView>,
     layout: &FrameLayout,
     deep_image_coverage: &ImageCoverage,
-    suspend_terminal_area: bool,
-    blink_sampled_at: Instant,
-) -> (RenderGeometry, Option<ImeAnchor>, bool) {
+    reuse_terminal_layer: bool,
+) -> FrameGeometry {
+    let snap = terminal.snapshot;
+    let super::FrameChrome {
+        tabs,
+        new_tab_text,
+        hovered_button,
+        maximized,
+        tab_menu,
+        gutter_popup,
+        command_editor,
+    } = chrome;
     let chrome = overlays.resolve_chrome(
         snap,
-        snap.synchronized_update_active,
-        controls.tab_menu,
+        terminal.mode.is_frozen(),
+        tab_menu,
         gutter_popup,
         command_editor,
     );
-    if !suspend_terminal_area {
+    if !reuse_terminal_layer {
         renderer.terminal_layer.surface_clear_color = surface_clear_color(snap, renderer.bg_alpha);
     }
     let mut geometry = RenderGeometry::default();
@@ -235,8 +243,8 @@ pub(super) fn build_render_geometry(
         layout,
         deep_image_coverage,
         chrome.command_editor,
-        suspend_terminal_area,
-        blink_sampled_at,
+        reuse_terminal_layer,
+        terminal.blink_sampled_at,
         &mut geometry,
     );
 
@@ -254,9 +262,10 @@ pub(super) fn build_render_geometry(
 
     let controls = WindowControls {
         tab_menu: chrome.tab_menu,
-        ..*controls
+        hovered: hovered_button,
+        maximized,
     };
-    let tab_tooltip = render_tab_bar(
+    let tab_bar = render_tab_bar(
         renderer,
         font_system,
         tabs,
@@ -290,7 +299,7 @@ pub(super) fn build_render_geometry(
     );
 
     if chrome.show_tab_tooltip
-        && let Some(tooltip) = &tab_tooltip
+        && let Some(tooltip) = &tab_bar.tooltip
     {
         render_tab_tooltip(
             renderer,
@@ -306,7 +315,7 @@ pub(super) fn build_render_geometry(
 
     if let Some(pointer) = chrome.image_tooltip_pointer
         && let Some(tooltip) = renderer41::overlay::image_tooltip(
-            visible_images,
+            terminal.images,
             pointer,
             layout,
             &snap.palette,
@@ -379,7 +388,12 @@ pub(super) fn build_render_geometry(
         );
     }
 
-    (geometry, ime_anchor, dialog_text_complete)
+    FrameGeometry {
+        geometry,
+        ime_anchor,
+        dialog_text_complete,
+        tab_spark_animates: tab_bar.spark_animates,
+    }
 }
 
 pub(super) fn append_visual_bell_overlay(

@@ -39,13 +39,18 @@ use raster::fill_rect_rgba;
 use raster::pack_rgb;
 use raster::pixel_span;
 use raster::rect_i32;
+#[cfg(feature = "window")]
+use renderer41::DialogPresentation;
 use renderer41::GutterPopup;
 use renderer41::GutterPopupLayout;
 use renderer41::Overlays;
 use renderer41::ResolvedOverlays;
 use renderer41::TAB_SPARK_INTERVAL;
+#[cfg(any(feature = "window", test))]
 use renderer41::TabBarEntry;
+#[cfg(feature = "window")]
 use renderer41::TabBarHover;
+#[cfg(any(feature = "window", test))]
 use renderer41::TabContextMenu;
 use renderer41::TabId;
 use renderer41::TabMenuLayout;
@@ -54,8 +59,11 @@ use renderer41::card::CardStyle;
 use renderer41::card::card_item_paint;
 use renderer41::card::card_paint;
 use renderer41::compute_gutter_width;
+use renderer41::frame_state::FrameChrome;
 use renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
+#[cfg(feature = "window")]
+use renderer41::frame_state::TerminalFrame;
 use renderer41::frame_state::TerminalFrameMode;
 use renderer41::frame_state::blink_phase_off;
 use renderer41::frame_state::cursor_blink_phase;
@@ -79,11 +87,11 @@ use renderer41::paint::row_blink_attrs;
 use renderer41::paint::status_line_chrome_color;
 use renderer41::paint::status_line_marker_glyph;
 use renderer41::paint::status_line_marker_rect;
-use renderer41::paint::tab_spark_animates;
 use renderer41::row_cache::RowChanges;
 use renderer41::row_cache::SnapshotRows;
 use rows::RowPaint;
 use shaped_rows::ShapedRows;
+#[cfg(any(feature = "window", test))]
 use smol_str::SmolStr;
 #[cfg(feature = "window")]
 use softbuffer::Context;
@@ -523,12 +531,19 @@ impl StartupPresenter {
         &mut self,
         window: &Window,
     ) -> Result<(), softbuffer::SoftBufferError> {
+        self.present_background(window).map(|_| ())
+    }
+
+    pub fn present_background(
+        &mut self,
+        window: &Window,
+    ) -> Result<Option<Instant>, softbuffer::SoftBufferError> {
         let size = window.inner_size();
         let width = NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN);
         let height = NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN);
         self.surface.resize(width, height)?;
         let mut buffer = self.surface.buffer_mut()?;
-        paint_background(
+        let (_, deadline) = paint_background(
             self.painter.background.as_mut(),
             &mut buffer,
             width.get() as usize,
@@ -536,7 +551,8 @@ impl StartupPresenter {
             0,
         );
         window.pre_present_notify();
-        buffer.present()
+        buffer.present()?;
+        Ok(deadline)
     }
 
     /// Grid size after reserving space for the gutter and the tab bar.
@@ -649,6 +665,36 @@ impl StartupPresenter {
         maximized: bool,
         captured_selection: Option<Arc<terminal41::selection::CapturedSelection>>,
     ) -> Result<Option<Instant>, softbuffer::SoftBufferError> {
+        self.present_frame(
+            window,
+            TerminalFrame {
+                tab_id,
+                snapshot: &snap,
+                images: &visible_images,
+                mode,
+                blink_sampled_at: sampled_at,
+                selection: captured_selection.as_ref(),
+            },
+            FrameChrome {
+                tabs,
+                new_tab_text,
+                hovered_button,
+                maximized,
+                tab_menu: tab_context_menu.map(|menu| (menu.x, menu.hovered_item)),
+                gutter_popup,
+                command_editor,
+            },
+            overlays,
+        )
+    }
+
+    pub fn present_frame(
+        &mut self,
+        window: &Arc<Window>,
+        terminal: TerminalFrame<'_>,
+        chrome: FrameChrome<'_>,
+        overlays: &Overlays,
+    ) -> Result<Option<Instant>, softbuffer::SoftBufferError> {
         let size = window.inner_size();
         let width = NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN);
         let height = NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN);
@@ -669,27 +715,25 @@ impl StartupPresenter {
         let painted = self.painter.draw(
             buffer.as_mut(),
             size,
-            tab_id,
-            snap,
-            visible_images,
-            sampled_at,
-            mode,
-            captured_selection,
+            terminal.tab_id,
+            terminal.snapshot.clone(),
+            terminal.images.to_vec(),
+            terminal.blink_sampled_at,
+            terminal.mode,
+            terminal.selection.cloned(),
             &overlays,
             StartupChrome {
                 sampled_at: None,
-                tabs,
-                new_tab_text,
-                hovered_button,
-                tab_context_menu,
-                gutter_popup,
-                command_editor,
-                maximized,
+                frame: chrome,
             },
         );
         let presented = buffer.present();
-        overlays.acknowledge_presentation(
-            presented.is_ok(),
+        overlays.record_dialog_presentation(
+            if presented.is_ok() {
+                DialogPresentation::Complete
+            } else {
+                DialogPresentation::Failed
+            },
             painted.consent_geometry,
             painted.gutter_px,
             Instant::now(),
@@ -729,13 +773,7 @@ struct StartupChrome<'a> {
     // A retained terminal scene freezes blink, but the window's tabs and
     // bell must keep advancing. Embedders can supply their own frame clock.
     sampled_at: Option<Instant>,
-    tabs: &'a [TabBarEntry<'a>],
-    new_tab_text: SmolStr,
-    hovered_button: Option<TabBarHover>,
-    tab_context_menu: Option<&'a TabContextMenu>,
-    gutter_popup: Option<&'a GutterPopup>,
-    command_editor: Option<&'a commands41::CommandLineView>,
-    maximized: bool,
+    frame: FrameChrome<'a>,
 }
 
 fn paint_frame(
@@ -755,10 +793,13 @@ fn paint_frame(
 ) -> PaintedFrame {
     let StartupChrome {
         sampled_at,
+        frame: chrome,
+    } = chrome;
+    let FrameChrome {
         tabs,
         new_tab_text,
         hovered_button,
-        tab_context_menu,
+        tab_menu,
         gutter_popup,
         command_editor,
         maximized,
@@ -774,7 +815,7 @@ fn paint_frame(
     let chrome = overlays.resolve_chrome(
         snap,
         mode.is_frozen(),
-        tab_context_menu,
+        tab_menu,
         gutter_popup,
         command_editor,
     );
@@ -796,7 +837,7 @@ fn paint_frame(
     let (has_wallpaper, background_deadline) =
         paint_background(background, buffer, width, height, pack_rgb(base.color));
     let tab_sampled_at = sampled_at.unwrap_or_else(Instant::now);
-    let tab_tooltip = paint_tab_bar(
+    let tab_bar = paint_tab_bar(
         font_system,
         glyph_cache,
         &frame.snap,
@@ -923,7 +964,7 @@ fn paint_frame(
         );
     }
     if chrome.show_tab_tooltip
-        && let Some(tooltip) = tab_tooltip.as_ref()
+        && let Some(tooltip) = tab_bar.tooltip.as_ref()
     {
         paint_tab_tooltip(
             overlay_painter.font_system,
@@ -989,18 +1030,13 @@ fn paint_frame(
     }
     .paint_top(overlays, &chrome_layout, &frame.snap.palette);
 
+    #[cfg(feature = "window")]
     let consent_geometry = renderer41::card::ConsentGeometry {
         cell: (chrome_layout.cell_w, chrome_layout.cell_h),
         surface: (width as f32, height as f32),
         tab_bar_h: chrome_layout.tab_bar_h,
     };
-    let spark_deadline = tab_spark_animates(
-        tabs,
-        consent_geometry.surface,
-        cell_w as f32,
-        tab_bar_h as f32,
-    )
-    .then(|| {
+    let spark_deadline = tab_bar.spark_animates.then(|| {
         tab_sampled_at
             + duration_until_next_phase(
                 tab_sampled_at.duration_since(app_started),
@@ -1189,13 +1225,13 @@ fn paint_tab_context_menu(
     buffer: &mut [u32],
     width: usize,
     height: usize,
-    menu: &TabContextMenu,
+    (menu_x, hovered_item): (f32, Option<usize>),
     cell_w: i32,
     cell_h: i32,
     menu_y: i32,
 ) {
     let layout = TabMenuLayout::new(
-        menu.x,
+        menu_x,
         (cell_w as f32, cell_h as f32),
         menu_y as f32,
         (width as f32, height as f32),
@@ -1204,7 +1240,7 @@ fn paint_tab_context_menu(
     paint_card_spans(buffer, width, height, card_paint(layout.bounds(), &style));
 
     let text_x = layout.text_x();
-    for row in layout.paint_rows(menu.hovered_item) {
+    for row in layout.paint_rows(hovered_item) {
         if row.highlighted {
             paint_card_spans(
                 buffer,
@@ -1700,6 +1736,32 @@ mod tests {
         assert!(background.scaled.pixels.is_empty());
     }
 
+    #[cfg(all(feature = "oxideav", feature = "window"))]
+    #[test]
+    fn background_only_paint_requests_redraw_only_after_preview() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../image41/tests/fixtures/vp8-25fps.webm");
+        let mut playback = BackgroundPlayback::open_with_activity(&path, false, false).unwrap();
+        let first = playback.first_frame().unwrap();
+        let mut background = CachedBackground {
+            path,
+            playback,
+            frame: Some(first),
+            dim: 1.0,
+            startup: true,
+            scaled: ScaledWallpaper::default(),
+        };
+        let mut buffer = vec![0; 16 * 16];
+        assert_eq!(
+            paint_background(Some(&mut background), &mut buffer, 16, 16, 0),
+            (true, None)
+        );
+        background.set_dim(1.0);
+        let (painted, deadline) = paint_background(Some(&mut background), &mut buffer, 16, 16, 0);
+        assert!(painted);
+        assert!(deadline.is_some());
+    }
+
     #[test]
     fn command_completion_floors_fractional_glyph_positions() {
         let mut snap = test_snapshot(4, 2, &[0]);
@@ -1763,7 +1825,7 @@ mod tests {
                 &mut buffer,
                 440,
                 200,
-                &menu,
+                (menu.x, menu.hovered_item),
                 cell_w,
                 cell_h,
                 20,
@@ -1796,7 +1858,7 @@ mod tests {
             &mut buffer,
             width,
             height,
-            &menu,
+            (menu.x, menu.hovered_item),
             cell_w,
             cell_h,
             20,
@@ -2487,7 +2549,10 @@ mod tests {
                 None,
                 &Overlays::default().resolve(),
                 StartupChrome {
-                    tabs: &tabs,
+                    frame: FrameChrome {
+                        tabs: &tabs,
+                        ..FrameChrome::default()
+                    },
                     ..StartupChrome::default()
                 },
             );
@@ -2575,7 +2640,10 @@ mod tests {
             None,
             &Overlays::default().resolve(),
             StartupChrome {
-                tabs: &[TabBarEntry::DropSlot],
+                frame: FrameChrome {
+                    tabs: &[TabBarEntry::DropSlot],
+                    ..FrameChrome::default()
+                },
                 ..StartupChrome::default()
             },
         );
@@ -2721,7 +2789,10 @@ mod tests {
             None,
             &Overlays::default().resolve(),
             StartupChrome {
-                tabs: &[TabBarEntry::DropSlot],
+                frame: FrameChrome {
+                    tabs: &[TabBarEntry::DropSlot],
+                    ..FrameChrome::default()
+                },
                 ..StartupChrome::default()
             },
         );

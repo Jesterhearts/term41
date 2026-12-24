@@ -392,27 +392,25 @@ fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loo
     let mut paint = |snap: &TermSnapshot| {
         row_cache::apply_terminal_snapshot_rows(&mut renderer, TabId(1), snap, 0, None);
         renderer.glyph_atlas.begin_frame(snap.drcs_generation);
-        let (geometry, _, _) = frame::build_render_geometry(
+        let geometry = frame::build_render_geometry(
             &mut renderer,
             &mut fonts,
-            snap,
-            &snap.rows,
-            &[],
-            SmolStr::default(),
-            &WindowControls {
-                hovered: None,
-                maximized: false,
-                tab_menu: None,
+            &TerminalFrame {
+                tab_id: TabId(1),
+                snapshot: snap,
+                images: &[],
+                mode: TerminalFrameMode::Live,
+                blink_sampled_at: started,
+                selection: None,
             },
-            &[],
-            None,
+            &snap.rows,
+            FrameChrome::default(),
             &Overlays::default().resolve(),
-            None,
             &layout,
             &Default::default(),
             false,
-            started,
-        );
+        )
+        .geometry;
         let no_images = Default::default();
         frame::upload_render_geometry(&mut renderer, &geometry, &no_images, &no_images, &no_images);
         let mut encoder = renderer.device.create_command_encoder(&Default::default());
@@ -876,29 +874,33 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
     };
     let mut build =
         |tab_menu, gutter_popup: Option<&GutterPopup>, editor: Option<&CommandLineView>| {
-            let controls = WindowControls {
-                hovered: None,
-                maximized: false,
-                tab_menu,
-            };
             renderer.glyph_atlas.begin_frame(snap.drcs_generation);
-            let (geometry, _, _) = frame::build_render_geometry(
+            let geometry = frame::build_render_geometry(
                 &mut renderer,
                 &mut fonts,
-                snap,
+                &TerminalFrame {
+                    tab_id: TabId(1),
+                    snapshot: snap,
+                    images: &[],
+                    mode: TerminalFrameMode::Live,
+                    blink_sampled_at: started,
+                    selection: None,
+                },
                 &[],
-                &tabs,
-                "+".into(),
-                &controls,
-                &[],
-                gutter_popup,
+                FrameChrome {
+                    tabs: &tabs,
+                    new_tab_text: "+".into(),
+                    tab_menu,
+                    gutter_popup,
+                    command_editor: editor,
+                    ..FrameChrome::default()
+                },
                 &Overlays::default().resolve(),
-                editor,
                 &layout,
                 &Default::default(),
                 false,
-                started,
-            );
+            )
+            .geometry;
             renderer.glyph_atlas.end_frame();
             geometry
         };
@@ -1007,6 +1009,8 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
         ),
         tab_bar_h: 0.0,
     };
+    modal.acknowledge_if_readable(consent, started);
+    assert!(modal.approval_ready(consent, started + Duration::from_secs(1)));
     let mut render = |renderer: &mut Renderer| {
         let frame = ready_frame(renderer);
         assert!(
@@ -1280,7 +1284,6 @@ mod geometry_tests {
         use super::FontSystem;
         use super::Overlays;
         use super::PhysicalSize;
-        use super::WindowControls;
         use super::frame;
         use super::wayland_renderer;
 
@@ -1292,11 +1295,6 @@ mod geometry_tests {
         let mut snap = snapshot(4, 1);
         Arc::make_mut(&mut snap.rows[0]).line_attr = LineAttr::DoubleWidth;
         let layout = frame::frame_layout(&renderer, &fonts, &[], &snap);
-        let controls = WindowControls {
-            hovered: None,
-            maximized: false,
-            tab_menu: None,
-        };
         let sampled_at = started + Duration::from_millis(240);
 
         // Only the first two cells fit on a double-width row.
@@ -1317,19 +1315,20 @@ mod geometry_tests {
             frame::build_render_geometry(
                 &mut renderer,
                 &mut fonts,
-                &snap,
+                &super::TerminalFrame {
+                    tab_id: renderer41::TabId(1),
+                    snapshot: &snap,
+                    images: &[],
+                    mode: super::TerminalFrameMode::Live,
+                    blink_sampled_at: sampled_at,
+                    selection: None,
+                },
                 &snap.rows,
-                &[],
-                Default::default(),
-                &controls,
-                &[],
-                None,
+                super::FrameChrome::default(),
                 &Overlays::default().resolve(),
-                None,
                 &layout,
                 &Default::default(),
                 false,
-                sampled_at,
             );
             renderer.glyph_atlas.end_frame();
 

@@ -16,12 +16,16 @@ use config41::VSync;
 use font41::FontSystem;
 use font41::attrs::CellAttrs;
 use palette::Srgb;
+use renderer41::DialogPresentation;
 use renderer41::GutterPopup;
 use renderer41::Overlays;
 use renderer41::TabBarEntry;
 use renderer41::TabBarHover;
 use renderer41::TabId;
 use renderer41::compute_gutter_width;
+use renderer41::frame_state::FrameChrome;
+use renderer41::frame_state::TerminalFrame;
+use renderer41::frame_state::TerminalFrameMode;
 use renderer41::layout::ClipRect;
 use renderer41::layout::FrameLayout;
 use renderer41::layout::apply_terminal_layout_offsets;
@@ -121,12 +125,18 @@ pub struct PresentedFrame {
     pub surface_width: u32,
 }
 
+#[derive(Clone, Copy)]
+pub struct PresentedScene {
+    pub frame: PresentedFrame,
+    pub tab_spark_animates: bool,
+}
+
 struct ComposedFrame {
     replay: Option<SceneGlyphs>,
     cursor_blinks: bool,
     source: wgpu::TextureView,
     overlays: Overlays,
-    presentation: PresentedFrame,
+    presentation: PresentedScene,
     dialog_text_complete: bool,
     geometry: renderer41::card::ConsentGeometry,
     gutter: f32,
@@ -1214,17 +1224,69 @@ impl Renderer {
         blink_sampled_at: Instant,
         selection: Option<&Arc<terminal41::selection::CapturedSelection>>,
     ) -> Option<PresentedFrame> {
+        let mode = if snap.synchronized_update_active {
+            TerminalFrameMode::Frozen {
+                refresh_rows: !suspend_terminal_area,
+            }
+        } else {
+            TerminalFrameMode::Live
+        };
+        self.render_frame(
+            acquired,
+            font_system,
+            TerminalFrame {
+                tab_id,
+                snapshot: snap,
+                images: visible_images,
+                mode,
+                blink_sampled_at,
+                selection,
+            },
+            FrameChrome {
+                tabs,
+                new_tab_text,
+                hovered_button: controls.hovered,
+                maximized: controls.maximized,
+                tab_menu: controls.tab_menu,
+                gutter_popup,
+                command_editor,
+            },
+            overlays,
+            suspend_terminal_area,
+        )
+        .map(|scene| scene.frame)
+    }
+
+    /// Submit a scene and present it when a surface image is ready.
+    /// A frozen scene can still need a fresh layer after a resize or tab
+    /// switch.
+    pub fn render_frame(
+        &mut self,
+        acquired: AcquiredFrame,
+        font_system: &mut FontSystem,
+        terminal: TerminalFrame<'_>,
+        chrome: FrameChrome<'_>,
+        overlays: Overlays,
+        reuse_terminal_layer: bool,
+    ) -> Option<PresentedScene> {
         self.reusable = None;
         let prepare = tracing::trace_span!(target: "term41_render", "prepare_geometry").entered();
         let resolved = overlays.resolve();
-        let mut layout = frame::frame_layout(self, font_system, tabs, snap);
+        let TerminalFrame {
+            tab_id,
+            snapshot: snap,
+            images: visible_images,
+            selection,
+            ..
+        } = terminal;
+        let mut layout = frame::frame_layout(self, font_system, chrome.tabs, snap);
         let block_y_offset_rows = apply_terminal_layout_offsets(&mut layout, snap);
         // Submission updates the layer before presentation. Compare against
         // the rows it actually contains, even after discarding a composition.
-        let suspend_terminal_area = suspend_terminal_area
+        let reuse_terminal_layer = reuse_terminal_layer
             && !self.terminal_layer.needs_full_repaint
             && !self.terminal_rows.selection_changed(selection);
-        if suspend_terminal_area {
+        if reuse_terminal_layer {
             row_cache::apply_terminal_snapshot_status_row(self, snap);
         } else {
             if self.terminal_cell_pitch != layout.cell_h {
@@ -1282,7 +1344,7 @@ impl Renderer {
             &self.device,
             self.image_atlas.bind_group_layout(),
             !middle_image_geometry.batches.is_empty(),
-            suspend_terminal_area,
+            reuse_terminal_layer,
         ) {
             self.row_geometry_cache
                 .iter_mut()
@@ -1298,22 +1360,24 @@ impl Renderer {
             image_clip,
             None,
         );
-        let (geometry, ime_anchor, dialog_text_complete) = frame::build_render_geometry(
+        let replay_chrome_free = chrome.gutter_popup.is_none()
+            && chrome.tab_menu.is_none()
+            && chrome.command_editor.is_none();
+        let frame::FrameGeometry {
+            geometry,
+            ime_anchor,
+            dialog_text_complete,
+            tab_spark_animates,
+        } = frame::build_render_geometry(
             self,
             font_system,
-            snap,
+            &terminal,
             terminal_rows.rows(),
-            tabs,
-            new_tab_text,
-            controls,
-            visible_images,
-            gutter_popup,
+            chrome,
             &resolved,
-            command_editor,
             &layout,
             &deep_image_coverage,
-            suspend_terminal_area,
-            blink_sampled_at,
+            reuse_terminal_layer,
         );
         self.terminal_rows = terminal_rows;
         drop(prepare);
@@ -1343,14 +1407,13 @@ impl Renderer {
             && self.has_animated_background()
             && !self.uploads.terminal_fg.is_drawable()
             && visible_images.is_empty()
-            && !suspend_terminal_area
-            && !snap.synchronized_update_active
+            && !reuse_terminal_layer
+            && !terminal.mode.is_frozen()
             && overlays.dialog.is_none()
             && overlays.toast.is_none()
             && overlays.preedit.is_none()
-            && gutter_popup.is_none()
-            && controls.tab_menu.is_none()
-            && command_editor.is_none()
+            && replay_chrome_free
+            && !tab_spark_animates
             && !self.glyph_atlas.capacity_missed()
             && !self.visual_bell_needs_frame())
         .then(|| self.glyph_atlas.scene_glyphs());
@@ -1364,15 +1427,18 @@ impl Renderer {
             cursor_blinks: renderer41::frame_state::terminal_cursor_blinks(snap),
             source: acquired.0,
             overlays,
-            presentation: PresentedFrame {
-                ime_anchor,
-                surface_width: self.surface_config.width,
+            presentation: PresentedScene {
+                frame: PresentedFrame {
+                    ime_anchor,
+                    surface_width: self.surface_config.width,
+                },
+                tab_spark_animates,
             },
             geometry: consent_geometry,
             gutter: self.gutter_width_px(font_system.cell_width) as f32,
             dialog_text_complete,
         });
-        self.present_pending()
+        self.present_pending_scene()
     }
 
     /// Recompose the last presented scene when the host has no new input
@@ -1428,6 +1494,12 @@ impl Renderer {
         self.composed.is_some()
     }
 
+    pub fn pending_tab_spark_animates(&self) -> bool {
+        self.composed
+            .as_ref()
+            .is_some_and(|frame| frame.presentation.tab_spark_animates)
+    }
+
     /// Drop the pending composition without canceling the in-flight surface
     /// request. Its terminal rows have already been painted into the layer.
     pub fn discard_pending_frame(&mut self) {
@@ -1440,6 +1512,10 @@ impl Renderer {
 
     /// Retry the last submitted frame with the overlays captured for it.
     pub fn present_pending(&mut self) -> Option<PresentedFrame> {
+        self.present_pending_scene().map(|scene| scene.frame)
+    }
+
+    pub fn present_pending_scene(&mut self) -> Option<PresentedScene> {
         let composed = self.composed.take()?;
         if !self.present_if_ready(&composed.source) {
             if self.acquisition.pending() {
@@ -1447,8 +1523,12 @@ impl Renderer {
             }
             return None;
         }
-        composed.overlays.resolve().acknowledge_presentation(
-            composed.dialog_text_complete,
+        composed.overlays.resolve().record_dialog_presentation(
+            if composed.dialog_text_complete {
+                DialogPresentation::Complete
+            } else {
+                DialogPresentation::Incomplete
+            },
             composed.geometry,
             composed.gutter,
             Instant::now(),

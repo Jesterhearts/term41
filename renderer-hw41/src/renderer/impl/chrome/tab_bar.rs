@@ -1,5 +1,6 @@
 use renderer41::TabMenuLayout;
 use renderer41::card::CardStyle;
+use renderer41::paint::PaintedTabBar;
 use renderer41::paint::TabTooltip;
 use renderer41::paint::dragged_tab_rects;
 use renderer41::paint::tab_bar_rects;
@@ -24,9 +25,9 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
     overlay_bg_vertices: &mut Vec<BgVertex>,
     overlay_bg_indices: &mut Vec<u32>,
     overlay_fg: &mut FgGeometry,
-) -> Option<TabTooltip> {
+) -> PaintedTabBar {
     if bar_h == 0.0 {
-        return None;
+        return PaintedTabBar::default();
     }
     let cell_w = font_system.cell_width as f32;
     let cell_h = font_system.cell_height as f32;
@@ -34,6 +35,7 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
     let title_y = label_y + tab_title_offset(cell_h);
     let baseline = font_system.baseline_offset();
     let surface_w = renderer.surface_config.width as f32;
+    let surface_h = renderer.surface_config.height as f32;
     let plan = build_tab_bar_plan(
         tabs,
         palette,
@@ -127,7 +129,6 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
 
     // ---- Tab context menu ----
     if let Some((menu_x, hovered_idx)) = controls.tab_menu {
-        let surface_h = renderer.surface_config.height as f32;
         let layout = TabMenuLayout::new(menu_x, (cell_w, cell_h), bar_h, (surface_w, surface_h));
         let style = CardStyle::new(palette, cell_h);
         push_card(
@@ -165,7 +166,10 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
         }
     }
 
-    plan.tooltip
+    PaintedTabBar {
+        spark_animates: plan.spark_animates((surface_w, surface_h), bar_h),
+        tooltip: plan.tooltip,
+    }
 }
 
 pub(in crate::renderer::r#impl) fn render_tab_tooltip(

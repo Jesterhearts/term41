@@ -9,6 +9,7 @@ pub use renderer::AcquiredFrame;
 pub use renderer::PreparedRenderer;
 pub use renderer::PreparedSurface;
 pub use renderer::PresentedFrame;
+pub use renderer::PresentedScene;
 pub use renderer::Renderer;
 pub use renderer::SurfaceFactory;
 pub use renderer::WindowControls;

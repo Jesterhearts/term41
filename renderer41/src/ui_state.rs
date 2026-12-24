@@ -233,6 +233,16 @@ pub enum Dialog {
     HistoryDeletion(HistoryDeletionView),
 }
 
+#[derive(Clone, Copy)]
+pub enum DialogPresentation {
+    /// The last successfully presented frame is still visible.
+    Failed,
+    /// The new frame is visible but some of the dialog did not paint.
+    Incomplete,
+    /// The new frame is visible and the normal geometry checks can run.
+    Complete,
+}
+
 pub struct ResolvedOverlays<'a> {
     dialog: Option<&'a Dialog>,
     preedit: Option<&'a PreeditState>,
@@ -358,8 +368,39 @@ impl ResolvedOverlays<'_> {
         gutter: f32,
         now: utils41::Instant,
     ) {
-        if !presented {
-            return;
+        self.record_dialog_presentation(
+            if presented {
+                DialogPresentation::Complete
+            } else {
+                DialogPresentation::Failed
+            },
+            geometry,
+            gutter,
+            now,
+        );
+    }
+
+    pub fn record_dialog_presentation(
+        &self,
+        outcome: DialogPresentation,
+        geometry: crate::card::ConsentGeometry,
+        gutter: f32,
+        now: utils41::Instant,
+    ) {
+        match outcome {
+            DialogPresentation::Failed => return,
+            // An incomplete frame has replaced the last readable frame.
+            DialogPresentation::Incomplete => {
+                match self.dialog {
+                    Some(Dialog::Permission(modal)) => modal.clear_presentation(),
+                    Some(Dialog::Recording(modal)) => modal.presented.clear(),
+                    Some(Dialog::Confirmation(modal)) => modal.presented.clear(),
+                    Some(Dialog::HistoryDeletion(view)) => view.presented.clear(),
+                    Some(Dialog::Palette(_)) | None => {}
+                }
+                return;
+            }
+            DialogPresentation::Complete => {}
         }
         match self.dialog {
             Some(Dialog::Permission(modal)) => modal.acknowledge_if_readable(geometry, now),
@@ -600,6 +641,57 @@ mod tests {
         assert!(!recording.was_presented_at(geometry, 0.0));
         resolved.acknowledge_presentation(true, geometry, 0.0, now);
         assert!(recording.was_presented_at(geometry, 0.0));
+    }
+
+    #[test]
+    fn a_presented_incomplete_dialog_revokes_the_previous_review() {
+        let permission = crate::PermissionModal::new("Access clipboard?".into());
+        let recording = RecordingPopup::new(vec!["Save recording?".into()]);
+        let confirmation = HistoryConfirmationModal::new(
+            "Close this window?".into(),
+            "Output may be lost.".into(),
+        );
+        let history = HistoryDeletionView::new(
+            "find".into(),
+            [HistoryDeletionRow::new("find .", "/tmp").into()].into(),
+        );
+        let geometry = crate::card::ConsentGeometry {
+            cell: (8.0, 16.0),
+            surface: (800.0, 600.0),
+            tab_bar_h: 16.0,
+        };
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let dialogs: [(Dialog, &dyn Fn() -> bool); 4] = [
+            (Dialog::Permission(permission.clone()), &|| {
+                permission.approval_ready(geometry, later)
+            }),
+            (Dialog::Recording(recording.clone()), &|| {
+                recording.was_presented_at(geometry, 0.0)
+            }),
+            (Dialog::Confirmation(confirmation.clone()), &|| {
+                confirmation.was_presented_at(geometry)
+            }),
+            (Dialog::HistoryDeletion(history.clone()), &|| {
+                history.was_presented_at(geometry)
+            }),
+        ];
+        for (dialog, actionable) in dialogs {
+            let overlays = Overlays {
+                dialog: Some(dialog),
+                ..Overlays::default()
+            };
+            let resolved = overlays.resolve();
+            let record = |outcome| resolved.record_dialog_presentation(outcome, geometry, 0.0, now);
+            record(DialogPresentation::Complete);
+            assert!(actionable());
+            record(DialogPresentation::Failed);
+            assert!(actionable());
+            record(DialogPresentation::Incomplete);
+            assert!(!actionable());
+            record(DialogPresentation::Complete);
+            assert!(actionable());
+        }
     }
 
     #[test]

@@ -169,6 +169,10 @@ impl PermissionModal {
             .acknowledge(geometry, self.layout(geometry).page.is_some(), now);
     }
 
+    pub(crate) fn clear_presentation(&self) {
+        self.presented.clear();
+    }
+
     pub fn approval_ready(
         &self,
         geometry: ConsentGeometry,
