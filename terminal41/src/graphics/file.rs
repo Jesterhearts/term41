@@ -9,6 +9,7 @@ use image41::kitty::KittyImageStore;
 use vte_mode41::C1Mode;
 
 use super::CellDimensions;
+use super::KittyDecode;
 use super::KittyTransmissionState;
 use super::animation;
 use super::deletion::SpatialDelete;
@@ -112,7 +113,7 @@ impl KittyFileRequest {
     pub fn reject(self) -> PreparedKittyFile {
         PreparedKittyFile {
             request: self,
-            image: None,
+            image: Err(image41::DecodeError::InvalidData),
             denied: true,
         }
     }
@@ -391,7 +392,7 @@ fn pending_display_error(
 /// The result of reading an approved file, ready to apply to the terminal.
 pub struct PreparedKittyFile {
     pub(crate) request: KittyFileRequest,
-    pub(crate) image: Option<DecodedImage>,
+    pub(crate) image: KittyDecode,
     pub(crate) denied: bool,
 }
 
@@ -514,14 +515,14 @@ pub(super) fn handle_file_request(
     }
 }
 
-pub(super) fn decode_kitty_file_request(request: &KittyFileRequest) -> Option<DecodedImage> {
+pub(super) fn decode_kitty_file_request(request: &KittyFileRequest) -> KittyDecode {
     #[cfg(not(feature = "native-session"))]
     {
         let _ = request;
-        None
+        Err(image41::DecodeError::InvalidData)
     }
     #[cfg(feature = "native-session")]
-    image41::kitty::decode_file_payload_with_limits(
+    image41::kitty::try_decode_file_payload_with_limits(
         &request.cmd,
         &request.path,
         matches!(request.cmd.transmission, b't' | b's'),
@@ -533,7 +534,7 @@ pub(super) fn decode_kitty_file_request(request: &KittyFileRequest) -> Option<De
 pub(crate) fn apply_decoded_kitty_file_request(
     access: &mut crate::processing::TerminalAccess<'_, '_>,
     request: KittyFileRequest,
-    decoded: Option<DecodedImage>,
+    decoded: KittyDecode,
     pending_output: &mut Vec<u8>,
 ) {
     let terminal = access.terminal();
@@ -561,7 +562,7 @@ pub(crate) fn apply_decoded_kitty_file_request(
         terminal.images.pending_kitty_roots.remove(&key);
     }
     let limits = terminal.protocol.limits;
-    if decoded.as_ref().is_some_and(|image| {
+    if decoded.as_ref().is_ok_and(|image| {
         crate::image::decoded_bytes(image)
             .is_none_or(|bytes| bytes > kitty_decode_limit(&request.cmd, limits))
     }) {
@@ -619,7 +620,7 @@ pub(crate) fn apply_decoded_kitty_file_request(
             }
             return;
         }
-        (KittyFileAction::Query, Some(_)) => {
+        (KittyFileAction::Query, Ok(_)) => {
             send_kitty_response(
                 &cmd,
                 response_image_id(&cmd),
@@ -629,12 +630,12 @@ pub(crate) fn apply_decoded_kitty_file_request(
                 pending_output,
             );
         }
-        (KittyFileAction::Query, None) => {
+        (KittyFileAction::Query, Err(error)) => {
             send_kitty_response(
                 &cmd,
                 response_image_id(&cmd),
                 false,
-                super::kitty_decode_error(&cmd, limits),
+                super::kitty_decode_error(error),
                 request.c1_mode,
                 pending_output,
             );
@@ -646,11 +647,11 @@ pub(crate) fn apply_decoded_kitty_file_request(
                     &mut terminal.images.pending_kitty_displays,
                     target,
                     &cmd,
-                    decoded.as_ref(),
+                    decoded.as_ref().ok(),
                 )
             });
             let state = KittyTransmissionState::borrow(terminal);
-            let stale = decoded.is_some()
+            let stale = decoded.is_ok()
                 && target.as_ref().is_some_and(|target| {
                     display_target(
                         screen_epoch,

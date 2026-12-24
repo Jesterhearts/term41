@@ -21,7 +21,7 @@ pub(super) fn existing_image_id(
 
 pub(super) fn handle_frame(
     cmd: &image41::kitty::KittyCommand,
-    decoded: Option<image41::DecodedImage>,
+    decoded: KittyDecode,
     access: &mut TerminalAccess<'_, '_>,
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
@@ -90,16 +90,25 @@ pub(super) fn handle_frame(
 pub(super) fn finish_frame(
     cmd: &image41::kitty::KittyCommand,
     id: u32,
-    decoded: Option<image41::DecodedImage>,
+    decoded: KittyDecode,
     access: &mut TerminalAccess<'_, '_>,
     file_generation: Option<u64>,
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
 ) {
-    let Some(image) = decoded else {
-        let error = super::kitty_decode_error(cmd, access.terminal().protocol.limits);
-        send_kitty_response(cmd, id, false, error, c1_mode, pending_output);
-        return;
+    let image = match decoded {
+        Ok(image) => image,
+        Err(error) => {
+            send_kitty_response(
+                cmd,
+                id,
+                false,
+                kitty_decode_error(error),
+                c1_mode,
+                pending_output,
+            );
+            return;
+        }
     };
     let terminal = access.terminal();
     let limit = terminal.protocol.limits.kitty_graphics_storage_bytes;

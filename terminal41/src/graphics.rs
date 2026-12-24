@@ -213,7 +213,7 @@ pub(crate) fn handle_kitty_graphics(
             _ => false,
         } {
         access.without_lock(|| {
-            image41::kitty::decode_payload_with_limits(
+            image41::kitty::try_decode_payload_with_limits(
                 &cmd,
                 &cmd.payload,
                 limits.kitty_graphics_payload_bytes,
@@ -221,7 +221,7 @@ pub(crate) fn handle_kitty_graphics(
             )
         })
     } else {
-        None
+        Err(image41::DecodeError::InvalidData)
     };
     let terminal = access.terminal();
     let limits = terminal.protocol.limits;
@@ -401,20 +401,12 @@ fn store_kitty_image(
     result
 }
 
-fn kitty_decode_error(
-    cmd: &image41::kitty::KittyCommand,
-    limits: TerminalLimits,
-) -> &'static str {
-    // Only raw formats take their dimensions from the command. PNG
-    // dimensions come from the file and cannot be inferred here.
-    if matches!(cmd.format, 24 | 32)
-        && matches!(cmd.compression, 0 | b'z')
-        && image41::kitty::rgba_bytes(cmd.width, cmd.height)
-            .is_some_and(|bytes| bytes > kitty_decode_limit(cmd, limits))
-    {
-        "ENOMEM: out of memory"
-    } else {
-        "EINVAL: invalid data"
+pub(crate) type KittyDecode = Result<image41::DecodedImage, image41::DecodeError>;
+
+fn kitty_decode_error(error: image41::DecodeError) -> &'static str {
+    match error {
+        image41::DecodeError::BudgetExceeded => "ENOMEM: out of memory",
+        image41::DecodeError::InvalidData => "EINVAL: invalid data",
     }
 }
 
@@ -680,7 +672,7 @@ fn send_kitty_feature_reply(
 
 fn handle_kitty_query(
     cmd: &image41::kitty::KittyCommand,
-    decoded: Option<image41::DecodedImage>,
+    decoded: KittyDecode,
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
     limits: TerminalLimits,
@@ -715,12 +707,12 @@ fn handle_kitty_query(
         }
     }
     match decoded {
-        Some(_) => send_kitty_response(cmd, id, true, "", c1_mode, pending_output),
-        None => send_kitty_response(
+        Ok(_) => send_kitty_response(cmd, id, true, "", c1_mode, pending_output),
+        Err(error) => send_kitty_response(
             cmd,
             id,
             false,
-            kitty_decode_error(cmd, limits),
+            kitty_decode_error(error),
             c1_mode,
             pending_output,
         ),
@@ -729,7 +721,7 @@ fn handle_kitty_query(
 
 fn handle_kitty_transmit(
     cmd: &image41::kitty::KittyCommand,
-    decoded: Option<image41::DecodedImage>,
+    decoded: KittyDecode,
     state: KittyTransmissionState<'_>,
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
@@ -791,7 +783,7 @@ fn handle_kitty_transmit(
 
 fn finish_kitty_transmission(
     cmd: &image41::kitty::KittyCommand,
-    decoded: Option<image41::DecodedImage>,
+    decoded: KittyDecode,
     anchor: Option<KittyPlacementAnchor>,
     state: KittyTransmissionState<'_>,
     c1_mode: C1Mode,
@@ -799,10 +791,8 @@ fn finish_kitty_transmission(
 ) {
     let id = state.store.resolve_transmission_id(cmd);
     let result = match decoded {
-        Some(image) if cmd.action == b'T' => {
-            transmit_kitty_placement(image, cmd, id, anchor, state)
-        }
-        Some(image) => store_kitty_image(
+        Ok(image) if cmd.action == b'T' => transmit_kitty_placement(image, cmd, id, anchor, state),
+        Ok(image) => store_kitty_image(
             state.store,
             cmd,
             id,
@@ -812,7 +802,7 @@ fn finish_kitty_transmission(
             state.stash,
             HashSet::new(),
         ),
-        None => Err(kitty_decode_error(cmd, state.limits)),
+        Err(error) => Err(kitty_decode_error(error)),
     };
     match result {
         Ok(()) => send_kitty_response(cmd, id, true, "", c1_mode, pending_output),

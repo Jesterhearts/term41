@@ -16,6 +16,13 @@ use std::time::Duration;
 
 use utils41::decode_png_rgba;
 
+/// Why an image payload could not be decoded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DecodeError {
+    InvalidData,
+    BudgetExceeded,
+}
+
 /// Bytes needed for decoded RGBA pixels, or `None` on size overflow.
 pub fn rgba_bytes(
     width: u32,
@@ -188,25 +195,39 @@ fn is_animated_mime(mime: &str) -> bool {
 /// [`decode_image`] instead; protocols with a PNG-shaped escape hatch can use
 /// this for the PNG baseline plus term41's JPEG compatibility extension.
 pub fn decode_png_or_jpeg(data: &[u8]) -> Option<DecodedImage> {
-    decode_png_or_jpeg_bounded(data, usize::MAX)
+    try_decode_png_or_jpeg_bounded(data, usize::MAX).ok()
 }
 
-pub(crate) fn decode_png_or_jpeg_bounded(
+fn try_decode_png_or_jpeg_bounded(
     data: &[u8],
     max_bytes: usize,
-) -> Option<DecodedImage> {
-    let (width, height, pixels) = decode_static_rgba(data, max_bytes)?;
-    Some(DecodedImage::single_frame(width, height, pixels))
+) -> Result<DecodedImage, DecodeError> {
+    let (width, height, pixels) = try_decode_static_rgba(data, max_bytes)?;
+    Ok(DecodedImage::single_frame(width, height, pixels))
 }
 
+#[cfg(feature = "file-media")]
 fn decode_static_rgba(
     data: &[u8],
     max_bytes: usize,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    match infer::get(data)?.mime_type() {
-        "image/png" => decode_png_rgba(data, max_bytes),
+    try_decode_static_rgba(data, max_bytes).ok()
+}
+
+fn try_decode_static_rgba(
+    data: &[u8],
+    max_bytes: usize,
+) -> Result<(u32, u32, Vec<u8>), DecodeError> {
+    match infer::get(data)
+        .ok_or(DecodeError::InvalidData)?
+        .mime_type()
+    {
+        "image/png" => utils41::try_decode_png_rgba(data, max_bytes).map_err(|error| match error {
+            utils41::PngDecodeError::InvalidData => DecodeError::InvalidData,
+            utils41::PngDecodeError::BudgetExceeded => DecodeError::BudgetExceeded,
+        }),
         "image/jpeg" => decode_jpeg_rgba(data, max_bytes),
-        _ => None,
+        _ => Err(DecodeError::InvalidData),
     }
 }
 
@@ -233,14 +254,16 @@ fn decode_jpeg_bounded(
     data: &[u8],
     max_bytes: usize,
 ) -> Option<DecodedImage> {
-    let (width, height, pixels) = decode_jpeg_rgba(data, max_bytes)?;
+    let (width, height, pixels) = decode_jpeg_rgba(data, max_bytes).ok()?;
     Some(DecodedImage::single_frame(width, height, pixels))
 }
 
 fn decode_jpeg_rgba(
     data: &[u8],
     max_bytes: usize,
-) -> Option<(u32, u32, Vec<u8>)> {
+) -> Result<(u32, u32, Vec<u8>), DecodeError> {
+    use DecodeError::BudgetExceeded;
+    use DecodeError::InvalidData;
     use image::DynamicImage;
     use image::RgbaImage;
     use image::metadata::Orientation;
@@ -251,22 +274,22 @@ fn decode_jpeg_rgba(
 
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
-    decoder.decode_headers().ok()?;
-    let (width, height) = decoder.dimensions()?;
-    let width = u32::try_from(width).ok()?;
-    let height = u32::try_from(height).ok()?;
-    let expected_len = rgba_bytes(width, height)?;
+    decoder.decode_headers().map_err(|_| InvalidData)?;
+    let (width, height) = decoder.dimensions().ok_or(InvalidData)?;
+    let width = u32::try_from(width).map_err(|_| BudgetExceeded)?;
+    let height = u32::try_from(height).map_err(|_| BudgetExceeded)?;
+    let expected_len = rgba_bytes(width, height).ok_or(BudgetExceeded)?;
     if expected_len > max_bytes {
-        return None;
+        return Err(BudgetExceeded);
     }
     let pixels = if matches!(
         decoder.input_colorspace(),
         Some(ColorSpace::RGB | ColorSpace::CMYK | ColorSpace::YCCK)
     ) {
         decoder.set_options(options.jpeg_set_out_colorspace(ColorSpace::RGB));
-        let rgb = decoder.decode().ok()?;
+        let rgb = decoder.decode().map_err(|_| InvalidData)?;
         if rgb.len() != expected_len / 4 * 3 {
-            return None;
+            return Err(InvalidData);
         }
         let mut pixels = Vec::with_capacity(expected_len);
         for pixel in rgb.as_chunks::<3>().0 {
@@ -274,10 +297,10 @@ fn decode_jpeg_rgba(
         }
         pixels
     } else {
-        decoder.decode().ok()?
+        decoder.decode().map_err(|_| InvalidData)?
     };
     if pixels.len() != expected_len {
-        return None;
+        return Err(InvalidData);
     }
 
     let orientation = decoder
@@ -285,10 +308,11 @@ fn decode_jpeg_rgba(
         .and_then(|exif| Orientation::from_exif_chunk(exif))
         .unwrap_or(Orientation::NoTransforms);
     drop(decoder);
-    let mut image = DynamicImage::ImageRgba8(RgbaImage::from_raw(width, height, pixels)?);
+    let mut image =
+        DynamicImage::ImageRgba8(RgbaImage::from_raw(width, height, pixels).ok_or(InvalidData)?);
     image.apply_orientation(orientation);
     let rgba = image.into_rgba8();
-    Some((rgba.width(), rgba.height(), rgba.into_raw()))
+    Ok((rgba.width(), rgba.height(), rgba.into_raw()))
 }
 
 #[cfg(test)]

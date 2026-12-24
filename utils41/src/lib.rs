@@ -19,6 +19,23 @@ pub fn decode_png_rgba(
     data: &[u8],
     max_bytes: usize,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    try_decode_png_rgba(data, max_bytes).ok()
+}
+
+#[cfg(feature = "png")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PngDecodeError {
+    InvalidData,
+    BudgetExceeded,
+}
+
+/// Decode the first PNG frame, distinguishing the full canvas budget from
+/// malformed image data.
+#[cfg(feature = "png")]
+pub fn try_decode_png_rgba(
+    data: &[u8],
+    max_bytes: usize,
+) -> Result<(u32, u32, Vec<u8>), PngDecodeError> {
     use png::ColorType;
     use png::Transformations;
 
@@ -26,14 +43,27 @@ pub fn decode_png_rgba(
     decoder.set_transformations(
         Transformations::ALPHA | Transformations::EXPAND | Transformations::STRIP_16,
     );
-    let header = decoder.read_header_info().ok()?;
-    let pixels = (header.width as usize).checked_mul(header.height as usize)?;
+    let header = decoder
+        .read_header_info()
+        .map_err(|_| PngDecodeError::InvalidData)?;
+    let pixels = (header.width as usize)
+        .checked_mul(header.height as usize)
+        .ok_or(PngDecodeError::BudgetExceeded)?;
     if pixels > max_bytes / 4 {
-        return None;
+        return Err(PngDecodeError::BudgetExceeded);
     }
-    let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0; reader.output_buffer_size()?];
-    let frame = reader.next_frame(&mut buf).ok()?;
+    let mut reader = decoder
+        .read_info()
+        .map_err(|_| PngDecodeError::InvalidData)?;
+    let mut buf = vec![
+        0;
+        reader
+            .output_buffer_size()
+            .ok_or(PngDecodeError::InvalidData)?
+    ];
+    let frame = reader
+        .next_frame(&mut buf)
+        .map_err(|_| PngDecodeError::InvalidData)?;
     buf.truncate(frame.buffer_size());
     let rgba = match frame.color_type {
         ColorType::Rgba => buf,
@@ -43,9 +73,9 @@ pub fn decode_png_rgba(
             .iter()
             .flat_map(|&[g, a]| [g, g, g, a])
             .collect(),
-        _ => return None,
+        _ => return Err(PngDecodeError::InvalidData),
     };
-    Some((frame.width, frame.height, rgba))
+    Ok((frame.width, frame.height, rgba))
 }
 
 /// Whether command text can be replayed by the command editor.

@@ -39,6 +39,67 @@ fn seed(term: &mut TestTerm) {
     term.take_pending_output();
 }
 
+fn png_wider_than_root() -> Vec<u8> {
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 3, 1);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&[255; 12])
+        .unwrap();
+    png
+}
+
+#[test]
+fn png_decode_budget_is_reported_for_queries_transmissions_and_frames() {
+    let png = png_wider_than_root();
+    let mut term = TestTerm::new_80x24();
+    seed(&mut term);
+    term.protocol.limits.kitty_graphics_storage_bytes = 8;
+
+    for action in ["q", "t", "T", "f"] {
+        let options = format!("a={action},i=7,f=100");
+        send(&mut term, &options, &png);
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b_Gi=7;ENOMEM: out of memory\x1b\\",
+            "{options}"
+        );
+        send(&mut term, &options, b"not a PNG");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b_Gi=7;EINVAL: invalid data\x1b\\",
+            "{options}"
+        );
+    }
+    assert_eq!(term.kitty_images().get(7).unwrap().width, 2);
+}
+
+#[test]
+#[cfg(feature = "native-session")]
+fn png_decode_budget_survives_file_approval() {
+    use crate::graphics::file::tests::submit_kitty_transmission;
+    use crate::graphics::file::tests::write_temp_payload;
+
+    let path = write_temp_payload("animation-png-budget", &png_wider_than_root());
+    let mut term = TestTerm::new_80x24();
+    seed(&mut term);
+    term.protocol.limits.kitty_graphics_storage_bytes = 8;
+
+    for action in ["q", "t", "T", "f"] {
+        let options = format!("a={action},i=7,f=100");
+        assert_eq!(
+            submit_kitty_transmission(&mut term, &options, &[], Some(&path)),
+            b"\x1b_Gi=7;ENOMEM: out of memory\x1b\\",
+            "{options}"
+        );
+    }
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(term.kitty_images().get(7).unwrap().width, 2);
+}
+
 #[test]
 fn physical_and_virtual_crops_have_distinct_renderer_cache_keys() {
     let mut term = TestTerm::new_80x24();
