@@ -53,12 +53,38 @@ pub enum ConfigReload {
     Unconfirmed,
 }
 
+/// A live publication can contain changes in more than one category.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ConfigChange {
+    pub settings_changed: bool,
+    pub scripts_changed: bool,
+    pub catalogs_changed: bool,
     /// Only report edits to this setting so other saves preserve a palette
     /// override.
     pub log_level: Option<log::LevelFilter>,
     pub persistent_history_trim: Option<usize>,
+}
+
+impl ConfigChange {
+    pub(super) const CATALOGS: Self = Self {
+        catalogs_changed: true,
+        ..Self::NONE
+    };
+    const NONE: Self = Self {
+        settings_changed: false,
+        scripts_changed: false,
+        catalogs_changed: false,
+        log_level: None,
+        persistent_history_trim: None,
+    };
+    pub(super) const SCRIPTS: Self = Self {
+        scripts_changed: true,
+        ..Self::NONE
+    };
+    pub const SETTINGS: Self = Self {
+        settings_changed: true,
+        ..Self::NONE
+    };
 }
 
 pub(super) struct InstalledConfig {
@@ -88,7 +114,7 @@ pub(super) fn install_config(
     let valid_history_limit = replacement.valid_persistent_history_limit();
     let mut replacement = replacement.resolve(current.as_ref());
     let mut deferred = Vec::new();
-    let mut change = ConfigChange::default();
+    let mut change = ConfigChange::SETTINGS;
     if current
         .as_ref()
         .is_some_and(|old| old.log_level != replacement.log_level)
@@ -189,10 +215,10 @@ fn resolve_startup_config(
     let (mut config, change) = match parsed {
         Ok(parsed) => {
             let change = ConfigChange {
-                log_level: None,
                 persistent_history_trim: parsed
                     .configured_persistent_history_limit
                     .filter(|_| confirmed),
+                ..ConfigChange::default()
             };
             (parsed.resolve(None), change)
         }

@@ -904,14 +904,17 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 }
             }
             AppEvent::ConfigChanged(change) => {
-                if let Some(level) = change.log_level {
-                    crate::logging::apply_config(level);
+                if change.settings_changed {
+                    if let Some(level) = change.log_level {
+                        crate::logging::apply_config(level);
+                    }
+                    self.apply_history_config(change);
+                    self.refresh_pending_wallpapers();
                 }
-                self.apply_history_config(change);
-                self.refresh_pending_wallpapers();
                 for host in self.windows.values() {
-                    host.render.config_reload.store(true, Ordering::Release);
-                    host.render.thread_handle.notify();
+                    if host.render.config_reload.queue(change) {
+                        host.render.thread_handle.notify();
+                    }
                 }
             }
             AppEvent::StartupWallpaperReady => self.refresh_pending_wallpapers(),

@@ -1374,7 +1374,7 @@ impl AppHost {
         let (event_tx, event_rx) = mpsc::channel::<RenderEvent>();
         let (startup_release_tx, startup_release_rx) = mpsc::sync_channel(1);
         let (transfer_tx, transfer_rx) = mpsc::channel();
-        let config_reload = Arc::new(AtomicBool::new(false));
+        let config_reload = Arc::new(crate::renderer::PendingConfigReload::default());
         let active_tab = session.as_ref().map(|session| session.tab.id);
         let (tabs, endpoints, start_terminal) = match session {
             Some(session) => {

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -87,8 +88,11 @@ impl CatalogLoads {
         paths: &[PathBuf],
         reload: impl Fn(&Path) -> bool,
     ) {
-        self.configured.retain(|path, _| paths.contains(path));
-        self.pending.retain(|path, _| paths.contains(path));
+        let membership: HashSet<_> = paths.iter().map(PathBuf::as_path).collect();
+        self.configured
+            .retain(|path, _| membership.contains(path.as_path()));
+        self.pending
+            .retain(|path, _| membership.contains(path.as_path()));
         for path in paths {
             if reload(path) || !self.configured.contains_key(path) {
                 self.next_revision += 1;

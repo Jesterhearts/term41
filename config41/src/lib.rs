@@ -5,6 +5,7 @@ extern crate log;
 extern crate palette as palette_crate;
 
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 #[cfg(feature = "file-config")]
 use std::fs;
 #[cfg(feature = "file-config")]
@@ -48,6 +49,8 @@ pub use runtime::ConfigReload;
 #[cfg(feature = "file-config")]
 pub use runtime::apply_history_limits;
 #[cfg(feature = "file-config")]
+pub use runtime::command_completions;
+#[cfg(feature = "file-config")]
 pub use runtime::config;
 #[cfg(feature = "file-config")]
 pub use runtime::data_dir_path;
@@ -69,9 +72,10 @@ pub use security::ScriptPermissions;
 pub use security::TerminalLimits;
 
 pub(crate) fn dedupe_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
     for path in paths {
-        if !path.as_os_str().is_empty() && !out.iter().any(|existing| existing == &path) {
+        if !path.as_os_str().is_empty() && seen.insert(path.clone()) {
             out.push(path);
         }
     }
@@ -411,6 +415,20 @@ mod tests {
 
     use super::*;
     use crate::palette_crate::Srgb;
+
+    #[test]
+    fn dedupe_paths_preserves_the_first_occurrence_and_omits_empty_paths() {
+        let paths: Vec<_> = (0..4096)
+            .rev()
+            .map(|index| PathBuf::from(format!("catalogs/{index}.json")))
+            .collect();
+        let input = paths
+            .iter()
+            .chain(paths.iter().rev())
+            .cloned()
+            .chain([PathBuf::new()]);
+        assert_eq!(dedupe_paths(input), paths);
+    }
 
     #[test]
     fn completed_text_accepts_the_maximum_read_limit() {

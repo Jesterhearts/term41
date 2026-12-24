@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -74,7 +75,7 @@ fn approve_limits(
     config.approved_limits = reviewed;
     Some(ConfigChange {
         persistent_history_trim: reviewed.per_directory,
-        log_level: None,
+        ..ConfigChange::SETTINGS
     })
 }
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(100);
@@ -193,7 +194,7 @@ fn load_catalogs_without_watcher(
             if let Some(config) = current.lock().as_mut() {
                 config.command_editor.command_completions = completions.into();
             }
-            on_change(ConfigChange::default());
+            on_change(ConfigChange::CATALOGS);
         }
         if !pending.is_empty() {
             std::thread::sleep(WATCH_DEBOUNCE);
@@ -203,6 +204,15 @@ fn load_catalogs_without_watcher(
 
 pub fn config() -> Config {
     CONFIG.lock().clone().unwrap_or_default()
+}
+
+/// Read the live catalog without cloning unrelated settings.
+pub fn command_completions() -> Arc<[crate::CommandCompletionConfig]> {
+    CONFIG
+        .lock()
+        .as_ref()
+        .map(|config| config.command_editor.command_completions.clone())
+        .unwrap_or_default()
 }
 
 /// Read the live shell settings without cloning the full config on each window
@@ -559,7 +569,7 @@ fn watch_config_events(
                     config.command_editor.command_completions = merged.into();
                 }
             }
-            on_change(ConfigChange::default());
+            on_change(ConfigChange::CATALOGS);
         }
         loads.start_pending(&paths, read_catalog);
         let due = [
@@ -595,7 +605,7 @@ fn watch_config_events(
                     if catch_up {
                         // A change at a newly resolved target may have arrived
                         // before the watcher could recognize it.
-                        on_change(ConfigChange::default());
+                        on_change(ConfigChange::SCRIPTS);
                     }
                 }
                 continue;
@@ -603,7 +613,7 @@ fn watch_config_events(
             #[cfg(target_os = "linux")]
             Ok(WatchMessage::ScriptCreationChecked(path, result)) => {
                 if script_events.finish_creation_check(path, result) {
-                    on_change(ConfigChange::default());
+                    on_change(ConfigChange::SCRIPTS);
                 }
                 continue;
             }
@@ -638,7 +648,10 @@ fn watch_config_events(
                     config_changed,
                 );
                 if config_changed || scripts_changed {
-                    on_change(change.unwrap_or_default());
+                    on_change(ConfigChange {
+                        scripts_changed,
+                        ..change.unwrap_or_default()
+                    });
                 }
                 continue;
             }
@@ -902,7 +915,9 @@ impl WatchPaths {
         self.config_links.clear();
         collect_link_paths(config_path, &mut self.config_links);
         let files = files.unwrap_or_default();
-        self.completions.retain(|path, _| files.contains(path));
+        let membership: HashSet<_> = files.iter().map(PathBuf::as_path).collect();
+        self.completions
+            .retain(|path, _| membership.contains(path.as_path()));
         for path in files {
             self.completions
                 .entry(path.clone())
@@ -1558,6 +1573,45 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn watcher_combines_settings_and_script_changes_but_identifies_catalog_results() {
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("config.toml");
+        let script = base.path().join("scripts/command.lua");
+        let catalog = base.path().join("catalog.json");
+        let current = Mutex::new(Some(Config::default()));
+        let watcher = SyntheticWatcher::new(&path);
+        std::fs::write(&catalog, r#"{"command":"example"}"#).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "[command_editor]\ncompletion_files = [{}]",
+                toml::Value::try_from(&catalog).unwrap()
+            ),
+        )
+        .unwrap();
+        let saved = EventKind::Access(AccessKind::Close(AccessMode::Write));
+        watcher.input.report(saved, &path);
+        watcher.input.report(saved, &script);
+        watcher.input.flush();
+
+        std::thread::scope(|scope| {
+            let (_input, changes) = watcher.start(scope, &current);
+            assert_eq!(
+                receive(&changes),
+                ConfigChange {
+                    scripts_changed: true,
+                    ..ConfigChange::SETTINGS
+                }
+            );
+            assert_eq!(receive(&changes), ConfigChange::CATALOGS);
+            let config = current.lock();
+            let entries = &config.as_ref().unwrap().command_editor.command_completions;
+            assert_eq!(entries[0].command, "example");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn script_edits_and_deletions_notify_while_watch_path_resolution_is_stalled() {
         let base = tempfile::tempdir().unwrap();
         let path = base.path().join("config.toml");
@@ -1584,7 +1638,7 @@ mod tests {
             ] {
                 input.report(kind, &script);
                 input.flush();
-                assert_eq!(receive(&changes), ConfigChange::default());
+                assert_eq!(receive(&changes), ConfigChange::SCRIPTS);
             }
             drop(release);
         });
@@ -1739,7 +1793,7 @@ mod tests {
             };
             assert_eq!(config_change.persistent_history_trim, Some(1));
             assert_eq!(current.lock().as_ref().unwrap().opacity, 0.5);
-            assert_eq!(receive(&changes), ConfigChange::default());
+            assert_eq!(receive(&changes), ConfigChange::SCRIPTS);
         });
     }
 
@@ -2742,7 +2796,7 @@ mod tests {
                 load_from(&path),
                 ReloadStatus::Confidence(ConfigReload::Confirmed),
             ),
-            Some(ConfigChange::default())
+            Some(ConfigChange::SETTINGS)
         );
         assert_eq!(binding(), None);
     }
@@ -3147,8 +3201,8 @@ mod tests {
         assert_eq!(
             publish(load_from(&path)),
             Some(ConfigChange {
-                log_level: None,
                 persistent_history_trim: Some(10),
+                ..ConfigChange::SETTINGS
             })
         );
         let current = current.lock();

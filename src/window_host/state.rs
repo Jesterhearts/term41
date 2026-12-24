@@ -747,7 +747,7 @@ pub(crate) struct RenderRuntime {
     pub(crate) transfer_tx: mpsc::Sender<TabTransfer>,
     pub(crate) thread_handle: Arc<term41::RenderWake>,
     pub(crate) event_proxy: WindowProxy,
-    pub(crate) config_reload: Arc<AtomicBool>,
+    pub(crate) config_reload: Arc<renderer::PendingConfigReload>,
 }
 
 #[derive(Default)]

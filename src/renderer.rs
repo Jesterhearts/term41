@@ -13,7 +13,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Weak;
+#[cfg(any(feature = "hardware-accelerated", all(test, unix)))]
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
 #[cfg(feature = "hardware-accelerated")]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -25,6 +27,7 @@ use std::time::Instant;
 
 use config41::BellMode;
 use config41::Config;
+use config41::ConfigChange;
 use config41::PowerPreference;
 use config41::VSync;
 use config41::config;
@@ -235,6 +238,65 @@ struct TabPresentation {
     image_tooltips_possible: bool,
 }
 
+/// Coalesce watcher notifications until the render thread reads the live
+/// config.
+#[derive(Default)]
+pub(crate) struct PendingConfigReload(AtomicU8);
+
+bitflags::bitflags! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct ConfigReloads: u8 {
+        const SETTINGS = 1 << 0;
+        const SCRIPTS = 1 << 1;
+        const CATALOGS = 1 << 2;
+    }
+}
+
+impl PendingConfigReload {
+    /// Return whether the render thread needs a wake.
+    pub(crate) fn queue(
+        &self,
+        change: ConfigChange,
+    ) -> bool {
+        let mut updates = ConfigReloads::empty();
+        updates.set(ConfigReloads::SETTINGS, change.settings_changed);
+        updates.set(ConfigReloads::SCRIPTS, change.scripts_changed);
+        updates.set(ConfigReloads::CATALOGS, change.catalogs_changed);
+        !updates.is_empty() && self.0.fetch_or(updates.bits(), Ordering::Release) == 0
+    }
+
+    fn is_pending(&self) -> bool {
+        self.0.load(Ordering::Acquire) != 0
+    }
+
+    fn take(&self) -> ConfigReloads {
+        ConfigReloads::from_bits_retain(self.0.swap(0, Ordering::Acquire))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn config_reload_coalesces_categories_until_consumed() {
+    let pending = PendingConfigReload::default();
+    let catalog = ConfigChange {
+        catalogs_changed: true,
+        ..ConfigChange::default()
+    };
+    let script = ConfigChange {
+        scripts_changed: true,
+        ..ConfigChange::default()
+    };
+    assert!(!pending.queue(ConfigChange::default()));
+    assert!(pending.queue(catalog));
+    assert!(!pending.queue(ConfigChange::SETTINGS));
+    assert!(!pending.queue(script));
+    assert!(!pending.queue(catalog));
+    assert_eq!(pending.take(), ConfigReloads::all());
+    assert!(!pending.is_pending());
+    assert!(pending.queue(catalog));
+    assert_eq!(pending.take(), ConfigReloads::CATALOGS);
+}
+
 pub struct RenderHost {
     #[cfg(feature = "hardware-accelerated")]
     renderer: Option<Renderer>,
@@ -242,7 +304,7 @@ pub struct RenderHost {
     pending_tab: Option<TabPresentation>,
     event_rx: mpsc::Receiver<RenderEvent>,
     transfer_rx: mpsc::Receiver<TabTransfer>,
-    config_reload: Arc<AtomicBool>,
+    config_reload: Arc<PendingConfigReload>,
     proxy: WindowProxy,
 
     tabs: Vec<Tab>,
@@ -777,10 +839,10 @@ fn resizing_without_a_live_publisher_stops_terminal_frame_wakeups() {
 // ---------------------------------------------------------------------------
 
 impl RenderHost {
-    pub fn new(
+    pub(crate) fn new(
         event_rx: mpsc::Receiver<RenderEvent>,
         transfer_rx: mpsc::Receiver<TabTransfer>,
-        config_reload: Arc<AtomicBool>,
+        config_reload: Arc<PendingConfigReload>,
         proxy: WindowProxy,
         font_system: FontSystem,
         config: Config,
@@ -1036,7 +1098,7 @@ impl RenderHost {
             let wallpaper_only = !redraw
                 && !fonts_changed
                 && self.pending_tab.is_none()
-                && !self.config_reload.load(Ordering::Acquire)
+                && !self.config_reload.is_pending()
                 && !self.tab_launches.has_pending();
             self.pending_tab = None;
             if let Some(renderer) = &mut self.renderer {
@@ -1248,9 +1310,7 @@ impl RenderHost {
             return false;
         }
 
-        if self.config_reload.swap(false, Ordering::Acquire) {
-            self.reload_config();
-        }
+        self.apply_config_change(self.config_reload.take());
         true
     }
 
@@ -1969,8 +2029,53 @@ impl RenderHost {
 
     // -- Config -------------------------------------------------------------
 
-    fn reload_config(&mut self) {
-        self.apply_config(config());
+    fn apply_config_change(
+        &mut self,
+        reloads: ConfigReloads,
+    ) {
+        if reloads.contains(ConfigReloads::SETTINGS) {
+            // The full snapshot includes the latest catalog and reloads scripts
+            // once.
+            self.apply_config(config());
+        } else {
+            if reloads.contains(ConfigReloads::SCRIPTS) {
+                self.reload_scripts();
+            }
+            if reloads.contains(ConfigReloads::CATALOGS) {
+                self.apply_completion_catalog(config41::command_completions());
+            }
+        }
+    }
+
+    fn reload_scripts(&mut self) {
+        self.scripts.reload(
+            config41::scripts_dir_path(),
+            &self.config.script_permissions,
+            self.render_thread_handle.clone(),
+        );
+        self.last_script_status_text = None;
+        self.script_status_generation = self.script_status_generation.wrapping_add(1).max(1);
+        #[cfg(feature = "hardware-accelerated")]
+        {
+            self.last_rendered_tab_id = None;
+        }
+    }
+
+    fn apply_completion_catalog(
+        &mut self,
+        completions: Arc<[config41::CommandCompletionConfig]>,
+    ) {
+        if self.config.command_editor.command_completions == completions {
+            return;
+        }
+        self.config.command_editor.command_completions = completions.clone();
+        {
+            let mut input = self.input_state.lock();
+            input.command_editor_config.command_completions = completions;
+            input.invalidate_command_editor_completion_views();
+        }
+        self.proxy
+            .send_event(WindowMessage::CommandEditorConfigChanged);
     }
 
     fn apply_config(
@@ -1987,18 +2092,8 @@ impl RenderHost {
         self.config.palette = cfg.palette.clone();
         self.config.feature_permissions = cfg.feature_permissions.clone();
         self.config.limits = cfg.limits;
-        self.scripts.reload(
-            config41::scripts_dir_path(),
-            &cfg.script_permissions,
-            self.render_thread_handle.clone(),
-        );
-        self.last_script_status_text = None;
-        self.script_status_generation = self.script_status_generation.wrapping_add(1).max(1);
-        #[cfg(feature = "hardware-accelerated")]
-        {
-            self.last_rendered_tab_id = None;
-        }
-        self.config.script_permissions = cfg.script_permissions.clone();
+        self.config.script_permissions = cfg.script_permissions;
+        self.reload_scripts();
         self.config.compatibility = cfg.compatibility;
         self.config.shell_integration = cfg.shell_integration;
         self.config.keybindings = cfg.keybindings;
@@ -2121,7 +2216,7 @@ impl RenderHost {
         if !renderer.has_pending_frame()
             || renderer.loading_background()
             || renderer.lost_device_or_surface()
-            || self.config_reload.load(Ordering::Acquire)
+            || self.config_reload.is_pending()
             || self.tab_launch_wait() == Some(Duration::ZERO)
             || self.next_render_wait(elapsed) == Some(Duration::ZERO)
         {
@@ -3102,7 +3197,7 @@ fn reload_preserves_startup_settings_while_gpu_preparation_is_blocked() {
     let reload_gutter = reloaded.gutter;
     let controller = std::thread::spawn(move || {
         gpu_running.recv_timeout(timeout).unwrap();
-        reload.store(true, Ordering::Release);
+        reload.queue(ConfigChange::SETTINGS);
         start_tabs.send(Vec::new()).unwrap();
         let deadline = Instant::now() + timeout;
         loop {
@@ -3142,7 +3237,8 @@ fn gpu_startup_shutdown_leaves_a_pending_config_reload_unprocessed() {
     let (events, event_rx) = mpsc::channel();
     let (_transfers, transfer_rx) = mpsc::channel();
     let (release_gpu, blocked_gpu) = mpsc::channel();
-    let reload = Arc::new(AtomicBool::new(true));
+    let reload = Arc::new(PendingConfigReload::default());
+    reload.queue(ConfigChange::SETTINGS);
     let mut renderer = RenderHost::new(
         event_rx,
         transfer_rx,
@@ -3164,7 +3260,7 @@ fn gpu_startup_shutdown_leaves_a_pending_config_reload_unprocessed() {
 
     assert_eq!(prepared, None);
     assert!(renderer.should_exit);
-    assert!(reload.load(Ordering::Acquire));
+    assert!(reload.is_pending());
     release_gpu.send(()).unwrap();
 }
 
@@ -3482,12 +3578,46 @@ fn tab_reorder_resolves_the_drop_destination_after_an_exit() {
 fn session_tick_skips_config_reload_after_event_channel_disconnects() {
     let (mut window, _messages) = crate::window_host::headless_host();
     let mut renderer = test_support::connect_renderer(&mut window, TabId(1));
-    renderer.config_reload.store(true, Ordering::Release);
+    renderer.config_reload.queue(ConfigChange::SETTINGS);
     drop(window);
 
     assert!(!renderer.session_tick());
     assert!(renderer.should_exit);
-    assert!(renderer.config_reload.load(Ordering::Acquire));
+    assert!(renderer.config_reload.is_pending());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn completion_catalog_update_preserves_script_status() {
+    let (mut window, messages) = headless_host();
+    let mut renderer = connect_renderer(&mut window, TabId(1));
+    let status = StatusText::Replace("script status".into());
+    renderer.last_script_status_text = Some(status.clone());
+    renderer.script_status_generation = 7;
+    let runtime_enabled = !renderer.config.command_editor.enabled;
+    renderer.input_state.lock().command_editor_config.enabled = runtime_enabled;
+    let completions = Arc::from([config41::CommandCompletionConfig {
+        command: "example".into(),
+        subcommands: Vec::new(),
+    }]);
+    renderer.apply_completion_catalog(completions);
+
+    assert_eq!(renderer.last_script_status_text, Some(status));
+    assert_eq!(renderer.script_status_generation, 7);
+    assert_eq!(
+        renderer.config.command_editor.command_completions[0].command,
+        "example"
+    );
+    let input = renderer.input_state.lock();
+    assert_eq!(input.command_editor_config.enabled, runtime_enabled);
+    assert_eq!(
+        input.command_editor_config.command_completions[0].command,
+        "example"
+    );
+    assert!(messages.try_iter().any(|event| matches!(
+        event,
+        AppEvent::Window(_, WindowMessage::CommandEditorConfigChanged)
+    )));
 }
 
 #[cfg(all(test, feature = "hardware-accelerated"))]
@@ -4381,10 +4511,10 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
     let result = completed.recv_timeout(timeout).unwrap();
     assert!(matches!(result.end, RecordingEnd::Complete));
     crate::window_host::settle_close_recording(&mut window, &result);
-    renderer.config_reload.store(true, Ordering::Release);
+    renderer.config_reload.queue(ConfigChange::SETTINGS);
     assert!(!renderer.session_tick());
     assert!(renderer.should_exit);
-    assert!(renderer.config_reload.load(Ordering::Acquire));
+    assert!(renderer.config_reload.is_pending());
     assert_eq!(
         std::fs::read(path).unwrap(),
         b"accepted before close with a queued tail"
