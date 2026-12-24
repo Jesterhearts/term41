@@ -494,14 +494,19 @@ mod tests {
         use crate::instance::windows_forwarding_scope;
 
         assert_eq!(console_scope(ptr::null_mut(), || Ok(false)).unwrap(), None);
-        for attachment in [Ok(true), Err(io::Error::other("attachment lookup failed"))] {
-            assert!(
-                windows_forwarding_scope(
-                    || Ok(true),
-                    || { console_scope(ptr::null_mut(), || attachment).map(|_| "desktop".into()) }
-                )
-                .is_none()
-            );
+        for (attachment, expected) in [
+            (Ok(true), "attached console has no window identity"),
+            (
+                Err(io::Error::other("attachment lookup failed")),
+                "attachment lookup failed",
+            ),
+        ] {
+            let error = windows_forwarding_scope(
+                || Ok(true),
+                || console_scope(ptr::null_mut(), || attachment).map(|_| "desktop".into()),
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected);
         }
     }
 
