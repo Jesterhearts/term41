@@ -99,7 +99,7 @@ pub(crate) fn handle_cursor_moved(
     host.mouse.position_known = true;
     if let Some(owner) = super::modal_input_owner(host) {
         host.mouse.last_motion_position = None;
-        update_pointer(host);
+        update_pointer_for_hit(host, None);
         if owner == ModalInput::Permission {
             update_permission_hover(
                 host,
@@ -166,7 +166,7 @@ pub(crate) fn handle_cursor_moved(
         return;
     }
 
-    update_pointer(host);
+    update_pointer_for_hit(host, Some(hit));
 
     if !active_mouse_tab_is_presented(host) {
         host.mouse.last_motion_position = None;
@@ -197,10 +197,7 @@ pub(crate) fn handle_cursor_moved(
         return;
     }
 
-    if forward_mouse_to_app(&host.keyboard, &mut host.input)
-        && let Some(pos) = app_mouse_report_position_at(host, x, y)
-    {
-        let motion_position = mouse_motion_position_key(host, pos);
+    if let Some((pos, motion_position)) = app_mouse_motion_at(host, (x, y)) {
         if host.mouse.last_motion_position == Some(motion_position) {
             return;
         }
@@ -1688,21 +1685,6 @@ pub(crate) fn effective_mouse_modifiers(keyboard: &KeyboardRuntime) -> Modifiers
     keyboard.modifiers | keyboard.physical_modifiers.modifiers()
 }
 
-pub(crate) fn forward_mouse_to_app(
-    keyboard: &KeyboardRuntime,
-    input: &mut InputRuntime,
-) -> bool {
-    let is_shift = effective_mouse_modifiers(keyboard).shift_key();
-    active_input_target(input).is_some_and(|target| {
-        let terminal = target.terminal.lock();
-        if is_shift {
-            terminal.modes.reports_shift_mouse()
-        } else {
-            host::mouse_tracking_enabled(terminal.modes.mouse_tracking)
-        }
-    })
-}
-
 pub(crate) fn next_click_count(
     mouse: &MouseRuntime,
     cell: (u32, u32),
@@ -1971,22 +1953,35 @@ pub(crate) fn app_mouse_report_position_for_terminal(
     })
 }
 
-pub(crate) fn mouse_motion_position_key(
+fn app_mouse_motion_at(
     host: &mut WindowHost,
-    pos: MouseReportPosition,
-) -> (u32, u32) {
-    let pixel_reporting = active_input_target(&mut host.input).is_some_and(|target| {
-        let terminal = target.terminal.lock();
-        match terminal.modes.mouse_tracking {
-            terminal41::MouseTracking::Locator { pixels, .. } => pixels,
-            _ => terminal.modes.mouse_encoding == terminal41::MouseEncoding::SgrPixels,
-        }
-    });
-    if pixel_reporting {
+    position: (f64, f64),
+) -> Option<(MouseReportPosition, (u32, u32))> {
+    let layout = layout_snapshot(&host.render);
+    let window_height = host.metrics.window_size.1;
+    let is_shift = effective_mouse_modifiers(&host.keyboard).shift_key();
+    let target = active_input_target(&mut host.input)?;
+    let terminal = target.terminal.lock();
+    let reports_mouse = if is_shift {
+        terminal.modes.reports_shift_mouse()
+    } else {
+        host::mouse_tracking_enabled(terminal.modes.mouse_tracking)
+    };
+    if !reports_mouse {
+        return None;
+    }
+    let pos =
+        app_mouse_report_position_for_target(target, &terminal, layout, window_height, position)?;
+    let pixel_reporting = match terminal.modes.mouse_tracking {
+        terminal41::MouseTracking::Locator { pixels, .. } => pixels,
+        _ => terminal.modes.mouse_encoding == terminal41::MouseEncoding::SgrPixels,
+    };
+    let key = if pixel_reporting {
         (pos.pixel_x, pos.pixel_y)
     } else {
         (pos.col, pos.row)
-    }
+    };
+    Some((pos, key))
 }
 
 pub(crate) fn is_in_tab_bar(
@@ -2230,6 +2225,16 @@ fn resize_direction_at(
 }
 
 pub(super) fn update_pointer(host: &WindowHost) {
+    let hit = super::modal_input_owner(host)
+        .is_none()
+        .then(|| pointer_hit_at(host));
+    update_pointer_for_hit(host, hit);
+}
+
+fn update_pointer_for_hit(
+    host: &WindowHost,
+    hit: Option<PointerHit>,
+) {
     #[cfg(target_os = "macos")]
     let direction: Option<winit::window::ResizeDirection> = None;
     #[cfg(not(target_os = "macos"))]
@@ -2240,8 +2245,7 @@ pub(super) fn update_pointer(host: &WindowHost) {
         .and_then(|_| resize_direction_at(host.mouse.pos, host.metrics.window_size));
     let icon = if let Some(direction) = direction {
         direction.into()
-    } else if super::modal_input_owner(host).is_none()
-        && matches!(pointer_hit_at(host), PointerHit::Other)
+    } else if matches!(hit, Some(PointerHit::Other))
         && !is_in_tab_bar(&host.mouse, &host.render)
         && let Some(tab) = host.input.active_tab
         && let Some(target) = host.input.endpoints.get(&tab)
@@ -3519,6 +3523,35 @@ mod tests {
         terminal41::TerminalProcessor::new().process_bytes(&mut terminal.lock(), b"\x1b[0$~");
         assert!(!view::status_line_visible(terminal.lock().active()));
         assert!(status_line_at_pointer(&host, status_y));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_row_motion_uses_the_default_cursor_and_resets_reporting() {
+        use winit::window::CursorIcon;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new(20, 4, 100, 16, 8);
+        term.process(b"\x1b[1$~\x1b[?1003;1006h\x1b]22;text\x07");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        install_active_tab(&mut host, tab, endpoint, 12);
+        let tab_bar = renderer41::layout::tab_bar_height(16);
+        host.metrics.window_size = (172, tab_bar + 64);
+
+        let text_y = f64::from(tab_bar + 40);
+        handle_cursor_moved(&mut host, 20.0, text_y, false);
+        assert_eq!(host.mouse.last_cursor.get(), Some(CursorIcon::Text));
+        assert_eq!(host.mouse.last_motion_position, Some((1, 2)));
+        handle_cursor_moved(&mut host, 20.0, f64::from(tab_bar + 56), false);
+        assert_eq!(host.mouse.last_cursor.get(), Some(CursorIcon::Default));
+        assert_eq!(host.mouse.last_motion_position, None);
+        handle_cursor_moved(&mut host, 20.0, text_y, false);
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
+            b"\x1b[<35;2;3M\x1b[<35;2;3M|"
+        );
     }
 
     #[cfg(unix)]

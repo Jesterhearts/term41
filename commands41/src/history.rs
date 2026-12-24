@@ -49,6 +49,38 @@ pub(super) struct EditorHistory {
     candidates: std::cell::RefCell<Option<Arc<CachedHistory>>>,
 }
 
+impl EditorHistory {
+    pub(super) fn update_checkpoint(
+        &self,
+        checkpoint: &mut Self,
+    ) {
+        let Self {
+            local,
+            draft,
+            candidates,
+        } = self;
+        checkpoint.local.clone_from(local);
+        match (&mut checkpoint.draft, draft) {
+            (
+                Some(old),
+                Some(Draft {
+                    buffer,
+                    cursor,
+                    selection,
+                    undo,
+                }),
+            ) => {
+                crate::copy_checkpoint_text(&mut old.buffer, buffer);
+                old.cursor = *cursor;
+                old.selection = *selection;
+                old.undo.clone_from(undo);
+            }
+            (old, current) => old.clone_from(current),
+        }
+        checkpoint.candidates.clone_from(candidates);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Draft {
     pub(super) buffer: String,

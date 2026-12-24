@@ -234,6 +234,60 @@ impl Default for CommandEditor {
 }
 
 impl CommandEditor {
+    /// Copy the current state into a rollback checkpoint, retaining the
+    /// checkpoint's text allocations when the text is already current.
+    pub fn update_checkpoint(
+        &self,
+        checkpoint: &mut Self,
+    ) {
+        let Self {
+            buffer,
+            cursor,
+            history,
+            kill_buffer,
+            undo,
+            selection,
+            selection_revision,
+            vim_mode,
+            vim_pending,
+            path_cycle,
+            completion_selection,
+            displayed_completion,
+            completion_catalog,
+            completion_sources,
+        } = self;
+        copy_checkpoint_text(&mut checkpoint.buffer, buffer);
+        checkpoint.cursor = *cursor;
+        history.update_checkpoint(&mut checkpoint.history);
+        copy_checkpoint_text(&mut checkpoint.kill_buffer, kill_buffer);
+        checkpoint.undo.clone_from(undo);
+        checkpoint.selection = *selection;
+        checkpoint.selection_revision = *selection_revision;
+        checkpoint.vim_mode = *vim_mode;
+        checkpoint.vim_pending.clone_from(vim_pending);
+        checkpoint.path_cycle.clone_from(path_cycle);
+        checkpoint
+            .completion_selection
+            .clone_from(completion_selection);
+        match (&mut checkpoint.displayed_completion, displayed_completion) {
+            (
+                Some(old),
+                Some(completion::DisplayedCompletion {
+                    buffer,
+                    cursor,
+                    offer,
+                }),
+            ) => {
+                copy_checkpoint_text(&mut old.buffer, buffer);
+                old.cursor = *cursor;
+                old.offer.clone_from(offer);
+            }
+            (old, current) => old.clone_from(current),
+        }
+        checkpoint.completion_catalog.clone_from(completion_catalog);
+        checkpoint.completion_sources.clone_from(completion_sources);
+    }
+
     pub fn is_vim_insert_mode(&self) -> bool {
         self.vim_mode == VimMode::Insert
     }
@@ -374,6 +428,16 @@ impl CommandEditor {
         self.vim_mode = VimMode::Normal;
         self.vim_pending = None;
         completion::clear_completion_state(self);
+    }
+}
+
+fn copy_checkpoint_text(
+    checkpoint: &mut String,
+    text: &str,
+) {
+    if checkpoint.as_str() != text {
+        checkpoint.clear();
+        checkpoint.push_str(text);
     }
 }
 

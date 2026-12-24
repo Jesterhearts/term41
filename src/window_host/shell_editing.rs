@@ -105,6 +105,7 @@ pub(super) fn confirm_shell_submission(
         if !terminal.shell_prompt_history_matches(submitted.prompt, &submitted.command) {
             return None;
         }
+        drop(terminal);
         target
             .command_editor
             .record_submission(&submitted.command, submitted.max_history);
@@ -161,9 +162,9 @@ pub(crate) fn adopt_shell_input(target: &mut InputEndpoint) {
     if terminal_paste_pending(target) {
         return;
     }
-    let terminal = target.terminal.lock();
-    prepare_shell_input(
-        &terminal,
+    let adoption = shell_input_adoption(&target.terminal.lock(), &target.shell_editing);
+    apply_shell_input_adoption(
+        adoption,
         &mut target.command_editor,
         &mut target.shell_editing,
     );
@@ -184,20 +185,22 @@ pub(super) fn prepare_editor_paste(
     if terminal_paste_pending(endpoint) {
         return Ok(None);
     }
-    prepare_shell_input(
-        &terminal,
+    let adoption = shell_input_adoption(&terminal, &endpoint.shell_editing);
+    drop(terminal);
+    apply_shell_input_adoption(
+        adoption,
         &mut endpoint.command_editor,
         &mut endpoint.shell_editing,
     );
     Ok(shell_editing_active(endpoint).then_some((target, context)))
 }
 
-fn prepare_shell_input(
-    terminal: &terminal41::Terminal,
+fn apply_shell_input_adoption(
+    adoption: ShellInputAdoption,
     editor: &mut commands41::CommandEditor,
     editing: &mut ShellEditing,
 ) {
-    match shell_input_adoption(terminal, editing) {
+    match adoption {
         ShellInputAdoption::Keep => {}
         ShellInputAdoption::Suspend => {
             // Unverified markers can end input ownership, but cannot erase a
@@ -449,6 +452,7 @@ pub(crate) fn sync_shell_input(
     let app_cursor = terminal41::view::app_cursor_keys(terminal.active());
     drop(terminal);
     let (text, cursor) = target.shell_editing.sent.as_ref().unwrap();
+    let text_changed = text != &view.text;
     let multiline = text.contains(['\n', '\t']) || view.text.contains(['\n', '\t']);
     let multiline_arrow = multiline && matches!(policy, ShellEditPolicy::HistoryArrow { .. });
     let key_edit = super::shell_edit::shell_edit_bytes(
@@ -465,7 +469,7 @@ pub(crate) fn sync_shell_input(
         && multiline
         && !matches!(policy, ShellEditPolicy::ClearDraft)
         && (matches!(key_edit, Err(ShellEditError::RequiresShell))
-            || (multiline_arrow && (text != &view.text || *cursor != view.cursor)));
+            || (multiline_arrow && (text_changed || *cursor != view.cursor)));
     let edit = if replace {
         super::shell_edit::bash_replace_buffer(&view.text, view.cursor)
             .map(|(edit, suffix)| (edit, suffix, view.cursor))
@@ -556,6 +560,7 @@ pub(crate) fn sync_shell_input(
             if has_bytes || paste {
                 reset_viewport_and_invalidate(&mut terminal);
             }
+            drop(terminal);
             if has_bytes {
                 target.terminal_thread.notify();
             }
@@ -567,19 +572,21 @@ pub(crate) fn sync_shell_input(
             if cursor_after_edit != view.cursor {
                 keep_shell_cursor(&mut target.command_editor, view, cursor_after_edit);
             }
-            if text != &view.text || *cursor != view.cursor {
-                target.shell_editing.sent = Some((view.text.clone(), view.cursor));
+            let (sent_text, sent_cursor) = target.shell_editing.sent.as_mut().unwrap();
+            if text_changed {
+                sent_text.clone_from(&view.text);
             }
-            target.shell_editing.confirmed = Some(target.command_editor.clone());
+            *sent_cursor = view.cursor;
+            confirm_shell_edit(target);
             Ok(true)
         }
         Err(ShellEditError::RequiresShell)
-            if matches!(policy, ShellEditPolicy::KeepVimMode) && *text == view.text =>
+            if matches!(policy, ShellEditPolicy::KeepVimMode) && !text_changed =>
         {
             // Escape can change modes without simulating a Unicode motion.
             // Keep both cursors at the byte boundary the shell already holds.
             keep_shell_cursor(&mut target.command_editor, view, *cursor);
-            target.shell_editing.confirmed = Some(target.command_editor.clone());
+            confirm_shell_edit(target);
             Ok(true)
         }
         Err(ShellEditError::RequiresShell)
@@ -612,6 +619,14 @@ pub(crate) fn sync_shell_input(
             restore_shell_editor(target);
             Err(error)
         }
+    }
+}
+
+fn confirm_shell_edit(target: &mut InputEndpoint) {
+    if let Some(confirmed) = &mut target.shell_editing.confirmed {
+        target.command_editor.update_checkpoint(confirmed);
+    } else {
+        target.shell_editing.confirmed = Some(target.command_editor.clone());
     }
 }
 
@@ -672,7 +687,7 @@ pub(crate) fn restore_shell_editor(target: &mut InputEndpoint) {
         // An edit that failed still consumed the key that completed the Vim
         // command.
         editor.cancel_pending_vim_command();
-        target.command_editor = editor.clone();
+        editor.update_checkpoint(&mut target.command_editor);
     }
 }
 
@@ -710,6 +725,15 @@ pub(super) mod tests {
     use crate::window_host::test_support::attach_echo_pty;
     #[cfg(unix)]
     use crate::window_host::test_support::ready_echo_pty;
+
+    fn prepare_shell_input(
+        terminal: &Terminal,
+        editor: &mut CommandEditor,
+        editing: &mut ShellEditing,
+    ) {
+        let adoption = shell_input_adoption(terminal, editing);
+        apply_shell_input_adoption(adoption, editor, editing);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1005,6 +1029,60 @@ pub(super) mod tests {
         assert_eq!(terminal41::view::shell_prompt_document_row(&term), old_row);
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert!(!editing.suspended);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_confirmed_cursor_move_preserves_redo_on_write_failure() {
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("test-token"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
+        let (mut endpoint, _pty, _reader) = ready_echo_pty(TabId(1), term.inner);
+        adopt_shell_input(&mut endpoint);
+        let settings = EditorSettings::default();
+        for input in [
+            EditorInput::Insert("abc".into()),
+            EditorInput::Paste("def".into()),
+            EditorInput::Undo,
+        ] {
+            apply_input(&mut endpoint.command_editor, input, &settings);
+            let mut view = endpoint.command_editor.displayed_view(&settings);
+            assert_eq!(
+                sync_shell_input(&mut endpoint, &mut view, ShellEditPolicy::Local, None),
+                Ok(true)
+            );
+        }
+
+        let sent_buffer = endpoint.shell_editing.sent.as_ref().unwrap().0.as_ptr();
+        apply_input(
+            &mut endpoint.command_editor,
+            EditorInput::MoveLeft,
+            &settings,
+        );
+        let mut view = endpoint.command_editor.displayed_view(&settings);
+        assert_eq!(
+            sync_shell_input(&mut endpoint, &mut view, ShellEditPolicy::Local, None),
+            Ok(true)
+        );
+        let (sent, cursor) = endpoint.shell_editing.sent.as_ref().unwrap();
+        assert_eq!((sent.as_str(), *cursor), ("abc", 2));
+        assert_eq!(sent.as_ptr(), sent_buffer);
+
+        endpoint.writer.input_shutdown()();
+        apply_input(&mut endpoint.command_editor, EditorInput::Redo, &settings);
+        let mut view = endpoint.command_editor.displayed_view(&settings);
+        assert_eq!(
+            sync_shell_input(&mut endpoint, &mut view, ShellEditPolicy::Local, None),
+            Err("terminal input queue is full or closed")
+        );
+        let restored = endpoint.command_editor.view(&settings);
+        assert_eq!((restored.text.as_str(), restored.cursor), ("abc", 2));
+
+        apply_input(&mut endpoint.command_editor, EditorInput::Redo, &settings);
+        assert_eq!(endpoint.command_editor.view(&settings).text, "abcdef");
+        apply_input(&mut endpoint.command_editor, EditorInput::Undo, &settings);
+        let restored = endpoint.command_editor.view(&settings);
+        assert_eq!((restored.text.as_str(), restored.cursor), ("abc", 2));
     }
 
     #[cfg(unix)]
