@@ -90,6 +90,10 @@ pub(super) fn transfer(op: &Operation) -> Option<Result<Formats, Error>> {
         {
             return None;
         }
+        #[cfg(windows)]
+        Operation::Write(parts) if parts.iter().any(|(name, _)| name == PNG) => {
+            return Some(super::dib::write_mixed(parts).map(|()| Vec::new()));
+        }
         _ => {}
     }
     CONTEXT.with(|context| {

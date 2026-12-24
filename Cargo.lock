@@ -605,6 +605,7 @@ version = "0.3.1"
 dependencies = [
  "arboard",
  "clipboard-rs",
+ "clipboard-win",
  "log",
  "png",
  "rustix 1.1.6",

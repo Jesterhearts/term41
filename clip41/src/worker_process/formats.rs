@@ -16,6 +16,8 @@ fn transferable(name: &str) -> bool {
         })
 }
 
+#[cfg(any(windows, test))]
+mod dib;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod extended;
 

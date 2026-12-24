@@ -17,11 +17,12 @@ rustix          = { workspace = true, features = ["event", "fs", "process"], opt
 wl-clipboard-rs = { version = "0.9.5", optional = true }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"], optional = true }
+clipboard-win = { version = "5.5.0", optional = true }
+windows-sys   = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"], optional = true }
 
 [features]
 default              = ["system-clipboard"]
-system-clipboard     = ["dep:arboard", "dep:clipboard-rs", "dep:png", "dep:rustix", "dep:windows-sys", "utils41/png"]
+system-clipboard     = ["dep:arboard", "dep:clipboard-rs", "dep:clipboard-win", "dep:png", "dep:rustix", "dep:windows-sys", "utils41/png"]
 wayland-data-control = ["arboard?/wayland-data-control", "dep:wl-clipboard-rs", "system-clipboard"]
 
 [lints]
