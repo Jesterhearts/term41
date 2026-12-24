@@ -726,18 +726,24 @@ pixels. The clipboard helper also caps its memory use during conversion on Linux
 macOS, term41 checks the encoded size and both TIFF and RGBA pixel sizes before conversion. It
 limits decoder allocations separately. These checks cannot cap allocations by the system pasteboard.
 
-term41 shows a notification when output recording starts. Saved recordings use the term41 cache
-directory. A recording stops at 128 MiB or when the storage cannot keep up with terminal output.
-When you stop a recording, it includes output already buffered when the terminal worker handles the
-stop request. Output received after that cutoff is excluded. term41 indicates whether the recording
-finished, reached the limit, or contains only partial output. If you press **Enter** to close
-immediately while recordings are still finishing, term41 may discard recordings that do not yet have
-a final file. Recordings that already have files may be incomplete.
+term41 shows a notification when output recording starts. By default, it saves recordings in
+`term41/recordings` under the platform's cache directory. To use a separate profile, set
+`TERM41_PROFILE_DIR` to an absolute directory. term41 saves recordings in `data/recordings` under
+that profile directory. A relative value is ignored.
 
-Starting a recording removes the oldest completed recordings as needed to keep retained recordings
-within 1 GiB and 64 files. Active recordings reserve up to 128 MiB each and are never removed by
-this cleanup. If a retired file cannot be deleted, it can temporarily use disk space beyond the
-retention budget. The next recording start retries the deletion.
+A recording stops at 128 MiB or when the storage cannot keep up with terminal output. When you stop
+a recording, it includes output already buffered when the terminal worker handles the stop request.
+Output received after that cutoff is excluded. term41 indicates whether the recording finished,
+reached the limit, or contains only partial output. If you press **Enter** to close immediately
+while recordings are still finishing, term41 may discard recordings that do not yet have a final
+file. Recordings that already have files may be incomplete.
+
+Each profile has its own quota of 1 GiB and 64 recording files. The default cache location has a
+separate quota with the same limits. Starting a recording removes the oldest completed recordings in
+its recording directory as needed to stay within those limits. Active recordings reserve up to 128
+MiB each and are never removed by this cleanup. If a retired file cannot be deleted, it can
+temporarily use disk space beyond the retention budget. The next recording start in that directory
+retries the deletion.
 
 </details>
 
