@@ -97,13 +97,47 @@ impl Default for ItermCommand {
     }
 }
 
-/// Attempt to parse a `File=<args>:<base64>` OSC 1337 payload. Returns
-/// `None` when the prefix doesn't match or base64 decode fails.
-pub fn parse_file(
-    rest: &[u8],
+/// A file command recognized by its OSC 1337 syntax. The borrowed body has
+/// not yet been checked for size, a header separator, or valid base64.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileCommand<'a> {
+    File(&'a [u8]),
+    MultipartStart(&'a [u8]),
+    Part(&'a [u8]),
+    End,
+}
+
+impl FileCommand<'_> {
+    /// Parse a single-file command or the header of a multipart transfer.
+    pub fn parse_header(
+        self,
+        max_payload_bytes: usize,
+    ) -> Option<ItermCommand> {
+        match self {
+            Self::File(body) => parse_file_body(body, max_payload_bytes),
+            Self::MultipartStart(args) => {
+                (args.len() <= MAX_HEADER_BYTES).then(|| parse_args(args))
+            }
+            Self::Part(_) | Self::End => None,
+        }
+    }
+}
+
+pub fn classify_file_command(rest: &[u8]) -> Option<FileCommand<'_>> {
+    rest.strip_prefix(b"File=")
+        .map(FileCommand::File)
+        .or_else(|| {
+            rest.strip_prefix(b"MultipartFile=")
+                .map(FileCommand::MultipartStart)
+        })
+        .or_else(|| rest.strip_prefix(b"FilePart=").map(FileCommand::Part))
+        .or_else(|| (rest == b"FileEnd").then_some(FileCommand::End))
+}
+
+fn parse_file_body(
+    body: &[u8],
     max_payload_bytes: usize,
 ) -> Option<ItermCommand> {
-    let body = rest.strip_prefix(b"File=")?;
     let colon = body
         .iter()
         .take(MAX_HEADER_BYTES + 1)
@@ -119,23 +153,40 @@ pub fn parse_file(
     Some(cmd)
 }
 
+/// Attempt to parse a `File=<args>:<base64>` OSC 1337 payload. Returns
+/// `None` when the prefix doesn't match or base64 decode fails.
+pub fn parse_file(
+    rest: &[u8],
+    max_payload_bytes: usize,
+) -> Option<ItermCommand> {
+    let command @ FileCommand::File(_) = classify_file_command(rest)? else {
+        return None;
+    };
+    command.parse_header(max_payload_bytes)
+}
+
 /// Attempt to parse a `MultipartFile=<args>` header. The payload remains
 /// empty; the caller drives the chunk accumulator.
 pub fn parse_multipart_start(rest: &[u8]) -> Option<ItermCommand> {
-    let args = rest.strip_prefix(b"MultipartFile=")?;
-    (args.len() <= MAX_HEADER_BYTES).then(|| parse_args(args))
+    let command @ FileCommand::MultipartStart(_) = classify_file_command(rest)? else {
+        return None;
+    };
+    command.parse_header(0)
 }
 
 /// Return the base64 body of a `FilePart=<base64>` payload, if the prefix
 /// matches. Callers accumulate the returned slice for later decoding.
 pub fn parse_file_part(rest: &[u8]) -> Option<&[u8]> {
-    rest.strip_prefix(b"FilePart=")
+    match classify_file_command(rest)? {
+        FileCommand::Part(chunk) => Some(chunk),
+        _ => None,
+    }
 }
 
 /// True when `rest` is exactly `FileEnd` - the finalizer for a multi-part
 /// transmission.
 pub fn is_file_end(rest: &[u8]) -> bool {
-    rest == b"FileEnd"
+    classify_file_command(rest) == Some(FileCommand::End)
 }
 
 fn parse_args(args: &[u8]) -> ItermCommand {
@@ -300,6 +351,22 @@ mod tests {
     const RED_PIXEL_PNG_B64: &str =
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/\
          iZk9HQAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn classification_preserves_borrowed_bodies_without_validating_them() {
+        for (input, expected) in [
+            (&b"File=no colon"[..], FileCommand::File(b"no colon")),
+            (b"MultipartFile=", FileCommand::MultipartStart(b"")),
+            (b"FilePart=YQ==", FileCommand::Part(b"YQ==")),
+            (b"FileEnd", FileCommand::End),
+        ] {
+            assert_eq!(classify_file_command(input), Some(expected));
+        }
+        for input in [&b"File"[..], b"FilePart", b"FileEnd=", b"FileEnd;"] {
+            assert_eq!(classify_file_command(input), None);
+        }
+        assert!(parse_file(b"File=no colon", PAYLOAD_LIMIT).is_none());
+    }
 
     #[test]
     fn file_header_limit_includes_the_last_argument_byte() {

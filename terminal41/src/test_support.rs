@@ -107,9 +107,7 @@ pub(crate) fn place_test_image(
         crate::PlacedImage {
             image,
             placement_charge,
-            kitty_geometry: None,
-            sixel_geometry: None,
-            iterm_geometry: None,
+            geometry: crate::image::PlacementGeometry::TestInline,
             name: None,
             id,
             kitty_image_id: None,

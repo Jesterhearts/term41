@@ -171,7 +171,9 @@ pub(super) fn handle_kitty_delete(
             if let Ok(id) = animation::existing_image_id(cmd, store) {
                 let _ = store.delete_frame(id, cmd.rows, uppercase, Instant::now());
                 if store.get(id).is_none() {
-                    crate::screen::retain_images(screen, |img| img.kitty_image_id != Some(id));
+                    crate::screen::retain_images(screen, |img| {
+                        img.shared_kitty_image_id() != Some(id)
+                    });
                 }
             }
         }
@@ -187,14 +189,15 @@ pub(super) fn handle_kitty_delete(
             }
             if cmd.placement_id != 0 {
                 crate::screen::retain_images(screen, |img| {
-                    !(img.kitty_image_id == Some(id)
-                        && img.kitty_placement_id == Some(cmd.placement_id))
+                    img.shared_kitty_placement() != Some((id, Some(cmd.placement_id)))
                 });
                 store.remove_virtual_placements(id, Some(cmd.placement_id));
             } else {
-                crate::screen::retain_images(screen, |img| img.kitty_image_id != Some(id));
+                crate::screen::retain_images(screen, |img| img.shared_kitty_image_id() != Some(id));
                 if uppercase {
-                    crate::screen::retain_images(stash, |img| img.kitty_image_id != Some(id));
+                    crate::screen::retain_images(stash, |img| {
+                        img.shared_kitty_image_id() != Some(id)
+                    });
                 }
                 store.remove_virtual_placements(id, None);
             }
@@ -215,7 +218,7 @@ pub(super) fn handle_kitty_delete(
             let lo = cmd.src_x;
             let hi = cmd.src_y;
             crate::screen::retain_images(screen, |img| {
-                img.kitty_image_id
+                img.shared_kitty_image_id()
                     .map(|id| id < lo || id > hi)
                     .unwrap_or(true)
             });
@@ -225,7 +228,9 @@ pub(super) fn handle_kitty_delete(
             }
         }
         b'z' => {
-            crate::screen::retain_images(screen, |img| !img.is_kitty || img.z_index != cmd.z_index);
+            crate::screen::retain_images(screen, |img| {
+                !img.is_kitty_placement() || img.z_index != cmd.z_index
+            });
         }
         _ => unreachable!("validated Kitty delete selector"),
     }
@@ -290,7 +295,7 @@ fn remove_detached_placements(
         .collect();
     removed
         .into_iter()
-        .filter_map(|id| images.remove(&id)?.kitty_image_id)
+        .filter_map(|id| images.remove(&id)?.shared_kitty_image_id())
         .collect::<Vec<_>>()
         .into_iter()
 }
@@ -307,7 +312,9 @@ fn remove_positioned_kitty(
         .images
         .values()
         // A cell-size change can hide a placement even when its render fit has a rectangle.
-        .filter(|image| image.is_kitty && image.display_width != 0 && image.display_height != 0)
+        .filter(|image| {
+            image.is_kitty_placement() && image.display_width != 0 && image.display_height != 0
+        })
         .filter_map(|image| {
             let (row, col) = positioned_anchor(
                 image,
@@ -363,7 +370,7 @@ pub(crate) fn erase_visible_kitty_placements(terminal: &mut crate::Terminal) {
     record_spatial_delete(terminal, &spatial);
     let cell_size = CellDimensions::from_terminal(terminal);
     let screen = &mut terminal.active;
-    if !screen.images.values().any(|image| image.is_kitty) {
+    if !screen.images.values().any(PlacedImage::is_kitty_placement) {
         return;
     }
     let store = &mut terminal.images.kitty_images;

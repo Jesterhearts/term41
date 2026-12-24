@@ -1,3 +1,5 @@
+use image41::iterm::FileCommand;
+use image41::iterm::classify_file_command;
 use utils41::Instant;
 
 use crate::PlacedImage;
@@ -5,37 +7,36 @@ use crate::Screen;
 use crate::Viewport;
 use crate::screen;
 
-pub(crate) fn is_iterm_image_cmd(rest: &[u8]) -> bool {
-    rest.starts_with(b"File=")
-        || rest.starts_with(b"MultipartFile=")
-        || rest.starts_with(b"FilePart=")
-        || rest == b"FileEnd"
-}
-
 pub(crate) fn handle_iterm_graphics(
     rest: &[u8],
     access: &mut crate::processing::TerminalAccess<'_, '_>,
     effects: &mut crate::TerminalEffects,
 ) {
+    let Some(command) = classify_file_command(rest) else {
+        return;
+    };
     let terminal = access.terminal();
     let limits = terminal.protocol.limits;
     let chunked = &mut terminal.images.iterm_chunked;
     let payload_limit = limits.inline_graphics_payload_bytes;
-    let cmd = if let Some(chunk) = image41::iterm::parse_file_part(rest) {
-        chunked.push(chunk, payload_limit);
-        None
-    } else if image41::iterm::is_file_end(rest) {
-        let mut completed = std::mem::take(chunked);
-        access.without_lock(|| completed.finish(payload_limit))
-    } else if rest.starts_with(b"MultipartFile=") {
-        if let Some(header) = image41::iterm::parse_multipart_start(rest) {
-            chunked.begin(header);
-        } else {
-            chunked.cancel();
+    let cmd = match command {
+        FileCommand::Part(chunk) => {
+            chunked.push(chunk, payload_limit);
+            None
         }
-        None
-    } else {
-        access.without_lock(|| image41::iterm::parse_file(rest, payload_limit))
+        FileCommand::End => {
+            let mut completed = std::mem::take(chunked);
+            access.without_lock(|| completed.finish(payload_limit))
+        }
+        FileCommand::MultipartStart(_) => {
+            if let Some(header) = command.parse_header(payload_limit) {
+                chunked.begin(header);
+            } else {
+                chunked.cancel();
+            }
+            None
+        }
+        FileCommand::File(_) => access.without_lock(|| command.parse_header(payload_limit)),
     };
     let Some(cmd) = cmd else {
         return;
@@ -122,9 +123,9 @@ fn place_iterm_image(
         PlacedImage {
             image,
             placement_charge,
-            kitty_geometry: None,
-            sixel_geometry: None,
-            iterm_geometry: geometry.uses_relative_dimensions().then_some(geometry),
+            geometry: crate::image::PlacementGeometry::Iterm(
+                geometry.uses_relative_dimensions().then_some(geometry),
+            ),
             name: cmd
                 .name
                 .as_deref()

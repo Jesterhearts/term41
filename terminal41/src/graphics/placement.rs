@@ -74,7 +74,7 @@ pub(super) fn prepare_kitty_placement(
                     && placement.row == row
                     && placement.col == col
                     && Some(placement.id) != existing
-                    && !(replace_root && placement.kitty_image_id == Some(kitty_image_id))
+                    && !(replace_root && placement.shared_kitty_image_id() == Some(kitty_image_id))
             })
             .nth(crate::image::MAX_DIRECT_PLACEMENTS_PER_CELL - 1)
             .is_some()
@@ -140,7 +140,7 @@ pub(super) fn prepare_kitty_placement(
                             .flat_map(|block| block.images.values());
                         screen.images.values().chain(archived)
                     })
-                    .find(|placement| placement.kitty_image_id == Some(kitty_image_id))
+                    .find(|placement| placement.shared_kitty_image_id() == Some(kitty_image_id))
                     .map(|placement| placement.placement_charge.clone())
             })
             .or_else(|| screen.inline_image_budget.reserve_placement(inline_limit))
@@ -160,9 +160,7 @@ pub(super) fn prepare_kitty_placement(
         placement: PlacedImage {
             image,
             placement_charge,
-            kitty_geometry: Some(geometry),
-            sixel_geometry: None,
-            iterm_geometry: None,
+            geometry: crate::image::PlacementGeometry::Kitty(geometry),
             name: None,
             id: 0,
             kitty_image_id: (kitty_image_id != 0).then_some(kitty_image_id),
@@ -213,9 +211,7 @@ pub(super) fn commit_kitty_placement(
         cols,
         move_cursor,
     } = prepared;
-    if let Some(kitty_image_id) = placement.kitty_image_id
-        && let Some(placement_id) = placement.kitty_placement_id
-    {
+    if let Some((kitty_image_id, Some(placement_id))) = placement.shared_kitty_placement() {
         if let Some(parent) = existing
             && let Some(images) = screen
                 .archive
@@ -240,7 +236,7 @@ pub(super) fn commit_kitty_placement(
         *next_image_id += 1;
         id
     });
-    if let Some(kitty_image_id) = placement.kitty_image_id {
+    if let Some(kitty_image_id) = placement.shared_kitty_image_id() {
         if let crate::image::PlacedImageData::Kitty { generation, .. } = &mut placement.image {
             *generation = store.image_generation(kitty_image_id);
         }
@@ -288,7 +284,7 @@ fn virtual_descendants_after_placement(
                 // A retransmission invalidates every old placement of this
                 // image, along with any placement that depends on one.
                 Some(image.id) != replaced
-                    && replaced_image.is_none_or(|id| image.kitty_image_id != Some(id))
+                    && replaced_image.is_none_or(|id| image.shared_kitty_image_id() != Some(id))
                     && image.relative_to.is_some_and(|relative| {
                         // In another placement's parent chain, reaching the
                         // replaced placement means it will inherit the
@@ -315,7 +311,7 @@ pub(super) fn remove_kitty_physical_placement(
     placement_id: u32,
 ) {
     let keep = |_: &u64, img: &mut PlacedImage| {
-        img.kitty_image_id != Some(image_id) || img.kitty_placement_id != Some(placement_id)
+        img.shared_kitty_placement() != Some((image_id, Some(placement_id)))
     };
     screen.images.retain(keep);
     for images in screen.archive.images_mut() {
@@ -427,8 +423,8 @@ fn find_physical_placement<'a>(
 ) -> Option<&'a PlacedImage> {
     let index = store.placement_index();
     images.values().find(|image| {
-        image.kitty_image_id == Some(image_id)
-            && image.kitty_placement_id.unwrap_or(0) == placement_id
+        image.shared_kitty_placement()
+            == Some((image_id, (placement_id != 0).then_some(placement_id)))
             && kitty_placement_is_current(image, &index)
     })
 }

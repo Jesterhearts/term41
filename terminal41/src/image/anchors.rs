@@ -54,11 +54,11 @@ impl ScreenImages {
         }
         let mut bounds = ImageBounds::default();
         for image in self.values() {
-            debug_assert!(image.is_kitty || image.relative_to.is_none());
+            debug_assert!(image.is_kitty_placement() || image.relative_to.is_none());
             if image.relative_to.is_none() {
                 include_row(&mut bounds.roots, image.row);
             }
-            if !image.is_kitty {
+            if !image.is_kitty_placement() {
                 include_row(&mut bounds.erasable, image.row);
             }
         }
@@ -146,6 +146,8 @@ impl DerefMut for ScreenImages {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image::KittyPlacementGeometry;
+    use crate::image::PlacementGeometry;
     use crate::image::PlacementParent;
     use crate::image::RelativePlacement;
     use crate::image::SixelPlacementGeometry;
@@ -209,13 +211,23 @@ mod tests {
         let root = place_test_image(&mut term, 3, 0, 32);
         let child = place_test_image(&mut term, 0, 0, 16);
         let images = &mut term.active.images;
-        images.get_mut(&root).unwrap().sixel_geometry = Some(SixelPlacementGeometry {
-            cell_height: 16,
-            clipped_top_px: 0,
-            clip_rows: None,
-        });
+        images.get_mut(&root).unwrap().geometry =
+            PlacementGeometry::Sixel(SixelPlacementGeometry {
+                cell_height: 16,
+                clipped_top_px: 0,
+                clip_rows: None,
+            });
         let relative = images.get_mut(&child).unwrap();
         relative.is_kitty = true;
+        relative.geometry = PlacementGeometry::Kitty(KittyPlacementGeometry {
+            source_size: (1, 16),
+            cell_span: (0, 0),
+            offsets: (0, 0),
+            cell_size: (8, 16),
+            clipped_rows: 0,
+            clipped_pixels: 0,
+            crop: 0.0,
+        });
         relative.relative_to = Some(RelativePlacement {
             parent: PlacementParent::Physical(root),
             row_offset: 1,
@@ -227,7 +239,11 @@ mod tests {
         images.trim_front(1);
         images.trim_front(1);
         assert_eq!(images[&root].display_height, 16);
-        assert_eq!(images[&root].sixel_geometry.unwrap().clipped_top_px, 16);
+        let Some(crate::image::PlacementProtocol::Sixel(_, geometry)) = images[&root].protocol()
+        else {
+            panic!("expected a sixel placement");
+        };
+        assert_eq!(geometry.clipped_top_px, 16);
         assert_eq!(images[&child].row, 0);
         images.trim_front(1);
         assert!(images.is_empty());

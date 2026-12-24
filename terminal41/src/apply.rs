@@ -890,13 +890,13 @@ pub(super) fn place_sixel_image(
         PlacedImage {
             image,
             placement_charge,
-            kitty_geometry: None,
-            sixel_geometry: Some(crate::image::SixelPlacementGeometry {
-                cell_height: terminal.cell_height,
-                clipped_top_px: 0,
-                clip_rows: None,
-            }),
-            iterm_geometry: None,
+            geometry: crate::image::PlacementGeometry::Sixel(
+                crate::image::SixelPlacementGeometry {
+                    cell_height: terminal.cell_height,
+                    clipped_top_px: 0,
+                    clip_rows: None,
+                },
+            ),
             name: None,
             id,
             kitty_image_id: None,

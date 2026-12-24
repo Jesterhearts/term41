@@ -20,7 +20,6 @@ use crate::dec_assign_alternate_text_color;
 use crate::dec_select_lookup_table;
 use crate::dynamic_color::RuntimeColorOverrides;
 use crate::dynamic_color::effective_runtime_palette;
-use crate::graphics;
 use crate::osc::handle_osc;
 use crate::parser::ParsedCsiAction;
 use crate::parser::ParsedEscAction;
@@ -621,7 +620,7 @@ fn classify_osc_action(
         return OscAction::TextSizing(data);
     }
     if let Some(rest) = data.strip_prefix(ITERM_OSC_PREFIX)
-        && graphics::is_iterm_image_cmd(rest)
+        && image41::iterm::classify_file_command(rest).is_some()
     {
         return OscAction::ItermGraphics(ItermGraphics(data));
     }

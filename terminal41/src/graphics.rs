@@ -41,7 +41,6 @@ pub use self::file::PreparedKittyFile;
 pub(crate) use self::file::apply_decoded_kitty_file_request;
 pub(crate) use self::file::deny_kitty_file_request;
 pub(crate) use self::iterm::handle_iterm_graphics;
-pub(crate) use self::iterm::is_iterm_image_cmd;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CellDimensions {
@@ -529,7 +528,7 @@ fn placement_parent_images(
         match anchor.parent {
             PlacementParent::Physical(id) => {
                 let parent = screen.images.get(&id).ok_or("ENOPARENT")?;
-                images.extend(parent.kitty_image_id);
+                images.extend(parent.shared_kitty_image_id());
                 relative = parent.relative_to;
             }
             PlacementParent::Virtual(parent) => {
@@ -1289,15 +1288,11 @@ mod tests {
         assert_eq!(term.cursor(), (0, 1));
         assert_eq!(term.active.images.len(), 1);
         term.process(b"\x1b[H\x1bP7q@\x1b\\\x1b[H");
-        assert!(
-            term.active
-                .images
-                .values()
-                .next()
-                .unwrap()
-                .sixel_geometry
-                .is_some()
-        );
+        let placement = term.active.images.values().next().unwrap();
+        assert!(matches!(
+            placement.protocol(),
+            Some(crate::image::PlacementProtocol::Sixel(..))
+        ));
         term.process(b"\x1b[2G");
         term.process(ITERM_PIXEL);
         assert_eq!(term.active.images.len(), 1);
@@ -1320,12 +1315,48 @@ mod tests {
         assert_eq!(term.cursor(), (0, 0));
         term.process(b"\x1bP7q@\x1b\\");
         assert_eq!(term.active.images.len(), 16);
-        assert!(
-            term.active
-                .images
-                .values()
-                .any(|p| p.sixel_geometry.is_some())
-        );
+        assert!(term.active.images.values().any(|p| matches!(
+            p.protocol(),
+            Some(crate::image::PlacementProtocol::Sixel(..))
+        )));
+    }
+
+    #[test]
+    fn kitty_deletion_distinguishes_anonymous_and_shared_placements_from_iterm() {
+        let mut term = TestTerm::new_80x24();
+        term.process(ITERM_PIXEL);
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,C=1,z=1,q=2;/wAA/w==\x1b\\");
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,C=1,i=7,p=3,z=1,q=2;/wAA/w==\x1b\\");
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 3);
+        assert_eq!(images[0].z_index, 0);
+        assert_eq!(images[1].kitty_image_id, Some(7));
+        assert_eq!(images[2].kitty_image_id, None);
+        assert_eq!(images[2].z_index, 1);
+        let anonymous_id = images[2].id;
+
+        term.process(b"\x1b_Ga=d,d=i,i=7,p=3,q=2\x1b\\");
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[1].id, anonymous_id);
+        assert_eq!(images[1].z_index, 1);
+
+        term.process(b"\x1b_Ga=d,d=z,z=1,q=2\x1b\\");
+        let remaining = visible_images(&term);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, images[0].id);
+    }
+
+    #[test]
+    fn compatibility_fields_cannot_turn_sixel_pixels_into_a_kitty_placement() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1bP7q@\x1b\\");
+        let mut placement = term.active.images.values().next().unwrap().clone();
+        placement.is_kitty = true;
+        placement.kitty_image_id = Some(7);
+        assert!(placement.protocol().is_none());
+        assert!(!placement.is_kitty_placement());
+        assert_eq!(placement.shared_kitty_image_id(), None);
     }
 
     #[test]

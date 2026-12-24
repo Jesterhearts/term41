@@ -189,9 +189,7 @@ pub struct PlacedImage {
     /// Inline pixels or a reference to shared Kitty frame data.
     pub image: PlacedImageData,
     pub(crate) placement_charge: Arc<PlacementCharge>,
-    pub(crate) kitty_geometry: Option<KittyPlacementGeometry>,
-    pub(crate) sixel_geometry: Option<SixelPlacementGeometry>,
-    pub(crate) iterm_geometry: Option<ItermPlacementGeometry>,
+    pub(crate) geometry: PlacementGeometry,
     /// Original filename supplied by an iTerm2 inline image sender.
     pub name: Option<Arc<str>>,
     /// Terminal-local image id used for storage and renderer diffing.
@@ -226,6 +224,104 @@ pub struct PlacedImage {
     /// Placement time for inline GIF/video playback. Kitty placements use the
     /// shared image clock instead.
     pub placed_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PlacementGeometry {
+    Kitty(KittyPlacementGeometry),
+    Sixel(SixelPlacementGeometry),
+    Iterm(Option<ItermPlacementGeometry>),
+    #[cfg(test)]
+    TestInline,
+}
+
+/// Checked view of the placement's geometry and public compatibility fields.
+/// An unnamed Kitty placement owns pixels; only a shared placement has IDs.
+#[derive(Clone, Copy)]
+pub(crate) enum PlacementProtocol<'a> {
+    KittyInline(&'a Arc<InlineImage>, KittyPlacementGeometry),
+    KittyShared {
+        geometry: KittyPlacementGeometry,
+        image_id: u32,
+        placement_id: Option<u32>,
+        generation: u64,
+        source_rect: [u32; 4],
+    },
+    Sixel(&'a Arc<InlineImage>, SixelPlacementGeometry),
+    Iterm {
+        pixels: &'a Arc<InlineImage>,
+        geometry: Option<ItermPlacementGeometry>,
+        cell_height: u32,
+        clipped_top_px: u32,
+        clip_rows: Option<usize>,
+    },
+    #[cfg(test)]
+    TestInline(&'a Arc<InlineImage>),
+}
+
+impl<'a> PlacementProtocol<'a> {
+    fn kitty_geometry(self) -> Option<KittyPlacementGeometry> {
+        match self {
+            Self::KittyInline(_, geometry) | Self::KittyShared { geometry, .. } => Some(geometry),
+            _ => None,
+        }
+    }
+
+    fn inline_pixels(self) -> Option<&'a Arc<InlineImage>> {
+        match self {
+            Self::KittyShared { .. } => None,
+            Self::KittyInline(pixels, _) | Self::Sixel(pixels, _) | Self::Iterm { pixels, .. } => {
+                Some(pixels)
+            }
+            #[cfg(test)]
+            Self::TestInline(pixels) => Some(pixels),
+        }
+    }
+
+    fn render_fit(
+        self,
+        cell_size: (u32, u32),
+    ) -> Option<ImageCellFit> {
+        match self {
+            Self::KittyInline(_, geometry) | Self::KittyShared { geometry, .. } => {
+                geometry.render_fit()
+            }
+            Self::Iterm { geometry, .. } => {
+                geometry?.render_fit(cell_size).map(ImageCellFit::Iterm)
+            }
+            _ => None,
+        }
+    }
+
+    fn clip_rows(self) -> Option<usize> {
+        match self {
+            Self::Iterm { clip_rows, .. } => clip_rows,
+            Self::Sixel(_, geometry) => geometry.clip_rows,
+            _ => None,
+        }
+    }
+
+    fn clipped_top_px(self) -> u32 {
+        match self {
+            Self::Iterm { clipped_top_px, .. } => clipped_top_px,
+            Self::KittyInline(_, geometry) | Self::KittyShared { geometry, .. } => {
+                geometry.clipped_pixels
+            }
+            _ => 0,
+        }
+    }
+
+    fn cell_height(self) -> Option<u32> {
+        match self {
+            Self::KittyInline(_, geometry) | Self::KittyShared { geometry, .. } => {
+                Some(geometry.cell_size.1)
+            }
+            Self::Sixel(_, geometry) => Some(geometry.cell_height),
+            Self::Iterm { cell_height, .. } => Some(cell_height),
+            #[cfg(test)]
+            Self::TestInline(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -441,7 +537,7 @@ pub(crate) fn resolve_placement_anchor_with_depth(
     excluded_image: Option<u32>,
 ) -> Result<(PlacementAnchor, usize), &'static str> {
     let (anchor, depth) = walk_parent_anchors(images, relative, replacing, |parent| {
-        excluded_image.is_none_or(|id| parent.kitty_image_id != Some(id))
+        excluded_image.is_none_or(|id| parent.shared_kitty_image_id() != Some(id))
             && kitty_placement_is_current(parent, index)
     })?;
     if let PlacementAnchor::Virtual(parent, ..) = anchor
@@ -459,11 +555,14 @@ pub(crate) fn kitty_placement_is_current(
     image: &PlacedImage,
     index: &KittyPlacementIndex,
 ) -> bool {
-    match image.image {
-        PlacedImageData::Kitty { generation, .. } => image
-            .kitty_image_id
-            .is_some_and(|id| index.image_generation(id) == generation),
-        PlacedImageData::Inline(_) | PlacedImageData::Iterm { .. } => true,
+    match image.protocol() {
+        Some(PlacementProtocol::KittyShared {
+            image_id,
+            generation,
+            ..
+        }) => index.image_generation(image_id) == generation,
+        Some(_) => true,
+        None => false,
     }
 }
 
@@ -498,7 +597,8 @@ fn walk_parent_anchors(
         }
         let Some(relative) = parent.relative_to else {
             let clipped_rows = parent
-                .kitty_geometry
+                .protocol()
+                .and_then(PlacementProtocol::kitty_geometry)
                 .map_or(0, |geometry| geometry.clipped_rows);
             return Ok((
                 PlacementAnchor::Grid(
@@ -675,6 +775,94 @@ pub(super) fn image_screen_column(
 }
 
 impl PlacedImage {
+    pub(crate) fn protocol(&self) -> Option<PlacementProtocol<'_>> {
+        match (
+            self.geometry,
+            &self.image,
+            self.is_kitty,
+            self.kitty_image_id,
+            self.kitty_placement_id,
+        ) {
+            (
+                PlacementGeometry::Kitty(geometry),
+                PlacedImageData::Kitty {
+                    generation,
+                    source_rect,
+                },
+                true,
+                Some(image_id),
+                placement_id,
+            ) if image_id != 0 && placement_id != Some(0) => Some(PlacementProtocol::KittyShared {
+                geometry,
+                image_id,
+                placement_id,
+                generation: *generation,
+                source_rect: *source_rect,
+            }),
+            (
+                PlacementGeometry::Kitty(geometry),
+                PlacedImageData::Inline(pixels),
+                true,
+                None,
+                None,
+            ) => Some(PlacementProtocol::KittyInline(pixels, geometry)),
+            (
+                PlacementGeometry::Sixel(geometry),
+                PlacedImageData::Inline(pixels),
+                false,
+                None,
+                None,
+            ) => Some(PlacementProtocol::Sixel(pixels, geometry)),
+            (
+                PlacementGeometry::Iterm(geometry),
+                PlacedImageData::Iterm {
+                    image: pixels,
+                    cell_height,
+                    clipped_top_px,
+                    clip_rows,
+                },
+                false,
+                None,
+                None,
+            ) => Some(PlacementProtocol::Iterm {
+                pixels,
+                geometry,
+                cell_height: *cell_height,
+                clipped_top_px: *clipped_top_px,
+                clip_rows: *clip_rows,
+            }),
+            #[cfg(test)]
+            (PlacementGeometry::TestInline, PlacedImageData::Inline(pixels), false, None, None) => {
+                Some(PlacementProtocol::TestInline(pixels))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn shared_kitty_image_id(&self) -> Option<u32> {
+        match self.protocol()? {
+            PlacementProtocol::KittyShared { image_id, .. } => Some(image_id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn shared_kitty_placement(&self) -> Option<(u32, Option<u32>)> {
+        match self.protocol()? {
+            PlacementProtocol::KittyShared {
+                image_id,
+                placement_id,
+                ..
+            } => Some((image_id, placement_id)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_kitty_placement(&self) -> bool {
+        self.protocol()
+            .and_then(PlacementProtocol::kitty_geometry)
+            .is_some()
+    }
+
     pub(super) fn rebase_after_front_trim(
         &mut self,
         popped: usize,
@@ -693,7 +881,10 @@ impl PlacedImage {
         new_row: usize,
     ) -> bool {
         let rows = u32::try_from(rows).unwrap_or(u32::MAX);
-        if let Some(mut geometry) = self.kitty_geometry
+        let Some(protocol) = self.protocol() else {
+            return false;
+        };
+        if let Some(mut geometry) = protocol.kitty_geometry()
             && geometry.render_fit().is_some()
         {
             if self.display_height == 0 {
@@ -712,52 +903,49 @@ impl PlacedImage {
             self.update_trimmed_kitty_layout(geometry);
             return self.display_height != 0;
         }
-        let cell_height = if let Some(geometry) = &mut self.kitty_geometry {
-            geometry.clipped_rows = geometry.clipped_rows.saturating_add(rows);
-            geometry.cell_size.1
-        } else if let PlacedImageData::Iterm {
-            cell_height,
-            clip_rows,
-            ..
-        } = &mut self.image
-        {
-            if let Some(kept) = clip_rows {
-                *kept = kept.saturating_sub(rows as usize);
-                if *kept == 0 {
-                    return false;
-                }
-            }
-            *cell_height
-        } else if let Some(geometry) = &mut self.sixel_geometry {
-            if let Some(kept) = &mut geometry.clip_rows {
-                *kept = kept.saturating_sub(rows as usize);
-                if *kept == 0 {
-                    return false;
-                }
-            }
-            geometry.cell_height
-        } else {
+        let Some(cell_height) = protocol.cell_height() else {
             return false;
         };
+        let clip_rows = protocol
+            .clip_rows()
+            .map(|kept| kept.saturating_sub(rows as usize));
+        if clip_rows == Some(0) {
+            return false;
+        }
         let pixels = rows.saturating_mul(cell_height);
         let clipped = pixels.saturating_sub(self.cell_y_offset);
         self.cell_y_offset = self.cell_y_offset.saturating_sub(pixels);
         self.display_height = self.display_height.saturating_sub(clipped);
-        if let Some(geometry) = &mut self.kitty_geometry {
-            geometry.clipped_pixels = geometry.clipped_pixels.saturating_add(clipped);
-        } else if let Some(geometry) = &mut self.sixel_geometry {
-            geometry.clipped_top_px = geometry.clipped_top_px.saturating_add(clipped);
-        } else if let PlacedImageData::Iterm { clipped_top_px, .. } = &mut self.image {
-            *clipped_top_px = clipped_top_px.saturating_add(clipped);
-            if let Some(geometry) = &mut self.iterm_geometry {
-                geometry.trimmed_rows = geometry.trimmed_rows.saturating_add(rows);
-                if clipped != 0 {
-                    geometry.crop = Some((
-                        *clipped_top_px,
-                        self.display_height.saturating_add(*clipped_top_px),
-                    ));
+        match (&mut self.geometry, &mut self.image) {
+            (PlacementGeometry::Kitty(geometry), _) => {
+                geometry.clipped_rows = geometry.clipped_rows.saturating_add(rows);
+                geometry.clipped_pixels = geometry.clipped_pixels.saturating_add(clipped);
+            }
+            (PlacementGeometry::Sixel(geometry), _) => {
+                geometry.clip_rows = clip_rows;
+                geometry.clipped_top_px = geometry.clipped_top_px.saturating_add(clipped);
+            }
+            (
+                PlacementGeometry::Iterm(geometry),
+                PlacedImageData::Iterm {
+                    clipped_top_px,
+                    clip_rows: kept,
+                    ..
+                },
+            ) => {
+                *kept = clip_rows;
+                *clipped_top_px = clipped_top_px.saturating_add(clipped);
+                if let Some(geometry) = geometry {
+                    geometry.trimmed_rows = geometry.trimmed_rows.saturating_add(rows);
+                    if clipped != 0 {
+                        geometry.crop = Some((
+                            *clipped_top_px,
+                            self.display_height.saturating_add(*clipped_top_px),
+                        ));
+                    }
                 }
             }
+            _ => unreachable!("validated placement protocol with a cell height"),
         }
         self.row = new_row;
         self.display_height != 0
@@ -767,18 +955,26 @@ impl PlacedImage {
         &mut self,
         cell_size: (u32, u32),
     ) {
-        if let Some(geometry) = &mut self.sixel_geometry {
-            geometry.cell_height = cell_size.1;
+        if self.protocol().is_none() {
+            return;
         }
-        if let PlacedImageData::Iterm {
-            image,
-            cell_height,
-            clipped_top_px,
-            ..
-        } = &mut self.image
-        {
-            *cell_height = cell_size.1;
-            if let Some(geometry) = self.iterm_geometry {
+        match (&mut self.geometry, &mut self.image) {
+            (PlacementGeometry::Sixel(geometry), _) => {
+                geometry.cell_height = cell_size.1;
+            }
+            (
+                PlacementGeometry::Iterm(geometry),
+                PlacedImageData::Iterm {
+                    image,
+                    cell_height,
+                    clipped_top_px,
+                    ..
+                },
+            ) => {
+                *cell_height = cell_size.1;
+                let Some(geometry) = geometry else {
+                    return;
+                };
                 let Some(layout) =
                     geometry.layout((image.image.width, image.image.height), cell_size)
                 else {
@@ -799,25 +995,26 @@ impl PlacedImage {
                     layout.y.saturating_sub(trimmed_px)
                 };
             }
-        }
-        if let Some(geometry) = &mut self.kitty_geometry {
-            let Some(layout) = geometry.layout(cell_size) else {
-                self.display_width = 0;
-                self.display_height = 0;
-                return;
-            };
-            geometry.cell_size = cell_size;
-            if geometry.clipped_rows != 0 && geometry.render_fit().is_some() {
-                let geometry = *geometry;
-                self.update_trimmed_kitty_layout(geometry);
-                return;
+            (PlacementGeometry::Kitty(geometry), _) => {
+                let Some(layout) = geometry.layout(cell_size) else {
+                    self.display_width = 0;
+                    self.display_height = 0;
+                    return;
+                };
+                geometry.cell_size = cell_size;
+                if geometry.clipped_rows != 0 && geometry.render_fit().is_some() {
+                    let geometry = *geometry;
+                    self.update_trimmed_kitty_layout(geometry);
+                    return;
+                }
+                self.display_width = layout.width;
+                // Native placements keep their original pixel scale. Only
+                // scrolling changes the retained source pixels.
+                self.display_height = layout.height.saturating_sub(geometry.clipped_pixels);
+                self.cell_x_offset = layout.x;
+                self.cell_y_offset = layout.y;
             }
-            self.display_width = layout.width;
-            // Native placements keep their original pixel scale. Only
-            // scrolling changes the retained source pixels.
-            self.display_height = layout.height.saturating_sub(geometry.clipped_pixels);
-            self.cell_x_offset = layout.x;
-            self.cell_y_offset = layout.y;
+            _ => {}
         }
     }
 
@@ -831,16 +1028,7 @@ impl PlacedImage {
         self.display_width = width.ceil() as u32;
         self.display_height = ((y + height).ceil() as u32).saturating_sub(self.cell_y_offset);
         geometry.clipped_pixels = (-y) as u32;
-        self.kitty_geometry = Some(geometry);
-    }
-
-    pub(crate) fn clipped_top_px(&self) -> u32 {
-        match self.image {
-            PlacedImageData::Iterm { clipped_top_px, .. } => clipped_top_px,
-            _ => self
-                .kitty_geometry
-                .map_or(0, |geometry| geometry.clipped_pixels),
-        }
+        self.geometry = PlacementGeometry::Kitty(geometry);
     }
 
     pub(crate) fn kitty_rect(
@@ -848,7 +1036,9 @@ impl PlacedImage {
         cell_width: u32,
         row_pitch: f32,
     ) -> Option<(f32, f32, f32, f32)> {
-        self.kitty_geometry?.rect(cell_width, row_pitch)
+        self.protocol()?
+            .kitty_geometry()?
+            .rect(cell_width, row_pitch)
     }
 
     pub(super) fn layout_extent(
@@ -884,23 +1074,20 @@ impl PlacedImage {
         &self,
         cell_height: u32,
     ) -> usize {
-        if let Some(geometry) = self.kitty_geometry
-            && let Some((_, y, _, height)) =
-                self.kitty_rect(geometry.cell_size.0, cell_height as f32)
+        let protocol = self.protocol();
+        if let Some(geometry) = protocol.and_then(PlacementProtocol::kitty_geometry)
+            && let Some((_, y, _, height)) = geometry.rect(geometry.cell_size.0, cell_height as f32)
         {
             return (f64::from(y + height) / f64::from(cell_height)).ceil() as usize;
         }
         let rows = (u64::from(self.cell_y_offset) + u64::from(self.display_height))
             .div_ceil(u64::from(cell_height))
             .max(1) as usize;
-        rows.min(self.clip_rows().unwrap_or(usize::MAX))
-    }
-
-    pub(crate) fn clip_rows(&self) -> Option<usize> {
-        match self.image {
-            PlacedImageData::Iterm { clip_rows, .. } => clip_rows,
-            _ => self.sixel_geometry?.clip_rows,
-        }
+        rows.min(
+            protocol
+                .and_then(PlacementProtocol::clip_rows)
+                .unwrap_or(usize::MAX),
+        )
     }
 }
 
@@ -1363,10 +1550,9 @@ fn composite_plan(
     placed: &PlacedImage,
     patch_size: (u32, u32),
 ) -> Option<SixelPlan> {
-    let PlacedImageData::Inline(old) = &placed.image else {
+    let PlacementProtocol::Sixel(old, geometry) = placed.protocol()? else {
         return None;
     };
-    let geometry = placed.sixel_geometry?;
     let [old_frame] = &*old.image.frames else {
         return None;
     };
@@ -1527,7 +1713,7 @@ fn replacement_fits(
     cell_height: u32,
 ) -> bool {
     inline_placement_fits(screen, bytes, limit, (row, col), |placed| {
-        !placed.is_kitty && overlaps(placed, row, rows, col, cell_height)
+        !placed.is_kitty_placement() && overlaps(placed, row, rows, col, cell_height)
     })
 }
 
@@ -1555,7 +1741,7 @@ fn inline_placement_fits(
             count -= 1;
             bytes -= PlacementCharge::BYTES;
         }
-        if let PlacedImageData::Inline(image) | PlacedImageData::Iterm { image, .. } = &placed.image
+        if let Some(image) = placed.protocol().and_then(PlacementProtocol::inline_pixels)
             && Arc::strong_count(image) == 1
         {
             bytes -= image.bytes;
@@ -1585,8 +1771,7 @@ pub(super) fn retain_inline_kitty(
         let mut evict = Vec::new();
         // Terminal-local placement IDs increase in insertion order.
         for (&id, placement) in screen.images.iter() {
-            if placement.is_kitty
-                && let PlacedImageData::Inline(inline) = &placement.image
+            if let Some(PlacementProtocol::KittyInline(inline, _)) = placement.protocol()
                 && Arc::strong_count(inline) == 1
             {
                 evict.push(id);
@@ -1618,7 +1803,9 @@ fn remove_overlapping(
     col: u32,
     cell_height: u32,
 ) {
-    images.retain(|_, img| img.is_kitty || !overlaps(img, top_row, height_rows, col, cell_height));
+    images.retain(|_, img| {
+        img.is_kitty_placement() || !overlaps(img, top_row, height_rows, col, cell_height)
+    });
 }
 
 fn overlaps(
@@ -1734,13 +1921,7 @@ pub(super) fn clear_images_for_screen_reset(
         if image.row >= rows.start {
             return false;
         }
-        let cell_height = if let Some(geometry) = image.kitty_geometry {
-            geometry.cell_size.1
-        } else if let Some(geometry) = image.sixel_geometry {
-            geometry.cell_height
-        } else if let PlacedImageData::Iterm { cell_height, .. } = image.image {
-            cell_height
-        } else {
+        let Some(cell_height) = image.protocol().and_then(PlacementProtocol::cell_height) else {
             return true;
         };
         // Once the reset compacts trailing blank rows, even a fragment
@@ -1781,14 +1962,23 @@ pub(super) fn clip_inline_images_above_viewport(
             continue;
         }
         let rows = top_row - image.row;
-        if let Some(geometry) = &mut image.sixel_geometry {
-            let pixels = rows as u64 * u64::from(geometry.cell_height);
-            let height = pixels.saturating_sub(u64::from(image.cell_y_offset));
-            image.display_height = u64::from(image.display_height).min(height) as u32;
-            // The erased boundary follows the grid even when row pitch changes.
-            geometry.clip_rows = Some(geometry.clip_rows.map_or(rows, |kept| kept.min(rows)));
-        } else if let PlacedImageData::Iterm { clip_rows, .. } = &mut image.image {
-            *clip_rows = Some(clip_rows.map_or(rows, |kept| kept.min(rows)));
+        let Some(protocol) = image.protocol() else {
+            continue;
+        };
+        let kept = Some(protocol.clip_rows().map_or(rows, |kept| kept.min(rows)));
+        match (&mut image.geometry, &mut image.image) {
+            (PlacementGeometry::Sixel(geometry), _) => {
+                let pixels = rows as u64 * u64::from(geometry.cell_height);
+                let height = pixels.saturating_sub(u64::from(image.cell_y_offset));
+                image.display_height = u64::from(image.display_height).min(height) as u32;
+                // The erased boundary follows the grid even when row pitch
+                // changes.
+                geometry.clip_rows = kept;
+            }
+            (PlacementGeometry::Iterm(_), PlacedImageData::Iterm { clip_rows, .. }) => {
+                *clip_rows = kept;
+            }
+            _ => {}
         }
     }
 }
@@ -1812,7 +2002,8 @@ fn clear_anchors_where(
     images: &mut BTreeMap<u64, PlacedImage>,
     mut contains: impl FnMut(usize, usize) -> bool,
 ) {
-    images.retain(|_, image| image.is_kitty || !contains(image.row, image.col as usize));
+    images
+        .retain(|_, image| image.is_kitty_placement() || !contains(image.row, image.col as usize));
 }
 
 /// Move image roots with the cells copied from `source` to `dest`. Inside

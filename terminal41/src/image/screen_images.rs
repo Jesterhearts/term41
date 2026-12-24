@@ -15,6 +15,7 @@ use utils41::Instant;
 use super::KITTY_UNICODE_PLACEHOLDER;
 use super::PlacedImage;
 use super::PlacementParent;
+use super::PlacementProtocol;
 use super::VirtualAnchors;
 use super::VirtualParent;
 use super::image_screen_column;
@@ -82,13 +83,13 @@ pub(crate) fn placed_kitty_image_ids(screen: &Screen) -> impl Iterator<Item = u3
         .archive
         .blocks_with_images()
         .flat_map(|(_, block)| block.images.values())
-        .filter_map(|image| image.kitty_image_id);
+        .filter_map(PlacedImage::shared_kitty_image_id);
     let live = screen.images.values().flat_map(|image| {
         let parent = match image.relative_to.map(|relative| relative.parent) {
             Some(PlacementParent::Virtual(parent)) => Some(parent.image_id),
             _ => None,
         };
-        image.kitty_image_id.into_iter().chain(parent)
+        image.shared_kitty_image_id().into_iter().chain(parent)
     });
     archived.chain(live)
 }
@@ -234,6 +235,9 @@ fn append_visible_physical_images<'a>(
         if img.display_width == 0 || img.display_height == 0 {
             continue;
         }
+        let Some(protocol) = img.protocol() else {
+            continue;
+        };
         let Some((row, col)) =
             crate::image::positioned_anchor(img, images, index, &virtual_anchors, rendered_base)
         else {
@@ -243,7 +247,11 @@ fn append_visible_physical_images<'a>(
         let clip_bottom = block_bottom
             .filter(|_| img.relative_to.is_none())
             .into_iter()
-            .chain(img.clip_rows().map(|rows| rendered_base + img.row + rows))
+            .chain(
+                protocol
+                    .clip_rows()
+                    .map(|rows| rendered_base + img.row + rows),
+            )
             .min();
         if rendered_row >= viewport_bottom as i64
             || clip_bottom
@@ -253,14 +261,11 @@ fn append_visible_physical_images<'a>(
         }
         let screen_row = rendered_row - viewport_top as i64;
         let col = screen_column(row, col);
-        let cell_fit = img
-            .iterm_geometry
-            .and_then(|geometry| geometry.render_fit(cell_size))
-            .map(crate::ImageCellFit::Iterm)
-            .or_else(|| img.kitty_geometry?.render_fit());
+        let cell_fit = protocol.render_fit(cell_size);
         let bottom = clip_bottom.unwrap_or(viewport_bottom).min(viewport_bottom);
         if !physical_image_reaches_viewport(
             img,
+            protocol,
             cell_fit,
             (screen_row, col),
             cell_size.0,
@@ -269,51 +274,58 @@ fn append_visible_physical_images<'a>(
         ) {
             continue;
         }
-        let (image, source_rect, id, kitty_pixel_revision, frame_index, next_frame_in) = match &img
-            .image
-        {
-            crate::PlacedImageData::Inline(image) | crate::PlacedImageData::Iterm { image, .. } => {
-                let image = &image.image;
-                let elapsed = presentations.now.saturating_duration_since(img.placed_at);
-                let (frame_index, next_frame_in) = image.frame_timing(elapsed);
-                (
-                    image.clone(),
-                    img.sixel_geometry
-                        .filter(|_| img.display_height < image.height)
-                        .map(|geometry| {
-                            [0, geometry.clipped_top_px, image.width, img.display_height]
-                        }),
-                    img.id,
-                    None,
-                    frame_index,
-                    next_frame_in,
-                )
-            }
-            crate::PlacedImageData::Kitty { source_rect, .. } => {
-                let Some(image_id) = img.kitty_image_id else {
-                    continue;
-                };
-                let Some(presentation) = presentations.get(image_id) else {
-                    continue;
-                };
-                let id = physical_visible_image_id(image_id, presentation.revision, img.id);
-                (
-                    presentation.image.clone(),
-                    Some(*source_rect),
-                    id,
-                    Some(presentation.revision),
-                    0,
-                    presentation.next_frame_in,
-                )
-            }
-        };
+        let (image, source_rect, id, kitty_pixel_revision, frame_index, next_frame_in) =
+            match protocol {
+                PlacementProtocol::KittyShared {
+                    image_id,
+                    source_rect,
+                    ..
+                } => {
+                    let Some(presentation) = presentations.get(image_id) else {
+                        continue;
+                    };
+                    let id = physical_visible_image_id(image_id, presentation.revision, img.id);
+                    (
+                        presentation.image.clone(),
+                        Some(source_rect),
+                        id,
+                        Some(presentation.revision),
+                        0,
+                        presentation.next_frame_in,
+                    )
+                }
+                inline => {
+                    let Some(pixels) = inline.inline_pixels() else {
+                        continue;
+                    };
+                    let image = &pixels.image;
+                    let elapsed = presentations.now.saturating_duration_since(img.placed_at);
+                    let (frame_index, next_frame_in) = image.frame_timing(elapsed);
+                    let source_rect = match inline {
+                        PlacementProtocol::Sixel(_, geometry)
+                            if img.display_height < image.height =>
+                        {
+                            Some([0, geometry.clipped_top_px, image.width, img.display_height])
+                        }
+                        _ => None,
+                    };
+                    (
+                        image.clone(),
+                        source_rect,
+                        img.id,
+                        None,
+                        frame_index,
+                        next_frame_in,
+                    )
+                }
+            };
         visible.push(VisibleImage {
             image,
             source_rect,
             name: img.name.clone(),
             id,
             placement_order: img.id,
-            kitty_image_id: img.kitty_image_id,
+            kitty_image_id: img.shared_kitty_image_id(),
             kitty_pixel_revision,
             screen_row: screen_row as i32,
             screen_col: col.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
@@ -322,7 +334,7 @@ fn append_visible_physical_images<'a>(
             cell_fit,
             cell_x_offset: img.cell_x_offset,
             cell_y_offset: img.cell_y_offset,
-            clipped_top_px: img.clipped_top_px(),
+            clipped_top_px: protocol.clipped_top_px(),
             display_width: img.display_width,
             display_height: img.display_height,
             frame_index,
@@ -334,16 +346,17 @@ fn append_visible_physical_images<'a>(
 
 fn physical_image_reaches_viewport(
     image: &PlacedImage,
+    protocol: PlacementProtocol<'_>,
     cell_fit: Option<crate::ImageCellFit>,
     (screen_row, screen_col): (i64, i64),
     cell_width: u32,
     row_pitch: f32,
     (viewport_width, viewport_bottom): (f32, f32),
 ) -> bool {
-    let fitted = match (cell_fit, &image.image) {
+    let fitted = match (cell_fit, protocol) {
         (
             Some(crate::ImageCellFit::Iterm(fit)),
-            crate::PlacedImageData::Iterm { image: source, .. },
+            PlacementProtocol::Iterm { pixels: source, .. },
         ) => fit
             .resized_rect(
                 (source.image.width, source.image.height),
@@ -351,7 +364,9 @@ fn physical_image_reaches_viewport(
                 (cell_width as f32, row_pitch),
             )
             .map(|(x, y, width, height, crop)| (x, y, width, height - crop)),
-        (Some(crate::ImageCellFit::Kitty { .. }), _) => image.kitty_rect(cell_width, row_pitch),
+        (Some(crate::ImageCellFit::Kitty { .. }), _) => protocol
+            .kitty_geometry()
+            .and_then(|geometry| geometry.rect(cell_width, row_pitch)),
         _ => None,
     };
     let (x, y, width, height) = fitted.unwrap_or((
