@@ -41,7 +41,8 @@ use unix_input::read_tty;
 use crate::capabilities;
 use crate::capabilities::CapabilityReport;
 use crate::demo;
-use crate::demo::DemoId;
+use crate::demo::DemoAction;
+use crate::demo::DemoScreen;
 use crate::reply_bytes::Utf8Boundary;
 
 pub struct TerminalSession {
@@ -273,183 +274,67 @@ impl TerminalSession {
         capabilities: &CapabilityReport,
         disposable: bool,
     ) -> io::Result<()> {
-        let demo_id = selected.id;
-        if demo_id == DemoId::PasteFocus {
-            return self.run_paste_focus_demo();
-        }
-        if demo_id == DemoId::MouseReporting {
-            return self.run_mouse_reporting_demo();
-        }
-        let uses_primary = matches!(
-            demo_id,
-            DemoId::ResetReports
-                | DemoId::SixelLifecycle
-                | DemoId::HyperlinkLifecycle
-                | DemoId::AltScreen
-                | DemoId::ShellMarks
-        );
-        // These demos can alter settings that survive an alternate screen
-        // or cover portions of the primary screen.
-        let uses_disposable = uses_primary
-            || matches!(
-                demo_id,
-                DemoId::Tabs
-                    | DemoId::Grid
-                    | DemoId::Geometry
-                    | DemoId::ClipboardWrite
-                    | DemoId::Colors
-                    | DemoId::Graphics
-                    | DemoId::Animation
-                    | DemoId::InlineImages
-                    | DemoId::Media
-                    | DemoId::Live(demo::Live {
-                        disposable: true,
-                        ..
-                    })
-                    | DemoId::OscShell
-                    | DemoId::Drcs
-                    | DemoId::Macros
-                    | DemoId::Charset
-                    | DemoId::CursorMarginsEdit
-                    | DemoId::Vt525Color
-                    | DemoId::StatusLine
-                    | DemoId::PageMemory
-                    | DemoId::Vt52
-            );
-        self.suspend_tui(uses_primary && disposable)?;
-        let reset = uses_disposable && disposable;
+        let plan = demo::plan(selected.id);
+        let requires_disposable = plan.screen != DemoScreen::Alternate;
+        self.suspend_tui(plan.screen == DemoScreen::Primary && disposable)?;
+
         let mut restore = RestoreDemoModes {
             reset: None,
             mouse: false,
         };
-        {
-            let out = self.terminal.backend_mut();
-            if uses_disposable && !disposable {
-                demo::clear_visible_screen(out)?;
-                write!(
-                    out,
-                    "Run selftest41 --disposable-terminal in a fresh terminal for this \
-                     demo.\r\nPress any key to return."
-                )?;
-                out.flush()?;
-            } else if let DemoId::Live(live) = demo_id {
-                let render = |out: &mut CrosstermBackend<Stdout>, chunks: &[String]| {
-                    demo::clear_visible_screen(out)?;
-                    write!(
-                        out,
-                        "\x1b[1m{}\x1b[0m\r\n{}\r\n{}\r\nPress q to return. Recent {}:\r\n\r\n",
-                        selected.title,
-                        selected.summary,
-                        selected.detail,
-                        demo::INPUT_CAPTURE_KIND
-                    )?;
-                    for chunk in chunks {
-                        write!(out, "{chunk}\r\n")?;
-                    }
-                    Ok(())
-                };
-                render(out, &[])?;
-                restore.reset = Some(live.restore);
-                out.write_all(live.setup.as_bytes())?;
-                out.flush()?;
-                capture_demo_input(
-                    out,
-                    &mut self.input,
-                    render,
-                    #[cfg(unix)]
-                    live.utf8_mouse(),
+        let out = self.terminal.backend_mut();
+        if requires_disposable && !disposable {
+            demo::clear_visible_screen(out)?;
+            write!(
+                out,
+                "Run selftest41 --disposable-terminal in a fresh terminal for this demo.\r\nPress \
+                 any key to return."
+            )?;
+            out.flush()?;
+            self.wait_for_demo_dismissal()?;
+        } else {
+            match plan.action {
+                DemoAction::Sample(render) => {
+                    let size = terminal::size()?;
+                    let mut read_reply = |request: &[u8], timeout| {
+                        self.input
+                            .read_reply(&Reply::for_request(request)?, Instant::now() + timeout)
+                    };
+                    restore.reset = plan.restore;
+                    demo::render_sample(out, render, capabilities, size, &mut read_reply)?;
+                    self.wait_for_demo_dismissal()?;
+                }
+                DemoAction::Capture(capture) => {
+                    demo::render_capture(out, selected, &capture, &[])?;
+                    out.write_all(capture.save.as_bytes())?;
+                    restore.reset = plan.restore;
                     #[cfg(not(unix))]
-                    live_dcs_replies(live.id),
-                )?;
-                restore.restore()?;
-                return self.resume_tui(reset);
-            } else {
-                let size = terminal::size()?;
-                let input = &mut self.input;
-                let mut read_reply = |request: &[u8], timeout| {
-                    input.read_reply(&Reply::for_request(request)?, Instant::now() + timeout)
-                };
-                restore.reset = match demo_id {
-                    DemoId::Sync => Some("\x1b[?2026l"),
-                    DemoId::Progress => Some("\x1b]9;4;0\x07\x1b]7501;state=clear:id=selftest\x07"),
-                    DemoId::ShellMarks => Some(concat!(
-                        "\x1b]1337;SetUserVar=selftest41\x07\x1b]1337;CurrentDir=\x07",
-                        "\x1b[23;0t\x1bc"
-                    )),
-                    _ => reset.then_some("\x1bc"),
-                };
-                demo::run_demo(out, demo_id, capabilities, size, &mut read_reply)?;
+                    if capture.console_mouse {
+                        restore.mouse = true;
+                        execute!(out, EnableMouseCapture)?;
+                    }
+                    out.write_all(capture.setup.as_bytes())?;
+                    out.flush()?;
+                    capture_demo_input(out, &mut self.input, selected, &capture)?;
+                }
             }
         }
+
+        restore.restore()?;
+        // Disposable demos can leave the alternate screen through RIS.
+        self.resume_tui(requires_disposable && disposable)
+    }
+
+    fn wait_for_demo_dismissal(&mut self) -> io::Result<()> {
         loop {
             match self.poll_event(Duration::from_secs(1))? {
-                Some(Event::Key(key)) if key.kind == KeyEventKind::Press => break,
-                Some(Event::Mouse(mouse)) if matches!(mouse.kind, MouseEventKind::Down(_)) => break,
+                Some(Event::Key(key)) if key.kind == KeyEventKind::Press => return Ok(()),
+                Some(Event::Mouse(mouse)) if matches!(mouse.kind, MouseEventKind::Down(_)) => {
+                    return Ok(());
+                }
                 _ => {}
             }
         }
-        restore.restore()?;
-        self.resume_tui(reset)
-    }
-
-    fn run_paste_focus_demo(&mut self) -> io::Result<()> {
-        self.suspend_tui(false)?;
-        let mut restore = RestoreDemoModes {
-            reset: None,
-            mouse: false,
-        };
-        {
-            let out = self.terminal.backend_mut();
-            render_paste_focus_demo(out, &[])?;
-            write!(out, "\x1b[?1004;2004s")?;
-            restore.reset = Some("\x1b[?2004l\x1b[?1004l\x1b[?1004;2004r");
-            write!(out, "\x1b[?1004h\x1b[?2004h")?;
-            out.flush()?;
-        }
-
-        capture_demo_input(
-            self.terminal.backend_mut(),
-            &mut self.input,
-            render_paste_focus_demo,
-            #[cfg(unix)]
-            false,
-            #[cfg(not(unix))]
-            &[],
-        )?;
-
-        restore.restore()?;
-        self.resume_tui(false)
-    }
-
-    fn run_mouse_reporting_demo(&mut self) -> io::Result<()> {
-        self.suspend_tui(false)?;
-        let mut restore = RestoreDemoModes {
-            reset: None,
-            mouse: cfg!(not(unix)),
-        };
-        {
-            let out = self.terminal.backend_mut();
-            render_mouse_reporting_demo(out, &[])?;
-            write!(out, "\x1b[?1003;1006;2004s")?;
-            restore.reset = Some("\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1003;1006;2004r");
-            #[cfg(not(unix))]
-            execute!(out, EnableMouseCapture)?;
-            write!(out, "\x1b[?1003h\x1b[?1006h\x1b[?2004h")?;
-            out.flush()?;
-        }
-
-        capture_demo_input(
-            self.terminal.backend_mut(),
-            &mut self.input,
-            render_mouse_reporting_demo,
-            #[cfg(unix)]
-            false,
-            #[cfg(not(unix))]
-            &[],
-        )?;
-
-        restore.restore()?;
-        self.resume_tui(false)
     }
 
     fn suspend_tui(
@@ -466,10 +351,10 @@ impl TerminalSession {
 
     fn resume_tui(
         &mut self,
-        uses_primary: bool,
+        reenter_alternate: bool,
     ) -> io::Result<()> {
         let out = self.terminal.backend_mut();
-        if uses_primary {
+        if reenter_alternate {
             execute!(out, EnterAlternateScreen)?;
         }
         execute!(out, EnableMouseCapture, cursor::Hide)?;
@@ -2001,16 +1886,17 @@ fn reply_bytes_ignore_key_releases() {
 fn capture_demo_input<W: Write>(
     out: &mut W,
     input: &mut Input,
-    render: impl Fn(&mut W, &[String]) -> io::Result<()>,
-    #[cfg(unix)] utf8_mouse: bool,
-    #[cfg(not(unix))] dcs_replies: &[&[u8]],
+    selected: &demo::Demo,
+    capture: &demo::Capture,
 ) -> io::Result<()> {
     let mut chunks = Vec::new();
     #[cfg(unix)]
     let mut demo_input = DemoInput {
-        utf8_mouse,
+        utf8_mouse: capture.live_id == Some(demo::LiveId::MouseUtf8),
         ..DemoInput::default()
     };
+    #[cfg(not(unix))]
+    let dcs_replies = capture.live_id.map_or(&[][..], live_dcs_replies);
     loop {
         #[cfg(unix)]
         let event = capture_demo_preview(input, &mut demo_input)?;
@@ -2025,7 +1911,7 @@ fn capture_demo_input<W: Write>(
             chunks.remove(0);
         }
         chunks.push(chunk);
-        render(out, &chunks)?;
+        demo::render_capture(out, selected, capture, &chunks)?;
         out.flush()?;
     }
 }
@@ -2504,60 +2390,6 @@ fn raw_demo_accepts_quit_after_an_interrupted_paste_goes_idle() {
     assert_eq!(input.quit_key_end(b"", start + PASTE_IDLE_TIMEOUT), None);
     assert_eq!(input.quit_key_end(b"", expired), None);
     assert_eq!(input.quit_key_end(b"q\x1b[B", expired), Some(1));
-}
-
-fn render_paste_focus_demo(
-    out: &mut impl Write,
-    chunks: &[String],
-) -> io::Result<()> {
-    demo::clear_visible_screen(out)?;
-    write!(out, "\x1b[1mPaste & Focus\x1b[0m\r\n\r\n")?;
-    write!(
-        out,
-        "Focus reporting and bracketed paste are now enabled.\r\n"
-    )?;
-    write!(
-        out,
-        "Paste text, switch focus away and back, then inspect the {} below.\r\n",
-        demo::INPUT_CAPTURE_KIND
-    )?;
-    write!(out, "Press q to return to selftest41.\r\n\r\n")?;
-    write!(out, "Recent input chunks:\r\n")?;
-    if chunks.is_empty() {
-        write!(out, "  <nothing captured yet>\r\n")?;
-    } else {
-        for chunk in chunks {
-            write!(out, "  {chunk}\r\n")?;
-        }
-    }
-    Ok(())
-}
-
-fn render_mouse_reporting_demo(
-    out: &mut impl Write,
-    chunks: &[String],
-) -> io::Result<()> {
-    demo::clear_visible_screen(out)?;
-    write!(out, "\x1b[1mMouse Reporting\x1b[0m\r\n\r\n")?;
-    write!(
-        out,
-        "SGR mouse reporting with any-event tracking is now enabled.\r\n"
-    )?;
-    write!(
-        out,
-        "Click, drag, release, and scroll inside the terminal, then inspect the {} below.\r\n",
-        demo::INPUT_CAPTURE_KIND
-    )?;
-    write!(out, "Press q to return to selftest41.\r\n\r\n")?;
-    write!(out, "Recent input chunks:\r\n")?;
-    if chunks.is_empty() {
-        write!(out, "  <nothing captured yet>\r\n")?;
-    } else {
-        for chunk in chunks {
-            write!(out, "  {chunk}\r\n")?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(any(not(unix), test))]

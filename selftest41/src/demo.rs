@@ -240,61 +240,234 @@ pub fn catalog() -> Vec<Demo> {
     demos
 }
 
-pub fn run_demo(
-    out: &mut impl Write,
-    demo: DemoId,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DemoScreen {
+    Alternate,
+    Disposable,
+    Primary,
+}
+
+pub(crate) struct DemoPlan<W> {
+    pub screen: DemoScreen,
+    pub restore: Option<&'static str>,
+    pub action: DemoAction<W>,
+}
+
+type Sample<W> = fn(&mut W, &CapabilityReport, (u16, u16), &mut ReadReplyFn<'_>) -> io::Result<()>;
+
+pub(crate) enum DemoAction<W> {
+    Sample(Sample<W>),
+    Capture(Capture),
+}
+
+pub(crate) struct Capture {
+    pub live_id: Option<LiveId>,
+    pub save: &'static str,
+    pub setup: &'static str,
+    #[cfg(not(unix))]
+    pub console_mouse: bool,
+    instructions: Option<CaptureInstructions>,
+}
+
+struct CaptureInstructions {
+    enabled: &'static str,
+    action: &'static str,
+}
+
+fn sample<W>(
+    screen: DemoScreen,
+    restore: Option<&'static str>,
+    render: Sample<W>,
+) -> DemoPlan<W> {
+    DemoPlan {
+        screen,
+        restore,
+        action: DemoAction::Sample(render),
+    }
+}
+
+pub(crate) fn plan<W: Write>(id: DemoId) -> DemoPlan<W> {
+    use DemoScreen::Alternate;
+    use DemoScreen::Disposable;
+    use DemoScreen::Primary;
+
+    // These demos can change settings that survive an alternate screen or
+    // cover parts of the primary screen. Require a disposable terminal before
+    // running them and reset it before redrawing the menu.
+    const RIS: Option<&str> = Some("\x1bc");
+
+    match id {
+        DemoId::Identity => sample(Alternate, None, |out, capabilities, _, reply| {
+            run_identity_demo(out, capabilities, reply)
+        }),
+        DemoId::ResetReports => sample(Primary, RIS, |out, _, _, reply| {
+            run_reset_reports_demo(out, reply)
+        }),
+        DemoId::Sgr => sample(Alternate, None, |out, _, _, _| run_sgr_demo(out)),
+        DemoId::Charset => sample(Disposable, RIS, |out, _, _, _| run_charset_demo(out)),
+        DemoId::Drcs => sample(Disposable, RIS, |out, _, _, _| run_drcs_demo(out)),
+        DemoId::SixelLifecycle => {
+            sample(Primary, RIS, |out, _, _, _| run_sixel_lifecycle_demo(out))
+        }
+        DemoId::HyperlinkLifecycle => sample(Primary, RIS, |out, _, _, _| {
+            run_hyperlink_lifecycle_demo(out)
+        }),
+        DemoId::LineAttrs => sample(Alternate, None, |out, _, _, _| run_line_attrs_demo(out)),
+        DemoId::Tabs => sample(Disposable, RIS, |out, _, _, _| run_tabs_demo(out)),
+        DemoId::CursorMarginsEdit => sample(Disposable, RIS, |out, _, _, _| {
+            run_cursor_margins_edit_demo(out)
+        }),
+        DemoId::EraseProtection => sample(Alternate, None, |out, _, _, _| {
+            run_erase_protection_demo(out)
+        }),
+        DemoId::PasteFocus => DemoPlan {
+            screen: Alternate,
+            restore: Some("\x1b[?2004l\x1b[?1004l\x1b[?1004;2004r"),
+            action: DemoAction::Capture(Capture {
+                live_id: None,
+                save: "\x1b[?1004;2004s",
+                setup: "\x1b[?1004h\x1b[?2004h",
+                #[cfg(not(unix))]
+                console_mouse: false,
+                instructions: Some(CaptureInstructions {
+                    enabled: "Focus reporting and bracketed paste are now enabled.",
+                    action: "Paste text, switch focus away and back",
+                }),
+            }),
+        },
+        DemoId::MouseReporting => DemoPlan {
+            screen: Alternate,
+            restore: Some("\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1003;1006;2004r"),
+            action: DemoAction::Capture(Capture {
+                live_id: None,
+                save: "\x1b[?1003;1006;2004s",
+                setup: "\x1b[?1003h\x1b[?1006h\x1b[?2004h",
+                #[cfg(not(unix))]
+                console_mouse: true,
+                instructions: Some(CaptureInstructions {
+                    enabled: "SGR mouse reporting with any-event tracking is now enabled.",
+                    action: "Click, drag, release, and scroll inside the terminal",
+                }),
+            }),
+        },
+        DemoId::ModeMatrix => sample(Alternate, None, |out, _, _, reply| {
+            run_mode_matrix_demo(out, reply)
+        }),
+        DemoId::StatusCursorReports => sample(Alternate, None, |out, _, _, reply| {
+            run_status_cursor_reports_demo(out, reply)
+        }),
+        DemoId::ScrollWrap => sample(Alternate, None, |out, _, (cols, _), _| {
+            run_scroll_wrap_demo(out, cols)
+        }),
+        DemoId::Rectangles => sample(Alternate, None, |out, _, _, _| run_rectangles_demo(out)),
+        DemoId::AltScreen => sample(Primary, RIS, |out, _, _, _| run_alt_screen_demo(out)),
+        DemoId::OscShell => sample(Disposable, RIS, |out, _, _, reply| {
+            run_osc_shell_demo(out, reply)
+        }),
+        DemoId::Vt525Color => sample(Disposable, RIS, |out, _, _, _| run_vt525_color_demo(out)),
+        DemoId::StatusLine => sample(Disposable, RIS, |out, _, _, _| run_status_line_demo(out)),
+        DemoId::Macros => sample(Disposable, RIS, |out, capabilities, _, _| {
+            run_macro_demo(out, capabilities)
+        }),
+        DemoId::PageMemory => sample(Disposable, RIS, |out, _, (_, rows), reply| {
+            run_page_demo(out, rows, reply)
+        }),
+        DemoId::Vt52 => sample(Disposable, RIS, |out, _, _, _| run_vt52_demo(out)),
+        DemoId::Live(live) => DemoPlan {
+            screen: if live.disposable {
+                Disposable
+            } else {
+                Alternate
+            },
+            restore: Some(live.restore),
+            action: DemoAction::Capture(Capture {
+                live_id: Some(live.id),
+                save: "",
+                setup: live.setup,
+                #[cfg(not(unix))]
+                console_mouse: false,
+                instructions: None,
+            }),
+        },
+        DemoId::TextSizing => sample(Alternate, None, |out, _, _, _| extended::text(out)),
+        DemoId::Graphics => sample(Disposable, RIS, |out, _, _, _| extended::graphics(out)),
+        DemoId::Animation => sample(Disposable, RIS, |out, _, _, _| extended::animation(out)),
+        DemoId::InlineImages => {
+            sample(Disposable, RIS, |out, _, _, _| extended::inline_images(out))
+        }
+        DemoId::Media => sample(Disposable, RIS, |out, _, _, _| extended::media(out)),
+        DemoId::Colors => sample(Disposable, RIS, |out, _, _, _| extended::colors(out)),
+        DemoId::Progress => sample(
+            Alternate,
+            Some("\x1b]9;4;0\x07\x1b]7501;state=clear:id=selftest\x07"),
+            |out, _, _, _| extended::progress(out),
+        ),
+        DemoId::ShellMarks => sample(
+            Primary,
+            Some(concat!(
+                "\x1b]1337;SetUserVar=selftest41\x07\x1b]1337;CurrentDir=\x07",
+                "\x1b[23;0t\x1bc"
+            )),
+            |out, _, _, _| extended::shell_marks(out),
+        ),
+        DemoId::ClipboardWrite => sample(Disposable, RIS, |out, _, _, _| {
+            extended::clipboard_write(out)
+        }),
+        DemoId::Grid => sample(Disposable, RIS, |out, _, _, _| extended::grid(out)),
+        DemoId::Geometry => sample(Disposable, RIS, |out, _, _, _| extended::geometry(out)),
+        DemoId::Sync => sample(Alternate, Some("\x1b[?2026l"), |out, _, _, _| {
+            extended::sync(out)
+        }),
+    }
+}
+
+pub(crate) fn render_sample<W: Write>(
+    out: &mut W,
+    render: Sample<W>,
     capabilities: &CapabilityReport,
-    (cols, rows): (u16, u16),
+    size: (u16, u16),
     read_reply: &mut ReadReplyFn<'_>,
 ) -> io::Result<()> {
     clear_screen(out)?;
-    match demo {
-        DemoId::Identity => run_identity_demo(out, capabilities, read_reply),
-        DemoId::ResetReports => run_reset_reports_demo(out, read_reply),
-        DemoId::Sgr => run_sgr_demo(out),
-        DemoId::Charset => run_charset_demo(out),
-        DemoId::Drcs => run_drcs_demo(out),
-        DemoId::SixelLifecycle => run_sixel_lifecycle_demo(out),
-        DemoId::HyperlinkLifecycle => run_hyperlink_lifecycle_demo(out),
-        DemoId::LineAttrs => run_line_attrs_demo(out),
-        DemoId::Tabs => run_tabs_demo(out),
-        DemoId::CursorMarginsEdit => run_cursor_margins_edit_demo(out),
-        DemoId::EraseProtection => run_erase_protection_demo(out),
-        DemoId::PasteFocus => run_paste_focus_placeholder(out),
-        DemoId::MouseReporting => run_mouse_reporting_placeholder(out),
-        DemoId::ModeMatrix => run_mode_matrix_demo(out, read_reply),
-        DemoId::StatusCursorReports => run_status_cursor_reports_demo(out, read_reply),
-        DemoId::ScrollWrap => run_scroll_wrap_demo(out, cols),
-        DemoId::Rectangles => run_rectangles_demo(out),
-        DemoId::AltScreen => run_alt_screen_demo(out),
-        DemoId::OscShell => run_osc_shell_demo(out, read_reply),
-        DemoId::Vt525Color => run_vt525_color_demo(out),
-        DemoId::StatusLine => run_status_line_demo(out),
-        DemoId::Macros => run_macro_demo(out, capabilities),
-        DemoId::PageMemory => run_page_demo(out, rows, read_reply),
-        DemoId::Vt52 => run_vt52_demo(out),
-        DemoId::Live(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Live demos need a terminal input session",
-        )),
-        DemoId::TextSizing => extended::text(out),
-        DemoId::Graphics => extended::graphics(out),
-        DemoId::Animation => extended::animation(out),
-        DemoId::InlineImages => extended::inline_images(out),
-        DemoId::Media => extended::media(out),
-        DemoId::Colors => extended::colors(out),
-        DemoId::Progress => extended::progress(out),
-        DemoId::ShellMarks => extended::shell_marks(out),
-        DemoId::ClipboardWrite => extended::clipboard_write(out),
-        DemoId::Grid => extended::grid(out),
-        DemoId::Geometry => extended::geometry(out),
-        DemoId::Sync => extended::sync(out),
-    }?;
+    render(out, capabilities, size, read_reply)?;
     write!(
         out,
         "\r\n\r\n\x1b[0mPress any key to return to selftest41.\x1b[0m"
     )?;
     out.flush()
+}
+
+pub(crate) fn render_capture(
+    out: &mut impl Write,
+    demo: &Demo,
+    capture: &Capture,
+    chunks: &[String],
+) -> io::Result<()> {
+    clear_visible_screen(out)?;
+    write!(out, "\x1b[1m{}\x1b[0m\r\n", demo.title)?;
+    let indent = if let Some(instructions) = &capture.instructions {
+        write!(
+            out,
+            "\r\n{}\r\n{}, then inspect the {INPUT_CAPTURE_KIND} below.\r\nPress q to return to \
+             selftest41.\r\n\r\nRecent input chunks:\r\n",
+            instructions.enabled, instructions.action
+        )?;
+        if chunks.is_empty() {
+            write!(out, "  <nothing captured yet>\r\n")?;
+        }
+        "  "
+    } else {
+        write!(
+            out,
+            "{}\r\n{}\r\nPress q to return. Recent {INPUT_CAPTURE_KIND}:\r\n\r\n",
+            demo.summary, demo.detail
+        )?;
+        ""
+    };
+    for chunk in chunks {
+        write!(out, "{indent}{chunk}\r\n")?;
+    }
+    Ok(())
 }
 
 fn clear_screen(out: &mut impl Write) -> io::Result<()> {
@@ -483,9 +656,12 @@ fn identity_demo_fits_a_full_color_table_report_on_an_80_by_24_screen() {
     ] {
         let mut output = Vec::new();
         let capabilities = crate::capabilities::parse_da1_reply(b"\x1b[?65;4;7c").unwrap();
-        run_demo(
+        let DemoAction::Sample(render) = plan(DemoId::Identity).action else {
+            panic!("Identity & Queries must run as a sample");
+        };
+        render_sample(
             &mut output,
-            DemoId::Identity,
+            render,
             &capabilities,
             (80, 24),
             &mut |request, _| {
@@ -905,24 +1081,6 @@ fn run_erase_protection_demo(out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
-fn run_paste_focus_placeholder(out: &mut impl Write) -> io::Result<()> {
-    heading(out, "Paste & Focus")?;
-    line(
-        out,
-        "This demo is handled by terminal_io because it needs a live raw-byte capture loop.",
-    )?;
-    Ok(())
-}
-
-fn run_mouse_reporting_placeholder(out: &mut impl Write) -> io::Result<()> {
-    heading(out, "Mouse Reporting")?;
-    line(
-        out,
-        "This demo is handled by terminal_io because it needs a live raw-byte capture loop.",
-    )?;
-    Ok(())
-}
-
 fn run_mode_matrix_demo(
     out: &mut impl Write,
     read_reply: &mut ReadReplyFn<'_>,
@@ -1088,9 +1246,12 @@ fn show_autowrap(
 #[test]
 fn scroll_wrap_positions_the_return_prompt_below_the_scroll_region() {
     let mut out = Vec::new();
-    run_demo(
+    let DemoAction::Sample(render) = plan(DemoId::ScrollWrap).action else {
+        panic!("Scroll & Wrap must run as a sample");
+    };
+    render_sample(
         &mut out,
-        DemoId::ScrollWrap,
+        render,
         &CapabilityReport::default(),
         (80, 24),
         &mut |_, _| Ok(Vec::new()),

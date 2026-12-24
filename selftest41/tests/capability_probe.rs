@@ -82,12 +82,24 @@ fn the_menu_accepts_input_after_a_resize_during_reprobe() {
 
 #[test]
 fn reprobe_works_after_leaving_the_paste_and_focus_demo() {
-    assert_reprobe_after_demo(DemoId::PasteFocus, b"\x1b[?1004;2004r");
+    assert_reprobe_after_demo(
+        DemoId::PasteFocus,
+        b"\x1b[?1004;2004s\x1b[?1004h\x1b[?2004h",
+        b"\x1b[200~q\x1b[201~",
+        br"\x1b[200~q\x1b[201~",
+        b"\x1b[?1004;2004r",
+    );
 }
 
 #[test]
 fn reprobe_works_after_leaving_the_mouse_reporting_demo() {
-    assert_reprobe_after_demo(DemoId::MouseReporting, b"\x1b[?1003;1006;2004r");
+    assert_reprobe_after_demo(
+        DemoId::MouseReporting,
+        b"\x1b[?1003;1006;2004s\x1b[?1003h\x1b[?1006h\x1b[?2004h",
+        b"\x1b[<0;2;3M",
+        br"\x1b[<0;2;3M",
+        b"\x1b[?1003;1006;2004r",
+    );
 }
 
 #[test]
@@ -108,6 +120,65 @@ fn kitty_keyboard_displays_input_and_pops_flags_before_reprobe() {
     writer.write(b"\x1b[113;129:1;113ur").unwrap();
     wait_for_output_after(&mut reader, b"\x1b[<u", b"\x1b[c");
     writer.write(b"\x1b[?64;4;7cq").unwrap();
+    wait_for_successful_exit(&status);
+}
+
+#[test]
+fn disposable_demos_do_not_change_modes_without_opt_in() {
+    let dec_user_keys = catalog()
+        .into_iter()
+        .find_map(|demo| match demo.id {
+            DemoId::Live(live) if live.id == LiveId::DecUserKeys => Some(demo.id),
+            _ => None,
+        })
+        .unwrap();
+    for (id, setup) in [
+        (DemoId::ShellMarks, b"\x1b[22;0t".as_slice()),
+        (dec_user_keys, b"\x1bP1;1|"),
+    ] {
+        let (_pty, mut writer, mut reader, status) = spawn_selftest(&[]);
+        answer_da1(&mut writer, &mut reader);
+        wait_for_output(&mut reader, b"Feature");
+        writer.write(&open_demo(id)).unwrap();
+        let mut output = wait_for_output_after(
+            &mut reader,
+            b"Run selftest41 --disposable-terminal",
+            b"Press any key to return.",
+        );
+        writer.write(b"x").unwrap();
+        output.extend(wait_for_output(&mut reader, b"Feature"));
+        for sequence in [setup, b"\x1bc", b"\x1b[?1049l", b"\x1b[?1049h"] {
+            assert!(
+                !output
+                    .windows(sequence.len())
+                    .any(|bytes| bytes == sequence)
+            );
+        }
+        writer.write(b"q").unwrap();
+        wait_for_successful_exit(&status);
+    }
+}
+
+#[test]
+fn shell_marks_restores_the_title_and_primary_screen_before_returning_to_the_menu() {
+    let (_pty, mut writer, mut reader, status) = spawn_selftest(&["--disposable-terminal"]);
+    answer_da1(&mut writer, &mut reader);
+    wait_for_output(&mut reader, b"Feature");
+    writer.write(&open_demo(DemoId::ShellMarks)).unwrap();
+    let output = wait_for_output_after(
+        &mut reader,
+        b"\x1b[?1049l",
+        b"Press any key to return to selftest41.",
+    );
+    assert!(output.windows(7).any(|bytes| bytes == b"\x1b[22;0t"));
+
+    writer.write(b"x").unwrap();
+    wait_for_output_after(
+        &mut reader,
+        b"\x1b]1337;SetUserVar=selftest41\x07\x1b]1337;CurrentDir=\x07\x1b[23;0t\x1bc\x1b[?1049h",
+        b"Feature",
+    );
+    writer.write(b"q").unwrap();
     wait_for_successful_exit(&status);
 }
 
@@ -502,15 +573,20 @@ fn wait_for_line_attributes(reader: &mut PtyReader) {
 
 fn assert_reprobe_after_demo(
     id: DemoId,
+    setup_modes: &[u8],
+    input: &[u8],
+    preview: &[u8],
     restore_modes: &[u8],
 ) {
     let (_pty, mut writer, mut reader, status) = spawn_selftest(&[]);
     answer_da1(&mut writer, &mut reader);
     wait_for_output(&mut reader, b"Feature");
 
-    let mut keys = open_demo(id);
-    keys.push(b'q');
-    writer.write(&keys).unwrap();
+    writer.write(&open_demo(id)).unwrap();
+    wait_for_output(&mut reader, setup_modes);
+    writer.write(input).unwrap();
+    wait_for_output(&mut reader, preview);
+    writer.write(b"q").unwrap();
     let output = wait_for_output_after(&mut reader, restore_modes, b"Feature");
     assert!(!output.windows(4).any(|bytes| bytes == b"\x1b[6n"));
 

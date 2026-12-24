@@ -97,6 +97,12 @@ fn sigterm_restores_the_terminal_during_menu_and_demo_input() {
             true,
         ),
         (
+            Some(DemoId::MouseReporting),
+            b"\x1b[?1003h\x1b[?1006h\x1b[?2004h",
+            Some(b"\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1003;1006;2004r".as_slice()),
+            false,
+        ),
+        (
             Some(DemoId::ScrollWrap),
             b"WRAP-OFF-ABCDE",
             Some(b"\x1b[?7r".as_slice()),
