@@ -1093,7 +1093,9 @@ source pixels when scaled down.
 - In Lua scripts, `terminal.set_status_text(text)` replaces the status line text.
   `terminal.append_status_text(text)` adds text in the available space without removing built-in
   information. Pass `nil` to either function to clear that script's status text. See
-  `examples/sys_info.lua` for an example that appends Linux CPU and memory usage.
+  `examples/sys_info.lua` for CPU and memory usage on Linux, macOS and Windows. With
+  `resource_usage = true`, `terminal.system_usage()` returns `used_bytes`, `total_bytes` and
+  `cpu_percent`. CPU usage needs two samples and is initially `nil`.
 
 </details>
 

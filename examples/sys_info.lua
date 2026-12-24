@@ -7,10 +7,9 @@
 --   status_line = "indicator"
 --
 --   [security.scripts.sys_info]
---   filesystem = true
+--   resource_usage = true
 --
--- This example reads Linux /proc files directly. It does not need shell,
--- process_info, or resource_usage permissions.
+-- Older Linux installations with filesystem permission can still use /proc.
 
 local terminal = require("terminal")
 
@@ -109,8 +108,21 @@ local function sample_memory_usage()
 end
 
 local function render_status()
-  local cpu = sample_cpu_usage()
-  local memory = sample_memory_usage()
+  local cpu, memory
+  if terminal.system_usage then
+    local sample = terminal.system_usage()
+    cpu = sample.cpu_percent
+    if sample.total_bytes > 0 then
+      memory = {
+        used_gib = sample.used_bytes / 2^30,
+        total_gib = sample.total_bytes / 2^30,
+        percent = sample.used_bytes / sample.total_bytes * 100,
+      }
+    end
+  elseif io and io.open then
+    cpu = sample_cpu_usage()
+    memory = sample_memory_usage()
+  end
 
   local cpu_text = "CPU --%"
   if cpu ~= nil then

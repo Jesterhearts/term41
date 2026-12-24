@@ -711,7 +711,7 @@ fn run_script(
         return;
     };
     let context = Arc::new(Mutex::new(ScriptContext::new(input)));
-    if let Err(e) = install_terminal_module(&lua, context.clone()) {
+    if let Err(e) = install_terminal_module(&lua, context.clone(), permissions) {
         publish(ScriptOutput {
             error: Some(format!("failed to install terminal module: {e}")),
             ..ScriptOutput::default()

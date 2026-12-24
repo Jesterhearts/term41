@@ -39,8 +39,15 @@ pub(super) fn set_latest_script_input(
 pub(super) fn install_terminal_module(
     lua: &Lua,
     context: Arc<Mutex<ScriptContext>>,
+    permissions: config41::ScriptPermissions,
 ) -> mlua::Result<()> {
     let terminal = lua.create_table()?;
+    if permissions.resource_usage {
+        match sysinfo::System::new() {
+            Ok(system) => terminal.set("system_usage", system_usage_fn(lua, system)?)?,
+            Err(error) => log::warn!("Cannot sample system usage: {error}"),
+        }
+    }
     terminal.set(
         "current_tab_title",
         current_tab_title_fn(lua, context.clone())?,
@@ -77,6 +84,33 @@ pub(super) fn install_terminal_module(
     })?;
     lua.globals().set("require", require)?;
     Ok(())
+}
+
+fn system_usage_fn(
+    lua: &Lua,
+    mut system: sysinfo::System,
+) -> mlua::Result<Function> {
+    let mut sampled = None;
+    let mut cpu = None;
+    lua.create_function_mut(move |lua, ()| {
+        let now = std::time::Instant::now();
+        if sampled
+            .is_none_or(|last| now.duration_since(last) >= sysinfo::MINIMUM_CPU_UPDATE_INTERVAL)
+        {
+            system.refresh_cpu_usage();
+            system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
+            // CPU usage is a delta. The first sample only sets the baseline.
+            if sampled.is_some() && !system.cpus().is_empty() {
+                cpu = Some(system.global_cpu_usage().clamp(0.0, 100.0));
+            }
+            sampled = Some(now);
+        }
+        let sample = lua.create_table()?;
+        sample.set("cpu_percent", cpu)?;
+        sample.set("used_bytes", system.used_memory())?;
+        sample.set("total_bytes", system.total_memory())?;
+        Ok(sample)
+    })
 }
 
 fn current_tab_title_fn(
@@ -203,7 +237,18 @@ mod tests {
         })
         .unwrap();
         let context = Arc::new(Mutex::new(ScriptContext::default()));
-        install_terminal_module(&lua, context.clone()).unwrap();
+        install_terminal_module(
+            &lua,
+            context.clone(),
+            ScriptPermissions {
+                filesystem: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        lua.load("assert(require('terminal').system_usage == nil)")
+            .exec()
+            .unwrap();
 
         lua.load(include_str!("../../examples/sys_info.lua"))
             .set_name("sys_info.lua")
@@ -220,10 +265,33 @@ mod tests {
     }
 
     #[test]
+    fn system_usage_needs_only_resource_permission() {
+        let permissions = ScriptPermissions {
+            resource_usage: true,
+            ..Default::default()
+        };
+        let lua = sandboxed_lua(permissions).unwrap();
+        let context = Arc::new(Mutex::new(ScriptContext::default()));
+        install_terminal_module(&lua, context.clone(), permissions).unwrap();
+        lua.load(
+            "local s = require('terminal').system_usage(); assert(s.cpu_percent == nil and \
+             s.total_bytes > 0 and s.used_bytes <= s.total_bytes)",
+        )
+        .exec()
+        .unwrap();
+        lua.load(include_str!("../../examples/sys_info.lua"))
+            .exec()
+            .unwrap();
+        assert!(
+            matches!(&context.lock().output.status_text, Some(StatusText::Append(text)) if text.contains("GiB"))
+        );
+    }
+
+    #[test]
     fn sys_info_does_not_count_linux_guest_time_twice() {
         let lua = sandboxed_lua(ScriptPermissions::default()).unwrap();
         let context = Arc::new(Mutex::new(ScriptContext::default()));
-        install_terminal_module(&lua, context.clone()).unwrap();
+        install_terminal_module(&lua, context.clone(), ScriptPermissions::default()).unwrap();
         lua.load(
             r#"
             local next_sample = 0
@@ -260,7 +328,7 @@ mod tests {
             },
             output: ScriptOutput::default(),
         }));
-        install_terminal_module(&lua, context.clone()).unwrap();
+        install_terminal_module(&lua, context.clone(), ScriptPermissions::default()).unwrap();
 
         lua.load(
             r#"
@@ -292,7 +360,7 @@ terminal.set_status_text(terminal.current_cwd())
             },
             ..Default::default()
         }));
-        install_terminal_module(&lua, context.clone()).unwrap();
+        install_terminal_module(&lua, context.clone(), ScriptPermissions::default()).unwrap();
         lua.load(r#"require("terminal").set_status_text("build ready")"#)
             .exec()
             .unwrap();

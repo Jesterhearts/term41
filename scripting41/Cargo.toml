@@ -12,6 +12,7 @@ parking_lot.workspace = true
 runtime41.workspace   = true
 serde.workspace       = true
 serde_json.workspace  = true
+sysinfo               = { version = "0.40.5", default-features = false, features = ["system"] }
 tokio                 = { workspace = true, features = ["io-util", "process", "rt", "sync", "time"] }
 
 [dev-dependencies]
