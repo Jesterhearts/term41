@@ -23,6 +23,14 @@ struct Bus {
 }
 
 impl Service {
+    /// A bus restart invalidates all IDs, even if sender names recur.
+    pub fn is_current(
+        &self,
+        id: &Id,
+    ) -> bool {
+        id.generation == self.generation
+    }
+
     pub async fn next_event(&mut self) -> Option<Event> {
         let Some(bus) = &mut self.bus else {
             return std::future::pending().await;
@@ -168,6 +176,24 @@ impl Service {
 
 const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
+
+#[test]
+fn a_reused_notification_number_cannot_target_an_earlier_session() {
+    let event = |generation| {
+        let signal = zbus::Message::signal(PATH, SERVICE, "ActionInvoked")
+            .sender(":1.2")
+            .build(&(42u32, "default"))
+            .unwrap();
+        parse_signal(signal, generation).unwrap()
+    };
+    let mut service = Service::default();
+    let old = event(0);
+    assert_eq!(old.button, Some(0));
+    assert!(service.is_current(&old.id));
+    service.generation += 1;
+    assert!(!service.is_current(&old.id));
+    assert!(old.id != event(1).id);
+}
 
 fn parse_signal(
     signal: zbus::Message,

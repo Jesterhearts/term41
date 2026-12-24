@@ -55,7 +55,9 @@ async fn deliver_notifications(mut receiver: mpsc::Receiver<Request>) {
         tokio::select! {
             request = receiver.recv() => {
                 let Some(request) = request else { break };
-                if let Err(error) = show_notification(&mut service, &mut ids, request).await {
+                let result = show_notification(&mut service, &mut ids, request).await;
+                ids.retain(|item| service.is_current(&item.id));
+                if let Err(error) = result {
                     log::warn!("Could not deliver desktop notification: {error}");
                 }
             }

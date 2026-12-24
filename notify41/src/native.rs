@@ -27,6 +27,13 @@ pub struct Service {
 }
 
 impl Service {
+    pub fn is_current(
+        &self,
+        _: &Id,
+    ) -> bool {
+        true
+    }
+
     pub async fn next_event(&mut self) -> Option<Event> {
         std::future::pending().await
     }
