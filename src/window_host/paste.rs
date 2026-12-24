@@ -30,9 +30,9 @@ use super::command_editor_input_context;
 use super::input::editor::EditorInputOrigin;
 use super::input::editor::handle_command_editor_input;
 use super::input::handle_search_key;
+use super::input::reset_viewport_and_invalidate;
 use super::keyboard::discard_unforwarded_input;
 use super::show_toast;
-use crate::reset_viewport_and_invalidate;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LocalPasteDestination {

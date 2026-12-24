@@ -12,6 +12,7 @@ use input_encoding41::kitty_encode_ime_commit;
 use input_encoding41::latin_shortcut_letter;
 use terminal41::HostInput;
 use terminal41::PasteMode;
+use terminal41::Terminal;
 use terminal41::apply_host_input;
 use terminal41::selection::search_active;
 use terminal41::view::SearchAction;
@@ -76,7 +77,10 @@ use super::plain_control_character_key;
 use super::refresh_command_editor_view_for_tab;
 use super::request_window_grid_size;
 use super::show_toast;
-use crate::reset_viewport_and_invalidate;
+
+pub(super) fn reset_viewport_and_invalidate(terminal: &mut Terminal) {
+    terminal.set_viewport_offset(0);
+}
 
 pub(super) fn emit_popup_rerun_paste(
     target: &mut InputEndpoint,
@@ -1080,9 +1084,11 @@ mod tests {
 
     #[cfg(unix)]
     use clip41::ClipboardKind;
+    use config41::StatusLineMode;
     #[cfg(target_os = "linux")]
     use pty_pipe41::test_support::read_output_until;
     use terminal41::test_support::TestTerm;
+    use terminal41::view;
     use winit::event::WindowEvent;
 
     #[cfg(unix)]
@@ -1125,6 +1131,42 @@ mod tests {
     use crate::window_host::test_support::attach_echo_pty;
     #[cfg(unix)]
     use crate::window_host::test_support::ready_echo_pty;
+
+    #[test]
+    fn reset_viewport_and_invalidate_marks_visible_rows_dirty() {
+        let mut terminal = Terminal::new(
+            4,
+            3,
+            10,
+            StatusLineMode::Off,
+            config41::FeaturePermissions::default(),
+            config41::TerminalLimits::default(),
+            16,
+            8,
+            config41::ColorPalette::default(),
+        );
+        let mut processor = terminal41::TerminalProcessor::new();
+        processor.process_bytes(&mut terminal, b"1\r\n2\r\n3\r\n4\r\n");
+        let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal);
+        output.update();
+        let first = output.read().clone();
+        let first_generations: Vec<u64> = first.rows.iter().map(|row| row.generation).collect();
+
+        terminal.scroll_viewport_up(1);
+        reset_viewport_and_invalidate(&mut terminal);
+        terminal41::publish_terminal_snapshot(&mut terminal, &mut publisher);
+        output.update();
+        let snap = output.read().clone();
+
+        assert_eq!(view::viewport_offset(terminal.active()), 0);
+        assert!(!snap.reset_cached_rows);
+        assert!(
+            snap.rows
+                .iter()
+                .zip(first_generations)
+                .all(|(row, generation)| row.generation > generation)
+        );
+    }
 
     #[cfg(unix)]
     #[test]

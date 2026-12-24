@@ -9,6 +9,7 @@ use terminal41::Terminal;
 use super::CommandEditorContext;
 use super::InputEndpoint;
 use super::command_editor_input_context;
+use super::input::reset_viewport_and_invalidate;
 use super::paste::PASTE_TARGET_CHANGED;
 use super::paste::PasteTerminalState;
 use super::shell_edit::InsertionMode;
@@ -79,7 +80,7 @@ pub(super) fn submit_shell_input(
     } else {
         None
     };
-    crate::reset_viewport_and_invalidate(&mut terminal);
+    reset_viewport_and_invalidate(&mut terminal);
     drop(terminal);
     target.terminal_thread.notify();
     suspend_shell_editing_at(target, Some(prompt));
@@ -553,7 +554,7 @@ pub(crate) fn sync_shell_input(
                 target.route.captured_selection.lock().take();
             }
             if has_bytes || paste {
-                crate::reset_viewport_and_invalidate(&mut terminal);
+                reset_viewport_and_invalidate(&mut terminal);
             }
             if has_bytes {
                 target.terminal_thread.notify();
@@ -648,7 +649,7 @@ fn handoff_shell_cancel(
         restore_shell_editor(target);
         return Err("Could not clear input: terminal input is full or closed");
     }
-    crate::reset_viewport_and_invalidate(&mut terminal);
+    reset_viewport_and_invalidate(&mut terminal);
     drop(terminal);
     target.terminal_thread.notify();
     interrupt_shell_editor_at(target, prompt);

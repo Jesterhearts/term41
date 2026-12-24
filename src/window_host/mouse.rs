@@ -1,6 +1,7 @@
 mod wheel;
 
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
 
 use clip41::ClipboardKind;
@@ -17,8 +18,11 @@ use terminal41::HostMouse;
 use terminal41::MouseButton as TermMouseButton;
 use terminal41::MouseEventKind;
 use terminal41::MouseModifiers;
+use terminal41::PasteMode;
 use terminal41::apply_host_input;
 use terminal41::host;
+use terminal41::prompt::CommandBlockCommand;
+use terminal41::prompt::CommandTextSource;
 use terminal41::prompt::command_block_view_for_screen_row;
 use terminal41::prompt::rerun_text_for_prompt;
 use terminal41::selection::SelectionMode;
@@ -75,17 +79,15 @@ use super::update_gutter_popup;
 use super::update_hovered_tab_bar_button;
 use super::update_permission_hover;
 use super::update_tab_context_menu;
-use crate::MULTI_CLICK_WINDOW;
 use crate::app::WindowLifecycleEvent;
-use crate::format_duration;
-use crate::mouse_report_position_from_pixels;
-use crate::popup_copy_command_text;
-use crate::popup_rerun_paste;
 use crate::renderer;
 use crate::renderer::PermissionChoice;
 use crate::renderer::RenderEvent;
 use crate::renderer::TabContextMenu;
 use crate::renderer::TabReorderDestination;
+
+/// Maximum time between clicks that still count as part of a sequence.
+const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
 
 pub(crate) fn handle_cursor_moved(
     host: &mut WindowHost,
@@ -1334,8 +1336,8 @@ pub(super) fn captured_selection_cell(
         snapshot.viewport_cols,
         snapshot.on_alt_screen,
     );
-    let col = crate::font_grid_pixel((x as u32).saturating_sub(left), pitch_x, cell_w.max(1))
-        / cell_w.max(1);
+    let col =
+        font_grid_pixel((x as u32).saturating_sub(left), pitch_x, cell_w.max(1)) / cell_w.max(1);
     let row = (((y.max(0.0) as u32).saturating_sub(tab_bar) as f32 + 0.5) / pitch) as u32;
     let col = col.min(snapshot.viewport_cols.saturating_sub(1));
     let display_row = row.min(snapshot.viewport_rows.saturating_sub(1));
@@ -1434,6 +1436,24 @@ pub(crate) fn close_gutter_popup(
     }
 }
 
+fn format_duration(d: Duration) -> String {
+    let seconds = d.as_secs();
+    if seconds == 0 {
+        return format!("{:.0}ms", d.as_secs_f64() * 1000.0);
+    }
+    if seconds < 60 {
+        return format!("{:.1}s", d.as_secs_f64());
+    }
+
+    let seconds = seconds + u64::from(seconds < 3600 && d.subsec_millis() >= 500);
+    let minutes = seconds / 60;
+    if minutes < 60 {
+        format!("{minutes}m {}s", seconds % 60)
+    } else {
+        format!("{}h {}m", minutes / 60, minutes % 60)
+    }
+}
+
 fn open_gutter_popup(host: &mut WindowHost) -> bool {
     let Some(tab_id) = host.input.active_tab else {
         return false;
@@ -1520,6 +1540,33 @@ fn prepare_popup_rerun(
     terminal.clear_selection();
     target.route.captured_selection.lock().take();
     Some(state)
+}
+
+fn popup_copy_command_text(command: CommandBlockCommand) -> String {
+    match command.source {
+        CommandTextSource::Observed => command.text.trim().to_owned(),
+        CommandTextSource::UntrustedMetadata => command.text,
+    }
+}
+
+fn popup_rerun_paste(
+    text: String,
+    editor_available: bool,
+    bracketed_paste_enabled: bool,
+) -> Option<(String, PopupRerunPasteTarget)> {
+    if editor_available {
+        return Some((text, PopupRerunPasteTarget::Editor));
+    }
+
+    if bracketed_paste_enabled {
+        return Some((text, PopupRerunPasteTarget::Terminal(PasteMode::Bracketed)));
+    }
+
+    if text.contains(char::is_control) {
+        return None;
+    }
+
+    Some((text, PopupRerunPasteTarget::Terminal(PasteMode::Terminal)))
 }
 
 fn execute_popup_action(
@@ -1696,6 +1743,45 @@ pub(crate) fn mouse_report_position_at(
     };
     let terminal = target.terminal.lock();
     terminal_mouse_position(&terminal, layout, host.metrics.window_size.1, (x, y))
+}
+
+/// Mouse protocols use the integer cell dimensions reported to the terminal.
+fn font_grid_pixel(
+    pixel: u32,
+    pitch: f32,
+    nominal: u32,
+) -> u32 {
+    ((pixel as f64 + 0.5) * f64::from(nominal) / f64::from(pitch)) as u32
+}
+
+fn mouse_report_position_from_pixels(
+    raw_x: u32,
+    raw_y: u32,
+    cell_w: u32,
+    cell_h: u32,
+    (gutter_w, pitch_x): (u32, f32),
+    cols: u32,
+    rows: u32,
+    terminal_row_offset: u32,
+    pitch_y: f32,
+) -> MouseReportPosition {
+    let cell_w = cell_w.max(1);
+    let cell_h = cell_h.max(1);
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    let tab_bar = renderer41::layout::tab_bar_height(cell_h);
+    let pixel_x = font_grid_pixel(raw_x.saturating_sub(gutter_w), pitch_x, cell_w)
+        .min(cols.saturating_mul(cell_w).saturating_sub(1));
+    let pixel_y = font_grid_pixel(raw_y.saturating_sub(tab_bar), pitch_y, cell_h)
+        .saturating_add(terminal_row_offset.saturating_mul(cell_h))
+        .min(rows.saturating_mul(cell_h).saturating_sub(1));
+
+    MouseReportPosition {
+        col: (pixel_x / cell_w).min(cols.saturating_sub(1)),
+        row: (pixel_y / cell_h).min(rows.saturating_sub(1)),
+        pixel_x,
+        pixel_y,
+    }
 }
 
 fn terminal_mouse_position(
@@ -2502,9 +2588,6 @@ fn install_active_tab(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use std::time::Duration;
-
     use terminal41::test_support::TestTerm;
 
     use super::*;
@@ -2522,6 +2605,110 @@ mod tests {
     use crate::window_host::test_support::reserve_remaining_input;
     #[cfg(unix)]
     use crate::window_host::test_support::test_pty;
+
+    #[test]
+    fn duration_rounding_carries_to_the_next_minute_or_hour() {
+        for (millis, expected) in [
+            (119_499, "1m 59s"),
+            (119_600, "2m 0s"),
+            (3_599_499, "59m 59s"),
+            (3_599_500, "1h 0m"),
+            (3_659_999, "1h 0m"),
+        ] {
+            assert_eq!(format_duration(Duration::from_millis(millis)), expected);
+        }
+    }
+
+    #[test]
+    fn extra_pixels_preserve_columns_and_adjust_rows() {
+        // After the gutter and tab bar, 43 x 65 pixels hold 4 x 3 cells.
+        let hit =
+            |x, y| mouse_report_position_from_pixels(x, y, 10, 20, (8, 10.0), 4, 3, 0, 65.0 / 3.0);
+        assert_eq!((hit(17, 51).col, hit(17, 51).row), (0, 0));
+        assert_eq!((hit(18, 52).col, hit(18, 52).row), (1, 1));
+        assert_eq!((hit(50, 94).col, hit(50, 94).row), (3, 2));
+    }
+
+    #[test]
+    fn mouse_position_adds_visible_terminal_row_offset() {
+        assert_eq!(
+            mouse_report_position_from_pixels(28, 30, 10, 20, (8, 10.0), 80, 24, 0, 20.0),
+            MouseReportPosition {
+                col: 2,
+                row: 0,
+                pixel_x: 20,
+                pixel_y: 0,
+            }
+        );
+        assert_eq!(
+            mouse_report_position_from_pixels(28, 30, 10, 20, (8, 10.0), 80, 24, 3, 20.0),
+            MouseReportPosition {
+                col: 2,
+                row: 3,
+                pixel_x: 20,
+                pixel_y: 60,
+            }
+        );
+    }
+
+    #[test]
+    fn popup_copy_trims_observed_command() {
+        let text = popup_copy_command_text(CommandBlockCommand {
+            text: " cargo test \r".into(),
+            source: CommandTextSource::Observed,
+        });
+        assert_eq!(text, "cargo test");
+    }
+
+    #[test]
+    fn popup_copy_preserves_metadata() {
+        let text = popup_copy_command_text(CommandBlockCommand {
+            text: "cargo test\ncargo publish".into(),
+            source: CommandTextSource::UntrustedMetadata,
+        });
+        assert_eq!(text, "cargo test\ncargo publish");
+    }
+
+    #[test]
+    fn popup_rerun_pastes_single_line_raw_without_bracketed_mode() {
+        let paste = popup_rerun_paste(" cargo test ".into(), false, false);
+        assert!(matches!(
+            paste,
+            Some((text, PopupRerunPasteTarget::Terminal(PasteMode::Terminal)))
+                if text == " cargo test "
+        ));
+    }
+
+    #[test]
+    fn popup_rerun_pastes_to_editor_when_available() {
+        let paste = popup_rerun_paste("cargo test\ncargo publish".into(), true, true);
+        assert!(matches!(
+            paste,
+            Some((text, PopupRerunPasteTarget::Editor))
+                if text == "cargo test\ncargo publish"
+        ));
+    }
+
+    #[test]
+    fn popup_rerun_pastes_bracketed_when_mode_is_enabled() {
+        let paste = popup_rerun_paste("cargo test".into(), false, true);
+        assert!(matches!(
+            paste,
+            Some((text, PopupRerunPasteTarget::Terminal(PasteMode::Bracketed)))
+                if text == "cargo test"
+        ));
+    }
+
+    #[test]
+    fn popup_rerun_rejects_controls_without_editor_or_bracketed_paste() {
+        for control in ('\0'..='\x1f').chain('\x7f'..='\u{9f}') {
+            let command = format!("cargo{control}test");
+            assert!(
+                popup_rerun_paste(command, false, false).is_none(),
+                "{control:?}"
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[test]

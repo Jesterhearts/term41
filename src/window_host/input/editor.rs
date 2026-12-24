@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use commands41::EditOutcome;
 use commands41::EditorInput;
 use commands41::VimKey;
@@ -9,7 +11,7 @@ use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
 
 use super::is_standalone_modifier;
-use crate::reset_tab_viewport_and_invalidate;
+use super::reset_viewport_and_invalidate;
 use crate::window_host::InputEndpoint;
 use crate::window_host::LocalPasteDestination;
 use crate::window_host::TabId;
@@ -87,6 +89,16 @@ fn resolve_editor_input(
         }
         _ => command_editor_input(key, modifiers, vim_mode),
     }
+}
+
+fn reset_tab_viewport_and_invalidate(
+    input_endpoints: &HashMap<TabId, InputEndpoint>,
+    tab_id: TabId,
+) {
+    let Some(target) = input_endpoints.get(&tab_id) else {
+        return;
+    };
+    reset_viewport_and_invalidate(&mut target.terminal.lock());
 }
 
 pub(in crate::window_host) fn handle_command_editor_input(

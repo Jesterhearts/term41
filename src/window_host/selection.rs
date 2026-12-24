@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
 
 use clip41::ClipboardKind;
@@ -20,9 +21,8 @@ use super::layout_snapshot;
 use super::mouse::extend_mouse_selection;
 use super::refresh_command_editor_view;
 use super::show_toast;
-use crate::SELECTION_AUTOSCROLL_INTERVAL;
-use crate::selection_autoscroll_direction;
-use crate::selection_copy_source;
+
+const SELECTION_AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(45);
 
 pub(super) fn captured_or_live_text(
     target: &super::InputEndpoint,
@@ -64,6 +64,20 @@ pub(crate) fn clear_command_editor_selection_for_tab(
         refresh_command_editor_view(host);
     }
     changed
+}
+
+fn selection_copy_source(
+    terminal_has_selection: bool,
+    editor_has_selection: bool,
+    editor_open: bool,
+) -> Option<SelectionCopySource> {
+    if terminal_has_selection {
+        Some(SelectionCopySource::Terminal)
+    } else if editor_open && editor_has_selection {
+        Some(SelectionCopySource::Editor)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn copy_active_selection_to_clipboard(
@@ -319,6 +333,32 @@ pub(crate) fn extend_selection_to_mouse(host: &mut WindowHost) -> bool {
     true
 }
 
+fn selection_autoscroll_direction(
+    mouse_y: f64,
+    cell_height: u32,
+    viewport_rows: u32,
+    cell_pitch: f32,
+) -> Option<SelectionAutoscroll> {
+    if cell_height == 0 || viewport_rows == 0 {
+        return None;
+    }
+
+    let tab_bar = renderer41::layout::tab_bar_height(cell_height);
+    let terminal_top = f64::from(tab_bar);
+    let cell_height = f64::from(cell_pitch);
+    let terminal_bottom = terminal_top + viewport_rows as f64 * cell_height;
+    let top_edge = terminal_top + cell_height;
+    let bottom_edge = terminal_bottom - cell_height;
+
+    if mouse_y < top_edge {
+        Some(SelectionAutoscroll::Up)
+    } else if mouse_y >= bottom_edge {
+        Some(SelectionAutoscroll::Down)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn current_selection_autoscroll_direction(
     host: &mut WindowHost
 ) -> Option<SelectionAutoscroll> {
@@ -448,5 +488,51 @@ pub(crate) fn run_selection_autoscroll(host: &mut WindowHost) {
             host.mouse.selection_autoscroll_next = Some(now + SELECTION_AUTOSCROLL_INTERVAL);
         }
         AutoscrollStep::Stopped => clear_selection_autoscroll(&mut host.mouse),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_autoscroll_detects_terminal_edges() {
+        assert_eq!(
+            selection_autoscroll_direction(25.0, 20, 5, 20.0),
+            Some(SelectionAutoscroll::Up)
+        );
+        assert_eq!(
+            selection_autoscroll_direction(49.0, 20, 5, 20.0),
+            Some(SelectionAutoscroll::Up)
+        );
+        assert_eq!(selection_autoscroll_direction(50.0, 20, 5, 20.0), None);
+        assert_eq!(
+            selection_autoscroll_direction(110.0, 20, 5, 20.0),
+            Some(SelectionAutoscroll::Down)
+        );
+        assert_eq!(
+            selection_autoscroll_direction(135.0, 20, 5, 20.0),
+            Some(SelectionAutoscroll::Down)
+        );
+    }
+
+    #[test]
+    fn selection_autoscroll_ignores_empty_viewports() {
+        assert_eq!(selection_autoscroll_direction(0.0, 0, 5, 22.5), None);
+        assert_eq!(selection_autoscroll_direction(0.0, 20, 0, 22.5), None);
+    }
+
+    #[test]
+    fn copy_source_prefers_terminal_selection_over_editor_selection() {
+        assert_eq!(
+            selection_copy_source(true, true, true),
+            Some(SelectionCopySource::Terminal)
+        );
+        assert_eq!(
+            selection_copy_source(false, true, true),
+            Some(SelectionCopySource::Editor)
+        );
+        assert_eq!(selection_copy_source(false, true, false), None);
+        assert_eq!(selection_copy_source(false, false, true), None);
     }
 }
