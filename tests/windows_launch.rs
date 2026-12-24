@@ -2,18 +2,113 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io;
+use std::io::PipeReader;
 use std::io::Read;
 use std::io::Seek;
 use std::io::Write;
+use std::os::windows::io::AsRawHandle;
+use std::process::Child;
 use std::process::Command;
-use std::process::Stdio;
+use std::process::Output;
+use std::ptr;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
 
+use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
+use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::Console::GetConsoleProcessList;
 use windows_sys::Win32::System::Console::GetConsoleWindow;
+use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 const CLI: &str = env!("CARGO_BIN_EXE_term41");
 const DESKTOP: &str = env!("CARGO_BIN_EXE_term41-desktop");
 const PROBE: &str = "TERM41_DESKTOP_LAUNCH_PROBE";
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn read_available(
+    pipe: &mut PipeReader,
+    bytes: &mut Vec<u8>,
+) -> io::Result<()> {
+    let mut available = 0;
+    // The capture owns the sole reader, so another reader cannot consume the
+    // bytes PeekNamedPipe reports before the bounded read.
+    let ok = unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            &mut available,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    pipe.take(u64::from(available)).read_to_end(bytes)?;
+    Ok(())
+}
+
+fn capture_output(
+    mut child: Child,
+    mut stdout_pipe: PipeReader,
+    mut stderr_pipe: PipeReader,
+) -> Result<Output, String> {
+    let deadline = Instant::now() + LAUNCH_TIMEOUT;
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let result = (|| {
+        loop {
+            let status = child.try_wait()?;
+            read_available(&mut stdout_pipe, &mut stdout)?;
+            read_available(&mut stderr_pipe, &mut stderr)?;
+            // Once the launcher exits, take the output already queued. A
+            // descendant that inherited either writer need not close it.
+            if let Some(status) = status {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "process still running",
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    })();
+    match result {
+        Ok(status) => Ok(Output {
+            status,
+            stdout,
+            stderr,
+        }),
+        Err(error) => {
+            let cleanup = child.kill().and_then(|()| {
+                // A process handle remains valid for this bounded wait.
+                if unsafe { WaitForSingleObject(child.as_raw_handle(), 5000) } == WAIT_OBJECT_0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("could not confirm process termination"))
+                }
+            });
+            Err(format!(
+                "launch capture failed for PID {} (timeout {LAUNCH_TIMEOUT:?}): {error}; \
+                 termination: {cleanup:?}\nstdout:\n{}\nstderr:\n{}",
+                child.id(),
+                String::from_utf8_lossy(&stdout),
+                String::from_utf8_lossy(&stderr),
+            ))
+        }
+    }
+}
 
 fn pe_subsystem(executable: &str) -> u16 {
     let image = fs::read(executable).unwrap();
@@ -92,7 +187,12 @@ fn desktop_launch_preserves_arguments_directory_and_redirected_streams_without_a
     )
     .unwrap();
 
-    let mut child = Command::new(launcher)
+    let (stdin, mut input) = io::pipe().unwrap();
+    input.write_all(b"redirected input").unwrap();
+    drop(input);
+    let (stdout, stdout_writer) = io::pipe().unwrap();
+    let (stderr, stderr_writer) = io::pipe().unwrap();
+    let child = Command::new(launcher)
         .args([
             "--exact",
             "desktop_probe",
@@ -105,23 +205,44 @@ fn desktop_launch_preserves_arguments_directory_and_redirected_streams_without_a
         ])
         .env(PROBE, "1")
         .current_dir(working_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdin(stdin)
+        .stdout(stdout_writer)
+        .stderr(stderr_writer)
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"redirected input")
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
+    let output = capture_output(child, stdout, stderr).unwrap_or_else(|error| panic!("{error}"));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(37), "{stdout}\n{stderr}");
     assert!(stdout.contains("desktop probe stdout"), "{stdout}");
     assert!(stderr.contains("desktop probe stderr"), "{stderr}");
+}
+
+#[test]
+fn capture_finishes_while_another_writer_holds_stdout_open() {
+    let (stdout, writer) = io::pipe().unwrap();
+    let (stderr, stderr_writer) = io::pipe().unwrap();
+    let child = Command::new(DESKTOP)
+        .arg("--version")
+        .stdout(writer.try_clone().unwrap())
+        .stderr(stderr_writer)
+        .spawn()
+        .unwrap();
+    let (finished, waiting) = mpsc::channel();
+    let holder = thread::spawn(move || {
+        // Release the writer even if capture regresses to waiting for EOF.
+        let captured_before_eof = waiting.recv_timeout(LAUNCH_TIMEOUT).is_ok();
+        drop(writer);
+        captured_before_eof
+    });
+    let output = capture_output(child, stdout, stderr);
+    let _ = finished.send(());
+    let captured_before_eof = holder.join().unwrap();
+    let output = output.unwrap_or_else(|error| panic!("{error}"));
+    assert!(captured_before_eof, "capture waited for stdout EOF");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&output.stdout).starts_with("term41 "));
+    assert!(output.stderr.is_empty());
 }
 
 #[test]
