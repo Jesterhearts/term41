@@ -2,19 +2,15 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::CommandEditor;
 use crate::EditOutcome;
-use crate::EditorInput;
-use crate::EditorSettings;
-use crate::completion::clear_completion_state;
 use crate::editing::LineDirection;
+use crate::editing::UndoDirection;
 use crate::editing::adjacent_line_target;
-use crate::editing::apply_input;
 use crate::editing::begin_text_edit;
-use crate::editing::line_index_at_cursor;
-use crate::editing::line_ranges;
+use crate::editing::current_line_range;
 use crate::editing::next_grapheme_boundary;
 use crate::editing::previous_grapheme_boundary;
 use crate::editing::replace_selection_or_insert;
-use crate::undo::undo_text_edit;
+use crate::editing::restore_text_edit;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VimKey {
@@ -55,64 +51,30 @@ pub(super) enum VimPending {
 pub(super) fn apply_vim_key(
     editor: &mut CommandEditor,
     key: VimKey,
-    settings: &EditorSettings,
 ) -> EditOutcome {
-    match editor.vim_mode {
-        VimMode::Insert => apply_vim_insert_key(editor, key, settings),
-        VimMode::Normal => apply_vim_normal_key(editor, key, settings),
-    }
-}
-
-fn apply_vim_insert_key(
-    editor: &mut CommandEditor,
-    key: VimKey,
-    settings: &EditorSettings,
-) -> EditOutcome {
-    editor.vim_pending = None;
-    match key {
-        VimKey::Text(text) => apply_input(editor, EditorInput::Insert(text), settings),
-        VimKey::Escape => {
-            let (line_start, _) = current_line_range(&editor.buffer, editor.cursor);
-            if editor.cursor > line_start {
-                editor.cursor =
-                    previous_grapheme_boundary(&editor.buffer, editor.cursor).unwrap_or(line_start);
-            }
-            editor.vim_mode = VimMode::Normal;
-            EditOutcome::Updated
+    if editor.is_vim_insert_mode() {
+        debug_assert_eq!(key, VimKey::Escape);
+        let (line_start, _) = current_line_range(&editor.line.text, editor.line.cursor);
+        if editor.line.cursor > line_start {
+            editor.line.cursor = previous_grapheme_boundary(&editor.line.text, editor.line.cursor)
+                .unwrap_or(line_start);
         }
-        VimKey::Enter => apply_input(editor, EditorInput::Enter, settings),
-        VimKey::ShiftEnter => apply_input(editor, EditorInput::Insert("\n".to_owned()), settings),
-        VimKey::Backspace => apply_input(editor, EditorInput::Backspace, settings),
-        VimKey::Delete => apply_input(editor, EditorInput::Delete, settings),
-        VimKey::ArrowLeft => apply_input(editor, EditorInput::MoveLeft, settings),
-        VimKey::ArrowRight => apply_input(editor, EditorInput::MoveRight, settings),
-        VimKey::ArrowUp => apply_input(editor, EditorInput::HistoryPrevious, settings),
-        VimKey::ArrowDown => apply_input(editor, EditorInput::HistoryNext, settings),
-        VimKey::Home => apply_input(editor, EditorInput::MoveHome, settings),
-        VimKey::End => apply_input(editor, EditorInput::MoveEnd, settings),
-        VimKey::Tab => apply_input(editor, EditorInput::Complete, settings),
+        editor.vim_mode = VimMode::Normal;
+        return EditOutcome::Updated;
     }
-}
-
-fn apply_vim_normal_key(
-    editor: &mut CommandEditor,
-    key: VimKey,
-    settings: &EditorSettings,
-) -> EditOutcome {
     if !matches!(&key, VimKey::Text(_)) {
         editor.vim_pending = None;
     }
     match key {
         VimKey::Text(text) => apply_vim_normal_text(editor, &text),
         VimKey::Escape => EditOutcome::Updated,
-        VimKey::Enter => apply_input(editor, EditorInput::Enter, settings),
         VimKey::ArrowLeft => apply_vim_motion(editor, VimMotion::Left),
         VimKey::ArrowRight => apply_vim_motion(editor, VimMotion::Right),
         VimKey::ArrowUp => apply_vim_motion(editor, VimMotion::LineUp),
         VimKey::ArrowDown => apply_vim_motion(editor, VimMotion::LineDown),
         VimKey::Home => apply_vim_motion(editor, VimMotion::Start),
         VimKey::End => apply_vim_motion(editor, VimMotion::End),
-        VimKey::ShiftEnter | VimKey::Backspace | VimKey::Delete | VimKey::Tab => {
+        VimKey::Enter | VimKey::ShiftEnter | VimKey::Backspace | VimKey::Delete | VimKey::Tab => {
             EditOutcome::Ignored
         }
     }
@@ -167,7 +129,7 @@ fn apply_vim_normal_text(
         '0' => apply_vim_motion(editor, VimMotion::LineStart),
         '^' => apply_vim_motion(editor, VimMotion::LineFirstNonBlank),
         '$' => apply_vim_motion(editor, VimMotion::LineEnd),
-        'u' => undo_text_edit(editor, true),
+        'u' => restore_text_edit(editor, true, UndoDirection::Undo),
         'x' => vim_delete_under_cursor(editor),
         'D' => apply_vim_operator_motion(editor, VimOperator::Delete, VimMotion::LineEnd),
         'd' => {
@@ -301,10 +263,10 @@ fn apply_vim_operator_motion(
         VimMotion::WordEnd | VimMotion::WhitespaceWordEnd => {
             // The destination is inclusive, except at an empty final line
             // where the cursor already sits at the end of the buffer.
-            target.map(|end| next_grapheme_boundary(&editor.buffer, end).unwrap_or(end))
+            target.map(|end| next_grapheme_boundary(&editor.line.text, end).unwrap_or(end))
         }
         VimMotion::WordStart | VimMotion::WhitespaceWordStart => {
-            let (_, line_end) = current_line_range(&editor.buffer, editor.cursor);
+            let (_, line_end) = current_line_range(&editor.line.text, editor.line.cursor);
             Some(target.map_or(line_end, |next| next.min(line_end)))
         }
         _ => target,
@@ -316,10 +278,10 @@ fn apply_vim_operator_motion(
         motion,
         VimMotion::LineUp | VimMotion::LineDown | VimMotion::Start | VimMotion::End
     ) {
-        let (first, last) = ordered_range(editor.cursor, target);
-        let (mut start, _) = current_line_range(&editor.buffer, first);
-        let (_, mut end) = current_line_range(&editor.buffer, last);
-        if end < editor.buffer.len() {
+        let (first, last) = ordered_range(editor.line.cursor, target);
+        let (mut start, _) = current_line_range(&editor.line.text, first);
+        let (_, mut end) = current_line_range(&editor.line.text, last);
+        if end < editor.line.text.len() {
             end += 1;
         } else {
             start = start.saturating_sub(1);
@@ -327,16 +289,16 @@ fn apply_vim_operator_motion(
         return match operator {
             VimOperator::Delete => vim_delete_range(editor, start, end),
             VimOperator::Yank => {
-                editor.kill_buffer = editor.buffer[start..end].to_owned();
+                editor.kill_buffer = editor.line.text[start..end].to_owned();
                 EditOutcome::Updated
             }
         };
     }
-    let (start, end) = ordered_range(editor.cursor, target);
+    let (start, end) = ordered_range(editor.line.cursor, target);
     if start == end {
         return EditOutcome::Ignored;
     }
-    editor.kill_buffer = editor.buffer[start..end].to_owned();
+    editor.kill_buffer = editor.line.text[start..end].to_owned();
     match operator {
         VimOperator::Yank => EditOutcome::Updated,
         VimOperator::Delete => vim_delete_range(editor, start, end),
@@ -351,16 +313,17 @@ fn move_vim_cursor(
         return EditOutcome::Ignored;
     };
     if editor.vim_mode == VimMode::Normal
-        && (target == editor.buffer.len() || editor.buffer.as_bytes().get(target) == Some(&b'\n'))
+        && (target == editor.line.text.len()
+            || editor.line.text.as_bytes().get(target) == Some(&b'\n'))
     {
-        target = normal_line_position(&editor.buffer, target);
+        target = normal_line_position(&editor.line.text, target);
     }
-    if target == editor.cursor {
+    if target == editor.line.cursor {
         return EditOutcome::Ignored;
     }
-    clear_completion_state(editor);
-    editor.cursor = target;
-    editor.selection = None;
+    editor.completion.clear();
+    editor.line.cursor = target;
+    editor.line.selection = None;
     EditOutcome::Updated
 }
 
@@ -369,38 +332,49 @@ fn vim_motion_target(
     motion: VimMotion,
 ) -> Option<usize> {
     match motion {
-        VimMotion::Left => previous_grapheme_boundary(&editor.buffer, editor.cursor)
-            .filter(|&target| !editor.buffer[target..editor.cursor].contains('\n')),
-        VimMotion::Right => next_grapheme_boundary(&editor.buffer, editor.cursor)
-            .filter(|&target| !editor.buffer[editor.cursor..target].contains('\n')),
-        VimMotion::LineUp => {
-            adjacent_line_target(&editor.buffer, editor.cursor, LineDirection::Previous)
-        }
+        VimMotion::Left => previous_grapheme_boundary(&editor.line.text, editor.line.cursor)
+            .filter(|&target| !editor.line.text[target..editor.line.cursor].contains('\n')),
+        VimMotion::Right => next_grapheme_boundary(&editor.line.text, editor.line.cursor)
+            .filter(|&target| !editor.line.text[editor.line.cursor..target].contains('\n')),
+        VimMotion::LineUp => adjacent_line_target(
+            &editor.line.text,
+            editor.line.cursor,
+            LineDirection::Previous,
+        ),
         VimMotion::LineDown => {
-            adjacent_line_target(&editor.buffer, editor.cursor, LineDirection::Next)
+            adjacent_line_target(&editor.line.text, editor.line.cursor, LineDirection::Next)
         }
-        VimMotion::ParagraphPrevious => previous_paragraph_start(&editor.buffer, editor.cursor),
-        VimMotion::ParagraphNext => next_paragraph_start(&editor.buffer, editor.cursor),
-        VimMotion::WordStart => next_vim_word_start(&editor.buffer, editor.cursor, false),
-        VimMotion::WordBack => previous_vim_word_start(&editor.buffer, editor.cursor, false),
-        VimMotion::WordEnd => vim_word_end_position(&editor.buffer, editor.cursor, false),
-        VimMotion::WhitespaceWordStart => next_vim_word_start(&editor.buffer, editor.cursor, true),
+        VimMotion::ParagraphPrevious => {
+            previous_paragraph_start(&editor.line.text, editor.line.cursor)
+        }
+        VimMotion::ParagraphNext => next_paragraph_start(&editor.line.text, editor.line.cursor),
+        VimMotion::WordStart => next_vim_word_start(&editor.line.text, editor.line.cursor, false),
+        VimMotion::WordBack => {
+            previous_vim_word_start(&editor.line.text, editor.line.cursor, false)
+        }
+        VimMotion::WordEnd => vim_word_end_position(&editor.line.text, editor.line.cursor, false),
+        VimMotion::WhitespaceWordStart => {
+            next_vim_word_start(&editor.line.text, editor.line.cursor, true)
+        }
         VimMotion::WhitespaceWordBack => {
-            previous_vim_word_start(&editor.buffer, editor.cursor, true)
+            previous_vim_word_start(&editor.line.text, editor.line.cursor, true)
         }
-        VimMotion::WhitespaceWordEnd => vim_word_end_position(&editor.buffer, editor.cursor, true),
-        VimMotion::LineStart => Some(current_line_range(&editor.buffer, editor.cursor).0),
-        VimMotion::LineFirstNonBlank => {
-            Some(current_line_first_nonblank(&editor.buffer, editor.cursor))
+        VimMotion::WhitespaceWordEnd => {
+            vim_word_end_position(&editor.line.text, editor.line.cursor, true)
         }
-        VimMotion::LineEnd => Some(current_line_range(&editor.buffer, editor.cursor).1),
+        VimMotion::LineStart => Some(current_line_range(&editor.line.text, editor.line.cursor).0),
+        VimMotion::LineFirstNonBlank => Some(current_line_first_nonblank(
+            &editor.line.text,
+            editor.line.cursor,
+        )),
+        VimMotion::LineEnd => Some(current_line_range(&editor.line.text, editor.line.cursor).1),
         VimMotion::Start => Some(0),
-        VimMotion::End => Some(editor.buffer.len()),
+        VimMotion::End => Some(editor.line.text.len()),
     }
 }
 
 fn vim_delete_current_line(editor: &mut CommandEditor) -> EditOutcome {
-    let (start, end) = current_line_delete_range(&editor.buffer, editor.cursor);
+    let (start, end) = current_line_delete_range(&editor.line.text, editor.line.cursor);
     vim_delete_range(editor, start, end)
 }
 
@@ -408,15 +382,15 @@ fn vim_delete_under_cursor(editor: &mut CommandEditor) -> EditOutcome {
     let Some(end) = vim_motion_target(editor, VimMotion::Right) else {
         return EditOutcome::Ignored;
     };
-    vim_delete_range(editor, editor.cursor, end)
+    vim_delete_range(editor, editor.line.cursor, end)
 }
 
 fn vim_yank_current_line(editor: &mut CommandEditor) -> EditOutcome {
-    let (start, end) = current_line_range(&editor.buffer, editor.cursor);
+    let (start, end) = current_line_range(&editor.line.text, editor.line.cursor);
     if start == end {
         return EditOutcome::Ignored;
     }
-    editor.kill_buffer = editor.buffer[start..end].to_owned();
+    editor.kill_buffer = editor.line.text[start..end].to_owned();
     EditOutcome::Updated
 }
 
@@ -424,22 +398,22 @@ fn vim_open_line(
     editor: &mut CommandEditor,
     placement: OpenLinePlacement,
 ) -> EditOutcome {
-    let (line_start, line_end) = current_line_range(&editor.buffer, editor.cursor);
+    let (line_start, line_end) = current_line_range(&editor.line.text, editor.line.cursor);
     let insert_at = match placement {
         OpenLinePlacement::Above => line_start,
-        OpenLinePlacement::Below if line_end < editor.buffer.len() => line_end + '\n'.len_utf8(),
+        OpenLinePlacement::Below if line_end < editor.line.text.len() => line_end + '\n'.len_utf8(),
         OpenLinePlacement::Below => line_end,
     };
     let cursor = match placement {
         OpenLinePlacement::Above => insert_at,
-        OpenLinePlacement::Below if line_end < editor.buffer.len() => insert_at,
+        OpenLinePlacement::Below if line_end < editor.line.text.len() => insert_at,
         OpenLinePlacement::Below => insert_at + '\n'.len_utf8(),
     };
 
     begin_text_edit(editor);
-    editor.selection = None;
-    editor.buffer.insert(insert_at, '\n');
-    editor.cursor = cursor;
+    editor.line.selection = None;
+    editor.line.text.insert(insert_at, '\n');
+    editor.line.cursor = cursor;
     editor.vim_mode = VimMode::Insert;
     EditOutcome::Updated
 }
@@ -453,10 +427,10 @@ fn vim_delete_range(
         return EditOutcome::Ignored;
     }
     begin_text_edit(editor);
-    editor.kill_buffer = editor.buffer[start..end].to_owned();
-    editor.buffer.drain(start..end);
-    editor.selection = None;
-    editor.cursor = start.min(editor.buffer.len());
+    editor.kill_buffer = editor.line.text[start..end].to_owned();
+    editor.line.text.drain(start..end);
+    editor.line.selection = None;
+    editor.line.cursor = start.min(editor.line.text.len());
     normalize_vim_normal_cursor(editor);
     EditOutcome::Updated
 }
@@ -470,25 +444,26 @@ fn vim_paste(
     }
     let text = editor.kill_buffer.clone();
     let cursor = match placement {
-        PastePlacement::Before => editor.cursor,
+        PastePlacement::Before => editor.line.cursor,
         PastePlacement::After => {
-            vim_motion_target(editor, VimMotion::Right).unwrap_or(editor.cursor)
+            vim_motion_target(editor, VimMotion::Right).unwrap_or(editor.line.cursor)
         }
     };
     begin_text_edit(editor);
-    editor.cursor = cursor;
+    editor.line.cursor = cursor;
     replace_selection_or_insert(editor, &text);
     place_vim_cursor_on_inserted_text(editor);
     EditOutcome::Updated
 }
 
 pub(super) fn place_vim_cursor_on_inserted_text(editor: &mut CommandEditor) {
-    editor.cursor = previous_grapheme_boundary(&editor.buffer, editor.cursor).unwrap_or(0);
+    editor.line.cursor =
+        previous_grapheme_boundary(&editor.line.text, editor.line.cursor).unwrap_or(0);
     normalize_vim_normal_cursor(editor);
 }
 
 pub(super) fn normalize_vim_normal_cursor(editor: &mut CommandEditor) {
-    editor.cursor = normal_line_position(&editor.buffer, editor.cursor);
+    editor.line.cursor = normal_line_position(&editor.line.text, editor.line.cursor);
 }
 
 fn normal_line_position(
@@ -514,14 +489,6 @@ fn ordered_range(
     }
 }
 
-pub(crate) fn current_line_range(
-    text: &str,
-    cursor: usize,
-) -> (usize, usize) {
-    let lines = line_ranges(text);
-    lines[line_index_at_cursor(&lines, cursor)]
-}
-
 fn current_line_first_nonblank(
     text: &str,
     cursor: usize,
@@ -538,10 +505,7 @@ fn current_line_delete_range(
     text: &str,
     cursor: usize,
 ) -> (usize, usize) {
-    let lines = line_ranges(text);
-    let line_idx = line_index_at_cursor(&lines, cursor);
-    let (mut start, line_end) = lines[line_idx];
-    let mut end = line_end;
+    let (mut start, mut end) = current_line_range(text, cursor);
     if end < text.len() {
         end += '\n'.len_utf8();
     } else if start > 0 {
@@ -561,10 +525,15 @@ fn next_vim_word_start(
     cursor: usize,
     whitespace_delimited: bool,
 ) -> Option<usize> {
-    vim_word_spans(text, whitespace_delimited)
-        .into_iter()
-        .map(|(start, _)| start)
-        .find(|start| *start > cursor)
+    let mut previous = None;
+    for (offset, grapheme) in text[cursor..].grapheme_indices(true) {
+        let class = vim_word_class(grapheme, whitespace_delimited);
+        if offset != 0 && class.is_some() && class != previous {
+            return Some(cursor + offset);
+        }
+        previous = class;
+    }
+    None
 }
 
 fn next_vim_word_end(
@@ -572,10 +541,15 @@ fn next_vim_word_end(
     cursor: usize,
     whitespace_delimited: bool,
 ) -> Option<usize> {
-    vim_word_spans(text, whitespace_delimited)
-        .into_iter()
-        .map(|(_, end)| end)
-        .find(|end| *end > cursor)
+    let mut previous = None;
+    for (offset, grapheme) in text[cursor..].grapheme_indices(true) {
+        let class = vim_word_class(grapheme, whitespace_delimited);
+        if previous.is_some() && class != previous {
+            return Some(cursor + offset);
+        }
+        previous = class;
+    }
+    previous.map(|_| text.len())
 }
 
 fn vim_word_end_position(
@@ -597,45 +571,19 @@ fn previous_vim_word_start(
     cursor: usize,
     whitespace_delimited: bool,
 ) -> Option<usize> {
-    vim_word_spans(text, whitespace_delimited)
-        .into_iter()
-        .map(|(start, _)| start)
-        .take_while(|start| *start < cursor)
-        .last()
-}
-
-fn vim_word_spans(
-    text: &str,
-    whitespace_delimited: bool,
-) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
-    let mut current: Option<(usize, usize, VimWordClass)> = None;
-
-    for (idx, grapheme) in text.grapheme_indices(true) {
-        let end = idx + grapheme.len();
-        let Some(class) = vim_word_class(grapheme, whitespace_delimited) else {
-            if let Some((start, span_end, _)) = current.take() {
-                spans.push((start, span_end));
-            }
-            continue;
-        };
-
-        match current {
-            Some((start, _, existing)) if existing == class => {
-                current = Some((start, end, existing));
-            }
-            Some((start, span_end, _)) => {
-                spans.push((start, span_end));
-                current = Some((idx, end, class));
-            }
-            None => current = Some((idx, end, class)),
+    let mut start = None;
+    let mut previous = None;
+    for (offset, grapheme) in text[..cursor].grapheme_indices(true).rev() {
+        let class = vim_word_class(grapheme, whitespace_delimited);
+        if previous.is_some() && class != previous {
+            break;
+        }
+        if class.is_some() {
+            start = Some(offset);
+            previous = class;
         }
     }
-
-    if let Some((start, end, _)) = current {
-        spans.push((start, end));
-    }
-    spans
+    start
 }
 
 fn vim_word_class(
@@ -657,34 +605,38 @@ fn previous_paragraph_start(
     text: &str,
     cursor: usize,
 ) -> Option<usize> {
-    paragraph_starts(text)
-        .into_iter()
-        .take_while(|start| *start < cursor)
-        .last()
-        .or(Some(0))
+    let prefix = &text[..cursor];
+    let mut start = prefix
+        .strip_suffix('\n')
+        .unwrap_or(prefix)
+        .rfind('\n')
+        .map_or(0, |newline| newline + 1);
+    while start > 0 {
+        let end = start - 1;
+        let previous = text[..end].rfind('\n').map_or(0, |newline| newline + 1);
+        if text[previous..end].trim().is_empty() {
+            return Some(start);
+        }
+        start = previous;
+    }
+    Some(0)
 }
 
 fn next_paragraph_start(
     text: &str,
     cursor: usize,
 ) -> Option<usize> {
-    paragraph_starts(text)
-        .into_iter()
-        .find(|start| *start > cursor)
-        .or(Some(text.len()))
-}
-
-fn paragraph_starts(text: &str) -> Vec<usize> {
-    let lines = line_ranges(text);
-    let mut starts = vec![0];
-    for pair in lines.windows(2) {
-        let (line_start, line_end) = pair[0];
-        if text[line_start..line_end].trim().is_empty() {
-            starts.push(pair[1].0);
+    let (mut start, mut end) = current_line_range(text, cursor);
+    while end < text.len() {
+        if text[start..end].trim().is_empty() {
+            return Some(end + 1);
         }
+        start = end + 1;
+        end = text[start..]
+            .find('\n')
+            .map_or(text.len(), |offset| start + offset);
     }
-    starts.dedup();
-    starts
+    Some(text.len())
 }
 
 #[cfg(test)]
@@ -1363,9 +1315,9 @@ mod tests {
             apply_input(&mut editor, EditorInput::Vim(VimKey::ArrowRight), &settings),
             EditOutcome::Updated
         );
-        assert_eq!(editor.cursor, 1);
+        assert_eq!(editor.line.cursor, 1);
         assert_eq!(vim_text(&mut editor, "w"), EditOutcome::Updated);
-        assert_eq!(editor.cursor, 4);
+        assert_eq!(editor.line.cursor, 4);
         assert_eq!(editor.view(&settings).text, "one two");
     }
 

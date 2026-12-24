@@ -21,9 +21,9 @@ fn bench_fuzzy_history() {
         ] {
             let mut editor = CommandEditor::new();
             let mut display = |query: &str| {
-                editor.buffer.clear();
-                editor.buffer.push_str(query);
-                editor.cursor = query.len();
+                editor.line.text.clear();
+                editor.line.text.push_str(query);
+                editor.line.cursor = query.len();
                 std::hint::black_box(editor.displayed_view(&settings));
             };
             display(queries[0]);
@@ -53,13 +53,13 @@ fn insertion_before_a_combining_mark_leaves_the_cursor_after_the_grapheme() {
     ] {
         apply_input(&mut editor, input, &settings);
     }
-    assert_eq!(editor.buffer, "e\u{301}");
-    assert_eq!(editor.cursor, editor.buffer.len());
+    assert_eq!(editor.line.text, "e\u{301}");
+    assert_eq!(editor.line.cursor, editor.line.text.len());
     apply_input(&mut editor, EditorInput::Backspace, &settings);
-    assert!(editor.buffer.is_empty());
+    assert!(editor.line.text.is_empty());
     apply_input(&mut editor, EditorInput::Undo, &settings);
-    assert_eq!(editor.buffer, "e\u{301}");
-    assert_eq!(editor.cursor, editor.buffer.len());
+    assert_eq!(editor.line.text, "e\u{301}");
+    assert_eq!(editor.line.cursor, editor.line.text.len());
 }
 
 #[test]
@@ -106,7 +106,7 @@ fn imported_history_completes_commands_but_not_arguments() {
     );
     assert_eq!(editor.displayed_view(&settings).completion, None);
     apply_input(&mut editor, EditorInput::MoveRight, &settings);
-    assert_eq!(editor.buffer, "echo car");
+    assert_eq!(editor.line.text, "echo car");
     editor.clear();
     apply_input(&mut editor, EditorInput::Insert("car".into()), &settings);
     assert_eq!(
@@ -136,7 +136,7 @@ fn bash_completes_commands_after_leading_redirections() {
             "{prefix}"
         );
         apply_input(&mut editor, EditorInput::Complete, &settings);
-        assert_eq!(editor.buffer, format!("{prefix}cargo"));
+        assert_eq!(editor.line.text, format!("{prefix}cargo"));
     }
 
     for input in [">car", "2>> car", "echo >output car", "2 >output car"] {
@@ -162,7 +162,10 @@ fn a_configured_executable_completes_to_its_quoted_path() {
             apply_input(&mut editor, input, &settings),
             EditOutcome::Updated
         );
-        assert_eq!(editor.buffer, "\\/opt\\/tools\\ and\\ utilities\\/outside");
+        assert_eq!(
+            editor.line.text,
+            "\\/opt\\/tools\\ and\\ utilities\\/outside"
+        );
     }
 }
 
@@ -174,7 +177,7 @@ fn an_exact_command_completes_only_if_the_insertion_changes() {
         let mut editor = CommandEditor::new();
         apply_input(&mut editor, EditorInput::Insert(input.into()), &settings);
         apply_input(&mut editor, EditorInput::Complete, &settings);
-        assert_eq!(editor.buffer, expected);
+        assert_eq!(editor.line.text, expected);
     }
 }
 
@@ -190,9 +193,9 @@ fn history_navigation_skips_multiline_commands_when_paste_is_off() {
     let mut editor = CommandEditor::new();
     apply_input(&mut editor, EditorInput::Insert("draft".into()), &settings);
     apply_input(&mut editor, EditorInput::HistoryPrevious, &settings);
-    assert_eq!(editor.buffer, "old command");
+    assert_eq!(editor.line.text, "old command");
     apply_input(&mut editor, EditorInput::HistoryNext, &settings);
-    assert_eq!(editor.buffer, "draft");
+    assert_eq!(editor.line.text, "draft");
 }
 
 #[test]
@@ -201,14 +204,14 @@ fn metadata_for_a_configured_executable_keeps_the_path_and_subcommands() {
     settings.command_paths = std::sync::Arc::new([("cargo".into(), "/tools/cargo".into())].into());
     settings.command_completions = structured_completions("cargo", &[("build", &[])]);
     for (syntax, path) in [
-        (crate::PathCompletionSyntax::default(), "\\/tools\\/cargo"),
-        (crate::PathCompletionSyntax::Nushell, "^\"/tools/cargo\""),
+        (crate::ShellSyntax::default(), "\\/tools\\/cargo"),
+        (crate::ShellSyntax::Nushell, "^\"/tools/cargo\""),
     ] {
-        settings.path_completion_syntax = syntax;
+        settings.syntax = syntax;
         let mut editor = CommandEditor::new();
         apply_input(&mut editor, EditorInput::Insert("car".into()), &settings);
         apply_input(&mut editor, EditorInput::Complete, &settings);
-        assert_eq!(editor.buffer, path);
+        assert_eq!(editor.line.text, path);
         apply_input(&mut editor, EditorInput::Insert(" bu".into()), &settings);
         assert_eq!(editor.view(&settings).completion.as_deref(), Some("ild"));
     }
@@ -282,13 +285,13 @@ fn command_word_completion_filters_unpasteable_history_entries() {
 #[test]
 fn powershell_executable_completion_escapes_smart_single_quotes() {
     let mut settings = command_settings(&["tool"]);
-    settings.escape_character = '`';
+    settings.syntax = ShellSyntax::PowerShell;
     settings.command_paths =
         std::sync::Arc::new([("tool".into(), "/O\u{2019}Brien/tool".into())].into());
     let mut editor = CommandEditor::new();
     apply_input(&mut editor, EditorInput::Insert("too".into()), &settings);
     apply_input(&mut editor, EditorInput::Complete, &settings);
-    assert_eq!(editor.buffer, "& '/O\u{2019}\u{2019}Brien/tool'");
+    assert_eq!(editor.line.text, "& '/O\u{2019}\u{2019}Brien/tool'");
 }
 
 #[test]
@@ -303,12 +306,15 @@ fn undo_a_small_edit_after_a_paste_larger_than_the_undo_budget() {
         apply_input(&mut editor, EditorInput::Undo, &settings),
         EditOutcome::Updated
     );
-    assert_eq!(editor.buffer.strip_prefix("draft"), Some(pasted.as_str()));
+    assert_eq!(
+        editor.line.text.strip_prefix("draft"),
+        Some(pasted.as_str())
+    );
     assert_eq!(
         apply_input(&mut editor, EditorInput::Redo, &settings),
         EditOutcome::Updated
     );
-    assert!(editor.buffer.ends_with('é'));
+    assert!(editor.line.text.ends_with('é'));
     assert_eq!(
         apply_input(&mut editor, EditorInput::Undo, &settings),
         EditOutcome::Updated
@@ -317,7 +323,7 @@ fn undo_a_small_edit_after_a_paste_larger_than_the_undo_budget() {
         apply_input(&mut editor, EditorInput::Undo, &settings),
         EditOutcome::Updated
     );
-    assert_eq!(editor.buffer, "draft");
+    assert_eq!(editor.line.text, "draft");
 }
 
 #[test]
@@ -929,14 +935,13 @@ fn command_words_complete_initial_command() {
 
 #[test]
 fn executable_names_are_inserted_as_one_word_for_prefix_and_fuzzy_matches() {
-    for (syntax, escape, expected) in [
-        (PathCompletionSyntax::ShellEscapes, '\\', "report\\ tool"),
-        (PathCompletionSyntax::ShellEscapes, '`', "report` tool"),
-        (PathCompletionSyntax::Nushell, '\\', "^\"report tool\""),
+    for (syntax, expected) in [
+        (ShellSyntax::Posix, "report\\ tool"),
+        (ShellSyntax::PowerShell, "report` tool"),
+        (ShellSyntax::Nushell, "^\"report tool\""),
     ] {
         let settings = EditorSettings {
-            path_completion_syntax: syntax,
-            escape_character: escape,
+            syntax,
             ..command_settings(&["report tool"])
         };
         for (query, fuzzy) in [("rep", false), ("rtool", true)] {
@@ -1344,25 +1349,21 @@ fn structured_command_completion_completes_subcommand() {
 
 #[test]
 fn shell_assignments_do_not_hide_command_or_subcommand_completions() {
-    use PathCompletionSyntax::Fish;
-    use PathCompletionSyntax::ShellEscapes;
+    use ShellSyntax::Fish;
+    use ShellSyntax::Posix;
 
     let mut settings = command_settings(&["cargo"]);
     settings.command_completions = structured_completions("cargo", &[("build", &[])]);
     for (syntax, text, expected) in [
-        (ShellEscapes, "RUST_LOG=info car", Some("go")),
-        (
-            ShellEscapes,
-            "RUST_LOG='debug and info' cargo bu",
-            Some("ild"),
-        ),
-        (ShellEscapes, "RUSTFLAGS+=-g cargo bu", Some("ild")),
-        (ShellEscapes, "RUSTFLAGS\\+=-g cargo bu", None),
-        (ShellEscapes, "'RUST_LOG=info' cargo bu", None),
-        (ShellEscapes, "cargo 'RUST_LOG=info' bu", None),
+        (Posix, "RUST_LOG=info car", Some("go")),
+        (Posix, "RUST_LOG='debug and info' cargo bu", Some("ild")),
+        (Posix, "RUSTFLAGS+=-g cargo bu", Some("ild")),
+        (Posix, "RUSTFLAGS\\+=-g cargo bu", None),
+        (Posix, "'RUST_LOG=info' cargo bu", None),
+        (Posix, "cargo 'RUST_LOG=info' bu", None),
         (Fish, "RUSTFLAGS+=-g cargo bu", None),
     ] {
-        settings.path_completion_syntax = syntax;
+        settings.syntax = syntax;
         let mut editor = CommandEditor::new();
         apply_input(&mut editor, EditorInput::Insert(text.into()), &settings);
         assert_eq!(
@@ -1376,13 +1377,14 @@ fn shell_assignments_do_not_hide_command_or_subcommand_completions() {
 #[test]
 fn structured_completion_resumes_the_enclosing_command_after_substitution() {
     let settings = EditorSettings {
-        escape_character: '\\',
-        path_completion_syntax: PathCompletionSyntax::ShellEscapes,
+        syntax: ShellSyntax::Posix,
         command_completions: structured_completions("git", &[("checkout", &["--detach"])]),
         ..EditorSettings::default()
     };
     for (before, after, suffix) in [
         ("ROOT=$(pwd) git ch", "", "eckout"),
+        ("ROOT=${root:-$(pwd)} git ch", "", "eckout"),
+        ("echo ${root:-$(git ch", ")}", "eckout"),
         (r#"ROOT="$(echo "$(pwd)")" git ch"#, "", "eckout"),
         ("ROOT=$(echo $(pwd); (pwd)) git ch", "", "eckout"),
         ("ROOT=$(echo $(pwd); git ch", ") git status", "eckout"),

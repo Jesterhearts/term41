@@ -7,9 +7,11 @@ use std::time::Instant;
 use commands41::CommandLineView;
 use commands41::EditorSettings;
 use commands41::PathCompletionCache;
+use commands41::PathCompletionContext;
 use commands41::PathCompletionRequest;
 use commands41::PathCompletionResult;
 use commands41::PathCompletionSource;
+use commands41::ShellSyntax;
 use config41::CommandEditorConfig;
 use winit::window::Window;
 
@@ -378,8 +380,7 @@ pub(super) fn prepare_command_editor_settings(
         home_dir: session_completion_home(target),
         max_history: config.max_history,
         allow_multiline_history,
-        escape_character: shell.map_or('\\', hooks41::Shell::escape_character),
-        path_completion_syntax: path_completion_syntax(shell),
+        syntax: shell_syntax(shell),
         path_completion: host.command.path_completions.source(tab_id),
     })
 }
@@ -392,11 +393,12 @@ pub(crate) fn session_completion_home(target: &super::InputEndpoint) -> Option<P
     .home_directory()
 }
 
-fn path_completion_syntax(shell: Option<hooks41::Shell>) -> commands41::PathCompletionSyntax {
+fn shell_syntax(shell: Option<hooks41::Shell>) -> ShellSyntax {
     match shell {
-        Some(hooks41::Shell::Fish) => commands41::PathCompletionSyntax::Fish,
-        Some(hooks41::Shell::Nushell) => commands41::PathCompletionSyntax::Nushell,
-        _ => commands41::PathCompletionSyntax::ShellEscapes,
+        Some(hooks41::Shell::Fish) => ShellSyntax::Fish,
+        Some(hooks41::Shell::Nushell) => ShellSyntax::Nushell,
+        Some(hooks41::Shell::PowerShell) => ShellSyntax::PowerShell,
+        _ => ShellSyntax::Posix,
     }
 }
 
@@ -406,16 +408,14 @@ fn path_completion_request(
 ) -> Option<PathCompletionRequest> {
     let target = host.input.endpoints.get(&id)?;
     let context = command_editor_view_context(&target.terminal.lock())?;
-    let settings = EditorSettings {
-        current_dir: context.physical_dir.or(context.current_dir),
-        home_dir: session_completion_home(target),
-        escape_character: target
-            .hooked_shell
-            .map_or('\\', hooks41::Shell::escape_character),
-        path_completion_syntax: path_completion_syntax(target.hooked_shell),
-        ..EditorSettings::default()
-    };
-    target.command_editor.path_completion_request(&settings)
+    let home_dir = session_completion_home(target);
+    target
+        .command_editor
+        .path_completion_request(PathCompletionContext {
+            current_dir: context.filesystem_dir(),
+            home_dir: home_dir.as_deref(),
+            syntax: shell_syntax(target.hooked_shell),
+        })
 }
 
 #[cfg(all(test, unix))]
@@ -867,7 +867,7 @@ fn path_scan_reuses_a_listing_without_extending_its_refresh_deadline() {
         commands41::EditorInput::Insert("cat ./a".into()),
         &settings,
     );
-    paths.update(id, editor.path_completion_request(&settings));
+    paths.update(id, editor.path_completion_request((&settings).into()));
     run(&mut paths);
     let (expires, cache) = paths.listing.clone().unwrap();
     commands41::apply_input(
@@ -875,7 +875,7 @@ fn path_scan_reuses_a_listing_without_extending_its_refresh_deadline() {
         commands41::EditorInput::Insert("l".into()),
         &settings,
     );
-    paths.update(id, editor.path_completion_request(&settings));
+    paths.update(id, editor.path_completion_request((&settings).into()));
     assert!(matches!(
         paths.source(id),
         PathCompletionSource::Background(None)
@@ -906,7 +906,7 @@ fn a_path_scan_can_recover_without_changing_the_request() {
         EditorInput::Insert("cat ./f".into()),
         &settings,
     );
-    let request = editor.path_completion_request(&settings).unwrap();
+    let request = editor.path_completion_request((&settings).into()).unwrap();
     let id = TabId(1);
     let mut paths = PathCompletions::default();
     paths.update(id, Some(request.clone()));
@@ -984,7 +984,7 @@ fn a_path_scan_refreshes_after_a_rename_without_resetting_an_active_cycle() {
     );
     let mut paths = PathCompletions::default();
     let id = TabId(1);
-    let request = editor.path_completion_request(&settings).unwrap();
+    let request = editor.path_completion_request((&settings).into()).unwrap();
     paths.update(id, Some(request.clone()));
     let now = Instant::now();
     let receive = start_test_scan(&mut paths, now);
@@ -1373,7 +1373,10 @@ mod tests {
             ..EditorSettings::default()
         };
         editor_key(&mut first, &settings_one, Key::Character("cat ./a".into()));
-        paths.update(first_tab, first.path_completion_request(&settings_one));
+        paths.update(
+            first_tab,
+            first.path_completion_request((&settings_one).into()),
+        );
         let (reading, started) = mpsc::sync_channel(0);
         let (release, waiting) = mpsc::channel();
         let (send_old, receive_old) = mpsc::channel();
@@ -1405,7 +1408,10 @@ mod tests {
         assert_eq!(first.view(&settings_one).text, "cat ./a");
         assert!(paths.expire(deadline));
         editor_key(&mut first, &settings_one, Key::Character("l".into()));
-        paths.update(first_tab, first.path_completion_request(&settings_one));
+        paths.update(
+            first_tab,
+            first.path_completion_request((&settings_one).into()),
+        );
         let now = paths.scan_at.unwrap();
         paths
             .start(
@@ -1423,9 +1429,15 @@ mod tests {
         );
 
         editor_key(&mut second, &settings_two, Key::Character("cat ./b".into()));
-        paths.update(second_tab, second.path_completion_request(&settings_two));
+        paths.update(
+            second_tab,
+            second.path_completion_request((&settings_two).into()),
+        );
         editor_key(&mut second, &settings_two, Key::Character("e".into()));
-        paths.update(second_tab, second.path_completion_request(&settings_two));
+        paths.update(
+            second_tab,
+            second.path_completion_request((&settings_two).into()),
+        );
         assert_eq!(second.view(&settings_two).text, "cat ./be");
         let now = Instant::now();
         let receive = start_test_scan(&mut paths, now);

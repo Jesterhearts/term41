@@ -9,21 +9,22 @@ use crate::EditorInput;
 use crate::EditorSelection;
 use crate::EditorSettings;
 use crate::completion;
+use crate::completion::CompletionAction;
 use crate::completion::CompletionDirection;
+use crate::completion::CompletionEdit;
 use crate::history;
-use crate::syntax::is_operator_char;
+use crate::shell_lexer::is_operator_char;
 use crate::undo;
-use crate::vim::current_line_range;
 
 pub fn set_cursor(
     editor: &mut CommandEditor,
     cursor: usize,
 ) -> EditOutcome {
-    let Some(cursor) = valid_boundary(&editor.buffer, cursor) else {
+    let Some(cursor) = valid_boundary(&editor.line.text, cursor) else {
         return EditOutcome::Ignored;
     };
-    completion::clear_completion_state(editor);
-    editor.cursor = cursor;
+    editor.completion.clear();
+    editor.line.cursor = cursor;
     clear_selection(editor);
     EditOutcome::Updated
 }
@@ -34,24 +35,24 @@ pub fn select_range(
     head: usize,
 ) -> EditOutcome {
     let (Some(anchor), Some(head)) = (
-        valid_boundary(&editor.buffer, anchor),
-        valid_boundary(&editor.buffer, head),
+        valid_boundary(&editor.line.text, anchor),
+        valid_boundary(&editor.line.text, head),
     ) else {
         return EditOutcome::Ignored;
     };
-    completion::clear_completion_state(editor);
-    editor.cursor = head;
-    editor.selection = Some(EditorSelection { anchor, head });
+    editor.completion.clear();
+    editor.line.cursor = head;
+    editor.line.selection = Some(EditorSelection { anchor, head });
     editor.selection_revision = editor.selection_revision.wrapping_add(1);
     EditOutcome::Updated
 }
 
 pub fn selected_text(editor: &CommandEditor) -> Option<String> {
-    Some(editor.buffer[selection_range(editor)?].to_owned())
+    Some(editor.line.text[selection_range(editor)?].to_owned())
 }
 
 pub fn clear_selection(editor: &mut CommandEditor) -> EditOutcome {
-    if editor.selection.take().is_some() {
+    if editor.line.selection.take().is_some() {
         editor.selection_revision = editor.selection_revision.wrapping_add(1);
         EditOutcome::Updated
     } else {
@@ -64,17 +65,18 @@ pub fn apply_input(
     input: EditorInput,
     settings: &EditorSettings,
 ) -> EditOutcome {
-    let before = editor.selection;
+    let before = editor.line.selection;
+    let revision = editor.selection_revision;
     let outcome = apply_editor_input(editor, input, settings);
     if outcome == EditOutcome::Updated {
-        editor.cursor = boundary_at_or_after(&editor.buffer, editor.cursor);
-        if let Some(selection) = &mut editor.selection {
-            selection.anchor = boundary_at_or_after(&editor.buffer, selection.anchor);
-            selection.head = boundary_at_or_after(&editor.buffer, selection.head);
+        editor.line.cursor = boundary_at_or_after(&editor.line.text, editor.line.cursor);
+        if let Some(selection) = &mut editor.line.selection {
+            selection.anchor = boundary_at_or_after(&editor.line.text, selection.anchor);
+            selection.head = boundary_at_or_after(&editor.line.text, selection.head);
         }
     }
-    undo::finish_edit(editor);
-    if editor.selection != before {
+    undo::finish_edit(&mut editor.undo, &editor.line);
+    if editor.line.selection != before && editor.selection_revision == revision {
         editor.selection_revision = editor.selection_revision.wrapping_add(1);
     }
     outcome
@@ -85,11 +87,12 @@ fn apply_editor_input(
     input: EditorInput,
     settings: &EditorSettings,
 ) -> EditOutcome {
+    let input = translate_vim_input(editor, input);
     completion::sync_completion_sources(editor, settings);
     if !matches!(&input, EditorInput::Insert(text) if undo::can_group_insert(text))
         && !matches!(&input, EditorInput::Vim(crate::VimKey::Text(_)))
     {
-        undo::end_typing_group(editor);
+        undo::end_typing_group(&mut editor.undo);
     }
     let paste = matches!(input, EditorInput::Paste(_));
     match input {
@@ -99,11 +102,11 @@ fn apply_editor_input(
             }
             editor.vim_pending = None;
             if paste {
-                undo::push_undo_snapshot(editor);
+                undo::push_undo_snapshot(&mut editor.undo, &editor.line);
             } else {
-                undo::begin_insert(editor, &text);
+                undo::begin_insert(&mut editor.undo, &editor.line, &text);
             }
-            completion::clear_completion_state(editor);
+            editor.completion.clear();
             replace_history_edit_with_draft(editor);
             replace_selection_or_insert(editor, &text);
             if settings.vim_mode && !editor.is_vim_insert_mode() {
@@ -111,99 +114,101 @@ fn apply_editor_input(
             }
             EditOutcome::Updated
         }
-        EditorInput::Vim(key) => crate::vim::apply_vim_key(editor, key, settings),
+        EditorInput::Vim(key) => crate::vim::apply_vim_key(editor, key),
         EditorInput::Enter => submit(editor, settings),
         EditorInput::Backspace => {
             if delete_selection(editor) {
                 return EditOutcome::Updated;
             }
-            let Some(prev) = previous_grapheme_boundary(&editor.buffer, editor.cursor) else {
+            let Some(prev) = previous_grapheme_boundary(&editor.line.text, editor.line.cursor)
+            else {
                 return EditOutcome::Ignored;
             };
             begin_text_edit(editor);
-            replace_text(editor, prev..editor.cursor, "");
+            replace_text(editor, prev..editor.line.cursor, "");
             EditOutcome::Updated
         }
         EditorInput::Delete => {
             if delete_selection(editor) {
                 return EditOutcome::Updated;
             }
-            let Some(next) = next_grapheme_boundary(&editor.buffer, editor.cursor) else {
+            let Some(next) = next_grapheme_boundary(&editor.line.text, editor.line.cursor) else {
                 return EditOutcome::Ignored;
             };
             begin_text_edit(editor);
-            replace_text(editor, editor.cursor..next, "");
+            replace_text(editor, editor.line.cursor..next, "");
             EditOutcome::Updated
         }
         EditorInput::MoveLeft => {
-            let Some(prev) = previous_grapheme_boundary(&editor.buffer, editor.cursor) else {
+            let Some(prev) = previous_grapheme_boundary(&editor.line.text, editor.line.cursor)
+            else {
                 return EditOutcome::Ignored;
             };
-            completion::clear_completion_state(editor);
-            editor.cursor = prev;
-            editor.selection = None;
+            editor.completion.clear();
+            editor.line.cursor = prev;
+            editor.line.selection = None;
             EditOutcome::Updated
         }
         EditorInput::MoveRight => {
-            if completion::accept_selected_completion(editor)
-                || completion::accept_path_cycle(editor)
-                || completion::accept_displayed_completion(editor, settings)
+            if let Some(edit) = completion::accept_selected_completion(editor)
+                .or_else(|| completion::accept_path_cycle(editor))
+                .or_else(|| completion::accept_displayed_completion(editor, settings))
             {
-                return EditOutcome::Updated;
+                return apply_completion_edit(editor, edit);
             }
-            let Some(next) = next_grapheme_boundary(&editor.buffer, editor.cursor) else {
+            let Some(next) = next_grapheme_boundary(&editor.line.text, editor.line.cursor) else {
                 return EditOutcome::Ignored;
             };
-            completion::clear_completion_state(editor);
-            editor.cursor = next;
-            editor.selection = None;
+            editor.completion.clear();
+            editor.line.cursor = next;
+            editor.line.selection = None;
             EditOutcome::Updated
         }
         EditorInput::MoveWordLeft => {
-            let Some(prev) = previous_word_start(&editor.buffer, editor.cursor) else {
+            let Some(prev) = previous_word_start(&editor.line.text, editor.line.cursor) else {
                 return EditOutcome::Ignored;
             };
-            completion::clear_completion_state(editor);
-            editor.cursor = prev;
-            editor.selection = None;
+            editor.completion.clear();
+            editor.line.cursor = prev;
+            editor.line.selection = None;
             EditOutcome::Updated
         }
         EditorInput::MoveWordRight => {
-            let Some(next) = next_word_end(&editor.buffer, editor.cursor) else {
+            let Some(next) = next_word_end(&editor.line.text, editor.line.cursor) else {
                 return EditOutcome::Ignored;
             };
-            completion::clear_completion_state(editor);
-            editor.cursor = next;
-            editor.selection = None;
+            editor.completion.clear();
+            editor.line.cursor = next;
+            editor.line.selection = None;
             EditOutcome::Updated
         }
         EditorInput::MoveHome | EditorInput::MoveLineStart => {
             let start = if input == EditorInput::MoveHome {
                 0
             } else {
-                current_line_range(&editor.buffer, editor.cursor).0
+                current_line_range(&editor.line.text, editor.line.cursor).0
             };
-            if editor.cursor == start {
+            if editor.line.cursor == start {
                 EditOutcome::Ignored
             } else {
-                completion::clear_completion_state(editor);
-                editor.cursor = start;
-                editor.selection = None;
+                editor.completion.clear();
+                editor.line.cursor = start;
+                editor.line.selection = None;
                 EditOutcome::Updated
             }
         }
         EditorInput::MoveEnd | EditorInput::MoveLineEnd => {
             let end = if input == EditorInput::MoveEnd {
-                editor.buffer.len()
+                editor.line.text.len()
             } else {
-                current_line_range(&editor.buffer, editor.cursor).1
+                current_line_range(&editor.line.text, editor.line.cursor).1
             };
-            if editor.cursor == end {
+            if editor.line.cursor == end {
                 EditOutcome::Ignored
             } else {
-                completion::clear_completion_state(editor);
-                editor.cursor = end;
-                editor.selection = None;
+                editor.completion.clear();
+                editor.line.cursor = end;
+                editor.line.selection = None;
                 EditOutcome::Updated
             }
         }
@@ -211,47 +216,47 @@ fn apply_editor_input(
             if delete_selection(editor) {
                 return EditOutcome::Updated;
             }
-            let Some(prev) = previous_word_start(&editor.buffer, editor.cursor) else {
+            let Some(prev) = previous_word_start(&editor.line.text, editor.line.cursor) else {
                 return EditOutcome::Ignored;
             };
             begin_text_edit(editor);
-            editor.kill_buffer = editor.buffer[prev..editor.cursor].to_owned();
-            replace_text(editor, prev..editor.cursor, "");
+            editor.kill_buffer = editor.line.text[prev..editor.line.cursor].to_owned();
+            replace_text(editor, prev..editor.line.cursor, "");
             EditOutcome::Updated
         }
         EditorInput::DeleteWordRight => {
             if delete_selection(editor) {
                 return EditOutcome::Updated;
             }
-            let Some(next) = next_word_end(&editor.buffer, editor.cursor) else {
+            let Some(next) = next_word_end(&editor.line.text, editor.line.cursor) else {
                 return EditOutcome::Ignored;
             };
             begin_text_edit(editor);
-            editor.kill_buffer = editor.buffer[editor.cursor..next].to_owned();
-            replace_text(editor, editor.cursor..next, "");
+            editor.kill_buffer = editor.line.text[editor.line.cursor..next].to_owned();
+            replace_text(editor, editor.line.cursor..next, "");
             EditOutcome::Updated
         }
         EditorInput::KillToStart => {
-            let (start, _) = current_line_range(&editor.buffer, editor.cursor);
-            if editor.cursor == start {
+            let (start, _) = current_line_range(&editor.line.text, editor.line.cursor);
+            if editor.line.cursor == start {
                 return EditOutcome::Ignored;
             }
             begin_text_edit(editor);
-            editor.kill_buffer = editor.buffer[start..editor.cursor].to_owned();
-            editor.buffer.drain(start..editor.cursor);
-            editor.cursor = start;
-            editor.selection = None;
+            editor.kill_buffer = editor.line.text[start..editor.line.cursor].to_owned();
+            editor.line.text.drain(start..editor.line.cursor);
+            editor.line.cursor = start;
+            editor.line.selection = None;
             EditOutcome::Updated
         }
         EditorInput::KillToEnd => {
-            let (_, end) = current_line_range(&editor.buffer, editor.cursor);
-            if editor.cursor == end {
+            let (_, end) = current_line_range(&editor.line.text, editor.line.cursor);
+            if editor.line.cursor == end {
                 return EditOutcome::Ignored;
             }
             begin_text_edit(editor);
-            editor.kill_buffer = editor.buffer[editor.cursor..end].to_owned();
-            editor.buffer.drain(editor.cursor..end);
-            editor.selection = None;
+            editor.kill_buffer = editor.line.text[editor.line.cursor..end].to_owned();
+            editor.line.text.drain(editor.line.cursor..end);
+            editor.line.selection = None;
             EditOutcome::Updated
         }
         EditorInput::Yank => {
@@ -263,8 +268,8 @@ fn apply_editor_input(
             replace_selection_or_insert(editor, &text);
             EditOutcome::Updated
         }
-        EditorInput::Undo => undo::undo_text_edit(editor, settings.vim_mode),
-        EditorInput::Redo => undo::redo_text_edit(editor, settings.vim_mode),
+        EditorInput::Undo => restore_text_edit(editor, settings.vim_mode, UndoDirection::Undo),
+        EditorInput::Redo => restore_text_edit(editor, settings.vim_mode, UndoDirection::Redo),
         EditorInput::HistoryPrevious => {
             if let Some(outcome) = completion::cycle_completion_selection(
                 editor,
@@ -291,9 +296,12 @@ fn apply_editor_input(
             move_cursor_line(editor, LineDirection::Next)
                 .unwrap_or_else(|| history_next(editor, settings))
         }
-        EditorInput::Complete => completion::complete_current_prefix(editor, settings),
+        EditorInput::Complete => match completion::complete_current_prefix(editor, settings) {
+            CompletionAction::Edit(edit) => apply_completion_edit(editor, edit),
+            CompletionAction::Outcome(outcome) => outcome,
+        },
         EditorInput::Cancel => {
-            if editor.buffer.is_empty() {
+            if editor.line.text.is_empty() {
                 EditOutcome::Ignored
             } else {
                 editor.clear();
@@ -301,6 +309,75 @@ fn apply_editor_input(
             }
         }
     }
+}
+
+fn apply_completion_edit(
+    editor: &mut CommandEditor,
+    edit: CompletionEdit,
+) -> EditOutcome {
+    begin_text_edit(editor);
+    match edit {
+        CompletionEdit::Insert(text) => {
+            replace_text(editor, editor.line.cursor..editor.line.cursor, &text)
+        }
+        CompletionEdit::Replace { range, text } => replace_text(editor, range, &text),
+    }
+    EditOutcome::Updated
+}
+
+fn translate_vim_input(
+    editor: &mut CommandEditor,
+    input: EditorInput,
+) -> EditorInput {
+    use crate::VimKey;
+    let EditorInput::Vim(key) = input else {
+        return input;
+    };
+    if !editor.is_vim_insert_mode() && key != VimKey::Enter {
+        return EditorInput::Vim(key);
+    }
+    editor.vim_pending = None;
+    match key {
+        VimKey::Text(text) => EditorInput::Insert(text),
+        VimKey::Escape => EditorInput::Vim(key),
+        VimKey::Enter => EditorInput::Enter,
+        VimKey::ShiftEnter => EditorInput::Insert("\n".to_owned()),
+        VimKey::Backspace => EditorInput::Backspace,
+        VimKey::Delete => EditorInput::Delete,
+        VimKey::ArrowLeft => EditorInput::MoveLeft,
+        VimKey::ArrowRight => EditorInput::MoveRight,
+        VimKey::ArrowUp => EditorInput::HistoryPrevious,
+        VimKey::ArrowDown => EditorInput::HistoryNext,
+        VimKey::Home => EditorInput::MoveHome,
+        VimKey::End => EditorInput::MoveEnd,
+        VimKey::Tab => EditorInput::Complete,
+    }
+}
+
+pub(crate) enum UndoDirection {
+    Undo,
+    Redo,
+}
+
+pub(crate) fn restore_text_edit(
+    editor: &mut CommandEditor,
+    vim_mode: bool,
+    direction: UndoDirection,
+) -> EditOutcome {
+    editor.vim_pending = None;
+    let restored = match direction {
+        UndoDirection::Undo => undo::undo_text_edit(&mut editor.undo, &mut editor.line),
+        UndoDirection::Redo => undo::redo_text_edit(&mut editor.undo, &mut editor.line),
+    };
+    if !restored {
+        return EditOutcome::Ignored;
+    }
+    editor.completion.clear();
+    history::clear(&mut editor.history);
+    if vim_mode && !editor.is_vim_insert_mode() {
+        crate::vim::normalize_vim_normal_cursor(editor);
+    }
+    EditOutcome::Updated
 }
 
 pub(crate) fn previous_grapheme_boundary(
@@ -375,8 +452,8 @@ pub(crate) fn replace_history_edit_with_draft(editor: &mut CommandEditor) {
 }
 
 pub(crate) fn begin_text_edit(editor: &mut CommandEditor) {
-    undo::push_undo_snapshot(editor);
-    completion::clear_completion_state(editor);
+    undo::push_undo_snapshot(&mut editor.undo, &editor.line);
+    editor.completion.clear();
     replace_history_edit_with_draft(editor);
 }
 
@@ -410,12 +487,12 @@ pub(crate) fn replace_selection_or_insert(
     editor: &mut CommandEditor,
     text: &str,
 ) {
-    let range = selection_range(editor).unwrap_or(editor.cursor..editor.cursor);
+    let range = selection_range(editor).unwrap_or(editor.line.cursor..editor.line.cursor);
     replace_text(editor, range, text);
 }
 
 fn selection_range(editor: &CommandEditor) -> Option<Range<usize>> {
-    let selection = editor.selection?;
+    let selection = editor.line.selection?;
     if selection.is_empty() {
         return None;
     }
@@ -438,9 +515,9 @@ fn replace_text(
     text: &str,
 ) {
     let cursor = range.start + text.len();
-    editor.buffer.replace_range(range, text);
-    editor.cursor = cursor;
-    editor.selection = None;
+    editor.line.text.replace_range(range, text);
+    editor.line.cursor = cursor;
+    editor.line.selection = None;
 }
 
 fn history_previous(
@@ -449,7 +526,7 @@ fn history_previous(
 ) -> EditOutcome {
     let navigation = history::previous(
         &mut editor.history,
-        &editor.buffer,
+        &editor.line.text,
         &settings.history_entries,
         settings.max_history,
         settings.allow_multiline_history,
@@ -463,7 +540,7 @@ fn history_next(
 ) -> EditOutcome {
     let navigation = history::next(
         &mut editor.history,
-        &editor.buffer,
+        &editor.line.text,
         &settings.history_entries,
         settings.max_history,
         settings.allow_multiline_history,
@@ -478,27 +555,23 @@ fn apply_history_navigation(
     let Some(navigation) = navigation else {
         return EditOutcome::Ignored;
     };
-    completion::clear_completion_state(editor);
+    editor.completion.clear();
     match navigation {
         history::HistoryNavigation::Command(command) => {
-            undo::end_typing_group(editor);
+            undo::end_typing_group(&mut editor.undo);
             if editor.history.draft.is_none() {
                 editor.history.draft = Some(history::Draft {
-                    buffer: std::mem::take(&mut editor.buffer),
-                    cursor: editor.cursor,
-                    selection: editor.selection,
+                    line: std::mem::take(&mut editor.line),
                     undo: std::mem::take(&mut editor.undo),
                 });
             }
             editor.undo = undo::UndoHistory::default();
-            editor.buffer = command;
-            editor.cursor = editor.buffer.len();
-            editor.selection = None;
+            editor.line.text = command;
+            editor.line.cursor = editor.line.text.len();
+            editor.line.selection = None;
         }
         history::HistoryNavigation::Draft(draft) => {
-            editor.buffer = draft.buffer;
-            editor.cursor = draft.cursor;
-            editor.selection = draft.selection;
+            editor.line = draft.line;
             editor.undo = draft.undo;
         }
     }
@@ -515,10 +588,10 @@ fn move_cursor_line(
     editor: &mut CommandEditor,
     direction: LineDirection,
 ) -> Option<EditOutcome> {
-    let target = adjacent_line_target(&editor.buffer, editor.cursor, direction)?;
-    completion::clear_completion_state(editor);
-    editor.cursor = target;
-    editor.selection = None;
+    let target = adjacent_line_target(&editor.line.text, editor.line.cursor, direction)?;
+    editor.completion.clear();
+    editor.line.cursor = target;
+    editor.line.selection = None;
     Some(EditOutcome::Updated)
 }
 
@@ -529,14 +602,29 @@ pub(crate) fn adjacent_line_target(
     cursor: usize,
     direction: LineDirection,
 ) -> Option<usize> {
-    let lines = line_ranges(text);
-    let current = line_index_at_cursor(&lines, cursor);
-    let target = match direction {
-        LineDirection::Previous => current.checked_sub(1)?,
-        LineDirection::Next => current + 1,
+    let (start, end) = current_line_range(text, cursor);
+    let (target_start, target_end) = match direction {
+        LineDirection::Previous => {
+            let end = start.checked_sub(1)?;
+            (
+                text[..end].rfind('\n').map_or(0, |newline| newline + 1),
+                end,
+            )
+        }
+        LineDirection::Next => {
+            if end == text.len() {
+                return None;
+            }
+            let start = end + 1;
+            (
+                start,
+                text[start..]
+                    .find('\n')
+                    .map_or(text.len(), |offset| start + offset),
+            )
+        }
     };
-    let &(target_start, target_end) = lines.get(target)?;
-    let column = text[lines[current].0..cursor].graphemes(true).count();
+    let column = text[start..cursor].graphemes(true).count();
     let target_cursor = text[target_start..target_end]
         .grapheme_indices(true)
         .nth(column)
@@ -544,29 +632,15 @@ pub(crate) fn adjacent_line_target(
     Some(target_cursor)
 }
 
-pub(crate) fn line_ranges(text: &str) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let mut start = 0;
-    for (idx, ch) in text.char_indices() {
-        if ch == '\n' {
-            ranges.push((start, idx));
-            start = idx + ch.len_utf8();
-        }
-    }
-    ranges.push((start, text.len()));
-    ranges
-}
-
-pub(crate) fn line_index_at_cursor(
-    lines: &[(usize, usize)],
+pub(crate) fn current_line_range(
+    text: &str,
     cursor: usize,
-) -> usize {
-    for (idx, &(_, end)) in lines.iter().enumerate() {
-        if cursor <= end {
-            return idx;
-        }
-    }
-    lines.len().saturating_sub(1)
+) -> (usize, usize) {
+    let start = text[..cursor].rfind('\n').map_or(0, |newline| newline + 1);
+    let end = text[cursor..]
+        .find('\n')
+        .map_or(text.len(), |offset| cursor + offset);
+    (start, end)
 }
 
 fn submit(
@@ -582,6 +656,38 @@ fn submit(
 mod tests {
     use super::*;
     use crate::HistoryEntry;
+
+    #[test]
+    fn vim_insert_replacing_selection_increments_revision_once() {
+        let settings = EditorSettings {
+            vim_mode: true,
+            ..EditorSettings::default()
+        };
+        let mut editor = CommandEditor::new();
+        apply_input(
+            &mut editor,
+            EditorInput::Vim(crate::VimKey::Text("i".into())),
+            &settings,
+        );
+        apply_input(
+            &mut editor,
+            EditorInput::Vim(crate::VimKey::Text("abc".into())),
+            &settings,
+        );
+        select_range(&mut editor, 1, 2);
+        let revision = editor.selection_revision();
+
+        let outcome = apply_input(
+            &mut editor,
+            EditorInput::Vim(crate::VimKey::Text("x".into())),
+            &settings,
+        );
+
+        assert_eq!(outcome, EditOutcome::Updated);
+        assert_eq!(editor.line.text, "axc");
+        assert_eq!(editor.selection(), None);
+        assert_eq!(editor.selection_revision(), revision + 1);
+    }
 
     #[test]
     fn horizontal_movement_keeps_combining_text_and_emoji_together() {
@@ -601,14 +707,14 @@ mod tests {
             &settings,
         );
 
-        let mut cursor = editor.buffer.len();
+        let mut cursor = editor.line.text.len();
         for grapheme in graphemes.iter().rev() {
             cursor -= grapheme.len();
             assert_eq!(
                 apply_input(&mut editor, EditorInput::MoveLeft, &settings),
                 EditOutcome::Updated,
             );
-            assert_eq!(editor.cursor, cursor);
+            assert_eq!(editor.line.cursor, cursor);
         }
         assert_eq!(
             apply_input(&mut editor, EditorInput::MoveLeft, &settings),
@@ -620,7 +726,7 @@ mod tests {
                 apply_input(&mut editor, EditorInput::MoveRight, &settings),
                 EditOutcome::Updated,
             );
-            assert_eq!(editor.cursor, cursor);
+            assert_eq!(editor.line.cursor, cursor);
         }
         assert_eq!(
             apply_input(&mut editor, EditorInput::MoveRight, &settings),
@@ -632,7 +738,7 @@ mod tests {
     fn submit_preserves_the_shell_buffer() {
         let settings = EditorSettings::default();
         let backtick_settings = EditorSettings {
-            escape_character: '`',
+            syntax: crate::ShellSyntax::PowerShell,
             ..settings.clone()
         };
         for (command, settings) in [

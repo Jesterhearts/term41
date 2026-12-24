@@ -11,16 +11,14 @@ use std::time::SystemTime;
 use super::CompletionDirection;
 use crate::CommandEditor;
 use crate::EditorSettings;
-use crate::PathCompletionSyntax;
+use crate::ShellSyntax;
+use crate::shell_lexer::double_quoted_char_needs_escape;
+use crate::shell_lexer::double_quoted_escape_consumes;
+use crate::shell_lexer::fish_single_quoted_escape;
+use crate::shell_lexer::shell_assignment_value;
 use crate::shell_words::current_completion_word;
-use crate::shell_words::double_quoted_char_needs_escape;
-use crate::shell_words::double_quoted_escape_consumes;
-use crate::shell_words::fish_single_quoted_escape;
 use crate::shell_words::is_path_separator;
-use crate::shell_words::powershell_single_quote;
-use crate::shell_words::shell_assignment_value;
 use crate::shell_words::shell_segment_words_before;
-use crate::shell_words::unquoted_escape_character;
 
 const POSIX_SINGLE_QUOTED_APOSTROPHE: &str = "'\\''";
 const POSIX_DOUBLE_QUOTED_BANG: &str = "\"'!'\"";
@@ -73,8 +71,7 @@ pub struct PathCompletionRequest {
     directory: PathBuf,
     entry_prefix: String,
     quote: Option<char>,
-    escape_character: char,
-    syntax: PathCompletionSyntax,
+    syntax: ShellSyntax,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,8 +173,7 @@ struct PathCompletionWord {
     decoded: String,
     raw_dir_end: usize,
     quote: Option<char>,
-    escape_character: char,
-    syntax: PathCompletionSyntax,
+    syntax: ShellSyntax,
 }
 
 #[derive(Debug, Clone)]
@@ -212,7 +208,7 @@ impl PathCompletionCycle {
         editor: &CommandEditor,
         settings: &EditorSettings,
     ) -> bool {
-        editor.path_completion_request(settings).as_ref() == Some(&self.result.request)
+        editor.path_completion_request(settings.into()).as_ref() == Some(&self.result.request)
     }
 
     pub(super) fn is_displayed_offer_current(
@@ -269,7 +265,7 @@ pub(super) fn background_path_completion_pending(
         return false;
     };
     editor
-        .path_completion_request(settings)
+        .path_completion_request(settings.into())
         .is_some_and(|request| {
             result
                 .as_ref()
@@ -281,7 +277,7 @@ pub(super) fn path_completion_offer(
     editor: &CommandEditor,
     settings: &EditorSettings,
 ) -> Option<PathCompletionCycle> {
-    let request = editor.path_completion_request(settings)?;
+    let request = editor.path_completion_request(settings.into())?;
     let result = match &settings.path_completion {
         crate::PathCompletionSource::Inline => Arc::new(request.scan()),
         crate::PathCompletionSource::Background(result) => {
@@ -295,86 +291,86 @@ pub(super) fn path_completion_offer(
     Some(PathCompletionCycle { result, index: 0 })
 }
 
+/// Session paths and shell rules needed to build a directory lookup.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PathCompletionContext<'a> {
+    pub current_dir: Option<&'a Path>,
+    pub home_dir: Option<&'a Path>,
+    pub syntax: ShellSyntax,
+}
+
+impl<'a> From<&'a EditorSettings> for PathCompletionContext<'a> {
+    fn from(settings: &'a EditorSettings) -> Self {
+        Self {
+            current_dir: settings.current_dir.as_deref(),
+            home_dir: settings.home_dir.as_deref(),
+            syntax: settings.syntax,
+        }
+    }
+}
+
 pub(crate) fn editor_path_completion_request(
     buffer: &str,
     cursor: usize,
-    settings: &EditorSettings,
+    context: PathCompletionContext<'_>,
 ) -> Option<PathCompletionRequest> {
-    let current_dir = settings.current_dir.as_deref()?;
-    let word = current_path_completion_word(buffer, cursor, settings)?;
+    let current_dir = context.current_dir?;
+    let word = current_path_completion_word(buffer, cursor, context.syntax)?;
     if word.decoded.is_empty()
-        || !path_completion_allowed(
-            buffer,
-            word.start,
-            &word.decoded,
-            word.quote,
-            word.escape_character,
-            word.syntax,
-        )
+        || !path_completion_allowed(buffer, word.start, &word.decoded, word.quote, word.syntax)
     {
         return None;
     }
 
-    path_completion_request(
-        buffer,
-        cursor,
-        current_dir,
-        settings.home_dir.as_deref(),
-        &word,
-    )
+    path_completion_request(buffer, cursor, current_dir, context.home_dir, &word)
 }
 
 fn current_path_completion_word(
     buffer: &str,
     cursor: usize,
-    settings: &EditorSettings,
+    syntax: ShellSyntax,
 ) -> Option<PathCompletionWord> {
-    let escape_character = settings.escape_character;
-    let syntax = settings.path_completion_syntax;
-    let word = current_completion_word(buffer, cursor, escape_character, syntax)?;
+    let word = current_completion_word(buffer, cursor, syntax)?;
     let (start, raw) = (word.start, word.prefix);
-    if let Some(quote) = raw.chars().next().filter(|ch| *ch == '\'' || *ch == '"') {
-        let quote_len = quote.len_utf8();
+    if let Some(open) = raw.chars().next()
+        && let Some(quote) = syntax.opening_quote(open)
+    {
+        let quote_len = open.len_utf8();
         let inner = &raw[quote_len..];
-        if quoted_literal_escape(&buffer[cursor..], quote, escape_character, syntax).is_some() {
+        if quoted_literal_escape(&buffer[cursor..], quote, syntax).is_some() {
             // The cursor is before an escaped quote, inside the word.
             return None;
         }
-        let (decoded, raw_dir_end) =
-            decode_path_spelling(inner, Some(quote), escape_character, syntax)?;
+        let (decoded, raw_dir_end) = decode_path_spelling(inner, Some(quote), syntax)?;
         return Some(PathCompletionWord {
             start: start + quote_len,
             raw: inner.to_owned(),
             decoded,
             raw_dir_end,
             quote: Some(quote),
-            escape_character,
             syntax,
         });
     }
 
-    let escape = unquoted_escape_character(escape_character, syntax);
+    let escape = syntax.unquoted_escape();
     if has_unescaped_char(raw, escape, |_, ch| {
-        matches!(ch, '\'' | '"') || (escape == Some('`') && ch == ',')
+        syntax.opening_quote(ch).is_some() || (syntax == ShellSyntax::PowerShell && ch == ',')
     }) {
         // PowerShell treats a bare comma as a list separator. A suffix cannot
         // escape a separator already in the word.
         return None;
     }
-    if syntax == PathCompletionSyntax::ShellEscapes
-        && escape == Some('\\')
-        && bash_assignment_has_active_tilde(raw)
+    if syntax == ShellSyntax::Posix && escape == Some('\\') && bash_assignment_has_active_tilde(raw)
     {
         return None;
     }
-    let (decoded, raw_dir_end) = decode_path_spelling(raw, None, escape_character, syntax)?;
+    let (decoded, raw_dir_end) = decode_path_spelling(raw, None, syntax)?;
     Some(PathCompletionWord {
         start,
         raw: raw.to_owned(),
         decoded,
         raw_dir_end,
         quote: None,
-        escape_character,
         syntax,
     })
 }
@@ -396,7 +392,7 @@ fn has_unescaped_char(
 }
 
 fn bash_assignment_has_active_tilde(raw: &str) -> bool {
-    let Some(value) = shell_assignment_value(raw, PathCompletionSyntax::ShellEscapes) else {
+    let Some(value) = shell_assignment_value(raw, ShellSyntax::Posix) else {
         return false;
     };
     // Bash expands a tilde after the equals sign or a colon in an
@@ -410,17 +406,13 @@ fn bash_assignment_has_active_tilde(raw: &str) -> bool {
 fn decode_path_spelling(
     raw: &str,
     quote: Option<char>,
-    escape_character: char,
-    syntax: PathCompletionSyntax,
+    syntax: ShellSyntax,
 ) -> Option<(String, usize)> {
     let escape = match quote {
-        Some(quote) => (quote == '"').then_some(escape_character),
-        None => unquoted_escape_character(escape_character, syntax),
+        Some(quote) => (quote == '"').then_some(syntax.escape_character()),
+        None => syntax.unquoted_escape(),
     };
-    let powershell = syntax == PathCompletionSyntax::ShellEscapes && escape_character == '`';
-    let bash_expansions = syntax == PathCompletionSyntax::ShellEscapes
-        && escape_character == '\\'
-        && quote != Some('\'');
+    let bash_expansions = syntax.is_posix() && quote != Some('\'');
     let bash_braces = bash_expansions && quote.is_none();
     let mut brace_groups: Vec<BraceGroup> = Vec::new();
     let mut out = String::new();
@@ -428,9 +420,7 @@ fn decode_path_spelling(
     let mut chars = raw.char_indices().peekable();
     while let Some((mut offset, mut ch)) = chars.next() {
         if let Some(quote) = quote {
-            if let Some((literal, len)) =
-                quoted_literal_escape(&raw[offset..], quote, escape_character, syntax)
-            {
+            if let Some((literal, len)) = quoted_literal_escape(&raw[offset..], quote, syntax) {
                 let end = offset + len;
                 while chars.peek().is_some_and(|&(next, _)| next < end) {
                     chars.next();
@@ -441,14 +431,14 @@ fn decode_path_spelling(
                 out.push(literal);
                 continue;
             }
-            if ch == quote || (quote == '\'' && powershell && powershell_single_quote(ch)) {
+            if syntax.closes_quote(quote, ch) {
                 return None;
             }
         }
         // A suffix can activate a trailing dollar or bang. The path preview
         // cannot escape characters already in the buffer, including backticks
         // that start Bash command substitution.
-        if (ch == '$' && quote != Some('\'') && syntax != PathCompletionSyntax::Nushell)
+        if (ch == '$' && quote != Some('\'') && syntax != ShellSyntax::Nushell)
             || (matches!(ch, '!' | '`') && bash_expansions)
         {
             return None;
@@ -456,8 +446,7 @@ fn decode_path_spelling(
         let mut escaped = false;
         if Some(ch) == escape {
             let &(_, next) = chars.peek()?;
-            let escapes_next =
-                quote != Some('"') || double_quoted_escape_consumes(next, ch, syntax);
+            let escapes_next = quote != Some('"') || double_quoted_escape_consumes(next, syntax);
             if quote == Some('"') && bash_expansions && next == '!' {
                 // Bash suppresses history expansion here but keeps the
                 // backslash.
@@ -539,48 +528,32 @@ fn is_bash_brace_range(text: &str) -> bool {
 fn quoted_literal_escape(
     text: &str,
     quote: char,
-    escape_character: char,
-    syntax: PathCompletionSyntax,
+    syntax: ShellSyntax,
 ) -> Option<(char, usize)> {
-    if syntax == PathCompletionSyntax::Nushell {
+    if syntax == ShellSyntax::Nushell {
         return None;
     }
-    if syntax == PathCompletionSyntax::Fish && quote == '\'' {
+    if syntax == ShellSyntax::Fish && quote == '\'' {
         return fish_single_quoted_escape(text).map(|literal| (literal, 2));
     }
-    match (quote, escape_character) {
+    match (quote, syntax.escape_character()) {
         ('\'', '\\') if text.starts_with(POSIX_SINGLE_QUOTED_APOSTROPHE) => {
             Some(('\'', POSIX_SINGLE_QUOTED_APOSTROPHE.len()))
         }
         ('"', '\\')
-            if syntax == PathCompletionSyntax::ShellEscapes
-                && text.starts_with(POSIX_DOUBLE_QUOTED_BANG) =>
+            if syntax == ShellSyntax::Posix && text.starts_with(POSIX_DOUBLE_QUOTED_BANG) =>
         {
             Some(('!', POSIX_DOUBLE_QUOTED_BANG.len()))
         }
-        ('\'', '`') => {
+        (_, '`') => {
             let mut chars = text.chars();
             let ch = chars.next()?;
             let next = chars.next()?;
-            (powershell_single_quote(ch) && next == ch).then_some((ch, 2 * ch.len_utf8()))
+            (syntax.closes_quote(quote, ch) && syntax.closes_quote(quote, next))
+                .then_some((ch, ch.len_utf8() + next.len_utf8()))
         }
         _ => None,
     }
-}
-
-pub(super) fn accept_path_cycle(editor: &mut CommandEditor) -> bool {
-    let Some(cycle) = editor.path_cycle.take() else {
-        return false;
-    };
-    editor.completion_selection = None;
-    if !cycle.matches_line(&editor.buffer, editor.cursor) {
-        return false;
-    }
-    let Some(suffix) = cycle.current_suffix() else {
-        return false;
-    };
-    super::insert_completion_suffix(editor, suffix);
-    true
 }
 
 fn path_completion_allowed(
@@ -588,13 +561,12 @@ fn path_completion_allowed(
     word_start: usize,
     word: &str,
     quote: Option<char>,
-    escape_character: char,
-    syntax: PathCompletionSyntax,
+    syntax: ShellSyntax,
 ) -> bool {
     if quote.is_some() || is_explicit_path(word) {
         return true;
     }
-    let segment = shell_segment_words_before(buffer, word_start, escape_character, syntax);
+    let segment = shell_segment_words_before(buffer, word_start, syntax);
     segment.redirect_target || !segment.words.is_empty()
 }
 
@@ -623,8 +595,8 @@ fn path_completion_request(
             .is_some_and(|rest| rest.starts_with(is_path_separator));
     // An unquoted ~name can expand to a home directory. A suffix cannot
     // make a leading tilde already typed by the user literal.
-    if word.syntax != PathCompletionSyntax::Nushell
-        && word.escape_character == '\\'
+    if word.syntax != ShellSyntax::Nushell
+        && word.syntax != ShellSyntax::PowerShell
         && word.quote.is_none()
         && word.raw.starts_with('~')
         && !expand_tilde
@@ -643,7 +615,6 @@ fn path_completion_request(
         directory,
         entry_prefix: entry_prefix.to_owned(),
         quote: word.quote,
-        escape_character: word.escape_character,
         syntax: word.syntax,
     })
 }
@@ -653,13 +624,13 @@ fn is_glob_char(ch: char) -> bool {
 }
 
 fn path_has_active_glob(word: &PathCompletionWord) -> bool {
-    if word.escape_character == '`' {
+    if word.syntax == ShellSyntax::PowerShell {
         return word.decoded.contains(is_glob_char);
     }
     if word.quote.is_some() {
         return false;
     }
-    let escape = unquoted_escape_character(word.escape_character, word.syntax);
+    let escape = word.syntax.unquoted_escape();
     has_unescaped_char(&word.raw, escape, |_, ch| is_glob_char(ch))
 }
 
@@ -821,8 +792,8 @@ fn encode_path_completion_text(
     text: &str,
     request: &PathCompletionRequest,
 ) -> Option<String> {
-    let escape_character = request.escape_character;
-    if request.syntax == PathCompletionSyntax::Nushell {
+    let escape_character = request.syntax.escape_character();
+    if request.syntax == ShellSyntax::Nushell {
         return encode_nushell_path(text, request.quote);
     }
     // PowerShell cmdlets can expand wildcard arguments even when quoted.
@@ -831,8 +802,8 @@ fn encode_path_completion_text(
         return None;
     }
     Some(match request.quote {
-        Some('"') => escape_double_quoted_path_text(text, escape_character, request.syntax),
-        Some('\'') if request.syntax == PathCompletionSyntax::Fish => {
+        Some('"') => escape_double_quoted_path_text(text, request.syntax),
+        Some('\'') if request.syntax == ShellSyntax::Fish => {
             let mut encoded = text.replace('\\', "\\\\").replace('\'', "\\'");
             let trailing_backslashes = request
                 .word
@@ -856,7 +827,7 @@ fn encode_path_completion_text(
                     output.push_str("'\n'");
                 } else {
                     if unquoted_path_char_needs_escape(ch, escape_character)
-                        || (ch == '~' && request.syntax == PathCompletionSyntax::ShellEscapes)
+                        || (ch == '~' && request.syntax == ShellSyntax::Posix)
                     {
                         output.push(escape_character);
                     }
@@ -906,7 +877,7 @@ fn unquoted_path_char_needs_escape(
         || ch == escape_character
         || (ch == ',' && escape_character == '`')
         || (escape_character == '`'
-            && (crate::shell_words::powershell_single_quote(ch)
+            && (crate::shell_lexer::powershell_single_quote(ch)
                 || matches!(ch, '\u{201c}'..='\u{201f}')))
         || is_glob_char(ch)
         || matches!(
@@ -930,18 +901,17 @@ fn unquoted_path_char_needs_escape(
 
 fn escape_double_quoted_path_text(
     text: &str,
-    escape_character: char,
-    syntax: PathCompletionSyntax,
+    syntax: ShellSyntax,
 ) -> String {
     let mut out = String::new();
     for ch in text.chars() {
-        if ch == '!' && escape_character == '\\' && syntax == PathCompletionSyntax::ShellEscapes {
+        if ch == '!' && syntax.is_posix() {
             // Bash keeps the backslash in "\!". Quote the character separately.
             out.push_str(POSIX_DOUBLE_QUOTED_BANG);
             continue;
         }
-        if double_quoted_char_needs_escape(ch, escape_character, syntax) {
-            out.push(escape_character);
+        if double_quoted_char_needs_escape(ch, syntax) {
+            out.push(syntax.escape_character());
         }
         out.push(ch);
     }
@@ -962,7 +932,7 @@ mod tests {
     use crate::EditorSettings;
     use crate::HistoryEntry;
     use crate::PathCompletionSource;
-    use crate::PathCompletionSyntax;
+    use crate::ShellSyntax;
     use crate::SubcommandCompletion;
     use crate::apply_input;
     use crate::set_cursor;
@@ -986,7 +956,7 @@ mod tests {
 
     fn powershell_path_settings(current_dir: &Path) -> EditorSettings {
         EditorSettings {
-            escape_character: '`',
+            syntax: ShellSyntax::PowerShell,
             ..path_settings(current_dir)
         }
     }
@@ -1119,7 +1089,7 @@ mod tests {
         ] {
             let mut editor = editor_with_input(&settings, typed);
             assert_eq!(
-                editor.path_completion_request(&settings).is_some(),
+                editor.path_completion_request((&settings).into()).is_some(),
                 suffix.is_some(),
                 "{typed}"
             );
@@ -1147,7 +1117,7 @@ mod tests {
             &settings,
         );
         let cache = super::PathCompletionCache::default();
-        let request = editor.path_completion_request(&settings).unwrap();
+        let request = editor.path_completion_request((&settings).into()).unwrap();
         let scan = request.clone().scan_with_deadline(None, Some(&cache));
         assert_eq!(scan, request.scan());
         assert_eq!(cache.listing.get().unwrap().entries.len(), 301);
@@ -1157,7 +1127,7 @@ mod tests {
             ["./a-dir/", "./a-000", "./a-001", "./a-002", "./a-003"],
         );
         apply_input(&mut editor, EditorInput::Insert("29".into()), &settings);
-        let narrower = editor.path_completion_request(&settings).unwrap();
+        let narrower = editor.path_completion_request((&settings).into()).unwrap();
         let scan = narrower.clone().scan_with_deadline(None, Some(&cache));
         assert_eq!(scan, narrower.clone().scan());
         assert_eq!(scan.candidates.unwrap()[0].suffix, "0");
@@ -1177,8 +1147,7 @@ mod tests {
             fs::write(dir.path().join(format!("a-{index:03}")), []).unwrap();
         }
         let settings = EditorSettings {
-            escape_character: '\\',
-            path_completion_syntax: PathCompletionSyntax::ShellEscapes,
+            syntax: ShellSyntax::Posix,
             path_completion: PathCompletionSource::Inline,
             ..path_settings(dir.path())
         };
@@ -1194,8 +1163,11 @@ mod tests {
         );
         assert!(cycle.step(super::CompletionDirection::Previous));
         assert_eq!(cycle.current_suffix(), Some("254"));
-        editor.path_cycle = Some(cycle);
-        assert!(super::accept_path_cycle(&mut editor));
+        editor.completion.path_cycle = Some(cycle);
+        assert_eq!(
+            crate::apply_input(&mut editor, crate::EditorInput::MoveRight, &settings),
+            crate::EditOutcome::Updated
+        );
         assert_eq!(editor.view(&settings).text, format!("{input}254"));
     }
 
@@ -1212,7 +1184,7 @@ mod tests {
         let scan = |text: &str| {
             let settings = path_settings(&dir);
             let editor = editor_with_input(&settings, text);
-            let request = editor.path_completion_request(&settings).unwrap();
+            let request = editor.path_completion_request((&settings).into()).unwrap();
             let result = request.clone().scan_with_deadline(None, Some(&cache));
             assert_eq!(result, request.scan());
             result.candidates.unwrap()[0].suffix.clone()
@@ -1243,7 +1215,10 @@ mod tests {
             EditorInput::Insert("cat ./old".into()),
             &settings,
         );
-        let old_result = editor.path_completion_request(&settings).unwrap().scan();
+        let old_result = editor
+            .path_completion_request((&settings).into())
+            .unwrap()
+            .scan();
         apply_input(&mut editor, EditorInput::Insert("er".into()), &settings);
         for result in [None, Some(old_result.into())] {
             settings.path_completion = PathCompletionSource::Background(result);
@@ -1253,7 +1228,7 @@ mod tests {
                 EditOutcome::CompletionPending
             );
         }
-        let request = editor.path_completion_request(&settings).unwrap();
+        let request = editor.path_completion_request((&settings).into()).unwrap();
         let empty = request.clone().scan();
         assert!(empty.is_empty());
         settings.path_completion = PathCompletionSource::Background(Some(empty.into()));
@@ -1283,7 +1258,7 @@ mod tests {
         fs::write(root.path().join("file"), []).unwrap();
         let mut settings = path_settings(root.path());
         let mut editor = editor_with_input(&settings, "cat ./f");
-        let request = editor.path_completion_request(&settings).unwrap();
+        let request = editor.path_completion_request((&settings).into()).unwrap();
         let result = request.clone().scan();
         settings.path_completion = PathCompletionSource::Background(Some(result.into()));
         assert_eq!(
@@ -1343,7 +1318,7 @@ mod tests {
             let mut editor = CommandEditor::new();
             settings.path_completion = PathCompletionSource::Background(None);
             apply_input(&mut editor, EditorInput::Insert(input.into()), &settings);
-            let request = editor.path_completion_request(&settings).unwrap();
+            let request = editor.path_completion_request((&settings).into()).unwrap();
             assert_eq!(
                 editor.displayed_view(&settings).completion.as_deref(),
                 (input == "cargo bu").then_some("ild")
@@ -1415,7 +1390,7 @@ mod tests {
         fs::create_dir_all(root.path().join("src")).expect("create temp dir");
         fs::write(root.path().join("src/main.rs"), "").expect("write temp file");
         let settings = EditorSettings {
-            escape_character: '`',
+            syntax: ShellSyntax::PowerShell,
             ..path_settings(root.path())
         };
         let mut editor = editor_with_input(&settings, "vim src\\ma");
@@ -1476,7 +1451,7 @@ mod tests {
         fs::create_dir_all(root.path().join(r"tools\`local")).unwrap();
         fs::write(root.path().join(r"tools\`local/cargo`build!.txt"), []).unwrap();
         let settings = EditorSettings {
-            path_completion_syntax: PathCompletionSyntax::Fish,
+            syntax: ShellSyntax::Fish,
             ..path_settings(root.path())
         };
         let mut editor = CommandEditor::new();
@@ -1531,7 +1506,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("file.txt"), []).unwrap();
         let settings = EditorSettings {
-            path_completion_syntax: PathCompletionSyntax::Fish,
+            syntax: ShellSyntax::Fish,
             ..path_settings(root.path())
         };
         let completed_dir = r"cat 'foo\\\\b\'ar/";
@@ -1618,6 +1593,12 @@ mod tests {
             (powershell_path_settings(root.path()), '\'', "O", "O''Brien"),
             (
                 powershell_path_settings(root.path()),
+                '\u{2018}',
+                "O",
+                "O''Brien",
+            ),
+            (
+                powershell_path_settings(root.path()),
                 '\'',
                 "S",
                 "S\u{2019}\u{2019}Neill",
@@ -1648,7 +1629,7 @@ mod tests {
                     format!("{completed_dir}{tail}")
                 );
                 set_cursor(&mut editor, typed.len());
-                assert!(editor.path_completion_request(&settings).is_none());
+                assert!(editor.path_completion_request((&settings).into()).is_none());
                 set_cursor(&mut editor, completed_dir.len());
                 assert_eq!(
                     editor.view(&settings).completion.as_deref(),
@@ -1819,37 +1800,17 @@ mod tests {
         fs::write(root.path().join("report!42.txt"), []).unwrap();
         let mut settings = path_settings(root.path());
         for (syntax, typed, suffix) in [
-            (PathCompletionSyntax::ShellEscapes, "cat ./report!", None),
-            (PathCompletionSyntax::ShellEscapes, "cat \"./report!", None),
-            (PathCompletionSyntax::ShellEscapes, "cat ./dir!42/f", None),
-            (
-                PathCompletionSyntax::ShellEscapes,
-                "cat ./report",
-                Some("\\!42.txt"),
-            ),
-            (
-                PathCompletionSyntax::ShellEscapes,
-                "cat ./report\\!",
-                Some("42.txt"),
-            ),
-            (
-                PathCompletionSyntax::ShellEscapes,
-                "cat './report!",
-                Some("42.txt"),
-            ),
-            (PathCompletionSyntax::Fish, "cat ./report!", Some("42.txt")),
-            (
-                PathCompletionSyntax::Fish,
-                "cat \"./report!",
-                Some("42.txt"),
-            ),
-            (
-                PathCompletionSyntax::Nushell,
-                "cat ./report!",
-                Some("42.txt"),
-            ),
+            (ShellSyntax::Posix, "cat ./report!", None),
+            (ShellSyntax::Posix, "cat \"./report!", None),
+            (ShellSyntax::Posix, "cat ./dir!42/f", None),
+            (ShellSyntax::Posix, "cat ./report", Some("\\!42.txt")),
+            (ShellSyntax::Posix, "cat ./report\\!", Some("42.txt")),
+            (ShellSyntax::Posix, "cat './report!", Some("42.txt")),
+            (ShellSyntax::Fish, "cat ./report!", Some("42.txt")),
+            (ShellSyntax::Fish, "cat \"./report!", Some("42.txt")),
+            (ShellSyntax::Nushell, "cat ./report!", Some("42.txt")),
         ] {
-            settings.path_completion_syntax = syntax;
+            settings.syntax = syntax;
             let mut editor = editor_with_input(&settings, typed);
             assert_eq!(
                 editor.displayed_view(&settings).completion.as_deref(),
@@ -1872,7 +1833,7 @@ mod tests {
         }
         if cfg!(unix) {
             fs::write(root.path().join(r"report\!42.txt"), []).unwrap();
-            settings.path_completion_syntax = PathCompletionSyntax::ShellEscapes;
+            settings.syntax = ShellSyntax::Posix;
             let mut editor = CommandEditor::new();
             let prefix = r#"cat "./report\!"#;
             apply_input(
@@ -1962,7 +1923,7 @@ mod tests {
         let root = tempdir().unwrap();
         fs::write(root.path().join("data[1].txt"), "").unwrap();
         let settings = EditorSettings {
-            path_completion_syntax: PathCompletionSyntax::Nushell,
+            syntax: ShellSyntax::Nushell,
             ..path_settings(root.path())
         };
 

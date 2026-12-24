@@ -1,10 +1,7 @@
 use std::sync::Arc;
 
-use crate::CommandEditor;
-use crate::EditOutcome;
 use crate::EditorSelection;
-use crate::completion;
-use crate::editing;
+use crate::TextBuffer;
 
 const MAX_UNDO_STEPS: usize = 128;
 const MAX_UNDO_BYTES: usize = 4 * 1024 * 1024;
@@ -52,52 +49,58 @@ pub(crate) fn can_group_insert(text: &str) -> bool {
     chars.next().is_some_and(|ch| !ch.is_whitespace()) && chars.next().is_none()
 }
 
-pub(crate) fn end_typing_group(editor: &mut CommandEditor) {
-    editor.undo.typing = None;
+pub(crate) fn end_typing_group(history: &mut UndoHistory) {
+    history.typing = None;
 }
 
 pub(crate) fn begin_insert(
-    editor: &mut CommandEditor,
+    history: &mut UndoHistory,
+    buffer: &TextBuffer,
     text: &str,
 ) {
-    let groupable = editor.buffer.len() <= MAX_UNDO_BYTES
-        && can_group_insert(text)
-        && editor.selection.is_none();
+    let groupable =
+        buffer.text.len() <= MAX_UNDO_BYTES && can_group_insert(text) && buffer.selection.is_none();
     let now = std::time::Instant::now();
     let continues = groupable
-        && editor.undo.typing.is_some_and(|(cursor, last_key)| {
-            cursor == editor.cursor && now.duration_since(last_key) < TYPING_INTERVAL
+        && history.typing.is_some_and(|(cursor, last_key)| {
+            cursor == buffer.cursor && now.duration_since(last_key) < TYPING_INTERVAL
         });
     if !continues {
-        push_undo_snapshot(editor);
+        push_undo_snapshot(history, buffer);
     }
-    editor.undo.typing = groupable.then_some((editor.cursor + text.len(), now));
+    history.typing = groupable.then_some((buffer.cursor + text.len(), now));
 }
 
-pub(crate) fn push_undo_snapshot(editor: &mut CommandEditor) {
-    end_typing_group(editor);
-    if !editor.undo.redo.is_empty() {
-        editor.undo.redo = Arc::default();
+pub(crate) fn push_undo_snapshot(
+    history: &mut UndoHistory,
+    buffer: &TextBuffer,
+) {
+    end_typing_group(history);
+    if !history.redo.is_empty() {
+        history.redo = Arc::default();
     }
-    if editor.undo.before_large_edit.is_some() {
+    if history.before_large_edit.is_some() {
         return;
     }
-    let snapshot = editor_snapshot(editor);
+    let snapshot = editor_snapshot(buffer);
     if snapshot.buffer.len() > MAX_UNDO_BYTES {
-        editor.undo.before_large_edit = Some(snapshot);
+        history.before_large_edit = Some(snapshot);
     } else {
         let point = UndoPoint::Snapshot(snapshot);
-        if editor.undo.undo.last() != Some(&point) {
-            push_point(Arc::make_mut(&mut editor.undo.undo), point);
+        if history.undo.last() != Some(&point) {
+            push_point(Arc::make_mut(&mut history.undo), point);
         }
     }
 }
 
-pub(crate) fn finish_edit(editor: &mut CommandEditor) {
-    let Some(before) = editor.undo.before_large_edit.take() else {
+pub(crate) fn finish_edit(
+    history: &mut UndoHistory,
+    buffer: &TextBuffer,
+) {
+    let Some(before) = history.before_large_edit.take() else {
         return;
     };
-    let after = &editor.buffer;
+    let after = &buffer.text;
     let prefix = before
         .buffer
         .bytes()
@@ -119,14 +122,14 @@ pub(crate) fn finish_edit(editor: &mut CommandEditor) {
     if before_end - prefix > MAX_UNDO_BYTES {
         // Relative edits before this gap no longer apply. An older full
         // snapshot, such as the state before the paste, is still usable.
-        let stack = Arc::make_mut(&mut editor.undo.undo);
+        let stack = Arc::make_mut(&mut history.undo);
         while matches!(stack.last(), Some(UndoPoint::Replace { .. })) {
             stack.pop();
         }
         return;
     }
     push_point(
-        Arc::make_mut(&mut editor.undo.undo),
+        Arc::make_mut(&mut history.undo),
         UndoPoint::Replace {
             range: prefix..after_end,
             text: Arc::new(before.buffer[prefix..before_end].to_owned()),
@@ -136,11 +139,11 @@ pub(crate) fn finish_edit(editor: &mut CommandEditor) {
     );
 }
 
-fn editor_snapshot(editor: &CommandEditor) -> EditorSnapshot {
+fn editor_snapshot(buffer: &TextBuffer) -> EditorSnapshot {
     EditorSnapshot {
-        buffer: Arc::new(editor.buffer.clone()),
-        cursor: editor.cursor,
-        selection: editor.selection,
+        buffer: Arc::new(buffer.text.clone()),
+        cursor: buffer.cursor,
+        selection: buffer.selection,
     }
 }
 
@@ -167,45 +170,45 @@ fn push_point(
 }
 
 pub(crate) fn undo_text_edit(
-    editor: &mut CommandEditor,
-    vim_mode: bool,
-) -> EditOutcome {
-    editor.vim_pending = None;
-    let Some(point) = Arc::make_mut(&mut editor.undo.undo).pop() else {
-        return EditOutcome::Ignored;
-    };
-    let inverse = apply_point(editor, point, vim_mode);
-    push_point(Arc::make_mut(&mut editor.undo.redo), inverse);
-    EditOutcome::Updated
+    history: &mut UndoHistory,
+    buffer: &mut TextBuffer,
+) -> bool {
+    restore_point(&mut history.undo, &mut history.redo, buffer)
 }
 
 pub(crate) fn redo_text_edit(
-    editor: &mut CommandEditor,
-    vim_mode: bool,
-) -> EditOutcome {
-    editor.vim_pending = None;
-    let Some(point) = Arc::make_mut(&mut editor.undo.redo).pop() else {
-        return EditOutcome::Ignored;
-    };
-    let inverse = apply_point(editor, point, vim_mode);
-    push_point(Arc::make_mut(&mut editor.undo.undo), inverse);
-    EditOutcome::Updated
+    history: &mut UndoHistory,
+    buffer: &mut TextBuffer,
+) -> bool {
+    restore_point(&mut history.redo, &mut history.undo, buffer)
+}
+
+fn restore_point(
+    from: &mut Arc<Vec<UndoPoint>>,
+    to: &mut Arc<Vec<UndoPoint>>,
+    buffer: &mut TextBuffer,
+) -> bool {
+    if from.is_empty() {
+        return false;
+    }
+    let point = Arc::make_mut(from).pop().expect("undo stack is not empty");
+    let inverse = apply_point(buffer, point);
+    push_point(Arc::make_mut(to), inverse);
+    true
 }
 
 fn apply_point(
-    editor: &mut CommandEditor,
+    buffer: &mut TextBuffer,
     point: UndoPoint,
-    vim_mode: bool,
 ) -> UndoPoint {
-    completion::clear_completion_state(editor);
-    let inverse = match point {
+    match point {
         UndoPoint::Snapshot(snapshot) => UndoPoint::Snapshot(EditorSnapshot {
             buffer: Arc::new(std::mem::replace(
-                &mut editor.buffer,
+                &mut buffer.text,
                 Arc::unwrap_or_clone(snapshot.buffer),
             )),
-            cursor: std::mem::replace(&mut editor.cursor, snapshot.cursor),
-            selection: std::mem::replace(&mut editor.selection, snapshot.selection),
+            cursor: std::mem::replace(&mut buffer.cursor, snapshot.cursor),
+            selection: std::mem::replace(&mut buffer.selection, snapshot.selection),
         }),
         UndoPoint::Replace {
             range,
@@ -215,27 +218,26 @@ fn apply_point(
         } => {
             let inverse = UndoPoint::Replace {
                 range: range.start..range.start + text.len(),
-                text: Arc::new(editor.buffer[range.clone()].to_owned()),
-                cursor: std::mem::replace(&mut editor.cursor, cursor),
-                selection: std::mem::replace(&mut editor.selection, selection),
+                text: Arc::new(buffer.text[range.clone()].to_owned()),
+                cursor: std::mem::replace(&mut buffer.cursor, cursor),
+                selection: std::mem::replace(&mut buffer.selection, selection),
             };
-            editor.buffer.replace_range(range, &text);
+            buffer.text.replace_range(range, &text);
             inverse
         }
-    };
-    editing::replace_history_edit_with_draft(editor);
-    if vim_mode && !editor.is_vim_insert_mode() {
-        crate::vim::normalize_vim_normal_cursor(editor);
     }
-    inverse
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CommandEditor;
+    use crate::EditOutcome;
     use crate::EditorInput;
     use crate::EditorSettings;
+    use crate::TextBuffer;
     use crate::VimKey;
+    use crate::editing;
 
     #[test]
     fn unavailable_undo_or_redo_cancels_a_pending_vim_operator() {
@@ -245,7 +247,10 @@ mod tests {
         };
         for action in [EditorInput::Redo, EditorInput::Undo] {
             let mut editor = CommandEditor {
-                buffer: "one two".into(),
+                line: TextBuffer {
+                    text: "one two".into(),
+                    ..TextBuffer::default()
+                },
                 ..CommandEditor::default()
             };
             editing::apply_input(
@@ -321,16 +326,28 @@ mod tests {
             snapshot_buffer(&confirmed.undo.undo[1]),
             snapshot_buffer(&editor.undo.undo[1])
         );
-        assert_eq!(undo_text_edit(&mut editor, false), EditOutcome::Updated);
-        assert_eq!(editor.buffer, confirmed.buffer);
-        assert_eq!(undo_text_edit(&mut editor, false), EditOutcome::Updated);
-        assert_eq!(editor.buffer.len(), 256 * 1024);
-        assert!(confirmed.buffer.ends_with("bc"));
+        assert_eq!(
+            editing::apply_input(&mut editor, EditorInput::Undo, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.line.text, confirmed.line.text);
+        assert_eq!(
+            editing::apply_input(&mut editor, EditorInput::Undo, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.line.text.len(), 256 * 1024);
+        assert!(confirmed.line.text.ends_with("bc"));
         let mut restored = confirmed.clone();
-        assert_eq!(undo_text_edit(&mut restored, false), EditOutcome::Updated);
-        assert_eq!(restored.buffer, editor.buffer);
-        assert_eq!(undo_text_edit(&mut restored, false), EditOutcome::Updated);
-        assert!(restored.buffer.is_empty());
+        assert_eq!(
+            editing::apply_input(&mut restored, EditorInput::Undo, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(restored.line.text, editor.line.text);
+        assert_eq!(
+            editing::apply_input(&mut restored, EditorInput::Undo, &settings),
+            EditOutcome::Updated
+        );
+        assert!(restored.line.text.is_empty());
     }
 
     #[test]
@@ -339,12 +356,14 @@ mod tests {
         let removed = "b".repeat(256 * 1024);
         let original = format!("{prefix}{removed}");
         let mut editor = CommandEditor {
-            buffer: original.clone(),
-            cursor: original.len(),
-            selection: Some(EditorSelection {
-                anchor: prefix.len(),
-                head: original.len(),
-            }),
+            line: TextBuffer {
+                text: original.clone(),
+                cursor: original.len(),
+                selection: Some(EditorSelection {
+                    anchor: prefix.len(),
+                    head: original.len(),
+                }),
+            },
             ..CommandEditor::default()
         };
         let settings = EditorSettings::default();
@@ -362,11 +381,20 @@ mod tests {
             replacement_text(&confirmed.undo.undo[0]),
             replacement_text(&editor.undo.undo[0])
         );
-        assert_eq!(undo_text_edit(&mut editor, false), EditOutcome::Updated);
-        assert_eq!(editor.buffer, prefix);
-        assert_eq!(undo_text_edit(&mut editor, false), EditOutcome::Updated);
-        assert_eq!(editor.buffer, original);
-        assert_eq!(redo_text_edit(&mut editor, false), EditOutcome::Updated);
-        assert_eq!(editor.buffer, confirmed.buffer);
+        assert_eq!(
+            editing::apply_input(&mut editor, EditorInput::Undo, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.line.text, prefix);
+        assert_eq!(
+            editing::apply_input(&mut editor, EditorInput::Undo, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.line.text, original);
+        assert_eq!(
+            editing::apply_input(&mut editor, EditorInput::Redo, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.line.text, confirmed.line.text);
     }
 }

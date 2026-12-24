@@ -14,7 +14,8 @@ use nucleo_matcher::pattern::Pattern;
 use crate::CommandEditor;
 use crate::EditOutcome;
 use crate::EditorSettings;
-use crate::editing::begin_text_edit;
+use crate::ShellSyntax;
+use crate::TextBuffer;
 use crate::history;
 use crate::shell_words::CompletionWord;
 use crate::shell_words::current_completion_word;
@@ -42,8 +43,8 @@ impl CompletionOffer {
         let candidate = matches.candidates.first()?;
         (!candidate.is_fuzzy()
             && (candidate.literal_executable
-                || candidate.closing_quote == ClosingQuoteEdit::Replace))
-            .then_some((matches.replacement_start, candidate))
+                || matches!(candidate.closing_quote, ClosingQuoteEdit::Replace(_))))
+        .then_some((matches.replacement_start, candidate))
     }
 
     fn suffix(&self) -> Option<&str> {
@@ -58,11 +59,91 @@ impl CompletionOffer {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CompletionState {
+    path_cycle: Option<path::PathCompletionCycle>,
+    completion_selection: Option<CompletionSelection>,
+    displayed_completion: Option<DisplayedCompletion>,
+    completion_catalog: std::cell::RefCell<CommandCatalog>,
+    completion_sources: CompletionSources,
+}
+
+impl CompletionState {
+    pub(crate) fn update_checkpoint(
+        &self,
+        checkpoint: &mut Self,
+    ) {
+        checkpoint.path_cycle.clone_from(&self.path_cycle);
+        checkpoint
+            .completion_selection
+            .clone_from(&self.completion_selection);
+        match (
+            &mut checkpoint.displayed_completion,
+            &self.displayed_completion,
+        ) {
+            (Some(old), Some(current)) => {
+                crate::copy_checkpoint_text(&mut old.buffer, &current.buffer);
+                old.cursor = current.cursor;
+                old.offer.clone_from(&current.offer);
+            }
+            (old, current) => old.clone_from(current),
+        }
+        checkpoint
+            .completion_catalog
+            .clone_from(&self.completion_catalog);
+        checkpoint
+            .completion_sources
+            .clone_from(&self.completion_sources);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.path_cycle = None;
+        self.completion_selection = None;
+        self.displayed_completion = None;
+    }
+
+    pub(crate) fn invalidate_history(&mut self) {
+        self.completion_selection = None;
+        let offer = self
+            .displayed_completion
+            .as_ref()
+            .and_then(|displayed| displayed.offer.as_ref());
+        if !matches!(offer, Some(CompletionOffer::Path(_))) {
+            self.displayed_completion = None;
+        }
+    }
+
+    pub(crate) fn set_displayed(
+        &mut self,
+        line: &TextBuffer,
+        offer: Option<CompletionOffer>,
+    ) {
+        self.displayed_completion = Some(DisplayedCompletion {
+            buffer: line.text.clone(),
+            cursor: line.cursor,
+            offer,
+        });
+    }
+}
+
+pub(crate) enum CompletionEdit {
+    Insert(String),
+    Replace {
+        range: std::ops::Range<usize>,
+        text: String,
+    },
+}
+
+pub(crate) enum CompletionAction {
+    Edit(CompletionEdit),
+    Outcome(EditOutcome),
+}
+
 #[derive(Debug, Clone)]
-pub(crate) struct DisplayedCompletion {
-    pub(crate) buffer: String,
-    pub(crate) cursor: usize,
-    pub(crate) offer: Option<CompletionOffer>,
+struct DisplayedCompletion {
+    buffer: String,
+    cursor: usize,
+    offer: Option<CompletionOffer>,
 }
 
 pub(crate) fn discard_paths_for_other_request(
@@ -70,11 +151,12 @@ pub(crate) fn discard_paths_for_other_request(
     settings: &EditorSettings,
 ) {
     if editor
+        .completion
         .path_cycle
         .as_ref()
         .is_some_and(|cycle| !cycle.matches_request(editor, settings))
     {
-        editor.path_cycle = None;
+        editor.completion.path_cycle = None;
     }
 }
 
@@ -94,9 +176,10 @@ pub(crate) fn completion_preview(
 
 fn valid_path_cycle(editor: &CommandEditor) -> Option<&path::PathCompletionCycle> {
     editor
+        .completion
         .path_cycle
         .as_ref()
-        .filter(|cycle| cycle.matches_line(&editor.buffer, editor.cursor))
+        .filter(|cycle| cycle.matches_line(&editor.line.text, editor.line.cursor))
 }
 
 pub(crate) fn completion_candidate_view(
@@ -141,58 +224,52 @@ pub(crate) fn completion_candidate_view(
     (candidates, 0)
 }
 
-pub(crate) fn clear_completion_state(editor: &mut CommandEditor) {
-    editor.path_cycle = None;
-    editor.completion_selection = None;
-    editor.displayed_completion = None;
-}
-
 pub(crate) fn complete_current_prefix(
     editor: &mut CommandEditor,
     settings: &EditorSettings,
-) -> EditOutcome {
-    if accept_selected_completion_step(editor) {
-        return EditOutcome::Updated;
+) -> CompletionAction {
+    if let Some(edit) = accept_selected_completion_step(editor) {
+        return CompletionAction::Edit(edit);
     }
 
-    if let Some(cycle) = editor.path_cycle.as_mut()
-        && cycle.matches_line(&editor.buffer, editor.cursor)
+    if let Some(cycle) = editor.completion.path_cycle.as_mut()
+        && cycle.matches_line(&editor.line.text, editor.line.cursor)
         && cycle.advance()
     {
-        return EditOutcome::Updated;
+        return CompletionAction::Outcome(EditOutcome::Updated);
     }
 
     let Some(offer) = take_completion_offer(editor, settings) else {
-        return if path::background_path_completion_pending(editor, settings) {
-            EditOutcome::CompletionPending
-        } else {
-            EditOutcome::NoCompletion
-        };
+        return CompletionAction::Outcome(
+            if path::background_path_completion_pending(editor, settings) {
+                EditOutcome::CompletionPending
+            } else {
+                EditOutcome::NoCompletion
+            },
+        );
     };
     let offer = match offer {
         CompletionOffer::Path(mut cycle) => {
             if cycle.advance() {
-                editor.path_cycle = Some(cycle);
-                return EditOutcome::Updated;
+                editor.completion.path_cycle = Some(cycle);
+                return CompletionAction::Outcome(EditOutcome::Updated);
             }
             CompletionOffer::Path(cycle)
         }
         offer => offer,
     };
     if let Some((start, candidate)) = offer.replacement() {
-        replace_completion(editor, start, candidate);
-        return EditOutcome::Updated;
+        return CompletionAction::Edit(replacement_edit(editor.line.cursor, start, candidate));
     }
     let Some(suffix) = offer.suffix() else {
-        return EditOutcome::Ignored;
+        return CompletionAction::Outcome(EditOutcome::Ignored);
     };
     let suffix = if matches!(offer, CompletionOffer::Ranked(ref matches) if matches.history) {
         &suffix[..next_completion_step_end(suffix).unwrap_or(suffix.len())]
     } else {
         suffix
     };
-    insert_completion_suffix(editor, suffix);
-    EditOutcome::Updated
+    CompletionAction::Edit(CompletionEdit::Insert(suffix.to_owned()))
 }
 
 pub(crate) fn completion_offer(
@@ -229,9 +306,9 @@ fn take_completion_offer(
     editor: &mut CommandEditor,
     settings: &EditorSettings,
 ) -> Option<CompletionOffer> {
-    if let Some(displayed) = editor.displayed_completion.take()
-        && displayed.cursor == editor.cursor
-        && displayed.buffer == editor.buffer
+    if let Some(displayed) = editor.completion.displayed_completion.take()
+        && displayed.cursor == editor.line.cursor
+        && displayed.buffer == editor.line.text
     {
         return displayed.offer.filter(|offer| match offer {
             CompletionOffer::Path(cycle) => cycle.is_displayed_offer_current(editor, settings),
@@ -267,8 +344,8 @@ fn history_matches(
     editor: &CommandEditor,
     settings: &EditorSettings,
 ) -> Option<CompletionMatches> {
-    let buffer = &editor.buffer;
-    let cursor = editor.cursor;
+    let buffer = &editor.line.text;
+    let cursor = editor.line.cursor;
     if cursor == buffer.len() && !buffer.is_empty() {
         let candidates = command_history_completion_candidates(editor, settings, buffer);
         if !candidates.is_empty() {
@@ -287,26 +364,16 @@ fn word_matches(
     editor: &CommandEditor,
     settings: &EditorSettings,
 ) -> (Option<CompletionMatches>, bool) {
-    let buffer = &editor.buffer;
-    let cursor = editor.cursor;
-    let Some(word) = current_completion_word(
-        buffer,
-        cursor,
-        settings.escape_character,
-        settings.path_completion_syntax,
-    ) else {
+    let buffer = &editor.line.text;
+    let cursor = editor.line.cursor;
+    let Some(word) = current_completion_word(buffer, cursor, settings.syntax) else {
         return (None, false);
     };
     let (word_start, prefix) = (word.start, word.prefix);
     if prefix.is_empty() {
         return (None, false);
     }
-    let segment = shell_segment_words_before(
-        buffer,
-        word_start,
-        settings.escape_character,
-        settings.path_completion_syntax,
-    );
+    let segment = shell_segment_words_before(buffer, word_start, settings.syntax);
     let structured = if segment.redirect_target {
         None
     } else {
@@ -318,7 +385,7 @@ fn word_matches(
             true,
         )
     } else if !segment.redirect_target && segment.words.is_empty() {
-        let explicit_call = settings.escape_character == '`'
+        let explicit_call = settings.syntax == ShellSyntax::PowerShell
             && buffer[..word_start]
                 .trim_end_matches([' ', '\t'])
                 .ends_with('&')
@@ -374,20 +441,19 @@ fn closing_quote_edit(
     quote: char,
     settings: &EditorSettings,
 ) -> Option<ClosingQuoteEdit> {
-    let escape = settings.escape_character;
-    let syntax = settings.path_completion_syntax;
+    let syntax = settings.syntax;
     if let Some(before_quote) = text.strip_suffix(quote)
-        && current_completion_word(text, before_quote.len(), escape, syntax)
+        && current_completion_word(text, before_quote.len(), syntax)
             .is_some_and(|word| word.closing_quote == Some(quote))
     {
-        return Some(ClosingQuoteEdit::Reuse);
+        return Some(ClosingQuoteEdit::Reuse(quote.len_utf8()));
     }
-    if first_shell_word(text, escape, syntax) == Some(text) {
+    if first_shell_word(text, syntax) == Some(text) {
         // A complete word can have its closing quote before an unquoted tail.
-        return Some(ClosingQuoteEdit::Replace);
+        return Some(ClosingQuoteEdit::Replace(quote.len_utf8()));
     }
     let with_quote = format!("{text}{quote}");
-    (first_shell_word(&with_quote, escape, syntax) == Some(with_quote.as_str()))
+    (first_shell_word(&with_quote, syntax) == Some(with_quote.as_str()))
         .then_some(ClosingQuoteEdit::Keep)
 }
 
@@ -398,7 +464,7 @@ fn command_history_completion_candidates(
 ) -> Vec<CompletionCandidate> {
     let entries = history::commands(&editor.history, &settings.history_entries);
     let limit = settings.max_history.min(MAX_COMPLETION_CANDIDATES);
-    let mut catalog = editor.completion_catalog.borrow_mut();
+    let mut catalog = editor.completion.completion_catalog.borrow_mut();
     if let Some(previous) = &catalog.history
         && Arc::ptr_eq(&previous.entries, &entries)
         && previous.allow_multiline == settings.allow_multiline_history
@@ -415,7 +481,13 @@ fn command_history_completion_candidates(
     let candidates = history::eligible_candidates(&entries, settings.allow_multiline_history)
         .filter(|entry| entry.characters & required == required)
         .map(|entry| CommandWord::authored(&entry.command));
-    let matches = prefix_then_fuzzy_completion_candidates(query, candidates, limit, |_| false);
+    let matches = prefix_then_fuzzy_completion_candidates(
+        &mut catalog.fuzzy,
+        query,
+        candidates,
+        limit,
+        |_| false,
+    );
     catalog.history = Some(Arc::new(HistoryMatches {
         entries,
         allow_multiline: settings.allow_multiline_history,
@@ -433,9 +505,10 @@ fn command_word_completion_matches(
     explicit_call: bool,
 ) -> Vec<CompletionCandidate> {
     let entries = history::commands(&editor.history, &settings.history_entries);
-    let mut catalog = editor.completion_catalog.borrow_mut();
-    let words = catalog.words(entries, settings);
+    let mut catalog = editor.completion.completion_catalog.borrow_mut();
+    let (words, scratch) = catalog.words(entries, settings);
     let mut candidates = prefix_then_fuzzy_completion_candidates(
+        scratch,
         query,
         words,
         MAX_COMPLETION_CANDIDATES,
@@ -466,13 +539,7 @@ fn command_words(
 ) -> CombinedWords {
     let mut seen = std::collections::HashSet::new();
     let authored = history::eligible_candidates(&entries, settings.allow_multiline_history)
-        .filter_map(|entry| {
-            first_command_word(
-                &entry.command,
-                settings.escape_character,
-                settings.path_completion_syntax,
-            )
-        })
+        .filter_map(|entry| first_command_word(&entry.command, settings.syntax))
         .chain(settings.completion_words.iter().map(String::as_str))
         .chain(
             settings
@@ -495,8 +562,7 @@ fn command_words(
         completion_words: settings.completion_words.clone(),
         commands: settings.command_completions.clone(),
         allow_multiline_history: settings.allow_multiline_history,
-        escape_character: settings.escape_character,
-        syntax: settings.path_completion_syntax,
+        syntax: settings.syntax,
         authored,
         executables,
     }
@@ -507,7 +573,7 @@ fn encode_executable_path(
     settings: &EditorSettings,
     explicit_call: bool,
 ) -> String {
-    if settings.escape_character == '`' {
+    if settings.syntax == ShellSyntax::PowerShell {
         let operator = if explicit_call { "" } else { "& " };
         return format!("{operator}'{}'", escape_powershell_single_quoted(path));
     }
@@ -518,7 +584,7 @@ fn escape_powershell_single_quoted(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for ch in text.chars() {
         escaped.push(ch);
-        if crate::shell_words::powershell_single_quote(ch) {
+        if crate::shell_lexer::powershell_single_quote(ch) {
             escaped.push(ch);
         }
     }
@@ -530,15 +596,13 @@ fn encode_executable_name(
     settings: &EditorSettings,
 ) -> String {
     let plain = |ch: char| ch.is_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+');
-    if settings.path_completion_syntax == crate::PathCompletionSyntax::Nushell
-        && !name.chars().all(plain)
-    {
+    if settings.syntax == crate::ShellSyntax::Nushell && !name.chars().all(plain) {
         return format!("^\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""));
     }
     let mut word = String::new();
     for ch in name.chars() {
         if !plain(ch) {
-            word.push(settings.escape_character);
+            word.push(settings.syntax.escape_character());
         }
         word.push(ch);
     }
@@ -567,6 +631,7 @@ fn prefix_completion_candidates<'a>(
 }
 
 fn prefix_then_fuzzy_completion_candidates<'a>(
+    scratch: &mut FuzzyScratch,
     query: &str,
     candidates: impl Iterator<Item = CommandWord<'a>> + Clone,
     limit: usize,
@@ -582,12 +647,15 @@ fn prefix_then_fuzzy_completion_candidates<'a>(
         .collect::<Vec<_>>();
     let missing = limit - out.len();
     if missing != 0 {
-        out.extend(fuzzy_completion_candidates(query, candidates, missing));
+        out.extend(fuzzy_completion_candidates(
+            scratch, query, candidates, missing,
+        ));
     }
     out
 }
 
 fn fuzzy_completion_candidates<'a>(
+    scratch: &mut FuzzyScratch,
     query: &str,
     candidates: impl Iterator<Item = CommandWord<'a>>,
     limit: usize,
@@ -606,8 +674,7 @@ fn fuzzy_completion_candidates<'a>(
         Normalization::Smart,
         AtomKind::Fuzzy,
     );
-    let mut matcher = fuzzy_completion_matcher();
-    let mut utf32_buf = Vec::new();
+    let FuzzyScratch { matcher, utf32_buf } = scratch;
     let mut remaining_work = MAX_FUZZY_WORK_PER_LOOKUP;
     let mut matches = Vec::new();
     for candidate in candidates {
@@ -620,7 +687,8 @@ fn fuzzy_completion_candidates<'a>(
             break;
         }
         remaining_work -= work;
-        if let Some(score) = pattern.score(Utf32Str::new(text, &mut utf32_buf), &mut matcher) {
+        let matcher = matcher.get_or_insert_with(fuzzy_completion_matcher);
+        if let Some(score) = pattern.score(Utf32Str::new(text, utf32_buf), matcher) {
             matches.push(ScoredCompletionCandidate { candidate, score });
         }
     }
@@ -659,7 +727,7 @@ fn visible_completion_candidates(matches: CompletionMatches) -> Vec<CompletionCa
     let candidates = dedupe_completion_candidates(matches.candidates);
     if candidates.len() == 1
         && !candidates[0].is_fuzzy()
-        && candidates[0].closing_quote != ClosingQuoteEdit::Replace
+        && !matches!(candidates[0].closing_quote, ClosingQuoteEdit::Replace(_))
         && candidates[0].text.starts_with(&matches.query)
     {
         return Vec::new();
@@ -679,8 +747,28 @@ fn dedupe_completion_candidates(
     candidates
 }
 
+#[derive(Debug, Default)]
+struct FuzzyScratch {
+    matcher: Option<Matcher>,
+    utf32_buf: Vec<char>,
+}
+
+impl Clone for FuzzyScratch {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+
+    fn clone_from(
+        &mut self,
+        _source: &Self,
+    ) {
+        // A checkpoint can keep its own workspace; it has no effect on scores.
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CommandCatalog {
+    fuzzy: FuzzyScratch,
     history: Option<Arc<HistoryMatches>>,
     source: Arc<[String]>,
     sorted: Arc<[usize]>,
@@ -702,8 +790,7 @@ struct CombinedWords {
     completion_words: Arc<[String]>,
     commands: Arc<[crate::CommandCompletion]>,
     allow_multiline_history: bool,
-    escape_character: char,
-    syntax: crate::PathCompletionSyntax,
+    syntax: crate::ShellSyntax,
     authored: Vec<String>,
     executables: Vec<usize>,
 }
@@ -716,8 +803,7 @@ impl CombinedWords {
     ) -> bool {
         Arc::ptr_eq(&self.entries, entries)
             && self.allow_multiline_history == settings.allow_multiline_history
-            && self.escape_character == settings.escape_character
-            && self.syntax == settings.path_completion_syntax
+            && self.syntax == settings.syntax
             && Arc::ptr_eq(&self.completion_words, &settings.completion_words)
             && Arc::ptr_eq(&self.commands, &settings.command_completions)
     }
@@ -728,7 +814,10 @@ impl CommandCatalog {
         &mut self,
         entries: Arc<[history::Candidate]>,
         settings: &EditorSettings,
-    ) -> impl Iterator<Item = CommandWord<'_>> + Clone {
+    ) -> (
+        impl Iterator<Item = CommandWord<'_>> + Clone,
+        &mut FuzzyScratch,
+    ) {
         // Keep indices into the immutable source so history changes never copy
         // or re-sort the executable names.
         if !Arc::ptr_eq(&self.source, &settings.command_words) {
@@ -757,14 +846,16 @@ impl CommandCatalog {
         let words = self
             .combined
             .get_or_insert_with(|| Arc::new(command_words(entries, settings, &self.sorted)));
-        words
+        let source = &self.source;
+        let candidates = words
             .authored
             .iter()
             .map(|text| CommandWord::authored(text))
             .chain(words.executables.iter().map(|&index| CommandWord {
-                text: &self.source[index],
+                text: &source[index],
                 literal_executable: true,
-            }))
+            }));
+        (candidates, &mut self.fuzzy)
     }
 }
 
@@ -775,8 +866,7 @@ pub(crate) struct CompletionSources {
     executable_names: Arc<[String]>,
     executable_paths: Arc<BTreeMap<String, String>>,
     allow_multiline_history: bool,
-    escape_character: char,
-    syntax: crate::PathCompletionSyntax,
+    syntax: crate::ShellSyntax,
 }
 
 impl From<&EditorSettings> for CompletionSources {
@@ -787,8 +877,7 @@ impl From<&EditorSettings> for CompletionSources {
             executable_names: settings.command_words.clone(),
             executable_paths: settings.command_paths.clone(),
             allow_multiline_history: settings.allow_multiline_history,
-            escape_character: settings.escape_character,
-            syntax: settings.path_completion_syntax,
+            syntax: settings.syntax,
         }
     }
 }
@@ -805,8 +894,7 @@ impl CompletionSources {
         &self,
         settings: &EditorSettings,
     ) -> bool {
-        self.escape_character == settings.escape_character
-            && self.syntax == settings.path_completion_syntax
+        self.syntax == settings.syntax
             && self.executable_names == settings.command_words
             && self.executable_paths == settings.command_paths
             && self.matches_configured_words(settings)
@@ -817,20 +905,21 @@ pub(crate) fn sync_completion_sources(
     editor: &mut CommandEditor,
     settings: &EditorSettings,
 ) {
-    let previous = &editor.completion_sources;
+    let previous = &editor.completion.completion_sources;
     let history_policy_changed =
         previous.allow_multiline_history != settings.allow_multiline_history;
     let configured_words_changed = !previous.matches_configured_words(settings);
     if history_policy_changed {
-        clear_completion_state(editor);
+        editor.completion.clear();
     } else if configured_words_changed {
         // A full command from history does not depend on word lookup or shell
         // escaping. Keep the one the user saw, even if history also changed.
-        editor.path_cycle = None;
+        editor.completion.path_cycle = None;
         editor
+            .completion
             .completion_selection
             .take_if(|selection| !selection.history);
-        editor.displayed_completion.take_if(|displayed| {
+        editor.completion.displayed_completion.take_if(|displayed| {
             !matches!(&displayed.offer, Some(CompletionOffer::Ranked(matches)) if matches.history)
         });
     }
@@ -838,9 +927,10 @@ pub(crate) fn sync_completion_sources(
     // Keep the source snapshot for the offer or selection still on screen.
     if history_policy_changed
         || configured_words_changed
-        || (editor.displayed_completion.is_none() && editor.completion_selection.is_none())
+        || (editor.completion.displayed_completion.is_none()
+            && editor.completion.completion_selection.is_none())
     {
-        editor.completion_sources = CompletionSources::from(settings);
+        editor.completion.completion_sources = CompletionSources::from(settings);
     }
     discard_paths_for_other_request(editor, settings);
 }
@@ -851,9 +941,9 @@ pub(crate) fn refresh_completion_display(
 ) {
     sync_completion_sources(editor, settings);
     if valid_completion_selection(editor, settings).is_none() {
-        editor.completion_selection = None;
+        editor.completion.completion_selection = None;
     }
-    editor.completion_sources = CompletionSources::from(settings);
+    editor.completion.completion_sources = CompletionSources::from(settings);
 }
 
 fn structured_completion_candidates<'a>(
@@ -861,7 +951,7 @@ fn structured_completion_candidates<'a>(
     words: &[String],
 ) -> Option<impl Iterator<Item = &'a str> + use<'a>> {
     let command = words.first()?.as_str();
-    let command = if settings.path_completion_syntax == crate::PathCompletionSyntax::Nushell {
+    let command = if settings.syntax == crate::ShellSyntax::Nushell {
         command.strip_prefix('^').unwrap_or(command)
     } else {
         command
@@ -911,8 +1001,8 @@ struct CompletionCandidate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClosingQuoteEdit {
     Keep,
-    Reuse,
-    Replace,
+    Reuse(usize),
+    Replace(usize),
 }
 
 impl ClosingQuoteEdit {
@@ -920,7 +1010,10 @@ impl ClosingQuoteEdit {
         self,
         text: &str,
     ) -> &str {
-        &text[..text.len() - usize::from(self == Self::Reuse)]
+        match self {
+            Self::Reuse(bytes) => &text[..text.len() - bytes],
+            _ => text,
+        }
     }
 }
 
@@ -1011,11 +1104,16 @@ fn valid_completion_selection<'a>(
     editor: &'a CommandEditor,
     settings: &EditorSettings,
 ) -> Option<&'a CompletionSelection> {
-    let selection = editor.completion_selection.as_ref()?;
-    if selection.cursor == editor.cursor
-        && selection.base == editor.buffer
-        && editor.completion_sources.allow_multiline_history == settings.allow_multiline_history
-        && (selection.history || editor.completion_sources.matches_ranked_words(settings))
+    let selection = editor.completion.completion_selection.as_ref()?;
+    if selection.cursor == editor.line.cursor
+        && selection.base == editor.line.text
+        && editor.completion.completion_sources.allow_multiline_history
+            == settings.allow_multiline_history
+        && (selection.history
+            || editor
+                .completion
+                .completion_sources
+                .matches_ranked_words(settings))
     {
         Some(selection)
     } else {
@@ -1030,14 +1128,14 @@ pub(crate) fn cycle_completion_selection(
 ) -> Option<EditOutcome> {
     let browsing_history = history::is_navigating(&editor.history);
     if !browsing_history
-        && let Some(cycle) = editor.path_cycle.as_mut()
-        && cycle.matches_line(&editor.buffer, editor.cursor)
+        && let Some(cycle) = editor.completion.path_cycle.as_mut()
+        && cycle.matches_line(&editor.line.text, editor.line.cursor)
     {
         return cycle.step(direction).then_some(EditOutcome::Updated);
     }
-    let selection = if let Some(selection) = editor.completion_selection.as_mut()
-        && selection.cursor == editor.cursor
-        && selection.base == editor.buffer
+    let selection = if let Some(selection) = editor.completion.completion_selection.as_mut()
+        && selection.cursor == editor.line.cursor
+        && selection.base == editor.line.text
     {
         if browsing_history {
             // Keep both history directions reachable from a recalled line.
@@ -1049,7 +1147,7 @@ pub(crate) fn cycle_completion_selection(
                 selection.index = next;
                 return Some(EditOutcome::Updated);
             }
-            editor.completion_selection = None;
+            editor.completion.completion_selection = None;
             return None;
         }
         selection
@@ -1059,7 +1157,7 @@ pub(crate) fn cycle_completion_selection(
             CompletionOffer::Path(_) if browsing_history => return None,
             CompletionOffer::Path(mut cycle) => {
                 return cycle.step(direction).then(|| {
-                    editor.path_cycle = Some(cycle);
+                    editor.completion.path_cycle = Some(cycle);
                     EditOutcome::Updated
                 });
             }
@@ -1078,10 +1176,10 @@ pub(crate) fn cycle_completion_selection(
         } else {
             0
         };
-        editor.path_cycle = None;
-        editor.completion_selection = Some(CompletionSelection {
-            base: editor.buffer.clone(),
-            cursor: editor.cursor,
+        editor.completion.path_cycle = None;
+        editor.completion.completion_selection = Some(CompletionSelection {
+            base: editor.line.text.clone(),
+            cursor: editor.line.cursor,
             replacement_start: matches.replacement_start,
             query: matches.query,
             history: matches.history,
@@ -1091,7 +1189,11 @@ pub(crate) fn cycle_completion_selection(
         if browsing_history {
             return Some(EditOutcome::Updated);
         }
-        editor.completion_selection.as_mut().expect("selection set")
+        editor
+            .completion
+            .completion_selection
+            .as_mut()
+            .expect("selection set")
     };
 
     selection.index = match direction {
@@ -1103,84 +1205,75 @@ pub(crate) fn cycle_completion_selection(
     Some(EditOutcome::Updated)
 }
 
-pub(crate) fn accept_selected_completion(editor: &mut CommandEditor) -> bool {
-    let Some(selection) = editor.completion_selection.take() else {
-        return false;
-    };
-    if selection.cursor != editor.cursor || selection.base != editor.buffer {
-        return false;
-    }
-    let Some(candidate) = selection.current_candidate() else {
-        return false;
-    };
-    replace_completion(editor, selection.replacement_start, candidate);
-    true
+pub(crate) fn accept_selected_completion(editor: &mut CommandEditor) -> Option<CompletionEdit> {
+    let selection = take_current_selection(editor)?;
+    Some(replacement_edit(
+        editor.line.cursor,
+        selection.replacement_start,
+        selection.current_candidate()?,
+    ))
 }
 
-fn accept_selected_completion_step(editor: &mut CommandEditor) -> bool {
-    let Some(selection) = editor.completion_selection.take() else {
-        return false;
-    };
-    if selection.cursor != editor.cursor || selection.base != editor.buffer {
-        return false;
-    }
+fn take_current_selection(editor: &mut CommandEditor) -> Option<CompletionSelection> {
+    editor
+        .completion
+        .completion_selection
+        .take()
+        .filter(|selection| {
+            selection.cursor == editor.line.cursor && selection.base == editor.line.text
+        })
+}
+
+fn accept_selected_completion_step(editor: &mut CommandEditor) -> Option<CompletionEdit> {
+    let selection = take_current_selection(editor)?;
     if selection.history
-        && let Some(suffix) = selection.current_suffix()
+        && let Some(mut suffix) = selection.current_suffix()
         && let Some(end) = next_completion_step_end(&suffix)
     {
-        insert_completion_suffix(editor, &suffix[..end]);
-        return true;
+        suffix.truncate(end);
+        return Some(CompletionEdit::Insert(suffix));
     }
-    let Some(candidate) = selection.current_candidate() else {
-        return false;
-    };
-    replace_completion(editor, selection.replacement_start, candidate);
-    true
+    Some(replacement_edit(
+        editor.line.cursor,
+        selection.replacement_start,
+        selection.current_candidate()?,
+    ))
 }
 
-fn replace_completion(
-    editor: &mut CommandEditor,
+fn replacement_edit(
+    cursor: usize,
     start: usize,
     candidate: &CompletionCandidate,
-) {
-    begin_text_edit(editor);
-    let text = candidate.insertion_text();
-    let end = editor.cursor + usize::from(candidate.closing_quote == ClosingQuoteEdit::Replace);
-    editor.selection = None;
-    editor.buffer.replace_range(start..end, text);
-    editor.cursor = start + text.len();
+) -> CompletionEdit {
+    let end = cursor
+        + match candidate.closing_quote {
+            ClosingQuoteEdit::Replace(bytes) => bytes,
+            _ => 0,
+        };
+    CompletionEdit::Replace {
+        range: start..end,
+        text: candidate.insertion_text().to_owned(),
+    }
 }
 
-pub(crate) fn accept_path_cycle(editor: &mut CommandEditor) -> bool {
-    path::accept_path_cycle(editor)
+pub(crate) fn accept_path_cycle(editor: &mut CommandEditor) -> Option<CompletionEdit> {
+    let cycle = editor.completion.path_cycle.take()?;
+    editor.completion.completion_selection = None;
+    if !cycle.matches_line(&editor.line.text, editor.line.cursor) {
+        return None;
+    }
+    Some(CompletionEdit::Insert(cycle.current_suffix()?.to_owned()))
 }
 
 pub(crate) fn accept_displayed_completion(
     editor: &mut CommandEditor,
     settings: &EditorSettings,
-) -> bool {
-    let Some(offer) = take_completion_offer(editor, settings) else {
-        return false;
-    };
+) -> Option<CompletionEdit> {
+    let offer = take_completion_offer(editor, settings)?;
     if let Some((start, candidate)) = offer.replacement() {
-        replace_completion(editor, start, candidate);
-        return true;
+        return Some(replacement_edit(editor.line.cursor, start, candidate));
     }
-    let Some(suffix) = offer.suffix() else {
-        return false;
-    };
-    insert_completion_suffix(editor, suffix);
-    true
-}
-
-fn insert_completion_suffix(
-    editor: &mut CommandEditor,
-    suffix: &str,
-) {
-    begin_text_edit(editor);
-    editor.selection = None;
-    editor.buffer.insert_str(editor.cursor, suffix);
-    editor.cursor += suffix.len();
+    Some(CompletionEdit::Insert(offer.suffix()?.to_owned()))
 }
 
 #[cfg(test)]
@@ -1192,7 +1285,7 @@ mod tests {
     use crate::EditorInput;
     use crate::EditorSettings;
     use crate::HistoryEntry;
-    use crate::PathCompletionSyntax;
+    use crate::ShellSyntax;
     use crate::SubcommandCompletion;
     use crate::apply_input;
     use crate::set_cursor;
@@ -1316,6 +1409,7 @@ mod tests {
                 super::history::eligible_candidates(&entries, settings.allow_multiline_history)
                     .map(|entry| super::CommandWord::authored(&entry.command));
             let expected = super::prefix_then_fuzzy_completion_candidates(
+                &mut super::FuzzyScratch::default(),
                 query,
                 all,
                 settings.max_history.min(super::MAX_COMPLETION_CANDIDATES),
@@ -1407,11 +1501,11 @@ mod tests {
                 [r"zz\ delta", r"zz\ charlie"],
             ),
             (
-                |settings| settings.escape_character = '`',
+                |settings| settings.syntax = ShellSyntax::PowerShell,
                 ["& '/old path'", "zz` bravo"],
             ),
             (
-                |settings| settings.path_completion_syntax = PathCompletionSyntax::Nushell,
+                |settings| settings.syntax = ShellSyntax::Nushell,
                 [r#"^"/old path""#, r#"^"zz bravo""#],
             ),
         ];
@@ -1498,7 +1592,7 @@ mod tests {
 
         let mut updated = command_settings(&["cargo-two"]);
         updated.command_paths = Arc::new([("cargo".into(), "/new cargo".into())].into());
-        updated.escape_character = '`';
+        updated.syntax = ShellSyntax::PowerShell;
         updated.history_entries = [HistoryEntry::external("cargo check")].into();
         apply_input(&mut editor, EditorInput::MoveRight, &updated);
         assert_eq!(editor.view(&updated).text, "cargo test");
@@ -1548,12 +1642,19 @@ mod tests {
             command_names(&editor, &settings),
             ["zzhistory", "zz tool", "zzstructured", "zza", "zzb"]
         );
-        let cached = editor.completion_catalog.borrow().combined.clone().unwrap();
+        let cached = editor
+            .completion
+            .completion_catalog
+            .borrow()
+            .combined
+            .clone()
+            .unwrap();
         let matches = super::command_word_completion_matches(&editor, &settings, "zzs", false);
         assert_eq!(matches[0].text, "zzstructured");
         assert!(std::sync::Arc::ptr_eq(
             &cached,
             editor
+                .completion
                 .completion_catalog
                 .borrow()
                 .combined
@@ -1586,11 +1687,11 @@ mod tests {
         assert!(command_names(&editor, &settings).is_empty());
         settings.allow_multiline_history = true;
         assert_eq!(command_names(&editor, &settings), ["zznew"]);
-        settings.path_completion_syntax = PathCompletionSyntax::Nushell;
+        settings.syntax = ShellSyntax::Nushell;
         assert!(command_names(&editor, &settings).is_empty());
-        settings.path_completion_syntax = PathCompletionSyntax::ShellEscapes;
+        settings.syntax = ShellSyntax::Posix;
         assert_eq!(command_names(&editor, &settings), ["zznew"]);
-        settings.escape_character = '`';
+        settings.syntax = ShellSyntax::PowerShell;
         assert!(command_names(&editor, &settings).is_empty());
         editor.record_submission("zzlocal arg", 1);
         assert_eq!(command_names(&editor, &settings), ["zzlocal"]);
@@ -1661,11 +1762,8 @@ mod tests {
     #[test]
     fn shell_comments_do_not_affect_completion_on_the_next_line() {
         let mut settings = command_settings(&["cargo"]);
-        for syntax in [
-            PathCompletionSyntax::ShellEscapes,
-            PathCompletionSyntax::Fish,
-        ] {
-            settings.path_completion_syntax = syntax;
+        for syntax in [ShellSyntax::Posix, ShellSyntax::Fish] {
+            settings.syntax = syntax;
             for comment in [
                 "# don't forget",
                 "echo x # don't forget",
@@ -1807,40 +1905,34 @@ mod tests {
             }],
         }]
         .into();
-        for (syntax, escape_character, executable, path) in [
+        for (syntax, executable, path) in [
             (
-                PathCompletionSyntax::ShellEscapes,
-                '\\',
+                ShellSyntax::Posix,
                 r#""/tools\local/cargo""#,
                 r"/tools\local/cargo",
             ),
             (
-                PathCompletionSyntax::ShellEscapes,
-                '\\',
+                ShellSyntax::Posix,
                 "\"/tools\\\\local\\$\\`\\\"\\\n/cargo\"",
                 "/tools\\local$`\"/cargo",
             ),
             (
-                PathCompletionSyntax::ShellEscapes,
-                '`',
+                ShellSyntax::PowerShell,
                 r#"& "C:\tools`$local\cargo""#,
                 r"C:\tools$local\cargo",
             ),
             (
-                PathCompletionSyntax::Nushell,
-                '\\',
+                ShellSyntax::Nushell,
                 r#"^"/tools\\local/cargo""#,
                 r"/tools\local/cargo",
             ),
             (
-                PathCompletionSyntax::Nushell,
-                '\\',
+                ShellSyntax::Nushell,
                 r"^C:\tools\cargo.exe",
                 r"C:\tools\cargo.exe",
             ),
         ] {
-            settings.path_completion_syntax = syntax;
-            settings.escape_character = escape_character;
+            settings.syntax = syntax;
             settings.command_paths = std::sync::Arc::new([("cargo".into(), path.into())].into());
             for (prefix, suffix) in [(" bu", "ild"), (" build --r", "elease")] {
                 let input = format!("{executable}{prefix}");

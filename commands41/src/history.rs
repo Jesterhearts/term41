@@ -4,7 +4,7 @@ use utils41::ReplayEligibility;
 use utils41::replay_eligibility;
 use utils41::replay_retention::RetentionLimit;
 
-use crate::EditorSelection;
+use crate::TextBuffer;
 use crate::undo::UndoHistory;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,18 +61,8 @@ impl EditorHistory {
         } = self;
         checkpoint.local.clone_from(local);
         match (&mut checkpoint.draft, draft) {
-            (
-                Some(old),
-                Some(Draft {
-                    buffer,
-                    cursor,
-                    selection,
-                    undo,
-                }),
-            ) => {
-                crate::copy_checkpoint_text(&mut old.buffer, buffer);
-                old.cursor = *cursor;
-                old.selection = *selection;
+            (Some(old), Some(Draft { line, undo })) => {
+                line.update_checkpoint(&mut old.line);
                 old.undo.clone_from(undo);
             }
             (old, current) => old.clone_from(current),
@@ -83,9 +73,7 @@ impl EditorHistory {
 
 #[derive(Debug, Clone)]
 pub(super) struct Draft {
-    pub(super) buffer: String,
-    pub(super) cursor: usize,
-    pub(super) selection: Option<EditorSelection>,
+    pub(super) line: TextBuffer,
     pub(super) undo: UndoHistory,
 }
 
@@ -346,7 +334,7 @@ mod tests {
             (EditorInput::HistoryNext, "draft"),
         ] {
             navigate(&mut editor, input, &external);
-            assert_eq!(editor.buffer, expected);
+            assert_eq!(editor.line.text, expected);
         }
     }
 
@@ -367,7 +355,7 @@ mod tests {
             (EditorInput::HistoryNext, "draft"),
         ] {
             navigate(&mut editor, input, &entries);
-            assert_eq!(editor.buffer, expected);
+            assert_eq!(editor.line.text, expected);
         }
     }
 
@@ -396,7 +384,7 @@ mod tests {
             let mut editor = editor.clone();
             for command in expected.into_iter().chain([expected[1]]) {
                 apply_input(&mut editor, EditorInput::HistoryPrevious, &settings);
-                assert_eq!(editor.buffer, command);
+                assert_eq!(editor.line.text, command);
             }
         }
     }
@@ -434,7 +422,7 @@ mod tests {
             (EditorInput::HistoryNext, "draft"),
         ] {
             apply_input(&mut editor, input, &settings);
-            assert_eq!(editor.buffer, expected);
+            assert_eq!(editor.line.text, expected);
         }
     }
 
@@ -509,7 +497,7 @@ mod tests {
             (EditorInput::HistoryPrevious, &external[..2], "draft"),
         ] {
             navigate(&mut editor, input, entries);
-            assert_eq!(editor.buffer, expected);
+            assert_eq!(editor.line.text, expected);
         }
     }
 
@@ -526,12 +514,12 @@ mod tests {
         ] {
             navigate(&mut editor, input, &entries);
         }
-        assert_eq!(editor.buffer, "first second");
-        assert_eq!(editor.cursor, 11);
+        assert_eq!(editor.line.text, "first second");
+        assert_eq!(editor.line.cursor, 11);
         navigate(&mut editor, EditorInput::Undo, &entries);
-        assert_eq!(editor.buffer, "first");
+        assert_eq!(editor.line.text, "first");
         navigate(&mut editor, EditorInput::Redo, &entries);
-        assert_eq!(editor.buffer, "first second");
-        assert_eq!(editor.cursor, 11);
+        assert_eq!(editor.line.text, "first second");
+        assert_eq!(editor.line.cursor, 11);
     }
 }

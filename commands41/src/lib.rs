@@ -16,6 +16,7 @@ pub use utils41::command::has_unsupported_shell_controls;
 mod completion;
 mod editing;
 mod history;
+mod shell_lexer;
 mod shell_words;
 mod syntax;
 mod undo;
@@ -28,24 +29,15 @@ pub use editing::selected_text;
 pub use editing::set_cursor;
 pub use history::HistoryEntry;
 pub use history::HistorySource;
+pub use shell_lexer::ShellSyntax;
 pub use syntax::HighlightKind;
 pub use syntax::HighlightSpan;
 pub use syntax::highlight_shell;
+pub use syntax::highlight_shell_with_syntax;
 pub use vim::VimKey;
 pub use vim::VimMode;
 
 const DEFAULT_MAX_HISTORY: usize = 200;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum PathCompletionSyntax {
-    /// Use the configured shell escape character for path completions.
-    #[default]
-    ShellEscapes,
-    /// Use Fish's quoting and backslash escapes.
-    Fish,
-    /// Require an open quote when a bare path would be expanded as a glob.
-    Nushell,
-}
 
 /// Share unchanged completion and history slices across requests. Replacing
 /// a slice or editing it with `Arc::make_mut` invalidates derived candidates.
@@ -63,12 +55,12 @@ pub struct EditorSettings {
     pub home_dir: Option<PathBuf>,
     pub max_history: usize,
     pub allow_multiline_history: bool,
-    pub escape_character: char,
-    pub path_completion_syntax: PathCompletionSyntax,
+    pub syntax: ShellSyntax,
     pub path_completion: PathCompletionSource,
 }
 
 pub use completion::path::PathCompletionCache;
+pub use completion::path::PathCompletionContext;
 pub use completion::path::PathCompletionRequest;
 pub use completion::path::PathCompletionResult;
 
@@ -89,18 +81,10 @@ impl Default for EditorSettings {
             history_entries: Default::default(),
             vim_mode: false,
             current_dir: None,
-            home_dir: std::env::var_os("HOME")
-                .filter(|home| !home.is_empty())
-                .or_else(|| {
-                    cfg!(windows)
-                        .then(|| std::env::var_os("USERPROFILE"))
-                        .flatten()
-                })
-                .map(PathBuf::from),
+            home_dir: None,
             max_history: DEFAULT_MAX_HISTORY,
             allow_multiline_history: true,
-            escape_character: '\\',
-            path_completion_syntax: PathCompletionSyntax::default(),
+            syntax: ShellSyntax::default(),
             path_completion: PathCompletionSource::Inline,
         }
     }
@@ -185,41 +169,47 @@ pub enum EditOutcome {
     Canceled,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TextBuffer {
+    text: String,
+    cursor: usize,
+    selection: Option<EditorSelection>,
+}
+
+impl TextBuffer {
+    fn update_checkpoint(
+        &self,
+        checkpoint: &mut Self,
+    ) {
+        copy_checkpoint_text(&mut checkpoint.text, &self.text);
+        checkpoint.cursor = self.cursor;
+        checkpoint.selection = self.selection;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CommandEditor {
-    buffer: String,
-    cursor: usize,
+    line: TextBuffer,
     history: history::EditorHistory,
     kill_buffer: String,
     undo: undo::UndoHistory,
-    selection: Option<EditorSelection>,
     selection_revision: u64,
     vim_mode: VimMode,
     vim_pending: Option<vim::VimPending>,
-    path_cycle: Option<completion::path::PathCompletionCycle>,
-    completion_selection: Option<completion::CompletionSelection>,
-    displayed_completion: Option<completion::DisplayedCompletion>,
-    completion_catalog: std::cell::RefCell<completion::CommandCatalog>,
-    completion_sources: completion::CompletionSources,
+    completion: completion::CompletionState,
 }
 
 impl Default for CommandEditor {
     fn default() -> Self {
         Self {
-            buffer: String::new(),
-            cursor: 0,
+            line: TextBuffer::default(),
             history: history::EditorHistory::default(),
             kill_buffer: String::new(),
             undo: undo::UndoHistory::default(),
-            selection: None,
             selection_revision: 0,
             vim_mode: VimMode::Normal,
             vim_pending: None,
-            path_cycle: None,
-            completion_selection: None,
-            displayed_completion: None,
-            completion_catalog: Default::default(),
-            completion_sources: Default::default(),
+            completion: Default::default(),
         }
     }
 }
@@ -232,51 +222,23 @@ impl CommandEditor {
         checkpoint: &mut Self,
     ) {
         let Self {
-            buffer,
-            cursor,
+            line,
             history,
             kill_buffer,
             undo,
-            selection,
             selection_revision,
             vim_mode,
             vim_pending,
-            path_cycle,
-            completion_selection,
-            displayed_completion,
-            completion_catalog,
-            completion_sources,
+            completion,
         } = self;
-        copy_checkpoint_text(&mut checkpoint.buffer, buffer);
-        checkpoint.cursor = *cursor;
+        line.update_checkpoint(&mut checkpoint.line);
         history.update_checkpoint(&mut checkpoint.history);
         copy_checkpoint_text(&mut checkpoint.kill_buffer, kill_buffer);
         checkpoint.undo.clone_from(undo);
-        checkpoint.selection = *selection;
         checkpoint.selection_revision = *selection_revision;
         checkpoint.vim_mode = *vim_mode;
         checkpoint.vim_pending.clone_from(vim_pending);
-        checkpoint.path_cycle.clone_from(path_cycle);
-        checkpoint
-            .completion_selection
-            .clone_from(completion_selection);
-        match (&mut checkpoint.displayed_completion, displayed_completion) {
-            (
-                Some(old),
-                Some(completion::DisplayedCompletion {
-                    buffer,
-                    cursor,
-                    offer,
-                }),
-            ) => {
-                copy_checkpoint_text(&mut old.buffer, buffer);
-                old.cursor = *cursor;
-                old.offer.clone_from(offer);
-            }
-            (old, current) => old.clone_from(current),
-        }
-        checkpoint.completion_catalog.clone_from(completion_catalog);
-        checkpoint.completion_sources.clone_from(completion_sources);
+        completion.update_checkpoint(&mut checkpoint.completion);
     }
 
     pub fn is_vim_insert_mode(&self) -> bool {
@@ -289,7 +251,7 @@ impl CommandEditor {
     }
 
     pub fn selection(&self) -> Option<EditorSelection> {
-        self.selection
+        self.line.selection
     }
 
     pub fn selection_revision(&self) -> u64 {
@@ -299,9 +261,9 @@ impl CommandEditor {
     /// Describe the directory lookup without touching the filesystem.
     pub fn path_completion_request(
         &self,
-        settings: &EditorSettings,
+        context: PathCompletionContext<'_>,
     ) -> Option<PathCompletionRequest> {
-        completion::path::editor_path_completion_request(&self.buffer, self.cursor, settings)
+        completion::path::editor_path_completion_request(&self.line.text, self.line.cursor, context)
     }
 
     pub fn new() -> Self {
@@ -309,7 +271,7 @@ impl CommandEditor {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.buffer.is_empty()
+        self.line.text.is_empty()
     }
 
     /// Return the byte length after replacing the current selection with an
@@ -318,11 +280,11 @@ impl CommandEditor {
         &self,
         inserted_bytes: usize,
     ) -> usize {
-        let replaced_bytes = self.selection.map_or(0, |selection| {
+        let replaced_bytes = self.line.selection.map_or(0, |selection| {
             let (start, end) = selection.ordered();
             end - start
         });
-        (self.buffer.len() - replaced_bytes).saturating_add(inserted_bytes)
+        (self.line.text.len() - replaced_bytes).saturating_add(inserted_bytes)
     }
 
     pub fn view(
@@ -342,11 +304,7 @@ impl CommandEditor {
         completion::refresh_completion_display(self, settings);
         let offer = completion::completion_offer(self, settings);
         let view = self.view_with_offer(settings, offer.as_ref());
-        self.displayed_completion = Some(completion::DisplayedCompletion {
-            buffer: self.buffer.clone(),
-            cursor: self.cursor,
-            offer,
-        });
+        self.completion.set_displayed(&self.line, offer);
         view
     }
 
@@ -359,18 +317,17 @@ impl CommandEditor {
         let (candidates, candidate_index) =
             completion::completion_candidate_view(self, settings, offer);
         CommandLineView {
-            text: self.buffer.clone(),
-            cursor: self.cursor,
+            text: self.line.text.clone(),
+            cursor: self.line.cursor,
             cursor_style: match self.vim_mode {
                 VimMode::Normal => CommandEditorCursorStyle::Block,
                 VimMode::Insert => CommandEditorCursorStyle::Beam,
             },
-            spans: syntax::highlight_shell_with_escape(
-                &self.buffer,
-                settings.escape_character,
-                settings.path_completion_syntax,
-            ),
-            selection: self.selection.filter(|selection| !selection.is_empty()),
+            spans: highlight_shell_with_syntax(&self.line.text, settings.syntax),
+            selection: self
+                .line
+                .selection
+                .filter(|selection| !selection.is_empty()),
             completion,
             candidates,
             candidate_index,
@@ -378,7 +335,7 @@ impl CommandEditor {
     }
 
     pub fn take_submission(&mut self) -> String {
-        let command = std::mem::take(&mut self.buffer);
+        let command = std::mem::take(&mut self.line.text);
         self.clear();
         command
     }
@@ -394,31 +351,24 @@ impl CommandEditor {
     }
 
     pub fn invalidate_completions(&mut self) {
-        completion::clear_completion_state(self);
+        self.completion.clear();
     }
 
     /// Drop completion state that can depend on history, preserving path
     /// selection.
     pub fn invalidate_history_completions(&mut self) {
-        self.completion_selection = None;
-        let offer = self
-            .displayed_completion
-            .as_ref()
-            .and_then(|displayed| displayed.offer.as_ref());
-        if !matches!(offer, Some(completion::CompletionOffer::Path(_))) {
-            self.displayed_completion = None;
-        }
+        self.completion.invalidate_history();
     }
 
     pub fn clear(&mut self) {
-        self.buffer.clear();
-        self.cursor = 0;
+        self.line.text.clear();
+        self.line.cursor = 0;
         history::clear(&mut self.history);
         self.undo = undo::UndoHistory::default();
         editing::clear_selection(self);
         self.vim_mode = VimMode::Normal;
         self.vim_pending = None;
-        completion::clear_completion_state(self);
+        self.completion.clear();
     }
 }
 
