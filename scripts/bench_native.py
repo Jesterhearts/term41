@@ -1,9 +1,15 @@
-"""PID-scoped input for the macOS and Windows latency benchmark."""
+"""Input event records and PID-scoped key delivery on macOS and Windows."""
 
 import os
 import sys
 import threading
 import time
+
+
+def write_event(events, kind):
+    # The reader expects an ASCII record with an untranslated LF.
+    record = f"{kind} {time.perf_counter_ns()}\n".encode("ascii")
+    os.write(events.fileno(), record)
 
 
 def sender(proc):
@@ -93,12 +99,12 @@ def windows_flood(path):
                 progress.seek(0)
                 progress.write(total.to_bytes(8, "little"))
 
-    with open(path, "w", buffering=1) as events:
+    with open(path, "wb", buffering=0) as events:
         writer = threading.Thread(target=write, daemon=True)
         writer.start()
         try:
             while msvcrt.getwch() != "q":
-                print("key", time.perf_counter_ns(), file=events)
+                write_event(events, "key")
         finally:
             stopped.set()
             writer.join(timeout=1)

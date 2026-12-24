@@ -211,6 +211,35 @@ class PosixFloodTests(unittest.TestCase):
 
 
 class NativeInputTests(unittest.TestCase):
+    def test_windows_flood_writes_a_record_the_reader_can_parse(self):
+        def windows_open(path, mode, **kwargs):
+            if "b" not in mode:
+                kwargs["newline"] = "\r\n"
+            return open(path, mode, **kwargs)
+
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / "events"
+
+            def get_key():
+                yield "a"
+                # Check that a reader can see the record before flood exits.
+                with path.open("rb") as events:
+                    self.assertEqual(bench_input.receive(events, "key"), 498958)
+                yield "q"
+
+            keys = get_key()
+            console = SimpleNamespace(getwch=lambda: next(keys))
+            with (
+                mock.patch.dict(sys.modules, msvcrt=console),
+                mock.patch.object(bench_native, "open", windows_open, create=True),
+                mock.patch.object(bench_native.threading, "Thread"),
+                mock.patch.object(
+                    bench_native.time, "perf_counter_ns", return_value=498958
+                ),
+            ):
+                bench_native.windows_flood(str(path))
+            self.assertEqual(path.read_bytes(), b"key 498958\n")
+
     def test_mac_keys_only_target_the_live_benchmark(self):
         quartz = mock.Mock(kCGEventFlagMaskControl=1)
         quartz.CGEventCreateKeyboardEvent.side_effect = ["down", "up"]

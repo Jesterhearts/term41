@@ -33,12 +33,13 @@ FLOOD_WARMUP_BYTES = 256 * 1024
 FLOOD_POLL_SECONDS = 0.01
 FLOOD_STALL_SECONDS = 0.25
 EVENT_MAX_BYTES = 64
-if X11:
-    from Xlib import X, display, error, protocol
-elif __package__:
+if __package__:
     from . import bench_native
 else:
     import bench_native
+
+if X11:
+    from Xlib import X, display, error, protocol
 
 
 def write_posix_flood(path, block):
@@ -74,8 +75,7 @@ def flood(path, visual):
     with open(path, "wb", buffering=0) as events:
 
         def report(kind):
-            record = f"{kind} {time.perf_counter_ns()}\n".encode("ascii")
-            os.write(events.fileno(), record)
+            bench_native.write_event(events, kind)
 
         signal.signal(signal.SIGINT, lambda *_: report("interrupt"))
         writer = os.fork()
