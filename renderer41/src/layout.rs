@@ -1,6 +1,7 @@
 use std::borrow::Borrow;
 use std::cmp::Ordering;
 
+use config41::CursorShape;
 use terminal41::ImageCellFit;
 use terminal41::ItermCellFit;
 use terminal41::RowSnapshot;
@@ -218,6 +219,19 @@ struct ImageGeometry {
 }
 
 impl FrameLayout {
+    pub fn chrome_layout(
+        &self,
+        fonts: &font41::FontSystem,
+        gutter: u32,
+    ) -> Self {
+        Self {
+            gutter_px: gutter as f32,
+            cell_w: fonts.cell_width() as f32,
+            cell_h: fonts.cell_height() as f32,
+            ..*self
+        }
+    }
+
     pub fn terminal_image_clip(
         &self,
         snap: &TermSnapshot,
@@ -369,8 +383,99 @@ pub(crate) fn ime_cell_rect(
     (row, col): (u32, u32),
     layout: &FrameLayout,
 ) -> (f32, f32, f32, f32) {
-    let cursor = crate::paint::text_cursor(snap, row, col);
+    let cursor = text_cursor(snap, row, col);
     cursor_cell_rect(snap, (row, cursor.col), layout)
+}
+
+pub fn point_in_rect(
+    x: f32,
+    y: f32,
+    (left, top, width, height): (f32, f32, f32, f32),
+) -> bool {
+    x >= left && x < left + width && y >= top && y < top + height
+}
+
+pub struct TextCursor {
+    pub rows: std::ops::Range<i32>,
+    pub col: u32,
+    pub width: u32,
+}
+
+impl TextCursor {
+    /// Return the anchor column on rows covered by the cursor.
+    /// An underline only covers the last row of the glyph.
+    pub fn column_on_row(
+        &self,
+        row: u32,
+        shape: CursorShape,
+    ) -> Option<u32> {
+        let row = row as i32;
+        (self.rows.contains(&row) && (shape != CursorShape::Underline || row == self.rows.end - 1))
+            .then_some(self.col)
+    }
+}
+
+pub(crate) fn text_columns(
+    row: &RowSnapshot,
+    col: u32,
+) -> std::ops::Range<u32> {
+    if let Some(slice) = row.sized_text_at(col as usize) {
+        return slice.col as u32..(slice.col + slice.width) as u32;
+    }
+    let anchor = if col > 0
+        && row
+            .cells
+            .get(col as usize)
+            .is_some_and(|cell| cell.is_empty())
+        && row
+            .cells
+            .get(col as usize - 1)
+            .is_some_and(|cell| !cell.is_empty() && cell != " ")
+    {
+        col - 1
+    } else {
+        col
+    };
+    let wide = row
+        .cells
+        .get(anchor as usize)
+        .is_some_and(|cell| !cell.is_empty() && cell != " ")
+        && row
+            .cells
+            .get(anchor as usize + 1)
+            .is_some_and(|cell| cell.is_empty());
+    anchor..anchor + 1 + u32::from(wide)
+}
+
+pub fn text_cursor(
+    snap: &TermSnapshot,
+    row: u32,
+    col: u32,
+) -> TextCursor {
+    let at_cursor_row = |snap_row: &&std::sync::Arc<RowSnapshot>| {
+        snap_row.screen_row == row && !snap_row.sticky_prompt
+    };
+    let snap_row = snap
+        .rows
+        .get(row as usize)
+        .filter(at_cursor_row)
+        .or_else(|| snap.rows.iter().find(at_cursor_row));
+    let slice = snap_row.and_then(|snap_row| snap_row.sized_text_at(col as usize));
+    if let Some(slice) = slice {
+        let top = row as i32 - i32::from(slice.row_offset);
+        TextCursor {
+            rows: top..top + i32::from(slice.size.rows()),
+            col: slice.col as u32,
+            width: slice.width as u32,
+        }
+    } else {
+        let columns = snap_row.map_or(col..col + 1, |row| text_columns(row, col));
+        TextCursor {
+            rows: row as i32..row as i32 + 1,
+            col: columns.start,
+            width: columns.end - columns.start,
+        }
+    }
 }
 
 pub fn cursor_cell_rect(
@@ -440,6 +545,18 @@ pub fn snapshot_row_y_edges(
         terminal_row_y(row, &row_layout),
         terminal_row_y(row + 1, &row_layout),
     )
+}
+
+pub fn snapshot_row_clip_bottom(
+    row: u32,
+    snap: &TermSnapshot,
+    layout: &FrameLayout,
+    surface_bottom: f32,
+) -> f32 {
+    match snap.status_line_row {
+        Some(status) if status != row => surface_bottom.min(snapshot_row_y(status, snap, layout)),
+        _ => surface_bottom,
+    }
 }
 
 fn snapshot_row_layout(

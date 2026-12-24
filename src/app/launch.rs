@@ -1489,7 +1489,9 @@ impl AppHost {
         } = prepared;
         let (cell_width, cell_height) = (font_system.cell_width(), font_system.cell_height());
         if let Some(presenter) = &mut presenter {
-            presenter.set_layout(font_system.fork(), config.gutter);
+            presenter
+                .painter_mut()
+                .set_layout(font_system.fork(), config.gutter);
         }
         #[cfg(target_os = "linux")]
         if let Some(WindowPosition::Physical(position)) = transfer_position {

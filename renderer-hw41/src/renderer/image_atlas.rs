@@ -171,10 +171,11 @@ pub struct ImageAtlas {
 }
 
 pub(super) struct ImageAtlasResources {
-    bind_group_layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
+    pub(super) bind_group_layout: wgpu::BindGroupLayout,
+    pub(super) sampler: wgpu::Sampler,
 }
 
+#[cfg(test)]
 impl ImageAtlasResources {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -631,8 +632,7 @@ fn tile_rgba(
         if width == sampled_width && height == sampled_height {
             let offset = y as usize * stride + start_x as usize;
             for &[r, g, b, alpha] in &data[offset..offset + region.upload_width() as usize] {
-                let multiply =
-                    |channel| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8;
+                let multiply = |channel| renderer41::paint::scale_alpha(channel, alpha);
                 rgba.extend_from_slice(&[multiply(r), multiply(g), multiply(b), alpha]);
             }
         } else {

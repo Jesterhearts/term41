@@ -1,9 +1,10 @@
 use super::Overlay;
+use super::resize_hint;
 use crate::RecordingPopup;
 use crate::card::CardStyle;
 use crate::card::ConsentGeometry;
 use crate::layout::FrameLayout;
-use crate::permissions::permission_lines;
+use crate::text::wrap_sanitized_lines;
 
 fn text_area(
     geometry: ConsentGeometry,
@@ -25,7 +26,7 @@ fn required_lines(
     popup
         .lines()
         .iter()
-        .flat_map(move |line| permission_lines(line, width))
+        .flat_map(move |line| wrap_sanitized_lines(line, width))
 }
 
 pub fn recording_popup_fits(
@@ -41,53 +42,25 @@ pub fn recording_popup_fits(
     })
 }
 
-fn resize_hint(
-    layout: &FrameLayout,
-    style: &CardStyle,
-    (surface_w, surface_h): (f32, f32),
-    fonts: &mut font41::FontSystem,
-) -> Overlay {
-    let mut overlay = Overlay::default();
-    let available_h = surface_h - layout.tab_bar_h;
-    if layout.cell_w <= 0.0 || layout.cell_h <= 0.0 || available_h < layout.cell_h {
-        return overlay;
-    }
-    let available_w = surface_w - layout.gutter_px;
-    let columns = (available_w / layout.cell_w) as usize;
-    let Some(text) = ["Resize to see recording prompt", "Resize"]
-        .into_iter()
-        .find(|hint| hint.len() <= columns)
-    else {
-        return overlay;
-    };
-    let line = super::cells(fonts, text, columns);
-    let width = (line.len() + 2).min(columns) as f32 * layout.cell_w;
-    let x = layout.gutter_px + (available_w - width) * 0.5;
-    let y = layout.tab_bar_h + (available_h - layout.cell_h) * 0.5;
-    let panel = (x, y, width, layout.cell_h);
-    overlay.card(panel, style);
-    overlay.centered_label(line, panel, y, layout, style.text);
-    overlay.text_band = Some((y, y + layout.cell_h));
-    overlay
-}
-
 pub fn recording_popup(
     popup: &RecordingPopup,
     layout: &FrameLayout,
-    style: &CardStyle,
     (surface_w, surface_h): (f32, f32),
     fonts: &mut font41::FontSystem,
 ) -> Overlay {
+    let style = CardStyle::consent(layout.cell_h);
     let mut overlay = Overlay::default();
     let margin_x = layout.cell_w;
     let margin_y = layout.cell_h * 0.5;
-    let geometry = ConsentGeometry {
-        cell: (layout.cell_w, layout.cell_h),
-        surface: (surface_w, surface_h),
-        tab_bar_h: layout.tab_bar_h,
-    };
+    let geometry = ConsentGeometry::from_layout(layout, (surface_w, surface_h));
     let Some((columns, rows)) = text_area(geometry, layout.gutter_px) else {
-        return resize_hint(layout, style, (surface_w, surface_h), fonts);
+        return resize_hint(
+            layout,
+            (surface_w, surface_h),
+            layout.gutter_px,
+            &["Resize to see recording prompt", "Resize"],
+            fonts,
+        );
     };
     let mut lines: Vec<_> = required_lines(popup, columns)
         .take(rows.saturating_add(1))
@@ -97,13 +70,19 @@ pub fn recording_popup(
         return overlay;
     }
     if lines.len() > rows {
-        return resize_hint(layout, style, (surface_w, surface_h), fonts);
+        return resize_hint(
+            layout,
+            (surface_w, surface_h),
+            layout.gutter_px,
+            &["Resize to see recording prompt", "Resize"],
+            fonts,
+        );
     }
     if let Some(detail) = popup.detail()
         && let detail_rows = rows - lines.len()
         && detail_rows > 0
     {
-        let detail = permission_lines(detail, columns);
+        let detail = wrap_sanitized_lines(detail, columns);
         lines.extend(
             detail
                 .iter()
@@ -128,7 +107,7 @@ pub fn recording_popup(
     let popup_y = ((surface_h - popup_h + layout.tab_bar_h) * 0.5).max(layout.tab_bar_h);
 
     let text_fg = style.text;
-    overlay.card((popup_x, popup_y, popup_w, popup_h), style);
+    overlay.card((popup_x, popup_y, popup_w, popup_h), &style);
 
     for (i, cells) in lines.into_iter().enumerate() {
         overlay.labels.push(super::Label {
@@ -137,6 +116,7 @@ pub fn recording_popup(
             y: popup_y + margin_y + i as f32 * layout.cell_h,
             color: text_fg,
             round_y_up: false,
+            text_band: None,
         });
     }
     overlay
@@ -215,12 +195,10 @@ mod tests {
             block_y_offset: 0.0,
             sticky_prompt_at_top: false,
         };
-        let style = CardStyle::consent(layout.cell_h);
         let labels = |height| {
             recording_popup(
                 &popup,
                 &layout,
-                &style,
                 (284.0, height),
                 &mut crate::overlay::test_fonts(),
             )

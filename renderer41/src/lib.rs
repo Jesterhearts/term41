@@ -3,6 +3,7 @@
 //! Layout, text shaping, and UI state shared by both rendering backends.
 
 pub mod card;
+pub mod consent;
 pub mod decorations;
 pub mod frame_state;
 mod gutter_popup;
@@ -30,6 +31,9 @@ pub use gutter_popup::POPUP_WIDTH_CELLS;
 pub use layout::compute_gutter_width;
 pub use layout::fitted_cell_pitch;
 pub use layout::ime_cursor_rect;
+pub use overlay::history_deletion::HistoryDeletionPan;
+pub use overlay::history_deletion::HistoryDeletionRow;
+pub use overlay::history_deletion::HistoryDeletionView;
 pub use paint::TAB_SPARK_INTERVAL;
 pub use paint::TabBarLayout;
 pub use paint::TabBarRegion;
@@ -52,9 +56,6 @@ pub use ui_state::CommandPaletteView;
 pub use ui_state::Dialog;
 pub use ui_state::DialogPresentation;
 pub use ui_state::HistoryConfirmationModal;
-pub use ui_state::HistoryDeletionPan;
-pub use ui_state::HistoryDeletionRow;
-pub use ui_state::HistoryDeletionView;
 pub use ui_state::Overlays;
 pub use ui_state::PreeditField;
 pub use ui_state::PreeditState;

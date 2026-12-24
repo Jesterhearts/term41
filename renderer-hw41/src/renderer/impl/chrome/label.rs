@@ -1,10 +1,22 @@
-use super::super::*;
+use font41::FontSystem;
+use font41::attrs::CellAttrs;
+use renderer41::paint::chrome_label_origin;
+use renderer41::paint::chrome_label_raster_request;
+use renderer41::paint::place_chrome_label_glyph;
+use renderer41::paint::shape_chrome_label;
+
+use super::super::geometry::FgGeometry;
+use super::super::geometry::push_fg_quad;
+use super::super::vertices::LabelGlyph;
+use super::super::vertices::label_ink_bounds;
+use super::super::vertices::label_ink_y_bounds;
+use super::GlyphUploader;
 
 /// Shape a short text string and emit foreground glyph quads at the
 /// given position. Used by the tab bar for both tab labels and window
 /// control button glyphs.
 pub(in crate::renderer::r#impl) fn shape_and_render_label(
-    renderer: &mut Renderer,
+    uploader: &mut GlyphUploader<'_>,
     font_system: &mut FontSystem,
     text: &str,
     attrs: CellAttrs,
@@ -22,15 +34,11 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
     let [red, green, blue, _] = color.to_be_bytes();
 
     for sg in &shaped {
-        let Ok(slot) = renderer.glyph_atlas.ensure_cached(
-            &renderer.device,
-            &renderer.queue,
+        let Ok(slot) = uploader.atlas.ensure_cached(
+            uploader.device,
+            uploader.queue,
             font_system,
-            font41::GlyphRasterRequest {
-                synthetic_bold: attrs.contains(CellAttrs::BOLD)
-                    && !font_system.font_is_bold(sg.font_id),
-                ..font41::GlyphRasterRequest::unscaled(sg, [red, green, blue])
-            },
+            chrome_label_raster_request(font_system, sg, attrs, [red, green, blue]),
         ) else {
             continue;
         };
@@ -47,47 +55,46 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
     }
 
     let control = centered_width.map(|width| (x, x + width));
-    let x = match (centered_width, label_ink_bounds(&glyphs, cell_w)) {
-        (Some(width), Some((left, right))) => centered_ink_origin_x(x, width, left, right),
-        _ => x,
+    let Some((left, right)) = label_ink_bounds(&glyphs, cell_w) else {
+        return;
     };
-    let y = match (fitted_height, label_ink_y_bounds(&glyphs, baseline)) {
-        (Some(height), Some((top, bottom))) => fitted_ink_origin_y(y, height, top, bottom),
-        _ => y,
+    let Some((top, bottom)) = label_ink_y_bounds(&glyphs, baseline) else {
+        return;
     };
+    let origin = chrome_label_origin(
+        (x, y),
+        centered_width,
+        fitted_height,
+        [left, top, right, bottom],
+    );
 
     for glyph in glyphs {
-        let gx = x + glyph.col as f32 * cell_w + glyph.slot.bearing_x as f32 + glyph.x_offset;
-        let gx = gx.floor();
-
-        let gy = y + baseline - glyph.slot.bearing_y as f32 - glyph.y_offset;
-        let gy = gy.floor();
-
         let slot = glyph.slot;
-        let Some(span) = renderer41::paint::label_glyph_span(gx, slot.width() as f32, control)
+        let gx = glyph.col as f32 * cell_w + slot.bearing_x as f32 + glyph.x_offset;
+        let gy = baseline - slot.bearing_y as f32 - glyph.y_offset;
+        let Some(placed) =
+            place_chrome_label_glyph(origin, (gx, gy), (slot.width(), slot.height()), control)
         else {
             continue;
         };
         let (u, v) = (slot.x() as f32, slot.y() as f32);
-        let bottom = gy + slot.height() as f32;
-        super::super::geometry::push_fg_quad(
+        push_fg_quad(
             fg,
             slot.page_index,
             [
-                [span.start, gy],
-                [span.end, gy],
-                [span.start, bottom],
-                [span.end, bottom],
+                [placed.x.start, placed.y.start],
+                [placed.x.end, placed.y.start],
+                [placed.x.start, placed.y.end],
+                [placed.x.end, placed.y.end],
             ],
             [
-                u + (span.start - gx),
-                v,
-                u + (span.end - gx),
-                v + slot.height() as f32,
+                u + placed.sample_x.start,
+                v + placed.sample_y.start,
+                u + placed.sample_x.end,
+                v + placed.sample_y.end,
             ],
             color,
             slot.is_color,
         );
     }
 }
-use renderer41::paint::shape_chrome_label;

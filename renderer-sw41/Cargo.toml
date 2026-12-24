@@ -17,12 +17,12 @@ smol_str.workspace   = true
 softbuffer           = { version = "0.4.8", optional = true }
 terminal41.workspace = true
 utils41.workspace    = true
-winit.workspace      = true
+winit                = { workspace = true, optional = true }
 
 [features]
 default = ["window"]
 oxideav = ["image41/oxideav"]
-window  = ["dep:softbuffer", "terminal41/native-session"]
+window  = ["dep:softbuffer", "dep:winit", "terminal41/native-session"]
 
 [lints]
 workspace = true

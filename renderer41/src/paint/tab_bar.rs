@@ -594,7 +594,6 @@ pub fn build_tab_bar_plan(
         (fg, tab_bar_backgrounds(config41::default_bg(), fg))
     };
     let layout = build_tab_bar_layout(entries.len(), surface_w, cell_w);
-    let margin = cell_w;
     let mut tooltip = None;
     let mut dragged_tab = None;
     let mut drop_slot = None;
@@ -608,17 +607,7 @@ pub fn build_tab_bar_plan(
                 drop_slot = Some((region, palette.ansi[12]));
                 return None;
             };
-            let has_status_icon = tab
-                .activity
-                .is_some_and(|a| a.state != ActivityState::Working);
-            let label_inset = if has_status_icon {
-                1.5 * margin
-            } else {
-                margin
-            };
-            let max_label_cells =
-                ((region.width - label_inset - margin) / cell_w).max(0.0) as usize;
-            let label = truncate_label(fonts, CellAttrs::empty(), tab.label, max_label_cells);
+            let (label_inset, label) = tab_label(tab, region.width, fonts);
             if hovered_button == Some(TabBarHover::Tab(idx)) && region.width > 0.0 {
                 let title_truncated = label != tab.label;
                 if title_truncated || tab.activity.is_some() {
@@ -647,20 +636,9 @@ pub fn build_tab_bar_plan(
                 active: tab.active,
                 label_x: x + label_inset,
                 label,
-                activity: tab.activity.map(|activity| {
-                    let color = match activity.state {
-                        ActivityState::Working => label_fg,
-                        ActivityState::Paused | ActivityState::Blocked => palette.ansi[11],
-                        ActivityState::Done => palette.ansi[10],
-                        ActivityState::Error => palette.ansi[9],
-                    };
-                    ActivityVisual {
-                        state: activity.state,
-                        progress: activity.progress,
-                        color,
-                        track: blend(bg, color, 0.35),
-                    }
-                }),
+                activity: tab
+                    .activity
+                    .map(|activity| tab_activity(activity, palette, bg, label_fg)),
             };
             if drag_left.is_some() {
                 dragged_tab = Some(visual);
@@ -687,12 +665,82 @@ pub fn build_tab_bar_plan(
         .into(),
     };
 
+    let buttons = window_buttons(
+        &layout,
+        hovered_button,
+        maximized,
+        label_fg,
+        base_bg,
+        hover_bg,
+    );
+
+    TabBarPlan {
+        base_bg,
+        divider,
+        label_fg,
+        tabs,
+        dragged_tab,
+        drop_slot,
+        new_tab_button,
+        buttons,
+        tooltip,
+    }
+}
+
+fn tab_label(
+    tab: &crate::TabInfo<'_>,
+    width: f32,
+    fonts: &mut FontSystem,
+) -> (f32, String) {
+    let cell_w = fonts.cell_width() as f32;
+    let margin = cell_w;
+    let has_status_icon = tab
+        .activity
+        .is_some_and(|a| a.state != ActivityState::Working);
+    let label_inset = if has_status_icon {
+        1.5 * margin
+    } else {
+        margin
+    };
+    let max_label_cells = ((width - label_inset - margin) / cell_w).max(0.0) as usize;
+    let label = truncate_label(fonts, CellAttrs::empty(), tab.label, max_label_cells);
+    (label_inset, label)
+}
+
+fn tab_activity(
+    activity: &terminal41::TabActivity,
+    palette: &ColorPalette,
+    bg: Srgb<u8>,
+    label_fg: Srgb<u8>,
+) -> ActivityVisual {
+    let color = match activity.state {
+        ActivityState::Working => label_fg,
+        ActivityState::Paused | ActivityState::Blocked => palette.ansi[11],
+        ActivityState::Done => palette.ansi[10],
+        ActivityState::Error => palette.ansi[9],
+    };
+    ActivityVisual {
+        state: activity.state,
+        progress: activity.progress,
+        color,
+        track: blend(bg, color, 0.35),
+    }
+}
+
+fn window_buttons(
+    layout: &TabBarLayout,
+    hovered_button: Option<TabBarHover>,
+    maximized: bool,
+    label_fg: Srgb<u8>,
+    base_bg: Srgb<u8>,
+    hover_bg: Srgb<u8>,
+) -> [WindowButtonVisual; 3] {
     let button_labels = [
         "\u{1F5D5}",
         if maximized { "\u{1F5D7}" } else { "\u{1F5D6}" },
         "\u{1F5D9}",
     ];
-    let buttons = core::array::from_fn(|i| WindowButtonVisual {
+    core::array::from_fn(|i| WindowButtonVisual {
         x: layout.buttons[i].x,
         width: layout.buttons[i].width,
         bg: hovered_button
@@ -711,19 +759,7 @@ pub fn build_tab_bar_plan(
                 }
             }),
         label: button_labels[i],
-    });
-
-    TabBarPlan {
-        base_bg,
-        divider,
-        label_fg,
-        tabs,
-        dragged_tab,
-        drop_slot,
-        new_tab_button,
-        buttons,
-        tooltip,
-    }
+    })
 }
 
 fn tab_left(

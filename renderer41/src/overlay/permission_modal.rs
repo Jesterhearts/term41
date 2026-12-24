@@ -12,11 +12,7 @@ pub fn permission_modal(
 ) -> Overlay {
     let mut overlay = Overlay::default();
     let style = &CardStyle::consent(layout.cell_h);
-    let view = modal.layout(ConsentGeometry {
-        cell: (layout.cell_w, layout.cell_h),
-        surface,
-        tab_bar_h: layout.tab_bar_h,
-    });
+    let view = modal.layout(ConsentGeometry::from_layout(layout, surface));
     let panel = view.panel;
     overlay.card(panel, style);
     for button in &view.buttons {

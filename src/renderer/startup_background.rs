@@ -121,7 +121,7 @@ impl StartupWallpaper {
             if let Some(background) = &self.background {
                 background.install(presenter, self.opacity);
             } else {
-                presenter.set_background(None, 0.0, false);
+                presenter.painter_mut().set_background(None, 0.0, false);
             }
             return true;
         }
@@ -237,7 +237,7 @@ impl StartupBackground {
         presenter: &mut StartupPresenter,
         opacity: f32,
     ) {
-        presenter.set_startup_background(
+        presenter.painter_mut().set_startup_background(
             self.path.clone(),
             opacity,
             self.playback.clone(),

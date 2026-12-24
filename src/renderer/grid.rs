@@ -26,8 +26,13 @@ pub(crate) fn fit_startup_tab(
     presenter: &StartupPresenter,
     size: winit::dpi::PhysicalSize<u32>,
 ) -> (u32, u32) {
-    let grid = presenter.grid_dimensions(size);
-    fit_startup_grid(tab, grid, presenter.font_system(), presenter.font_state());
+    let grid = presenter.painter().grid_dimensions(size);
+    fit_startup_grid(
+        tab,
+        grid,
+        presenter.painter().fonts(),
+        presenter.painter().font_state(),
+    );
     grid
 }
 

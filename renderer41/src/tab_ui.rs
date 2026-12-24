@@ -53,19 +53,13 @@ pub const TAB_MENU_ITEMS: &[TabMenuItem] = &[
 pub const TAB_MENU_WIDTH_CELLS: f32 = 24.0;
 const TAB_MENU_MARGIN_CELLS: f32 = 0.5;
 
-impl TabMenuItem {
-    pub fn display_label(&self) -> &'static str {
-        let max_chars = (TAB_MENU_WIDTH_CELLS - 2.0 * TAB_MENU_MARGIN_CELLS) as usize;
-        crate::text::char_prefix(self.label, max_chars)
-    }
-}
-
 type Rect = (f32, f32, f32, f32);
 
 /// Pixel-aligned bounds shared by tab menu painting and pointer hit testing.
 pub struct TabMenuLayout {
     bounds: Rect,
     cell_w: f32,
+    surface_w: f32,
 }
 
 pub struct TabMenuPaintRow {
@@ -91,6 +85,7 @@ impl TabMenuLayout {
         Self {
             bounds: (x, y, width, height),
             cell_w,
+            surface_w: window_w,
         }
     }
 
@@ -120,9 +115,26 @@ impl TabMenuLayout {
             .enumerate()
             .map(move |(idx, (item, bounds))| TabMenuPaintRow {
                 bounds,
-                label: item.display_label(),
+                label: item.label,
                 highlighted: hovered_item == Some(idx),
             })
+    }
+
+    pub fn to_overlay(
+        &self,
+        hovered_item: Option<usize>,
+        style: &crate::card::CardStyle,
+        fonts: &mut font41::FontSystem,
+    ) -> crate::overlay::Overlay {
+        crate::overlay::menu_overlay(
+            self.bounds,
+            self.text_x(),
+            (self.cell_w, self.surface_w),
+            self.paint_rows(hovered_item)
+                .map(|row| (row.label, row.bounds, style.text, row.highlighted)),
+            style,
+            fonts,
+        )
     }
 
     /// Find the action and hover index within the menu's half-open row bounds.
@@ -132,9 +144,8 @@ impl TabMenuLayout {
     ) -> Option<(TabMenuAction, usize)> {
         self.item_rows()
             .enumerate()
-            .find_map(|(idx, (item, (left, top, width, height)))| {
-                ((left..left + width).contains(&x) && (top..top + height).contains(&y))
-                    .then_some((item.action, idx))
+            .find_map(|(idx, (item, bounds))| {
+                crate::layout::point_in_rect(x, y, bounds).then_some((item.action, idx))
             })
     }
 }
@@ -259,11 +270,11 @@ mod tests {
     }
 
     #[test]
-    fn label_leaves_room_for_both_margins() {
-        let item = TabMenuItem {
-            label: "123456789012345678901234",
-            action: TabMenuAction::NewTab,
-        };
-        assert_eq!(item.display_label(), "12345678901234567890123");
+    fn narrow_menu_labels_fit_between_margins() {
+        let mut fonts = font41::FontSystem::embedded(16.0, 1);
+        let layout = TabMenuLayout::new(0.0, (8.0, 16.0), 0.0, (32.0, 120.0));
+        let style = crate::card::CardStyle::consent(16.0);
+        let overlay = layout.to_overlay(None, &style, &mut fonts);
+        assert!(overlay.labels.iter().all(|label| label.cells.len() <= 3));
     }
 }

@@ -33,7 +33,7 @@ struct FrameInputs {
     colors: RowColorInputs,
     font_generation: u64,
     drcs_generation: u64,
-    geometry: Option<font41::DrcsGeometryClass>,
+    geometry: font41::DrcsGeometryClass,
 }
 
 impl FrameInputs {
@@ -192,9 +192,8 @@ mod tests {
                 );
                 frame.blink_off = slow;
                 frame.rapid_blink_off = rapid;
-                let size =
-                    winit::dpi::PhysicalSize::new(4 * fonts.cell_width(), 3 * fonts.cell_height());
-                let mut pixels = vec![0; (size.width * size.height) as usize];
+                let size = (4 * fonts.cell_width(), 3 * fonts.cell_height());
+                let mut pixels = vec![0; (size.0 * size.1) as usize];
                 paint_frame(
                     &mut pixels,
                     size,

@@ -483,7 +483,9 @@ impl WindowHost {
                 replace,
             } => {
                 if let Some(presenter) = &mut self.startup.presenter {
-                    presenter.set_background(background, opacity, replace);
+                    presenter
+                        .painter_mut()
+                        .set_background(background, opacity, replace);
                 }
                 if opacity == 0.0 && self.startup.present_failures == 0 {
                     self.startup.next_redraw = None;
@@ -499,7 +501,9 @@ impl WindowHost {
                 first,
             } => {
                 if let Some(presenter) = &mut self.startup.presenter {
-                    presenter.set_prepared_background(path, opacity, playback, first);
+                    presenter
+                        .painter_mut()
+                        .set_prepared_background(path, opacity, playback, first);
                 }
                 if opacity == 0.0 && self.startup.present_failures == 0 {
                     self.startup.next_redraw = None;
@@ -510,7 +514,7 @@ impl WindowHost {
             }
             WindowMessage::SoftwareBell => {
                 if let Some(presenter) = &mut self.startup.presenter {
-                    presenter.notify_bell();
+                    presenter.painter_mut().bell(Instant::now());
                 }
                 if let Some(window) = &self.window {
                     window.request_redraw();
@@ -522,7 +526,7 @@ impl WindowHost {
                 new_tab_text,
             } => {
                 if let Some(presenter) = &mut self.startup.presenter {
-                    presenter.set_layout(*fonts, gutter);
+                    presenter.painter_mut().set_layout(*fonts, gutter);
                     self.metrics.new_tab_text = new_tab_text;
                     if let Some(window) = &self.window {
                         window.request_redraw();

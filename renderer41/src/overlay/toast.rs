@@ -43,6 +43,7 @@ pub fn toast(
         y: popup_y + vertical_padding,
         color: style.text,
         round_y_up: false,
+        text_band: None,
     });
     overlay
 }

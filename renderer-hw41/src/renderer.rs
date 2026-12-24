@@ -38,4 +38,3 @@ pub use r#impl::PresentedFrame;
 pub use r#impl::PresentedScene;
 pub use r#impl::Renderer;
 pub use r#impl::SurfaceFactory;
-pub use r#impl::WindowControls;

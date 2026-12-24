@@ -1,7 +1,7 @@
 mod command_completion;
 mod command_palette;
 mod history_confirmation;
-mod history_deletion;
+pub(crate) mod history_deletion;
 mod image_tooltip;
 mod permission_modal;
 mod recording_popup;
@@ -16,7 +16,6 @@ use font41::FontSystem;
 use font41::attrs::CellAttrs;
 pub use history_confirmation::history_confirmation_fits;
 pub use history_confirmation::history_confirmation_modal;
-pub(crate) use history_deletion::HistoryReviewText;
 pub use history_deletion::history_deletion;
 pub use history_deletion::history_deletion_visible_rows;
 pub use image_tooltip::image_tooltip;
@@ -76,6 +75,7 @@ pub struct Label {
     pub y: f32,
     pub color: Srgb<u8>,
     pub round_y_up: bool,
+    pub text_band: Option<(f32, f32)>,
 }
 
 impl Label {
@@ -91,8 +91,36 @@ impl Label {
             y,
             color,
             round_y_up: false,
+            text_band: None,
         }
     }
+}
+
+pub(crate) fn menu_overlay<'a>(
+    bounds: (f32, f32, f32, f32),
+    text_x: f32,
+    (cell_w, surface_w): (f32, f32),
+    rows: impl Iterator<Item = (&'a str, (f32, f32, f32, f32), Srgb<u8>, bool)>,
+    style: &CardStyle,
+    fonts: &mut FontSystem,
+) -> Overlay {
+    let mut overlay = Overlay::default();
+    overlay.card(bounds, style);
+    let padding = text_x - bounds.0;
+    let right = (bounds.0 + bounds.2).min(surface_w) - padding;
+    let columns = ((right - text_x) / cell_w) as usize;
+    for (text, rect, color, highlighted) in rows {
+        if highlighted {
+            overlay
+                .rects
+                .extend(card_item_paint(rect, style, style.highlight));
+        }
+        let (_, y, _, height) = rect;
+        let mut label = Label::new(truncated_cells(fonts, text, columns), text_x, y, color);
+        label.text_band = Some((y, y + height));
+        overlay.labels.push(label);
+    }
+    overlay
 }
 
 impl Overlay {
@@ -322,23 +350,33 @@ pub fn ime_anchor(
     terminal_overlay(snap, layout, terminal_right(snap, layout), preedit, fonts).ime_anchor
 }
 
-pub fn dialog_query_overlay(
+fn resize_hint(
     layout: &FrameLayout,
-    style: &CardStyle,
-    size: (f32, f32),
-    blocks_query: bool,
-    palette: Option<&crate::CommandPaletteView>,
-    history: Option<&crate::HistoryDeletionView>,
-    preedit: Option<&crate::PreeditState>,
+    (surface_w, surface_h): (f32, f32),
+    left: f32,
+    hints: &[&str],
     fonts: &mut FontSystem,
-) -> Option<Overlay> {
-    if blocks_query {
-        Some(Overlay::default())
-    } else if let Some(view) = palette {
-        Some(command_palette(view, layout, style, size, preedit, fonts))
-    } else {
-        history.map(|view| history_deletion(view, layout, style, size, preedit, fonts))
+) -> Overlay {
+    let mut overlay = Overlay::default();
+    let available_h = surface_h - layout.tab_bar_h;
+    if layout.cell_w <= 0.0 || layout.cell_h <= 0.0 || available_h < layout.cell_h {
+        return overlay;
     }
+    let available_w = surface_w - left;
+    let columns = (available_w / layout.cell_w) as usize;
+    let Some(text) = hints.iter().find(|hint| hint.len() <= columns) else {
+        return overlay;
+    };
+    let line = cells(fonts, text, columns);
+    let width = (line.len() + 2).min(columns) as f32 * layout.cell_w;
+    let x = left + (available_w - width) * 0.5;
+    let y = layout.tab_bar_h + (available_h - layout.cell_h) * 0.5;
+    let panel = (x, y, width, layout.cell_h);
+    let style = CardStyle::consent(layout.cell_h);
+    overlay.card(panel, &style);
+    overlay.centered_label(line, panel, y, layout, style.text);
+    overlay.text_band = Some((y, y + layout.cell_h));
+    overlay
 }
 
 pub fn terminal_overlay(
@@ -565,6 +603,7 @@ fn paint_preedit(
         y,
         color: Srgb::new(235, 235, 245),
         round_y_up: true,
+        text_band: None,
     });
     caret_x
 }
@@ -789,20 +828,14 @@ mod tests {
                 cursor: Some((3, 3)),
                 field: kind,
             };
-            let draw = |blocked, state| {
-                dialog_query_overlay(
-                    &layout,
-                    &style,
-                    size,
-                    blocked,
-                    palette,
-                    history,
-                    state,
-                    &mut test_fonts(),
-                )
-                .unwrap()
+            let draw = |state| {
+                if let Some(view) = palette {
+                    command_palette(view, &layout, &style, size, state, &mut test_fonts())
+                } else {
+                    history_deletion(history.unwrap(), &layout, size, state, &mut test_fonts())
+                }
             };
-            let painted = draw(false, Some(&state));
+            let painted = draw(Some(&state));
             let composition_index = if palette.is_some() { 1 } else { 2 };
             let label = &painted.labels[composition_index];
             let committed = &painted.labels[composition_index - 1];
@@ -827,7 +860,7 @@ mod tests {
                 cursor: Some((36, 36)),
                 field: kind,
             };
-            let clipped = draw(false, Some(&long));
+            let clipped = draw(Some(&long));
             let label = &clipped.labels[composition_index];
             assert!((1..12).contains(&label.cells.concat().chars().count()));
             let x = clipped.ime_anchor.unwrap().0;
@@ -838,7 +871,7 @@ mod tests {
                 cursor: Some((36, 39)),
                 field: kind,
             };
-            let selected = draw(false, Some(&selection));
+            let selected = draw(Some(&selection));
             let label = &selected.labels[composition_index];
             assert!(label.cells.concat().ends_with('\u{8a9e}'));
             let (x, selected_y, _, _) = selected.ime_anchor.unwrap();
@@ -853,16 +886,13 @@ mod tests {
                     )
             }));
 
-            let blocked = draw(true, Some(&state));
-            assert!(blocked.ime_anchor.is_none());
-            assert!(blocked.labels.is_empty());
-            let idle = draw(false, None);
+            let idle = draw(None);
             assert_eq!(idle.ime_anchor.unwrap().1, y);
             let wrong_field = crate::PreeditState {
                 field: PreeditField::Find,
                 ..state.clone()
             };
-            let wrong = draw(false, Some(&wrong_field));
+            let wrong = draw(Some(&wrong_field));
             assert_eq!(wrong.ime_anchor, idle.ime_anchor);
             assert_eq!(wrong.labels.len(), idle.labels.len());
         }
@@ -1115,7 +1145,6 @@ mod tests {
             recording_popup(
                 &crate::RecordingPopup::new(vec![path.clone()]),
                 &layout,
-                &style,
                 size,
                 &mut test_fonts(),
             ),

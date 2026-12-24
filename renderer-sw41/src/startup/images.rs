@@ -89,8 +89,8 @@ pub(super) fn paint_scaled_wallpaper(
         [0, 0, frame.width as usize, frame.height as usize],
         &frame.pixels,
         dim,
-    );
-    true
+    )
+    .is_some()
 }
 
 const IMAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;

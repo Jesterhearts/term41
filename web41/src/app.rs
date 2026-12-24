@@ -5,9 +5,16 @@ use config41::PermissionPolicy;
 use font41::FontSystem;
 use renderer_sw41::Painter;
 use terminal41::HostInput;
+use terminal41::HostMouse;
+use terminal41::KeyboardModes;
+use terminal41::MouseButton;
+use terminal41::MouseEventKind;
+use terminal41::MouseModifiers;
 use terminal41::Terminal;
 use terminal41::TerminalEffects;
 use terminal41::TerminalProcessor;
+use terminal41::selection;
+use terminal41::selection::SelectionMode;
 use terminal41::snapshot_at;
 use utils41::Instant;
 #[path = "fixture.rs"]
@@ -42,17 +49,17 @@ enum Mode {
 
 pub struct App {
     config: Config,
-    pub terminal: Terminal,
+    terminal: Terminal,
     processor: TerminalProcessor,
     painter: Painter,
-    pub pixels: Vec<u32>,
-    pub width: u32,
-    pub height: u32,
+    pixels: Vec<u32>,
+    width: u32,
+    height: u32,
     mode: Mode,
     line: String,
     history: Vec<String>,
     history_at: usize,
-    pub status: String,
+    status: String,
     scale: f32,
 }
 fn terminal(
@@ -397,11 +404,121 @@ impl App {
         }
     }
 
+    pub fn selected_text(&self) -> Option<String> {
+        let term = &self.terminal;
+        selection::selection_text(term.selection(), term.active())
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.terminal.selection().is_some_and(|s| !s.is_empty())
+    }
+
+    // A zero click count extends the original drag, including reverse drags.
+    pub fn select(
+        &mut self,
+        x: u32,
+        y: u32,
+        clicks: u32,
+        extend: bool,
+    ) -> bool {
+        let (col, row) = self.pixel_to_cell(x, y);
+        let term = &mut self.terminal;
+        let screen = term.active();
+        let viewport = term.viewport();
+        let alt = term.on_alt_screen();
+        let next = if clicks == 0 || (extend && term.selection().is_some()) {
+            let Some(current) = term.selection() else {
+                return false;
+            };
+            let anchor = extend.then(|| current.restart_at_ordered_start());
+            let current = anchor.as_ref().unwrap_or(current);
+            let Some(next) =
+                selection::extend_rendered_selection(current, screen, viewport, alt, col, row)
+            else {
+                return false;
+            };
+            Some(next)
+        } else {
+            let mode = match clicks {
+                1 => SelectionMode::Char,
+                2 => SelectionMode::Word,
+                _ => SelectionMode::Line,
+            };
+            selection::start_rendered_selection(screen, viewport, alt, col, row, mode)
+        };
+        if next.as_ref() == term.selection() {
+            return false;
+        }
+        term.set_selection(next);
+        true
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn pixels(&self) -> &[u32] {
+        &self.pixels
+    }
+
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+
+    pub fn keyboard_modes(&self) -> KeyboardModes {
+        self.terminal.keyboard_modes()
+    }
+
+    pub fn set_hidden(
+        &mut self,
+        hidden: bool,
+    ) {
+        self.terminal.set_view_hidden(hidden);
+    }
+
+    fn pixel_to_cell(
+        &self,
+        x: u32,
+        y: u32,
+    ) -> (u32, u32) {
+        (
+            x / self.terminal.cell_width(),
+            y / self.terminal.cell_height(),
+        )
+    }
+
+    pub fn pointer(
+        &mut self,
+        kind: MouseEventKind,
+        button: MouseButton,
+        (x, y): (u32, u32),
+        mods: MouseModifiers,
+        now: Instant,
+    ) {
+        if !self.mouse_active() || x >= self.width || y >= self.height {
+            return;
+        }
+        let (col, row) = self.pixel_to_cell(x, y);
+        self.host(
+            HostInput::Mouse(HostMouse {
+                kind,
+                button,
+                col,
+                row,
+                pixel_x: x,
+                pixel_y: y,
+                mods,
+            }),
+            now,
+        );
+    }
+
     pub fn resize(
         &mut self,
         w: u32,
         h: u32,
         scale: f32,
+        now: Instant,
     ) {
         let scale = scale.clamp(0.75, 3.0);
         if scale != self.scale {
@@ -416,7 +533,7 @@ impl App {
         let rows = (h.min(2160) / ch).clamp(1, 100);
         let prompt_redraw_at = (matches!(self.mode, Mode::Prompt)
             && cols != self.terminal.viewport().cols)
-            .then(Instant::now);
+            .then_some(now);
         if let Some(now) = prompt_redraw_at {
             // Otherwise terminal reflow can split the old input across rows.
             self.output(CLEAR_PROMPT.as_bytes(), now);
@@ -608,7 +725,7 @@ mod tests {
         let input = "x".repeat(48);
         app.input(input.as_bytes(), now);
 
-        app.resize(9 * app.terminal.cell_width(), app.height, 1.);
+        app.resize(9 * app.terminal.cell_width(), app.height, 1., now);
         assert_eq!(app.line, input);
         let narrowed = snapshot_at(&mut app.terminal, now);
         assert_eq!(narrowed.viewport_cols, 9);
@@ -649,28 +766,56 @@ mod tests {
     fn resize_preserves_geometry_and_mouse_reports() {
         let now = Instant::now();
         let mut app = App::new(now).unwrap();
-        app.resize(app.width * 2, app.height * 2, 2.);
+        app.resize(app.width * 2, app.height * 2, 2., now);
         let snap = snapshot_at(&mut app.terminal, now);
         assert_eq!((snap.viewport_cols, snap.viewport_rows), (80, 24));
         app.input(b"mouse", now);
         app.input(b"\r", now);
         assert!(app.mouse_active());
-        app.host(
-            HostInput::Mouse(terminal41::HostMouse {
-                kind: terminal41::MouseEventKind::Press,
-                button: terminal41::MouseButton::Left,
-                col: 2,
-                row: 3,
-                pixel_x: 36,
-                pixel_y: 108,
-                mods: terminal41::MouseModifiers {
-                    alt: false,
-                    ctrl: false,
-                    shift: false,
-                },
-            }),
+        let cw = app.terminal.cell_width();
+        let ch = app.terminal.cell_height();
+        let mods = MouseModifiers {
+            alt: false,
+            ctrl: false,
+            shift: false,
+        };
+        app.pointer(
+            MouseEventKind::Press,
+            MouseButton::Left,
+            (cw * 3 - 1, ch * 4 - 1),
+            mods,
             now,
         );
-        assert!(app.status.ends_with("[<0;3;4M"));
+        let status = app.status.clone();
+        app.pointer(
+            MouseEventKind::Press,
+            MouseButton::Right,
+            (app.width, 0),
+            mods,
+            now,
+        );
+        assert_eq!(app.status, status);
+        assert!(app.status().ends_with("[<0;3;4M"));
+        let (width, height) = app.size();
+        app.set_hidden(true);
+        app.set_hidden(false);
+        app.frame(now).unwrap();
+        assert_eq!(app.pixels().len(), (width * height) as usize);
+        app.output(b"\x1b[?1h", now);
+        assert!(app.keyboard_modes().app_cursor_keys);
+    }
+
+    #[test]
+    fn pointer_selection_extends_a_reverse_drag() {
+        let now = Instant::now();
+        let mut app = App::new(now).unwrap();
+        app.fresh();
+        app.output(b"\x1b[?1049halpha beta", now);
+        let cw = app.terminal.cell_width();
+        assert!(!app.has_selection());
+        assert!(app.select(8 * cw, 0, 1, false));
+        assert!(app.select(6 * cw, 0, 0, false));
+        assert!(app.has_selection());
+        assert_eq!(app.selected_text().as_deref(), Some("bet"));
     }
 }

@@ -17,8 +17,10 @@ use terminal41::TermSnapshot;
 
 use crate::layout::ClipRect;
 use crate::layout::FrameLayout;
-use crate::layout::snapshot_row_y;
 use crate::layout::status_border_thickness;
+use crate::layout::text_columns;
+#[cfg(test)]
+use crate::layout::text_cursor;
 use crate::text::blend;
 use crate::text::resolve_cell_colors;
 
@@ -129,11 +131,78 @@ pub(crate) fn bold_glyph_enabled(snap: &TermSnapshot) -> bool {
     snap.dec_color.lookup_table != DecColorLookupTable::Alternate
 }
 
-pub fn status_line_label_row(
-    text: &str,
-    palette: &ColorPalette,
-) -> RowSnapshot {
-    status_row(crate::text::chrome_cells(text, usize::MAX), 0, 0, palette)
+pub fn chrome_label_raster_request<'a>(
+    fonts: &font41::FontSystem,
+    glyph: &'a font41::ShapedGlyph,
+    attrs: CellAttrs,
+    color: [u8; 3],
+) -> font41::GlyphRasterRequest<'a> {
+    font41::GlyphRasterRequest {
+        synthetic_bold: attrs.contains(CellAttrs::BOLD)
+            && fonts.needs_synthetic_bold(glyph.font_id),
+        ..font41::GlyphRasterRequest::unscaled(glyph, color)
+    }
+}
+
+pub fn chrome_label_origin(
+    (x, y): (f32, f32),
+    centered_width: Option<f32>,
+    fitted_height: Option<f32>,
+    ink: [f32; 4],
+) -> (f32, f32) {
+    let [left, top, right, bottom] = ink;
+    (
+        centered_width.map_or(x, |width| centered_ink_origin_x(x, width, left, right)),
+        fitted_height.map_or(y, |height| fitted_ink_origin_y(y, height, top, bottom)),
+    )
+}
+
+pub fn place_chrome_label_glyph(
+    (x, y): (f32, f32),
+    (gx, gy): (f32, f32),
+    (width, height): (u32, u32),
+    control: Option<(f32, f32)>,
+) -> Option<crate::text::GlyphPlacement> {
+    let gx = (x + gx).floor();
+    let gy = (y + gy).floor();
+    let x = label_glyph_span(gx, width as f32, control)?;
+    Some(crate::text::GlyphPlacement {
+        sample_x: x.start - gx..x.end - gx,
+        x,
+        y: gy..gy + height as f32,
+        sample_y: 0.0..height as f32,
+    })
+}
+
+pub fn tab_tooltip_layout(
+    tooltip: &TabTooltip,
+    tab_bar_h: f32,
+    surface_h: f32,
+    cell_h: f32,
+) -> (f32, f32, f32, f32) {
+    let height = ((tooltip.lines.len() as f32 + 0.5) * cell_h).round();
+    let y = tab_tooltip_y(tab_bar_h, height, surface_h, cell_h);
+    (tooltip.x, y, tooltip.width, height)
+}
+
+pub fn status_line_border_rects(
+    top: f32,
+    bottom: f32,
+    width: f32,
+    cell_height: f32,
+) -> [(f32, f32, f32, f32); 4] {
+    let thickness = status_border_thickness(cell_height).min((bottom - top).max(0.0));
+    [
+        (0.0, top, width, thickness),
+        (0.0, bottom - thickness, width, thickness),
+        (0.0, top, thickness.min(width), bottom - top),
+        (
+            (width - thickness).max(0.0),
+            top,
+            thickness.min(width),
+            bottom - top,
+        ),
+    ]
 }
 
 pub fn status_line_chrome_color(snap: &TermSnapshot) -> Srgb<u8> {
@@ -613,89 +682,6 @@ pub fn gutter_fill_bg_for_col0(
     painted.fill_bg
 }
 
-pub struct TextCursor {
-    pub rows: std::ops::Range<i32>,
-    pub col: u32,
-    pub width: u32,
-}
-
-impl TextCursor {
-    /// Return the anchor column on rows covered by the cursor.
-    /// An underline only covers the last row of the glyph.
-    pub fn column_on_row(
-        &self,
-        row: u32,
-        shape: CursorShape,
-    ) -> Option<u32> {
-        let row = row as i32;
-        (self.rows.contains(&row) && (shape != CursorShape::Underline || row == self.rows.end - 1))
-            .then_some(self.col)
-    }
-}
-
-fn text_columns(
-    row: &RowSnapshot,
-    col: u32,
-) -> std::ops::Range<u32> {
-    if let Some(slice) = row.sized_text_at(col as usize) {
-        return slice.col as u32..(slice.col + slice.width) as u32;
-    }
-    let anchor = if col > 0
-        && row
-            .cells
-            .get(col as usize)
-            .is_some_and(|cell| cell.is_empty())
-        && row
-            .cells
-            .get(col as usize - 1)
-            .is_some_and(|cell| !cell.is_empty() && cell != " ")
-    {
-        col - 1
-    } else {
-        col
-    };
-    let wide = row
-        .cells
-        .get(anchor as usize)
-        .is_some_and(|cell| !cell.is_empty() && cell != " ")
-        && row
-            .cells
-            .get(anchor as usize + 1)
-            .is_some_and(|cell| cell.is_empty());
-    anchor..anchor + 1 + u32::from(wide)
-}
-
-pub fn text_cursor(
-    snap: &TermSnapshot,
-    row: u32,
-    col: u32,
-) -> TextCursor {
-    let at_cursor_row = |snap_row: &&std::sync::Arc<RowSnapshot>| {
-        snap_row.screen_row == row && !snap_row.sticky_prompt
-    };
-    let snap_row = snap
-        .rows
-        .get(row as usize)
-        .filter(at_cursor_row)
-        .or_else(|| snap.rows.iter().find(at_cursor_row));
-    let slice = snap_row.and_then(|snap_row| snap_row.sized_text_at(col as usize));
-    if let Some(slice) = slice {
-        let top = row as i32 - i32::from(slice.row_offset);
-        TextCursor {
-            rows: top..top + i32::from(slice.size.rows()),
-            col: slice.col as u32,
-            width: slice.width as u32,
-        }
-    } else {
-        let columns = snap_row.map_or(col..col + 1, |row| text_columns(row, col));
-        TextCursor {
-            rows: row as i32..row as i32 + 1,
-            col: columns.start,
-            width: columns.end - columns.start,
-        }
-    }
-}
-
 /// The visible slice of a beam or underline on a single snapshot row.
 pub fn bar_cursor_rect(
     snap: &TermSnapshot,
@@ -703,25 +689,24 @@ pub fn bar_cursor_rect(
     column: u32,
     shape: CursorShape,
     layout: &FrameLayout,
+    (top, bottom): (f32, f32),
 ) -> Option<([f32; 4], Srgba<u8>)> {
-    if row.block_separator || row.sticky_prompt {
+    if row.block_separator || row.sticky_prompt || top >= bottom {
         return None;
     }
     let cell_width = crate::layout::physical_cell_width(row, layout);
     let x = layout.gutter_px + column as f32 * cell_width;
-    let y = snapshot_row_y(row.screen_row, snap, layout);
-    let height = layout.cell_h;
     let rect = match shape {
         CursorShape::Block => return None,
-        CursorShape::Beam => [x, y, (cell_width * 0.12).max(2.0), height],
+        CursorShape::Beam => [x, top, (cell_width * 0.12).max(2.0), bottom - top],
         CursorShape::Underline => {
-            let thickness = (height * 0.12).max(2.0);
+            let underline_top = (bottom - (layout.cell_h * 0.12).max(2.0)).max(top);
             let columns = text_columns(row, column);
             [
                 x,
-                y + height - thickness,
+                underline_top,
                 cell_width * (columns.end - columns.start) as f32,
-                thickness,
+                bottom - underline_top,
             ]
         }
     };
@@ -1055,7 +1040,7 @@ mod tests {
         for shape in [CursorShape::Beam, CursorShape::Underline] {
             assert_eq!(
                 painted.fill_bg.map(|color| color.resolve(255)),
-                bar_cursor_rect(snap, row, 0, shape, &layout).map(|(_, color)| color)
+                bar_cursor_rect(snap, row, 0, shape, &layout, (0.0, 16.0)).map(|(_, color)| color)
             );
         }
 
@@ -1126,7 +1111,8 @@ mod tests {
             let column = text_cursor(snap, 0, cursor_col)
                 .column_on_row(0, shape)
                 .unwrap();
-            let (rect, _) = bar_cursor_rect(snap, row, column, shape, &layout).unwrap();
+            let (rect, _) =
+                bar_cursor_rect(snap, row, column, shape, &layout, (0.0, 16.0)).unwrap();
             assert_eq!(rect, [8.0, 14.0, 16.0, 2.0]);
         }
     }

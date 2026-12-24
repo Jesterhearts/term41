@@ -1,15 +1,22 @@
+use std::sync::Arc;
+
+use font41::FontSystem;
 use renderer41::card::CardStyle;
+use renderer41::layout::FrameLayout;
 use renderer41::overlay::CompletionPaint;
 use renderer41::overlay::command_completion;
 use terminal41::RowSnapshot;
+use terminal41::TermSnapshot;
 
-use super::super::*;
+use super::super::geometry::FgGeometry;
+use super::super::vertices::BgVertex;
+use super::GlyphUploader;
 use super::popup::push_card_paint;
 use super::popup::render_overlay_label;
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::renderer::r#impl) fn render_command_editor(
-    renderer: &mut Renderer,
+    uploader: &mut GlyphUploader<'_>,
     font_system: &mut FontSystem,
     snap: &TermSnapshot,
     rows: &[Arc<RowSnapshot>],
@@ -26,7 +33,7 @@ pub(in crate::renderer::r#impl) fn render_command_editor(
             CompletionPaint::Rects(rects) => push_card_paint(rects, bg_vertices, bg_indices),
             CompletionPaint::Label { label, ghost, .. } => {
                 let target = if ghost { &mut *ghost_fg } else { &mut *fg };
-                render_overlay_label(renderer, font_system, &label, layout, target);
+                render_overlay_label(uploader, font_system, &label, layout, target);
             }
         }
     }

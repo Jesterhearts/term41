@@ -1,13 +1,24 @@
+use font41::FontSystem;
+use renderer41::layout::FrameLayout;
+use renderer41::layout::snapshot_row_y_edges;
+use renderer41::paint::status_line_border_rects;
 use renderer41::paint::status_line_chrome_color;
 use renderer41::paint::status_line_marker_glyph;
 use renderer41::paint::status_line_marker_rect;
+use terminal41::TermSnapshot;
 
-use super::super::*;
+use super::super::geometry::FgGeometry;
+use super::super::geometry::push_fg_quad;
+use super::super::vertices::BgVertex;
+use super::super::vertices::pack_color;
+use super::super::vertices::push_rect;
+use super::GlyphUploader;
 
 pub(in crate::renderer::r#impl) fn render_status_line_chrome(
-    renderer: &mut Renderer,
+    uploader: &mut GlyphUploader<'_>,
     font_system: &mut FontSystem,
     snap: &TermSnapshot,
+    surface_w: f32,
     layout: &FrameLayout,
     bg_vertices: &mut Vec<BgVertex>,
     bg_indices: &mut Vec<u32>,
@@ -16,39 +27,11 @@ pub(in crate::renderer::r#impl) fn render_status_line_chrome(
     let Some(row) = snap.status_line_row else {
         return;
     };
-    let y = snapshot_row_y(row, snap, layout);
+    let (y, bottom) = snapshot_row_y_edges(row, snap, layout);
     let border = pack_color(&status_line_chrome_color(snap), 255);
-    let left = 0.0;
-    let width = renderer.surface_config.width as f32;
-    let thickness = renderer41::layout::status_border_thickness(layout.cell_h);
-    push_rect(left, y, width, thickness, border, bg_vertices, bg_indices);
-    push_rect(
-        left,
-        y + layout.cell_h - thickness,
-        width,
-        thickness,
-        border,
-        bg_vertices,
-        bg_indices,
-    );
-    push_rect(
-        left,
-        y,
-        thickness,
-        layout.cell_h,
-        border,
-        bg_vertices,
-        bg_indices,
-    );
-    push_rect(
-        left + width - thickness,
-        y,
-        thickness,
-        layout.cell_h,
-        border,
-        bg_vertices,
-        bg_indices,
-    );
+    for (x, y, w, h) in status_line_border_rects(y, bottom, surface_w, layout.cell_h) {
+        push_rect(x, y, w, h, border, bg_vertices, bg_indices);
+    }
 
     if layout.gutter_px <= 0.0 {
         return;
@@ -58,9 +41,9 @@ pub(in crate::renderer::r#impl) fn render_status_line_chrome(
         return;
     };
     let [red, green, blue, _] = border.to_be_bytes();
-    let Ok(slot) = renderer.glyph_atlas.ensure_cached(
-        &renderer.device,
-        &renderer.queue,
+    let Ok(slot) = uploader.atlas.ensure_cached(
+        uploader.device,
+        uploader.queue,
         font_system,
         font41::GlyphRasterRequest::unscaled(&glyph, [red, green, blue]),
     ) else {

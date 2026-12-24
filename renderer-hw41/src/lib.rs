@@ -12,7 +12,6 @@ pub use renderer::PresentedFrame;
 pub use renderer::PresentedScene;
 pub use renderer::Renderer;
 pub use renderer::SurfaceFactory;
-pub use renderer::WindowControls;
 
 #[cfg(test)]
 fn graphics_device() -> (wgpu::Device, wgpu::Queue) {

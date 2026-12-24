@@ -10,17 +10,12 @@ use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
 
-use config41::ColorPalette;
 use config41::PowerPreference;
 use config41::VSync;
 use font41::FontSystem;
-use font41::attrs::CellAttrs;
-use palette::Srgb;
 use renderer41::DialogPresentation;
-use renderer41::GutterPopup;
 use renderer41::Overlays;
 use renderer41::TabBarEntry;
-use renderer41::TabBarHover;
 use renderer41::TabId;
 use renderer41::compute_gutter_width;
 use renderer41::frame_state::FrameChrome;
@@ -31,19 +26,11 @@ use renderer41::layout::FrameLayout;
 use renderer41::layout::apply_terminal_layout_offsets;
 use renderer41::layout::order_image_layers;
 use renderer41::layout::row_hidden_by_sticky_prompt;
-use renderer41::layout::snapshot_row_y;
-use renderer41::paint::build_tab_bar_plan;
-use renderer41::paint::centered_ink_origin_x;
-use renderer41::paint::fitted_ink_origin_y;
 use renderer41::paint::gutter_fill_bg_for_col0;
 use renderer41::paint::visible_row_cols;
 use renderer41::row_cache::SnapshotRows;
 use renderer41::text::collect_row_glyphs;
-use renderer41::text::drcs_geometry_class;
-use smol_str::SmolStr;
-use smol_str::ToSmolStr;
 use terminal41::TermSnapshot;
-use terminal41::VisibleImage;
 #[cfg(feature = "vulkan")]
 use wgpu::TextureFormat;
 use winit::dpi::PhysicalSize;
@@ -76,6 +63,7 @@ mod vertices;
 mod tests;
 
 use cursor::CursorRenderState;
+#[cfg(test)]
 use geometry::FgGeometry;
 use geometry::RenderGeometry;
 use geometry::RowGeometry;
@@ -85,37 +73,18 @@ use images::ImageGeometry;
 use images::ImageQuad;
 use images::clip_image_quad;
 use layers::TerminalLayer;
-use pipelines::BgImagePipeline;
-use pipelines::BgPipeline;
-use pipelines::FgPipeline;
-use pipelines::ImagePipeline;
-use pipelines::LayerPipeline;
+use pipelines::RenderPipelines;
 use pipelines::build_pipeline_for_format;
 use row_cache::CachedRowKey;
 use uploads::GeometryUpload;
 use uploads::PageGeometryUpload;
 use uploads::RendererUploads;
-use uploads::upload_fg_geometry;
 use uploads::upload_image_geometry;
 use vertices::BgVertex;
 use vertices::FgVertex;
 use vertices::ImageVertex;
-use vertices::LabelGlyph;
-use vertices::label_ink_bounds;
-use vertices::label_ink_y_bounds;
 use vertices::pack_color;
 use vertices::push_rect;
-
-/// CSD window control state passed to the renderer each frame.
-#[derive(Clone, Copy)]
-pub struct WindowControls {
-    /// Which tab or button the mouse is hovering, if any.
-    pub hovered: Option<TabBarHover>,
-    /// Whether the window is currently maximized (affects the maximize icon).
-    pub maximized: bool,
-    /// Tab context menu state, if open: (x position, hovered item index).
-    pub tab_menu: Option<(f32, Option<usize>)>,
-}
 
 /// A submitted frame whose device and surface were healthy at presentation.
 #[derive(Clone, Copy)]
@@ -142,11 +111,27 @@ struct ComposedFrame {
 }
 
 pub struct Renderer {
-    app_started: Instant,
     device: wgpu::Device,
     device_lost: Arc<DeviceFailure>,
-    surface_failed: bool,
     queue: wgpu::Queue,
+    pipelines: Arc<RenderPipelines>,
+    screen_size_buffer: wgpu::Buffer,
+    screen_size_bind_group: wgpu::BindGroup,
+    glyph_atlas: GlyphAtlas,
+    image_atlas: ImageAtlas,
+    gpu: Arc<SharedGpu>,
+    gutter_enabled: bool,
+    uploads: RendererUploads,
+    presentation: PresentationState,
+    wallpaper: WallpaperState,
+    timers: FrameTimers,
+    terminal: TerminalCache,
+    geometry: RenderGeometry,
+    image_geometry: FrameImages,
+}
+
+struct PresentationState {
+    surface_failed: bool,
     acquisition: acquisition::Acquisition,
     surface: Arc<wgpu::Surface<'static>>,
     window: Arc<Window>,
@@ -155,61 +140,41 @@ pub struct Renderer {
     targets: Option<[wgpu::TextureView; 2]>,
     composed: Option<ComposedFrame>,
     reusable: Option<ComposedFrame>,
-    blitter: wgpu::util::TextureBlitter,
     surface_config: wgpu::SurfaceConfiguration,
     surface_view_format: wgpu::TextureFormat,
+    surface_occluded: bool,
+}
 
-    bg_pipeline: BgPipeline,
-    bg_image_pipeline: wgpu::RenderPipeline,
-    fg_pipeline: wgpu::RenderPipeline,
-    image_pipeline: wgpu::RenderPipeline,
-    layer_pipeline: wgpu::RenderPipeline,
-
-    screen_size_buffer: wgpu::Buffer,
-    screen_size_bind_group: wgpu::BindGroup,
-
-    glyph_atlas: GlyphAtlas,
-    image_atlas: ImageAtlas,
-
-    /// Bind group layout for the background image's texture + sampler. The
-    /// pipeline references it; cached here so reloading a different image
-    /// (config hot-reload) can build a fresh `Background` without
-    /// re-deriving the layout.
-    bg_image_layout: wgpu::BindGroupLayout,
-    background_textures: Arc<background::BackgroundTextures>,
-    /// Currently loaded background image, if any. `None` when the user
-    /// hasn't set `background_image` (or the load failed).
+struct WallpaperState {
     background: Option<Background>,
     background_load: Option<background::BackgroundLoad>,
-
     bg_alpha: u8,
+}
 
-    /// When the current visual bell flash started, if one is in progress.
-    /// Cleared back to `None` once the flash is past its fade-out window;
-    /// `notify_bell` re-arms it.
+struct FrameTimers {
+    app_started: Instant,
     bell_started: Option<Instant>,
     frame_retry_at: Option<Instant>,
     glyph_retries: u8,
     glyph_retry_snapshot: Option<(TabId, u64)>,
-    surface_occluded: bool,
+    cursor_blink_deadline: Instant,
+    text_blink_deadline: Option<Instant>,
+}
 
-    /// Show the OSC 133 shell-integration gutter on the left edge. When
-    /// `true`, a thin strip reserves pixels to the left of col 0 and
-    /// [`Self::gutter_width_px`] returns the actual width (derived from
-    /// the current cell metrics); when `false` the gutter is fully
-    /// collapsed and every caller gets `0`.
-    gutter_enabled: bool,
-
-    /// Materialized terminal rows reconstructed from dirty row snapshots.
+struct TerminalCache {
     terminal_rows: SnapshotRows,
     terminal_block_y_offset_rows: u32,
     terminal_layer_frame: Option<(TerminalLayerKey, TerminalFrameMode)>,
     row_geometry_cache: Vec<Option<CachedRowKey>>,
     row_colors: Option<(renderer41::paint::RowColorInputs, u64)>,
-    cursor_blink_deadline: Instant,
-    text_blink_deadline: Option<Instant>,
     terminal_layer: TerminalLayer,
-    uploads: RendererUploads,
+}
+
+#[derive(Default)]
+struct FrameImages {
+    under: ImageGeometry,
+    middle: ImageGeometry,
+    over: ImageGeometry,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -221,7 +186,7 @@ struct TerminalLayerKey {
     raster: row_cache::RowRasterKey,
 }
 
-/// An offscreen target for the next call to [`Renderer::render`].
+/// An offscreen target for the next call to [`Renderer::render_frame`].
 pub struct AcquiredFrame(wgpu::TextureView);
 
 fn surface_size_supported(
@@ -240,19 +205,10 @@ fn surface_size_supported(
 }
 
 pub struct PreparedRenderer {
-    instance: wgpu::Instance,
-    adapter: wgpu::Adapter,
-    device: wgpu::Device,
-    device_lost: Arc<DeviceFailure>,
-    queue: wgpu::Queue,
+    gpu: Arc<SharedGpu>,
     screen_size_buffer: wgpu::Buffer,
     screen_size_bind_group: wgpu::BindGroup,
-    screen_size_layout: wgpu::BindGroupLayout,
-    bg_image_layout: wgpu::BindGroupLayout,
-    background_textures: Arc<background::BackgroundTextures>,
     background_load: Option<background::BackgroundLoad>,
-    glyph_atlas: Arc<GlyphAtlasResources>,
-    image_atlas: ImageAtlasResources,
 }
 
 pub struct SurfaceFactory(wgpu::Instance);
@@ -262,10 +218,15 @@ pub struct PreparedSurface {
     window: Arc<Window>,
 }
 
-#[derive(Clone)]
 struct SharedGpu {
+    screen_size_layout: wgpu::BindGroupLayout,
+    bg_image_layout: wgpu::BindGroupLayout,
+    image_atlas_layout: wgpu::BindGroupLayout,
+    nearest_sampler: wgpu::Sampler,
+    linear_sampler: wgpu::Sampler,
+    pipelines: Mutex<Vec<(wgpu::TextureFormat, Arc<RenderPipelines>)>>,
     glyph_atlas: Arc<GlyphAtlasResources>,
-    background_textures: Arc<background::BackgroundTextures>,
+    background_textures: background::BackgroundTextures,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
@@ -320,11 +281,11 @@ impl PreparedRenderer {
         &self,
         host: &Arc<OnceLock<Thread>>,
     ) {
-        self.device_lost.subscribe(host);
+        self.gpu.failed.subscribe(host);
     }
 
     pub fn surface_factory(&self) -> SurfaceFactory {
-        SurfaceFactory(self.instance.clone())
+        SurfaceFactory(self.gpu.instance.clone())
     }
 }
 
@@ -408,15 +369,8 @@ impl Renderer {
         background_image: Option<PathBuf>,
         background_opacity: f32,
     ) -> Option<PreparedRenderer> {
-        let SharedGpu {
-            glyph_atlas,
-            background_textures,
-            instance,
-            adapter,
-            device,
-            queue,
-            failed: device_lost,
-        } = shared_gpu(display, power_preference)?;
+        let gpu = shared_gpu(display, power_preference)?;
+        let device = &gpu.device;
 
         let screen_size_usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
         #[cfg(test)]
@@ -427,47 +381,22 @@ impl Renderer {
             usage: screen_size_usage,
             mapped_at_creation: false,
         });
-        let screen_size_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("screen_size_layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(16),
-                    },
-                    count: None,
-                }],
-            });
         let screen_size_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("screen_size_bg"),
-            layout: &screen_size_layout,
+            layout: &gpu.screen_size_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: screen_size_buffer.as_entire_binding(),
             }],
         });
-        let bg_image_layout = background::bind_group_layout(&device);
-        let image_atlas = ImageAtlasResources::new(&device);
         let background_load = background_image.and_then(|path| {
             background::start_load(path, background_opacity.clamp(0.0, 1.0), false, None)
         });
 
         Some(PreparedRenderer {
-            background_textures,
-            instance,
-            adapter,
-            device,
-            device_lost,
-            queue,
+            gpu,
             screen_size_buffer,
             screen_size_bind_group,
-            screen_size_layout,
-            glyph_atlas,
-            image_atlas,
-            bg_image_layout,
             background_load,
         })
     }
@@ -476,17 +405,17 @@ impl Renderer {
 fn shared_gpu(
     display: OwnedDisplayHandle,
     preference: PowerPreference,
-) -> Option<SharedGpu> {
+) -> Option<Arc<SharedGpu>> {
     // The process has one window event loop and can request three adapter
     // preferences. Serialize initialization so two new windows reuse it.
-    static DEVICES: std::sync::Mutex<Vec<(PowerPreference, SharedGpu)>> =
+    static DEVICES: std::sync::Mutex<Vec<(PowerPreference, Arc<SharedGpu>)>> =
         std::sync::Mutex::new(Vec::new());
     let mut devices = DEVICES.lock().expect("GPU initialization lock");
     devices.retain(|(_, gpu)| !gpu.failed.failed());
     if let Some((_, gpu)) = devices.iter().find(|(key, _)| *key == preference) {
         return Some(gpu.clone());
     }
-    let gpu = pollster::block_on(open_gpu(display, preference))?;
+    let gpu = Arc::new(pollster::block_on(open_gpu(display, preference))?);
     devices.push((preference, gpu.clone()));
     Some(gpu)
 }
@@ -555,15 +484,71 @@ async fn open_gpu(
             error!("GPU device lost: {message}");
         }
     });
+    let sampler = |filter| {
+        device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: filter,
+            min_filter: filter,
+            ..Default::default()
+        })
+    };
+    let screen_size_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("screen_size_layout"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: NonZeroU64::new(16),
+            },
+            count: None,
+        }],
+    });
     Some(SharedGpu {
+        screen_size_layout,
+        bg_image_layout: background::bind_group_layout(&device),
+        image_atlas_layout: super::filterable_texture_layout(&device, "image_atlas_layout"),
+        nearest_sampler: sampler(wgpu::FilterMode::Nearest),
+        linear_sampler: sampler(wgpu::FilterMode::Linear),
+        pipelines: Mutex::default(),
         glyph_atlas: Arc::new(GlyphAtlasResources::new(&device)),
-        background_textures: Arc::default(),
+        background_textures: Default::default(),
         instance,
         adapter,
         device,
         queue,
         failed: device_lost,
     })
+}
+
+fn pipelines_for_format(
+    gpu: &SharedGpu,
+    format: wgpu::TextureFormat,
+    glyph_atlas: &GlyphAtlas,
+) -> Arc<RenderPipelines> {
+    let mut pipelines = gpu.pipelines.lock().expect("GPU pipeline cache lock");
+    if let Some((_, cached)) = pipelines.iter().find(|(key, _)| *key == format) {
+        return cached.clone();
+    }
+    let pipeline_cache = cfg_select! {
+        feature = "vulkan" => pollster::block_on(load_pipeline_cache(
+            &gpu.device,
+            &gpu.adapter.get_info(),
+            format,
+        )),
+        _ => None,
+    };
+    let built = Arc::new(build_pipeline_for_format(
+        format,
+        &gpu.device,
+        pipeline_cache,
+        &gpu.screen_size_layout,
+        &gpu.bg_image_layout,
+        glyph_atlas.bind_group_layout(),
+        &gpu.image_atlas_layout,
+    ));
+    pipelines.push((format, built.clone()));
+    built
 }
 
 impl Renderer {
@@ -579,26 +564,21 @@ impl Renderer {
         app_started: Instant,
     ) -> Option<Self> {
         let PreparedRenderer {
-            background_textures,
-            adapter,
-            device,
-            device_lost,
-            queue,
+            gpu,
             screen_size_buffer,
             screen_size_bind_group,
-            screen_size_layout,
-            glyph_atlas,
-            image_atlas,
-            bg_image_layout,
             background_load,
-            ..
         } = prepared;
+        let device = gpu.device.clone();
+        let device_lost = gpu.failed.clone();
+        let queue = gpu.queue.clone();
+        let adapter = &gpu.adapter;
 
         if device_lost.failed() || !surface_size_supported(&device, size) {
             return None;
         }
 
-        let surface_caps = surface.get_capabilities(&adapter);
+        let surface_caps = surface.get_capabilities(adapter);
         if surface_caps.formats.is_empty() || surface_caps.alpha_modes.is_empty() {
             error!("gpu: selected adapter cannot present to this window");
             return None;
@@ -659,34 +639,16 @@ impl Renderer {
         };
         surface.configure(&device, &surface_config);
 
-        let glyph_atlas = GlyphAtlas::from_resources(glyph_atlas);
-        let image_atlas = ImageAtlas::from_resources(image_atlas);
-        let pipeline_cache = cfg_select! {
-            feature = "vulkan" => pollster::block_on(load_pipeline_cache(
-                &device,
-                &adapter.get_info(),
-                surface_view_format,
-            )),
-            _ => None,
-        };
-        let (
-            FgPipeline(fg_pipeline),
-            bg_pipeline,
-            ImagePipeline(image_pipeline),
-            BgImagePipeline(bg_image_pipeline),
-            LayerPipeline(layer_pipeline),
-        ) = build_pipeline_for_format(
-            surface_view_format,
-            &device,
-            pipeline_cache,
-            &screen_size_layout,
-            &bg_image_layout,
-            &glyph_atlas,
-            &image_atlas,
-        );
+        let glyph_atlas = GlyphAtlas::from_resources(gpu.glyph_atlas.clone());
+        let image_atlas = ImageAtlas::from_resources(ImageAtlasResources {
+            bind_group_layout: gpu.image_atlas_layout.clone(),
+            sampler: gpu.linear_sampler.clone(),
+        });
+        let pipelines = pipelines_for_format(&gpu, surface_view_format, &glyph_atlas);
         let terminal_layer = TerminalLayer::new(
             &device,
             image_atlas.bind_group_layout(),
+            &gpu.nearest_sampler,
             surface_view_format,
             surface_config.width,
             surface_config.height,
@@ -696,51 +658,55 @@ impl Renderer {
             .inspect_err(|err| error!("gpu: cannot start surface acquisition: {err}"))
             .ok()?;
         let renderer = Self {
-            acquisition,
-            resize_pending: false,
-            targets: None,
-            composed: None,
-            reusable: None,
-            blitter: wgpu::util::TextureBlitter::new(&device, surface_view_format),
-            app_started,
             device_lost,
-            surface_failed: false,
             device,
             queue,
-            surface,
-            surface_config,
-            surface_view_format,
-            bg_pipeline,
-            bg_image_pipeline,
-            fg_pipeline,
-            image_pipeline,
-            layer_pipeline,
+            pipelines,
             screen_size_buffer,
             screen_size_bind_group,
             glyph_atlas,
             image_atlas,
-            bg_image_layout,
-            background: None,
-            background_textures,
-            background_load,
-            bg_alpha: (effective_opacity * 255.0) as u8,
-            bell_started: None,
-            frame_retry_at: None,
-            glyph_retries: 0,
-            glyph_retry_snapshot: None,
-            surface_occluded: false,
-            window,
-            awaiting_redraw: false,
+            gpu,
             gutter_enabled,
-            terminal_rows: SnapshotRows::default(),
-            terminal_block_y_offset_rows: 0,
-            terminal_layer_frame: None,
-            row_geometry_cache: Vec::new(),
-            row_colors: None,
-            cursor_blink_deadline: app_started,
-            text_blink_deadline: None,
-            terminal_layer,
             uploads: RendererUploads::default(),
+            presentation: PresentationState {
+                surface_failed: false,
+                acquisition,
+                surface,
+                window,
+                awaiting_redraw: false,
+                resize_pending: false,
+                targets: None,
+                composed: None,
+                reusable: None,
+                surface_config,
+                surface_view_format,
+                surface_occluded: false,
+            },
+            wallpaper: WallpaperState {
+                background: None,
+                background_load,
+                bg_alpha: (effective_opacity * 255.0) as u8,
+            },
+            timers: FrameTimers {
+                app_started,
+                bell_started: None,
+                frame_retry_at: None,
+                glyph_retries: 0,
+                glyph_retry_snapshot: None,
+                cursor_blink_deadline: app_started,
+                text_blink_deadline: None,
+            },
+            terminal: TerminalCache {
+                terminal_rows: SnapshotRows::default(),
+                terminal_block_y_offset_rows: 0,
+                terminal_layer_frame: None,
+                row_geometry_cache: Vec::new(),
+                row_colors: None,
+                terminal_layer,
+            },
+            geometry: RenderGeometry::default(),
+            image_geometry: FrameImages::default(),
         };
         renderer.update_screen_size();
 
@@ -751,26 +717,32 @@ impl Renderer {
         &mut self,
         size: PhysicalSize<u32>,
     ) {
-        self.reusable = None;
+        self.presentation.reusable = None;
         if size.width == 0 || size.height == 0 {
             return;
         }
         if !surface_size_supported(&self.device, size) {
-            self.surface_failed = true;
+            self.presentation.surface_failed = true;
             return;
         }
-        if (self.surface_config.width, self.surface_config.height) != (size.width, size.height) {
-            self.targets = None;
+        if (
+            self.presentation.surface_config.width,
+            self.presentation.surface_config.height,
+        ) != (size.width, size.height)
+        {
+            self.presentation.targets = None;
         }
-        self.surface_config.width = size.width;
-        self.surface_config.height = size.height;
+        self.presentation.surface_config.width = size.width;
+        self.presentation.surface_config.height = size.height;
         // wgpu forbids configuring while a swapchain image is alive.
-        self.resize_pending = self.acquisition.pending();
-        if !self.resize_pending {
-            self.surface.configure(&self.device, &self.surface_config);
+        self.presentation.resize_pending = self.presentation.acquisition.pending();
+        if !self.presentation.resize_pending {
+            self.presentation
+                .surface
+                .configure(&self.device, &self.presentation.surface_config);
         }
         self.update_screen_size();
-        if self.terminal_layer.resize(
+        if self.terminal.terminal_layer.resize(
             &self.device,
             self.image_atlas.bind_group_layout(),
             size.width,
@@ -778,9 +750,9 @@ impl Renderer {
         ) {
             // A fresh texture needs fresh row geometry. When the texture stays,
             // frozen rows still need their cached glyph retries.
-            self.row_geometry_cache.clear();
+            self.terminal.row_geometry_cache.clear();
         }
-        if let Some(background) = self.background.as_mut() {
+        if let Some(background) = self.wallpaper.background.as_mut() {
             background.resize(&self.queue, (size.width, size.height));
         }
     }
@@ -794,13 +766,13 @@ impl Renderer {
         FrameLayout::snapshot_row_pitch(
             fonts.cell_height(),
             tab_bar_visible,
-            self.surface_config.height,
+            self.presentation.surface_config.height,
             snap,
         )
     }
 
     pub fn terminal_layer_needs_repaint(&self) -> bool {
-        self.terminal_layer.needs_full_repaint
+        self.terminal.terminal_layer.needs_full_repaint
     }
 
     /// Configure whether the shell-integration gutter is drawn. Returns
@@ -815,7 +787,7 @@ impl Renderer {
             return false;
         }
         self.gutter_enabled = enabled;
-        self.reusable = None;
+        self.presentation.reusable = None;
         true
     }
 
@@ -830,6 +802,7 @@ impl Renderer {
         let opacity = opacity.clamp(0.0, 1.0);
         self.set_background_dim(opacity);
         if let Some(pending) = self
+            .wallpaper
             .background_load
             .as_mut()
             .filter(|pending| Some(pending.path.as_path()) == path)
@@ -837,10 +810,10 @@ impl Renderer {
             pending.dim = opacity;
             return;
         }
-        if let (Some(path), Some(bg)) = (path, self.background.as_ref())
+        if let (Some(path), Some(bg)) = (path, self.wallpaper.background.as_ref())
             && bg.path() == path
         {
-            self.background_load = None;
+            self.wallpaper.background_load = None;
             return;
         }
         self.load_background(path, opacity, false);
@@ -865,15 +838,18 @@ impl Renderer {
             Background::from_loaded(
                 &self.device,
                 &self.queue,
-                &self.bg_image_layout,
+                (&self.gpu.bg_image_layout, &self.gpu.linear_sampler),
                 if pending {
                     &preview_textures
                 } else {
-                    &self.background_textures
+                    &self.gpu.background_textures
                 },
                 path.clone(),
                 dim,
-                (self.surface_config.width, self.surface_config.height),
+                (
+                    self.presentation.surface_config.width,
+                    self.presentation.surface_config.height,
+                ),
                 playback.clone(),
                 frame,
             )
@@ -881,7 +857,7 @@ impl Renderer {
         self.install_background(background);
         // A cached frame is not evidence that decoding succeeded. Keep the
         // normal completion path for failures and changes in frame dimensions.
-        self.background_load = if pending {
+        self.wallpaper.background_load = if pending {
             background::start_load(path, dim, false, Some(playback))
         } else {
             None
@@ -904,7 +880,7 @@ impl Renderer {
         opacity: f32,
     ) {
         let had_wallpaper = self.has_wallpaper();
-        if let Some(bg) = self.background.as_mut() {
+        if let Some(bg) = self.wallpaper.background.as_mut() {
             bg.set_dim(&self.queue, opacity);
         }
         self.invalidate_on_wallpaper_visibility_change(had_wallpaper);
@@ -922,17 +898,20 @@ impl Renderer {
         let background = Background::from_loaded(
             &self.device,
             &self.queue,
-            &self.bg_image_layout,
-            &self.background_textures,
+            (&self.gpu.bg_image_layout, &self.gpu.linear_sampler),
+            &self.gpu.background_textures,
             path,
             opacity.clamp(0.0, 1.0),
-            (self.surface_config.width, self.surface_config.height),
+            (
+                self.presentation.surface_config.width,
+                self.presentation.surface_config.height,
+            ),
             playback,
             first,
         )
         .ok_or_else(|| std::io::Error::other("could not prepare wallpaper pixels for upload"))?;
         if save()? {
-            self.background_load = None;
+            self.wallpaper.background_load = None;
             self.install_background(Some(background));
         }
         Ok(())
@@ -944,10 +923,10 @@ impl Renderer {
         opacity: f32,
         reload: bool,
     ) {
-        self.background_load = path.and_then(|path| {
+        self.wallpaper.background_load = path.and_then(|path| {
             background::start_load(path.to_path_buf(), opacity.clamp(0.0, 1.0), reload, None)
         });
-        if self.background_load.is_none() {
+        if self.wallpaper.background_load.is_none() {
             self.install_background(None);
         }
     }
@@ -957,12 +936,15 @@ impl Renderer {
         background: Option<Background>,
     ) {
         let had_wallpaper = self.has_wallpaper();
-        self.background = background;
+        self.wallpaper.background = background;
         self.invalidate_on_wallpaper_visibility_change(had_wallpaper);
     }
 
     fn has_wallpaper(&self) -> bool {
-        self.background.as_ref().is_some_and(Background::is_visible)
+        self.wallpaper
+            .background
+            .as_ref()
+            .is_some_and(Background::is_visible)
     }
 
     fn invalidate_on_wallpaper_visibility_change(
@@ -970,7 +952,7 @@ impl Renderer {
         had_wallpaper: bool,
     ) {
         if had_wallpaper != self.has_wallpaper() {
-            row_cache::invalidate_terminal_layer(self);
+            row_cache::invalidate_terminal_layer(&mut self.terminal);
         }
     }
 
@@ -979,19 +961,26 @@ impl Renderer {
     /// is animated (caller should keep the render loop ticking instead of
     /// blocking on input idleness).
     pub fn advance_background_frame(&mut self) -> bool {
-        if let Some(pending) = &self.background_load {
+        if let Some(pending) = &self.wallpaper.background_load {
             match pending.result.try_recv() {
                 Ok(result) => {
-                    let pending = self.background_load.take().expect("pending background");
+                    let pending = self
+                        .wallpaper
+                        .background_load
+                        .take()
+                        .expect("pending background");
                     let background = result.and_then(|(playback, first)| {
                         Background::from_loaded(
                             &self.device,
                             &self.queue,
-                            &self.bg_image_layout,
-                            &self.background_textures,
+                            (&self.gpu.bg_image_layout, &self.gpu.linear_sampler),
+                            &self.gpu.background_textures,
                             pending.path.clone(),
                             pending.dim,
-                            (self.surface_config.width, self.surface_config.height),
+                            (
+                                self.presentation.surface_config.width,
+                                self.presentation.surface_config.height,
+                            ),
                             playback,
                             first,
                         )
@@ -999,13 +988,13 @@ impl Renderer {
                     self.install_background(background);
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.background_load = None;
+                    self.wallpaper.background_load = None;
                     self.install_background(None);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        let Some(bg) = self.background.as_mut() else {
+        let Some(bg) = self.wallpaper.background.as_mut() else {
             return false;
         };
         let had_wallpaper = bg.is_visible();
@@ -1020,11 +1009,14 @@ impl Renderer {
     }
 
     pub fn background_frame_wait(&self) -> Option<Duration> {
-        self.background.as_ref().and_then(Background::next_frame_in)
+        self.wallpaper
+            .background
+            .as_ref()
+            .and_then(Background::next_frame_in)
     }
 
     pub fn visual_bell_needs_frame(&self) -> bool {
-        self.bell_started.is_some()
+        self.timers.bell_started.is_some()
     }
 
     pub fn frame_retry_wait(&self) -> Option<Duration> {
@@ -1032,27 +1024,30 @@ impl Renderer {
         if self.lost_device_or_surface() || self.glyph_atlas.capacity_ready() {
             return Some(Duration::ZERO);
         }
-        self.frame_retry_at
+        self.timers
+            .frame_retry_at
             .map(|at| at.saturating_duration_since(Instant::now()))
     }
 
     /// Returns true once per presentation. The host must then request and
     /// wait for a RedrawRequested event before drawing the next frame.
     pub fn take_frame_wait(&mut self) -> bool {
-        std::mem::take(&mut self.awaiting_redraw)
+        std::mem::take(&mut self.presentation.awaiting_redraw)
     }
 
     pub fn surface_occluded(&self) -> bool {
-        self.surface_occluded
+        self.presentation.surface_occluded
     }
 
     pub fn cursor_blink_wait(&self) -> Duration {
-        self.cursor_blink_deadline
+        self.timers
+            .cursor_blink_deadline
             .saturating_duration_since(Instant::now())
     }
 
     pub fn text_blink_wait(&self) -> Option<Duration> {
-        self.text_blink_deadline
+        self.timers
+            .text_blink_deadline
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
     }
 
@@ -1076,8 +1071,8 @@ impl Renderer {
             &self.screen_size_buffer,
             0,
             bytemuck::cast_slice(&[
-                self.surface_config.width as f32,
-                self.surface_config.height as f32,
+                self.presentation.surface_config.width as f32,
+                self.presentation.surface_config.height as f32,
                 0.0,
                 0.0,
             ]),
@@ -1087,19 +1082,19 @@ impl Renderer {
     /// Start one acquisition and rotate offscreen targets without waiting for
     /// vsync. The queue orders each blit before the next reuse of its source.
     pub fn acquire_frame(&mut self) -> Option<AcquiredFrame> {
-        self.reusable = None;
-        self.composed = None;
+        self.presentation.reusable = None;
+        self.presentation.composed = None;
         if self.lost_device_or_surface() {
             return None;
         }
         let _acquire = tracing::trace_span!(target: "term41_render", "acquire_frame").entered();
         self.glyph_atlas.cancel_capacity_wait();
-        self.frame_retry_at = None;
-        self.acquisition.request();
+        self.timers.frame_retry_at = None;
+        self.presentation.acquisition.request();
         // Some backends time out instead of reporting an occluded window.
         // Probe the surface before resuming animation in either case.
-        if self.surface_occluded && !self.resize_pending {
-            match self.acquisition.probe()? {
+        if self.presentation.surface_occluded && !self.presentation.resize_pending {
+            match self.presentation.acquisition.probe()? {
                 Ok(()) => {}
                 Err(status) => {
                     self.handle_surface_failure(status);
@@ -1107,14 +1102,14 @@ impl Renderer {
                 }
             }
         }
-        self.surface_occluded = false;
-        let targets = self.targets.get_or_insert_with(|| {
+        self.presentation.surface_occluded = false;
+        let targets = self.presentation.targets.get_or_insert_with(|| {
             std::array::from_fn(|_| {
                 layers::create_layer_texture(
                     &self.device,
-                    self.surface_view_format,
-                    self.surface_config.width,
-                    self.surface_config.height,
+                    self.presentation.surface_view_format,
+                    self.presentation.surface_config.width,
+                    self.presentation.surface_config.height,
                     "offscreen frame",
                 )
                 .create_view(&Default::default())
@@ -1128,10 +1123,10 @@ impl Renderer {
         &mut self,
         source: &wgpu::TextureView,
     ) -> bool {
-        let Some(texture) = self.acquisition.poll() else {
+        let Some(texture) = self.presentation.acquisition.poll() else {
             return false;
         };
-        if std::mem::take(&mut self.resize_pending)
+        if std::mem::take(&mut self.presentation.resize_pending)
             && !matches!(
                 texture,
                 wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Validation
@@ -1140,8 +1135,10 @@ impl Renderer {
             // Vulkan can retain a discarded image until its swapchain is
             // replaced. Reconfigure immediately, before another acquisition.
             drop(texture);
-            self.surface.configure(&self.device, &self.surface_config);
-            self.frame_retry_at = Some(Instant::now());
+            self.presentation
+                .surface
+                .configure(&self.device, &self.presentation.surface_config);
+            self.timers.frame_retry_at = Some(Instant::now());
             return false;
         }
         self.finish_acquisition(texture, source)
@@ -1161,20 +1158,22 @@ impl Renderer {
             }
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(self.surface_view_format),
+            format: Some(self.presentation.surface_view_format),
             ..Default::default()
         });
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.blitter.copy(&self.device, &mut encoder, source, &view);
+        self.pipelines
+            .blitter
+            .copy(&self.device, &mut encoder, source, &view);
         let submitted = self.queue.submit([encoder.finish()]).is_some();
         drop(view);
         // Let winit pace the next redraw. A failed or deferred acquisition
         // has no buffer to commit, so it must not arm a frame callback.
-        self.window.pre_present_notify();
+        self.presentation.window.pre_present_notify();
         tracing::trace_span!(target: "term41_render", "present")
             .in_scope(|| self.queue.present(frame));
-        self.awaiting_redraw = true;
-        self.surface_failed |= !submitted;
+        self.presentation.awaiting_redraw = true;
+        self.presentation.surface_failed |= !submitted;
         !self.lost_device_or_surface()
     }
 
@@ -1186,84 +1185,35 @@ impl Renderer {
             failure @ (wgpu::CurrentSurfaceTexture::Lost
             | wgpu::CurrentSurfaceTexture::Validation) => {
                 error!("surface error: {failure:?}");
-                self.surface_failed = true;
+                self.presentation.surface_failed = true;
                 std::thread::current().unpark();
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Timeout => {
-                self.surface_occluded = matches!(texture, wgpu::CurrentSurfaceTexture::Timeout);
+                self.presentation.surface_occluded =
+                    matches!(texture, wgpu::CurrentSurfaceTexture::Timeout);
                 if matches!(texture, wgpu::CurrentSurfaceTexture::Outdated) {
-                    self.surface.configure(&self.device, &self.surface_config);
+                    self.presentation
+                        .surface
+                        .configure(&self.device, &self.presentation.surface_config);
                 }
-                self.frame_retry_at = Some(Instant::now() + Duration::from_millis(16));
+                self.timers.frame_retry_at = Some(Instant::now() + Duration::from_millis(16));
             }
             wgpu::CurrentSurfaceTexture::Occluded => {
-                self.surface_occluded = true;
+                self.presentation.surface_occluded = true;
             }
             _ => unreachable!("successful acquisition passed to failure handler"),
         };
         // An expired blink deadline would otherwise retry without parking.
         let retry_at = Instant::now() + renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
-        self.cursor_blink_deadline = self.cursor_blink_deadline.max(retry_at);
-        self.text_blink_deadline = self
+        self.timers.cursor_blink_deadline = self.timers.cursor_blink_deadline.max(retry_at);
+        self.timers.text_blink_deadline = self
+            .timers
             .text_blink_deadline
             .map(|deadline| deadline.max(retry_at));
     }
 
     pub fn lost_device_or_surface(&self) -> bool {
-        self.surface_failed || self.device_lost.failed()
-    }
-
-    /// Submit the scene and present it if an image is available. When
-    /// `has_pending_frame` is true, retry with `present_pending` or start a
-    /// newer frame to supersede it. Only a successful presentation returns
-    /// metadata and acknowledges the captured dialog.
-    pub fn render(
-        &mut self,
-        acquired: AcquiredFrame,
-        font_system: &mut FontSystem,
-        tab_id: TabId,
-        visible_images: &[VisibleImage],
-        snap: &TermSnapshot,
-        tabs: &[TabBarEntry],
-        new_tab_text: SmolStr,
-        controls: &WindowControls,
-        gutter_popup: Option<&GutterPopup>,
-        overlays: Overlays,
-        command_editor: Option<&commands41::CommandLineView>,
-        suspend_terminal_area: bool,
-        blink_sampled_at: Instant,
-        selection: Option<&Arc<terminal41::selection::CapturedSelection>>,
-    ) -> Option<PresentedFrame> {
-        let mode = if snap.synchronized_update_active {
-            TerminalFrameMode::Frozen {
-                refresh_rows: !suspend_terminal_area,
-            }
-        } else {
-            TerminalFrameMode::Live
-        };
-        self.render_frame(
-            acquired,
-            font_system,
-            TerminalFrame {
-                tab_id,
-                snapshot: snap,
-                images: visible_images,
-                mode,
-                blink_sampled_at,
-                selection,
-            },
-            FrameChrome {
-                tabs,
-                new_tab_text,
-                hovered_button: controls.hovered,
-                maximized: controls.maximized,
-                tab_menu: controls.tab_menu,
-                gutter_popup,
-                command_editor,
-            },
-            overlays,
-        )
-        .map(|scene| scene.frame)
+        self.presentation.surface_failed || self.device_lost.failed()
     }
 
     /// Submit a scene and present it when a surface image is ready.
@@ -1277,7 +1227,8 @@ impl Renderer {
         chrome: FrameChrome<'_>,
         overlays: Overlays,
     ) -> Option<PresentedScene> {
-        self.reusable = None;
+        let now = Instant::now();
+        self.presentation.reusable = None;
         let prepare = tracing::trace_span!(target: "term41_render", "prepare_geometry").entered();
         let resolved = overlays.resolve();
         let TerminalFrame {
@@ -1302,48 +1253,51 @@ impl Renderer {
             == (TerminalFrameMode::Frozen {
                 refresh_rows: false,
             })
-            && !self.terminal_layer.needs_full_repaint
+            && !self.terminal.terminal_layer.needs_full_repaint
             && self
+                .terminal
                 .terminal_layer_frame
                 .is_some_and(|(previous, _)| previous == layer_key)
-            && !self.terminal_rows.selection_changed(selection);
+            && !self.terminal.terminal_rows.selection_changed(selection);
         if reuse_terminal_layer {
-            row_cache::apply_terminal_snapshot_status_row(self, snap);
+            row_cache::apply_terminal_snapshot_status_row(&mut self.terminal, snap);
         } else {
             if terminal.mode.is_frozen()
-                || self.terminal_layer_frame.is_some_and(|(previous, mode)| {
-                    mode.is_frozen() || previous.layout != layer_key.layout
-                })
+                || self
+                    .terminal
+                    .terminal_layer_frame
+                    .is_some_and(|(previous, mode)| {
+                        mode.is_frozen() || previous.layout != layer_key.layout
+                    })
             {
                 self.invalidate_terminal_rows();
             }
             row_cache::apply_terminal_snapshot_rows(
-                self,
+                &mut self.terminal,
                 tab_id,
                 snap,
                 block_y_offset_rows,
                 selection,
             );
         }
-        let terminal_rows = std::mem::take(&mut self.terminal_rows);
         let snapshot = (tab_id, snap.generation);
-        if self.glyph_retry_snapshot.replace(snapshot) != Some(snapshot) {
-            self.glyph_retries = 0;
+        if self.timers.glyph_retry_snapshot.replace(snapshot) != Some(snapshot) {
+            self.timers.glyph_retries = 0;
         }
         self.glyph_atlas.begin_frame(snap.drcs_generation);
-        if self.glyph_retries >= MAX_GLYPH_RETRIES {
+        if self.timers.glyph_retries >= MAX_GLYPH_RETRIES {
             self.glyph_atlas.watch_capacity();
         }
         let image_clip = layout.terminal_image_clip(
             snap,
-            self.surface_config.width as f32,
-            self.surface_config.height as f32,
+            self.presentation.surface_config.width as f32,
+            self.presentation.surface_config.height as f32,
         );
         let mut ordered_images: Vec<_> = visible_images.iter().collect();
         let images = order_image_layers(&mut ordered_images, &layout);
         let mut deep_image_rects = Vec::new();
         let has_wallpaper = self.has_wallpaper();
-        let under_text_image_geometry = frame::build_image_geometry(
+        frame::fill_image_geometry(
             &self.device,
             &self.queue,
             &mut self.image_atlas,
@@ -1352,9 +1306,10 @@ impl Renderer {
             &layout,
             image_clip,
             (!has_wallpaper).then_some(&mut deep_image_rects),
+            &mut self.image_geometry.under,
         );
         let deep_image_coverage = renderer41::paint::ImageCoverage::new(deep_image_rects);
-        let middle_image_geometry = frame::build_image_geometry(
+        frame::fill_image_geometry(
             &self.device,
             &self.queue,
             &mut self.image_atlas,
@@ -1363,18 +1318,20 @@ impl Renderer {
             &layout,
             image_clip,
             None,
+            &mut self.image_geometry.middle,
         );
-        if self.terminal_layer.update_ink(
+        if self.terminal.terminal_layer.update_ink(
             &self.device,
             self.image_atlas.bind_group_layout(),
-            !middle_image_geometry.batches.is_empty(),
+            !self.image_geometry.middle.batches.is_empty(),
             reuse_terminal_layer,
         ) {
-            self.row_geometry_cache
+            self.terminal
+                .row_geometry_cache
                 .iter_mut()
                 .for_each(|row| *row = None);
         }
-        let over_text_image_geometry = frame::build_image_geometry(
+        frame::fill_image_geometry(
             &self.device,
             &self.queue,
             &mut self.image_atlas,
@@ -1383,12 +1340,12 @@ impl Renderer {
             &layout,
             image_clip,
             None,
+            &mut self.image_geometry.over,
         );
         let replay_chrome_free = chrome.gutter_popup.is_none()
             && chrome.tab_menu.is_none()
             && chrome.command_editor.is_none();
         let frame::FrameGeometry {
-            geometry,
             ime_anchor,
             dialog_text_complete,
             tab_spark_animates,
@@ -1396,40 +1353,29 @@ impl Renderer {
             self,
             font_system,
             &terminal,
-            terminal_rows.rows(),
+            now,
             chrome,
             &resolved,
             &layout,
             &deep_image_coverage,
             reuse_terminal_layer,
         );
-        self.terminal_rows = terminal_rows;
         drop(prepare);
-        let submitted = frame::submit_render_passes(
-            self,
-            &acquired.0,
-            geometry,
-            under_text_image_geometry,
-            middle_image_geometry,
-            over_text_image_geometry,
+        let submitted = frame::submit_render_passes(self, &acquired.0);
+        self.presentation.surface_failed |= !submitted;
+        let gutter = self.gutter_width_px(font_system.cell_width());
+        let consent_geometry = renderer41::consent::ConsentGeometry::from_layout(
+            &layout.chrome_layout(font_system, gutter),
+            (
+                self.presentation.surface_config.width as f32,
+                self.presentation.surface_config.height as f32,
+            ),
         );
-        self.surface_failed |= !submitted;
-        let consent_geometry = renderer41::card::ConsentGeometry {
-            cell: (
-                font_system.cell_width() as f32,
-                font_system.cell_height() as f32,
-            ),
-            surface: (
-                self.surface_config.width as f32,
-                self.surface_config.height as f32,
-            ),
-            tab_bar_h: layout.tab_bar_h,
-        };
         // Image tiles may expire on submission. Dialogs and transient UI
         // also have independent presentation and interaction lifetimes.
         let replay = (self.has_wallpaper()
             && self.has_animated_background()
-            && !self.uploads.terminal_fg.is_drawable()
+            && !self.uploads.terminal.fg.is_drawable()
             && visible_images.is_empty()
             && !reuse_terminal_layer
             && !terminal.mode.is_frozen()
@@ -1447,8 +1393,8 @@ impl Renderer {
             self.invalidate_terminal_rows();
             return None;
         }
-        self.terminal_layer_frame = Some((layer_key, terminal.mode));
-        self.composed = Some(ComposedFrame {
+        self.terminal.terminal_layer_frame = Some((layer_key, terminal.mode));
+        self.presentation.composed = Some(ComposedFrame {
             replay,
             cursor_blinks: renderer41::frame_state::terminal_cursor_blinks(snap),
             source: acquired.0,
@@ -1456,12 +1402,12 @@ impl Renderer {
             presentation: PresentedScene {
                 frame: PresentedFrame {
                     ime_anchor,
-                    surface_width: self.surface_config.width,
+                    surface_width: self.presentation.surface_config.width,
                 },
                 tab_spark_animates,
             },
             geometry: consent_geometry,
-            gutter: self.gutter_width_px(font_system.cell_width()) as f32,
+            gutter: gutter as f32,
             dialog_text_complete,
         });
         self.present_pending_scene()
@@ -1471,7 +1417,7 @@ impl Renderer {
     /// or terminal work. Return None to request normal scene preparation.
     /// A submitted frame can still await asynchronous surface acquisition.
     pub fn render_wallpaper(&mut self) -> Option<Duration> {
-        let scene = self.reusable.as_ref()?;
+        let scene = self.presentation.reusable.as_ref()?;
         if self.loading_background()
             || self.surface_occluded()
             || self.frame_retry_wait().is_some()
@@ -1483,7 +1429,7 @@ impl Renderer {
         {
             return None;
         }
-        let mut scene = self.reusable.take()?;
+        let mut scene = self.presentation.reusable.take()?;
         if !self.glyph_atlas.pin_scene(scene.replay.as_ref()?) {
             return None;
         }
@@ -1499,29 +1445,30 @@ impl Renderer {
         let submitted = frame::submit_scene(self, &scene.source, false);
         self.glyph_atlas.end_frame();
         if submitted {
-            self.composed = Some(scene);
-            self.present_pending();
+            self.presentation.composed = Some(scene);
+            self.present_pending_scene();
         } else {
-            self.surface_failed = true;
+            self.presentation.surface_failed = true;
         }
         Some(elapsed)
     }
 
     /// A completed acquisition can be consumed without rebuilding the scene.
     pub fn presentation_ready(&self) -> bool {
-        self.acquisition.ready()
+        self.presentation.acquisition.ready()
     }
 
     pub fn surface_width(&self) -> u32 {
-        self.surface_config.width
+        self.presentation.surface_config.width
     }
 
     pub fn has_pending_frame(&self) -> bool {
-        self.composed.is_some()
+        self.presentation.composed.is_some()
     }
 
     pub fn pending_tab_spark_animates(&self) -> bool {
-        self.composed
+        self.presentation
+            .composed
             .as_ref()
             .is_some_and(|frame| frame.presentation.tab_spark_animates)
     }
@@ -1529,26 +1476,23 @@ impl Renderer {
     /// Drop the pending composition without canceling the in-flight surface
     /// request. Its terminal rows have already been painted into the layer.
     pub fn discard_pending_frame(&mut self) {
-        self.composed = None;
+        self.presentation.composed = None;
     }
 
     pub fn loading_background(&self) -> bool {
-        self.background_load.is_some()
-    }
-
-    /// Retry the last submitted frame with the overlays captured for it.
-    pub fn present_pending(&mut self) -> Option<PresentedFrame> {
-        self.present_pending_scene().map(|scene| scene.frame)
+        self.wallpaper.background_load.is_some()
     }
 
     pub fn present_pending_scene(&mut self) -> Option<PresentedScene> {
-        let composed = self.composed.take()?;
+        let composed = self.presentation.composed.take()?;
         if !self.present_if_ready(&composed.source) {
-            if self.acquisition.pending() {
-                self.composed = Some(composed);
+            if self.presentation.acquisition.pending() {
+                self.presentation.composed = Some(composed);
             }
             return None;
         }
+        // The consent delay starts when the composed prompt is presented.
+        let now = Instant::now();
         composed.overlays.resolve().record_dialog_presentation(
             if composed.dialog_text_complete {
                 DialogPresentation::Complete
@@ -1557,17 +1501,17 @@ impl Renderer {
             },
             composed.geometry,
             composed.gutter,
-            Instant::now(),
+            now,
         );
         let capacity_missed = self.glyph_atlas.capacity_missed();
-        self.frame_retry_at =
-            glyph_retry_deadline(&mut self.glyph_retries, capacity_missed, Instant::now());
-        if capacity_missed && self.frame_retry_at.is_none() {
+        self.timers.frame_retry_at =
+            glyph_retry_deadline(&mut self.timers.glyph_retries, capacity_missed, now);
+        if capacity_missed && self.timers.frame_retry_at.is_none() {
             self.glyph_atlas.notify_on_capacity();
         }
         let presented = composed.presentation;
         if composed.replay.is_some() {
-            self.reusable = Some(composed);
+            self.presentation.reusable = Some(composed);
         }
         Some(presented)
     }
@@ -1575,13 +1519,13 @@ impl Renderer {
     /// Rebuild this window's layer. Raster keys already include DPI-dependent
     /// metrics.
     pub fn reset_glyph_atlas(&mut self) {
-        row_cache::invalidate_terminal_layer(self);
+        row_cache::invalidate_terminal_layer(&mut self.terminal);
     }
 
     pub fn invalidate_terminal_rows(&mut self) {
-        self.reusable = None;
-        self.terminal_layer_frame = None;
-        self.terminal_rows.invalidate();
+        self.presentation.reusable = None;
+        self.terminal.terminal_layer_frame = None;
+        self.terminal.terminal_rows.invalidate();
     }
 
     /// Trigger a visual bell flash. Idempotent within the flash window:
@@ -1589,7 +1533,7 @@ impl Renderer {
     /// is the desired behaviour for back-to-back bells (the user sees
     /// each one rather than a single blended pulse).
     pub fn notify_bell(&mut self) {
-        self.bell_started = Some(Instant::now());
+        self.timers.bell_started = Some(Instant::now());
     }
 }
 

@@ -5,6 +5,7 @@ use super::ImageVertex;
 use super::geometry::LayerRect;
 
 pub(super) struct TerminalLayer {
+    sampler: wgpu::Sampler,
     pub(super) background: TerminalTexture,
     pub(super) ink: Option<TerminalTexture>,
     pub(super) vertex_buffer: wgpu::Buffer,
@@ -110,15 +111,11 @@ pub(super) struct TerminalTexture {
 fn terminal_texture(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
     format: TextureFormat,
     width: u32,
     height: u32,
 ) -> TerminalTexture {
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        mag_filter: wgpu::FilterMode::Nearest,
-        min_filter: wgpu::FilterMode::Nearest,
-        ..Default::default()
-    });
     let texture = create_layer_texture(device, format, width, height, "terminal_layer");
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -131,7 +128,7 @@ fn terminal_texture(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::Sampler(&sampler),
+                resource: wgpu::BindingResource::Sampler(sampler),
             },
         ],
     });
@@ -142,14 +139,16 @@ impl TerminalLayer {
     pub(super) fn new(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
         format: TextureFormat,
         width: u32,
         height: u32,
     ) -> Self {
-        let background = terminal_texture(device, layout, format, width, height);
+        let background = terminal_texture(device, layout, sampler, format, width, height);
         let (vertex_buffer, index_buffer) = create_terminal_layer_quad(device, width, height);
 
         Self {
+            sampler: sampler.clone(),
             background,
             ink: None,
             vertex_buffer,
@@ -175,8 +174,16 @@ impl TerminalLayer {
         if frozen || self.ink.is_some() == has_middle_images {
             return false;
         }
-        self.ink = has_middle_images
-            .then(|| terminal_texture(device, layout, self.format, self.width, self.height));
+        self.ink = has_middle_images.then(|| {
+            terminal_texture(
+                device,
+                layout,
+                &self.sampler,
+                self.format,
+                self.width,
+                self.height,
+            )
+        });
         self.needs_full_repaint = true;
         true
     }
@@ -193,7 +200,7 @@ impl TerminalLayer {
             return false;
         }
         // The next live frame decides whether the new surface needs ink.
-        *self = Self::new(device, layout, self.format, width, height);
+        *self = Self::new(device, layout, &self.sampler, self.format, width, height);
         true
     }
 }
@@ -206,7 +213,14 @@ fn ink_texture_follows_live_middle_images_across_removal_tab_switch_and_resize()
     let (device, _) = crate::graphics_device();
     let atlas = crate::renderer::image_atlas::ImageAtlas::new(&device);
     let layout = atlas.bind_group_layout();
-    let mut layer = TerminalLayer::new(&device, layout, TextureFormat::Rgba8Unorm, 8, 8);
+    let mut layer = TerminalLayer::new(
+        &device,
+        layout,
+        &device.create_sampler(&Default::default()),
+        TextureFormat::Rgba8Unorm,
+        8,
+        8,
+    );
     let first = TabId(1);
     let second = TabId(2);
 

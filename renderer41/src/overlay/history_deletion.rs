@@ -1,29 +1,146 @@
+use std::sync::Arc;
+
 use smol_str::SmolStr;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::Label;
 use super::Overlay;
 use super::QueryLine;
-use crate::HistoryDeletionPan;
-use crate::HistoryDeletionView;
 use crate::PreeditField;
 use crate::PreeditState;
 use crate::card::CardStyle;
 use crate::card::ConsentGeometry;
 use crate::layout::FrameLayout;
 
+pub enum HistoryDeletionPan {
+    Columns(isize),
+    Page { forward: bool },
+    Edge { forward: bool },
+}
+
+pub struct HistoryDeletionRow {
+    command: HistoryReviewText,
+    cwd: HistoryReviewText,
+}
+
+impl HistoryDeletionRow {
+    pub fn new(
+        command: &str,
+        directory_label: &str,
+    ) -> Self {
+        Self {
+            command: HistoryReviewText::new(command, true),
+            cwd: HistoryReviewText::new(directory_label, false),
+        }
+    }
+}
+
+/// History deletion results in display order, shared between redraws.
+#[derive(Clone)]
+pub struct HistoryDeletionView {
+    ready: bool,
+    query: String,
+    rows: Arc<[Arc<HistoryDeletionRow>]>,
+    // Scrolling changes the visible slice of the same reviewed results.
+    pub scroll: usize,
+    text_scroll: usize,
+    max_columns: (usize, usize),
+    presented: crate::consent::ConsentPresentation,
+}
+
+impl HistoryDeletionView {
+    pub fn new(
+        query: String,
+        rows: Arc<[Arc<HistoryDeletionRow>]>,
+    ) -> Self {
+        let max_columns = rows.iter().fold((0, 0), |(command, cwd), row| {
+            (command.max(row.command.width()), cwd.max(row.cwd.width()))
+        });
+        Self {
+            ready: true,
+            query,
+            rows,
+            scroll: 0,
+            text_scroll: 0,
+            max_columns,
+            presented: Default::default(),
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    pub fn rows(&self) -> &[Arc<HistoryDeletionRow>] {
+        &self.rows
+    }
+
+    pub fn mark_pending(&mut self) {
+        if self.ready {
+            self.ready = false;
+            self.invalidate_presentation();
+        }
+    }
+
+    /// Show the edited query while awaiting results. Only a new view can pair
+    /// the query with reviewable rows and their measured widths.
+    pub fn set_pending_query(
+        &mut self,
+        query: String,
+    ) {
+        self.query = query;
+        self.ready = false;
+        self.invalidate_presentation();
+    }
+
+    pub(crate) fn max_columns(&self) -> (usize, usize) {
+        self.max_columns
+    }
+
+    pub fn acknowledge_if_reviewable(
+        &self,
+        geometry: crate::card::ConsentGeometry,
+        now: utils41::Instant,
+    ) {
+        let visible = self.ready
+            && !self.query.trim().is_empty()
+            && !self.rows.is_empty()
+            && history_deletion_visible_rows(geometry) > 0;
+        self.presented.acknowledge(geometry, visible, now);
+    }
+
+    pub fn was_presented_at(
+        &self,
+        geometry: crate::card::ConsentGeometry,
+    ) -> bool {
+        self.presented.is_presented_at(geometry)
+    }
+
+    pub fn invalidate_presentation(&mut self) {
+        self.presented.invalidate();
+    }
+
+    pub(crate) fn clear_presentation(&self) {
+        self.presented.clear();
+    }
+}
+
 const HEADER_ROWS: usize = 5;
 const TEXT_CHECKPOINT_COLUMNS: usize = 32;
 const MAX_GRAPHEME_BYTES: usize = 64;
 
-pub(crate) struct HistoryReviewText {
+struct HistoryReviewText {
     escaped: String,
     checkpoints: Vec<(usize, usize)>,
     width: usize,
 }
 
 impl HistoryReviewText {
-    pub(crate) fn new(
+    fn new(
         text: &str,
         escape_backslash: bool,
     ) -> Self {
@@ -54,7 +171,7 @@ impl HistoryReviewText {
         }
     }
 
-    pub(crate) fn width(&self) -> usize {
+    fn width(&self) -> usize {
         self.width
     }
 
@@ -188,17 +305,13 @@ pub fn history_deletion_visible_rows(geometry: ConsentGeometry) -> usize {
 pub fn history_deletion(
     history_view: &HistoryDeletionView,
     layout: &FrameLayout,
-    style: &CardStyle,
     (surface_w, surface_h): (f32, f32),
     preedit: Option<&PreeditState>,
     fonts: &mut font41::FontSystem,
 ) -> Overlay {
+    let style = CardStyle::consent(layout.cell_h);
     let mut overlay = Overlay::default();
-    let panel = history_panel(ConsentGeometry {
-        cell: (layout.cell_w, layout.cell_h),
-        surface: (surface_w, surface_h),
-        tab_bar_h: layout.tab_bar_h,
-    });
+    let panel = history_panel(ConsentGeometry::from_layout(layout, (surface_w, surface_h)));
     if panel.width == 0 || panel.header_rows == 0 {
         return overlay;
     }
@@ -221,7 +334,7 @@ pub fn history_deletion(
     let text_fg = style.text;
     let hint_fg = style.muted;
 
-    overlay.card((panel_x, panel_y, panel_w, panel_h), style);
+    overlay.card((panel_x, panel_y, panel_w, panel_h), &style);
     let label_x = panel_x + layout.cell_w;
     let resize = panel.result_rows == 0;
     let title = if resize {
@@ -241,7 +354,7 @@ pub fn history_deletion(
     if panel.header_rows >= 2 && text_cells > 0 {
         overlay.item(
             (panel_x, panel_y + layout.cell_h, panel_w, layout.cell_h),
-            style,
+            &style,
             style.control,
         );
         QueryLine {
@@ -312,7 +425,7 @@ pub fn history_deletion(
         let row_y = panel_y + (visible_idx + panel.header_rows) as f32 * layout.cell_h;
         overlay.item(
             (panel_x, row_y, panel_w, layout.cell_h),
-            style,
+            &style,
             style.control,
         );
         overlay.labels.extend([
@@ -322,6 +435,7 @@ pub fn history_deletion(
                 y: row_y,
                 color: text_fg,
                 round_y_up: false,
+                text_band: None,
             },
             Label {
                 cells: entry.cwd.cells(text_scroll, cwd_cells, fonts),
@@ -329,6 +443,7 @@ pub fn history_deletion(
                 y: row_y,
                 color: hint_fg,
                 round_y_up: false,
+                text_band: None,
             },
         ]);
     }
@@ -341,7 +456,7 @@ pub fn history_deletion(
         panel_y + panel.header_rows as f32 * layout.cell_h,
         layout.cell_w,
         layout.cell_h,
-        style,
+        &style,
         &mut overlay,
     );
     overlay
@@ -386,7 +501,6 @@ fn compact_history_review_paints_whole_result_rows_and_can_scroll() {
         block_y_offset: 0.0,
         sticky_prompt_at_top: false,
     };
-    let style = CardStyle::consent(layout.cell_h);
     let mut view = HistoryDeletionView::new(
         "cargo".into(),
         ["cargo test", "cargo build"]
@@ -401,8 +515,7 @@ fn compact_history_review_paints_whole_result_rows_and_can_scroll() {
             tab_bar_h: 24.0,
         };
         view.acknowledge_if_reviewable(geometry, utils41::Instant::now());
-        let overlay =
-            history_deletion(&view, &layout, &style, size, None, &mut super::test_fonts());
+        let overlay = history_deletion(&view, &layout, size, None, &mut super::test_fonts());
         let labels: Vec<_> = overlay
             .labels
             .iter()
@@ -432,7 +545,6 @@ fn panning_reaches_both_escaped_tails_in_a_compact_review() {
         block_y_offset: 0.0,
         sticky_prompt_at_top: false,
     };
-    let style = CardStyle::consent(layout.cell_h);
     let geometry = ConsentGeometry {
         cell: (8.0, 16.0),
         surface: (104.0, 88.0),
@@ -446,7 +558,6 @@ fn panning_reaches_both_escaped_tails_in_a_compact_review() {
         let overlay = history_deletion(
             view,
             &layout,
-            &style,
             geometry.surface,
             None,
             &mut super::test_fonts(),

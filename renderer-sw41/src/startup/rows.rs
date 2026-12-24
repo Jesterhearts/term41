@@ -5,21 +5,21 @@ use font41::FontSystem;
 use font41::attrs::CellAttrs;
 use renderer41::frame_state::FrameCursor;
 use renderer41::layout::FrameLayout;
+use renderer41::layout::TextCursor;
 use renderer41::layout::row_hidden_by_sticky_prompt;
-use renderer41::layout::snapshot_row_y;
+use renderer41::layout::snapshot_row_clip_bottom;
 use renderer41::layout::snapshot_row_y_edges;
+use renderer41::layout::text_cursor;
 use renderer41::paint::ImageCoverage;
-use renderer41::paint::TextCursor;
 use renderer41::paint::blink_animation_enabled;
 use renderer41::paint::block_cursor_columns;
 use renderer41::paint::cell_background_spans;
 use renderer41::paint::gutter_fill_bg_for_col0;
 use renderer41::paint::pixel_edge;
 use renderer41::paint::resolve_painted_row_cell;
-use renderer41::paint::text_cursor;
 use renderer41::paint::visible_row_cols;
 use renderer41::text::GlyphRaster;
-use renderer41::text::drcs_geometry_class;
+use renderer41::text::drcs_context;
 use renderer41::text::place_terminal_glyph;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
@@ -81,22 +81,14 @@ fn drawable_rows<'a>(
         ..
     } = *paint;
     let surface_bottom = height as f32;
-    let terminal_bottom = snap
-        .status_line_row
-        .map_or(surface_bottom, |row| snapshot_row_y(row, snap, layout));
     let block_cursor = cursor.filter(|cursor| cursor.shape == CursorShape::Block);
     rows.iter().filter_map(move |row| {
         if row_hidden_by_sticky_prompt(row, snap, layout) {
             return None;
         }
         let index = row.screen_row;
-        let is_status = snap.status_line_row == Some(index);
         let (top, nominal_bottom) = snapshot_row_y_edges(index, snap, layout);
-        let clip_bottom = if is_status {
-            surface_bottom
-        } else {
-            terminal_bottom
-        };
+        let clip_bottom = snapshot_row_clip_bottom(index, snap, layout, surface_bottom);
         // Shifted rows can fall below the status row.
         if pixel_edge(top) >= pixel_edge(clip_bottom) {
             return None;
@@ -204,10 +196,7 @@ pub(super) fn paint_content(
         ..
     } = *paint;
     shaped.begin_frame(snap, font_system);
-    let drcs = drcs_geometry_class(snap).map(|geometry| font41::DrcsContext {
-        geometry,
-        glyphs: &snap.drcs_glyphs,
-    });
+    let drcs = Some(drcs_context(snap));
     for drawable in drawable_rows(paint, cursor) {
         let DrawableRow {
             row,
@@ -364,20 +353,15 @@ pub(super) fn paint_cursor_overlay(
             continue;
         };
         let Some(([x, y, w, h], color)) =
-            renderer41::paint::bar_cursor_rect(snap, row, col, *shape, layout)
+            renderer41::paint::bar_cursor_rect(snap, row, col, *shape, layout, (top, bottom))
         else {
             continue;
-        };
-        let cursor_bottom = if *shape == CursorShape::Beam {
-            bottom
-        } else {
-            (y + h).min(bottom)
         };
         fill_rect_rgba(
             buffer,
             width,
             height,
-            rect_from_edges(x, y.max(top), x + w, cursor_bottom),
+            rect_from_edges(x, y, x + w, y + h),
             color.color,
             color.alpha,
         );

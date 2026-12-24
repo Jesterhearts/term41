@@ -128,7 +128,7 @@ pub(crate) fn present_startup_frame(
             return finish_software_presentation(&mut host.startup, window, delay);
         }
     };
-    if presenter.sync_loaded_fonts() && host.startup.release_tx.is_none() {
+    if presenter.painter_mut().sync_loaded_fonts() && host.startup.release_tx.is_none() {
         host.render.thread_handle.notify();
     }
     let Some(tab) = host.input.endpoints.get(&tab_id) else {
@@ -177,7 +177,7 @@ pub(crate) fn present_startup_frame(
         tab,
         |snap| {
             renderer41::layout::FrameLayout::snapshot_row_pitch(
-                presenter.font_system().cell_height(),
+                presenter.painter().fonts().cell_height(),
                 !tabs.is_empty(),
                 size.height,
                 snap,
@@ -212,8 +212,8 @@ pub(crate) fn present_startup_frame(
     if success {
         let tab_bar = PresentedTabBar::new(
             size.width,
-            presenter.font_system().cell_width(),
-            presenter.font_system().cell_height(),
+            presenter.painter().fonts().cell_width(),
+            presenter.painter().fonts().cell_height(),
             tab_slots,
             &tabs,
         );
@@ -349,7 +349,9 @@ fn software_background_only_frame_schedules_live_wallpaper_redraw() {
         .join("image41/tests/fixtures/vp8-25fps.webm");
     let mut playback = BackgroundPlayback::open_with_activity(&path, false, false).unwrap();
     let first = playback.first_frame().unwrap();
-    presenter.set_startup_background(path.clone(), 1.0, playback, Some(first));
+    presenter
+        .painter_mut()
+        .set_startup_background(path.clone(), 1.0, playback, Some(first));
     let (mut host, _) = super::headless_host();
     host.startup.launch_presented = true;
     host.startup.presenter = Some(presenter);
@@ -361,6 +363,7 @@ fn software_background_only_frame_schedules_live_wallpaper_redraw() {
         .presenter
         .as_mut()
         .unwrap()
+        .painter_mut()
         .set_background(Some((path, None)), 1.0, false);
     assert!(present_startup_frame(&mut host, &window));
     assert!(host.startup.next_redraw.is_some());

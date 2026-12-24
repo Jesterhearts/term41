@@ -7,8 +7,10 @@ use unicode_segmentation::UnicodeSegmentation;
 use utils41::Instant;
 
 use crate::card::ConsentGeometry;
-use crate::card::ConsentPresentation;
+use crate::consent::ConsentPresentation;
+use crate::layout::point_in_rect;
 use crate::text::reserved_columns;
+use crate::text::wrap_sanitized_lines;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PermissionChoice {
@@ -102,7 +104,7 @@ impl PermissionModal {
             let can_deny = cw > 0.0 && sw >= 6.0 * cw && height >= 2;
             let text_rows = height.saturating_sub(if can_deny { 3 } else { 1 });
             let lines: Vec<_> = if cw > 0.0 && columns > 0 && text_rows > 0 {
-                permission_lines("Resize to see details", columns)
+                wrap_sanitized_lines("Resize to see details", columns)
                     .into_iter()
                     .take(text_rows)
                     .collect()
@@ -283,7 +285,7 @@ impl PermissionPrompt {
             return Arc::clone(wrapped);
         }
 
-        let lines = permission_lines(&self.feature, columns);
+        let lines = wrap_sanitized_lines(&self.feature, columns);
         let mut reviewed_bytes = Vec::with_capacity(lines.len() + 1);
         reviewed_bytes.push(0);
         let mut total = 0;
@@ -304,38 +306,6 @@ impl PermissionPrompt {
         *cache = Some(Arc::clone(&wrapped));
         wrapped
     }
-}
-
-pub(crate) fn permission_lines(
-    feature: &str,
-    width: usize,
-) -> Vec<String> {
-    let mut lines = Vec::new();
-    for line in feature.lines() {
-        let sanitized = terminal41::single_line_display_text(line, Some('?'));
-        let mut cells = 0;
-        let mut start = 0;
-        for (offset, grapheme) in sanitized.grapheme_indices(true) {
-            let grapheme_width = reserved_columns(grapheme);
-            if cells != 0 && cells + grapheme_width > width {
-                lines.push(sanitized[start..offset].to_owned());
-                cells = 0;
-                start = offset;
-            }
-            cells += grapheme_width;
-        }
-        lines.push(sanitized[start..].to_owned());
-    }
-    lines
-}
-
-fn point_in_rect(
-    x: f32,
-    y: f32,
-    rect: (f32, f32, f32, f32),
-) -> bool {
-    let (rx, ry, rw, rh) = rect;
-    x >= rx && x < rx + rw && y >= ry && y < ry + rh
 }
 
 #[cfg(test)]
@@ -416,7 +386,7 @@ mod tests {
                 now += Duration::from_secs(1);
             }
         }
-        assert_eq!(details, permission_lines(&feature, 76));
+        assert_eq!(details, wrap_sanitized_lines(&feature, 76));
         assert_eq!(details[1..].concat(), url);
         let button = modal
             .layout(geometry)
@@ -505,7 +475,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&first.lines, &rewrapped.lines));
         assert_eq!(
             rewrapped.lines(),
-            &permission_lines(&feature, 31)[..rewrapped.lines().len()]
+            &wrap_sanitized_lines(&feature, 31)[..rewrapped.lines().len()]
         );
         assert_eq!(modal.navigate_with_review_progress(wider, true, now), None);
         modal.acknowledge_if_readable(wider, now);
@@ -518,11 +488,11 @@ mod tests {
     #[test]
     fn permission_details_mark_hidden_characters_and_keep_explicit_lines() {
         assert_eq!(
-            permission_lines("👩\u{200d}💻\u{2028}a", 32),
+            wrap_sanitized_lines("👩\u{200d}💻\u{2028}a", 32),
             ["👩\u{200d}💻?a"]
         );
         assert_eq!(
-            permission_lines("Read\r\n/a\u{2028}b\u{2029}c\u{202e}d\t e\u{301}", 32),
+            wrap_sanitized_lines("Read\r\n/a\u{2028}b\u{2029}c\u{202e}d\t e\u{301}", 32),
             ["Read", "/a?b?c?d? e\u{301}"]
         );
     }
@@ -530,7 +500,7 @@ mod tests {
     #[test]
     fn permission_details_wrap_without_losing_the_path() {
         assert_eq!(
-            permission_lines("Read\n/path/to/file", 8),
+            wrap_sanitized_lines("Read\n/path/to/file", 8),
             ["Read", "/path/to", "/file"]
         );
     }

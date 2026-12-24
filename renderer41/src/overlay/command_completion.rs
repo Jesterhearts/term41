@@ -52,19 +52,14 @@ pub fn command_completion(
     let mut paint = Vec::new();
     let preview = editor.completion.as_ref().filter(|text| !text.is_empty());
     if let Some(text) = preview.filter(|_| editor.cursor == editor.text.len()) {
-        let cells = super::truncated_cells(fonts, text, completion.cols);
-        if let Some(background) = inline_preview_background(snap, caret_row, col, cells.len()) {
-            paint.push(CompletionPaint::Label {
-                label: Label::new(
-                    cells,
-                    completion.x,
-                    completion.y,
-                    inline_preview_color(background),
-                ),
-                background,
-                ghost: true,
-            });
-        }
+        paint.extend(inline_preview(
+            snap,
+            caret_row,
+            col,
+            &completion,
+            text,
+            fonts,
+        ));
     }
     let (candidates, selected_index) = if editor.candidates.is_empty() {
         let Some(preview) = preview.filter(|_| paint.is_empty()) else {
@@ -105,24 +100,13 @@ pub fn command_completion(
     let list_x = completion
         .x
         .min(layout.gutter_px + snap.viewport_cols as f32 * layout.cell_w - list_w);
-    let (top, bottom) = if list_y < completion.y {
-        (layout.tab_bar_h, completion.y)
-    } else {
-        (
-            completion.y + layout.cell_h,
-            layout.tab_bar_h + snap.viewport_rows as f32 * layout.cell_h,
-        )
-    };
-    let [top, bottom] = [top, bottom].map(|edge| (edge - 0.5).ceil());
-    let mut card = card_paint((list_x, list_y, list_w, list_h), style);
-    card.retain_mut(|span| {
-        let (_, y, _, h) = span.rect;
-        let clipped_y = y.max(top);
-        let clipped_h = (y + h).min(bottom) - clipped_y;
-        span.rect.1 = clipped_y;
-        span.rect.3 = clipped_h;
-        clipped_h > 0.0
-    });
+    let card = completion_card(
+        (list_x, list_y, list_w, list_h),
+        completion.y,
+        snap,
+        layout,
+        style,
+    );
     paint.push(CompletionPaint::Rects(card));
     for (row, candidate) in candidates[first_index..first_index + visible_rows]
         .iter()
@@ -151,6 +135,56 @@ pub fn command_completion(
         });
     }
     paint
+}
+
+fn completion_card(
+    rect: (f32, f32, f32, f32),
+    caret_y: f32,
+    snap: &TermSnapshot,
+    layout: &FrameLayout,
+    style: &CardStyle,
+) -> Vec<CardPaint> {
+    let (top, bottom) = if rect.1 < caret_y {
+        (layout.tab_bar_h, caret_y)
+    } else {
+        (
+            caret_y + layout.cell_h,
+            layout.tab_bar_h + snap.viewport_rows as f32 * layout.cell_h,
+        )
+    };
+    let [top, bottom] = [top, bottom].map(|edge| crate::paint::pixel_edge(edge) as f32);
+    let mut card = card_paint(rect, style);
+    card.retain_mut(|span| {
+        let (_, y, _, h) = span.rect;
+        let clipped_y = y.max(top);
+        let clipped_h = (y + h).min(bottom) - clipped_y;
+        span.rect.1 = clipped_y;
+        span.rect.3 = clipped_h;
+        clipped_h > 0.0
+    });
+    card
+}
+
+fn inline_preview(
+    snap: &TermSnapshot,
+    row: Option<&RowSnapshot>,
+    column: u32,
+    completion: &crate::layout::CommandCompletionLayout,
+    text: &str,
+    fonts: &mut font41::FontSystem,
+) -> Option<CompletionPaint> {
+    let cells = super::truncated_cells(fonts, text, completion.cols);
+    let background = inline_preview_background(snap, row, column, cells.len())?;
+    Some(CompletionPaint::Label {
+        label: Label::new(
+            cells,
+            completion.x,
+            completion.y,
+            inline_preview_color(background),
+        ),
+        background,
+        ghost: true,
+    })
 }
 
 fn inline_preview_color(background: Srgb<u8>) -> Srgb<u8> {
@@ -312,7 +346,6 @@ mod tests {
         let prompt = crate::overlay::recording_popup(
             &confirmation,
             &layout,
-            &style,
             (332.0, 88.0),
             &mut test_fonts(),
         );

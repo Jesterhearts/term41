@@ -30,11 +30,17 @@ pub fn command_palette_row_at(
 ) -> Option<usize> {
     let panel = palette_layout(view, cell, surface, tab_bar_h)?;
     let rows_y = panel.y + (panel.header_padding + 1) as f32 * cell.1;
-    (x >= panel.x
-        && x < panel.x + panel.width
-        && y >= rows_y
-        && y < rows_y + panel.visible_rows as f32 * cell.1)
-        .then(|| panel.first_row + ((y - rows_y) / cell.1) as usize)
+    crate::layout::point_in_rect(
+        x,
+        y,
+        (
+            panel.x,
+            rows_y,
+            panel.width,
+            panel.visible_rows as f32 * cell.1,
+        ),
+    )
+    .then(|| panel.first_row + ((y - rows_y) / cell.1) as usize)
 }
 
 pub fn command_palette_can_accept(
@@ -213,6 +219,7 @@ pub fn command_palette(
             y: query_y,
             color: text_fg,
             round_y_up: false,
+            text_band: None,
         });
     }
 
@@ -239,6 +246,7 @@ pub fn command_palette(
             y: row_y,
             color: text_fg,
             round_y_up: false,
+            text_band: None,
         });
     }
     overlay

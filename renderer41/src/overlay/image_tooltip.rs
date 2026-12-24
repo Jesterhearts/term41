@@ -26,10 +26,11 @@ pub fn image_tooltip(
         .filter(|image| {
             let clip = content.for_image(image, layout);
             let (left, top, width, height) = layout.image_rect(image);
-            x >= left.max(clip.left)
-                && x < (left + width).min(clip.right)
-                && y >= top.max(clip.top)
-                && y < (top + height).min(clip.bottom)
+            let right = (left + width).min(clip.right);
+            let bottom = (top + height).min(clip.bottom);
+            let left = left.max(clip.left);
+            let top = top.max(clip.top);
+            crate::layout::point_in_rect(x, y, (left, top, right - left, bottom - top))
         })
         .max_by(|left, right| image_render_order(left, right, layout))?;
     let name = image.name.as_deref()?.trim();
@@ -64,6 +65,7 @@ pub fn image_tooltip(
         y: top + layout.cell_h * 0.25,
         color: style.text,
         round_y_up: false,
+        text_band: None,
     });
     Some(overlay)
 }

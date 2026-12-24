@@ -1,8 +1,8 @@
-use super::FgGeometry;
 use super::FgVertex;
 use super::ImageGeometry;
 use super::ImageVertex;
 use super::geometry::PageGeometry;
+use super::geometry::PaintLayer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PageDrawRange {
@@ -184,15 +184,6 @@ impl<V: bytemuck::Pod + Copy> PageGeometryUpload<V> {
     }
 }
 
-pub(super) fn upload_fg_geometry(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    upload: &mut PageGeometryUpload<FgVertex>,
-    geometry: &FgGeometry,
-) {
-    upload_page_geometry(device, queue, upload, geometry, "fg_verts", "fg_idx");
-}
-
 pub(super) fn upload_image_geometry(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -215,25 +206,44 @@ fn upload_page_geometry<V: bytemuck::Pod>(
 }
 
 #[derive(Default)]
+pub(super) struct PaintLayerUpload {
+    pub(super) bg: GeometryUpload,
+    pub(super) fg: PageGeometryUpload<FgVertex>,
+}
+
+impl PaintLayerUpload {
+    pub(super) fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layer: &PaintLayer,
+        (bg_vertices, bg_indices): (&'static str, &'static str),
+    ) {
+        self.bg.upload(
+            device,
+            queue,
+            bg_vertices,
+            bg_indices,
+            &layer.bg.vertices,
+            &layer.bg.indices,
+        );
+        upload_page_geometry(device, queue, &mut self.fg, &layer.fg, "fg_verts", "fg_idx");
+    }
+}
+
+#[derive(Default)]
 pub(super) struct RendererUploads {
     pub(super) surface_clear: GeometryUpload,
     pub(super) terminal_clear: GeometryUpload,
-    pub(super) terminal_bg: GeometryUpload,
     pub(super) terminal_decorations: GeometryUpload,
     pub(super) terminal_cursor: GeometryUpload,
-    pub(super) bg: GeometryUpload,
-    pub(super) terminal_overlay_bg: GeometryUpload,
-    pub(super) overlay_bg: GeometryUpload,
-    pub(super) top_overlay_bg: GeometryUpload,
-    pub(super) toast_bg: GeometryUpload,
-    pub(super) dialog_bg: GeometryUpload,
-    pub(super) terminal_fg: PageGeometryUpload<FgVertex>,
-    pub(super) fg: PageGeometryUpload<FgVertex>,
-    pub(super) terminal_overlay_fg: PageGeometryUpload<FgVertex>,
-    pub(super) overlay_fg: PageGeometryUpload<FgVertex>,
-    pub(super) top_overlay_fg: PageGeometryUpload<FgVertex>,
-    pub(super) toast_fg: PageGeometryUpload<FgVertex>,
-    pub(super) dialog_fg: PageGeometryUpload<FgVertex>,
+    pub(super) chrome: PaintLayerUpload,
+    pub(super) terminal: PaintLayerUpload,
+    pub(super) terminal_overlay: PaintLayerUpload,
+    pub(super) overlay: PaintLayerUpload,
+    pub(super) top_overlay: PaintLayerUpload,
+    pub(super) toast: PaintLayerUpload,
+    pub(super) dialog: PaintLayerUpload,
     pub(super) under_image: PageGeometryUpload<ImageVertex>,
     pub(super) middle_image: PageGeometryUpload<ImageVertex>,
     pub(super) over_image: PageGeometryUpload<ImageVertex>,
@@ -242,6 +252,7 @@ pub(super) struct RendererUploads {
 #[cfg(test)]
 mod tests {
     use super::super::ClipRect;
+    use super::super::FgGeometry;
     use super::super::geometry::push_fg_quad;
     use super::super::geometry::push_page_quad;
     use super::super::images::ImageQuad;

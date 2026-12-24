@@ -7,7 +7,6 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::card::CardStyle;
 use crate::tab_ui::fit_menu_rows;
 use crate::tab_ui::menu_row_bounds;
-use crate::text::char_prefix;
 use crate::text::reserved_columns;
 
 pub struct GutterMenuItem {
@@ -80,6 +79,7 @@ pub struct GutterPopupLayout<'a> {
     popup: &'a GutterPopup,
     bounds: Rect,
     cell_w: f32,
+    surface_w: f32,
     header_rows: usize,
     preview: Vec<&'a str>,
     items: &'static [GutterMenuItem],
@@ -140,6 +140,7 @@ impl<'a> GutterPopupLayout<'a> {
             // backends.
             bounds: (x.round(), y, width, height),
             cell_w,
+            surface_w: window_w,
             header_rows,
             preview,
             items,
@@ -152,10 +153,6 @@ impl<'a> GutterPopupLayout<'a> {
 
     pub fn text_x(&self) -> f32 {
         self.bounds.0 + self.cell_w * 0.5
-    }
-
-    pub fn max_label_chars(&self) -> usize {
-        (self.bounds.2 / self.cell_w - 1.0).max(1.0) as usize
     }
 
     fn row_bounds(
@@ -182,14 +179,7 @@ impl<'a> GutterPopupLayout<'a> {
             .duration_text
             .as_deref()
             .filter(|_| self.header_rows > self.preview.len())
-            .map(|label| {
-                (
-                    char_prefix(label, self.max_label_chars()),
-                    self.row_bounds(0),
-                    style.muted,
-                    false,
-                )
-            });
+            .map(|label| (label, self.row_bounds(0), style.muted, false));
         let text_color = style.text;
         let offset = self.header_rows - self.preview.len();
         let preview =
@@ -213,6 +203,22 @@ impl<'a> GutterPopupLayout<'a> {
         )
     }
 
+    pub fn to_overlay(
+        &self,
+        style: &CardStyle,
+        fonts: &mut font41::FontSystem,
+    ) -> crate::overlay::Overlay {
+        crate::overlay::menu_overlay(
+            self.bounds,
+            self.text_x(),
+            (self.cell_w, self.surface_w),
+            self.paint_rows(style)
+                .map(|row| (row.label, row.bounds, row.text_color, row.highlighted)),
+            style,
+            fonts,
+        )
+    }
+
     /// Find the action and hover index at a window position. The header has no
     /// action.
     pub fn item_at(
@@ -221,9 +227,8 @@ impl<'a> GutterPopupLayout<'a> {
     ) -> Option<(GutterMenuAction, usize)> {
         self.item_rows()
             .enumerate()
-            .find_map(|(idx, (item, (left, top, w, h)))| {
-                ((left..left + w).contains(&x) && (top..top + h).contains(&y))
-                    .then_some((item.action, idx))
+            .find_map(|(idx, (item, bounds))| {
+                crate::layout::point_in_rect(x, y, bounds).then_some((item.action, idx))
             })
     }
 }
@@ -316,7 +321,11 @@ mod tests {
                 assert_eq!(layout.item_at((left, top)), None);
                 let header = paint_rows.next().expect("duration header");
                 assert_eq!(header.bounds, (left, top, width, 16.0));
-                assert_eq!(header.label, "\u{e9}".repeat(19));
+                assert_eq!(header.label, popup.duration_text.as_deref().unwrap());
+                let mut fonts = font41::FontSystem::embedded(16.0, 1);
+                let overlay = layout.to_overlay(&style, &mut fonts);
+                assert!(overlay.labels[0].cells.len() <= 19);
+                assert!(overlay.labels[0].cells.concat().ends_with('\u{2026}'));
                 assert_eq!(header.text_color, style.muted);
                 assert!(!header.highlighted);
             } else {

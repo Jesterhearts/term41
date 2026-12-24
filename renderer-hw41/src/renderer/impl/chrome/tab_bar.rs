@@ -1,23 +1,40 @@
+use std::time::Duration;
+
+use config41::ColorPalette;
+use font41::FontSystem;
+use font41::attrs::CellAttrs;
+use renderer41::TabBarEntry;
+use renderer41::TabBarHover;
 use renderer41::TabMenuLayout;
 use renderer41::card::CardStyle;
+use renderer41::layout::FrameLayout;
 use renderer41::paint::PaintedTabBar;
 use renderer41::paint::TabTooltip;
+use renderer41::paint::build_tab_bar_plan;
 use renderer41::paint::dragged_tab_rects;
 use renderer41::paint::tab_bar_rects;
 use renderer41::paint::tab_title_offset;
-use renderer41::paint::tab_tooltip_y;
+use renderer41::paint::tab_tooltip_layout;
+use smol_str::SmolStr;
 
-use super::super::*;
+use super::super::geometry::FgGeometry;
+use super::super::geometry::PaintLayer;
+use super::super::vertices::BgVertex;
+use super::super::vertices::pack_color;
+use super::super::vertices::push_rect;
+use super::GlyphUploader;
 use super::popup::push_card;
-use super::popup::push_card_item;
+use super::popup::render_overlay;
 
 pub(in crate::renderer::r#impl) fn render_tab_bar(
-    renderer: &mut Renderer,
+    uploader: &mut GlyphUploader<'_>,
     font_system: &mut FontSystem,
     tabs: &[TabBarEntry],
     palette: &ColorPalette,
     new_tab_text: SmolStr,
-    controls: &WindowControls,
+    controls: (Option<TabBarHover>, bool),
+    (surface_w, surface_h): (f32, f32),
+    elapsed: Duration,
     bar_h: f32,
     bg_vertices: &mut Vec<BgVertex>,
     bg_indices: &mut Vec<u32>,
@@ -34,20 +51,17 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
     let label_y = ((bar_h - cell_h) * 0.5).round();
     let title_y = label_y + tab_title_offset(cell_h);
     let baseline = font_system.baseline_offset();
-    let surface_w = renderer.surface_config.width as f32;
-    let surface_h = renderer.surface_config.height as f32;
     let plan = build_tab_bar_plan(
         tabs,
         palette,
         new_tab_text,
-        controls.hovered,
-        controls.maximized,
+        controls.0,
+        controls.1,
         surface_w,
         font_system,
     );
 
     let label_fg = pack_color(&plan.label_fg, 255);
-    let elapsed = renderer.app_started.elapsed();
     let bar_rects = tab_bar_rects(&plan, surface_w, cell_w, bar_h, elapsed);
     let drag_rects = dragged_tab_rects(&plan, cell_w, bar_h, elapsed);
     for (rects, tabs, vertices, indices, labels) in [
@@ -79,7 +93,7 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
         }
         for tab in tabs {
             super::shape_and_render_label(
-                renderer,
+                uploader,
                 font_system,
                 &tab.label,
                 CellAttrs::empty(),
@@ -96,9 +110,9 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
     }
 
     super::shape_and_render_label(
-        renderer,
+        uploader,
         font_system,
-        &plan.new_tab_button.label.to_smolstr(),
+        &plan.new_tab_button.label,
         CellAttrs::empty(),
         plan.new_tab_button.x,
         label_y,
@@ -112,7 +126,7 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
 
     for button in &plan.buttons {
         super::shape_and_render_label(
-            renderer,
+            uploader,
             font_system,
             button.label,
             CellAttrs::empty(),
@@ -127,56 +141,40 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
         );
     }
 
-    // ---- Tab context menu ----
-    if let Some((menu_x, hovered_idx)) = controls.tab_menu {
-        let layout = TabMenuLayout::new(menu_x, (cell_w, cell_h), bar_h, (surface_w, surface_h));
-        let style = CardStyle::new(palette, cell_h);
-        push_card(
-            layout.bounds(),
-            &style,
-            overlay_bg_vertices,
-            overlay_bg_indices,
-        );
-
-        let text_x = layout.text_x();
-        let menu_label_fg = pack_color(&style.text, 255);
-        for row in layout.paint_rows(hovered_idx) {
-            if row.highlighted {
-                push_card_item(
-                    row.bounds,
-                    &style,
-                    style.highlight,
-                    overlay_bg_vertices,
-                    overlay_bg_indices,
-                );
-            }
-
-            super::shape_popup_line(
-                renderer,
-                font_system,
-                row.label,
-                text_x,
-                row.bounds.1,
-                baseline,
-                cell_w,
-                row.bounds.3,
-                menu_label_fg,
-                overlay_fg,
-            );
-        }
-    }
-
     PaintedTabBar {
         spark_animates: plan.spark_animates((surface_w, surface_h), bar_h),
         tooltip: plan.tooltip,
     }
 }
 
+pub(in crate::renderer::r#impl) fn render_tab_context_menu(
+    uploader: &mut GlyphUploader<'_>,
+    fonts: &mut FontSystem,
+    (x, hovered): (f32, Option<usize>),
+    layout: &FrameLayout,
+    surface: (f32, f32),
+    style: &CardStyle,
+    layer: &mut PaintLayer,
+) {
+    let menu = TabMenuLayout::new(x, (layout.cell_w, layout.cell_h), layout.tab_bar_h, surface);
+    let overlay = menu.to_overlay(hovered, style, fonts);
+    render_overlay(
+        uploader,
+        fonts,
+        overlay,
+        layout,
+        &mut layer.bg.vertices,
+        &mut layer.bg.indices,
+        &mut layer.fg,
+    );
+}
+
 pub(in crate::renderer::r#impl) fn render_tab_tooltip(
-    renderer: &mut Renderer,
+    uploader: &mut GlyphUploader<'_>,
     font_system: &mut FontSystem,
     tooltip: &TabTooltip,
     tab_bar_h: f32,
+    surface_h: f32,
     style: &CardStyle,
     bg_vertices: &mut Vec<BgVertex>,
     bg_indices: &mut Vec<u32>,
@@ -185,22 +183,12 @@ pub(in crate::renderer::r#impl) fn render_tab_tooltip(
     let cell_w = font_system.cell_width() as f32;
     let cell_h = font_system.cell_height() as f32;
     let baseline = font_system.baseline_offset();
-    let height = ((tooltip.lines.len() as f32 + 0.5) * cell_h).round();
-    let y = tab_tooltip_y(
-        tab_bar_h,
-        height,
-        renderer.surface_config.height as f32,
-        cell_h,
-    );
-    push_card(
-        (tooltip.x, y, tooltip.width, height),
-        style,
-        bg_vertices,
-        bg_indices,
-    );
+    let panel = tab_tooltip_layout(tooltip, tab_bar_h, surface_h, cell_h);
+    let (_, y, _, _) = panel;
+    push_card(panel, style, bg_vertices, bg_indices);
     for (idx, line) in tooltip.lines.iter().enumerate() {
         super::shape_and_render_label(
-            renderer,
+            uploader,
             font_system,
             line,
             tooltip.line_attrs(idx),

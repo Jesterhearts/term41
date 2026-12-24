@@ -53,6 +53,7 @@ fn blend_premultiplied_rgba_over(
     (out_r << 16) | (out_g << 8) | out_b
 }
 
+#[cfg(test)]
 pub(super) fn blit_glyph(
     buffer: &mut [u32],
     width: usize,

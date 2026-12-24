@@ -1,3 +1,6 @@
+use font41::attrs::CellAttrs;
+use renderer41::GutterPopup;
+use terminal41::VisibleImage;
 #[cfg(target_os = "linux")]
 use terminal41::test_support::TestTerm;
 
@@ -39,7 +42,7 @@ fn device_loss_wakes_every_registered_render_host() {
 #[cfg(target_os = "linux")]
 fn ready_frame(renderer: &mut Renderer) -> AcquiredFrame {
     let frame = renderer.acquire_frame().expect("start Wayland frame");
-    renderer.acquisition.wait_until_ready();
+    renderer.presentation.acquisition.wait_until_ready();
     frame
 }
 
@@ -136,9 +139,12 @@ fn wallpaper_replays_presented_chrome(event_loop: &winit::event_loop::EventLoop<
                 .is_some()
         );
     }
-    assert!(renderer.uploads.fg.is_drawable());
+    assert!(renderer.uploads.chrome.fg.is_drawable());
     let chrome_height = renderer41::layout::tab_bar_height(fonts.cell_height()) as usize;
-    let before = frame_pixels(&renderer, &renderer.reusable.as_ref().unwrap().source);
+    let before = frame_pixels(
+        &renderer,
+        &renderer.presentation.reusable.as_ref().unwrap().source,
+    );
     let deadline = Instant::now() + Duration::from_secs(5);
     while let Some(wait) = renderer
         .background_frame_wait()
@@ -149,15 +155,18 @@ fn wallpaper_replays_presented_chrome(event_loop: &winit::event_loop::EventLoop<
     }
     assert!(renderer.render_wallpaper().is_some());
     if renderer.has_pending_frame() {
-        renderer.acquisition.wait_until_ready();
+        renderer.presentation.acquisition.wait_until_ready();
         assert!(renderer.present_pending_scene().is_some());
     }
-    let replay = frame_pixels(&renderer, &renderer.reusable.as_ref().unwrap().source);
+    let replay = frame_pixels(
+        &renderer,
+        &renderer.presentation.reusable.as_ref().unwrap().source,
+    );
     for row in 0..chrome_height {
         assert_eq!(replay[row], before[row], "replayed tab bar row {row}");
     }
     renderer.invalidate_terminal_rows();
-    assert!(renderer.reusable.is_none());
+    assert!(renderer.presentation.reusable.is_none());
 }
 
 #[cfg(target_os = "linux")]
@@ -170,9 +179,9 @@ fn late_acquisition_presents_only_the_latest_dialog(event_loop: &winit::event_lo
     let size = PhysicalSize::new(48 * fonts.cell_width(), 14 * fonts.cell_height());
     let started = Instant::now();
     let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
-    let surface = renderer.surface.clone();
+    let surface = renderer.presentation.surface.clone();
     let (release, gate) = std::sync::mpsc::channel();
-    renderer.acquisition = acquisition::Acquisition::spawn(move || {
+    renderer.presentation.acquisition = acquisition::Acquisition::spawn(move || {
         gate.recv_timeout(Duration::from_secs(5)).unwrap();
         surface.get_current_texture()
     })
@@ -180,8 +189,8 @@ fn late_acquisition_presents_only_the_latest_dialog(event_loop: &winit::event_lo
     let consent = ConsentGeometry {
         cell: (fonts.cell_width() as f32, fonts.cell_height() as f32),
         surface: (
-            renderer.surface_config.width as f32,
-            renderer.surface_config.height as f32,
+            renderer.presentation.surface_config.width as f32,
+            renderer.presentation.surface_config.height as f32,
         ),
         tab_bar_h: 0.0,
     };
@@ -212,7 +221,7 @@ fn late_acquisition_presents_only_the_latest_dialog(event_loop: &winit::event_lo
         assert!(!approved(modal));
     }
     release.send(()).unwrap();
-    renderer.acquisition.wait_until_ready();
+    renderer.presentation.acquisition.wait_until_ready();
     assert!(renderer.present_pending_scene().is_some());
     assert!(!approved(&old));
     assert!(approved(&latest));
@@ -258,9 +267,9 @@ fn discarded_selection_matches_clean_pixels(event_loop: &winit::event_loop::Even
             refresh_rows: false,
         },
     ] {
-        let surface = renderer.surface.clone();
+        let surface = renderer.presentation.surface.clone();
         let (release, gate) = std::sync::mpsc::channel();
-        renderer.acquisition = acquisition::Acquisition::spawn(move || {
+        renderer.presentation.acquisition = acquisition::Acquisition::spawn(move || {
             gate.recv_timeout(Duration::from_secs(5)).unwrap();
             surface.get_current_texture()
         })
@@ -327,7 +336,7 @@ fn terminal_layer_reuse_tracks_submitted_frame(event_loop: &winit::event_loop::E
     ] {
         let frame = ready_frame(&mut renderer);
         assert!(render(&mut renderer, frame, &previous, tab, mode).is_some());
-        assert_eq!(renderer.uploads.terminal_fg.is_drawable(), repaints);
+        assert_eq!(renderer.uploads.terminal.fg.is_drawable(), repaints);
     }
 
     let old_frame = ready_frame(&mut renderer);
@@ -335,9 +344,9 @@ fn terminal_layer_reuse_tracks_submitted_frame(event_loop: &winit::event_loop::E
     assert!(render(&mut renderer, old_frame, &previous, second, live).is_some());
     let expected = frame_pixels(&renderer, &source);
 
-    let surface = renderer.surface.clone();
+    let surface = renderer.presentation.surface.clone();
     let (release, gate) = std::sync::mpsc::channel();
-    renderer.acquisition = acquisition::Acquisition::spawn(move || {
+    renderer.presentation.acquisition = acquisition::Acquisition::spawn(move || {
         gate.recv_timeout(Duration::from_secs(5)).unwrap();
         surface.get_current_texture()
     })
@@ -353,7 +362,7 @@ fn terminal_layer_reuse_tracks_submitted_frame(event_loop: &winit::event_loop::E
     let frame = ready_frame(&mut renderer);
     let source = frame.0.clone();
     assert!(render(&mut renderer, frame, &previous, second, frozen).is_some());
-    assert!(renderer.uploads.terminal_fg.is_drawable());
+    assert!(renderer.uploads.terminal.fg.is_drawable());
     assert_eq!(frame_pixels(&renderer, &source), expected);
 }
 
@@ -395,7 +404,7 @@ fn unchanged_rows_repaint_with_a_replacement_raster_context(
     };
     let old = render(&mut renderer, &mut first);
     assert_eq!(render(&mut renderer, &mut first), old);
-    assert!(!renderer.uploads.terminal_fg.is_drawable());
+    assert!(!renderer.uploads.terminal.fg.is_drawable());
 
     let replaced = render(&mut renderer, &mut replacement);
     assert_ne!(replaced, old);
@@ -441,7 +450,7 @@ fn unchanged_rows_repaint_when_color_inputs_change(event_loop: &winit::event_loo
                 )
                 .is_some()
         );
-        let repainted = renderer.uploads.terminal_fg.is_drawable();
+        let repainted = renderer.uploads.terminal.fg.is_drawable();
         (frame_pixels(&renderer, &source), repainted)
     };
     let (mut previous, _) = render(&initial);
@@ -464,6 +473,25 @@ fn frame_waits_are_local_to_each_window(event_loop: &winit::event_loop::EventLoo
     let mut second = wayland_renderer(event_loop, size, start, PowerPreference::default());
     assert_eq!(first.device, second.device);
     assert_eq!(first.queue, second.queue);
+    assert!(Arc::ptr_eq(&first.pipelines, &second.pipelines));
+
+    let alternate_format = match first.presentation.surface_view_format {
+        wgpu::TextureFormat::Rgba8Unorm => wgpu::TextureFormat::Bgra8Unorm,
+        _ => wgpu::TextureFormat::Rgba8Unorm,
+    };
+    let alternate = pipelines_for_format(&first.gpu, alternate_format, &first.glyph_atlas);
+    assert!(!Arc::ptr_eq(&alternate, &first.pipelines));
+    assert!(Arc::ptr_eq(
+        &alternate,
+        &pipelines_for_format(&second.gpu, alternate_format, &second.glyph_atlas),
+    ));
+
+    let other = wayland_renderer(event_loop, size, start, PowerPreference::LowPower);
+    assert_ne!(first.device, other.device);
+    assert!(!Arc::ptr_eq(
+        &alternate,
+        &pipelines_for_format(&other.gpu, alternate_format, &other.glyph_atlas),
+    ));
 
     let frame = ready_frame(&mut first);
     assert!(first.present_if_ready(&frame.0));
@@ -502,7 +530,7 @@ fn resize_during_acquisition(event_loop: &winit::event_loop::EventLoop<()>) {
     assert!(renderer.surface_occluded());
     assert!(renderer.frame_retry_wait().is_some());
     let resumed = renderer.acquire_frame().unwrap_or_else(|| {
-        renderer.acquisition.wait_until_ready();
+        renderer.presentation.acquisition.wait_until_ready();
         renderer.acquire_frame().unwrap()
     });
     assert!(renderer.present_if_ready(&resumed.0));
@@ -545,18 +573,18 @@ fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loo
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: renderer.terminal_layer.format,
+        format: renderer.terminal.terminal_layer.format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
     // Only the test texture needs COPY_SRC for readback.
-    renderer.terminal_layer.background.view = target.create_view(&Default::default());
+    renderer.terminal.terminal_layer.background.view = target.create_view(&Default::default());
 
     let mut paint = |snap: &TermSnapshot| {
-        row_cache::apply_terminal_snapshot_rows(&mut renderer, TabId(1), snap, 0, None);
+        row_cache::apply_terminal_snapshot_rows(&mut renderer.terminal, TabId(1), snap, 0, None);
         renderer.glyph_atlas.begin_frame(snap.drcs_generation);
-        let geometry = frame::build_render_geometry(
+        frame::build_render_geometry(
             &mut renderer,
             &mut fonts,
             &TerminalFrame {
@@ -567,16 +595,14 @@ fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loo
                 blink_sampled_at: started,
                 selection: None,
             },
-            &snap.rows,
+            started,
             FrameChrome::default(),
             &Overlays::default().resolve(),
             &layout,
             &Default::default(),
             false,
-        )
-        .geometry;
-        let no_images = Default::default();
-        frame::upload_render_geometry(&mut renderer, &geometry, &no_images, &no_images, &no_images);
+        );
+        frame::upload_render_geometry(&mut renderer);
         let mut encoder = renderer.device.create_command_encoder(&Default::default());
         frame::update_terminal_layer(&mut renderer, &mut encoder);
         let pixels = read_terminal_coverage(&renderer, encoder, &target);
@@ -687,14 +713,14 @@ fn frame_pixels(
     let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
-            width: renderer.surface_config.width,
-            height: renderer.surface_config.height,
+            width: renderer.presentation.surface_config.width,
+            height: renderer.presentation.surface_config.height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: renderer.surface_view_format,
+        format: renderer.presentation.surface_view_format,
         texture_binding_view_dimension: None,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
@@ -702,6 +728,7 @@ fn frame_pixels(
     let view = target.create_view(&Default::default());
     let mut encoder = renderer.device.create_command_encoder(&Default::default());
     renderer
+        .pipelines
         .blitter
         .copy(&renderer.device, &mut encoder, source, &view);
     read_terminal_pixels(renderer, encoder, &target)
@@ -791,8 +818,8 @@ fn initial_screen_uniform_matches_the_configured_surface(
         Instant::now(),
     )
     .unwrap();
-    assert_eq!(renderer.surface_config.width, 1);
-    assert_eq!(renderer.surface_config.height, 2);
+    assert_eq!(renderer.presentation.surface_config.width, 1);
+    assert_eq!(renderer.presentation.surface_config.height, 2);
 
     let output = renderer.device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -841,7 +868,7 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     .expect("prepare Wayland renderer");
     eprintln!(
         "Graphics test adapter backend: {:?}",
-        prepared.adapter.get_info().backend
+        prepared.gpu.adapter.get_info().backend
     );
     let start = Instant::now();
     let size = window.inner_size();
@@ -869,7 +896,7 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
         cell_x_offset: 0,
         cell_y_offset: 0,
         clipped_top_px: 0,
-        display_width: renderer.surface_config.width,
+        display_width: renderer.presentation.surface_config.width,
         display_height: fonts.cell_height(),
         frame_index: 0,
         next_frame_in: None,
@@ -906,7 +933,7 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     let mut check_frame = |r: &mut Renderer, snap: &TermSnapshot, ms, col: Option<u32>, repaint| {
         render_frame(r, snap, ms, std::slice::from_ref(&deep_image));
         let expected = col.map(|col| (col as f32 * cell_w, cell_w));
-        let masks = r.terminal_layer.cutouts.row(0);
+        let masks = r.terminal.terminal_layer.cutouts.row(0);
         assert_eq!(masks.len(), usize::from(expected.is_some()), "at {ms} ms");
         if let Some((left, width)) = expected {
             assert!((masks[0].x - left).abs() < 1e-5);
@@ -965,7 +992,7 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     check_frame(&mut renderer, snap, 1001, Some(2), false);
     for (elapsed_ms, dim, repaint) in [(1002, 0.5, true), (1003, 1.0, false), (1004, 0.0, true)] {
         renderer.set_background(Some(&wallpaper_path), dim);
-        assert!(renderer.background_load.is_none());
+        assert!(renderer.wallpaper.background_load.is_none());
         check_frame(&mut renderer, snap, elapsed_ms, Some(2), repaint);
     }
     renderer.resize(PhysicalSize::new(size.width + 1, size.height));
@@ -982,13 +1009,13 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     );
     terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
     let snap = output.read();
-    renderer.bg_alpha = 255;
-    let format = renderer.surface_view_format;
+    renderer.wallpaper.bg_alpha = 255;
+    let format = renderer.presentation.surface_view_format;
     let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
-            width: renderer.surface_config.width,
-            height: renderer.surface_config.height,
+            width: renderer.presentation.surface_config.width,
+            height: renderer.presentation.surface_config.height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -1099,7 +1126,7 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
     let mut build =
         |tab_menu, gutter_popup: Option<&GutterPopup>, editor: Option<&CommandLineView>| {
             renderer.glyph_atlas.begin_frame(snap.drcs_generation);
-            let geometry = frame::build_render_geometry(
+            frame::build_render_geometry(
                 &mut renderer,
                 &mut fonts,
                 &TerminalFrame {
@@ -1110,7 +1137,7 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
                     blink_sampled_at: started,
                     selection: None,
                 },
-                &[],
+                started,
                 FrameChrome {
                     tabs: &tabs,
                     new_tab_text: "+".into(),
@@ -1123,10 +1150,9 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
                 &layout,
                 &Default::default(),
                 false,
-            )
-            .geometry;
+            );
             renderer.glyph_atlas.end_frame();
-            geometry
+            std::mem::take(&mut renderer.geometry)
         };
     let foreground = |geometry: &FgGeometry| -> Vec<_> {
         geometry
@@ -1136,8 +1162,8 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
             .collect()
     };
     let open = build(None, None, Some(&editor));
-    assert!(!open.overlay_bg_vertices.is_empty());
-    for fg in [&open.overlay_fg, &open.terminal_overlay_fg] {
+    assert!(!open.overlay.bg.vertices.is_empty());
+    for fg in [&open.overlay.fg, &open.terminal_overlay.fg] {
         assert!(foreground(fg).iter().any(|([x, y], _)| {
             *x >= layout.gutter_px
                 && *x < POPUP_WIDTH_CELLS * layout.cell_w
@@ -1149,30 +1175,30 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
         let menu = build(tab_menu, gutter_popup, None);
         let actual = build(tab_menu, gutter_popup, Some(&editor));
         let menu_fg = if tab_menu.is_some() {
-            &actual.overlay_fg
+            &actual.overlay.fg
         } else {
-            &actual.top_overlay_fg
+            &actual.top_overlay.fg
         };
         assert!(!foreground(menu_fg).is_empty());
         for (actual, expected) in [
-            (&actual.overlay_fg, &menu.overlay_fg),
-            (&actual.terminal_overlay_fg, &menu.terminal_overlay_fg),
-            (&actual.top_overlay_fg, &menu.top_overlay_fg),
+            (&actual.overlay.fg, &menu.overlay.fg),
+            (&actual.terminal_overlay.fg, &menu.terminal_overlay.fg),
+            (&actual.top_overlay.fg, &menu.top_overlay.fg),
         ] {
             assert_eq!(foreground(actual), foreground(expected));
         }
         assert_eq!(
-            bytemuck::cast_slice::<_, u8>(&actual.overlay_bg_vertices),
-            bytemuck::cast_slice::<_, u8>(&menu.overlay_bg_vertices)
+            bytemuck::cast_slice::<_, u8>(&actual.overlay.bg.vertices),
+            bytemuck::cast_slice::<_, u8>(&menu.overlay.bg.vertices)
         );
     }
     let closed = build(None, None, Some(&editor));
-    assert_eq!(foreground(&closed.overlay_fg), foreground(&open.overlay_fg));
+    assert_eq!(foreground(&closed.overlay.fg), foreground(&open.overlay.fg));
     assert_eq!(
-        foreground(&closed.terminal_overlay_fg),
-        foreground(&open.terminal_overlay_fg)
+        foreground(&closed.terminal_overlay.fg),
+        foreground(&open.terminal_overlay.fg)
     );
-    assert_eq!(closed.overlay_bg_indices, open.overlay_bg_indices);
+    assert_eq!(closed.overlay.bg.indices, open.overlay.bg.indices);
 }
 
 #[cfg(target_os = "linux")]
@@ -1223,8 +1249,8 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
     let consent = ConsentGeometry {
         cell: (fonts.cell_width() as f32, fonts.cell_height() as f32),
         surface: (
-            renderer.surface_config.width as f32,
-            renderer.surface_config.height as f32,
+            renderer.presentation.surface_config.width as f32,
+            renderer.presentation.surface_config.height as f32,
         ),
         tab_bar_h: 0.0,
     };
@@ -1250,7 +1276,7 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
     };
     for retry_expected in [true, true, true, false, false] {
         assert!(!render(&mut renderer));
-        assert!(renderer.uploads.dialog_fg.is_drawable());
+        assert!(renderer.uploads.dialog.fg.is_drawable());
         assert_eq!(renderer.frame_retry_wait().is_some(), retry_expected);
     }
     competing_atlas.end_frame();
@@ -1319,8 +1345,8 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
 
     let original = output.read().clone();
     render(&mut renderer, &original, false);
-    assert!(renderer.frame_retry_at.is_some());
-    assert!(!renderer.uploads.terminal_fg.is_drawable());
+    assert!(renderer.timers.frame_retry_at.is_some());
+    assert!(!renderer.uploads.terminal.fg.is_drawable());
 
     term.process(b"\rY\x1b[6 q\x1b[?25h\x1b[1$}\x1b[44m \x1b[0$}");
     terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
@@ -1329,25 +1355,25 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
     let snap = renderer41::frame_state::suspended_terminal_snapshot(&original, incoming);
     assert_eq!(snap.status_line_row, Some(1));
     render(&mut renderer, &snap, true);
-    assert!(renderer.frame_retry_at.is_some());
-    assert!(!renderer.uploads.terminal_fg.is_drawable());
+    assert!(renderer.timers.frame_retry_at.is_some());
+    assert!(!renderer.uploads.terminal.fg.is_drawable());
     assert!(renderer.uploads.terminal_clear.has_indices);
 
     renderer.resize(PhysicalSize::new(
-        renderer.surface_config.width,
-        renderer.surface_config.height,
+        renderer.presentation.surface_config.width,
+        renderer.presentation.surface_config.height,
     ));
     competing_atlas.end_frame();
     let recovered = render(&mut renderer, &snap, true);
-    assert!(renderer.uploads.terminal_fg.is_drawable());
-    assert_eq!(renderer.terminal_rows.rows()[0].cells[0], "X");
+    assert!(renderer.uploads.terminal.fg.is_drawable());
+    assert_eq!(renderer.terminal.terminal_rows.rows()[0].cells[0], "X");
     let recovered = frame_pixels(&renderer, &recovered);
     assert!(!renderer.uploads.terminal_cursor.has_indices);
-    assert!(renderer.frame_retry_at.is_none());
+    assert!(renderer.timers.frame_retry_at.is_none());
 
     render(&mut renderer, &snap, true);
     assert!(!renderer.uploads.terminal_clear.has_indices);
-    assert!(!renderer.uploads.terminal_fg.is_drawable());
+    assert!(!renderer.uploads.terminal.fg.is_drawable());
 
     // Only the terminal body freezes. The status line continues to update.
     let mut reference = original;
@@ -1392,8 +1418,8 @@ fn terminal_rows_reuse_pixels_after_an_oversized_glyph(
                 .is_some()
         );
         assert_eq!(renderer.uploads.terminal_clear.has_indices, repaints_rows);
-        assert_eq!(renderer.uploads.terminal_fg.is_drawable(), repaints_rows);
-        assert!(renderer.frame_retry_at.is_none());
+        assert_eq!(renderer.uploads.terminal.fg.is_drawable(), repaints_rows);
+        assert!(renderer.timers.frame_retry_at.is_none());
     }
 }
 
@@ -1505,6 +1531,13 @@ mod geometry_tests {
             row.attrs[2] = rapid;
             row.generation += 1;
 
+            super::super::row_cache::apply_terminal_snapshot_rows(
+                &mut renderer.terminal,
+                renderer41::TabId(1),
+                &snap,
+                0,
+                None,
+            );
             renderer.glyph_atlas.begin_frame(snap.drcs_generation);
             frame::build_render_geometry(
                 &mut renderer,
@@ -1517,7 +1550,7 @@ mod geometry_tests {
                     blink_sampled_at: sampled_at,
                     selection: None,
                 },
-                &snap.rows,
+                sampled_at,
                 super::FrameChrome::default(),
                 &Overlays::default().resolve(),
                 &layout,
@@ -1527,7 +1560,7 @@ mod geometry_tests {
             renderer.glyph_atlas.end_frame();
 
             assert_eq!(
-                renderer.text_blink_deadline,
+                renderer.timers.text_blink_deadline,
                 next_phase_ms.map(|ms| started + Duration::from_millis(ms))
             );
         }
@@ -1592,7 +1625,7 @@ fn changing_snapshots_and_completed_rows_keep_glyph_retries_scheduled(
     // After output stops, each retry bakes one more row and releases its slot.
     for complete in 2..=5 {
         render(&mut renderer, output.read());
-        assert!(renderer.uploads.terminal_fg.is_drawable());
+        assert!(renderer.uploads.terminal.fg.is_drawable());
         assert_eq!(renderer.frame_retry_wait().is_some(), complete < 5);
     }
 

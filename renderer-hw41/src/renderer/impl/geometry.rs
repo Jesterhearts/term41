@@ -13,12 +13,14 @@ pub(super) type FgGeometry = PageGeometry<FgVertex>;
 #[derive(Clone)]
 pub(super) struct PageGeometry<V> {
     pub(super) batches: Vec<PageDrawBatch<V>>,
+    spare_batches: Vec<PageDrawBatch<V>>,
 }
 
 impl<V> Default for PageGeometry<V> {
     fn default() -> Self {
         Self {
             batches: Vec::new(),
+            spare_batches: Vec::new(),
         }
     }
 }
@@ -28,6 +30,12 @@ pub(super) struct PageDrawBatch<V> {
     pub(super) page_index: usize,
     pub(super) vertices: Vec<V>,
     pub(super) indices: Vec<u32>,
+}
+
+impl<V> PageGeometry<V> {
+    pub(super) fn clear(&mut self) {
+        self.spare_batches.extend(self.batches.drain(..).rev());
+    }
 }
 
 fn batch_for_page<V>(
@@ -40,11 +48,18 @@ fn batch_for_page<V>(
         .last()
         .is_some_and(|batch| batch.page_index == page_index)
     {
-        geometry.batches.push(PageDrawBatch {
-            page_index,
-            vertices: Vec::new(),
-            indices: Vec::new(),
-        });
+        let mut batch = geometry
+            .spare_batches
+            .pop()
+            .unwrap_or_else(|| PageDrawBatch {
+                page_index,
+                vertices: Vec::new(),
+                indices: Vec::new(),
+            });
+        batch.page_index = page_index;
+        batch.vertices.clear();
+        batch.indices.clear();
+        geometry.batches.push(batch);
     }
     geometry.batches.last_mut().unwrap()
 }
@@ -80,27 +95,6 @@ pub(super) fn push_fg_quad(
     push_page_quad(geometry, page_index, &vertices);
 }
 
-pub(super) fn push_label_quad(
-    geometry: &mut FgGeometry,
-    slot: crate::renderer::glyph_atlas::GlyphSlot,
-    x: f32,
-    y: f32,
-    color: u32,
-) {
-    let (u, v) = (slot.x(), slot.y());
-    let (width, height) = (slot.width(), slot.height());
-    let right = x + width as f32;
-    let bottom = y + height as f32;
-    push_fg_quad(
-        geometry,
-        slot.page_index,
-        [[x, y], [right, y], [x, bottom], [right, bottom]],
-        [u as f32, v as f32, (u + width) as f32, (v + height) as f32],
-        color,
-        slot.is_color,
-    );
-}
-
 pub(super) struct RowGeometry<'a> {
     pub(super) bg: &'a mut BgGeometry,
     pub(super) decorations: &'a mut BgGeometry,
@@ -128,11 +122,11 @@ pub(super) struct LayerRect {
 impl RenderGeometry {
     pub(super) fn begin_row(&mut self) -> RowGeometry<'_> {
         RowGeometry {
-            bg_start: self.terminal_bg.vertices.len(),
-            bg: &mut self.terminal_bg,
+            bg_start: self.terminal.bg.vertices.len(),
+            bg: &mut self.terminal.bg,
             decorations: &mut self.terminal_decorations,
             cursor: &mut self.terminal_cursor,
-            fg: &mut self.terminal_fg,
+            fg: &mut self.terminal.fg,
             retry_glyphs: false,
         }
     }
@@ -158,29 +152,49 @@ pub(super) fn dirty_rect_clear_geometry<'a>(
     (vertices, indices)
 }
 
+impl BgGeometry {
+    fn clear(&mut self) {
+        self.vertices.clear();
+        self.indices.clear();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PaintLayer {
+    pub(super) bg: BgGeometry,
+    pub(super) fg: FgGeometry,
+}
+
 #[derive(Default)]
 pub(super) struct RenderGeometry {
     pub(super) terminal_dirty_rects: Vec<LayerRect>,
-    pub(super) terminal_bg: BgGeometry,
-    pub(super) terminal_fg: FgGeometry,
     pub(super) terminal_decorations: BgGeometry,
     pub(super) terminal_cursor: BgGeometry,
-    pub(super) bg_vertices: Vec<BgVertex>,
-    pub(super) bg_indices: Vec<u32>,
-    pub(super) fg: FgGeometry,
-    pub(super) terminal_overlay_bg_vertices: Vec<BgVertex>,
-    pub(super) terminal_overlay_bg_indices: Vec<u32>,
-    pub(super) terminal_overlay_fg: FgGeometry,
-    pub(super) overlay_bg_vertices: Vec<BgVertex>,
-    pub(super) overlay_bg_indices: Vec<u32>,
-    pub(super) overlay_fg: FgGeometry,
-    pub(super) top_overlay_bg_vertices: Vec<BgVertex>,
-    pub(super) top_overlay_bg_indices: Vec<u32>,
-    pub(super) top_overlay_fg: FgGeometry,
-    pub(super) toast_bg_vertices: Vec<BgVertex>,
-    pub(super) toast_bg_indices: Vec<u32>,
-    pub(super) toast_fg: FgGeometry,
-    pub(super) dialog_bg_vertices: Vec<BgVertex>,
-    pub(super) dialog_bg_indices: Vec<u32>,
-    pub(super) dialog_fg: FgGeometry,
+    pub(super) chrome: PaintLayer,
+    pub(super) terminal: PaintLayer,
+    pub(super) terminal_overlay: PaintLayer,
+    pub(super) overlay: PaintLayer,
+    pub(super) top_overlay: PaintLayer,
+    pub(super) toast: PaintLayer,
+    pub(super) dialog: PaintLayer,
+}
+
+impl RenderGeometry {
+    pub(super) fn clear(&mut self) {
+        self.terminal_dirty_rects.clear();
+        self.terminal_decorations.clear();
+        self.terminal_cursor.clear();
+        for layer in [
+            &mut self.terminal,
+            &mut self.chrome,
+            &mut self.terminal_overlay,
+            &mut self.overlay,
+            &mut self.top_overlay,
+            &mut self.toast,
+            &mut self.dialog,
+        ] {
+            layer.bg.clear();
+            layer.fg.clear();
+        }
+    }
 }

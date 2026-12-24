@@ -23,14 +23,27 @@ use crate::paint::resolve_painted_cell;
 use crate::paint::resolve_painted_row_cell;
 use crate::paint::row_paintable_cols;
 
-pub(crate) fn char_prefix(
-    text: &str,
-    max_chars: usize,
-) -> &str {
-    match text.char_indices().nth(max_chars) {
-        Some((end, _)) => &text[..end],
-        None => text,
+pub(crate) fn wrap_sanitized_lines(
+    feature: &str,
+    width: usize,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for line in feature.lines() {
+        let sanitized = terminal41::single_line_display_text(line, Some('?'));
+        let mut cells = 0;
+        let mut start = 0;
+        for (offset, grapheme) in sanitized.grapheme_indices(true) {
+            let grapheme_width = reserved_columns(grapheme);
+            if cells != 0 && cells + grapheme_width > width {
+                lines.push(sanitized[start..offset].to_owned());
+                cells = 0;
+                start = offset;
+            }
+            cells += grapheme_width;
+        }
+        lines.push(sanitized[start..].to_owned());
     }
+    lines
 }
 
 pub(crate) fn has_text_contrast(
@@ -375,7 +388,49 @@ fn glyph_axis(
     Some((start..end, sample(start)..sample(end)))
 }
 
-pub fn overlay_glyph_y(
+pub struct GlyphPlacement {
+    pub x: Range<f32>,
+    pub y: Range<f32>,
+    pub sample_x: Range<f32>,
+    pub sample_y: Range<f32>,
+}
+
+pub fn place_overlay_glyph(
+    label: &crate::overlay::Label,
+    glyph: &font41::ShapedGlyph,
+    raster: GlyphRaster,
+    layout: &FrameLayout,
+    text_band: Option<(f32, f32)>,
+    font_cell_h: f32,
+) -> Option<GlyphPlacement> {
+    let [width, height] = raster.size.map(|size| size as f32);
+    if width == 0.0 || height == 0.0 {
+        return None;
+    }
+    let [bearing_x, bearing_y] = raster.bearing;
+    let x =
+        (label.x + glyph.col as f32 * layout.cell_w + bearing_x as f32 + glyph.x_offset).floor();
+    let offset = layout.baseline - bearing_y as f32 - glyph.y_offset;
+    let (y, sample_y) = if let Some(band) = label.text_band.or(text_band) {
+        overlay_glyph_y(offset, 0.0..height, band, font_cell_h)?
+    } else {
+        let y = label.y + offset;
+        let y = if label.round_y_up {
+            y.ceil()
+        } else {
+            y.floor()
+        };
+        (y..y + height, 0.0..height)
+    };
+    Some(GlyphPlacement {
+        x: x..x + width,
+        sample_x: 0.0..width,
+        y,
+        sample_y,
+    })
+}
+
+fn overlay_glyph_y(
     offset: f32,
     texture: Range<f32>,
     band: (f32, f32),
@@ -398,7 +453,7 @@ pub fn glyph_y(
     terminal_glyph_y(false, row_top, cell_h, layout, offset, texture, None)
 }
 
-pub fn terminal_ink_rows(
+fn terminal_ink_rows(
     ink_rows: Option<(u32, u32)>,
     is_color: bool,
     cell_h: f32,
@@ -491,7 +546,8 @@ fn double_height_full_blocks_fill_each_row_at_a_fractional_pitch() {
     assert_eq!(bottom, Some((16.5..33.0, 8.0..16.0)));
 }
 
-pub fn glyph_x(
+#[cfg(test)]
+fn glyph_x(
     cell_left: f32,
     cell_w: f32,
     layout: GlyphLayout,
@@ -502,7 +558,7 @@ pub fn glyph_x(
 }
 
 /// Use the same pixel boundaries as the background for adjacent cell graphics.
-pub fn raster_terminal_glyph_x(
+fn raster_terminal_glyph_x(
     glyph: &CollectedGlyph,
     gutter: f32,
     pitch: f32,
@@ -558,7 +614,7 @@ pub fn raster_glyph_x(
     glyph_axis(x, scale / raster_scale, texture, clip)
 }
 
-pub fn italic_shear(
+fn italic_shear(
     synth_italic: bool,
     layout: GlyphLayout,
 ) -> f32 {
@@ -612,37 +668,12 @@ pub fn collect_row_glyphs(
     blink_off: bool,
     rapid_blink_off: bool,
 ) -> Vec<CollectedGlyph> {
-    let drcs = drcs_geometry_class(snap).map(|geometry| font41::DrcsContext {
-        geometry,
-        glyphs: &snap.drcs_glyphs,
-    });
+    let drcs = Some(drcs_context(snap));
     let paintable_cols = row_paintable_cols(snap_row);
     let visible_cols = (visible_cols as usize).min(paintable_cols);
-    let sized_text = snap_row.sized_text.iter().filter(|slice| {
-        slice.width != 0
-            && paintable_cols
-                .checked_sub(slice.col)
-                .is_some_and(|remaining| slice.width <= remaining)
-    });
-    let cells = &snap_row.cells[..paintable_cols];
-    let mut plain_cells;
+    let sized_text = valid_sized_text(snap_row, paintable_cols);
     let attrs = &snap_row.attrs[..paintable_cols];
-    let cells = if snap_row.sized_text.is_empty()
-        && !attrs.iter().any(|attrs| attrs.contains(CellAttrs::HIDDEN))
-    {
-        cells
-    } else {
-        plain_cells = cells.to_vec();
-        for (cell, attrs) in plain_cells.iter_mut().zip(attrs) {
-            if attrs.contains(CellAttrs::HIDDEN) && !cell.is_empty() {
-                *cell = SmolStr::new_inline(" ");
-            }
-        }
-        for slice in sized_text.clone() {
-            plain_cells[slice.columns()].fill(SmolStr::new_inline(" "));
-        }
-        &plain_cells
-    };
+    let cells = plain_row_cells(snap_row, attrs, sized_text.clone());
     let cursor_columns = block_cursor_columns(snap_row, row, block_cursor);
     let foregrounds = (0..cells.len())
         .map(|col| {
@@ -668,7 +699,7 @@ pub fn collect_row_glyphs(
             .collect::<Vec<_>>();
         &shape_attrs
     };
-    let shaped = font_system.shape_styled_row(cells, attrs, Some(&foregrounds), drcs);
+    let shaped = font_system.shape_styled_row(&cells, attrs, Some(&foregrounds), drcs);
     let mut collected = Vec::with_capacity(shaped.len());
 
     let mut collect =
@@ -749,32 +780,8 @@ pub fn collect_row_glyphs(
         {
             continue;
         }
-        let (_, scale_x) = slice.size.horizontal_layout(slice.width);
-        let max_cells = (slice.width as f32 / scale_x).ceil() as usize;
-        let mut cells = Vec::with_capacity(max_cells);
-        let graphemes = slice.text.graphemes(true);
-        let single_grapheme = graphemes.clone().take(2).count() == 1;
-        for cluster in graphemes {
-            let width = terminal41::sized_grapheme_width(cluster).max(1);
-            if cells.len() >= max_cells {
-                break;
-            }
-            cells.push(SmolStr::new(cluster));
-            if width == 2 && cells.len() < max_cells {
-                cells.push(SmolStr::default());
-            }
-        }
-        let attrs = vec![attrs[slice.col]; cells.len()];
-        let shaped = font_system.shape_row_with_drcs(&cells, &attrs, drcs);
-        let horizontal_fit = if single_grapheme {
-            fit_kitty_grapheme(font_system, &shaped, slice.size, slice.width)
-        } else {
-            None
-        };
-        let layout = GlyphLayout {
-            horizontal_fit,
-            ..GlyphLayout::new(slice.size, slice.row_offset, Some(slice.width))
-        };
+        let (shaped, layout, single_grapheme) =
+            shape_sized_text(font_system, slice, attrs[slice.col], drcs);
         for mut sg in shaped {
             if sg.font_id == font41::FontId::Glossary {
                 // OSC 66 owns the span. Its scale is applied by the layout.
@@ -796,14 +803,89 @@ pub fn collect_row_glyphs(
     collected
 }
 
-pub fn drcs_geometry_class(snap: &TermSnapshot) -> Option<font41::DrcsGeometryClass> {
+fn valid_sized_text(
+    row: &RowSnapshot,
+    cols: usize,
+) -> impl Iterator<Item = &terminal41::TextSlice> + Clone {
+    row.sized_text.iter().filter(move |slice| {
+        slice.width != 0
+            && cols
+                .checked_sub(slice.col)
+                .is_some_and(|remaining| slice.width <= remaining)
+    })
+}
+
+fn plain_row_cells<'a>(
+    row: &'a RowSnapshot,
+    attrs: &[CellAttrs],
+    sized_text: impl Iterator<Item = &'a terminal41::TextSlice>,
+) -> std::borrow::Cow<'a, [SmolStr]> {
+    let cells = &row.cells[..attrs.len()];
+    if row.sized_text.is_empty() && !attrs.iter().any(|attrs| attrs.contains(CellAttrs::HIDDEN)) {
+        return std::borrow::Cow::Borrowed(cells);
+    }
+    let mut cells = cells.to_vec();
+    for (cell, attrs) in cells.iter_mut().zip(attrs) {
+        if attrs.contains(CellAttrs::HIDDEN) && !cell.is_empty() {
+            *cell = SmolStr::new_inline(" ");
+        }
+    }
+    for slice in sized_text {
+        cells[slice.columns()].fill(SmolStr::new_inline(" "));
+    }
+    std::borrow::Cow::Owned(cells)
+}
+
+fn shape_sized_text(
+    font_system: &mut FontSystem,
+    slice: &terminal41::TextSlice,
+    attrs: CellAttrs,
+    drcs: Option<font41::DrcsContext<'_>>,
+) -> (Vec<font41::ShapedGlyph>, GlyphLayout, bool) {
+    let (_, scale_x) = slice.size.horizontal_layout(slice.width);
+    let max_cells = (slice.width as f32 / scale_x).ceil() as usize;
+    let mut cells = Vec::with_capacity(max_cells);
+    let graphemes = slice.text.graphemes(true);
+    let single_grapheme = graphemes.clone().take(2).count() == 1;
+    for cluster in graphemes {
+        let width = terminal41::sized_grapheme_width(cluster).max(1);
+        if cells.len() >= max_cells {
+            break;
+        }
+        cells.push(SmolStr::new(cluster));
+        if width == 2 && cells.len() < max_cells {
+            cells.push(SmolStr::default());
+        }
+    }
+    let attrs = vec![attrs; cells.len()];
+    let shaped = font_system.shape_row_with_drcs(&cells, &attrs, drcs);
+    let horizontal_fit = if single_grapheme {
+        fit_kitty_grapheme(font_system, &shaped, slice.size, slice.width)
+    } else {
+        None
+    };
+    let layout = GlyphLayout {
+        horizontal_fit,
+        ..GlyphLayout::new(slice.size, slice.row_offset, Some(slice.width))
+    };
+    (shaped, layout, single_grapheme)
+}
+
+pub fn drcs_context(snap: &TermSnapshot) -> font41::DrcsContext<'_> {
+    font41::DrcsContext {
+        geometry: drcs_geometry_class(snap),
+        glyphs: &snap.drcs_glyphs,
+    }
+}
+
+pub fn drcs_geometry_class(snap: &TermSnapshot) -> font41::DrcsGeometryClass {
     match (snap.viewport_cols, snap.total_rows) {
-        (0..=80, 0..=24) => Some(font41::DrcsGeometryClass::Col80Line24),
-        (81.., 0..=24) => Some(font41::DrcsGeometryClass::Col132Line24),
-        (0..=80, 25..=36) => Some(font41::DrcsGeometryClass::Col80Line36),
-        (81.., 25..=36) => Some(font41::DrcsGeometryClass::Col132Line36),
-        (0..=80, 37..) => Some(font41::DrcsGeometryClass::Col80Line48),
-        (81.., 37..) => Some(font41::DrcsGeometryClass::Col132Line48),
+        (0..=80, 0..=24) => font41::DrcsGeometryClass::Col80Line24,
+        (81.., 0..=24) => font41::DrcsGeometryClass::Col132Line24,
+        (0..=80, 25..=36) => font41::DrcsGeometryClass::Col80Line36,
+        (81.., 25..=36) => font41::DrcsGeometryClass::Col132Line36,
+        (0..=80, 37..) => font41::DrcsGeometryClass::Col80Line48,
+        (81.., 37..) => font41::DrcsGeometryClass::Col132Line48,
     }
 }
 
@@ -980,7 +1062,7 @@ mod tests {
         ] {
             let mut term = TestTerm::new(cols, rows, 0, 16, 8);
             let (_, mut snapshots) = terminal_snapshot_buffer(&mut term.inner);
-            assert_eq!(drcs_geometry_class(snapshots.read()), Some(class));
+            assert_eq!(drcs_geometry_class(snapshots.read()), class);
         }
     }
 
@@ -1019,7 +1101,7 @@ mod tests {
         term.process(b"\x1b]66;s=2:n=1:d=2:v=2:h=1;A\x07");
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let snap = output.read();
-        let cursor = crate::paint::text_cursor(snap, 1, 1);
+        let cursor = crate::layout::text_cursor(snap, 1, 1);
         assert_eq!(cursor.rows, 0..2);
         assert_eq!((cursor.col, cursor.width), (0, 2));
         let layouts = [&snap.rows[0].sized_text[0], &snap.rows[1].sized_text[0]]
@@ -1073,7 +1155,7 @@ mod tests {
             .unwrap();
         let ctx = font41::DrcsContext {
             glyphs: &snap.drcs_glyphs,
-            geometry: drcs_geometry_class(snap).unwrap(),
+            geometry: drcs_geometry_class(snap),
         };
         let raster = glyph.raster_request(Some(ctx)).rasterize(&fonts);
         assert_eq!(raster.width, 6 * fonts.cell_width());

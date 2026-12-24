@@ -10,18 +10,19 @@ use renderer41::card::card_paint;
 use renderer41::paint::PaintedTabBar;
 use renderer41::paint::TabTooltip;
 use renderer41::paint::build_tab_bar_plan;
-use renderer41::paint::centered_ink_origin_x;
+use renderer41::paint::chrome_label_origin;
+use renderer41::paint::chrome_label_raster_request;
 use renderer41::paint::dragged_tab_rects;
-use renderer41::paint::fitted_ink_origin_y;
+use renderer41::paint::place_chrome_label_glyph;
 use renderer41::paint::shape_chrome_label;
 use renderer41::paint::tab_bar_rects;
 use renderer41::paint::tab_title_offset;
-use renderer41::paint::tab_tooltip_y;
+use renderer41::paint::tab_tooltip_layout;
 use smol_str::SmolStr;
 use terminal41::TermSnapshot;
 
-use super::GlyphCache;
-use super::paint_card_spans;
+use super::chrome::paint_card_spans;
+use super::glyph_cache::GlyphCache;
 use super::raster::blit_glyph_region;
 use super::raster::fill_rect;
 use super::raster::pack_rgb;
@@ -159,11 +160,12 @@ pub(super) fn paint_tab_label(
     for glyph in shaped {
         let raster = glyph_cache.get_or_rasterize(
             font_system,
-            font41::GlyphRasterRequest {
-                synthetic_bold: attrs.contains(CellAttrs::BOLD)
-                    && !font_system.font_is_bold(glyph.font_id),
-                ..font41::GlyphRasterRequest::unscaled(&glyph, [color.red, color.green, color.blue])
-            },
+            chrome_label_raster_request(
+                font_system,
+                &glyph,
+                attrs,
+                [color.red, color.green, color.blue],
+            ),
         );
         if raster.width == 0 || raster.height == 0 {
             continue;
@@ -180,23 +182,24 @@ pub(super) fn paint_tab_label(
         return;
     }
     let control = centered_width.map(|width| (x, x + width));
-    let x = centered_width.map_or(x, |w| centered_ink_origin_x(x, w, left, right));
-    let y = fitted_ink_origin_y(y, font_system.cell_height() as f32, top, bottom);
+    let origin = chrome_label_origin(
+        (x, y),
+        centered_width,
+        Some(font_system.cell_height() as f32),
+        [left, top, right, bottom],
+    );
     for (gx, gy, raster) in glyphs {
-        let gx = (x + gx).floor();
-        let gy = (y + gy).floor();
-        let Some(span) = renderer41::paint::label_glyph_span(gx, raster.width as f32, control)
+        let Some(placed) =
+            place_chrome_label_glyph(origin, (gx, gy), (raster.width, raster.height), control)
         else {
             continue;
         };
-        let tex_x = span.start - gx..span.end - gx;
-        let glyph_h = raster.height as f32;
         blit_glyph_region(
             buffer,
             width,
             height,
-            (span, tex_x),
-            (gy..gy + glyph_h, 0.0..glyph_h),
+            (placed.x, placed.sample_x),
+            (placed.y, placed.sample_y),
             &raster,
             color,
             (0.0, 0.0),
@@ -216,15 +219,10 @@ pub(super) fn paint_tab_tooltip(
 ) {
     let cell_w = font_system.cell_width() as f32;
     let cell_h = font_system.cell_height() as f32;
-    let panel_h = ((tooltip.lines.len() as f32 + 0.5) * cell_h).round();
-    let panel_y = tab_tooltip_y(tab_bar_h as f32, panel_h, height as f32, cell_h);
+    let panel = tab_tooltip_layout(tooltip, tab_bar_h as f32, height as f32, cell_h);
+    let (_, panel_y, _, _) = panel;
     let style = CardStyle::new(&snap.palette, cell_h);
-    paint_card_spans(
-        buffer,
-        width,
-        height,
-        card_paint((tooltip.x, panel_y, tooltip.width, panel_h), &style),
-    );
+    paint_card_spans(buffer, width, height, card_paint(panel, &style));
 
     for (idx, line) in tooltip.lines.iter().enumerate() {
         paint_tab_label(

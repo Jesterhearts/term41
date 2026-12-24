@@ -15,4 +15,5 @@ pub use startup::Painter;
 #[cfg(feature = "window")]
 pub use startup::StartupPresenter;
 pub use startup::drag_preview;
+#[cfg(feature = "window")]
 pub use startup::startup_grid_dimensions;

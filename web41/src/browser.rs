@@ -7,13 +7,10 @@ use input_encoding41::encode_tracked_key_event;
 use input_encoding41::kitty_encode_release;
 use input_encoding41::legacy_control_byte;
 use terminal41::HostInput;
-use terminal41::HostMouse;
 use terminal41::KittyKeys;
 use terminal41::MouseButton;
 use terminal41::MouseEventKind;
 use terminal41::MouseModifiers;
-use terminal41::selection;
-use terminal41::selection::SelectionMode;
 use utils41::Instant;
 use wasm_bindgen::Clamped;
 use wasm_bindgen::prelude::*;
@@ -66,7 +63,7 @@ impl BrowserTerminal {
         h: u32,
         scale: f32,
     ) {
-        self.app.resize(w, h, scale)
+        self.app.resize(w, h, scale, Instant::now())
     }
 
     pub fn context_restored(&mut self) {
@@ -78,15 +75,13 @@ impl BrowserTerminal {
     }
 
     pub fn selected_text(&self) -> Option<String> {
-        let term = &self.app.terminal;
-        selection::selection_text(term.selection(), term.active())
+        self.app.selected_text()
     }
 
     pub fn has_selection(&self) -> bool {
-        self.app.terminal.selection().is_some_and(|s| !s.is_empty())
+        self.app.has_selection()
     }
 
-    // A zero click count extends the original drag, including reverse drags.
     pub fn select(
         &mut self,
         x: u32,
@@ -94,41 +89,11 @@ impl BrowserTerminal {
         clicks: u32,
         extend: bool,
     ) -> bool {
-        let term = &mut self.app.terminal;
-        let col = x / term.cell_width();
-        let row = y / term.cell_height();
-        let screen = term.active();
-        let viewport = term.viewport();
-        let alt = term.on_alt_screen();
-        let next = if clicks == 0 || (extend && term.selection().is_some()) {
-            let Some(current) = term.selection() else {
-                return false;
-            };
-            let anchor = extend.then(|| current.restart_at_ordered_start());
-            let current = anchor.as_ref().unwrap_or(current);
-            let Some(next) =
-                selection::extend_rendered_selection(current, screen, viewport, alt, col, row)
-            else {
-                return false;
-            };
-            Some(next)
-        } else {
-            let mode = match clicks {
-                1 => SelectionMode::Char,
-                2 => SelectionMode::Word,
-                _ => SelectionMode::Line,
-            };
-            selection::start_rendered_selection(screen, viewport, alt, col, row, mode)
-        };
-        if next.as_ref() == term.selection() {
-            return false;
-        }
-        term.set_selection(next);
-        true
+        self.app.select(x, y, clicks, extend)
     }
 
     pub fn state(&self) -> String {
-        self.app.status.clone()
+        self.app.status().to_owned()
     }
 
     pub fn text(
@@ -146,7 +111,7 @@ impl BrowserTerminal {
     ) {
         let now = Instant::now();
         if !focused {
-            let modes = self.app.terminal.keyboard_modes();
+            let modes = self.app.keyboard_modes();
             for (_, press) in self.kitty_presses.drain() {
                 if let Some(bytes) =
                     kitty_encode_release(press, ModifiersState::empty(), self.lock_keys, &modes)
@@ -162,7 +127,7 @@ impl BrowserTerminal {
         &mut self,
         hidden: bool,
     ) {
-        self.app.terminal.set_view_hidden(hidden);
+        self.app.set_hidden(hidden);
     }
 
     pub fn key(
@@ -178,7 +143,7 @@ impl BrowserTerminal {
         let mut press = self.kitty_presses.remove(&code);
         let bytes = encode(
             &event,
-            &self.app.terminal,
+            &self.app.keyboard_modes(),
             physical,
             self.lock_keys,
             &mut press,
@@ -214,9 +179,6 @@ impl BrowserTerminal {
         alt: bool,
         ctrl: bool,
     ) {
-        if !self.app.mouse_active() || x >= self.app.width || y >= self.app.height {
-            return;
-        }
         let kind = match action {
             "pointerdown" | "wheel" => MouseEventKind::Press,
             "pointerup" => MouseEventKind::Release,
@@ -230,22 +192,19 @@ impl BrowserTerminal {
             4 => MouseButton::WheelDown,
             _ => MouseButton::None,
         };
-        let report = HostMouse {
+        self.app.pointer(
             kind,
             button,
-            col: x / self.app.terminal.cell_width(),
-            row: y / self.app.terminal.cell_height(),
-            pixel_x: x,
-            pixel_y: y,
-            mods: MouseModifiers { shift, alt, ctrl },
-        };
-        self.app.host(HostInput::Mouse(report), Instant::now())
+            (x, y),
+            MouseModifiers { shift, alt, ctrl },
+            Instant::now(),
+        );
     }
 
     pub fn draw(&mut self) -> Result<f64, JsValue> {
         let now = Instant::now();
         let deadline = self.app.frame(now)?;
-        let (w, h) = (self.app.width, self.app.height);
+        let (w, h) = self.app.size();
         if self.canvas.width() != w {
             self.canvas.set_width(w);
             self.pixels.invalidate();
@@ -254,7 +213,7 @@ impl BrowserTerminal {
             self.canvas.set_height(h);
             self.pixels.invalidate();
         }
-        if let Some(region) = self.pixels.prepare(&self.app.pixels, w, h) {
+        if let Some(region) = self.pixels.prepare(self.app.pixels(), w, h) {
             let image = ImageData::new_with_u8_clamped_array_and_sh(
                 Clamped(self.pixels.rgba()),
                 region.x.len() as u32,
@@ -262,7 +221,7 @@ impl BrowserTerminal {
             )?;
             self.ctx
                 .put_image_data(&image, region.x.start as f64, region.y.start as f64)?;
-            self.pixels.presented(&self.app.pixels, w, h, region);
+            self.pixels.presented(self.app.pixels(), w, h, region);
         }
         Ok(deadline.map_or(-1., |t| {
             t.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.
@@ -271,7 +230,7 @@ impl BrowserTerminal {
 }
 fn encode(
     e: &KeyboardEvent,
-    term: &terminal41::Terminal,
+    modes: &terminal41::KeyboardModes,
     physical: PhysicalKey,
     lock_keys: KittyKeys,
     press: &mut Option<KittyKeyIdentity>,
@@ -281,9 +240,8 @@ fn encode(
     modifiers.set(ModifiersState::ALT, e.alt_key());
     modifiers.set(ModifiersState::CONTROL, e.ctrl_key());
     modifiers.set(ModifiersState::SUPER, e.meta_key());
-    let modes = term.keyboard_modes();
     if e.type_() == "keyup" {
-        return kitty_encode_release(press.take()?, modifiers, lock_keys, &modes);
+        return kitty_encode_release(press.take()?, modifiers, lock_keys, modes);
     }
     let (key, base) = logical_keys(e)?;
     let location = match e.location() {
@@ -307,7 +265,7 @@ fn encode(
         lock_keys,
         event_type,
     };
-    encode_tracked_key_event(input, &modes, press)
+    encode_tracked_key_event(input, modes, press)
 }
 
 fn logical_keys(e: &KeyboardEvent) -> Option<(Key, Key)> {

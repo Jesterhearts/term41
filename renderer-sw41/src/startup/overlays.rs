@@ -11,28 +11,62 @@ use renderer41::overlay;
 use renderer41::overlay::Overlay;
 use terminal41::TermSnapshot;
 
-use super::GlyphCache;
-use super::paint_card_spans;
-use super::raster::blit_glyph;
+use super::chrome::paint_card_spans;
+use super::glyph_cache::GlyphCache;
 use super::raster::blit_glyph_region;
+
+pub(super) struct PixelSurface<'a> {
+    pub pixels: &'a mut [u32],
+    width: usize,
+    height: usize,
+}
+
+impl PixelSurface<'_> {
+    pub(super) fn paint_spans(
+        &mut self,
+        spans: Vec<renderer41::card::CardPaint>,
+    ) {
+        paint_card_spans(self.pixels, self.width, self.height, spans);
+    }
+}
 
 pub(super) struct OverlayPainter<'a> {
     pub font_system: &'a mut FontSystem,
     pub glyph_cache: &'a mut GlyphCache,
-    pub buffer: &'a mut [u32],
-    pub width: usize,
-    pub height: usize,
+    pub surface: PixelSurface<'a>,
 }
 
-impl OverlayPainter<'_> {
+impl<'a> OverlayPainter<'a> {
+    pub(super) fn new(
+        font_system: &'a mut FontSystem,
+        glyph_cache: &'a mut GlyphCache,
+        pixels: &'a mut [u32],
+        (width, height): (usize, usize),
+    ) -> Self {
+        Self {
+            font_system,
+            glyph_cache,
+            surface: PixelSurface {
+                pixels,
+                width,
+                height,
+            },
+        }
+    }
+
     pub(super) fn paint_terminal(
         &mut self,
         snap: &TermSnapshot,
         layout: &FrameLayout,
         preedit: Option<&PreeditState>,
     ) -> Option<overlay::ImeAnchor> {
-        let overlay =
-            overlay::terminal_overlay(snap, layout, self.width as f32, preedit, self.font_system);
+        let overlay = overlay::terminal_overlay(
+            snap,
+            layout,
+            self.surface.width as f32,
+            preedit,
+            self.font_system,
+        );
         let anchor = overlay.ime_anchor;
         self.paint(overlay, layout);
         anchor
@@ -45,7 +79,7 @@ impl OverlayPainter<'_> {
         palette: &ColorPalette,
     ) -> Option<overlay::ImeAnchor> {
         let style = CardStyle::new(palette, layout.cell_h);
-        let size = (self.width as f32, self.height as f32);
+        let size = (self.surface.width as f32, self.surface.height as f32);
         if let Some(toast) = overlays.toast {
             let overlay = overlay::toast(toast, layout, &style, size, self.font_system);
             self.paint(overlay, layout);
@@ -61,17 +95,16 @@ impl OverlayPainter<'_> {
         overlay: Overlay,
         layout: &FrameLayout,
     ) {
-        paint_card_spans(self.buffer, self.width, self.height, overlay.rects);
+        self.surface.paint_spans(overlay.rects);
         for label in overlay.labels {
-            self.paint_label(label, layout.cell_w, layout.baseline, overlay.text_band);
+            self.paint_label(label, layout, overlay.text_band);
         }
     }
 
     pub(super) fn paint_label(
         &mut self,
         label: overlay::Label,
-        cell_w: f32,
-        baseline: f32,
+        layout: &FrameLayout,
         text_band: Option<(f32, f32)>,
     ) {
         let attrs = vec![CellAttrs::default(); label.cells.len()];
@@ -84,46 +117,31 @@ impl OverlayPainter<'_> {
                     [label.color.red, label.color.green, label.color.blue],
                 ),
             );
-            let x = label.x + glyph.col as f32 * cell_w + raster.bearing_x as f32 + glyph.x_offset;
-            let offset = baseline - raster.bearing_y as f32 - glyph.y_offset;
-            if let Some(band) = text_band {
-                let x = x.floor();
-                let glyph_w = raster.width as f32;
-                let Some(y) = renderer41::text::overlay_glyph_y(
-                    offset,
-                    0.0..raster.height as f32,
-                    band,
-                    self.font_system.cell_height() as f32,
-                ) else {
-                    continue;
-                };
-                blit_glyph_region(
-                    self.buffer,
-                    self.width,
-                    self.height,
-                    (x..x + glyph_w, 0.0..glyph_w),
-                    y,
-                    &raster,
-                    label.color,
-                    (0.0, 0.0),
-                );
-            } else {
-                let y = label.y + offset;
-                let y = if label.round_y_up {
-                    y.ceil()
-                } else {
-                    y.floor()
-                };
-                blit_glyph(
-                    self.buffer,
-                    self.width,
-                    self.height,
-                    x.floor() as i32,
-                    y as i32,
-                    &raster,
-                    label.color,
-                );
-            }
+            let Some(placed) = renderer41::text::place_overlay_glyph(
+                &label,
+                &glyph,
+                renderer41::text::GlyphRaster {
+                    size: [raster.width, raster.height],
+                    bearing: [raster.bearing_x, raster.bearing_y],
+                    ink_rows: None,
+                    is_color: raster.is_color,
+                },
+                layout,
+                text_band,
+                self.font_system.cell_height() as f32,
+            ) else {
+                continue;
+            };
+            blit_glyph_region(
+                self.surface.pixels,
+                self.surface.width,
+                self.surface.height,
+                (placed.x, placed.sample_x),
+                (placed.y, placed.sample_y),
+                &raster,
+                label.color,
+                (0.0, 0.0),
+            );
         }
     }
 }
@@ -145,14 +163,7 @@ fn software_toast_paints_the_truncated_wide_path() {
     };
     let mut paint = |text| {
         let mut buffer = vec![0; width * height];
-        OverlayPainter {
-            font_system: &mut fonts,
-            glyph_cache: &mut glyph_cache,
-            buffer: &mut buffer,
-            width,
-            height,
-        }
-        .paint_top(
+        OverlayPainter::new(&mut fonts, &mut glyph_cache, &mut buffer, (width, height)).paint_top(
             &Overlays {
                 toast: Some(renderer41::Toast { text }),
                 ..Default::default()
@@ -210,15 +221,10 @@ mod tests {
                 }),
                 ..Overlays::default()
             };
-            let (x, y, _, h) = OverlayPainter {
-                font_system: &mut fonts,
-                glyph_cache: &mut glyph_cache,
-                buffer: &mut buffer,
-                width,
-                height,
-            }
-            .paint_top(&overlays.resolve(), &layout, &palette)
-            .unwrap();
+            let (x, y, _, h) =
+                OverlayPainter::new(&mut fonts, &mut glyph_cache, &mut buffer, (width, height))
+                    .paint_top(&overlays.resolve(), &layout, &palette)
+                    .unwrap();
             let pixel = buffer[((y + h) as usize - 1) * width + x as usize - 1];
             assert_eq!(
                 pixel,
@@ -244,13 +250,12 @@ mod tests {
         };
         let mut paint = |overlays: &Overlays| {
             let mut buffer = vec![0; width * height];
-            OverlayPainter {
-                font_system: &mut fonts,
-                glyph_cache: &mut GlyphCache::new(),
-                buffer: &mut buffer,
-                width,
-                height,
-            }
+            OverlayPainter::new(
+                &mut fonts,
+                &mut GlyphCache::new(),
+                &mut buffer,
+                (width, height),
+            )
             .paint_top(&overlays.resolve(), &layout, &palette);
             buffer
         };
@@ -279,22 +284,17 @@ mod tests {
         let mut modal = PermissionModal::new(feature);
         let now = utils41::Instant::now();
         let mut cache = GlyphCache::new();
-        let mut paint = |modal: &PermissionModal| {
-            let mut buffer = vec![0; width * height];
-            let overlays = Overlays {
-                dialog: Some(Dialog::Permission(modal.clone())),
-                ..Overlays::default()
+        let mut paint =
+            |modal: &PermissionModal| {
+                let mut buffer = vec![0; width * height];
+                let overlays = Overlays {
+                    dialog: Some(Dialog::Permission(modal.clone())),
+                    ..Overlays::default()
+                };
+                OverlayPainter::new(&mut fonts, &mut cache, &mut buffer, (width, height))
+                    .paint_top(&overlays.resolve(), &layout, &ColorPalette::default());
+                buffer
             };
-            OverlayPainter {
-                font_system: &mut fonts,
-                glyph_cache: &mut cache,
-                buffer: &mut buffer,
-                width,
-                height,
-            }
-            .paint_top(&overlays.resolve(), &layout, &ColorPalette::default());
-            buffer
-        };
         let first = paint(&modal);
         let (_, total) = modal.layout(geometry).page.unwrap();
         assert!(total > 1);
@@ -360,13 +360,12 @@ mod tests {
             dialog: Some(Dialog::Permission(modal)),
             ..Overlays::default()
         };
-        OverlayPainter {
-            font_system: &mut font_system,
-            glyph_cache: &mut GlyphCache::new(),
-            buffer: &mut buffer,
-            width,
-            height,
-        }
+        OverlayPainter::new(
+            &mut font_system,
+            &mut GlyphCache::new(),
+            &mut buffer,
+            (width, height),
+        )
         .paint_top(&overlays.resolve(), &layout, &palette);
 
         let fill = |(x, y, w, h): (f32, f32, f32, f32)| {

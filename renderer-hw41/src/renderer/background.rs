@@ -193,7 +193,7 @@ impl Background {
     pub(crate) fn from_loaded(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        layout: &wgpu::BindGroupLayout,
+        (layout, sampler): (&wgpu::BindGroupLayout, &wgpu::Sampler),
         textures: &BackgroundTextures,
         path: PathBuf,
         dim: f32,
@@ -225,17 +225,6 @@ impl Background {
             false
         };
 
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("bg_image_sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-
         let view = shared
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -249,7 +238,7 @@ impl Background {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
+                    resource: wgpu::BindingResource::Sampler(sampler),
                 },
             ],
         });
@@ -515,7 +504,14 @@ mod tests {
             Background::from_loaded(
                 &device,
                 &queue,
-                &bind_group_layout(&device),
+                (
+                    &bind_group_layout(&device),
+                    &device.create_sampler(&wgpu::SamplerDescriptor {
+                        min_filter: wgpu::FilterMode::Linear,
+                        mag_filter: wgpu::FilterMode::Linear,
+                        ..Default::default()
+                    }),
+                ),
                 &textures,
                 path.clone(),
                 dim,
@@ -585,7 +581,14 @@ mod tests {
             Background::from_loaded(
                 &device,
                 &queue,
-                &bind_group_layout(&device),
+                (
+                    &bind_group_layout(&device),
+                    &device.create_sampler(&wgpu::SamplerDescriptor {
+                        min_filter: wgpu::FilterMode::Linear,
+                        mag_filter: wgpu::FilterMode::Linear,
+                        ..Default::default()
+                    }),
+                ),
                 &textures,
                 path.clone(),
                 1.0,
@@ -623,7 +626,14 @@ mod tests {
         let mut wallpaper = Background::from_loaded(
             &device,
             &queue,
-            &bind_group_layout(&device),
+            (
+                &bind_group_layout(&device),
+                &device.create_sampler(&wgpu::SamplerDescriptor {
+                    min_filter: wgpu::FilterMode::Linear,
+                    mag_filter: wgpu::FilterMode::Linear,
+                    ..Default::default()
+                }),
+            ),
             &BackgroundTextures::default(),
             path,
             0.0,

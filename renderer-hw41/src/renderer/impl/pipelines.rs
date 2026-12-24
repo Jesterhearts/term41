@@ -4,17 +4,19 @@ use super::BgVertex;
 use super::FgVertex;
 use super::ImageVertex;
 use crate::renderer::background::BgImageVertex;
-use crate::renderer::glyph_atlas::GlyphAtlas;
-use crate::renderer::image_atlas::ImageAtlas;
 
-pub(super) struct FgPipeline(pub(super) wgpu::RenderPipeline);
 pub(super) struct BgPipeline {
     pub(super) replace: wgpu::RenderPipeline,
     pub(super) overlay: wgpu::RenderPipeline,
 }
-pub(super) struct ImagePipeline(pub(super) wgpu::RenderPipeline);
-pub(super) struct BgImagePipeline(pub(super) wgpu::RenderPipeline);
-pub(super) struct LayerPipeline(pub(super) wgpu::RenderPipeline);
+pub(super) struct RenderPipelines {
+    pub(super) blitter: wgpu::util::TextureBlitter,
+    pub(super) bg_pipeline: BgPipeline,
+    pub(super) fg_pipeline: wgpu::RenderPipeline,
+    pub(super) image_pipeline: wgpu::RenderPipeline,
+    pub(super) bg_image_pipeline: wgpu::RenderPipeline,
+    pub(super) layer_pipeline: wgpu::RenderPipeline,
+}
 
 pub(super) fn build_pipeline_for_format(
     format: TextureFormat,
@@ -22,15 +24,9 @@ pub(super) fn build_pipeline_for_format(
     pipeline_cache: Option<(wgpu::PipelineCache, std::path::PathBuf)>,
     screen_size_layout: &wgpu::BindGroupLayout,
     bg_image_layout: &wgpu::BindGroupLayout,
-    glyph_atlas: &GlyphAtlas,
-    image_atlas: &ImageAtlas,
-) -> (
-    FgPipeline,
-    BgPipeline,
-    ImagePipeline,
-    BgImagePipeline,
-    LayerPipeline,
-) {
+    glyph_layout: &wgpu::BindGroupLayout,
+    image_layout: &wgpu::BindGroupLayout,
+) -> RenderPipelines {
     let create_pipelines = tracing::debug_span!("create_pipelines").entered();
     let cache = pipeline_cache.as_ref().map(|(cache, _)| cache);
     let build = |spec: PipelineSpec<'_>| create_pipeline(device, format, cache, spec);
@@ -70,17 +66,14 @@ pub(super) fn build_pipeline_for_format(
     };
     let fg_pipeline = build(PipelineSpec {
         label: "fg_pipeline",
-        layout: &layout("fg_pipeline_layout", Some(glyph_atlas.bind_group_layout())),
+        layout: &layout("fg_pipeline_layout", Some(glyph_layout)),
         shader: &shader("fg_shader", include_str!("../shaders/fg.wgsl")),
         vertex_buffer: vertex_layout::<FgVertex>(&wgpu::vertex_attr_array![
             0 => Float32x2, 1 => Float32x2, 2 => Uint32, 3 => Uint32
         ]),
         blend: premultiplied,
     });
-    let image_layout = layout(
-        "image_pipeline_layout",
-        Some(image_atlas.bind_group_layout()),
-    );
+    let image_layout = layout("image_pipeline_layout", Some(image_layout));
     let image_pipeline = build(PipelineSpec {
         label: "image_pipeline",
         layout: &image_layout,
@@ -136,13 +129,14 @@ pub(super) fn build_pipeline_for_format(
         warn!("failed to start pipeline cache writer: {error}");
     }
 
-    (
-        FgPipeline(fg_pipeline),
+    RenderPipelines {
+        blitter: wgpu::util::TextureBlitter::new(device, format),
+        fg_pipeline,
         bg_pipeline,
-        ImagePipeline(image_pipeline),
-        BgImagePipeline(bg_image_pipeline),
-        LayerPipeline(layer_pipeline),
-    )
+        image_pipeline,
+        bg_image_pipeline,
+        layer_pipeline,
+    }
 }
 
 #[cfg(feature = "vulkan")]
@@ -238,6 +232,8 @@ mod tests {
     use super::super::row_cache::cell_background_cutout;
     use super::*;
     use crate::renderer::background;
+    use crate::renderer::glyph_atlas::GlyphAtlas;
+    use crate::renderer::image_atlas::ImageAtlas;
 
     fn test_screen(
         device: &wgpu::Device,
@@ -328,14 +324,16 @@ mod tests {
     fn floating_card_shadow_blends_over_the_scene() {
         let (device, queue) = crate::graphics_device();
         let (screen_layout, screen) = test_screen(&device, 1);
-        let (_, bg, ..) = build_pipeline_for_format(
+        let RenderPipelines {
+            bg_pipeline: bg, ..
+        } = build_pipeline_for_format(
             TextureFormat::Rgba8Unorm,
             &device,
             None,
             &screen_layout,
             &background::bind_group_layout(&device),
-            &GlyphAtlas::new(&device),
-            &ImageAtlas::new(&device),
+            GlyphAtlas::new(&device).bind_group_layout(),
+            ImageAtlas::new(&device).bind_group_layout(),
         );
         let texture = test_target(&device, 1);
         let mut vertices = Vec::new();
@@ -387,14 +385,18 @@ mod tests {
         let (device, queue) = crate::graphics_device();
         let (screen_layout, screen) = test_screen(&device, 3);
         let atlas = GlyphAtlas::new(&device);
-        let (FgPipeline(glyph), bg, ..) = build_pipeline_for_format(
+        let RenderPipelines {
+            fg_pipeline: glyph,
+            bg_pipeline: bg,
+            ..
+        } = build_pipeline_for_format(
             TextureFormat::Rgba8Unorm,
             &device,
             None,
             &screen_layout,
             &background::bind_group_layout(&device),
-            &atlas,
-            &ImageAtlas::new(&device),
+            atlas.bind_group_layout(),
+            ImageAtlas::new(&device).bind_group_layout(),
         );
         let mut uploads = RendererUploads::default();
         for (upload, x, color) in [
@@ -446,14 +448,18 @@ mod tests {
         let (device, queue) = crate::graphics_device();
         let (screen_layout, screen) = test_screen(&device, 4);
         let wallpaper_layout = background::bind_group_layout(&device);
-        let (_, bg, _, BgImagePipeline(pipeline), _) = build_pipeline_for_format(
+        let RenderPipelines {
+            bg_pipeline: bg,
+            bg_image_pipeline: pipeline,
+            ..
+        } = build_pipeline_for_format(
             TextureFormat::Rgba8Unorm,
             &device,
             None,
             &screen_layout,
             &wallpaper_layout,
-            &GlyphAtlas::new(&device),
-            &ImageAtlas::new(&device),
+            GlyphAtlas::new(&device).bind_group_layout(),
+            ImageAtlas::new(&device).bind_group_layout(),
         );
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../resources/icon.png");
         let playback = BackgroundPlayback::open(&path).unwrap();
@@ -467,7 +473,14 @@ mod tests {
         let mut wallpaper = background::Background::from_loaded(
             &device,
             &queue,
-            &wallpaper_layout,
+            (
+                &wallpaper_layout,
+                &device.create_sampler(&wgpu::SamplerDescriptor {
+                    min_filter: wgpu::FilterMode::Linear,
+                    mag_filter: wgpu::FilterMode::Linear,
+                    ..Default::default()
+                }),
+            ),
             &background::BackgroundTextures::default(),
             path,
             0.5,
@@ -560,14 +573,17 @@ mod tests {
         let (device, queue) = crate::graphics_device();
         let (screen_layout, screen) = test_screen(&device, 4);
         let wallpaper_layout = background::bind_group_layout(&device);
-        let (_, _, _, BgImagePipeline(pipeline), _) = build_pipeline_for_format(
+        let RenderPipelines {
+            bg_image_pipeline: pipeline,
+            ..
+        } = build_pipeline_for_format(
             TextureFormat::Rgba8Unorm,
             &device,
             None,
             &screen_layout,
             &wallpaper_layout,
-            &GlyphAtlas::new(&device),
-            &ImageAtlas::new(&device),
+            GlyphAtlas::new(&device).bind_group_layout(),
+            ImageAtlas::new(&device).bind_group_layout(),
         );
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../resources/icon.png");
         let playback = BackgroundPlayback::open(&path).unwrap();
@@ -586,7 +602,14 @@ mod tests {
         let wallpaper = background::Background::from_loaded(
             &device,
             &queue,
-            &wallpaper_layout,
+            (
+                &wallpaper_layout,
+                &device.create_sampler(&wgpu::SamplerDescriptor {
+                    min_filter: wgpu::FilterMode::Linear,
+                    mag_filter: wgpu::FilterMode::Linear,
+                    ..Default::default()
+                }),
+            ),
             &background::BackgroundTextures::default(),
             path,
             1.0,
@@ -690,24 +713,26 @@ mod tests {
             );
             assert_eq!(tile.page_index, 0);
         }
-        let (
-            FgPipeline(glyph),
-            bg,
-            ImagePipeline(image),
-            BgImagePipeline(wall),
-            LayerPipeline(layer_pipeline),
-        ) = build_pipeline_for_format(
+        let RenderPipelines {
+            fg_pipeline: glyph,
+            bg_pipeline: bg,
+            image_pipeline: image,
+            bg_image_pipeline: wall,
+            layer_pipeline,
+            ..
+        } = build_pipeline_for_format(
             TextureFormat::Rgba8Unorm,
             &device,
             None,
             &screen_layout,
             &wallpaper_layout,
-            &glyph_atlas,
-            &image_atlas,
+            glyph_atlas.bind_group_layout(),
+            image_atlas.bind_group_layout(),
         );
         let mut layer = TerminalLayer::new(
             &device,
             image_atlas.bind_group_layout(),
+            &device.create_sampler(&Default::default()),
             TextureFormat::Rgba8Unorm,
             7,
             1,
@@ -720,7 +745,14 @@ mod tests {
         let wallpaper = background::Background::from_loaded(
             &device,
             &queue,
-            &wallpaper_layout,
+            (
+                &wallpaper_layout,
+                &device.create_sampler(&wgpu::SamplerDescriptor {
+                    min_filter: wgpu::FilterMode::Linear,
+                    mag_filter: wgpu::FilterMode::Linear,
+                    ..Default::default()
+                }),
+            ),
             &background::BackgroundTextures::default(),
             path,
             1.0,
@@ -875,7 +907,7 @@ mod tests {
                     &mut chrome.vertices,
                     &mut chrome.indices,
                 );
-                upload_bg(&mut uploads.bg, &chrome);
+                upload_bg(&mut uploads.chrome.bg, &chrome);
             } else if draw_ink {
                 if stream_images {
                     // The streaming rejection check below needs the old
@@ -886,7 +918,7 @@ mod tests {
                 let empty = Default::default();
                 upload_image_geometry(&device, &queue, &mut uploads.middle_image, &empty);
                 upload_image_geometry(&device, &queue, &mut uploads.over_image, &empty);
-                upload_bg(&mut uploads.bg, &BgGeometry::default());
+                upload_bg(&mut uploads.chrome.bg, &BgGeometry::default());
             }
             for opacity in [0, 128, 255] {
                 if kitty_alpha && opacity == 255 {
@@ -924,7 +956,7 @@ mod tests {
                     opacity,
                     !deep.batches.is_empty(),
                 );
-                upload_bg(&mut uploads.terminal_bg, &bg_geometry);
+                upload_bg(&mut uploads.terminal.bg, &bg_geometry);
 
                 for has_wallpaper in [false, true] {
                     let mut encoder =
@@ -934,7 +966,7 @@ mod tests {
                         &layer.background.view,
                         &bg.replace,
                         &screen,
-                        &uploads.terminal_bg,
+                        &uploads.terminal.bg,
                         wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     );
                     if draw_ink {

@@ -4,13 +4,16 @@ use commands41::CommandLineView;
 use terminal41::TermSnapshot;
 
 use crate::GutterPopup;
+#[cfg(test)]
+use crate::HistoryDeletionRow;
+use crate::HistoryDeletionView;
 use crate::layout::visible_command_editor;
 
 #[derive(Clone)]
 pub struct RecordingPopup {
     lines: Arc<[String]>,
     detail: Option<Arc<str>>,
-    presented: crate::card::ConsentPresentation<(crate::card::ConsentGeometry, f32)>,
+    presented: crate::consent::ConsentPresentation<(crate::card::ConsentGeometry, f32)>,
 }
 
 impl RecordingPopup {
@@ -58,10 +61,7 @@ impl RecordingPopup {
         gutter: f32,
     ) -> bool {
         crate::overlay::recording_popup_fits(self, geometry, gutter)
-            && self
-                .presented
-                .visible_for((geometry, gutter), utils41::Instant::now())
-                .is_some()
+            && self.presented.is_presented_at((geometry, gutter))
     }
 
     pub fn invalidate_presentation(&mut self) {
@@ -73,7 +73,7 @@ impl RecordingPopup {
 pub struct HistoryConfirmationModal {
     title: Arc<str>,
     message: Arc<str>,
-    presented: crate::card::ConsentPresentation,
+    presented: crate::consent::ConsentPresentation,
 }
 
 impl HistoryConfirmationModal {
@@ -84,7 +84,7 @@ impl HistoryConfirmationModal {
         Self {
             title: title.into(),
             message: message.into(),
-            presented: crate::card::ConsentPresentation::default(),
+            presented: crate::consent::ConsentPresentation::default(),
         }
     }
 
@@ -115,9 +115,7 @@ impl HistoryConfirmationModal {
         &self,
         geometry: crate::card::ConsentGeometry,
     ) -> bool {
-        self.presented
-            .visible_for(geometry, utils41::Instant::now())
-            .is_some()
+        self.presented.is_presented_at(geometry)
     }
 
     pub fn invalidate_presentation(&mut self) {
@@ -153,121 +151,6 @@ pub struct CommandPaletteView {
     pub labels: Vec<String>,
     pub selected: usize,
     pub show_cursor: bool,
-}
-
-pub enum HistoryDeletionPan {
-    Columns(isize),
-    Page { forward: bool },
-    Edge { forward: bool },
-}
-
-pub struct HistoryDeletionRow {
-    pub(crate) command: crate::overlay::HistoryReviewText,
-    pub(crate) cwd: crate::overlay::HistoryReviewText,
-}
-
-impl HistoryDeletionRow {
-    pub fn new(
-        command: &str,
-        directory_label: &str,
-    ) -> Self {
-        Self {
-            command: crate::overlay::HistoryReviewText::new(command, true),
-            cwd: crate::overlay::HistoryReviewText::new(directory_label, false),
-        }
-    }
-}
-
-/// History deletion results in display order, shared between redraws.
-#[derive(Clone)]
-pub struct HistoryDeletionView {
-    ready: bool,
-    query: String,
-    rows: Arc<[Arc<HistoryDeletionRow>]>,
-    // Scrolling changes the visible slice of the same reviewed results.
-    pub scroll: usize,
-    pub(crate) text_scroll: usize,
-    max_columns: (usize, usize),
-    presented: crate::card::ConsentPresentation,
-}
-
-impl HistoryDeletionView {
-    pub fn new(
-        query: String,
-        rows: Arc<[Arc<HistoryDeletionRow>]>,
-    ) -> Self {
-        let max_columns = rows.iter().fold((0, 0), |(command, cwd), row| {
-            (command.max(row.command.width()), cwd.max(row.cwd.width()))
-        });
-        Self {
-            ready: true,
-            query,
-            rows,
-            scroll: 0,
-            text_scroll: 0,
-            max_columns,
-            presented: Default::default(),
-        }
-    }
-
-    pub(crate) fn is_ready(&self) -> bool {
-        self.ready
-    }
-
-    pub fn query(&self) -> &str {
-        &self.query
-    }
-
-    pub fn rows(&self) -> &[Arc<HistoryDeletionRow>] {
-        &self.rows
-    }
-
-    pub fn mark_pending(&mut self) {
-        if self.ready {
-            self.ready = false;
-            self.invalidate_presentation();
-        }
-    }
-
-    /// Show the edited query while awaiting results. Only a new view can pair
-    /// the query with reviewable rows and their measured widths.
-    pub fn set_pending_query(
-        &mut self,
-        query: String,
-    ) {
-        self.query = query;
-        self.ready = false;
-        self.invalidate_presentation();
-    }
-
-    pub(crate) fn max_columns(&self) -> (usize, usize) {
-        self.max_columns
-    }
-
-    pub fn acknowledge_if_reviewable(
-        &self,
-        geometry: crate::card::ConsentGeometry,
-        now: utils41::Instant,
-    ) {
-        let visible = self.ready
-            && !self.query.trim().is_empty()
-            && !self.rows.is_empty()
-            && crate::overlay::history_deletion_visible_rows(geometry) > 0;
-        self.presented.acknowledge(geometry, visible, now);
-    }
-
-    pub fn was_presented_at(
-        &self,
-        geometry: crate::card::ConsentGeometry,
-    ) -> bool {
-        self.presented
-            .visible_for(geometry, utils41::Instant::now())
-            .is_some()
-    }
-
-    pub fn invalidate_presentation(&mut self) {
-        self.presented.invalidate();
-    }
 }
 
 #[derive(Default)]
@@ -386,10 +269,7 @@ impl ResolvedOverlays<'_> {
         use crate::overlay;
         Some(match self.dialog? {
             Dialog::Permission(modal) => overlay::permission_modal(modal, layout, size, fonts),
-            Dialog::Recording(popup) => {
-                let consent = crate::card::CardStyle::consent(layout.cell_h);
-                overlay::recording_popup(popup, layout, &consent, size, fonts)
-            }
+            Dialog::Recording(popup) => overlay::recording_popup(popup, layout, size, fonts),
             Dialog::Confirmation(modal) => {
                 overlay::history_confirmation_modal(modal, layout, size, fonts)
             }
@@ -397,8 +277,7 @@ impl ResolvedOverlays<'_> {
                 overlay::command_palette(palette, layout, style, size, self.preedit, fonts)
             }
             Dialog::HistoryDeletion(history) => {
-                let consent = crate::card::CardStyle::consent(layout.cell_h);
-                overlay::history_deletion(history, layout, &consent, size, self.preedit, fonts)
+                overlay::history_deletion(history, layout, size, self.preedit, fonts)
             }
         })
     }
@@ -449,7 +328,7 @@ impl ResolvedOverlays<'_> {
                     Some(Dialog::Permission(modal)) => modal.clear_presentation(),
                     Some(Dialog::Recording(modal)) => modal.presented.clear(),
                     Some(Dialog::Confirmation(modal)) => modal.presented.clear(),
-                    Some(Dialog::HistoryDeletion(view)) => view.presented.clear(),
+                    Some(Dialog::HistoryDeletion(view)) => view.clear_presentation(),
                     Some(Dialog::Palette(_)) | None => {}
                 }
                 return;
@@ -495,8 +374,8 @@ mod tests {
             ..Default::default()
         };
         let style = crate::card::CardStyle::new(&palette, layout.cell_h);
-        let consent = crate::card::CardStyle::consent(layout.cell_h);
         let mut fonts = font41::FontSystem::embedded(16.0, 1);
+        let consent = crate::card::CardStyle::consent(layout.cell_h);
         let dialogs = [
             (
                 Dialog::Recording(RecordingPopup::new(vec!["Save recording?".into()])),
