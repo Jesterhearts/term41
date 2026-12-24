@@ -30,6 +30,7 @@ mod watch_event;
 
 use catalog_events::CatalogEvents;
 use catalog_loads::CatalogLoads;
+use catalog_loads::load_unwatched_catalogs;
 pub use installation::ConfigChange;
 use installation::ConfigLoadError;
 pub use installation::ConfigReload;
@@ -79,6 +80,25 @@ fn approve_limits(
     })
 }
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(100);
+
+struct SpawnBackoff(Duration);
+
+impl Default for SpawnBackoff {
+    fn default() -> Self {
+        Self(WATCH_DEBOUNCE)
+    }
+}
+
+impl SpawnBackoff {
+    fn retry_at(
+        &mut self,
+        now: Instant,
+    ) -> Instant {
+        let retry_at = now + self.0;
+        self.0 = (self.0 * 2).min(Duration::from_secs(1));
+        retry_at
+    }
+}
 
 /// Resolve `~` and `$VAR` / `${VAR}` references in a config-supplied
 /// path. Without this, `background_image = "~/foo.png"` is opened
@@ -154,20 +174,33 @@ pub fn init_config(on_change: impl Fn(ConfigChange) + Send + 'static) -> (Config
     *current = Some(config.clone());
     drop(current);
 
+    // Keep the callback available for catalog loading if the watcher thread
+    // cannot start. The public callback only needs to be Send.
+    let on_change = Arc::new(Mutex::new(on_change));
     if let Some(watcher) = watcher {
-        spawn_config_watcher(
+        let notify = on_change.clone();
+        match spawn_config_watcher(
             watcher,
             events,
             config_path,
             paths,
             startup_retry,
-            on_change,
-        );
-    } else if !config.command_editor.completion_files.is_empty() {
+            move |change| notify.lock()(change),
+        ) {
+            Ok(()) => return (config, startup_change),
+            Err(error) => warn!("failed to start config watcher: {error}"),
+        }
+    }
+    if !config.command_editor.completion_files.is_empty() {
         let files = config.command_editor.completion_files.clone();
-        let _ = std::thread::Builder::new()
+        if let Err(error) = std::thread::Builder::new()
             .name("completion-catalogs".into())
-            .spawn(move || load_catalogs_without_watcher(&files, &CONFIG, on_change));
+            .spawn(move || {
+                load_catalogs_without_watcher(&files, &CONFIG, |change| on_change.lock()(change));
+            })
+        {
+            warn!("failed to start completion catalog loading: {error}");
+        }
     }
     (config, startup_change)
 }
@@ -177,27 +210,24 @@ fn load_catalogs_without_watcher(
     current: &Mutex<Option<Config>>,
     on_change: impl Fn(ConfigChange),
 ) {
-    let mut catalogs = CompletionCatalogs::default();
-    let mut pending: Vec<_> = files.iter().collect();
-    while !pending.is_empty() {
-        let before = pending.len();
-        // Try every pending catalog before waiting for an open writer.
-        pending.retain(|path| {
-            let Ok(entries) = read_catalog(path) else {
-                return true;
-            };
-            catalogs.apply((*path).clone(), entries);
-            false
-        });
-        if pending.len() < before {
-            let completions = catalogs.merge(files);
-            if let Some(config) = current.lock().as_mut() {
-                config.command_editor.command_completions = completions.into();
-            }
-            on_change(ConfigChange::CATALOGS);
-        }
-        if !pending.is_empty() {
-            std::thread::sleep(WATCH_DEBOUNCE);
+    load_unwatched_catalogs(files, |catalogs| {
+        publish_catalogs(current, catalogs);
+        on_change(ConfigChange::CATALOGS);
+    });
+}
+
+fn publish_catalogs(
+    current: &Mutex<Option<Config>>,
+    catalogs: &mut CompletionCatalogs,
+) {
+    let files = current
+        .lock()
+        .as_ref()
+        .map(|config| config.command_editor.completion_files.clone());
+    if let Some(files) = files {
+        let merged = catalogs.merge(&files);
+        if let Some(config) = current.lock().as_mut() {
+            config.command_editor.command_completions = merged.into();
         }
     }
 }
@@ -286,16 +316,32 @@ enum WatchMessage {
 struct ScriptPathScan {
     running: bool,
     requested: bool,
+    retry_at: Option<Instant>,
+    backoff: SpawnBackoff,
 }
 
 impl ScriptPathScan {
+    fn ready(
+        &self,
+        now: Instant,
+    ) -> bool {
+        self.requested && !self.running && self.retry_at.is_none_or(|at| at <= now)
+    }
+
+    fn defer_start(
+        &mut self,
+        now: Instant,
+    ) {
+        self.retry_at = Some(self.backoff.retry_at(now));
+    }
+
     fn start(
         &mut self,
         scripts_dir: &Path,
         events: &WatchEvents,
         resolve: impl FnOnce(&Path) -> ScriptWatchPaths + Send + 'static,
     ) {
-        if self.running || !std::mem::take(&mut self.requested) {
+        if !self.ready(Instant::now()) {
             return;
         }
         let scripts_dir = scripts_dir.to_owned();
@@ -308,8 +354,16 @@ impl ScriptPathScan {
                     let _ = sender.send(WatchMessage::ScriptPaths(paths));
                 }
             }) {
-            Ok(_) => self.running = true,
-            Err(error) => warn!("failed to start script path scan: {error}"),
+            Ok(_) => {
+                self.running = true;
+                self.requested = false;
+                self.retry_at = None;
+                self.backoff = SpawnBackoff::default();
+            }
+            Err(error) => {
+                self.defer_start(Instant::now());
+                warn!("failed to start script path scan: {error}");
+            }
         }
     }
 }
@@ -383,7 +437,7 @@ fn spawn_config_watcher(
     paths: WatchPaths,
     startup_retry: bool,
     on_change: impl Fn(ConfigChange) + Send + 'static,
-) {
+) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("config-watcher".into())
         .spawn(move || {
@@ -398,7 +452,7 @@ fn spawn_config_watcher(
                 on_change,
             );
         })
-        .expect("spawn config watcher");
+        .map(|_| ())
 }
 
 fn refresh_watches(
@@ -559,16 +613,7 @@ fn watch_config_events(
             refresh_watches(&mut paths, &mut watcher, config_path, current);
         }
         if entries_updated {
-            let files = current
-                .lock()
-                .as_ref()
-                .map(|config| config.command_editor.completion_files.clone());
-            if let Some(files) = files {
-                let merged = catalogs.merge(&files);
-                if let Some(config) = current.lock().as_mut() {
-                    config.command_editor.command_completions = merged.into();
-                }
-            }
+            publish_catalogs(current, &mut catalogs);
             on_change(ConfigChange::CATALOGS);
         }
         loads.start_pending(&paths, read_catalog);
@@ -580,13 +625,10 @@ fn watch_config_events(
         .into_iter()
         .flatten()
         .min();
-        let check_results = loads
-            .has_running_workers()
-            .then(|| Instant::now() + Duration::from_millis(25));
         let wait_until = due
             .into_iter()
-            .chain(check_results)
-            .chain(loads.retry_deadline())
+            .chain(loads.next_check_at())
+            .chain(script_scan.retry_at)
             .min();
         let (event, event_generation) = match events.recv(Instant::now(), due, wait_until) {
             Ok(WatchMessage::Event(Ok(event), generation)) => (event, generation),
@@ -1194,6 +1236,25 @@ mod tests {
             receive(&events.receiver),
             WatchMessage::ScriptPaths(_)
         ));
+    }
+
+    #[test]
+    fn script_path_scan_keeps_pending_work_during_spawn_backoff() {
+        let mut scan = ScriptPathScan {
+            requested: true,
+            ..Default::default()
+        };
+        let mut now = Instant::now();
+        for delay_ms in [100, 200, 400, 800, 1000, 1000] {
+            assert!(scan.ready(now));
+            scan.defer_start(now);
+            let deadline = now + Duration::from_millis(delay_ms);
+            assert!(scan.requested);
+            assert!(!scan.ready(now));
+            assert_eq!(scan.retry_at, Some(deadline));
+            now = deadline;
+        }
+        assert!(scan.ready(now));
     }
 
     #[test]

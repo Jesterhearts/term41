@@ -8,11 +8,13 @@ use std::time::Duration;
 use std::time::Instant;
 
 use super::CompletionWatchPaths;
+use super::SpawnBackoff;
 use super::WATCH_DEBOUNCE;
 use super::WatchPaths;
 use super::completion_watch_paths;
 use crate::command_editor::CommandCompletionConfig;
 use crate::command_editor::CompletionCatalogs;
+use crate::command_editor::read_catalog;
 
 type CatalogResult = (PathBuf, u64, CatalogLoad);
 
@@ -30,13 +32,10 @@ struct PendingCatalog {
     revision: u64,
     work: CatalogWork,
     ready_at: Instant,
-    spawn_delay: Duration,
+    backoff: SpawnBackoff,
 }
 
 impl PendingCatalog {
-    const INITIAL_SPAWN_DELAY: Duration = Duration::from_millis(100);
-    const MAX_SPAWN_DELAY: Duration = Duration::from_secs(1);
-
     fn new(
         revision: u64,
         work: CatalogWork,
@@ -46,7 +45,7 @@ impl PendingCatalog {
             revision,
             work,
             ready_at,
-            spawn_delay: Self::INITIAL_SPAWN_DELAY,
+            backoff: SpawnBackoff::default(),
         }
     }
 
@@ -54,12 +53,12 @@ impl PendingCatalog {
         &mut self,
         now: Instant,
     ) {
-        self.ready_at = now + self.spawn_delay;
-        self.spawn_delay = (self.spawn_delay * 2).min(Self::MAX_SPAWN_DELAY);
+        self.ready_at = self.backoff.retry_at(now);
     }
 }
 
 pub(super) struct CatalogLoads {
+    watch: bool,
     pending: BTreeMap<PathBuf, PendingCatalog>,
     configured: BTreeMap<PathBuf, u64>,
     next_revision: u64,
@@ -74,12 +73,20 @@ impl CatalogLoads {
     pub(super) fn new() -> Self {
         let (sender, results) = mpsc::channel();
         Self {
+            watch: true,
             pending: BTreeMap::new(),
             configured: BTreeMap::new(),
             next_revision: 0,
             running: BTreeSet::new(),
             sender,
             results,
+        }
+    }
+
+    fn without_watcher() -> Self {
+        Self {
+            watch: false,
+            ..Self::new()
         }
     }
 
@@ -97,16 +104,23 @@ impl CatalogLoads {
             if reload(path) || !self.configured.contains_key(path) {
                 self.next_revision += 1;
                 self.configured.insert(path.clone(), self.next_revision);
+                let work = if self.watch {
+                    CatalogWork::Resolve
+                } else {
+                    CatalogWork::Read
+                };
                 self.pending.insert(
                     path.clone(),
-                    PendingCatalog::new(self.next_revision, CatalogWork::Resolve, Instant::now()),
+                    PendingCatalog::new(self.next_revision, work, Instant::now()),
                 );
             }
         }
     }
 
-    pub(super) fn has_running_workers(&self) -> bool {
-        !self.running.is_empty()
+    pub(super) fn next_check_at(&self) -> Option<Instant> {
+        let check_results =
+            (!self.running.is_empty()).then(|| Instant::now() + Duration::from_millis(25));
+        self.retry_deadline().into_iter().chain(check_results).min()
     }
 
     #[cfg(test)]
@@ -114,7 +128,7 @@ impl CatalogLoads {
         std::mem::take(&mut self.pending).into_keys().collect()
     }
 
-    pub(super) fn retry_deadline(&self) -> Option<Instant> {
+    fn retry_deadline(&self) -> Option<Instant> {
         if self.running.len() >= Self::MAX_RUNNING {
             return None;
         }
@@ -154,6 +168,7 @@ impl CatalogLoads {
             let revision = pending.revision;
             let sender = self.sender.clone();
             let read = read.clone();
+            let watch = self.watch;
             let worker_path = path.clone();
             let watched = match pending.work {
                 CatalogWork::Resolve => None,
@@ -162,7 +177,11 @@ impl CatalogLoads {
             match std::thread::Builder::new()
                 .name("completion-catalog".into())
                 .spawn(move || {
-                    let result = load_watched_catalog(&worker_path, watched.as_ref(), read);
+                    let result = if watch {
+                        load_watched_catalog(&worker_path, watched.as_ref(), read)
+                    } else {
+                        CatalogLoad::Loaded(read(&worker_path))
+                    };
                     let _ = sender.send((worker_path, revision, result));
                 }) {
                 Ok(_) => {
@@ -229,6 +248,34 @@ impl CatalogLoads {
     }
 }
 
+pub(super) fn load_unwatched_catalogs(
+    files: &[PathBuf],
+    publish: impl Fn(&mut CompletionCatalogs),
+) {
+    let mut loads = CatalogLoads::without_watcher();
+    loads.request(files, |_| false);
+    let mut catalogs = CompletionCatalogs::default();
+    let mut paths = WatchPaths::default();
+    loop {
+        loads.start_pending(&paths, read_catalog);
+        let result = match loads.retry_deadline() {
+            Some(at) => loads
+                .results
+                .recv_timeout(at.saturating_duration_since(Instant::now()))
+                .ok(),
+            None if !loads.running.is_empty() => loads.results.recv().ok(),
+            None => return,
+        };
+        if let Some(result) = result {
+            let (_, first_updated) = loads.apply_result(result, &mut catalogs, &mut paths);
+            let (_, more_updated) = loads.collect(&mut catalogs, &mut paths);
+            if first_updated || more_updated {
+                publish(&mut catalogs);
+            }
+        }
+    }
+}
+
 fn load_watched_catalog(
     path: &Path,
     watched: Option<&CompletionWatchPaths>,
@@ -267,8 +314,6 @@ mod tests {
     use parking_lot::Mutex;
 
     use super::*;
-    #[cfg(unix)]
-    use crate::command_editor::read_catalog;
     use crate::runtime::tests::receive;
     #[cfg(unix)]
     use crate::runtime::watch_config_dir;
@@ -314,10 +359,56 @@ mod tests {
         pending.defer_spawn(now);
         assert_eq!(pending.revision, revision);
         assert!(matches!(pending.work, CatalogWork::Read));
-        assert_eq!(pending.ready_at, now + PendingCatalog::INITIAL_SPAWN_DELAY);
+        assert_eq!(pending.ready_at, now + WATCH_DEBOUNCE);
 
         loads.request(std::slice::from_ref(&healthy), |_| false);
         assert!(!loads.pending.contains_key(&path));
+    }
+
+    #[test]
+    fn unwatched_catalogs_publish_while_another_read_is_stalled() {
+        let stalled = PathBuf::from("a-stalled.json");
+        let ready = PathBuf::from("b-ready.json");
+        let files = [stalled.clone(), ready.clone()];
+        let mut loads = CatalogLoads::without_watcher();
+        let mut catalogs = CompletionCatalogs::default();
+        let mut paths = WatchPaths::default();
+        let (started, start) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = std::sync::Arc::new(Mutex::new(wait));
+        loads.request(&files, |_| false);
+        loads.start_pending(&paths, move |path| {
+            let command = if path == stalled {
+                started.send(()).unwrap();
+                receive(&wait.lock());
+                "stalled"
+            } else {
+                "ready"
+            };
+            Ok(Some(vec![CommandCompletionConfig {
+                command: command.into(),
+                subcommands: Vec::new(),
+            }]))
+        });
+
+        receive(&start);
+        let result = receive(&loads.results);
+        assert_eq!(result.0, ready);
+        assert_eq!(
+            loads.apply_result(result, &mut catalogs, &mut paths),
+            (false, true)
+        );
+        assert_eq!(catalogs.merge(&files)[0].command, "ready");
+        release.send(()).unwrap();
+        let result = receive(&loads.results);
+        assert_eq!(
+            loads.apply_result(result, &mut catalogs, &mut paths),
+            (false, true)
+        );
+        let entries = catalogs.merge(&files);
+        assert_eq!(entries[0].command, "stalled");
+        assert_eq!(entries[1].command, "ready");
+        assert_eq!(loads.next_check_at(), None);
     }
 
     #[cfg(unix)]
