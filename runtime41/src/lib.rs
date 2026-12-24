@@ -9,9 +9,12 @@ use tokio::runtime::Builder;
 use tokio::runtime::Runtime;
 
 mod blocking;
+mod slots;
 
 pub use blocking::spawn_blocking;
 pub use blocking::spawn_blocking_owned;
+pub use slots::BoundedSlots;
+pub use slots::SlotPermit;
 
 /// Return the path to launch another worker from the running application.
 pub fn worker_executable() -> io::Result<PathBuf> {

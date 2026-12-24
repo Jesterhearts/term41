@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -21,10 +22,13 @@ use super::Banner;
 use super::Result;
 
 pub(crate) fn bundled() -> bool {
-    autoreleasepool(|_| {
-        NSBundle::mainBundle()
-            .bundleIdentifier()
-            .is_some_and(|name| name.to_string() == "com.jesterhearts.term41")
+    static BUNDLED: OnceLock<bool> = OnceLock::new();
+    *BUNDLED.get_or_init(|| {
+        autoreleasepool(|_| {
+            NSBundle::mainBundle()
+                .bundleIdentifier()
+                .is_some_and(|name| name.to_string() == "com.jesterhearts.term41")
+        })
     })
 }
 
@@ -86,7 +90,7 @@ pub(super) fn show(
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(&banner.title));
         content.setBody(&NSString::from_str(&banner.body));
-        if objc2::available!(macos = 12.0) && banner.urgency == 0 {
+        if objc2::available!(macos = 12.0) && banner.urgency == crate::Urgency::Low {
             content.setInterruptionLevel(UNNotificationInterruptionLevel::Passive);
         }
         if let Some(path) = icon.and_then(Path::to_str) {

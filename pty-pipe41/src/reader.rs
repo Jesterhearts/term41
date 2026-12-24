@@ -7,8 +7,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::thread;
-#[cfg(test)]
-use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -17,9 +15,11 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::Notify;
 
 use crate::ConsumerWake;
+#[cfg(test)]
 use crate::runtime;
 #[cfg(windows)]
 use crate::windows;
+use crate::writer::InputShutdown;
 
 /// Maximum number of bytes read from the PTY in one pump iteration.
 pub const MAX_READ_CHUNK: usize = 64 * 1024;
@@ -31,6 +31,7 @@ pub const MAX_BUFFER: usize = MAX_READ_CHUNK * 2; // 128 KB
 
 pub(super) const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const EXIT_DRAIN_LIMIT: Duration = Duration::from_secs(30);
+#[cfg(any(test, windows))]
 pub(super) const LEGACY_CLOSE_GRACE: Duration = Duration::from_secs(2);
 const STAGED_OUTPUT_WAIT: Duration = Duration::from_millis(250);
 
@@ -59,23 +60,86 @@ pub struct PtyReader {
     output: Arc<parking_lot::Mutex<OutputBuffer>>,
     child_exited_at: Arc<OnceLock<Instant>>,
     exit_drain: ExitDrain,
-    disable_input: Option<ReaderSignal>,
-    close_legacy_console: Option<ReaderSignal>,
-    cancel_native_read: Option<ReaderSignal>,
+    disable_input: Option<InputShutdown>,
+    #[cfg(any(test, windows))]
+    native: NativeReadControl,
 }
 
-type ReaderSignal = Box<dyn FnOnce() + Send + Sync>;
+#[cfg(unix)]
+pub(super) struct ReaderSource {
+    pub(super) reader: AsyncFd<std::fs::File>,
+    pub(super) discard: Arc<Notify>,
+}
+
+#[cfg(windows)]
+pub(super) struct ReaderSource {
+    pub(super) reader: windows::Output,
+    pub(super) legacy_console: Option<windows::CloseConsole>,
+}
+
+#[cfg(any(test, windows))]
+#[derive(Default)]
+struct NativeReadControl {
+    #[cfg(windows)]
+    close: Option<windows::CloseConsole>,
+    #[cfg(windows)]
+    cancel: Option<windows::StopRead>,
+    #[cfg(test)]
+    test_close: Option<std::sync::mpsc::Sender<()>>,
+    #[cfg(test)]
+    test_cancel: Option<std::sync::mpsc::Sender<()>>,
+}
+
+#[cfg(any(test, windows))]
+impl NativeReadControl {
+    fn needs_legacy_close(&self) -> bool {
+        #[cfg(windows)]
+        let legacy = self.close.is_some();
+        #[cfg(not(windows))]
+        let legacy = false;
+        #[cfg(test)]
+        let legacy = legacy || self.test_close.is_some();
+        legacy
+    }
+
+    fn close_legacy(&mut self) {
+        #[cfg(windows)]
+        if let Some(console) = self.close.take() {
+            console.close();
+        }
+        #[cfg(test)]
+        if let Some(signal) = self.test_close.take() {
+            let _ = signal.send(());
+        }
+    }
+
+    fn cancel(&mut self) {
+        #[cfg(windows)]
+        if let Some(stop) = self.cancel.take() {
+            stop.cancel();
+        }
+        #[cfg(test)]
+        if let Some(signal) = self.test_cancel.take() {
+            let _ = signal.send(());
+        }
+        self.close_legacy();
+    }
+}
 
 #[derive(Default)]
 enum ExitDrain {
     #[default]
     Reading,
+    #[cfg(any(test, windows))]
     Closing(Instant),
     Cutoff,
 }
 
 enum ExitDrainAction {
-    CloseLegacyConsole { hard_limit: Instant },
+    #[cfg(any(test, windows))]
+    CloseLegacyConsole {
+        hard_limit: Instant,
+    },
     Cutoff,
 }
 
@@ -115,14 +179,18 @@ impl PtyReader {
     pub(super) fn spawn(
         runtime: &'static tokio::runtime::Runtime,
         start_time: Instant,
-        #[cfg(unix)] reader: AsyncFd<std::fs::File>,
-        #[cfg(windows)] reader: windows::Output,
-        #[cfg(unix)] discard: Arc<Notify>,
-        #[cfg(windows)] legacy_console: Option<windows::CloseConsole>,
+        source: ReaderSource,
         data_thread: ConsumerWake,
         child_exited_at: Arc<OnceLock<Instant>>,
-        disable_input: impl FnOnce() + Clone + Send + Sync + 'static,
+        disable_input: InputShutdown,
     ) -> io::Result<Self> {
+        #[cfg(unix)]
+        let ReaderSource { reader, discard } = source;
+        #[cfg(windows)]
+        let ReaderSource {
+            reader,
+            legacy_console,
+        } = source;
         #[cfg(windows)]
         let cancel_output = reader.stop_handle();
         #[cfg(all(test, windows))]
@@ -132,31 +200,25 @@ impl PtyReader {
         let output = Arc::new(parking_lot::Mutex::new(OutputBuffer::default()));
         let pending_read = Arc::new(AtomicBool::new(false));
         let stop_pump = Arc::new(AtomicBool::new(false));
-        let pump_pending_read = pending_read.clone();
-        let pump_stop = stop_pump.clone();
-        let pump_output = output.clone();
-        let disable_pump_input = disable_input.clone();
-        let pump_exited_at = child_exited_at.clone();
         let pump_wake = Arc::new(Notify::new());
+        #[cfg(unix)]
         let space = pump_wake.clone();
+        let shared = PumpShared {
+            space: Some(pump_wake.clone()),
+            consumer: data_thread,
+            pending_read: pending_read.clone(),
+            stop_pump: stop_pump.clone(),
+            output: output.clone(),
+            child_exited_at: child_exited_at.clone(),
+            disable_input: Some(disable_input.clone()),
+        };
         #[cfg(unix)]
         let pump = runtime.spawn(async move {
             let mut reader = reader;
-            pump_output_bytes(
-                start_time,
-                MasterInput(&mut reader, &space),
-                Some(&space),
-                data_thread.clone(),
-                pump_pending_read,
-                pump_stop,
-                &pump_output,
-                &pump_exited_at,
-                disable_pump_input,
-            )
-            .await;
-            data_thread.notify();
+            pump_output_bytes(start_time, MasterInput(&mut reader, &space), &shared).await;
+            shared.consumer.notify();
             let cut_off = matches!(
-                pump_output.lock().state,
+                shared.output.lock().state,
                 PumpOutput::Ended(PtyOutputEnd::DrainTimeout) | PumpOutput::DrainingStaged(_)
             );
             if cut_off {
@@ -183,20 +245,14 @@ impl PtyReader {
                 runtime.block_on(pump_output_bytes(
                     start_time,
                     BlockingInput(&mut reader),
-                    Some(&space),
-                    data_thread.clone(),
-                    pump_pending_read,
-                    pump_stop,
-                    &pump_output,
-                    &pump_exited_at,
-                    disable_pump_input,
+                    &shared,
                 ));
-                data_thread.notify();
+                shared.consumer.notify();
                 if let Some(console) = legacy_pump_console {
                     console.close();
                 } else {
                     let reached_native_end = matches!(
-                        pump_output.lock().state,
+                        shared.output.lock().state,
                         PumpOutput::Ended(PtyOutputEnd::Eof | PtyOutputEnd::ReadFailed)
                     );
                     if !reached_native_end {
@@ -218,16 +274,18 @@ impl PtyReader {
             output,
             child_exited_at,
             exit_drain: ExitDrain::default(),
-            disable_input: Some(Box::new(disable_input)),
+            disable_input: Some(disable_input),
             #[cfg(windows)]
-            close_legacy_console: legacy_console
-                .map(|console| Box::new(move || console.close()) as ReaderSignal),
-            #[cfg(windows)]
-            cancel_native_read: Some(Box::new(move || cancel_output.cancel())),
-            #[cfg(unix)]
-            close_legacy_console: None,
-            #[cfg(unix)]
-            cancel_native_read: None,
+            native: NativeReadControl {
+                close: legacy_console,
+                cancel: Some(cancel_output),
+                #[cfg(test)]
+                test_close: None,
+                #[cfg(test)]
+                test_cancel: None,
+            },
+            #[cfg(all(test, unix))]
+            native: NativeReadControl::default(),
         })
     }
 
@@ -251,8 +309,8 @@ impl PtyReader {
             child_exited_at: Arc::default(),
             exit_drain: Default::default(),
             disable_input: None,
-            close_legacy_console: None,
-            cancel_native_read: None,
+            #[cfg(any(test, windows))]
+            native: NativeReadControl::default(),
         }
     }
 
@@ -306,16 +364,19 @@ impl PtyReader {
                 let hard_limit = hard_exit_drain_deadline(exited, consumer_started);
                 let idle_limit = exited.max(last_output_or_start) + EXIT_DRAIN_TIMEOUT;
                 if idle && idle_limit < hard_limit {
-                    let action = if self.close_legacy_console.is_some() {
-                        ExitDrainAction::CloseLegacyConsole { hard_limit }
-                    } else {
-                        ExitDrainAction::Cutoff
-                    };
-                    Some((idle_limit, action))
+                    #[cfg(any(test, windows))]
+                    if self.native.needs_legacy_close() {
+                        return Some((
+                            idle_limit,
+                            ExitDrainAction::CloseLegacyConsole { hard_limit },
+                        ));
+                    }
+                    Some((idle_limit, ExitDrainAction::Cutoff))
                 } else {
                     Some((hard_limit, ExitDrainAction::Cutoff))
                 }
             }
+            #[cfg(any(test, windows))]
             ExitDrain::Closing(deadline) => Some((deadline, ExitDrainAction::Cutoff)),
             ExitDrain::Cutoff => None,
         }
@@ -339,21 +400,17 @@ impl PtyReader {
         if now < deadline {
             return false;
         }
+        #[cfg(any(test, windows))]
         if let ExitDrainAction::CloseLegacyConsole { hard_limit } = action
             && now < hard_limit
         {
-            self.request_legacy_close();
+            self.native.close_legacy();
             self.exit_drain = ExitDrain::Closing((now + LEGACY_CLOSE_GRACE).min(hard_limit));
             return false;
         }
+        let _ = action;
         self.exit_drain = ExitDrain::Cutoff;
         self.stop_reading()
-    }
-
-    fn request_legacy_close(&mut self) {
-        if let Some(close) = self.close_legacy_console.take() {
-            close();
-        }
     }
 
     fn stop_reading(&mut self) -> bool {
@@ -364,20 +421,14 @@ impl PtyReader {
             _ => return false,
         };
         if let Some(disable_input) = self.disable_input.take() {
-            disable_input();
+            disable_input.stop();
         }
         output.state = state;
         drop(output);
         self.pump_wake.notify();
-        self.interrupt_native_read();
+        #[cfg(any(test, windows))]
+        self.native.cancel();
         true
-    }
-
-    fn interrupt_native_read(&mut self) {
-        if let Some(cancel) = self.cancel_native_read.take() {
-            cancel();
-        }
-        self.request_legacy_close();
     }
 
     /// Number of bytes already accepted from the PTY, including a staged read.
@@ -396,43 +447,51 @@ impl PtyReader {
     /// The pump gets a short deadline to finish writing its staged chunk.
     pub fn drain_buffered(
         &mut self,
-        consume: impl FnMut(&[u8]),
+        mut consume: impl FnMut(&[u8]),
     ) {
-        runtime::io_runtime()
-            .expect("PTY reactor")
-            .block_on(self.drain_remaining(None, consume));
+        self.stop_reading();
+        let deadline = Instant::now() + STAGED_OUTPUT_WAIT;
+        let mut buf = vec![0; MAX_READ_CHUNK];
+        while self.drain_step(&mut buf, &mut consume) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::park_timeout(remaining);
+        }
     }
 
     /// Drain accepted output on shutdown, yielding while the pump stages bytes.
     pub async fn drain_buffered_async(
         &mut self,
         wake: &Notify,
-        consume: impl FnMut(&[u8]),
-    ) {
-        self.drain_remaining(Some(wake), consume).await;
-    }
-
-    async fn drain_remaining(
-        &mut self,
-        wake: Option<&Notify>,
         mut consume: impl FnMut(&[u8]),
     ) {
         self.stop_reading();
         let deadline = Instant::now() + STAGED_OUTPUT_WAIT;
         let mut buf = vec![0; MAX_READ_CHUNK];
+        while self.drain_step(&mut buf, &mut consume) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let _ = tokio::time::timeout_at(deadline.into(), wake.notified()).await;
+        }
+    }
+
+    /// Drain all available bytes. Return true if the pump can still stage more.
+    fn drain_step(
+        &mut self,
+        buf: &mut [u8],
+        consume: &mut impl FnMut(&[u8]),
+    ) -> bool {
         loop {
             self.clear_pending();
             let ended = self.output_ended();
-            let read = self.read(&mut buf);
-            if read != 0 {
-                consume(&buf[..read]);
-            } else if ended || Instant::now() >= deadline {
-                break;
-            } else if let Some(wake) = wake {
-                let _ = tokio::time::timeout_at(deadline.into(), wake.notified()).await;
-            } else {
-                thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+            let read = self.read(buf);
+            if read == 0 {
+                return !ended;
             }
+            consume(&buf[..read]);
         }
     }
 
@@ -469,13 +528,14 @@ impl Drop for PtyReader {
     fn drop(&mut self) {
         #[cfg(windows)]
         if let Some(disable_input) = self.disable_input.take() {
-            disable_input();
+            disable_input.stop();
         }
         // This wakes a full-buffer wait. Also release any blocked native
         // read, even if other session handles still own the PTY.
         self.stop_pump.store(true, Ordering::Release);
         self.pump_wake.notify();
-        self.interrupt_native_read();
+        #[cfg(any(test, windows))]
+        self.native.cancel();
     }
 }
 
@@ -532,39 +592,42 @@ impl<R: Read> Input for BlockingInput<R> {
 
 #[cfg(test)]
 fn pump_reader(
-    start_time: std::time::Instant,
+    start_time: Instant,
     reader: impl Read,
-    consumer_thread: Arc<OnceLock<Thread>>,
-    pending_read: Arc<AtomicBool>,
-    stop_pump: Arc<AtomicBool>,
-    output: &parking_lot::Mutex<OutputBuffer>,
-    child_exited_at: &OnceLock<Instant>,
-    disable_input: impl FnOnce(),
+    shared: &PumpShared,
 ) {
     runtime::io_runtime().unwrap().block_on(pump_output_bytes(
         start_time,
         BlockingInput(reader),
-        None,
-        consumer_thread.into(),
-        pending_read,
-        stop_pump,
-        output,
-        child_exited_at,
-        disable_input,
+        shared,
     ));
+}
+
+#[cfg_attr(test, derive(Default))]
+struct PumpShared {
+    space: Option<Arc<Notify>>,
+    consumer: ConsumerWake,
+    pending_read: Arc<AtomicBool>,
+    stop_pump: Arc<AtomicBool>,
+    output: Arc<parking_lot::Mutex<OutputBuffer>>,
+    child_exited_at: Arc<OnceLock<Instant>>,
+    disable_input: Option<InputShutdown>,
 }
 
 async fn pump_output_bytes(
     start_time: Instant,
     mut reader: impl Input,
-    space: Option<&Notify>,
-    consumer: ConsumerWake,
-    pending_read: Arc<AtomicBool>,
-    stop_pump: Arc<AtomicBool>,
-    output: &parking_lot::Mutex<OutputBuffer>,
-    child_exited_at: &OnceLock<Instant>,
-    disable_input: impl FnOnce(),
+    shared: &PumpShared,
 ) {
+    let PumpShared {
+        space,
+        consumer,
+        pending_read,
+        stop_pump,
+        output,
+        child_exited_at,
+        disable_input,
+    } = shared;
     let mut buf = vec![0; MAX_READ_CHUNK];
     let mut read = false;
 
@@ -573,7 +636,9 @@ async fn pump_output_bytes(
             Ok(0) => {
                 let mut output = output.lock();
                 if matches!(output.state, PumpOutput::Reading) {
-                    disable_input();
+                    if let Some(input) = disable_input {
+                        input.stop();
+                    }
                     output.state = PumpOutput::Ended(PtyOutputEnd::Eof);
                 }
                 break;
@@ -598,7 +663,9 @@ async fn pump_output_bytes(
                 let mut output = output.lock();
                 if matches!(output.state, PumpOutput::Reading) {
                     debug!("PTY read failed: {error}");
-                    disable_input();
+                    if let Some(input) = disable_input {
+                        input.stop();
+                    }
                     output.state = PumpOutput::Ended(PtyOutputEnd::ReadFailed);
                 }
                 break;
@@ -616,7 +683,9 @@ async fn pump_output_bytes(
                         child_exited_at.get().zip(buffer.consumer_started)
                         && Instant::now() >= hard_exit_drain_deadline(*exited, started)
                     {
-                        disable_input();
+                        if let Some(input) = disable_input {
+                            input.stop();
+                        }
                         buffer.state = PumpOutput::Ended(PtyOutputEnd::DrainTimeout);
                         return;
                     }
@@ -681,8 +750,7 @@ mod tests {
             child_exited_at: Arc::default(),
             exit_drain: ExitDrain::default(),
             disable_input: None,
-            close_legacy_console: None,
-            cancel_native_read: None,
+            native: NativeReadControl::default(),
         };
         let started = Instant::now();
         assert_eq!(reader.next_exit_drain_deadline(started, started), None);
@@ -697,8 +765,7 @@ mod tests {
     }
 
     fn console_drain_test_reader(
-        close: impl FnOnce() + Send + Sync + 'static,
-        legacy: bool,
+        native: NativeReadControl,
         started: Instant,
         tail: &'static [u8],
     ) -> (PtyReader, mpsc::Sender<()>, thread::JoinHandle<()>) {
@@ -741,22 +808,17 @@ mod tests {
                 pump_reader(
                     started,
                     input,
-                    Arc::default(),
-                    pending_read,
-                    stop_pump,
-                    &output,
-                    &OnceLock::from(started),
-                    || {},
+                    &PumpShared {
+                        pending_read,
+                        stop_pump,
+                        output,
+                        child_exited_at: Arc::new(OnceLock::from(started)),
+                        ..PumpShared::default()
+                    },
                 );
             })
         };
         entered_rx.recv_timeout(TEST_TIMEOUT).unwrap();
-        let signal: ReaderSignal = Box::new(close);
-        let (close_legacy_console, cancel_native_read) = if legacy {
-            (Some(signal), None)
-        } else {
-            (None, Some(signal))
-        };
         let reader = PtyReader {
             pump_wake: Arc::new(OnceLock::from(pump.thread().clone())).into(),
             pump: None,
@@ -766,8 +828,7 @@ mod tests {
             child_exited_at: Arc::new(OnceLock::from(started)),
             exit_drain: ExitDrain::default(),
             disable_input: None,
-            close_legacy_console,
-            cancel_native_read,
+            native,
         };
         (reader, release, pump)
     }
@@ -776,8 +837,11 @@ mod tests {
     fn legacy_exit_can_drain_an_in_flight_read_and_reach_eof() {
         let (close, close_rx) = mpsc::channel();
         let started = Instant::now();
-        let (mut reader, release, pump) =
-            console_drain_test_reader(move || close.send(()).unwrap(), true, started, b"tail");
+        let native = NativeReadControl {
+            test_close: Some(close),
+            ..Default::default()
+        };
+        let (mut reader, release, pump) = console_drain_test_reader(native, started, b"tail");
         let idle = started + EXIT_DRAIN_TIMEOUT;
         assert!(!reader.advance_exit_drain(started, started, true, idle));
         close_rx.try_recv().unwrap();
@@ -798,7 +862,7 @@ mod tests {
     fn completed_output_is_drained_across_multiple_reads() {
         const TAIL: [u8; 1536] = [b'x'; 1536];
         let (mut reader, release, pump) =
-            console_drain_test_reader(|| {}, false, Instant::now(), &TAIL);
+            console_drain_test_reader(NativeReadControl::default(), Instant::now(), &TAIL);
         release.send(()).unwrap();
         pump.join().unwrap();
         assert_eq!(reader.output_end(), Some(PtyOutputEnd::Eof));
@@ -808,11 +872,25 @@ mod tests {
     }
 
     #[test]
+    fn synchronous_drain_can_run_with_a_runtime_entered() {
+        let runtime = runtime::io_runtime().unwrap();
+        runtime.block_on(async {
+            let mut reader = PtyReader::with_ended_output(b"tail", PtyOutputEnd::Eof);
+            let mut output = Vec::new();
+            reader.drain_buffered(|bytes| output.extend_from_slice(bytes));
+            assert_eq!(output, b"tail");
+        });
+    }
+
+    #[test]
     fn legacy_close_grace_cannot_extend_the_hard_drain_limit() {
         let (close, close_rx) = mpsc::channel();
         let started = Instant::now();
-        let (mut reader, release, pump) =
-            console_drain_test_reader(move || close.send(()).unwrap(), true, started, b"tail");
+        let native = NativeReadControl {
+            test_close: Some(close),
+            ..Default::default()
+        };
+        let (mut reader, release, pump) = console_drain_test_reader(native, started, b"tail");
         let hard_limit = started + EXIT_DRAIN_LIMIT;
         let idle = hard_limit - Duration::from_millis(20);
         let last_output = idle - EXIT_DRAIN_TIMEOUT;
@@ -835,8 +913,11 @@ mod tests {
     fn forced_cutoff_cancels_reads_for_a_released_console() {
         let (cancel, cancel_rx) = mpsc::channel();
         let started = Instant::now();
-        let (mut reader, release, pump) =
-            console_drain_test_reader(move || cancel.send(()).unwrap(), false, started, b"tail");
+        let native = NativeReadControl {
+            test_cancel: Some(cancel),
+            ..Default::default()
+        };
+        let (mut reader, release, pump) = console_drain_test_reader(native, started, b"tail");
         let idle = started + EXIT_DRAIN_TIMEOUT;
         assert!(reader.advance_exit_drain(started, started, true, idle));
         cancel_rx.try_recv().unwrap();
@@ -855,7 +936,7 @@ mod tests {
             (exited, b"prefix".as_slice(), PtyOutputEnd::DrainTimeout),
         ] {
             let (mut reader, release, pump) =
-                console_drain_test_reader(|| {}, false, exited, b"tail");
+                console_drain_test_reader(NativeReadControl::default(), exited, b"tail");
             reader.output.lock().bytes.extend(b"prefix");
             reader.begin_exit_drain_window(started);
             release.send(()).unwrap();
@@ -908,9 +989,8 @@ mod tests {
             })),
             child_exited_at: Arc::new(OnceLock::from(started)),
             exit_drain: ExitDrain::default(),
-            disable_input: Some(Box::new(writer.input_shutdown())),
-            close_legacy_console: None,
-            cancel_native_read: None,
+            disable_input: Some(writer.input_shutdown_handle()),
+            native: NativeReadControl::default(),
         };
 
         assert!(!reader.advance_exit_drain(started, started, true, started));
@@ -951,7 +1031,10 @@ mod tests {
         let mut writer = PtyWriter::spawn(SendBytes(send)).unwrap();
         writer.write(b"before").unwrap();
         assert_eq!(receive.recv_timeout(TEST_TIMEOUT).unwrap(), b"before");
-        let output = parking_lot::Mutex::new(OutputBuffer::default());
+        let shared = PumpShared {
+            disable_input: Some(writer.input_shutdown_handle()),
+            ..PumpShared::default()
+        };
         let source = io::Cursor::new(b"prefix");
         struct BrokenReader<R>(R, usize);
         impl<R: Read> Read for BrokenReader<R> {
@@ -968,17 +1051,8 @@ mod tests {
                 Ok(count)
             }
         }
-        pump_reader(
-            Instant::now(),
-            BrokenReader(source, 6),
-            Arc::default(),
-            Arc::default(),
-            Arc::default(),
-            &output,
-            &OnceLock::new(),
-            writer.input_shutdown(),
-        );
-        let output = output.into_inner();
+        pump_reader(Instant::now(), BrokenReader(source, 6), &shared);
+        let output = shared.output.lock();
         assert_eq!(output.bytes, b"prefix".as_slice());
         assert!(matches!(
             output.state,
@@ -1006,12 +1080,13 @@ mod tests {
             pump_reader(
                 Instant::now(),
                 source,
-                Arc::new(OnceLock::from(consumer.clone())),
-                pump_pending_read,
-                pump_stop,
-                &pump_output,
-                &OnceLock::new(),
-                || {},
+                &PumpShared {
+                    consumer: Arc::new(OnceLock::from(consumer.clone())).into(),
+                    pending_read: pump_pending_read,
+                    stop_pump: pump_stop,
+                    output: pump_output,
+                    ..PumpShared::default()
+                },
             );
             consumer.unpark();
             done_tx.send(()).unwrap();
@@ -1025,8 +1100,7 @@ mod tests {
             pending_read,
             exit_drain: ExitDrain::default(),
             disable_input: None,
-            close_legacy_console: None,
-            cancel_native_read: None,
+            native: NativeReadControl::default(),
         };
 
         (reader, done_rx, pump)

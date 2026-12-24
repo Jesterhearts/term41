@@ -4093,12 +4093,12 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
         let total_rows = terminal41::view::total_rows(terminal.active(), viewport);
         (viewport.cols, total_rows) == (cols, rows)
             && (terminal.cell_width(), terminal.cell_height()) == destination_pitch
-            && tab.pty.is_current_size(
+            && tab.pty.is_current_geometry(pty_pipe41::PtyGeometry {
                 cols,
-                viewport.rows,
-                destination_pitch.0,
-                destination_pitch.1,
-            )
+                rows: viewport.rows,
+                cell_width: destination_pitch.0,
+                cell_height: destination_pitch.1,
+            })
     };
     let destination_epoch = renderer.window_resize_epoch;
     assert!(source_epoch > destination_epoch);

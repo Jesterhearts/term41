@@ -207,6 +207,7 @@ mod tests {
     use parking_lot::Mutex;
     use pty_pipe41::LaunchCommand;
     use pty_pipe41::Pty;
+    use pty_pipe41::PtyGeometry;
     use pty_pipe41::PtyLaunchOptions;
     use pty_pipe41::test_support::TEST_GEOMETRY;
     use terminal41::TerminalProcessor;
@@ -279,7 +280,11 @@ mod tests {
         assert!(!before.is_current());
 
         tab.pty
-            .resize(40, 10, applied.cell_width, applied.cell_height)
+            .resize_to(PtyGeometry {
+                cols: 40,
+                rows: 10,
+                ..applied
+            })
             .unwrap();
         fit_startup_grid(&mut tab, grid, &new_fonts, &new_font_state);
         assert!(tab.pty.is_current_geometry(applied));

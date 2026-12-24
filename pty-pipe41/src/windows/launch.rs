@@ -16,6 +16,43 @@ use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 use crate::LaunchCommand;
 
+pub(crate) fn shell_command(
+    command: Option<LaunchCommand>,
+    shell_hooks: bool,
+    environment: Option<&[(OsString, OsString)]>,
+    cwd: Option<&Path>,
+) -> io::Result<(Command, Option<hooks41::InstalledHooks>)> {
+    let mode = command.unwrap_or_else(|| LaunchCommand::Argv(Vec::new()));
+    let use_hooks = shell_hooks && matches!(&mode, LaunchCommand::Argv(argv) if argv.is_empty());
+    let inherited_cwd = (cwd.is_none() && environment.is_none())
+        .then(|| std::env::current_dir().ok())
+        .flatten();
+    let mut launch = Command::new(mode, environment, cwd.or(inherited_cwd.as_deref()));
+    let hooks = if use_hooks {
+        let shell = launch.default_shell_path()?;
+        crate::install_hooks(
+            &shell,
+            hooks41::HookEnvironment {
+                zdotdir: launch.get_env("ZDOTDIR"),
+                bash_env: launch.get_env("ENV"),
+                posixly_correct: launch.get_env("POSIXLY_CORRECT"),
+                shellopts: launch.get_env("SHELLOPTS"),
+                bashopts: launch.get_env("BASHOPTS"),
+            },
+        )
+    } else {
+        None
+    };
+    if let Some(hooks) = &hooks {
+        let command = hooks.command();
+        launch.set_argv(command.program.clone(), command.args.iter().cloned());
+        for (key, value) in &command.env {
+            launch.env(key, value);
+        }
+    }
+    Ok((launch, hooks))
+}
+
 #[derive(Clone)]
 pub(crate) struct Command {
     mode: LaunchCommand,

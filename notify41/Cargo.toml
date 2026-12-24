@@ -3,7 +3,7 @@ name    = "notify41"
 version = "0.3.1"
 edition = "2024"
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
 png.workspace      = true
 tempfile.workspace = true
 tokio              = { workspace = true, features = ["rt"] }

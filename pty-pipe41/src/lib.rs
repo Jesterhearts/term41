@@ -1,5 +1,3 @@
-#![allow(clippy::too_many_arguments)]
-
 //! PTY process plumbing for `term41`.
 //!
 //! Spawns a child process in a PTY, splits the master side into
@@ -51,14 +49,15 @@ pub use reader::MAX_BUFFER;
 pub use reader::MAX_READ_CHUNK;
 pub use reader::PtyOutputEnd;
 pub use reader::PtyReader;
+use reader::ReaderSource;
 pub use runtime::ConsumerWake;
-#[cfg(unix)]
-use tokio::io::unix::AsyncFd;
 #[cfg(unix)]
 use tokio::sync::Notify;
 #[cfg(unix)]
 use unix::shell_command;
-#[cfg(windows)]
+#[cfg(unix)]
+use unix::spawn_session;
+#[cfg(all(test, windows))]
 use windows::Command as WindowsCommand;
 #[cfg(windows)]
 use windows::Console as PlatformMaster;
@@ -66,6 +65,10 @@ use windows::Console as PlatformMaster;
 use windows::PtySize;
 #[cfg(windows)]
 use windows::pty_size;
+#[cfg(windows)]
+use windows::shell_command;
+#[cfg(windows)]
+use windows::spawn_session;
 pub use writer::InputDelivery;
 pub use writer::PtyReplyWriter;
 pub use writer::PtyWriter;
@@ -73,6 +76,14 @@ pub use writer::WriteReservation;
 
 #[cfg(unix)]
 type PlatformMaster = pty_process::blocking::Pty;
+
+struct SpawnedSession {
+    master: PlatformMaster,
+    reader: ReaderSource,
+    writer: PtyWriter,
+    child: ChildGuard,
+    executable: OsString,
+}
 
 /// The PTY text area in cells and the dimensions of each cell in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,12 +181,6 @@ impl PtyForeground {
         monitor.active(self.child_pid, self.process_group(), now)
     }
 
-    /// Whether a job other than the original PTY child owns the foreground.
-    #[cfg(unix)]
-    pub fn foreground_job_active(&self) -> Option<bool> {
-        foreground41::foreground_job_active(self.child_pid, self.process_group())
-    }
-
     /// Read the process group currently receiving input from this PTY.
     pub fn process_group(&self) -> Option<u32> {
         #[cfg(unix)]
@@ -196,132 +201,6 @@ impl PtyForeground {
 }
 
 impl Pty {
-    /// Spawns a child process in a new PTY with the given grid size. Returns
-    /// the resize/child-control half (`Pty`), the write half (`PtyWriter`),
-    /// and the read half (`PtyReader`).
-    ///
-    /// When `command` is `Some`, the first element is the program and the rest
-    /// are its arguments; otherwise the user's default shell is launched.
-    /// When `environment` is `Some`, use those variables instead of inheriting
-    /// this process's environment, before applying terminal and hook settings.
-    ///
-    /// `data_thread` wakes the output consumer when new data arrives.
-    ///
-    /// The watcher calls `child_exited` after the child exits.
-    ///
-    /// Use [`Self::spawn_with_options`] to pass the settings by name.
-    pub fn spawn<TabId>(
-        tab_id: TabId,
-        cols: u32,
-        rows: u32,
-        cell_width: u32,
-        cell_height: u32,
-        term_features: Option<String>,
-        command: Option<Vec<OsString>>,
-        environment: Option<&[(OsString, OsString)]>,
-        shell_hooks: bool,
-        cwd: Option<std::path::PathBuf>,
-        data_thread: impl Into<ConsumerWake>,
-        child_exited: impl FnOnce(TabId, Option<ExitStatus>) + Send + 'static,
-    ) -> io::Result<(Self, PtyWriter, PtyReader)>
-    where
-        TabId: Send + 'static,
-    {
-        Self::spawn_with_umask(
-            tab_id,
-            cols,
-            rows,
-            cell_width,
-            cell_height,
-            term_features,
-            command,
-            environment,
-            shell_hooks,
-            cwd,
-            None,
-            data_thread,
-            child_exited,
-        )
-    }
-
-    /// Like [`Self::spawn`], with an optional Unix file creation mask for
-    /// the child. The parent keeps its own mask.
-    pub fn spawn_with_umask<TabId>(
-        tab_id: TabId,
-        cols: u32,
-        rows: u32,
-        cell_width: u32,
-        cell_height: u32,
-        term_features: Option<String>,
-        command: Option<Vec<OsString>>,
-        environment: Option<&[(OsString, OsString)]>,
-        shell_hooks: bool,
-        cwd: Option<std::path::PathBuf>,
-        umask: Option<u16>,
-        data_thread: impl Into<ConsumerWake>,
-        child_exited: impl FnOnce(TabId, Option<ExitStatus>) + Send + 'static,
-    ) -> io::Result<(Self, PtyWriter, PtyReader)>
-    where
-        TabId: Send + 'static,
-    {
-        Self::spawn_command(
-            tab_id,
-            cols,
-            rows,
-            cell_width,
-            cell_height,
-            term_features,
-            command.map(LaunchCommand::Argv),
-            environment,
-            shell_hooks,
-            cwd,
-            umask,
-            data_thread,
-            child_exited,
-        )
-    }
-
-    /// Launch an argument vector or a Windows command line with positional
-    /// settings. See [`Self::spawn_with_options`] for the named equivalent.
-    pub fn spawn_command<TabId>(
-        tab_id: TabId,
-        cols: u32,
-        rows: u32,
-        cell_width: u32,
-        cell_height: u32,
-        term_features: Option<String>,
-        command: Option<LaunchCommand>,
-        environment: Option<&[(OsString, OsString)]>,
-        shell_hooks: bool,
-        cwd: Option<std::path::PathBuf>,
-        umask: Option<u16>,
-        data_thread: impl Into<ConsumerWake>,
-        child_exited: impl FnOnce(TabId, Option<ExitStatus>) + Send + 'static,
-    ) -> io::Result<(Self, PtyWriter, PtyReader)>
-    where
-        TabId: Send + 'static,
-    {
-        Self::spawn_with_options(
-            tab_id,
-            PtyGeometry {
-                cols,
-                rows,
-                cell_width,
-                cell_height,
-            },
-            PtyLaunchOptions {
-                term_features,
-                command,
-                environment,
-                shell_hooks,
-                cwd,
-                umask,
-            },
-            data_thread,
-            child_exited,
-        )
-    }
-
     /// Launch a child and return its control, write, and read handles.
     ///
     /// The PTY pump wakes `data_thread` when output arrives. The child
@@ -365,15 +244,8 @@ impl Pty {
         }
 
         let size = pty_size(geometry);
-        #[cfg(unix)]
-        let (master, slave) = unix::open(size)?;
-
-        let launch = shell_command(command, shell_hooks, environment, cwd.as_deref());
-        #[cfg(unix)]
-        let launch = launch.map_err(|error| spawn_error(cwd.as_deref(), error));
-        let (mut cmd, hooks) = launch?;
-        #[cfg(not(unix))]
-        let _ = umask;
+        let (mut cmd, hooks) = shell_command(command, shell_hooks, environment, cwd.as_deref())
+            .map_err(|error| spawn_error(cwd.as_deref(), error))?;
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         // Advertise iTerm2 in TERM_PROGRAM so clients that gate inline-image
@@ -386,34 +258,16 @@ impl Pty {
         if let Some(features) = term_features {
             cmd.env("TERM_FEATURES", features);
         }
-        #[cfg(unix)]
-        let (reader, writer) = unix_master_io(&master)?;
-        #[cfg(unix)]
-        let executable = cmd.get_program().to_owned();
-        #[cfg(unix)]
-        let cancel_discard = Arc::new(Notify::new());
         let runtime = runtime::io_runtime()?;
-        let data_thread = data_thread.into();
-        #[cfg(unix)]
-        let (child, pty_writer) = {
-            let pty_writer = PtyWriter::spawn_unix(writer)?;
-            let child = unix::spawn(cmd, slave, umask)
-                .map_err(|error| spawn_error(cwd.as_deref(), error))?;
-            (ChildGuard::new(child), pty_writer)
-        };
-        #[cfg(windows)]
-        let windows::Session {
-            console: master,
-            output: reader,
-            input: writer,
-            process,
-            legacy_close: legacy_console,
+        let SpawnedSession {
+            master,
+            reader,
+            writer: pty_writer,
+            child,
             executable,
-        } = PlatformMaster::spawn(size, cmd).map_err(|error| spawn_error(cwd.as_deref(), error))?;
-        #[cfg(windows)]
-        let child = ChildGuard::new(process);
-        #[cfg(windows)]
-        let pty_writer = PtyWriter::spawn_serialized(writer).map_err(child_started_error)?;
+        } = spawn_session(size, cmd, umask, cwd.as_deref())?;
+        #[cfg(unix)]
+        let cancel_discard = reader.discard.clone();
 
         #[cfg(unix)]
         debug!(
@@ -426,17 +280,14 @@ impl Pty {
 
         let child_pid = child.id();
         let child_exited_at = Arc::new(OnceLock::new());
+        let data_thread = data_thread.into();
         let pty_reader = PtyReader::spawn(
             runtime,
             start_time,
             reader,
-            #[cfg(unix)]
-            cancel_discard.clone(),
-            #[cfg(windows)]
-            legacy_console,
             data_thread.clone(),
             child_exited_at.clone(),
-            pty_writer.input_shutdown(),
+            pty_writer.input_shutdown_handle(),
         )?;
         let child_watcher = ChildWatcher::spawn(runtime, child, move |status| {
             let _ = child_exited_at.set(Instant::now());
@@ -460,22 +311,6 @@ impl Pty {
         ))
     }
 
-    /// Notify the PTY of a terminal resize.
-    pub fn resize(
-        &self,
-        cols: u32,
-        rows: u32,
-        cell_width: u32,
-        cell_height: u32,
-    ) -> io::Result<()> {
-        self.resize_to(PtyGeometry {
-            cols,
-            rows,
-            cell_width,
-            cell_height,
-        })
-    }
-
     /// Notify the PTY of a change to the terminal text area or cell dimensions.
     pub fn resize_to(
         &self,
@@ -484,39 +319,11 @@ impl Pty {
         resize_master(&self.master, &self.sent_size, pty_size(geometry))
     }
 
-    /// Resize from the terminal worker when a VT command changes the text area.
-    pub fn resize_handle(&self) -> impl Fn(u32, u32, u32, u32) -> io::Result<()> + Send + use<> {
-        let resize = self.geometry_resize_handle();
-        move |cols, rows, cell_width, cell_height| {
-            resize(PtyGeometry {
-                cols,
-                rows,
-                cell_width,
-                cell_height,
-            })
-        }
-    }
-
     /// Return a resize callback for the terminal worker.
     pub fn geometry_resize_handle(&self) -> impl Fn(PtyGeometry) -> io::Result<()> + Send + use<> {
         let master = self.master.clone();
         let sent_size = self.sent_size.clone();
         move |geometry| resize_master(&master, &sent_size, pty_size(geometry))
-    }
-
-    pub fn is_current_size(
-        &self,
-        cols: u32,
-        rows: u32,
-        cell_width: u32,
-        cell_height: u32,
-    ) -> bool {
-        self.is_current_geometry(PtyGeometry {
-            cols,
-            rows,
-            cell_width,
-            cell_height,
-        })
     }
 
     /// Whether the PTY was opened or last resized to this native size.
@@ -627,40 +434,18 @@ fn spawn_error(
     }
 }
 
-#[cfg(windows)]
-fn shell_command(
-    command: Option<LaunchCommand>,
-    shell_hooks: bool,
-    environment: Option<&[(OsString, OsString)]>,
-    cwd: Option<&std::path::Path>,
-) -> io::Result<(WindowsCommand, Option<hooks41::InstalledHooks>)> {
-    let mode = command.unwrap_or_else(|| LaunchCommand::Argv(Vec::new()));
-    let use_hooks = shell_hooks && matches!(&mode, LaunchCommand::Argv(argv) if argv.is_empty());
-    let inherited_cwd = (cwd.is_none() && environment.is_none())
-        .then(|| std::env::current_dir().ok())
-        .flatten();
-    let mut launch = WindowsCommand::new(mode, environment, cwd.or(inherited_cwd.as_deref()));
-    let hooks = if use_hooks {
-        let shell = launch.default_shell_path()?;
-        let detection = hooks41::detect_shell_path(Some(&shell));
-        match hooks41::install_shell_hooks_from_env(detection, |name| launch.get_env(name)) {
-            Ok(hooks) => hooks,
-            Err(error) => {
-                warn!("{error}; starting the shell without hooks");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    if let Some(hooks) = &hooks {
-        let command = hooks.command();
-        launch.set_argv(command.program.clone(), command.args.iter().cloned());
-        for (key, value) in &command.env {
-            launch.env(key, value);
+fn install_hooks(
+    shell: &OsStr,
+    environment: hooks41::HookEnvironment<'_>,
+) -> Option<hooks41::InstalledHooks> {
+    let detection = hooks41::detect_shell_path(Some(shell));
+    match hooks41::install_shell_hooks_with_environment(detection, environment) {
+        Ok(hooks) => hooks,
+        Err(error) => {
+            warn!("{error}; starting the shell without hooks");
+            None
         }
     }
-    Ok((launch, hooks))
 }
 
 impl Drop for Pty {
@@ -669,30 +454,6 @@ impl Drop for Pty {
         #[cfg(unix)]
         self.cancel_discard.notify_one();
     }
-}
-
-#[cfg(unix)]
-fn unix_master_io(master: &PlatformMaster) -> io::Result<(AsyncFd<std::fs::File>, std::fs::File)> {
-    use std::os::fd::AsFd;
-
-    let fd = master.as_raw_fd();
-    let reader = std::fs::File::from(master.as_fd().try_clone_to_owned()?);
-    let writer = reader.try_clone()?;
-    // SAFETY: fd is a live descriptor and both fcntl commands take integer
-    // arguments.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fd is live and F_SETFL accepts the integer file status flags.
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    let _guard = runtime::io_runtime()?.enter();
-    // SAFETY: The File owns the fd. The pump only reads it and never replaces
-    // it.
-    let reader = unsafe { AsyncFd::register_with_interest(reader, tokio::io::Interest::READABLE) }?;
-    Ok((reader, writer))
 }
 
 #[cfg(test)]
@@ -1861,14 +1622,15 @@ printf prefix
         // next native read while the descendant stays quiet.
         thread::sleep(Duration::from_millis(100));
         assert!(!pump.is_finished());
-        let (attempt, attempted) = mpsc::sync_channel(1);
-        writer
-            .write_with_permission(&vec![b'x'; 4 * 1024 * 1024], move || {
-                let _ = attempt.try_send(());
-                true
-            })
-            .unwrap();
-        attempted.recv_timeout(TEST_TIMEOUT).unwrap();
+        writer.write(&vec![b'x'; 4 * 1024 * 1024]).unwrap();
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while !writer.input_in_flight() {
+            assert!(
+                Instant::now() < deadline,
+                "PTY writer did not start the input"
+            );
+            thread::park_timeout(IO_RETRY_INTERVAL);
+        }
         thread::sleep(Duration::from_millis(100));
         assert!(reader.advance_exit_drain(started, started, false, started + EXIT_DRAIN_LIMIT));
         assert_eq!(

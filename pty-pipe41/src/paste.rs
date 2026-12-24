@@ -12,36 +12,9 @@ pub struct EditKeyRun {
     pub key_len: usize,
 }
 
-pub(super) enum EditKeys {
-    // The original byte-only API does not carry key boundaries.
-    Legacy,
-    Encoded(Vec<EditKeyRun>),
-}
-
-impl EditKeys {
-    fn finish_partial_key(
-        &self,
-        bytes: &[u8],
-        edit_start: usize,
-        offset: usize,
-    ) -> usize {
-        match self {
-            Self::Legacy => legacy_key_end(&bytes[edit_start..offset], offset),
-            Self::Encoded(runs) => {
-                let index = runs.partition_point(|run| run.range.end <= offset);
-                let Some(run) = runs.get(index).filter(|run| run.range.start < offset) else {
-                    return offset;
-                };
-                let relative_offset = offset - run.range.start;
-                run.range.start + relative_offset.next_multiple_of(run.key_len)
-            }
-        }
-    }
-}
-
 pub(super) struct PastePlan {
     spans: Vec<PasteSpan>,
-    edit_keys: EditKeys,
+    key_runs: Vec<EditKeyRun>,
 }
 
 impl PastePlan {
@@ -49,7 +22,7 @@ impl PastePlan {
         data: &[u8],
         spans: impl IntoIterator<Item = Range<usize>>,
         bracketed: bool,
-        edit_keys: EditKeys,
+        key_runs: Vec<EditKeyRun>,
     ) -> io::Result<Self> {
         let mut checked = Vec::new();
         let mut end = 0;
@@ -60,45 +33,39 @@ impl PastePlan {
             end = span.end;
             checked.push(PasteSpan::new(data, span, bracketed)?);
         }
-        if let EditKeys::Encoded(runs) = &edit_keys {
-            let mut end = 0;
-            for run in runs {
-                let index = checked.partition_point(|span| span.range.end <= run.range.start);
-                if run.range.start < end
-                    || run.range.is_empty()
-                    || run.range.end > data.len()
-                    || run.key_len == 0
-                    || !(run.range.end - run.range.start).is_multiple_of(run.key_len)
-                    || checked
-                        .get(index)
-                        .is_some_and(|span| span.range.start < run.range.end)
-                {
-                    return Err(io::ErrorKind::InvalidInput.into());
-                }
-                end = run.range.end;
+        let mut end = 0;
+        for run in &key_runs {
+            let index = checked.partition_point(|span| span.range.end <= run.range.start);
+            if run.range.start < end
+                || run.range.is_empty()
+                || run.range.end > data.len()
+                || run.key_len == 0
+                || !(run.range.end - run.range.start).is_multiple_of(run.key_len)
+                || checked
+                    .get(index)
+                    .is_some_and(|span| span.range.start < run.range.end)
+            {
+                return Err(io::ErrorKind::InvalidInput.into());
             }
+            end = run.range.end;
         }
         Ok(Self {
             spans: checked,
-            edit_keys,
+            key_runs,
         })
     }
 
     pub(super) fn cursor(&self) -> PasteWriteCursor<'_> {
         PasteWriteCursor {
             spans: &self.spans,
-            edit_keys: &self.edit_keys,
-            edit_start: 0,
+            key_runs: &self.key_runs,
             cancel_prefix_end: None,
         }
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        let key_bytes = match &self.edit_keys {
-            EditKeys::Legacy => 0,
-            EditKeys::Encoded(runs) => runs.capacity() * size_of::<EditKeyRun>(),
-        };
-        self.spans.capacity() * size_of::<PasteSpan>() + key_bytes
+        self.spans.capacity() * size_of::<PasteSpan>()
+            + self.key_runs.capacity() * size_of::<EditKeyRun>()
     }
 }
 
@@ -165,8 +132,7 @@ impl PasteSpan {
 
 pub(super) struct PasteWriteCursor<'a> {
     spans: &'a [PasteSpan],
-    edit_keys: &'a EditKeys,
-    edit_start: usize,
+    key_runs: &'a [EditKeyRun],
     cancel_prefix_end: Option<usize>,
 }
 
@@ -181,7 +147,6 @@ impl PasteWriteCursor<'_> {
             && offset >= span.range.end
         {
             self.spans = rest;
-            self.edit_start = span.range.end;
             self.cancel_prefix_end = None;
         }
 
@@ -195,10 +160,7 @@ impl PasteWriteCursor<'_> {
         } else {
             let mut end = span.map_or(bytes.len(), |span| span.range.start);
             if canceled {
-                end = end.min(
-                    self.edit_keys
-                        .finish_partial_key(bytes, self.edit_start, offset),
-                );
+                end = end.min(partial_key_end(self.key_runs, offset));
             }
             offset..end
         };
@@ -207,19 +169,16 @@ impl PasteWriteCursor<'_> {
     }
 }
 
-fn legacy_key_end(
-    bytes: &[u8],
+fn partial_key_end(
+    runs: &[EditKeyRun],
     offset: usize,
 ) -> usize {
-    if bytes.ends_with(b"\x1b[") || bytes.ends_with(b"\x1bO") {
-        offset + 1
-    } else if bytes.ends_with(b"\x1b") {
-        offset + 2
-    } else if bytes.iter().rev().take_while(|&&byte| byte == 0x18).count() % 2 == 1 {
-        offset + 1
-    } else {
-        offset
-    }
+    let index = runs.partition_point(|run| run.range.end <= offset);
+    let Some(run) = runs.get(index).filter(|run| run.range.start < offset) else {
+        return offset;
+    };
+    let relative_offset = offset - run.range.start;
+    run.range.start + relative_offset.next_multiple_of(run.key_len)
 }
 
 #[cfg(test)]
@@ -312,13 +271,28 @@ mod tests {
     }
 
     #[test]
-    fn byte_only_edit_finishes_a_partial_editor_cursor_key() {
+    fn encoded_edit_finishes_a_partial_editor_cursor_key_before_or_after_a_paste() {
         let edit = b"\x1bOC\x7f\x1b[200~paste\x1b[201~\x1b[D";
         let frame_end = edit.len() - 3;
         for interrupt_suffix in [false, true] {
             let (mut writer, attempted, respond) = stepped_writer(8192);
             writer
-                .write_edit_paste(edit.to_vec(), 4..frame_end, true)
+                .write_encoded_edit_with_pastes(
+                    edit.to_vec(),
+                    std::iter::once(4..frame_end),
+                    true,
+                    vec![
+                        EditKeyRun {
+                            range: 0..3,
+                            key_len: 3,
+                        },
+                        EditKeyRun {
+                            range: frame_end..edit.len(),
+                            key_len: 3,
+                        },
+                    ],
+                    None,
+                )
                 .unwrap();
             assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), &edit[..4]);
             let (partial, cleanup) = if interrupt_suffix {

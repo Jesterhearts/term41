@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! Shared helpers for command replay, executable lookup, interpolation, PNG
 //! decoding, and timing.
@@ -9,6 +9,7 @@
 //! `png`.
 
 pub mod command;
+mod paths;
 pub mod replay_retention;
 
 use std::ffi::OsStr;
@@ -16,6 +17,11 @@ use std::path::PathBuf;
 
 #[cfg(feature = "palette")]
 use palette::Srgb;
+pub use paths::ShellKind;
+pub use paths::default_shell_path;
+pub use paths::detect_shell_kind;
+pub use paths::ensure_private_dir;
+pub use paths::home_directory;
 
 /// Split an executable search path into directories.
 ///

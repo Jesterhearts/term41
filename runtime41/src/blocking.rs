@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::LazyLock;
 use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::thread;
 use std::time::Duration;
 
@@ -19,6 +20,8 @@ static BLOCKING: LazyLock<Arc<Pool>> =
 struct State {
     jobs: VecDeque<Job>,
     workers: usize,
+    starting: usize,
+    submitting: usize,
     idle: usize,
 }
 
@@ -66,20 +69,38 @@ impl Pool {
         input: T,
         job: impl FnOnce(T) + Send + 'static,
     ) -> Result<(), (io::Error, T)> {
-        let mut state = self.state.lock().unwrap();
-        if state.workers < self.limit && state.jobs.len() >= state.idle {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // Do not accept work based solely on a worker that may fail to start.
+        while state.workers == 0 && state.starting == self.limit {
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        let start = state.workers + state.starting < self.limit
+            && (state.workers == 0
+                || state.jobs.len() + state.submitting >= state.idle + state.starting);
+        state.starting += usize::from(start);
+        state.submitting += 1;
+        drop(state);
+
+        if start {
             let pool = self.clone();
-            // Start before queueing so an OS error cannot leave a rejected job
-            // behind. The new worker takes this lock before checking the queue.
             if let Err(error) = thread::Builder::new()
                 .name("term-io-blocking".into())
                 .spawn(move || pool.run(runtime))
             {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.starting -= 1;
+                state.submitting -= 1;
+                self.ready.notify_all();
                 return Err((error, input));
             }
-            state.workers += 1;
         }
-        state.jobs.push_back(Box::new(move || job(input)));
+        let job: Job = Box::new(move || job(input));
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.submitting -= 1;
+        state.jobs.push_back(job);
         self.ready.notify_one();
         Ok(())
     }
@@ -88,6 +109,12 @@ impl Pool {
         &self,
         runtime: &Runtime,
     ) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.starting -= 1;
+            state.workers += 1;
+            self.ready.notify_all();
+        }
         // Keep the Tokio context available to jobs that start session I/O.
         let _runtime = runtime.enter();
         while let Some(job) = self.next_job() {
@@ -103,7 +130,7 @@ impl Pool {
     }
 
     fn next_job(&self) -> Option<Job> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(job) = state.jobs.pop_front() {
             return Some(job);
         }
@@ -112,7 +139,15 @@ impl Pool {
         let (mut state, _) = self
             .ready
             .wait_timeout_while(state, self.keep_alive, |state| state.jobs.is_empty())
-            .unwrap();
+            .unwrap_or_else(PoisonError::into_inner);
+        // Keep one worker available until submissions outside the lock have
+        // either queued their jobs or reported a spawn failure.
+        while state.jobs.is_empty() && state.workers == 1 && state.submitting != 0 {
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
         state.idle -= 1;
         let job = state.jobs.pop_front();
         if job.is_none() {
@@ -184,5 +219,38 @@ mod tests {
         })
         .unwrap();
         assert_ne!(result.recv_timeout(TIMEOUT).unwrap(), worker);
+    }
+
+    #[test]
+    fn concurrent_submissions_reach_a_single_worker_with_no_keep_alive() {
+        let runtime = crate::io_runtime().unwrap();
+        let pool = Arc::new(Pool::new(1, Duration::ZERO));
+        let ready = std::sync::Barrier::new(8);
+        let (finished, results) = mpsc::channel();
+        thread::scope(|scope| {
+            for lane in 0..8 {
+                let pool = &pool;
+                let ready = &ready;
+                let finished = &finished;
+                scope.spawn(move || {
+                    ready.wait();
+                    for job in 0..32 {
+                        let finished = finished.clone();
+                        pool.submit(runtime, (lane, job), move |job| finished.send(job).unwrap())
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let mut completed: Vec<_> = (0..256)
+            .map(|_| results.recv_timeout(TIMEOUT).unwrap())
+            .collect();
+        completed.sort_unstable();
+        assert_eq!(
+            completed,
+            (0..8)
+                .flat_map(|lane| (0..32).map(move |job| (lane, job)))
+                .collect::<Vec<_>>()
+        );
     }
 }

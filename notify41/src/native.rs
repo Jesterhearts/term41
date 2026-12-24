@@ -60,25 +60,11 @@ impl Service {
         Arc::ptr_eq(&id.owner, &self.owner)
     }
 
-    fn validate_id(
-        &self,
-        id: &Id,
-    ) -> io::Result<()> {
-        if !self.is_current(id) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "notification belongs to another service",
-            ));
-        }
-        Ok(())
-    }
-
     fn id_for_show(
         &self,
         previous: Option<Id>,
     ) -> io::Result<Id> {
-        if let Some(id) = previous {
-            self.validate_id(&id)?;
+        if let Some(id) = previous.filter(|id| self.is_current(id)) {
             return Ok(id);
         }
         let serial = NOTIFICATION_SERIAL
@@ -100,7 +86,9 @@ impl Service {
         &mut self,
         id: Id,
     ) -> Result<()> {
-        self.validate_id(&id)?;
+        if !self.is_current(&id) {
+            return Ok(());
+        }
         let tag = id.tag();
         tokio::task::spawn_blocking(move || platform::close(&tag)).await?
     }
@@ -112,7 +100,10 @@ impl Service {
     ) -> Result<Id> {
         let id = self.id_for_show(previous)?;
         self.discard_pending_icon().await?;
-        if let Some(icon) = banner.icon.take() {
+        let icon = banner.icon.take();
+        if !matches!(crate::capabilities(), crate::Capabilities::Text)
+            && let Some(icon) = icon
+        {
             self.pending_icon = Some(PendingIcon::Encoding(tokio::task::spawn_blocking(
                 move || encode_icon(&icon).ok(),
             )));
@@ -206,8 +197,9 @@ fn notification_tags_are_process_wide_and_ids_belong_to_one_service() {
         first.id_for_show(Some(first_id.clone())).unwrap().tag(),
         first_id.tag()
     );
-    assert!(second.id_for_show(Some(first_id.clone())).is_err());
-    assert!(second.validate_id(&first_id).is_err());
+    let fresh = second.id_for_show(Some(first_id.clone())).unwrap();
+    assert!(second.is_current(&fresh));
+    assert_ne!(first_id.tag(), fresh.tag());
 }
 
 #[test]

@@ -7,18 +7,19 @@ use std::mem::size_of;
 use std::mem::transmute;
 use std::os::windows::io::FromRawHandle;
 use std::os::windows::io::OwnedHandle;
+use std::path::Path;
 use std::ptr::null;
 use std::ptr::null_mut;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::mpsc;
 use std::thread;
 
 pub(crate) use launch::Command;
+pub(super) use launch::shell_command;
 use parking_lot::Mutex;
 use pipe::Input;
 pub(super) use pipe::Output;
-use pipe::StopRead;
+pub(super) use pipe::StopRead;
 use pipe::raw;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -49,7 +50,11 @@ use windows_sys::core::HRESULT;
 use windows_sys::s;
 use windows_sys::w;
 
+use crate::ChildGuard;
 use crate::PtyGeometry;
+use crate::PtyWriter;
+use crate::ReaderSource;
+use crate::SpawnedSession;
 use crate::child::ChildWatcherLifetime;
 
 type Release = unsafe extern "system" fn(HPCON) -> HRESULT;
@@ -77,16 +82,26 @@ impl Drop for NativeConsole {
 }
 
 #[derive(Clone)]
-pub(crate) struct CloseConsole(mpsc::SyncSender<ChildWatcherLifetime>);
+pub(crate) struct CloseConsole(Arc<Mutex<Option<NativeConsole>>>);
 
 impl CloseConsole {
     pub(crate) fn close(&self) {
-        let _ = self.0.try_send(ChildWatcherLifetime::new());
+        let console = self.0.lock().take();
+        if let Some(console) = console {
+            let cleanup = (console, ChildWatcherLifetime::new());
+            if let Err((error, cleanup)) = runtime41::spawn_blocking_owned(cleanup, drop) {
+                log::debug!("Could not submit ConPTY close to the blocking pool: {error}");
+                // The closure owns cleanup, so even a failed thread start
+                // drops it. Prefer not to block the output pump on close.
+                let _ = thread::Builder::new()
+                    .name("conpty-close".into())
+                    .spawn(move || drop(cleanup));
+            }
+        }
     }
 }
 
 pub(crate) struct Console {
-    handle: Arc<Mutex<Option<NativeConsole>>>,
     close: CloseConsole,
     discard_stop: StopRead,
     _retained_input: Option<Arc<OwnedHandle>>,
@@ -101,16 +116,6 @@ impl Console {
         let executable = prepared.executable_path();
         let (input, input_peer) = Input::open()?;
         let (output, output_peer) = Output::open()?;
-        let handle: Arc<Mutex<Option<NativeConsole>>> = Arc::default();
-        let closer = handle.clone();
-        let (send, receive) = mpsc::sync_channel(1);
-        thread::Builder::new()
-            .name("conpty-close".into())
-            .spawn(move || {
-                let _cleanup = receive.recv();
-                let console = closer.lock().take();
-                drop(console);
-            })?;
         let mut native = 0;
         check_hresult("create ConPTY", unsafe {
             CreatePseudoConsole(
@@ -121,10 +126,8 @@ impl Console {
                 &mut native,
             )
         })?;
-        *handle.lock() = Some(NativeConsole(native));
         let mut console = Self {
-            handle,
-            close: CloseConsole(send),
+            close: CloseConsole(Arc::new(Mutex::new(Some(NativeConsole(native))))),
             discard_stop: output.discard_stop_handle(),
             _retained_input: None,
         };
@@ -145,7 +148,7 @@ impl Console {
         mut prepared: launch::Prepared,
         input: &Input,
     ) -> io::Result<(Process, Option<CloseConsole>)> {
-        let handle = self.handle.lock();
+        let handle = self.close.0.lock();
         let console = handle.as_ref().ok_or(io::ErrorKind::BrokenPipe)?.0;
         let mut attrs = Attributes::new(console)?;
         let mut startup = STARTUPINFOEXW {
@@ -195,7 +198,7 @@ impl Console {
         &self,
         size: PtySize,
     ) -> io::Result<()> {
-        let lock = self.handle.lock();
+        let lock = self.close.0.lock();
         let console = lock.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
         check_hresult("resize ConPTY", unsafe {
             ResizePseudoConsole(console.0, dimensions(size))
@@ -217,6 +220,34 @@ pub(crate) struct Session {
     pub(crate) process: Process,
     pub(crate) legacy_close: Option<CloseConsole>,
     pub(crate) executable: std::ffi::OsString,
+}
+
+pub(super) fn spawn_session(
+    size: PtySize,
+    command: Command,
+    _umask: Option<u16>,
+    cwd: Option<&Path>,
+) -> io::Result<SpawnedSession> {
+    let Session {
+        console,
+        output,
+        input,
+        process,
+        legacy_close,
+        executable,
+    } = Console::spawn(size, command).map_err(|error| crate::spawn_error(cwd, error))?;
+    let child = ChildGuard::new(process);
+    let writer = PtyWriter::spawn_serialized(input).map_err(crate::child_started_error)?;
+    Ok(SpawnedSession {
+        master: console,
+        reader: ReaderSource {
+            reader: output,
+            legacy_console: legacy_close,
+        },
+        writer,
+        child,
+        executable,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,8 +347,8 @@ impl Process {
     }
 
     pub(crate) fn start_rollback(&self) {
-        self.close.close();
         let _ = self.kill();
+        self.close.close();
     }
 
     pub(crate) fn rollback(&self) {

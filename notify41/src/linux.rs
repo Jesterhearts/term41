@@ -6,7 +6,9 @@ use futures_util::StreamExt;
 
 use super::Banner;
 use super::Event;
+use super::EventKind;
 use super::Result;
+use super::Urgency;
 
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -44,6 +46,12 @@ struct Bus {
 }
 
 impl Service {
+    /// Release the D-Bus connection and signal subscription.
+    pub async fn shutdown(self) -> Result<()> {
+        drop(self);
+        Ok(())
+    }
+
     /// A bus restart invalidates all IDs, even if sender names recur.
     pub fn is_current(
         &self,
@@ -94,6 +102,9 @@ impl Service {
         &mut self,
         id: Id,
     ) -> Result<()> {
+        if !self.is_current(&id) {
+            return Ok(());
+        }
         let runtime = zruntime::SharedRuntime::current()?;
         let result = runtime
             .timeout(DELIVERY_TIMEOUT, self.close_on_bus(id))
@@ -105,9 +116,7 @@ impl Service {
         &self,
         id: Id,
     ) -> Result<()> {
-        if let Some(bus) = &self.bus
-            && self.is_current(&id)
-        {
+        if let Some(bus) = &self.bus {
             bus.connection
                 .call_method(
                     Some(id.owner.as_str()),
@@ -170,12 +179,17 @@ impl Service {
             }
         };
 
+        let urgency = match banner.urgency {
+            Urgency::Low => 0_u8,
+            Urgency::Normal => 1,
+            Urgency::Critical => 2,
+        };
         let mut hints = std::collections::HashMap::from([
             (
                 "desktop-entry",
                 zbus::Variant::from("com.jesterhearts.term41"),
             ),
-            ("urgency", zbus::Variant::from(banner.urgency)),
+            ("urgency", zbus::Variant::from(urgency)),
         ]);
         if let Some(icon) = banner.icon {
             let width = icon.width as i32;
@@ -290,7 +304,7 @@ fn a_reused_notification_number_cannot_target_another_service_or_earlier_session
     let mut service = Service::default();
     let other = Service::default();
     let old = event(&service.generation);
-    assert_eq!(old.button, Some(0));
+    assert_eq!(old.kind, EventKind::Activated);
     assert!(service.is_current(&old.id));
     assert!(!other.is_current(&old.id));
     assert!(old.id != event(&other.generation).id);
@@ -305,15 +319,15 @@ fn parse_signal(
 ) -> Option<Event> {
     let header = signal.header();
     let owner = header.sender()?;
-    let (id, button) = match header.member().map(|s| s.as_str()) {
+    let (id, kind) = match header.member().map(|s| s.as_str()) {
         Some("ActionInvoked") => {
             let Ok((id, action)) = signal.body().deserialize::<(u32, String)>() else {
                 return None;
             };
             if action == "default" {
-                (id, Some(0))
+                (id, EventKind::Activated)
             } else if let Ok(n) = action.parse::<std::num::NonZeroUsize>() {
-                (id, Some(n.get()))
+                (id, EventKind::Button(n))
             } else {
                 return None;
             }
@@ -322,7 +336,7 @@ fn parse_signal(
             let Ok((id, _)) = signal.body().deserialize::<(u32, u32)>() else {
                 return None;
             };
-            (id, None)
+            (id, EventKind::Closed)
         }
         _ => return None,
     };
@@ -333,6 +347,6 @@ fn parse_signal(
             owner: owner.to_string(),
             number: id,
         },
-        button,
+        kind,
     })
 }

@@ -60,9 +60,9 @@ pub(super) fn show(
     toast.SetTag(&id.into())?;
     toast.SetGroup(&GROUP.into())?;
     match banner.urgency {
-        0 => toast.SetSuppressPopup(true)?,
-        2 => toast.SetPriority(ToastNotificationPriority::High)?,
-        _ => {}
+        crate::Urgency::Low => toast.SetSuppressPopup(true)?,
+        crate::Urgency::Critical => toast.SetPriority(ToastNotificationPriority::High)?,
+        crate::Urgency::Normal => {}
     }
     ToastNotificationManager::CreateToastNotifierWithId(&APP.into())?.Show(&toast)?;
     Ok(())

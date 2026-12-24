@@ -4,6 +4,7 @@ use std::ffi::CString;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io;
+use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -15,13 +16,21 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 
 use pty_process::blocking::Pts;
 use pty_process::blocking::Pty;
+use tokio::io::unix::AsyncFd;
 
+use crate::ChildGuard;
 use crate::ExitStatus;
 use crate::LaunchCommand;
 use crate::PtySize;
+use crate::PtyWriter;
+use crate::ReaderSource;
+use crate::SpawnedSession;
 
 impl From<std::process::ExitStatus> for ExitStatus {
     fn from(status: std::process::ExitStatus) -> Self {
@@ -78,6 +87,50 @@ pub(super) fn open(size: PtySize) -> io::Result<(Pty, Pts)> {
     Ok((master, slave))
 }
 
+pub(super) fn spawn_session(
+    size: PtySize,
+    command: Command,
+    umask: Option<u16>,
+    cwd: Option<&Path>,
+) -> io::Result<SpawnedSession> {
+    let (master, slave) = open(size)?;
+    let (reader, writer) = master_io(&master)?;
+    let writer = PtyWriter::spawn_unix(writer)?;
+    let executable = command.get_program().to_owned();
+    let child = spawn(command, slave, umask).map_err(|error| crate::spawn_error(cwd, error))?;
+    Ok(SpawnedSession {
+        master,
+        reader: ReaderSource {
+            reader,
+            discard: Arc::default(),
+        },
+        writer,
+        child: ChildGuard::new(child),
+        executable,
+    })
+}
+
+fn master_io(master: &Pty) -> io::Result<(AsyncFd<std::fs::File>, std::fs::File)> {
+    let fd = master.as_raw_fd();
+    let reader = std::fs::File::from(master.as_fd().try_clone_to_owned()?);
+    let writer = reader.try_clone()?;
+    // SAFETY: fd is a live descriptor and both fcntl commands take integer
+    // arguments.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd is live and F_SETFL accepts the integer file status flags.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let _guard = crate::runtime::io_runtime()?.enter();
+    // SAFETY: The File owns the fd. The pump only reads it and never replaces
+    // it.
+    let reader = unsafe { AsyncFd::register_with_interest(reader, tokio::io::Interest::READABLE) }?;
+    Ok((reader, writer))
+}
+
 #[cfg(target_os = "linux")]
 fn terminal_attributes(fd: RawFd) -> io::Result<libc::termios> {
     let mut attributes = std::mem::MaybeUninit::<libc::termios>::uninit();
@@ -131,13 +184,10 @@ pub(super) fn spawn(
     slave: Pts,
     umask: Option<u16>,
 ) -> io::Result<Child> {
-    let highest_open = std::fs::read_dir("/dev/fd")
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<RawFd>().ok())
-        .max()
-        .unwrap_or(2);
-    let fd_limit = unsafe { libc::getdtablesize() }.max(highest_open.saturating_add(1));
+    #[cfg(target_os = "linux")]
+    let fd_limit = (!supports_close_range()).then(inherited_fd_limit);
+    #[cfg(not(target_os = "linux"))]
+    let fd_limit = Some(inherited_fd_limit());
 
     unsafe {
         command.pre_exec(move || {
@@ -166,25 +216,55 @@ pub(super) fn spawn(
         .map_err(pty_error)
 }
 
-fn mark_inherited_fds_close_on_exec(limit: RawFd) -> io::Result<()> {
+fn inherited_fd_limit() -> RawFd {
+    let highest_open = std::fs::read_dir("/dev/fd")
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<RawFd>().ok())
+        .max()
+        .unwrap_or(2);
+    unsafe { libc::getdtablesize() }.max(highest_open.saturating_add(1))
+}
+
+#[cfg(target_os = "linux")]
+fn supports_close_range() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    // This valid range contains no possible descriptor. Success confirms
+    // support for the CLOEXEC flag, which was added after the syscall itself.
+    *SUPPORTED.get_or_init(|| close_range_cloexec(u32::MAX) == 0)
+}
+
+#[cfg(target_os = "linux")]
+fn close_range_cloexec(first: u32) -> libc::c_long {
+    unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            first,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    }
+}
+
+fn mark_inherited_fds_close_on_exec(limit: Option<RawFd>) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        if unsafe {
-            libc::syscall(
-                libc::SYS_close_range,
-                3_u32,
-                u32::MAX,
-                libc::CLOSE_RANGE_CLOEXEC,
-            )
-        } == 0
-        {
-            return Ok(());
-        }
+        let error = if limit.is_none() {
+            if close_range_cloexec(3) == 0 {
+                return Ok(());
+            }
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
         if mark_proc_fds_close_on_exec()? {
             return Ok(());
         }
+        if let Some(error) = error {
+            return Err(error);
+        }
     }
-    for fd in 3..limit {
+    for fd in 3..limit.expect("fallback needs a descriptor limit") {
         mark_fd_close_on_exec(fd)?;
     }
     Ok(())
@@ -337,14 +417,17 @@ pub(super) fn shell_command(
             })
             .unwrap_or_else(account_shell);
         let hooks = if shell_hooks {
-            let detection = hooks41::detect_shell_path(Some(shell.as_os_str()));
-            match hooks41::install_shell_hooks_from_env(detection, |key| env.get(OsStr::new(key))) {
-                Ok(hooks) => hooks,
-                Err(error) => {
-                    warn!("{error}; starting the shell without hooks");
-                    None
-                }
-            }
+            let get = |key| env.get(OsStr::new(key)).map(OsString::as_os_str);
+            crate::install_hooks(
+                shell.as_os_str(),
+                hooks41::HookEnvironment {
+                    zdotdir: get("ZDOTDIR"),
+                    bash_env: get("ENV"),
+                    posixly_correct: get("POSIXLY_CORRECT"),
+                    shellopts: get("SHELLOPTS"),
+                    bashopts: get("BASHOPTS"),
+                },
+            )
         } else {
             None
         };

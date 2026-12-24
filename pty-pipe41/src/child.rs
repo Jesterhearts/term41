@@ -119,6 +119,13 @@ pub(super) struct ChildGuard {
     reaped: bool,
 }
 
+enum PollExit {
+    Exited(ExitStatus),
+    Running,
+    Interrupted,
+    Failed,
+}
+
 impl ChildGuard {
     pub(super) fn new(child: PlatformChild) -> Self {
         Self {
@@ -131,12 +138,24 @@ impl ChildGuard {
         self.child.id()
     }
 
-    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        let status = self.child.try_wait()?;
-        self.reaped = status.is_some();
-        #[cfg(unix)]
-        let status = status.map(ExitStatus::from);
-        Ok(status)
+    fn poll_exit(&mut self) -> PollExit {
+        match self.child.try_wait() {
+            Ok(Some(status)) => {
+                self.reaped = true;
+                #[cfg(unix)]
+                let status = ExitStatus::from(status);
+                PollExit::Exited(status)
+            }
+            Ok(None) => PollExit::Running,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => PollExit::Interrupted,
+            Err(error) => {
+                // An external SIGCHLD handler can already have reaped the
+                // child. Do not signal after losing ownership of its PID.
+                self.reaped = true;
+                debug!("Could not wait for PTY child: {error}");
+                PollExit::Failed
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -185,17 +204,11 @@ async fn watch_child(
     let mut exit_poll = child_exit_poll(&child);
     let poll_interval = Duration::from_millis(50);
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) => {}
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => {
-                // An external SIGCHLD handler can already have reaped the
-                // child. Do not signal after losing ownership of its PID.
-                child.reaped = true;
-                debug!("Could not wait for PTY child: {error}");
-                return None;
-            }
+        match child.poll_exit() {
+            PollExit::Exited(status) => return Some(status),
+            PollExit::Running => {}
+            PollExit::Interrupted => continue,
+            PollExit::Failed => return None,
         }
         if stop.load(Ordering::Acquire) {
             #[cfg(unix)]
@@ -204,14 +217,11 @@ async fn watch_child(
             let _ = child.child.kill();
             let deadline = std::time::Instant::now() + Duration::from_millis(250);
             while std::time::Instant::now() < deadline {
-                match child.try_wait() {
-                    Ok(Some(status)) => return Some(status),
-                    Ok(None) => tokio::time::sleep(poll_interval).await,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => {
-                        child.reaped = true;
-                        return None;
-                    }
+                match child.poll_exit() {
+                    PollExit::Exited(status) => return Some(status),
+                    PollExit::Running => tokio::time::sleep(poll_interval).await,
+                    PollExit::Interrupted => {}
+                    PollExit::Failed => return None,
                 }
             }
             // A forced shutdown can block in waitpid or ConPTY cleanup.
@@ -253,15 +263,9 @@ async fn finish_child_cleanup(
     #[cfg(windows)]
     let deadline = std::time::Instant::now() + Duration::from_millis(250);
     loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) => {}
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => {
-                child.reaped = true;
-                debug!("Could not wait for PTY child during cleanup: {error}");
-                return;
-            }
+        match child.poll_exit() {
+            PollExit::Exited(_) | PollExit::Failed => return,
+            PollExit::Running | PollExit::Interrupted => {}
         }
         #[cfg(windows)]
         if std::time::Instant::now() >= deadline {

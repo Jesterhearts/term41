@@ -3,6 +3,8 @@ use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
+use notify41::EventKind;
+use notify41::Urgency;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -29,7 +31,7 @@ struct Active {
 struct Banner {
     title: String,
     body: String,
-    urgency: u8,
+    urgency: Urgency,
     options: terminal41::NotificationOptions,
     recipient: Option<Box<Recipient>>,
 }
@@ -65,12 +67,9 @@ impl NotificationWorker {
                 _ = stopping => {}
                 () = deliver_notifications(&mut service, receiver) => {}
             }
-            #[cfg(not(target_os = "linux"))]
             if let Err(error) = service.shutdown().await {
-                log::warn!("Could not clean up notification icons: {error}");
+                log::warn!("Could not shut down notifications: {error}");
             }
-            #[cfg(target_os = "linux")]
-            drop(service);
             let _ = finished.send(());
         });
         Ok(Self {
@@ -128,7 +127,12 @@ fn handle_signal(
     ids: &mut std::collections::VecDeque<Active>,
     event: notify41::Event,
 ) {
-    let notify41::Event { id, button } = event;
+    let notify41::Event { id, kind } = event;
+    let button = match kind {
+        EventKind::Closed => None,
+        EventKind::Activated => Some(0),
+        EventKind::Button(index) => Some(index.get()),
+    };
     let Some(index) = ids.iter().position(|item| item.id == id) else {
         return;
     };
@@ -145,7 +149,7 @@ fn handle_signal(
             },
         );
     }
-    if button.is_none() {
+    if kind == EventKind::Closed {
         ids.remove(index);
     }
 }
@@ -330,7 +334,11 @@ pub(super) fn kitty_message(
                 Banner {
                     title,
                     body,
-                    urgency,
+                    urgency: match urgency {
+                        0 => Urgency::Low,
+                        2 => Urgency::Critical,
+                        _ => Urgency::Normal,
+                    },
                     options,
                     recipient,
                 },
@@ -346,7 +354,7 @@ fn send(message: String) {
         Banner {
             title: "term41".into(),
             body: message,
-            urgency: 1,
+            urgency: Urgency::Normal,
             options: Default::default(),
             recipient: None,
         },
@@ -497,7 +505,7 @@ mod tests {
                     Banner {
                         title: "term41: Build".into(),
                         body: "A < B & C".into(),
-                        urgency: 2,
+                        urgency: Urgency::Critical,
                         options: terminal41::NotificationOptions {
                             timeout_ms: rejected.then_some(123),
                             ..Default::default()
@@ -533,7 +541,7 @@ mod tests {
                 Banner {
                     title: "term41: Build".into(),
                     body: "A < B & C".into(),
-                    urgency: 2,
+                    urgency: Urgency::Critical,
                     options: terminal41::NotificationOptions {
                         report: true,
                         close_report: true,
@@ -566,7 +574,7 @@ mod tests {
                     Banner {
                         title: "term41: Build".into(),
                         body: "A < B & C".into(),
-                        urgency: 2,
+                        urgency: Urgency::Critical,
                         options: terminal41::NotificationOptions {
                             timeout_ms,
                             ..Default::default()
