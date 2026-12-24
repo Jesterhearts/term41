@@ -4,16 +4,27 @@ import AppKit
 final class Launcher: NSObject, NSApplicationDelegate {
     private var receivedURLs = false
 
-    func application(_ application: NSApplication, open urls: [URL]) {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSAppleEventManager.shared().setEventHandler(
+            self, andSelector: #selector(openURL(_:withReplyEvent:)),
+            forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL)
+        )
+    }
+
+    @objc private func openURL(_ event: NSAppleEventDescriptor,
+                               withReplyEvent reply: NSAppleEventDescriptor) {
         receivedURLs = true
-        for url in urls {
-            launch([url.absoluteString])
+        if let url = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue {
+            launch([url])
         }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if !receivedURLs { launch([]) }
-        NSApp.terminate(nil)
+        // Let AppKit drain launch events before treating this as a menu launch.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            if !self.receivedURLs { self.launch([]) }
+            NSApp.terminate(nil)
+        }
     }
 
     private func launch(_ arguments: [String]) {
