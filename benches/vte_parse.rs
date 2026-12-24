@@ -118,7 +118,7 @@ fn bench_terminal_corpus(
             |(processor, terminal)| {
                 black_box(processor.process_bytes(terminal, black_box(data)));
             },
-            BatchSize::SmallInput,
+            BatchSize::PerIteration,
         );
     });
     group.finish();
