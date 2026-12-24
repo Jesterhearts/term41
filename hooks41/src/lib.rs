@@ -62,6 +62,7 @@ pub struct HookedCommand {
 
 #[derive(Debug)]
 pub struct InstalledHooks {
+    shell: Shell,
     command: HookedCommand,
     temp_dir: Option<PathBuf>,
     temp_lock: Option<fs::File>,
@@ -69,6 +70,10 @@ pub struct InstalledHooks {
 }
 
 impl InstalledHooks {
+    pub fn shell(&self) -> Shell {
+        self.shell
+    }
+
     pub fn command(&self) -> &HookedCommand {
         &self.command
     }
@@ -172,15 +177,16 @@ pub fn install_shell_hooks_with_environment(
     };
     let hooks = match shell {
         Shell::Bash if bash::uses_native_posix_startup(&environment) => return Ok(None),
-        Shell::Bash => install_script_hooks(path, |dir, path, token| {
+        Shell::Bash => install_script_hooks(shell, path, |dir, path, token| {
             bash::install(dir, path, token, &environment)
         })?,
-        Shell::Zsh => install_script_hooks(path, |dir, path, token| {
+        Shell::Zsh => install_script_hooks(shell, path, |dir, path, token| {
             zsh::install(dir, path, token, environment.zdotdir)
         })?,
-        Shell::Fish => install_script_hooks(path, fish::install)?,
-        Shell::PowerShell => install_script_hooks(path, powershell::install)?,
+        Shell::Fish => install_script_hooks(shell, path, fish::install)?,
+        Shell::PowerShell => install_script_hooks(shell, path, powershell::install)?,
         Shell::Nushell => InstalledHooks {
+            shell,
             command: nushell::install(path),
             temp_dir: None,
             temp_lock: None,
@@ -191,11 +197,13 @@ pub fn install_shell_hooks_with_environment(
 }
 
 fn install_script_hooks(
+    shell: Shell,
     path: OsString,
     installer: impl FnOnce(&Path, OsString, &str) -> io::Result<HookedCommand>,
 ) -> io::Result<InstalledHooks> {
     let temp_dir = create_temp_dir()?;
     let mut hooks = InstalledHooks {
+        shell,
         command: HookedCommand {
             program: path,
             args: Vec::new(),
@@ -509,6 +517,24 @@ mod tests {
             '`'
         );
         assert_eq!(ShellDetection::Unknown.escape_character(), '\\');
+    }
+
+    #[test]
+    fn installed_hooks_retain_the_shell_for_an_aliased_executable() {
+        for shell in [Shell::PowerShell, Shell::Nushell] {
+            let path = OsString::from("custom-shell");
+            let hooks = install_shell_hooks_with_environment(
+                ShellDetection::Supported {
+                    shell,
+                    path: path.clone(),
+                },
+                HookEnvironment::default(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(hooks.shell(), shell);
+            assert_eq!(hooks.command().program, path);
+        }
     }
 
     #[test]
