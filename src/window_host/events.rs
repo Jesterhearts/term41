@@ -1844,7 +1844,7 @@ mod ime_tests {
             assert_eq!(overlays.preedit.unwrap().field, PreeditField::HistoryFilter);
             assert!(matches!(
                 overlays.dialog,
-                Some(Dialog::HistoryDeletion(view)) if view.query.is_empty()
+                Some(Dialog::HistoryDeletion(view)) if view.query().is_empty()
             ));
         }
         host.render.input_state.lock().history_confirmation = Some(
@@ -1869,7 +1869,7 @@ mod ime_tests {
         assert!(overlays.preedit.is_none());
         assert!(matches!(
             overlays.dialog,
-            Some(Dialog::HistoryDeletion(view)) if view.query == "界"
+            Some(Dialog::HistoryDeletion(view)) if view.query() == "界"
         ));
         assert!(
             host.input.endpoints[&tab]

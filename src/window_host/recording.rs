@@ -695,7 +695,7 @@ fn quit_waits_for_a_recording_failure_after_window_approval() {
                 .recording_popup
                 .as_ref()
                 .unwrap()
-                .lines[0],
+                .lines()[0],
             "Recording incomplete"
         );
         acknowledge_recording_prompt(&host);
@@ -792,7 +792,7 @@ fn close_waits_for_a_manual_stop_already_draining_output() {
             .recording_popup
             .as_ref()
             .unwrap()
-            .lines,
+            .lines(),
         [
             "Finishing recordings",
             "Unsaved recordings may be lost",
@@ -973,7 +973,7 @@ fn failure_during_close_confirmation_requires_the_updated_prompt() {
             .recording_popup
             .as_ref()
             .unwrap()
-            .lines[0],
+            .lines()[0],
         "Recording incomplete"
     );
 
@@ -1117,7 +1117,7 @@ fn failed_recording_preparation_replaces_the_stop_prompt() {
                 .recording_popup
                 .as_ref()
                 .unwrap()
-                .lines[0],
+                .lines()[0],
             "Recording incomplete"
         );
 
@@ -1189,7 +1189,7 @@ fn close_counts_recording_failures_across_confirmation_and_finishing() {
             .recording_popup
             .as_ref()
             .unwrap()
-            .lines[0]
+            .lines()[0]
             .clone()
     };
     assert_eq!(title(&host), "Recordings failed: 2");
@@ -1408,7 +1408,7 @@ fn failed_recording_close_warns_until_the_remaining_flush_finishes() {
         settle_close_recording(&mut host, &failure);
         let warning = view(&host);
         assert_eq!(
-            warning.lines,
+            warning.lines(),
             [
                 "Failed; still saving",
                 "Unsaved recordings may be lost",
@@ -1433,7 +1433,7 @@ fn failed_recording_close_warns_until_the_remaining_flush_finishes() {
             settle_close_recording(&mut host, &result);
             let updated = view(&host);
             assert_eq!(
-                updated.lines,
+                updated.lines(),
                 ["Recording incomplete", "Enter: close anyway"]
             );
             acknowledge(&host, &warning);

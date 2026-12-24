@@ -161,10 +161,10 @@ fn clearing_directory_history_displays_invalid_path_bytes() {
         let confirmation = state.history_confirmation.as_ref().unwrap();
         assert!(
             confirmation
-                .message
+                .message()
                 .ends_with(&format!("/{escaped}\". Escape cancels.")),
             "{}",
-            confirmation.message,
+            confirmation.message(),
         );
     }
 }
