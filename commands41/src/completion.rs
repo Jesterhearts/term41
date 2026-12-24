@@ -1,5 +1,6 @@
 pub(crate) mod path;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use nucleo_matcher::Config as NucleoConfig;
@@ -95,7 +96,7 @@ fn valid_path_cycle(editor: &CommandEditor) -> Option<&path::PathCompletionCycle
     editor
         .path_cycle
         .as_ref()
-        .filter(|cycle| cycle.cursor == editor.cursor && cycle.base == editor.buffer)
+        .filter(|cycle| cycle.matches_line(&editor.buffer, editor.cursor))
 }
 
 pub(crate) fn completion_candidate_view(
@@ -118,11 +119,11 @@ pub(crate) fn completion_candidate_view(
         _ => None,
     };
     if let Some(cycle) = valid_path_cycle(editor).or(path_offer) {
-        if cycle.candidates.len() <= 1 {
+        if cycle.candidates().len() <= 1 {
             return (Vec::new(), 0);
         }
         let start = cycle.index.saturating_sub(MAX_COMPLETION_CANDIDATES - 1);
-        let candidates = cycle.candidates[start..]
+        let candidates = cycle.candidates()[start..]
             .iter()
             .take(MAX_COMPLETION_CANDIDATES)
             .map(|candidate| candidate.completed_word.clone())
@@ -155,8 +156,7 @@ pub(crate) fn complete_current_prefix(
     }
 
     if let Some(cycle) = editor.path_cycle.as_mut()
-        && cycle.cursor == editor.cursor
-        && cycle.base == editor.buffer
+        && cycle.matches_line(&editor.buffer, editor.cursor)
         && cycle.advance()
     {
         return EditOutcome::Updated;
@@ -772,7 +772,45 @@ impl CommandCatalog {
 pub(crate) struct CompletionSources {
     words: Arc<[String]>,
     commands: Arc<[crate::CommandCompletion]>,
+    executable_names: Arc<[String]>,
+    executable_paths: Arc<BTreeMap<String, String>>,
     allow_multiline_history: bool,
+    escape_character: char,
+    syntax: crate::PathCompletionSyntax,
+}
+
+impl From<&EditorSettings> for CompletionSources {
+    fn from(settings: &EditorSettings) -> Self {
+        Self {
+            words: settings.completion_words.clone(),
+            commands: settings.command_completions.clone(),
+            executable_names: settings.command_words.clone(),
+            executable_paths: settings.command_paths.clone(),
+            allow_multiline_history: settings.allow_multiline_history,
+            escape_character: settings.escape_character,
+            syntax: settings.path_completion_syntax,
+        }
+    }
+}
+
+impl CompletionSources {
+    fn matches_configured_words(
+        &self,
+        settings: &EditorSettings,
+    ) -> bool {
+        self.words == settings.completion_words && self.commands == settings.command_completions
+    }
+
+    fn matches_ranked_words(
+        &self,
+        settings: &EditorSettings,
+    ) -> bool {
+        self.escape_character == settings.escape_character
+            && self.syntax == settings.path_completion_syntax
+            && self.executable_names == settings.command_words
+            && self.executable_paths == settings.command_paths
+            && self.matches_configured_words(settings)
+    }
 }
 
 pub(crate) fn sync_completion_sources(
@@ -780,26 +818,28 @@ pub(crate) fn sync_completion_sources(
     settings: &EditorSettings,
 ) {
     let previous = &editor.completion_sources;
-    let new_words = !Arc::ptr_eq(&previous.words, &settings.completion_words);
-    let new_commands = !Arc::ptr_eq(&previous.commands, &settings.command_completions);
-    if new_words
-        || new_commands
-        || previous.allow_multiline_history != settings.allow_multiline_history
-    {
-        // An equivalent config reload must preserve the displayed offer.
-        // History updates alone never invalidate what the user saw.
-        if previous.allow_multiline_history != settings.allow_multiline_history
-            || (new_words && previous.words != settings.completion_words)
-            || (new_commands && previous.commands != settings.command_completions)
-        {
-            clear_completion_state(editor);
+    if previous.allow_multiline_history != settings.allow_multiline_history {
+        clear_completion_state(editor);
+    } else if !previous.matches_ranked_words(settings) {
+        // A full command from history does not depend on word lookup or shell
+        // escaping. Keep the one the user saw, even if history also changed.
+        let configured_words_changed = !previous.matches_configured_words(settings);
+        if configured_words_changed {
+            editor.path_cycle = None;
         }
-        editor.completion_sources = CompletionSources {
-            words: settings.completion_words.clone(),
-            commands: settings.command_completions.clone(),
-            allow_multiline_history: settings.allow_multiline_history,
-        };
+        let selection_changed = editor
+            .completion_selection
+            .take_if(|selection| !selection.history)
+            .is_some();
+        editor
+            .displayed_completion
+            .take_if(|displayed| match &displayed.offer {
+                Some(CompletionOffer::Ranked(matches)) => !matches.history,
+                Some(CompletionOffer::Path(_)) => configured_words_changed,
+                None => configured_words_changed || selection_changed,
+            });
     }
+    editor.completion_sources = CompletionSources::from(settings);
     discard_paths_for_other_request(editor, settings);
 }
 
@@ -962,6 +1002,7 @@ fn valid_completion_selection<'a>(
     if selection.cursor == editor.cursor
         && selection.base == editor.buffer
         && editor.completion_sources.allow_multiline_history == settings.allow_multiline_history
+        && (selection.history || editor.completion_sources.matches_ranked_words(settings))
     {
         Some(selection)
     } else {
@@ -977,8 +1018,7 @@ pub(crate) fn cycle_completion_selection(
     let browsing_history = history::is_navigating(&editor.history);
     if !browsing_history
         && let Some(cycle) = editor.path_cycle.as_mut()
-        && cycle.cursor == editor.cursor
-        && cycle.base == editor.buffer
+        && cycle.matches_line(&editor.buffer, editor.cursor)
     {
         return cycle.step(direction).then_some(EditOutcome::Updated);
     }
@@ -1327,6 +1367,118 @@ mod tests {
             Some("test")
         );
         let updated = settings("cargo check");
+        apply_input(&mut editor, EditorInput::MoveRight, &updated);
+        assert_eq!(editor.view(&updated).text, "cargo test");
+    }
+
+    #[test]
+    fn changing_ranked_word_sources_replaces_displayed_and_selected_candidates() {
+        let settings = || {
+            let mut settings = command_settings(&["zz alpha", "zz bravo"]);
+            settings.command_paths = Arc::new([("zz alpha".into(), "/old path".into())].into());
+            settings
+        };
+        type ChangeSettings = fn(&mut EditorSettings);
+        let cases: [(ChangeSettings, [&str; 2]); 4] = [
+            (
+                |settings| {
+                    Arc::make_mut(&mut settings.command_paths)
+                        .insert("zz alpha".into(), "/new path".into());
+                },
+                [r"\/new\ path", r"zz\ bravo"],
+            ),
+            (
+                |settings| {
+                    settings.command_words = ["zz charlie".into(), "zz delta".into()].into();
+                },
+                [r"zz\ delta", r"zz\ charlie"],
+            ),
+            (
+                |settings| settings.escape_character = '`',
+                ["& '/old path'", "zz` bravo"],
+            ),
+            (
+                |settings| settings.path_completion_syntax = PathCompletionSyntax::Nushell,
+                [r#"^"/old path""#, r#"^"zz bravo""#],
+            ),
+        ];
+
+        for (change, expected) in cases {
+            for select in [false, true] {
+                let original = settings();
+                let mut updated = original.clone();
+                let mut editor = CommandEditor::new();
+                apply_input(&mut editor, EditorInput::Insert("zz".into()), &original);
+                assert_eq!(
+                    editor.displayed_view(&original).candidates,
+                    [r"\/old\ path", r"zz\ bravo"]
+                );
+                if select {
+                    apply_input(&mut editor, EditorInput::HistoryNext, &original);
+                    assert_eq!(editor.displayed_view(&original).candidate_index, 1);
+                }
+
+                change(&mut updated);
+                let view = editor.view(&updated);
+                assert_eq!(view.candidates, expected);
+                assert_eq!(view.candidate_index, 0);
+                apply_input(&mut editor, EditorInput::Complete, &updated);
+                assert_eq!(editor.view(&updated).text, expected[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn equivalent_executable_catalogs_keep_the_selected_candidate() {
+        let settings = || {
+            let mut settings = command_settings(&["zz alpha", "zz bravo"]);
+            settings.command_paths = Arc::new([("zz bravo".into(), "/tools/bravo".into())].into());
+            settings
+        };
+        let mut editor = CommandEditor::new();
+        let original = settings();
+        apply_input(&mut editor, EditorInput::Insert("zz".into()), &original);
+        apply_input(&mut editor, EditorInput::HistoryNext, &original);
+        assert_eq!(editor.displayed_view(&original).candidate_index, 1);
+
+        let equivalent = settings();
+        assert_eq!(editor.view(&equivalent).candidate_index, 1);
+        apply_input(&mut editor, EditorInput::Complete, &equivalent);
+        assert_eq!(editor.view(&equivalent).text, r"\/tools\/bravo");
+    }
+
+    #[test]
+    fn an_executable_catalog_refresh_does_not_accept_an_unseen_offer() {
+        let mut editor = CommandEditor::new();
+        let original = command_settings(&[]);
+        apply_input(&mut editor, EditorInput::Insert("zz".into()), &original);
+        let view = editor.displayed_view(&original);
+        assert!(view.completion.is_none());
+        assert!(view.candidates.is_empty());
+
+        let updated = command_settings(&["zzz"]);
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::Complete, &updated),
+            crate::EditOutcome::NoCompletion
+        );
+        assert_eq!(editor.view(&updated).text, "zz");
+    }
+
+    #[test]
+    fn changed_word_sources_keep_the_displayed_history_offer() {
+        let mut original = command_settings(&["cargo-one"]);
+        original.history_entries = [HistoryEntry::external("cargo test")].into();
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert("cargo ".into()), &original);
+        assert_eq!(
+            editor.displayed_view(&original).completion.as_deref(),
+            Some("test")
+        );
+
+        let mut updated = command_settings(&["cargo-two"]);
+        updated.command_paths = Arc::new([("cargo".into(), "/new cargo".into())].into());
+        updated.escape_character = '`';
+        updated.history_entries = [HistoryEntry::external("cargo check")].into();
         apply_input(&mut editor, EditorInput::MoveRight, &updated);
         assert_eq!(editor.view(&updated).text, "cargo test");
     }

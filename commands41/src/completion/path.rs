@@ -3,6 +3,7 @@ use std::collections::BinaryHeap;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Instant;
 use std::time::SystemTime;
@@ -191,17 +192,29 @@ struct PathCompletionWord {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PathCompletionCycle {
-    pub(crate) base: String,
-    pub(crate) cursor: usize,
-    request: PathCompletionRequest,
-    explicit: bool,
-    pub(crate) candidates: Vec<PathCompletionCandidate>,
+    result: Arc<PathCompletionResult>,
     pub(crate) index: usize,
 }
 
 impl PathCompletionCycle {
     pub(super) fn is_explicit(&self) -> bool {
-        self.explicit
+        let request = &self.result.request;
+        request.quote.is_some() || is_explicit_path(&request.word)
+    }
+
+    pub(super) fn matches_line(
+        &self,
+        buffer: &str,
+        cursor: usize,
+    ) -> bool {
+        self.result.request.cursor == cursor && self.result.request.buffer == buffer
+    }
+
+    pub(super) fn candidates(&self) -> &[PathCompletionCandidate] {
+        self.result
+            .candidates
+            .as_deref()
+            .expect("path completion cycles require candidates")
     }
 
     pub(super) fn matches_request(
@@ -209,7 +222,7 @@ impl PathCompletionCycle {
         editor: &CommandEditor,
         settings: &EditorSettings,
     ) -> bool {
-        editor.path_completion_request(settings).as_ref() == Some(&self.request)
+        editor.path_completion_request(settings).as_ref() == Some(&self.result.request)
     }
 
     pub(super) fn is_displayed_offer_current(
@@ -221,17 +234,14 @@ impl PathCompletionCycle {
             && match &settings.path_completion {
                 crate::PathCompletionSource::Inline => true,
                 crate::PathCompletionSource::Background(result) => {
-                    result.as_ref().is_some_and(|result| {
-                        result.request == self.request
-                            && result.candidates.as_ref() == Some(&self.candidates)
-                    })
+                    result.as_ref() == Some(&self.result)
                 }
             }
     }
 
     pub(super) fn current_suffix(&self) -> Option<&str> {
-        let candidate = self.candidates.get(self.index)?;
-        Some(&candidate.completed_word[self.request.word.len()..])
+        let candidate = self.candidates().get(self.index)?;
+        Some(&candidate.completed_word[self.result.request.word.len()..])
     }
 
     pub(super) fn advance(&mut self) -> bool {
@@ -242,10 +252,10 @@ impl PathCompletionCycle {
         &mut self,
         direction: CompletionDirection,
     ) -> bool {
-        if self.candidates.len() <= 1 {
+        let len = self.candidates().len();
+        if len <= 1 {
             return false;
         }
-        let len = self.candidates.len();
         self.index = match direction {
             CompletionDirection::Next => (self.index + 1) % len,
             CompletionDirection::Previous => (self.index + len - 1) % len,
@@ -275,26 +285,27 @@ pub(super) fn path_completion_offer(
     settings: &EditorSettings,
 ) -> Option<PathCompletionCycle> {
     let request = editor.path_completion_request(settings)?;
-    let candidates = match &settings.path_completion {
+    let result = match &settings.path_completion {
         crate::PathCompletionSource::Inline => {
-            path_completion_candidates(&request, usize::MAX, usize::MAX, None, None)?
+            let candidates =
+                path_completion_candidates(&request, usize::MAX, usize::MAX, None, None)?;
+            if candidates.is_empty() {
+                return None;
+            }
+            Arc::new(PathCompletionResult {
+                request,
+                candidates: Some(candidates),
+            })
         }
         crate::PathCompletionSource::Background(result) => {
             let result = result.as_ref().filter(|result| result.request == request)?;
-            result.candidates.clone()?
+            if result.candidates.as_ref()?.is_empty() {
+                return None;
+            }
+            Arc::clone(result)
         }
     };
-    if candidates.is_empty() {
-        return None;
-    }
-    Some(PathCompletionCycle {
-        base: editor.buffer.clone(),
-        cursor: editor.cursor,
-        explicit: request.quote.is_some() || is_explicit_path(&request.word),
-        request,
-        candidates,
-        index: 0,
-    })
+    Some(PathCompletionCycle { result, index: 0 })
 }
 
 pub(crate) fn editor_path_completion_request(
@@ -575,7 +586,7 @@ pub(super) fn accept_path_cycle(editor: &mut CommandEditor) -> bool {
         return false;
     };
     editor.completion_selection = None;
-    if cycle.cursor != editor.cursor || cycle.base != editor.buffer {
+    if !cycle.matches_line(&editor.buffer, editor.cursor) {
         return false;
     }
     let Some(suffix) = cycle.current_suffix() else {
