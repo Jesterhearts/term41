@@ -66,12 +66,12 @@ use crate::renderer::command_editor_config::synced_command_editor_config;
 use crate::renderer::grid::resize_tab_to_grid;
 use crate::renderer::grid::update_terminal_cell_dimensions;
 use crate::renderer::pasted_background::PreparedWallpaperPaste;
+#[cfg(feature = "hardware-accelerated")]
+use crate::renderer::pasted_background::ResolvedBackground;
 use crate::renderer::pasted_background::WallpaperPasteWorker;
 use crate::renderer::pasted_background::begin_wallpaper_paste;
 use crate::renderer::pasted_background::clear_pasted_backgrounds;
 use crate::renderer::pasted_background::effective_background;
-#[cfg(feature = "hardware-accelerated")]
-use crate::renderer::pasted_background::find_pasted_background;
 use crate::renderer::pasted_background::read_wallpaper_paste;
 use crate::renderer::script_status::SoftwareScriptOutput;
 pub(crate) use crate::renderer::tab_ui::move_tab;
@@ -931,20 +931,21 @@ impl RenderHost {
                 Err(_) => return Ok(()),
             }
         };
-        let (reply, released) = mpsc::sync_channel(1);
-        self.proxy
-            .send_event(WindowMessage::ReleaseStartupSurface { reply });
-        if released.recv().is_err() {
-            return Ok(());
-        }
-        if let Some(pasted) = find_pasted_background()
+        let wallpaper = effective_background(&self.config);
+        if let ResolvedBackground::Pasted { path, .. } = &wallpaper
             && self.config.background_image.is_some()
         {
             info!(
                 "background: pasted image at {} overrides config background_image; clear it via \
                  Ctrl+Shift+Backspace to revert",
-                pasted.display()
+                path.display()
             );
+        }
+        let (reply, released) = mpsc::sync_channel(1);
+        self.proxy
+            .send_event(WindowMessage::ReleaseStartupSurface { reply });
+        if released.recv().is_err() {
+            return Ok(());
         }
         let renderer = tracing::debug_span!("create_renderer").in_scope(|| {
             #[cfg(not(target_os = "macos"))]
@@ -964,7 +965,7 @@ impl RenderHost {
             self.restore_software_renderer();
             return Ok(());
         };
-        let (path, generation) = effective_background(&self.config);
+        let (path, generation) = wallpaper.into_path_and_generation();
         if let Some(background) =
             background.filter(|bg| bg.matches(path.as_deref()) && bg.playback.is_usable())
         {
@@ -1154,7 +1155,7 @@ impl RenderHost {
 
     fn run_software_frames(&mut self) {
         self.sync_software_layout();
-        let (path, generation) = effective_background(&self.config);
+        let (path, generation) = effective_background(&self.config).into_path_and_generation();
         self.update_background(path, false);
         self.pasted_background_generation = generation;
 
@@ -2100,7 +2101,7 @@ impl RenderHost {
         if bg_path_changed || bg_opacity_changed {
             self.config.background_image = cfg.background_image.clone();
             self.config.background_opacity = cfg.background_opacity;
-            let (path, generation) = effective_background(&self.config);
+            let (path, generation) = effective_background(&self.config).into_path_and_generation();
             let replace = generation.is_some() && generation != self.pasted_background_generation;
             self.update_background(path, replace);
             self.pasted_background_generation = generation;
@@ -2946,6 +2947,7 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
             route: endpoint.route.clone(),
             pty,
             window_sync_epoch: 0,
+            startup_grid: None,
             terminal_thread,
         });
         window.input.endpoints.insert(id, endpoint);
@@ -3310,6 +3312,7 @@ pub(crate) mod test_support {
             route: endpoint.route.clone(),
             pty,
             window_sync_epoch: 0,
+            startup_grid: None,
             terminal_thread,
         }
     }
@@ -4017,6 +4020,7 @@ fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
             pty,
             window_sync_epoch: 0,
             terminal_thread: worker,
+            startup_grid: None,
         });
         endpoints.push(endpoint);
     }
@@ -4078,6 +4082,7 @@ fn confirmed_window_recording_close_does_not_reopen_confirmation_for_a_later_tab
             pty,
             window_sync_epoch: 0,
             terminal_thread: Arc::new(terminal41::TerminalThread::new()),
+            startup_grid: None,
         });
         if id == closing {
             renderer.request_close_window(None);
@@ -4262,6 +4267,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
             route: endpoint.route.clone(),
             pty,
             window_sync_epoch: 0,
+            startup_grid: None,
             terminal_thread,
         };
         (tab, endpoint, None)

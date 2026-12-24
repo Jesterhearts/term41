@@ -163,6 +163,7 @@ pub use crate::snapshot::snapshot_sticky_prompt;
 pub use crate::snapshot::snapshot_terminal;
 pub use crate::snapshot::sticky_prompt_for_snapshot;
 pub use crate::snapshot::terminal_snapshot_buffer;
+pub use crate::state::GridMetricsStamp;
 pub use crate::state::Terminal;
 #[cfg(feature = "native-session")]
 pub use crate::thread::TerminalOutputEnd;

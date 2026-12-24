@@ -1,6 +1,9 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use clip41::Clipboard;
 use config41::ColorPalette;
@@ -38,6 +41,16 @@ use crate::selection::search::SearchState;
 use crate::settings;
 use crate::snapshot::SnapshotState;
 
+/// A lock-free check that the terminal still uses the captured grid and fonts.
+#[derive(Debug, Clone)]
+pub struct GridMetricsStamp(Arc<AtomicBool>);
+
+impl GridMetricsStamp {
+    pub fn is_current(&self) -> bool {
+        !self.0.load(Ordering::Acquire)
+    }
+}
+
 /// Complete mutable terminal state for one tab.
 #[derive(Debug)]
 pub struct Terminal {
@@ -59,6 +72,7 @@ pub struct Terminal {
     /// once that path is wired up.
     pub(crate) cell_width: u32,
     pub(crate) grapheme_widths: Option<font41::GraphemeWidths>,
+    grid_metrics_stamp: Option<GridMetricsStamp>,
 
     /// System clipboard gateway. Shared between OSC 52 and mouse-driven
     /// copy/paste paths.
@@ -321,6 +335,7 @@ impl Terminal {
             images: TerminalImageState::default(),
             cell_width,
             grapheme_widths: None,
+            grid_metrics_stamp: None,
             palette,
             base_palette,
             dec_color,
@@ -566,11 +581,41 @@ impl Terminal {
         &mut self,
         fonts: &font41::FontSystem,
     ) {
+        if self
+            .grapheme_widths
+            .as_ref()
+            .is_some_and(|widths| widths.matches(fonts))
+        {
+            return;
+        }
+        self.invalidate_grid_metrics();
         if let Some(widths) = &mut self.grapheme_widths {
             widths.refresh(fonts);
         } else {
             self.grapheme_widths = Some(fonts.grapheme_widths());
         }
+    }
+
+    /// Capture a stamp after applying grid and font metrics under the terminal
+    /// lock.
+    pub fn grid_metrics_stamp(&mut self) -> GridMetricsStamp {
+        self.grid_metrics_stamp
+            .get_or_insert_with(|| GridMetricsStamp(Arc::default()))
+            .clone()
+    }
+
+    pub(crate) fn invalidate_grid_metrics(&mut self) {
+        if let Some(stamp) = self.grid_metrics_stamp.take() {
+            stamp.0.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn grid_shape(&self) -> (u32, u32, bool) {
+        (
+            self.viewport.cols,
+            self.viewport.rows,
+            lifecycle_ops::status_line_visible(&self.active),
+        )
     }
 
     pub fn kitty_images(&self) -> &image41::kitty::KittyImageStore {
@@ -657,6 +702,7 @@ impl Terminal {
         self.modes.clear_locator_position();
         self.shell_prompt_trust.clear_right_prompt();
         self.snapshot.invalidate_grid();
+        self.invalidate_grid_metrics();
         if self.viewport.cols != cols {
             // Width reflow changes both row boundaries and cell positions.
             self.clear_selection();

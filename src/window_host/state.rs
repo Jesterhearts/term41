@@ -265,6 +265,7 @@ pub(crate) struct Tab {
     pub(crate) terminal_thread: Arc<TerminalThread>,
     pub(crate) pty: Pty,
     pub(crate) window_sync_epoch: u64,
+    pub(crate) startup_grid: Option<crate::renderer::grid::StartupTabGrid>,
     pub(crate) route: Arc<SessionRoute>,
 }
 

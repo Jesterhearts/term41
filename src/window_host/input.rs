@@ -4164,6 +4164,7 @@ mod tests {
                     snapshot_output: endpoint.snapshot_output.clone(),
                     pty,
                     window_sync_epoch: 0,
+                    startup_grid: None,
                     terminal_thread,
                     route: endpoint.route.clone(),
                 });

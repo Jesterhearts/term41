@@ -421,6 +421,11 @@ fn apply_classified(
         access.terminal().settle_scrollback();
     }
     let terminal = access.terminal();
+    let grid_before = matches!(
+        action,
+        dispatch::TerminalAction::Csi(_) | dispatch::TerminalAction::Esc(_)
+    )
+    .then(|| terminal.grid_shape());
     let mut dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
     let mut dirty_scope = snapshot_dirty::snapshot_dirty_scope(terminal, &action, dirty_before);
     let mut search_scope = snapshot_dirty::search_dirty_scope(&action, dirty_before);
@@ -572,6 +577,10 @@ fn apply_classified(
         }
     };
     let terminal = access.terminal();
+    // Later actions can release the terminal lock before this batch ends.
+    if grid_before.is_some_and(|before| terminal.grid_shape() != before) {
+        terminal.invalidate_grid_metrics();
+    }
     if !terminal.on_alt_screen
         && screen::restore_reading_position(
             &mut terminal.active,

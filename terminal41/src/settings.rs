@@ -108,6 +108,7 @@ impl crate::Terminal {
             set_emoji_compatibility_mode(&mut self.emoji_compatibility_mode, settings.emoji);
         }
         if self.default_status_display != settings.status_display {
+            let grid_before = self.grid_shape();
             lifecycle_ops::set_default_status_display(
                 &mut self.active,
                 &mut self.stash,
@@ -117,6 +118,9 @@ impl crate::Terminal {
                 settings.status_display,
                 Some(&mut self.metadata),
             );
+            if self.grid_shape() != grid_before {
+                self.invalidate_grid_metrics();
+            }
         }
         set_scrollback_policy(
             &mut self.active,
@@ -171,6 +175,7 @@ impl crate::Terminal {
             self.modes.clear_locator_position();
             // A font change can move images without changing the grid size.
             self.snapshot.invalidate_grid();
+            self.invalidate_grid_metrics();
             let reading_position = screen::reading_position(&self.active, &self.viewport);
             for screen in [&mut self.active, &mut self.stash] {
                 screen.image_cell_size = cell_size;

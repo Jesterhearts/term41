@@ -104,12 +104,32 @@ fn remove_pasted_backgrounds_except(keep: Option<&Path>) -> std::io::Result<()> 
 /// Resolve the wallpaper and its generation from the same saved-file state.
 /// A pasted file wins over the configured path, even if saved by an earlier
 /// process and therefore has no generation in this process.
-pub(super) fn effective_background(config: &Config) -> (Option<PathBuf>, Option<u64>) {
+pub(super) fn effective_background(config: &Config) -> ResolvedBackground {
     let files = PASTE_FILES.lock();
     if let Some(path) = find_pasted_background_file() {
-        (Some(path), files.saved_generation)
+        ResolvedBackground::Pasted {
+            path,
+            generation: files.saved_generation,
+        }
     } else {
-        (config.background_image.clone(), None)
+        ResolvedBackground::Configured(config.background_image.clone())
+    }
+}
+
+pub(super) enum ResolvedBackground {
+    Pasted {
+        path: PathBuf,
+        generation: Option<u64>,
+    },
+    Configured(Option<PathBuf>),
+}
+
+impl ResolvedBackground {
+    pub(super) fn into_path_and_generation(self) -> (Option<PathBuf>, Option<u64>) {
+        match self {
+            Self::Pasted { path, generation } => (Some(path), generation),
+            Self::Configured(path) => (path, None),
+        }
     }
 }
 

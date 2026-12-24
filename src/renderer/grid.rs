@@ -1,38 +1,63 @@
+use std::sync::Arc;
+
 use config41::Config;
 use config41::ConfigReload;
 use font41::FontSystem;
+use pty_pipe41::PtyGeometry;
 use renderer_sw41::StartupPresenter;
+use terminal41::GridMetricsStamp;
 use terminal41::Terminal;
 use terminal41::settings::RuntimeSettings;
 
 use crate::session::pty_geometry;
 use crate::window_host::Tab;
 
+pub(crate) struct StartupTabGrid {
+    grid: (u32, u32),
+    fonts: Arc<()>,
+    terminal: GridMetricsStamp,
+    pty: PtyGeometry,
+}
+
 /// Before handoff the window thread owns the PTY. Use the presenter's
 /// grid and font metrics even if fonts load while the GPU starts.
 pub(crate) fn fit_startup_tab(
-    tab: &Tab,
+    tab: &mut Tab,
     presenter: &StartupPresenter,
     size: winit::dpi::PhysicalSize<u32>,
 ) -> (u32, u32) {
-    let fonts = presenter.font_system();
-    let (cols, rows) = presenter.grid_dimensions(size);
-    let needs_resize = {
-        let mut terminal = tab.terminal.lock();
-        let needs_resize = !matches_grid(&terminal, cols, rows)
-            || terminal.cell_width() != fonts.cell_width
-            || terminal.cell_height() != fonts.cell_height;
-        if !needs_resize {
-            terminal.set_grapheme_fonts(fonts);
-        }
-        needs_resize
-    };
-    if needs_resize {
-        resize_tab_to_grid(tab, cols, rows, fonts);
-    } else {
-        retry_tab_pty_size(tab);
+    let grid = presenter.grid_dimensions(size);
+    fit_startup_grid(tab, grid, presenter.font_system(), presenter.font_state());
+    grid
+}
+
+fn fit_startup_grid(
+    tab: &mut Tab,
+    grid: (u32, u32),
+    fonts: &FontSystem,
+    font_state: &Arc<()>,
+) {
+    if tab.startup_grid.as_ref().is_some_and(|applied| {
+        applied.grid == grid
+            && Arc::ptr_eq(&applied.fonts, font_state)
+            && tab.pty.is_current_geometry(applied.pty)
+            && applied.terminal.is_current()
+    }) {
+        return;
     }
-    (cols, rows)
+
+    let mut terminal = tab.terminal.lock();
+    let resized = apply_grid(&mut terminal, grid.0, grid.1, fonts);
+    let pty = pty_geometry(&terminal);
+    if resized || !tab.pty.is_current_geometry(pty) {
+        finish_tab_resize(tab, &mut terminal);
+    }
+    tab.startup_grid = Some(StartupTabGrid {
+        grid,
+        fonts: font_state.clone(),
+        terminal: terminal.grid_metrics_stamp(),
+        pty,
+    });
 }
 
 pub(crate) fn resize_tab_to_grid(
@@ -42,17 +67,30 @@ pub(crate) fn resize_tab_to_grid(
     fonts: &FontSystem,
 ) {
     let mut terminal = tab.terminal.lock();
+    apply_grid(&mut terminal, cols, rows, fonts);
+    finish_tab_resize(tab, &mut terminal);
+}
+
+fn apply_grid(
+    terminal: &mut Terminal,
+    cols: u32,
+    rows: u32,
+    fonts: &FontSystem,
+) -> bool {
     terminal.set_grapheme_fonts(fonts);
     let (cell_width, cell_height) = (fonts.cell_width, fonts.cell_height);
-    if (terminal.cell_width(), terminal.cell_height()) != (cell_width, cell_height) {
+    let cell_size_changed =
+        (terminal.cell_width(), terminal.cell_height()) != (cell_width, cell_height);
+    if cell_size_changed {
         terminal.set_cell_dimensions(cell_width, cell_height);
     }
     // A tab can catch up after a window resize without changing grid size.
     // Preserve its scrolling margins and tab stops in that case.
-    if !matches_grid(&terminal, cols, rows) {
+    let grid_changed = !matches_grid(terminal, cols, rows);
+    if grid_changed {
         terminal.resize(cols, rows);
     }
-    finish_tab_resize(tab, &mut terminal);
+    cell_size_changed || grid_changed
 }
 
 fn matches_grid(
@@ -177,8 +215,74 @@ mod tests {
     use terminal41::test_support::TestTerm;
 
     use super::Tab;
+    use super::fit_startup_grid;
+    use super::pty_geometry;
     use super::resize_tab_to_grid;
+    use crate::renderer::test_support::test_tab_pty;
     use crate::window_host::TabId;
+
+    #[test]
+    fn startup_redraw_reuses_the_grid_while_the_terminal_is_busy() {
+        let (mut tab, _endpoint, _reader) = test_tab_pty(TabId(0), "exec cat");
+        let fonts = font41::FontSystem::embedded(16.0, 1);
+        let font_state = Arc::default();
+        let grid = (80, 24);
+        fit_startup_grid(&mut tab, grid, &fonts, &font_state);
+
+        let terminal = tab.terminal.clone();
+        let held = terminal.lock();
+        let (done, result) = mpsc::channel();
+        let redraw = std::thread::spawn(move || {
+            fit_startup_grid(&mut tab, grid, &fonts, &font_state);
+            done.send(()).unwrap();
+        });
+        let completed = result.recv_timeout(Duration::from_secs(2));
+        drop(held);
+        redraw.join().unwrap();
+        assert!(completed.is_ok());
+    }
+
+    #[test]
+    fn startup_grid_refits_after_live_changes_and_retries_pty_size() {
+        let (mut tab, _endpoint, _reader) = test_tab_pty(TabId(0), "exec cat");
+        let fonts = font41::FontSystem::embedded(16.0, 1);
+        let font_state = Arc::default();
+        let grid = (80, 24);
+        fit_startup_grid(&mut tab, grid, &fonts, &font_state);
+
+        // A VT status line keeps the total grid but changes the PTY text area.
+        let mut processor = TerminalProcessor::new();
+        processor.process_bytes(&mut tab.terminal.lock(), b"\x1b[2$~");
+        fit_startup_grid(&mut tab, grid, &fonts, &font_state);
+        let applied = pty_geometry(&tab.terminal.lock());
+        assert_eq!((applied.cols, applied.rows), (80, 23));
+        assert!(tab.pty.is_current_geometry(applied));
+
+        tab.terminal.lock().resize(40, 10);
+        fit_startup_grid(&mut tab, grid, &fonts, &font_state);
+        assert_eq!(pty_geometry(&tab.terminal.lock()), applied);
+
+        // The font resolver can change independently of the cell dimensions.
+        let mut new_fonts = font41::FontSystem::embedded(20.0, 1);
+        new_fonts.cell_width = fonts.cell_width;
+        new_fonts.cell_height = fonts.cell_height;
+        let before = tab.terminal.lock().grid_metrics_stamp();
+        let new_font_state = Arc::default();
+        fit_startup_grid(&mut tab, grid, &new_fonts, &new_font_state);
+        assert!(!before.is_current());
+        assert_eq!(pty_geometry(&tab.terminal.lock()), applied);
+
+        tab.terminal.lock().set_grapheme_fonts(&fonts);
+        let before = tab.terminal.lock().grid_metrics_stamp();
+        fit_startup_grid(&mut tab, grid, &new_fonts, &new_font_state);
+        assert!(!before.is_current());
+
+        tab.pty
+            .resize(40, 10, applied.cell_width, applied.cell_height)
+            .unwrap();
+        fit_startup_grid(&mut tab, grid, &new_fonts, &new_font_state);
+        assert!(tab.pty.is_current_geometry(applied));
+    }
 
     #[test]
     fn resize_preserves_app_margins_and_tabs_when_the_grid_is_unchanged() {
@@ -211,6 +315,7 @@ mod tests {
             snapshot_output: Arc::new(Mutex::new(snapshot_output)),
             pty,
             window_sync_epoch: 0,
+            startup_grid: None,
             terminal_thread,
             route: Arc::new(crate::session::SessionRoute {
                 background_header: Default::default(),

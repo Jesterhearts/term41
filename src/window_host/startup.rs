@@ -167,7 +167,7 @@ pub(crate) fn present_startup_frame(
     let startup_grid = host
         .startup
         .tabs
-        .iter()
+        .iter_mut()
         .find(|tab| tab.id == tab_id)
         .map(|tab| fit_startup_tab(tab, presenter, size));
     let snapshot = tab.snapshot_output.lock().read().clone();

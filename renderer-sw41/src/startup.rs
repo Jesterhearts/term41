@@ -470,6 +470,7 @@ pub struct StartupPresenter {
     _context: Context<Arc<Window>>,
     surface: Surface<Arc<Window>, Arc<Window>>,
     painter: Painter,
+    font_state: Arc<()>,
     ime_cursor_area: Option<(f32, f32, f32, f32)>,
 }
 
@@ -507,6 +508,7 @@ impl StartupPresenter {
             _context: context,
             surface,
             painter: Painter::new(font_system, app_started, gutter_enabled),
+            font_state: Arc::default(),
             ime_cursor_area: None,
         })
     }
@@ -514,6 +516,9 @@ impl StartupPresenter {
     pub fn sync_loaded_fonts(&mut self) -> bool {
         let generation = self.painter.font_system.font_generation();
         let changed = self.painter.font_system.sync_loaded_fonts();
+        if changed {
+            self.font_state = Arc::default();
+        }
         if generation != self.painter.font_system.font_generation() {
             self.painter.glyph_cache.clear();
         }
@@ -522,6 +527,12 @@ impl StartupPresenter {
 
     pub fn font_system(&self) -> &FontSystem {
         &self.painter.font_system
+    }
+
+    /// Compare with `Arc::ptr_eq` to detect installed font changes, including
+    /// fallback updates that preserve cell dimensions and glyph rasters.
+    pub fn font_state(&self) -> &Arc<()> {
+        &self.font_state
     }
 
     pub fn recreate_surface(
@@ -575,6 +586,7 @@ impl StartupPresenter {
     ) {
         self.painter.replace_fonts(fonts);
         self.painter.gutter_enabled = gutter;
+        self.font_state = Arc::default();
     }
 
     /// Hold one frame until the GPU takes over or the software loop calls

@@ -807,6 +807,7 @@ pub(crate) fn spawn_session(
             snapshot_output,
             pty,
             window_sync_epoch,
+            startup_grid: None,
             terminal_thread,
             route,
         },
