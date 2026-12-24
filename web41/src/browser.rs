@@ -61,6 +61,10 @@ impl BrowserTerminal {
         self.app.resize(w, h, scale)
     }
 
+    pub fn context_restored(&mut self) {
+        self.pixels.invalidate();
+    }
+
     pub fn mouse_active(&self) -> bool {
         self.app.mouse_active()
     }

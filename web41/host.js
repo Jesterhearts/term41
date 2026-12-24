@@ -70,6 +70,10 @@ function mount({ BrowserTerminal }) {
   const observer = new ResizeObserver(resize);
   observer.observe(panel);
   listen(window, "resize", resize);
+  listen(canvas, "contextrestored", () => {
+    app.context_restored();
+    request();
+  });
   listen(document, "visibilitychange", () => {
     cancel();
     app.hidden(document.hidden);

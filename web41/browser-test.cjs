@@ -22,12 +22,12 @@ async function test(type) {
         image,
         ...args
       ) {
-        if (!window.draws++)
-          window.first = {
-            width: image.width,
-            height: image.height,
-            ms: performance.now(),
-          };
+        window.lastDraw = {
+          width: image.width,
+          height: image.height,
+          ms: performance.now(),
+        };
+        if (!window.draws++) window.first = window.lastDraw;
         return draw.call(this, image, ...args);
       };
     });
@@ -325,10 +325,27 @@ async function test(type) {
     const idle = await count();
     await page.waitForTimeout(1400);
     assert.equal(await count(), idle);
+    const beforeRestore = await stats();
+    const restoredSize = await canvas.evaluate((c) => {
+      // Simulate the bitmap reset at context restoration without resizing.
+      c.getContext("2d").clearRect(0, 0, c.width, c.height);
+      c.dispatchEvent(new Event("contextrestored"));
+      return [c.width, c.height];
+    });
+    await frame();
+    assert.equal(await count(), idle + 1);
+    assert.deepEqual(
+      await page.evaluate(() => [
+        window.lastDraw.width,
+        window.lastDraw.height,
+      ]),
+      restoredSize,
+    );
+    assert.deepEqual(await stats(), beforeRestore);
     assert.equal(await page.locator("#error").textContent(), "");
     assert.deepEqual(errors, []);
     console.log(
-      "composition, history, resize, visibility, cancellation and idle passed",
+      "composition, history, resize, visibility, cancellation, idle and context restoration passed",
     );
   } finally {
     await browser.close();
