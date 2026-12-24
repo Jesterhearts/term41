@@ -10,14 +10,14 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub use commands41::CommandCompletion as CommandCompletionConfig;
-pub use commands41::SubcommandCompletion as SubcommandCompletionConfig;
-use commands41::has_unsupported_shell_controls;
 #[cfg(feature = "file-config")]
 use indexmap::IndexMap;
 use serde::Deserialize;
 #[cfg(feature = "file-config")]
 use serde::Deserializer;
+pub use utils41::command::CommandCompletion as CommandCompletionConfig;
+pub use utils41::command::SubcommandCompletion as SubcommandCompletionConfig;
+use utils41::command::has_unsupported_shell_controls;
 
 use crate::dedupe_paths;
 use crate::deserialize::HistoryLimit;

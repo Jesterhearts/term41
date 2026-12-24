@@ -680,22 +680,15 @@ fn list_script_files(directory: &Path) -> io::Result<ListedScripts> {
 }
 
 pub(super) fn read_source(path: &Path) -> io::Result<Option<String>> {
-    match fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => {
-            config41::read_completed_text(path, MAX_SCRIPT_SOURCE_BYTES as u64).map(Some)
-        }
-        Ok(_) => Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => {
-            #[cfg(windows)]
-            if error.raw_os_error()
-                == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
-            {
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
+    use config41::CompletedTextError;
+
+    match config41::read_completed_text_if_regular(path, MAX_SCRIPT_SOURCE_BYTES as u64) {
+        Ok(source) => Ok(source),
+        Err(CompletedTextError::Inspect(error)) if error.kind() != io::ErrorKind::WouldBlock => {
             log::warn!("could not inspect Lua script {}: {error}", path.display());
             Ok(None)
         }
+        Err(CompletedTextError::Inspect(error) | CompletedTextError::Read(error)) => Err(error),
     }
 }
 
@@ -705,6 +698,74 @@ mod tests {
 
     use super::*;
     use crate::runtime::NoopWake;
+
+    #[test]
+    fn source_read_ignores_missing_and_nonregular_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("script.lua");
+        assert_eq!(read_source(&path).unwrap(), None);
+
+        fs::create_dir(&path).unwrap();
+        assert_eq!(read_source(&path).unwrap(), None);
+    }
+
+    #[test]
+    fn source_read_enforces_the_byte_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("script.lua");
+        let source = " ".repeat(MAX_SCRIPT_SOURCE_BYTES);
+        fs::write(&path, &source).unwrap();
+        assert_eq!(
+            read_source_when_ready(&path).unwrap().as_deref(),
+            Some(source.as_str())
+        );
+
+        fs::write(&path, format!("{source} ")).unwrap();
+        assert_eq!(
+            read_source_when_ready(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn source_read_rejects_invalid_utf8_as_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("script.lua");
+        fs::write(&path, [0xff]).unwrap();
+
+        assert_eq!(
+            read_source_when_ready(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn source_read_returns_busy_until_the_writer_closes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("script.lua");
+        let writer = fs::File::create(&path).unwrap();
+        assert_eq!(
+            read_source(&path).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        drop(writer);
+        assert_eq!(read_source_when_ready(&path).unwrap().as_deref(), Some(""));
+    }
+
+    fn read_source_when_ready(path: &Path) -> io::Result<Option<String>> {
+        // A parallel test can fork while a writer is open. The child retains
+        // the descriptor until it execs, so a read lease can briefly be busy.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let source = read_source(path);
+            if !is_busy(&source) || Instant::now() >= deadline {
+                return source;
+            }
+            thread::park_timeout(BUSY_READ_RETRY);
+        }
+    }
 
     #[cfg(unix)]
     struct MetadataGate {

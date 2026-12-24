@@ -6,14 +6,6 @@ extern crate palette as palette_crate;
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
-#[cfg(feature = "file-config")]
-use std::fs;
-#[cfg(feature = "file-config")]
-use std::io;
-#[cfg(feature = "file-config")]
-use std::io::Read;
-#[cfg(feature = "file-config")]
-use std::path::Path;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -25,6 +17,8 @@ mod compatibility;
 mod deserialize;
 pub mod keybindings;
 mod palette;
+#[cfg(feature = "regular-file")]
+mod regular_file;
 #[cfg(feature = "file-config")]
 mod runtime;
 mod schema;
@@ -42,6 +36,18 @@ pub use compatibility::ShellIntegrationConfig;
 pub use palette::ColorPalette;
 pub use palette::default_bg;
 pub use palette::default_fg;
+#[cfg(feature = "regular-file")]
+pub use regular_file::CompletedTextError;
+#[cfg(all(feature = "file-config", target_os = "linux"))]
+use regular_file::open_regular_file;
+#[cfg(feature = "regular-file")]
+pub use regular_file::read_completed_text;
+#[cfg(feature = "regular-file")]
+pub use regular_file::read_completed_text_if_regular;
+#[cfg(all(feature = "file-config", target_os = "linux"))]
+use regular_file::read_regular_file;
+#[cfg(feature = "file-config")]
+use regular_file::read_regular_text;
 #[cfg(feature = "file-config")]
 pub use runtime::ConfigChange;
 #[cfg(feature = "file-config")]
@@ -89,97 +95,6 @@ pub const MAX_UDK_BYTES: usize = 256;
 pub const MAX_DECUDK_PAYLOAD_BYTES: usize = 2048;
 pub const MAX_DRCS_PAYLOAD_BYTES: usize = 64 * 1024;
 pub const MAX_DRCS_TOTAL_STORAGE_BYTES: usize = 256 * 1024;
-
-#[cfg(feature = "file-config")]
-fn read_regular_text(
-    path: &Path,
-    max_bytes: u64,
-) -> io::Result<String> {
-    read_regular_file(&open_regular_file(path)?, max_bytes)
-}
-
-/// Read a bounded regular text file. On Windows and on Linux with read leases
-/// available, return `WouldBlock` if another handle is open for writing.
-#[cfg(feature = "file-config")]
-pub fn read_completed_text(
-    path: &Path,
-    max_bytes: u64,
-) -> io::Result<String> {
-    let file = open_regular_file(path)?;
-    #[cfg(target_os = "linux")]
-    if let Err(error) = runtime::publication::read_lease::acquire(&file)
-        && error.kind() == io::ErrorKind::WouldBlock
-    {
-        return Err(error);
-    }
-    read_regular_file(&file, max_bytes)
-}
-
-#[cfg(feature = "file-config")]
-fn open_regular_file(path: &Path) -> io::Result<fs::File> {
-    let not_regular = || io::Error::new(io::ErrorKind::InvalidData, "expected a regular file");
-    if !fs::metadata(path).map_err(file_open_error)?.is_file() {
-        return Err(not_regular());
-    }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // The path can be replaced by a FIFO between metadata and open.
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-
-        const FILE_SHARE_READ: u32 = 1;
-        const FILE_SHARE_DELETE: u32 = 4;
-        // Keep readers and atomic replacement possible while excluding writers
-        // for the lifetime of this handle.
-        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
-    }
-    let file = options.open(path).map_err(file_open_error)?;
-    if !file.metadata()?.is_file() {
-        return Err(not_regular());
-    }
-    Ok(file)
-}
-
-#[cfg(feature = "file-config")]
-fn file_open_error(error: io::Error) -> io::Error {
-    #[cfg(windows)]
-    {
-        const ERROR_SHARING_VIOLATION: i32 = 32;
-        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
-            return io::ErrorKind::WouldBlock.into();
-        }
-    }
-    error
-}
-
-#[cfg(feature = "file-config")]
-fn read_regular_file(
-    file: &fs::File,
-    max_bytes: u64,
-) -> io::Result<String> {
-    let too_large = || {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds the {max_bytes}-byte limit"),
-        )
-    };
-    if file.metadata()?.len() > max_bytes {
-        return Err(too_large());
-    }
-    let mut contents = String::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_string(&mut contents)?;
-    if contents.len() as u64 > max_bytes {
-        return Err(too_large());
-    }
-    Ok(contents)
-}
 
 #[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -443,19 +358,6 @@ mod tests {
             .cloned()
             .chain([PathBuf::new()]);
         assert_eq!(dedupe_paths(input), paths);
-    }
-
-    #[test]
-    fn completed_text_accepts_the_maximum_read_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.txt");
-        fs::write(&path, "text").unwrap();
-        assert_eq!(read_completed_text(&path, u64::MAX).unwrap(), "text");
-        assert_eq!(read_completed_text(&path, 4).unwrap(), "text");
-        assert_eq!(
-            read_completed_text(&path, 3).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
     }
 
     fn parse(s: &str) -> Config {

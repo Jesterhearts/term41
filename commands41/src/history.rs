@@ -181,11 +181,6 @@ pub(super) fn eligible_candidates(
         .filter(move |entry| allow_multiline || entry.single_line)
 }
 
-/// Check whether text contains controls other than literal newlines or tabs.
-pub fn has_unsupported_shell_controls(text: &str) -> bool {
-    replay_eligibility(text) == ReplayEligibility::UnsupportedControl
-}
-
 fn recall_commands(
     candidates: &[Candidate],
     limit: usize,

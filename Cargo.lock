@@ -726,7 +726,6 @@ dependencies = [
 name = "config41"
 version = "0.3.1"
 dependencies = [
- "commands41",
  "cursor-icon",
  "dirs 7.0.0",
  "indexmap",

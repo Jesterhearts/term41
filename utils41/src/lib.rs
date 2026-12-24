@@ -8,6 +8,7 @@
 //! interpolation are available without any features. PNG decoding requires
 //! `png`.
 
+pub mod command;
 pub mod replay_retention;
 
 use std::ffi::OsStr;

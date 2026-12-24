@@ -9,6 +9,10 @@
 
 use std::path::PathBuf;
 
+pub use utils41::command::CommandCompletion;
+pub use utils41::command::SubcommandCompletion;
+pub use utils41::command::has_unsupported_shell_controls;
+
 mod completion;
 mod editing;
 mod history;
@@ -24,7 +28,6 @@ pub use editing::selected_text;
 pub use editing::set_cursor;
 pub use history::HistoryEntry;
 pub use history::HistorySource;
-pub use history::has_unsupported_shell_controls;
 pub use syntax::HighlightKind;
 pub use syntax::HighlightSpan;
 pub use syntax::highlight_shell;
@@ -101,18 +104,6 @@ impl Default for EditorSettings {
             path_completion: PathCompletionSource::Inline,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandCompletion {
-    pub command: String,
-    pub subcommands: Vec<SubcommandCompletion>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SubcommandCompletion {
-    pub name: String,
-    pub arguments: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
