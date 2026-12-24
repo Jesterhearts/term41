@@ -600,6 +600,10 @@ impl WriterChunk {
     }
 }
 
+#[expect(
+    clippy::ptr_arg,
+    reason = "Queue admission needs the owned buffer's capacity, which a slice cannot expose."
+)]
 fn retained_bytes(data: &Cow<'_, [u8]>) -> usize {
     match data {
         Cow::Owned(bytes) if !bytes.is_empty() => bytes.capacity(),
