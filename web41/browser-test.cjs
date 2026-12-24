@@ -162,6 +162,32 @@ async function test(type) {
       if (command === "mouse") {
         await canvas.click({ position: { x: 20, y: 40 } });
         await wait("\\u{1b}[<0;3;3m");
+        await page.mouse.wheel(0, -100);
+        await wait("\\u{1b}[<64;3;3M");
+        await page.mouse.wheel(0, 100);
+        await wait("\\u{1b}[<65;3;3M");
+        const wheelReport = await state();
+        const sideButtonsIgnored = await canvas.evaluate((c) => {
+          const rect = c.getBoundingClientRect();
+          return [3, 4].flatMap((button) =>
+            ["pointerdown", "pointerup"].map((type) =>
+              c.dispatchEvent(
+                new PointerEvent(type, {
+                  button,
+                  buttons: type === "pointerdown" ? 1 << button : 0,
+                  clientX: rect.left + 20,
+                  clientY: rect.top + 40,
+                  pointerType: "mouse",
+                  bubbles: true,
+                  cancelable: true,
+                }),
+              ),
+            ),
+          );
+        });
+        await frame();
+        assert.deepEqual(sideButtonsIgnored, [true, true, true, true]);
+        assert.equal(await state(), wheelReport);
         await page.keyboard.down("Shift");
         await drag({ x: 49, y: 9 }, { x: 4, y: 9 });
         await page.keyboard.up("Shift");

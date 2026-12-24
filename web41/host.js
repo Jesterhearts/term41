@@ -169,6 +169,12 @@ function mount({ BrowserTerminal }) {
   });
   for (const type of ["pointerdown", "pointerup", "pointermove", "wheel"])
     listen(canvas, type, (e) => {
+      // DOM side buttons use the same numbers as the terminal's wheel codes.
+      if (
+        (type === "pointerdown" || type === "pointerup") &&
+        (e.button < 0 || e.button > 2)
+      )
+        return;
       const reporting = app.mouse_active();
       if (
         type === "pointerdown" &&
