@@ -161,7 +161,7 @@ pub(super) fn paint_tab_label(
             font_system,
             font41::GlyphRasterRequest {
                 synthetic_bold: attrs.contains(CellAttrs::BOLD)
-                    && !font_system.font_is_bold(glyph.font_index),
+                    && !font_system.font_is_bold(glyph.font_id),
                 ..font41::GlyphRasterRequest::unscaled(&glyph, [color.red, color.green, color.blue])
             },
         );

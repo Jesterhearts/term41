@@ -505,7 +505,11 @@ impl GlyphAtlas {
         let key = AtlasKey {
             context: font_system.raster_context(),
             glyph,
-            drcs_id: if glyph.is_drcs() { self.drcs_id } else { 0 },
+            drcs_id: if glyph.uses_downloaded_glyphs() {
+                self.drcs_id
+            } else {
+                0
+            },
         };
         if let Some(entry) = self.frame_pins.get(&key) {
             return Ok(entry.resident.get().unwrap().as_ref().unwrap().slot);
@@ -1013,7 +1017,7 @@ mod tests {
         let attrs = [font41::attrs::CellAttrs::empty()];
         let dash = fonts.shape_row(&["\u{2e3b}".into()], &attrs).remove(0);
         let letter = fonts.shape_row(&["H".into()], &attrs).remove(0);
-        let raster = fonts.rasterize_glyph(dash.font_index, dash.glyph_id, dash.cells_wide.into());
+        let raster = GlyphRasterRequest::unscaled(&dash, [0; 3]).rasterize(&fonts);
         assert!(raster.width > ATLAS_SIZE);
         assert!(
             raster

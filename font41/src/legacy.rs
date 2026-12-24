@@ -27,22 +27,13 @@
 //! `cell_width x cell_height`, `bearing_x = 0`, `bearing_y = ascent` so the
 //! bitmap's top edge sits flush with the cell top.
 //!
-//! Wiring: [`super::FontSystem::shape_row`] runs a pre-pass that emits a
-//! synthetic [`super::ShapedGlyph`] with `font_index = FONT_INDEX` for any
-//! single-codepoint cell whose char is in our supported set.
-//! [`super::FontSystem::rasterize_glyph`] spots the sentinel and forwards to
-//! [`rasterize`]; the atlas key naturally partitions legacy glyphs from
-//! font glyphs since `FONT_INDEX` can never collide with a fontdb slot.
+//! Shaping emits [`super::FontId::CellGraphic`] for supported single-codepoint
+//! cells. That font ID routes the glyph to [`rasterize`].
 
 #![allow(clippy::too_many_arguments)]
 
 use super::RasterizedGlyph;
-use crate::rasterize::downsample_alpha_u8;
-
-/// Sentinel `font_index` marking a shaped glyph that should be rasterised by
-/// [`rasterize`] instead of going through a loaded font. Set to `usize::MAX`
-/// so it can never collide with a real index in `FONTS`.
-pub const FONT_INDEX: usize = usize::MAX;
+use crate::rasterize::downsample_alpha_to_rgba;
 
 /// Encode `cell` to a legacy glyph id if it's exactly one codepoint we
 /// handle. Multi-codepoint clusters (e.g. a legacy char followed by a
@@ -124,12 +115,9 @@ pub fn rasterize(
     // Expand the single-channel alpha buffer to RGBA with RGB=0. The shader
     // reads `.a` on the non-colour path and tints by the cell's foreground
     // colour, matching the outline-glyph contract.
-    let mut bitmap = vec![0u8; w * h * 4];
-    for (i, a) in alpha.into_iter().enumerate() {
-        bitmap[i * 4 + 3] = a;
-    }
-
-    let bitmap = downsample_alpha_u8(&bitmap, w as i32, h as i32, width, height, supersample);
+    let bitmap = downsample_alpha_to_rgba(w as i32, h as i32, width, height, supersample, |idx| {
+        alpha[idx]
+    });
 
     RasterizedGlyph {
         bitmap,

@@ -21,7 +21,9 @@ use log::warn;
 use read_fonts::collections::IntSet;
 use smol_str::SmolStr;
 
-use crate::FontSystem;
+use crate::FontId;
+use crate::FontSnapshot;
+use crate::ShapeCache;
 use crate::ShapedGlyph;
 use crate::attrs::CellAttrs;
 use crate::drcs;
@@ -38,7 +40,7 @@ use crate::rasterize::outline_glyph_bounds;
 /// Key for the ShapePlan cache.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PlanKey {
-    font_index: usize,
+    font_id: FontId,
     direction: Direction,
     script: Option<Script>,
 }
@@ -83,12 +85,15 @@ impl MissingSystemCoverage {
 }
 
 pub(crate) fn shape_row(
-    font_system: &mut FontSystem,
+    snapshot: &FontSnapshot,
+    cache: &mut ShapeCache,
+    metrics: ShapingMetrics,
+    fallback_revision: usize,
+    fallback_misses: &mut u64,
     cells: &[SmolStr],
     attrs: &[CellAttrs],
     foregrounds: Option<&[u32]>,
     drcs: Option<drcs::Context<'_>>,
-    fit_oversized: bool,
 ) -> Vec<ShapedGlyph> {
     const MAX_CELLS: usize = u16::MAX as usize + 1;
     if cells.len() > MAX_CELLS
@@ -121,10 +126,8 @@ pub(crate) fn shape_row(
         return result;
     }
 
-    let fonts = font_system.fonts.clone();
-    let font_faces = &fonts.faces;
+    let fonts = &snapshot.fonts;
     let family_variants = &fonts.families;
-    let final_font_index = fonts.final_font_index();
 
     let (row_text, col_map) = row_text_and_col_map(cells);
     let wants_color: Vec<bool> = cells
@@ -135,32 +138,37 @@ pub(crate) fn shape_row(
         .iter()
         .map(|c| families::cluster_has_private_use(c))
         .collect();
-    let nerd_symbol_font_index = font_faces.iter().position(|font| font.is_nerd_symbol_hint);
+    let nerd_symbol_font_id = fonts
+        .faces
+        .iter()
+        .position(|font| font.is_nerd_symbol_hint)
+        .map(|index| FontId::Face(u32::try_from(index).expect("too many configured font faces")));
     let preferred = preferred_fonts_for_cells(
         cells,
         attrs,
         family_variants,
-        final_font_index,
         &wants_color,
         &private_use,
-        nerd_symbol_font_index,
+        nerd_symbol_font_id,
     );
 
     result.reserve_exact(cells.len() - result.len());
     shape_with_font_fallback(
-        font_system,
+        cache,
+        fallback_revision,
+        fallback_misses,
         ShapeFallbackInputs {
             cells,
             row_text: &row_text,
             col_map: &col_map,
-            fonts: &fonts,
-            family_variants,
+            fonts,
+            final_font: &snapshot.final_font,
+            metrics,
             preferred: &preferred,
             wants_color: &wants_color,
             private_use: &private_use,
             attrs,
             foregrounds,
-            fit_oversized,
         },
         ShapeFallbackState {
             has_glyph: &mut has_glyph,
@@ -176,12 +184,12 @@ pub(crate) fn shape_row(
         {
             result.push(ShapedGlyph {
                 glyph_id: 0,
-                font_index: crate::rasterize::MISSING_FONT_INDEX,
+                font_id: FontId::Missing,
                 col: col as u16,
                 cells_wide: glyph_cells_wide(cells, col as u16, col as u16),
                 x_scale: 1.0,
                 x_offset: 0.0,
-                x_advance: font_system.cell_width as f32,
+                x_advance: metrics.cell_width as f32,
                 y_offset: 0.0,
             });
         }
@@ -194,13 +202,13 @@ struct ShapeFallbackInputs<'a> {
     row_text: &'a str,
     col_map: &'a [u16],
     fonts: &'a FontSet,
-    family_variants: &'a [FamilyVariants],
-    preferred: &'a [Option<usize>],
+    final_font: &'a LoadedFont,
+    metrics: ShapingMetrics,
+    preferred: &'a [Option<FontId>],
     wants_color: &'a [bool],
     private_use: &'a [bool],
     attrs: &'a [CellAttrs],
     foregrounds: Option<&'a [u32]>,
-    fit_oversized: bool,
 }
 
 struct ShapeFallbackState<'a> {
@@ -212,32 +220,21 @@ struct ApplyShapedInputs<'a> {
     metrics: ShapingMetrics,
     cells: &'a [SmolStr],
     col_map: &'a [u16],
-    font_idx: usize,
+    font_id: FontId,
     loaded: &'a LoadedFont,
     font_ref: &'a read_fonts::FontRef<'a>,
     output: &'a Buffer,
-    preferred: &'a [Option<usize>],
+    preferred: &'a [Option<FontId>],
     private_use: &'a [bool],
     mode: ApplyMode,
 }
 
 #[derive(Clone, Copy)]
-struct ShapingMetrics {
-    font_size: f32,
-    cell_width: u32,
-    cell_height: u32,
-    ascent: f32,
-}
-
-impl ShapingMetrics {
-    fn new(font_system: &FontSystem) -> Self {
-        Self {
-            font_size: font_system.font_size,
-            cell_width: font_system.cell_width,
-            cell_height: font_system.cell_height,
-            ascent: font_system.ascent,
-        }
-    }
+pub(super) struct ShapingMetrics {
+    pub(super) font_size: f32,
+    pub(super) cell_width: u32,
+    // Width measurement needs neither a vertical position nor a fitted outline.
+    pub(super) vertical: Option<(u32, f32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -297,22 +294,20 @@ fn preferred_fonts_for_cells(
     cells: &[SmolStr],
     attrs: &[CellAttrs],
     family_variants: &[FamilyVariants],
-    final_font_index: usize,
     wants_color: &[bool],
     private_use: &[bool],
-    nerd_symbol_font_index: Option<usize>,
-) -> Vec<Option<usize>> {
+    nerd_symbol_font_id: Option<FontId>,
+) -> Vec<Option<FontId>> {
     cells
         .iter()
         .enumerate()
         .map(|(col, _)| {
             families::preferred_font_for_cell(
                 family_variants,
-                final_font_index,
                 attrs[col],
                 wants_color[col],
                 private_use[col],
-                nerd_symbol_font_index,
+                nerd_symbol_font_id,
             )
         })
         .collect()
@@ -328,7 +323,7 @@ fn add_synthetic_glyphs(
         if let Some(glyph_id) = legacy::encode_single(cell) {
             result.push(ShapedGlyph {
                 glyph_id,
-                font_index: legacy::FONT_INDEX,
+                font_id: FontId::CellGraphic,
                 col: col as u16,
                 cells_wide: 1,
                 x_scale: 1.0,
@@ -346,7 +341,7 @@ fn add_synthetic_glyphs(
                 .is_some_and(|next| next.is_empty() || next == " ");
             result.push(ShapedGlyph {
                 glyph_id: slot.id(),
-                font_index: drcs::FONT_INDEX,
+                font_id: FontId::Glossary,
                 col: col as u16,
                 cells_wide: if blank { glyph.width() } else { 1 },
                 x_scale: 1.0,
@@ -364,7 +359,7 @@ fn add_synthetic_glyphs(
             }
             result.push(ShapedGlyph {
                 glyph_id,
-                font_index: drcs::FONT_INDEX,
+                font_id: FontId::Drcs,
                 col: col as u16,
                 cells_wide: 1,
                 x_scale: 1.0,
@@ -377,11 +372,12 @@ fn add_synthetic_glyphs(
 }
 
 fn shape_with_font_fallback(
-    font_system: &mut FontSystem,
+    cache: &mut ShapeCache,
+    fallback_revision: usize,
+    fallback_misses: &mut u64,
     inputs: ShapeFallbackInputs<'_>,
     state: ShapeFallbackState<'_>,
 ) {
-    let final_font_index = inputs.fonts.final_font_index();
     let runs = script_runs(
         inputs.row_text,
         inputs.col_map,
@@ -396,9 +392,9 @@ fn shape_with_font_fallback(
         partial: &mut partial,
         rejected_oversized: false,
     };
-    let preferred_fonts = (0..=final_font_index).map(|index| (index, None));
+    let preferred_fonts = inputs.fonts.configured_font_ids().map(|id| (id, None));
     if shape_with_font_pass(
-        font_system,
+        &mut cache.plan_cache,
         &inputs,
         &runs,
         ApplyMode::Preferred,
@@ -409,7 +405,9 @@ fn shape_with_font_fallback(
         return;
     }
     shape_with_system_fonts(
-        font_system,
+        cache,
+        fallback_revision,
+        fallback_misses,
         &inputs,
         &runs,
         ApplyMode::SystemColor,
@@ -418,9 +416,9 @@ fn shape_with_font_fallback(
     if all_visible_cells_covered(inputs.cells, apply_state.has_glyph) {
         return;
     }
-    let fallback_fonts = fallback_font_order(inputs.family_variants, final_font_index);
+    let fallback_fonts = fallback_font_order(inputs.fonts);
     if shape_with_font_pass(
-        font_system,
+        &mut cache.plan_cache,
         &inputs,
         &runs,
         ApplyMode::Fallback,
@@ -431,18 +429,22 @@ fn shape_with_font_fallback(
         return;
     }
     shape_with_system_fonts(
-        font_system,
+        cache,
+        fallback_revision,
+        fallback_misses,
         &inputs,
         &runs,
         ApplyMode::SystemText,
         &mut apply_state,
     );
-    if inputs.fit_oversized
+    if inputs.metrics.vertical.is_some()
         && apply_state.rejected_oversized
         && !all_visible_cells_covered(inputs.cells, apply_state.has_glyph)
     {
         shape_with_system_fonts(
-            font_system,
+            cache,
+            fallback_revision,
+            fallback_misses,
             &inputs,
             &runs,
             ApplyMode::SystemFit,
@@ -459,24 +461,23 @@ fn shape_with_font_fallback(
 }
 
 fn shape_with_font_pass(
-    font_system: &mut FontSystem,
+    plan_cache: &mut HashMap<PlanKey, harfrust::ShapePlan>,
     inputs: &ShapeFallbackInputs<'_>,
     runs: &[Range<usize>],
     mode: ApplyMode,
-    candidates: impl IntoIterator<Item = (usize, Option<FamilyVariants>)>,
-    full_run_shapes: &mut HashMap<(usize, usize), Buffer>,
+    candidates: impl IntoIterator<Item = (FontId, Option<FamilyVariants>)>,
+    full_run_shapes: &mut HashMap<(FontId, usize), Buffer>,
     state: &mut ApplyShapedState<'_>,
 ) -> bool {
     let preferred_pass = mode == ApplyMode::Preferred;
-    let final_font_index = inputs.fonts.final_font_index();
-    let metrics = ShapingMetrics::new(font_system);
+    let metrics = inputs.metrics;
     let mut styled_attempts = HashMap::new();
-    for (font_idx, styled_family) in candidates {
+    for (font_id, styled_family) in candidates {
         if preferred_pass
             && !font_is_useful_for_preferred_pass(
-                font_idx,
+                font_id,
                 inputs.fonts,
-                &font_system.final_font,
+                inputs.final_font,
                 inputs.preferred,
                 inputs.wants_color,
                 state.has_glyph,
@@ -492,8 +493,7 @@ fn shape_with_font_pass(
                     return false;
                 };
                 let columns = usize::from(first)..=usize::from(last);
-                styled_fallback_face(family, final_font_index, inputs.attrs[usize::from(first)])
-                    == font_idx
+                styled_fallback_face(family, inputs.attrs[usize::from(first)]) == font_id
                     && !all_visible_cells_covered(
                         &inputs.cells[columns.clone()],
                         &state.has_glyph[columns],
@@ -503,8 +503,7 @@ fn shape_with_font_pass(
             continue;
         }
 
-        let Some(font_candidate) =
-            load_font_candidate(font_idx, inputs.fonts, &font_system.final_font)
+        let Some(font_candidate) = load_font_candidate(font_id, inputs.fonts, inputs.final_font)
         else {
             continue;
         };
@@ -520,8 +519,7 @@ fn shape_with_font_pass(
                 continue;
             };
             if let Some(family) = styled_family
-                && styled_fallback_face(family, final_font_index, inputs.attrs[usize::from(first)])
-                    != font_idx
+                && styled_fallback_face(family, inputs.attrs[usize::from(first)]) != font_id
             {
                 continue;
             }
@@ -533,14 +531,14 @@ fn shape_with_font_pass(
                     && cell != " "
                     && (!preferred_pass
                         || match inputs.preferred[col] {
-                            Some(preferred) => preferred == font_idx,
+                            Some(preferred) => preferred == font_id,
                             None => loaded.is_color,
                         })
                     && may_supply_glyph(&shaper, cell)
             }) {
                 continue;
             }
-            let cache_key = (font_idx, run_index);
+            let cache_key = (font_id, run_index);
             if !preferred_pass
                 && (styled_family.is_some() || styled_attempts.contains_key(&cache_key))
             {
@@ -557,9 +555,9 @@ fn shape_with_font_pass(
                 let Some(buffer) = shape_range(
                     inputs.row_text,
                     run.clone(),
-                    font_idx,
+                    font_id,
                     &shaper,
-                    &mut font_system.plan_cache,
+                    plan_cache,
                     None,
                 ) else {
                     continue;
@@ -571,7 +569,7 @@ fn shape_with_font_pass(
                 metrics,
                 cells: inputs.cells,
                 col_map,
-                font_idx,
+                font_id,
                 loaded,
                 font_ref: &font_ref,
                 output: &buffer,
@@ -581,7 +579,7 @@ fn shape_with_font_pass(
             };
             if apply_shaped_output(&shaped, state) {
                 retry_uncovered_spans(
-                    &mut font_system.plan_cache,
+                    plan_cache,
                     inputs.row_text,
                     run.start,
                     &shaper,
@@ -624,7 +622,7 @@ fn retry_uncovered_spans(
             && let Some(retry) = shape_range(
                 row_text,
                 run_start + start..run_start + end,
-                shaped.font_idx,
+                shaped.font_id,
                 shaper,
                 plan_cache,
                 Some(shaped.output),
@@ -668,7 +666,9 @@ impl SystemCluster<'_> {
 }
 
 fn shape_with_system_fonts(
-    font_system: &mut FontSystem,
+    cache: &mut ShapeCache,
+    fallback_revision: usize,
+    fallback_misses: &mut u64,
     inputs: &ShapeFallbackInputs<'_>,
     runs: &[Range<usize>],
     mode: ApplyMode,
@@ -677,15 +677,15 @@ fn shape_with_system_fonts(
     if inputs.fonts.system.faces.is_empty() {
         return;
     }
-    let metrics = ShapingMetrics::new(font_system);
+    let metrics = inputs.metrics;
     let color_only = mode == ApplyMode::SystemColor;
-    let coverage = if font_system.fallback_revision == 0 {
+    let coverage = if fallback_revision == 0 {
         None
     } else {
         inputs.fonts.system.coverage.get()
     };
-    let missing = &mut font_system.missing_system_coverage;
-    missing.prepare(inputs.fonts.id, font_system.fallback_revision);
+    let missing = &mut cache.missing_system_coverage;
+    missing.prepare(inputs.fonts.id, fallback_revision);
     let mut cluster_indices = HashMap::new();
     let mut clusters = Vec::new();
     let mut remaining = Vec::new();
@@ -738,8 +738,8 @@ fn shape_with_system_fonts(
         if remaining.is_empty() {
             continue;
         }
-        if font_system.fallback_revision == 0 {
-            font_system.fallback_misses = font_system.fallback_misses.wrapping_add(1);
+        if fallback_revision == 0 {
+            *fallback_misses = fallback_misses.wrapping_add(1);
             inputs.fonts.system.request_scan();
             return;
         }
@@ -762,10 +762,10 @@ fn shape_with_system_fonts(
             if eligible.is_empty() {
                 continue;
             }
-            if !face.published_at(font_system.fallback_revision) {
+            if !face.published_at(fallback_revision) {
                 // Reserve only the cells this face could supply. Other cells
                 // in the run can still use or request later faces this frame.
-                font_system.fallback_misses = font_system.fallback_misses.wrapping_add(1);
+                *fallback_misses = fallback_misses.wrapping_add(1);
                 inputs.fonts.system.request_face(index);
                 remaining.retain(|(col, _)| eligible.binary_search(col).is_err());
                 if remaining.is_empty() {
@@ -780,7 +780,7 @@ fn shape_with_system_fonts(
                 continue;
             };
             let shaper = ShaperFont::new(&loaded.shaping_font);
-            let font_idx = inputs.fonts.system_font_index(index);
+            let font_id = FontId::System(u32::try_from(index).expect("too many system font faces"));
             eligible_columns.resize(inputs.cells.len(), false);
             for &col in &eligible {
                 eligible_columns[col] = true;
@@ -789,9 +789,9 @@ fn shape_with_system_fonts(
                 let Some(buffer) = shape_range(
                     inputs.row_text,
                     run.start + span.start..run.start + span.end,
-                    font_idx,
+                    font_id,
                     &shaper,
-                    &mut font_system.plan_cache,
+                    &mut cache.plan_cache,
                     Some(&segment),
                 ) else {
                     continue;
@@ -801,7 +801,7 @@ fn shape_with_system_fonts(
                         metrics,
                         cells: inputs.cells,
                         col_map: &col_map[span],
-                        font_idx,
+                        font_id,
                         loaded,
                         font_ref: &font_ref,
                         output: &buffer,
@@ -951,7 +951,7 @@ fn recomposed_mark_coverage(
 fn shape_range(
     row_text: &str,
     range: Range<usize>,
-    font_idx: usize,
+    font_id: FontId,
     shaper: &ShaperFont<'_, '_>,
     plan_cache: &mut HashMap<PlanKey, harfrust::ShapePlan>,
     segment: Option<&Buffer>,
@@ -973,7 +973,7 @@ fn shape_range(
     let direction = buffer.direction();
     let script = buffer.script();
     let key = PlanKey {
-        font_index: font_idx,
+        font_id,
         direction,
         script,
     };
@@ -981,19 +981,16 @@ fn shape_range(
         harfrust::ShapePlan::new(shaper, direction, script, buffer.language(), &[])
     });
     if let Err(err) = harfrust::shape(shaper, &mut buffer, ShapeOptions::new().plan(Some(plan))) {
-        warn!("failed to shape row with font {font_idx}: {err}");
+        warn!("failed to shape row with font {font_id:?}: {err}");
         return None;
     }
     Some(buffer)
 }
 
-fn fallback_font_order(
-    families: &[FamilyVariants],
-    final_font: usize,
-) -> Vec<(usize, Option<FamilyVariants>)> {
+fn fallback_font_order(fonts: &FontSet) -> Vec<(FontId, Option<FamilyVariants>)> {
     let mut order = Vec::new();
-    let mut in_family = vec![false; final_font + 1];
-    for family in families {
+    let mut in_family = vec![false; fonts.faces.len()];
+    for family in &fonts.families {
         let members = [
             Some(family.regular),
             family.bold,
@@ -1002,27 +999,28 @@ fn fallback_font_order(
         ];
         let indices = members.into_iter().flatten();
         order.extend(indices.clone().map(|idx| (idx, Some(*family))));
-        for index in indices {
-            order.push((index, None));
-            in_family[index] = true;
+        for id in indices {
+            order.push((id, None));
+            if let FontId::Face(index) = id {
+                in_family[index as usize] = true;
+            }
         }
     }
     order.extend(
-        (0..=final_font)
-            .filter(|&idx| !in_family[idx])
-            .map(|idx| (idx, None)),
+        fonts
+            .configured_font_ids()
+            .filter(|id| !matches!(*id, FontId::Face(index) if in_family[index as usize]))
+            .map(|id| (id, None)),
     );
     order
 }
 
 fn styled_fallback_face(
     family: FamilyVariants,
-    final_font_index: usize,
     attrs: CellAttrs,
-) -> usize {
+) -> FontId {
     let (index, _, _) = families::pick_variant(
         std::slice::from_ref(&family),
-        final_font_index,
         attrs.contains(CellAttrs::BOLD),
         attrs.contains(CellAttrs::ITALIC),
     );
@@ -1158,7 +1156,7 @@ fn apply_shaped_output(
         if inputs.mode == ApplyMode::Preferred {
             match inputs.preferred[col as usize] {
                 Some(pref_idx) => {
-                    if inputs.font_idx != pref_idx {
+                    if inputs.font_id != pref_idx {
                         continue;
                     }
                 }
@@ -1213,18 +1211,23 @@ fn apply_shaped_output(
                 ink_right = ink_right.max(x_offset + right);
             }
             let y_offset = pos.y_offset as f32 * scale
-                + symbol_cell_y_offset(
-                    inputs.private_use[col as usize],
-                    inputs.font_ref,
-                    glyph_id,
-                    scale,
-                    inputs.metrics.cell_height,
-                    inputs.metrics.ascent,
-                );
+                + inputs
+                    .metrics
+                    .vertical
+                    .map_or(0.0, |(cell_height, ascent)| {
+                        symbol_cell_y_offset(
+                            inputs.private_use[col as usize],
+                            inputs.font_ref,
+                            glyph_id,
+                            scale,
+                            cell_height,
+                            ascent,
+                        )
+                    });
 
             state.result.push(ShapedGlyph {
                 glyph_id,
-                font_index: inputs.font_idx,
+                font_id: inputs.font_id,
                 col,
                 cells_wide,
                 x_scale: 1.0,
@@ -1285,10 +1288,10 @@ fn all_visible_cells_covered(
 }
 
 fn font_is_useful_for_preferred_pass(
-    font_idx: usize,
+    font_id: FontId,
     fonts: &FontSet,
     final_font: &LoadedFont,
-    preferred: &[Option<usize>],
+    preferred: &[Option<FontId>],
     wants_color: &[bool],
     has_glyph: &[bool],
     cells: &[SmolStr],
@@ -1299,23 +1302,14 @@ fn font_is_useful_for_preferred_pass(
         }
 
         match preferred {
-            Some(preferred_idx) => *preferred_idx == font_idx,
-            None if wants_color[col] => font_is_color_candidate(font_idx, fonts, final_font),
+            Some(preferred_id) => *preferred_id == font_id,
+            None if wants_color[col] => match font_id {
+                FontId::EmbeddedFallback => final_font.is_color,
+                _ => fonts.face(font_id).is_some_and(|font| font.is_color_hint),
+            },
             None => false,
         }
     })
-}
-
-fn font_is_color_candidate(
-    font_idx: usize,
-    fonts: &FontSet,
-    final_font: &LoadedFont,
-) -> bool {
-    fonts
-        .faces
-        .get(font_idx)
-        .map(|font| font.is_color_hint)
-        .unwrap_or(final_font.is_color)
 }
 
 pub(crate) fn glyph_cells_wide(
@@ -1373,6 +1367,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::FontSystem;
     use crate::loader::LazyFontFace;
 
     fn glyph_infos(clusters: impl Iterator<Item = u32>) -> Vec<GlyphInfo> {
@@ -1482,7 +1477,7 @@ mod tests {
         let glyphs = fonts.shape_row(&cells, &[CellAttrs::empty(); 3]);
         assert_eq!(glyphs.len(), 1);
         assert_eq!(glyphs[0].col, 1);
-        assert_eq!(glyphs[0].font_index, legacy::FONT_INDEX);
+        assert_eq!(glyphs[0].font_id, FontId::CellGraphic);
         assert_eq!(glyphs[0].glyph_id, 0x2588);
     }
 
@@ -1600,7 +1595,7 @@ mod tests {
         let faces = Arc::new(crate::loader::load_fonts_from_database(Arc::new(db), None));
         assert!(pending.fonts.set(faces).is_ok());
         let mut fonts = FontSystem::embedded(18.0, 1);
-        fonts.pending_fonts = Some(pending);
+        fonts.discovery.pending_fonts = Some(pending);
         assert!(fonts.sync_loaded_fonts());
 
         let missed = SmolStr::new("\u{0915}\u{0917}");
@@ -1616,18 +1611,24 @@ mod tests {
         ];
         let attrs = [CellAttrs::empty(); 7];
         fonts.shape_row(&cells, &attrs);
-        assert!(fonts.missing_system_coverage.clusters.is_empty());
-        fonts.fonts.system.flush();
+        assert!(
+            fonts
+                .shape_cache
+                .missing_system_coverage
+                .clusters
+                .is_empty()
+        );
+        fonts.snapshot.fonts.system.flush();
         assert!(fonts.sync_loaded_fonts());
 
         let misses = fonts.fallback_misses();
         fonts.shape_row(&cells, &attrs);
         let pending = fonts.fallback_since(misses);
-        let cached = &fonts.missing_system_coverage.clusters;
+        let cached = &fonts.shape_cache.missing_system_coverage.clusters;
         assert!(cached.contains(&(missed.clone(), false)));
         assert!(cached.contains(&(text.clone(), true)));
         assert!(!cached.contains(&(text.clone(), false)));
-        fonts.fonts.system.flush();
+        fonts.snapshot.fonts.system.flush();
         assert!(fonts.sync_loaded_fonts());
         assert!(!pending.is_current(&fonts));
 
@@ -1635,15 +1636,15 @@ mod tests {
             let glyphs = fonts.shape_row(&cells, &attrs);
             for col in [0, 3] {
                 let missing = glyphs.iter().find(|g| g.col == col).unwrap();
-                assert_eq!(missing.font_index, crate::rasterize::MISSING_FONT_INDEX);
+                assert_eq!(missing.font_id, crate::FontId::Missing);
             }
             for col in [1, 2, 5] {
                 let shaped = glyphs.iter().find(|g| g.col == col).unwrap();
-                assert_eq!(shaped.font_index, 1);
+                assert_eq!(shaped.font_id, FontId::System(0));
                 assert_eq!(shaped.cells_wide, 1);
             }
             let latin = glyphs.iter().find(|g| g.col == 6).unwrap();
-            assert_eq!(latin.font_index, 0);
+            assert_eq!(latin.font_id, FontId::EmbeddedFallback);
         }
     }
 
@@ -1651,7 +1652,7 @@ mod tests {
     #[cfg(feature = "system-fonts")]
     fn a_ligature_cannot_take_cells_from_another_face_or_foreground() {
         let mut fonts = FontSystem::new(Some("Noto Serif".into()), 18.0, 1);
-        fonts.pending_fonts.as_ref().unwrap().fonts.wait();
+        fonts.discovery.pending_fonts.as_ref().unwrap().fonts.wait();
         assert!(fonts.sync_loaded_fonts());
         let cells = [SmolStr::new("f"), SmolStr::new("i")];
         let plain = [CellAttrs::empty(); 2];
@@ -1684,8 +1685,8 @@ mod tests {
         // space.
         let mixed = include_bytes!("../resources/fonts/mixed-cff-svg-test.otf");
         let mut fonts = FontSystem::embedded(18.0, 1);
-        fonts.pending_fonts = None;
-        fonts.fonts = Arc::new(crate::loader::FontSet {
+        fonts.discovery.pending_fonts = None;
+        fonts.snapshot.fonts = Arc::new(crate::loader::FontSet {
             faces: vec![Arc::new(LazyFontFace::new(
                 fontdb::Source::Binary(Arc::new(mixed)),
                 0,
@@ -1695,7 +1696,7 @@ mod tests {
                 false,
             ))],
             families: vec![FamilyVariants {
-                regular: 0,
+                regular: FontId::Face(0),
                 bold: None,
                 italic: None,
                 bold_italic: None,
@@ -1706,34 +1707,22 @@ mod tests {
         let glyphs = fonts.shape_row(&cells, &[CellAttrs::empty(); 3]);
         let letter = glyphs.iter().find(|glyph| glyph.col == 0).unwrap();
         let color = glyphs.iter().find(|glyph| glyph.col == 2).unwrap();
-        assert_eq!(letter.font_index, 1);
-        assert_eq!(color.font_index, 0);
+        assert_eq!(letter.font_id, FontId::EmbeddedFallback);
+        assert_eq!(color.font_id, FontId::Face(0));
         assert!(
-            fonts
-                .rasterize_glyph(
-                    letter.font_index,
-                    letter.glyph_id,
-                    u32::from(letter.cells_wide)
-                )
+            crate::GlyphRasterRequest::unscaled(letter, [0; 3])
+                .rasterize(&fonts)
                 .width
                 > 0
         );
         assert!(
-            fonts
-                .rasterize_glyph(
-                    color.font_index,
-                    color.glyph_id,
-                    u32::from(color.cells_wide)
-                )
+            crate::GlyphRasterRequest::unscaled(color, [0; 3])
+                .rasterize(&fonts)
                 .is_color
         );
         assert!(glyphs.iter().filter(|glyph| glyph.col == 1).all(|glyph| {
-            fonts
-                .rasterize_glyph(
-                    glyph.font_index,
-                    glyph.glyph_id,
-                    u32::from(glyph.cells_wide),
-                )
+            crate::GlyphRasterRequest::unscaled(glyph, [0; 3])
+                .rasterize(&fonts)
                 .width
                 == 0
         }));
@@ -1743,8 +1732,8 @@ mod tests {
     fn fallback_retries_uncovered_cells_of_an_overlapping_ligature() {
         let fixture = include_bytes!("../resources/fonts/fallback-ligature-test.ttc");
         let mut fonts = FontSystem::embedded(18.0, 1);
-        fonts.pending_fonts = None;
-        fonts.fonts = Arc::new(crate::loader::FontSet {
+        fonts.discovery.pending_fonts = None;
+        fonts.snapshot.fonts = Arc::new(crate::loader::FontSet {
             faces: (0..2)
                 .map(|index| {
                     Arc::new(LazyFontFace::new(
@@ -1758,7 +1747,7 @@ mod tests {
                 })
                 .collect(),
             families: vec![FamilyVariants {
-                regular: 0,
+                regular: FontId::Face(0),
                 bold: None,
                 italic: None,
                 bold_italic: None,
@@ -1770,28 +1759,18 @@ mod tests {
         assert_eq!(
             glyphs
                 .iter()
-                .map(|glyph| (
-                    glyph.col,
-                    glyph.cells_wide,
-                    glyph.font_index,
-                    glyph.glyph_id
-                ))
+                .map(|glyph| (glyph.col, glyph.cells_wide, glyph.font_id, glyph.glyph_id))
                 .collect::<Vec<_>>(),
-            [(0, 1, 0, 1), (1, 2, 1, 3)]
+            [(0, 1, FontId::Face(0), 1), (1, 2, FontId::Face(1), 3)]
         );
 
-        Arc::get_mut(&mut fonts.fonts).unwrap().families[0].regular = 1;
+        Arc::get_mut(&mut fonts.snapshot.fonts).unwrap().families[0].regular = FontId::Face(1);
         let glyphs = fonts.shape_row(&cells, &[CellAttrs::empty(); 3]);
         assert_eq!(glyphs.len(), 1);
         let glyph = &glyphs[0];
         assert_eq!(
-            (
-                glyph.col,
-                glyph.cells_wide,
-                glyph.font_index,
-                glyph.glyph_id
-            ),
-            (0, 3, 1, 4)
+            (glyph.col, glyph.cells_wide, glyph.font_id, glyph.glyph_id),
+            (0, 3, FontId::Face(1), 4)
         );
     }
 
@@ -1823,44 +1802,24 @@ mod tests {
                 .collect(),
             families: vec![
                 FamilyVariants {
-                    regular: 0,
+                    regular: FontId::Face(0),
                     bold: None,
                     italic: None,
                     bold_italic: None,
                 },
                 FamilyVariants {
-                    regular: 1,
-                    bold: Some(2),
-                    italic: Some(3),
-                    bold_italic: Some(4),
+                    regular: FontId::Face(1),
+                    bold: Some(FontId::Face(2)),
+                    italic: Some(FontId::Face(3)),
+                    bold_italic: Some(FontId::Face(4)),
                 },
             ],
             ..Default::default()
         };
-        let cells = [SmolStr::new("A")];
-        let mut glyphs = Vec::new();
-        shape_with_font_fallback(
-            &mut fonts,
-            ShapeFallbackInputs {
-                cells: &cells,
-                row_text: "A",
-                col_map: &[0],
-                fonts: &faces,
-                family_variants: &faces.families,
-                preferred: &[Some(0)],
-                wants_color: &[false],
-                private_use: &[false],
-                attrs: &[CellAttrs::BOLD | CellAttrs::ITALIC],
-                foregrounds: None,
-                fit_oversized: true,
-            },
-            ShapeFallbackState {
-                has_glyph: &mut [false],
-                result: &mut glyphs,
-            },
-        );
+        fonts.snapshot.fonts = Arc::new(faces);
+        let glyphs = fonts.shape_row(&["A".into()], &[CellAttrs::BOLD | CellAttrs::ITALIC]);
         assert_eq!(glyphs.len(), 1);
-        assert_eq!(glyphs[0].font_index, 4);
+        assert_eq!(glyphs[0].font_id, FontId::Face(4));
         assert_eq!(
             fallback_faces.map(|face| face.load_attempted()),
             [false, false, false, true]
@@ -1881,7 +1840,7 @@ mod tests {
                 false,
             ))],
             families: vec![FamilyVariants {
-                regular: 0,
+                regular: FontId::Face(0),
                 bold: None,
                 italic: None,
                 bold_italic: None,
@@ -1895,13 +1854,13 @@ mod tests {
             row_text: &row_text,
             col_map: &col_map,
             fonts: &faces,
-            family_variants: &faces.families,
-            preferred: &[Some(0)],
+            final_font: &fonts.snapshot.final_font,
+            metrics: fonts.display.shaping_metrics(),
+            preferred: &[Some(FontId::Face(0))],
             wants_color: &[false],
             private_use: &[false],
             attrs: &[CellAttrs::empty()],
             foregrounds: None,
-            fit_oversized: true,
         };
         let mut state = ApplyShapedState {
             has_glyph: &mut [false],
@@ -1912,17 +1871,17 @@ mod tests {
         let runs = script_runs(&row_text, &col_map, inputs.attrs, None);
         let mut full_run_shapes = HashMap::new();
         assert!(!shape_with_font_pass(
-            &mut fonts,
+            &mut fonts.shape_cache.plan_cache,
             &inputs,
             &runs,
             ApplyMode::Fallback,
-            fallback_font_order(&faces.families, faces.final_font_index()),
+            fallback_font_order(&faces),
             &mut full_run_shapes,
             &mut state,
         ));
         assert!(!state.has_glyph[0]);
         // The unrestricted attempt would have consumed this buffer.
-        assert!(full_run_shapes.contains_key(&(0, 0)));
+        assert!(full_run_shapes.contains_key(&(FontId::Face(0), 0)));
     }
 
     #[test]
@@ -1934,23 +1893,25 @@ mod tests {
             SmolStr::new("V"),
         ];
         let (row_text, col_map) = row_text_and_col_map(&cells);
-        let mut shape = |preferred: [Option<usize>; 3]| {
+        let mut shape = |preferred: [Option<FontId>; 3]| {
             let mut result = Vec::new();
             let mut covered = [false; 3];
             shape_with_font_fallback(
-                &mut fonts,
+                &mut fonts.shape_cache,
+                0,
+                &mut 0,
                 ShapeFallbackInputs {
                     cells: &cells,
                     row_text: &row_text,
                     col_map: &col_map,
                     fonts: &FontSet::default(),
+                    final_font: &fonts.snapshot.final_font,
+                    metrics: fonts.display.shaping_metrics(),
                     preferred: &preferred,
                     wants_color: &[false; 3],
                     private_use: &[false; 3],
                     attrs: &[CellAttrs::empty(); 3],
                     foregrounds: None,
-                    fit_oversized: true,
-                    family_variants: &[],
                 },
                 ShapeFallbackState {
                     has_glyph: &mut covered,
@@ -1966,10 +1927,14 @@ mod tests {
                     .collect::<Vec<_>>(),
             )
         };
-        let preferred = shape([Some(0); 3]);
+        let embedded = Some(FontId::EmbeddedFallback);
+        let preferred = shape([embedded; 3]);
         assert_eq!(preferred.0, [true; 3]);
         // The middle cell's preferred face is unavailable, so only the
         // unrestricted pass can claim it.
-        assert_eq!(shape([Some(0), Some(1), Some(0)]), preferred);
+        assert_eq!(
+            shape([embedded, Some(FontId::Face(0)), embedded]),
+            preferred
+        );
     }
 }

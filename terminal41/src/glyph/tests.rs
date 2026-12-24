@@ -112,10 +112,13 @@ fn registration_changes_pixels_and_preserves_cell_text_and_old_snapshots() {
         let row = [SmolStr::new(text), SmolStr::new(next)];
         let shaped = fonts.shape_row_with_drcs(&row, &[CellAttrs::empty(); 2], Some(ctx));
         let g = &shaped[0];
-        assert_eq!(g.font_index, font41::DRCS_FONT_INDEX);
+        assert_eq!(g.font_id, font41::FontId::Glossary);
         assert_eq!(g.cells_wide, width);
-        let raster =
-            fonts.rasterize_glyph_with_drcs(g.font_index, g.glyph_id, width.into(), Some(ctx));
+        let raster = font41::GlyphRasterRequest {
+            drcs: Some(ctx),
+            ..font41::GlyphRasterRequest::unscaled(g, [0; 3])
+        }
+        .rasterize(&fonts);
         assert_eq!(raster.width, fonts.cell_width() * u32::from(width));
         assert!(raster.bitmap.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
         assert_eq!(raster.bitmap[3] == 255, full);

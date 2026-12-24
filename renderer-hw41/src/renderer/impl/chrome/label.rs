@@ -28,7 +28,7 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
             font_system,
             font41::GlyphRasterRequest {
                 synthetic_bold: attrs.contains(CellAttrs::BOLD)
-                    && !font_system.font_is_bold(sg.font_index),
+                    && !font_system.font_is_bold(sg.font_id),
                 ..font41::GlyphRasterRequest::unscaled(sg, [red, green, blue])
             },
         ) else {

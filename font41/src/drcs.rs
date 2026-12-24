@@ -7,8 +7,6 @@ use smol_str::SmolStrBuilder;
 
 use crate::RasterizedGlyph;
 
-/// Sentinel font index used for DRCS glyphs in shaped output.
-pub const FONT_INDEX: usize = usize::MAX - 1;
 /// Number of glyph slots in one DEC DRCS character set.
 pub const GLYPHS_PER_SET: u16 = 128;
 const PUA_BASE: u32 = 0xF0000;
@@ -59,8 +57,6 @@ type Buffer = HashMap<Key, Arc<GlyphDef>>;
 #[derive(Debug, Clone, Default)]
 pub struct GlyphTable {
     buffers: Vec<Option<Arc<Buffer>>>,
-    // DEC uses 256 sets of 128 slots. The upper half of the renderer's
-    // u16 id space is available for APC glyphs.
     glossary: HashMap<crate::glyph::Slot, Arc<crate::glyph::Glyph>>,
 }
 
@@ -210,9 +206,7 @@ pub fn fills_cell(
     context: Context<'_>,
     glyph_id: u16,
 ) -> bool {
-    crate::glyph::Slot::from_id(glyph_id).is_some()
-        || resolve_glyph(context.glyphs, context.geometry, glyph_id)
-            .is_some_and(|glyph| glyph.full_cell)
+    resolve_glyph(context.glyphs, context.geometry, glyph_id).is_some_and(|glyph| glyph.full_cell)
 }
 
 /// Encode the private-use scalar that identifies a slot within a DRCS cell.

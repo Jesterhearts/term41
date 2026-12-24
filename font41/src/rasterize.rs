@@ -10,12 +10,14 @@ use raqote::Transform;
 use read_fonts::TableProvider;
 use read_fonts::types::GlyphId;
 
-use crate::FontSystem;
+use crate::DisplayMetrics;
+use crate::FontId;
+use crate::FontSnapshot;
+use crate::GlyphRasterRequest;
 use crate::RasterizedGlyph;
 use crate::bitmap;
 use crate::colr;
 use crate::drcs;
-use crate::glyph_request::RasterRequest;
 use crate::legacy;
 use crate::loader::load_font_candidate;
 use crate::loader::loaded_font_ref;
@@ -25,18 +27,18 @@ use crate::svg;
 
 pub(crate) const MAX_GLYPH_PIXELS: u32 = 4 * 1024 * 1024;
 pub(crate) const COLOR_BITMAP_PAD: u32 = 2;
-pub(crate) const MISSING_FONT_INDEX: usize = usize::MAX - 2;
 
 pub(crate) fn normalize_supersample(supersample: u32) -> u32 {
     supersample.clamp(1, 8)
 }
 
 pub(crate) fn rasterize_glyph(
-    font_system: &FontSystem,
-    request: RasterRequest<'_>,
+    snapshot: &FontSnapshot,
+    display: &DisplayMetrics,
+    request: GlyphRasterRequest<'_>,
 ) -> RasterizedGlyph {
     let synthetic_bold = request.synthetic_bold;
-    let mut glyph = rasterize_glyph_bitmap(font_system, request);
+    let mut glyph = rasterize_glyph_bitmap(snapshot, display, request);
     if synthetic_bold && glyph.is_color {
         embolden_color_bitmap(&mut glyph);
     }
@@ -44,11 +46,12 @@ pub(crate) fn rasterize_glyph(
 }
 
 fn rasterize_glyph_bitmap(
-    font_system: &FontSystem,
-    request: RasterRequest<'_>,
+    snapshot: &FontSnapshot,
+    display: &DisplayMetrics,
+    request: GlyphRasterRequest<'_>,
 ) -> RasterizedGlyph {
-    let RasterRequest {
-        font_index,
+    let GlyphRasterRequest {
+        font_id,
         glyph_id: glyph_index,
         cells_wide,
         drcs,
@@ -64,54 +67,49 @@ fn rasterize_glyph_bitmap(
     {
         return empty_glyph();
     }
-    if font_index == MISSING_FONT_INDEX {
-        return missing_glyph(font_system, layout_scale);
-    }
-    // Legacy shapes (block elements, braille, sextants, SFLC 1/8 blocks)
-    // bypass the font entirely -- they render as cell-filling solid tiles
-    // so "pixel art" built from them tiles seamlessly across neighbouring
-    // cells. See `legacy` for the full codepoint list.
-    if font_index == legacy::FONT_INDEX {
-        debug!("rasterizing legacy glyph {glyph_index} for cell span {cells_wide}");
-        return legacy::rasterize(
-            glyph_index,
-            scaled_dimension(font_system.cell_width, layout_x),
-            scaled_dimension(font_system.cell_height, layout_y),
-            (font_system.ascent.floor() * layout_y).round(),
-            font_system.supersample,
-        );
-    }
-    if font_index == drcs::FONT_INDEX {
-        if let Some(slot) = crate::glyph::Slot::from_id(glyph_index) {
+    let cells_wide = u32::from(cells_wide);
+    let candidate = match font_id {
+        FontId::Missing => return missing_glyph(display, layout_scale),
+        FontId::CellGraphic => {
+            return legacy::rasterize(
+                glyph_index,
+                scaled_dimension(display.cell_width, layout_x),
+                scaled_dimension(display.cell_height, layout_y),
+                (display.ascent.floor() * layout_y).round(),
+                display.supersample,
+            );
+        }
+        FontId::Drcs => {
+            return drcs::rasterize(
+                glyph_index,
+                display.cell_width,
+                display.cell_height,
+                display.ascent,
+                drcs,
+            );
+        }
+        FontId::Glossary => {
             return drcs
-                .and_then(|ctx| ctx.glyphs.registration(slot))
+                .and_then(|ctx| crate::glyph::lookup(ctx.glyphs, glyph_index))
                 .and_then(|glyph| {
                     glyph.rasterize_with_foreground(
-                        scaled_dimension(font_system.cell_width.checked_mul(cells_wide)?, layout_x),
-                        scaled_dimension(font_system.cell_height, layout_y),
-                        (font_system.ascent.floor() * layout_y).round(),
+                        scaled_dimension(display.cell_width.checked_mul(cells_wide)?, layout_x),
+                        scaled_dimension(display.cell_height, layout_y),
+                        (display.ascent.floor() * layout_y).round(),
                         foreground,
                     )
                 })
                 .unwrap_or_else(empty_glyph);
         }
-        debug!("rasterizing DRCS glyph {glyph_index} for cell span {cells_wide}");
-        return drcs::rasterize(
-            glyph_index,
-            font_system.cell_width,
-            font_system.cell_height,
-            font_system.ascent,
-            drcs,
-        );
-    }
-
-    let Some(font_candidate) =
-        load_font_candidate(font_index, &font_system.fonts, &font_system.final_font)
-    else {
+        FontId::Face(_) | FontId::EmbeddedFallback | FontId::System(_) => {
+            load_font_candidate(font_id, &snapshot.fonts, &snapshot.final_font)
+        }
+    };
+    let Some(font_candidate) = candidate else {
         return empty_glyph();
     };
     let loaded = font_candidate.as_loaded();
-    let scale = font_system.font_size / loaded.units_per_em;
+    let scale = display.font_size / loaded.units_per_em;
 
     let Ok(font) = loaded_font_ref(loaded) else {
         return empty_glyph();
@@ -122,52 +120,52 @@ fn rasterize_glyph_bitmap(
     // positioning derives entirely from the glyph's own bounding box and
     // `font_size` -- so it sees no behavioural change when a cluster covers
     // more than one cell.
-    let target_w = font_system.cell_width.saturating_mul(cells_wide.max(1));
+    let target_w = display.cell_width.saturating_mul(cells_wide.max(1));
 
     if let Some(glyph) = colr::rasterize_colr(
         &font,
         glyph_index,
         target_w,
-        font_system.cell_height,
-        font_system.supersample,
+        display.cell_height,
+        display.supersample,
         foreground,
         layout_scale,
     ) {
         debug!("rasterized COLR glyph {glyph_index} for cell span {cells_wide}");
-        return position_color_bitmap(glyph, font_system.ascent, layout_scale);
+        return position_color_bitmap(glyph, display.ascent, layout_scale);
     }
     if let Some(glyph) = svg::rasterize_svg(
         &font,
         &loaded.svg_cache,
         glyph_index,
         target_w,
-        font_system.cell_height,
-        font_system.supersample,
+        display.cell_height,
+        display.supersample,
         foreground,
         layout_scale,
     ) {
         debug!("rasterized SVG glyph {glyph_index} for cell span {cells_wide}");
-        return position_color_bitmap(glyph, font_system.ascent, layout_scale);
+        return position_color_bitmap(glyph, display.ascent, layout_scale);
     }
     if let Some(glyph) = bitmap::rasterize_sbix(
         &font,
         glyph_index,
         target_w,
-        font_system.cell_height,
+        display.cell_height,
         layout_scale,
     ) {
         debug!("rasterized sbix glyph {glyph_index} for cell span {cells_wide}");
-        return position_color_bitmap(glyph, font_system.ascent, layout_scale);
+        return position_color_bitmap(glyph, display.ascent, layout_scale);
     }
     if let Some(glyph) = bitmap::rasterize_cbdt(
         &font,
         glyph_index,
         target_w,
-        font_system.cell_height,
+        display.cell_height,
         layout_scale,
     ) {
         debug!("rasterized CBDT glyph {glyph_index} for cell span {cells_wide}");
-        return position_color_bitmap(glyph, font_system.ascent, layout_scale);
+        return position_color_bitmap(glyph, display.ascent, layout_scale);
     }
 
     let loca = match font.loca(None) {
@@ -191,7 +189,7 @@ fn rasterize_glyph_bitmap(
     rasterize_outline(
         &outline,
         scale,
-        font_system.supersample,
+        display.supersample,
         synthetic_bold,
         x_scale,
         layout_scale,
@@ -206,11 +204,11 @@ fn scaled_dimension(
 }
 
 fn missing_glyph(
-    font_system: &FontSystem,
+    display: &DisplayMetrics,
     [scale_x, scale_y]: [f32; 2],
 ) -> RasterizedGlyph {
-    let base_width = (font_system.cell_width / 2).max(1);
-    let base_height = (font_system.cell_height / 2).max(1);
+    let base_width = (display.cell_width / 2).max(1);
+    let base_height = (display.cell_height / 2).max(1);
     let width = scaled_dimension(base_width, scale_x);
     let height = scaled_dimension(base_height, scale_y);
     let Some(area) = width
@@ -230,9 +228,8 @@ fn missing_glyph(
         bitmap: pixels,
         width,
         height,
-        bearing_x: (((font_system.cell_width - base_width) / 2) as f32 * scale_x).round() as i32,
-        bearing_y: ((font_system.ascent.round()
-            - ((font_system.cell_height - base_height) / 2) as f32)
+        bearing_x: (((display.cell_width - base_width) / 2) as f32 * scale_x).round() as i32,
+        bearing_y: ((display.ascent.round() - ((display.cell_height - base_height) / 2) as f32)
             * scale_y)
             .round() as i32,
         is_color: false,
@@ -468,8 +465,11 @@ fn rasterize_outline(
         &DrawOptions::default(),
     );
 
+    let pixels = dt.get_data();
     RasterizedGlyph {
-        bitmap: downsample_alpha(dt.get_data(), ss_w, ss_h, width, height, ss),
+        bitmap: downsample_alpha_to_rgba(ss_w, ss_h, width, height, ss, |idx| {
+            (pixels[idx] >> 24) as u8
+        }),
         width: width as u32,
         height: height as u32,
         bearing_x: x_min as i32,
@@ -495,34 +495,15 @@ pub(crate) fn supersampled_dimensions(
     Some((width * ss, height * ss, ss))
 }
 
-/// Box-filter downsample a supersampled raqote alpha buffer into an RGBA8
-/// bitmap whose colour channels are zero. Each output pixel averages the
-/// `ss x ss` block of source pixels that map to it, giving the glyph
-/// `ss^2` levels of sub-pixel coverage -- noticeably smoother stems and
-/// curves than the binary on/off coverage at 1x.
-///
-/// `pixels` is the raqote `DrawTarget::get_data()` buffer -- premultiplied
-/// ARGB in platform byte order, `ss_w x ss_h` pixels. Output is
-/// `out_w x out_h` RGBA8 with `rgb = 0`.
-fn downsample_alpha(
-    pixels: &[u32],
+/// Average each `ss x ss` block of source alpha into one RGBA8 pixel.
+/// The output RGB channels stay zero so the renderer can tint the glyph.
+pub(crate) fn downsample_alpha_to_rgba(
     ss_w: i32,
     ss_h: i32,
     out_w: i32,
     out_h: i32,
     ss: i32,
-) -> Vec<u8> {
-    let pixels_u8: Vec<u8> = pixels.iter().flat_map(|&p| p.to_le_bytes()).collect();
-    downsample_alpha_u8(&pixels_u8, ss_w, ss_h, out_w, out_h, ss)
-}
-
-pub(crate) fn downsample_alpha_u8(
-    pixels: &[u8],
-    ss_w: i32,
-    ss_h: i32,
-    out_w: i32,
-    out_h: i32,
-    ss: i32,
+    sample_alpha: impl Fn(usize) -> u8,
 ) -> Vec<u8> {
     let mut bitmap = vec![0u8; (out_w * out_h * 4) as usize];
     let area = (ss * ss) as u32;
@@ -534,8 +515,8 @@ pub(crate) fn downsample_alpha_u8(
                     let sx = x * ss + dx;
                     let sy = y * ss + dy;
                     if sx < ss_w && sy < ss_h {
-                        let idx = (sy * ss_w + sx) as usize * 4;
-                        alpha_sum += pixels[idx + 3] as u32;
+                        let idx = (sy * ss_w + sx) as usize;
+                        alpha_sum += u32::from(sample_alpha(idx));
                     }
                 }
             }
@@ -651,6 +632,8 @@ fn emboldening_grows_outer_outline_and_shrinks_hole() {
 #[cfg(test)]
 #[test]
 fn zero_supersampling_matches_one_for_fractional_text() {
+    use crate::FontSystem;
+
     let mut zero = FontSystem::embedded(18.0, 0);
     let one = FontSystem::embedded(18.0, 1);
     assert!(zero.raster_context() == one.raster_context());
@@ -661,16 +644,11 @@ fn zero_supersampling_matches_one_for_fractional_text() {
     assert_eq!(Some(bounds), one.outline_x_bounds(glyph));
 
     let rasterize = |fonts: &FontSystem| {
-        fonts.rasterize_styled_glyph_with_scale(
-            glyph.font_index,
-            glyph.glyph_id,
-            u32::from(glyph.cells_wide),
-            None,
-            [0; 3],
-            false,
-            glyph.x_scale,
-            [0.5, 0.5],
-        )
+        GlyphRasterRequest {
+            raster_scale: [0.5, 0.5],
+            ..GlyphRasterRequest::unscaled(glyph, [0; 3])
+        }
+        .rasterize(fonts)
     };
     let zero = rasterize(&zero);
     let one = rasterize(&one);

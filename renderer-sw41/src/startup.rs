@@ -406,7 +406,7 @@ impl Painter {
             Arc::ptr_eq(glyphs, &snap.drcs_glyphs)
                 || (glyphs.is_empty() && snap.drcs_glyphs.is_empty())
         }) {
-            self.glyph_cache.clear_drcs();
+            self.glyph_cache.clear_downloaded();
             self.terminal.paint.shaped.clear();
             self.drcs_glyphs = Some(snap.drcs_glyphs.clone());
         }

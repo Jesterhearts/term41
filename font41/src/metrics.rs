@@ -120,6 +120,7 @@ pub(crate) fn font_system_metrics(
 ) -> ScaledCellMetrics {
     let metrics = font_faces
         .iter()
+        .filter(|font| !font.is_color_hint)
         .filter_map(|font| font.load())
         .filter(|font| !font.is_color)
         .map(|font| scaled_font_metrics(&font, font_size))

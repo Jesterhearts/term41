@@ -72,7 +72,7 @@ pub(crate) fn resolve_cell_colors(
 /// effective-foreground decisions in one place even though the two
 /// backends rasterize/blit differently.
 pub struct CollectedGlyph {
-    pub font_index: usize,
+    pub font_id: font41::FontId,
     pub glyph_id: u16,
     pub cells_wide: u8,
     pub col: u16,
@@ -139,7 +139,7 @@ impl CollectedGlyph {
         drcs: Option<font41::DrcsContext<'a>>,
     ) -> font41::GlyphRasterRequest<'a> {
         font41::GlyphRasterRequest {
-            font_index: self.font_index,
+            font_id: self.font_id,
             glyph_id: self.glyph_id,
             cells_wide: self.cells_wide,
             synthetic_bold: self.synth_bold,
@@ -151,9 +151,7 @@ impl CollectedGlyph {
     }
 
     pub fn raster_scale(&self) -> [f32; 2] {
-        if self.font_index == font41::DRCS_FONT_INDEX
-            && font41::glyph::Slot::from_id(self.glyph_id).is_none()
-        {
+        if self.font_id == font41::FontId::Drcs {
             return [1.0; 2];
         }
         let (_, scale_x, _) = self.layout.horizontal_layout();
@@ -267,7 +265,7 @@ fn clipped_italic_glyph_has_identical_placement_at_different_atlas_origins() {
         sticky_prompt_at_top: false,
     };
     let glyph = CollectedGlyph {
-        font_index: 0,
+        font_id: font41::FontId::EmbeddedFallback,
         glyph_id: 1,
         cells_wide: 1,
         col: 2,
@@ -694,19 +692,23 @@ pub fn collect_row_glyphs(
 
             let wants_bold = cell_attrs.contains(CellAttrs::BOLD) && bold_enabled;
             let wants_italic = cell_attrs.contains(CellAttrs::ITALIC);
-            let synth_bold = wants_bold && font_system.needs_synthetic_bold(sg.font_index);
-            let fills_cell = font41::is_cell_graphic(sg.font_index)
-                || sg.font_index == font41::DRCS_FONT_INDEX
-                    && drcs.is_some_and(|context| font41::drcs_fills_cell(context, sg.glyph_id));
+            let synth_bold = wants_bold && font_system.needs_synthetic_bold(sg.font_id);
+            let fills_cell = match sg.font_id {
+                font41::FontId::CellGraphic | font41::FontId::Glossary => true,
+                font41::FontId::Drcs => {
+                    drcs.is_some_and(|context| font41::drcs_fills_cell(context, sg.glyph_id))
+                }
+                _ => false,
+            };
             // Shear would shift cell graphics outside the cells they tile.
             let synth_italic =
-                wants_italic && !fills_cell && !font_system.font_is_italic(sg.font_index);
+                wants_italic && !fills_cell && !font_system.font_is_italic(sg.font_id);
 
             let [alpha, red, green, blue] = foregrounds[usize::from(col)].to_be_bytes();
 
             collected.push(CollectedGlyph {
                 fills_cell,
-                font_index: sg.font_index,
+                font_id: sg.font_id,
                 glyph_id: sg.glyph_id,
                 cells_wide: sg.cells_wide,
                 col,
@@ -728,7 +730,7 @@ pub fn collect_row_glyphs(
             let col = sg.col;
             // Shaping sees spaces in place of hidden and explicitly sized
             // text. Those cells are still occupied.
-            if sg.font_index == font41::DRCS_FONT_INDEX && sg.cells_wide == 2 {
+            if sg.font_id == font41::FontId::Glossary && sg.cells_wide == 2 {
                 let next = usize::from(col) + 1;
                 if next >= visible_cols
                     || snap_row.sized_text_at(next).is_some()
@@ -774,9 +776,7 @@ pub fn collect_row_glyphs(
             ..GlyphLayout::new(slice.size, slice.row_offset, Some(slice.width))
         };
         for mut sg in shaped {
-            if sg.font_index == font41::DRCS_FONT_INDEX
-                && font41::glyph::Slot::from_id(sg.glyph_id).is_some()
-            {
+            if sg.font_id == font41::FontId::Glossary {
                 // OSC 66 owns the span. Its scale is applied by the layout.
                 sg.cells_wide = if single_grapheme {
                     (slice.width / usize::from(slice.size.columns_per_cell())).clamp(1, 7) as u8
@@ -1069,7 +1069,7 @@ mod tests {
         let glyphs = collect_row_glyphs(&mut fonts, snap, &snap.rows[0], 0, 80, None, false, false);
         let glyph = glyphs
             .iter()
-            .find(|g| g.font_index == font41::DRCS_FONT_INDEX)
+            .find(|g| g.font_id == font41::FontId::Glossary)
             .unwrap();
         let ctx = font41::DrcsContext {
             glyphs: &snap.drcs_glyphs,
@@ -1090,7 +1090,7 @@ mod tests {
         let snap = output.read();
         let mut glyphs =
             collect_row_glyphs(&mut fonts, snap, &snap.rows[0], 0, 80, None, false, false);
-        glyphs.retain(|g| g.font_index == font41::DRCS_FONT_INDEX);
+        glyphs.retain(|g| g.font_id == font41::FontId::Glossary);
         glyphs.sort_by_key(|g| g.col);
         assert!(glyphs.iter().all(|g| !g.synth_italic));
         assert_eq!(
@@ -1117,8 +1117,12 @@ mod tests {
             .iter()
             .find(|glyph| glyph.col == 0 && glyph.layout.columns.is_some())
             .unwrap();
-        let raster =
-            fonts.rasterize_glyph(glyph.font_index, glyph.glyph_id, glyph.cells_wide.into());
+        let raster = font41::GlyphRasterRequest {
+            raster_scale: [1.0; 2],
+            x_scale: 1.0,
+            ..glyph.raster_request(None)
+        }
+        .rasterize(&fonts);
         let ink: Vec<_> = raster
             .bitmap
             .as_chunks::<4>()
@@ -1216,20 +1220,13 @@ mod tests {
                 panic!("expected two glyphs");
             };
             assert_eq!(
-                (regular.font_index, regular.glyph_id),
-                (bold.font_index, bold.glyph_id)
+                (regular.font_id, regular.glyph_id),
+                (bold.font_id, bold.glyph_id)
             );
             assert!(!regular.synth_bold);
             assert!(bold.synth_bold);
             let coverage = |glyph: &CollectedGlyph| {
-                let raster = fonts.rasterize_styled_glyph(
-                    glyph.font_index,
-                    glyph.glyph_id,
-                    glyph.cells_wide.into(),
-                    None,
-                    [0; 3],
-                    glyph.synth_bold,
-                );
+                let raster = glyph.raster_request(None).rasterize(&fonts);
                 assert!(!raster.is_color);
                 raster
                     .bitmap
@@ -1270,18 +1267,15 @@ mod tests {
             };
             let scale = glyph.raster_scale();
             assert_eq!(scale, [1.5; 2]);
-            let raster = fonts.rasterize_styled_glyph_with_scale(
-                glyph.font_index,
-                glyph.glyph_id,
-                glyph.cells_wide.into(),
-                None,
-                [0; 3],
-                glyph.synth_bold,
-                glyph.x_scale,
-                scale,
-            );
-            let base =
-                fonts.rasterize_glyph(glyph.font_index, glyph.glyph_id, glyph.cells_wide.into());
+            let request = glyph.raster_request(None);
+            let raster = request.rasterize(&fonts);
+            let base = font41::GlyphRasterRequest {
+                raster_scale: [1.0; 2],
+                x_scale: 1.0,
+                synthetic_bold: false,
+                ..request
+            }
+            .rasterize(&fonts);
             assert!(raster.width > base.width && raster.height > base.height);
             let (draw_x, tex_x) = raster_glyph_x(
                 0.0,
@@ -1329,7 +1323,7 @@ mod tests {
                 let glyph = fonts
                     .shape_row(&[text.into()], &[CellAttrs::empty()])
                     .remove(0);
-                let raster = fonts.rasterize_glyph(glyph.font_index, glyph.glyph_id, 1);
+                let raster = font41::GlyphRasterRequest::unscaled(&glyph, [0; 3]).rasterize(&fonts);
                 let offset = fonts.baseline_offset() - raster.bearing_y as f32 - glyph.y_offset;
                 let texture = 64.0..64.0 + raster.height as f32;
                 let ink_rows = raster.ink_rows();
@@ -1457,13 +1451,13 @@ mod tests {
         let glyph = fonts
             .shape_row(&["\u{2588}".into()], &[CellAttrs::empty()])
             .remove(0);
-        let raster = fonts.rasterize_glyph(glyph.font_index, glyph.glyph_id, 1);
+        let raster = font41::GlyphRasterRequest::unscaled(&glyph, [0; 3]).rasterize(&fonts);
         let texture = 0.0..raster.height as f32;
         let layout = GlyphLayout::line(terminal41::LineAttr::Normal);
         for top in [0.0, 17.0] {
             assert_eq!(
                 terminal_glyph_y(
-                    font41::is_cell_graphic(glyph.font_index),
+                    glyph.font_id == font41::FontId::CellGraphic,
                     top,
                     17.0,
                     layout,
@@ -1506,15 +1500,12 @@ mod tests {
         let fitted = fonts.cell_height() as f32 + 0.5;
         for (glyph, full_cell) in glyphs.iter().zip([true, false]) {
             assert_eq!(glyph.fills_cell, full_cell);
-            let raster = fonts.rasterize_glyph_with_drcs(
-                glyph.font_index,
-                glyph.glyph_id,
-                1,
-                Some(font41::DrcsContext {
+            let raster = glyph
+                .raster_request(Some(font41::DrcsContext {
                     geometry,
                     glyphs: &snap.drcs_glyphs,
-                }),
-            );
+                }))
+                .rasterize(&fonts);
             for top in [0.0, fitted] {
                 let (y, _) = terminal_glyph_y(
                     glyph.fills_cell,

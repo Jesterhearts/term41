@@ -577,13 +577,13 @@ mod integration_tests {
             assert_eq!(row.sized_text()[0].text, expected);
             let shaped = fonts.shape_row_with_drcs(&row.cells()[..2], &row.attrs[..2], context);
             assert!(shaped.iter().any(|glyph| glyph.col == 0
-                && glyph.font_index == font41::DRCS_FONT_INDEX
+                && glyph.font_id == font41::FontId::Drcs
                 && glyph.glyph_id == 1));
             assert!(shaped.iter().any(|glyph| glyph.col == 1));
             assert!(
                 shaped
                     .iter()
-                    .all(|glyph| glyph.col != 1 || glyph.font_index != font41::DRCS_FONT_INDEX)
+                    .all(|glyph| glyph.col != 1 || glyph.font_id != font41::FontId::Drcs)
             );
         }
     }
@@ -606,19 +606,19 @@ mod integration_tests {
             let slot = shaped.iter().find(|glyph| glyph.col == 1);
             if is_defined {
                 let slot = slot.unwrap();
-                assert_eq!(
-                    (slot.font_index, slot.glyph_id),
-                    (font41::DRCS_FONT_INDEX, 1)
-                );
-                let raster =
-                    fonts.rasterize_glyph_with_drcs(slot.font_index, slot.glyph_id, 1, context);
+                assert_eq!((slot.font_id, slot.glyph_id), (font41::FontId::Drcs, 1));
+                let raster = font41::GlyphRasterRequest {
+                    drcs: context,
+                    ..font41::GlyphRasterRequest::unscaled(slot, [0; 3])
+                }
+                .rasterize(&fonts);
                 assert!(!raster.bitmap.is_empty());
             } else {
                 assert!(slot.is_none());
                 term.process(b"\x1bP1;2;1{ @~\x1b\\");
             }
             let literal = shaped.iter().find(|glyph| glyph.col == 2).unwrap();
-            assert_ne!(literal.font_index, font41::DRCS_FONT_INDEX);
+            assert_ne!(literal.font_id, font41::FontId::Drcs);
         }
     }
 
@@ -1006,12 +1006,11 @@ mod integration_tests {
                 &[font41::attrs::CellAttrs::default()],
                 Some(context),
             );
-            let raster = font_system.rasterize_glyph_with_drcs(
-                shaped[0].font_index,
-                shaped[0].glyph_id,
-                1,
-                Some(context),
-            );
+            let raster = font41::GlyphRasterRequest {
+                drcs: Some(context),
+                ..font41::GlyphRasterRequest::unscaled(&shaped[0], [0; 3])
+            }
+            .rasterize(&font_system);
             assert!(
                 raster.width > 0 && raster.height > 0 && !raster.bitmap.is_empty(),
                 "empty raster for byte {byte:?} -> id {glyph_id}"

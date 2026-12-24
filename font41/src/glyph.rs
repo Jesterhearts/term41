@@ -8,7 +8,6 @@ mod tests;
 const INVALID: &str = "malformed_payload";
 const MAX_POINTS: usize = 65536 / 12;
 const BASE: u32 = 0x100000;
-const FIRST_ID: u16 = 0x8000;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Slot(u16);
@@ -20,14 +19,15 @@ impl Slot {
     }
 
     pub(crate) fn id(self) -> u16 {
-        FIRST_ID + self.0
+        self.0
     }
+}
 
-    /// Identify a glossary glyph within the downloadable font.
-    pub fn from_id(id: u16) -> Option<Self> {
-        let offset = id.checked_sub(FIRST_ID)?;
-        (offset < 1024).then_some(Self(offset))
-    }
+pub(crate) fn lookup(
+    glyphs: &crate::DrcsGlyphMap,
+    glyph_id: u16,
+) -> Option<&Glyph> {
+    glyphs.registration(Slot(glyph_id))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

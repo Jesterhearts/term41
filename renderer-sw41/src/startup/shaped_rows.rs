@@ -295,7 +295,7 @@ mod tests {
             let glyphs = cache.glyphs(&mut fonts, snap, &snap.rows[0], 1, None, false, false);
             glyphs
                 .iter()
-                .any(|g| g.font_index == font41::DRCS_FONT_INDEX && g.fills_cell)
+                .any(|g| g.font_id == font41::FontId::Drcs && g.fills_cell)
         };
         assert!(!draw(&snap));
         // Without a matching variant DRCS can reuse another geometry's bitmap.

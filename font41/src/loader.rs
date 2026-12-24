@@ -35,6 +35,7 @@ use read_fonts::collections::IntSet;
 use read_fonts::tables::cmap::CmapIterLimits;
 use read_fonts::tables::head::Head;
 
+use crate::FontId;
 use crate::color_tables::ColorTables;
 use crate::color_tables::color_tables;
 #[cfg(feature = "system-fonts")]
@@ -76,13 +77,12 @@ pub(crate) fn loaded_font_ref(loaded: &LoadedFont) -> Result<FontRef<'_>, read_f
     FontRef::from_index(font_bytes(&loaded.data), loaded.face_index)
 }
 
-/// A configured font face whose bytes are loaded only when a row needs it.
-/// The descriptor is cheap to keep resident: it stores only the selected
-/// source, face index, and style/color hints, while the expensive file
-/// byte buffer lives behind `loaded`.
+/// A font face whose shaping data is initialized on demand. For faces probed
+/// during selection, retain the exact bytes used to choose the face.
 pub(crate) struct LazyFontFace {
     source: fontdb::Source,
     face_index: u32,
+    snapshot: Option<SharedFontData>,
     pub(crate) is_color_hint: bool,
     pub(crate) is_nerd_symbol_hint: bool,
     pub(crate) is_bold: bool,
@@ -103,6 +103,7 @@ impl LazyFontFace {
         Self {
             source,
             face_index,
+            snapshot: None,
             is_color_hint,
             is_nerd_symbol_hint,
             is_bold,
@@ -111,10 +112,22 @@ impl LazyFontFace {
         }
     }
 
+    #[cfg(feature = "system-fonts")]
+    pub(crate) fn with_snapshot(
+        mut self,
+        snapshot: SharedFontData,
+    ) -> Self {
+        self.snapshot = Some(snapshot);
+        self
+    }
+
     pub(crate) fn load(&self) -> Option<Arc<LoadedFont>> {
         self.loaded
             .get_or_init(|| {
-                let data = shared_font_data_from_source(&self.source)?;
+                let data = match &self.snapshot {
+                    Some(snapshot) => snapshot.clone(),
+                    None => shared_font_data_from_source(&self.source)?,
+                };
                 let loaded = load_font(data, self.face_index, self.is_bold, self.is_italic);
                 if loaded.is_none() {
                     match &self.source {
@@ -207,29 +220,30 @@ impl FontSet {
         known.then_some(false)
     }
 
-    pub(crate) fn final_font_index(&self) -> usize {
-        self.faces.len()
-    }
-
-    pub(crate) fn system_font_index(
-        &self,
-        index: usize,
-    ) -> usize {
-        self.final_font_index() + 1 + index
+    pub(crate) fn configured_font_ids(&self) -> impl Iterator<Item = FontId> + use<> {
+        let count = u32::try_from(self.faces.len()).expect("too many configured font faces");
+        (0..count)
+            .map(FontId::Face)
+            .chain([FontId::EmbeddedFallback])
     }
 
     pub(crate) fn face(
         &self,
-        index: usize,
+        id: FontId,
     ) -> Option<&LazyFontFace> {
-        if let Some(face) = self.faces.get(index) {
-            return Some(face);
+        match id {
+            FontId::Face(index) => self.faces.get(index as usize).map(Arc::as_ref),
+            FontId::System(index) => self
+                .system
+                .faces
+                .get(index as usize)
+                .map(|face| face.font.as_ref()),
+            FontId::EmbeddedFallback
+            | FontId::CellGraphic
+            | FontId::Drcs
+            | FontId::Glossary
+            | FontId::Missing => None,
         }
-        let system_index = index.checked_sub(self.system_font_index(0))?;
-        self.system
-            .faces
-            .get(system_index)
-            .map(|face| face.font.as_ref())
     }
 }
 
@@ -561,7 +575,7 @@ impl FontDiscovery {
         loading
             .get_or_init(|| {
                 let fonts = Arc::new(load_fonts_from_database(self.database.clone(), config));
-                for face in &fonts.faces {
+                for face in fonts.faces.iter().filter(|face| !face.is_color_hint) {
                     face.load();
                 }
                 let mut sets = self.sets.lock().expect("prepared font sets");
@@ -580,6 +594,7 @@ pub(crate) fn load_fonts_from_database(
     let mut fonts: Vec<Arc<LazyFontFace>> = Vec::new();
     let mut family_variants: Vec<FamilyVariants> = Vec::new();
     let mut loaded_face_ids: HashSet<fontdb::ID> = HashSet::new();
+    let mut snapshots = families::FontSnapshots::default();
 
     if let Some(families_str) = fonts_config {
         for family_name in families_str.split(',').map(|s| s.trim()) {
@@ -596,6 +611,7 @@ pub(crate) fn load_fonts_from_database(
 
             let Some(regular) = families::load_family_variant(
                 &db,
+                &mut snapshots,
                 &mut fonts,
                 &mut loaded_face_ids,
                 &family,
@@ -611,6 +627,7 @@ pub(crate) fn load_fonts_from_database(
             };
             let bold = families::load_family_variant(
                 &db,
+                &mut snapshots,
                 &mut fonts,
                 &mut loaded_face_ids,
                 &family,
@@ -623,6 +640,7 @@ pub(crate) fn load_fonts_from_database(
             );
             let italic = families::load_family_variant(
                 &db,
+                &mut snapshots,
                 &mut fonts,
                 &mut loaded_face_ids,
                 &family,
@@ -635,6 +653,7 @@ pub(crate) fn load_fonts_from_database(
             );
             let bold_italic = families::load_family_variant(
                 &db,
+                &mut snapshots,
                 &mut fonts,
                 &mut loaded_face_ids,
                 &family,
@@ -660,7 +679,7 @@ pub(crate) fn load_fonts_from_database(
         }
     }
 
-    families::append_nerd_symbol_fallback(&db, &mut fonts, &mut loaded_face_ids);
+    families::append_nerd_symbol_fallback(&db, &mut snapshots, &mut fonts, &mut loaded_face_ids);
 
     let mut candidates: Vec<_> = db
         .faces()
@@ -791,20 +810,18 @@ impl<'a> LoadedFontCandidate<'a> {
 }
 
 pub(crate) fn load_font_candidate<'a>(
-    font_idx: usize,
+    font_id: FontId,
     fonts: &FontSet,
     final_font: &'a LoadedFont,
 ) -> Option<LoadedFontCandidate<'a>> {
-    if font_idx == fonts.final_font_index() {
-        return Some(LoadedFontCandidate::Final(final_font));
+    match font_id {
+        FontId::Face(_) => Some(LoadedFontCandidate::Lazy(fonts.face(font_id)?.load()?)),
+        FontId::System(_) => Some(LoadedFontCandidate::Lazy(
+            fonts.face(font_id)?.loaded.get()?.clone()?,
+        )),
+        FontId::EmbeddedFallback => Some(LoadedFontCandidate::Final(final_font)),
+        FontId::CellGraphic | FontId::Drcs | FontId::Glossary | FontId::Missing => None,
     }
-    let face = fonts.face(font_idx)?;
-    let loaded = if font_idx < fonts.final_font_index() {
-        face.load()?
-    } else {
-        face.loaded.get()?.clone()?
-    };
-    Some(LoadedFontCandidate::Lazy(loaded))
 }
 
 struct EligibleFontTables<'a> {
@@ -938,7 +955,7 @@ fn read_font_snapshot(
 }
 
 #[cfg(feature = "system-fonts")]
-fn shared_font_data_from_source(source: &fontdb::Source) -> Option<SharedFontData> {
+pub(crate) fn shared_font_data_from_source(source: &fontdb::Source) -> Option<SharedFontData> {
     let path = match source {
         fontdb::Source::Binary(data) => return Some(data.clone()),
         fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => path,
@@ -1000,7 +1017,6 @@ mod tests {
     use super::*;
     use crate::FontSystem;
     use crate::attrs::CellAttrs;
-    use crate::rasterize::MISSING_FONT_INDEX;
     use crate::tests::fixture_face;
 
     #[test]
@@ -1012,6 +1028,65 @@ mod tests {
         let regular = fonts.face(fonts.families[0].regular).unwrap();
         assert!(regular.loaded.get().is_none());
         assert!(regular.load().is_some());
+    }
+
+    #[test]
+    fn selected_file_backed_text_faces_share_a_snapshot() {
+        let path =
+            std::env::temp_dir().join(format!("term41-selected-font-{}.ttf", std::process::id()));
+        std::fs::write(&path, crate::FAIRFAX_HD).unwrap();
+        let mut database = fontdb::Database::new();
+        let mut regular = fixture_face("Primary", u16::from(b'A'), false);
+        regular.index = 0;
+        regular.source = fontdb::Source::File(path.clone());
+        let mut bold = regular.clone();
+        bold.weight = fontdb::Weight::BOLD;
+        database.push_face_info(regular);
+        database.push_face_info(bold);
+        let fonts = load_fonts_from_database(Arc::new(database), Some("Primary"));
+        std::fs::remove_file(path).unwrap();
+
+        let family = fonts.families[0];
+        let regular = fonts.face(family.regular).unwrap().load().unwrap();
+        let bold = fonts.face(family.bold.unwrap()).unwrap().load().unwrap();
+        assert!(Arc::ptr_eq(&regular.data, &bold.data));
+    }
+
+    #[test]
+    fn color_file_is_only_loaded_when_needed_for_shaping() {
+        let path =
+            std::env::temp_dir().join(format!("term41-lazy-color-{}.ttf", std::process::id()));
+        let mut color = crate::tests::color_fixture_face("Color", 0x2615);
+        let fontdb::Source::Binary(bytes) = color.source else {
+            unreachable!();
+        };
+        std::fs::write(&path, bytes.as_ref().as_ref()).unwrap();
+        color.source = fontdb::Source::File(path.clone());
+        let mut database = fontdb::Database::new();
+        database.push_face_info(fixture_face("Text", u16::from(b'A'), false));
+        database.push_face_info(color);
+        let discovery = FontDiscovery {
+            database: Arc::new(database),
+            sets: Mutex::default(),
+        };
+        let prepared = discovery.prepare_fonts(Some("Text, Color"));
+        let color = prepared.face(FontId::Face(1)).unwrap();
+        assert!(color.is_color_hint);
+        assert!(!color.load_attempted());
+        assert!(color.snapshot.is_none());
+
+        let pending = Arc::new(FontLoad::default());
+        pending.publish(prepared.clone());
+        let mut fonts = FontSystem::with_pending_fonts(None, 18.0, 1, pending);
+        assert!(fonts.sync_loaded_fonts());
+        let text = fonts.shape_row(&["A".into()], &[CellAttrs::empty()]);
+        assert_eq!(text[0].font_id, FontId::Face(0));
+        assert!(!color.load_attempted());
+
+        let emoji = fonts.shape_row(&["\u{2615}".into()], &[CellAttrs::empty()]);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(emoji[0].font_id, FontId::Face(1));
+        assert!(color.load_attempted());
     }
 
     #[test]
@@ -1034,7 +1109,7 @@ mod tests {
         };
         let indices = |fonts: &mut FontSystem| {
             ["क", "ग"].map(|text| {
-                fonts.shape_settled(&[SmolStr::new(text)], &[CellAttrs::empty()])[0].font_index
+                fonts.shape_settled(&[SmolStr::new(text)], &[CellAttrs::empty()])[0].font_id
             })
         };
         let (mut old, pending) = launch();
@@ -1042,7 +1117,7 @@ mod tests {
         assert!(old.sync_loaded_fonts());
         assert!(!old.font_discovery_pending());
         assert!(old.has_loaded_fonts());
-        assert_eq!(indices(&mut old), [1, MISSING_FONT_INDEX]);
+        assert_eq!(indices(&mut old), [FontId::Face(1), FontId::Missing]);
 
         let (mut recent, pending) = launch();
         load_fonts(
@@ -1055,8 +1130,8 @@ mod tests {
         );
         assert!(recent.sync_loaded_fonts());
         assert!(!recent.font_discovery_pending());
-        assert!(Arc::ptr_eq(&old.fonts, &recent.fonts));
-        assert_eq!(indices(&mut recent), [1, MISSING_FONT_INDEX]);
+        assert!(Arc::ptr_eq(&old.snapshot.fonts, &recent.snapshot.fonts));
+        assert_eq!(indices(&mut recent), [FontId::Face(1), FontId::Missing]);
 
         let (mut new, pending) = launch();
         let refresh_time = || start + DATABASE_MAX_AGE;
@@ -1065,28 +1140,31 @@ mod tests {
             assert!(new.sync_loaded_fonts());
             assert!(new.has_loaded_fonts());
             assert!(new.font_discovery_pending());
-            assert!(Arc::ptr_eq(&old.fonts, &new.fonts));
-            assert_eq!(indices(&mut new), [1, MISSING_FONT_INDEX]);
+            assert!(Arc::ptr_eq(&old.snapshot.fonts, &new.snapshot.fonts));
+            assert_eq!(indices(&mut new), [FontId::Face(1), FontId::Missing]);
             assert!(!new.sync_loaded_fonts());
             installed
         });
-        let metrics = (new.cell_width, new.cell_height);
+        let metrics = (new.display.cell_width, new.display.cell_height);
         assert!(new.sync_loaded_fonts());
         assert!(!new.font_discovery_pending());
         assert!(new.has_loaded_fonts());
-        assert!(!Arc::ptr_eq(&old.fonts, &new.fonts));
-        assert_eq!(indices(&mut new), [1, 3]);
-        assert_eq!((new.cell_width, new.cell_height), metrics);
+        assert!(!Arc::ptr_eq(&old.snapshot.fonts, &new.snapshot.fonts));
+        assert_eq!(indices(&mut new), [FontId::Face(1), FontId::System(0)]);
+        assert_eq!((new.display.cell_width, new.display.cell_height), metrics);
         assert!(!new.sync_loaded_fonts());
-        assert_eq!(indices(&mut old), [1, MISSING_FONT_INDEX]);
+        assert_eq!(indices(&mut old), [FontId::Face(1), FontId::Missing]);
 
         let (mut subsequent, pending) = launch();
         load_fonts(&pending, &cache, Some(config), false, refresh_time, || {
             panic!("new windows must reuse a completed refresh");
         });
         assert!(subsequent.sync_loaded_fonts());
-        assert!(Arc::ptr_eq(&new.fonts, &subsequent.fonts));
-        assert_eq!(indices(&mut subsequent), [1, 3]);
+        assert!(Arc::ptr_eq(&new.snapshot.fonts, &subsequent.snapshot.fonts));
+        assert_eq!(
+            indices(&mut subsequent),
+            [FontId::Face(1), FontId::System(0)]
+        );
     }
 
     #[test]

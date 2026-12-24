@@ -39,11 +39,11 @@ impl GlyphCache {
         self.bytes = 0;
     }
 
-    pub(super) fn clear_drcs(&mut self) {
+    pub(super) fn clear_downloaded(&mut self) {
         let keys: Vec<_> = self
             .rasters
             .iter()
-            .filter_map(|(key, _)| key.is_drcs().then_some(*key))
+            .filter_map(|(key, _)| key.uses_downloaded_glyphs().then_some(*key))
             .collect();
         for key in keys {
             let glyph = self.rasters.pop(&key).unwrap();
@@ -62,7 +62,7 @@ impl GlyphCache {
         }
 
         let raster = request.rasterize(fonts);
-        let ink_rows = if key.is_drcs() {
+        let ink_rows = if key.uses_downloaded_glyphs() {
             None
         } else {
             raster.ink_rows()
@@ -116,7 +116,7 @@ mod tests {
 
     fn request(glyph_id: u16) -> GlyphRasterRequest<'static> {
         GlyphRasterRequest {
-            font_index: 0,
+            font_id: font41::FontId::EmbeddedFallback,
             glyph_id,
             cells_wide: 1,
             synthetic_bold: false,
@@ -206,8 +206,20 @@ mod tests {
             .iter()
             .map(|(key, raster)| (*key, raster.clone()))
             .collect();
-        assert!(rasters.iter().filter(|(key, _)| !key.is_drcs()).count() >= 2);
-        assert_eq!(rasters.iter().filter(|(key, _)| key.is_drcs()).count(), 1);
+        assert!(
+            rasters
+                .iter()
+                .filter(|(key, _)| !key.uses_downloaded_glyphs())
+                .count()
+                >= 2
+        );
+        assert_eq!(
+            rasters
+                .iter()
+                .filter(|(key, _)| key.uses_downloaded_glyphs())
+                .count(),
+            1
+        );
 
         let edit = std::str::from_utf8(FOREGROUND_SQUARE)
             .unwrap()
@@ -216,7 +228,10 @@ mod tests {
         assert!(paint(&mut painter, &mut term) != before);
         for (key, raster) in rasters {
             let retained = painter.glyph_cache.rasters.peek(&key).unwrap();
-            assert_eq!(Arc::ptr_eq(&raster, retained), !key.is_drcs());
+            assert_eq!(
+                Arc::ptr_eq(&raster, retained),
+                !key.uses_downloaded_glyphs()
+            );
         }
     }
 

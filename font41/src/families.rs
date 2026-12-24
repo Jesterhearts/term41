@@ -1,5 +1,9 @@
 #[cfg(feature = "system-fonts")]
+use std::collections::HashMap;
+#[cfg(feature = "system-fonts")]
 use std::collections::HashSet;
+#[cfg(feature = "system-fonts")]
+use std::path::Path;
 #[cfg(feature = "system-fonts")]
 use std::sync::Arc;
 
@@ -10,6 +14,7 @@ use log::debug;
 #[cfg(feature = "system-fonts")]
 use log::info;
 
+use crate::FontId;
 use crate::attrs::CellAttrs;
 #[cfg(feature = "system-fonts")]
 use crate::charmap::charmap_lookup;
@@ -19,6 +24,11 @@ use crate::color_tables::color_table_score;
 use crate::loader;
 #[cfg(feature = "system-fonts")]
 use crate::loader::LazyFontFace;
+#[cfg(feature = "system-fonts")]
+use crate::loader::SharedFontData;
+
+#[cfg(feature = "system-fonts")]
+pub(crate) type FontSnapshots<'a> = HashMap<&'a Path, Option<SharedFontData>>;
 
 #[cfg(feature = "system-fonts")]
 pub(crate) const NERD_SYMBOL_FAMILY: &str = "nerd font";
@@ -44,10 +54,10 @@ const NERD_SYMBOL_SAMPLE: &[char] = &[
 /// closest available face and synthesizes the missing style when possible.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FamilyVariants {
-    pub(crate) regular: usize,
-    pub(crate) bold: Option<usize>,
-    pub(crate) italic: Option<usize>,
-    pub(crate) bold_italic: Option<usize>,
+    pub(crate) regular: FontId,
+    pub(crate) bold: Option<FontId>,
+    pub(crate) italic: Option<FontId>,
+    pub(crate) bold_italic: Option<FontId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -63,77 +73,106 @@ pub(crate) struct VariantStyle {
 /// hits so a missing variant stays missing and the caller can record it as
 /// `None` in the family table.
 #[cfg(feature = "system-fonts")]
-pub(crate) fn load_family_variant(
-    db: &fontdb::Database,
+pub(crate) fn load_family_variant<'a>(
+    db: &'a fontdb::Database,
+    snapshots: &mut FontSnapshots<'a>,
     fonts: &mut Vec<Arc<LazyFontFace>>,
     loaded_face_ids: &mut HashSet<fontdb::ID>,
     family: &fontdb::Family<'_>,
     weight: fontdb::Weight,
     style: fontdb::Style,
     variant_style: VariantStyle,
-) -> Option<usize> {
-    if let fontdb::Family::Name(name) = family {
-        let (id, font_face) = pick_named_family_face(db, name, weight, style, variant_style)?;
-        let idx = fonts.len();
-        fonts.push(font_face);
-        loaded_face_ids.insert(id);
-        return Some(idx);
-    }
-
-    let query = fontdb::Query {
-        families: std::slice::from_ref(family),
-        weight,
-        stretch: fontdb::Stretch::Normal,
-        style,
+) -> Option<FontId> {
+    let (id, font_face) = if let fontdb::Family::Name(name) = family {
+        pick_named_family_face(db, snapshots, name, weight, style, variant_style)?
+    } else {
+        let query = fontdb::Query {
+            families: std::slice::from_ref(family),
+            weight,
+            stretch: fontdb::Stretch::Normal,
+            style,
+        };
+        let id = db.query(&query)?;
+        let face = db.face(id)?;
+        if face.weight != weight || face.style != style {
+            return None;
+        }
+        let color = db.with_face_data(id, color_table_score).unwrap_or_default() > 0;
+        (id, configured_face(face, snapshots, color, variant_style)?)
     };
-    let id = db.query(&query)?;
-    let face = db.face(id)?;
-    if face.weight != weight || face.style != style {
-        return None;
-    }
-    let is_color_hint = db.with_face_data(id, color_table_score).unwrap_or_default() > 0;
-    let is_nerd_symbol_hint = nerd_symbol_family_priority(face).is_some();
-    let font_face = loader::lazy_font_face(
-        db,
-        id,
-        is_color_hint,
-        is_nerd_symbol_hint,
-        variant_style.is_bold,
-        variant_style.is_italic,
-    )?;
-    let idx = fonts.len();
+    let index = u32::try_from(fonts.len()).ok()?;
     fonts.push(font_face);
     loaded_face_ids.insert(id);
-    Some(idx)
+    Some(FontId::Face(index))
 }
 
 #[cfg(feature = "system-fonts")]
-pub(crate) fn append_nerd_symbol_fallback(
-    db: &fontdb::Database,
+fn configured_face<'a>(
+    face: &'a fontdb::FaceInfo,
+    snapshots: &mut FontSnapshots<'a>,
+    is_color_hint: bool,
+    style: VariantStyle,
+) -> Option<Arc<LazyFontFace>> {
+    let font = LazyFontFace::new(
+        face.source.clone(),
+        face.index,
+        is_color_hint,
+        nerd_symbol_family_priority(face).is_some(),
+        style.is_bold,
+        style.is_italic,
+    );
+    // Fontdb probes mapped tables. Only take an owned snapshot now for
+    // text faces, sharing one file read across variants in a collection.
+    let font = match &face.source {
+        fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) if !is_color_hint => {
+            let data = snapshots
+                .entry(path)
+                .or_insert_with(|| loader::shared_font_data_from_source(&face.source))
+                .clone()?;
+            font.with_snapshot(data)
+        }
+        _ => font,
+    };
+    Some(Arc::new(font))
+}
+
+#[cfg(feature = "system-fonts")]
+pub(crate) fn append_nerd_symbol_fallback<'a>(
+    db: &'a fontdb::Database,
+    snapshots: &mut FontSnapshots<'a>,
     fonts: &mut Vec<Arc<LazyFontFace>>,
     loaded_face_ids: &mut HashSet<fontdb::ID>,
 ) {
     if fonts.iter().any(|font| font.is_nerd_symbol_hint) {
         return;
     }
-    let Some((id, family_name)) = pick_nerd_symbol_face(db, loaded_face_ids) else {
-        return;
-    };
-    let is_color_hint = db.with_face_data(id, color_table_score).unwrap_or_default() > 0;
-    let Some(font_face) = loader::lazy_font_face(db, id, is_color_hint, true, false, false) else {
+    let Some((id, family_name, is_color_hint)) = pick_nerd_symbol_face(db, loaded_face_ids) else {
         return;
     };
 
-    fonts.push(font_face);
+    let Some(font) = db.face(id).and_then(|face| {
+        configured_face(
+            face,
+            snapshots,
+            is_color_hint,
+            VariantStyle {
+                is_bold: false,
+                is_italic: false,
+            },
+        )
+    }) else {
+        return;
+    };
+    fonts.push(font);
     loaded_face_ids.insert(id);
     info!("loaded Nerd Font symbol fallback: {family_name}");
 }
 
 #[cfg(feature = "system-fonts")]
-fn pick_nerd_symbol_face(
-    db: &fontdb::Database,
+fn pick_nerd_symbol_face<'a>(
+    db: &'a fontdb::Database,
     loaded_face_ids: &HashSet<fontdb::ID>,
-) -> Option<(fontdb::ID, String)> {
+) -> Option<(fontdb::ID, &'a str, bool)> {
     let mut candidates: Vec<_> = db
         .faces()
         .filter(|face| !loaded_face_ids.contains(&face.id))
@@ -156,17 +195,17 @@ fn pick_nerd_symbol_face(
             if scored.contains(&key) {
                 return None;
             }
-            let glyph_score = db.with_face_data(face.id, nerd_symbol_coverage_score)?;
-            if glyph_score == 0 {
-                return None;
-            }
+            let (glyph_score, is_color_hint) = db.with_face_data(face.id, |data, index| {
+                let glyph_score = nerd_symbol_coverage_score(data, index);
+                (glyph_score != 0).then(|| (glyph_score, color_table_score(data, index) > 0))
+            })??;
             scored.insert(key);
             debug!("Nerd Font symbol fallback candidate: {name} (score={glyph_score})");
             let rank = (glyph_score, priority, regular, face.monospaced);
-            Some((rank, face.id, name))
+            Some((rank, face.id, name, is_color_hint))
         })
-        .max_by_key(|(rank, _, _)| *rank)
-        .map(|(_, id, name)| (id, name.to_owned()))
+        .max_by_key(|(rank, ..)| *rank)
+        .map(|(_, id, name, is_color_hint)| (id, name, is_color_hint))
 }
 
 #[cfg(feature = "system-fonts")]
@@ -208,8 +247,9 @@ fn nerd_symbol_coverage_score(
 }
 
 #[cfg(feature = "system-fonts")]
-fn pick_named_family_face(
-    db: &fontdb::Database,
+fn pick_named_family_face<'a>(
+    db: &'a fontdb::Database,
+    snapshots: &mut FontSnapshots<'a>,
     name: &str,
     weight: fontdb::Weight,
     style: fontdb::Style,
@@ -230,20 +270,12 @@ fn pick_named_family_face(
         .collect();
 
     // Try the highest color score first, keeping the last face on equal
-    // scores. Only load now if another eligible face could take its place.
+    // scores. Color faces stay lazy even when another face shares the name.
     let has_alternative = candidates.len() > 1;
-    candidates.sort_by_key(|&(_, score)| score);
+    candidates.sort_by_key(|(_, score)| *score);
     candidates.into_iter().rev().find_map(|(face, score)| {
-        let is_nerd_symbol_hint = nerd_symbol_family_priority(face).is_some();
-        let font = loader::lazy_font_face(
-            db,
-            face.id,
-            score > 0,
-            is_nerd_symbol_hint,
-            variant_style.is_bold,
-            variant_style.is_italic,
-        )?;
-        if has_alternative {
+        let font = configured_face(face, snapshots, score > 0, variant_style)?;
+        if has_alternative && !font.is_color_hint {
             font.load()?;
         }
         Some((face.id, font))
@@ -251,7 +283,7 @@ fn pick_named_family_face(
 }
 
 /// Pick the face that should shape a cell with the given attributes, walking
-/// `families` in user-declared order. Returns `(font_index, synth_bold,
+/// `families` in user-declared order. Returns `(font_id, synth_bold,
 /// synth_italic)` -- synth flags are set when the chosen face doesn't natively
 /// cover the requested style and the renderer should fake it on top.
 ///
@@ -260,12 +292,11 @@ fn pick_named_family_face(
 /// with only an italic face, keep italic and synthesize bold (COLR only).
 pub(crate) fn pick_variant(
     families: &[FamilyVariants],
-    final_fallback: usize,
     want_bold: bool,
     want_italic: bool,
-) -> (usize, bool, bool) {
+) -> (FontId, bool, bool) {
     let final_fallback = FamilyVariants {
-        regular: final_fallback,
+        regular: FontId::EmbeddedFallback,
         bold: None,
         italic: None,
         bold_italic: None,
@@ -298,27 +329,25 @@ pub(crate) fn pick_variant(
 
 pub(crate) fn preferred_font_for_cell(
     families: &[FamilyVariants],
-    final_font_index: usize,
     attrs: CellAttrs,
     wants_color: bool,
     private_use: bool,
-    nerd_symbol_font_index: Option<usize>,
-) -> Option<usize> {
+    nerd_symbol_font_id: Option<FontId>,
+) -> Option<FontId> {
     if wants_color {
         return None;
     }
 
-    if private_use && let Some(font_index) = nerd_symbol_font_index {
-        return Some(font_index);
+    if private_use && let Some(font_id) = nerd_symbol_font_id {
+        return Some(font_id);
     }
 
-    let (font_index, _, _) = pick_variant(
+    let (font_id, _, _) = pick_variant(
         families,
-        final_font_index,
         attrs.contains(CellAttrs::BOLD),
         attrs.contains(CellAttrs::ITALIC),
     );
-    Some(font_index)
+    Some(font_id)
 }
 
 pub(crate) fn cluster_has_private_use(cell: &str) -> bool {
@@ -384,6 +413,7 @@ mod tests {
         let later_color = db.faces().nth(1).unwrap().id;
         let (id, face) = pick_named_family_face(
             &db,
+            &mut FontSnapshots::default(),
             name,
             fontdb::Weight::NORMAL,
             fontdb::Style::Normal,
@@ -395,6 +425,7 @@ mod tests {
         .unwrap();
         assert_eq!(id, later_color);
         assert!(face.is_color());
+        assert!(!face.load_attempted());
         assert!(!face.is_nerd_symbol_hint);
     }
 
