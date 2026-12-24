@@ -439,7 +439,12 @@ mod tests {
             let (tab, _endpoint, _) = test_tab_pty(original, "exec cat");
             let route = tab.route.clone();
             route.exited.store(true, Ordering::Release);
-            route.output_drained.store(true, Ordering::Release);
+            route
+                .output_end
+                .set(terminal41::TerminalOutputEnd::Pty(
+                    pty_pipe41::PtyOutputEnd::Eof,
+                ))
+                .unwrap();
             renderer.tabs.push(tab);
 
             renderer.handle_render_event(&RenderEvent::SpawnNewTab(Default::default(), 0));

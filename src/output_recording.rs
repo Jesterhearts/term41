@@ -16,6 +16,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use pty_pipe41::PtyOutputEnd;
+use terminal41::TerminalOutputEnd;
 use time::OffsetDateTime;
 use time::format_description::FormatItem;
 use time::macros::format_description;
@@ -66,11 +68,11 @@ impl ClosingRecording {
             worker.drain_output_prefix(CLOSE_DRAIN_TIMEOUT, move |result| {
                 closing.finish(match result {
                     Ok(()) => RecordingEnd::Complete,
-                    Err(end) => RecordingEnd::from(terminal41::TerminalOutputEnd::Pty(end)),
+                    Err(end) => RecordingEnd::TerminalOutput(TerminalOutputEnd::Pty(end)),
                 });
             });
         } else {
-            self.finish(RecordingEnd::TerminalClosed);
+            self.finish(RecordingEnd::TerminalOutput(TerminalOutputEnd::Closed));
         }
     }
 
@@ -147,26 +149,17 @@ pub(crate) enum RecordingEnd {
     AbandonedBeforePublication,
     SizeLimit,
     WriterBehind,
-    DrainTimeout,
-    PtyReadFailed,
-    TerminalClosed,
-    TerminalWorkerFailed,
+    TerminalOutput(TerminalOutputEnd),
     StartFailed(io::Error),
     Io(io::Error),
 }
 
-impl From<terminal41::TerminalOutputEnd> for RecordingEnd {
-    fn from(end: terminal41::TerminalOutputEnd) -> Self {
-        use pty_pipe41::PtyOutputEnd;
-        use terminal41::TerminalOutputEnd;
-
-        match end {
-            TerminalOutputEnd::Pty(PtyOutputEnd::Eof) => Self::Complete,
-            TerminalOutputEnd::Pty(PtyOutputEnd::DrainTimeout) => Self::DrainTimeout,
-            TerminalOutputEnd::Pty(PtyOutputEnd::ReadFailed) => Self::PtyReadFailed,
-            TerminalOutputEnd::Closed => Self::TerminalClosed,
-            TerminalOutputEnd::WorkerFailed => Self::TerminalWorkerFailed,
-        }
+impl RecordingEnd {
+    pub(crate) fn is_complete(&self) -> bool {
+        matches!(
+            self,
+            Self::Complete | Self::TerminalOutput(TerminalOutputEnd::Pty(PtyOutputEnd::Eof))
+        )
     }
 }
 
@@ -342,7 +335,9 @@ impl RecorderControl {
             ));
         }
         let (sender, receiver) = chunks::channel(RECORDING_QUEUE_CHUNKS);
-        let end = Arc::new(Mutex::new(RecordingEnd::TerminalWorkerFailed));
+        let end = Arc::new(Mutex::new(RecordingEnd::TerminalOutput(
+            TerminalOutputEnd::WorkerFailed,
+        )));
         let activity = RecordingActivity::new();
         let job = RecordingJob {
             receiver,
@@ -425,12 +420,12 @@ impl RecorderControl {
 
     pub(crate) fn finish_session(
         &self,
-        end: RecordingEnd,
+        end: TerminalOutputEnd,
     ) {
         let mut state = self.state.lock();
         state.closed = true;
         if let Some(active) = state.active.as_mut() {
-            close_queue(active, end);
+            close_queue(active, RecordingEnd::TerminalOutput(end));
         }
     }
 
@@ -844,7 +839,7 @@ mod tests {
                 Box::new(|| {}),
                 Box::new(move |bytes| record_output.write_chunk(bytes)),
                 Box::new(|_| {}),
-                Box::new(move |end| recorder.finish_session(end.into())),
+                Box::new(move |end| recorder.finish_session(end)),
             )
             .unwrap();
         assert!(matches!(
@@ -1142,7 +1137,7 @@ mod tests {
                     }
                 }),
                 Box::new(|_| {}),
-                Box::new(move |end| recorder.finish_session(end.into())),
+                Box::new(move |end| recorder.finish_session(end)),
             )
             .unwrap();
         wait.recv_timeout(TIMEOUT).unwrap();
@@ -1151,7 +1146,10 @@ mod tests {
         release.send(()).unwrap();
         gate.release.send(()).unwrap();
         let result = completed.recv_timeout(TIMEOUT).unwrap();
-        assert!(matches!(result.end, RecordingEnd::TerminalClosed));
+        assert!(matches!(
+            result.end,
+            RecordingEnd::TerminalOutput(TerminalOutputEnd::Closed)
+        ));
         assert_eq!(gate.bytes.snapshot(), expected);
         assert!(
             crate::window_host::recording_result_message(&result).contains("Partial recording")
@@ -1205,29 +1203,25 @@ mod tests {
         let mut terminal = TestTerm::new_80x24().inner;
         let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut terminal);
         let tee = recorder.clone();
-        worker.spawn_with_drain(
-            "recording-drain-test".into(),
-            Arc::new(Mutex::new(terminal)),
-            reader,
-            publisher,
-            Box::new(|| {}),
-            Box::new(move |bytes| tee.write_chunk(bytes)),
-            Box::new(|_| {}),
-            Box::new(move |timed_out| {
-                recorder.finish_session(if timed_out {
-                    RecordingEnd::DrainTimeout
-                } else {
-                    RecordingEnd::Complete
-                })
-            }),
-        );
+        worker
+            .spawn_with_shutdown(
+                "recording-drain-test".into(),
+                Arc::new(Mutex::new(terminal)),
+                reader,
+                publisher,
+                Box::new(|| {}),
+                Box::new(move |bytes| tee.write_chunk(bytes)),
+                Box::new(|_| {}),
+                Box::new(move |end| recorder.finish_session(end)),
+            )
+            .unwrap();
         writer.write(
             b"printf '\\n%s\\n' 'recording-start'; i=0; while [ \"$i\" -lt 4 ]; do /usr/bin/yes line | /usr/bin/head -c 45000; i=$((i+1)); done; printf '%s\\n' 'recording-end'; exit\n",
         ).unwrap();
         assert!(status.recv_timeout(TIMEOUT).unwrap().success());
         assert!(matches!(
             completed.recv_timeout(TIMEOUT).unwrap().end,
-            RecordingEnd::Complete
+            RecordingEnd::TerminalOutput(TerminalOutputEnd::Pty(PtyOutputEnd::Eof))
         ));
         let recorded = std::fs::read(path).unwrap();
         let expected = format!(
@@ -1314,7 +1308,7 @@ mod tests {
 
         let recorder = RecorderControl::new();
         let prepared = RecorderControl::prepare(canceled.clone()).unwrap();
-        recorder.finish_session(RecordingEnd::Complete);
+        recorder.finish_session(TerminalOutputEnd::Pty(PtyOutputEnd::Eof));
         assert!(
             recorder
                 .start(prepared, |_| panic!("closed session started recording"))

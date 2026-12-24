@@ -2,6 +2,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use pty_pipe41::PtyOutputEnd;
+use terminal41::TerminalOutputEnd;
 use winit::window::Window;
 
 use super::InputRuntime;
@@ -140,8 +142,7 @@ pub(crate) fn finish_recording_start(
 }
 
 fn recording_output_has_ended(endpoint: &super::InputEndpoint) -> bool {
-    endpoint.route.exited.load(Ordering::Acquire)
-        || endpoint.route.output_drained.load(Ordering::Acquire)
+    endpoint.route.exited.load(Ordering::Acquire) || endpoint.route.output_end.get().is_some()
 }
 
 pub(crate) fn finish_recording(
@@ -167,7 +168,7 @@ pub(crate) fn settle_close_recording(
             return;
         }
         let still_finishing = !recordings.is_empty();
-        if !matches!(result.end, RecordingEnd::Complete) {
+        if !result.end.is_complete() {
             host.modals
                 .recording_close_failures
                 .push(recording_result_message(result));
@@ -183,7 +184,7 @@ pub(crate) fn settle_close_recording(
     } else if matches!(
         host.modals.recording_popup,
         Some(RecordingPopupState::PendingClose { .. })
-    ) && !matches!(result.end, RecordingEnd::Complete)
+    ) && !result.end.is_complete()
         && host
             .modals
             .recording_close_recorders
@@ -194,7 +195,7 @@ pub(crate) fn settle_close_recording(
     }
     if let Some(QuitRecordingReview::Approved { recorders, .. }) =
         &host.modals.quit_recording_review
-        && !matches!(result.end, RecordingEnd::Complete)
+        && !result.end.is_complete()
         && recorders
             .iter()
             .any(|(_, recorder)| recorder.owns_result(result))
@@ -558,23 +559,26 @@ fn close_after_recordings(
 pub(crate) fn recording_result_message(result: &RecordingResult) -> String {
     let path = result.path.display();
     match &result.end {
-        RecordingEnd::Complete => format!("Recorded to {path}."),
+        RecordingEnd::Complete
+        | RecordingEnd::TerminalOutput(TerminalOutputEnd::Pty(PtyOutputEnd::Eof)) => {
+            format!("Recorded to {path}.")
+        }
         RecordingEnd::Abandoned => format!("Recording abandoned. Partial recording: {path}."),
         RecordingEnd::AbandonedBeforePublication => "Recording abandoned before saving.".into(),
         RecordingEnd::SizeLimit => format!("Recording reached its size limit. Saved to {path}."),
         RecordingEnd::WriterBehind => {
             format!("Storage could not keep up. Partial recording: {path}.")
         }
-        RecordingEnd::DrainTimeout => {
+        RecordingEnd::TerminalOutput(TerminalOutputEnd::Pty(PtyOutputEnd::DrainTimeout)) => {
             format!("PTY output did not close in time. Partial recording: {path}.")
         }
-        RecordingEnd::PtyReadFailed => {
+        RecordingEnd::TerminalOutput(TerminalOutputEnd::Pty(PtyOutputEnd::ReadFailed)) => {
             format!("PTY output read failed. Partial recording: {path}.")
         }
-        RecordingEnd::TerminalClosed => {
+        RecordingEnd::TerminalOutput(TerminalOutputEnd::Closed) => {
             format!("Terminal was closed. Partial recording: {path}.")
         }
-        RecordingEnd::TerminalWorkerFailed => {
+        RecordingEnd::TerminalOutput(TerminalOutputEnd::WorkerFailed) => {
             format!("Terminal worker stopped unexpectedly. Partial recording: {path}.")
         }
         RecordingEnd::StartFailed(error) => format!("Could not start output recording: {error}"),
@@ -667,7 +671,7 @@ fn quit_waits_for_a_recording_failure_after_window_approval() {
         assert!(host.modals.recording_popup.is_none());
 
         // The recording tab exits while another window is being reviewed.
-        recorder.finish_session(RecordingEnd::PtyReadFailed);
+        recorder.finish_session(TerminalOutputEnd::Pty(PtyOutputEnd::ReadFailed));
         let AppEvent::Tab(_, TabMessage::RecordingFinished(result)) =
             events.recv_timeout(Duration::from_secs(5)).unwrap()
         else {
@@ -894,7 +898,7 @@ fn close_waits_for_an_exited_tabs_pending_flush() {
     finalize_recordings_before_close(&mut host, vec![id]);
     host.input.endpoints[&id]
         .recorder
-        .finish_session(RecordingEnd::Complete);
+        .finish_session(TerminalOutputEnd::Pty(PtyOutputEnd::Eof));
     gate.started.recv_timeout(timeout).unwrap();
     host.handle_message(WindowMessage::RemoveInputEndpoint(id))
         .unwrap();
@@ -911,7 +915,7 @@ fn close_waits_for_an_exited_tabs_pending_flush() {
     else {
         panic!("expected the recording to finish");
     };
-    assert!(matches!(result.end, RecordingEnd::Complete));
+    assert!(result.end.is_complete());
     settle_close_recording(&mut host, &result);
     assert!(
         matches!(actions.try_recv(), Ok(RenderEvent::CloseWindowAfterRecordings(tabs)) if tabs == [id])
@@ -953,7 +957,7 @@ fn failure_during_close_confirmation_requires_the_updated_prompt() {
 
     acknowledge_recording_prompt(&host);
 
-    recorder.finish_session(RecordingEnd::PtyReadFailed);
+    recorder.finish_session(TerminalOutputEnd::Pty(PtyOutputEnd::ReadFailed));
     host.handle_message(WindowMessage::RemoveInputEndpoint(id))
         .unwrap();
     let AppEvent::Tab(_, TabMessage::RecordingFinished(result)) =
@@ -1042,7 +1046,7 @@ fn close_other_tabs_resumes_permissions_when_no_targets_remain() {
 
     host.input.endpoints[&closing]
         .recorder
-        .finish_session(RecordingEnd::Complete);
+        .finish_session(TerminalOutputEnd::Pty(PtyOutputEnd::Eof));
     host.handle_message(WindowMessage::RemoveInputEndpoint(closing))
         .unwrap();
     let AppEvent::Tab(_, TabMessage::RecordingFinished(result)) =
@@ -1179,7 +1183,7 @@ fn close_counts_recording_failures_across_confirmation_and_finishing() {
     for id in &tabs[..2] {
         host.input.endpoints[id]
             .recorder
-            .finish_session(RecordingEnd::PtyReadFailed);
+            .finish_session(TerminalOutputEnd::Pty(PtyOutputEnd::ReadFailed));
         settle_next(&mut host);
     }
     let title = |host: &WindowHost| {

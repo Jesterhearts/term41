@@ -11,6 +11,7 @@ use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -27,6 +28,7 @@ use pty_pipe41::PtyGeometry;
 use pty_pipe41::PtyLaunchOptions;
 use terminal41::Terminal;
 use terminal41::TerminalEffects;
+use terminal41::TerminalOutputEnd;
 use terminal41::TerminalThread;
 use terminal41::io::clipboard::ClipboardApproval;
 use terminal41::settings;
@@ -35,7 +37,6 @@ use crate::app::AppEvent;
 use crate::app::WindowEventSender;
 use crate::app::WindowProxy;
 use crate::output_recording::RecorderControl;
-use crate::output_recording::RecordingEnd;
 use crate::window_host::InputEndpoint;
 use crate::window_host::SessionLaunchData;
 use crate::window_host::Tab;
@@ -269,9 +270,7 @@ pub(crate) struct SessionRoute {
     pub(crate) presented: Mutex<Option<PresentedTerminalScene>>,
     pub(crate) captured_selection: Mutex<Option<Arc<terminal41::selection::CapturedSelection>>>,
     pub(crate) exited: AtomicBool,
-    pub(crate) output_drained: AtomicBool,
-    pub(crate) output_read_failed: AtomicBool,
-    pub(crate) output_drain_timed_out: AtomicBool,
+    pub(crate) output_end: OnceLock<TerminalOutputEnd>,
     pub(crate) retain_on_exit: bool,
     pub(crate) exit_status: Mutex<Option<String>>,
     pub(crate) reported_exit: AtomicBool,
@@ -286,6 +285,17 @@ pub(crate) struct PresentedTerminalScene {
 }
 
 impl SessionRoute {
+    pub(crate) fn finish_output(
+        &self,
+        recorder: &RecorderControl,
+        end: TerminalOutputEnd,
+    ) {
+        // Close the recording queue before the renderer can handle child exit.
+        recorder.finish_session(end);
+        let _ = self.output_end.set(end);
+        self.view.lock().renderer.notify();
+    }
+
     pub(crate) fn set_snapshot_foreground(
         &self,
         foreground: bool,
@@ -797,9 +807,7 @@ fn spawn_session_inner(
             startup_redraw: None,
         }),
         exited: AtomicBool::new(false),
-        output_drained: AtomicBool::new(false),
-        output_read_failed: AtomicBool::new(false),
-        output_drain_timed_out: AtomicBool::new(false),
+        output_end: OnceLock::new(),
         retain_on_exit: command.is_some(),
         exit_status: Mutex::default(),
         reported_exit: AtomicBool::default(),
@@ -888,7 +896,7 @@ fn spawn_session_inner(
     let start_terminal = Box::new(move || {
         let Some(worker) = worker.upgrade() else {
             disable_input();
-            start_failure.finish_session(RecordingEnd::TerminalClosed);
+            start_failure.finish_session(TerminalOutputEnd::Closed);
             return Err(std::io::Error::other("terminal session was closed"));
         };
         let disable_finished_input = disable_input.clone();
@@ -937,25 +945,12 @@ fn spawn_session_inner(
             Box::new(move |end| {
                 disable_finished_input();
                 crate::perf_ctrl_c::forget_tab(id);
-                if end == terminal41::TerminalOutputEnd::Pty(pty_pipe41::PtyOutputEnd::ReadFailed) {
-                    drain_route
-                        .output_read_failed
-                        .store(true, Ordering::Release);
-                }
-                if end == terminal41::TerminalOutputEnd::Pty(pty_pipe41::PtyOutputEnd::DrainTimeout)
-                {
-                    drain_route
-                        .output_drain_timed_out
-                        .store(true, Ordering::Release);
-                }
-                finish_recording.finish_session(RecordingEnd::from(end));
-                drain_route.output_drained.store(true, Ordering::Release);
-                drain_route.view.lock().renderer.notify();
+                drain_route.finish_output(&finish_recording, end);
             }),
         );
         if result.is_err() {
             disable_input();
-            start_failure.finish_session(RecordingEnd::TerminalWorkerFailed);
+            start_failure.finish_session(TerminalOutputEnd::WorkerFailed);
         } else if let Some(completion) = completion {
             completion.endpoint_ready();
         }

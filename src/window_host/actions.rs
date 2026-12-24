@@ -266,7 +266,7 @@ fn toggle_output_recording(
         recording.drain(endpoint.terminal_worker.upgrade().as_deref());
         show_toast(host, "Finishing output recording");
     } else if endpoint.route.exited.load(Ordering::Acquire)
-        || endpoint.route.output_drained.load(Ordering::Acquire)
+        || endpoint.route.output_end.get().is_some()
     {
         show_toast(host, "Terminal output has closed");
     } else if let Some(path) = next_recording_path() {

@@ -411,9 +411,7 @@ fn test_pty_with_options(
             }
             .into(),
             exited: Default::default(),
-            output_drained: Default::default(),
-            output_read_failed: Default::default(),
-            output_drain_timed_out: Default::default(),
+            output_end: Default::default(),
             retain_on_exit: false,
             exit_status: Default::default(),
             reported_exit: Default::default(),
@@ -444,6 +442,7 @@ pub(crate) fn test_running_pty(
     endpoint.snapshot_output = Arc::new(snapshots.into());
     let output = endpoint.recorder.clone();
     let finish = endpoint.recorder.clone();
+    let route = endpoint.route.clone();
     worker
         .spawn_with_shutdown(
             format!("test-terminal-{}", id.0),
@@ -453,7 +452,7 @@ pub(crate) fn test_running_pty(
             Box::new(|| {}),
             Box::new(move |bytes| output.write_chunk(bytes)),
             Box::new(|_| {}),
-            Box::new(move |end| finish.finish_session(end.into())),
+            Box::new(move |end| route.finish_output(&finish, end)),
         )
         .unwrap();
     (endpoint, pty, worker)

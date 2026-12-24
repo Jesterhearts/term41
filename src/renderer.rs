@@ -1381,10 +1381,7 @@ impl RenderHost {
                             && self.pending_departures == 0
                             && (tab.route.retain_on_exit || !launch_pending)))
                     && tab.route.exited.load(Ordering::Acquire)
-                    && (tab.route.output_drained.load(Ordering::Acquire)
-                        // A worker that never started is removed by the window
-                        // after it has replayed any queued tab opens.
-                        || tab.terminal_thread.failed_after_start())
+                    && tab.route.output_end.get().is_some()
                     && !tab.route.reported_exit.swap(true, Ordering::AcqRel)
             })
         {
@@ -2454,6 +2451,9 @@ impl RenderHost {
         published_title: Option<&str>,
         script_output: &ScriptOutput,
     ) {
+        use pty_pipe41::PtyOutputEnd;
+        use terminal41::TerminalOutputEnd;
+
         let tab = &self.tabs[active_idx];
         let position = (self.tabs.len() > 1).then_some((active_idx + 1, self.tabs.len()));
         let exit_status = (tab.route.retain_on_exit && tab.route.exited.load(Ordering::Acquire))
@@ -2464,14 +2464,24 @@ impl RenderHost {
                     .clone()
                     .unwrap_or_else(|| "status unavailable".into())
             });
-        let status = if tab.terminal_thread.has_failed() {
-            Some("Terminal worker failed".to_owned())
-        } else if tab.route.output_read_failed.load(Ordering::Acquire) {
-            Some("Terminal output failed; input disabled".to_owned())
-        } else if tab.route.output_drain_timed_out.load(Ordering::Acquire) {
-            Some("PTY output did not close; final output may be incomplete".to_owned())
+        // The worker can also fail after output ends while handling host
+        // changes.
+        let output_end = if tab.terminal_thread.has_failed() {
+            Some(TerminalOutputEnd::WorkerFailed)
         } else {
-            exit_status.map(|status| format!("Command exited: {status}"))
+            tab.route.output_end.get().copied()
+        };
+        let status = match output_end {
+            Some(TerminalOutputEnd::WorkerFailed) => Some("Terminal worker failed".to_owned()),
+            Some(TerminalOutputEnd::Pty(PtyOutputEnd::ReadFailed)) => {
+                Some("Terminal output failed; input disabled".to_owned())
+            }
+            Some(TerminalOutputEnd::Pty(PtyOutputEnd::DrainTimeout)) => {
+                Some("PTY output did not close; final output may be incomplete".to_owned())
+            }
+            Some(TerminalOutputEnd::Pty(PtyOutputEnd::Eof) | TerminalOutputEnd::Closed) | None => {
+                exit_status.map(|status| format!("Command exited: {status}"))
+            }
         };
         let base = script_output.title.as_deref().or(published_title);
         if self.applied_title.title.as_deref() == base
@@ -2961,7 +2971,6 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
     use winit::keyboard::NamedKey;
 
     use crate::output_recording::PreparedRecording;
-    use crate::output_recording::RecordingEnd;
     use crate::window_host::Confirmation;
     use crate::window_host::RecordingPopupState;
     use crate::window_host::test_running_pty;
@@ -3133,7 +3142,7 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
     assert!(matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)));
     finish_recording.send(()).unwrap();
     let result = result.recv_timeout(timeout).unwrap();
-    assert!(matches!(result.end, RecordingEnd::Complete));
+    assert!(result.end.is_complete());
     crate::window_host::settle_close_recording(&mut window, &result);
     stopped.recv_timeout(timeout).unwrap();
     renderer.join().unwrap();
@@ -3761,6 +3770,75 @@ fn reloading_after_script_removal_restores_the_default_window_title() {
 
 #[cfg(all(test, unix))]
 #[test]
+fn terminal_output_outcome_reaches_the_title_and_recording() {
+    use pty_pipe41::PtyOutputEnd;
+    use terminal41::TerminalOutputEnd;
+
+    use crate::output_recording::PreparedRecording;
+    use crate::output_recording::RecordingEnd;
+
+    for (end, title_status, recording_message, complete) in [
+        (
+            TerminalOutputEnd::Pty(PtyOutputEnd::Eof),
+            None,
+            "Recorded to",
+            true,
+        ),
+        (
+            TerminalOutputEnd::Pty(PtyOutputEnd::ReadFailed),
+            Some("Terminal output failed; input disabled"),
+            "PTY output read failed.",
+            false,
+        ),
+        (
+            TerminalOutputEnd::Pty(PtyOutputEnd::DrainTimeout),
+            Some("PTY output did not close; final output may be incomplete"),
+            "PTY output did not close in time.",
+            false,
+        ),
+        (
+            TerminalOutputEnd::Closed,
+            None,
+            "Terminal was closed.",
+            false,
+        ),
+        (
+            TerminalOutputEnd::WorkerFailed,
+            Some("Terminal worker failed"),
+            "Terminal worker stopped unexpectedly.",
+            false,
+        ),
+    ] {
+        let (mut window, _) = headless_host();
+        let id = TabId(1);
+        let (tab, endpoint, _reader) = test_tab_pty(id, "exec cat");
+        let mut renderer = connect_renderer(&mut window, id);
+        renderer.accept_startup_tabs(vec![tab]);
+        let (finished, completed) = mpsc::channel();
+        let prepared =
+            PreparedRecording::with_test_writer("test.rec".into(), std::io::sink()).unwrap();
+        endpoint
+            .recorder
+            .start(prepared, move |result| finished.send(result).unwrap())
+            .unwrap();
+        assert_eq!(endpoint.route.output_end.get(), None);
+
+        endpoint.route.finish_output(&endpoint.recorder, end);
+
+        assert_eq!(endpoint.route.output_end.get(), Some(&end));
+        renderer.sync_window_title(0, None, &ScriptOutput::default());
+        assert_eq!(renderer.applied_title.exit_status.as_deref(), title_status);
+        let result = completed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(result.end, RecordingEnd::TerminalOutput(recorded) if recorded == end));
+        assert_eq!(result.end.is_complete(), complete);
+        assert!(
+            crate::window_host::recording_result_message(&result).starts_with(recording_message)
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn final_discovery_fits_to_the_window_startup_pitch() {
     let (mut window, messages) = headless_host();
     let mut renderer = connect_renderer(&mut window, TabId(1));
@@ -4308,7 +4386,6 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
     use std::os::unix::fs::PermissionsExt;
 
     use crate::output_recording::PreparedRecording;
-    use crate::output_recording::RecordingEnd;
     use crate::window_host::test_running_pty;
 
     struct GatedFile {
@@ -4430,8 +4507,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
     if child_exited {
         endpoint.writer.write(b" with a queued tail\n").unwrap();
         let deadline = Instant::now() + timeout;
-        while !route.exited.load(Ordering::Acquire) || !route.output_drained.load(Ordering::Acquire)
-        {
+        while !route.exited.load(Ordering::Acquire) || route.output_end.get().is_none() {
             let wait = deadline.saturating_duration_since(Instant::now());
             assert!(!wait.is_zero(), "child EOF did not reach the renderer");
             std::thread::park_timeout(wait);
@@ -4507,7 +4583,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
     assert!(!renderer.should_exit);
     resume.send(()).unwrap();
     let result = completed.recv_timeout(timeout).unwrap();
-    assert!(matches!(result.end, RecordingEnd::Complete));
+    assert!(result.end.is_complete());
     crate::window_host::settle_close_recording(&mut window, &result);
     renderer.config_reload.queue(ConfigChange::SETTINGS);
     assert!(!renderer.session_tick());

@@ -461,7 +461,6 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
     use crate::app::AppEvent;
     use crate::output_recording::PreparedRecording;
     use crate::output_recording::RecorderControl;
-    use crate::output_recording::RecordingEnd;
     use crate::renderer::test_support::connect_renderer;
     use crate::renderer::test_support::deliver_window_messages;
     use crate::renderer::test_support::tab_from_pty;
@@ -563,7 +562,13 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
             // The headless PTY fixture does not report lifecycle events to the
             // renderer.
             keeper.route.exited.store(true, Ordering::Release);
-            keeper.route.output_drained.store(true, Ordering::Release);
+            keeper
+                .route
+                .output_end
+                .set(terminal41::TerminalOutputEnd::Pty(
+                    pty_pipe41::PtyOutputEnd::Eof,
+                ))
+                .unwrap();
             renderer.drain_child_exit_notifications();
             deliver_window_messages(&mut host, &events);
             assert!(!host.input.endpoints.contains_key(&keep));
@@ -602,7 +607,7 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
                 Box::new(|| {}),
                 Box::new(move |bytes| output_recorder.write_chunk(bytes)),
                 Box::new(|_| {}),
-                Box::new(move |end| recorder.finish_session(end.into())),
+                Box::new(move |end| recorder.finish_session(end)),
             )
             .unwrap();
         let result = loop {
@@ -613,7 +618,7 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
                 break result;
             }
         };
-        assert!(matches!(result.end, RecordingEnd::Complete));
+        assert!(result.end.is_complete());
         assert_eq!(std::fs::read(path).unwrap(), b"tail");
         super::recording::settle_close_recording(&mut host, &result);
         renderer.drain_render_events();

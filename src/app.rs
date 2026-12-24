@@ -872,7 +872,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     for host in self.windows.values_mut() {
                         crate::window_host::settle_close_recording(host, result);
                     }
-                    if !matches!(result.end, crate::output_recording::RecordingEnd::Complete) {
+                    if !result.end.is_complete() {
                         warn!("{}", crate::window_host::recording_result_message(result));
                     }
                 }
@@ -884,7 +884,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     host.handle_tab_message(id, message);
                 } else if let TabMessage::RecordingFinished(result) = message {
                     let message = crate::window_host::recording_result_message(&result);
-                    if matches!(result.end, crate::output_recording::RecordingEnd::Complete) {
+                    if result.end.is_complete() {
                         info!("{message}");
                     } else {
                         self.recording_warnings.push_back(message);
