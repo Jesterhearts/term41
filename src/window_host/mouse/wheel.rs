@@ -96,7 +96,6 @@ fn route_wheel(host: &mut WindowHost) -> Option<WheelDestination> {
     {
         return None;
     }
-    close_gutter_popup(&host.render, &mut host.input);
     let tab = host.input.active_tab?;
     host.input
         .endpoints
@@ -256,6 +255,9 @@ fn scroll_terminal(
              ({x_lines}, {y_lines}) carry {:?}",
             host.mouse.wheel.carry
         );
+        if (x_lines, y_lines) == (0, 0) {
+            return;
+        }
         if let Some(pos) = pos {
             if tracking {
                 let mut effects = HostInputEffects::default();
@@ -300,9 +302,13 @@ fn scroll_terminal(
             Vec::new()
         }
     };
-    if !bytes.is_empty()
-        && let Err(error) = target.writer.write(&bytes)
-    {
+    let write_result = if bytes.is_empty() {
+        Ok(())
+    } else {
+        target.writer.write(&bytes)
+    };
+    close_gutter_popup(&host.render, &mut host.input);
+    if let Err(error) = write_result {
         show_pty_input_error(host, error);
         return;
     }
@@ -522,6 +528,44 @@ mod destination_tests {
         tab: TabId,
     ) -> u32 {
         view::viewport_offset(host.input.endpoints[&tab].terminal.lock().active())
+    }
+
+    #[test]
+    fn fractional_wheel_wakes_only_after_either_axis_accumulates_a_line() {
+        use std::future::Future;
+        use std::sync::Arc;
+        use std::task::Context;
+        use std::task::Waker;
+
+        use term41::Redraw;
+
+        let mut host = wheel_host();
+        let tab = TabId(1);
+        let (mut endpoint, _pty, _reader) = test_pty(tab, scrollback().inner, "exec cat");
+        let snapshot_wake = Arc::new(tokio::sync::Notify::new());
+        endpoint.terminal_thread = snapshot_wake.clone().into();
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        let took_snapshot_wake = || {
+            std::pin::pin!(snapshot_wake.notified())
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        };
+
+        handle_mouse_wheel(&mut host, 0.5, 0.5, false);
+        assert_eq!(host.render.thread_handle.take_request(), Redraw::None);
+        assert!(!took_snapshot_wake());
+        assert_eq!(viewport_offset(&host, tab), 0);
+
+        handle_mouse_wheel(&mut host, 0.5, 0.0, false);
+        assert_eq!(host.render.thread_handle.take_request(), Redraw::Immediate);
+        assert!(took_snapshot_wake());
+        assert_eq!(viewport_offset(&host, tab), 0);
+
+        handle_mouse_wheel(&mut host, 0.0, 0.5, false);
+        assert_eq!(host.render.thread_handle.take_request(), Redraw::Immediate);
+        assert!(took_snapshot_wake());
+        assert_eq!(viewport_offset(&host, tab), 1);
     }
 
     #[test]
