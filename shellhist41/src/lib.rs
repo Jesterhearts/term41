@@ -28,8 +28,9 @@ use std::time::Instant;
 
 use file_records::strip_line_ending;
 use provider_process::run_command;
-use utils41::ReplayEligibility;
-use utils41::replay_eligibility;
+use utils41::replay_retention::RetainedCommand;
+use utils41::replay_retention::RetentionCount;
+use utils41::replay_retention::RetentionLimit;
 
 const DEFAULT_MAX_ENTRIES: usize = 1000;
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(750);
@@ -376,7 +377,7 @@ fn load_history_file(
         ShellHistorySource::PowerShell => file_records::visit_powershell_history(&raw, emit),
         _ => unreachable!("file-backed shell validated above"),
     }
-    Ok(recent.finish(provider))
+    Ok(recent.finish(provider).0)
 }
 
 fn history_file_path(
@@ -702,16 +703,12 @@ fn load_command_history(
                 recent.push(command);
             }
         }
-        let desired = recent.limit;
-        let entries = recent.finish(source);
+        let desired = recent.limit.window();
+        let (entries, count) = recent.finish(source);
         let next_limit = limit.saturating_mul(2).max(desired).min(i64::MAX as usize);
         if options.replay_headroom.is_none()
             || record_count < limit
-            || entries
-                .iter()
-                .filter(|entry| replay_eligibility(&entry.command) == ReplayEligibility::SingleLine)
-                .count()
-                >= desired
+            || count.is_full()
             || next_limit == limit
             || started.elapsed() >= options.timeout
         {
@@ -728,16 +725,16 @@ fn load_command_history(
 struct RecentCommands {
     commands: Vec<RecentCommand>,
     hash_builder: RandomState,
-    limit: usize,
-    keep_single_line_fallback: bool,
+    limit: RetentionLimit,
 }
 
-#[derive(Eq)]
 struct RecentCommand {
     text: String,
     text_hash: u64,
-    single_line: bool,
+    kind: RetainedCommand,
 }
+
+impl Eq for RecentCommand {}
 
 impl PartialEq for RecentCommand {
     fn eq(
@@ -760,14 +757,19 @@ impl Hash for RecentCommand {
 
 impl RecentCommands {
     fn new(options: &ShellHistoryOptions) -> Self {
+        let window = options
+            .max_entries
+            .saturating_add(options.replay_headroom.unwrap_or(0))
+            .max(1);
+        let limit = if options.replay_headroom.is_some() {
+            RetentionLimit::replay(window)
+        } else {
+            RetentionLimit::all(window)
+        };
         Self {
             commands: Vec::new(),
             hash_builder: RandomState::new(),
-            limit: options
-                .max_entries
-                .saturating_add(options.replay_headroom.unwrap_or(0))
-                .max(1),
-            keep_single_line_fallback: options.replay_headroom.is_some(),
+            limit,
         }
     }
 
@@ -775,42 +777,31 @@ impl RecentCommands {
         &mut self,
         command: &str,
     ) {
-        let single_line = if self.keep_single_line_fallback {
-            match replay_eligibility(command) {
-                ReplayEligibility::SingleLine => true,
-                ReplayEligibility::Multiline => false,
-                ReplayEligibility::Blank | ReplayEligibility::UnsupportedControl => return,
-            }
-        } else {
-            false
+        let Some(kind) = self.limit.classify(command) else {
+            return;
         };
         self.commands.push(RecentCommand {
             text: command.to_owned(),
             text_hash: self.hash_builder.hash_one(command),
-            single_line,
+            kind,
         });
         // Compact a batch at a time so a full tail never needs a Vec of all
         // parsed records, and each scan removes at least half of the batch.
-        let batch_size = if self.keep_single_line_fallback { 4 } else { 2 };
-        if self.commands.len() >= self.limit.saturating_mul(batch_size) {
+        if self.commands.len() >= self.limit.max_retained().saturating_mul(2) {
             self.compact();
         }
     }
 
-    fn compact(&mut self) {
+    fn compact(&mut self) -> RetentionCount {
         self.commands.reverse();
         let mut seen = HashSet::new();
-        let mut total = 0;
-        let mut single_lines = 0;
+        let mut count = self.limit.count();
         let keep: Vec<_> = self
             .commands
             .iter()
             .map(|command| {
-                let needed =
-                    total < self.limit || (command.single_line && single_lines < self.limit);
-                if needed && seen.insert(command) {
-                    total += 1;
-                    single_lines += usize::from(command.single_line);
+                if count.needs(command.kind) && seen.insert(command) {
+                    count.record(command.kind);
                     true
                 } else {
                     false
@@ -820,20 +811,23 @@ impl RecentCommands {
         let mut keep = keep.into_iter();
         self.commands.retain(|_| keep.next().unwrap());
         self.commands.reverse();
+        count
     }
 
     fn finish(
         mut self,
         source: ShellHistorySource,
-    ) -> Vec<ShellHistoryEntry> {
-        self.compact();
-        self.commands
+    ) -> (Vec<ShellHistoryEntry>, RetentionCount) {
+        let count = self.compact();
+        let entries = self
+            .commands
             .into_iter()
             .map(|command| ShellHistoryEntry {
                 command: command.text,
                 source,
             })
-            .collect()
+            .collect();
+        (entries, count)
     }
 }
 
@@ -1484,7 +1478,7 @@ mod tests {
         for command in ["zero", "one", "two", "three"] {
             recent.push(command);
         }
-        let entries = recent.finish(ShellHistorySource::Bash);
+        let (entries, _) = recent.finish(ShellHistorySource::Bash);
         assert_eq!(
             entries
                 .into_iter()
@@ -1503,7 +1497,7 @@ mod tests {
         for command in ["old", "one", "two", "one", "one"] {
             recent.push(command);
         }
-        let entries = recent.finish(ShellHistorySource::Bash);
+        let (entries, _) = recent.finish(ShellHistorySource::Bash);
         assert_eq!(
             entries
                 .into_iter()

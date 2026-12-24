@@ -320,8 +320,8 @@ pub(crate) fn launch_from_endpoint(
     argument: Option<String>,
 ) -> crate::session::SessionLaunch {
     crate::session::SessionLaunch {
-        environment: target.shell_history.environment.clone(),
-        umask: target.launch_umask,
+        environment: target.launch.environment.clone(),
+        umask: target.launch.umask,
         directory_source: Some(crate::session::LaunchDirectorySource {
             foreground: target.foreground.clone(),
             reported: target
@@ -329,7 +329,7 @@ pub(crate) fn launch_from_endpoint(
                 .lock()
                 .shell_filesystem_directory()
                 .map(std::path::Path::to_owned),
-            initial: target.shell_history.directory.clone(),
+            initial: target.launch.directory.clone(),
             home: super::session_completion_home(target),
             argument,
         }),
@@ -468,8 +468,8 @@ mod tests {
             TestTerm::new_80x24().inner,
             "cd / && printf ready && exec cat",
         );
-        endpoint.shell_history.directory = Some(PathBuf::from("/var"));
-        endpoint.launch_umask = Some(0o077);
+        endpoint.launch.directory = Some(PathBuf::from("/var"));
+        endpoint.launch.umask = Some(0o077);
         let timeout = Duration::from_secs(5);
         assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
@@ -508,7 +508,7 @@ mod tests {
             .endpoints
             .get_mut(&tab)
             .unwrap()
-            .shell_history
+            .launch
             .environment = Some(vec![("HOME".into(), home.clone().into_os_string())].into());
         for action in [Action::OpenWindow, Action::NewTab] {
             assert!(run_local_command_palette_invocation(

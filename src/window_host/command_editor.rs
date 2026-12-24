@@ -18,13 +18,18 @@ use super::TabId;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CommandEditorContext {
-    pub(crate) current_dir: Option<PathBuf>,
-    pub(crate) filesystem_dir: Option<PathBuf>,
+    pub(super) current_dir: Option<PathBuf>,
+    pub(super) physical_dir: Option<PathBuf>,
+    pub(super) shell_history_file: Option<terminal41::ShellHistoryFile>,
     pub(crate) bracketed_paste: bool,
     pub(crate) bash_multiline_replay: bool,
 }
 
 impl CommandEditorContext {
+    pub(super) fn filesystem_dir(&self) -> Option<&std::path::Path> {
+        self.physical_dir.as_deref().or(self.current_dir.as_deref())
+    }
+
     pub(super) fn can_replay_multiline(
         &self,
         shell: Option<hooks41::Shell>,
@@ -42,13 +47,19 @@ pub(crate) fn command_editor_view_context(terminal: &Terminal) -> Option<Command
     {
         return None;
     }
+    let (current_dir, physical_dir) = match terminal.shell_prompt_directory() {
+        Some((logical, physical)) => (Some(logical.to_owned()), Some(physical.to_owned())),
+        None => (
+            terminal
+                .local_reported_directory()
+                .map(std::path::Path::to_owned),
+            None,
+        ),
+    };
     Some(CommandEditorContext {
-        current_dir: terminal
-            .local_reported_directory()
-            .map(std::path::Path::to_owned),
-        filesystem_dir: terminal
-            .shell_filesystem_directory()
-            .map(std::path::Path::to_owned),
+        current_dir,
+        physical_dir,
+        shell_history_file: terminal.shell_prompt_history_file().cloned(),
         bracketed_paste: terminal.modes.bracketed_paste,
         bash_multiline_replay: terminal.bash_multiline_replay(),
     })

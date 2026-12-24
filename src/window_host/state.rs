@@ -83,8 +83,7 @@ pub(crate) enum WindowMessage {
     },
     RemoveInputEndpoint(TabId),
     RecentHistoryLoaded {
-        cwd: PathBuf,
-        limit: usize,
+        key: RecentHistoryKey,
         entries: Option<Vec<HistoryEntry>>,
     },
     AllHistoryLoaded(u64, Result<super::HistoryDeletionView, String>),
@@ -297,15 +296,20 @@ pub(crate) struct InputEndpoint {
     pub(crate) shell_editing: super::shell_editing::ShellEditing,
     pub(crate) pending_local_paste: Option<PendingLocalPaste>,
     pub(crate) shell_history: SessionShellHistory,
-    /// The original launcher's mask for follow-up tabs and windows.
-    pub(crate) launch_umask: Option<u16>,
+    pub(crate) launch: SessionLaunchData,
     pub(crate) route: Arc<SessionRoute>,
 }
 
 #[derive(Default)]
-pub(crate) struct SessionShellHistory {
+pub(crate) struct SessionLaunchData {
     pub(crate) environment: Option<LaunchEnvironment>,
     pub(crate) directory: Option<PathBuf>,
+    /// The original launcher's mask for follow-up tabs and windows.
+    pub(crate) umask: Option<u16>,
+}
+
+#[derive(Default)]
+pub(crate) struct SessionShellHistory {
     pub(crate) provider: ShellHistoryProvider,
     pub(crate) loaded: Option<(usize, Arc<[HistoryEntry]>)>,
     pub(crate) loading: bool,
@@ -678,9 +682,7 @@ pub(crate) struct CommandRuntime {
     pub(crate) path_completions: super::command_runtime::PathCompletions,
     pub(crate) catalogs: crate::command_catalog::CommandCatalogs,
     pub(crate) history_writer: Rc<RefCell<Option<HistoryWriter>>>,
-    pub(crate) recent_history: Option<RecentHistory>,
-    pub(crate) recent_history_loading: bool,
-    pub(crate) recent_history_retry: Option<(PathBuf, usize, Instant)>,
+    pub(crate) recent_history: HashMap<RecentHistoryKey, RecentHistory>,
 }
 
 impl CommandRuntime {
@@ -690,18 +692,31 @@ impl CommandRuntime {
             path_completions: Default::default(),
             catalogs: Default::default(),
             history_writer,
-            recent_history: None,
-            recent_history_loading: false,
-            recent_history_retry: None,
+            recent_history: Default::default(),
         }
     }
 }
 
-pub(crate) struct RecentHistory {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RecentHistoryKey {
     pub(crate) cwd: PathBuf,
     pub(crate) limit: usize,
+    pub(crate) physical: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct RecentHistory {
     pub(crate) entries: Arc<[HistoryEntry]>,
-    pub(crate) received_at: Instant,
+    pub(crate) load: RecentHistoryLoad,
+    pub(crate) next_load: Option<Instant>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub(crate) enum RecentHistoryLoad {
+    #[default]
+    Idle,
+    Pending,
+    Invalidated,
 }
 
 pub(crate) struct RenderRuntime {

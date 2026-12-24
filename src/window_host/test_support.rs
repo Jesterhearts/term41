@@ -400,7 +400,7 @@ fn test_pty_with_options(
         shell_editing: Default::default(),
         pending_local_paste: None,
         shell_history: Default::default(),
-        launch_umask: None,
+        launch: Default::default(),
         route: Arc::new(crate::session::SessionRoute {
             background_header: Default::default(),
             presented: Default::default(),

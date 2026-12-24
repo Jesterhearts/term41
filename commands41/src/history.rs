@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use utils41::ReplayEligibility;
 use utils41::replay_eligibility;
+use utils41::replay_retention::RetentionLimit;
 
 use crate::EditorSelection;
 use crate::undo::UndoHistory;
@@ -191,15 +192,13 @@ pub(super) fn push(
         // Keep enough older single-line commands to fill recall even when a
         // later prompt cannot replay the newer multiline commands.
         local.reverse();
-        let mut total = 0;
-        let mut single_lines = 0;
+        let limit = RetentionLimit::replay(max_history);
+        let mut count = limit.count();
         local.retain(|command| {
-            let single_line = replay_eligibility(command) == ReplayEligibility::SingleLine;
-            if total >= max_history && (!single_line || single_lines >= max_history) {
+            let Some(kind) = limit.classify(command).filter(|&kind| count.needs(kind)) else {
                 return false;
-            }
-            total += 1;
-            single_lines += usize::from(single_line);
+            };
+            count.record(kind);
             true
         });
         local.reverse();

@@ -166,8 +166,8 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
     let (first_tab, mut first_endpoint, _first_reader) = test_tab_pty(first, "exec cat");
     let (second_tab, second_endpoint, _second_reader) = test_tab_pty(second, "exec cat");
     let dir = tempfile::tempdir().unwrap();
-    first_endpoint.shell_history.directory = Some(dir.path().to_owned());
-    first_endpoint.shell_history.environment = Some(
+    first_endpoint.launch.directory = Some(dir.path().to_owned());
+    first_endpoint.launch.environment = Some(
         vec![
             ("SHELL".into(), "/bin/sh".into()),
             ("HOME".into(), dir.path().as_os_str().to_owned()),
@@ -330,49 +330,52 @@ fn a_late_history_reply_cannot_open_over_the_palette() {
 #[test]
 fn a_failed_history_read_keeps_cached_entries_and_delays_retries() {
     let (mut host, _) = headless_host();
-    let cwd = std::path::PathBuf::from("directory");
-    let limit = 10;
+    let key = super::RecentHistoryKey {
+        cwd: "directory".into(),
+        limit: 10,
+        physical: false,
+    };
     host.handle_message(WindowMessage::RecentHistoryLoaded {
-        cwd: cwd.clone(),
-        limit,
+        key: key.clone(),
         entries: None,
     })
     .unwrap();
-    assert!(host.command.recent_history.is_none());
-    let (failed_cwd, failed_limit, retry_at) = host.command.recent_history_retry.as_ref().unwrap();
-    assert_eq!((failed_cwd, *failed_limit), (&cwd, limit));
-    assert!(*retry_at > std::time::Instant::now());
+    let recent = &host.command.recent_history[&key];
+    assert!(recent.entries.is_empty());
+    assert!(recent.load == super::RecentHistoryLoad::Idle);
+    assert!(recent.next_load.unwrap() > std::time::Instant::now());
 
     for entries in [
         Some(vec![commands41::HistoryEntry::external("retained")]),
         None,
     ] {
         host.handle_message(WindowMessage::RecentHistoryLoaded {
-            cwd: cwd.clone(),
-            limit,
+            key: key.clone(),
             entries,
         })
         .unwrap();
     }
     assert_eq!(
-        host.command.recent_history.as_ref().unwrap().entries[0].command,
+        host.command.recent_history[&key].entries[0].command,
         "retained"
     );
     host.handle_message(WindowMessage::RecentHistoryLoaded {
-        cwd,
-        limit,
+        key: key.clone(),
         entries: Some(Vec::new()),
     })
     .unwrap();
-    assert!(
-        host.command
-            .recent_history
-            .as_ref()
-            .unwrap()
-            .entries
-            .is_empty()
-    );
-    assert!(host.command.recent_history_retry.is_none());
+    assert!(host.command.recent_history[&key].entries.is_empty());
+
+    host.command.recent_history.get_mut(&key).unwrap().load = super::RecentHistoryLoad::Pending;
+    host.invalidate_persistent_history();
+    host.handle_message(WindowMessage::RecentHistoryLoaded {
+        key: key.clone(),
+        entries: Some(vec![commands41::HistoryEntry::external("stale")]),
+    })
+    .unwrap();
+    let recent = &host.command.recent_history[&key];
+    assert!(recent.entries.is_empty());
+    assert!(recent.next_load.is_none());
 }
 
 #[cfg(unix)]
@@ -1311,7 +1314,7 @@ fn a_new_transfer_window_delivers_queued_text_only_when_its_tab_attaches() {
         "TERM41_TRANSFER_TEST".into(),
         "from the attached tab".into(),
     )];
-    endpoint.shell_history.environment = Some(environment.clone().into());
+    endpoint.launch.environment = Some(environment.clone().into());
     host.input.endpoints.insert(id, endpoint);
     host.finish_input_transfer(id);
     host.finish_input_transfer(id);

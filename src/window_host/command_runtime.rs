@@ -209,9 +209,17 @@ pub(crate) fn refresh_command_editor_view(host: &mut WindowHost) {
 impl WindowHost {
     pub(crate) fn invalidate_persistent_history(&mut self) {
         super::history_actions::refresh_history_deletion(self);
-        self.command.recent_history = None;
+        self.command.recent_history.retain(|_, recent| {
+            if recent.load == super::RecentHistoryLoad::Idle {
+                return false;
+            }
+            // Let the pending reply retire the request without restoring stale
+            // entries.
+            recent.entries = Arc::default();
+            recent.load = super::RecentHistoryLoad::Invalidated;
+            true
+        });
         self.command.merged_history = Default::default();
-        self.command.recent_history_retry = None;
         for endpoint in self.input.endpoints.values_mut() {
             endpoint.command_editor.invalidate_history_completions();
         }
@@ -321,19 +329,17 @@ fn editor_command_words(
     host: &mut WindowHost,
     tab_id: TabId,
     config: &CommandEditorConfig,
+    current_dir: Option<&Path>,
 ) -> crate::command_catalog::CommandCatalog {
     let Some(endpoint) = host.input.endpoints.get(&tab_id) else {
         return Default::default();
     };
-    let terminal = endpoint.terminal.lock();
-    let current_dir = terminal.shell_filesystem_directory();
     let key = CatalogKey::new(
         config,
-        endpoint.shell_history.environment.as_deref(),
+        endpoint.launch.environment.as_deref(),
         current_dir,
         endpoint.hooked_shell,
     );
-    drop(terminal);
     let proxy = host.render.event_proxy.clone();
     host.command.catalogs.get_or_load(key, |key| {
         runtime41::spawn_blocking(move || {
@@ -351,9 +357,8 @@ pub(super) fn prepare_command_editor_settings(
     context: super::CommandEditorContext,
     retry_path_completion: bool,
 ) -> Option<EditorSettings> {
-    let catalog = editor_command_words(host, tab_id, config);
-    let history_entries =
-        command_editor_history_entries(host, tab_id, config, context.current_dir.as_deref());
+    let catalog = editor_command_words(host, tab_id, config, context.filesystem_dir());
+    let history_entries = command_editor_history_entries(host, tab_id, config, &context);
     if retry_path_completion {
         host.command
             .path_completions
@@ -369,7 +374,7 @@ pub(super) fn prepare_command_editor_settings(
         command_completions: config.command_completions.clone(),
         history_entries,
         vim_mode: config.vim_mode,
-        current_dir: context.filesystem_dir,
+        current_dir: context.physical_dir.or(context.current_dir),
         home_dir: session_completion_home(target),
         max_history: config.max_history,
         allow_multiline_history,
@@ -381,7 +386,7 @@ pub(super) fn prepare_command_editor_settings(
 
 pub(crate) fn session_completion_home(target: &super::InputEndpoint) -> Option<PathBuf> {
     shellhist41::ShellHistoryContext {
-        environment: target.shell_history.environment.as_deref(),
+        environment: target.launch.environment.as_deref(),
         cwd: None,
     }
     .home_directory()
@@ -402,7 +407,7 @@ fn path_completion_request(
     let target = host.input.endpoints.get(&id)?;
     let context = command_editor_view_context(&target.terminal.lock())?;
     let settings = EditorSettings {
-        current_dir: context.filesystem_dir,
+        current_dir: context.physical_dir.or(context.current_dir),
         home_dir: session_completion_home(target),
         escape_character: target
             .hooked_shell
@@ -497,7 +502,9 @@ fn relative_completion_uses_the_directory_captured_before_a_link_swap() {
     let (mut host, events) = super::test_support::headless_host();
     let id = TabId(1);
     let (mut endpoint, _pty, _reader) = super::test_support::test_pty(id, term.inner, "exec cat");
-    endpoint.shell_history.environment = Some(vec![("PATH".into(), "bin".into())].into());
+    endpoint.launch.environment = Some(vec![("PATH".into(), "bin".into())].into());
+    *host.command.history_writer.borrow_mut() =
+        crate::history_runtime::spawn_history_writer(root.path().join("history.sqlite3"), || {});
     commands41::apply_input(
         &mut endpoint.command_editor,
         commands41::EditorInput::Insert("cat ./file-".into()),
@@ -506,8 +513,9 @@ fn relative_completion_uses_the_directory_captured_before_a_link_swap() {
     host.input.endpoints.insert(id, endpoint);
     let request = path_completion_request(&host, id).unwrap();
     let completions = request.scan();
+    let context = command_editor_view_context(&host.input.endpoints[&id].terminal.lock()).unwrap();
     let settings = EditorSettings {
-        current_dir: Some(first),
+        current_dir: Some(first.clone()),
         path_completion: PathCompletionSource::Background(Some(Arc::new(completions))),
         ..EditorSettings::default()
     };
@@ -520,18 +528,49 @@ fn relative_completion_uses_the_directory_captured_before_a_link_swap() {
         Some("one"),
     );
 
-    editor_command_words(&mut host, id, &CommandEditorConfig::default());
-    let crate::app::AppEvent::Window(_, WindowMessage::CommandCatalogLoaded(catalog)) =
-        events.recv_timeout(Duration::from_secs(5)).unwrap()
-    else {
-        panic!("expected the executable catalog");
+    terminal41::TerminalProcessor::new().process_bytes(
+        &mut host.input.endpoints[&id].terminal.lock(),
+        format!(
+            "\x1b]7;file://localhost{0}\x07\x1b]133;P;term41=path-test;file://localhost{0}\x07\
+             \x1b]133;A\x07\x1b]133;B;term41=path-test\x07",
+            second.display()
+        )
+        .as_bytes(),
+    );
+    let current = command_editor_view_context(&host.input.endpoints[&id].terminal.lock()).unwrap();
+    assert_eq!(current.filesystem_dir(), Some(second.as_path()));
+    let config = CommandEditorConfig {
+        deep_history_integration: false,
+        ..Default::default()
     };
+    let settings =
+        prepare_command_editor_settings(&mut host, id, &config, context.clone(), false).unwrap();
+    assert_eq!(settings.current_dir.as_deref(), Some(first.as_path()));
+    let mut catalog = None;
+    for _ in 0..2 {
+        match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            crate::app::AppEvent::Window(_, WindowMessage::CommandCatalogLoaded(loaded)) => {
+                catalog = Some(loaded);
+            }
+            crate::app::AppEvent::Window(
+                _,
+                WindowMessage::RecentHistoryLoaded { key, entries },
+            ) => {
+                assert_eq!(key.cwd, first);
+                assert!(key.physical);
+                host.handle_message(WindowMessage::RecentHistoryLoaded { key, entries })
+                    .unwrap();
+            }
+            _ => panic!("expected a command catalog or history result"),
+        }
+    }
+    let catalog = catalog.unwrap();
     assert!(catalog.names().iter().any(|name| name == "tool-one"));
     assert!(!catalog.names().iter().any(|name| name == "tool-two"));
     host.handle_message(WindowMessage::CommandCatalogLoaded(catalog))
         .unwrap();
-    let cached = editor_command_words(&mut host, id, &CommandEditorConfig::default());
-    assert!(cached.names().iter().any(|name| name == "tool-one"));
+    let cached = prepare_command_editor_settings(&mut host, id, &config, context, false).unwrap();
+    assert!(cached.command_words.iter().any(|name| name == "tool-one"));
 }
 
 const MAX_PATH_SCANS: usize = 8;

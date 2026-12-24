@@ -326,9 +326,9 @@ impl WindowHost {
                         limit,
                         Instant::now()
                             + if entries.is_some() {
-                                std::time::Duration::from_secs(30)
+                                Duration::from_secs(30)
                             } else {
-                                std::time::Duration::from_secs(5)
+                                Duration::from_secs(5)
                             },
                     ));
                     endpoint.shell_history.loaded = entries.map(|entries| (limit, entries.into()));
@@ -576,25 +576,18 @@ impl WindowHost {
                     self.input.closing_tabs.remove(&id);
                 }
             }
-            WindowMessage::RecentHistoryLoaded {
-                cwd,
-                limit,
-                entries,
-            } => {
-                self.command.recent_history_loading = false;
-                if let Some(entries) = entries {
-                    self.command.recent_history_retry = None;
-                    self.command.recent_history = Some(super::RecentHistory {
-                        cwd,
-                        limit,
-                        entries: entries.into(),
-                        received_at: Instant::now(),
-                    });
-                    refresh_command_editor_view(self);
+            WindowMessage::RecentHistoryLoaded { key, entries } => {
+                let recent = self.command.recent_history.entry(key).or_default();
+                if std::mem::take(&mut recent.load) == super::RecentHistoryLoad::Invalidated {
+                    recent.next_load = None;
                 } else {
-                    self.command.recent_history_retry =
-                        Some((cwd, limit, Instant::now() + Duration::from_secs(1)));
+                    recent.next_load =
+                        Some(Instant::now() + super::history_actions::RECENT_HISTORY_REFRESH);
+                    if let Some(entries) = entries {
+                        recent.entries = entries.into();
+                    }
                 }
+                refresh_command_editor_view(self);
             }
             WindowMessage::AllHistoryLoaded(generation, entries) => {
                 super::show_history_deletion(self, generation, entries);

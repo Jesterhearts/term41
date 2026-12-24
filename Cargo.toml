@@ -167,6 +167,7 @@ tracing.workspace              = true
 tracing-appender               = "0.2.5"
 tracing-subscriber             = { version = "0.3.23", features = ["env-filter"] }
 unicode-segmentation.workspace = true
+utils41.workspace              = true
 vtepp.workspace                = true
 winit.workspace                = true
 

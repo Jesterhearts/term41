@@ -7,6 +7,8 @@
 //! interpolation are available without any features. PNG decoding requires
 //! `png`.
 
+pub mod replay_retention;
+
 #[cfg(feature = "palette")]
 use palette::Srgb;
 

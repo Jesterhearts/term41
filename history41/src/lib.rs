@@ -33,8 +33,8 @@ use rusqlite::Transaction;
 use rusqlite::TransactionBehavior;
 use rusqlite::params;
 use tether_map::LinkedHashMap;
-use utils41::ReplayEligibility;
-use utils41::replay_eligibility;
+use utils41::replay_retention::RetentionCount;
+use utils41::replay_retention::RetentionLimit;
 
 const MILLIS_PER_SEC: u64 = 1_000;
 const DEFAULT_MAX_ENTRIES_PER_CWD: usize = 200;
@@ -354,7 +354,8 @@ pub fn recent_commands_in_directory(
     query: HistoryQuery,
     key: DirectoryKey,
 ) -> Result<Vec<HistoryEntry>, HistoryError> {
-    recent_commands_matching(store, query, key, RecentCommandSelection::All)
+    let limit = RetentionLimit::all(query.limit);
+    recent_commands_matching(store, query, key, limit)
 }
 
 /// Return the newest replayable commands, with enough older single-line entries
@@ -364,20 +365,15 @@ pub fn recent_commands_for_replay(
     query: HistoryQuery,
     key: DirectoryKey,
 ) -> Result<Vec<HistoryEntry>, HistoryError> {
-    recent_commands_matching(store, query, key, RecentCommandSelection::Replayable)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RecentCommandSelection {
-    All,
-    Replayable,
+    let limit = RetentionLimit::replay(query.limit);
+    recent_commands_matching(store, query, key, limit)
 }
 
 fn recent_commands_matching(
     store: &HistoryStore,
     query: HistoryQuery,
     key: DirectoryKey,
-    selection: RecentCommandSelection,
+    limit: RetentionLimit,
 ) -> Result<Vec<HistoryEntry>, HistoryError> {
     if query.limit == 0 {
         return Ok(Vec::new());
@@ -387,12 +383,11 @@ fn recent_commands_matching(
     let transaction = conn.transaction()?;
     let mut recent = RecentCommands {
         entries: HistoryEntryMap::with_capacity(query.limit.min(1024)),
-        limit: query.limit,
-        selection,
-        single_line_count: 0,
+        limit,
+        count: limit.count(),
     };
     append_recent_cwd_entries(&transaction, &key.0, &mut recent)?;
-    if query.include_global_fallback && !recent.is_full() {
+    if query.include_global_fallback && !recent.count.is_full() {
         append_global_fallback(&transaction, &mut recent)?;
     }
     transaction.commit()?;
@@ -627,40 +622,26 @@ fn append_global_fallback(
 
 struct RecentCommands {
     entries: HistoryEntryMap,
-    limit: usize,
-    selection: RecentCommandSelection,
-    single_line_count: usize,
+    limit: RetentionLimit,
+    count: RetentionCount,
 }
 
 impl RecentCommands {
-    fn is_full(&self) -> bool {
-        self.entries.len() >= self.limit
-            && (self.selection == RecentCommandSelection::All
-                || self.single_line_count >= self.limit)
-    }
-
     fn append(
         &mut self,
         rows: impl Iterator<Item = rusqlite::Result<HistoryEntry>>,
     ) -> Result<(), HistoryError> {
         for row in rows {
             let entry = row?;
-            let single_line = match self.selection {
-                RecentCommandSelection::All => false,
-                RecentCommandSelection::Replayable => match replay_eligibility(&entry.command) {
-                    ReplayEligibility::SingleLine => true,
-                    ReplayEligibility::Multiline => false,
-                    ReplayEligibility::Blank | ReplayEligibility::UnsupportedControl => continue,
-                },
+            let Some(kind) = self.limit.classify(&entry.command) else {
+                continue;
             };
-            if (self.entries.len() >= self.limit && !single_line)
-                || self.entries.get(&entry.command).is_some()
-            {
+            if !self.count.needs(kind) || self.entries.get(&entry.command).is_some() {
                 continue;
             }
-            self.single_line_count += usize::from(single_line);
+            self.count.record(kind);
             self.entries.insert(entry.command.clone(), entry);
-            if self.is_full() {
+            if self.count.is_full() {
                 break;
             }
         }

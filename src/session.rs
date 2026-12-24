@@ -34,7 +34,7 @@ use crate::app::WindowProxy;
 use crate::output_recording::RecorderControl;
 use crate::output_recording::RecordingEnd;
 use crate::window_host::InputEndpoint;
-use crate::window_host::SessionShellHistory;
+use crate::window_host::SessionLaunchData;
 use crate::window_host::Tab;
 use crate::window_host::TabId;
 use crate::window_host::TabMessage;
@@ -622,7 +622,7 @@ pub(crate) fn spawn_session(
         pending_permissions: Mutex::default(),
     });
 
-    let history_directory = cwd.clone().or_else(|| {
+    let launch_directory = cwd.clone().or_else(|| {
         if environment.is_none() {
             std::env::current_dir().ok()
         } else {
@@ -793,12 +793,12 @@ pub(crate) fn spawn_session(
             hooked_shell: pty.hooked_shell(),
             shell_editing: Default::default(),
             pending_local_paste: None,
-            shell_history: SessionShellHistory {
+            shell_history: Default::default(),
+            launch: SessionLaunchData {
                 environment,
-                directory: history_directory,
-                ..SessionShellHistory::default()
+                directory: launch_directory,
+                umask,
             },
-            launch_umask: umask,
             route: route.clone(),
         },
         tab: Tab {
