@@ -40,7 +40,7 @@ def flood(path, visual):
     with open(path, "w", buffering=1) as events:
 
         def report(kind):
-            print(kind, time.monotonic_ns(), file=events)
+            print(kind, time.perf_counter_ns(), file=events)
 
         signal.signal(signal.SIGINT, lambda *_: report("interrupt"))
         writer = os.fork()
@@ -289,7 +289,7 @@ def measure(args, home):
                 began = time.monotonic()
                 for _ in range(args.samples):
                     time.sleep(0.037)
-                    start = time.monotonic_ns()
+                    start = time.perf_counter_ns()
                     submit(symbol, kind == "interrupt")
                     values.append((receive(events, kind) - start) / 1e6)
                 p95 = sorted(values)[(95 * len(values) - 1) // 100]

@@ -92,9 +92,9 @@ def windows_flood(path):
     writer.start()
     try:
         with open(path, "w", buffering=1) as events:
-            print("ready", time.monotonic_ns(), file=events)
+            print("ready", time.perf_counter_ns(), file=events)
             while msvcrt.getwch() != "q":
-                print("key", time.monotonic_ns(), file=events)
+                print("key", time.perf_counter_ns(), file=events)
     finally:
         stopped.set()
         writer.join(timeout=1)
