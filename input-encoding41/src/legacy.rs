@@ -2,6 +2,7 @@ use vte_mode41::C1Mode;
 use vte_mode41::KeyboardModes;
 use vte_mode41::KittyKeys;
 use vte_mode41::ModifyOtherKeys;
+use vte_mode41::udk_selector;
 use winit::keyboard::Key;
 use winit::keyboard::KeyCode;
 use winit::keyboard::KeyLocation;
@@ -295,24 +296,25 @@ pub fn legacy_encode_named(
 
 /// Return the F6-F20 tilde codes, which also serve as DEC UDK selectors.
 pub fn function_key_tilde_code(key: NamedKey) -> Option<u16> {
-    Some(match key {
-        NamedKey::F6 => 17,
-        NamedKey::F7 => 18,
-        NamedKey::F8 => 19,
-        NamedKey::F9 => 20,
-        NamedKey::F10 => 21,
-        NamedKey::F11 => 23,
-        NamedKey::F12 => 24,
-        NamedKey::F13 => 25,
-        NamedKey::F14 => 26,
-        NamedKey::F15 => 28,
-        NamedKey::F16 => 29,
-        NamedKey::F17 => 31,
-        NamedKey::F18 => 32,
-        NamedKey::F19 => 33,
-        NamedKey::F20 => 34,
+    let function_key = match key {
+        NamedKey::F6 => 6,
+        NamedKey::F7 => 7,
+        NamedKey::F8 => 8,
+        NamedKey::F9 => 9,
+        NamedKey::F10 => 10,
+        NamedKey::F11 => 11,
+        NamedKey::F12 => 12,
+        NamedKey::F13 => 13,
+        NamedKey::F14 => 14,
+        NamedKey::F15 => 15,
+        NamedKey::F16 => 16,
+        NamedKey::F17 => 17,
+        NamedKey::F18 => 18,
+        NamedKey::F19 => 19,
+        NamedKey::F20 => 20,
         _ => return None,
-    })
+    };
+    udk_selector(function_key)
 }
 
 fn legacy_direct_key(
@@ -486,6 +488,31 @@ mod tests {
             assert!(value.eq_ignore_ascii_case(hex(&encode(app_cursor)).as_bytes()));
             assert_eq!(encode(false), normal);
         }
+    }
+
+    #[test]
+    fn programmable_function_keys_keep_their_dec_selectors() {
+        for (key, selector) in [
+            (NamedKey::F6, 17),
+            (NamedKey::F7, 18),
+            (NamedKey::F8, 19),
+            (NamedKey::F9, 20),
+            (NamedKey::F10, 21),
+            (NamedKey::F11, 23),
+            (NamedKey::F12, 24),
+            (NamedKey::F13, 25),
+            (NamedKey::F14, 26),
+            (NamedKey::F15, 28),
+            (NamedKey::F16, 29),
+            (NamedKey::F17, 31),
+            (NamedKey::F18, 32),
+            (NamedKey::F19, 33),
+            (NamedKey::F20, 34),
+        ] {
+            assert_eq!(function_key_tilde_code(key), Some(selector), "{key:?}");
+        }
+        assert_eq!(function_key_tilde_code(NamedKey::F5), None);
+        assert_eq!(function_key_tilde_code(NamedKey::F21), None);
     }
 
     #[test]

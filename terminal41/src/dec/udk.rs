@@ -299,7 +299,7 @@ impl UdkState {
         definition: Vec<u8>,
         max_storage_bytes: usize,
     ) -> bool {
-        if !is_definable_key(selector) {
+        if vte_mode41::udk_selector_label(selector).is_none() {
             return true;
         }
         let previous_len = self.definitions.get(&selector).map_or(0, Vec::len);
@@ -347,10 +347,6 @@ fn parse_definition(part: &[u8]) -> Option<(u16, Vec<u8>)> {
         .ok()?;
     let value = hex::decode(&part[split + 1..])?;
     Some((selector, value))
-}
-
-fn is_definable_key(selector: u16) -> bool {
-    matches!(selector, 17..=21 | 23..=26 | 28 | 29 | 31..=34)
 }
 
 #[cfg(test)]

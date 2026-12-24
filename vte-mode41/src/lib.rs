@@ -12,6 +12,8 @@ pub use keyboard::KittyFlags;
 pub use keyboard::KittyKeys;
 pub use keyboard::LegacyKeys;
 pub use keyboard::ModifyOtherKeys;
+pub use keyboard::udk_selector;
+pub use keyboard::udk_selector_label;
 
 /// DEC operating level selected by DECSCL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

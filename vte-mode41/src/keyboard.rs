@@ -1,5 +1,37 @@
 use crate::C1Mode;
 
+// Table order is the function-key number, starting with F6.
+const UDK_FUNCTION_KEYS: [(u16, &str); 15] = [
+    (17, "F6"),
+    (18, "F7"),
+    (19, "F8"),
+    (20, "F9"),
+    (21, "F10"),
+    (23, "F11"),
+    (24, "F12"),
+    (25, "F13"),
+    (26, "F14"),
+    (28, "F15"),
+    (29, "F16"),
+    (31, "F17"),
+    (32, "F18"),
+    (33, "F19"),
+    (34, "F20"),
+];
+
+/// Return the DEC UDK selector for a function-key number from 6 to 20.
+pub fn udk_selector(function_key: u8) -> Option<u16> {
+    let index = usize::from(function_key.checked_sub(6)?);
+    UDK_FUNCTION_KEYS.get(index).map(|&(selector, _)| selector)
+}
+
+/// Return the function-key label for a programmable DEC UDK selector.
+pub fn udk_selector_label(selector: u16) -> Option<&'static str> {
+    UDK_FUNCTION_KEYS
+        .iter()
+        .find_map(|&(code, label)| (code == selector).then_some(label))
+}
+
 /// Active terminal modes that affect keyboard event encoding.
 #[derive(Debug, Clone, Copy)]
 pub struct KeyboardModes {
