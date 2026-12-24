@@ -1,6 +1,18 @@
-//! Legacy Windows readers expect a packed CF_DIB alongside the original PNG.
+//! Prepare native Windows clipboard formats before replacing the clipboard.
 
 use super::Error;
+#[cfg(windows)]
+use super::Formats;
+#[cfg(windows)]
+use super::HTML;
+#[cfg(windows)]
+use super::PNG;
+#[cfg(windows)]
+use super::mime;
+#[cfg(windows)]
+use super::platform_error;
+#[cfg(windows)]
+use super::transferable;
 
 fn dib(png: &[u8]) -> Result<Vec<u8>, Error> {
     let image = super::decode_png(png)?;
@@ -22,39 +34,42 @@ fn dib(png: &[u8]) -> Result<Vec<u8>, Error> {
 }
 
 #[cfg(windows)]
-pub(super) fn write_mixed(parts: &super::Formats) -> Result<(), Error> {
-    use clipboard_win::Clipboard;
-    use clipboard_win::formats;
-    use clipboard_win::options;
-    use clipboard_win::raw;
-    use clipboard_win::register_format;
-
-    use super::HTML;
-    use super::PNG;
-    use super::mime;
-    use super::platform_error;
-    use super::transferable;
-
-    enum Part<'a> {
-        Text(&'a str),
-        Html(u32, &'a str),
-        Bytes(u32, &'a [u8]),
-        Bitmap(Vec<u8>),
+#[allow(unsafe_code)]
+pub(super) fn register_format(name: &str) -> Result<u32, Error> {
+    let mut wide: Vec<_> = name.encode_utf16().collect();
+    if wide.is_empty() || wide.len() > 255 || wide.contains(&0) {
+        return Err(Error::ClipboardNotSupported);
     }
-    // Validate and decode before taking the clipboard lock or discarding
-    // anything the user has copied.
+    wide.push(0);
+    // SAFETY: The buffer contains a single NUL-terminated UTF-16 string and
+    // stays alive for the call. Supplying it directly avoids the library's
+    // UTF-16 conversion buffer, which is one unit too short for some names.
+    unsafe { clipboard_win::raw::register_raw_format(&wide) }
+        .map(std::num::NonZeroU32::get)
+        .ok_or(Error::ClipboardNotSupported)
+}
+
+#[cfg(windows)]
+enum Part<'a> {
+    Text(&'a str),
+    Html(u32, &'a str),
+    Bytes(u32, &'a [u8]),
+    Bitmap(Vec<u8>),
+}
+
+#[cfg(windows)]
+fn prepare_write(parts: &Formats) -> Result<Vec<Part<'_>>, Error> {
     let mut prepared = Vec::new();
     for (name, bytes) in parts {
         let text = || std::str::from_utf8(bytes).map_err(|_| Error::ConversionFailure);
         if mime::is_text(name) {
             prepared.push(Part::Text(text()?));
         } else if name == HTML {
-            let html = formats::Html::new().ok_or(Error::ClipboardNotSupported)?;
+            let html = clipboard_win::formats::Html::new().ok_or(Error::ClipboardNotSupported)?;
             prepared.push(Part::Html(html.code(), text()?));
         } else if transferable(name) {
             let target = if name == PNG { "PNG" } else { name };
-            let format = register_format(target).ok_or(Error::ClipboardNotSupported)?;
-            prepared.push(Part::Bytes(format.get(), bytes));
+            prepared.push(Part::Bytes(register_format(target)?, bytes));
             if name == PNG {
                 prepared.push(Part::Bitmap(dib(bytes)?));
             }
@@ -62,6 +77,18 @@ pub(super) fn write_mixed(parts: &super::Formats) -> Result<(), Error> {
             return Err(Error::ClipboardNotSupported);
         }
     }
+    Ok(prepared)
+}
+
+#[cfg(windows)]
+pub(super) fn write_mixed(parts: &Formats) -> Result<(), Error> {
+    use clipboard_win::Clipboard;
+    use clipboard_win::formats;
+    use clipboard_win::options;
+    use clipboard_win::raw;
+
+    // Reject the whole write before discarding anything the user has copied.
+    let prepared = prepare_write(parts)?;
     let _clipboard = Clipboard::new_attempts(10).map_err(|_| Error::ClipboardOccupied)?;
     clipboard_win::empty().map_err(platform_error)?;
     for part in prepared {
@@ -74,6 +101,36 @@ pub(super) fn write_mixed(parts: &super::Formats) -> Result<(), Error> {
         .map_err(platform_error)?;
     }
     Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn custom_names_are_checked_before_replacing_the_clipboard() {
+    let mut parts = vec![(mime::TEXT.into(), b"new clipboard text".as_slice().into())];
+    for len in [51, 52, 53, 255, 256] {
+        let name = format!("application/{}", "x".repeat(len - "application/".len()));
+        parts.truncate(1);
+        parts.push((name.clone(), [0, 255].as_slice().into()));
+        if len == 256 {
+            // A valid first part must not make a rejected write publishable.
+            assert!(matches!(
+                prepare_write(&parts),
+                Err(Error::ClipboardNotSupported)
+            ));
+        } else {
+            let prepared = prepare_write(&parts).unwrap();
+            assert!(matches!(
+                prepared.as_slice(),
+                [Part::Text("new clipboard text"), Part::Bytes(format, [0, 255])]
+                    if clipboard_win::raw::format_name_big(*format).as_deref() == Some(name.as_str())
+            ));
+        }
+    }
+    parts[1].0 = "DELETE".into();
+    assert!(matches!(
+        prepare_write(&parts),
+        Err(Error::ClipboardNotSupported)
+    ));
 }
 
 #[test]

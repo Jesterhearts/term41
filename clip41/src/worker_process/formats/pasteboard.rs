@@ -9,8 +9,13 @@ use image::codecs::tiff::TiffDecoder;
 use objc2_app_kit::NSPasteboard;
 use objc2_foundation::NSString;
 
+use super::PNG;
+use super::decode_png;
 use super::image_too_large;
 use crate::MAX_CLIPBOARD_IMAGE_BYTES;
+
+const PNG_TYPE: &str = "public.png";
+const TIFF_TYPE: &str = "public.tiff";
 
 pub(super) fn read(name: &str) -> Option<Vec<u8>> {
     objc2::rc::autoreleasepool(|_| {
@@ -20,11 +25,31 @@ pub(super) fn read(name: &str) -> Option<Vec<u8>> {
 }
 
 pub(super) fn image() -> Result<ImageData<'static>, Error> {
-    let bytes = read("public.tiff").ok_or(Error::ContentNotAvailable)?;
-    decode(&bytes, MAX_CLIPBOARD_IMAGE_BYTES as u64)
+    let representations = [PNG_TYPE, PNG, TIFF_TYPE]
+        .into_iter()
+        .filter_map(|name| read(name).map(|bytes| (name, bytes)));
+    decode_image(representations)
 }
 
-fn decode(
+fn decode_image(
+    representations: impl IntoIterator<Item = (&'static str, Vec<u8>)>
+) -> Result<ImageData<'static>, Error> {
+    let mut failure = Error::ContentNotAvailable;
+    for (name, bytes) in representations {
+        let decoded = if name == TIFF_TYPE {
+            decode_tiff(&bytes, MAX_CLIPBOARD_IMAGE_BYTES as u64)
+        } else {
+            decode_png(&bytes)
+        };
+        match decoded {
+            Ok(image) => return Ok(image),
+            Err(error) => failure = error,
+        }
+    }
+    Err(failure)
+}
+
+fn decode_tiff(
     bytes: &[u8],
     limit: u64,
 ) -> Result<ImageData<'static>, Error> {
@@ -54,6 +79,41 @@ fn expansion_to_rgba_must_fit() {
     image::GrayImage::new(2, 1)
         .write_to(&mut bytes, image::ImageFormat::Tiff)
         .unwrap();
-    assert!(decode(bytes.get_ref(), 7).is_err());
-    assert_eq!(decode(bytes.get_ref(), 1024 * 1024).unwrap().bytes.len(), 8);
+    assert!(decode_tiff(bytes.get_ref(), 7).is_err());
+    assert_eq!(
+        decode_tiff(bytes.get_ref(), 1024 * 1024)
+            .unwrap()
+            .bytes
+            .len(),
+        8
+    );
+}
+
+#[test]
+fn png_only_and_tiff_fallback_preserve_mixed_transparency() {
+    let pixels = [1, 2, 3, 0, 4, 5, 6, 127, 7, 8, 9, 255];
+    let png = super::encode_png(
+        ImageData {
+            width: 3,
+            height: 1,
+            bytes: pixels.as_slice().into(),
+        },
+        1024,
+    )
+    .unwrap();
+    let mut tiff = Cursor::new(Vec::new());
+    image::RgbaImage::from_raw(3, 1, pixels.to_vec())
+        .unwrap()
+        .write_to(&mut tiff, image::ImageFormat::Tiff)
+        .unwrap();
+    let tiff = tiff.into_inner();
+    for representations in [
+        vec![(PNG_TYPE, png.clone())],
+        vec![(PNG, png), (TIFF_TYPE, b"invalid TIFF".to_vec())],
+        vec![(PNG_TYPE, b"invalid PNG".to_vec()), (TIFF_TYPE, tiff)],
+    ] {
+        let decoded = decode_image(representations).unwrap();
+        assert_eq!((decoded.width, decoded.height), (3, 1));
+        assert_eq!(decoded.bytes.as_ref(), pixels);
+    }
 }

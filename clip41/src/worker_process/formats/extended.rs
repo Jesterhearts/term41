@@ -1,6 +1,7 @@
 //! Offer all representations together on the native system clipboard.
 
 use clipboard_rs::Clipboard;
+#[cfg(not(windows))]
 use clipboard_rs::ClipboardContent;
 use clipboard_rs::ClipboardContext;
 
@@ -36,12 +37,11 @@ pub(super) fn fits_selection(parts: &Formats) -> bool {
     largest.next_multiple_of(4) + 24 + 4 <= connection.maximum_request_bytes()
 }
 
+#[cfg(not(windows))]
 fn native_name(name: &str) -> &str {
     match name {
         #[cfg(target_os = "macos")]
         PNG => "public.png",
-        #[cfg(windows)]
-        PNG => "PNG",
         _ => name,
     }
 }
@@ -61,6 +61,7 @@ fn advertised(name: &str) -> Option<&str> {
     }
 }
 
+#[cfg(not(windows))]
 fn representations(parts: &Formats) -> Result<Vec<ClipboardContent>, Error> {
     let mut contents = Vec::new();
     for (name, bytes) in parts {
@@ -95,6 +96,12 @@ pub(super) fn offered() -> Vec<String> {
 pub(super) fn read(name: &str) -> Option<Vec<u8>> {
     // The owner can decline an advertised target or change between list
     // and read. Other representations and the worker are still usable.
+    #[cfg(windows)]
+    {
+        let format = super::dib::register_format(name).ok()?;
+        clipboard_win::get_clipboard(clipboard_win::formats::RawData(format)).ok()
+    }
+    #[cfg(not(windows))]
     CONTEXT.with(|ctx| ctx.as_ref()?.get_buffer(name).ok())
 }
 
@@ -102,54 +109,47 @@ pub(super) fn transfer(op: &Operation) -> Option<Result<Formats, Error>> {
     // Keep text, HTML and image reads on the same backend even for mixed
     // requests. Some native string getters return empty text on failure.
     match op {
-        Operation::Read(_) => return None,
+        Operation::Read(_) => None,
         Operation::Write(parts)
             if parts.iter().all(|(n, _)| mime::is_text(n) || n == HTML)
                 || (parts.len() == 1 && parts[0].0 == PNG) =>
         {
-            return None;
+            None
+        }
+        Operation::List => {
+            let names = offered();
+            let mut available = Vec::new();
+            for name in names.iter().filter_map(|name| advertised(name)) {
+                if !available.contains(&name) {
+                    available.push(name);
+                }
+                if available.len() == mime::MAX_TYPES {
+                    break;
+                }
+            }
+            (!available.is_empty()).then(|| Ok(mime::list(available.into_iter().map(String::from))))
         }
         #[cfg(windows)]
-        Operation::Write(parts) if parts.iter().any(|(name, _)| name == PNG) => {
-            return Some(super::dib::write_mixed(parts).map(|()| Vec::new()));
-        }
-        _ => {}
-    }
-    CONTEXT.with(|context| {
-        let cb = context.as_ref()?;
-        match op {
-            Operation::List => {
-                let names = cb.available_formats().ok()?;
-                let mut available = Vec::new();
-                for name in names.iter().filter_map(|name| advertised(name)) {
-                    if !available.contains(&name) {
-                        available.push(name);
-                    }
-                    if available.len() == mime::MAX_TYPES {
-                        break;
-                    }
-                }
-                if available.is_empty() {
-                    return None;
-                }
-                Some(Ok(mime::list(available.into_iter().map(String::from))))
+        Operation::Write(parts) => Some(super::dib::write_mixed(parts).map(|()| Vec::new())),
+        #[cfg(not(windows))]
+        Operation::Write(parts) => {
+            #[cfg(target_os = "linux")]
+            if !fits_selection(parts) {
+                // Arboard supports incremental X11 image transfers.
+                return None;
             }
-            Operation::Write(parts) => {
-                #[cfg(target_os = "linux")]
-                if !fits_selection(parts) {
-                    // Arboard supports incremental X11 image transfers.
-                    return None;
-                }
+            CONTEXT.with(|context| {
+                let cb = context.as_ref()?;
                 Some(representations(parts).and_then(|contents| {
                     cb.set(contents).map_err(super::platform_error)?;
                     Ok(Vec::new())
                 }))
-            }
-            Operation::Read(_) => None,
+            })
         }
-    })
+    }
 }
 
+#[cfg(not(windows))]
 #[test]
 fn mixed_write_preserves_binary_and_rejects_selection_commands() {
     let mut parts: Formats = vec![
