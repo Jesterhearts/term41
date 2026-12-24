@@ -416,7 +416,7 @@ impl KittyImageStore {
         let previous_bytes = self.images.get(&id).map_or(0, StoredImage::storage_bytes);
         self.used_bytes
             .saturating_sub(previous_bytes)
-            .saturating_add(image_storage_bytes(image))
+            .saturating_add(image.byte_len().unwrap_or(usize::MAX))
     }
 
     /// Return the root frame stored under `id`, if any.
@@ -663,14 +663,6 @@ impl KittyImageStore {
         self.remove(id);
         true
     }
-}
-
-fn image_storage_bytes(image: &DecodedImage) -> usize {
-    image
-        .frames
-        .iter()
-        .map(|frame| frame.pixels.len())
-        .sum::<usize>()
 }
 
 #[cfg(test)]

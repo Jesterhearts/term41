@@ -11,9 +11,8 @@ use vte_mode41::C1Mode;
 use super::CellDimensions;
 use super::KittyDecode;
 use super::KittyTransmissionState;
+use super::SpatialPlacementDelete;
 use super::animation;
-use super::deletion::SpatialDelete;
-use super::deletion::SpatialDeleteHit;
 use super::finish_kitty_transmission;
 use super::kitty_decode_limit;
 use super::placement::KittyPlacementAnchor;
@@ -23,6 +22,7 @@ use super::placement::placement_anchor;
 use super::placement::relative_placement;
 use super::response_image_id;
 use super::send_kitty_response;
+use super::spatial::SpatialDeleteHit;
 use crate::Screen;
 use crate::Terminal;
 use crate::TerminalLimits;
@@ -32,9 +32,11 @@ use crate::image::PendingKittyRoot;
 use crate::image::PlacementAnchor;
 use crate::image::PlacementParent;
 use crate::image::RelativePlacement;
+use crate::image::VirtualParent;
 use crate::image::positioned_kitty_anchor;
 use crate::image::resolve_placement_anchor;
 use crate::image::screen_images;
+use crate::protocol_state::TerminalImageState;
 use crate::screen;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,15 +169,15 @@ pub(super) fn replacement_identity(
 }
 
 pub(super) fn record_file_requests(
-    terminal: &mut Terminal,
+    images: &mut TerminalImageState,
+    cell_size: CellDimensions,
     cmd: &KittyCommand,
     previous_identity: Option<(u32, u64)>,
     requests: &mut [KittyFileRequest],
 ) {
     let root = replacement_id(cmd);
-    let cell_size = CellDimensions::from_terminal(terminal);
-    let pending = &mut terminal.images.pending_kitty_roots;
-    let displays = &mut terminal.images.pending_kitty_displays;
+    let pending = &mut images.pending_kitty_roots;
+    let displays = &mut images.pending_kitty_displays;
     for request in requests {
         if let KittyFileAction::Transmit {
             target: Some(target),
@@ -210,18 +212,18 @@ pub(super) fn record_file_requests(
         }
     }
     if let Some(key) = root
-        && root_identity(&terminal.images.kitty_images, cmd) != previous_identity
+        && root_identity(&images.kitty_images, cmd) != previous_identity
     {
         pending.remove(&key);
     }
 }
 
 pub(super) fn invalidate_deleted_file_requests(
-    terminal: &mut Terminal,
+    images: &mut TerminalImageState,
     cmd: &KittyCommand,
 ) {
-    let store = &terminal.images.kitty_images;
-    let pending = &mut terminal.images.pending_kitty_roots;
+    let store = &images.kitty_images;
+    let pending = &mut images.pending_kitty_roots;
     let delete_pixels = cmd.delete.is_ascii_uppercase();
     match cmd.delete.to_ascii_lowercase() {
         b'i' | b'n' => {
@@ -250,50 +252,47 @@ pub(super) fn invalidate_deleted_file_requests(
                             .is_some_and(|root| root.placement_id.is_none()))
             });
         }
-        b'z' => terminal
-            .images
+        b'z' => images
             .pending_kitty_displays
             .retain(|display| display.target.strong_count() > 0 && display.z_index != cmd.z_index),
-        0 | b'a' | b'c' | b'p' | b'q' | b'x' | b'y' => {
-            let spatial = SpatialDelete::from_command(cmd, &terminal.active, &terminal.viewport)
-                .expect("spatial selector");
-            record_spatial_delete(terminal, &spatial);
-        }
         _ => {}
     }
 }
 
+pub(super) fn pending_virtual_parents<'a>(
+    images: &'a TerminalImageState,
+    screen: &'a Screen,
+    index: &'a image41::kitty::KittyPlacementIndex,
+) -> impl Iterator<Item = VirtualParent> + 'a {
+    let document_base = screen::active_block_document_base(screen);
+    images
+        .pending_kitty_displays
+        .iter()
+        .filter_map(move |display| {
+            let target = display.target.upgrade()?;
+            if target.screen_epoch != images.screen_epoch || target.document_base != document_base {
+                return None;
+            }
+            match resolve_placement_anchor(&screen.images, index, target.relative?, None).ok()? {
+                PlacementAnchor::Virtual(parent, ..) => Some(parent),
+                PlacementAnchor::Grid(..) => None,
+            }
+        })
+}
+
 pub(super) fn record_spatial_delete(
-    terminal: &mut Terminal,
-    spatial: &SpatialDelete,
+    images: &mut TerminalImageState,
+    screen: &Screen,
+    delete: &SpatialPlacementDelete,
 ) {
-    let cell_size = CellDimensions::from_terminal(terminal);
-    let displays = &mut terminal.images.pending_kitty_displays;
+    let displays = &mut images.pending_kitty_displays;
     if displays.is_empty() {
         return;
     }
-    let screen = &terminal.active;
-    let index = terminal.images.kitty_images.placement_index();
-    let rendered_base = screen_images::image_active_rendered_base(screen);
-    let epoch = terminal.images.screen_epoch;
+    let index = images.kitty_images.placement_index();
+    let rendered_base = delete.rendered_base;
+    let epoch = images.screen_epoch;
     let document_base = screen::active_block_document_base(screen);
-    // A pending child has no entry in the screen's physical placement map.
-    let virtual_parents = displays.iter().filter_map(|display| {
-        let target = display.target.upgrade()?;
-        if target.screen_epoch != epoch || target.document_base != document_base {
-            return None;
-        }
-        match resolve_placement_anchor(&screen.images, &index, target.relative?, None).ok()? {
-            PlacementAnchor::Virtual(parent, ..) => Some(parent),
-            PlacementAnchor::Grid(..) => None,
-        }
-    });
-    let virtual_anchors = screen_images::virtual_placement_anchors_for(
-        screen,
-        terminal.viewport.cols,
-        &index,
-        virtual_parents,
-    );
     displays.retain_mut(|display| {
         let Some(target) = display.target.upgrade() else {
             return false;
@@ -309,14 +308,17 @@ pub(super) fn record_spatial_delete(
             (anchor.row as i64, i64::from(anchor.col)),
             &screen.images,
             &index,
-            || Some(&virtual_anchors),
+            || Some(&delete.virtual_anchors),
             rendered_base,
         ) else {
             return true;
         };
         let col = screen_images::active_image_screen_column(screen, rendered_base, row, col);
         // Approval must use the position and cell size at deletion time.
-        let Some(hit) = spatial.at_anchor((row, col), display.z_index, cell_size) else {
+        let Some(hit) = delete
+            .spatial
+            .at_anchor((row, col), display.z_index, delete.cell_size)
+        else {
             return true;
         };
         if let Some(geometry) = display.raw_geometry {
@@ -344,7 +346,7 @@ fn hit_intersects_geometry(
     };
     hit.intersects(
         geometry
-            .rect(cell_size.width, cell_size.height as f32)
+            .pixel_rect(cell_size.width, cell_size.height as f32)
             .unwrap_or((
                 layout.x as f32,
                 layout.y as f32,
@@ -563,7 +565,8 @@ pub(crate) fn apply_decoded_kitty_file_request(
     }
     let limits = terminal.protocol.limits;
     if decoded.as_ref().is_ok_and(|image| {
-        crate::image::decoded_bytes(image)
+        image
+            .byte_len()
             .is_none_or(|bytes| bytes > kitty_decode_limit(&request.cmd, limits))
     }) {
         send_kitty_response(

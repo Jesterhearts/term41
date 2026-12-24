@@ -103,7 +103,7 @@ pub struct Row {
     /// Color source for each background.
     pub(crate) bg_index: Vec<ColorSource>,
     /// Per-cell text attributes (bold/italic/strikethrough). Set from
-    /// `screen.attrs` at write time alongside `fg`/`bg`.
+    /// `screen.pen.attrs` at write time alongside `fg`/`bg`.
     pub(crate) attrs: Vec<CellAttrs>,
     /// Per-cell underline color override. `None` means "use the cell's
     /// foreground color" (the default). Set via SGR 58, cleared by SGR 59.

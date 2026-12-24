@@ -221,16 +221,20 @@ pub fn snapshot(
 #[cfg(windows)]
 fn allocation_granularity() -> usize {
     use std::mem::MaybeUninit;
+    use std::sync::OnceLock;
 
     use windows_sys::Win32::System::SystemInformation::GetSystemInfo;
     use windows_sys::Win32::System::SystemInformation::SYSTEM_INFO;
 
-    let mut info = MaybeUninit::<SYSTEM_INFO>::uninit();
-    // SAFETY: GetSystemInfo writes a SYSTEM_INFO to the supplied buffer.
-    unsafe {
-        GetSystemInfo(info.as_mut_ptr());
-        info.assume_init().dwAllocationGranularity as usize
-    }
+    static GRANULARITY: OnceLock<usize> = OnceLock::new();
+    *GRANULARITY.get_or_init(|| {
+        let mut info = MaybeUninit::<SYSTEM_INFO>::uninit();
+        // SAFETY: GetSystemInfo writes a SYSTEM_INFO to the supplied buffer.
+        unsafe {
+            GetSystemInfo(info.as_mut_ptr());
+            info.assume_init().dwAllocationGranularity as usize
+        }
+    })
 }
 
 /// Open an existing regular file for reading and possible deletion.

@@ -15,7 +15,7 @@ pub struct RuntimeColorOverrides {
     pub(crate) indexed: [Option<Srgba<u8>>; 256],
     pub(crate) foreground: Option<Srgba<u8>>,
     pub(crate) background: Option<Srgba<u8>>,
-    pub(crate) cursor: SpecialColor,
+    pub(crate) cursor: CursorColor,
     pub(crate) cursor_text: SpecialColor,
     pub(crate) selection_fg: SpecialColor,
     pub(crate) selection_bg: SpecialColor,
@@ -82,7 +82,10 @@ impl RuntimeColorOverrides {
     }
 
     pub fn cursor(&self) -> Option<Srgba<u8>> {
-        self.cursor.color()
+        match self.cursor {
+            CursorColor::Color(color) => Some(color),
+            _ => None,
+        }
     }
 
     pub fn cursor_text(&self) -> Option<Srgba<u8>> {
@@ -103,12 +106,29 @@ impl RuntimeColorOverrides {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CursorColor {
+    Inherit,
+    Dynamic,
+    // OSC 112 falls back to the configured foreground, unlike OSC 21.
+    Configured,
+    Color(Srgba<u8>),
+}
+
+impl From<SpecialColor> for CursorColor {
+    fn from(color: SpecialColor) -> Self {
+        match color {
+            SpecialColor::Inherit => Self::Inherit,
+            SpecialColor::Dynamic => Self::Dynamic,
+            SpecialColor::Color(color) => Self::Color(color),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SpecialColor {
     Inherit,
     Dynamic,
     Color(Srgba<u8>),
-    // OSC 112 falls back to the configured foreground, unlike OSC 21.
-    Configured,
 }
 
 impl SpecialColor {
@@ -126,7 +146,7 @@ impl Default for RuntimeColorOverrides {
             indexed: [None; 256],
             foreground: None,
             background: None,
-            cursor: SpecialColor::Inherit,
+            cursor: CursorColor::Inherit,
             cursor_text: SpecialColor::Inherit,
             selection_fg: SpecialColor::Inherit,
             selection_bg: SpecialColor::Inherit,
@@ -249,8 +269,13 @@ pub(crate) fn runtime_palette(
     if let Some(color) = overrides.background {
         palette.bg = color.color;
     }
+    palette.cursor = match overrides.cursor {
+        CursorColor::Inherit => base_palette.cursor,
+        CursorColor::Dynamic => None,
+        CursorColor::Configured => Some(base_palette.cursor.unwrap_or(base_palette.fg)),
+        CursorColor::Color(color) => Some(color.color),
+    };
     for (setting, value) in [
-        (overrides.cursor, &mut palette.cursor),
         (overrides.cursor_text, &mut palette.cursor_text),
         (overrides.selection_fg, &mut palette.selection_fg),
         (overrides.selection_bg, &mut palette.selection_bg),
@@ -258,9 +283,6 @@ pub(crate) fn runtime_palette(
         match setting {
             SpecialColor::Inherit => {}
             SpecialColor::Dynamic => *value = None,
-            SpecialColor::Configured => {
-                *value = Some(base_palette.cursor.unwrap_or(base_palette.fg))
-            }
             SpecialColor::Color(color) => {
                 *value = Some(color.color);
             }
@@ -297,16 +319,18 @@ fn mutate(
             match target {
                 DynamicColorTarget::Foreground => overrides.foreground = Some(color),
                 DynamicColorTarget::Background => overrides.background = Some(color),
-                DynamicColorTarget::Cursor => overrides.cursor = SpecialColor::Color(color),
+                DynamicColorTarget::Cursor => overrides.cursor = CursorColor::Color(color),
             }
         }
         ColorMutation::ResetDynamic(target) => match target {
             DynamicColorTarget::Foreground => overrides.foreground = None,
             DynamicColorTarget::Background => overrides.background = None,
-            DynamicColorTarget::Cursor => overrides.cursor = SpecialColor::Configured,
+            DynamicColorTarget::Cursor => overrides.cursor = CursorColor::Configured,
         },
     }
 }
+
+pub(crate) const MAX_COLOR_STACK_SLOTS: usize = 10;
 
 #[derive(Debug, Default)]
 pub(crate) struct ColorStack {
@@ -338,10 +362,10 @@ pub(crate) fn apply_stack(
                 format_args!("?{index};{depth}#Q"),
             );
         }
-        StackAction::Push(slot) => {
+        StackAction::Push(slot) if slot <= MAX_COLOR_STACK_SLOTS => {
             // Numbered slots share storage with pushes but do not move the top.
             let index = if slot == 0 {
-                if stack.depth == 10 {
+                if stack.depth == MAX_COLOR_STACK_SLOTS {
                     stack.slots.rotate_left(1);
                 } else {
                     stack.depth += 1;
@@ -355,7 +379,7 @@ pub(crate) fn apply_stack(
             }
             stack.slots[index] = Some(colors.overrides.clone());
         }
-        StackAction::Pop(slot) => {
+        StackAction::Pop(slot) if slot <= MAX_COLOR_STACK_SLOTS => {
             let saved = if slot == 0 {
                 if stack.depth == 0 {
                     return;
@@ -377,5 +401,6 @@ pub(crate) fn apply_stack(
                 );
             }
         }
+        StackAction::Push(_) | StackAction::Pop(_) => {}
     }
 }

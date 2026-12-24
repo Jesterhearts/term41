@@ -518,7 +518,12 @@ fn apply_classified(
                     *mode = 2;
                 }
                 if *mode == 2 {
-                    graphics::erase_visible_kitty_placements(terminal);
+                    graphics::erase_visible_kitty_placements(
+                        &mut terminal.images,
+                        &mut terminal.active,
+                        &terminal.viewport,
+                        (terminal.cell_width, terminal.cell_height),
+                    );
                 }
             }
             let assigning_color = matches!(
@@ -893,9 +898,9 @@ pub(super) fn place_sixel_image(
     terminal.active.images.insert(
         id,
         PlacedImage {
-            image,
             placement_charge,
-            geometry: crate::image::PlacementGeometry::Sixel(
+            kind: crate::image::PlacementKind::Sixel(
+                image,
                 crate::image::SixelPlacementGeometry {
                     cell_height: terminal.cell_height,
                     clipped_top_px: 0,
@@ -904,9 +909,6 @@ pub(super) fn place_sixel_image(
             ),
             name: None,
             id,
-            kitty_image_id: None,
-            is_kitty: false,
-            kitty_placement_id: None,
             relative_to: None,
             row,
             col,

@@ -387,9 +387,15 @@ pub(super) fn apply(
         }
         if packet.action == b"wdata" && packet.mime.is_none() && packet.payload.is_empty() {
             match transfer.finish() {
-                Ok(operation) => {
-                    clipboard::submit_kitty(term, effects, transfer.kind, operation, transfer.reply)
-                }
+                Ok(operation) => clipboard::submit_kitty(
+                    &term.clipboard,
+                    &mut term.pending_clipboard_read,
+                    &term.protocol.feature_permissions.clipboard,
+                    effects,
+                    transfer.kind,
+                    operation,
+                    transfer.reply,
+                ),
                 Err(status) => transfer.reply.status(out, status),
             }
         } else if let Err(status) = transfer.append(packet) {
@@ -501,7 +507,26 @@ pub(super) fn apply(
             .paste_grant
             .take()
             .expect("matched paste grant");
-        return clipboard::submit_paste(term, effects, kind, reply, grant.foreground, parts);
+        return clipboard::submit_paste(
+            &term.clipboard,
+            &mut term.pending_clipboard_read,
+            &term.protocol.feature_permissions.clipboard,
+            effects,
+            clipboard::PasteRead {
+                kind,
+                reply,
+                foreground: grant.foreground,
+                parts,
+            },
+        );
     }
-    clipboard::submit_kitty(term, effects, kind, operation, reply);
+    clipboard::submit_kitty(
+        &term.clipboard,
+        &mut term.pending_clipboard_read,
+        &term.protocol.feature_permissions.clipboard,
+        effects,
+        kind,
+        operation,
+        reply,
+    );
 }

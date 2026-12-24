@@ -11,7 +11,6 @@ pub(crate) mod scroll;
 
 use std::collections::VecDeque;
 
-use font41::attrs::CellAttrs;
 use palette::Srgb;
 use smol_str::SmolStr;
 
@@ -43,6 +42,7 @@ use crate::ColorPalette;
 use crate::charset::CharsetState;
 use crate::charset::UserPreferredSupplementalSet;
 use crate::color::ColorSource;
+use crate::color::PenState;
 use crate::image::PlacedImage;
 use crate::image::clear_images_for_screen_reset;
 use crate::screen::grid::AttrChangeExtent;
@@ -61,13 +61,7 @@ pub(super) const MIN_MAIN_ROWS: u32 = 1;
 #[derive(Debug, Clone, Copy)]
 pub struct SavedCursor {
     pub cursor: Cursor,
-    pub fg: Srgb<u8>,
-    pub(crate) fg_index: ColorSource,
-    pub bg: Srgb<u8>,
-    pub(crate) bg_index: ColorSource,
-    pub attrs: CellAttrs,
-    pub underline_color: Option<Srgb<u8>>,
-    pub(crate) underline_index: ColorSource,
+    pub(crate) pen: PenState,
     pub origin_mode: bool,
     pub autowrap: bool,
     pub charset: CharsetState,
@@ -105,13 +99,7 @@ pub struct StatusLine {
     pub row: Row,
     pub cursor: Cursor,
     pub(crate) saved_cursor: Option<Cursor>,
-    pub fg: Srgb<u8>,
-    pub(crate) fg_index: ColorSource,
-    pub bg: Srgb<u8>,
-    pub(crate) bg_index: ColorSource,
-    pub attrs: CellAttrs,
-    pub underline_color: Option<Srgb<u8>>,
-    pub(crate) underline_index: ColorSource,
+    pub(crate) pen: PenState,
     pub current_hyperlink: Option<HyperlinkId>,
     pub(crate) last_char: Option<PrintedCell>,
 }
@@ -126,13 +114,7 @@ impl StatusLine {
             row: Row::new(cols, fg, bg),
             cursor: Cursor::default(),
             saved_cursor: None,
-            fg,
-            fg_index: ColorSource::Default,
-            bg,
-            bg_index: ColorSource::Default,
-            attrs: CellAttrs::default(),
-            underline_color: None,
-            underline_index: ColorSource::Direct,
+            pen: PenState::new(fg, bg),
             current_hyperlink: None,
             last_char: None,
         }
@@ -156,19 +138,8 @@ pub struct Screen {
     pub(crate) active_command_block_started: bool,
     /// Cursor position within the active visible display.
     pub(crate) cursor: Cursor,
-    /// Current foreground color for new cell writes.
-    pub(crate) fg: Srgb<u8>,
-    pub(crate) fg_index: ColorSource,
-    /// Current background color for new cell writes.
-    pub(crate) bg: Srgb<u8>,
-    pub(crate) bg_index: ColorSource,
-    /// Current text attributes (bold/italic/strikethrough) applied to new cell
-    /// writes. Managed via SGR - updated by `apply_sgr`, snapshotted into
-    /// `SavedCursor` on DECSC.
-    pub(crate) attrs: CellAttrs,
-    /// Current underline color override. `None` = use foreground color.
-    pub(crate) underline_color: Option<Srgb<u8>>,
-    pub(crate) underline_index: ColorSource,
+    /// Text style used for new cells.
+    pub(crate) pen: PenState,
     /// Top row of the scroll region (0-indexed, inclusive).
     pub(crate) scroll_top: u32,
     /// Bottom row of the scroll region (0-indexed, inclusive).
@@ -296,13 +267,7 @@ impl Screen {
             switched_or_reset: false,
             active_command_block_started: false,
             cursor: Cursor::default(),
-            fg,
-            fg_index: ColorSource::Default,
-            bg,
-            bg_index: ColorSource::Default,
-            attrs: CellAttrs::default(),
-            underline_color: None,
-            underline_index: ColorSource::Direct,
+            pen: PenState::new(fg, bg),
             scroll_top: 0,
             scroll_bottom: rows.saturating_sub(1),
             left_margin: 0,
@@ -401,9 +366,13 @@ pub(super) fn resize_status_line(
     let Some(status) = screen.status_line.as_mut() else {
         return;
     };
-    status
-        .row
-        .resize_styled(cols, status.fg, status.fg_index, status.bg, status.bg_index);
+    status.row.resize_styled(
+        cols,
+        status.pen.fg,
+        status.pen.fg_index,
+        status.pen.bg,
+        status.pen.bg_index,
+    );
     status.cursor.col = status.cursor.col.min(cols.saturating_sub(1));
 }
 
@@ -424,10 +393,10 @@ pub(super) fn set_status_display(
         StatusDisplayKind::Indicator | StatusDisplayKind::HostWritable => {
             resize_status_line(screen, cols);
             let status = ensure_status_line(screen, cols, status_fg, status_bg);
-            status.fg = status_fg;
-            status.fg_index = ColorSource::Default;
-            status.bg = status_bg;
-            status.bg_index = ColorSource::Default;
+            status.pen.fg = status_fg;
+            status.pen.fg_index = ColorSource::Default;
+            status.pen.bg = status_bg;
+            status.pen.bg_index = ColorSource::Default;
             if status_display != StatusDisplayKind::HostWritable
                 && screen.active_display == ActiveDisplay::Status
             {
@@ -714,13 +683,7 @@ pub(super) fn init_tab_stops(cols: u32) -> Vec<bool> {
 pub(super) fn save_cursor_slot(screen: &mut Screen) {
     screen.saved_cursor = Some(SavedCursor {
         cursor: screen.cursor,
-        fg: screen.fg,
-        fg_index: screen.fg_index,
-        bg: screen.bg,
-        bg_index: screen.bg_index,
-        attrs: screen.attrs,
-        underline_color: screen.underline_color,
-        underline_index: screen.underline_index,
+        pen: screen.pen,
         origin_mode: screen.origin_mode,
         autowrap: screen.autowrap,
         charset: screen.charset,
@@ -802,13 +765,7 @@ pub(super) fn restore_cursor_slot(
             } else {
                 insertion_column(saved.cursor.col, cols, row)
             };
-            screen.fg = saved.fg;
-            screen.fg_index = saved.fg_index;
-            screen.bg = saved.bg;
-            screen.bg_index = saved.bg_index;
-            screen.attrs = saved.attrs;
-            screen.underline_color = saved.underline_color;
-            screen.underline_index = saved.underline_index;
+            screen.pen = saved.pen;
             screen.origin_mode = saved.origin_mode;
             screen.autowrap = saved.autowrap;
             screen.charset = saved.charset;
@@ -816,13 +773,7 @@ pub(super) fn restore_cursor_slot(
         None => {
             screen.cursor = Cursor::default();
             screen.origin_mode = false;
-            screen.fg = palette.fg;
-            screen.fg_index = ColorSource::Default;
-            screen.bg = palette.bg;
-            screen.bg_index = ColorSource::Default;
-            screen.attrs = CellAttrs::default();
-            screen.underline_color = None;
-            screen.underline_index = ColorSource::Direct;
+            screen.pen = PenState::new(palette.fg, palette.bg);
             screen.charset = CharsetState::new();
         }
     }
@@ -874,13 +825,11 @@ fn reset_alt_entry_state(
     screen.switched_or_reset = true;
     screen.active_display = ActiveDisplay::Main;
     screen.cursor = Cursor::default();
-    screen.fg = screen.grid.default_fg;
-    screen.fg_index = screen.grid.default_fg_source;
-    screen.bg = screen.grid.default_bg;
-    screen.bg_index = screen.grid.default_bg_source;
-    screen.attrs = CellAttrs::default();
-    screen.underline_color = None;
-    screen.underline_index = ColorSource::Direct;
+    screen.pen = PenState {
+        fg_index: screen.grid.default_fg_source,
+        bg_index: screen.grid.default_bg_source,
+        ..PenState::new(screen.grid.default_fg, screen.grid.default_bg)
+    };
     screen.current_hyperlink = None;
     screen.cursor_visible = true;
     screen.last_char = None;
@@ -2661,13 +2610,13 @@ mod integration_tests {
         term.process(b"\x1b[3;5H");
         term.process(b"\x1b[31m");
         term.process(b"\x1b7");
-        let saved_fg = term.active.fg;
+        let saved_fg = term.active.pen.fg;
         term.process(b"\x1b[1;1H\x1b[32m");
         term.process(b"\x1b8");
 
         assert_eq!(term.active.cursor.row, 2);
         assert_eq!(term.active.cursor.col, 4);
-        assert_eq!(term.active.fg, saved_fg);
+        assert_eq!(term.active.pen.fg, saved_fg);
     }
 
     #[test]
@@ -2708,12 +2657,12 @@ mod integration_tests {
 
         assert_eq!(term.active.cursor.row, 0);
         assert_eq!(term.active.cursor.col, 0);
-        assert_eq!(term.active.fg, term.palette.fg);
-        assert_eq!(term.active.fg_index, ColorSource::Default);
-        assert_eq!(term.active.bg, term.palette.bg);
-        assert_eq!(term.active.bg_index, ColorSource::Default);
-        assert_eq!(term.active.attrs, font41::attrs::CellAttrs::default());
-        assert_eq!(term.active.underline_color, None);
+        assert_eq!(term.active.pen.fg, term.palette.fg);
+        assert_eq!(term.active.pen.fg_index, ColorSource::Default);
+        assert_eq!(term.active.pen.bg, term.palette.bg);
+        assert_eq!(term.active.pen.bg_index, ColorSource::Default);
+        assert_eq!(term.active.pen.attrs, font41::attrs::CellAttrs::default());
+        assert_eq!(term.active.pen.underline_color, None);
         assert!(term.active.cursor_visible);
     }
 
@@ -2768,9 +2717,9 @@ mod integration_tests {
             term.process(b"\x1b[?1049lQ");
             assert_eq!(term.cursor(), (0, 2));
             assert_eq!(term.row_text(0), "PQ  ");
-            assert_eq!(term.active.fg_index, ColorSource::Indexed(1));
-            assert_eq!(term.active.bg_index, ColorSource::Indexed(196));
-            assert!(term.active.attrs.contains(CellAttrs::BOLD));
+            assert_eq!(term.active.pen.fg_index, ColorSource::Indexed(1));
+            assert_eq!(term.active.pen.bg_index, ColorSource::Indexed(196));
+            assert!(term.active.pen.attrs.contains(CellAttrs::BOLD));
 
             term.process(b"\x1b[2K");
             assert_eq!(term.visible_row(0).bg, [Srgb::new(0x34, 0x56, 0x78); 4]);

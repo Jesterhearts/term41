@@ -105,24 +105,27 @@ pub(crate) fn apply_screen_palette(
     screen.grid.default_fg_source = ColorSource::Default;
     screen.grid.default_bg = new_palette.bg;
     screen.grid.default_bg_source = ColorSource::Default;
-    screen.fg = remap.text_fg(screen.fg, screen.fg_index);
-    screen.bg = remap.text_bg(screen.bg, screen.bg_index);
-    screen.underline_color = screen
+    screen.pen.fg = remap.text_fg(screen.pen.fg, screen.pen.fg_index);
+    screen.pen.bg = remap.text_bg(screen.pen.bg, screen.pen.bg_index);
+    screen.pen.underline_color = screen
+        .pen
         .underline_color
-        .map(|color| remap.text_fg(color, screen.underline_index));
+        .map(|color| remap.text_fg(color, screen.pen.underline_index));
     if let Some(saved) = screen.saved_cursor.as_mut() {
-        saved.fg = remap.text_fg(saved.fg, saved.fg_index);
-        saved.bg = remap.text_bg(saved.bg, saved.bg_index);
-        saved.underline_color = saved
+        saved.pen.fg = remap.text_fg(saved.pen.fg, saved.pen.fg_index);
+        saved.pen.bg = remap.text_bg(saved.pen.bg, saved.pen.bg_index);
+        saved.pen.underline_color = saved
+            .pen
             .underline_color
-            .map(|color| remap.text_fg(color, saved.underline_index));
+            .map(|color| remap.text_fg(color, saved.pen.underline_index));
     }
     if let Some(status) = screen.status_line.as_mut() {
-        status.fg = remap.status_fg(status.fg, status.fg_index);
-        status.bg = remap.status_bg(status.bg, status.bg_index);
-        status.underline_color = status
+        status.pen.fg = remap.status_fg(status.pen.fg, status.pen.fg_index);
+        status.pen.bg = remap.status_bg(status.pen.bg, status.pen.bg_index);
+        status.pen.underline_color = status
+            .pen
             .underline_color
-            .map(|color| remap.status_fg(color, status.underline_index));
+            .map(|color| remap.status_fg(color, status.pen.underline_index));
     }
 }
 
@@ -136,7 +139,7 @@ pub(crate) fn sync_screen_erase_defaults(
             ColorSource::Dec(DEFAULT_TEXT_BG_INDEX),
         )
     } else {
-        (screen.bg, screen.bg_index)
+        (screen.pen.bg, screen.pen.bg_index)
     };
     screen.grid.default_bg = background;
     screen.grid.default_bg_source = source;

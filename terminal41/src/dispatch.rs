@@ -557,7 +557,11 @@ fn classify_csi_action<'a>(
             let mut groups = params.iter();
             let slot = match groups.next() {
                 None => 0,
-                Some(&[slot @ 0..=10]) => slot as usize,
+                Some(&[slot])
+                    if usize::from(slot) <= crate::dynamic_color::MAX_COLOR_STACK_SLOTS =>
+                {
+                    usize::from(slot)
+                }
                 _ => return CsiAction::Ignore,
             };
             if groups.next().is_some() {

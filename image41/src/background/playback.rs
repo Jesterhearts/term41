@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::LazyLock;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
@@ -27,13 +28,13 @@ use utils41::Instant;
 use super::BackgroundFrame;
 #[cfg(test)]
 use super::BackgroundUpload;
+use crate::DEFAULT_MEDIA_BUDGET_BYTES;
 
 static SOURCES: LazyLock<Mutex<HashMap<SourceKey, Weak<PlaybackLease>>>> =
     LazyLock::new(Mutex::default);
 const DECODE_RETRY_INTERVAL: Duration = Duration::from_millis(16);
 /// Maximum encoded size accepted by wallpaper playback.
 pub const MAX_SOURCE_BYTES: usize = 256 * 1024 * 1024;
-use super::MAX_DECODED_BYTES;
 const MAX_STARTUP_DECODES: usize = 4;
 static STARTUP_DECODES: AtomicUsize = AtomicUsize::new(0);
 // Reopening a looping H.264 stream can take over 150 ms before the first
@@ -158,8 +159,9 @@ impl BackgroundPlayback {
         destination: &Path,
     ) -> io::Result<()> {
         let (staged_key, file) = open_source_file(staging)?;
-        let mut sources = SOURCES.lock().unwrap();
-        if !sources
+        if !SOURCES
+            .lock()
+            .unwrap()
             .get(&staged_key)
             .is_some_and(|source| source.as_ptr() == Arc::as_ptr(&self.source))
         {
@@ -180,7 +182,7 @@ impl BackgroundPlayback {
         if key != source_key(key.path.clone(), &file)? {
             return Err(io::Error::other("saved wallpaper source changed"));
         }
-        sources.insert(key, Arc::downgrade(&self.source));
+        register_renamed_source(key, &self.source);
         Ok(())
     }
 
@@ -218,7 +220,13 @@ impl BackgroundPlayback {
     /// Join the current generation without starting a decoder on a cache miss.
     pub fn subscribe(path: &Path) -> Option<Self> {
         let (key, _) = open_source_file(path).ok()?;
-        find_source(&SOURCES.lock().unwrap(), &key).map(|source| Self::new(source, true))
+        loop {
+            let source = SOURCES.lock().unwrap().get(&key)?.upgrade()?;
+            if *source.0.started.wait() {
+                return source.is_usable().then(|| Self::new(source, true));
+            }
+            // A failed reload can restore the previous generation.
+        }
     }
 
     /// Get the current frame, waiting if the decoder has not published one yet.
@@ -337,7 +345,7 @@ impl BackgroundPlayback {
     }
 }
 
-#[derive(Eq, Hash, PartialEq)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 struct SourceKey {
     path: PathBuf,
     len: u64,
@@ -400,6 +408,8 @@ fn source_key(
 #[derive(Default)]
 struct SharedFrames {
     state: Mutex<FrameState>,
+    started: OnceLock<bool>,
+    finished: AtomicBool,
     #[cfg(test)]
     paused: Option<std::sync::mpsc::Sender<()>>,
     waiters: Mutex<Vec<(Weak<()>, std::thread::Thread)>>,
@@ -472,6 +482,7 @@ impl SharedFrames {
             {
                 return schedule.clone();
             }
+            std::hint::spin_loop();
         }
     }
 
@@ -698,17 +709,51 @@ impl Drop for PlaybackLease {
     fn drop(&mut self) {
         let mut state = self.0.state.lock().unwrap();
         state.finished = true;
+        self.0.finished.store(true, Ordering::Relaxed);
         self.0.publish(&state);
         self.0.wake_waiters();
     }
 }
 
-fn find_source(
-    sources: &HashMap<SourceKey, Weak<PlaybackLease>>,
-    key: &SourceKey,
-) -> Option<Arc<PlaybackLease>> {
-    let source = sources.get(key)?.upgrade()?;
-    source.is_usable().then_some(source)
+fn register_renamed_source(
+    key: SourceKey,
+    source: &Arc<PlaybackLease>,
+) {
+    loop {
+        let mut sources = SOURCES.lock().unwrap();
+        if let Some(current) = sources.get(&key).and_then(Weak::upgrade) {
+            if current.0.started.get().is_none() {
+                drop(sources);
+                current.0.started.wait();
+                continue;
+            }
+            // A reload can register its decoder while the rename is in flight.
+            if current.is_usable() {
+                return;
+            }
+        }
+        sources.insert(key, Arc::downgrade(source));
+        return;
+    }
+}
+
+fn reject_source_start(
+    key: SourceKey,
+    source: &Arc<PlaybackLease>,
+    previous: Option<Weak<PlaybackLease>>,
+) {
+    let mut sources = SOURCES.lock().unwrap();
+    if sources
+        .get(&key)
+        .is_some_and(|entry| entry.as_ptr() == Arc::as_ptr(source))
+    {
+        if let Some(previous) = previous.filter(|entry| entry.strong_count() != 0) {
+            sources.insert(key, previous);
+        } else {
+            sources.remove(&key);
+        }
+    }
+    source.0.started.set(false).expect("one startup result");
 }
 
 fn open_playback(
@@ -725,24 +770,41 @@ fn open_playback(
     let mut hash = DefaultHasher::new();
     key.hash(&mut hash);
     let fingerprint = hash.finish();
-    let mut sources = SOURCES.lock().unwrap();
-    sources.retain(|_, source| source.strong_count() != 0);
-    if !reload && let Some(source) = find_source(&sources, &key) {
-        return Ok((BackgroundPlayback::new(source, active), fingerprint));
-    }
+    let (source, previous, preview) = loop {
+        let mut sources = SOURCES.lock().unwrap();
+        sources.retain(|_, source| source.strong_count() != 0);
+        if let Some(current) = sources.get(&key).and_then(Weak::upgrade) {
+            if current.0.started.get().is_none() {
+                // Pending replacements must settle in order so a failed
+                // reload can restore the last usable generation.
+                drop(sources);
+                current.0.started.wait();
+                continue;
+            }
+            if !reload && current.is_usable() {
+                drop(sources);
+                return Ok((BackgroundPlayback::new(current, active), fingerprint));
+            }
+        }
+        let preview = first
+            .map(|first| StartupDecode::begin(&STARTUP_DECODES, first))
+            .transpose()?;
+        let source = Arc::new(PlaybackLease(Arc::new(SharedFrames::default())));
+        let previous = sources.insert(key.clone(), Arc::downgrade(&source));
+        break (source, previous, preview);
+    };
 
-    let preview = first
-        .map(|first| StartupDecode::begin(&STARTUP_DECODES, first))
-        .transpose()?;
-    let shared = Arc::new(SharedFrames::default());
-    let source = Arc::new(PlaybackLease(shared.clone()));
     let playback = BackgroundPlayback::new(source.clone(), active);
-    let worker = PlaybackLease(shared);
+    let worker = PlaybackLease(source.0.clone());
     let path = key.path.clone();
-    std::thread::Builder::new()
+    if let Err(error) = std::thread::Builder::new()
         .name("bg-decoder".into())
-        .spawn(move || decode_background(worker, file, &path, preview))?;
-    sources.insert(key, Arc::downgrade(&source));
+        .spawn(move || decode_background(worker, file, &path, preview))
+    {
+        reject_source_start(key, &source, previous);
+        return Err(error);
+    }
+    source.0.started.set(true).expect("one startup result");
     Ok((playback, fingerprint))
 }
 
@@ -863,7 +925,7 @@ fn decode_background(
     let mut bytes = Vec::new();
     let mut input = file.take((MAX_SOURCE_BYTES + 1) as u64);
     let mut chunk = [0; 64 * 1024];
-    while !worker.0.state.lock().unwrap().finished {
+    while !worker.0.finished.load(Ordering::Relaxed) {
         match input.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => bytes.extend_from_slice(&chunk[..n]),
@@ -875,7 +937,7 @@ fn decode_background(
         }
     }
     drop(input);
-    if worker.0.state.lock().unwrap().finished {
+    if worker.0.finished.load(Ordering::Relaxed) {
         return;
     }
     if bytes.len() > MAX_SOURCE_BYTES {
@@ -949,7 +1011,9 @@ fn decode_background(
         return;
     }
 
-    let Some((width, height, pixels)) = crate::decode_static_rgba(&bytes, MAX_DECODED_BYTES) else {
+    let Some((width, height, pixels)) =
+        crate::decode_static_rgba(&bytes, DEFAULT_MEDIA_BUDGET_BYTES)
+    else {
         log::warn!("background image: could not decode {}", path.display());
         return;
     };
@@ -1185,6 +1249,62 @@ mod tests {
         assert!(reopened.shares_source(&playback.source()));
         assert_eq!(reopened.first_frame().unwrap().pixels, green);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn registering_a_saved_source_keeps_a_concurrent_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "term41-wallpaper-reloaded-during-save-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let staging = dir.join("staged.png");
+        let saved = dir.join("saved.png");
+        std::fs::write(&staging, include_bytes!("../../../resources/icon.png")).unwrap();
+        let mut staged = BackgroundPlayback::open(&staging).unwrap();
+        assert!(staged.first_frame().is_some());
+
+        std::fs::rename(&staging, &saved).unwrap();
+        let mut latest = BackgroundPlayback::reload(&saved).unwrap();
+        assert!(latest.first_frame().is_some());
+        let (key, _) = super::open_source_file(&saved).unwrap();
+        super::register_renamed_source(key, &staged.source);
+
+        let reopened = BackgroundPlayback::open(&saved).unwrap();
+        assert!(reopened.shares_source(&latest.source()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_worker_start_restores_the_previous_source_for_an_opener() {
+        let path = std::env::temp_dir().join(format!(
+            "term41-wallpaper-worker-start-failure-{}.png",
+            std::process::id()
+        ));
+        std::fs::write(&path, include_bytes!("../../../resources/icon.png")).unwrap();
+        let mut previous = BackgroundPlayback::open(&path).unwrap();
+        assert!(previous.first_frame().is_some());
+        let (key, _) = super::open_source_file(&path).unwrap();
+        let pending = Arc::new(PlaybackLease(Arc::new(SharedFrames::default())));
+        let replaced = super::SOURCES
+            .lock()
+            .unwrap()
+            .insert(key.clone(), Arc::downgrade(&pending));
+
+        let opener = std::thread::spawn({
+            let path = path.clone();
+            move || BackgroundPlayback::open(&path).unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&pending) == 1 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let opener_joined_pending = Arc::strong_count(&pending) > 1;
+        super::reject_source_start(key, &pending, replaced);
+        let reopened = opener.join().unwrap();
+        assert!(opener_joined_pending);
+        assert!(reopened.shares_source(&previous.source()));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(unix)]

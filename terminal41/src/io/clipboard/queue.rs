@@ -1,5 +1,3 @@
-//! Clipboard-to-host byte conversion helpers.
-
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Weak;
@@ -7,18 +5,12 @@ use std::sync::mpsc;
 use std::task::Poll;
 use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use clip41::Clipboard;
 use clip41::ClipboardKind;
-use clip41::ClipboardRead;
 use clip41::ClipboardWrite;
 use clip41::PendingText;
-use clip41::WriteAdmissionError;
+#[cfg(feature = "native-session")]
 use clip41::WriteOutcome;
-use clip41::mime::Formats;
-use clip41::mime::Operation;
-use clip41::mime::Response;
 use config41::ClipboardPermissions;
 use config41::PermissionPolicy;
 #[cfg(feature = "native-session")]
@@ -26,61 +18,42 @@ use tokio::sync::Notify;
 use utils41::Instant;
 use vte_mode41::C1Mode;
 
-use crate::conformance;
-use crate::osc::kitty_clipboard::Reply as KittyReply;
+use super::ClipboardApproval;
+use super::ClipboardRequest;
+#[cfg(feature = "native-session")]
+use super::Foreground;
+use super::KittyReply;
+use super::kitty::KittyJob;
+use super::kitty::advance_kitty;
+use super::osc52::ClipboardReadOrigin;
+use super::osc52::finish_clipboard_read;
+use super::osc52::finish_queued_write;
+use super::osc52::start_clipboard_read;
 
-impl crate::Terminal {
-    pub fn paste_scope(&self) -> clip41::mime::PasteScope {
-        if self.protocol.feature_permissions.clipboard.read == PermissionPolicy::Allow {
-            clip41::mime::PasteScope::All
-        } else {
-            clip41::mime::PasteScope::Text
-        }
-    }
-
-    /// If programs cannot request clipboard data, keep ordinary user pastes.
-    pub fn paste_events_enabled(&self) -> bool {
-        self.modes.paste_events
-            && self.protocol.feature_permissions.clipboard.read != PermissionPolicy::Deny
-    }
-}
-
-/// Announce the available text representation without disclosing its contents.
-pub fn paste_event(
-    mode: C1Mode,
-    kind: ClipboardKind,
-) -> Vec<u8> {
-    crate::osc::kitty_clipboard::paste_event(mode, kind)
-}
-
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
-const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
+pub(super) const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 // Consent can take arbitrarily long. Keep earlier complete reports if the
 // host generates more replies than we can hold while waiting.
 const MAX_DEFERRED_REPLY_BYTES: usize = 64 * 1024;
-const INLINE_REPLY_TEXT_BYTES: usize = 4096;
-// A started OSC reply must finish before the writer can send an interrupt.
-const MAX_REPLY_TEXT_BYTES: usize = 1024 * 1024;
-
 #[derive(Debug)]
-struct PendingClipboardRead {
-    text: PendingText,
-    request: QueuedClipboardRead,
+pub(super) struct PendingClipboardRead {
+    pub(super) text: PendingText,
+    pub(super) request: QueuedClipboardRead,
 }
 
 #[derive(Debug)]
-struct QueuedClipboardRead {
-    kind: ClipboardKind,
-    selector: Vec<u8>,
-    c1_mode: C1Mode,
-    origin: ClipboardReadOrigin,
-    deadline: Option<Instant>,
-    following_replies: Vec<u8>,
+pub(super) struct QueuedClipboardRead {
+    pub(super) kind: ClipboardKind,
+    pub(super) selector: Vec<u8>,
+    pub(super) c1_mode: C1Mode,
+    pub(super) origin: ClipboardReadOrigin,
+    pub(super) deadline: Option<Instant>,
+    pub(super) following_replies: Vec<u8>,
 }
 
-struct QueuedClipboardWrite {
-    write: ClipboardWrite,
-    deadline: Option<Instant>,
+pub(super) struct QueuedClipboardWrite {
+    pub(super) write: ClipboardWrite,
+    pub(super) deadline: Option<Instant>,
 }
 
 impl std::fmt::Debug for QueuedClipboardWrite {
@@ -94,7 +67,7 @@ impl std::fmt::Debug for QueuedClipboardWrite {
 }
 
 #[derive(Debug)]
-enum QueuedClipboardRequest {
+pub(super) enum QueuedClipboardRequest {
     Read(QueuedClipboardRead),
     Write(QueuedClipboardWrite),
     Approval(PendingClipboardApproval),
@@ -102,58 +75,8 @@ enum QueuedClipboardRequest {
     Canceled(Vec<u8>),
 }
 
-struct KittyJob {
-    reply: KittyReply,
-    following: Vec<u8>,
-    kind: ClipboardKind,
-    stage: KittyStage,
-    deadline: Option<Instant>,
-    foreground: Option<(Foreground, u32)>,
-    write_completed: Option<Box<dyn FnOnce(WriteOutcome) + Send>>,
-    write: bool,
-    list: bool,
-}
-
-enum KittyStage {
-    #[cfg(feature = "native-session")]
-    Paste(Formats),
-    Start(Operation),
-    Pending(mpsc::Receiver<Response>),
-}
-
-impl std::fmt::Debug for KittyJob {
-    fn fmt(
-        &self,
-        f: &mut std::fmt::Formatter<'_>,
-    ) -> std::fmt::Result {
-        f.debug_struct("KittyJob")
-            .field("kind", &self.kind)
-            .finish_non_exhaustive()
-    }
-}
-
-impl KittyJob {
-    fn new(
-        kind: ClipboardKind,
-        operation: Operation,
-        reply: KittyReply,
-    ) -> Self {
-        Self {
-            kind,
-            reply,
-            following: Vec::new(),
-            deadline: None,
-            foreground: None,
-            write_completed: None,
-            write: matches!(operation, Operation::Write(_)),
-            list: matches!(operation, Operation::List),
-            stage: KittyStage::Start(operation),
-        }
-    }
-}
-
 #[derive(Debug)]
-struct PendingClipboardApproval {
+pub(super) struct PendingClipboardApproval {
     request: Weak<ClipboardRequest>,
     decision: mpsc::Receiver<QueuedClipboardRequest>,
     read: bool,
@@ -166,9 +89,9 @@ struct PendingClipboardApproval {
 pub(crate) struct ClipboardReads {
     #[cfg(feature = "native-session")]
     task_wake: Option<Arc<Notify>>,
-    active: Option<PendingClipboardRead>,
-    waiting: VecDeque<QueuedClipboardRequest>,
-    retry_at: Option<Instant>,
+    pub(super) active: Option<PendingClipboardRead>,
+    pub(super) waiting: VecDeque<QueuedClipboardRequest>,
+    pub(super) retry_at: Option<Instant>,
     deferred_reply_bytes: usize,
 }
 
@@ -204,7 +127,7 @@ impl ClipboardReads {
         self.task_wake = Some(wake);
     }
 
-    fn wake_target(&self) -> ClipboardWake {
+    pub(super) fn wake_target(&self) -> ClipboardWake {
         #[cfg(not(feature = "native-session"))]
         {
             ClipboardWake::Inline
@@ -216,11 +139,11 @@ impl ClipboardReads {
         }
     }
 
-    fn is_busy(&self) -> bool {
+    pub(super) fn is_busy(&self) -> bool {
         self.active.is_some() || !self.waiting.is_empty()
     }
 
-    fn operation_deadline(&self) -> Option<Instant> {
+    pub(super) fn operation_deadline(&self) -> Option<Instant> {
         // Time spent waiting for user consent is not platform clipboard time.
         (!self
             .waiting
@@ -229,7 +152,7 @@ impl ClipboardReads {
         .then(|| Instant::now() + REQUEST_TIMEOUT)
     }
 
-    fn enqueue(
+    pub(super) fn enqueue(
         &mut self,
         request: QueuedClipboardRequest,
     ) -> bool {
@@ -300,7 +223,7 @@ impl ClipboardReads {
         true
     }
 
-    fn release_host_replies(
+    pub(super) fn release_host_replies(
         &mut self,
         replies: Vec<u8>,
         output: &mut crate::TerminalEffects,
@@ -308,433 +231,6 @@ impl ClipboardReads {
         self.deferred_reply_bytes -= replies.len();
         output.append_host_bytes(replies);
     }
-}
-
-#[derive(Debug)]
-enum ClipboardReadOrigin {
-    Automatic,
-    #[cfg(feature = "native-session")]
-    Approved(Foreground, u32),
-}
-
-pub struct ClipboardReply {
-    data: ClipboardReplyData,
-    foreground: Option<(Foreground, u32)>,
-}
-
-enum ClipboardReplyData {
-    Bytes(Vec<u8>),
-    Kitty {
-        parts: Formats,
-        reply: KittyReply,
-    },
-    Osc52 {
-        text: Arc<String>,
-        selector: Vec<u8>,
-        c1_mode: C1Mode,
-    },
-}
-
-impl ClipboardReplyData {
-    fn append_to(
-        self,
-        output: &mut Vec<u8>,
-    ) {
-        match self {
-            Self::Bytes(bytes) if output.is_empty() => *output = bytes,
-            Self::Bytes(bytes) => output.extend(bytes),
-            Self::Kitty { parts, reply } => reply.read(output, &parts),
-            Self::Osc52 {
-                text,
-                selector,
-                c1_mode,
-            } => append_osc52_response(output, &text, &selector, c1_mode),
-        }
-    }
-
-    fn into_bytes(self) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        self.append_to(&mut bytes);
-        bytes
-    }
-}
-
-impl std::fmt::Debug for ClipboardReply {
-    fn fmt(
-        &self,
-        f: &mut std::fmt::Formatter<'_>,
-    ) -> std::fmt::Result {
-        f.debug_struct("ClipboardReply").finish_non_exhaustive()
-    }
-}
-
-#[cfg(feature = "native-session")]
-use pty_pipe41::PtyForeground as Foreground;
-// A portable host cannot grant a PTY foreground approval.
-#[cfg(not(feature = "native-session"))]
-#[derive(Debug)]
-enum Foreground {}
-
-impl ClipboardReply {
-    /// Extract only replies with no foreground guard. Preserve guarded writes
-    /// intact.
-    pub fn into_unguarded(self) -> Result<Vec<u8>, Self> {
-        if self.is_guarded() {
-            Err(self)
-        } else {
-            Ok(self.data.into_bytes())
-        }
-    }
-
-    pub(crate) fn unguarded(bytes: Vec<u8>) -> Self {
-        Self {
-            data: ClipboardReplyData::Bytes(bytes),
-            foreground: None,
-        }
-    }
-
-    pub(crate) fn needs_encoding(&self) -> bool {
-        !matches!(self.data, ClipboardReplyData::Bytes(_))
-    }
-
-    pub(crate) fn is_guarded(&self) -> bool {
-        self.foreground.is_some()
-    }
-
-    pub(crate) fn append_unguarded_to(
-        self,
-        output: &mut Vec<u8>,
-    ) {
-        debug_assert!(!self.is_guarded());
-        self.data.append_to(output);
-    }
-
-    pub(crate) fn encode(&mut self) {
-        if self.needs_encoding() {
-            let data = std::mem::replace(&mut self.data, ClipboardReplyData::Bytes(Vec::new()));
-            self.data = ClipboardReplyData::Bytes(data.into_bytes());
-        }
-    }
-
-    #[cfg(all(test, unix, feature = "native-session"))]
-    pub(crate) fn bytes(&self) -> &[u8] {
-        match &self.data {
-            ClipboardReplyData::Bytes(bytes) => bytes,
-            _ => panic!("clipboard reply has not been encoded"),
-        }
-    }
-
-    /// Keep the recipient check attached until the PTY writes the reply.
-    #[cfg(feature = "native-session")]
-    pub fn enqueue_reply(
-        self,
-        writer: &pty_pipe41::PtyReplyWriter,
-    ) -> std::io::Result<()> {
-        writer.write(self.data.into_bytes(), self.foreground)
-    }
-}
-
-pub(crate) fn begin_clipboard_read(
-    clipboard: &Clipboard,
-    kind: ClipboardKind,
-    selector: Vec<u8>,
-    c1_mode: C1Mode,
-    reads: &mut ClipboardReads,
-    output: &mut crate::TerminalEffects,
-) -> bool {
-    let request = QueuedClipboardRead {
-        kind,
-        selector,
-        c1_mode,
-        origin: ClipboardReadOrigin::Automatic,
-        deadline: reads.operation_deadline(),
-        following_replies: Vec::new(),
-    };
-    if reads.is_busy() {
-        return reads.enqueue(QueuedClipboardRequest::Read(request));
-    }
-    start_clipboard_read(clipboard, reads, request, output);
-    true
-}
-
-fn start_clipboard_read(
-    clipboard: &Clipboard,
-    reads: &mut ClipboardReads,
-    mut request: QueuedClipboardRead,
-    output: &mut crate::TerminalEffects,
-) {
-    let now = Instant::now();
-    let deadline = *request.deadline.get_or_insert(now + REQUEST_TIMEOUT);
-    #[cfg(feature = "native-session")]
-    if let ClipboardReadOrigin::Approved(foreground, group) = &request.origin
-        && foreground.process_group() != Some(*group)
-    {
-        reads.release_host_replies(request.following_replies, output);
-        return;
-    }
-    let wake = reads.wake_target();
-    let read =
-        clipboard.begin_shared_read_before(request.kind, Some(move || wake.notify()), deadline);
-    match read {
-        Some(ClipboardRead::Pending(text)) => {
-            reads.active = Some(PendingClipboardRead { text, request });
-        }
-        Some(ClipboardRead::Ready(text)) => {
-            finish_clipboard_read(reads, request, Some(text), output);
-        }
-        None => {
-            reads.retry_at = Some((now + BUSY_RETRY_INTERVAL).min(deadline));
-            reads
-                .waiting
-                .push_front(QueuedClipboardRequest::Read(request));
-        }
-    }
-}
-
-pub(crate) fn begin_clipboard_write(
-    clipboard: &Clipboard,
-    reads: &mut ClipboardReads,
-    kinds: Vec<ClipboardKind>,
-    text: String,
-) -> bool {
-    let write = ClipboardWrite {
-        kinds,
-        text,
-        completed: None,
-    };
-    let deadline = reads.operation_deadline();
-    if reads.is_busy() {
-        // The clipboard worker cannot order writes behind reads it has not
-        // seen.
-        return reads.enqueue(QueuedClipboardRequest::Write(QueuedClipboardWrite {
-            write,
-            deadline,
-        }));
-    }
-    let now = Instant::now();
-    let deadline = deadline.unwrap_or(now + REQUEST_TIMEOUT);
-    match clipboard.try_write_text_before(write, deadline) {
-        Ok(()) => true,
-        Err((WriteAdmissionError::Busy, write)) => {
-            retry_queued_write(reads, write, now, deadline);
-            true
-        }
-        Err(_) => false,
-    }
-}
-
-fn retry_queued_write(
-    reads: &mut ClipboardReads,
-    write: ClipboardWrite,
-    now: Instant,
-    deadline: Instant,
-) {
-    reads.retry_at = Some((now + BUSY_RETRY_INTERVAL).min(deadline));
-    reads
-        .waiting
-        .push_front(QueuedClipboardRequest::Write(QueuedClipboardWrite {
-            write,
-            deadline: Some(deadline),
-        }));
-}
-
-fn finish_queued_write(
-    clipboard: &Clipboard,
-    reads: &mut ClipboardReads,
-    request: QueuedClipboardWrite,
-    policy: PermissionPolicy,
-    now: Instant,
-    output: &mut crate::TerminalEffects,
-) {
-    let permitted = match policy {
-        PermissionPolicy::Allow => true,
-        PermissionPolicy::Ask => request.write.completed.is_some(),
-        PermissionPolicy::Deny => false,
-    };
-    let deadline = request.deadline.unwrap_or(now + REQUEST_TIMEOUT);
-    let failed = if permitted {
-        match clipboard.try_write_text_before(request.write, deadline) {
-            Ok(()) => return,
-            Err((WriteAdmissionError::Busy, write)) => {
-                retry_queued_write(reads, write, now, deadline);
-                return;
-            }
-            Err((_, write)) => write,
-        }
-    } else {
-        request.write
-    };
-    if let Some(completed) = failed.completed {
-        completed(WriteOutcome::Failed);
-    } else if permitted {
-        output.bell = true;
-    }
-}
-
-pub(crate) fn submit_kitty(
-    terminal: &mut crate::Terminal,
-    output: &mut crate::TerminalEffects,
-    kind: ClipboardKind,
-    operation: Operation,
-    reply: KittyReply,
-) {
-    let reads = &mut terminal.pending_clipboard_read;
-    let permissions = &terminal.protocol.feature_permissions.clipboard;
-    let policy = match operation {
-        Operation::Read(_) | Operation::List => permissions.read,
-        Operation::Write(_) => permissions.write,
-    };
-    if policy == PermissionPolicy::Deny {
-        return reply.status(&mut output.host_bytes, "EPERM");
-    }
-    if reads.is_full() {
-        return reply.status(&mut output.host_bytes, "EBUSY");
-    }
-    if policy == PermissionPolicy::Ask && !matches!(operation, Operation::List) {
-        return queue_approval(
-            reads,
-            output,
-            ClipboardRequest::Formats { kind, operation },
-            Some(reply),
-        );
-    }
-    let mut job = KittyJob::new(kind, operation, reply);
-    job.deadline = reads.operation_deadline();
-    let busy = reads.is_busy();
-    reads
-        .waiting
-        .push_back(QueuedClipboardRequest::Kitty(Box::new(job)));
-    if !busy {
-        drain_clipboard_read(&terminal.clipboard, reads, permissions, output);
-    }
-}
-
-#[cfg(feature = "native-session")]
-pub(crate) fn submit_paste(
-    terminal: &mut crate::Terminal,
-    output: &mut crate::TerminalEffects,
-    kind: ClipboardKind,
-    reply: KittyReply,
-    foreground: (Foreground, u32),
-    parts: Formats,
-) {
-    let reads = &mut terminal.pending_clipboard_read;
-    debug_assert!(!reads.is_full());
-    let job = KittyJob {
-        reply,
-        kind,
-        foreground: Some(foreground),
-        following: Vec::new(),
-        stage: KittyStage::Paste(parts),
-        write_completed: None,
-        write: false,
-        list: false,
-        deadline: Some(Instant::now() + REQUEST_TIMEOUT),
-    };
-    reads
-        .waiting
-        .push_back(QueuedClipboardRequest::Kitty(Box::new(job)));
-    drain_clipboard_read(
-        &terminal.clipboard,
-        reads,
-        &terminal.protocol.feature_permissions.clipboard,
-        output,
-    );
-}
-
-fn advance_kitty(
-    clipboard: &Clipboard,
-    reads: &mut ClipboardReads,
-    mut job: Box<KittyJob>,
-    permissions: &ClipboardPermissions,
-    output: &mut crate::TerminalEffects,
-) -> Poll<()> {
-    #[cfg(feature = "native-session")]
-    if let Some((foreground, group)) = &job.foreground
-        && foreground.process_group() != Some(*group)
-    {
-        reads.release_host_replies(job.following, output);
-        return Poll::Ready(());
-    }
-    let policy = if job.write {
-        permissions.write
-    } else {
-        permissions.read
-    };
-    let approved = job.list || job.foreground.is_some() || job.write_completed.is_some();
-    let now = Instant::now();
-    let deadline = *job.deadline.get_or_insert(now + REQUEST_TIMEOUT);
-    let result =
-        if policy == PermissionPolicy::Deny || (policy == PermissionPolicy::Ask && !approved) {
-            Err("EPERM")
-        } else if now >= deadline {
-            Err(if job.write { "EIO" } else { "EBUSY" })
-        } else {
-            let receiver = match job.stage {
-                #[cfg(feature = "native-session")]
-                KittyStage::Paste(parts) => {
-                    output.clipboard_replies.push(ClipboardReply {
-                        data: ClipboardReplyData::Kitty {
-                            parts,
-                            reply: job.reply,
-                        },
-                        foreground: job.foreground,
-                    });
-                    reads.release_host_replies(job.following, output);
-                    return Poll::Ready(());
-                }
-                KittyStage::Start(operation) => {
-                    let wake = reads.wake_target();
-                    let (tx, rx) = mpsc::sync_channel(1);
-                    if clipboard.submit_formats(job.kind, operation, deadline, move |result| {
-                        let _ = tx.try_send(result);
-                        wake.notify();
-                    }) {
-                        Ok(rx)
-                    } else {
-                        Err("EBUSY")
-                    }
-                }
-                KittyStage::Pending(rx) => Ok(rx),
-            };
-            match receiver {
-                Err(status) => Err(status),
-                Ok(rx) => match rx.try_recv() {
-                    Ok(Response::Unsupported) => Err("ENOSYS"),
-                    Ok(Response::Failed) | Err(mpsc::TryRecvError::Disconnected) => {
-                        Err(if job.write { "EIO" } else { "EBUSY" })
-                    }
-                    Ok(response) => Ok(response),
-                    Err(mpsc::TryRecvError::Empty) => {
-                        job.stage = KittyStage::Pending(rx);
-                        reads.waiting.push_front(QueuedClipboardRequest::Kitty(job));
-                        return Poll::Pending;
-                    }
-                },
-            }
-        };
-    if let Some(complete) = job.write_completed {
-        complete(match &result {
-            Ok(Response::Written(outcome)) => *outcome,
-            _ => WriteOutcome::Failed,
-        });
-    }
-    match result {
-        Ok(Response::Data(parts)) => output.clipboard_replies.push(ClipboardReply {
-            data: ClipboardReplyData::Kitty {
-                parts,
-                reply: job.reply,
-            },
-            foreground: job.foreground,
-        }),
-        result => {
-            let mut bytes = Vec::new();
-            job.reply.status(&mut bytes, result.err().unwrap_or("DONE"));
-            output.append_host_bytes(bytes);
-        }
-    }
-    reads.release_host_replies(job.following, output);
-    Poll::Ready(())
 }
 
 pub(crate) fn drain_clipboard_read(
@@ -833,62 +329,6 @@ pub(crate) fn drain_clipboard_read(
     }
 }
 
-fn finish_clipboard_read(
-    reads: &mut ClipboardReads,
-    request: QueuedClipboardRead,
-    text: Option<Arc<String>>,
-    output: &mut crate::TerminalEffects,
-) {
-    let foreground = match request.origin {
-        ClipboardReadOrigin::Automatic => None,
-        #[cfg(feature = "native-session")]
-        ClipboardReadOrigin::Approved(foreground, group)
-            if foreground.process_group() == Some(group) =>
-        {
-            Some((foreground, group))
-        }
-        #[cfg(feature = "native-session")]
-        ClipboardReadOrigin::Approved(..) => {
-            reads.release_host_replies(request.following_replies, output);
-            return;
-        }
-    };
-    // Use the same complete, empty response as a failed read. Truncating
-    // would silently change what the application pastes.
-    let text = text.filter(|text| {
-        if text.len() > MAX_REPLY_TEXT_BYTES {
-            output.bell = true;
-            return false;
-        }
-        true
-    });
-    match text {
-        Some(text) if text.len() > INLINE_REPLY_TEXT_BYTES => {
-            output.clipboard_replies.push(ClipboardReply {
-                data: ClipboardReplyData::Osc52 {
-                    text,
-                    selector: request.selector,
-                    c1_mode: request.c1_mode,
-                },
-                foreground,
-            });
-        }
-        text => {
-            let mut bytes = Vec::new();
-            let text = text.as_ref().map_or("", |text| text.as_str());
-            append_osc52_response(&mut bytes, text, &request.selector, request.c1_mode);
-            match foreground {
-                None => output.append_host_bytes(bytes),
-                Some(foreground) => output.clipboard_replies.push(ClipboardReply {
-                    data: ClipboardReplyData::Bytes(bytes),
-                    foreground: Some(foreground),
-                }),
-            }
-        }
-    }
-    reads.release_host_replies(request.following_replies, output);
-}
-
 pub(crate) fn queue_clipboard_approval(
     reads: &mut ClipboardReads,
     output: &mut crate::TerminalEffects,
@@ -897,7 +337,7 @@ pub(crate) fn queue_clipboard_approval(
     queue_approval(reads, output, request, None);
 }
 
-fn queue_approval(
+pub(super) fn queue_approval(
     reads: &mut ClipboardReads,
     output: &mut crate::TerminalEffects,
     request: ClipboardRequest,
@@ -939,20 +379,8 @@ fn queue_approval(
     });
 }
 
-/// Holds a clipboard operation in PTY order until the window answers the
-/// prompt. Dropping the handle denies the operation and releases its slot.
 #[derive(Debug)]
-pub struct ClipboardApproval {
-    #[cfg(feature = "native-session")]
-    kitty: Option<KittyReply>,
-    request: Arc<ClipboardRequest>,
-    // Disconnect the sender before waking the worker on denial.
-    _sender: mpsc::SyncSender<QueuedClipboardRequest>,
-    _wake: WakeClipboardWorker,
-}
-
-#[derive(Debug)]
-struct WakeClipboardWorker(ClipboardWake);
+pub(super) struct WakeClipboardWorker(ClipboardWake);
 
 impl Drop for WakeClipboardWorker {
     fn drop(&mut self) {
@@ -961,7 +389,7 @@ impl Drop for WakeClipboardWorker {
 }
 
 #[derive(Debug)]
-enum ClipboardWake {
+pub(super) enum ClipboardWake {
     #[cfg(not(feature = "native-session"))]
     Inline,
     #[cfg(feature = "native-session")]
@@ -971,7 +399,7 @@ enum ClipboardWake {
 }
 
 impl ClipboardWake {
-    fn notify(&self) {
+    pub(super) fn notify(&self) {
         match self {
             #[cfg(not(feature = "native-session"))]
             Self::Inline => (),
@@ -1045,172 +473,17 @@ impl ClipboardApproval {
     }
 }
 
-/// Host-driven clipboard operation that needs app-level approval.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClipboardRequest {
-    /// Kitty clipboard data. Listing formats does not require approval.
-    Formats {
-        kind: ClipboardKind,
-        operation: Operation,
-    },
-    /// Read one local clipboard selection and report it to the PTY.
-    Read {
-        /// Selection requested by the host.
-        kind: ClipboardKind,
-        /// Selector bytes to echo in the OSC 52 response.
-        response_selector: Vec<u8>,
-        /// C1 encoding mode for the OSC response.
-        c1_mode: C1Mode,
-    },
-    /// Write text to one or more local clipboard selections.
-    Write {
-        /// Selections targeted by the host.
-        kinds: Vec<ClipboardKind>,
-        /// Decoded UTF-8 text to write.
-        text: String,
-    },
-}
-
-impl ClipboardRequest {
-    fn is_read(&self) -> bool {
-        matches!(
-            self,
-            Self::Read { .. }
-                | Self::Formats {
-                    operation: Operation::Read(_) | Operation::List,
-                    ..
-                }
-        )
-    }
-
-    /// Describe the selection and show a bounded preview of a write.
-    pub fn permission_feature(&self) -> String {
-        match self {
-            Self::Formats { kind, operation } => {
-                let target = selection_name(*kind);
-                match operation {
-                    Operation::List => format!("List {target} formats"),
-                    Operation::Read(names) => format!("Read {target} ({})", names.join(", ")),
-                    Operation::Write(parts) => {
-                        let size: usize = parts.iter().map(|(_, data)| data.len()).sum();
-                        let names = parts
-                            .iter()
-                            .map(|(n, _)| n.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let mut description = format!("Write {target} ({size} bytes)\n{names}");
-                        if let Some((_, data)) =
-                            parts.iter().find(|(name, _)| clip41::mime::is_text(name))
-                            && let Ok(text) = std::str::from_utf8(data)
-                        {
-                            let preview: String = text
-                                .chars()
-                                .take(80)
-                                .flat_map(char::escape_default)
-                                .collect();
-                            description.push_str(&format!("\n\"{preview}\""));
-                        }
-                        description
-                    }
-                }
-            }
-            Self::Read { kind, .. } => format!("Read {}", selection_name(*kind)),
-            Self::Write { kinds, text } => {
-                let targets = kinds
-                    .iter()
-                    .map(|&kind| selection_name(kind))
-                    .collect::<Vec<_>>();
-                let mut preview: String = text
-                    .chars()
-                    .take(80)
-                    .flat_map(char::escape_default)
-                    .collect();
-                if text.chars().nth(80).is_some() {
-                    preview.push_str("...");
-                }
-                format!(
-                    "Write {} ({} bytes)\n\"{preview}\"",
-                    targets.join(" and "),
-                    text.len()
-                )
-            }
-        }
-    }
-}
-
-fn selection_name(kind: ClipboardKind) -> &'static str {
-    match kind {
-        ClipboardKind::Clipboard => "clipboard",
-        ClipboardKind::Primary => "primary selection",
-    }
-}
-/// Append pasted text to `pending_output`, wrapping it in bracketed-paste
-/// markers when mode 2004 is active.
-pub fn paste(
-    pending_output: &mut Vec<u8>,
-    c1_mode: C1Mode,
-    bracketed_paste: bool,
-    text: &str,
-) {
-    if !bracketed_paste {
-        pending_output.extend_from_slice(text.as_bytes());
-        return;
-    }
-    conformance::write_csi(pending_output, c1_mode, format_args!("200~"));
-    let body_start = pending_output.len();
-    for chunk in text.split_inclusive('~') {
-        pending_output.extend_from_slice(chunk.as_bytes());
-        let body = &pending_output[body_start..];
-        if body.ends_with(b"\x1b[201~") {
-            pending_output.truncate(pending_output.len() - b"\x1b[201~".len());
-        } else if body.ends_with(b"\x9b201~") {
-            // A byte-oriented receiver can see CSI inside a UTF-8 character.
-            // Remove the whole character to keep the remaining body valid
-            // UTF-8.
-            let mut start = pending_output.len() - b"\x9b201~".len();
-            while pending_output[start] & 0xc0 == 0x80 {
-                start -= 1;
-            }
-            pending_output.truncate(start);
-        }
-    }
-    conformance::write_csi(pending_output, c1_mode, format_args!("201~"));
-}
-
-/// Queue a write to the ordinary system clipboard.
-pub fn copy_to_clipboard(
-    clipboard: &Clipboard,
-    text: String,
-) -> bool {
-    clipboard.begin_write(vec![ClipboardKind::Clipboard], text)
-}
-
-fn append_osc52_response(
-    output: &mut Vec<u8>,
-    text: &str,
-    response_selector: &[u8],
-    c1_mode: C1Mode,
-) {
-    let encoded_len = base64::encoded_len(text.len(), true).expect("OSC 52 response fits");
-    output.reserve(encoded_len + response_selector.len() + 8);
-    conformance::push_osc_prefix(output, c1_mode);
-    output.extend_from_slice(b"52;");
-    output.extend_from_slice(response_selector);
-    output.push(b';');
-    let start = output.len();
-    output.resize(start + encoded_len, 0);
-    BASE64
-        .encode_slice(text.as_bytes(), &mut output[start..])
-        .expect("reserved space for the base64 response");
-    conformance::push_st(output, c1_mode);
-}
-
 #[cfg(test)]
 mod tests {
+    use base64::Engine;
     use clip41::Clipboard;
     use parking_lot::Mutex;
 
+    use super::super::BASE64;
+    use super::super::osc52::INLINE_REPLY_TEXT_BYTES;
+    use super::super::osc52::MAX_REPLY_TEXT_BYTES;
     use super::*;
+    use crate::conformance;
     use crate::test_support::TestTerm;
 
     fn queued_read(
@@ -1376,9 +649,12 @@ mod tests {
         const CHILD_TEST: &str = "TERM41_TEST_SATURATED_OSC52_WRITES";
         if std::env::var_os(CHILD_TEST).is_none() {
             // Configure the real clipboard worker in an isolated process.
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let test =
+                format!("{module}::saturated_osc52_writes_retry_in_order_behind_a_delayed_read");
             assert!(
                 Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "io::clipboard::tests::saturated_osc52_writes_retry_in_order_behind_a_delayed_read"])
+                    .args(["--exact", &test])
                     .env(CHILD_TEST, "1")
                     .status()
                     .unwrap()

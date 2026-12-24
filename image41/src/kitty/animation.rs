@@ -113,7 +113,7 @@ impl StoredImage {
     pub(super) fn storage_bytes(&self) -> usize {
         self.frames
             .iter()
-            .map(|frame| super::image_storage_bytes(&frame.image))
+            .map(|frame| frame.image.byte_len().unwrap_or(usize::MAX))
             .sum()
     }
 }
@@ -199,7 +199,7 @@ fn playback_position(
                 return position;
             }
             position.completed_loops = position.completed_loops.saturating_add(cycles);
-            elapsed = duration_from_nanos(elapsed.as_nanos() % cycle.as_nanos());
+            elapsed = crate::duration_from_nanos(elapsed.as_nanos() % cycle.as_nanos());
         }
         let gap = image.frames[position.index].gap;
         let last = position.index + 1 == image.frames.len();
@@ -261,13 +261,6 @@ fn playback_position(
         elapsed -= gap;
         position.index = (position.index + 1) % image.frames.len();
     }
-}
-
-fn duration_from_nanos(nanos: u128) -> Duration {
-    Duration::new(
-        (nanos / 1_000_000_000) as u64,
-        (nanos % 1_000_000_000) as u32,
-    )
 }
 
 fn settle_playback(
@@ -600,7 +593,7 @@ impl KittyImageStore {
         } else {
             None
         };
-        let bytes = super::image_storage_bytes(image.root());
+        let bytes = image.root().byte_len().unwrap_or(usize::MAX);
         if target.is_none() && image.frames.len() >= MAX_FRAMES {
             return Err(KittyAnimationError::StorageLimitExceeded);
         }
@@ -718,7 +711,7 @@ impl KittyImageStore {
             index
         } else {
             let pixels = pixels.expect("appends always render a new frame");
-            self.used_bytes += super::image_storage_bytes(&pixels);
+            self.used_bytes += pixels.byte_len().unwrap_or(usize::MAX);
             image.frames.push(AnimationFrame {
                 image: pixels,
                 gap: target.gap.expect("only transmissions append"),
@@ -831,7 +824,7 @@ impl KittyImageStore {
                 store: self.placements.clone(),
                 id,
                 generation: image.update_generation,
-                output_bytes: super::image_storage_bytes(image.root()),
+                output_bytes: image.root().byte_len().unwrap_or(usize::MAX),
                 index: Some(destination),
                 gap: None,
             },
@@ -868,7 +861,7 @@ impl KittyImageStore {
         settle_playback(image, now);
         let index = (number.saturating_sub(1) as usize).min(image.frames.len() - 1);
         let removed = image.frames.remove(index);
-        self.used_bytes -= super::image_storage_bytes(&removed.image);
+        self.used_bytes -= removed.image.byte_len().unwrap_or(usize::MAX);
         if index < image.current {
             image.current -= 1;
         } else if index == image.current {

@@ -1,3 +1,5 @@
+use crate::parse_decimal_u32;
+
 /// All key=value fields from a single kitty graphics APC escape.
 ///
 /// Animation actions reuse the layout keys: `s/v` are state/loops for `a=a`,
@@ -157,11 +159,35 @@ pub fn parse_command(payload: &[u8]) -> KittyCommand {
 
     cmd.payload = data.to_vec();
 
-    // Parse comma-separated key=value pairs.
+    // Temporary transfers can remove their sources, so reject malformed
+    // fields that could change the medium, range, or decoded pixels.
+    const TEMP_MEDIA_KEYS: &[u8] = b"tSOfsvo";
+    let mut temp_media_seen = [false; TEMP_MEDIA_KEYS.len()];
+    let mut temp_media_invalid = false;
+    let mut delete_field_invalid = false;
     for field in control.split(|&byte| byte == b',') {
         let mut parts = field.splitn(2, |&byte| byte == b'=');
         let key = parts.next().unwrap_or_default();
         let value = parts.next();
+        if let [trimmed_key] = key.trim_ascii() {
+            // The parser ignores padded keys. Reject them where ignoring
+            // the key could broaden a delete or change a temporary transfer.
+            let strict_value = if key.len() == 1 {
+                value.unwrap_or_default()
+            } else {
+                &[]
+            };
+            delete_field_invalid |= malformed_delete_field(*trimmed_key, strict_value);
+            if let Some(index) = TEMP_MEDIA_KEYS.iter().position(|k| k == trimmed_key) {
+                let valid = match trimmed_key {
+                    b't' => strict_value.len() == 1,
+                    b'o' => strict_value == b"z",
+                    _ => parse_decimal_u32(strict_value).is_some(),
+                };
+                temp_media_invalid |= temp_media_seen[index] || !valid;
+                temp_media_seen[index] = true;
+            }
+        }
         if let ([key], Some(value)) = (key, value) {
             cmd.has_command_header |= !matches!(*key, b'a' | b'm' | b'q');
             cmd.has_explicit_action |= *key == b'a';
@@ -171,29 +197,8 @@ pub fn parse_command(payload: &[u8]) -> KittyCommand {
         }
     }
 
-    // A successful temporary transfer removes its source, so do not infer
-    // its medium, range, compression, or pixel layout from malformed fields.
-    if matches!(cmd.transmission, b't' | b's') {
-        const KEYS: [&[u8; 1]; 7] = [b"t", b"S", b"O", b"f", b"s", b"v", b"o"];
-        let mut seen = [false; KEYS.len()];
-        for field in control.split(|&byte| byte == b',') {
-            let mut parts = field.splitn(2, |&b| b == b'=');
-            let key = parts.next().unwrap_or_default();
-            let Some(index) = KEYS.iter().position(|&id| id == key.trim_ascii()) else {
-                continue;
-            };
-            let value = parts.next().unwrap_or_default();
-            let valid_value = match key {
-                b"t" => value.len() == 1,
-                b"o" => value == b"z",
-                _ => parse_decimal_u32(value).is_some(),
-            };
-            if key.len() != 1 || seen[index] || !valid_value {
-                cmd.action = 0;
-                break;
-            }
-            seen[index] = true;
-        }
+    if matches!(cmd.transmission, b't' | b's') && temp_media_invalid {
+        cmd.action = 0;
     }
     if cmd.action == b'd' {
         let missing_identity = match cmd.delete.to_ascii_lowercase() {
@@ -201,22 +206,7 @@ pub fn parse_command(payload: &[u8]) -> KittyCommand {
             b'n' => cmd.image_number == 0,
             _ => false,
         };
-        cmd.malformed_delete_selector = missing_identity
-            || control.split(|&byte| byte == b',').any(|field| {
-                let mut parts = field.splitn(2, |&byte| byte == b'=');
-                let raw_key = parts.next().unwrap_or_default();
-                let [key] = raw_key.trim_ascii() else {
-                    return false;
-                };
-                // The parser ignores padded keys. Treat them as malformed
-                // rather than falling back to a broader delete.
-                let value = if raw_key.len() == 1 {
-                    parts.next().unwrap_or_default()
-                } else {
-                    &[]
-                };
-                malformed_delete_field(*key, value)
-            });
+        cmd.malformed_delete_selector = missing_identity || delete_field_invalid;
     }
     cmd
 }
@@ -235,13 +225,6 @@ fn malformed_delete_field(
         }
         _ => false,
     }
-}
-
-fn parse_decimal_u32(value: &[u8]) -> Option<u32> {
-    if !value.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    str::from_utf8(value).ok()?.parse().ok()
 }
 
 fn parse_u32(val: &[u8]) -> u32 {

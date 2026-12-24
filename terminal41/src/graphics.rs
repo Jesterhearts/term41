@@ -1,5 +1,3 @@
-#![allow(clippy::too_many_arguments)]
-
 use std::collections::HashSet;
 
 use config41::PermissionPolicy;
@@ -20,15 +18,19 @@ use self::placement::commit_kitty_placement;
 use self::placement::placement_anchor;
 use self::placement::prepare_kitty_placement;
 use self::placement::remove_kitty_physical_placement;
+use self::spatial::SpatialDelete;
 use crate::Screen;
 use crate::TerminalLimits;
 use crate::Viewport;
 use crate::conformance;
 use crate::image::PlacementParent;
 use crate::image::RelativePlacement;
+use crate::image::VirtualAnchors;
+use crate::image::screen_images;
 use crate::lifecycle_ops;
 use crate::processing::PARSE_SLICE;
 use crate::processing::TerminalAccess;
+use crate::protocol_state::TerminalImageState;
 use crate::screen;
 
 mod animation;
@@ -36,10 +38,10 @@ mod deletion;
 mod file;
 mod iterm;
 mod placement;
+mod spatial;
 
 const MAX_CONTROL_BYTES: usize = 4096;
 
-pub(crate) use self::deletion::erase_visible_kitty_placements;
 pub use self::file::KittyFileRequest;
 pub(crate) use self::file::PendingKittyDisplay;
 pub use self::file::PreparedKittyFile;
@@ -97,36 +99,13 @@ impl<'a> KittyTransmissionState<'a> {
 }
 
 pub(crate) fn handle_kitty_graphics(
-    mut data: Vec<u8>,
+    data: Vec<u8>,
     access: &mut TerminalAccess<'_, '_>,
     effects: &mut crate::TerminalEffects,
 ) {
-    let Some(control) = data.strip_prefix(b"G") else {
+    let Some(parsed) = parse_apc_frame(data, access) else {
         return;
     };
-
-    // Limit work on a missing separator. A rejected chunk cannot be
-    // skipped without invalidating the rest of its upload.
-    let Some((control, separator)) = kitty_control(control) else {
-        access.terminal().images.cancel_kitty_upload();
-        return;
-    };
-    let mut parsed = image41::kitty::parse_command(control);
-    if let Some(separator) = separator {
-        let start = separator + 2;
-        // Reuse the APC buffer. Large single-part uploads can take longer
-        // than a parser slice just to move the payload to its start.
-        if data.len() - start > PARSE_SLICE {
-            let revision = access.terminal().images.kitty_upload.revision;
-            access.without_lock(|| drop(data.drain(..start)));
-            if access.terminal().images.kitty_upload.revision != revision {
-                return;
-            }
-        } else {
-            drop(data.drain(..start));
-        }
-        parsed.payload = data;
-    }
     let terminal = access.terminal();
     let c1_mode = terminal.modes.c1_mode;
     let pending_output = &mut effects.host_bytes;
@@ -159,6 +138,47 @@ pub(crate) fn handle_kitty_graphics(
         return;
     }
 
+    let Some(decoded) = decode_direct_payload(&cmd, access) else {
+        return;
+    };
+    dispatch_kitty_command(cmd, decoded, access, c1_mode, effects);
+}
+
+fn parse_apc_frame(
+    mut data: Vec<u8>,
+    access: &mut TerminalAccess<'_, '_>,
+) -> Option<KittyCommand> {
+    let control = data.strip_prefix(b"G")?;
+
+    // Limit work on a missing separator. A rejected chunk cannot be
+    // skipped without invalidating the rest of its upload.
+    let Some((control, separator)) = kitty_control(control) else {
+        access.terminal().images.cancel_kitty_upload();
+        return None;
+    };
+    let mut parsed = image41::kitty::parse_command(control);
+    if let Some(separator) = separator {
+        let start = separator + 2;
+        // Reuse the APC buffer. Large single-part uploads can take longer
+        // than a parser slice just to move the payload to its start.
+        if data.len() - start > PARSE_SLICE {
+            let revision = access.terminal().images.kitty_upload.revision;
+            access.without_lock(|| drop(data.drain(..start)));
+            if access.terminal().images.kitty_upload.revision != revision {
+                return None;
+            }
+        } else {
+            drop(data.drain(..start));
+        }
+        parsed.payload = data;
+    }
+    Some(parsed)
+}
+
+fn decode_direct_payload(
+    cmd: &KittyCommand,
+    access: &mut TerminalAccess<'_, '_>,
+) -> Option<KittyDecode> {
     let terminal = access.terminal();
     let limits = terminal.protocol.limits;
     let revision = terminal.images.kitty_upload.revision;
@@ -166,30 +186,38 @@ pub(crate) fn handle_kitty_graphics(
         && match cmd.action {
             b'q' | b't' => true,
             b'T' => placement_anchor(
-                &cmd,
+                cmd,
                 &terminal.active,
                 &terminal.viewport,
                 &terminal.images.kitty_images,
             )
             .is_ok(),
-            b'f' => animation::existing_image_id(&cmd, &terminal.images.kitty_images).is_ok(),
+            b'f' => animation::existing_image_id(cmd, &terminal.images.kitty_images).is_ok(),
             _ => false,
         } {
         access.without_lock(|| {
             image41::kitty::try_decode_payload_with_limits(
-                &cmd,
+                cmd,
                 &cmd.payload,
                 limits.kitty_graphics_payload_bytes,
-                kitty_decode_limit(&cmd, limits),
+                kitty_decode_limit(cmd, limits),
             )
         })
     } else {
         Err(image41::DecodeError::InvalidData)
     };
+    (access.terminal().images.kitty_upload.revision == revision).then_some(decoded)
+}
+
+fn dispatch_kitty_command(
+    cmd: KittyCommand,
+    decoded: KittyDecode,
+    access: &mut TerminalAccess<'_, '_>,
+    c1_mode: C1Mode,
+    effects: &mut crate::TerminalEffects,
+) {
     let terminal = access.terminal();
-    if terminal.images.kitty_upload.revision != revision {
-        return;
-    }
+    let pending_output = &mut effects.host_bytes;
     let limits = terminal.protocol.limits;
     let file_policy = KittyFilePolicy {
         permission: terminal.protocol.feature_permissions.kitty_graphics_files,
@@ -259,21 +287,12 @@ pub(crate) fn handle_kitty_graphics(
             c1_mode,
             pending_output,
         ),
-        b'd' => {
-            file::invalidate_deleted_file_requests(terminal, &cmd);
-            handle_kitty_delete(
-                &cmd,
-                &mut terminal.active,
-                &mut terminal.stash,
-                &terminal.viewport,
-                &mut terminal.images.kitty_images,
-                cell_size,
-            );
-        }
+        b'd' => delete_kitty_command(terminal, &cmd, cell_size),
         _ => {}
     }
     file::record_file_requests(
-        terminal,
+        &mut terminal.images,
+        cell_size,
         &cmd,
         previous_identity,
         &mut file_requests[request_start..],
@@ -284,6 +303,93 @@ pub(crate) fn handle_kitty_graphics(
     }
     screen::restore_reading_position(&mut terminal.active, &terminal.viewport, reading_position);
     apply_auto_approved(access, auto_approved, pending_output);
+}
+
+struct SpatialPlacementDelete {
+    spatial: SpatialDelete,
+    cell_size: CellDimensions,
+    virtual_anchors: VirtualAnchors,
+    rendered_base: usize,
+}
+
+fn prepare_spatial_delete(
+    spatial: SpatialDelete,
+    screen: &Screen,
+    viewport: &Viewport,
+    images: &TerminalImageState,
+    cell_size: CellDimensions,
+) -> SpatialPlacementDelete {
+    let index = images.kitty_images.placement_index();
+    let pending = file::pending_virtual_parents(images, screen, &index);
+    let virtual_anchors = screen_images::virtual_placement_anchors_with_pending(
+        screen,
+        viewport.cols,
+        &index,
+        pending,
+    );
+    SpatialPlacementDelete {
+        spatial,
+        cell_size,
+        virtual_anchors,
+        rendered_base: screen_images::image_active_rendered_base(screen),
+    }
+}
+
+fn delete_kitty_command(
+    terminal: &mut crate::Terminal,
+    cmd: &KittyCommand,
+    cell_size: CellDimensions,
+) {
+    let screen = &mut terminal.active;
+    let images = &mut terminal.images;
+    let viewport = &terminal.viewport;
+    let spatial = SpatialDelete::from_command(
+        cmd.delete,
+        (cmd.src_x, cmd.src_y),
+        cmd.z_index,
+        screen,
+        viewport,
+    )
+    .map(|spatial| prepare_spatial_delete(spatial, screen, viewport, images, cell_size));
+    if let Some(spatial) = &spatial {
+        file::record_spatial_delete(images, screen, spatial);
+    } else {
+        file::invalidate_deleted_file_requests(images, cmd);
+    }
+    handle_kitty_delete(
+        cmd,
+        screen,
+        &mut terminal.stash,
+        &mut images.kitty_images,
+        spatial.as_ref(),
+    );
+}
+
+pub(crate) fn erase_visible_kitty_placements(
+    images: &mut TerminalImageState,
+    screen: &mut Screen,
+    viewport: &Viewport,
+    cell_size: (u32, u32),
+) {
+    let spatial = prepare_spatial_delete(
+        SpatialDelete::visible(screen, viewport),
+        screen,
+        viewport,
+        images,
+        CellDimensions {
+            width: cell_size.0,
+            height: cell_size.1,
+        },
+    );
+    file::record_spatial_delete(images, screen, &spatial);
+    if screen
+        .images
+        .values()
+        .any(crate::PlacedImage::is_kitty_placement)
+    {
+        deletion::delete_spatial_placements(screen, &images.kitty_images, &spatial);
+        remove_detached_screen_placements(screen, &images.kitty_images);
+    }
 }
 
 fn kitty_control(control: &[u8]) -> Option<(&[u8], Option<usize>)> {
@@ -344,38 +450,116 @@ fn assemble_kitty_command(
     }
 
     let revision = images.kitty_upload.update(parsed.more == 1);
-    let large_append = chunks.cmd.is_some()
-        && (parsed.payload.len() > PARSE_SLICE
-            || (total > chunks.payload.capacity() && chunks.payload.len() > PARSE_SLICE));
-    if !large_append {
+    if chunks.cmd.is_none()
+        || !append_needs_unlocked_copy(
+            parsed.payload.len(),
+            chunks.payload.len(),
+            chunks.payload.capacity(),
+        )
+    {
         return chunks.feed(parsed, limit).ok().flatten();
     }
 
-    // The current chunk and a possible reallocation of the accumulated
-    // payload can both be expensive. Publish only if no reset or cancel
-    // superseded this upload while the lock was released.
-    let mut chunks = std::mem::take(chunks);
-    let completed = access.without_lock(|| chunks.feed(parsed, limit)).ok()?;
-    let terminal = access.terminal();
-    if terminal.images.kitty_upload.revision != revision {
-        return None;
-    }
-    if total > terminal.protocol.limits.kitty_graphics_payload_bytes {
-        if let Some(response) = completed.as_ref().or(chunks.cmd.as_ref()) {
+    match append_chunk_unlocked(access, UploadChunk::Kitty(parsed), total, limit, revision) {
+        UploadAppendOutcome::Complete(command) => command,
+        UploadAppendOutcome::Rejected(response) => {
             send_kitty_response(
-                response,
+                &response,
                 response.image_id,
                 false,
                 "ENOSPC",
                 c1_mode,
                 output,
             );
+            None
         }
-        terminal.images.cancel_kitty_upload();
-        return None;
+        UploadAppendOutcome::Discarded => None,
     }
-    terminal.images.kitty_chunked = chunks;
-    completed
+}
+
+fn append_needs_unlocked_copy(
+    chunk: usize,
+    buffered: usize,
+    capacity: usize,
+) -> bool {
+    chunk > PARSE_SLICE || (buffered.saturating_add(chunk) > capacity && buffered > PARSE_SLICE)
+}
+
+enum UploadChunk<'a> {
+    Kitty(KittyCommand),
+    Iterm(&'a [u8]),
+}
+
+enum AppendedUpload {
+    Kitty(image41::kitty::ChunkedTransmission, Option<KittyCommand>),
+    Iterm(image41::iterm::ChunkedTransmission),
+}
+
+enum UploadAppendOutcome {
+    Complete(Option<KittyCommand>),
+    Rejected(KittyCommand),
+    Discarded,
+}
+
+// Copy outside the terminal lock and publish only if the upload still has the
+// same revision and its encoded size fits the current limit.
+fn append_chunk_unlocked(
+    access: &mut TerminalAccess<'_, '_>,
+    chunk: UploadChunk<'_>,
+    total: usize,
+    limit: usize,
+    revision: u64,
+) -> UploadAppendOutcome {
+    let images = &mut access.terminal().images;
+    let appended = match chunk {
+        UploadChunk::Kitty(command) => {
+            let mut chunks = std::mem::take(&mut images.kitty_chunked);
+            let Ok(completed) = access.without_lock(|| chunks.feed(command, limit)) else {
+                return UploadAppendOutcome::Discarded;
+            };
+            AppendedUpload::Kitty(chunks, completed)
+        }
+        UploadChunk::Iterm(chunk) => {
+            let mut chunks = std::mem::take(&mut images.iterm_chunked);
+            access.without_lock(|| chunks.push(chunk, limit));
+            AppendedUpload::Iterm(chunks)
+        }
+    };
+    let terminal = access.terminal();
+    let images = &mut terminal.images;
+    let limits = terminal.protocol.limits;
+    let (activity, current_limit) = match &appended {
+        AppendedUpload::Kitty(..) => (&images.kitty_upload, limits.kitty_graphics_payload_bytes),
+        AppendedUpload::Iterm(_) => (&images.iterm_upload, limits.inline_graphics_payload_bytes),
+    };
+    if activity.revision != revision {
+        return UploadAppendOutcome::Discarded;
+    }
+    if total > current_limit {
+        return match appended {
+            AppendedUpload::Kitty(chunks, completed) => {
+                images.cancel_kitty_upload();
+                completed.or(chunks.cmd).map_or(
+                    UploadAppendOutcome::Discarded,
+                    UploadAppendOutcome::Rejected,
+                )
+            }
+            AppendedUpload::Iterm(_) => {
+                images.cancel_iterm_upload();
+                UploadAppendOutcome::Discarded
+            }
+        };
+    }
+    match appended {
+        AppendedUpload::Kitty(chunks, completed) => {
+            images.kitty_chunked = chunks;
+            UploadAppendOutcome::Complete(completed)
+        }
+        AppendedUpload::Iterm(chunks) => {
+            images.iterm_chunked = chunks;
+            UploadAppendOutcome::Complete(None)
+        }
+    }
 }
 
 fn apply_auto_approved(
@@ -1348,8 +1532,8 @@ mod tests {
         term.process(b"\x1b[H\x1bP7q@\x1b\\\x1b[H");
         let placement = term.active.images.values().next().unwrap();
         assert!(matches!(
-            placement.protocol(),
-            Some(crate::image::PlacementProtocol::Sixel(..))
+            placement.kind,
+            crate::image::PlacementKind::Sixel(..)
         ));
         term.process(b"\x1b[2G");
         term.process(ITERM_PIXEL);
@@ -1373,10 +1557,12 @@ mod tests {
         assert_eq!(term.cursor(), (0, 0));
         term.process(b"\x1bP7q@\x1b\\");
         assert_eq!(term.active.images.len(), 16);
-        assert!(term.active.images.values().any(|p| matches!(
-            p.protocol(),
-            Some(crate::image::PlacementProtocol::Sixel(..))
-        )));
+        assert!(
+            term.active
+                .images
+                .values()
+                .any(|p| matches!(p.kind, crate::image::PlacementKind::Sixel(..)))
+        );
     }
 
     #[test]
@@ -1403,18 +1589,6 @@ mod tests {
         let remaining = visible_images(&term);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, images[0].id);
-    }
-
-    #[test]
-    fn compatibility_fields_cannot_turn_sixel_pixels_into_a_kitty_placement() {
-        let mut term = TestTerm::new_80x24();
-        term.process(b"\x1bP7q@\x1b\\");
-        let mut placement = term.active.images.values().next().unwrap().clone();
-        placement.is_kitty = true;
-        placement.kitty_image_id = Some(7);
-        assert!(placement.protocol().is_none());
-        assert!(!placement.is_kitty_placement());
-        assert_eq!(placement.shared_kitty_image_id(), None);
     }
 
     #[test]
@@ -1451,7 +1625,16 @@ mod tests {
             term.process(b"\x1b[H");
             let plan = crate::apply::sixel_plan(&term.inner, &raster).unwrap();
             assert!(plan.same_source(&crate::apply::sixel_plan(&term.inner, &raster).unwrap()));
-            let held = term.active.images.values().next().unwrap().image.clone();
+            let held = term
+                .active
+                .images
+                .values()
+                .next()
+                .unwrap()
+                .kind
+                .inline_pixels()
+                .unwrap()
+                .clone();
             assert!(crate::apply::sixel_plan(&term.inner, &raster).is_none());
             drop(held);
         }
@@ -2020,7 +2203,7 @@ mod tests {
             term.active
                 .images
                 .values()
-                .all(|image| image.kitty_image_id != Some(8))
+                .all(|image| image.shared_kitty_image_id() != Some(8))
         );
 
         term.process(b"\x1b_Ga=p,i=8,P=7,H=2\x1b\\");
@@ -2054,7 +2237,7 @@ mod tests {
             term.stash
                 .images
                 .values()
-                .any(|image| image.kitty_image_id == Some(8))
+                .any(|image| image.shared_kitty_image_id() == Some(8))
         );
 
         term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=7,q=2;AAD//w==\x1b\\");
@@ -2062,7 +2245,7 @@ mod tests {
             term.stash
                 .images
                 .values()
-                .all(|image| image.kitty_image_id != Some(8))
+                .all(|image| image.shared_kitty_image_id() != Some(8))
         );
     }
 

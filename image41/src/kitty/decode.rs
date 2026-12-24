@@ -447,7 +447,10 @@ fn decode_data(
     };
 
     match cmd.format {
-        100 => crate::try_decode_png_or_jpeg_bounded(&pixels, decoded_limit),
+        100 => {
+            let kind = infer::get(&pixels).ok_or(InvalidData)?;
+            crate::try_decode_png_or_jpeg_bounded(&pixels, kind.mime_type(), decoded_limit)
+        }
         24 => decode_rgb(&pixels, cmd.width, cmd.height).ok_or(InvalidData),
         32 => decode_rgba(pixels, cmd.width, cmd.height).ok_or(InvalidData),
         _ => Err(InvalidData),
@@ -535,11 +538,7 @@ fn decode_rgb(
         return None;
     }
 
-    let mut rgba = Vec::with_capacity(rgba_size);
-    for chunk in data[..expected].as_chunks::<3>().0 {
-        rgba.extend_from_slice(chunk);
-        rgba.push(255);
-    }
+    let rgba = crate::expand_rgb_to_rgba(&data[..expected]);
 
     Some(DecodedImage::single_frame(width, height, rgba))
 }

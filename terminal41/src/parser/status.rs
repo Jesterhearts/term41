@@ -97,17 +97,7 @@ pub(crate) fn apply_status_line_csi(
             let mut palette = palette.clone();
             palette.fg = palette.status_line_fg();
             palette.bg = palette.status_line_bg();
-            apply_sgr_groups(
-                &mut status.fg,
-                &mut status.fg_index,
-                &mut status.bg,
-                &mut status.bg_index,
-                &mut status.attrs,
-                &mut status.underline_color,
-                &mut status.underline_index,
-                params,
-                &palette,
-            );
+            apply_sgr_groups(&mut status.pen, params, &palette);
         }
         StatusLineCsiAction::InsertChars { count } => {
             status_shift_chars(status, count as usize);
@@ -159,7 +149,12 @@ pub(super) fn erase_status_line(
         _ => return,
     };
     let row = &mut status.row;
-    let (fg, fg_index, bg, bg_index) = (status.fg, status.fg_index, status.bg, status.bg_index);
+    let (fg, fg_index, bg, bg_index) = (
+        status.pen.fg,
+        status.pen.fg_index,
+        status.pen.bg,
+        status.pen.bg_index,
+    );
     if selective {
         row.clear_range_selective_styled(range, fg, fg_index, bg, bg_index);
     } else if mode == 2 {

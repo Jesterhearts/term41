@@ -1,4 +1,3 @@
-const MAX_DECODED_BYTES: usize = 128 * 1024 * 1024;
 use std::time::Duration;
 #[cfg(feature = "file-media")]
 mod playback;

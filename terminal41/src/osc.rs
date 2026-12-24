@@ -1674,7 +1674,7 @@ mod tests {
         let mut term = osc_terminal_with_clipboard();
         dispatch_osc(&mut term, b"10;rgb:1234/5678/9abc");
         assert_eq!(term.palette.fg, palette::Srgb::new(0x12, 0x56, 0x9a));
-        assert_eq!(term.active.fg, term.palette.fg);
+        assert_eq!(term.active.pen.fg, term.palette.fg);
 
         dispatch_osc(&mut term, b"10;?");
         assert_eq!(term.effects.host_bytes, b"\x1b]10;rgb:1212/5656/9a9a\x1b\\");
@@ -2016,7 +2016,7 @@ mod tests {
         let snapshot = crate::snapshot::snapshot_terminal(&mut term.inner);
         assert_eq!(snapshot.rows[0].cells[0], "o");
         assert_eq!(snapshot.rows[0].fg[0], palette::Srgb::new(0x12, 0x34, 0x56));
-        assert_eq!(term.active.fg, palette::Srgb::new(0x12, 0x34, 0x56));
+        assert_eq!(term.active.pen.fg, palette::Srgb::new(0x12, 0x34, 0x56));
     }
 
     #[test]

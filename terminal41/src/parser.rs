@@ -2,7 +2,6 @@ use std::ops::Index;
 
 use config41::ColorPalette;
 use config41::CursorStyle;
-use font41::attrs::CellAttrs;
 use smol_str::SmolStr;
 use vtepp::Params;
 
@@ -601,13 +600,7 @@ pub(crate) fn apply_hard_reset_state(
         screen::deactivate_page_memory(s, viewport);
         s.active_command_block_started = false;
         s.cursor = grid::Cursor::default();
-        s.fg = palette.fg;
-        s.fg_index = crate::color::ColorSource::Default;
-        s.bg = palette.bg;
-        s.bg_index = crate::color::ColorSource::Default;
-        s.attrs = CellAttrs::default();
-        s.underline_color = None;
-        s.underline_index = crate::color::ColorSource::Direct;
+        s.pen = crate::color::PenState::new(palette.fg, palette.bg);
         s.scroll_top = 0;
         s.scroll_bottom = viewport.rows.saturating_sub(1);
         s.left_margin = 0;
@@ -995,7 +988,7 @@ mod integration_tests {
         term.process(b"hello\x1b[1m\x1b[2;3r\x1b[61\"p");
         assert_eq!(term.modes.conformance_level, ConformanceLevel::Level1);
         assert_eq!(term.modes.c1_mode, crate::C1Mode::SevenBit);
-        assert!(term.active.attrs.is_empty());
+        assert!(term.active.pen.attrs.is_empty());
         assert_eq!((term.active.scroll_top, term.active.scroll_bottom), (0, 2));
         term.process(b"\x1b[c");
         assert_eq!(term.take_pending_output(), b"\x1b[?61;4;6;7;9;15;21;22;28c");

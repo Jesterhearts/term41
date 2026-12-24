@@ -140,7 +140,7 @@ fn update(
         }
     };
     match target {
-        Target::Cursor => colors.cursor = setting,
+        Target::Cursor => colors.cursor = setting.into(),
         Target::CursorText => colors.cursor_text = setting,
         Target::SelectionFg => colors.selection_fg = setting,
         Target::SelectionBg => colors.selection_bg = setting,

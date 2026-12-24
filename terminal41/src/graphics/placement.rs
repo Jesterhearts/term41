@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 
 use utils41::Instant;
 
@@ -8,6 +9,7 @@ use crate::PlacedImage;
 use crate::Screen;
 use crate::Viewport;
 use crate::image::PlacementAnchor;
+use crate::image::PlacementKind;
 use crate::image::PlacementParent;
 use crate::image::RelativePlacement;
 use crate::image::kitty_placement_is_current;
@@ -116,14 +118,7 @@ pub(super) fn prepare_kitty_placement(
     let geometry = kitty_placement_geometry(cmd, (width, height), cell_size);
     let layout = geometry.layout(geometry.cell_size).ok_or("EINVAL")?;
 
-    let (image, placement_charge) = if kitty_image_id == 0 {
-        crate::image::retain_inline_kitty(
-            screen,
-            image41::kitty::crop_source_rect(image.clone(), cmd),
-            inline_limit,
-        )
-        .ok_or("ENOSPC")?
-    } else {
+    let (kind, placement_charge) = if let Some(image_id) = NonZeroU32::new(kitty_image_id) {
         let placement_charge = previous_slot
             .map(|(placement, _)| placement.placement_charge.clone())
             .or_else(|| {
@@ -135,9 +130,8 @@ pub(super) fn prepare_kitty_placement(
                     .flat_map(|screen| {
                         let archived = screen
                             .archive
-                            .blocks()
-                            .iter()
-                            .flat_map(|block| block.images.values());
+                            .blocks_with_images()
+                            .flat_map(|(_, block)| block.images.values());
                         screen.images.values().chain(archived)
                     })
                     .find(|placement| placement.shared_kitty_image_id() == Some(kitty_image_id))
@@ -145,11 +139,25 @@ pub(super) fn prepare_kitty_placement(
             })
             .or_else(|| screen.inline_image_budget.reserve_placement(inline_limit))
             .ok_or("ENOSPC")?;
-        let image = crate::image::PlacedImageData::Kitty {
+        let kind = PlacementKind::KittyShared {
+            geometry,
+            image_id,
+            placement_id: NonZeroU32::new(cmd.placement_id),
             generation: store.image_generation(kitty_image_id),
             source_rect,
         };
-        (image, placement_charge)
+        (kind, placement_charge)
+    } else {
+        let (pixels, placement_charge) = crate::image::retain_inline_kitty(
+            screen,
+            image41::kitty::crop_source_rect(image.clone(), cmd),
+            inline_limit,
+        )
+        .ok_or("ENOSPC")?;
+        (
+            PlacementKind::KittyInline(pixels, geometry),
+            placement_charge,
+        )
     };
 
     Ok(PreparedKittyPlacement {
@@ -158,15 +166,10 @@ pub(super) fn prepare_kitty_placement(
         cols: layout.cols,
         move_cursor: from_cursor && !cmd.no_move_cursor,
         placement: PlacedImage {
-            image,
             placement_charge,
-            geometry: crate::image::PlacementGeometry::Kitty(geometry),
+            kind,
             name: None,
             id: 0,
-            kitty_image_id: (kitty_image_id != 0).then_some(kitty_image_id),
-            is_kitty: true,
-            kitty_placement_id: (kitty_image_id != 0 && cmd.placement_id != 0)
-                .then_some(cmd.placement_id),
             relative_to,
             row,
             col,
@@ -236,11 +239,14 @@ pub(super) fn commit_kitty_placement(
         *next_image_id += 1;
         id
     });
-    if let Some(kitty_image_id) = placement.shared_kitty_image_id() {
-        if let crate::image::PlacedImageData::Kitty { generation, .. } = &mut placement.image {
-            *generation = store.image_generation(kitty_image_id);
-        }
-        store.mark_image_updated(kitty_image_id);
+    if let PlacementKind::KittyShared {
+        image_id,
+        generation,
+        ..
+    } = &mut placement.kind
+    {
+        *generation = store.image_generation(image_id.get());
+        store.mark_image_updated(image_id.get());
     }
     let (row, col) = (placement.row, placement.col);
     screen.images.insert(placement.id, placement);
@@ -271,11 +277,10 @@ fn virtual_descendants_after_placement(
     let from_block = replaced.and_then(|id| {
         screen
             .archive
-            .blocks()
-            .iter()
+            .blocks_with_images()
             .rev()
-            .find(|block| block.images.contains_key(&id))
-            .map(|block| &block.images)
+            .find(|(_, block)| block.images.contains_key(&id))
+            .map(|(_, block)| &block.images)
     });
     std::iter::once(&*screen.images)
         .chain(from_block)
@@ -310,13 +315,9 @@ pub(super) fn remove_kitty_physical_placement(
     image_id: u32,
     placement_id: u32,
 ) {
-    let keep = |_: &u64, img: &mut PlacedImage| {
-        img.shared_kitty_placement() != Some((image_id, Some(placement_id)))
-    };
-    screen.images.retain(keep);
-    for images in screen.archive.images_mut() {
-        images.retain(keep);
-    }
+    crate::screen::retain_images(screen, |image| {
+        image.shared_kitty_placement() != Some((image_id, Some(placement_id)))
+    });
 }
 
 pub(super) fn placement_anchor(
@@ -403,10 +404,9 @@ pub(super) fn named_physical_placement<'a>(
     }
     let archived = screen
         .archive
-        .blocks()
-        .iter()
+        .blocks_with_images()
         .rev()
-        .map(|block| &block.images);
+        .map(|(_, block)| &block.images);
     std::iter::once(&*screen.images)
         .chain(archived)
         .find_map(|images| {
@@ -528,14 +528,14 @@ mod tests {
                 .active
                 .images
                 .values()
-                .find(|image| image.kitty_image_id == Some(8))
+                .find(|image| image.shared_kitty_image_id() == Some(8))
                 .unwrap();
-            assert_eq!(replacement.kitty_placement_id, Some(2));
+            assert_eq!(replacement.shared_kitty_placement(), Some((8, Some(2))));
             assert!(
                 term.active
                     .images
                     .values()
-                    .all(|image| { matches!(image.kitty_image_id, Some(8 | 10)) })
+                    .all(|image| { matches!(image.shared_kitty_image_id(), Some(8 | 10)) })
             );
         }
         std::fs::remove_file(path).unwrap();

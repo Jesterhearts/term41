@@ -102,7 +102,6 @@ pub use crate::graphics::PreparedKittyFile;
 pub use crate::image::ImageCellFit;
 pub use crate::image::ItermCellFit;
 pub use crate::image::PlacedImage;
-pub use crate::image::PlacedImageData;
 pub use crate::image::VisibleImage;
 pub use crate::image::is_kitty_unicode_placeholder_cell;
 pub use crate::io::clipboard::ClipboardRequest;
@@ -913,7 +912,7 @@ mod emoji_compatibility_tests {
         assert_eq!(row.cells[2], " ");
         assert_eq!(row.cells[3], "B");
         assert_eq!(row.fg[0], row.fg[1]);
-        assert_ne!(row.fg[0], term.active.fg);
+        assert_ne!(row.fg[0], term.active.pen.fg);
         assert_eq!(term.cursor_col(), 2);
 
         term.process(b"\x1b[2GQ");

@@ -550,7 +550,7 @@ fn csi_m_applies_sgr_colors() {
     let mut term = setup_term();
     term.process(b"\x1b[31m");
     // SGR 31 = ANSI red fg, which is (205, 0, 0) in the standard palette.
-    assert_eq!(term.active.fg, Srgb::new(205, 0, 0));
+    assert_eq!(term.active.pen.fg, Srgb::new(205, 0, 0));
 }
 
 #[test]
@@ -655,14 +655,14 @@ fn decstr_resets_attrs_and_colors() {
     let mut term = setup_term();
     // Set bold + reverse + custom colors.
     term.process(b"\x1b[1;7;31;42m");
-    assert!(term.active.attrs.contains(CellAttrs::BOLD));
-    assert!(term.active.attrs.contains(CellAttrs::REVERSE));
-    assert_ne!(term.active.fg, default_fg());
+    assert!(term.active.pen.attrs.contains(CellAttrs::BOLD));
+    assert!(term.active.pen.attrs.contains(CellAttrs::REVERSE));
+    assert_ne!(term.active.pen.fg, default_fg());
     // Soft reset.
     term.process(b"\x1b[!p");
-    assert_eq!(term.active.attrs, CellAttrs::default());
-    assert_eq!(term.active.fg, default_fg());
-    assert_eq!(term.active.bg, default_bg());
+    assert_eq!(term.active.pen.attrs, CellAttrs::default());
+    assert_eq!(term.active.pen.fg, default_fg());
+    assert_eq!(term.active.pen.bg, default_bg());
 }
 
 #[test]

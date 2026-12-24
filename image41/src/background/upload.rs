@@ -1,5 +1,5 @@
 use super::BackgroundFrame;
-use super::MAX_DECODED_BYTES;
+use crate::DEFAULT_MEDIA_BUDGET_BYTES;
 use crate::rgba_bytes;
 
 pub struct BackgroundUpload {
@@ -19,7 +19,8 @@ impl BackgroundUpload {
         if width == 0 || height == 0 || max_dimension == 0 {
             return None;
         }
-        let source_bytes = rgba_bytes(width, height).filter(|&len| len <= MAX_DECODED_BYTES)?;
+        let source_bytes =
+            rgba_bytes(width, height).filter(|&len| len <= DEFAULT_MEDIA_BUDGET_BYTES)?;
         let largest = width.max(height);
         let fit = |side| {
             let scaled = u64::from(side) * u64::from(max_dimension);

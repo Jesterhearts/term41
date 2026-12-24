@@ -23,8 +23,6 @@ use oxideav_image::Image;
 use crate::DecodedImage;
 use crate::Frame;
 
-const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
-
 static CONTEXT: LazyLock<RuntimeContext> = LazyLock::new(|| {
     let mut ctx = RuntimeContext::new();
     oxideav_meta::register_all(&mut ctx);
@@ -212,7 +210,9 @@ impl FrameReader {
         let format = CONTEXT.containers.probe_input(&mut cursor, None)?;
         let limit = budget
             .as_ref()
-            .map_or(MAX_FRAME_BYTES, |budget| budget.bytes_left);
+            .map_or(crate::DEFAULT_MEDIA_BUDGET_BYTES, |budget| {
+                budget.bytes_left
+            });
         let input = Box::new(cursor);
         let (demuxer, (mut stream, decoder), rotation) = match format.as_str() {
             "mp4" => {
@@ -286,7 +286,9 @@ impl FrameReader {
         let limit = self
             .budget
             .as_ref()
-            .map_or(MAX_FRAME_BYTES, |budget| budget.bytes_left);
+            .map_or(crate::DEFAULT_MEDIA_BUDGET_BYTES, |budget| {
+                budget.bytes_left
+            });
         let bytes = crate::rgba_bytes(width, height)
             .filter(|&bytes| bytes <= limit)
             .ok_or_else(|| Error::resource_exhausted("packed video frame byte budget exceeded"))?;

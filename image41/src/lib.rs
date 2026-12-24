@@ -16,6 +16,35 @@ use std::time::Duration;
 
 use utils41::decode_png_rgba;
 
+pub(crate) const DEFAULT_MEDIA_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+
+pub(crate) fn parse_decimal_u32(value: &[u8]) -> Option<u32> {
+    if value.is_empty() {
+        return None;
+    }
+    value.iter().try_fold(0u32, |number, &byte| {
+        let digit = byte.checked_sub(b'0').filter(|&digit| digit < 10)?;
+        number.checked_mul(10)?.checked_add(u32::from(digit))
+    })
+}
+
+pub(crate) fn expand_rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
+    let (pixels, remainder) = rgb.as_chunks::<3>();
+    debug_assert!(remainder.is_empty());
+    let mut rgba = Vec::with_capacity(pixels.len() * 4);
+    for pixel in pixels {
+        rgba.extend_from_slice(pixel);
+        rgba.push(255);
+    }
+    rgba
+}
+
+pub(crate) fn duration_from_nanos(nanos: u128) -> Duration {
+    Duration::new(
+        (nanos / 1_000_000_000) as u64,
+        (nanos % 1_000_000_000) as u32,
+    )
+}
 /// Why an image payload could not be decoded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecodeError {
@@ -58,6 +87,13 @@ pub struct DecodedImage {
 }
 
 impl DecodedImage {
+    /// Total bytes of pixel data across all frames, or `None` on overflow.
+    pub fn byte_len(&self) -> Option<usize> {
+        self.frames
+            .iter()
+            .try_fold(0usize, |total, frame| total.checked_add(frame.pixels.len()))
+    }
+
     /// Build a one-frame image from a raw RGBA buffer. Used by the PNG and
     /// raw-pixel codepaths that have no concept of animation.
     pub fn single_frame(
@@ -119,11 +155,7 @@ impl DecodedImage {
         }
         // Phase modulo the cycle, computed in nanoseconds to stay within
         // the arithmetic range of `Duration`.
-        let phase_nanos = elapsed.as_nanos() % cycle.as_nanos();
-        let phase = Duration::new(
-            (phase_nanos / 1_000_000_000) as u64,
-            (phase_nanos % 1_000_000_000) as u32,
-        );
+        let phase = duration_from_nanos(elapsed.as_nanos() % cycle.as_nanos());
 
         let mut acc = Duration::ZERO;
         for (i, f) in self.frames.iter().enumerate() {
@@ -164,11 +196,12 @@ fn decode_image_with_budget(
 ) -> Option<DecodedImage> {
     let kind = infer::get(data)?;
     match kind.mime_type() {
-        "image/png" => decode_png_bounded(data, max_bytes.unwrap_or(usize::MAX)),
-        "image/jpeg" => decode_jpeg_bounded(data, max_bytes.unwrap_or(usize::MAX)),
+        mime @ ("image/png" | "image/jpeg") => {
+            try_decode_png_or_jpeg_bounded(data, mime, max_bytes.unwrap_or(usize::MAX)).ok()
+        }
         #[cfg(feature = "oxideav")]
         mime if is_animated_mime(mime) => {
-            oxideav_decoder::decode(data, max_bytes.unwrap_or(128 * 1024 * 1024))
+            oxideav_decoder::decode(data, max_bytes.unwrap_or(DEFAULT_MEDIA_BUDGET_BYTES))
         }
         _ => None,
     }
@@ -195,14 +228,15 @@ fn is_animated_mime(mime: &str) -> bool {
 /// [`decode_image`] instead; protocols with a PNG-shaped escape hatch can use
 /// this for the PNG baseline plus term41's JPEG compatibility extension.
 pub fn decode_png_or_jpeg(data: &[u8]) -> Option<DecodedImage> {
-    try_decode_png_or_jpeg_bounded(data, usize::MAX).ok()
+    try_decode_png_or_jpeg_bounded(data, infer::get(data)?.mime_type(), usize::MAX).ok()
 }
 
 fn try_decode_png_or_jpeg_bounded(
     data: &[u8],
+    mime: &str,
     max_bytes: usize,
 ) -> Result<DecodedImage, DecodeError> {
-    let (width, height, pixels) = try_decode_static_rgba(data, max_bytes)?;
+    let (width, height, pixels) = try_decode_static_rgba(data, mime, max_bytes)?;
     Ok(DecodedImage::single_frame(width, height, pixels))
 }
 
@@ -212,17 +246,15 @@ pub fn decode_static_rgba(
     data: &[u8],
     max_bytes: usize,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    try_decode_static_rgba(data, max_bytes).ok()
+    try_decode_static_rgba(data, infer::get(data)?.mime_type(), max_bytes).ok()
 }
 
 fn try_decode_static_rgba(
     data: &[u8],
+    mime: &str,
     max_bytes: usize,
 ) -> Result<(u32, u32, Vec<u8>), DecodeError> {
-    match infer::get(data)
-        .ok_or(DecodeError::InvalidData)?
-        .mime_type()
-    {
+    match mime {
         "image/png" => utils41::try_decode_png_rgba(data, max_bytes).map_err(|error| match error {
             utils41::PngDecodeError::InvalidData => DecodeError::InvalidData,
             utils41::PngDecodeError::BudgetExceeded => DecodeError::BudgetExceeded,
@@ -292,11 +324,7 @@ fn decode_jpeg_rgba(
         if rgb.len() != expected_len / 4 * 3 {
             return Err(InvalidData);
         }
-        let mut pixels = Vec::with_capacity(expected_len);
-        for pixel in rgb.as_chunks::<3>().0 {
-            pixels.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
-        }
-        pixels
+        expand_rgb_to_rgba(&rgb)
     } else {
         decoder.decode().map_err(|_| InvalidData)?
     };

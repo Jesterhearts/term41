@@ -13,8 +13,8 @@ use utils41::Instant;
 
 use super::KITTY_UNICODE_PLACEHOLDER;
 use super::PlacedImage;
+use super::PlacementKind;
 use super::PlacementParent;
-use super::PlacementProtocol;
 use super::VirtualAnchors;
 use super::VirtualParent;
 use super::image_screen_column;
@@ -156,9 +156,7 @@ fn visible_physical_images<'a>(
         if img.display_width == 0 || img.display_height == 0 {
             continue;
         }
-        let Some(protocol) = img.protocol() else {
-            continue;
-        };
+        let protocol = &img.kind;
         let Some((row, col)) =
             crate::image::positioned_anchor(img, images, index, &virtual_anchors, rendered_base)
         else {
@@ -190,8 +188,6 @@ fn visible_physical_images<'a>(
         let bottom = clip_bottom.unwrap_or(viewport_bottom).min(viewport_bottom);
         if !physical_image_reaches_viewport(
             img,
-            protocol,
-            cell_fit,
             (screen_row, col),
             cell_size.0,
             row_pitch,
@@ -201,18 +197,19 @@ fn visible_physical_images<'a>(
         }
         let (image, source_rect, id, kitty_pixel_revision, frame_index, next_frame_in) =
             match protocol {
-                PlacementProtocol::KittyShared {
+                PlacementKind::KittyShared {
                     image_id,
                     source_rect,
                     ..
                 } => {
-                    let Some(presentation) = presentations.get(image_id) else {
+                    let Some(presentation) = presentations.get(image_id.get()) else {
                         continue;
                     };
-                    let id = physical_visible_image_id(image_id, presentation.revision, img.id);
+                    let id =
+                        physical_visible_image_id(image_id.get(), presentation.revision, img.id);
                     (
                         presentation.image.clone(),
-                        Some(source_rect),
+                        Some(*source_rect),
                         id,
                         Some(presentation.revision),
                         0,
@@ -227,9 +224,7 @@ fn visible_physical_images<'a>(
                     let elapsed = presentations.now.saturating_duration_since(img.placed_at);
                     let (frame_index, next_frame_in) = image.frame_timing(elapsed);
                     let source_rect = match inline {
-                        PlacementProtocol::Sixel(_, geometry)
-                            if img.display_height < image.height =>
-                        {
+                        PlacementKind::Sixel(_, geometry) if img.display_height < image.height => {
                             Some([0, geometry.clipped_top_px, image.width, img.display_height])
                         }
                         _ => None,
@@ -297,35 +292,12 @@ pub(crate) fn active_image_screen_column(
 
 fn physical_image_reaches_viewport(
     image: &PlacedImage,
-    protocol: PlacementProtocol<'_>,
-    cell_fit: Option<crate::ImageCellFit>,
     (screen_row, screen_col): (i64, i64),
     cell_width: u32,
     row_pitch: f32,
     (viewport_width, viewport_bottom): (f32, f32),
 ) -> bool {
-    let fitted = match (cell_fit, protocol) {
-        (
-            Some(crate::ImageCellFit::Iterm(fit)),
-            PlacementProtocol::Iterm { pixels: source, .. },
-        ) => fit
-            .resized_rect(
-                (source.image.width, source.image.height),
-                (image.cell_y_offset, image.display_height),
-                (cell_width as f32, row_pitch),
-            )
-            .map(|(x, y, width, height, crop)| (x, y, width, height - crop)),
-        (Some(crate::ImageCellFit::Kitty { .. }), _) => protocol
-            .kitty_geometry()
-            .and_then(|geometry| geometry.rect(cell_width, row_pitch)),
-        _ => None,
-    };
-    let (x, y, width, height) = fitted.unwrap_or((
-        image.cell_x_offset as f32,
-        image.cell_y_offset as f32,
-        image.display_width as f32,
-        image.display_height as f32,
-    ));
+    let (x, y, width, height) = image.pixel_rect(cell_width, row_pitch);
     let left = screen_col as f32 * cell_width as f32 + x;
     let anchor_y = screen_row as f32 * row_pitch;
     // A trimmed fit can extend above its anchor, but that portion is cropped.
@@ -484,6 +456,15 @@ pub(crate) fn virtual_placement_anchors(
     cols: u32,
     index: &KittyPlacementIndex,
 ) -> VirtualAnchors {
+    virtual_placement_anchors_with_pending(screen, cols, index, std::iter::empty())
+}
+
+pub(crate) fn virtual_placement_anchors_with_pending(
+    screen: &Screen,
+    cols: u32,
+    index: &KittyPlacementIndex,
+    pending: impl Iterator<Item = VirtualParent>,
+) -> VirtualAnchors {
     let parents = screen
         .images
         .values()
@@ -491,10 +472,10 @@ pub(crate) fn virtual_placement_anchors(
             PlacementParent::Virtual(parent) => Some(parent),
             PlacementParent::Physical(_) => None,
         });
-    virtual_placement_anchors_for(screen, cols, index, parents)
+    virtual_placement_anchors_for(screen, cols, index, parents.chain(pending))
 }
 
-pub(crate) fn virtual_placement_anchors_for(
+fn virtual_placement_anchors_for(
     screen: &Screen,
     cols: u32,
     index: &KittyPlacementIndex,
@@ -1599,7 +1580,8 @@ mod tests {
             .inline_image_budget
             .retain(image, usize::MAX)
             .unwrap();
-        term.active.images.get_mut(&animated).unwrap().image = replacement;
+        term.active.images.get_mut(&animated).unwrap().kind =
+            PlacementKind::TestInline(replacement);
         term.process(b"\x1b]133;A\x07new\r\n1\r\n2\r\n3");
         assert!(term.active.archive.has_images());
         assert_eq!(term.active.archive.blocks()[0].grid.rows.len(), 3);

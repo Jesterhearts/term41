@@ -104,7 +104,9 @@ impl CommandArchive {
         &self.blocks
     }
 
-    pub(crate) fn blocks_with_images(&self) -> impl Iterator<Item = (usize, &CommandBlock)> {
+    pub(crate) fn blocks_with_images(
+        &self
+    ) -> impl DoubleEndedIterator<Item = (usize, &CommandBlock)> {
         self.indexed_blocks(self.image_blocks.iter())
             .filter(|(_, block)| !block.images.is_empty())
     }
@@ -168,8 +170,8 @@ impl CommandArchive {
 
     fn indexed_blocks<'a>(
         &'a self,
-        numbers: impl Iterator<Item = &'a usize>,
-    ) -> impl Iterator<Item = (usize, &'a CommandBlock)> {
+        numbers: impl DoubleEndedIterator<Item = &'a usize>,
+    ) -> impl DoubleEndedIterator<Item = (usize, &'a CommandBlock)> {
         numbers.map(move |&number| {
             let block = &self.blocks[number - self.first_block];
             ((block.base - self.row_base) as usize, block)

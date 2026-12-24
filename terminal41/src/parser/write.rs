@@ -75,8 +75,8 @@ pub(super) fn status_shift_chars(
         col..cols,
         col..cols - count,
         col + count,
-        (status.fg, status.fg_index),
-        (status.bg, status.bg_index),
+        (status.pen.fg, status.pen.fg_index),
+        (status.pen.bg, status.pen.bg_index),
     );
 }
 
@@ -94,8 +94,8 @@ pub(super) fn status_delete_chars(
         col..cols,
         col + count..cols,
         col,
-        (status.fg, status.fg_index),
-        (status.bg, status.bg_index),
+        (status.pen.fg, status.pen.fg_index),
+        (status.pen.bg, status.pen.bg_index),
     );
 }
 
@@ -108,10 +108,10 @@ pub(super) fn status_erase_chars(
     let end = (col + count).min(cols);
     status.row.clear_range_styled(
         col..end,
-        status.fg,
-        status.fg_index,
-        status.bg,
-        status.bg_index,
+        status.pen.fg,
+        status.pen.fg_index,
+        status.pen.bg,
+        status.pen.bg_index,
     );
 }
 
@@ -1332,13 +1332,13 @@ fn cell_style(
 #[inline(always)]
 fn screen_style(screen: &Screen) -> CellStyle {
     CellStyle {
-        fg: screen.fg,
-        fg_index: screen.fg_index,
-        bg: screen.bg,
-        bg_index: screen.bg_index,
-        attrs: screen.attrs,
-        underline_color: screen.underline_color,
-        underline_index: screen.underline_index,
+        fg: screen.pen.fg,
+        fg_index: screen.pen.fg_index,
+        bg: screen.pen.bg,
+        bg_index: screen.pen.bg_index,
+        attrs: screen.pen.attrs,
+        underline_color: screen.pen.underline_color,
+        underline_index: screen.pen.underline_index,
         link: screen.current_hyperlink,
     }
 }
@@ -1346,13 +1346,13 @@ fn screen_style(screen: &Screen) -> CellStyle {
 #[inline(always)]
 fn status_style(status: &StatusLine) -> CellStyle {
     CellStyle {
-        fg: status.fg,
-        fg_index: status.fg_index,
-        bg: status.bg,
-        bg_index: status.bg_index,
-        attrs: status.attrs,
-        underline_color: status.underline_color,
-        underline_index: status.underline_index,
+        fg: status.pen.fg,
+        fg_index: status.pen.fg_index,
+        bg: status.pen.bg,
+        bg_index: status.pen.bg_index,
+        attrs: status.pen.attrs,
+        underline_color: status.pen.underline_color,
+        underline_index: status.pen.underline_index,
         link: status.current_hyperlink,
     }
 }
@@ -1993,8 +1993,8 @@ mod tests {
     #[test]
     fn put_char_writes_with_current_colors_and_advances() {
         let (mut screen, viewport) = setup();
-        screen.fg = Srgb::new(1, 2, 3);
-        screen.bg = Srgb::new(4, 5, 6);
+        screen.pen.fg = Srgb::new(1, 2, 3);
+        screen.pen.bg = Srgb::new(4, 5, 6);
 
         put_char(&mut screen, &viewport, SmolStr::new_inline("A"), false);
 

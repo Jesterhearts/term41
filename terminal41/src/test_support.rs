@@ -105,14 +105,10 @@ pub(crate) fn place_test_image(
     term.active.images.insert(
         id,
         crate::PlacedImage {
-            image,
             placement_charge,
-            geometry: crate::image::PlacementGeometry::TestInline,
+            kind: crate::image::PlacementKind::TestInline(image),
             name: None,
             id,
-            kitty_image_id: None,
-            is_kitty: false,
-            kitty_placement_id: None,
             relative_to: None,
             row,
             col,

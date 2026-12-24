@@ -502,8 +502,8 @@ mod tests {
         assert_eq!(term.active.grid.default_bg, new.bg);
         assert_eq!(term.active.grid.rows[0].fg[0], new.fg);
         assert_eq!(term.active.grid.rows[0].bg[0], new.bg);
-        assert_eq!(term.active.fg, new.fg);
-        assert_eq!(term.active.bg, new.bg);
+        assert_eq!(term.active.pen.fg, new.fg);
+        assert_eq!(term.active.pen.bg, new.bg);
     }
 
     #[test]
@@ -534,9 +534,9 @@ mod tests {
         assert_eq!(row.fg[0], new_red);
         assert_eq!(row.bg[0], new_red);
         assert_eq!(row.underline_color[0], Some(new_red));
-        assert_eq!(term.active.fg, new_red);
-        assert_eq!(term.active.bg, new_red);
-        assert_eq!(term.active.underline_color, Some(new_red));
+        assert_eq!(term.active.pen.fg, new_red);
+        assert_eq!(term.active.pen.bg, new_red);
+        assert_eq!(term.active.pen.underline_color, Some(new_red));
     }
 
     #[test]

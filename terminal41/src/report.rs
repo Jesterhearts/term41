@@ -107,23 +107,23 @@ pub(crate) fn handle_decrqss(
             let (attrs, fg_index, fg, bg_index, bg, underline_index, underline_color) = status
                 .map_or(
                     (
-                        screen.attrs,
-                        screen.fg_index,
-                        screen.fg,
-                        screen.bg_index,
-                        screen.bg,
-                        screen.underline_index,
-                        screen.underline_color,
+                        screen.pen.attrs,
+                        screen.pen.fg_index,
+                        screen.pen.fg,
+                        screen.pen.bg_index,
+                        screen.pen.bg,
+                        screen.pen.underline_index,
+                        screen.pen.underline_color,
                     ),
                     |status| {
                         (
-                            status.attrs,
-                            status.fg_index,
-                            status.fg,
-                            status.bg_index,
-                            status.bg,
-                            status.underline_index,
-                            status.underline_color,
+                            status.pen.attrs,
+                            status.pen.fg_index,
+                            status.pen.fg,
+                            status.pen.bg_index,
+                            status.pen.bg,
+                            status.pen.underline_index,
+                            status.pen.underline_color,
                         )
                     },
                 );
@@ -278,7 +278,7 @@ pub(crate) fn handle_decrqss(
             }
         }
         b"\"q" => {
-            let attrs = status.map_or(screen.attrs, |status| status.attrs);
+            let attrs = status.map_or(screen.pen.attrs, |status| status.pen.attrs);
             let ps = u8::from(attrs.contains(font41::attrs::CellAttrs::PROTECTED));
             conformance::write_dcs(out, c1_mode, format_args!("1$r{ps}\"q"));
         }
@@ -336,27 +336,33 @@ fn decode_report_byte(field: &str) -> Option<u8> {
 
 fn encode_srend(screen: &Screen) -> String {
     let mut bits = 0u8;
-    if screen.attrs.contains(font41::attrs::CellAttrs::BOLD) {
+    if screen.pen.attrs.contains(font41::attrs::CellAttrs::BOLD) {
         bits |= 1;
     }
-    if screen.attrs & font41::attrs::CellAttrs::UNDERLINE_MASK != font41::attrs::CellAttrs::empty()
+    if screen.pen.attrs & font41::attrs::CellAttrs::UNDERLINE_MASK
+        != font41::attrs::CellAttrs::empty()
     {
         bits |= 2;
     }
     if screen
+        .pen
         .attrs
         .intersects(font41::attrs::CellAttrs::BLINK | font41::attrs::CellAttrs::RAPID_BLINK)
     {
         bits |= 4;
     }
-    if screen.attrs.contains(font41::attrs::CellAttrs::REVERSE) {
+    if screen.pen.attrs.contains(font41::attrs::CellAttrs::REVERSE) {
         bits |= 8;
     }
     encode_report_byte(bits).to_string()
 }
 
 fn encode_satt(screen: &Screen) -> String {
-    let bits = if screen.attrs.contains(font41::attrs::CellAttrs::PROTECTED) {
+    let bits = if screen
+        .pen
+        .attrs
+        .contains(font41::attrs::CellAttrs::PROTECTED)
+    {
         1
     } else {
         0
@@ -658,7 +664,7 @@ pub(crate) fn restore_deccir(
     let Some(sdesig) = fields.next().map(str::as_bytes) else {
         return false;
     };
-    let mut attrs = screen.attrs;
+    let mut attrs = screen.pen.attrs;
     attrs.remove(
         font41::attrs::CellAttrs::BOLD
             | font41::attrs::CellAttrs::BLINK
@@ -763,7 +769,7 @@ pub(crate) fn restore_deccir(
         }
         screen.cursor.col = print_cols;
     }
-    screen.attrs = attrs;
+    screen.pen.attrs = attrs;
     screen.origin_mode = sflag_bits & 1 != 0;
     screen.charset = charset_state;
     true
@@ -1458,7 +1464,7 @@ mod integration_tests {
         for style in ["4", "4:2", "4:3", "4:4", "4:5", "5", "6", "4:3;5;6"] {
             let mut term = TestTerm::new_80x24();
             term.process(format!("\x1b[{style}m\x1bP$qm\x1b\\").as_bytes());
-            let attrs = term.active.attrs;
+            let attrs = term.active.pen.attrs;
             let reply = term.take_pending_output();
             let sgr = reply
                 .strip_prefix(b"\x1bP1$r")
@@ -1467,10 +1473,10 @@ mod integration_tests {
                 .unwrap();
             term.process(b"\x1b[1;3;4;7;31;44;58;5;12m");
             term.process(&[b"\x1b[", sgr].concat());
-            assert_eq!(term.active.attrs, attrs, "SGR {style}");
-            assert_eq!(term.active.fg_index, crate::color::ColorSource::Default);
-            assert_eq!(term.active.bg_index, crate::color::ColorSource::Default);
-            assert_eq!(term.active.underline_color, None);
+            assert_eq!(term.active.pen.attrs, attrs, "SGR {style}");
+            assert_eq!(term.active.pen.fg_index, crate::color::ColorSource::Default);
+            assert_eq!(term.active.pen.bg_index, crate::color::ColorSource::Default);
+            assert_eq!(term.active.pen.underline_color, None);
         }
     }
 
@@ -1534,14 +1540,21 @@ mod integration_tests {
 
         assert_eq!(term.active.cursor.row, 1);
         assert_eq!(term.active.cursor.col, 2);
-        assert!(term.active.attrs.contains(font41::attrs::CellAttrs::BOLD));
         assert!(
             term.active
+                .pen
+                .attrs
+                .contains(font41::attrs::CellAttrs::BOLD)
+        );
+        assert!(
+            term.active
+                .pen
                 .attrs
                 .contains(font41::attrs::CellAttrs::SINGLE_UNDERLINE)
         );
         assert!(
             term.active
+                .pen
                 .attrs
                 .contains(font41::attrs::CellAttrs::PROTECTED)
         );
@@ -1683,12 +1696,12 @@ mod integration_tests {
             let mut term = TestTerm::new_80x24();
             term.process(b"\x1b[3;4:3m");
             assert_eq!(
-                term.active.attrs,
+                term.active.pen.attrs,
                 CellAttrs::ITALIC | CellAttrs::CURLY_UNDERLINE
             );
 
             term.process(restore);
-            assert_eq!(term.active.attrs, CellAttrs::ITALIC | expected);
+            assert_eq!(term.active.pen.attrs, CellAttrs::ITALIC | expected);
         }
     }
 

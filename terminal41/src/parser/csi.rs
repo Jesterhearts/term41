@@ -695,17 +695,7 @@ fn apply_main_csi(
             );
         }
         MainCsiAction::SetGraphicsRendition { params } => {
-            apply_sgr_groups(
-                &mut screen.fg,
-                &mut screen.fg_index,
-                &mut screen.bg,
-                &mut screen.bg_index,
-                &mut screen.attrs,
-                &mut screen.underline_color,
-                &mut screen.underline_index,
-                params,
-                palette,
-            );
+            apply_sgr_groups(&mut screen.pen, params, palette);
             sync_screen_erase_defaults(screen, dec_color);
         }
         MainCsiAction::InsertLines { count } => edit_lines(
@@ -1392,8 +1382,8 @@ pub(crate) fn csi_apply(
         ParsedCsiAction::SetCharacterProtection { mode } => {
             let status_selected = screen::status_line_selected(screen);
             let attrs = match screen.status_line.as_mut().filter(|_| status_selected) {
-                Some(status) => &mut status.attrs,
-                None => &mut screen.attrs,
+                Some(status) => &mut status.pen.attrs,
+                None => &mut screen.pen.attrs,
             };
             match mode {
                 1 => attrs.insert(CellAttrs::PROTECTED),
@@ -1439,13 +1429,7 @@ pub(crate) fn csi_apply(
                 screen.cursor.col = super::visible_cursor_column(screen, viewport);
             }
             screen::deactivate_page_memory(screen, viewport);
-            screen.fg = palette.fg;
-            screen.fg_index = crate::color::ColorSource::Default;
-            screen.bg = palette.bg;
-            screen.bg_index = crate::color::ColorSource::Default;
-            screen.attrs = CellAttrs::default();
-            screen.underline_color = None;
-            screen.underline_index = crate::color::ColorSource::Direct;
+            screen.pen = crate::color::PenState::new(palette.fg, palette.bg);
             sync_screen_erase_defaults(screen, dec_color);
             screen.scroll_top = 0;
             screen.scroll_bottom = viewport.rows.saturating_sub(1);

@@ -2,10 +2,12 @@ use image41::iterm::FileCommand;
 use image41::iterm::classify_file_command;
 use utils41::Instant;
 
+use super::UploadChunk;
+use super::append_chunk_unlocked;
+use super::append_needs_unlocked_copy;
 use crate::PlacedImage;
 use crate::Screen;
 use crate::Viewport;
-use crate::processing::PARSE_SLICE;
 use crate::processing::TerminalAccess;
 use crate::screen;
 
@@ -103,22 +105,15 @@ fn append_iterm_part(
         return;
     }
     let revision = images.iterm_upload.update(true);
-    if total <= PARSE_SLICE || chunk.is_empty() {
+    if !append_needs_unlocked_copy(
+        chunk.len(),
+        buffered,
+        images.iterm_chunked.pending_payload_capacity(),
+    ) {
         images.iterm_chunked.push(chunk, limit);
         return;
     }
-
-    let mut chunks = std::mem::take(&mut images.iterm_chunked);
-    access.without_lock(|| chunks.push(chunk, limit));
-    let terminal = access.terminal();
-    if terminal.images.iterm_upload.revision != revision {
-        return;
-    }
-    if total > terminal.protocol.limits.inline_graphics_payload_bytes {
-        terminal.images.cancel_iterm_upload();
-        return;
-    }
-    terminal.images.iterm_chunked = chunks;
+    let _ = append_chunk_unlocked(access, UploadChunk::Iterm(chunk), total, limit, revision);
 }
 
 fn place_iterm_image(
@@ -154,7 +149,7 @@ fn place_iterm_image(
     else {
         return;
     };
-    let Some((image, placement_charge)) = crate::image::retain_iterm_replacement(
+    let Some((image, placement_charge)) = crate::image::retain_inline_replacement(
         screen,
         image,
         inline_limit,
@@ -171,19 +166,19 @@ fn place_iterm_image(
     screen.images.insert(
         id,
         PlacedImage {
-            image,
             placement_charge,
-            geometry: crate::image::PlacementGeometry::Iterm(
-                geometry.uses_relative_dimensions().then_some(geometry),
-            ),
+            kind: crate::image::PlacementKind::Iterm {
+                pixels: image,
+                geometry: geometry.uses_relative_dimensions().then_some(geometry),
+                cell_height,
+                clipped_top_px: 0,
+                clip_rows: None,
+            },
             name: cmd
                 .name
                 .as_deref()
                 .map(|name| crate::osc::bounded_metadata(name, 1024).into()),
             id,
-            kitty_image_id: None,
-            is_kitty: false,
-            kitty_placement_id: None,
             relative_to: None,
             row,
             col,

@@ -22,6 +22,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
+use crate::parse_decimal_u32 as parse_u32;
 const MAX_HEADER_BYTES: usize = 4096;
 
 /// A `width=` / `height=` value. iTerm2 distinguishes the unit by suffix:
@@ -253,13 +254,6 @@ fn parse_dimension(s: &[u8]) -> Dimension {
     Dimension::Auto
 }
 
-fn parse_u32(s: &[u8]) -> Option<u32> {
-    if s.is_empty() || !s.iter().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    std::str::from_utf8(s).ok()?.parse().ok()
-}
-
 fn decode_base64(s: &[u8]) -> Option<Vec<u8>> {
     if !s.iter().any(u8::is_ascii_whitespace) {
         return BASE64.decode(s).ok();
@@ -308,6 +302,11 @@ impl ChunkedTransmission {
     /// Return the encoded bytes buffered so far, or `None` without a header.
     pub fn pending_payload_len(&self) -> Option<usize> {
         self.header.as_ref().map(|_| self.b64_buf.len())
+    }
+
+    /// Return the allocated capacity of the encoded payload buffer.
+    pub fn pending_payload_capacity(&self) -> usize {
+        self.b64_buf.capacity()
     }
 
     /// Append a `FilePart=` chunk. Drops silently if no `MultipartFile` is
