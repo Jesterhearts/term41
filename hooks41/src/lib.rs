@@ -222,7 +222,11 @@ fn install_script_hooks(
     lock.lock()?;
     hooks.temp_lock = Some(lock);
     static PRUNE: std::sync::Once = std::sync::Once::new();
-    PRUNE.call_once(|| prune_hook_directories(temp_dir, SystemTime::now()));
+    PRUNE.call_once(|| {
+        if let Err(error) = spawn_hook_prune(temp_dir, SystemTime::now()) {
+            log::warn!("could not schedule shell hook cleanup: {error}");
+        }
+    });
     let mut secret = [0u8; 32];
     getrandom::fill(&mut secret).map_err(|error| io::Error::other(error.to_string()))?;
     use std::fmt::Write;
@@ -286,22 +290,40 @@ fn create_temp_dir() -> io::Result<PathBuf> {
     ))
 }
 
-fn prune_hook_directories(
+fn spawn_hook_prune(
     current: &Path,
     now: SystemTime,
-) {
-    let Some(parent) = current.parent() else {
-        return;
+) -> io::Result<std::thread::JoinHandle<()>> {
+    let parent = current.parent().expect("hook directory has a parent");
+    let parent = parent.to_owned();
+    // The shell can exit and remove its hook directory before cleanup starts.
+    #[cfg(unix)]
+    let owner = {
+        use std::os::unix::fs::MetadataExt;
+        current.metadata()?.uid()
     };
+    std::thread::Builder::new()
+        .name("term41-hook-cleanup".into())
+        .spawn(move || {
+            prune_hook_directories(
+                &parent,
+                now,
+                #[cfg(unix)]
+                owner,
+            );
+        })
+}
+
+fn prune_hook_directories(
+    parent: &Path,
+    now: SystemTime,
+    #[cfg(unix)] owner: u32,
+) {
     let Ok(entries) = parent.read_dir() else {
         return;
     };
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
-    #[cfg(unix)]
-    let Ok(owner) = current.metadata().map(|metadata| metadata.uid()) else {
-        return;
-    };
     let mut lockless = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -470,9 +492,11 @@ mod tests {
         }
 
         let now = SystemTime::now();
-        prune_hook_directories(&current, now);
+        spawn_hook_prune(&current, now).unwrap().join().unwrap();
         assert!(legacy_stale.exists());
-        prune_hook_directories(&current, now + Duration::from_secs(60));
+        let cleanup = spawn_hook_prune(&current, now + Duration::from_secs(60)).unwrap();
+        fs::remove_dir(current).unwrap();
+        cleanup.join().unwrap();
         let remaining = [active, stale, legacy_active, legacy_stale].map(|path| path.exists());
         drop(active_lock);
         fs::remove_dir_all(root).unwrap();

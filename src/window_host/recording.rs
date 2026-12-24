@@ -553,6 +553,7 @@ pub(crate) fn recording_result_message(result: &RecordingResult) -> String {
     match &result.end {
         RecordingEnd::Complete => format!("Recorded to {path}."),
         RecordingEnd::Abandoned => format!("Recording abandoned. Partial recording: {path}."),
+        RecordingEnd::AbandonedBeforePublication => "Recording abandoned before saving.".into(),
         RecordingEnd::SizeLimit => format!("Recording reached its size limit. Saved to {path}."),
         RecordingEnd::WriterBehind => {
             format!("Storage could not keep up. Partial recording: {path}.")

@@ -7,6 +7,10 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use parking_lot::Mutex;
+
+use super::RecordingEnd;
+use super::retention::Publication;
 use super::retention::prune_recordings;
 use super::retention::require_unused_recording_path;
 
@@ -36,8 +40,9 @@ impl RecordingReservation {
     pub(super) fn publish(
         self,
         destination: &Path,
-    ) -> io::Result<()> {
-        prune_recordings(&self.quota.directory, destination, self.pending)
+        end: &Mutex<RecordingEnd>,
+    ) -> io::Result<Publication> {
+        prune_recordings(&self.quota.directory, destination, self.pending, end)
     }
 }
 

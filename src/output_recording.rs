@@ -24,6 +24,7 @@ use tokio::sync::oneshot;
 
 use self::quota::RecordingReservation;
 use self::quota::reserve_recording;
+use self::retention::Publication;
 
 static RECORDING_FILENAME_FORMAT: &[FormatItem<'static>] =
     format_description!("[year]-[month]-[day]T[hour]-[minute]-[second].[subsecond digits:3]");
@@ -143,6 +144,7 @@ pub(crate) struct PreparedRecording {
 pub(crate) enum RecordingEnd {
     Complete,
     Abandoned,
+    AbandonedBeforePublication,
     SizeLimit,
     WriterBehind,
     DrainTimeout,
@@ -254,15 +256,22 @@ impl PreparedRecording {
             // through eviction, on the worker so filesystem work cannot
             // block either the window or the terminal's output thread.
             let destination = path.clone();
+            let end = job.end.clone();
             let activation = tokio::task::spawn_blocking(move || {
-                if let Some(reservation) = reservation {
-                    reservation.publish(&destination)?;
+                if let Some(reservation) = reservation
+                    && matches!(
+                        reservation.publish(&destination, &end)?,
+                        Publication::Abandoned
+                    )
+                {
+                    return Ok(None);
                 }
-                Ok::<_, io::Error>(writer)
+                Ok::<_, io::Error>(Some(writer))
             })
             .await;
             let end = match activation {
-                Ok(Ok(writer)) => write_recording(writer, job.receiver, job.end).await,
+                Ok(Ok(Some(writer))) => write_recording(writer, job.receiver, job.end).await,
+                Ok(Ok(None)) => RecordingEnd::AbandonedBeforePublication,
                 Ok(Err(error)) => RecordingEnd::StartFailed(error),
                 Err(error) => RecordingEnd::StartFailed(error.into()),
             };

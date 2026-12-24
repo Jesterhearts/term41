@@ -5,14 +5,22 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
+use parking_lot::Mutex;
+
 use super::MAX_RECORDING_BYTES;
 use super::NEXT_RECORDING;
+use super::RecordingEnd;
 
 pub(super) const MAX_RECORDINGS_BYTES: u64 = 1024 * 1024 * 1024;
 pub(super) const MAX_RECORDINGS: usize = 64;
 pub(super) const STAGED_EVICTIONS: &str = ".evicting";
 pub(super) const LEGACY_EVICTIONS: &str = ".evicted";
 pub(super) const COMMITTED_EVICTIONS: &str = ".evicted-published";
+
+pub(super) enum Publication {
+    Published,
+    Abandoned,
+}
 
 pub(super) fn require_unused_recording_path(path: &Path) -> io::Result<()> {
     match path.symlink_metadata() {
@@ -26,7 +34,11 @@ pub(super) fn prune_recordings(
     directory: &Path,
     destination: &Path,
     pending: tempfile::TempPath,
-) -> io::Result<()> {
+    end: &Mutex<RecordingEnd>,
+) -> io::Result<Publication> {
+    if matches!(*end.lock(), RecordingEnd::Abandoned) {
+        return Ok(Publication::Abandoned);
+    }
     let staging = directory.join(STAGED_EVICTIONS);
     let committed = directory.join(COMMITTED_EVICTIONS);
     restore_recordings(&staging, directory)?;
@@ -35,11 +47,7 @@ pub(super) fn prune_recordings(
     restore_recordings(&directory.join(LEGACY_EVICTIONS), directory)?;
     require_unused_recording_path(destination)?;
     let cleanup = remove_evicted_recordings(&committed);
-    let publish = || {
-        pending
-            .persist_noclobber(destination)
-            .map_err(|error| error.error)
-    };
+    let publish = || publish_pending_recording(destination, pending, end);
 
     let mut total = MAX_RECORDING_BYTES as u64;
     let mut count = 1;
@@ -98,28 +106,63 @@ pub(super) fn prune_recordings(
     completed.sort_unstable();
     std::fs::create_dir(&staging)?;
     let reservation = stage_evictions(completed, total, count, &staging).and_then(|()| publish());
-    if let Err(error) = reservation {
-        restore_recordings(&staging, directory).map_err(|restore| {
+    settle_evictions(directory, &staging, &committed, reservation)
+}
+
+fn publish_pending_recording(
+    destination: &Path,
+    pending: tempfile::TempPath,
+    end: &Mutex<RecordingEnd>,
+) -> io::Result<Publication> {
+    // Check after quota checks and staging. Do not hold the queue lock across
+    // filesystem I/O: abandonment must stay responsive.
+    if matches!(*end.lock(), RecordingEnd::Abandoned) {
+        return Ok(Publication::Abandoned);
+    }
+    pending
+        .persist_noclobber(destination)
+        .map_err(|error| error.error)?;
+    // Persistence itself can stall. The quota lock still protects the new
+    // destination and the staged files if abandonment raced with that call.
+    if matches!(*end.lock(), RecordingEnd::Abandoned) {
+        std::fs::remove_file(destination)?;
+        return Ok(Publication::Abandoned);
+    }
+    Ok(Publication::Published)
+}
+
+fn settle_evictions(
+    directory: &Path,
+    staging: &Path,
+    committed: &Path,
+    reservation: io::Result<Publication>,
+) -> io::Result<Publication> {
+    if !matches!(reservation, Ok(Publication::Published)) {
+        restore_recordings(staging, directory).map_err(|restore| {
+            let reason = match &reservation {
+                Ok(_) => "recording abandoned".to_owned(),
+                Err(error) => error.to_string(),
+            };
             io::Error::other(format!(
-                "{error}; restoring {}: {restore}",
+                "{reason}; restoring {}: {restore}",
                 staging.display()
             ))
         })?;
-        return Err(error);
+        return reservation;
     }
 
     // Only mark the staged files safe to delete once the replacement exists.
     // If interrupted before the rename, the next start restores the old files
     // and counts both them and the published recording towards the quota.
     if let Err(error) =
-        std::fs::rename(&staging, &committed).and_then(|()| remove_evicted_recordings(&committed))
+        std::fs::rename(staging, committed).and_then(|()| remove_evicted_recordings(committed))
     {
         warn!(
             "could not commit or clean up evictions in {}: {error}",
             directory.display()
         );
     }
-    Ok(())
+    Ok(Publication::Published)
 }
 
 fn stage_evictions(
@@ -232,6 +275,39 @@ mod tests {
     use super::super::RecorderControl;
     use super::super::quota::PENDING_RECORDING_FILE;
     use super::*;
+
+    #[test]
+    fn abandonment_before_publication_restores_staged_evictions() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let destination = directory.join("new.rec");
+        let staging = directory.join(STAGED_EVICTIONS);
+        let committed = directory.join(COMMITTED_EVICTIONS);
+        let old = directory.join("old.rec");
+        let pending = tempfile::NamedTempFile::new_in(directory)
+            .unwrap()
+            .into_temp_path();
+        let pending_path = pending.to_path_buf();
+        std::fs::write(&old, b"keep").unwrap();
+        std::fs::create_dir(&staging).unwrap();
+        stage_evictions(
+            vec![(std::time::SystemTime::UNIX_EPOCH, old.clone(), 4)],
+            4,
+            MAX_RECORDINGS + 1,
+            &staging,
+        )
+        .unwrap();
+        assert!(!old.exists());
+
+        let end = Mutex::new(RecordingEnd::Abandoned);
+        let publication = publish_pending_recording(&destination, pending, &end);
+        let publication = settle_evictions(directory, &staging, &committed, publication).unwrap();
+        assert!(matches!(publication, Publication::Abandoned));
+        assert_eq!(std::fs::read(old).unwrap(), b"keep");
+        for path in [destination, pending_path, staging, committed] {
+            assert!(!path.exists(), "{} still exists", path.display());
+        }
+    }
 
     #[test]
     fn read_only_recordings_use_their_actual_size() {
