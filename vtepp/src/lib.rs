@@ -462,11 +462,20 @@ impl Parser {
 
     /// True while an unfinished OSC or APC can still produce a payload.
     pub fn receiving_string(&self) -> bool {
-        !self.string_overflow
-            && matches!(
-                self.escaping_string.unwrap_or(self.state),
-                State::OscString | State::ApcString
-            )
+        self.pending_string().is_some()
+    }
+
+    /// Borrow the bytes received so far for an unfinished OSC or APC.
+    pub fn pending_string(&self) -> Option<(StringKind, &[u8])> {
+        if self.string_overflow {
+            return None;
+        }
+        let kind = match self.escaping_string.unwrap_or(self.state) {
+            State::OscString => StringKind::Osc,
+            State::ApcString => StringKind::Apc,
+            _ => return None,
+        };
+        Some((kind, &self.string_buf))
     }
 
     /// Release the payload while preserving UTF-8 and terminator state.

@@ -263,6 +263,38 @@ impl ParserFrame {
     }
 }
 
+fn refresh_upload_deadline(
+    images: &mut crate::TerminalImageState,
+    kind: vtepp::StringKind,
+    bytes: &[u8],
+    deadline: Instant,
+) {
+    // A part can span many reads. Count those bytes as activity for its
+    // upload so the accumulated prefix does not expire before dispatch.
+    match kind {
+        vtepp::StringKind::Apc
+            if images.kitty_upload.deadline.is_some()
+                && images.kitty_chunked.cmd.as_ref().is_some_and(|first| {
+                    crate::graphics::receiving_kitty_continuation(bytes, first)
+                }) =>
+        {
+            images.kitty_upload.deadline = Some(deadline);
+        }
+        vtepp::StringKind::Osc if images.iterm_upload.deadline.is_some() => {
+            let (command, rest) = osc41::split_osc(bytes);
+            if osc41::osc_number(command) == Some(1337)
+                && matches!(
+                    image41::iterm::classify_file_command(rest),
+                    Some(image41::iterm::FileCommand::Part(_) | image41::iterm::FileCommand::End)
+                )
+            {
+                images.iterm_upload.deadline = Some(deadline);
+            }
+        }
+        _ => {}
+    }
+}
+
 struct MacroInput {
     bytes: Vec<u8>,
     offset: usize,
@@ -697,10 +729,15 @@ impl TerminalProcessor {
             }
             let consumed = parser.tell();
             *offset += consumed;
-            if !frame.parser.receiving_string() && !frame.dcs.receiving_payload() {
+            let pending_string = frame.parser.pending_string();
+            if pending_string.is_none() && !frame.dcs.receiving_payload() {
                 frame.string_deadline = None;
             } else if consumed != 0 {
-                frame.string_deadline = Some(Instant::now() + PAYLOAD_IDLE_TIMEOUT);
+                let deadline = Instant::now() + PAYLOAD_IDLE_TIMEOUT;
+                frame.string_deadline = Some(deadline);
+                if let Some((kind, bytes)) = pending_string {
+                    refresh_upload_deadline(&mut access.terminal().images, kind, bytes, deadline);
+                }
             }
             if yielded {
                 break;
@@ -923,6 +960,85 @@ mod tests {
         assert_eq!(effects.host_bytes, b"\x1b_Gi=8;OK\x1b\\");
         assert_eq!(effects.iterm_downloads[0].bytes, b"c");
         assert!(later_client.payload_deadline(&term.inner).is_none());
+    }
+
+    #[test]
+    fn bytes_in_an_unfinished_image_part_refresh_only_its_upload() {
+        for (prefix, tail, kitty) in [
+            (b"\x1b_Gm=0;/w".as_slice(), b"==\x1b\\".as_slice(), true),
+            (
+                b"\x1b]01337;FilePart=Q",
+                b"==\x07\x1b]1337;FileEnd\x07",
+                false,
+            ),
+        ] {
+            for stalled in [false, true] {
+                let mut term = TestTerm::new_80x24();
+                let mut processor = TerminalProcessor::new();
+                processor.process_bytes(
+                    &mut term.inner,
+                    b"\x1b_Ga=t,f=32,s=1,v=1,i=7,m=1;/wAA\x1b\\\
+                      \x1b]1337;MultipartFile=\x07\x1b]1337;FilePart=Y\x07",
+                );
+                let original_deadline = Instant::now() + Duration::from_secs(1);
+                term.inner.images.kitty_upload.deadline = Some(original_deadline);
+                term.inner.images.iterm_upload.deadline = Some(original_deadline);
+                processor.process_bytes(&mut term.inner, prefix);
+
+                let (_, next) = processor.tick(&mut term.inner, original_deadline);
+                let continued = next.unwrap();
+                assert!(continued > original_deadline);
+                let images = &term.inner.images;
+                assert_eq!(images.kitty_chunked.cmd.is_some(), kitty);
+                assert_ne!(images.iterm_chunked.pending_payload_len().is_some(), kitty);
+
+                processor.process_bytes(&mut term.inner, b"");
+                assert_eq!(processor.payload_deadline(&term.inner), Some(continued));
+                if stalled {
+                    assert!(processor.tick(&mut term.inner, continued).1.is_none());
+                }
+                let effects = processor.process_bytes(&mut term.inner, tail);
+                if stalled {
+                    assert!(effects.host_bytes.is_empty());
+                    assert!(effects.iterm_downloads.is_empty());
+                    assert!(term.kitty_images().get(7).is_none());
+                } else if kitty {
+                    assert_eq!(effects.host_bytes, b"\x1b_Gi=7;OK\x1b\\");
+                    assert!(term.kitty_images().get(7).is_some());
+                } else {
+                    assert_eq!(effects.iterm_downloads[0].bytes, b"a");
+                }
+                assert!(processor.payload_deadline(&term.inner).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn unrelated_graphics_strings_do_not_refresh_image_uploads() {
+        for unrelated in [
+            b"\x1b_Ga=q,e=T,i=13;AAAA".as_slice(),
+            b"\x1b]1337;File=:YQ==",
+        ] {
+            let mut term = TestTerm::new_80x24();
+            let mut processor = TerminalProcessor::new();
+            processor.process_bytes(
+                &mut term.inner,
+                b"\x1b_Ga=t,f=32,s=1,v=1,i=7,m=1;/wAA\x1b\\\
+                  \x1b]1337;MultipartFile=\x07\x1b]1337;FilePart=YQ==\x07",
+            );
+            let original_deadline = Instant::now() + Duration::from_secs(1);
+            term.inner.images.kitty_upload.deadline = Some(original_deadline);
+            term.inner.images.iterm_upload.deadline = Some(original_deadline);
+            processor.process_bytes(&mut term.inner, unrelated);
+            assert!(
+                processor
+                    .tick(&mut term.inner, original_deadline)
+                    .1
+                    .is_some()
+            );
+            assert!(term.inner.images.kitty_chunked.cmd.is_none());
+            assert_eq!(term.inner.images.iterm_chunked.pending_payload_len(), None);
+        }
     }
 
     #[test]

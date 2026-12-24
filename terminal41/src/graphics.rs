@@ -37,6 +37,8 @@ mod file;
 mod iterm;
 mod placement;
 
+const MAX_CONTROL_BYTES: usize = 4096;
+
 pub(crate) use self::deletion::erase_visible_kitty_placements;
 pub use self::file::KittyFileRequest;
 pub(crate) use self::file::PendingKittyDisplay;
@@ -99,24 +101,17 @@ pub(crate) fn handle_kitty_graphics(
     access: &mut TerminalAccess<'_, '_>,
     effects: &mut crate::TerminalEffects,
 ) {
-    if data.first() != Some(&b'G') {
+    let Some(control) = data.strip_prefix(b"G") else {
         return;
-    }
+    };
 
     // Limit work on a missing separator. A rejected chunk cannot be
     // skipped without invalidating the rest of its upload.
-    const MAX_CONTROL_BYTES: usize = 4096;
-    let control = &data[1..];
-    let separator = control
-        .iter()
-        .take(MAX_CONTROL_BYTES + 1)
-        .position(|&b| b == b';');
-    let end = separator.unwrap_or(control.len());
-    if end > MAX_CONTROL_BYTES {
+    let Some((control, separator)) = kitty_control(control) else {
         access.terminal().images.cancel_kitty_upload();
         return;
-    }
-    let mut parsed = image41::kitty::parse_command(&control[..end]);
+    };
+    let mut parsed = image41::kitty::parse_command(control);
     if let Some(separator) = separator {
         let start = separator + 2;
         // Reuse the APC buffer. Large single-part uploads can take longer
@@ -289,6 +284,27 @@ pub(crate) fn handle_kitty_graphics(
     }
     screen::restore_reading_position(&mut terminal.active, &terminal.viewport, reading_position);
     apply_auto_approved(access, auto_approved, pending_output);
+}
+
+fn kitty_control(control: &[u8]) -> Option<(&[u8], Option<usize>)> {
+    let separator = control
+        .iter()
+        .take(MAX_CONTROL_BYTES + 1)
+        .position(|&b| b == b';');
+    let end = separator.unwrap_or(control.len());
+    (end <= MAX_CONTROL_BYTES).then(|| (&control[..end], separator))
+}
+
+pub(crate) fn receiving_kitty_continuation(
+    bytes: &[u8],
+    first: &KittyCommand,
+) -> bool {
+    bytes
+        .strip_prefix(b"G")
+        .and_then(kitty_control)
+        .is_some_and(|(control, _)| {
+            image41::kitty::parse_command(control).continues_transmission(first)
+        })
 }
 
 fn assemble_kitty_command(

@@ -130,6 +130,16 @@ impl KittyCommand {
             || self.malformed_image_identity
             || (self.action == b'd' && self.malformed_delete_selector)
     }
+
+    /// Whether this command can extend an upload started by `first`.
+    pub fn continues_transmission(
+        &self,
+        first: &Self,
+    ) -> bool {
+        !self.is_malformed()
+            && !self.has_command_header
+            && (!self.has_explicit_action || self.action == first.action)
+    }
 }
 
 /// Parse an APC payload into a `KittyCommand`.
@@ -336,11 +346,11 @@ impl ChunkedTransmission {
         &mut self,
         command: &KittyCommand,
     ) {
-        if self.cmd.as_ref().is_some_and(|pending| {
-            command.is_malformed()
-                || command.has_command_header
-                || (command.has_explicit_action && command.action != pending.action)
-        }) {
+        if self
+            .cmd
+            .as_ref()
+            .is_some_and(|first| !command.continues_transmission(first))
+        {
             self.clear();
         }
     }
