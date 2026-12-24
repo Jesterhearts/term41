@@ -40,6 +40,31 @@ pub(super) fn close(id: &str) -> Result<()> {
     })
 }
 
+fn request_permission(center: &UNUserNotificationCenter) -> Result<()> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    // The OS still enforces changes in Settings on every delivery. Only
+    // remember success so a later grant can recover from an earlier denial.
+    static GRANTED: AtomicBool = AtomicBool::new(false);
+    if GRANTED.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let (tx, rx) = mpsc::channel();
+    let permission = RcBlock::new(move |granted: Bool, _: *mut NSError| {
+        let _ = tx.send(granted.as_bool());
+    });
+    center.requestAuthorizationWithOptions_completionHandler(
+        UNAuthorizationOptions::Alert,
+        &permission,
+    );
+    if !rx.recv_timeout(Duration::from_secs(30))? {
+        return Err("Notifications are disabled for term41".into());
+    }
+    GRANTED.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
 pub(super) fn show(
     id: &str,
     banner: &Banner,
@@ -57,17 +82,7 @@ pub(super) fn show(
             return Ok(());
         }
         let center = UNUserNotificationCenter::currentNotificationCenter();
-        let (tx, rx) = mpsc::channel();
-        let permission = RcBlock::new(move |granted: Bool, _: *mut NSError| {
-            let _ = tx.send(granted.as_bool());
-        });
-        center.requestAuthorizationWithOptions_completionHandler(
-            UNAuthorizationOptions::Alert,
-            &permission,
-        );
-        if !rx.recv_timeout(Duration::from_secs(30))? {
-            return Err("Notifications are disabled for term41".into());
-        }
+        request_permission(&center)?;
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(&banner.title));
         content.setBody(&NSString::from_str(&banner.body));
