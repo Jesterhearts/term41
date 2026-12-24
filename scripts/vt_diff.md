@@ -28,7 +28,8 @@ Mode 1016 uses one-based pixels by default in term41. This follows `EmitMousePos
 [Kitty](https://github.com/kovidgoyal/kitty/blob/master/kitty/mouse.c) rounds the pixel position
 without adding one. The pinned Ghostty adapter also sends zero at the origin. The script checks the
 xterm convention, including the first and last pixels in the probes. The desktop setting
-`compatibility.sgr_pixel_origin = "zero-based"` selects the other convention.
+`compatibility.sgr_pixel_origin = "zero-based"` selects the other convention. The script also checks
+which press, drag and release reports each pixel tracking mode sends.
 
 ## Check additional capability names
 

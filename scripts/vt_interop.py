@@ -6,6 +6,14 @@ import json
 import re
 from pathlib import Path
 
+PIXEL_EVENTS = {
+    9: {"PRESS"},
+    1000: {"PRESS", "RELEASE"},
+    # vt_cases.mjs supplies a drag with the left button held in both modes.
+    1002: {"PRESS", "MOTION", "RELEASE"},
+    1003: {"PRESS", "MOTION", "RELEASE"},
+}
+
 
 def check(label, actual, expected):
     if actual != expected:
@@ -16,23 +24,47 @@ def check_pixels(records):
     count = 0
     for record in records:
         probe = record["probe"]
-        if probe["group"] != "mouse" or not any(
-            "1016" in modes.split(";")
+        if probe["group"] != "mouse":
+            continue
+        enabled = {
+            int(mode)
             for step in probe["steps"]
             if isinstance(step, str)
             for modes in re.findall(r"\x1b\[\?([0-9;]+)h", step)
-        ):
+            for mode in modes.split(";")
+        }
+        if 1016 not in enabled:
             continue
-        steps = [step for step in probe["steps"] if isinstance(step, dict)]
+        name = probe["name"]
+        tracking = enabled & PIXEL_EVENTS.keys()
+        if len(tracking) != 1:
+            raise ValueError(
+                f"{name}: expected one mouse tracking mode, got {tracking}"
+            )
+        required = PIXEL_EVENTS[tracking.pop()]
+        steps = [
+            step
+            for step in probe["steps"]
+            if isinstance(step, dict) and "mouse" in step
+        ]
         for step, event in zip(steps, record["term41"]["events"], strict=True):
-            if not event:
-                if step["mouse"] == "PRESS":
-                    raise ValueError(f"{probe['name']}: missing press")
+            kind = step["mouse"]
+            if kind not in required:
+                if event:
+                    raise ValueError(f"{name}: unexpected {kind.lower()}")
                 continue
+            if not event:
+                raise ValueError(f"{name}: missing {kind.lower()}")
+            label = f"{name} {kind.lower()}"
+            report = re.fullmatch(rb"\x1b\[<(\d+);(\d+;\d+)([Mm])", bytes(event))
+            if report is None:
+                raise ValueError(f"{label}: invalid SGR pixel report {bytes(event)!r}")
+            buttons, coordinates, suffix = report.groups()
+            check(f"{label} motion bit", bool(int(buttons) & 32), kind == "MOTION")
+            check(f"{label} suffix", suffix, b"m" if kind == "RELEASE" else b"M")
             x, y = step["position"]
             # xterm's EmitMousePosition adds one for both SGR modes.
-            coordinates = bytes(event).split(b";", 1)[1][:-1]
-            check(probe["name"], coordinates, f"{x + 1};{y + 1}".encode())
+            check(label, coordinates, f"{x + 1};{y + 1}".encode())
             count += 1
     if not count:
         raise ValueError("missing pixel probes")
