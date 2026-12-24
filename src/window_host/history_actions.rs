@@ -179,8 +179,8 @@ fn forwarded_sessions_offer_only_their_own_shell_history() {
     use crate::app::AppEvent;
     use crate::session;
 
-    let root =
-        std::env::temp_dir().join(format!("term41-forwarded-history-{}", std::process::id()));
+    let root = tempfile::tempdir().unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
     let fonts = font41::FontSystem::new(None, 16.0, 1);
     let mut config = config41::Config::default();
     config.command_editor.deep_history_integration = true;
@@ -188,8 +188,8 @@ fn forwarded_sessions_offer_only_their_own_shell_history() {
         (1, "first.history", "echo first window"),
         (2, "second.history", "echo second window"),
     ] {
-        let cwd = root.join(index.to_string());
-        std::fs::create_dir_all(&cwd).unwrap();
+        let cwd = root.path().join(index.to_string());
+        std::fs::create_dir(&cwd).unwrap();
         std::fs::write(
             cwd.join(file),
             format!("#1700000000\n{command}\n#1700000001\n"),
@@ -204,10 +204,18 @@ fn forwarded_sessions_offer_only_their_own_shell_history() {
                 cols: 80,
                 rows: 24,
                 cwd: Some(cwd.clone()),
-                command: Some(pty_pipe41::LaunchCommand::Argv(vec!["/bin/cat".into()])),
+                command: Some(pty_pipe41::LaunchCommand::Argv(
+                    ["bash", "--noprofile", "--norc", "-i"]
+                        .into_iter()
+                        .map(Into::into)
+                        .collect(),
+                )),
                 environment: Some(
                     vec![
-                        ("SHELL".into(), "/bin/bash".into()),
+                        ("PATH".into(), path.clone()),
+                        ("HOME".into(), cwd.clone().into_os_string()),
+                        // Use a shell preference that differs from the PTY.
+                        ("SHELL".into(), "/bin/sh".into()),
                         ("HISTFILE".into(), file.into()),
                     ]
                     .into(),
@@ -221,6 +229,10 @@ fn forwarded_sessions_offer_only_their_own_shell_history() {
             host.render.event_proxy.event_sender(),
         )
         .unwrap();
+        assert_eq!(
+            Path::new(session.endpoint.foreground.executable()).file_name(),
+            Some(std::ffi::OsStr::new("bash"))
+        );
         host.input.endpoints.insert(tab_id, session.endpoint);
         host.input.active_tab = Some(tab_id);
         assert!(test_history_entries(&mut host, tab_id, &config.command_editor, None).is_empty());
@@ -239,10 +251,7 @@ fn forwarded_sessions_offer_only_their_own_shell_history() {
                 .collect::<Vec<_>>(),
             [command]
         );
-        std::fs::remove_file(cwd.join(file)).unwrap();
-        std::fs::remove_dir(cwd).unwrap();
     }
-    std::fs::remove_dir(root).unwrap();
 }
 
 #[cfg(all(test, unix))]
