@@ -451,6 +451,12 @@ EOF
             "(( x = $(: '('; printf 1) + 1 ))",
             "echo $(( $(( 1 + $(\n#1700000000\n: '('; printf 1\n) )) + 1 ))",
             "printf '%s' $((1))#suffix |\n#1700000000\ncat",
+            "echo $[1 << 2]",
+            r#"echo "$[array[1 << 2] << $[1 << 1]]""#,
+            "echo $[1 + $(\n#1700000000\nprintf 1\n) << 2]",
+            r#"echo "$[1 << 2]" && cat <<EOF
+#1700000000
+EOF"#,
         ] {
             let raw =
                 format!("#1700000002\n{command}\n#1700000003\necho next\n#1700000004\necho last\n");

@@ -48,7 +48,13 @@ enum Scope {
     Command,
     Parameter,
     Arithmetic(usize),
-    ArraySubscript(usize),
+    Bracketed(BracketScope, usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BracketScope {
+    Arithmetic,
+    AssignmentSubscript,
 }
 
 #[derive(Default)]
@@ -256,7 +262,9 @@ impl LineContext {
                     match assignment {
                         AssignmentPrefix::Subscript(subscript) => {
                             self.current.command_words = CommandWords::Arguments;
-                            if !self.enter_scope(Scope::ArraySubscript(1)) {
+                            if !self
+                                .enter_scope(Scope::Bracketed(BracketScope::AssignmentSubscript, 1))
+                            {
                                 return;
                             }
                             line = subscript;
@@ -337,17 +345,19 @@ impl LineContext {
                     b')' => self.current.scope = Scope::Arithmetic(depth - 1),
                     _ => {}
                 },
-                byte if let Scope::ArraySubscript(depth) = self.current.scope => match byte {
-                    b'[' => self.current.scope = Scope::ArraySubscript(depth + 1),
+                byte if let Scope::Bracketed(kind, depth) = self.current.scope => match byte {
+                    b'[' => self.current.scope = Scope::Bracketed(kind, depth + 1),
                     b']' if depth == 1 => {
                         self.current = self.outer_contexts.pop().unwrap();
-                        if starts_assignment_operator(line) {
+                        if kind == BracketScope::AssignmentSubscript
+                            && starts_assignment_operator(line)
+                        {
                             self.current.command_words = CommandWords::Assignments;
                         }
                         word_start = false;
                         continue;
                     }
-                    b']' => self.current.scope = Scope::ArraySubscript(depth - 1),
+                    b']' => self.current.scope = Scope::Bracketed(kind, depth - 1),
                     _ => {}
                 },
                 _ if self.current.compounds.last() == Some(&Compound::Test) => {}
@@ -680,6 +690,9 @@ fn substitution_scope(
     match (byte, line, context.scope, context.quote) {
         (b'$', [b'{', ..], _, None | Some(Quote::Double)) => Some((Scope::Parameter, 1)),
         (b'$', [b'(', b'(', ..], _, None | Some(Quote::Double)) => Some((Scope::Arithmetic(2), 2)),
+        (b'$', [b'[', ..], _, None | Some(Quote::Double)) => {
+            Some((Scope::Bracketed(BracketScope::Arithmetic, 1), 1))
+        }
         (b'$', [b'(', ..], _, None | Some(Quote::Double))
         | (b'<' | b'>', [b'(', ..], Scope::Command, None) => Some((Scope::Command, 1)),
         _ => None,
