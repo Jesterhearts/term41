@@ -483,11 +483,6 @@ fn handle_key_press_with_preedit(
         text_with_all_modifiers.as_deref(),
         kitty_modifiers,
     );
-    let text_modifiers = if native_text.is_some() {
-        modifiers - ModifiersState::ALT
-    } else {
-        modifiers
-    };
     let latin_key =
         latin_shortcut_letter(&key, physical).map(|ch| Key::Character(ch.to_string().into()));
     let local_key = if modifiers.control_key() && !modifiers.alt_key() {
@@ -551,10 +546,10 @@ fn handle_key_press_with_preedit(
             host,
             target,
             local_key,
-            if text_modifiers == modifiers {
-                InputSource::Keyboard
-            } else {
+            if native_text.is_some() {
                 InputSource::NativeOption
+            } else {
+                InputSource::Keyboard
             },
             text_with_all_modifiers.as_ref(),
             queued_preedit,
@@ -602,7 +597,6 @@ fn handle_key_press_with_preedit(
             event_type: KittyKeyEventType::Press,
         },
         native_text,
-        text_modifiers,
         plain_control_character_key(local_key, modifiers, "c"),
         reject_paste_submit,
     );

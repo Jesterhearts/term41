@@ -41,7 +41,6 @@ pub(super) fn forward_key_press(
     tab_id: TabId,
     event: KittyInput<'_>,
     native_text: Option<&str>,
-    text_modifiers: ModifiersState,
     interrupt: bool,
     reject_paste_submit: bool,
 ) {
@@ -99,19 +98,13 @@ pub(super) fn forward_key_press(
         }
     }
 
+    let legacy_input = desktop_legacy_input(event, native_key.as_ref(), &host.keyboard);
     let ctrl_c_started = (cfg!(feature = "testonly-perf-ctrl-c")
         && !target.route.output_drained.load(Ordering::Acquire)
-        && modifiers.control_key()
+        && legacy_input.modifiers.control_key()
         && legacy_control_byte(key, physical) == Some(0x03))
     .then(Instant::now);
-    if let Some(bytes) = legacy_encode_key(
-        desktop_legacy_input(KittyInput {
-            key: native_key.as_ref().unwrap_or(key),
-            modifiers: text_modifiers,
-            ..event
-        }),
-        &modes,
-    ) {
+    if let Some(bytes) = legacy_encode_key(legacy_input, &modes) {
         // Legacy encoding can discard modifiers and leave a bare return.
         if reject_paste_submit && legacy_paste_submit_bytes(&bytes) {
             cancel_rejected_paste_submit(host, physical);
@@ -369,15 +362,7 @@ pub(super) fn forward_recorded_repeat(
             };
             encoded.or_else(|| {
                 legacy_encode_key(
-                    desktop_legacy_input(KittyInput {
-                        key: native_key.as_ref().unwrap_or(key),
-                        modifiers: if native_key.is_some() {
-                            modifiers - ModifiersState::ALT
-                        } else {
-                            modifiers
-                        },
-                        ..event
-                    }),
+                    desktop_legacy_input(event, native_key.as_ref(), &host.keyboard),
                     &modes,
                 )
             })
@@ -408,7 +393,17 @@ fn forwarded_logical_key<'a>(
     }
 }
 
-fn desktop_legacy_input(mut input: KittyInput<'_>) -> KittyInput<'_> {
+fn desktop_legacy_input<'a>(
+    mut input: KittyInput<'a>,
+    native_key: Option<&'a Key>,
+    keyboard: &KeyboardRuntime,
+) -> KittyInput<'a> {
+    // A key event can arrive before the window reports its new modifier state.
+    input.modifiers = keyboard.modifiers | keyboard.physical_modifiers.modifiers();
+    if let Some(native_key) = native_key {
+        input.key = native_key;
+        input.modifiers.remove(ModifiersState::ALT);
+    }
     // On Linux a compose sequence may commit text on a named Space event.
     if !cfg!(target_os = "linux") && *input.key == Key::Named(NamedKey::Space) {
         input.text = None;
@@ -479,6 +474,8 @@ mod tests {
     #[cfg(unix)]
     use super::super::input::handle_modifiers_changed;
     #[cfg(unix)]
+    use super::super::input::sync_modifier_key_from_keyboard_event;
+    #[cfg(unix)]
     use super::super::test_support::capture_pty_input;
     #[cfg(unix)]
     use super::super::test_support::headless_host;
@@ -509,17 +506,21 @@ mod tests {
         modifiers: ModifiersState,
         modes: &KeyboardModes,
     ) -> Option<Vec<u8>> {
+        let keyboard = KeyboardRuntime {
+            modifiers,
+            ..Default::default()
+        };
         let input = KittyInput {
             key,
             key_without_modifiers: key,
             text,
             location: KeyLocation::Standard,
             physical: PhysicalKey::Code(physical),
-            modifiers,
+            modifiers: ModifiersState::empty(),
             lock_keys: terminal41::KittyKeys::empty(),
             event_type: KittyKeyEventType::Press,
         };
-        legacy_encode_key(desktop_legacy_input(input), modes)
+        legacy_encode_key(desktop_legacy_input(input, None, &keyboard), modes)
     }
 
     #[test]
@@ -840,6 +841,40 @@ mod tests {
             let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
             assert_eq!(capture_pty_input(writer, &mut reader, timeout), expected);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_press_and_repeat_use_physical_control_without_window_modifiers() {
+        use winit::event::ElementState;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
+        let control = |host: &mut WindowHost, state| {
+            sync_modifier_key_from_keyboard_event(
+                &mut host.keyboard,
+                PhysicalKey::Code(KeyCode::ControlLeft),
+                &Key::Named(NamedKey::Control),
+                state,
+            );
+        };
+        let press = |host: &mut WindowHost, repeat| {
+            press_test_key(host, Key::Character("b".into()), KeyCode::KeyB, repeat);
+        };
+
+        assert!(host.keyboard.modifiers.is_empty());
+        control(&mut host, ElementState::Pressed);
+        press(&mut host, false);
+        press(&mut host, true);
+        control(&mut host, ElementState::Released);
+        press(&mut host, true);
+
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
+            b"\x02\x02b|"
+        );
     }
 
     #[cfg(unix)]
