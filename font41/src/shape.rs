@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ops::Range;
 
 use harfrust::Buffer;
@@ -28,6 +29,7 @@ use crate::families;
 use crate::families::FamilyVariants;
 use crate::legacy;
 use crate::loader::FontSet;
+use crate::loader::FontSetId;
 use crate::loader::LoadedFont;
 use crate::loader::load_font_candidate;
 use crate::loader::loaded_font_ref;
@@ -39,6 +41,45 @@ pub(crate) struct PlanKey {
     font_index: usize,
     direction: Direction,
     script: Option<Script>,
+}
+
+/// Only caches clusters no eligible system face claims to cover. Shaping
+/// failures can depend on adjacent cells or grid metrics and are not cached.
+#[derive(Default)]
+pub(crate) struct MissingSystemCoverage {
+    context: Option<(FontSetId, usize)>,
+    clusters: HashSet<(SmolStr, bool)>,
+}
+
+impl MissingSystemCoverage {
+    fn prepare(
+        &mut self,
+        font_set: FontSetId,
+        revision: usize,
+    ) {
+        let context = Some((font_set, revision));
+        if self.context != context {
+            self.clusters.clear();
+            self.context = context;
+        }
+    }
+
+    fn record(
+        &mut self,
+        cell: &SmolStr,
+        color_only: bool,
+    ) {
+        const MAX_CLUSTERS: usize = 1024;
+        const MAX_CLUSTER_BYTES: usize = 128;
+        if cell.len() > MAX_CLUSTER_BYTES || cell.chars().nth(1).is_none() {
+            return;
+        }
+        let key = (cell.clone(), color_only);
+        if self.clusters.len() == MAX_CLUSTERS && !self.clusters.contains(&key) {
+            self.clusters.clear();
+        }
+        self.clusters.insert(key);
+    }
 }
 
 pub(crate) fn shape_row(
@@ -599,6 +640,14 @@ fn shape_with_system_fonts(
     }
     let metrics = ShapingMetrics::new(font_system);
     let color_only = mode == ApplyMode::SystemColor;
+    let coverage = if font_system.fallback_revision == 0 {
+        None
+    } else {
+        inputs.fonts.system.coverage.get()
+    };
+    let missing = &mut font_system.missing_system_coverage;
+    missing.prepare(inputs.fonts.id, font_system.fallback_revision);
+    let mut eligible = Vec::new();
     for run in runs {
         let col_map = &inputs.col_map[run.clone()];
         let Some(&first) = col_map.first() else {
@@ -608,11 +657,6 @@ fn shape_with_system_fonts(
             continue;
         };
         let cols = usize::from(first)..=usize::from(last);
-        let coverage = if font_system.fallback_revision == 0 {
-            None
-        } else {
-            inputs.fonts.system.coverage.get()
-        };
         let mut remaining: Vec<_> = cols
             .filter(|&col| {
                 // An unrelated font can assign a different meaning to the same
@@ -627,9 +671,13 @@ fn shape_with_system_fonts(
                 // Composition can choose different pairs in different faces.
                 // Only reject single scalars using the combined coverage.
                 system_visible(cell)
-                    && (cell.chars().nth(1).is_some()
-                        || coverage.is_none_or(|set| cluster_covered(set, cell)))
+                    && if cell.chars().nth(1).is_some() {
+                        !missing.clusters.contains(&(cell.clone(), color_only))
+                    } else {
+                        coverage.is_none_or(|set| cluster_covered(set, cell))
+                    }
             })
+            .map(|col| (col, false))
             .collect();
         if remaining.is_empty() {
             continue;
@@ -649,9 +697,14 @@ fn shape_with_system_fonts(
             if color_only && !coverage.is_color {
                 continue;
             }
-            let can_supply =
-                |&col: &usize| cluster_covered(&coverage.codepoints, &inputs.cells[col]);
-            if !remaining.iter().any(can_supply) {
+            eligible.clear();
+            for (col, may_supply) in &mut remaining {
+                if cluster_covered(&coverage.codepoints, &inputs.cells[*col]) {
+                    *may_supply = true;
+                    eligible.push(*col);
+                }
+            }
+            if eligible.is_empty() {
                 continue;
             }
             if !face.published_at(font_system.fallback_revision) {
@@ -659,7 +712,7 @@ fn shape_with_system_fonts(
                 // in the run can still use or request later faces this frame.
                 font_system.fallback_misses = font_system.fallback_misses.wrapping_add(1);
                 inputs.fonts.system.request_face(index);
-                remaining.retain(|col| !can_supply(col));
+                remaining.retain(|(col, _)| eligible.binary_search(col).is_err());
                 if remaining.is_empty() {
                     break;
                 }
@@ -677,7 +730,7 @@ fn shape_with_system_fonts(
                 .chunk_by(|a, b| a == b)
                 .map(|bytes| {
                     let col = usize::from(bytes[0]);
-                    let eligible = remaining.binary_search(&col).is_ok() && can_supply(&col);
+                    let eligible = eligible.binary_search(&col).is_ok();
                     (bytes.len(), eligible)
                 })
                 .collect::<Vec<_>>();
@@ -715,9 +768,16 @@ fn shape_with_system_fonts(
                     state,
                 );
             }
-            remaining.retain(|&col| !state.has_glyph[col]);
+            remaining.retain(|&(col, _)| !state.has_glyph[col]);
             if remaining.is_empty() {
                 break;
+            }
+        }
+        if coverage.is_some() {
+            for (col, may_supply) in remaining {
+                if !may_supply {
+                    missing.record(&inputs.cells[col], color_only);
+                }
             }
         }
     }
@@ -1408,6 +1468,68 @@ mod tests {
             script_runs(row, &columns, &[CellAttrs::empty(); 4], None),
             [0..2, 2..row.len()]
         );
+    }
+
+    #[test]
+    fn missing_system_coverage_is_bounded_and_tracks_the_font_context() {
+        let first = FontSetId::default();
+        let second = FontSetId::default();
+        let mut missing = MissingSystemCoverage::default();
+        missing.prepare(first, 1);
+        for i in 0..1025 {
+            missing.record(&SmolStr::new(format!("a{i}")), false);
+        }
+        let key = (SmolStr::new("a1024"), false);
+        assert_eq!(missing.clusters.len(), 1);
+        assert!(missing.clusters.contains(&key));
+        missing.prepare(first, 1);
+        assert!(missing.clusters.contains(&key));
+        missing.prepare(first, 2);
+        assert!(missing.clusters.is_empty());
+        missing.record(&key.0, key.1);
+        missing.prepare(second, 2);
+        assert!(missing.clusters.is_empty());
+    }
+
+    #[test]
+    #[cfg(feature = "system-fonts")]
+    fn system_font_coverage_misses_preserve_pending_and_monochrome_fallback() {
+        let mut db = fontdb::Database::new();
+        db.push_face_info(crate::tests::fixture_face("Installed", 0x0915, false));
+        let pending = Arc::new(crate::loader::FontLoad::default());
+        let faces = Arc::new(crate::loader::load_fonts_from_database(Arc::new(db), None));
+        assert!(pending.fonts.set(faces).is_ok());
+        let mut fonts = FontSystem::embedded(18.0, 1);
+        fonts.pending_fonts = Some(pending);
+        assert!(fonts.sync_loaded_fonts());
+
+        let missed = SmolStr::new("\u{0915}\u{0917}");
+        let text = SmolStr::new("\u{0915}\u{FE0F}");
+        let cells = [missed.clone(), text.clone()];
+        let attrs = [CellAttrs::empty(); 2];
+        fonts.shape_row(&cells, &attrs);
+        assert!(fonts.missing_system_coverage.clusters.is_empty());
+        fonts.fonts.system.flush();
+        assert!(fonts.sync_loaded_fonts());
+
+        let misses = fonts.fallback_misses();
+        fonts.shape_row(&cells, &attrs);
+        let pending = fonts.fallback_since(misses);
+        let cached = &fonts.missing_system_coverage.clusters;
+        assert!(cached.contains(&(missed.clone(), false)));
+        assert!(cached.contains(&(text.clone(), true)));
+        assert!(!cached.contains(&(text.clone(), false)));
+        fonts.fonts.system.flush();
+        assert!(fonts.sync_loaded_fonts());
+        assert!(!pending.is_current(&fonts));
+
+        for _ in 0..2 {
+            let glyphs = fonts.shape_row(&cells, &attrs);
+            let missing = glyphs.iter().find(|g| g.col == 0).unwrap();
+            let shaped = glyphs.iter().find(|g| g.col == 1).unwrap();
+            assert_eq!(missing.font_index, crate::rasterize::MISSING_FONT_INDEX);
+            assert_eq!(shaped.font_index, 1);
+        }
     }
 
     #[test]

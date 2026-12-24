@@ -80,7 +80,7 @@ impl BrowserTerminal {
         y: u32,
         clicks: u32,
         extend: bool,
-    ) {
+    ) -> bool {
         let term = &mut self.app.terminal;
         let col = x / term.cell_width();
         let row = y / term.cell_height();
@@ -89,14 +89,14 @@ impl BrowserTerminal {
         let alt = term.on_alt_screen();
         let next = if clicks == 0 || (extend && term.selection().is_some()) {
             let Some(current) = term.selection() else {
-                return;
+                return false;
             };
             let anchor = extend.then(|| current.restart_at_ordered_start());
             let current = anchor.as_ref().unwrap_or(current);
             let Some(next) =
                 selection::extend_rendered_selection(current, screen, viewport, alt, col, row)
             else {
-                return;
+                return false;
             };
             Some(next)
         } else {
@@ -107,7 +107,11 @@ impl BrowserTerminal {
             };
             selection::start_rendered_selection(screen, viewport, alt, col, row, mode)
         };
+        if next.as_ref() == term.selection() {
+            return false;
+        }
         term.set_selection(next);
+        true
     }
 
     pub fn state(&self) -> String {

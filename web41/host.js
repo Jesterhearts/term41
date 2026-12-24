@@ -161,13 +161,13 @@ function mount({ BrowserTerminal }) {
     if (selecting === undefined || e.button !== 0) return;
     const point = position(e);
     if (!point) return;
-    app.select(
+    const changed = app.select(
       ...point,
       Math.max(1, e.detail),
       e.shiftKey && !app.mouse_active(),
     );
     e.preventDefault();
-    request();
+    if (changed) request();
   });
   for (const type of ["pointerdown", "pointerup", "pointermove", "wheel"])
     listen(canvas, type, (e) => {
@@ -192,10 +192,14 @@ function mount({ BrowserTerminal }) {
       if (type === "pointerdown") canvas.setPointerCapture(e.pointerId);
       if (local) {
         if (type === "pointerdown" && e.pointerType === "mouse") return;
-        app.select(...point, type === "pointerdown" ? 1 : 0, false);
+        const changed = app.select(
+          ...point,
+          type === "pointerdown" ? 1 : 0,
+          false,
+        );
         if (type === "pointerup") selecting = undefined;
         e.preventDefault();
-        request();
+        if (changed) request();
         return;
       }
       const button =

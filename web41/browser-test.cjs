@@ -48,6 +48,7 @@ async function test(type) {
             requestAnimationFrame(() => requestAnimationFrame(() => r())),
           ),
       );
+    const count = () => page.evaluate(() => window.draws);
     const enter = async (cmd) => {
       await page.keyboard.type(cmd);
       await page.keyboard.press("Enter");
@@ -105,7 +106,20 @@ async function test(type) {
       await page.mouse.up();
       await frame();
     };
-    await drag(title, { ...title, x: 49 });
+    await page.mouse.move(box.x + title.x, box.y + title.y);
+    await page.mouse.down();
+    await frame();
+    const beforeDrag = await count();
+    await page.mouse.move(box.x + title.x + 1, box.y + title.y);
+    await frame();
+    assert.equal(await count(), beforeDrag);
+    await page.mouse.move(box.x + 49, box.y + title.y);
+    await frame();
+    const afterDrag = await count();
+    assert(afterDrag > beforeDrag);
+    await page.mouse.up();
+    await frame();
+    assert.equal(await count(), afterDrag);
     assert.equal(await copy(), "term41");
     assert((await stats()).ink > start.ink);
     await canvas.click({ position: title });
@@ -297,7 +311,6 @@ async function test(type) {
       });
       document.dispatchEvent(new Event("visibilitychange"));
     });
-    const count = () => page.evaluate(() => window.draws);
     const hidden = await count();
     await page.waitForTimeout(220);
     assert.equal(await count(), hidden);

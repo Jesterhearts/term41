@@ -216,6 +216,7 @@ pub struct FontSystem {
     fonts_config: Option<String>,
 
     plan_cache: HashMap<shape::PlanKey, ShapePlan>,
+    missing_system_coverage: shape::MissingSystemCoverage,
     width_cache: HashMap<(SmolStr, CellAttrs, u32, u32), CachedWidth>,
     font_generation: u64,
     /// Current terminal cell width in physical pixels.
@@ -348,6 +349,7 @@ impl FontSystem {
             fallback_waiter: Default::default(),
             fonts_config,
             plan_cache: HashMap::new(),
+            missing_system_coverage: Default::default(),
             width_cache: HashMap::new(),
             font_generation: 0,
             cell_width: 0,
@@ -375,6 +377,7 @@ impl FontSystem {
             fallback_waiter: Default::default(),
             fonts_config: self.fonts_config.clone(),
             plan_cache: HashMap::new(),
+            missing_system_coverage: Default::default(),
             width_cache: HashMap::new(),
             font_generation: self.font_generation,
             cell_width: self.cell_width,
