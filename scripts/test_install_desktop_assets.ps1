@@ -2,9 +2,11 @@ $ErrorActionPreference = 'Stop'
 
 class FixtureKey {
     [hashtable]$Values = @{}
+    [hashtable]$SubKeys = @{}
     [bool]$FailWrite
 
     [string[]] GetValueNames() { return @($this.Values.Keys) }
+    [string[]] GetSubKeyNames() { return @($this.SubKeys.Keys) }
     [object] GetValue([string]$name) { return $this.Values[$name].Value }
     [object] GetValue([string]$name, [object]$default, [Microsoft.Win32.RegistryValueOptions]$options) {
         if ($options -ne 'DoNotExpandEnvironmentNames') { throw 'Expected unexpanded value' }
@@ -33,6 +35,9 @@ class FixtureRegistry {
         $key = [FixtureKey]::new()
         $key.FailWrite = $path -eq $this.FailWrite
         $this.Keys[$path] = $key
+        $separator = $path.LastIndexOf('\')
+        $parent = $this.Keys[$path.Substring(0, $separator)]
+        if ($parent) { $parent.SubKeys[$path.Substring($separator + 1)] = $key }
         if ($path -eq $this.FailCreate) { throw 'Fixture registry creation failed' }
         return $key
     }
@@ -41,6 +46,9 @@ class FixtureRegistry {
             if ($candidate.StartsWith("$path\")) { throw "Subkey still exists: $candidate" }
         }
         $this.Keys.Remove($path)
+        $separator = $path.LastIndexOf('\')
+        $parent = $this.Keys[$path.Substring(0, $separator)]
+        if ($parent) { $parent.SubKeys.Remove($path.Substring($separator + 1)) }
     }
 }
 
@@ -128,6 +136,63 @@ function Test-Install($fixtureScript, $launcher, $fixtureLink, $upgrade, $failur
     [IO.File]::Delete($fixtureLink)
 }
 
+function Test-Uninstall($fixtureScript, $launcher, $fixtureLink, $scenario) {
+    $root = 'Software\Classes\terminal'
+    $command = "$root\shell\open\command"
+    $icon = "$root\DefaultIcon"
+    $otherVerb = "$root\shell\inspect"
+    $fixtureRegistry = [FixtureRegistry]::new()
+    $fixtureShortcut = [FixtureShortcut]::new()
+    $fixtureShortcut.Path = $fixtureLink
+    & $fixtureScript -Launcher $launcher
+
+    $rootKey = $fixtureRegistry.OpenSubKey($root)
+    $commandKey = $fixtureRegistry.OpenSubKey($command)
+    switch ($scenario) {
+        'replacement' {
+            $commandKey.SetValue('', '"C:\Other\term41-desktop.exe" --terminal-uri "%1"', 'String')
+        }
+        'unrelated values' {
+            $rootKey.SetValue('Other', 42, 'DWord')
+            $rootKey.SetValue('', 'Custom description', 'String')
+            $commandKey.SetValue('Other', 'command metadata', 'String')
+            $fixtureRegistry.OpenSubKey($icon).SetValue('', 'Custom icon', 'String')
+            $fixtureRegistry.CreateSubKey($otherVerb).SetValue('', 'Inspect', 'String')
+        }
+        'legacy' { $rootKey.DeleteValue('Term41Launcher', $true) }
+        'missing shortcut' {
+            [IO.File]::Delete($fixtureLink)
+            $fixtureShortcut.Description = ''
+            $fixtureShortcut.TargetPath = ''
+        }
+    }
+
+    $before = Get-RegistrySnapshot $fixtureRegistry
+    & $fixtureScript -Uninstall
+    if (Test-Path -LiteralPath $fixtureLink) { throw "Shortcut was not removed: $scenario" }
+    switch ($scenario) {
+        'replacement' {
+            if ((Get-RegistrySnapshot $fixtureRegistry) -cne $before) {
+                throw 'Replacement handler was changed'
+            }
+        }
+        'unrelated values' {
+            if (($rootKey.GetValueNames().Length -ne 2) -or
+                ($rootKey.GetValue('Other') -ne 42) -or
+                ($rootKey.GetValue('') -cne 'Custom description') -or
+                ($commandKey.GetValueNames().Length -ne 1) -or
+                ($commandKey.GetValue('Other') -cne 'command metadata') -or
+                ($fixtureRegistry.OpenSubKey($icon).GetValue('') -cne 'Custom icon') -or
+                ($fixtureRegistry.OpenSubKey($otherVerb).GetValue('') -cne 'Inspect')) {
+                throw 'Uninstall did not leave exactly the unrelated values'
+            }
+        }
+        default {
+            if ($fixtureRegistry.Keys.Count -ne 0) { throw "Owned registration was not removed: $scenario" }
+        }
+    }
+}
+
 $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'install_desktop_assets.ps1') -Raw
 # Redirect all system access in a fixture copy before running it.
 $bindings = [ordered]@{
@@ -154,6 +219,9 @@ try {
             Test-Install -FixtureScript $fixtureScript -Launcher $launcher -FixtureLink $fixtureLink `
                 -Upgrade $upgrade -Failure $failure
         }
+    }
+    foreach ($scenario in 'clean', 'legacy', 'missing shortcut', 'replacement', 'unrelated values') {
+        Test-Uninstall -FixtureScript $fixtureScript -Launcher $launcher -FixtureLink $fixtureLink -Scenario $scenario
     }
 } finally {
     Remove-Item -LiteralPath $directory -Recurse

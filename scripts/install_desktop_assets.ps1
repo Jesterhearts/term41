@@ -15,14 +15,78 @@ $shortcut = $shell.CreateShortcut($link)
 $key = $registry.OpenSubKey($root)
 $registered = $null -ne $key
 $owned = $false
+$installedLauncher = $null
 if ($registered) {
-    try { $owned = $key.GetValue('Term41Owner') -eq $id }
-    finally { $key.Dispose() }
+    try {
+        $owned = $key.GetValue('Term41Owner') -eq $id
+        if ($Uninstall -and $owned -and ($key.GetValueNames() -contains 'Term41Launcher') -and
+            ($key.GetValueKind('Term41Launcher') -eq 'String')) {
+            $installedLauncher = $key.GetValue('Term41Launcher')
+        }
+    } finally {
+        $key.Dispose()
+    }
 }
 $ours = $shortcut.Description -eq $id
 
+function Get-TerminalRegistration($root, $id, $exe) {
+    [ordered]@{
+        $root                      = @{
+            Term41Owner    = $id
+            Term41Launcher = $exe
+            ''             = 'URL:term41 terminal'
+            'URL Protocol' = ''
+        }
+        "$root\DefaultIcon"        = @{ '' = ('"{0}",0' -f $exe) }
+        "$root\shell"              = @{}
+        "$root\shell\open"         = @{}
+        "$root\shell\open\command" = @{ '' = ('"{0}" --terminal-uri "%1"' -f $exe) }
+    }
+}
+
+function Test-RegistrationValue($key, $name, $expected) {
+    ($key.GetValueNames() -contains $name) -and
+    ($key.GetValueKind($name) -eq 'String') -and
+    ($key.GetValue($name, $null, 'DoNotExpandEnvironmentNames') -ceq $expected)
+}
+
+function Invoke-RegistrationCleanup($registry, $registration, $commandPath) {
+    $command = $registry.OpenSubKey($commandPath)
+    if ($null -eq $command) { return }
+    try {
+        if (!(Test-RegistrationValue -Key $command -Name '' -Expected $registration[$commandPath][''])) { return }
+    } finally {
+        $command.Dispose()
+    }
+
+    # Delete from the leaves up, keeping keys that still have values or children.
+    $paths = @($registration.Keys)
+    [array]::Reverse($paths)
+    foreach ($path in $paths) {
+        $key = $registry.OpenSubKey($path, $true)
+        if ($null -eq $key) { continue }
+        try {
+            foreach ($entry in $registration[$path].GetEnumerator()) {
+                if (Test-RegistrationValue -Key $key -Name $entry.Key -Expected $entry.Value) {
+                    $key.DeleteValue($entry.Key, $false)
+                }
+            }
+            $empty = $key.GetValueNames().Length -eq 0 -and $key.GetSubKeyNames().Length -eq 0
+        } finally {
+            $key.Dispose()
+        }
+        if ($empty) { $registry.DeleteSubKey($path, $false) }
+    }
+}
+
+$commandPath = "$root\shell\open\command"
 if ($Uninstall) {
-    if ($owned) { $registry.DeleteSubKeyTree($root, $false) }
+    # Older installations record the executable only in the shortcut.
+    if (!$installedLauncher -and $ours) { $installedLauncher = $shortcut.TargetPath }
+    if ($owned -and $installedLauncher) {
+        $registration = Get-TerminalRegistration -Root $root -Id $id -Exe $installedLauncher
+        Invoke-RegistrationCleanup -Registry $registry -Registration $registration -CommandPath $commandPath
+    }
     if ($ours) { Remove-Item -LiteralPath $link }
     return
 }
@@ -86,17 +150,7 @@ $shortcut.IconLocation = "$exe,0"
 $shortcut.Description = $id
 $previousLink = $null
 if ($hasLink) { $previousLink = [IO.File]::ReadAllBytes($link) }
-$registration = [ordered]@{
-    $root                      = @{
-        Term41Owner    = $id
-        ''             = 'URL:term41 terminal'
-        'URL Protocol' = ''
-    }
-    "$root\DefaultIcon"        = @{ '' = ('"{0}",0' -f $exe) }
-    "$root\shell"              = @{}
-    "$root\shell\open"         = @{}
-    "$root\shell\open\command" = @{ '' = ('"{0}" --terminal-uri "%1"' -f $exe) }
-}
+$registration = Get-TerminalRegistration -Root $root -Id $id -Exe $exe
 # Record each change before attempting the write so a partial write is also undone.
 $undo = [Collections.Generic.Stack[hashtable]]::new()
 try {
