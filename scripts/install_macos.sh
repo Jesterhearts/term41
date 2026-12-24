@@ -37,10 +37,20 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$stage/term41.iconset" -o "$contents/Resources/term41.icns"
 touch "$contents/Resources/term41-installed"
+# The terminal is a second executable. Sign it before sealing the outer app.
+codesign --force --sign - "$contents/MacOS/term41"
 codesign --force --sign - "$stage/term41.app"
+codesign --verify --deep --strict "$stage/term41.app"
 if [ -d "$app" ]; then mv "$app" "$stage/previous.app"; fi
-if ! mv "$stage/term41.app" "$app"; then
-    if [ -d "$stage/previous.app" ]; then mv "$stage/previous.app" "$app"; fi
-    exit 1
+if mv "$stage/term41.app" "$app" && "$register" -f "$app"; then
+    exit 0
 fi
-"$register" -f "$app"
+# Keep the old copy available even if the rollback itself fails.
+trap - EXIT
+if [ -d "$app" ]; then mv "$app" "$stage/failed.app"; fi
+if [ -d "$stage/previous.app" ]; then
+    mv "$stage/previous.app" "$app"
+    "$register" -f "$app"
+fi
+rm -rf "$stage"
+exit 1
