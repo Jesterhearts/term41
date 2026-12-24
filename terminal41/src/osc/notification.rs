@@ -205,9 +205,18 @@ fn parse_header(fields: &[u8]) -> Option<Header<'_>> {
     })
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub enum NotificationSupport {
+    #[default]
+    Text,
+    ImagesAndClose,
+    Interactive,
+}
+
 pub(super) fn apply(
     data: &[u8],
     pending: &mut Pending,
+    support: NotificationSupport,
     mode: C1Mode,
     effects: &mut TerminalEffects,
 ) {
@@ -234,12 +243,14 @@ pub(super) fn apply(
         if !payload.is_empty() {
             return;
         }
-        let support = if cfg!(target_os = "linux") {
-            "p=title,body,close,buttons,icon:o=always,unfocused,invisible:u=0,1,2:a=report:c=1"
-        } else if cfg!(windows) {
-            "p=title,body,close,icon:o=always,unfocused,invisible:u=0,1,2"
-        } else {
-            "p=title,body:o=always,unfocused,invisible"
+        let support = match support {
+            NotificationSupport::Interactive => {
+                "p=title,body,close,buttons,icon:o=always,unfocused,invisible:u=0,1,2:a=report:c=1"
+            }
+            NotificationSupport::ImagesAndClose => {
+                "p=title,body,close,icon:o=always,unfocused,invisible:u=0,1,2"
+            }
+            NotificationSupport::Text => "p=title,body:o=always,unfocused,invisible",
         };
         write_osc(
             &mut effects.host_bytes,
@@ -361,6 +372,25 @@ fn finish(
 mod tests {
     use super::*;
     use crate::test_support::TestTerm;
+
+    #[test]
+    fn queries_report_the_hosts_notification_support() {
+        let mut term = TestTerm::new_80x24();
+        term.protocol.feature_permissions.notifications = true;
+        for (support, images, actions) in [
+            (NotificationSupport::Text, false, false),
+            (NotificationSupport::ImagesAndClose, true, false),
+            (NotificationSupport::Interactive, true, true),
+        ] {
+            term.protocol.notification_support = support;
+            term.process(b"\x1b]99;i=q:p=?;\x07");
+            let reply = String::from_utf8(term.take_pending_output()).unwrap();
+            assert_eq!(reply.contains(",icon"), images);
+            assert_eq!(reply.contains(",close"), images);
+            assert_eq!(reply.contains(",buttons"), actions);
+            assert_eq!(reply.contains("a=report"), actions);
+        }
+    }
 
     #[test]
     fn permissions_gate_queries_and_multipart_delivery() {

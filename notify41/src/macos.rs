@@ -20,10 +20,12 @@ use objc2_user_notifications::UNUserNotificationCenter;
 use super::Banner;
 use super::Result;
 
-fn bundled() -> bool {
-    NSBundle::mainBundle()
-        .bundleIdentifier()
-        .is_some_and(|name| name.to_string() == "com.jesterhearts.term41")
+pub(crate) fn bundled() -> bool {
+    autoreleasepool(|_| {
+        NSBundle::mainBundle()
+            .bundleIdentifier()
+            .is_some_and(|name| name.to_string() == "com.jesterhearts.term41")
+    })
 }
 
 pub(super) fn close(id: &str) -> Result<()> {

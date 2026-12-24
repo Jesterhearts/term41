@@ -10,6 +10,8 @@ use super::Result;
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod platform;
+#[cfg(target_os = "macos")]
+pub(crate) use platform::bundled;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod platform;

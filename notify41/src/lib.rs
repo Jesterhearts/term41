@@ -16,6 +16,27 @@ pub use native::Service;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Features the delivery backend can request. Desktop policy can still
+/// suppress individual alerts or controls.
+pub enum Capabilities {
+    Text,
+    ImagesAndClose,
+    Interactive,
+}
+
+pub fn capabilities() -> Capabilities {
+    #[cfg(target_os = "linux")]
+    return Capabilities::Interactive;
+    #[cfg(windows)]
+    return Capabilities::ImagesAndClose;
+    #[cfg(target_os = "macos")]
+    if native::bundled() {
+        Capabilities::ImagesAndClose
+    } else {
+        Capabilities::Text
+    }
+}
+
 #[derive(Default)]
 pub struct Banner {
     pub title: String,

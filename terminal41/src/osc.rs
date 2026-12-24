@@ -396,7 +396,13 @@ fn apply_parsed_osc(
         ),
         KittyNotification(data) => {
             if permissions.notifications {
-                notification::apply(data, &mut terminal.protocol.notifications, c1_mode, effects);
+                notification::apply(
+                    data,
+                    &mut terminal.protocol.notifications,
+                    terminal.protocol.notification_support,
+                    c1_mode,
+                    effects,
+                );
             }
         }
         SetMark => {

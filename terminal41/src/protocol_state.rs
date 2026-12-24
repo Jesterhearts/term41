@@ -26,6 +26,7 @@ pub struct TerminalProtocolState {
     pub monitor_pixels: Option<(u32, u32)>,
     /// Host-configured permission gates for optional terminal features.
     pub feature_permissions: FeaturePermissions,
+    pub notification_support: crate::NotificationSupport,
     pub(crate) kitty_file_policy_generation: u64,
     pub(crate) kitty_transfers: crate::osc::kitty_transfer::Transfers,
     pub(crate) notifications: crate::osc::notification::Pending,

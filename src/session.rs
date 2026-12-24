@@ -596,6 +596,11 @@ pub(crate) fn spawn_session(
         cell_width,
         config.palette.clone(),
     );
+    terminal.protocol.notification_support = match notify41::capabilities() {
+        notify41::Capabilities::Text => terminal41::NotificationSupport::Text,
+        notify41::Capabilities::ImagesAndClose => terminal41::NotificationSupport::ImagesAndClose,
+        notify41::Capabilities::Interactive => terminal41::NotificationSupport::Interactive,
+    };
     // A shell can produce output before the parser starts waiting.
     let terminal_thread = Arc::new(TerminalThread::new());
     let terminal_thread_handle = terminal_thread.wake.clone();
