@@ -23,8 +23,8 @@ use renderer41::paint::cell_background_spans;
 use renderer41::paint::raw_blink_attrs;
 use renderer41::paint::resolve_painted_row_cell;
 use renderer41::row_cache::RowChanges;
-use renderer41::text::raster_terminal_glyph_x;
-use renderer41::text::terminal_ink_rows;
+use renderer41::text::GlyphRaster;
+use renderer41::text::place_terminal_glyph;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::selection::CapturedSelection;
@@ -755,60 +755,30 @@ fn append_row_glyphs(
                 continue;
             }
         };
-        if slot.is_empty() {
-            continue;
-        }
-
-        let sx = slot.x();
-        let sy = slot.y();
-        let sw = slot.width();
-        let sh = slot.height();
-        let Some((glyph_x, atlas_x)) = raster_terminal_glyph_x(
+        let Some(placement) = place_terminal_glyph(
             &glyph,
-            layout.gutter_px,
-            effective_cell_w,
-            layout.cell_w,
-            slot.bearing_x as f32 / raster_scale[0] + glyph.x_offset,
-            sx as f32..(sx + sw) as f32,
-            raster_scale[0],
-        ) else {
-            continue;
-        };
-
-        let glyph_offset =
-            layout.baseline - slot.bearing_y as f32 / raster_scale[1] - glyph.y_offset;
-        let Some((glyph_y, atlas_y)) = glyph.raster_y(
+            GlyphRaster {
+                size: [slot.width(), slot.height()],
+                bearing: [slot.bearing_x, slot.bearing_y],
+                ink_rows: slot.ink_rows,
+                is_color: slot.is_color,
+            },
+            raster_scale,
             row_edges,
-            layout.cell_h,
-            glyph_offset,
-            sy as f32..(sy + sh) as f32,
-            terminal_ink_rows(
-                slot.ink_rows,
-                slot.is_color,
-                layout.cell_h,
-                font_system.cell_height(),
-            ),
-            raster_scale[1],
+            effective_cell_w,
+            layout,
+            font_system.cell_height(),
         ) else {
             continue;
         };
 
-        let baseline_y = glyph
-            .layout
-            .baseline_y(row_edges.0, layout.cell_h, layout.baseline);
-        let shear = renderer41::text::italic_shear(glyph.synth_italic, glyph.layout);
-        let shear_at = |vy: f32| -> f32 { shear * (baseline_y - vy) };
+        let (positions, samples) = placement.atlas_quad([slot.x(), slot.y()]);
         let fg_color = pack_color(&glyph.fg.color, glyph.fg.alpha);
         push_fg_quad(
             geometry.fg,
             slot.page_index,
-            [
-                [glyph_x.start + shear_at(glyph_y.start), glyph_y.start],
-                [glyph_x.end + shear_at(glyph_y.start), glyph_y.start],
-                [glyph_x.start + shear_at(glyph_y.end), glyph_y.end],
-                [glyph_x.end + shear_at(glyph_y.end), glyph_y.end],
-            ],
-            [atlas_x.start, atlas_y.start, atlas_x.end, atlas_y.end],
+            positions,
+            samples,
             fg_color,
             slot.is_color,
         );

@@ -106,7 +106,7 @@ pub(super) fn blit_tinted_glyph_region(
     (y, tex_y): (Range<f32>, Range<f32>),
     glyph: &RasterizedGlyph,
     fg: palette::Srgba<u8>,
-    (shear, baseline_y): (f32, f32),
+    shear: (f32, f32),
 ) {
     let glyph_w = glyph.width as usize;
     let glyph_h = glyph.height as usize;
@@ -115,7 +115,7 @@ pub(super) fn blit_tinted_glyph_region(
     let pixel_start = |edge: f32| (edge - 0.5).ceil().max(0.0) as usize;
     for py in pixel_start(y.start)..pixel_start(y.end).min(height) {
         let gy = (tex_y.start + (py as f32 + 0.5 - y.start) * sample_y) as usize;
-        let shift = shear * (baseline_y - (py as f32 + 0.5));
+        let shift = renderer41::text::shear_offset(shear, py as f32 + 0.5);
         let left = x.start + shift;
         let right = x.end + shift;
         for px in pixel_start(left)..pixel_start(right).min(width) {

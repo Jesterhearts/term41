@@ -22,28 +22,55 @@ pub fn cell_decoration_spans(
     if underline.is_empty() && row.has_link[col] {
         underline = CellAttrs::SINGLE_UNDERLINE;
     }
+    if underline.is_empty() && !attrs.intersects(CellAttrs::OVERLINE | CellAttrs::STRIKETHROUGH) {
+        return;
+    }
     let (size, row_offset) = row.sized_text_at(col).map_or_else(
         || row.line_attr.text_layout(),
         |slice| (slice.size, slice.row_offset),
     );
-    let rows = size.rows();
-    let thickness = (h * 0.06).max(1.0);
-    if !underline.is_empty() && row_offset + 1 == rows {
+    let (top, scale) = size.vertical_layout(row_offset);
+    let text_top = y + top * h;
+    let text_height = scale * h;
+    let text_bottom = text_top + text_height;
+    let clip_top = y.max(text_top);
+    let clip_bottom = (y + h).min(text_bottom);
+    if clip_top >= clip_bottom {
+        return;
+    }
+    let line_height = h.min(text_height);
+    let thickness = (line_height * 0.06).max(1.0).min(line_height);
+    let mut emit_in_row = |(x, y, w, h): (f32, f32, f32, f32), color| {
+        let top = y.max(clip_top);
+        let bottom = (y + h).min(clip_bottom);
+        if top < bottom {
+            emit((x, top, w, bottom - top), color);
+        }
+    };
+    if !underline.is_empty() {
         let underline_color = row.underline_color[col].unwrap_or(color);
-        underline_spans(underline, x, y + h - thickness, w, thickness, h, |rect| {
-            emit(rect, underline_color);
-        });
+        underline_spans(
+            underline,
+            x,
+            text_bottom - thickness,
+            w,
+            thickness,
+            line_height,
+            |rect| emit_in_row(rect, underline_color),
+        );
     }
-    if attrs.contains(CellAttrs::OVERLINE) && row_offset == 0 {
-        emit((x, y, w, thickness), color);
+    if attrs.contains(CellAttrs::OVERLINE) {
+        emit_in_row((x, text_top, w, thickness), color);
     }
-    if attrs.contains(CellAttrs::STRIKETHROUGH) && row_offset == rows / 2 {
-        let line_y = if rows % 2 == 0 {
-            y
+    if attrs.contains(CellAttrs::STRIKETHROUGH) {
+        let center = text_top + text_height * 0.5;
+        let line_y = if scale == f32::from(size.rows()) && size.rows().is_multiple_of(2) {
+            // Integral double-height text starts the strike on the lower row.
+            center
         } else {
-            y + (h - thickness) * 0.5
+            center - thickness * 0.5
         };
-        emit((x, line_y, w, thickness), color);
+        emit_in_row((x, line_y, w, thickness), color);
     }
 }
 

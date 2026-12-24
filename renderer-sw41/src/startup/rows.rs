@@ -18,9 +18,9 @@ use renderer41::paint::pixel_edge;
 use renderer41::paint::resolve_painted_row_cell;
 use renderer41::paint::text_cursor;
 use renderer41::paint::visible_row_cols;
+use renderer41::text::GlyphRaster;
 use renderer41::text::drcs_geometry_class;
-use renderer41::text::raster_terminal_glyph_x;
-use renderer41::text::terminal_ink_rows;
+use renderer41::text::place_terminal_glyph;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 
@@ -203,7 +203,6 @@ pub(super) fn paint_content(
         has_wallpaper,
         ..
     } = *paint;
-    let baseline = font_system.baseline_offset();
     shaped.begin_frame(snap, font_system);
     let drcs = drcs_geometry_class(snap).map(|geometry| font41::DrcsContext {
         geometry,
@@ -246,32 +245,19 @@ pub(super) fn paint_content(
             let request = glyph.raster_request(drcs);
             let raster_scale = request.raster_scale;
             let raster = glyph_cache.get_or_rasterize(font_system, request);
-            if raster.width == 0 || raster.height == 0 {
-                continue;
-            }
-            let Some(x) = raster_terminal_glyph_x(
+            let Some(placement) = place_terminal_glyph(
                 glyph,
-                layout.gutter_px,
-                cell_w,
-                layout.cell_w,
-                raster.bearing_x as f32 / raster_scale[0] + glyph.x_offset,
-                0.0..raster.width as f32,
-                raster_scale[0],
-            ) else {
-                continue;
-            };
-            let Some(y) = glyph.raster_y(
+                GlyphRaster {
+                    size: [raster.width, raster.height],
+                    bearing: [raster.bearing_x, raster.bearing_y],
+                    ink_rows: raster.ink_rows,
+                    is_color: raster.is_color,
+                },
+                raster_scale,
                 (top, nominal_bottom),
-                layout.cell_h,
-                baseline - raster.bearing_y as f32 / raster_scale[1] - glyph.y_offset,
-                0.0..raster.height as f32,
-                terminal_ink_rows(
-                    raster.ink_rows,
-                    raster.is_color,
-                    layout.cell_h,
-                    font_system.cell_height(),
-                ),
-                raster_scale[1],
+                cell_w,
+                layout,
+                font_system.cell_height(),
             ) else {
                 continue;
             };
@@ -279,14 +265,11 @@ pub(super) fn paint_content(
                 buffer,
                 width,
                 blit_height,
-                x,
-                y,
+                placement.x,
+                placement.y,
                 &raster,
                 glyph.fg,
-                (
-                    renderer41::text::italic_shear(glyph.synth_italic, glyph.layout),
-                    glyph.layout.baseline_y(top, layout.cell_h, baseline),
-                ),
+                placement.shear,
             );
         }
     }
@@ -459,6 +442,43 @@ mod tests {
             for (col, cell) in line.as_chunks::<8>().0.iter().enumerate() {
                 let drawn = matches!((col, y), (1, 15) | (2, 0) | (3, 7));
                 assert_eq!(*cell, [if drawn { 0xffffff } else { 0 }; 8]);
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_osc66_decoration_pixels_follow_vertical_alignment() {
+        const WIDTH: usize = 32;
+        const HEIGHT: usize = 32;
+        for (alignment, top) in [(0, 0), (2, 8), (1, 16)] {
+            let mut term = terminal41::test_support::TestTerm::new(4, 2, 10, 16, 8);
+            term.process(
+                format!("\x1b[38;2;255;0;0;4;9;53m\x1b]66;s=2:n=1:d=2:v={alignment};A\x07")
+                    .as_bytes(),
+            );
+            let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+            let snap = snapshots.read();
+            let layout = layout(8.0, 16.0);
+            let paint = RowPaint {
+                snap,
+                rows: &snap.rows,
+                layout: &layout,
+                width: WIDTH,
+                height: HEIGHT,
+                has_wallpaper: false,
+            };
+            let mut pixels = [0; WIDTH * HEIGHT];
+            for drawable in drawable_rows(&paint, None) {
+                paint_decorations(&mut pixels, &paint, &drawable, false, false);
+            }
+            for (line, scanline) in pixels.as_chunks::<WIDTH>().0.iter().enumerate() {
+                let expected = if [top, top + 7, top + 15].contains(&line) {
+                    0xff0000
+                } else {
+                    0
+                };
+                assert_eq!(scanline[..16], [expected; 16], "v={alignment}, y={line}");
+                assert_eq!(scanline[16..], [0; 16]);
             }
         }
     }

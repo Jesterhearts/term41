@@ -13,6 +13,7 @@ use unicode_segmentation::UnicodeSegmentation;
 /// returns `b`.
 pub use utils41::blend_colors as blend;
 
+use crate::layout::FrameLayout;
 use crate::paint::blink_animation_enabled;
 use crate::paint::block_cursor_columns;
 use crate::paint::bold_glyph_enabled;
@@ -159,6 +160,150 @@ impl CollectedGlyph {
         let (_, scale_y) = self.layout.size.vertical_layout(self.layout.row_offset);
         [scale_x.max(1.0), scale_y.max(1.0)]
     }
+}
+
+/// Bitmap metrics in texels, relative to the bitmap's own origin.
+pub struct GlyphRaster {
+    pub size: [u32; 2],
+    pub bearing: [i32; 2],
+    pub ink_rows: Option<(u32, u32)>,
+    pub is_color: bool,
+}
+
+pub struct TerminalGlyphPlacement {
+    /// Draw range in screen pixels and sample range in bitmap-relative texels.
+    pub x: (Range<f32>, Range<f32>),
+    pub y: (Range<f32>, Range<f32>),
+    /// Shear coefficient and screen-space baseline.
+    pub shear: (f32, f32),
+}
+
+impl TerminalGlyphPlacement {
+    /// Translate the sample ranges to the bitmap's position in the atlas.
+    pub fn atlas_quad(
+        &self,
+        [atlas_x, atlas_y]: [u32; 2],
+    ) -> ([[f32; 2]; 4], [f32; 4]) {
+        let (x, tex_x) = &self.x;
+        let (y, tex_y) = &self.y;
+        let top = shear_offset(self.shear, y.start);
+        let bottom = shear_offset(self.shear, y.end);
+        let atlas_x = atlas_x as f32;
+        let atlas_y = atlas_y as f32;
+        (
+            [
+                [x.start + top, y.start],
+                [x.end + top, y.start],
+                [x.start + bottom, y.end],
+                [x.end + bottom, y.end],
+            ],
+            [
+                atlas_x + tex_x.start,
+                atlas_y + tex_y.start,
+                atlas_x + tex_x.end,
+                atlas_y + tex_y.end,
+            ],
+        )
+    }
+}
+
+/// Clip in bitmap-relative texels so atlas packing never affects placement.
+pub fn place_terminal_glyph(
+    glyph: &CollectedGlyph,
+    raster: GlyphRaster,
+    [scale_x, scale_y]: [f32; 2],
+    row_edges: (f32, f32),
+    pitch: f32,
+    layout: &FrameLayout,
+    font_cell_h: u32,
+) -> Option<TerminalGlyphPlacement> {
+    let [width, height] = raster.size;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let [bearing_x, bearing_y] = raster.bearing;
+    let x = raster_terminal_glyph_x(
+        glyph,
+        layout.gutter_px,
+        pitch,
+        layout.cell_w,
+        bearing_x as f32 / scale_x + glyph.x_offset,
+        0.0..width as f32,
+        scale_x,
+    )?;
+    let y = glyph.raster_y(
+        row_edges,
+        layout.cell_h,
+        layout.baseline - bearing_y as f32 / scale_y - glyph.y_offset,
+        0.0..height as f32,
+        terminal_ink_rows(raster.ink_rows, raster.is_color, layout.cell_h, font_cell_h),
+        scale_y,
+    )?;
+    let shear = (
+        italic_shear(glyph.synth_italic, glyph.layout),
+        glyph
+            .layout
+            .baseline_y(row_edges.0, layout.cell_h, layout.baseline),
+    );
+    Some(TerminalGlyphPlacement { x, y, shear })
+}
+
+pub fn shear_offset(
+    (shear, baseline_y): (f32, f32),
+    y: f32,
+) -> f32 {
+    shear * (baseline_y - y)
+}
+
+#[test]
+fn clipped_italic_glyph_has_identical_placement_at_different_atlas_origins() {
+    let layout = FrameLayout {
+        cell_w: 10.0,
+        cell_h: 20.25,
+        baseline: 14.0,
+        gutter_px: 3.0,
+        tab_bar_h: 0.0,
+        block_y_offset: 0.0,
+        sticky_prompt_at_top: false,
+    };
+    let glyph = CollectedGlyph {
+        font_index: 0,
+        glyph_id: 1,
+        cells_wide: 1,
+        col: 2,
+        x_scale: 1.0,
+        x_offset: 0.5,
+        y_offset: 0.0,
+        fg: palette::Srgba::new(255, 255, 255, 255),
+        synth_bold: false,
+        synth_italic: true,
+        layout: GlyphLayout::line(terminal41::LineAttr::Normal),
+        fills_cell: false,
+    };
+    let placement = place_terminal_glyph(
+        &glyph,
+        GlyphRaster {
+            size: [14, 26],
+            bearing: [-2, 17],
+            ink_rows: None,
+            is_color: false,
+        },
+        [1.0, 1.0],
+        (20.25, 40.5),
+        10.0,
+        &layout,
+        20,
+    )
+    .unwrap();
+    assert_eq!(placement.x, (21.0..35.0, 0.0..14.0));
+    assert_eq!(placement.y, (20.25..40.5, 3.25..23.5));
+    assert_eq!(placement.shear, (0.2126, 34.25));
+    let (bitmap_positions, bitmap_samples) = placement.atlas_quad([0, 0]);
+    let (atlas_positions, atlas_samples) = placement.atlas_quad([169, 321]);
+    assert_eq!(bitmap_positions, atlas_positions);
+    assert!(atlas_positions[0][0] > 21.0 && atlas_positions[2][0] < 21.0);
+    assert_eq!(bitmap_samples, [0.0, 3.25, 14.0, 23.5]);
+    assert_eq!(atlas_samples, [169.0, 324.25, 183.0, 344.5]);
 }
 
 #[derive(Clone, Copy)]
