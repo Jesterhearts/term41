@@ -206,6 +206,35 @@ fn native_set(
     Ok(cb.set())
 }
 
+enum NativeWrite<'a> {
+    Text(&'a str),
+    Html(&'a str, Option<&'a str>),
+    Image(arboard::ImageData<'static>),
+}
+
+fn native_write(parts: &[(String, Arc<[u8]>)]) -> Result<NativeWrite<'_>, Error> {
+    let utf8 = |data| std::str::from_utf8(data).map_err(|_| Error::ConversionFailure);
+    // Arboard can offer HTML with plain text, or an image. A second write
+    // would replace the first, so reject any combination it cannot offer
+    // together.
+    match parts {
+        [(name, data)] if mime::is_text(name) => Ok(NativeWrite::Text(utf8(data)?)),
+        [(name, data)] if name == HTML => Ok(NativeWrite::Html(utf8(data)?, None)),
+        [(name, data)] if name == PNG => Ok(NativeWrite::Image(decode_png(data)?)),
+        [(first, first_data), (second, second_data)] => {
+            let (html, text) = if first == HTML && mime::is_text(second) {
+                (first_data, second_data)
+            } else if second == HTML && mime::is_text(first) {
+                (second_data, first_data)
+            } else {
+                return Err(Error::ClipboardNotSupported);
+            };
+            Ok(NativeWrite::Html(utf8(html)?, Some(utf8(text)?)))
+        }
+        _ => Err(Error::ClipboardNotSupported),
+    }
+}
+
 impl ProcessClipboard {
     pub(crate) fn formats(
         &mut self,
@@ -373,29 +402,51 @@ pub(crate) fn native_formats(
             Ok(parts)
         }
         Operation::Write(parts) => {
-            let find = |predicate: fn(&str) -> bool| {
-                parts
-                    .iter()
-                    .find(|(n, _)| predicate(n))
-                    .map(|(_, data)| {
-                        std::str::from_utf8(data).map_err(|_| Error::ConversionFailure)
-                    })
-                    .transpose()
-            };
-            let text = find(mime::is_text)?;
-            // Arboard can offer HTML with plain text, or an image, but
-            // separate writes would silently replace each other.
-            if let Some(html) = find(|n| n == HTML)? {
-                native_set(cb, kind)?.html(html, text)?;
-            } else if let Some((_, data)) = parts.iter().find(|(name, _)| name == PNG) {
-                native_set(cb, kind)?.image(decode_png(data)?)?;
-            } else if let Some(text) = text {
-                set_real(cb, kind, text)?;
-            } else {
-                return Err(Error::ClipboardNotSupported);
+            match native_write(&parts)? {
+                NativeWrite::Text(text) => set_real(cb, kind, text)?,
+                NativeWrite::Html(html, text) => native_set(cb, kind)?.html(html, text)?,
+                NativeWrite::Image(image) => native_set(cb, kind)?.image(image)?,
             }
             Ok(vec![])
         }
+    }
+}
+
+#[test]
+fn native_write_rejects_formats_it_cannot_offer_together() {
+    let text = (mime::TEXT.into(), Arc::from(b"text".as_slice()));
+    let html = (HTML.into(), Arc::from(b"<b>text</b>".as_slice()));
+    let png = encode_png(
+        arboard::ImageData {
+            width: 1,
+            height: 1,
+            bytes: [1, 2, 3, 4].as_slice().into(),
+        },
+        mime::MAX_BYTES,
+    )
+    .unwrap();
+    let png = (PNG.into(), Arc::from(png));
+    let custom = ("application/test".into(), Arc::from([0, 255]));
+    for extra in [png.clone(), custom.clone()] {
+        assert!(matches!(
+            native_write(&[text.clone(), extra.clone()]),
+            Err(Error::ClipboardNotSupported)
+        ));
+        assert!(matches!(
+            native_write(&[html.clone(), text.clone(), extra]),
+            Err(Error::ClipboardNotSupported)
+        ));
+    }
+    assert!(matches!(
+        native_write(&[png.clone(), custom]),
+        Err(Error::ClipboardNotSupported)
+    ));
+    assert!(matches!(native_write(&[png]), Ok(NativeWrite::Image(_))));
+    for parts in [[html.clone(), text.clone()], [text, html]] {
+        assert!(matches!(
+            native_write(&parts),
+            Ok(NativeWrite::Html("<b>text</b>", Some("text")))
+        ));
     }
 }
 
@@ -447,14 +498,19 @@ fn mixed_x11_selection_round_trip() {
         (mime::TEXT.into(), b"fallback".as_slice().into()),
         ("application/test".into(), vec![42; 512 * 1024].into()),
     ];
-    let fits = extended::fits_selection(&large);
-    native_formats(&mut cb, kind, Operation::Write(large.clone())).unwrap();
-    assert_eq!(get_real(&mut cb, kind).unwrap(), "fallback");
-    if fits {
+    if extended::fits_selection(&large) {
+        native_formats(&mut cb, kind, Operation::Write(large.clone())).unwrap();
+        assert_eq!(get_real(&mut cb, kind).unwrap(), "fallback");
         assert_eq!(
             extended::read("application/test").unwrap(),
             large[1].1.as_ref()
         );
+    } else {
+        assert!(matches!(
+            native_formats(&mut cb, kind, Operation::Write(large)),
+            Err(Error::ClipboardNotSupported)
+        ));
+        assert_eq!(get_real(&mut cb, kind).unwrap(), "text");
     }
 }
 
@@ -490,7 +546,7 @@ fn wayland(
         Err(_) => return None,
     };
     Some(match op {
-        Operation::List => Ok(mime::list(offered.into_iter())),
+        Operation::List => Ok(wayland_names(&offered)),
         Operation::Write(parts) => {
             let sources = parts
                 .iter()
@@ -542,6 +598,24 @@ fn wayland(
 }
 
 #[cfg(all(target_os = "linux", feature = "wayland-data-control"))]
+fn wayland_names(offered: &[String]) -> Formats {
+    let mut names = Vec::new();
+    for name in offered {
+        let name = match name.as_str() {
+            "UTF8_STRING" => mime::TEXT,
+            name => name,
+        };
+        if mime::valid_name(name) && !names.contains(&name) {
+            names.push(name);
+            if names.len() == mime::MAX_TYPES {
+                break;
+            }
+        }
+    }
+    mime::list(names.into_iter().map(String::from))
+}
+
+#[cfg(all(target_os = "linux", feature = "wayland-data-control"))]
 fn select_format<'a>(
     offered: &'a [String],
     requested: &str,
@@ -557,6 +631,33 @@ fn select_format<'a>(
                 .find(|name| mime::is_text(name) || *name == "UTF8_STRING")
         })
         .map(String::as_str)
+}
+
+#[cfg(all(test, target_os = "linux", feature = "wayland-data-control"))]
+#[test]
+fn wayland_utf8_string_is_readable_in_text_and_mixed_paste() {
+    use mime::PasteScope;
+    let mut offered = ["UTF8_STRING", "application/test"]
+        .map(String::from)
+        .to_vec();
+    let listed = wayland_names(&offered);
+    let names = std::str::from_utf8(&listed[0].1).unwrap();
+    assert_eq!(names, "text/plain application/test");
+
+    let text = (mime::TEXT, "UTF8_STRING");
+    let custom = ("application/test", "application/test");
+    for (scope, expected) in [
+        (PasteScope::Text, &[text][..]),
+        (PasteScope::All, &[text, custom]),
+    ] {
+        let requests: Vec<_> = mime::snapshot_formats(names.split_ascii_whitespace(), |n| n, scope)
+            .map(|name| (name, select_format(&offered, name).unwrap()))
+            .collect();
+        assert_eq!(requests, expected);
+    }
+
+    offered.extend([mime::TEXT, "UTF8_STRING", "application/test"].map(String::from));
+    assert_eq!(wayland_names(&offered), listed);
 }
 
 #[cfg(all(test, target_os = "linux", feature = "wayland-data-control"))]
