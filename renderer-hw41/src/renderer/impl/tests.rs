@@ -78,6 +78,8 @@ fn wayland_frames() {
     resize_during_acquisition(&event_loop);
     late_acquisition_presents_only_the_latest_dialog(&event_loop);
     discarded_selection_matches_clean_pixels(&event_loop);
+    terminal_layer_reuse_tracks_submitted_frame(&event_loop);
+    unchanged_rows_repaint_with_a_replacement_raster_context(&event_loop);
     consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes(&event_loop);
     open_menus_emit_no_completion_foreground_or_background_geometry(&event_loop);
     geometry_tests::visible_blinking_text_schedules_its_next_phase(&event_loop);
@@ -128,7 +130,6 @@ fn wallpaper_replays_presented_chrome(event_loop: &winit::event_loop::EventLoop<
                         ..FrameChrome::default()
                     },
                     Overlays::default(),
-                    false,
                 )
                 .is_some()
         );
@@ -202,7 +203,6 @@ fn late_acquisition_presents_only_the_latest_dialog(event_loop: &winit::event_lo
                     test_frame(&snap, started),
                     FrameChrome::default(),
                     overlays,
-                    false,
                 )
                 .is_none()
         );
@@ -232,25 +232,30 @@ fn discarded_selection_matches_clean_pixels(event_loop: &winit::event_loop::Even
     let snap = output.read().clone();
     let selection = CapturedSelection::start(snap.clone(), 0, 0, SelectionMode::Char).unwrap();
     let selection = Arc::new(selection.extend(snap.clone(), 0, 5, false).unwrap());
-    let mut render = |renderer: &mut Renderer, frame: AcquiredFrame, suspend, selection| {
+    let mut render = |renderer: &mut Renderer, frame: AcquiredFrame, mode, selection| {
         renderer.render_frame(
             frame,
             &mut fonts,
             TerminalFrame {
+                mode,
                 selection,
                 ..test_frame(&snap, started)
             },
             FrameChrome::default(),
             Overlays::default(),
-            suspend,
         )
     };
     let clean_frame = ready_frame(&mut renderer);
     let clean_source = clean_frame.0.clone();
-    assert!(render(&mut renderer, clean_frame, false, None).is_some());
+    assert!(render(&mut renderer, clean_frame, TerminalFrameMode::Live, None).is_some());
     let clean = frame_pixels(&renderer, &clean_source);
 
-    for suspend in [false, true] {
+    for mode in [
+        TerminalFrameMode::Live,
+        TerminalFrameMode::Frozen {
+            refresh_rows: false,
+        },
+    ] {
         let surface = renderer.surface.clone();
         let (release, gate) = std::sync::mpsc::channel();
         renderer.acquisition = acquisition::Acquisition::spawn(move || {
@@ -260,7 +265,7 @@ fn discarded_selection_matches_clean_pixels(event_loop: &winit::event_loop::Even
         .unwrap();
         let frame = renderer.acquire_frame().unwrap();
         let source = frame.0.clone();
-        assert!(render(&mut renderer, frame, suspend, Some(&selection)).is_none());
+        assert!(render(&mut renderer, frame, mode, Some(&selection)).is_none());
         assert!(renderer.has_pending_frame());
         assert_ne!(frame_pixels(&renderer, &source), clean);
 
@@ -269,9 +274,131 @@ fn discarded_selection_matches_clean_pixels(event_loop: &winit::event_loop::Even
         release.send(()).unwrap();
         let frame = ready_frame(&mut renderer);
         let source = frame.0.clone();
-        assert!(render(&mut renderer, frame, suspend, None).is_some());
+        assert!(render(&mut renderer, frame, mode, None).is_some());
         assert_eq!(frame_pixels(&renderer, &source), clean);
     }
+}
+
+#[cfg(target_os = "linux")]
+fn terminal_layer_reuse_tracks_submitted_frame(event_loop: &winit::event_loop::EventLoop<()>) {
+    let mut fonts = FontSystem::embedded(16.0, 1);
+    let size = PhysicalSize::new(8 * fonts.cell_width, 2 * fonts.cell_height);
+    let started = Instant::now();
+    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
+    let mut term = TestTerm::new(8, 2, 0, fonts.cell_height, fonts.cell_width);
+    term.process(b"\x1b[?25lold");
+    let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+    let previous = output.read().clone();
+    term.process(b"\rnew");
+    terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+    let newest = output.read();
+    assert_ne!(previous.generation, newest.generation);
+
+    let first = TabId(1);
+    let second = TabId(2);
+    let live = TerminalFrameMode::Live;
+    let frozen = TerminalFrameMode::Frozen {
+        refresh_rows: false,
+    };
+    let refresh = TerminalFrameMode::Frozen { refresh_rows: true };
+    let mut render = |renderer: &mut Renderer, target, snapshot: &TermSnapshot, tab_id, mode| {
+        renderer.render_frame(
+            target,
+            &mut fonts,
+            TerminalFrame {
+                tab_id,
+                mode,
+                ..test_frame(snapshot, started)
+            },
+            FrameChrome::default(),
+            Overlays::default(),
+        )
+    };
+    for (tab, mode, repaints) in [
+        (first, live, true),
+        (first, live, false),
+        (first, frozen, false),
+        (first, refresh, true),
+        (second, frozen, true),
+        (second, frozen, false),
+        (second, live, true),
+    ] {
+        let frame = ready_frame(&mut renderer);
+        assert!(render(&mut renderer, frame, &previous, tab, mode).is_some());
+        assert_eq!(renderer.uploads.terminal_fg.is_drawable(), repaints);
+    }
+
+    let old_frame = ready_frame(&mut renderer);
+    let source = old_frame.0.clone();
+    assert!(render(&mut renderer, old_frame, &previous, second, live).is_some());
+    let expected = frame_pixels(&renderer, &source);
+
+    let surface = renderer.surface.clone();
+    let (release, gate) = std::sync::mpsc::channel();
+    renderer.acquisition = acquisition::Acquisition::spawn(move || {
+        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+        surface.get_current_texture()
+    })
+    .unwrap();
+    let pending = renderer.acquire_frame().unwrap();
+    let source = pending.0.clone();
+    assert!(render(&mut renderer, pending, newest, second, live).is_none());
+    assert!(renderer.has_pending_frame());
+    assert_ne!(frame_pixels(&renderer, &source), expected);
+
+    renderer.discard_pending_frame();
+    release.send(()).unwrap();
+    let frame = ready_frame(&mut renderer);
+    let source = frame.0.clone();
+    assert!(render(&mut renderer, frame, &previous, second, frozen).is_some());
+    assert!(renderer.uploads.terminal_fg.is_drawable());
+    assert_eq!(frame_pixels(&renderer, &source), expected);
+}
+
+#[cfg(target_os = "linux")]
+fn unchanged_rows_repaint_with_a_replacement_raster_context(
+    event_loop: &winit::event_loop::EventLoop<()>
+) {
+    let mut first = FontSystem::embedded(15.0, 1);
+    let mut replacement = FontSystem::embedded(15.0, 3);
+    assert_eq!(first.font_generation(), replacement.font_generation());
+    assert_eq!(first.cell_width, replacement.cell_width);
+    assert_eq!(first.cell_height, replacement.cell_height);
+    assert_eq!(first.baseline_offset(), replacement.baseline_offset());
+    assert!(first.raster_context() != replacement.raster_context());
+    let cols = 16;
+    let rows = 2;
+    let size = PhysicalSize::new(cols * first.cell_width, rows * first.cell_height);
+    let started = Instant::now();
+    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
+    let mut term = TestTerm::new(cols, rows, 0, first.cell_height, first.cell_width);
+    term.process(b"\x1b[?25lSample glyphs");
+    let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+    let snap = output.read();
+    let render = |renderer: &mut Renderer, fonts: &mut FontSystem| {
+        let frame = ready_frame(renderer);
+        let source = frame.0.clone();
+        assert!(
+            renderer
+                .render_frame(
+                    frame,
+                    fonts,
+                    test_frame(snap, started),
+                    FrameChrome::default(),
+                    Overlays::default(),
+                )
+                .is_some()
+        );
+        frame_pixels(renderer, &source)
+    };
+    let old = render(&mut renderer, &mut first);
+    assert_eq!(render(&mut renderer, &mut first), old);
+    assert!(!renderer.uploads.terminal_fg.is_drawable());
+
+    let replaced = render(&mut renderer, &mut replacement);
+    assert_ne!(replaced, old);
+    renderer.invalidate_terminal_rows();
+    assert_eq!(render(&mut renderer, &mut replacement), replaced);
 }
 
 #[cfg(target_os = "linux")]
@@ -645,7 +772,6 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
             },
             FrameChrome::default(),
             Overlays::default(),
-            false,
         );
         assert!(presented.is_some());
     };
@@ -992,7 +1118,6 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
                         dialog: Some(Dialog::Permission(modal.clone())),
                         ..Default::default()
                     },
-                    false,
                 )
                 .is_some()
         );
@@ -1061,7 +1186,6 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
                     },
                     FrameChrome::default(),
                     Overlays::default(),
-                    frozen,
                 )
                 .is_some()
         );
@@ -1075,10 +1199,11 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
 
     term.process(b"\rY\x1b[6 q\x1b[?25h\x1b[1$}\x1b[44m \x1b[0$}");
     terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
-    let snap = output.read();
-    assert_eq!(snap.rows[0].cells[0], "Y");
+    let incoming = output.read();
+    assert_eq!(incoming.rows[0].cells[0], "Y");
+    let snap = renderer41::frame_state::suspended_terminal_snapshot(&original, incoming);
     assert_eq!(snap.status_line_row, Some(1));
-    render(&mut renderer, snap, true);
+    render(&mut renderer, &snap, true);
     assert!(renderer.frame_retry_at.is_some());
     assert!(!renderer.uploads.terminal_fg.is_drawable());
     assert!(renderer.uploads.terminal_clear.has_indices);
@@ -1088,14 +1213,14 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
         renderer.surface_config.height,
     ));
     competing_atlas.end_frame();
-    let recovered = render(&mut renderer, snap, true);
+    let recovered = render(&mut renderer, &snap, true);
     assert!(renderer.uploads.terminal_fg.is_drawable());
     assert_eq!(renderer.terminal_rows.rows()[0].cells[0], "X");
     let recovered = frame_pixels(&renderer, &recovered);
     assert!(!renderer.uploads.terminal_cursor.has_indices);
     assert!(renderer.frame_retry_at.is_none());
 
-    render(&mut renderer, snap, true);
+    render(&mut renderer, &snap, true);
     assert!(!renderer.uploads.terminal_clear.has_indices);
     assert!(!renderer.uploads.terminal_fg.is_drawable());
 
@@ -1138,7 +1263,6 @@ fn terminal_rows_reuse_pixels_after_an_oversized_glyph(
                     test_frame(snap, started),
                     FrameChrome::default(),
                     Overlays::default(),
-                    false,
                 )
                 .is_some()
         );
@@ -1328,7 +1452,6 @@ fn changing_snapshots_and_completed_rows_keep_glyph_retries_scheduled(
                     test_frame(snap, started),
                     FrameChrome::default(),
                     Overlays::default(),
-                    false,
                 )
                 .is_some()
         );

@@ -98,7 +98,7 @@ use crate::window_host::report_unhandled_action;
 cfg_if::cfg_if! {
     if #[cfg(feature = "hardware-accelerated")] {
         use renderer_hw41::{AcquiredFrame, PresentedScene, Renderer};
-        use renderer41::{TAB_SPARK_INTERVAL, should_suspend_terminal_area};
+        use renderer41::TAB_SPARK_INTERVAL;
         use terminal41::VisibleImage;
         use self::tab_presentation::{PresentedTabBar, TabBarPresentation};
     }
@@ -2267,7 +2267,6 @@ impl RenderHost {
             },
             Default::default(),
             Default::default(),
-            false,
         );
         if presented.is_some() {
             self.record_empty_presentation();
@@ -2355,28 +2354,11 @@ impl RenderHost {
             InteractionPresentation::capture(&state, Some(active_tab_id))
         };
         frame.filter_interaction(&mut interaction);
-        let mode = frame.mode();
-        let frozen = mode.is_frozen();
         drop(prepare);
-        // Installing a new wallpaper can invalidate the terminal layer.
         let (acquired, background) = acquire_with_background(renderer)?;
-        let reuse_terminal_layer = should_suspend_terminal_area(
-            active_tab_id,
-            self.last_rendered_tab_id,
-            matches!(
-                mode,
-                TerminalFrameMode::Frozen {
-                    refresh_rows: false
-                }
-            ),
-            renderer.terminal_layer_needs_repaint(),
-        );
 
-        if !frozen {
+        if !frame.mode().is_frozen() {
             frame.scene.blink_sampled_at = Instant::now();
-        }
-        if !reuse_terminal_layer && (frozen || self.terminal_area_suspended) {
-            renderer.invalidate_terminal_rows();
         }
         let overlays = std::mem::take(&mut interaction.overlays);
         let chrome = frame_chrome(
@@ -2393,7 +2375,6 @@ impl RenderHost {
             frame.render_input(active_tab_id),
             chrome,
             overlays,
-            reuse_terminal_layer,
         );
         let width = renderer.surface_width();
         let presentation = TabPresentation {

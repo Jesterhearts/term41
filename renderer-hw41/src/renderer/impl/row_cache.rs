@@ -122,7 +122,7 @@ pub(super) fn render_terminal_rows(
     let blink_off = blink_phase_off(elapsed, TEXT_BLINK_HALF_PERIOD);
     let rapid_blink_off = blink_phase_off(elapsed, RAPID_TEXT_BLINK_HALF_PERIOD);
     let mut visible_blink_attrs = CellAttrs::empty();
-    let font_generation = font_system.font_generation();
+    let raster = RowRasterKey::from(&*font_system);
     renderer
         .terminal_layer
         .cutouts
@@ -194,7 +194,7 @@ pub(super) fn render_terminal_rows(
             snap_row,
             cursor_state,
             blink_key,
-            font_generation,
+            raster,
             layout,
         );
         let (top, bottom) = snapshot_row_y_edges(row, snap, layout);
@@ -287,18 +287,11 @@ fn row_render_key(
     snap_row: &RowSnapshot,
     cursor_state: CursorRenderState,
     blink: RowBlinkKey,
-    font_generation: u64,
+    raster: RowRasterKey,
     layout: &FrameLayout,
 ) -> RowRenderKey {
     RowRenderKey {
-        layout: RowLayoutKey {
-            cell_w: layout.cell_w.to_bits(),
-            cell_h: layout.cell_h.to_bits(),
-            baseline_bits: layout.baseline.to_bits(),
-            gutter_px: layout.gutter_px.to_bits(),
-            tab_bar_h: layout.tab_bar_h.to_bits(),
-            block_y_offset: layout.block_y_offset.to_bits(),
-        },
+        layout: RowLayoutKey::from(layout),
         cursor: cursor_state,
         blink,
         gutter_marker: RowGutterMarkerKey {
@@ -312,7 +305,7 @@ fn row_render_key(
         viewport_cols: snap.viewport_cols,
         total_rows: snap.total_rows,
         drcs_generation: snap.drcs_generation,
-        font_generation,
+        raster,
     }
 }
 
@@ -367,7 +360,7 @@ impl RowBlinkAttrs {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct RowRenderKey {
     layout: RowLayoutKey,
     cursor: CursorRenderState,
@@ -379,17 +372,45 @@ struct RowRenderKey {
     viewport_cols: u32,
     total_rows: u32,
     drcs_generation: u64,
-    font_generation: u64,
+    raster: RowRasterKey,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RowLayoutKey {
+pub(super) struct RowLayoutKey {
     cell_w: u32,
     cell_h: u32,
     baseline_bits: u32,
     gutter_px: u32,
     tab_bar_h: u32,
     block_y_offset: u32,
+}
+
+impl From<&FrameLayout> for RowLayoutKey {
+    fn from(layout: &FrameLayout) -> Self {
+        Self {
+            cell_w: layout.cell_w.to_bits(),
+            cell_h: layout.cell_h.to_bits(),
+            baseline_bits: layout.baseline.to_bits(),
+            gutter_px: layout.gutter_px.to_bits(),
+            tab_bar_h: layout.tab_bar_h.to_bits(),
+            block_y_offset: layout.block_y_offset.to_bits(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct RowRasterKey {
+    context: font41::RasterContext,
+    generation: u64,
+}
+
+impl From<&FontSystem> for RowRasterKey {
+    fn from(fonts: &FontSystem) -> Self {
+        Self {
+            context: fonts.raster_context(),
+            generation: fonts.font_generation(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

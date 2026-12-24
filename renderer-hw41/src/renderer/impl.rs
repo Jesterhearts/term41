@@ -203,12 +203,21 @@ pub struct Renderer {
     /// Materialized terminal rows reconstructed from dirty row snapshots.
     terminal_rows: SnapshotRows,
     terminal_block_y_offset_rows: u32,
-    terminal_cell_pitch: f32,
+    terminal_layer_frame: Option<(TerminalLayerKey, TerminalFrameMode)>,
     row_geometry_cache: Vec<Option<CachedRowKey>>,
     cursor_blink_deadline: Instant,
     text_blink_deadline: Option<Instant>,
     terminal_layer: TerminalLayer,
     uploads: RendererUploads,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TerminalLayerKey {
+    tab_id: TabId,
+    generation: u64,
+    blink_sampled_at: Instant,
+    layout: row_cache::RowLayoutKey,
+    raster: row_cache::RowRasterKey,
 }
 
 /// An offscreen target for the next call to [`Renderer::render`].
@@ -724,7 +733,7 @@ impl Renderer {
             gutter_enabled,
             terminal_rows: SnapshotRows::default(),
             terminal_block_y_offset_rows: 0,
-            terminal_cell_pitch: 0.0,
+            terminal_layer_frame: None,
             row_geometry_cache: Vec::new(),
             cursor_blink_deadline: app_started,
             text_blink_deadline: None,
@@ -1251,7 +1260,6 @@ impl Renderer {
                 command_editor,
             },
             overlays,
-            suspend_terminal_area,
         )
         .map(|scene| scene.frame)
     }
@@ -1266,7 +1274,6 @@ impl Renderer {
         terminal: TerminalFrame<'_>,
         chrome: FrameChrome<'_>,
         overlays: Overlays,
-        reuse_terminal_layer: bool,
     ) -> Option<PresentedScene> {
         self.reusable = None;
         let prepare = tracing::trace_span!(target: "term41_render", "prepare_geometry").entered();
@@ -1280,16 +1287,32 @@ impl Renderer {
         } = terminal;
         let mut layout = frame::frame_layout(self, font_system, chrome.tabs, snap);
         let block_y_offset_rows = apply_terminal_layout_offsets(&mut layout, snap);
+        let layer_key = TerminalLayerKey {
+            tab_id,
+            generation: snap.generation,
+            blink_sampled_at: terminal.blink_sampled_at,
+            layout: row_cache::RowLayoutKey::from(&layout),
+            raster: row_cache::RowRasterKey::from(&*font_system),
+        };
         // Submission updates the layer before presentation. Compare against
         // the rows it actually contains, even after discarding a composition.
-        let reuse_terminal_layer = reuse_terminal_layer
+        let reuse_terminal_layer = terminal.mode
+            == (TerminalFrameMode::Frozen {
+                refresh_rows: false,
+            })
             && !self.terminal_layer.needs_full_repaint
+            && self
+                .terminal_layer_frame
+                .is_some_and(|(previous, _)| previous == layer_key)
             && !self.terminal_rows.selection_changed(selection);
         if reuse_terminal_layer {
             row_cache::apply_terminal_snapshot_status_row(self, snap);
         } else {
-            if self.terminal_cell_pitch != layout.cell_h {
-                self.terminal_cell_pitch = layout.cell_h;
+            if terminal.mode.is_frozen()
+                || self.terminal_layer_frame.is_some_and(|(previous, mode)| {
+                    mode.is_frozen() || previous.layout != layer_key.layout
+                })
+            {
                 self.invalidate_terminal_rows();
             }
             row_cache::apply_terminal_snapshot_rows(
@@ -1419,8 +1442,10 @@ impl Renderer {
         self.image_atlas.end_frame();
         self.glyph_atlas.end_frame();
         if !submitted {
+            self.invalidate_terminal_rows();
             return None;
         }
+        self.terminal_layer_frame = Some((layer_key, terminal.mode));
         self.composed = Some(ComposedFrame {
             replay,
             cursor_blinks: renderer41::frame_state::terminal_cursor_blinks(snap),
@@ -1553,6 +1578,7 @@ impl Renderer {
 
     pub fn invalidate_terminal_rows(&mut self) {
         self.reusable = None;
+        self.terminal_layer_frame = None;
         self.terminal_rows.invalidate();
     }
 
