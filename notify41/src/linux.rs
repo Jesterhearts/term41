@@ -1,4 +1,5 @@
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -11,15 +12,30 @@ const DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Id {
-    generation: u64,
+    generation: BusGeneration,
     owner: String,
     number: u32,
 }
 
+// Each service and each reconnection needs its own identity.
+#[derive(Clone, Default)]
+struct BusGeneration(Arc<()>);
+
+impl PartialEq for BusGeneration {
+    fn eq(
+        &self,
+        other: &Self,
+    ) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for BusGeneration {}
+
 #[derive(Default)]
 pub struct Service {
     bus: Option<Bus>,
-    generation: u64,
+    generation: BusGeneration,
 }
 
 struct Bus {
@@ -41,7 +57,7 @@ impl Service {
             return std::future::pending().await;
         };
         while let Some(Ok(signal)) = bus.signals.next().await {
-            if let Some(event) = parse_signal(signal, self.generation) {
+            if let Some(event) = parse_signal(signal, &self.generation) {
                 return Some(event);
             }
         }
@@ -51,7 +67,7 @@ impl Service {
 
     fn reset_bus(&mut self) {
         self.bus = None;
-        self.generation += 1;
+        self.generation = BusGeneration::default();
     }
 
     fn delivery_result<T>(
@@ -90,7 +106,7 @@ impl Service {
         id: Id,
     ) -> Result<()> {
         if let Some(bus) = &self.bus
-            && id.generation == self.generation
+            && self.is_current(&id)
         {
             bus.connection
                 .call_method(
@@ -119,16 +135,17 @@ impl Service {
 
     async fn show_on_bus(
         &mut self,
-        mut previous: Option<Id>,
+        previous: Option<Id>,
         banner: Banner,
     ) -> Result<Id> {
+        let mut previous = previous.filter(|id| self.is_current(id));
         let connection = &mut self.bus;
         // Even unique sender names can recur after a bus restart.
         let bus = match connection {
             Some(bus) if !bus.connection.is_closed() => &bus.connection,
             _ => {
                 previous = None;
-                self.generation += 1;
+                self.generation = BusGeneration::default();
                 let conn = zbus::Connection::session().await?;
                 let rule = zbus::MatchRule::builder()
                     .msg_type(zbus::message::Type::Signal)
@@ -204,7 +221,7 @@ impl Service {
             )
             .await
         };
-        let reply = match previous.filter(|id| id.generation == self.generation) {
+        let reply = match previous {
             Some(Id {
                 owner, number: id, ..
             }) => match notify(&owner, id).await {
@@ -224,7 +241,7 @@ impl Service {
             .to_string();
         Ok(Id {
             owner,
-            generation: self.generation,
+            generation: self.generation.clone(),
             number: reply.body().deserialize()?,
         })
     }
@@ -262,8 +279,8 @@ async fn replacement_owner_gone(
 }
 
 #[test]
-fn a_reused_notification_number_cannot_target_an_earlier_session() {
-    let event = |generation| {
+fn a_reused_notification_number_cannot_target_another_service_or_earlier_session() {
+    let event = |generation: &BusGeneration| {
         let signal = zbus::Message::signal(PATH, SERVICE, "ActionInvoked")
             .sender(":1.2")
             .build(&(42u32, "default"))
@@ -271,17 +288,20 @@ fn a_reused_notification_number_cannot_target_an_earlier_session() {
         parse_signal(signal, generation).unwrap()
     };
     let mut service = Service::default();
-    let old = event(0);
+    let other = Service::default();
+    let old = event(&service.generation);
     assert_eq!(old.button, Some(0));
     assert!(service.is_current(&old.id));
-    service.generation += 1;
+    assert!(!other.is_current(&old.id));
+    assert!(old.id != event(&other.generation).id);
+    service.reset_bus();
     assert!(!service.is_current(&old.id));
-    assert!(old.id != event(1).id);
+    assert!(old.id != event(&service.generation).id);
 }
 
 fn parse_signal(
     signal: zbus::Message,
-    generation: u64,
+    generation: &BusGeneration,
 ) -> Option<Event> {
     let header = signal.header();
     let owner = header.sender()?;
@@ -309,7 +329,7 @@ fn parse_signal(
 
     Some(Event {
         id: Id {
-            generation,
+            generation: generation.clone(),
             owner: owner.to_string(),
             number: id,
         },
