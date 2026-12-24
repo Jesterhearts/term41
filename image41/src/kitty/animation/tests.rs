@@ -638,8 +638,23 @@ fn quota_and_invalid_patch_fail_without_changing_existing_frames() {
         Err(KittyAnimationError::InvalidArgument)
     );
     assert_eq!(store.presentation(7, now).unwrap().revision, old);
+    let edit = parse_command(b"r=1,X=1");
+    assert_eq!(
+        store.transmit_frame(7, &edit, pixel([0; 4]), 3, now),
+        Err(KittyAnimationError::StorageLimitExceeded)
+    );
+    let rendered = store
+        .plan_transmission(7, &edit, pixel([0; 4]), 4)
+        .unwrap()
+        .render();
+    assert_eq!(
+        store.commit_frame(rendered, 3, now),
+        Err(KittyAnimationError::StorageLimitExceeded)
+    );
+    assert_eq!(store.presentation(7, now).unwrap().revision, old);
+    assert_eq!(pixels(&store, now), [255, 0, 0, 255]);
     store
-        .transmit_frame(7, &parse_command(b"r=1,X=1"), pixel([0; 4]), 4, now)
+        .transmit_frame(7, &edit, pixel([0; 4]), 4, now)
         .unwrap();
     assert_eq!(pixels(&store, now), [0; 4]);
 }

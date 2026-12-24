@@ -542,9 +542,10 @@ impl KittyImageStore {
         })
     }
 
-    /// Add or edit a fully composed frame. The quota includes all decoded
-    /// frames. Failure leaves both pixels and playback unchanged. At most
-    /// 4096 frames are retained.
+    /// Add or edit a fully composed frame. The output frame must fit the byte
+    /// limit. An append must also fit within the total storage limit. Failure
+    /// leaves both pixels and playback unchanged. At most 4096 frames are
+    /// retained.
     ///
     /// `r=0` or a number past the last frame appends, matching Kitty. Other
     /// `r` values edit that 1-based frame. A new frame copies its `c` base at
@@ -600,12 +601,10 @@ impl KittyImageStore {
             None
         };
         let bytes = super::image_storage_bytes(image.root());
-        if target.is_none()
-            && (image.frames.len() >= MAX_FRAMES
-                || self.used_bytes.saturating_add(bytes) > max_bytes)
-        {
+        if target.is_none() && image.frames.len() >= MAX_FRAMES {
             return Err(KittyAnimationError::StorageLimitExceeded);
         }
+        self.check_frame_budget(bytes, target.is_none(), max_bytes)?;
         let src = Rectangle {
             x: 0,
             y: 0,
@@ -675,13 +674,22 @@ impl KittyImageStore {
         {
             return Err(KittyAnimationError::MissingImage);
         }
-        if target.output_bytes > max_bytes
-            || (target.index.is_none()
-                && self.used_bytes.saturating_add(target.output_bytes) > max_bytes)
+        self.check_frame_budget(target.output_bytes, target.index.is_none(), max_bytes)?;
+        Ok(self.publish_frame(target, Some(rendered.image), now))
+    }
+
+    fn check_frame_budget(
+        &self,
+        output_bytes: usize,
+        appending: bool,
+        max_bytes: usize,
+    ) -> Result<(), KittyAnimationError> {
+        if output_bytes > max_bytes
+            || (appending && self.used_bytes.saturating_add(output_bytes) > max_bytes)
         {
             return Err(KittyAnimationError::StorageLimitExceeded);
         }
-        Ok(self.publish_frame(target, Some(rendered.image), now))
+        Ok(())
     }
 
     fn publish_frame(
