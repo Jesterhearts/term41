@@ -24,7 +24,12 @@ bin=${1:-$(command -v term41 || true)}
 mkdir -p "$apps"
 stage=$(mktemp -d "$apps/.term41.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
-contents="$stage/term41.app/Contents"
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+staged="$stage/term41.app"
+backup="$stage/previous.app"
+contents="$staged/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources" "$stage/term41.iconset"
 cp "$bin" "$contents/MacOS/term41"
 xcrun swiftc "$root/scripts/macos_launcher.swift" -o "$contents/MacOS/launcher"
@@ -39,18 +44,30 @@ iconutil -c icns "$stage/term41.iconset" -o "$contents/Resources/term41.icns"
 touch "$contents/Resources/term41-installed"
 # The terminal is a second executable. Sign it before sealing the outer app.
 codesign --force --sign - "$contents/MacOS/term41"
-codesign --force --sign - "$stage/term41.app"
-codesign --verify --deep --strict "$stage/term41.app"
-if [ -d "$app" ]; then mv "$app" "$stage/previous.app"; fi
-if mv "$stage/term41.app" "$app" && "$register" -f "$app"; then
-    exit 0
-fi
-# Keep the old copy available even if the rollback itself fails.
-trap - EXIT
-if [ -d "$app" ]; then mv "$app" "$stage/failed.app"; fi
-if [ -d "$stage/previous.app" ]; then
-    mv "$stage/previous.app" "$app"
-    "$register" -f "$app"
-fi
-rm -rf "$stage"
-exit 1
+codesign --force --sign - "$staged"
+codesign --verify --deep --strict "$staged"
+
+rollback() {
+    trap '' HUP INT TERM
+    # Use the paths to tell which renames took effect even if a signal arrived
+    # before the shell could record their success.
+    if [ ! -e "$staged" ] && [ -d "$app" ]; then
+        mv "$app" "$staged" || return 1
+    fi
+    if [ -d "$backup" ]; then
+        [ ! -e "$app" ] && [ ! -L "$app" ] || return 1
+        mv "$backup" "$app" || return 1
+        "$register" -f "$app" || return 1
+    fi
+}
+
+# Install the rollback handler before any rename that could leave a backup.
+trap 'if rollback; then
+    rm -rf "$stage"
+else
+    echo "Could not complete rollback. Kept staging directory: $stage" >&2
+fi' EXIT
+if [ -d "$app" ]; then mv "$app" "$backup"; fi
+mv "$staged" "$app"
+"$register" -f "$app"
+trap 'rm -rf "$stage"' EXIT
