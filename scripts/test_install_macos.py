@@ -18,7 +18,24 @@ set -eu
 case "${0##*/}" in
     uname) echo Darwin ;;
     xcrun|sips|iconutil) : ;;
-    codesign) [ "$FAULT" != verify ] || [ "$1" != --verify ] ;;
+    codesign)
+        if [ "$1" = --verify ]; then
+            case "$FAULT" in
+                verify) exit 1 ;;
+                unmanaged)
+                    app="$HOME/Applications/term41.app"
+                    mkdir -p "$app/Contents/MacOS"
+                    echo unmanaged > "$app/Contents/MacOS/term41"
+                    ;;
+                concurrent)
+                    for argument in "$INSTALL_BINARY" --uninstall; do
+                        if sh "$INSTALL_SCRIPT" "$argument" 2>"$LOCK_ERROR"; then exit 1; fi
+                        grep -q 'Could not acquire the term41 installer lock' "$LOCK_ERROR"
+                    done
+                    ;;
+            esac
+        fi
+        ;;
     mv)
         case "$1:$2" in
             */Applications/term41.app:*/previous.app) step=backup ;;
@@ -47,7 +64,7 @@ esac
 
 @unittest.skipUnless(os.name == "posix", "requires a POSIX shell")
 class MacOSInstallTests(unittest.TestCase):
-    def install(self, fault="", installed=True):
+    def install(self, fault="", installed=True, *, uninstall=False):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         root = Path(scratch.name)
@@ -83,12 +100,15 @@ class MacOSInstallTests(unittest.TestCase):
         )
         log = root / "register.log"
         result = subprocess.run(
-            ["sh", str(installer), str(binary)],
+            ["sh", str(installer), "--uninstall" if uninstall else str(binary)],
             env=dict(
                 os.environ,
                 HOME=str(home),
                 PATH=os.pathsep.join((str(tools), os.defpath)),
                 FAULT=fault,
+                INSTALL_BINARY=str(binary),
+                INSTALL_SCRIPT=str(installer),
+                LOCK_ERROR=str(root / "lock.log"),
                 REAL_MV=shutil.which("mv", path=os.defpath),
                 REGISTER_LOG=str(log),
             ),
@@ -97,6 +117,7 @@ class MacOSInstallTests(unittest.TestCase):
             text=True,
             timeout=5,
         )
+        self.assertFalse((apps / ".term41-install.lock").exists())
         stages = list(apps.glob(".term41.*"))
         registered = (
             log.read_text(encoding="ascii").splitlines() if log.exists() else []
@@ -109,6 +130,31 @@ class MacOSInstallTests(unittest.TestCase):
         self.assertEqual(executable.read_text(encoding="ascii"), "new\n")
         self.assertEqual(stages, [])
         self.assertEqual(registered, ["new"])
+
+    def test_signing_does_not_allow_install_or_uninstall_to_overlap(self):
+        result, executable, stages, registered = self.install("concurrent")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(executable.read_text(encoding="ascii"), "new\n")
+        self.assertEqual(stages, [])
+        self.assertEqual(registered, ["new"])
+
+    def test_uninstall_releases_lock_after_removing_owned_app(self):
+        result, executable, stages, registered = self.install(uninstall=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(executable.parents[2].exists())
+        self.assertEqual(stages, [])
+        self.assertEqual(registered, ["old"])
+
+    def test_refuses_unmanaged_app_created_during_signing(self):
+        result, executable, stages, registered = self.install(
+            "unmanaged", installed=False
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Refusing to replace an unmanaged application", result.stderr)
+        self.assertEqual(executable.read_text(encoding="ascii"), "unmanaged\n")
+        self.assertFalse((executable.parents[2] / "term41.app").exists())
+        self.assertEqual(stages, [])
+        self.assertEqual(registered, [])
 
     def test_failed_or_interrupted_replacement_restores_previous_app(self):
         for fault, status, registrations in (
