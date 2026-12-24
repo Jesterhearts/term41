@@ -351,8 +351,10 @@ impl LineContext {
                     _ => {}
                 },
                 _ if self.current.compounds.last() == Some(&Compound::Test) => {}
-                b'=' | b'?' | b'*' | b'+' | b'@' | b'!' if line.starts_with(b"()") => {
-                    line = &line[2..];
+                b'=' | b'?' | b'*' | b'+' | b'@' | b'!'
+                    if let Some(rest) = line.strip_prefix(b"(").and_then(after_empty_parens) =>
+                {
+                    line = rest;
                 }
                 b'(' if line.starts_with(b"(") => {
                     self.needs_command = false;
@@ -364,9 +366,9 @@ impl LineContext {
                     }
                     line = &line[1..];
                 }
-                b'(' if line.starts_with(b")") => {
+                b'(' if let Some(rest) = after_empty_parens(line) => {
                     // A function header can end before its body starts.
-                    line = &line[1..];
+                    line = rest;
                     self.current.command_words = CommandWords::Start;
                     self.needs_command = true;
                 }
@@ -689,6 +691,14 @@ fn is_word_boundary(byte: u8) -> bool {
         byte,
         b' ' | b'\t' | b'|' | b'&' | b';' | b'(' | b')' | b'<' | b'>'
     )
+}
+
+fn after_empty_parens(line_after_open: &[u8]) -> Option<&[u8]> {
+    let blanks = line_after_open
+        .iter()
+        .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
+        .count();
+    line_after_open[blanks..].strip_prefix(b")")
 }
 
 fn heredoc_delimiter(mut line: &[u8]) -> (Option<Heredoc>, &[u8]) {

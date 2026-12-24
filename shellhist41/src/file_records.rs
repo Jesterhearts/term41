@@ -301,8 +301,11 @@ mod tests {
             ("(", ")"),
             ("{", "}"),
             ("save() {", "}"),
+            ("save ( ) {", "}"),
+            ("save(\t )\n{", "}"),
             ("function save\n{", "}"),
             ("function save () {", "}"),
+            ("function save ( \t ) {", "}"),
             ("cat <(case x in\n y)", ";;\nesac)"),
         ] {
             let command = format!("{start}\n{body}\n{end}");
@@ -320,6 +323,17 @@ mod tests {
                     [command.as_str(), "echo next", "echo last"]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bash_array_and_glob_with_spaces_do_not_hide_next_timestamp() {
+        for command in ["values=( )", "values+=( )", "echo @( )"] {
+            let raw = format!("#1700000000\n{command}\n#1700000001\necho next\n");
+            assert_eq!(
+                parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Timestamped),
+                [command, "echo next"]
+            );
         }
     }
 
@@ -655,6 +669,7 @@ last'";
         for command in [
             "cat <<EOF\n#1700000000\necho example\n#1700000001\nEOF",
             "if false; then\n#1700000000\necho skipped\n#1700000001\nfi",
+            "save ( ) {\n#1700000000\necho skipped\n#1700000001\n}",
         ] {
             let output = Command::new("bash")
                 .args(["--noprofile", "--norc", "-c", script, "bash"])
