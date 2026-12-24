@@ -148,7 +148,7 @@ fn render_label_cells(
                 offset,
                 v..v + slot.height() as f32,
                 band,
-                font_system.cell_height as f32,
+                font_system.cell_height() as f32,
             ) else {
                 continue;
             };
@@ -181,7 +181,7 @@ fn atlas_pressure_preserves_label_spacing() {
     let mut full = atlas.share_empty_with_capacity(1);
     let mut unrestricted = GlyphAtlas::new(&device);
     let cells = ["A", " ", "A"].map(SmolStr::new);
-    let cell_w = fonts.cell_width as f32;
+    let cell_w = fonts.cell_width() as f32;
     let mut render = |atlas: &mut GlyphAtlas| {
         atlas.begin_frame(0);
         let mut fg = FgGeometry::default();

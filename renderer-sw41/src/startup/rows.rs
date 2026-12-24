@@ -269,7 +269,7 @@ pub(super) fn paint_content(
                     raster.ink_rows,
                     raster.is_color,
                     layout.cell_h,
-                    font_system.cell_height,
+                    font_system.cell_height(),
                 ),
                 raster_scale[1],
             ) else {

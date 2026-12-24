@@ -277,7 +277,7 @@ mod tests {
         let raster = GlyphCache::new()
             .get_or_rasterize(&fonts, GlyphRasterRequest::unscaled(&glyph, [0; 3]));
         let layout = GlyphLayout::line(LineAttr::Normal);
-        let row_height = fonts.cell_height as usize;
+        let row_height = fonts.cell_height() as usize;
         let y = terminal_glyph_y(
             false,
             1.0,

@@ -78,7 +78,7 @@ fn apply_grid(
     fonts: &FontSystem,
 ) -> bool {
     terminal.set_grapheme_fonts(fonts);
-    let (cell_width, cell_height) = (fonts.cell_width, fonts.cell_height);
+    let (cell_width, cell_height) = (fonts.cell_width(), fonts.cell_height());
     let cell_size_changed =
         (terminal.cell_width(), terminal.cell_height()) != (cell_width, cell_height);
     if cell_size_changed {
@@ -108,7 +108,7 @@ pub(super) fn update_terminal_cell_dimensions(
 ) {
     let mut terminal = tab.terminal.lock();
     terminal.set_grapheme_fonts(fonts);
-    let (cell_width, cell_height) = (fonts.cell_width, fonts.cell_height);
+    let (cell_width, cell_height) = (fonts.cell_width(), fonts.cell_height());
     if (terminal.cell_width(), terminal.cell_height()) == (cell_width, cell_height) {
         return;
     }
@@ -264,8 +264,9 @@ mod tests {
 
         // The font resolver can change independently of the cell dimensions.
         let mut new_fonts = font41::FontSystem::embedded(20.0, 1);
-        new_fonts.cell_width = fonts.cell_width;
-        new_fonts.cell_height = fonts.cell_height;
+        new_fonts
+            .set_cell_dimensions(fonts.cell_width(), fonts.cell_height())
+            .unwrap();
         let before = tab.terminal.lock().grid_metrics_stamp();
         let new_font_state = Arc::default();
         fit_startup_grid(&mut tab, grid, &new_fonts, &new_font_state);
@@ -361,8 +362,7 @@ mod tests {
         let move_to_bottom_and_tab = b"\x1b[99;1H\t\x1b[6n";
 
         let mut fonts = font41::FontSystem::new(None, 16.0, 1);
-        fonts.cell_width = 9;
-        fonts.cell_height = 18;
+        fonts.set_cell_dimensions(9, 18).unwrap();
         resize_tab_to_grid(&tab, 80, 24, &fonts);
         assert_eq!(
             effects_rx.recv_timeout(timeout).unwrap(),

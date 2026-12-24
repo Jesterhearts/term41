@@ -29,8 +29,8 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
     if bar_h == 0.0 {
         return PaintedTabBar::default();
     }
-    let cell_w = font_system.cell_width as f32;
-    let cell_h = font_system.cell_height as f32;
+    let cell_w = font_system.cell_width() as f32;
+    let cell_h = font_system.cell_height() as f32;
     let label_y = ((bar_h - cell_h) * 0.5).round();
     let title_y = label_y + tab_title_offset(cell_h);
     let baseline = font_system.baseline_offset();
@@ -182,8 +182,8 @@ pub(in crate::renderer::r#impl) fn render_tab_tooltip(
     bg_indices: &mut Vec<u32>,
     fg: &mut FgGeometry,
 ) {
-    let cell_w = font_system.cell_width as f32;
-    let cell_h = font_system.cell_height as f32;
+    let cell_w = font_system.cell_width() as f32;
+    let cell_h = font_system.cell_height() as f32;
     let baseline = font_system.baseline_offset();
     let height = ((tooltip.lines.len() as f32 + 0.5) * cell_h).round();
     let y = tab_tooltip_y(

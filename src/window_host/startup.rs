@@ -177,7 +177,7 @@ pub(crate) fn present_startup_frame(
         tab,
         |snap| {
             renderer41::layout::FrameLayout::snapshot_row_pitch(
-                presenter.font_system().cell_height,
+                presenter.font_system().cell_height(),
                 !tabs.is_empty(),
                 size.height,
                 snap,
@@ -212,8 +212,8 @@ pub(crate) fn present_startup_frame(
     if success {
         let tab_bar = PresentedTabBar::new(
             size.width,
-            presenter.font_system().cell_width,
-            presenter.font_system().cell_height,
+            presenter.font_system().cell_width(),
+            presenter.font_system().cell_height(),
             tab_slots,
             &tabs,
         );

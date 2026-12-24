@@ -93,7 +93,7 @@ impl OverlayPainter<'_> {
                     offset,
                     0.0..raster.height as f32,
                     band,
-                    self.font_system.cell_height as f32,
+                    self.font_system.cell_height() as f32,
                 ) else {
                     continue;
                 };

@@ -116,7 +116,7 @@ fn registration_changes_pixels_and_preserves_cell_text_and_old_snapshots() {
         assert_eq!(g.cells_wide, width);
         let raster =
             fonts.rasterize_glyph_with_drcs(g.font_index, g.glyph_id, width.into(), Some(ctx));
-        assert_eq!(raster.width, fonts.cell_width * u32::from(width));
+        assert_eq!(raster.width, fonts.cell_width() * u32::from(width));
         assert!(raster.bitmap.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
         assert_eq!(raster.bitmap[3] == 255, full);
     }

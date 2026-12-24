@@ -389,7 +389,9 @@ mod tests {
             show_cursor: true,
         };
         for (cell_width, ellipsis_width) in [(10, 1), (5, 2)] {
-            fonts.cell_width = cell_width;
+            fonts
+                .set_cell_dimensions(cell_width, fonts.cell_height())
+                .unwrap();
             assert_eq!(
                 super::super::columns(&mut fonts, "\u{2026}"),
                 ellipsis_width

@@ -580,7 +580,7 @@ pub fn build_tab_bar_plan(
     surface_w: f32,
     fonts: &mut FontSystem,
 ) -> TabBarPlan {
-    let cell_w = fonts.cell_width as f32;
+    let cell_w = fonts.cell_width() as f32;
     // OSC 10 and 11 can set both colors independently. Keep the bar readable
     // even when a terminal command sets the two colors to the same value.
     let backgrounds = tab_bar_backgrounds(palette.bg, palette.fg);
@@ -743,7 +743,7 @@ fn build_tab_tooltip(
     surface_w: f32,
     fonts: &mut FontSystem,
 ) -> TabTooltip {
-    let cell_w = fonts.cell_width as f32;
+    let cell_w = fonts.cell_width() as f32;
     let edge = (cell_w * 0.35)
         .round()
         .clamp(1.0, 6.0)
@@ -961,7 +961,7 @@ mod tests {
 
     fn test_fonts() -> FontSystem {
         let mut fonts = FontSystem::embedded(18.0, 1);
-        fonts.cell_width = 10;
+        fonts.set_cell_dimensions(10, fonts.cell_height()).unwrap();
         fonts
     }
 
@@ -1080,7 +1080,7 @@ mod tests {
         assert!(!plan.spark_animates((left, 400.0), 20.0));
         assert!(!plan.spark_animates((400.0, top), 20.0));
         assert!(plan.spark_animates((left + 20.0, top + 1.0), 20.0));
-        let cell_w = fonts.cell_width as f32;
+        let cell_w = fonts.cell_width() as f32;
         assert!(!tab_spark_animates(&tabs, (400.0, top), cell_w, 20.0));
         assert!(tab_spark_animates(&tabs, (400.0, top + 1.0), cell_w, 20.0));
     }
@@ -1449,7 +1449,7 @@ mod tests {
     #[test]
     fn wide_ellipsis_uses_two_cells_in_titles_tooltips_and_shaping() {
         let mut fonts = test_fonts();
-        fonts.cell_width = 5;
+        fonts.set_cell_dimensions(5, fonts.cell_height()).unwrap();
         let attrs = CellAttrs::empty();
         let title = truncate_label(&mut fonts, attrs, "abcdef", 4);
         assert_eq!(title, "ab\u{2026}");

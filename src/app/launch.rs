@@ -1476,7 +1476,7 @@ impl AppHost {
             tab_id,
             ..
         } = prepared;
-        let (cell_width, cell_height) = (font_system.cell_width, font_system.cell_height);
+        let (cell_width, cell_height) = (font_system.cell_width(), font_system.cell_height());
         if let Some(presenter) = &mut presenter {
             presenter.set_layout(font_system.fork(), config.gutter);
         }
@@ -2872,16 +2872,16 @@ mod tests {
         config.dpi_scale = Some(1.0);
         prepared.reconcile_window_config(config.clone(), 1.25);
         let base_pitch = (
-            prepared.font_system.cell_width,
-            prepared.font_system.cell_height,
+            prepared.font_system.cell_width(),
+            prepared.font_system.cell_height(),
         );
 
         config.dpi_scale = Some(2.0);
         prepared.reconcile_window_config(config.clone(), 1.25);
         assert_ne!(
             (
-                prepared.font_system.cell_width,
-                prepared.font_system.cell_height
+                prepared.font_system.cell_width(),
+                prepared.font_system.cell_height()
             ),
             base_pitch,
         );
@@ -2890,8 +2890,8 @@ mod tests {
         prepared.reconcile_window_config(config, 1.25);
         assert_eq!(
             (
-                prepared.font_system.cell_width,
-                prepared.font_system.cell_height
+                prepared.font_system.cell_width(),
+                prepared.font_system.cell_height()
             ),
             base_pitch,
         );

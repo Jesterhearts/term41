@@ -618,8 +618,7 @@ mod tests {
     #[test]
     fn find_keeps_the_live_bottom_match_in_the_grid() {
         let mut fonts = font41::FontSystem::embedded(16.0, 1);
-        fonts.cell_width = 8;
-        fonts.cell_height = 16;
+        fonts.set_cell_dimensions(8, 16).unwrap();
         for setup in [b"".as_slice(), b"\x1b[?1049h", b"\x1b[72t"] {
             let mut term = terminal41::test_support::TestTerm::new(20, 4, 10, 16, 8);
             term.process(setup);
@@ -1142,7 +1141,9 @@ mod tests {
     fn overlays_reserve_the_actual_ellipsis_width_and_keep_the_caret_aligned() {
         let mut fonts = FontSystem::embedded(18.0, 1);
         for (cell_width, suffix_width) in [(10, 1), (5, 2)] {
-            fonts.cell_width = cell_width;
+            fonts
+                .set_cell_dimensions(cell_width, fonts.cell_height())
+                .unwrap();
             let layout = FrameLayout::new(&fonts, 0, false, 320);
             let style = CardStyle::consent(layout.cell_h);
             let size = (12.0 * layout.cell_w, 320.0);

@@ -1,14 +1,12 @@
-use config41::ColorPalette;
 use font41::FallbackDependency;
 use font41::FontSystem;
 use font41::attrs::CellAttrs;
+use renderer41::paint::RowColorInputs;
 use renderer41::paint::row_blink_attrs;
 use renderer41::text::CollectedGlyph;
 use renderer41::text::collect_row_glyphs;
 use renderer41::text::drcs_geometry_class;
-use terminal41::DecColorState;
 use terminal41::RowSnapshot;
-use terminal41::RuntimeColorOverrides;
 use terminal41::TermSnapshot;
 
 /// One entry per screen row. SnapshotRows reports replacements, including
@@ -32,10 +30,7 @@ struct ShapedRow {
 
 // Foregrounds determine both glyph color and where ligatures may form.
 struct FrameInputs {
-    palette: ColorPalette,
-    runtime: RuntimeColorOverrides,
-    dec: DecColorState,
-    reverse: bool,
+    colors: RowColorInputs,
     font_generation: u64,
     drcs_generation: u64,
     geometry: Option<font41::DrcsGeometryClass>,
@@ -47,20 +42,10 @@ impl FrameInputs {
         snap: &TermSnapshot,
         fonts: &FontSystem,
     ) -> bool {
-        let dec = &snap.dec_color;
         self.font_generation == fonts.font_generation()
             && self.drcs_generation == snap.drcs_generation
             && self.geometry == drcs_geometry_class(snap)
-            && self.reverse == snap.screen_reverse
-            && self.palette == snap.palette
-            && self.runtime == snap.runtime_colors
-            && self.dec.lookup_table == dec.lookup_table
-            && self.dec.text == dec.text
-            && self.dec.alternate_text == dec.alternate_text
-            && self.dec.alternate_blink_text == dec.alternate_blink_text
-            && self.dec.alternate_underline_text == dec.alternate_underline_text
-            && self.dec.bold_blink_affects_background == dec.bold_blink_affects_background
-            && self.dec.table == dec.table
+            && self.colors.matches(snap)
     }
 }
 
@@ -101,10 +86,7 @@ impl ShapedRows {
         {
             self.clear();
             self.inputs = Some(FrameInputs {
-                palette: snap.palette.clone(),
-                runtime: snap.runtime_colors.clone(),
-                dec: snap.dec_color.clone(),
-                reverse: snap.screen_reverse,
+                colors: RowColorInputs::new(snap),
                 font_generation: fonts.font_generation(),
                 drcs_generation: snap.drcs_generation,
                 geometry: drcs_geometry_class(snap),
@@ -211,7 +193,7 @@ mod tests {
                 frame.blink_off = slow;
                 frame.rapid_blink_off = rapid;
                 let size =
-                    winit::dpi::PhysicalSize::new(4 * fonts.cell_width, 3 * fonts.cell_height);
+                    winit::dpi::PhysicalSize::new(4 * fonts.cell_width(), 3 * fonts.cell_height());
                 let mut pixels = vec![0; (size.width * size.height) as usize];
                 paint_frame(
                     &mut pixels,

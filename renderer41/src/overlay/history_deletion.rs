@@ -489,9 +489,9 @@ fn panning_reaches_both_escaped_tails_in_a_compact_review() {
 fn history_windows_pack_visible_text_using_the_current_font() {
     let text = HistoryReviewText::new("a\u{2026}bc", true);
     let mut fonts = font41::FontSystem::embedded(18.0, 1);
-    fonts.cell_width = 10;
+    fonts.set_cell_dimensions(10, fonts.cell_height()).unwrap();
     assert_eq!(text.cells(0, 3, &mut fonts), ["a", "\u{2026}", "b"]);
-    fonts.cell_width = 5;
+    fonts.set_cell_dimensions(5, fonts.cell_height()).unwrap();
     assert_eq!(text.cells(0, 3, &mut fonts), ["a", "\u{2026}", ""]);
     assert_eq!(text.cells(2, 3, &mut fonts), ["", "b", "c"]);
 }

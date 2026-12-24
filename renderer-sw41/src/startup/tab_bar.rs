@@ -54,7 +54,7 @@ pub(super) fn paint_tab_bar(
         font_system,
     );
     let fg = plan.label_fg;
-    let cell_h = font_system.cell_height as f32;
+    let cell_h = font_system.cell_height() as f32;
     let label_y = ((tab_bar_h as f32 - cell_h) * 0.5).round();
     let title_y = label_y + tab_title_offset(cell_h);
 
@@ -150,7 +150,7 @@ pub(super) fn paint_tab_label(
 ) {
     let shaped = shape_chrome_label(font_system, text, attrs);
     let baseline = font_system.baseline_offset();
-    let cell_w = font_system.cell_width as f32;
+    let cell_w = font_system.cell_width() as f32;
     let mut left = f32::INFINITY;
     let mut top = f32::INFINITY;
     let mut right = f32::NEG_INFINITY;
@@ -181,7 +181,7 @@ pub(super) fn paint_tab_label(
     }
     let control = centered_width.map(|width| (x, x + width));
     let x = centered_width.map_or(x, |w| centered_ink_origin_x(x, w, left, right));
-    let y = fitted_ink_origin_y(y, font_system.cell_height as f32, top, bottom);
+    let y = fitted_ink_origin_y(y, font_system.cell_height() as f32, top, bottom);
     for (gx, gy, raster) in glyphs {
         let gx = (x + gx).floor();
         let gy = (y + gy).floor();
@@ -214,8 +214,8 @@ pub(super) fn paint_tab_tooltip(
     tooltip: &TabTooltip,
     tab_bar_h: i32,
 ) {
-    let cell_w = font_system.cell_width as f32;
-    let cell_h = font_system.cell_height as f32;
+    let cell_w = font_system.cell_width() as f32;
+    let cell_h = font_system.cell_height() as f32;
     let panel_h = ((tooltip.lines.len() as f32 + 0.5) * cell_h).round();
     let panel_y = tab_tooltip_y(tab_bar_h as f32, panel_h, height as f32, cell_h);
     let style = CardStyle::new(&snap.palette, cell_h);
@@ -254,8 +254,8 @@ mod tests {
     #[test]
     fn software_tab_bar_paints_labels_and_controls_with_matching_terminal_colors() {
         let mut fonts = FontSystem::embedded(18.0, 4);
-        let cell_w = fonts.cell_width as usize;
-        let bar_h = tab_bar_height(fonts.cell_height) as usize;
+        let cell_w = fonts.cell_width() as usize;
+        let bar_h = tab_bar_height(fonts.cell_height()) as usize;
         let width = 60 * cell_w;
         let mut snap = test_snapshot(60, 1, &[0]);
         snap.palette.bg = Srgb::new(0, 0, 0);
@@ -307,8 +307,8 @@ mod tests {
     #[test]
     fn software_tab_bar_paints_progress_on_the_inactive_tab() {
         let mut font_system = FontSystem::embedded(18.0, 4);
-        let cell_w = font_system.cell_width as usize;
-        let bar_h = tab_bar_height(font_system.cell_height) as usize;
+        let cell_w = font_system.cell_width() as usize;
+        let bar_h = tab_bar_height(font_system.cell_height()) as usize;
         let width = 60 * cell_w;
         let snap = test_snapshot(60, 1, &[0]);
         let activity = terminal41::TabActivity {
@@ -403,8 +403,8 @@ mod tests {
     #[test]
     fn tab_bar_returns_tooltip_without_painting_it() {
         let mut font_system = FontSystem::embedded(18.0, 4);
-        let cell_w = font_system.cell_width as usize;
-        let bar_h = tab_bar_height(font_system.cell_height) as usize;
+        let cell_w = font_system.cell_width() as usize;
+        let bar_h = tab_bar_height(font_system.cell_height()) as usize;
         let width = 40 * cell_w;
         let height = 5 * bar_h;
         let snap = test_snapshot(40, 4, &[0]);
@@ -450,7 +450,7 @@ mod tests {
     #[test]
     fn wide_ellipses_paint_inside_the_tooltip_border() {
         let mut fonts = FontSystem::embedded(18.0, 4);
-        fonts.cell_width = 5;
+        fonts.set_cell_dimensions(5, fonts.cell_height()).unwrap();
         let snap = test_snapshot(60, 4, &[0]);
         let title = "\u{2026}".repeat(29);
         let tabs = [TabBarEntry::Tab(renderer41::TabInfo {
@@ -460,7 +460,7 @@ mod tests {
             drag_left: None,
         })];
         let width = 300;
-        let bar_h = tab_bar_height(fonts.cell_height) as i32;
+        let bar_h = tab_bar_height(fonts.cell_height()) as i32;
         let height = 4 * bar_h as usize;
         let mut tooltip = build_tab_bar_plan(
             &tabs,
@@ -503,9 +503,9 @@ mod tests {
     #[test]
     fn tooltip_paints_wrapped_text_panel_and_clips_to_surface() {
         let mut font_system = FontSystem::embedded(18.0, 4);
-        let cell_w = font_system.cell_width as usize;
-        let cell_h = font_system.cell_height as usize;
-        let bar_h = tab_bar_height(font_system.cell_height) as usize;
+        let cell_w = font_system.cell_width() as usize;
+        let cell_h = font_system.cell_height() as usize;
+        let bar_h = tab_bar_height(font_system.cell_height()) as usize;
         let width = 10 * cell_w;
         let height = bar_h + 4 * cell_h;
         let mut snap = test_snapshot(10, 3, &[0]);

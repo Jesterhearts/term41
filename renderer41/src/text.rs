@@ -433,7 +433,7 @@ fn fit_kitty_grapheme(
     columns: usize,
 ) -> Option<HorizontalFit> {
     let (left, scale) = size.horizontal_layout(columns);
-    let cell_width = fonts.cell_width as f32;
+    let cell_width = fonts.cell_width() as f32;
     let start = left * cell_width;
     let end = columns as f32 * cell_width;
     let mut bounds = glyphs.iter().map(|glyph| fonts.outline_x_bounds(glyph));
@@ -474,6 +474,13 @@ pub fn collect_row_glyphs(
         glyphs: &snap.drcs_glyphs,
     });
     let paintable_cols = row_paintable_cols(snap_row);
+    let visible_cols = (visible_cols as usize).min(paintable_cols);
+    let sized_text = snap_row.sized_text.iter().filter(|slice| {
+        slice.width != 0
+            && paintable_cols
+                .checked_sub(slice.col)
+                .is_some_and(|remaining| slice.width <= remaining)
+    });
     let cells = &snap_row.cells[..paintable_cols];
     let mut plain_cells;
     let attrs = &snap_row.attrs[..paintable_cols];
@@ -488,7 +495,7 @@ pub fn collect_row_glyphs(
                 *cell = SmolStr::new_inline(" ");
             }
         }
-        for slice in &snap_row.sized_text {
+        for slice in sized_text.clone() {
             plain_cells[slice.columns()].fill(SmolStr::new_inline(" "));
         }
         &plain_cells
@@ -570,7 +577,7 @@ pub fn collect_row_glyphs(
 
     let line_layout = GlyphLayout::line(snap_row.line_attr);
     for mut sg in shaped {
-        if u32::from(sg.col) < visible_cols
+        if usize::from(sg.col) < visible_cols
             && !terminal41::is_kitty_unicode_placeholder_cell(&cells[sg.col as usize])
         {
             let col = sg.col;
@@ -578,7 +585,7 @@ pub fn collect_row_glyphs(
             // text. Those cells are still occupied.
             if sg.font_index == font41::DRCS_FONT_INDEX && sg.cells_wide == 2 {
                 let next = usize::from(col) + 1;
-                if next >= visible_cols as usize
+                if next >= visible_cols
                     || snap_row.sized_text_at(next).is_some()
                     || !matches!(snap_row.cells[next].as_str(), "" | " ")
                 {
@@ -588,8 +595,8 @@ pub fn collect_row_glyphs(
             collect(font_system, sg, col, 0.0, line_layout);
         }
     }
-    for slice in &snap_row.sized_text {
-        if slice.col >= visible_cols as usize
+    for slice in sized_text {
+        if slice.col >= visible_cols
             || slice.text.as_str() == " "
             || snap_row.attrs[slice.col].contains(CellAttrs::HIDDEN)
         {
@@ -632,7 +639,7 @@ pub fn collect_row_glyphs(
                     1
                 };
             }
-            let x = f32::from(sg.col) * font_system.cell_width as f32;
+            let x = f32::from(sg.col) * font_system.cell_width() as f32;
             let layout = GlyphLayout {
                 cell_offset: sg.col,
                 ..layout
@@ -888,6 +895,25 @@ mod tests {
     }
 
     #[test]
+    fn sized_text_crossing_a_short_color_array_is_skipped() {
+        let mut fonts = FontSystem::embedded(16.0, 1);
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(b"A\x1b]66;w=3:s=2;B\x07");
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.read();
+        let mut row = (*snap.rows[0]).clone();
+        assert_eq!(row.sized_text[0].columns(), 1..7);
+
+        let full = collect_row_glyphs(&mut fonts, snap, &row, 0, 80, None, false, false);
+        assert!(full.iter().any(|glyph| glyph.layout.columns == Some(6)));
+        row.fg.truncate(2);
+        let truncated = collect_row_glyphs(&mut fonts, snap, &row, 0, 80, None, false, false);
+        assert!(truncated.iter().all(|glyph| glyph.layout.columns.is_none()));
+        assert_eq!(truncated[0].glyph_id, full[0].glyph_id);
+        assert_eq!(truncated[0].col, 0);
+    }
+
+    #[test]
     fn scaled_registration_is_rasterized_at_the_requested_size() {
         let mut fonts = FontSystem::embedded(16., 1);
         let mut term = terminal41::test_support::TestTerm::new_80x24();
@@ -905,8 +931,8 @@ mod tests {
             geometry: drcs_geometry_class(snap).unwrap(),
         };
         let raster = glyph.raster_request(Some(ctx)).rasterize(&fonts);
-        assert_eq!(raster.width, 6 * fonts.cell_width);
-        assert_eq!(raster.height, 2 * fonts.cell_height);
+        assert_eq!(raster.width, 6 * fonts.cell_width());
+        assert_eq!(raster.height, 2 * fonts.cell_height());
     }
 
     #[test]
@@ -959,7 +985,7 @@ mod tests {
             .collect();
         let ink_left = ink.iter().copied().reduce(f32::min).unwrap();
         let ink_right = ink.iter().copied().reduce(f32::max).unwrap() + 1.0;
-        let width = fonts.cell_width as f32;
+        let width = fonts.cell_width() as f32;
         assert!(ink_right - ink_left > width);
 
         let (draw, samples) = glyph_x(
@@ -1079,8 +1105,8 @@ mod tests {
         term.process(b"\x1b]66;s=3:n=1:d=2;O\x07");
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let snap = output.read();
-        let cell_w = fonts.cell_width as f32;
-        let cell_h = fonts.cell_height as f32;
+        let cell_w = fonts.cell_width() as f32;
+        let cell_h = fonts.cell_height() as f32;
         let mut previous = None;
         let mut visible_rows = 0;
         for row in 0..3 {
@@ -1153,7 +1179,7 @@ mod tests {
         for supersample in [1, 4] {
             let mut fonts = FontSystem::embedded(16.0, supersample);
             let layout = GlyphLayout::line(terminal41::LineAttr::Normal);
-            let cell_h = fonts.cell_height as f32 + 0.25;
+            let cell_h = fonts.cell_height() as f32 + 0.25;
             for (text, should_fit) in [("O", false), ("\u{1e4c}", true)] {
                 let glyph = fonts
                     .shape_row(&[text.into()], &[CellAttrs::empty()])
@@ -1332,7 +1358,7 @@ mod tests {
         let mut fonts = FontSystem::embedded(16.0, 1);
         let glyphs = collect_row_glyphs(&mut fonts, &snap, &snap.rows[0], 0, 2, None, false, false);
         assert_eq!(glyphs.len(), 2);
-        let fitted = fonts.cell_height as f32 + 0.5;
+        let fitted = fonts.cell_height() as f32 + 0.5;
         for (glyph, full_cell) in glyphs.iter().zip([true, false]) {
             assert_eq!(glyph.fills_cell, full_cell);
             let raster = fonts.rasterize_glyph_with_drcs(

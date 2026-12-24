@@ -927,8 +927,10 @@ impl RenderHost {
             .dpi_scale
             .unwrap_or_else(|| window.scale_factor() as f32);
         self.font_system.set_scale_factor(scale);
-        self.initial_font_pitch = fit_initial_fonts
-            .then_some((self.font_system.cell_width, self.font_system.cell_height));
+        self.initial_font_pitch = fit_initial_fonts.then_some((
+            self.font_system.cell_width(),
+            self.font_system.cell_height(),
+        ));
         self.sync_input_state();
 
         let initial_size = window.inner_size();
@@ -1440,9 +1442,6 @@ impl RenderHost {
                     // limit before this renderer receives its reload event.
                     let latest = config();
                     grid::apply_tab_settings(attached, &latest);
-                    if self.current_window_grid_size().is_none() {
-                        update_terminal_cell_dimensions(attached, &self.font_system);
-                    }
                     let activated_at = {
                         let state = self.input_state.lock();
                         let generation = state.tab_focus_generation;
@@ -1453,7 +1452,13 @@ impl RenderHost {
                             None
                         }
                     };
-                    self.recalculate_grid_size();
+                    let grid_size = self.current_window_grid_size();
+                    if self.active_tab_id != id || grid_size.is_none() {
+                        // Background tabs keep their grid until selected, but
+                        // the terminal and PTY need the destination cell size.
+                        update_terminal_cell_dimensions(attached, &self.font_system);
+                    }
+                    self.sync_active_tab_grid(grid_size);
                     self.proxy
                         .send_lifecycle_event(WindowLifecycleEvent::TabAttached {
                             id,
@@ -1498,8 +1503,8 @@ impl RenderHost {
     fn sync_loaded_font_metrics(&mut self) -> bool {
         let generation = self.font_system.font_generation();
         let changed = self.font_system.sync_loaded_fonts();
-        let cell_width = self.font_system.cell_width;
-        let cell_height = self.font_system.cell_height;
+        let cell_width = self.font_system.cell_width();
+        let cell_height = self.font_system.cell_height();
         // A cached set can change the pitch before discovery finishes. Compare
         // the final pitch to the one used to size the window.
         if !self.font_system.font_discovery_pending()
@@ -2384,8 +2389,8 @@ impl RenderHost {
             image_tooltips_possible,
             tab_bar: PresentedTabBar::new(
                 width,
-                self.font_system.cell_width,
-                self.font_system.cell_height,
+                self.font_system.cell_width(),
+                self.font_system.cell_height(),
                 tab_slots,
                 &tab_infos,
             ),
@@ -2574,13 +2579,13 @@ impl RenderHost {
             .iter()
             .copied()
             .eq(self.tabs.iter().map(|tab| tab.id))
-            || input_state.cell_width != self.font_system.cell_width
-            || input_state.cell_height != self.font_system.cell_height
+            || input_state.cell_width != self.font_system.cell_width()
+            || input_state.cell_height != self.font_system.cell_height()
         {
             input_state.hovered_tab_bar_button = None;
         }
-        if input_state.cell_width != self.font_system.cell_width
-            || input_state.cell_height != self.font_system.cell_height
+        if input_state.cell_width != self.font_system.cell_width()
+            || input_state.cell_height != self.font_system.cell_height()
             || (self.startup_complete && (input_state.tab_count == 0) != self.tabs.is_empty())
         {
             if let Some(modal) = input_state.permission_modal.as_mut() {
@@ -2594,10 +2599,10 @@ impl RenderHost {
             input_state.tab_count = self.tabs.len();
             input_state.tab_order = self.tabs.iter().map(|tab| tab.id).collect();
         }
-        input_state.cell_width = self.font_system.cell_width;
-        input_state.cell_height = self.font_system.cell_height;
+        input_state.cell_width = self.font_system.cell_width();
+        input_state.cell_height = self.font_system.cell_height();
         input_state.gutter_width = if self.config.gutter {
-            compute_gutter_width(self.font_system.cell_width)
+            compute_gutter_width(self.font_system.cell_width())
         } else {
             0
         };
@@ -3772,8 +3777,8 @@ fn final_discovery_fits_to_the_window_startup_pitch() {
         assert!(!remaining.is_zero(), "font discovery did not finish");
         std::thread::park_timeout(remaining);
     }
-    let cell_width = renderer.font_system.cell_width;
-    let cell_height = renderer.font_system.cell_height;
+    let cell_width = renderer.font_system.cell_width();
+    let cell_height = renderer.font_system.cell_height();
     // The installed pitch can match the last provisional pitch even when it
     // differs from the pitch that sized the window.
     renderer.initial_font_pitch = Some((cell_width + 1, cell_height));
@@ -3803,17 +3808,17 @@ fn font_reload_cancels_a_pending_initial_fit() {
     let (mut window, _) = headless_host();
     let mut renderer = connect_renderer(&mut window, TabId(1));
     renderer.initial_font_pitch = Some((
-        renderer.font_system.cell_width,
-        renderer.font_system.cell_height,
+        renderer.font_system.cell_width(),
+        renderer.font_system.cell_height(),
     ));
     let config = renderer.config.clone();
-    let width = renderer.font_system.cell_width;
+    let width = renderer.font_system.cell_width();
     renderer.apply_config(Config {
         font_size: 8.0,
         ..config
     });
 
-    assert!(renderer.font_system.cell_width < width);
+    assert!(renderer.font_system.cell_width() < width);
     assert_eq!(renderer.initial_font_pitch, None);
 }
 
@@ -3837,8 +3842,8 @@ fn combined_gutter_and_font_reload_keeps_scrollback() {
     grid::apply_tab_settings(&tab, &config);
     renderer.accept_startup_tabs(vec![tab]);
 
-    let old_cell_width = renderer.font_system.cell_width;
-    let old_cell_height = renderer.font_system.cell_height;
+    let old_cell_width = renderer.font_system.cell_width();
+    let old_cell_height = renderer.font_system.cell_height();
     renderer.handle_render_event(&RenderEvent::Resized {
         width: 10 * old_cell_width,
         height: 4 * old_cell_height + renderer41::layout::tab_bar_height(old_cell_height),
@@ -3883,6 +3888,16 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
     let source_epoch = 100;
     let (mut tab, _moved_endpoint, _moved_reader) = test_tab_pty(moved, "exec cat");
     tab.window_sync_epoch = source_epoch;
+    let source_fonts = FontSystem::new(None, 8.0, 1);
+    let destination_pitch = (
+        renderer.font_system.cell_width(),
+        renderer.font_system.cell_height(),
+    );
+    assert_ne!(
+        (source_fonts.cell_width(), source_fonts.cell_height()),
+        destination_pitch
+    );
+    update_terminal_cell_dimensions(&tab, &source_fonts);
     window
         .render
         .transfer_tx
@@ -3904,11 +3919,12 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
         let viewport = terminal.viewport();
         let total_rows = terminal41::view::total_rows(terminal.active(), viewport);
         (viewport.cols, total_rows) == (cols, rows)
+            && (terminal.cell_width(), terminal.cell_height()) == destination_pitch
             && tab.pty.is_current_size(
                 cols,
                 viewport.rows,
-                terminal.cell_width(),
-                terminal.cell_height(),
+                destination_pitch.0,
+                destination_pitch.1,
             )
     };
     let destination_epoch = renderer.window_resize_epoch;

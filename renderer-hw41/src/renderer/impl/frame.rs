@@ -52,7 +52,7 @@ pub(super) fn frame_layout(
 ) -> FrameLayout {
     FrameLayout::for_snapshot(
         font_system,
-        renderer.gutter_width_px(font_system.cell_width),
+        renderer.gutter_width_px(font_system.cell_width()),
         !tabs.is_empty(),
         renderer.surface_config.height,
         snap,
@@ -208,9 +208,9 @@ pub(super) fn build_render_geometry(
     let mut geometry = RenderGeometry::default();
     let chrome_layout = FrameLayout {
         // Dialog fit checks and open menus use the window's input geometry.
-        gutter_px: renderer.gutter_width_px(font_system.cell_width) as f32,
-        cell_w: font_system.cell_width as f32,
-        cell_h: font_system.cell_height as f32,
+        gutter_px: renderer.gutter_width_px(font_system.cell_width()) as f32,
+        cell_w: font_system.cell_width() as f32,
+        cell_h: font_system.cell_height() as f32,
         ..*layout
     };
     let surface_size = (

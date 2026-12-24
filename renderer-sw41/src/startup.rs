@@ -402,11 +402,11 @@ impl Painter {
             })
             .flatten();
         let snap = frame.snap;
-        if self.drcs_glyphs.as_ref().is_none_or(|glyphs| {
-            !Arc::ptr_eq(glyphs, &snap.drcs_glyphs)
-                && !(glyphs.is_empty() && snap.drcs_glyphs.is_empty())
+        if !self.drcs_glyphs.as_ref().is_some_and(|glyphs| {
+            Arc::ptr_eq(glyphs, &snap.drcs_glyphs)
+                || (glyphs.is_empty() && snap.drcs_glyphs.is_empty())
         }) {
-            self.glyph_cache.clear();
+            self.glyph_cache.clear_drcs();
             self.terminal.paint.shaped.clear();
             self.drcs_glyphs = Some(snap.drcs_glyphs.clone());
         }
@@ -817,10 +817,10 @@ fn paint_frame(
         command_editor,
         maximized,
     } = chrome;
-    let cell_w = font_system.cell_width as i32;
-    let cell_h = font_system.cell_height as i32;
+    let cell_w = font_system.cell_width() as i32;
+    let cell_h = font_system.cell_height() as i32;
     let gutter = if gutter_enabled {
-        compute_gutter_width(font_system.cell_width)
+        compute_gutter_width(font_system.cell_width())
     } else {
         0
     };
@@ -1293,7 +1293,7 @@ fn paint_context_menu_label(
     };
     painter.paint_label(
         label,
-        painter.font_system.cell_width as f32,
+        painter.font_system.cell_width() as f32,
         painter.font_system.baseline_offset(),
         Some((y, y + row_h)),
     );
@@ -1311,7 +1311,7 @@ fn paint_command_editor(
     width: usize,
     height: usize,
 ) {
-    let style = CardStyle::new(&snap.palette, font_system.cell_height as f32);
+    let style = CardStyle::new(&snap.palette, font_system.cell_height() as f32);
     for paint in command_completion(snap, rows, editor, layout, &style, font_system) {
         match paint {
             CompletionPaint::Rects(rects) => paint_card_spans(buffer, width, height, rects),
@@ -1489,10 +1489,15 @@ mod tests {
     fn owned_pixels_match_the_window_paint_pass_after_invalidation() {
         let now = Instant::now();
         let fonts = FontSystem::embedded(18.0, 1);
-        let width = fonts.cell_width * 80;
-        let height = fonts.cell_height * 24;
-        let mut term =
-            terminal41::test_support::TestTerm::new(80, 24, 0, fonts.cell_height, fonts.cell_width);
+        let width = fonts.cell_width() * 80;
+        let height = fonts.cell_height() * 24;
+        let mut term = terminal41::test_support::TestTerm::new(
+            80,
+            24,
+            0,
+            fonts.cell_height(),
+            fonts.cell_width(),
+        );
         term.process(b"\x1b[1;38;2;255;92;47mterm41\x1b[0m\x1b[6n");
         assert_eq!(term.take_pending_output(), b"\x1b[1;7R");
         let snap = terminal41::snapshot_at(&mut term.inner, now);
@@ -1526,7 +1531,8 @@ mod tests {
     #[ignore = "release benchmark"]
     fn software_redraw() {
         let mut fonts = FontSystem::embedded(16.0, 1);
-        let size = winit::dpi::PhysicalSize::new(200 * fonts.cell_width, 60 * fonts.cell_height);
+        let size =
+            winit::dpi::PhysicalSize::new(200 * fonts.cell_width(), 60 * fonts.cell_height());
         let mut pixels = vec![0; (size.width * size.height) as usize];
         let mut first = test_snapshot(200, 60, &(0..60).collect::<Vec<_>>());
         first.cursor = Some((0, 0));
@@ -1832,8 +1838,8 @@ mod tests {
         };
         let mut paint = |snap: &TermSnapshot| {
             let mut buffer = vec![0; 440 * 200];
-            let cell_w = fonts.cell_width as i32;
-            let cell_h = fonts.cell_height as i32;
+            let cell_w = fonts.cell_width() as i32;
+            let cell_h = fonts.cell_height() as i32;
             paint_tab_context_menu(
                 &mut fonts,
                 &mut glyphs,
@@ -1863,8 +1869,8 @@ mod tests {
             x: 24.0,
             hovered_item: None,
         };
-        let cell_w = fonts.cell_width as i32;
-        let cell_h = fonts.cell_height as i32;
+        let cell_w = fonts.cell_width() as i32;
+        let cell_h = fonts.cell_height() as i32;
         let (width, height) = (440, 36);
         let mut buffer = vec![0; width * height];
         paint_tab_context_menu(
@@ -1907,8 +1913,7 @@ mod tests {
         snap.input_caret = Some((0, 2));
         Arc::make_mut(&mut snap.rows[0]).line_attr = terminal41::LineAttr::DoubleWidth;
         let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.cell_width = 8;
-        fonts.cell_height = 16;
+        fonts.set_cell_dimensions(8, 16).unwrap();
         let layout = FrameLayout::new(&fonts, 0, false, 16);
         let anchor = renderer41::ime_cursor_rect(&fonts, 0, false, 16, (0, 2), &snap);
         let preedit = renderer41::overlay::preedit(
@@ -1937,8 +1942,7 @@ mod tests {
         let mut snap = test_snapshot(4, 1, &[0]);
         snap.input_caret = Some((0, 3));
         let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.cell_width = 8;
-        fonts.cell_height = 16;
+        fonts.set_cell_dimensions(8, 16).unwrap();
         let layout = FrameLayout::new(&fonts, 0, false, 16);
         let state = renderer41::PreeditState {
             text: "界".into(),
@@ -1978,8 +1982,7 @@ mod tests {
         images[0].name = Some("test image".into());
         let mut snap = test_snapshot(2, 2, &[0, 1]);
         let mut fonts = FontSystem::embedded(8.0, 1);
-        fonts.cell_width = 8;
-        fonts.cell_height = 8;
+        fonts.set_cell_dimensions(8, 8).unwrap();
         for pinned in [true, false] {
             Arc::make_mut(&mut snap.rows[0]).sticky_prompt = pinned;
             let layout = FrameLayout::for_snapshot(&fonts, 0, false, 16, &snap);
@@ -2327,8 +2330,7 @@ mod tests {
         .next()
         .expect("deep Kitty image");
         let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.cell_width = 8;
-        fonts.cell_height = 8;
+        fonts.set_cell_dimensions(8, 8).unwrap();
         for (screen_col, x_offset, y_offset, image_height) in
             [(0, 0, 0, 8), (1, 0, 0, 8), (0, 4, 2, 4), (2, 0, 0, 8)]
         {
@@ -2382,8 +2384,7 @@ mod tests {
     #[test]
     fn images_layer_around_explicit_backgrounds_and_text() {
         let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.cell_width = 8;
-        fonts.cell_height = 16;
+        fonts.set_cell_dimensions(8, 16).unwrap();
         let mut snap = test_snapshot(4, 1, &[0]);
         let row = Arc::make_mut(&mut snap.rows[0]);
         row.bg[1..].fill(Srgb::new(0, 0, 255));
@@ -2450,8 +2451,7 @@ mod tests {
     #[test]
     fn cursor_blink_reuses_filtered_image_pixels_and_blends_over_the_new_cursor() {
         let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.cell_width = 8;
-        fonts.cell_height = 16;
+        fonts.set_cell_dimensions(8, 16).unwrap();
         let mut snap = test_snapshot(1, 1, &[0]);
         snap.cursor = Some((0, 0));
         snap.cursor_style.blink = true;
@@ -2523,8 +2523,7 @@ mod tests {
     #[test]
     fn hidden_working_tabs_do_not_schedule_spark_redraws() {
         let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.cell_width = 8;
-        fonts.cell_height = 16;
+        fonts.set_cell_dimensions(8, 16).unwrap();
         let mut snap = test_snapshot(12, 2, &[0, 1]);
         snap.cursor = None;
         let activity = terminal41::TabActivity {
@@ -2586,8 +2585,7 @@ mod tests {
         let (_, output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let snap = output.output_buffer();
         let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.cell_width = 8;
-        fonts.cell_height = 16;
+        fonts.set_cell_dimensions(8, 16).unwrap();
         let mut glyph_cache = GlyphCache::new();
 
         for height in [16, 8] {
@@ -2629,8 +2627,7 @@ mod tests {
         const ROWS: u32 = 42;
 
         let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.cell_width = 8;
-        fonts.cell_height = 20;
+        fonts.set_cell_dimensions(8, 20).unwrap();
         let mut snap = test_snapshot(8, ROWS, &(0..ROWS).collect::<Vec<_>>());
         snap.cursor = None;
         let background = Srgb::new(255, 0, 0);
@@ -2679,8 +2676,7 @@ mod tests {
     #[test]
     fn alternate_screen_reverse_video_starts_at_the_window_edge() {
         let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.cell_width = 8;
-        fonts.cell_height = 16;
+        fonts.set_cell_dimensions(8, 16).unwrap();
         let mut snap = test_snapshot(8, 2, &[0, 1]);
         snap.on_alt_screen = true;
         snap.cursor = None;
@@ -2726,8 +2722,7 @@ mod tests {
         const ROWS: u32 = 24;
 
         let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.cell_width = 8;
-        fonts.cell_height = 16;
+        fonts.set_cell_dimensions(8, 16).unwrap();
         let mut snap = test_snapshot(2, ROWS, &(0..ROWS).collect::<Vec<_>>());
         snap.cursor = None;
         snap.palette.bg = Srgb::new(0, 0, 0);
@@ -2779,8 +2774,7 @@ mod tests {
         const HEIGHT: usize = 134; // 8 rows at 16.75 pixels.
 
         let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.cell_width = 8;
-        fonts.cell_height = 16;
+        fonts.set_cell_dimensions(8, 16).unwrap();
         let mut term = terminal41::test_support::TestTerm::new(16, 8, 0, 16, 8);
         term.process(
             concat!(
@@ -2843,8 +2837,7 @@ mod tests {
         const ROWS: u32 = 36;
 
         let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.cell_width = 8;
-        fonts.cell_height = 16;
+        fonts.set_cell_dimensions(8, 16).unwrap();
         let mut snap = test_snapshot(2, ROWS, &(0..ROWS).collect::<Vec<_>>());
         snap.cursor = None;
         for row in &mut snap.rows {
@@ -2892,8 +2885,7 @@ mod tests {
     #[test]
     fn find_paints_below_the_last_match_and_status_row() {
         let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.cell_width = 8;
-        fonts.cell_height = 16;
+        fonts.set_cell_dimensions(8, 16).unwrap();
         let (width, height) = (80, 50);
         let mut snap = test_snapshot(10, 2, &[0, 1, 2]);
         snap.total_rows = 3;
@@ -2958,14 +2950,14 @@ mod tests {
     #[test]
     fn large_status_line_marker_stays_in_its_gutter_and_reverses_with_the_border() {
         let mut fonts = FontSystem::embedded(48.0, 1);
-        let gutter = compute_gutter_width(fonts.cell_width) as usize;
+        let gutter = compute_gutter_width(fonts.cell_width()) as usize;
         assert_eq!(gutter, 12);
         let glyph = status_line_marker_glyph(&mut fonts).unwrap();
         let raster = GlyphRasterRequest::unscaled(&glyph, [255; 3]).rasterize(&fonts);
         assert!(raster.width as usize > gutter);
 
-        let width = gutter + 4 * fonts.cell_width as usize;
-        let cell_h = fonts.cell_height as usize;
+        let width = gutter + 4 * fonts.cell_width() as usize;
+        let cell_h = fonts.cell_height() as usize;
         let height = 2 * cell_h;
         let mut snap = test_snapshot(4, 1, &[0]);
         snap.total_rows = 2;
@@ -3085,9 +3077,14 @@ mod tests {
 
         let now = Instant::now();
         let fonts = FontSystem::embedded(16.0, 1);
-        let size = winit::dpi::PhysicalSize::new(8 * fonts.cell_width, 3 * fonts.cell_height);
-        let mut term =
-            terminal41::test_support::TestTerm::new(8, 3, 0, fonts.cell_height, fonts.cell_width);
+        let size = winit::dpi::PhysicalSize::new(8 * fonts.cell_width(), 3 * fonts.cell_height());
+        let mut term = terminal41::test_support::TestTerm::new(
+            8,
+            3,
+            0,
+            fonts.cell_height(),
+            fonts.cell_width(),
+        );
         term.process(b"\x1b[?25lselect\r\nother");
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let snap = output.read().clone();
@@ -3150,7 +3147,7 @@ mod tests {
         assert_ne!(resumed.blink_off, first.blink_off);
 
         let mut fonts = FontSystem::embedded(16.0, 1);
-        let height = fonts.cell_height * 3;
+        let height = fonts.cell_height() * 3;
         let layout = FrameLayout::new(&fonts, 0, false, height);
         let positions = [&first, &frozen, &resumed].map(|frame| {
             let snap = frame.snap;
@@ -3172,7 +3169,7 @@ mod tests {
             (anchor.0, anchor.1)
         });
         assert_eq!(positions[0], positions[1]);
-        assert_eq!(positions[2].0, positions[0].0 + fonts.cell_width as f32);
+        assert_eq!(positions[2].0, positions[0].0 + fonts.cell_width() as f32);
     }
 
     pub(super) fn test_snapshot(

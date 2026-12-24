@@ -54,14 +54,14 @@ pub fn drag_preview(
         header,
     );
 
-    let text_width = ((WIDTH - 14) / fonts.cell_width.max(1) as usize).max(1);
+    let text_width = ((WIDTH - 14) / fonts.cell_width().max(1) as usize).max(1);
     let title = snap
         .current_title
         .as_deref()
         .filter(|title| !title.is_empty())
         .unwrap_or("Shell");
     let title = truncate_label(fonts, CellAttrs::empty(), title, text_width);
-    let title_y = (TITLE_HEIGHT.saturating_sub(fonts.cell_height as usize) / 2) as f32;
+    let title_y = (TITLE_HEIGHT.saturating_sub(fonts.cell_height() as usize) / 2) as f32;
     paint_tab_label(
         fonts,
         &mut super::GlyphCache::new(),

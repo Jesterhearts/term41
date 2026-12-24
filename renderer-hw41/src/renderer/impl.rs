@@ -205,6 +205,7 @@ pub struct Renderer {
     terminal_block_y_offset_rows: u32,
     terminal_layer_frame: Option<(TerminalLayerKey, TerminalFrameMode)>,
     row_geometry_cache: Vec<Option<CachedRowKey>>,
+    row_colors: Option<(renderer41::paint::RowColorInputs, u64)>,
     cursor_blink_deadline: Instant,
     text_blink_deadline: Option<Instant>,
     terminal_layer: TerminalLayer,
@@ -735,6 +736,7 @@ impl Renderer {
             terminal_block_y_offset_rows: 0,
             terminal_layer_frame: None,
             row_geometry_cache: Vec::new(),
+            row_colors: None,
             cursor_blink_deadline: app_started,
             text_blink_deadline: None,
             terminal_layer,
@@ -790,7 +792,7 @@ impl Renderer {
         snap: &TermSnapshot,
     ) -> f32 {
         FrameLayout::snapshot_row_pitch(
-            fonts.cell_height,
+            fonts.cell_height(),
             tab_bar_visible,
             self.surface_config.height,
             snap,
@@ -1414,8 +1416,8 @@ impl Renderer {
         self.surface_failed |= !submitted;
         let consent_geometry = renderer41::card::ConsentGeometry {
             cell: (
-                font_system.cell_width as f32,
-                font_system.cell_height as f32,
+                font_system.cell_width() as f32,
+                font_system.cell_height() as f32,
             ),
             surface: (
                 self.surface_config.width as f32,
@@ -1459,7 +1461,7 @@ impl Renderer {
                 tab_spark_animates,
             },
             geometry: consent_geometry,
-            gutter: self.gutter_width_px(font_system.cell_width) as f32,
+            gutter: self.gutter_width_px(font_system.cell_width()) as f32,
             dialog_text_complete,
         });
         self.present_pending_scene()

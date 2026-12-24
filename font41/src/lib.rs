@@ -217,12 +217,12 @@ pub struct FontSystem {
 
     plan_cache: HashMap<shape::PlanKey, ShapePlan>,
     missing_system_coverage: shape::MissingSystemCoverage,
-    width_cache: HashMap<(SmolStr, CellAttrs, u32, u32), CachedWidth>,
+    width_cache: HashMap<(SmolStr, CellAttrs, u32), CachedWidth>,
     font_generation: u64,
     /// Current terminal cell width in physical pixels.
-    pub cell_width: u32,
+    cell_width: u32,
     /// Current terminal cell height in physical pixels.
-    pub cell_height: u32,
+    cell_height: u32,
     /// Supersampling factor per axis for outline, COLR, and SVG glyphs.
     pub supersample: u32,
     /// Effective font size after DPI scaling.
@@ -270,14 +270,7 @@ impl FontSystem {
             return 1;
         }
         let style = attrs & (CellAttrs::BOLD | CellAttrs::ITALIC);
-        // Callers can override the public metrics without changing the
-        // generation.
-        let key = (
-            SmolStr::new(text),
-            style,
-            self.cell_width,
-            self.font_size.to_bits(),
-        );
+        let key = (SmolStr::new(text), style, self.font_size.to_bits());
         if let Some(width) = self.width_cache.get(&key) {
             if width.fallback.is_current(self) {
                 return width.columns;
@@ -352,8 +345,8 @@ impl FontSystem {
             missing_system_coverage: Default::default(),
             width_cache: HashMap::new(),
             font_generation: 0,
-            cell_width: 0,
-            cell_height: 0,
+            cell_width: 1,
+            cell_height: 1,
             font_size,
             ascent: 0.0,
             base_font_size: font_size,
@@ -554,9 +547,36 @@ impl FontSystem {
         self.width_cache.clear();
         let metrics =
             metrics::font_system_metrics(&self.fonts.faces, &self.final_font, self.font_size);
-        self.cell_width = metrics.cell_width;
-        self.cell_height = metrics.cell_height;
-        self.ascent = metrics.ascent;
+        (self.cell_width, self.cell_height, self.ascent) =
+            (metrics.cell_width, metrics.cell_height, metrics.ascent);
+    }
+
+    /// Terminal cell width in physical pixels.
+    pub fn cell_width(&self) -> u32 {
+        self.cell_width
+    }
+
+    /// Terminal cell height in physical pixels.
+    pub fn cell_height(&self) -> u32 {
+        self.cell_height
+    }
+
+    /// Override the cell dimensions until the font metrics are recomputed.
+    /// Reject zero dimensions without changing either dimension or the caches.
+    pub fn set_cell_dimensions(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<(), &'static str> {
+        if width == 0 || height == 0 {
+            return Err("terminal cell dimensions must be positive");
+        }
+        if (width, height) != (self.cell_width, self.cell_height) {
+            (self.cell_width, self.cell_height) = (width, height);
+            self.width_cache.clear();
+            self.font_generation = self.font_generation.wrapping_add(1);
+        }
+        Ok(())
     }
 
     /// Whether `font_index`'s face was loaded as a bold weight. The renderer

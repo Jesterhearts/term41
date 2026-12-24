@@ -1143,8 +1143,7 @@ mod tests {
         let mut atlas = GlyphAtlas::new(&device);
         atlas.shared.allocator.lock().unwrap().page_limit = 1;
         let mut fonts = FontSystem::new(None, 18.0, 1);
-        fonts.cell_width = 600;
-        fonts.cell_height = 600;
+        fonts.set_cell_dimensions(600, 600).unwrap();
         let glyphs = downloadable_glyphs(255);
         atlas.begin_frame(1);
         let first = cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 0).unwrap();
@@ -1185,8 +1184,7 @@ mod tests {
         let mut regular = fonts.fork();
         let mut waiter = GlyphAtlas::from_resources(atlas.shared.clone());
 
-        fonts.cell_width = 64;
-        fonts.cell_height = 64;
+        fonts.set_cell_dimensions(64, 64).unwrap();
         atlas.begin_frame(1);
         assert!(matches!(
             cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 0),
@@ -1227,8 +1225,7 @@ mod tests {
         let (device, queue) = graphics_device();
         let mut atlas = GlyphAtlas::with_texture_limit(&device, 32);
         let mut fonts = FontSystem::new(None, 18.0, 1);
-        fonts.cell_width = 64;
-        fonts.cell_height = 64;
+        fonts.set_cell_dimensions(64, 64).unwrap();
         let glyphs = downloadable_glyphs(255);
         for generation in 1..=(SHARD_COUNT * OVERSIZED_PER_SHARD + 1) as u64 {
             atlas.begin_frame(generation);

@@ -820,7 +820,9 @@ fn oversized_system_outline_rasterizes_within_allocated_cell() {
     assert_eq!(natural.y_offset, fitted.y_offset);
     assert_eq!(fonts.grapheme_widths().columns(&cells[0], attrs[0]), 2);
     let mut narrow_grid = fonts.fork();
-    narrow_grid.cell_width = 4;
+    narrow_grid
+        .set_cell_dimensions(4, narrow_grid.cell_height())
+        .unwrap();
     let narrow = narrow_grid.shape_row(&[cells[0].clone(), SmolStr::default()], &attrs[..2]);
     assert!(narrow[0].x_scale < 1.0);
     assert_eq!(
@@ -924,7 +926,7 @@ fn ambiguous_width_cache_tracks_style_metrics_and_context() {
     let mut fonts = FontSystem::new(None, 18.0, 1);
     let regular = CellAttrs::empty();
     let dot = "\u{2026}";
-    fonts.cell_width = 10;
+    fonts.set_cell_dimensions(10, fonts.cell_height()).unwrap();
     for _ in 0..10 {
         assert_eq!(fonts.ambiguous_columns(dot, regular), 1);
     }
@@ -932,7 +934,22 @@ fn ambiguous_width_cache_tracks_style_metrics_and_context() {
     fonts.ambiguous_columns(dot, CellAttrs::BOLD);
     assert_eq!(fonts.width_cache.len(), 2);
     assert!(fonts.fork().width_cache.is_empty());
-    fonts.cell_width = 5;
+    let mut widths = fonts.grapheme_widths();
+    assert_eq!(widths.columns(dot, regular), 1);
+    let generation = fonts.font_generation();
+    let height = fonts.cell_height();
+    assert!(fonts.set_cell_dimensions(0, height).is_err());
+    assert!(fonts.set_cell_dimensions(5, 0).is_err());
+    assert_eq!(fonts.grid_dimensions(50, height), (5, 1));
+    assert_eq!(fonts.font_generation(), generation);
+    assert!(widths.matches(&fonts));
+
+    fonts.set_cell_dimensions(5, fonts.cell_height()).unwrap();
+    assert!(fonts.width_cache.is_empty());
+    assert!(!widths.matches(&fonts));
+    widths.refresh(&fonts);
+    assert!(widths.matches(&fonts));
+    assert_eq!(widths.columns(dot, regular), 2);
     assert_eq!(fonts.ambiguous_columns(dot, regular), 2);
     fonts.set_scale_factor(2.0);
     assert!(fonts.width_cache.is_empty());

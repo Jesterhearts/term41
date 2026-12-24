@@ -39,6 +39,18 @@ impl GlyphCache {
         self.bytes = 0;
     }
 
+    pub(super) fn clear_drcs(&mut self) {
+        let keys: Vec<_> = self
+            .rasters
+            .iter()
+            .filter_map(|(key, _)| key.is_drcs().then_some(*key))
+            .collect();
+        for key in keys {
+            let glyph = self.rasters.pop(&key).unwrap();
+            self.bytes -= glyph_cache_cost(&glyph);
+        }
+    }
+
     pub(super) fn get_or_rasterize(
         &mut self,
         fonts: &FontSystem,
@@ -96,6 +108,7 @@ mod tests {
     use renderer41::text::collect_row_glyphs;
     use terminal41::LineAttr;
 
+    use super::super::Painter;
     use super::super::paint_status_line_chrome;
     use super::super::tab_bar::paint_tab_label;
     use super::super::tests::test_snapshot;
@@ -142,6 +155,69 @@ mod tests {
         assert_eq!(&red.bitmap[..4], &[255, 0, 0, 255]);
         assert_eq!(&blue.bitmap[..4], &[0, 0, 255, 255]);
         assert!(Arc::ptr_eq(&red, &lookup([255, 0, 0])));
+    }
+
+    #[test]
+    fn downloaded_font_edits_keep_ordinary_terminal_and_chrome_rasters() {
+        use terminal41::test_support::FOREGROUND_SQUARE;
+        use terminal41::test_support::TestTerm;
+
+        let fonts = FontSystem::embedded(16.0, 1);
+        let now = utils41::Instant::now();
+        let (width, height) = (4 * fonts.cell_width(), 2 * fonts.cell_height());
+        let mut term = TestTerm::new(4, 2, 0, fonts.cell_height(), fonts.cell_width());
+        term.process(FOREGROUND_SQUARE);
+        term.process(b"\x1b[?25l");
+        term.process("A\u{100000}".as_bytes());
+        let mut painter = Painter::terminal(fonts, now);
+        let paint = |painter: &mut Painter, term: &mut TestTerm| {
+            let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+            let mut pixels = vec![0; (width * height) as usize];
+            painter
+                .paint(
+                    &mut pixels,
+                    width,
+                    height,
+                    output.read().as_ref().clone(),
+                    vec![],
+                    now,
+                )
+                .unwrap();
+            paint_tab_label(
+                &mut painter.font_system,
+                &mut painter.glyph_cache,
+                &mut pixels,
+                width as usize,
+                height as usize,
+                "Z",
+                CellAttrs::empty(),
+                0.0,
+                None,
+                0.0,
+                Srgb::new(255, 255, 255),
+            );
+            pixels
+        };
+
+        let before = paint(&mut painter, &mut term);
+        let rasters: Vec<_> = painter
+            .glyph_cache
+            .rasters
+            .iter()
+            .map(|(key, raster)| (*key, raster.clone()))
+            .collect();
+        assert!(rasters.iter().filter(|(key, _)| !key.is_drcs()).count() >= 2);
+        assert_eq!(rasters.iter().filter(|(key, _)| key.is_drcs()).count(), 1);
+
+        let edit = std::str::from_utf8(FOREGROUND_SQUARE)
+            .unwrap()
+            .replace("reply=0;", "reply=0;pad=0.25,0,0,0;");
+        term.process(edit.as_bytes());
+        assert!(paint(&mut painter, &mut term) != before);
+        for (key, raster) in rasters {
+            let retained = painter.glyph_cache.rasters.peek(&key).unwrap();
+            assert_eq!(Arc::ptr_eq(&raster, retained), !key.is_drcs());
+        }
     }
 
     #[test]

@@ -232,9 +232,10 @@ pub(super) fn requested_window_size(
     let fixed_metrics = pixel_scale.map(|scale| {
         let mut fonts = fonts.fork();
         fonts.set_scale_factor(scale);
-        (fonts.cell_width, fonts.cell_height)
+        (fonts.cell_width(), fonts.cell_height())
     });
-    let (cell_width, cell_height) = fixed_metrics.unwrap_or((fonts.cell_width, fonts.cell_height));
+    let (cell_width, cell_height) =
+        fixed_metrics.unwrap_or((fonts.cell_width(), fonts.cell_height()));
     initial_window_size(
         config.dimensions,
         cell_width,

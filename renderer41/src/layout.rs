@@ -65,13 +65,13 @@ pub fn window_grid_dimensions(
     (width, height): (u32, u32),
 ) -> (u32, u32) {
     let gutter = if gutter_enabled {
-        compute_gutter_width(fonts.cell_width)
+        compute_gutter_width(fonts.cell_width())
     } else {
         0
     };
     fonts.grid_dimensions(
         width.saturating_sub(gutter),
-        height.saturating_sub(tab_bar_height(fonts.cell_height)),
+        height.saturating_sub(tab_bar_height(fonts.cell_height())),
     )
 }
 
@@ -79,8 +79,7 @@ pub fn window_grid_dimensions(
 #[test]
 fn window_grid_dimensions_reserve_chrome_and_keep_a_minimum_grid() {
     let mut fonts = font41::FontSystem::embedded(16.0, 1);
-    fonts.cell_width = 8;
-    fonts.cell_height = 16;
+    fonts.set_cell_dimensions(8, 16).unwrap();
     assert_eq!(window_grid_dimensions(&fonts, true, (80, 64)), (8, 2));
     assert_eq!(window_grid_dimensions(&fonts, false, (80, 64)), (10, 2));
     assert_eq!(window_grid_dimensions(&fonts, true, (0, 64)), (1, 2));
@@ -315,7 +314,7 @@ impl FrameLayout {
         snap: &TermSnapshot,
     ) -> Self {
         let (gutter, pitch) = terminal_columns(
-            fonts.cell_width,
+            fonts.cell_width(),
             gutter,
             snap.viewport_cols,
             snap.on_alt_screen,
@@ -323,7 +322,7 @@ impl FrameLayout {
         let mut layout = Self::new(fonts, gutter, tab_bar_visible, window_height);
         layout.cell_w = pitch;
         layout.cell_h =
-            Self::snapshot_row_pitch(fonts.cell_height, tab_bar_visible, window_height, snap);
+            Self::snapshot_row_pitch(fonts.cell_height(), tab_bar_visible, window_height, snap);
         layout.sticky_prompt_at_top = has_sticky_prompt_at_top(snap);
         layout
     }
@@ -335,13 +334,13 @@ impl FrameLayout {
         window_height: u32,
     ) -> Self {
         let tab_bar = if tab_bar_visible {
-            tab_bar_height(fonts.cell_height)
+            tab_bar_height(fonts.cell_height())
         } else {
             0
         };
         Self {
-            cell_w: fonts.cell_width as f32,
-            cell_h: fitted_cell_pitch(window_height.saturating_sub(tab_bar), fonts.cell_height),
+            cell_w: fonts.cell_width() as f32,
+            cell_h: fitted_cell_pitch(window_height.saturating_sub(tab_bar), fonts.cell_height()),
             baseline: fonts.baseline_offset(),
             gutter_px: gutter as f32,
             tab_bar_h: tab_bar as f32,
@@ -1153,8 +1152,7 @@ mod row_tests {
         block_y_offset: f32,
     ) -> FrameLayout {
         let mut fonts = font41::FontSystem::embedded(16.0, 1);
-        fonts.cell_width = 10;
-        fonts.cell_height = 20;
+        fonts.set_cell_dimensions(10, 20).unwrap();
         let mut layout = FrameLayout::for_snapshot(&fonts, 0, true, 510, snap);
         layout.block_y_offset = block_y_offset;
         layout

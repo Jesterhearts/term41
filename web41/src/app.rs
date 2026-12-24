@@ -68,8 +68,8 @@ fn terminal(
         config.status_line,
         config.feature_permissions.clone(),
         config.limits,
-        fonts.cell_height,
-        fonts.cell_width,
+        fonts.cell_height(),
+        fonts.cell_width(),
         config.palette.clone(),
         clip41::Clipboard::in_memory(),
     );
@@ -100,8 +100,8 @@ impl App {
         let scale = scale.clamp(0.75, 3.0);
         let fonts = FontSystem::embedded(config.font_size * scale, 1);
         let mut app = Self {
-            width: 80 * fonts.cell_width,
-            height: 24 * fonts.cell_height,
+            width: 80 * fonts.cell_width(),
+            height: 24 * fonts.cell_height(),
             terminal: terminal(&config, 80, 24, &fonts),
             painter: Painter::terminal(fonts, now),
             config,
@@ -410,7 +410,7 @@ impl App {
                 .replace_fonts(FontSystem::embedded(self.config.font_size * scale, 1));
         }
         let fonts = self.painter.fonts();
-        let (cw, ch) = (fonts.cell_width, fonts.cell_height);
+        let (cw, ch) = (fonts.cell_width(), fonts.cell_height());
         // At most 240 x 100 cells and 4096 x 2160 backing pixels.
         let cols = (w.min(4096) / cw).clamp(1, 240);
         let rows = (h.min(2160) / ch).clamp(1, 100);

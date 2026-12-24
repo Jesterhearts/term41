@@ -80,6 +80,7 @@ fn wayland_frames() {
     discarded_selection_matches_clean_pixels(&event_loop);
     terminal_layer_reuse_tracks_submitted_frame(&event_loop);
     unchanged_rows_repaint_with_a_replacement_raster_context(&event_loop);
+    unchanged_rows_repaint_when_color_inputs_change(&event_loop);
     consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes(&event_loop);
     open_menus_emit_no_completion_foreground_or_background_geometry(&event_loop);
     geometry_tests::visible_blinking_text_schedules_its_next_phase(&event_loop);
@@ -109,7 +110,7 @@ fn wallpaper_replays_presented_chrome(event_loop: &winit::event_loop::EventLoop<
         .commit_background(path, 1.0, playback, first, || Ok(true))
         .unwrap();
     let mut term =
-        terminal41::test_support::TestTerm::new(30, 8, 0, fonts.cell_height, fonts.cell_width);
+        terminal41::test_support::TestTerm::new(30, 8, 0, fonts.cell_height(), fonts.cell_width());
     term.process(b"\x1b[?25lStatic text");
     let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let tabs = [TabBarEntry::Tab(renderer41::TabInfo {
@@ -136,7 +137,7 @@ fn wallpaper_replays_presented_chrome(event_loop: &winit::event_loop::EventLoop<
         );
     }
     assert!(renderer.uploads.fg.is_drawable());
-    let chrome_height = renderer41::layout::tab_bar_height(fonts.cell_height) as usize;
+    let chrome_height = renderer41::layout::tab_bar_height(fonts.cell_height()) as usize;
     let before = frame_pixels(&renderer, &renderer.reusable.as_ref().unwrap().source);
     let deadline = Instant::now() + Duration::from_secs(5);
     while let Some(wait) = renderer
@@ -166,7 +167,7 @@ fn late_acquisition_presents_only_the_latest_dialog(event_loop: &winit::event_lo
     use renderer41::card::ConsentGeometry;
 
     let mut fonts = FontSystem::new(None, 16.0, 1);
-    let size = PhysicalSize::new(48 * fonts.cell_width, 14 * fonts.cell_height);
+    let size = PhysicalSize::new(48 * fonts.cell_width(), 14 * fonts.cell_height());
     let started = Instant::now();
     let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
     let surface = renderer.surface.clone();
@@ -177,7 +178,7 @@ fn late_acquisition_presents_only_the_latest_dialog(event_loop: &winit::event_lo
     })
     .unwrap();
     let consent = ConsentGeometry {
-        cell: (fonts.cell_width as f32, fonts.cell_height as f32),
+        cell: (fonts.cell_width() as f32, fonts.cell_height() as f32),
         surface: (
             renderer.surface_config.width as f32,
             renderer.surface_config.height as f32,
@@ -224,10 +225,10 @@ fn discarded_selection_matches_clean_pixels(event_loop: &winit::event_loop::Even
     use terminal41::selection::SelectionMode;
 
     let mut fonts = FontSystem::new(None, 16.0, 1);
-    let size = PhysicalSize::new(16 * fonts.cell_width, 4 * fonts.cell_height);
+    let size = PhysicalSize::new(16 * fonts.cell_width(), 4 * fonts.cell_height());
     let started = Instant::now();
     let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
-    let mut term = TestTerm::new(16, 4, 0, fonts.cell_height, fonts.cell_width);
+    let mut term = TestTerm::new(16, 4, 0, fonts.cell_height(), fonts.cell_width());
     term.process(b"\x1b[?25lselect me");
     let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let snap = output.read().clone();
@@ -283,10 +284,10 @@ fn discarded_selection_matches_clean_pixels(event_loop: &winit::event_loop::Even
 #[cfg(target_os = "linux")]
 fn terminal_layer_reuse_tracks_submitted_frame(event_loop: &winit::event_loop::EventLoop<()>) {
     let mut fonts = FontSystem::embedded(16.0, 1);
-    let size = PhysicalSize::new(8 * fonts.cell_width, 2 * fonts.cell_height);
+    let size = PhysicalSize::new(8 * fonts.cell_width(), 2 * fonts.cell_height());
     let started = Instant::now();
     let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
-    let mut term = TestTerm::new(8, 2, 0, fonts.cell_height, fonts.cell_width);
+    let mut term = TestTerm::new(8, 2, 0, fonts.cell_height(), fonts.cell_width());
     term.process(b"\x1b[?25lold");
     let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let previous = output.read().clone();
@@ -363,16 +364,16 @@ fn unchanged_rows_repaint_with_a_replacement_raster_context(
     let mut first = FontSystem::embedded(15.0, 1);
     let mut replacement = FontSystem::embedded(15.0, 3);
     assert_eq!(first.font_generation(), replacement.font_generation());
-    assert_eq!(first.cell_width, replacement.cell_width);
-    assert_eq!(first.cell_height, replacement.cell_height);
+    assert_eq!(first.cell_width(), replacement.cell_width());
+    assert_eq!(first.cell_height(), replacement.cell_height());
     assert_eq!(first.baseline_offset(), replacement.baseline_offset());
     assert!(first.raster_context() != replacement.raster_context());
     let cols = 16;
     let rows = 2;
-    let size = PhysicalSize::new(cols * first.cell_width, rows * first.cell_height);
+    let size = PhysicalSize::new(cols * first.cell_width(), rows * first.cell_height());
     let started = Instant::now();
     let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
-    let mut term = TestTerm::new(cols, rows, 0, first.cell_height, first.cell_width);
+    let mut term = TestTerm::new(cols, rows, 0, first.cell_height(), first.cell_width());
     term.process(b"\x1b[?25lSample glyphs");
     let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let snap = output.read();
@@ -400,6 +401,58 @@ fn unchanged_rows_repaint_with_a_replacement_raster_context(
     assert_ne!(replaced, old);
     renderer.invalidate_terminal_rows();
     assert_eq!(render(&mut renderer, &mut replacement), replaced);
+}
+
+#[cfg(target_os = "linux")]
+fn unchanged_rows_repaint_when_color_inputs_change(event_loop: &winit::event_loop::EventLoop<()>) {
+    let mut fonts = FontSystem::embedded(16.0, 1);
+    let size = PhysicalSize::new(16 * fonts.cell_width(), 2 * fonts.cell_height());
+    let started = Instant::now();
+    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
+    let mut term = TestTerm::new(16, 2, 0, fonts.cell_height(), fonts.cell_width());
+    term.process(b"\x1b[2 qSample \x1b[31mglyphs\x1b[H");
+    let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+    let initial = output.read().as_ref().clone();
+    let mut palette = initial.clone();
+    palette.palette.cursor = Some(palette::Srgb::new(7, 43, 83));
+
+    term.process(b"\x1b]21;1=red@0.5\x07");
+    let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+    let mut runtime = palette.clone();
+    runtime.runtime_colors = output.read().runtime_colors.clone();
+
+    let mut dec = runtime.clone();
+    dec.dec_color.lookup_table = terminal41::DecColorLookupTable::Alternate;
+    dec.dec_color.alternate_text[0].fg = 42;
+    dec.dec_color.table[42] = palette::Srgb::new(64, 128, 192);
+
+    let mut render = |snap| {
+        let frame = ready_frame(&mut renderer);
+        let source = frame.0.clone();
+        assert!(
+            renderer
+                .render_frame(
+                    frame,
+                    &mut fonts,
+                    test_frame(snap, started),
+                    FrameChrome::default(),
+                    Overlays::default(),
+                )
+                .is_some()
+        );
+        let repainted = renderer.uploads.terminal_fg.is_drawable();
+        (frame_pixels(&renderer, &source), repainted)
+    };
+    let (mut previous, _) = render(&initial);
+    for (kind, snapshot) in [("palette", &palette), ("runtime", &runtime), ("DEC", &dec)] {
+        let (pixels, repainted) = render(snapshot);
+        assert!(repainted, "{kind} change did not repaint terminal glyphs");
+        assert!(pixels != previous, "{kind} change did not change pixels");
+        let (reused, repainted) = render(snapshot);
+        assert!(!repainted, "{kind} row was not cached");
+        assert!(reused == pixels, "cached {kind} pixels differ");
+        previous = pixels;
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -464,8 +517,7 @@ fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loo
     // renders offscreen and needs 396 pixels to fit 24 rows at 16.5 pixels.
     renderer.resize(size);
     let mut fonts = FontSystem::new(None, 16.0, 1);
-    fonts.cell_width = 8;
-    fonts.cell_height = 16;
+    fonts.set_cell_dimensions(8, 16).unwrap();
     let mut snap = snapshot(2, 24);
     snap.cursor = None;
     snap.palette.bg = palette::Srgb::new(0, 0, 0);
@@ -567,8 +619,7 @@ fn italic_and_osc66_cell_graphics_tile_at_fractional_pitch(
     let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
     renderer.resize(size);
     let mut fonts = FontSystem::embedded(16.0, 1);
-    fonts.cell_width = 8;
-    fonts.cell_height = 16;
+    fonts.set_cell_dimensions(8, 16).unwrap();
     let mut term = TestTerm::new(16, 8, 0, 16, 8);
     term.process(
         concat!(
@@ -773,7 +824,10 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     let window_attributes = Window::default_attributes()
         .with_title("term41 row mask regression")
         .with_transparent(true)
-        .with_inner_size(PhysicalSize::new(4 * fonts.cell_width, fonts.cell_height));
+        .with_inner_size(PhysicalSize::new(
+            4 * fonts.cell_width(),
+            fonts.cell_height(),
+        ));
     // Wayland obtains the first configure when creating the window.
     #[allow(deprecated)]
     let window = Arc::new(event_loop.create_window(window_attributes).unwrap());
@@ -797,7 +851,7 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     let mut renderer =
         Renderer::from_prepared(prepared, surface, size, 0.5, false, VSync::Off, start)
             .expect("create Wayland renderer");
-    let cell_w = fonts.cell_width as f32;
+    let cell_w = fonts.cell_width() as f32;
     let deep_image = VisibleImage {
         name: None,
         source_rect: None,
@@ -815,12 +869,12 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
         cell_y_offset: 0,
         clipped_top_px: 0,
         display_width: renderer.surface_config.width,
-        display_height: fonts.cell_height,
+        display_height: fonts.cell_height(),
         frame_index: 0,
         next_frame_in: None,
         z_index: IMAGE_CELL_BACKGROUND_Z - 1,
     };
-    let mut term = TestTerm::new(4, 1, 0, fonts.cell_height, fonts.cell_width);
+    let mut term = TestTerm::new(4, 1, 0, fonts.cell_height(), fonts.cell_width());
     let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let default_bg = output.read().palette.bg;
     term.process(
@@ -1009,10 +1063,10 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
     use renderer41::TabInfo;
 
     let mut fonts = FontSystem::new(None, 16.0, 1);
-    let size = PhysicalSize::new(48 * fonts.cell_width, 14 * fonts.cell_height);
+    let size = PhysicalSize::new(48 * fonts.cell_width(), 14 * fonts.cell_height());
     let started = Instant::now();
     let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
-    let mut term = TestTerm::new(40, 12, 0, fonts.cell_height, fonts.cell_width);
+    let mut term = TestTerm::new(40, 12, 0, fonts.cell_height(), fonts.cell_width());
     term.process(b"\x1b[2;3H");
     let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let snap = snapshots.read();
@@ -1127,7 +1181,7 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
     use renderer41::card::ConsentGeometry;
 
     let mut fonts = FontSystem::new(None, 16.0, 1);
-    let size = PhysicalSize::new(48 * fonts.cell_width, 14 * fonts.cell_height);
+    let size = PhysicalSize::new(48 * fonts.cell_width(), 14 * fonts.cell_height());
     let started = Instant::now();
     // The preference selects a separate shared device and atlas for this
     // scenario.
@@ -1152,7 +1206,7 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
                 .is_ok()
         );
     }
-    let mut term = TestTerm::new(48, 14, 0, fonts.cell_height, fonts.cell_width);
+    let mut term = TestTerm::new(48, 14, 0, fonts.cell_height(), fonts.cell_width());
     term.process(pin_text.as_bytes());
     let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let snap = snapshots.read();
@@ -1166,7 +1220,7 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
         unreachable!();
     };
     let consent = ConsentGeometry {
-        cell: (fonts.cell_width as f32, fonts.cell_height as f32),
+        cell: (fonts.cell_width() as f32, fonts.cell_height() as f32),
         surface: (
             renderer.surface_config.width as f32,
             renderer.surface_config.height as f32,
@@ -1212,7 +1266,7 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
 #[cfg(target_os = "linux")]
 fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::EventLoop<()>) {
     let mut fonts = FontSystem::new(None, 16.0, 1);
-    let size = PhysicalSize::new(4 * fonts.cell_width, 2 * fonts.cell_height);
+    let size = PhysicalSize::new(4 * fonts.cell_width(), 2 * fonts.cell_height());
     let started = Instant::now();
     let mut renderer =
         wayland_renderer(event_loop, size, started, PowerPreference::HighPerformance);
@@ -1233,7 +1287,7 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
         );
     }
 
-    let mut term = TestTerm::new(4, 2, 0, fonts.cell_height, fonts.cell_width);
+    let mut term = TestTerm::new(4, 2, 0, fonts.cell_height(), fonts.cell_width());
     term.process(b"\x1b[2$~\x1b[?25lX");
     let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let mut render = |renderer: &mut Renderer, snap: &TermSnapshot, frozen| {
@@ -1310,14 +1364,14 @@ fn terminal_rows_reuse_pixels_after_an_oversized_glyph(
     event_loop: &winit::event_loop::EventLoop<()>
 ) {
     let mut fonts = FontSystem::new(None, 16.0, 1);
-    fonts.cell_width = 64;
-    let size = PhysicalSize::new(4 * fonts.cell_width, 2 * fonts.cell_height);
+    fonts.set_cell_dimensions(64, fonts.cell_height()).unwrap();
+    let size = PhysicalSize::new(4 * fonts.cell_width(), 2 * fonts.cell_height());
     let started = Instant::now();
     let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
     renderer.glyph_atlas = GlyphAtlas::with_texture_limit(&renderer.device, 32);
     renderer.set_gutter_enabled(false);
 
-    let mut term = TestTerm::new(4, 2, 0, fonts.cell_height, fonts.cell_width);
+    let mut term = TestTerm::new(4, 2, 0, fonts.cell_height(), fonts.cell_width());
     // The regular H fits. The full-cell downloaded glyph exceeds the limit.
     term.process(b"\x1b[?25lH\x1bP1;0;1;6;0;2;16;0{ @~~~~~~\x1b\\\x1b( @!");
     let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
@@ -1427,7 +1481,7 @@ mod geometry_tests {
         use super::wayland_renderer;
 
         let mut fonts = FontSystem::new(None, 16.0, 1);
-        let size = PhysicalSize::new(4 * fonts.cell_width, fonts.cell_height);
+        let size = PhysicalSize::new(4 * fonts.cell_width(), fonts.cell_height());
         let started = Instant::now();
         let mut renderer =
             wayland_renderer(event_loop, size, started, super::PowerPreference::default());
@@ -1503,13 +1557,13 @@ fn changing_snapshots_and_completed_rows_keep_glyph_retries_scheduled(
     event_loop: &winit::event_loop::EventLoop<()>
 ) {
     let mut fonts = FontSystem::new(None, 16.0, 1);
-    let size = PhysicalSize::new(2 * fonts.cell_width, 5 * fonts.cell_height);
+    let size = PhysicalSize::new(2 * fonts.cell_width(), 5 * fonts.cell_height());
     let started = Instant::now();
     let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
     renderer.glyph_atlas = GlyphAtlas::new(&renderer.device).share_empty_with_capacity(1);
     renderer.set_gutter_enabled(false);
 
-    let mut term = TestTerm::new(2, 5, 0, fonts.cell_height, fonts.cell_width);
+    let mut term = TestTerm::new(2, 5, 0, fonts.cell_height(), fonts.cell_width());
     term.process(b"\x1b[?25lAA\r\nBB\r\nCC\r\nDD\r\nEE");
     let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let mut render = |renderer: &mut Renderer, snap: &TermSnapshot| {

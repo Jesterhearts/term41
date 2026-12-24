@@ -16,6 +16,7 @@ use renderer41::layout::ClipRect;
 use renderer41::layout::snapshot_row_y_edges;
 use renderer41::paint::ImageCoverage;
 use renderer41::paint::ImageCoverageBand;
+use renderer41::paint::RowColorInputs;
 use renderer41::paint::blink_animation_enabled;
 use renderer41::paint::block_cursor_columns;
 use renderer41::paint::cell_background_spans;
@@ -122,6 +123,16 @@ pub(super) fn render_terminal_rows(
     let rapid_blink_off = blink_phase_off(elapsed, RAPID_TEXT_BLINK_HALF_PERIOD);
     let mut visible_blink_attrs = CellAttrs::empty();
     let raster = RowRasterKey::from(&*font_system);
+    let color_revision = match &renderer.row_colors {
+        Some((colors, revision)) if colors.matches(snap) => *revision,
+        previous => {
+            let revision = previous
+                .as_ref()
+                .map_or(0, |(_, revision)| revision.wrapping_add(1));
+            renderer.row_colors = Some((RowColorInputs::new(snap), revision));
+            revision
+        }
+    };
     renderer
         .terminal_layer
         .cutouts
@@ -187,15 +198,23 @@ pub(super) fn render_terminal_rows(
                 row_blink_key(blink_attrs, blink_off, rapid_blink_off),
             )
         };
-        let cache_key = row_render_key(
-            renderer,
-            snap,
-            snap_row,
-            cursor_state,
-            blink_key,
+        let cache_key = RowRenderKey {
+            layout: RowLayoutKey::from(layout),
+            cursor: cursor_state,
+            blink: blink_key,
+            gutter_marker: RowGutterMarkerKey {
+                prompt_start: snap_row.prompt_start,
+                exit_status: snap_row.exit_status,
+                block_separator: snap_row.block_separator,
+            },
+            wallpaper_present: renderer.has_wallpaper(),
+            color_revision,
+            bg_alpha: renderer.bg_alpha,
+            viewport_cols: snap.viewport_cols,
+            total_rows: snap.total_rows,
+            drcs_generation: snap.drcs_generation,
             raster,
-            layout,
-        );
+        };
         let (top, bottom) = snapshot_row_y_edges(row, snap, layout);
         let coverage = deep_image_coverage.for_row(top, bottom);
         if let Some(cached) = cached
@@ -280,34 +299,6 @@ fn push_terminal_dirty_rect(
     });
 }
 
-fn row_render_key(
-    renderer: &Renderer,
-    snap: &TermSnapshot,
-    snap_row: &RowSnapshot,
-    cursor_state: CursorRenderState,
-    blink: RowBlinkKey,
-    raster: RowRasterKey,
-    layout: &FrameLayout,
-) -> RowRenderKey {
-    RowRenderKey {
-        layout: RowLayoutKey::from(layout),
-        cursor: cursor_state,
-        blink,
-        gutter_marker: RowGutterMarkerKey {
-            prompt_start: snap_row.prompt_start,
-            exit_status: snap_row.exit_status,
-            block_separator: snap_row.block_separator,
-        },
-        wallpaper_present: renderer.has_wallpaper(),
-        screen_reverse: snap.screen_reverse,
-        bg_alpha: renderer.bg_alpha,
-        viewport_cols: snap.viewport_cols,
-        total_rows: snap.total_rows,
-        drcs_generation: snap.drcs_generation,
-        raster,
-    }
-}
-
 /// Reuse tracks baked pixels in the terminal layer, not atlas-backed geometry.
 /// A cache hit holds no atlas references and does not need frame pins.
 pub(super) struct CachedRowKey {
@@ -366,7 +357,7 @@ struct RowRenderKey {
     blink: RowBlinkKey,
     gutter_marker: RowGutterMarkerKey,
     wallpaper_present: bool,
-    screen_reverse: bool,
+    color_revision: u64,
     bg_alpha: u8,
     viewport_cols: u32,
     total_rows: u32,
@@ -795,7 +786,7 @@ fn append_row_glyphs(
                 slot.ink_rows,
                 slot.is_color,
                 layout.cell_h,
-                font_system.cell_height,
+                font_system.cell_height(),
             ),
             raster_scale[1],
         ) else {

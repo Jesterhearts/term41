@@ -9,7 +9,9 @@ use smol_str::SmolStr;
 use terminal41::BackgroundColor;
 use terminal41::ColorSource;
 use terminal41::DecColorLookupTable;
+use terminal41::DecColorState;
 use terminal41::RowSnapshot;
+use terminal41::RuntimeColorOverrides;
 use terminal41::TermSnapshot;
 
 use crate::layout::ClipRect;
@@ -54,6 +56,42 @@ pub struct PaintedCell {
     pub fill_bg: Option<BackgroundColor>,
     pub fill_is_block_cursor: bool,
     pub fill_yields_to_image: bool,
+}
+
+/// Snapshot color inputs that can change the rendering of an unchanged row.
+pub struct RowColorInputs {
+    palette: ColorPalette,
+    runtime: RuntimeColorOverrides,
+    dec: DecColorState,
+    reverse: bool,
+}
+
+impl RowColorInputs {
+    pub fn new(snap: &TermSnapshot) -> Self {
+        Self {
+            palette: snap.palette.clone(),
+            runtime: snap.runtime_colors.clone(),
+            dec: snap.dec_color.clone(),
+            reverse: snap.screen_reverse,
+        }
+    }
+
+    pub fn matches(
+        &self,
+        snap: &TermSnapshot,
+    ) -> bool {
+        let dec = &snap.dec_color;
+        self.reverse == snap.screen_reverse
+            && self.palette == snap.palette
+            && self.runtime == snap.runtime_colors
+            && self.dec.lookup_table == dec.lookup_table
+            && self.dec.text == dec.text
+            && self.dec.alternate_text == dec.alternate_text
+            && self.dec.alternate_blink_text == dec.alternate_blink_text
+            && self.dec.alternate_underline_text == dec.alternate_underline_text
+            && self.dec.bold_blink_affects_background == dec.bold_blink_affects_background
+            && self.dec.table == dec.table
+    }
 }
 
 pub fn blink_animation_enabled(
