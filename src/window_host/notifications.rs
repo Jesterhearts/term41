@@ -1,10 +1,11 @@
 use std::sync::OnceLock;
+use std::sync::mpsc as std_mpsc;
+use std::time::Duration;
 use std::time::Instant;
 
 use parking_lot::Mutex;
-use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::sync::oneshot;
 
 use super::InputRuntime;
 use super::TabId;
@@ -39,33 +40,51 @@ enum Request {
 }
 
 struct NotificationWorker {
-    runtime: &'static Runtime,
     sender: mpsc::Sender<Request>,
-    task: Mutex<Option<JoinHandle<()>>>,
+    shutdown: Mutex<Option<WorkerShutdown>>,
 }
+
+struct WorkerShutdown {
+    stop: oneshot::Sender<()>,
+    done: std_mpsc::Receiver<()>,
+}
+
+const NOTIFICATION_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 
 impl NotificationWorker {
     fn start() -> std::io::Result<Self> {
         let runtime = runtime41::io_runtime()?;
         // Bound the backlog if the desktop service stops responding.
         let (sender, receiver) = mpsc::channel(8);
-        let task = runtime.spawn(deliver_notifications(receiver));
+        let (stop, stopping) = oneshot::channel();
+        let (finished, done) = std_mpsc::channel();
+        runtime.spawn(async move {
+            let mut service = notify41::Service::default();
+            tokio::select! {
+                biased;
+                _ = stopping => {}
+                () = deliver_notifications(&mut service, receiver) => {}
+            }
+            #[cfg(not(target_os = "linux"))]
+            if let Err(error) = service.shutdown().await {
+                log::warn!("Could not clean up notification icons: {error}");
+            }
+            #[cfg(target_os = "linux")]
+            drop(service);
+            let _ = finished.send(());
+        });
         Ok(Self {
-            runtime,
             sender,
-            task: Mutex::new(Some(task)),
+            shutdown: Mutex::new(Some(WorkerShutdown { stop, done })),
         })
     }
 
     fn stop(&self) {
-        if let Some(task) = self.task.lock().take() {
-            task.abort();
-            // Wait for the worker to drop the notification service and its
-            // icons.
-            if let Err(error) = self.runtime.block_on(task)
-                && !error.is_cancelled()
-            {
-                log::warn!("Notification worker failed: {error}");
+        if let Some(WorkerShutdown { stop, done }) = self.shutdown.lock().take() {
+            let _ = stop.send(());
+            // A filesystem stall must not keep the application from exiting.
+            if let Err(error) = done.recv_timeout(NOTIFICATION_SHUTDOWN_GRACE) {
+                log::warn!("Notification worker did not finish cleanup: {error}");
             }
         }
     }
@@ -79,14 +98,16 @@ pub(crate) fn shutdown_notifications() {
     }
 }
 
-async fn deliver_notifications(mut receiver: mpsc::Receiver<Request>) {
-    let mut service = notify41::Service::default();
+async fn deliver_notifications(
+    service: &mut notify41::Service,
+    mut receiver: mpsc::Receiver<Request>,
+) {
     let mut ids = std::collections::VecDeque::new();
     loop {
         tokio::select! {
             request = receiver.recv() => {
                 let Some(request) = request else { break };
-                let result = show_notification(&mut service, &mut ids, request).await;
+                let result = show_notification(service, &mut ids, request).await;
                 ids.retain(|item| service.is_current(&item.id));
                 if let Err(error) = result {
                     log::warn!("Could not deliver desktop notification: {error}");
