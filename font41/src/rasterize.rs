@@ -27,6 +27,10 @@ pub(crate) const MAX_GLYPH_PIXELS: u32 = 4 * 1024 * 1024;
 pub(crate) const COLOR_BITMAP_PAD: u32 = 2;
 pub(crate) const MISSING_FONT_INDEX: usize = usize::MAX - 2;
 
+pub(crate) fn normalize_supersample(supersample: u32) -> u32 {
+    supersample.clamp(1, 8)
+}
+
 pub(crate) fn rasterize_glyph(
     font_system: &FontSystem,
     request: RasterRequest<'_>,
@@ -480,13 +484,14 @@ pub(crate) fn supersampled_dimensions(
     supersample: u32,
     pixel_limit: u32,
 ) -> Option<(i32, i32, i32)> {
+    debug_assert!((1..=8).contains(&supersample));
     let cell_pixels = width.checked_mul(height)?;
     if width <= 0 || height <= 0 || cell_pixels > pixel_limit as i32 {
         return None;
     }
     // Reduce supersampling before dropping a glyph that fits at native size.
     let sample_budget = pixel_limit as i32 / cell_pixels;
-    let ss = (supersample.clamp(1, 8) as i32).min(sample_budget.isqrt());
+    let ss = (supersample as i32).min(sample_budget.isqrt());
     Some((width * ss, height * ss, ss))
 }
 
@@ -641,6 +646,41 @@ fn emboldening_grows_outer_outline_and_shrinks_hole() {
     assert!(outer[2].0 > 10. && outer[2].1 > 10.);
     assert!(hole[0].0 > 3. && hole[0].1 > 3.);
     assert!(hole[2].0 < 7. && hole[2].1 < 7.);
+}
+
+#[cfg(test)]
+#[test]
+fn zero_supersampling_matches_one_for_fractional_text() {
+    let mut zero = FontSystem::embedded(18.0, 0);
+    let one = FontSystem::embedded(18.0, 1);
+    assert!(zero.raster_context() == one.raster_context());
+    let glyphs = zero.shape_row(&[smol_str::SmolStr::new("M")], &[crate::CellAttrs::empty()]);
+    let glyph = &glyphs[0];
+    let bounds = zero.outline_x_bounds(glyph).unwrap();
+    assert!(bounds.0.is_finite() && bounds.1.is_finite());
+    assert_eq!(Some(bounds), one.outline_x_bounds(glyph));
+
+    let rasterize = |fonts: &FontSystem| {
+        fonts.rasterize_styled_glyph_with_scale(
+            glyph.font_index,
+            glyph.glyph_id,
+            u32::from(glyph.cells_wide),
+            None,
+            [0; 3],
+            false,
+            glyph.x_scale,
+            [0.5, 0.5],
+        )
+    };
+    let zero = rasterize(&zero);
+    let one = rasterize(&one);
+    assert!(zero.ink_rows().is_some());
+    assert_eq!((zero.width, zero.height), (one.width, one.height));
+    assert_eq!(
+        (zero.bearing_x, zero.bearing_y),
+        (one.bearing_x, one.bearing_y)
+    );
+    assert_eq!(zero.bitmap, one.bitmap);
 }
 
 #[cfg(test)]

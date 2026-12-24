@@ -40,6 +40,12 @@ mod svg;
 /// The embedded Fairfax HD font (ultimate fallback).
 static FAIRFAX_HD: &[u8] = include_bytes!("../resources/fonts/FairfaxHD.ttf");
 
+const DEFAULT_FONT_SIZE: f32 = 24.0;
+
+fn valid_font_size(size: f32) -> bool {
+    size.is_finite() && size > 0.0
+}
+
 /// Rasterized glyph data ready for upload to a texture atlas. The bitmap is
 /// always RGBA8 (4 bytes per pixel). Outline glyphs encode their coverage
 /// into the alpha channel with `rgb = 0`; color glyphs (COLR, emoji bitmaps)
@@ -224,12 +230,13 @@ pub struct FontSystem {
     /// Current terminal cell height in physical pixels.
     cell_height: u32,
     /// Supersampling factor per axis for outline, COLR, and SVG glyphs.
-    pub supersample: u32,
+    supersample: u32,
     /// Effective font size after DPI scaling.
-    pub font_size: f32,
+    font_size: f32,
     ascent: f32,
     /// The user-configured font size before DPI scaling.
     base_font_size: f32,
+    scale_factor: f32,
 }
 
 /// Identifies compatible glyph rasters across independent font systems.
@@ -298,7 +305,8 @@ impl FontSystem {
     /// Create a font system and start asynchronous system-font loading.
     ///
     /// Until a font set is installed, shaping uses the embedded Fairfax HD
-    /// fallback.
+    /// fallback. Invalid sizes use 24 pixels; supersampling is clamped to
+    /// 1..=8.
     #[cfg(feature = "system-fonts")]
     pub fn new(
         fonts_config: Option<String>,
@@ -310,6 +318,7 @@ impl FontSystem {
     }
 
     /// Start with Fairfax HD alone. No discovery or worker is started.
+    /// Invalid sizes use 24 pixels; supersampling is clamped to 1..=8.
     pub fn embedded(
         font_size: f32,
         supersample: u32,
@@ -333,6 +342,12 @@ impl FontSystem {
             )
         });
 
+        let font_size = if valid_font_size(font_size) {
+            font_size
+        } else {
+            log::warn!("Invalid font size {font_size}; using {DEFAULT_FONT_SIZE}");
+            DEFAULT_FONT_SIZE
+        };
         let mut font_system = Self {
             final_font: EMBEDDED.clone(),
             fonts: INITIAL.clone(),
@@ -350,7 +365,8 @@ impl FontSystem {
             font_size,
             ascent: 0.0,
             base_font_size: font_size,
-            supersample,
+            scale_factor: 1.0,
+            supersample: rasterize::normalize_supersample(supersample),
         };
         font_system.recompute_metrics();
         font_system
@@ -378,6 +394,7 @@ impl FontSystem {
             font_size: self.font_size,
             ascent: self.ascent,
             base_font_size: self.base_font_size,
+            scale_factor: self.scale_factor,
             supersample: self.supersample,
         }
     }
@@ -418,7 +435,9 @@ impl FontSystem {
     }
 
     /// Apply size and supersampling changes immediately and load any new font
-    /// list on a background worker.
+    /// list on a background worker. Ignore the reload if the size or its
+    /// DPI-scaled value is zero, negative, or nonfinite. Clamp supersampling
+    /// to 1..=8.
     #[cfg(feature = "system-fonts")]
     pub fn reload(
         &mut self,
@@ -426,7 +445,14 @@ impl FontSystem {
         font_size: f32,
         supersample: u32,
     ) {
-        #[cfg(feature = "system-fonts")]
+        let effective = font_size * self.scale_factor;
+        if !valid_font_size(font_size) || !valid_font_size(effective) {
+            log::warn!(
+                "Invalid font size {font_size} at DPI scale {}",
+                self.scale_factor
+            );
+            return;
+        }
         if self.fonts_config != fonts_config {
             self.pending_fonts = Some(loader::start_background_font_load(
                 fonts_config.clone(),
@@ -435,10 +461,9 @@ impl FontSystem {
             self.fonts_config = fonts_config;
             self.wake_when_fonts_ready(std::thread::current());
         }
-        let scale = self.font_size / self.base_font_size;
         self.base_font_size = font_size;
-        self.font_size = font_size * scale;
-        self.supersample = supersample;
+        self.font_size = effective;
+        self.supersample = rasterize::normalize_supersample(supersample);
         self.plan_cache.clear();
         self.font_generation = self.font_generation.wrapping_add(1);
         self.recompute_metrics();
@@ -677,12 +702,21 @@ impl FontSystem {
 
     /// Apply a new DPI scale factor, updating cell metrics and the cache
     /// generation even if the rounded cell dimensions stay the same.
+    /// Ignore factors that produce a zero, negative, or nonfinite size.
     pub fn set_scale_factor(
         &mut self,
         scale: f32,
     ) {
         let effective = self.base_font_size * scale;
-        if (effective - self.font_size).abs() < f32::EPSILON {
+        if !valid_font_size(effective) {
+            log::warn!(
+                "Invalid DPI scale {scale} for font size {}",
+                self.base_font_size
+            );
+            return;
+        }
+        self.scale_factor = scale;
+        if effective == self.font_size {
             return;
         }
         self.font_size = effective;

@@ -209,6 +209,55 @@ fn equal_local_generations_can_have_different_rasters() {
 }
 
 #[test]
+fn reload_updates_font_and_raster_caches_at_the_same_grid_dimensions() {
+    let mut fonts = FontSystem::embedded(18.0, 1);
+    fonts.set_scale_factor(1.25);
+    let dimensions = (fonts.cell_width(), fonts.cell_height());
+    let generation = fonts.font_generation();
+    let original_context = fonts.raster_context();
+    let ascent = fonts.baseline_offset();
+    fonts.ambiguous_columns("\u{2026}", CellAttrs::empty());
+    assert!(!fonts.width_cache.is_empty());
+    assert!(!fonts.plan_cache.is_empty());
+    let widths = fonts.grapheme_widths();
+
+    fonts.reload(None, 17.9999, 1);
+    assert_eq!((fonts.cell_width(), fonts.cell_height()), dimensions);
+    assert!(fonts.baseline_offset() < ascent);
+    assert_ne!(fonts.font_generation(), generation);
+    assert!(fonts.raster_context() != original_context);
+    assert!(fonts.width_cache.is_empty());
+    assert!(fonts.plan_cache.is_empty());
+    assert!(!widths.matches(&fonts));
+    assert_eq!(fonts.font_size, 17.9999 * 1.25);
+
+    let generation = fonts.font_generation();
+    let context = fonts.raster_context();
+    fonts.reload(None, 17.9999, u32::MAX);
+    assert_eq!((fonts.cell_width(), fonts.cell_height()), dimensions);
+    assert_ne!(fonts.font_generation(), generation);
+    assert!(fonts.raster_context() != context);
+    assert_eq!(fonts.supersample, 8);
+}
+
+#[test]
+fn invalid_font_sizes_and_dpi_scales_leave_metrics_intact() {
+    let mut fonts = FontSystem::embedded(f32::NAN, 2);
+    assert!(fonts.raster_context() == FontSystem::embedded(DEFAULT_FONT_SIZE, 2).raster_context());
+    fonts.set_scale_factor(2.0);
+    let generation = fonts.font_generation();
+    let context = fonts.raster_context();
+    for invalid in [0.0, -1.0, f32::INFINITY, f32::NAN, f32::MAX] {
+        fonts.set_scale_factor(invalid);
+        fonts.reload(None, invalid, 8);
+        assert_eq!(fonts.font_generation(), generation);
+        assert!(fonts.raster_context() == context);
+    }
+    fonts.reload(None, 16.0, 2);
+    assert!(fonts.raster_context() == FontSystem::embedded(32.0, 2).raster_context());
+}
+
+#[test]
 fn fork_shares_font_loading_but_installs_at_independent_boundaries() {
     let mut first = FontSystem::new(None, 18.0, 1);
     let pending = Arc::new(loader::FontLoad::default());
