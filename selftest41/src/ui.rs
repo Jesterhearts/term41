@@ -1,3 +1,6 @@
+use crossterm::event::MouseButton;
+use crossterm::event::MouseEvent;
+use crossterm::event::MouseEventKind;
 use ratatui::Frame;
 use ratatui::layout::Constraint;
 use ratatui::layout::Direction;
@@ -19,9 +22,10 @@ use ratatui::widgets::Wrap;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
+use crate::app::AppAction;
 use crate::capabilities;
 
-pub struct Regions {
+struct Regions {
     pub menu: Rect,
     pub detail: Rect,
     pub controls: Rect,
@@ -31,19 +35,27 @@ pub struct Regions {
 }
 
 #[derive(Default)]
-pub(crate) struct HitTargets {
-    pub(crate) menu: Rect,
-    pub(crate) first_demo: usize,
-    pub(crate) run_button: Rect,
-    pub(crate) reprobe_button: Rect,
-    pub(crate) controls: Rect,
+pub(crate) struct UiLayout {
+    hit_targets: HitTargets,
+    first_demo: usize,
+    demo_count: usize,
+    pub(crate) capability_scroll_limit: u16,
+}
+
+#[derive(Default)]
+struct HitTargets {
+    menu: Rect,
+    run_button: Rect,
+    reprobe_button: Rect,
+    controls: Rect,
 }
 
 const DEMO_HEIGHT: u16 = 2;
 
 pub fn draw(
     frame: &mut Frame<'_>,
-    app: &mut App,
+    app: &App,
+    ui_layout: &mut UiLayout,
 ) {
     let regions = layout_regions(frame.area());
     frame.render_widget(Clear, frame.area());
@@ -76,39 +88,43 @@ pub fn draw(
         )
         .highlight_symbol("▶ ");
     let mut list_state = ListState::default()
-        .with_offset(app.hit_targets.first_demo)
-        .with_selected(Some(app.selected_index()));
+        .with_offset(ui_layout.first_demo)
+        .with_selected(app.selected_demo().map(|_| app.selected_index()));
     frame.render_stateful_widget(list, regions.menu, &mut list_state);
-    app.hit_targets = HitTargets {
+    ui_layout.first_demo = list_state.offset();
+    ui_layout.demo_count = app.demos().len();
+    ui_layout.hit_targets = HitTargets {
         menu: inner,
-        first_demo: list_state.offset(),
         run_button: regions.run_button,
         reprobe_button: regions.reprobe_button,
         controls: regions.controls,
     };
 
-    let selected = app.selected_demo();
-    let detail = Paragraph::new(vec![
-        Line::from(Span::styled(
-            selected.title,
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::default(),
-        Line::from(selected.summary),
-        Line::default(),
-        Line::from(selected.detail),
-        Line::default(),
-        Line::from("Controls:"),
-        Line::from("  Enter / Space  Run selected demo"),
-        Line::from("  r              Reprobe DA1"),
-        Line::from("  q / Esc        Quit"),
-        Line::from("  Mouse          Select demos / click buttons / scroll menu"),
-        Line::default(),
-        Line::from("Demos suspend the TUI, emit escape sequences directly to the terminal,"),
-        Line::from("then return here when you press a key."),
-    ])
-    .block(Block::default().title("Demo Detail").borders(Borders::ALL))
-    .wrap(Wrap { trim: false });
+    let detail = match app.selected_demo() {
+        Some(selected) => vec![
+            Line::from(Span::styled(
+                selected.title,
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            Line::default(),
+            Line::from(selected.summary),
+            Line::default(),
+            Line::from(selected.detail),
+            Line::default(),
+            Line::from("Controls:"),
+            Line::from("  Enter / Space  Run selected demo"),
+            Line::from("  r              Reprobe DA1"),
+            Line::from("  q / Esc        Quit"),
+            Line::from("  Mouse          Select demos / click buttons / scroll menu"),
+            Line::default(),
+            Line::from("Demos suspend the TUI, emit escape sequences directly to the terminal,"),
+            Line::from("then return here when you press a key."),
+        ],
+        None => vec![Line::from("No demos available.")],
+    };
+    let detail = Paragraph::new(detail)
+        .block(Block::default().title("Demo Detail").borders(Borders::ALL))
+        .wrap(Wrap { trim: false });
     frame.render_widget(detail, regions.detail);
 
     frame.render_widget(button(" Run Demo ", true), regions.run_button);
@@ -126,7 +142,10 @@ pub fn draw(
     let max_scroll = controls
         .line_count(regions.controls.width)
         .saturating_sub(usize::from(regions.controls.height));
-    let scroll = app.update_capability_scroll_limit(u16::try_from(max_scroll).unwrap_or(u16::MAX));
+    ui_layout.capability_scroll_limit = u16::try_from(max_scroll).unwrap_or(u16::MAX);
+    let scroll = app
+        .capability_scroll()
+        .min(ui_layout.capability_scroll_limit);
     frame.render_widget(controls.scroll((scroll, 0)), regions.controls);
 
     let mut status = app.status().to_owned();
@@ -141,7 +160,7 @@ pub fn draw(
     frame.render_widget(status, regions.status);
 }
 
-pub fn layout_regions(area: Rect) -> Regions {
+fn layout_regions(area: Rect) -> Regions {
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(10), Constraint::Length(1)])
@@ -177,27 +196,39 @@ pub fn layout_regions(area: Rect) -> Regions {
     }
 }
 
-pub fn hit_test_demo_list(
-    targets: &HitTargets,
-    column: u16,
-    row: u16,
-    demo_count: usize,
-) -> Option<usize> {
-    let menu = targets.menu;
-    if !point_in_rect(column, row, menu) {
-        return None;
+pub(crate) fn hit_test(
+    layout: &UiLayout,
+    mouse: MouseEvent,
+) -> Option<AppAction> {
+    let targets = &layout.hit_targets;
+    let contains = |rect| point_in_rect(mouse.column, mouse.row, rect);
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) if contains(targets.run_button) => {
+            Some(AppAction::RunSelected)
+        }
+        MouseEventKind::Down(MouseButton::Left) if contains(targets.reprobe_button) => {
+            Some(AppAction::Reprobe)
+        }
+        MouseEventKind::Down(MouseButton::Left) if contains(targets.menu) => {
+            let offset = (mouse.row - targets.menu.y) / DEMO_HEIGHT;
+            let index = layout.first_demo + usize::from(offset);
+            (offset < targets.menu.height / DEMO_HEIGHT && index < layout.demo_count)
+                .then_some(AppAction::Select(index))
+        }
+        MouseEventKind::ScrollDown if contains(targets.menu) => Some(AppAction::SelectNext),
+        MouseEventKind::ScrollUp if contains(targets.menu) => Some(AppAction::SelectPrevious),
+        MouseEventKind::ScrollDown if contains(targets.controls) => Some(AppAction::ScrollDown(1)),
+        MouseEventKind::ScrollUp if contains(targets.controls) => Some(AppAction::ScrollUp(1)),
+        _ => None,
     }
-    let offset = (row - menu.y) / DEMO_HEIGHT;
-    let item = targets.first_demo + usize::from(offset);
-    (offset < menu.height / DEMO_HEIGHT && item < demo_count).then_some(item)
 }
 
-pub fn point_in_rect(
+fn point_in_rect(
     x: u16,
     y: u16,
     rect: Rect,
 ) -> bool {
-    x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+    x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom()
 }
 
 fn button(
@@ -219,4 +250,114 @@ fn button(
         .style(style)
         .block(Block::default().borders(Borders::ALL))
         .centered()
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::KeyModifiers;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::app::AppCommand;
+
+    #[test]
+    fn terminal_capabilities_fit_at_eighty_columns() {
+        let capabilities =
+            crate::capabilities::parse_da1_reply(b"\x1b[?64;4;7;8;21;22;28;29c").unwrap();
+        let app = App::new(crate::demo::catalog(), capabilities);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &app, &mut UiLayout::default()))
+            .unwrap();
+        let rows: Vec<_> = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(80)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect();
+        let detail = rows[..23]
+            .iter()
+            .map(|row| row.chars().skip(28).take(51).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+        for label in [
+            "Sixel graphics",
+            "User-defined keys",
+            "Horizontal",
+            "ANSI color",
+            "Rectangular",
+            "ANSI text locator",
+        ] {
+            assert!(detail.contains(label), "missing {label} in {detail}");
+        }
+        assert!(!rows[23].trim_end().ends_with('|'));
+    }
+
+    #[test]
+    fn buttons_and_scrolled_menu_hit_the_rendered_targets() {
+        let mut app = App::new(
+            crate::demo::catalog(),
+            crate::capabilities::fallback_report(),
+        );
+        let mut layout = UiLayout::default();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let click = |column, row| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        terminal
+            .draw(|frame| draw(frame, &app, &mut layout))
+            .unwrap();
+        let run = layout.hit_targets.run_button;
+        let reprobe = layout.hit_targets.reprobe_button;
+        assert_eq!(
+            hit_test(&layout, click(run.x + 1, run.y + 1)),
+            Some(AppAction::RunSelected)
+        );
+        assert_eq!(
+            hit_test(&layout, click(reprobe.x + 1, reprobe.y + 1)),
+            Some(AppAction::Reprobe)
+        );
+        assert_eq!(app.selected_index(), 0);
+
+        app.apply_action(
+            AppAction::Select(app.demos().len() - 1),
+            layout.capability_scroll_limit,
+        );
+        terminal
+            .draw(|frame| draw(frame, &app, &mut layout))
+            .unwrap();
+        let first = layout.first_demo;
+        assert!(first > 0);
+        let menu = layout.hit_targets.menu;
+        let action = hit_test(&layout, click(menu.x, menu.y + 1)).unwrap();
+        app.apply_action(action, layout.capability_scroll_limit);
+        assert_eq!(app.selected_index(), first);
+    }
+
+    #[test]
+    fn an_empty_menu_can_draw_and_ignores_demo_navigation() {
+        let mut app = App::new(vec![], crate::capabilities::fallback_report());
+        let mut layout = UiLayout::default();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &app, &mut layout))
+            .unwrap();
+        for action in [
+            AppAction::SelectNext,
+            AppAction::SelectPrevious,
+            AppAction::RunSelected,
+        ] {
+            assert!(matches!(
+                app.apply_action(action, layout.capability_scroll_limit),
+                AppCommand::None
+            ));
+        }
+        assert!(app.selected_demo().is_none());
+    }
 }

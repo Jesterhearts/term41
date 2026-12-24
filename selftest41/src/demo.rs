@@ -262,7 +262,10 @@ pub(crate) enum DemoAction<W> {
 }
 
 pub(crate) struct Capture {
-    pub live_id: Option<LiveId>,
+    #[cfg(unix)]
+    pub utf8_mouse: bool,
+    #[cfg(not(unix))]
+    pub dcs_replies: &'static [&'static [u8]],
     pub save: &'static str,
     pub setup: &'static str,
     #[cfg(not(unix))]
@@ -325,7 +328,10 @@ pub(crate) fn plan<W: Write>(id: DemoId) -> DemoPlan<W> {
             screen: Alternate,
             restore: Some("\x1b[?2004l\x1b[?1004l\x1b[?1004;2004r"),
             action: DemoAction::Capture(Capture {
-                live_id: None,
+                #[cfg(unix)]
+                utf8_mouse: false,
+                #[cfg(not(unix))]
+                dcs_replies: &[],
                 save: "\x1b[?1004;2004s",
                 setup: "\x1b[?1004h\x1b[?2004h",
                 #[cfg(not(unix))]
@@ -340,7 +346,10 @@ pub(crate) fn plan<W: Write>(id: DemoId) -> DemoPlan<W> {
             screen: Alternate,
             restore: Some("\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1003;1006;2004r"),
             action: DemoAction::Capture(Capture {
-                live_id: None,
+                #[cfg(unix)]
+                utf8_mouse: false,
+                #[cfg(not(unix))]
+                dcs_replies: &[],
                 save: "\x1b[?1003;1006;2004s",
                 setup: "\x1b[?1003h\x1b[?1006h\x1b[?2004h",
                 #[cfg(not(unix))]
@@ -382,7 +391,10 @@ pub(crate) fn plan<W: Write>(id: DemoId) -> DemoPlan<W> {
             },
             restore: Some(live.restore),
             action: DemoAction::Capture(Capture {
-                live_id: Some(live.id),
+                #[cfg(unix)]
+                utf8_mouse: live.id == LiveId::MouseUtf8,
+                #[cfg(not(unix))]
+                dcs_replies: extended::dcs_replies(live.id),
                 save: "",
                 setup: live.setup,
                 #[cfg(not(unix))]

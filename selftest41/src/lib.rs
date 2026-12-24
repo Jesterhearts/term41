@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use app::App;
 use app::AppCommand;
+use crossterm::event::Event;
 pub use demo::Demo;
 pub use demo::DemoId;
 pub use demo::Live;
@@ -29,21 +30,32 @@ pub fn run(disposable: bool) -> io::Result<()> {
     let capabilities = session.probe_capabilities()?;
     let mut app = App::new(catalog(), capabilities);
 
+    let mut layout = ui::UiLayout::default();
     let mut redraw = true;
     while !app.should_quit() {
         if std::mem::take(&mut redraw) {
             session
                 .terminal_mut()
-                .draw(|frame| ui::draw(frame, &mut app))?;
+                .draw(|frame| ui::draw(frame, &app, &mut layout))?;
+            app.clamp_capability_scroll(layout.capability_scroll_limit);
         }
         let Some(event) = session.poll_event(Duration::from_millis(100))? else {
             continue;
         };
-        match app.handle_event(event) {
+        let command = match event {
+            Event::Mouse(mouse) => ui::hit_test(&layout, mouse)
+                .map_or(AppCommand::None, |action| {
+                    app.apply_action(action, layout.capability_scroll_limit)
+                }),
+            event => app.handle_event(event, layout.capability_scroll_limit),
+        };
+        match command {
             AppCommand::None | AppCommand::Quit => {}
             AppCommand::Redraw => redraw = true,
             AppCommand::RunSelected => {
-                session.run_demo(app.selected_demo(), app.capabilities(), disposable)?;
+                if let Some(selected) = app.selected_demo() {
+                    session.run_demo(selected, app.capabilities(), disposable)?;
+                }
                 redraw = true;
             }
             AppCommand::Reprobe => {

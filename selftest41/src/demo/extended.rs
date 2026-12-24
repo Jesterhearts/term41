@@ -36,10 +36,12 @@ pub struct Live {
     pub disposable: bool,
 }
 
-impl Live {
-    #[cfg(unix)]
-    pub fn utf8_mouse(self) -> bool {
-        self.id == LiveId::MouseUtf8
+#[cfg(not(unix))]
+pub(super) fn dcs_replies(id: LiveId) -> &'static [&'static [u8]] {
+    match id {
+        LiveId::DecUserKeys | LiveId::StateQueries => &[b"0$r", b"1$r"],
+        LiveId::ExtendedReports => &[b"0+r", b"1+r"],
+        _ => &[],
     }
 }
 
