@@ -27,6 +27,7 @@ use crate::MAX_SCRIPT_SOURCE_BYTES;
 // filesystem call keeps its slot even after the scan that started it is gone.
 const MAX_LISTINGS: usize = 2;
 const MAX_READS: usize = 4;
+pub(super) const MAX_ACTIVE_SCRIPTS: usize = 8;
 const BUSY_READ_RETRY: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
@@ -53,7 +54,13 @@ struct Scan {
 struct Listing {
     scan_id: u64,
     revision: u64,
-    entries: mpsc::Receiver<io::Result<Vec<ScriptFile>>>,
+    entries: mpsc::Receiver<io::Result<ListedScripts>>,
+}
+
+#[derive(Default)]
+struct ListedScripts {
+    files: Vec<ScriptFile>,
+    skipped: usize,
 }
 
 struct SourceRead {
@@ -234,10 +241,18 @@ impl Discovery {
         // Pending reloads do not invalidate a listing. Once a newer listing
         // has been applied, an older one cannot restore its directory view.
         if let Some(scan) = scan
-            && let Some((revision, files)) = newest
+            && let Some((revision, listed)) = newest
         {
-            scan.accept_listing(&files, revision, &mut self.reads);
-            update.files = Some(files);
+            if listed.skipped != 0 {
+                log::warn!(
+                    "skipped {} Lua script entries in {}: only the first {MAX_ACTIVE_SCRIPTS} in \
+                     script name order are selected",
+                    listed.skipped,
+                    scan.directory.display(),
+                );
+            }
+            scan.accept_listing(&listed.files, revision, &mut self.reads);
+            update.files = Some(listed.files);
         }
     }
 
@@ -628,7 +643,7 @@ fn spawn_io<T: Send + 'static>(
     Ok(receiver)
 }
 
-fn list_script_files(directory: &Path) -> io::Result<Vec<ScriptFile>> {
+fn list_script_files(directory: &Path) -> io::Result<ListedScripts> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error)
@@ -637,24 +652,31 @@ fn list_script_files(directory: &Path) -> io::Result<Vec<ScriptFile>> {
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok(Vec::new());
+            return Ok(ListedScripts::default());
         }
         Err(error) => return Err(error),
     };
-    let mut files = Vec::new();
+    // Directory iteration order is unspecified. Keep only the earliest names
+    // while scanning so even a large directory uses bounded listing storage.
+    let mut selected = BTreeMap::new();
+    let mut skipped = 0;
     for entry in entries {
         let path = entry?.path();
         if path.extension().and_then(|ext| ext.to_str()) == Some("lua")
             && let Some(name) = path.file_stem().and_then(|stem| stem.to_str())
         {
-            files.push(ScriptFile {
-                name: name.to_owned(),
-                path,
-            });
+            selected.insert(name.to_owned(), path);
+            if selected.len() > MAX_ACTIVE_SCRIPTS {
+                selected.pop_last();
+                skipped += 1;
+            }
         }
     }
-    files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-    Ok(files)
+    let files = selected
+        .into_iter()
+        .map(|(name, path)| ScriptFile { name, path })
+        .collect();
+    Ok(ListedScripts { files, skipped })
 }
 
 pub(super) fn read_source(path: &Path) -> io::Result<Option<String>> {
@@ -706,7 +728,7 @@ mod tests {
 
     fn hold_listing(
         discovery: &mut Discovery
-    ) -> (mpsc::Sender<io::Result<Vec<ScriptFile>>>, Vec<ScriptFile>) {
+    ) -> (mpsc::Sender<io::Result<ListedScripts>>, ListedScripts) {
         let listing = discovery.listings.last_mut().unwrap();
         let listed = listing
             .entries
@@ -909,7 +931,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .unwrap();
-        assert!(older_files.iter().any(|file| file.path == healthy));
+        assert!(older_files.files.iter().any(|file| file.path == healthy));
         let (newest, files) = hold_listing(&mut discovery);
         newest.send(Ok(files)).unwrap();
         assert_eq!(discovery.poll(read_source).files.unwrap().len(), 3);

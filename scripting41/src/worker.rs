@@ -34,10 +34,9 @@ use crate::sandbox::INSTRUCTION_CHECKS_PER_CALL;
 use crate::sandbox::install_instruction_limit;
 use crate::sandbox::sandboxed_lua;
 use crate::terminal_api::ScriptContext;
-use crate::terminal_api::call_update;
 use crate::terminal_api::context_output;
 use crate::terminal_api::install_terminal_module;
-use crate::terminal_api::set_latest_script_input;
+use crate::terminal_api::update_script_output;
 
 #[cfg(windows)]
 mod windows_job;
@@ -1055,17 +1054,96 @@ fn run_script(
         return;
     }
 
-    if !publish(context_output(&context, None)) {
+    let mut committed = context_output(&context, None);
+    if !publish(committed.clone()) {
         return;
     }
     while let Ok(input) = rx.recv() {
-        set_latest_script_input(&context, input);
         budget.set(INSTRUCTION_CHECKS_PER_CALL);
-        let result = call_update(&lua);
-        let exhausted = budget.get() == 0;
-        let error = result.err().map(|e| e.to_string());
-        if !publish(context_output(&context, error)) || exhausted {
+        let reply = match update_script_output(&lua, &context, input) {
+            Ok(output) => {
+                committed = output;
+                committed.clone()
+            }
+            // Report the failure without making the previous display output
+            // look current for the failed input.
+            Err(error) => ScriptOutput {
+                error: Some(error.to_string()),
+                ..committed.clone()
+            },
+        };
+        if !publish(reply) || budget.get() == 0 {
             break;
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_failed_update_preserves_the_last_successful_output_and_generation() {
+    use crate::StatusText;
+
+    let (tx, rx) = mpsc::channel();
+    for (generation, title) in ["startup", "good", "fail", "recover"]
+        .into_iter()
+        .enumerate()
+    {
+        tx.send(ScriptInput {
+            tab_id: 1,
+            generation: generation as u64,
+            tab_title: Some(title.to_owned()),
+            ..ScriptInput::default()
+        })
+        .unwrap();
+    }
+    drop(tx);
+
+    let mut replies = Vec::new();
+    run_script(
+        ScriptFile::default(),
+        r#"
+        local terminal = require("terminal")
+        function update()
+            local title = terminal.current_tab_title()
+            if title == "good" then
+                terminal.set_current_tab_title("good title")
+                terminal.set_status_text("good status")
+            elseif title == "fail" then
+                terminal.set_current_tab_title("partial title")
+                error("update failed")
+            end
+        end
+        "#
+        .to_owned(),
+        ScriptPermissions::default(),
+        rx,
+        |output| {
+            replies.push(output);
+            true
+        },
+    );
+    let [_, good, failed, recovered] = replies.as_slice() else {
+        panic!("expected one reply per input: {replies:?}");
+    };
+    assert_eq!(good.generation, 1);
+    assert_eq!(good.title.as_deref(), Some("good title"));
+    assert_eq!(
+        good.status_text,
+        Some(StatusText::Replace("good status".into()))
+    );
+    assert!(failed.error.as_deref().unwrap().contains("update failed"));
+    assert_eq!(
+        failed,
+        &ScriptOutput {
+            error: failed.error.clone(),
+            ..good.clone()
+        }
+    );
+    assert_eq!(
+        recovered,
+        &ScriptOutput {
+            generation: 3,
+            ..good.clone()
+        }
+    );
 }

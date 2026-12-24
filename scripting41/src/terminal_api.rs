@@ -25,7 +25,7 @@ impl ScriptContext {
     }
 }
 
-pub(super) fn set_latest_script_input(
+fn set_latest_script_input(
     context: &Arc<Mutex<ScriptContext>>,
     input: ScriptInput,
 ) {
@@ -199,7 +199,7 @@ fn clamp_script_text(text: &str) -> String {
     text[..end].to_owned()
 }
 
-pub(super) fn call_update(lua: &Lua) -> mlua::Result<()> {
+fn call_update(lua: &Lua) -> mlua::Result<()> {
     let globals = lua.globals();
     match globals.get::<Value>("update")? {
         Value::Function(update) => update.call::<()>(()),
@@ -209,6 +209,20 @@ pub(super) fn call_update(lua: &Lua) -> mlua::Result<()> {
             other.type_name()
         ))),
     }
+}
+
+pub(super) fn update_script_output(
+    lua: &Lua,
+    context: &Arc<Mutex<ScriptContext>>,
+    input: ScriptInput,
+) -> mlua::Result<ScriptOutput> {
+    set_latest_script_input(context, input);
+    let previous = context.lock().output.clone();
+    if let Err(error) = call_update(lua) {
+        context.lock().output = previous;
+        return Err(error);
+    }
+    Ok(context_output(context, None))
 }
 
 pub(super) fn context_output(

@@ -425,6 +425,51 @@ mod tests {
     }
 
     #[test]
+    fn discovery_reads_only_the_first_scripts_and_fills_a_slot_on_rescan() {
+        use discovery::MAX_ACTIVE_SCRIPTS;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = |index| root.path().join(format!("{index:02}.lua"));
+        for index in (0..MAX_ACTIVE_SCRIPTS + 2).rev() {
+            fs::write(path(index), "return 1").unwrap();
+        }
+        fs::write(root.path().join("00.txt"), "").unwrap();
+
+        let reads = Arc::new(Mutex::new(BTreeSet::new()));
+        let read_source = {
+            let reads = reads.clone();
+            move |path: &Path| {
+                reads.lock().insert(path.to_owned());
+                discovery::read_source(path)
+            }
+        };
+        let directory = Some(root.path().to_owned());
+        let permissions = BTreeMap::new();
+        let mut runtime =
+            ScriptRuntime::discover(directory.clone(), &permissions, Arc::new(NoopWake));
+        let scripts = |runtime: &ScriptRuntime| {
+            runtime
+                .scripts
+                .iter()
+                .map(|script| script.script.path.clone())
+                .collect::<Vec<_>>()
+        };
+        let settled = |runtime: &ScriptRuntime| !runtime.discovery.is_pending();
+        let initial: Vec<_> = (0..MAX_ACTIVE_SCRIPTS).map(path).collect();
+        poll_discovery_until(&mut runtime, read_source.clone(), settled);
+        assert_eq!(scripts(&runtime), initial);
+        assert!(reads.lock().iter().eq(&initial));
+
+        fs::remove_file(path(0)).unwrap();
+        reads.lock().clear();
+        runtime.reload(directory, &permissions, Arc::new(NoopWake));
+        let promoted: Vec<_> = (1..=MAX_ACTIVE_SCRIPTS).map(path).collect();
+        poll_discovery_until(&mut runtime, read_source, settled);
+        assert_eq!(scripts(&runtime), promoted);
+        assert!(reads.lock().iter().eq(&promoted));
+    }
+
+    #[test]
     fn replacing_the_scripts_directory_with_a_file_unloads_scripts() {
         let root = tempfile::tempdir().unwrap();
         let scripts = root.path().join("scripts");
