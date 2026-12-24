@@ -10,7 +10,31 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from scripts import bench_input
+from scripts import bench_input, bench_native
+
+
+class NativeInputTests(unittest.TestCase):
+    def test_mac_keys_only_target_the_live_benchmark(self):
+        quartz = mock.Mock(kCGEventFlagMaskControl=1)
+        quartz.CGEventCreateKeyboardEvent.side_effect = ["down", "up"]
+        proc = mock.Mock(pid=123)
+        proc.poll.side_effect = [None, 0]
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.dict(sys.modules, Quartz=quartz),
+        ):
+            submit = bench_native.sender(proc)
+            submit("c", control=True)
+            with self.assertRaises(RuntimeError):
+                submit("q")
+        self.assertEqual(
+            quartz.CGEventPostToPid.call_args_list,
+            [mock.call(123, "down"), mock.call(123, "up")],
+        )
+        self.assertEqual(
+            quartz.CGEventSetFlags.call_args_list,
+            [mock.call("down", 1), mock.call("up", 1)],
+        )
 
 
 class BenchmarkIsolationTests(unittest.TestCase):
@@ -41,6 +65,7 @@ log.write_text("benchmark", encoding="ascii")
             self.assertEqual(log.read_text(encoding="ascii"), "benchmark")
 
 
+@unittest.skipUnless(bench_input.X11, "requires X11 mocks and POSIX signals")
 class BenchmarkShutdownTests(unittest.TestCase):
     def setUp(self):
         home = tempfile.TemporaryDirectory()

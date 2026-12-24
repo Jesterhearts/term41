@@ -377,6 +377,12 @@ Ctrl+C while another process continuously writes to the same PTY. It reports the
 time from X11 event submission to the foreground process reading a byte or handling SIGINT. Display
 scanout and physical keyboard latency are outside this measurement.
 
+On macOS use `uv run --with pyobjc-framework-Quartz scripts/bench_input.py target/release/term41`
+and allow Accessibility access for event delivery. Use a US keyboard layout. On Windows run
+`python scripts/bench_input.py target\release\term41.exe`. Windows measures ordinary keys only.
+These runs use events targeted at the benchmark process. Native configuration paths may still use
+your desktop settings. Compare runs on the same platform. `--visual` requires X11.
+
 Run `--visual` separately with the benchmark window visible. It writes numbered lines for five
 seconds and compares successive pixel samples from the window. It also enables
 `term41_freshness=trace` to measure time from snapshot publication to the first successful

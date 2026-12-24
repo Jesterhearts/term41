@@ -1,12 +1,12 @@
-"""Measure first paint and X11 key delivery under continuous PTY output.
+"""Measure first paint and key delivery under continuous PTY output.
 
 Run after cargo build --release, with no builds or tests running:
     uv run --with python-xlib scripts/bench_input.py target/release/term41
 
-Uses an isolated home and X11 events addressed only to the benchmark PID.
-Latency includes X11 dispatch, the terminal and the foreground process.
-It excludes physical keyboard and display latency. Requires Linux and X11.
-Use --visual for a separate five-second snapshot and window pixel check.
+Uses events addressed only to the benchmark PID. Latency includes event
+dispatch, the terminal and the foreground process. It excludes physical
+keyboard and display latency. Windows measures ordinary keys only.
+On X11 use --visual for a separate five-second snapshot and window pixel check.
 The trace measures live frames from ordinary output without synchronized updates.
 """
 
@@ -19,14 +19,23 @@ import subprocess
 import sys
 import tempfile
 import time
-import tty
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
-from Xlib import X, display, protocol
+X11 = sys.platform.startswith("linux")
+if X11:
+    from Xlib import X, display, protocol
+elif __package__:
+    from . import bench_native
+else:
+    import bench_native
 
 
 def flood(path, visual):
+    if sys.platform == "win32":
+        return bench_native.windows_flood(path)
+    import tty
+
     tty.setcbreak(0)
     with open(path, "w", buffering=1) as events:
 
@@ -60,6 +69,8 @@ def flood(path, visual):
 @contextmanager
 def launch(binary, home, *args, output=subprocess.PIPE, log="info"):
     env = dict(os.environ, RUST_LOG=log, HOME=home, XDG_RUNTIME_DIR=home)
+    if sys.platform == "win32":
+        env["USERPROFILE"] = str(home)
     for name in (
         "WAYLAND_DISPLAY",
         "WAYLAND_SOCKET",
@@ -112,7 +123,10 @@ def finish_process(proc, exit_timeout, terminate_timeout):
 
 
 def first_paint(binary, home):
-    with launch(binary, home, "/bin/sh", "-c", "echo ready; sleep 0.15") as proc:
+    command = ["/bin/sh", "-c", "echo ready; sleep 0.15"]
+    if sys.platform == "win32":
+        command = [sys.executable, "-c", "import time; print('ready'); time.sleep(.15)"]
+    with launch(binary, home, *command) as proc:
         log = finish_process(proc, exit_timeout=1, terminate_timeout=5)
         match = re.search(rb"TTFP: (\d+) ms", log)
         if not match:
@@ -237,8 +251,8 @@ def measure_freshness(window, progress, log):
 
 def measure(args, home):
     with (
-        closing(display.Display()) as server,
-        tempfile.NamedTemporaryFile("r", dir=home) as events,
+        closing(display.Display()) if X11 else nullcontext() as server,
+        open(Path(home) / "events", "w+") as events,
         tempfile.TemporaryFile(dir=home) as log,
         launch(
             args.binary,
@@ -254,20 +268,29 @@ def measure(args, home):
         try:
             time.sleep(2.5)
             receive(events, "ready")
-            window = find_window(server, proc.pid)
+            if X11:
+                window = find_window(server, proc.pid)
+
+                def submit(symbol, control=False):
+                    send(server, window, symbol, control)
+            else:
+                submit = bench_native.sender(proc)
             progress = Path(events.name + ".bytes")
             if args.visual:
                 measure_freshness(window, progress, log)
-                send(server, window, "q")
+                submit("q")
                 return
-            for kind, symbol in (("key", "a"), ("interrupt", "c")):
+            trials = [("key", "a")]
+            if sys.platform != "win32":
+                trials.append(("interrupt", "c"))
+            for kind, symbol in trials:
                 values = []
                 initial = int.from_bytes(progress.read_bytes(), "little")
                 began = time.monotonic()
                 for _ in range(args.samples):
                     time.sleep(0.037)
                     start = time.monotonic_ns()
-                    send(server, window, symbol, kind == "interrupt")
+                    submit(symbol, kind == "interrupt")
                     values.append((receive(events, kind) - start) / 1e6)
                 p95 = sorted(values)[(95 * len(values) - 1) // 100]
                 late = sum(v >= 1000 / args.hz for v in values)
@@ -279,7 +302,7 @@ def measure(args, home):
                     f"{kind} ms: median {statistics.median(values):.3f}, p95 {p95:.3f}, max {max(values):.3f}; "
                     f"{late}/{len(values)} at least one frame at {args.hz} Hz; PTY writes {rate:.1f} MiB/s"
                 )
-            send(server, window, "q")
+            submit("q")
         finally:
             finish_process(proc, exit_timeout=2, terminate_timeout=2)
 
@@ -298,6 +321,8 @@ if __name__ == "__main__":
         parser.add_argument("--samples", type=int, default=100)
         parser.add_argument("--hz", type=float, default=60)
         args = parser.parse_args()
+        if args.visual and not X11:
+            parser.error("--visual requires X11")
         if args.samples < 1 or args.hz <= 0:
             parser.error("samples and hz must be positive")
         with tempfile.TemporaryDirectory() as home:
