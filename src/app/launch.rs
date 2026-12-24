@@ -1374,6 +1374,7 @@ impl AppHost {
         };
 
         let input_state = Arc::new(Mutex::new(InputState {
+            first_paint_started_at: Some(start_time),
             keybindings: config.keybindings.clone(),
             command_editor_config: config.command_editor.clone(),
             tab_count: tabs.len(),
@@ -1399,7 +1400,7 @@ impl AppHost {
                 next_redraw: None,
                 release_tx: Some(startup_release_tx),
                 script_output: None,
-                first_paint_pending: true,
+                #[cfg(feature = "hardware-accelerated")]
                 start_time,
                 #[cfg(feature = "hardware-accelerated")]
                 app_started: self.start_time,

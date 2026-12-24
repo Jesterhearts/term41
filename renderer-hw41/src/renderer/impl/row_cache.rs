@@ -17,8 +17,10 @@ use renderer41::layout::snapshot_row_y_edges;
 use renderer41::paint::ImageCoverage;
 use renderer41::paint::ImageCoverageBand;
 use renderer41::paint::blink_animation_enabled;
+use renderer41::paint::block_cursor_columns;
 use renderer41::paint::cell_background_spans;
 use renderer41::paint::raw_blink_attrs;
+use renderer41::paint::resolve_painted_row_cell;
 use renderer41::row_cache::RowChanges;
 use renderer41::text::raster_terminal_glyph_x;
 use renderer41::text::raster_terminal_glyph_y;
@@ -42,7 +44,6 @@ use super::gutter_fill_bg_for_col0;
 use super::pack_color;
 use super::push_fg_quad;
 use super::push_rect;
-use super::resolve_painted_cell;
 use super::row_hidden_by_sticky_prompt;
 use super::visible_row_cols;
 
@@ -452,11 +453,13 @@ fn append_row_geometry(
     let has_wallpaper = renderer.has_wallpaper();
     let visible_cols = visible_row_cols(snap, snap_row);
     let mut cutouts: Vec<LayerRect> = Vec::new();
+    let block_cursor = cursor_state.block_cursor();
+    let cursor_columns = block_cursor_columns(snap_row, row, block_cursor);
 
     for col in 0..visible_cols {
         let x = col as f32 * effective_cell_w + layout.gutter_px;
-        let block_cursor = cursor_state.block_cursor();
-        let painted = resolve_painted_cell(snap, snap_row, row, col, block_cursor, has_wallpaper);
+        let painted =
+            resolve_painted_row_cell(snap, snap_row, col, cursor_columns.as_ref(), has_wallpaper);
         if col == 0
             && layout.gutter_px > 0.0
             && let Some(gutter_bg) =

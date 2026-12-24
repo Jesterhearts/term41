@@ -36,7 +36,6 @@ use renderer41::paint::build_tab_bar_plan;
 use renderer41::paint::centered_ink_origin_x;
 use renderer41::paint::fitted_ink_origin_y;
 use renderer41::paint::gutter_fill_bg_for_col0;
-use renderer41::paint::resolve_painted_cell;
 use renderer41::paint::visible_row_cols;
 use renderer41::row_cache::SnapshotRows;
 use renderer41::text::collect_row_glyphs;

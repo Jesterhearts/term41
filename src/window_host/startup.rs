@@ -217,15 +217,11 @@ pub(crate) fn present_startup_frame(
             tab_slots,
             &tabs,
         );
-        if let Some(elapsed) = record_first_paint(&mut host.startup, Instant::now()) {
-            tracing::info!("TTFP: {} ms", elapsed.as_millis());
-        }
-        {
-            let mut state = host.render.input_state.lock();
-            state.last_presented_tab = Some(tab_id);
-            state.presented_tab_bar = Some(tab_bar);
-            state.image_tooltips_possible = frame.image_tooltips_possible();
-        }
+        host.render.input_state.lock().record_terminal_presentation(
+            tab_id,
+            tab_bar,
+            frame.image_tooltips_possible(),
+        );
         if frame.acknowledge_launch(&mut host.startup.launch_presented) {
             host.render
                 .event_proxy
@@ -233,15 +229,6 @@ pub(crate) fn present_startup_frame(
         }
     }
     finish_software_presentation(&mut host.startup, window, delay)
-}
-
-// A pending terminal frame can paint before the launch is acknowledged.
-// Replacing the presenter after GPU fallback must not restart the timer.
-fn record_first_paint(
-    startup: &mut StartupState,
-    now: Instant,
-) -> Option<Duration> {
-    std::mem::take(&mut startup.first_paint_pending).then(|| now.duration_since(startup.start_time))
 }
 
 fn finish_software_presentation<E>(
@@ -299,23 +286,6 @@ fn established_surfaces_keep_retrying_after_the_startup_failure_limit() {
             Some(Duration::from_secs(1))
         );
     }
-}
-
-#[cfg(test)]
-#[test]
-fn first_paint_measures_each_window_launch_once() {
-    let (mut host, _) = super::headless_host();
-    let launch = Instant::now() + Duration::from_secs(60);
-    host.startup.start_time = launch;
-    let paint = launch + Duration::from_millis(12);
-    assert_eq!(
-        record_first_paint(&mut host.startup, paint),
-        Some(Duration::from_millis(12))
-    );
-    assert_eq!(
-        record_first_paint(&mut host.startup, paint + Duration::from_secs(1)),
-        None
-    );
 }
 
 #[cfg(all(test, unix))]

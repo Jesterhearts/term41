@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use config41::ColorPalette;
 use config41::CursorShape;
 use font41::attrs::CellAttrs;
@@ -428,6 +430,33 @@ pub fn resolve_painted_cell(
     block_cursor: Option<(u32, u32)>,
     has_background_image: bool,
 ) -> PaintedCell {
+    let cursor_columns = block_cursor_columns(snap_row, row, block_cursor);
+    resolve_painted_row_cell(
+        snap,
+        snap_row,
+        col,
+        cursor_columns.as_ref(),
+        has_background_image,
+    )
+}
+
+/// Resolve the block cursor's painted columns before iterating over a row.
+pub fn block_cursor_columns(
+    snap_row: &RowSnapshot,
+    row: u32,
+    block_cursor: Option<(u32, u32)>,
+) -> Option<Range<u32>> {
+    let (cursor_row, cursor_col) = block_cursor?;
+    (cursor_row == row).then(|| text_columns(snap_row, cursor_col))
+}
+
+pub fn resolve_painted_row_cell(
+    snap: &TermSnapshot,
+    snap_row: &RowSnapshot,
+    col: u32,
+    cursor_columns: Option<&Range<u32>>,
+    has_background_image: bool,
+) -> PaintedCell {
     let selected = snap_row
         .selected
         .get(col as usize)
@@ -440,9 +469,7 @@ pub fn resolve_painted_cell(
         .copied()
         .unwrap_or(false);
     let cell_attrs = snap_row.attrs[col as usize];
-    let block_cursor_here = block_cursor.is_some_and(|(cursor_row, cursor_col)| {
-        cursor_row == row && text_columns(snap_row, cursor_col).contains(&col)
-    });
+    let block_cursor_here = cursor_columns.is_some_and(|columns| columns.contains(&col));
     let (base_fg, base_bg, background_source) = resolve_dec_color_cell(
         snap,
         &snap_row.fg[col as usize],
@@ -1015,6 +1042,24 @@ mod tests {
                 !resolve_painted_cell(snap, row, 0, 2, Some((0, cursor_col)), false)
                     .fill_is_block_cursor
             );
+        }
+    }
+
+    #[test]
+    fn row_block_cursor_covers_sized_text_from_its_last_column() {
+        let mut terminal = terminal41::test_support::TestTerm::new_80x24();
+        terminal.process(b"A\x1b]66;w=3;B\x07");
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut terminal.inner);
+        let snap = output.output_buffer();
+        let row = &snap.rows[0];
+        let cursor = Some((0, 3));
+
+        assert_eq!(block_cursor_columns(row, 1, cursor), None);
+        let columns = block_cursor_columns(row, 0, cursor);
+        assert_eq!(columns, Some(1..4));
+        for col in 0..5 {
+            let painted = resolve_painted_row_cell(snap, row, col, columns.as_ref(), false);
+            assert_eq!(painted.fill_is_block_cursor, (1..4).contains(&col));
         }
     }
 

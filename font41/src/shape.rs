@@ -49,23 +49,26 @@ pub(crate) fn shape_row(
     drcs: Option<drcs::Context<'_>>,
     fit_oversized: bool,
 ) -> Vec<ShapedGlyph> {
-    if cells.is_empty() {
+    if cells.iter().all(|cell| cell.is_empty() || cell == " ") {
         return vec![];
+    }
+
+    trace!(
+        "shaping row: cells={:?}",
+        cells.iter().map(|cell| cell.as_str()).collect::<Vec<_>>()
+    );
+
+    let mut has_glyph = vec![false; cells.len()];
+    let mut result = Vec::new();
+    add_synthetic_glyphs(cells, &mut has_glyph, &mut result, drcs);
+    if all_visible_cells_covered(cells, &has_glyph) {
+        return result;
     }
 
     let fonts = font_system.fonts.clone();
     let font_faces = &fonts.faces;
     let family_variants = &fonts.families;
     let final_font_index = fonts.final_font_index();
-
-    trace!(
-        "shaping row: cells={:?}",
-        if cells.iter().all(|c| c.is_empty() || c == " ") {
-            vec!["<all empty>"]
-        } else {
-            cells.iter().map(|c| c.as_str()).collect::<Vec<_>>()
-        }
-    );
 
     let (row_text, col_map) = row_text_and_col_map(cells);
     let wants_color: Vec<bool> = cells
@@ -87,14 +90,7 @@ pub(crate) fn shape_row(
         nerd_symbol_font_index,
     );
 
-    let mut has_glyph = vec![false; cells.len()];
-    let mut result: Vec<ShapedGlyph> = Vec::with_capacity(cells.len());
-    add_synthetic_glyphs(cells, &mut has_glyph, &mut result, drcs);
-
-    if all_visible_cells_covered(cells, &has_glyph) {
-        return result;
-    }
-
+    result.reserve_exact(cells.len() - result.len());
     shape_with_font_fallback(
         font_system,
         ShapeFallbackInputs {
@@ -1349,6 +1345,24 @@ mod tests {
                 eprintln!("{name} {n}: sorted {baseline:.1}, candidate {candidate:.1} ns/run");
             }
         }
+    }
+
+    #[test]
+    fn blank_and_synthetic_rows_emit_only_defined_glyphs() {
+        let mut fonts = FontSystem::embedded(16.0, 1);
+        let blank = [SmolStr::default(), SmolStr::new(" ")];
+        assert!(fonts.shape_row(&blank, &[CellAttrs::empty(); 2]).is_empty());
+
+        let cells = [
+            crate::encode_drcs_cell(1).unwrap(),
+            SmolStr::new("\u{2588}"),
+            SmolStr::new(" "),
+        ];
+        let glyphs = fonts.shape_row(&cells, &[CellAttrs::empty(); 3]);
+        assert_eq!(glyphs.len(), 1);
+        assert_eq!(glyphs[0].col, 1);
+        assert_eq!(glyphs[0].font_index, legacy::FONT_INDEX);
+        assert_eq!(glyphs[0].glyph_id, 0x2588);
     }
 
     #[test]

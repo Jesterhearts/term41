@@ -12,9 +12,12 @@ use unicode_segmentation::UnicodeSegmentation;
 use utils41::lerp_u8;
 
 use crate::paint::blink_animation_enabled;
+use crate::paint::block_cursor_columns;
 use crate::paint::bold_glyph_enabled;
 use crate::paint::pixel_edge;
+#[cfg(test)]
 use crate::paint::resolve_painted_cell;
+use crate::paint::resolve_painted_row_cell;
 use crate::paint::row_paintable_cols;
 
 pub(crate) fn char_prefix(
@@ -453,10 +456,17 @@ pub fn collect_row_glyphs(
         }
         &plain_cells
     };
+    let cursor_columns = block_cursor_columns(snap_row, row, block_cursor);
     let foregrounds = (0..cells.len())
         .map(|col| {
-            let color =
-                resolve_painted_cell(snap, snap_row, row, col as u32, block_cursor, false).fg;
+            let color = resolve_painted_row_cell(
+                snap,
+                snap_row,
+                col as u32,
+                cursor_columns.as_ref(),
+                false,
+            )
+            .fg;
             u32::from_be_bytes([color.alpha, color.red, color.green, color.blue])
         })
         .collect::<Vec<_>>();
@@ -534,10 +544,7 @@ pub fn collect_row_glyphs(
             if sg.font_index == font41::DRCS_FONT_INDEX && sg.cells_wide == 2 {
                 let next = usize::from(col) + 1;
                 if next >= visible_cols as usize
-                    || snap_row
-                        .sized_text
-                        .iter()
-                        .any(|slice| slice.columns().contains(&next))
+                    || snap_row.sized_text_at(next).is_some()
                     || !matches!(snap_row.cells[next].as_str(), "" | " ")
                 {
                     sg.cells_wide = 1;

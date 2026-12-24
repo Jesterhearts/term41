@@ -435,6 +435,7 @@ pub(crate) struct InputState {
     pub(crate) tab_order: Vec<TabId>,
     pub(crate) last_presented_tab: Option<TabId>,
     pub(crate) presented_tab_bar: Option<renderer::tab_presentation::PresentedTabBar>,
+    pub(crate) first_paint_started_at: Option<Instant>,
     pub(crate) tab_focus_generation: u64,
     pub(crate) tab_drag: Option<TabDrag>,
     pub(crate) tab_drop_slot: Option<super::TabDropSlot>,
@@ -461,6 +462,22 @@ pub(crate) struct InputState {
 }
 
 impl InputState {
+    pub(crate) fn record_terminal_presentation(
+        &mut self,
+        tab_id: TabId,
+        tab_bar: renderer::tab_presentation::PresentedTabBar,
+        image_tooltips_possible: bool,
+    ) {
+        // A pending terminal frame can paint before launch is acknowledged.
+        // Both presenters share the timer across surface failures and handoffs.
+        if let Some(started_at) = self.first_paint_started_at.take() {
+            tracing::info!("TTFP: {} ms", started_at.elapsed().as_millis());
+        }
+        self.last_presented_tab = Some(tab_id);
+        self.presented_tab_bar = Some(tab_bar);
+        self.image_tooltips_possible = image_tooltips_possible;
+    }
+
     pub(crate) fn invalidate_command_editor_completion_views(&mut self) {
         if !self.command_editor_config.enabled {
             self.command_editor_views.clear();
@@ -593,7 +610,7 @@ pub(crate) struct StartupState {
     pub(crate) next_redraw: Option<Instant>,
     pub(crate) release_tx: Option<mpsc::SyncSender<Vec<Tab>>>,
     pub(crate) script_output: Option<crate::renderer::script_status::SoftwareScriptOutput>,
-    pub(crate) first_paint_pending: bool,
+    #[cfg(feature = "hardware-accelerated")]
     pub(crate) start_time: Instant,
     #[cfg(feature = "hardware-accelerated")]
     pub(crate) app_started: Instant,

@@ -9,10 +9,11 @@ use renderer41::layout::snapshot_row_y_edges;
 use renderer41::paint::ImageCoverage;
 use renderer41::paint::TextCursor;
 use renderer41::paint::blink_animation_enabled;
+use renderer41::paint::block_cursor_columns;
 use renderer41::paint::cell_background_spans;
 use renderer41::paint::gutter_fill_bg_for_col0;
 use renderer41::paint::pixel_edge;
-use renderer41::paint::resolve_painted_cell;
+use renderer41::paint::resolve_painted_row_cell;
 use renderer41::paint::text_cursor;
 use renderer41::paint::visible_row_cols;
 use renderer41::text::drcs_geometry_class;
@@ -137,8 +138,10 @@ pub(super) fn paint_backgrounds(
         } = drawable;
         let index = row.screen_row;
         let coverage = deep_image_coverage.for_row(top, bottom);
+        let cursor_columns = block_cursor_columns(row, index, block_cursor);
         for col in 0..visible_cols {
-            let painted = resolve_painted_cell(snap, row, index, col, block_cursor, has_wallpaper);
+            let painted =
+                resolve_painted_row_cell(snap, row, col, cursor_columns.as_ref(), has_wallpaper);
             if col == 0
                 && gutter_w > 0.0
                 && let Some(gutter_bg) =
@@ -310,6 +313,7 @@ fn paint_decorations(
         block_cursor,
         ..
     } = *drawable;
+    let cursor_columns = block_cursor_columns(row, row.screen_row, block_cursor);
     for col in 0..visible_cols {
         let attrs = row.attrs[col as usize];
         if attrs.contains(CellAttrs::HIDDEN)
@@ -327,7 +331,7 @@ fn paint_decorations(
         }
         let cell_x = layout.gutter_px + col as f32 * cell_w;
         let painted =
-            resolve_painted_cell(snap, row, row.screen_row, col, block_cursor, has_wallpaper);
+            resolve_painted_row_cell(snap, row, col, cursor_columns.as_ref(), has_wallpaper);
         renderer41::decorations::cell_decoration_spans(
             snap,
             row,

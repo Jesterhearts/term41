@@ -4,7 +4,8 @@ use config41::CursorShape;
 use font41::FontSystem;
 use font41::attrs::CellAttrs;
 use renderer41::paint::background_paint;
-use renderer41::paint::resolve_painted_cell;
+use renderer41::paint::block_cursor_columns;
+use renderer41::paint::resolve_painted_row_cell;
 use renderer41::paint::terminal_base_paint;
 use renderer41::paint::visible_row_cols;
 use renderer41::text::truncate_label;
@@ -133,6 +134,7 @@ fn paint_terminal_thumbnail(
             let visible_cols = visible_row_cols(snap, row) as usize;
             let columns_per_cell = u64::from(row.line_attr.text_layout().0.columns_per_cell());
             let column_units = COLS as u64 * columns_per_cell;
+            let cursor_columns = block_cursor_columns(row, row.screen_row, block_cursor);
             for (x, marked) in marked.iter_mut().enumerate() {
                 let pixel_left = x as u64 * source_cols;
                 let first_col = (pixel_left / column_units) as usize;
@@ -153,14 +155,8 @@ fn paint_terminal_thumbnail(
                     continue;
                 }
                 let col = mark_col.unwrap_or(first_col);
-                let cell = resolve_painted_cell(
-                    snap,
-                    row,
-                    row.screen_row,
-                    col as u32,
-                    block_cursor,
-                    false,
-                );
+                let cell =
+                    resolve_painted_row_cell(snap, row, col as u32, cursor_columns.as_ref(), false);
                 let bg = cell
                     .fill_bg
                     .map_or(base, |fill| background_paint(fill, 255, false).color);

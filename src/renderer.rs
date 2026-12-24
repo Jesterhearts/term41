@@ -2341,12 +2341,11 @@ impl RenderHost {
         self.tab_spark_visible = presented.tab_spark_animates;
         self.terminal_area_suspended = frame.mode().is_frozen();
         self.last_rendered_tab_id = Some(active_tab_id);
-        {
-            let mut state = self.input_state.lock();
-            state.last_presented_tab = Some(active_tab_id);
-            state.presented_tab_bar = Some(tab_bar);
-            state.image_tooltips_possible = image_tooltips_possible;
-        }
+        self.input_state.lock().record_terminal_presentation(
+            active_tab_id,
+            tab_bar,
+            image_tooltips_possible,
+        );
         if frame.acknowledge_launch(&mut self.launch_presented) {
             tracing::debug!("Presented first GPU frame");
             self.proxy
@@ -2793,6 +2792,80 @@ fn terminal_blink_wait(
         return None;
     }
     cursor.into_iter().chain(text).min()
+}
+
+#[cfg(all(test, unix, feature = "hardware-accelerated"))]
+#[test]
+fn first_paint_is_recorded_once_in_either_presenter_order() {
+    for software_first in [false, true] {
+        let (mut window, _) = headless_host();
+        let tab_id = TabId(1);
+        let mut renderer = test_support::connect_renderer(&mut window, tab_id);
+        let (tab, _, _reader) = test_support::test_tab_pty(tab_id, "exec cat");
+        let shared = window.render.input_state.clone();
+        shared.lock().first_paint_started_at = Some(Instant::now());
+
+        let trace = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(trace.reopen().unwrap()))
+            .finish();
+        let tab_bar = || PresentedTabBar::new(640, 8, 16, Vec::new(), &[]);
+        let software = || {
+            shared
+                .lock()
+                .record_terminal_presentation(tab_id, tab_bar(), false);
+        };
+        let samples = || {
+            std::fs::read_to_string(trace.path())
+                .unwrap()
+                .matches("TTFP: ")
+                .count()
+        };
+        let snapshot = tab.snapshot_output.lock().read().clone();
+        tracing::subscriber::with_default(subscriber, || {
+            assert_eq!(samples(), 0);
+            if software_first {
+                software();
+                assert_eq!(samples(), 1);
+            } else {
+                window.startup.present_failures = crate::window_host::MAX_PRESENT_FAILURES;
+            }
+            let (reply, released) = mpsc::sync_channel(1);
+            window
+                .handle_message(WindowMessage::ReleaseStartupSurface { reply })
+                .unwrap();
+            assert_eq!(released.try_recv(), Ok(()));
+            assert_eq!(samples(), usize::from(software_first));
+            renderer.record_tab_presentation(
+                TabPresentation {
+                    id: tab_id,
+                    route: tab.route.clone(),
+                    frame: prepare_terminal_frame(
+                        &snapshot,
+                        &tab.route,
+                        &tab.terminal,
+                        false,
+                        |_| 16.0,
+                        None,
+                    ),
+                    tab_bar: tab_bar(),
+                    image_tooltips_possible: false,
+                },
+                PresentedScene {
+                    frame: renderer_hw41::PresentedFrame {
+                        ime_anchor: None,
+                        surface_width: 640,
+                    },
+                    tab_spark_animates: false,
+                },
+            );
+            assert_eq!(samples(), 1);
+            software();
+            assert_eq!(samples(), 1);
+        });
+    }
 }
 
 #[cfg(all(test, unix, feature = "hardware-accelerated"))]
