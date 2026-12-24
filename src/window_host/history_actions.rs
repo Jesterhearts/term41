@@ -1039,11 +1039,14 @@ fn shell_history_entries(
                     &options,
                     Some((path, ShellHistorySource::Zsh)),
                 ),
-                Some(ShellHistoryFile::Fish(path)) => shellhist41::load_reported_shell_history(
-                    context,
-                    &options,
-                    Some((path, ShellHistorySource::Fish)),
-                ),
+                Some(ShellHistoryFile::Fish(path)) => {
+                    shellhist41::load_reported_shell_history_with_shell(
+                        context,
+                        &options,
+                        Some((path, ShellHistorySource::Fish)),
+                        Some(executable),
+                    )
+                }
                 Some(ShellHistoryFile::Atuin(path)) => shellhist41::load_reported_shell_history(
                     context,
                     &options,

@@ -63,8 +63,10 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
     if __term41_physical=$(builtin pwd -P && printf .); then
       __term41_physical=${__term41_physical%$'\n.'}
       printf '\e]133;P;term41=@TERM41_PROMPT_TOKEN@;file://localhost%s\a' "$(__term41_percent_encode "$__term41_physical")"
-      __term41_emit_history "$__term41_physical"
+    else
+      __term41_physical=
     fi
+    __term41_emit_history "$__term41_physical"
   }
 
   __term41_emit_history() {
@@ -76,7 +78,8 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
     fi
     if [[ -n ${ATUIN_SESSION:-}${ATUIN_HISTORY_ID:-} ]]; then
       local __term41_atuin
-      if __term41_atuin=$(whence -p atuin); then
+      if __term41_atuin=$(whence -p atuin) &&
+         [[ $__term41_atuin == /* || -n $1 ]]; then
         if [[ $__term41_atuin != /* ]]; then
           __term41_atuin="$1/$__term41_atuin"
         fi
@@ -84,7 +87,9 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
         return
       fi
     fi
-    if [[ -z $__term41_history || ${SAVEHIST:-0} == 0 ]]; then
+    # A relative history path needs a verified working directory.
+    if [[ -z $__term41_history || ${SAVEHIST:-0} == 0 ||
+          ( $__term41_history != /* && -z $1 ) ]]; then
       __term41_zsh_history_filtered=1
       printf '\e]133;H;term41=@TERM41_PROMPT_TOKEN@;disabled\a'
       return
@@ -521,6 +526,68 @@ exit $?
         assert_eq!(&markers[4..7], ["disabled"; 3]);
         assert!(markers[7].starts_with("atuin;file://localhost"));
         assert!(markers[7].ends_with("/atuin"));
+    }
+
+    #[test]
+    #[ignore = "requires Zsh on PATH; run the shell integration tests explicitly"]
+    fn zsh_history_policy_without_a_physical_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = crate::create_temp_dir().unwrap();
+        let atuin = root.join("atuin");
+        fs::write(&atuin, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&atuin, fs::Permissions::from_mode(0o700)).unwrap();
+        let script = format!(
+            r#"
+            unset __TERM41_SHELL_INTEGRATION_INSTALLED ATUIN_SESSION ATUIN_HISTORY_ID
+            {hook}
+            disable pwd
+            unset HISTFILE
+            SAVEHIST=100
+            __term41_precmd
+            __term41_preexec 'echo private'
+            HISTFILE="$PWD/history"
+            SAVEHIST=0
+            __term41_precmd
+            __term41_preexec 'echo private'
+            SAVEHIST=100
+            HISTFILE=relative
+            __term41_precmd
+            __term41_preexec 'echo private'
+            export PATH=. ATUIN_SESSION=synthetic
+            HISTFILE="$PWD/history"
+            __term41_precmd
+            export PATH="$PWD"
+            HISTFILE=relative
+            __term41_precmd
+            "#,
+            hook = crate::render_hook(ZSH_HOOK, "test-token"),
+        );
+        let output = std::process::Command::new(zsh_program())
+            .args(["-fc", &script])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!stdout.contains("\x1b]133;P;"));
+        let history: Vec<_> = stdout
+            .split("\x1b]133;H;term41=test-token;")
+            .skip(1)
+            .filter_map(|part| part.split_once('\x07').map(|(marker, _)| marker))
+            .collect();
+        assert_eq!(history.len(), 5, "{history:?}");
+        assert_eq!(&history[..3], ["disabled"; 3]);
+        assert!(history[3].starts_with("zsh;file://localhost/"));
+        assert!(history[3].ends_with("/history"));
+        assert!(history[4].starts_with("atuin;file://localhost/"));
+        assert!(history[4].ends_with("/atuin"));
+        let commands: Vec<_> = osc133_markers(&stdout)
+            .into_iter()
+            .filter_map(|marker| marker.strip_prefix("C;term41=test-token;"))
+            .collect();
+        assert_eq!(commands, ["zsh-history-filtered"; 3]);
     }
 
     #[test]

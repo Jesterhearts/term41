@@ -304,6 +304,17 @@ pub fn load_reported_shell_history(
     options: &ShellHistoryOptions,
     file: Option<(&Path, ShellHistorySource)>,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
+    load_reported_shell_history_with_shell(context, options, file, None)
+}
+
+/// Read reported history, using the original PTY executable for Fish when
+/// provided. Without it, use the session's SHELL or search PATH for Fish.
+pub fn load_reported_shell_history_with_shell(
+    context: ShellHistoryContext<'_>,
+    options: &ShellHistoryOptions,
+    file: Option<(&Path, ShellHistorySource)>,
+    shell: Option<OsString>,
+) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
     if let Some((program, ShellHistorySource::Atuin)) = file {
         if !options.prefer_atuin {
             return Ok(Vec::new());
@@ -318,7 +329,7 @@ pub fn load_reported_shell_history(
     }
     match file {
         Some((path, ShellHistorySource::Fish)) => {
-            load_reported_fish_history(context, path, options)
+            load_reported_fish_history(context, path, options, shell)
         }
         Some((path, source)) => load_history_file(path, source, options),
         None => Ok(Vec::new()),
@@ -583,6 +594,7 @@ fn load_reported_fish_history(
     context: ShellHistoryContext<'_>,
     history: &Path,
     options: &ShellHistoryOptions,
+    shell: Option<OsString>,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
     let session = history
         .file_name()
@@ -595,9 +607,12 @@ fn load_reported_fish_history(
         .filter(|dir| dir.file_name() == Some(OsStr::new("fish")))
         .and_then(Path::parent)
         .ok_or(ShellHistoryError::HistoryFileMissing)?;
-    let shell = context
-        .shell()
-        .filter(|shell| detect_shell_provider(Some(shell)) == Some(ShellHistorySource::Fish))
+    let shell = shell
+        .or_else(|| {
+            context.shell().filter(|shell| {
+                detect_shell_provider(Some(shell)) == Some(ShellHistorySource::Fish)
+            })
+        })
         .or_else(|| context.find_on_path("fish").map(PathBuf::into_os_string))
         .ok_or(ShellHistoryError::UnsupportedShell(None))?;
     let mut environment = context
@@ -1409,7 +1424,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let launch = root.join("launch");
         fs::create_dir(&launch).unwrap();
-        let fish = root.join("fish");
+        let fish = root.join("launched-fish");
         fs::write(
             &fish,
             b"#!/bin/sh\n[ \"$(pwd -P)\" = \"$HOME\" ] && \
@@ -1418,6 +1433,13 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&fish, fs::Permissions::from_mode(0o700)).unwrap();
+        let preferred_fish = root.join("fish");
+        fs::write(
+            &preferred_fish,
+            b"#!/bin/sh\nprintf 'login shell entry\\000'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&preferred_fish, fs::Permissions::from_mode(0o700)).unwrap();
         let atuin = root.join("atuin");
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/atuin-provider.sh");
@@ -1426,7 +1448,7 @@ mod tests {
         let history = root.join("data/fish/project_history");
         let environment = [
             ("HOME".into(), root.clone().into_os_string()),
-            ("SHELL".into(), fish.into_os_string()),
+            ("SHELL".into(), preferred_fish.into_os_string()),
         ];
         let context = ShellHistoryContext {
             environment: Some(&environment),
@@ -1441,10 +1463,17 @@ mod tests {
 
         let before = load_reported_shell_history(context, &options, atuin_history).unwrap();
         fs::remove_dir(&launch).unwrap();
-        let fish_entries = load_reported_shell_history(context, &options, fish_history);
+        let login_shell_entries = load_reported_shell_history(context, &options, fish_history);
+        let fish_entries = load_reported_shell_history_with_shell(
+            context,
+            &options,
+            fish_history,
+            Some(fish.into_os_string()),
+        );
         let atuin_entries = load_reported_shell_history(context, &options, atuin_history);
         fs::remove_dir_all(root).unwrap();
 
+        assert_eq!(login_shell_entries.unwrap()[0].command, "login shell entry");
         assert_eq!(fish_entries.unwrap()[0].command, "fish entry");
         assert_eq!(atuin_entries.unwrap(), before);
     }
