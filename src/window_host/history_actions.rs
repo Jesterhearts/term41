@@ -659,8 +659,8 @@ pub(crate) fn update_history_deletion_query(
     window: Option<&Arc<Window>>,
     update: impl FnOnce(&mut String),
 ) {
-    let mut state = render.input_state.lock();
-    let Some(view) = state.history_deletion.as_mut() else {
+    let snapshot = render.input_state.lock().history_deletion.clone();
+    let Some(mut view) = snapshot else {
         return;
     };
     let mut query = view.query().to_owned();
@@ -668,8 +668,11 @@ pub(crate) fn update_history_deletion_query(
     if query == view.query() {
         return;
     }
-    set_history_deletion_query(view, query);
-    drop(state);
+    // Window events own the dialog. The renderer can still read the old
+    // results while filtering, and the new results need a fresh presentation.
+    set_history_deletion_query(&mut view, query);
+    let previous = render.input_state.lock().history_deletion.replace(view);
+    drop(previous);
     notify_interaction_changed(input, render, startup, window);
 }
 
@@ -1374,11 +1377,18 @@ pub(crate) fn show_history_deletion(
         }
         match loaded {
             Ok(mut refreshed) => {
-                if !view.query().is_empty() {
-                    set_history_deletion_query(&mut refreshed, view.query().to_owned());
-                }
-                *view = refreshed;
+                let query = view.query().to_owned();
                 drop(state);
+                if !query.is_empty() {
+                    set_history_deletion_query(&mut refreshed, query);
+                }
+                let previous = host
+                    .render
+                    .input_state
+                    .lock()
+                    .history_deletion
+                    .replace(refreshed);
+                drop(previous);
                 host.notify_interaction_changed();
             }
             Err(message) => {
@@ -1411,7 +1421,8 @@ pub(crate) fn show_history_deletion(
 
 pub(crate) fn close_history_deletion(host: &mut WindowHost) {
     host.modals.invalidate_history_lookup();
-    host.render.input_state.lock().history_deletion = None;
+    let previous = host.render.input_state.lock().history_deletion.take();
+    drop(previous);
     if host.modals.confirmation.is_none() {
         // A database refresh can return from confirmation to the filter
         // while a window-close request is waiting behind the dialog.
@@ -1509,12 +1520,13 @@ pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
         show_toast(host, message);
         return;
     }
-    let keys: Vec<_> = view
-        .displayed
-        .iter()
-        .map(|&idx| view.entries[idx].key.clone())
-        .collect();
+    let entries = Arc::clone(&view.entries);
+    let displayed = Arc::clone(&view.displayed);
     drop(state);
+    let keys: Vec<_> = displayed
+        .iter()
+        .map(|&idx| entries[idx].key.clone())
+        .collect();
     let count = keys.len();
     host.modals.confirmation = Some(Confirmation::History(HistoryConfirmation::DeleteEntries(
         keys,

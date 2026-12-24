@@ -120,11 +120,7 @@ impl CatalogKey {
     ) -> Self {
         let var = |name| launch_var(environment, name);
         let path = var("PATH");
-        let uses_working_directory = path
-            .as_deref()
-            .into_iter()
-            .flat_map(std::env::split_paths)
-            .any(|dir| !dir.is_absolute())
+        let uses_working_directory = has_relative_path_entry(path.as_deref())
             || config.binary_dirs.iter().any(|dir| !dir.is_absolute());
         Self {
             binary_dirs: config.binary_dirs.clone(),
@@ -180,7 +176,11 @@ impl CommandCatalog {
             complete,
         } = commands_in_dirs(dirs, &discovery, &mut budget);
         let mut paths = BTreeMap::new();
-        if complete {
+        // An unresolved PATH directory may contain a command that takes
+        // precedence over a configured executable.
+        let unresolved_path =
+            key.working_directory.is_none() && has_relative_path_entry(key.path.as_deref());
+        if complete && !unresolved_path {
             let configured_dirs =
                 command_dirs(None, &key.binary_dirs, key.working_directory.as_deref());
             for (comparison_key, (name, path)) in
@@ -217,6 +217,12 @@ impl CommandCatalog {
     ) -> bool {
         &self.key == key
     }
+}
+
+fn has_relative_path_entry(path: Option<&OsStr>) -> bool {
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .any(|dir| !dir.is_absolute())
 }
 
 fn command_dirs<'a>(
@@ -478,6 +484,36 @@ mod tests {
         });
         assert_eq!(&*catalog.names(), ["tool"]);
         assert!(catalog.paths().contains_key("tool"));
+    }
+
+    #[test]
+    fn unresolved_path_entries_keep_known_names_but_suppress_configured_executables() {
+        let root = tempfile::tempdir().unwrap();
+        let known = root.path().join("known");
+        let configured = root.path().join("configured");
+        for dir in [&known, &configured] {
+            fs::create_dir(dir).unwrap();
+        }
+        write_executable(known.join("on-path"));
+        write_executable(configured.join("tool"));
+        let config = CommandEditorConfig {
+            binary_dirs: vec![configured],
+            ..Default::default()
+        };
+
+        for unresolved in ["", "bin"] {
+            let path = std::env::join_paths([Path::new(unresolved), &known]).unwrap();
+            let environment = [("PATH".into(), path)];
+            let key = CatalogKey::new(&config, Some(&environment), None, None);
+            let catalog = CommandCatalog::load(key);
+            assert_eq!(catalog.names().as_ref(), ["on-path"]);
+            assert!(catalog.paths().is_empty());
+
+            let key = CatalogKey::new(&config, Some(&environment), Some(root.path()), None);
+            let catalog = CommandCatalog::load(key);
+            assert_eq!(catalog.names().as_ref(), ["on-path", "tool"]);
+            assert!(catalog.paths().contains_key("tool"));
+        }
     }
 
     #[test]

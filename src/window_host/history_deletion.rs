@@ -13,11 +13,15 @@ struct HistoryDeletionMatch {
     score: u32,
 }
 
-#[derive(Clone)]
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct HistoryDeletionEntry {
+    #[cfg(test)]
     pub(crate) command: String,
+    #[cfg(test)]
     pub(crate) cwd: String,
-    logical_cwd: std::path::PathBuf,
+    search_text: String,
+    logical_search_text: Option<String>,
+    sort_key: String,
     row: Arc<renderer41::HistoryDeletionRow>,
     pub(crate) key: history41::HistoryEntryKey,
 }
@@ -25,8 +29,8 @@ pub(crate) struct HistoryDeletionEntry {
 #[derive(Clone)]
 pub(crate) struct HistoryDeletionView {
     pub(crate) load: HistoryDeletionLoad,
-    pub(crate) entries: Vec<HistoryDeletionEntry>,
-    pub(crate) displayed: Vec<usize>,
+    pub(crate) entries: Arc<[HistoryDeletionEntry]>,
+    pub(crate) displayed: Arc<Vec<usize>>,
     render: renderer41::HistoryDeletionView,
 }
 
@@ -75,12 +79,20 @@ pub(crate) fn history_deletion_view(
         .into_iter()
         .map(|entry| {
             let cwd = entry.directory_label();
+            let logical_cwd = entry.cwd.to_string_lossy();
+            let search_text = format!("{} {cwd}", entry.command);
+            let logical_search_text =
+                (logical_cwd != cwd).then(|| format!("{} {logical_cwd}", entry.command));
             let row = Arc::new(renderer41::HistoryDeletionRow::new(&entry.command, &cwd));
             HistoryDeletionEntry {
+                search_text,
+                logical_search_text,
+                sort_key: entry.command.to_ascii_lowercase(),
                 row,
+                #[cfg(test)]
                 command: entry.command,
+                #[cfg(test)]
                 cwd,
-                logical_cwd: entry.cwd,
                 key: entry.key,
             }
         })
@@ -88,7 +100,7 @@ pub(crate) fn history_deletion_view(
     let mut view = HistoryDeletionView {
         load: HistoryDeletionLoad::Ready,
         entries,
-        displayed: Vec::new(),
+        displayed: Arc::default(),
         render: renderer41::HistoryDeletionView::new(String::new(), Arc::default()),
     };
     set_history_deletion_query(&mut view, String::new());
@@ -99,12 +111,12 @@ pub(crate) fn set_history_deletion_query(
     view: &mut HistoryDeletionView,
     query: String,
 ) {
-    view.displayed = history_deletion_displayed_entries(&query, &view.entries);
-    let rows = view
-        .displayed
+    let displayed = history_deletion_displayed_entries(&query, &view.entries);
+    let rows = displayed
         .iter()
         .map(|&idx| Arc::clone(&view.entries[idx].row))
         .collect();
+    view.displayed = Arc::new(displayed);
     view.render = renderer41::HistoryDeletionView::new(query, rows);
 }
 
@@ -134,15 +146,12 @@ fn fuzzy_history_deletion_entries(
         .iter()
         .enumerate()
         .filter_map(|(idx, entry)| {
-            let mut score_path = |cwd: &str| {
-                let text = format!("{} {cwd}", entry.command);
-                pattern.score(Utf32Str::new(text.as_str(), &mut utf32_buf), &mut matcher)
-            };
+            let mut score_path =
+                |text: &str| pattern.score(Utf32Str::new(text, &mut utf32_buf), &mut matcher);
             // Match the full query against one spelling at a time.
-            let mut score = score_path(&entry.cwd);
-            let logical_cwd = entry.logical_cwd.to_string_lossy();
-            if logical_cwd != entry.cwd {
-                score = score.max(score_path(&logical_cwd));
+            let mut score = score_path(&entry.search_text);
+            if let Some(logical_text) = &entry.logical_search_text {
+                score = score.max(score_path(logical_text));
             }
             score.map(|score| HistoryDeletionMatch { idx, score })
         })
@@ -162,12 +171,10 @@ fn history_deletion_match_order(
     right: &HistoryDeletionMatch,
     entries: &[HistoryDeletionEntry],
 ) -> std::cmp::Ordering {
-    right.score.cmp(&left.score).then_with(|| {
-        entries[left.idx]
-            .command
-            .to_ascii_lowercase()
-            .cmp(&entries[right.idx].command.to_ascii_lowercase())
-    })
+    right
+        .score
+        .cmp(&left.score)
+        .then_with(|| entries[left.idx].sort_key.cmp(&entries[right.idx].sort_key))
 }
 
 pub(crate) fn scroll_history_deletion_view(
@@ -269,10 +276,34 @@ mod tests {
         assert!(Arc::ptr_eq(&scrolled.rows, &first.rows));
         assert_eq!(scrolled.rows.len(), 10_000);
         assert_eq!(view.displayed.len(), 10_000);
-        set_history_deletion_query(&mut view, "build".into());
+        assert_eq!(view.entries[view.displayed[4_999]].command, "cargo build");
+        assert_eq!(view.entries[view.displayed[5_000]].command, "cargo test");
+
+        let (mut host, _) = super::super::test_support::headless_host();
+        let input_state = Arc::clone(&host.render.input_state);
+        let entries = Arc::clone(&view.entries);
+        input_state.lock().history_deletion = Some(view);
+        super::super::history_actions::update_history_deletion_query(
+            &host.input,
+            &mut host.render,
+            &host.startup,
+            None,
+            |query| {
+                assert!(input_state.try_lock().is_some());
+                *query = "build".into();
+            },
+        );
+
+        let state = input_state.lock();
+        let view = state.history_deletion.as_ref().unwrap();
         let filtered = view.render_view();
-        let idx = view.displayed[0];
-        assert!(Arc::ptr_eq(&filtered.rows[0], &view.entries[idx].row));
+        assert!(Arc::ptr_eq(&entries, &view.entries));
+        assert_eq!(view.displayed.len(), 5_000);
+        assert_eq!(filtered.rows.len(), view.displayed.len());
+        for (row, &idx) in filtered.rows.iter().zip(view.displayed.iter()) {
+            assert_eq!(view.entries[idx].command, "cargo build");
+            assert!(Arc::ptr_eq(row, &view.entries[idx].row));
+        }
         assert_eq!(filtered.scroll, 0);
     }
 
