@@ -72,8 +72,6 @@ pub struct PathCompletionRequest {
     word: String,
     directory: PathBuf,
     entry_prefix: String,
-    typed_entry_prefix: String,
-    completed_prefix: String,
     quote: Option<char>,
     escape_character: char,
     syntax: PathCompletionSyntax,
@@ -113,15 +111,7 @@ impl PathCompletionRequest {
         deadline: Option<Instant>,
         cache: Option<&PathCompletionCache>,
     ) -> PathCompletionResult {
-        const MAX_DIRECTORY_ENTRIES: usize = 100_000;
-        const MAX_PATH_CANDIDATES: usize = 256;
-        let candidates = path_completion_candidates(
-            &self,
-            MAX_DIRECTORY_ENTRIES,
-            MAX_PATH_CANDIDATES,
-            deadline,
-            cache,
-        );
+        let candidates = path_completion_candidates(&self, deadline, cache);
         PathCompletionResult {
             request: self,
             candidates,
@@ -153,9 +143,9 @@ impl PathCompletionResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PathCompletionCandidate {
-    pub(crate) completed_word: String,
-    pub(crate) is_dir: bool,
+pub(super) struct PathCompletionCandidate {
+    suffix: String,
+    is_dir: bool,
 }
 
 impl Ord for PathCompletionCandidate {
@@ -166,7 +156,7 @@ impl Ord for PathCompletionCandidate {
         other
             .is_dir
             .cmp(&self.is_dir)
-            .then_with(|| self.completed_word.cmp(&other.completed_word))
+            .then_with(|| self.suffix.cmp(&other.suffix))
     }
 }
 
@@ -241,7 +231,14 @@ impl PathCompletionCycle {
 
     pub(super) fn current_suffix(&self) -> Option<&str> {
         let candidate = self.candidates().get(self.index)?;
-        Some(&candidate.completed_word[self.result.request.word.len()..])
+        Some(&candidate.suffix)
+    }
+
+    pub(super) fn completed_word(
+        &self,
+        candidate: &PathCompletionCandidate,
+    ) -> String {
+        format!("{}{}", self.result.request.word, candidate.suffix)
     }
 
     pub(super) fn advance(&mut self) -> bool {
@@ -286,25 +283,15 @@ pub(super) fn path_completion_offer(
 ) -> Option<PathCompletionCycle> {
     let request = editor.path_completion_request(settings)?;
     let result = match &settings.path_completion {
-        crate::PathCompletionSource::Inline => {
-            let candidates =
-                path_completion_candidates(&request, usize::MAX, usize::MAX, None, None)?;
-            if candidates.is_empty() {
-                return None;
-            }
-            Arc::new(PathCompletionResult {
-                request,
-                candidates: Some(candidates),
-            })
-        }
+        crate::PathCompletionSource::Inline => Arc::new(request.scan()),
         crate::PathCompletionSource::Background(result) => {
             let result = result.as_ref().filter(|result| result.request == request)?;
-            if result.candidates.as_ref()?.is_empty() {
-                return None;
-            }
             Arc::clone(result)
         }
     };
+    if result.candidates.as_ref()?.is_empty() {
+        return None;
+    }
     Some(PathCompletionCycle { result, index: 0 })
 }
 
@@ -645,8 +632,7 @@ fn path_completion_request(
         return None;
     }
     let directory = path_completion_directory(current_dir, decoded_dir, expand_tilde, home)?;
-    let typed_entry_prefix = word.raw[raw_dir.len()..].to_owned();
-    if word.quote.is_none() && raw_dir.is_empty() && typed_entry_prefix.starts_with('#') {
+    if word.quote.is_none() && raw_dir.is_empty() && word.raw.starts_with('#') {
         return None;
     }
     Some(PathCompletionRequest {
@@ -656,8 +642,6 @@ fn path_completion_request(
         word: word.raw.clone(),
         directory,
         entry_prefix: entry_prefix.to_owned(),
-        typed_entry_prefix,
-        completed_prefix: raw_dir.to_owned(),
         quote: word.quote,
         escape_character: word.escape_character,
         syntax: word.syntax,
@@ -714,11 +698,10 @@ fn path_completion_directory(
 
 fn path_completion_candidates(
     request: &PathCompletionRequest,
-    max_entries: usize,
-    max_candidates: usize,
     deadline: Option<Instant>,
     cache: Option<&PathCompletionCache>,
 ) -> Option<Vec<PathCompletionCandidate>> {
+    const MAX_DIRECTORY_ENTRIES: usize = 100_000;
     const MAX_CACHED_NAME_BYTES: usize = 4 * 1024 * 1024;
     let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
     if expired() {
@@ -738,7 +721,7 @@ fn path_completion_candidates(
             let name = &listing.names[start..end];
             start = end;
             if name.starts_with(&request.entry_prefix) {
-                add_path_candidate(request, name, file_type, &mut candidates, max_candidates);
+                add_path_candidate(request, name, file_type, &mut candidates);
             }
         }
         return (!expired()).then(|| candidates.into_sorted_vec());
@@ -754,7 +737,9 @@ fn path_completion_candidates(
     if expired() {
         return None;
     }
-    let mut entries = fs::read_dir(&request.directory).ok()?.take(max_entries);
+    let mut entries = fs::read_dir(&request.directory)
+        .ok()?
+        .take(MAX_DIRECTORY_ENTRIES);
     loop {
         if expired() {
             return None;
@@ -786,7 +771,7 @@ fn path_completion_candidates(
             }
         }
         if matches {
-            add_path_candidate(request, &name, file_type, &mut candidates, max_candidates);
+            add_path_candidate(request, &name, file_type, &mut candidates);
         }
     }
     if let (Some(cache), Some(listing)) = (cache, listing)
@@ -804,8 +789,8 @@ fn add_path_candidate(
     name: &str,
     file_type: fs::FileType,
     candidates: &mut BinaryHeap<PathCompletionCandidate>,
-    max_candidates: usize,
 ) {
+    const MAX_PATH_CANDIDATES: usize = 256;
     let is_dir =
         file_type.is_dir() || (file_type.is_symlink() && request.directory.join(name).is_dir());
     let remainder = &name[request.entry_prefix.len()..];
@@ -816,21 +801,14 @@ fn add_path_candidate(
     } else {
         remainder
     };
-    let Some(encoded) = encode_path_completion_text(remainder, request) else {
+    let Some(suffix) = encode_path_completion_text(remainder, request) else {
         return;
     };
-    let completed_word = format!(
-        "{}{}{encoded}",
-        request.completed_prefix, request.typed_entry_prefix
-    );
-    if completed_word == request.word || !completed_word.starts_with(&request.word) {
+    if suffix.is_empty() {
         return;
     }
-    let candidate = PathCompletionCandidate {
-        completed_word,
-        is_dir,
-    };
-    if candidates.len() < max_candidates {
+    let candidate = PathCompletionCandidate { suffix, is_dir };
+    if candidates.len() < MAX_PATH_CANDIDATES {
         candidates.push(candidate);
     } else if let Some(mut last) = candidates.peek_mut()
         && candidate < *last
@@ -1182,12 +1160,43 @@ mod tests {
         let narrower = editor.path_completion_request(&settings).unwrap();
         let scan = narrower.clone().scan_with_deadline(None, Some(&cache));
         assert_eq!(scan, narrower.clone().scan());
-        assert_eq!(scan.candidates.unwrap()[0].completed_word, "./a-290");
+        assert_eq!(scan.candidates.unwrap()[0].suffix, "0");
         assert!(
             narrower
                 .scan_until_cached(super::Instant::now(), &cache)
                 .scan_failed()
         );
+    }
+
+    #[test]
+    fn inline_path_scan_limits_suffixes_and_preserves_long_raw_prefixes() {
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join("a-dir")).unwrap();
+        fs::write(dir.path().join("a-"), []).unwrap();
+        for index in (0..300).rev() {
+            fs::write(dir.path().join(format!("a-{index:03}")), []).unwrap();
+        }
+        let settings = EditorSettings {
+            escape_character: '\\',
+            path_completion_syntax: PathCompletionSyntax::ShellEscapes,
+            path_completion: PathCompletionSource::Inline,
+            ..path_settings(dir.path())
+        };
+        let raw_prefix = format!(".{}/a-", "\\\n".repeat(4096));
+        let input = format!("cat {raw_prefix}");
+        let mut editor = editor_with_input(&settings, &input);
+        let mut cycle = super::path_completion_offer(&editor, &settings).unwrap();
+        assert_eq!(cycle.candidates().len(), 256);
+        assert_eq!(cycle.current_suffix(), Some("dir/"));
+        assert_eq!(
+            editor.view(&settings).candidates,
+            ["dir/", "000", "001", "002", "003"].map(|suffix| format!("{raw_prefix}{suffix}")),
+        );
+        assert!(cycle.step(super::CompletionDirection::Previous));
+        assert_eq!(cycle.current_suffix(), Some("254"));
+        editor.path_cycle = Some(cycle);
+        assert!(super::accept_path_cycle(&mut editor));
+        assert_eq!(editor.view(&settings).text, format!("{input}254"));
     }
 
     #[cfg(unix)]
@@ -1206,15 +1215,15 @@ mod tests {
             let request = editor.path_completion_request(&settings).unwrap();
             let result = request.clone().scan_with_deadline(None, Some(&cache));
             assert_eq!(result, request.scan());
-            result.candidates.unwrap()[0].completed_word.clone()
+            result.candidates.unwrap()[0].suffix.clone()
         };
-        assert_eq!(scan("cat ./s"), "./some\\ link/");
+        assert_eq!(scan("cat ./s"), "ome\\ link/");
         fs::remove_dir(target).unwrap();
-        assert_eq!(scan("cat './so"), "./some link");
+        assert_eq!(scan("cat './so"), "me link");
         fs::rename(&dir, root.path().join("old")).unwrap();
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("something"), []).unwrap();
-        assert_eq!(scan("cat ./som"), "./something");
+        assert_eq!(scan("cat ./som"), "ething");
     }
 
     #[test]

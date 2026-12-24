@@ -126,7 +126,7 @@ pub(crate) fn completion_candidate_view(
         let candidates = cycle.candidates()[start..]
             .iter()
             .take(MAX_COMPLETION_CANDIDATES)
-            .map(|candidate| candidate.completed_word.clone())
+            .map(|candidate| cycle.completed_word(candidate))
             .collect();
         return (candidates, cycle.index - start);
     }
