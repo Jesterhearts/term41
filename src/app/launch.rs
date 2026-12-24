@@ -253,7 +253,7 @@ impl WindowLaunchPhase {
             WindowLaunchPhase::Configuring(config) => requester
                 .and_then(WindowRequester::broker)
                 .map_or(config.settle_at, |id| id.deadline.min(config.settle_at)),
-            WindowLaunchPhase::StartingSession(setup) => setup.deadline,
+            WindowLaunchPhase::StartingSession(setup) => setup.start.deadline,
         }
     }
 }
@@ -456,11 +456,29 @@ impl PendingWindow {
     }
 }
 
-#[derive(Clone)]
+struct SessionStart {
+    spawn: Arc<session::SessionSpawn>,
+    deadline: Instant,
+}
+
+impl SessionStart {
+    fn new(deadline: Instant) -> Self {
+        Self {
+            spawn: Arc::default(),
+            deadline,
+        }
+    }
+}
+
+impl Drop for SessionStart {
+    fn drop(&mut self) {
+        self.spawn.cancel();
+    }
+}
+
 struct SessionSetup {
     address: WindowAddress,
-    canceled: Arc<AtomicBool>,
-    deadline: Instant,
+    start: SessionStart,
 }
 
 impl SessionSetup {
@@ -471,8 +489,9 @@ impl SessionSetup {
     ) -> Self {
         Self {
             address,
-            canceled: Arc::default(),
-            deadline: launch.map_or(now + LOCAL_SESSION_SETUP_TIMEOUT, |id| id.deadline),
+            start: SessionStart::new(
+                launch.map_or(now + LOCAL_SESSION_SETUP_TIMEOUT, |id| id.deadline),
+            ),
         }
     }
 
@@ -480,15 +499,7 @@ impl SessionSetup {
         &self,
         now: Instant,
     ) -> bool {
-        now >= self.deadline
-    }
-
-    fn cancel(&self) {
-        self.canceled.store(true, Ordering::Release);
-    }
-
-    fn stopped(&self) -> bool {
-        self.canceled.load(Ordering::Acquire) || self.expired(Instant::now())
+        now >= self.start.deadline
     }
 }
 
@@ -843,6 +854,8 @@ fn spawn_prepared_session(
     prepared: PreparedWindow,
     grid: (u32, u32),
     events: WindowEventSender,
+    spawn: &session::SessionSpawn,
+    deadline: Instant,
 ) -> io::Result<SpawnedSession> {
     let command = match prepared.start {
         WindowStart::Shell => None,
@@ -850,12 +863,14 @@ fn spawn_prepared_session(
         WindowStart::Transfer { .. } => unreachable!("tab transfers already have a PTY"),
     };
     let prepared = prepared.window;
-    let session = session::spawn_session(
+    let session = session::spawn_session_before(
         session_request(&prepared, grid, command),
         &prepared.config,
         &prepared.font_system,
         prepared.render_thread_handle.clone(),
         events,
+        spawn,
+        deadline,
     )?;
     Ok(SpawnedSession {
         prepared,
@@ -884,35 +899,40 @@ fn session_result<T>(spawn: impl FnOnce() -> Result<T, LaunchFailure>) -> Result
 }
 
 fn start_session_worker(
-    setup: SessionSetup,
+    setup: &SessionSetup,
     events: WindowEventSender,
     lifetime: WindowWorkerLifetime,
-    spawn: impl FnOnce() -> Result<Box<SpawnedSession>, LaunchFailure> + Send + 'static,
+    prepare: impl FnOnce(&session::SessionSpawn, Instant) -> Result<Box<SpawnedSession>, LaunchFailure>
+    + Send
+    + 'static,
 ) -> io::Result<()> {
+    let address = setup.address;
+    let spawn = setup.start.spawn.clone();
+    let deadline = setup.start.deadline;
     run_session_worker(lifetime, move || {
-        if setup.stopped() {
+        if spawn.check_running(deadline).is_err() {
             return;
         }
-        let result = session_result(spawn);
-        if !setup.stopped() {
-            events.send(AppEvent::SessionPrepared(setup.address, result));
+        let result = session_result(|| prepare(&spawn, deadline));
+        if spawn.check_running(deadline).is_ok() {
+            events.send(AppEvent::SessionPrepared(address, result));
         }
     })
 }
 
 struct SettledWindow {
-    setup: SessionSetup,
+    address: WindowAddress,
     prepared: PreparedWindow,
     grid: (u32, u32),
 }
 
 struct StartingShell {
+    start: SessionStart,
     settled: mpsc::Sender<SettledWindow>,
-    deadline: Instant,
 }
 
 // Only the worker waits. Dropping the sender on a failed or canceled window
-// releases the session even if the window never acquired an address.
+// releases the session, and dropping its start guard prevents a pending spawn.
 fn start_shell(
     prepared: &WindowSetup,
     deadline: Instant,
@@ -920,13 +940,14 @@ fn start_shell(
     lifetime: WindowWorkerLifetime,
 ) -> io::Result<StartingShell> {
     let (settled, window) = mpsc::channel();
-    start_shell_worker(prepared, deadline, events, lifetime, window)?;
-    Ok(StartingShell { settled, deadline })
+    let start = SessionStart::new(deadline);
+    start_shell_worker(prepared, &start, events, lifetime, window)?;
+    Ok(StartingShell { settled, start })
 }
 
 fn start_shell_worker(
     prepared: &WindowSetup,
-    deadline: Instant,
+    start: &SessionStart,
     events: WindowEventSender,
     lifetime: WindowWorkerLifetime,
     window: mpsc::Receiver<SettledWindow>,
@@ -941,8 +962,10 @@ fn start_shell_worker(
     let config = prepared.config.clone();
     let fonts = prepared.font_system.fork();
     let renderer = prepared.render_thread_handle.clone();
+    let spawn = start.spawn.clone();
+    let deadline = start.deadline;
     run_session_worker(lifetime, move || {
-        if Instant::now() >= deadline {
+        if spawn.check_running(deadline).is_err() {
             return;
         }
         let (window, provisional) = match window.try_recv() {
@@ -950,24 +973,32 @@ fn start_shell_worker(
             Ok(window) => (window, None),
             Err(mpsc::TryRecvError::Empty) => {
                 let session = session_result(|| {
-                    session::spawn_session(request, &config, &fonts, renderer, events.clone())
-                        .map_err(LaunchFailure::from_pty_error)
+                    session::spawn_session_before(
+                        request,
+                        &config,
+                        &fonts,
+                        renderer,
+                        events.clone(),
+                        &spawn,
+                        deadline,
+                    )
+                    .map_err(LaunchFailure::from_pty_error)
                 });
                 let Ok(window) = window.recv() else { return };
                 (window, Some(session))
             }
         };
         let SettledWindow {
-            setup,
+            address,
             prepared,
             grid,
         } = window;
-        if setup.stopped() {
+        if spawn.check_running(deadline).is_err() {
             return;
         }
         let result = session_result(|| {
             let Some(session) = provisional else {
-                return spawn_prepared_session(prepared, grid, events.clone())
+                return spawn_prepared_session(prepared, grid, events.clone(), &spawn, deadline)
                     .map(Box::new)
                     .map_err(LaunchFailure::from_pty_error);
             };
@@ -985,8 +1016,8 @@ fn start_shell_worker(
                 position: None,
             }))
         });
-        if !setup.stopped() {
-            events.send(AppEvent::SessionPrepared(setup.address, result));
+        if spawn.check_running(deadline).is_ok() {
+            events.send(AppEvent::SessionPrepared(address, result));
         }
     })
 }
@@ -1252,10 +1283,14 @@ impl AppHost {
             return;
         }
         let now = Instant::now();
-        let setup = setup.clone();
         let PendingWindow {
-            surface, requester, ..
+            surface,
+            requester,
+            phase,
         } = self.pending_windows.remove(&address.id).unwrap();
+        let WindowLaunchPhase::StartingSession(setup) = phase else {
+            unreachable!("only session setups can report a session");
+        };
         if setup.expired(now) {
             self.finish_expired_session(&setup, requester.as_ref(), now);
             return;
@@ -1657,29 +1692,35 @@ impl AppHost {
         let launch = requester.as_ref().and_then(WindowRequester::broker);
         let shell = config.shell.take();
         let (prepared, grid) = config.settle(&mut surface);
-        let mut setup = SessionSetup::new(address, launch, Instant::now());
-        let spawned = if let Some(shell) = shell {
+        let (setup, spawned) = if let Some(StartingShell { start, settled }) = shell {
             // The worker's setup budget started before window creation.
-            setup.deadline = shell.deadline;
-            shell
-                .settled
+            let setup = SessionSetup { address, start };
+            let spawned = settled
                 .send(SettledWindow {
-                    setup: setup.clone(),
+                    address,
                     prepared,
                     grid,
                 })
-                .map_err(|_| LaunchFailure::PossiblyStarted("Shell setup worker stopped".into()))
+                .map_err(|_| LaunchFailure::PossiblyStarted("Shell setup worker stopped".into()));
+            (setup, spawned)
         } else {
             let Some(lifetime) = self.begin_session_setup(requester.as_ref()) else {
                 return;
             };
+            let setup = SessionSetup::new(address, launch, Instant::now());
             let proxy = self.proxy.clone();
-            start_session_worker(setup.clone(), self.proxy.clone(), lifetime, move || {
-                spawn_prepared_session(prepared, grid, proxy)
-                    .map(Box::new)
-                    .map_err(LaunchFailure::from_pty_error)
-            })
-            .map_err(|error| LaunchFailure::NotStarted(error.to_string()))
+            let spawned = start_session_worker(
+                &setup,
+                self.proxy.clone(),
+                lifetime,
+                move |spawn, deadline| {
+                    spawn_prepared_session(prepared, grid, proxy, spawn, deadline)
+                        .map(Box::new)
+                        .map_err(LaunchFailure::from_pty_error)
+                },
+            )
+            .map_err(|error| LaunchFailure::NotStarted(error.to_string()));
+            (setup, spawned)
         };
         match spawned {
             Ok(()) => {
@@ -1826,16 +1867,20 @@ impl AppHost {
         phase: &WindowLaunchPhase,
     ) {
         let failure = match phase {
-            WindowLaunchPhase::Configuring(config) if config.shell.is_some() => {
-                LaunchFailure::PossiblyStarted("Window closed during shell startup".into())
+            WindowLaunchPhase::Configuring(config) => {
+                if let Some(shell) = &config.shell {
+                    LaunchFailure::classify(
+                        "Window closed during shell startup".into(),
+                        shell.start.spawn.cancel(),
+                    )
+                } else {
+                    LaunchFailure::NotStarted("Window closed before the command started".into())
+                }
             }
-            WindowLaunchPhase::Configuring(_) => {
-                LaunchFailure::NotStarted("Window closed before the command started".into())
-            }
-            WindowLaunchPhase::StartingSession(setup) => {
-                setup.cancel();
-                LaunchFailure::PossiblyStarted("Window closed during session setup".into())
-            }
+            WindowLaunchPhase::StartingSession(setup) => LaunchFailure::classify(
+                "Window closed during session setup".into(),
+                setup.start.spawn.cancel(),
+            ),
         };
         if requester.is_some() || self.initial_command_requested {
             self.finish_window_launch(requester, failure);
@@ -1953,7 +1998,7 @@ impl AppHost {
         requester: Option<&WindowRequester>,
         now: Instant,
     ) {
-        setup.cancel();
+        let may_have_started = setup.start.spawn.cancel();
         match requester.and_then(WindowRequester::broker) {
             Some(id) => {
                 if let Some(server) = &self.server {
@@ -1962,7 +2007,7 @@ impl AppHost {
             }
             None => self.finish_window_launch(
                 requester,
-                LaunchFailure::PossiblyStarted("Timed out during session setup".into()),
+                LaunchFailure::classify("Timed out during session setup".into(), may_have_started),
             ),
         }
     }
@@ -2784,14 +2829,20 @@ mod tests {
                     AppHost::new(WindowEventSender::Headless(events), None, Some(launch), now);
                 assert!(app.initial_launch.take().is_some());
                 let setup = SessionSetup::new(address, None, now);
+                let spawn = setup.start.spawn.clone();
                 let phase = if spawning {
-                    WindowLaunchPhase::StartingSession(setup.clone())
+                    WindowLaunchPhase::StartingSession(setup)
                 } else {
                     WindowLaunchPhase::Configuring(Box::new(test_configuration(now)))
                 };
                 app.cancel_window_launch(None, &phase);
                 assert_eq!(app.exit_status, expected);
-                assert_eq!(setup.canceled.load(Ordering::Acquire), spawning);
+                assert_eq!(
+                    spawn
+                        .check_running(now + LOCAL_SESSION_SETUP_TIMEOUT)
+                        .is_err(),
+                    spawning
+                );
             }
         }
     }
@@ -2893,12 +2944,10 @@ mod tests {
         let (source, _) = add_quit_test_window(&mut app, 1);
         let requester = app.windows[&source.id].render.event_proxy.clone();
         let setup = SessionSetup::new(requester.address, None, now);
-        app.finish_expired_session(
-            &setup,
-            Some(&WindowRequester::Local(requester)),
-            setup.deadline,
-        );
-        assert!(setup.canceled.load(Ordering::Acquire));
+        let deadline = setup.start.deadline;
+        setup.start.spawn.begin(deadline).unwrap();
+        app.finish_expired_session(&setup, Some(&WindowRequester::Local(requester)), deadline);
+        assert!(setup.start.spawn.check_running(deadline).is_err());
         {
             let input = app.windows[&source.id].render.input_state.lock();
             let message = &input.toast.as_ref().unwrap().text;
@@ -2906,7 +2955,7 @@ mod tests {
             assert!(message.contains("Timed out during session setup"));
         }
         assert_eq!(app.exit_status, ExitCode::SUCCESS);
-        app.finish_expired_session(&setup, None, setup.deadline);
+        app.finish_expired_session(&setup, None, deadline);
         assert_eq!(app.exit_status, ExitCode::FAILURE);
     }
 
@@ -2919,14 +2968,13 @@ mod tests {
             generation: 0,
         };
         start_session_worker(
-            SessionSetup {
+            &SessionSetup {
                 address,
-                canceled: Arc::default(),
-                deadline: Instant::now(),
+                start: SessionStart::new(Instant::now()),
             },
             WindowEventSender::Headless(events),
             WindowWorkerLifetime::reserve_session(&Arc::default()).unwrap(),
-            move || {
+            move |_, _| {
                 spawned.send(()).unwrap();
                 Err(LaunchFailure::NotStarted("test worker".into()))
             },
@@ -2964,10 +3012,10 @@ mod tests {
             now,
         );
         start_session_worker(
-            setup.clone(),
+            &setup,
             WindowEventSender::Headless(events),
             WindowWorkerLifetime::reserve_session(&workers).unwrap(),
-            move || {
+            move |_, _| {
                 started.send(()).unwrap();
                 blocked.recv_timeout(timeout).unwrap();
                 Err(LaunchFailure::NotStarted("late session result".into()))
@@ -2980,7 +3028,7 @@ mod tests {
             Some(&WindowRequester::Broker(launch)),
             launch.deadline,
         );
-        assert!(setup.stopped());
+        assert!(setup.start.spawn.check_running(launch.deadline).is_err());
         assert!(WindowWorkerLifetime::reserve_session(&workers).is_none());
         assert!(app.begin_session_setup(None).is_some());
         release.send(()).unwrap();
@@ -3025,11 +3073,12 @@ mod tests {
         let (release, blocked) = mpsc::channel();
         let (started, running) = mpsc::channel();
         let (events, replies) = mpsc::channel();
+        let setup = SessionSetup::new(address, None, Instant::now());
         start_session_worker(
-            SessionSetup::new(address, None, Instant::now()),
+            &setup,
             WindowEventSender::Headless(events),
             WindowWorkerLifetime::reserve_session(&Arc::default()).unwrap(),
-            move || {
+            move |_, _| {
                 started.send(()).unwrap();
                 blocked.recv_timeout(timeout).unwrap();
                 Err(LaunchFailure::NotStarted("injected PTY failure".into()))
@@ -3160,6 +3209,57 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn canceling_an_entered_session_worker_prevents_the_shell_from_creating_a_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let prepared = prepare_test_shell(dir.path());
+        let (events, replies) = mpsc::channel();
+        let (entered, running) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let now = Instant::now();
+        let setup = SessionSetup::new(
+            WindowAddress {
+                id: WindowId::dummy(),
+                generation: 1,
+            },
+            None,
+            now,
+        );
+        let events = WindowEventSender::Headless(events);
+        start_session_worker(
+            &setup,
+            events.clone(),
+            WindowWorkerLifetime::reserve_session(&Arc::default()).unwrap(),
+            move |spawn, deadline| {
+                entered.send(()).unwrap();
+                resume.recv_timeout(timeout).unwrap();
+                let result = spawn_prepared_session(prepared, (80, 24), events, spawn, deadline);
+                finished
+                    .send(result.as_ref().err().map(io::Error::kind))
+                    .unwrap();
+                result.map(Box::new).map_err(LaunchFailure::from_pty_error)
+            },
+        )
+        .unwrap();
+        let phase = WindowLaunchPhase::StartingSession(setup);
+        let mut app = AppHost::new(wallpaper_test_events(), None, None, now);
+        running.recv_timeout(timeout).unwrap();
+        app.cancel_window_launch(None, &phase);
+        release.send(()).unwrap();
+        assert_eq!(
+            result.recv_timeout(timeout).unwrap(),
+            Some(io::ErrorKind::Interrupted)
+        );
+        assert!(matches!(
+            replies.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        assert!(!dir.path().join("ready").exists());
+    }
+
+    #[cfg(unix)]
     fn running_test_shell() -> (
         tempfile::TempDir,
         PreparedWindow,
@@ -3231,7 +3331,7 @@ mod tests {
         shell
             .settled
             .send(SettledWindow {
-                setup: setup.clone(),
+                address: setup.address,
                 prepared,
                 grid: (103, 37),
             })
@@ -3278,7 +3378,7 @@ mod tests {
         let (settled, window) = mpsc::channel();
         settled
             .send(SettledWindow {
-                setup: setup.clone(),
+                address: setup.address,
                 prepared,
                 grid: (cols, rows),
             })
@@ -3286,7 +3386,7 @@ mod tests {
         let (events, replies) = mpsc::channel();
         start_shell_worker(
             &provisional.window,
-            setup.deadline,
+            &setup.start,
             WindowEventSender::Headless(events),
             WindowWorkerLifetime::reserve_session(&Arc::default()).unwrap(),
             window,
@@ -3316,6 +3416,21 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn spawn_test_session(
+        prepared: PreparedWindow,
+        grid: (u32, u32),
+        events: WindowEventSender,
+    ) -> io::Result<SpawnedSession> {
+        spawn_prepared_session(
+            prepared,
+            grid,
+            events,
+            &session::SessionSpawn::default(),
+            Instant::now() + LOCAL_SESSION_SETUP_TIMEOUT,
+        )
+    }
+
+    #[cfg(unix)]
     fn spawn_test_command(script: &str) -> (session::Session, mpsc::Receiver<AppEvent>) {
         let prepared = prepare_window(
             None,
@@ -3334,7 +3449,7 @@ mod tests {
             .set(thread::current())
             .unwrap();
         let (send, events) = mpsc::channel();
-        let session = spawn_prepared_session(prepared, (80, 24), WindowEventSender::Headless(send))
+        let session = spawn_test_session(prepared, (80, 24), WindowEventSender::Headless(send))
             .unwrap()
             .session
             .unwrap();
@@ -3423,7 +3538,7 @@ mod tests {
                 .unwrap();
             let (send, _events) = mpsc::channel();
             let send = WindowEventSender::Headless(send);
-            let session = spawn_prepared_session(prepared, (80, 24), send.clone())
+            let session = spawn_test_session(prepared, (80, 24), send.clone())
                 .unwrap()
                 .session
                 .unwrap();
@@ -3457,7 +3572,7 @@ mod tests {
                 .render_thread_handle
                 .set(thread::current())
                 .unwrap();
-            let follow_up = spawn_prepared_session(follow_up, (80, 24), send)
+            let follow_up = spawn_test_session(follow_up, (80, 24), send)
                 .unwrap()
                 .session
                 .unwrap();
@@ -3500,7 +3615,7 @@ mod tests {
             mut prepared,
             session,
             ..
-        } = spawn_prepared_session(prepared, (80, 24), WindowEventSender::Headless(send)).unwrap();
+        } = spawn_test_session(prepared, (80, 24), WindowEventSender::Headless(send)).unwrap();
         let session = session.unwrap();
         assert!(session.tab.terminal.lock().macro_feature_enabled());
 

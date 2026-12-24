@@ -101,6 +101,13 @@ enum SpawnState {
     Waiting,
     Canceled,
     Starting,
+    CanceledAfterStart,
+}
+
+impl SpawnState {
+    fn canceled(&self) -> bool {
+        matches!(self, Self::Canceled | Self::CanceledAfterStart)
+    }
 }
 
 impl SessionSpawn {
@@ -108,7 +115,7 @@ impl SessionSpawn {
         &self,
         deadline: Instant,
     ) -> io::Result<()> {
-        if Instant::now() >= deadline || matches!(*self.0.lock(), SpawnState::Canceled) {
+        if Instant::now() >= deadline || self.0.lock().canceled() {
             return Err(io::ErrorKind::Interrupted.into());
         }
         Ok(())
@@ -119,22 +126,26 @@ impl SessionSpawn {
         deadline: Instant,
     ) -> io::Result<()> {
         let mut state = self.0.lock();
-        if Instant::now() >= deadline || matches!(*state, SpawnState::Canceled) {
+        if Instant::now() >= deadline || state.canceled() {
             return Err(io::ErrorKind::Interrupted.into());
         }
         *state = SpawnState::Starting;
         Ok(())
     }
 
-    /// Prevent a pending spawn and report whether one may already be in
-    /// progress.
+    /// Stop setup and report whether it crossed the spawn boundary.
     pub(crate) fn cancel(&self) -> bool {
         let mut state = self.0.lock();
-        if matches!(*state, SpawnState::Starting) {
-            return true;
+        match *state {
+            SpawnState::Starting | SpawnState::CanceledAfterStart => {
+                *state = SpawnState::CanceledAfterStart;
+                true
+            }
+            SpawnState::Waiting | SpawnState::Canceled => {
+                *state = SpawnState::Canceled;
+                false
+            }
         }
-        *state = SpawnState::Canceled;
-        false
     }
 }
 
@@ -666,6 +677,7 @@ fn display_launch_command(
 }
 
 /// Spawn the PTY and its child, and prepare the terminal and its worker.
+#[cfg(all(test, unix))]
 pub(crate) fn spawn_session(
     request: SessionRequest,
     config: &Config,
