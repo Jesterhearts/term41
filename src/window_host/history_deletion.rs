@@ -34,6 +34,24 @@ pub(crate) struct HistoryDeletionView {
     render: renderer41::HistoryDeletionView,
 }
 
+pub(crate) struct HistoryDeletionSelection {
+    entries: Arc<[HistoryDeletionEntry]>,
+    displayed: Arc<Vec<usize>>,
+}
+
+impl HistoryDeletionSelection {
+    pub(super) fn len(&self) -> usize {
+        self.displayed.len()
+    }
+
+    pub(super) fn into_keys(self) -> Vec<history41::HistoryEntryKey> {
+        self.displayed
+            .iter()
+            .map(|&index| self.entries[index].key.clone())
+            .collect()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HistoryDeletionLoad {
     Ready,
@@ -43,6 +61,14 @@ pub(crate) enum HistoryDeletionLoad {
 }
 
 impl HistoryDeletionView {
+    // Keep indices paired with the exact entry snapshot the user reviewed.
+    pub(super) fn displayed_selection(&self) -> HistoryDeletionSelection {
+        HistoryDeletionSelection {
+            entries: Arc::clone(&self.entries),
+            displayed: Arc::clone(&self.displayed),
+        }
+    }
+
     pub(crate) fn render_view(&self) -> renderer41::HistoryDeletionView {
         let mut render = self.render.clone();
         render.ready = self.load == HistoryDeletionLoad::Ready;

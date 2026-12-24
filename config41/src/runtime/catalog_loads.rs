@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::mpsc;
+use std::time::Duration;
 use std::time::Instant;
 
 use super::CompletionWatchPaths;
@@ -21,11 +22,44 @@ enum CatalogLoad {
 
 enum CatalogWork {
     Resolve,
-    Read(Instant),
+    Read,
+}
+
+struct PendingCatalog {
+    revision: u64,
+    work: CatalogWork,
+    ready_at: Instant,
+    spawn_delay: Duration,
+}
+
+impl PendingCatalog {
+    const INITIAL_SPAWN_DELAY: Duration = Duration::from_millis(100);
+    const MAX_SPAWN_DELAY: Duration = Duration::from_secs(1);
+
+    fn new(
+        revision: u64,
+        work: CatalogWork,
+        ready_at: Instant,
+    ) -> Self {
+        Self {
+            revision,
+            work,
+            ready_at,
+            spawn_delay: Self::INITIAL_SPAWN_DELAY,
+        }
+    }
+
+    fn defer_spawn(
+        &mut self,
+        now: Instant,
+    ) {
+        self.ready_at = now + self.spawn_delay;
+        self.spawn_delay = (self.spawn_delay * 2).min(Self::MAX_SPAWN_DELAY);
+    }
 }
 
 pub(super) struct CatalogLoads {
-    pending: BTreeMap<PathBuf, (u64, CatalogWork)>,
+    pending: BTreeMap<PathBuf, PendingCatalog>,
     configured: BTreeMap<PathBuf, u64>,
     next_revision: u64,
     running: BTreeSet<PathBuf>,
@@ -59,8 +93,10 @@ impl CatalogLoads {
             if reload(path) || !self.configured.contains_key(path) {
                 self.next_revision += 1;
                 self.configured.insert(path.clone(), self.next_revision);
-                self.pending
-                    .insert(path.clone(), (self.next_revision, CatalogWork::Resolve));
+                self.pending.insert(
+                    path.clone(),
+                    PendingCatalog::new(self.next_revision, CatalogWork::Resolve, Instant::now()),
+                );
             }
         }
     }
@@ -81,11 +117,17 @@ impl CatalogLoads {
         self.pending
             .iter()
             .filter(|(path, _)| !self.running.contains(*path))
-            .filter_map(|(_, (_, work))| match work {
-                CatalogWork::Read(at) => Some(*at),
-                CatalogWork::Resolve => None,
-            })
+            .map(|(_, pending)| pending.ready_at)
             .min()
+    }
+
+    fn next_ready_path(
+        &self,
+        now: Instant,
+    ) -> Option<PathBuf> {
+        self.pending.iter().find_map(|(path, pending)| {
+            (!self.running.contains(path) && pending.ready_at <= now).then(|| path.clone())
+        })
     }
 
     pub(super) fn start_pending(
@@ -101,20 +143,17 @@ impl CatalogLoads {
         // responds.
         let now = Instant::now();
         while self.running.len() < Self::MAX_RUNNING {
-            let Some(path) = self.pending.iter().find_map(|(path, (_, work))| {
-                (!self.running.contains(path)
-                    && !matches!(work, CatalogWork::Read(at) if *at > now))
-                .then(|| path.clone())
-            }) else {
+            let Some(path) = self.next_ready_path(now) else {
                 break;
             };
-            let (revision, work) = self.pending.remove(&path).unwrap();
+            let pending = self.pending.get_mut(&path).unwrap();
+            let revision = pending.revision;
             let sender = self.sender.clone();
             let read = read.clone();
             let worker_path = path.clone();
-            let watched = match work {
+            let watched = match pending.work {
                 CatalogWork::Resolve => None,
-                CatalogWork::Read(_) => paths.completions.get(&path).cloned(),
+                CatalogWork::Read => paths.completions.get(&path).cloned(),
             };
             match std::thread::Builder::new()
                 .name("completion-catalog".into())
@@ -123,9 +162,13 @@ impl CatalogLoads {
                     let _ = sender.send((worker_path, revision, result));
                 }) {
                 Ok(_) => {
+                    self.pending.remove(&path);
                     self.running.insert(path);
                 }
-                Err(error) => warn!("failed to start completion catalog reader: {error}"),
+                Err(error) => {
+                    pending.defer_spawn(Instant::now());
+                    warn!("failed to start completion catalog reader: {error}");
+                }
             }
         }
     }
@@ -158,8 +201,10 @@ impl CatalogLoads {
         match result {
             CatalogLoad::Resolved(watched) => {
                 paths.completions.insert(path.clone(), watched);
-                self.pending
-                    .insert(path, (revision, CatalogWork::Read(Instant::now())));
+                self.pending.insert(
+                    path,
+                    PendingCatalog::new(revision, CatalogWork::Read, Instant::now()),
+                );
                 (true, false)
             }
             CatalogLoad::Loaded(Ok(entries)) => {
@@ -170,8 +215,10 @@ impl CatalogLoads {
                 // A writer using another hard link might never generate a
                 // close event at the configured path.
                 let retry_at = Instant::now() + WATCH_DEBOUNCE;
-                self.pending
-                    .insert(path, (revision, CatalogWork::Read(retry_at)));
+                self.pending.insert(
+                    path,
+                    PendingCatalog::new(revision, CatalogWork::Read, retry_at),
+                );
                 (false, false)
             }
         }
@@ -221,6 +268,53 @@ mod tests {
     use crate::runtime::tests::receive;
     #[cfg(unix)]
     use crate::runtime::watch_config_dir;
+
+    #[test]
+    fn spawn_backoff_keeps_pending_work_and_allows_other_paths_to_start() {
+        let path = PathBuf::from("blocked.json");
+        let healthy = PathBuf::from("healthy.json");
+        let mut loads = CatalogLoads::new();
+        let mut paths = WatchPaths::default();
+        let mut catalogs = CompletionCatalogs::default();
+        loads.request(std::slice::from_ref(&path), |_| false);
+        let revision = loads.configured[&path];
+        let mut now = Instant::now();
+
+        for delay_ms in [100, 200, 400, 800, 1000, 1000] {
+            let pending = loads.pending.get_mut(&path).unwrap();
+            pending.defer_spawn(now);
+            let deadline = now + Duration::from_millis(delay_ms);
+            assert_eq!(loads.retry_deadline(), Some(deadline));
+            assert_eq!(loads.next_ready_path(now), None);
+            assert_eq!(loads.next_ready_path(deadline), Some(path.clone()));
+            now = deadline;
+        }
+        loads.request(&[path.clone(), healthy.clone()], |_| false);
+        let now = Instant::now();
+        loads.pending.get_mut(&path).unwrap().defer_spawn(now);
+        assert_eq!(loads.next_ready_path(now), Some(healthy.clone()));
+        let pending = &loads.pending[&path];
+        assert_eq!(pending.revision, revision);
+        assert!(matches!(pending.work, CatalogWork::Resolve));
+
+        let resolved = completion_watch_paths(&path);
+        assert_eq!(
+            loads.apply_result(
+                (path.clone(), revision, CatalogLoad::Resolved(resolved)),
+                &mut catalogs,
+                &mut paths,
+            ),
+            (true, false)
+        );
+        let pending = loads.pending.get_mut(&path).unwrap();
+        pending.defer_spawn(now);
+        assert_eq!(pending.revision, revision);
+        assert!(matches!(pending.work, CatalogWork::Read));
+        assert_eq!(pending.ready_at, now + PendingCatalog::INITIAL_SPAWN_DELAY);
+
+        loads.request(std::slice::from_ref(&healthy), |_| false);
+        assert!(!loads.pending.contains_key(&path));
+    }
 
     #[cfg(unix)]
     #[test]

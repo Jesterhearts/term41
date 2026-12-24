@@ -79,14 +79,23 @@ impl CommandCatalogs {
 
     pub(crate) fn finish(
         &mut self,
-        catalog: CommandCatalog,
+        mut catalog: CommandCatalog,
     ) {
         let Some(index) = self.loading.iter().position(|key| catalog.matches(key)) else {
             return;
         };
         self.loading.swap_remove(index);
-        self.loaded
-            .retain(|(entry, _)| !entry.matches(&catalog.key));
+        if let Some(index) = self
+            .loaded
+            .iter()
+            .position(|(entry, _)| entry.matches(&catalog.key))
+        {
+            let (previous, _) = self.loaded.remove(index).unwrap();
+            // The editor uses this Arc's identity to cache its sorted index.
+            if previous.names == catalog.names {
+                catalog.names = previous.names;
+            }
+        }
         if self.loaded.len() == MAX_CACHED_CATALOGS {
             self.loaded.pop_front();
         }
@@ -758,6 +767,30 @@ mod tests {
             &*catalogs.get_or_load(slow, unexpected_load).names(),
             ["slow-tool"]
         );
+    }
+
+    #[test]
+    fn refreshing_a_catalog_reuses_unchanged_names_and_updates_paths() {
+        let key = CatalogKey::default();
+        let mut catalogs = CommandCatalogs::default();
+        let load = |name: &str, path: &str| CommandCatalog {
+            key: key.clone(),
+            names: Arc::from([name.to_owned()]),
+            paths: Arc::new(BTreeMap::from([(name.to_owned(), path.to_owned())])),
+        };
+        let initial = load("tool", "/old/tool");
+        let names = initial.names();
+        catalogs.get_or_load(key.clone(), |_| true);
+        catalogs.finish(initial);
+
+        for (name, path) in [("tool", "/new/tool"), ("other", "/new/other")] {
+            catalogs.loaded.back_mut().unwrap().1 -= CATALOG_REFRESH;
+            catalogs.get_or_load(key.clone(), |_| true);
+            catalogs.finish(load(name, path));
+            let refreshed = catalogs.get_or_load(key.clone(), |_| panic!("catalog is fresh"));
+            assert_eq!(Arc::ptr_eq(&names, &refreshed.names()), name == "tool");
+            assert_eq!(&refreshed.paths()[name], path);
+        }
     }
 
     #[cfg(windows)]

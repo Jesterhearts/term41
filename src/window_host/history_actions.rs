@@ -1568,7 +1568,9 @@ fn mutate_history(
             history41::clear_all_with_cleanup_cancel(store, cancel_cleanup)
         }
         HistoryConfirmation::ClearDirectory(key) => history41::clear_directory(store, &key),
-        HistoryConfirmation::DeleteEntries(keys) => history41::delete_entries(store, &keys),
+        HistoryConfirmation::DeleteEntries(selection) => {
+            history41::delete_entries(store, &selection.into_keys())
+        }
     };
     let outcome = result.map_err(|error| {
         debug!("persistent command history change failed: {error}");
@@ -1621,16 +1623,11 @@ pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
         show_toast(host, message);
         return;
     }
-    let entries = Arc::clone(&view.entries);
-    let displayed = Arc::clone(&view.displayed);
+    let selection = view.displayed_selection();
     drop(state);
-    let keys: Vec<_> = displayed
-        .iter()
-        .map(|&idx| entries[idx].key.clone())
-        .collect();
-    let count = keys.len();
+    let count = selection.len();
     host.modals.confirmation = Some(Confirmation::History(HistoryConfirmation::DeleteEntries(
-        keys,
+        selection,
     )));
     update_history_confirmation_view(
         host,
@@ -1639,4 +1636,40 @@ pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
             "Enter deletes the matching entries. Escape cancels.".to_owned(),
         )),
     );
+}
+
+#[cfg(test)]
+#[test]
+fn history_mutation_uses_the_selected_snapshot_after_refiltering() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = history41::open(&dir.path().join("history.sqlite3")).unwrap();
+    let cwd = Path::new("/work");
+    let directory_key = history41::DirectoryKey::from_physical_path(cwd);
+    for command in ["cargo build", "cargo test"] {
+        history41::store_command_in_directory(
+            &store,
+            history_runtime::store_request(
+                command.into(),
+                cwd.to_owned(),
+                &CommandEditorConfig::default(),
+            ),
+            directory_key.clone(),
+        )
+        .unwrap();
+    }
+    let mut view = history_deletion_view(history41::all_commands(&store).unwrap());
+    set_history_deletion_query(&mut view, "build".into());
+    let selection = view.displayed_selection();
+    assert_eq!(selection.len(), 1);
+    set_history_deletion_query(&mut view, "test".into());
+    drop(view);
+
+    let confirmation = HistoryConfirmation::DeleteEntries(selection);
+    assert_eq!(
+        mutate_history(&store, confirmation, || false).unwrap(),
+        "Deleted 1 history entries"
+    );
+    let remaining = history41::all_commands(&store).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].command, "cargo test");
 }

@@ -34,6 +34,7 @@ use winit::keyboard::NamedKey;
 use winit::keyboard::PhysicalKey;
 use winit::window::Window;
 
+use super::history_deletion::HistoryDeletionSelection;
 use super::paste::PasteTerminalState;
 use super::paste::PendingLocalPaste;
 use super::paste::PreparedLocalPaste;
@@ -341,7 +342,7 @@ pub(crate) enum Confirmation {
 pub(crate) enum HistoryConfirmation {
     ClearAll,
     ClearDirectory(history41::DirectoryKey),
-    DeleteEntries(Vec<history41::HistoryEntryKey>),
+    DeleteEntries(HistoryDeletionSelection),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
