@@ -524,7 +524,10 @@ mod tests {
         .unwrap();
         let (config, change, retry) = load_startup_config(&path);
         assert!(retry);
+        #[cfg(target_os = "linux")]
         assert_eq!(config.opacity, 0.5);
+        #[cfg(target_os = "windows")]
+        assert_eq!(config.opacity, Config::default().opacity);
         assert_eq!(change.persistent_history_trim, None);
         assert_eq!(
             config.command_editor.max_persistent_history_per_dir,
@@ -552,6 +555,7 @@ mod tests {
             status.confidence(),
         );
         assert_eq!(installed.change.persistent_history_trim, Some(1000));
+        assert_eq!(current.lock().as_ref().unwrap().opacity, 0.5);
         assert_eq!(
             current
                 .lock()
@@ -727,6 +731,55 @@ mod tests {
                 default_limit,
                 Some(default_limit),
             );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_keeps_the_active_config_while_shared_or_exclusive_writers_are_open() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let mut shared_writer = std::fs::OpenOptions::new();
+        shared_writer.write(true).truncate(true);
+        let mut exclusive_writer = shared_writer.clone();
+        exclusive_writer.share_mode(0);
+        for options in [shared_writer, exclusive_writer] {
+            for event in [
+                EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+                EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("config.toml");
+                std::fs::write(&path, "opacity = 0.5").unwrap();
+                let (config, _, retry) = load_startup_config(&path);
+                assert_eq!(config.opacity, 0.5);
+                assert!(!retry);
+                let current = Mutex::new(Some(config));
+                let mut writer = options.open(&path).unwrap();
+                write!(writer, "opacity = 0.7").unwrap();
+                let mut publication = ConfigPublication::default();
+                let deadline = Instant::now();
+                publication.saved(event, None, deadline);
+                assert!(publication.flush(&path, deadline).is_none());
+                assert_eq!(current.lock().as_ref().unwrap().opacity, 0.5);
+
+                write!(writer, "5").unwrap();
+                drop(writer);
+                let (replacement, status) = publication
+                    .flush(&path, publication.deadline().unwrap())
+                    .unwrap();
+                assert_eq!(status.confidence(), save_confidence(event));
+                let mut limit =
+                    crate::CommandEditorConfig::default().max_persistent_history_per_dir;
+                install_config(
+                    &current,
+                    &mut limit,
+                    replacement.unwrap(),
+                    status.confidence(),
+                );
+                assert_eq!(current.lock().as_ref().unwrap().opacity, 0.75);
+                assert_eq!(publication.deadline(), None);
+            }
         }
     }
 

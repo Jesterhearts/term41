@@ -20,30 +20,15 @@ use crate::schema::ParsedConfig;
 /// timestamps cannot tell a complete file from a paused in-place save.
 pub(super) fn read_config_excluding_writers(path: &Path) -> std::io::Result<String> {
     #[cfg(target_os = "linux")]
-    let file = {
+    {
         let file = crate::open_regular_file(path)?;
         read_lease::acquire(&file)?;
-        file
-    };
+        crate::read_regular_file(&file, MAX_CONFIG_BYTES)
+    }
     #[cfg(target_os = "windows")]
-    let file = {
-        use std::os::windows::fs::OpenOptionsExt as _;
-
-        const FILE_SHARE_READ: u32 = 1;
-        const FILE_SHARE_DELETE: u32 = 4;
-        const ERROR_SHARING_VIOLATION: i32 = 32;
-        let mut options = std::fs::OpenOptions::new();
-        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
-        crate::open_regular_file_with(path, options).map_err(|error| {
-            if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
-                std::io::ErrorKind::WouldBlock.into()
-            } else {
-                error
-            }
-        })?
-    };
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    return crate::read_regular_file(&file, super::installation::MAX_CONFIG_BYTES);
+    {
+        crate::read_completed_text(path, super::installation::MAX_CONFIG_BYTES)
+    }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         // On macOS, F_SETLEASE requires a private Apple entitlement.
@@ -680,7 +665,7 @@ impl ConfigPublication {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn retry(
         &mut self,
         pending: PendingConfig,
@@ -778,20 +763,30 @@ impl ConfigPublication {
                 return self.confirm_current_file(path);
             }
             PendingConfig::Reload(reload) => {
-                return Some((load_from(path), ReloadStatus::Confidence(*reload)));
+                let replacement = load_from(path);
+                #[cfg(target_os = "windows")]
+                if matches!(&replacement, Err(ConfigLoadError::Read { source, .. })
+                    if source.kind() == std::io::ErrorKind::WouldBlock)
+                {
+                    self.retry(pending);
+                    return None;
+                }
+                return Some((replacement, ReloadStatus::Confidence(*reload)));
             }
         };
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (load, source);
+            match *generation {}
+        }
+        #[cfg(target_os = "linux")]
         match load(generation, path, source) {
-            #[cfg(target_os = "linux")]
             PublicationLoad::Ready((text, status)) => Some((
                 text.and_then(|text| parse_loaded_config(path, &text)),
                 status,
             )),
-            #[cfg(target_os = "linux")]
             PublicationLoad::Superseded => None,
-            #[cfg(target_os = "linux")]
             PublicationLoad::Retry(PublicationSource::InodeClose) => None,
-            #[cfg(target_os = "linux")]
             PublicationLoad::Retry(source) => {
                 let pending = match pending {
                     PendingConfig::Confirmed(generation, _) => {
@@ -802,7 +797,6 @@ impl ConfigPublication {
                 self.retry(pending);
                 None
             }
-            #[cfg(target_os = "linux")]
             PublicationLoad::Busy(text) => {
                 let PendingConfig::Create(mut create) = pending else {
                     self.retry(pending);

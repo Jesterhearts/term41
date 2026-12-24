@@ -98,8 +98,8 @@ fn read_regular_text(
     read_regular_file(&open_regular_file(path)?, max_bytes)
 }
 
-/// Read a regular text file, returning `WouldBlock` if Linux detects an open
-/// writer. Where read leases are unavailable, use the normal bounded read.
+/// Read a bounded regular text file. On Windows and on Linux with read leases
+/// available, return `WouldBlock` if another handle is open for writing.
 #[cfg(feature = "file-config")]
 pub fn read_completed_text(
     path: &Path,
@@ -117,18 +117,11 @@ pub fn read_completed_text(
 
 #[cfg(feature = "file-config")]
 fn open_regular_file(path: &Path) -> io::Result<fs::File> {
-    open_regular_file_with(path, fs::OpenOptions::new())
-}
-
-#[cfg(feature = "file-config")]
-fn open_regular_file_with(
-    path: &Path,
-    mut options: fs::OpenOptions,
-) -> io::Result<fs::File> {
     let not_regular = || io::Error::new(io::ErrorKind::InvalidData, "expected a regular file");
-    if !fs::metadata(path)?.is_file() {
+    if !fs::metadata(path).map_err(file_open_error)?.is_file() {
         return Err(not_regular());
     }
+    let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
@@ -136,11 +129,33 @@ fn open_regular_file_with(
         // The path can be replaced by a FIFO between metadata and open.
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let file = options.open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_DELETE: u32 = 4;
+        // Keep readers and atomic replacement possible while excluding writers
+        // for the lifetime of this handle.
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    }
+    let file = options.open(path).map_err(file_open_error)?;
     if !file.metadata()?.is_file() {
         return Err(not_regular());
     }
     Ok(file)
+}
+
+#[cfg(feature = "file-config")]
+fn file_open_error(error: io::Error) -> io::Error {
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+            return io::ErrorKind::WouldBlock.into();
+        }
+    }
+    error
 }
 
 #[cfg(feature = "file-config")]

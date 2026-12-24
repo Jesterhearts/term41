@@ -548,7 +548,7 @@ mod tests {
         assert_eq!(runtime.scripts[0].source.as_deref(), Some("return 3"));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
     fn startup_and_rescans_skip_open_writers_without_delaying_healthy_scripts() {
         use std::io::Write as _;
@@ -605,6 +605,56 @@ mod tests {
             runtime.scripts[0].source.as_deref(),
             Some("local value = 'finished'\nreturn value\n")
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_keeps_the_active_script_while_shared_or_exclusive_writers_are_open() {
+        use std::io::Write as _;
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let mut shared_writer = fs::OpenOptions::new();
+        shared_writer.write(true).truncate(true);
+        let mut exclusive_writer = shared_writer.clone();
+        exclusive_writer.share_mode(0);
+        for options in [shared_writer, exclusive_writer] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("active.lua");
+            let healthy = root.path().join("healthy.lua");
+            fs::write(&path, "return 1").unwrap();
+            let directory = Some(root.path().to_owned());
+            let permissions = BTreeMap::new();
+            let mut runtime =
+                ScriptRuntime::discover(directory.clone(), &permissions, Arc::new(NoopWake));
+            poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
+                !runtime.discovery.is_pending()
+            });
+            assert_eq!(runtime.scripts[0].source.as_deref(), Some("return 1"));
+
+            let mut writer = options.open(&path).unwrap();
+            write!(writer, "return 2").unwrap();
+            assert_eq!(
+                discovery::read_source(&path).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            fs::write(&healthy, "return 3").unwrap();
+            runtime.reload(directory, &permissions, Arc::new(NoopWake));
+            poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
+                runtime
+                    .scripts
+                    .iter()
+                    .any(|script| script.script.path == healthy)
+            });
+            assert!(runtime.discovery.is_pending());
+            assert_eq!(runtime.scripts[0].source.as_deref(), Some("return 1"));
+
+            write!(writer, "0").unwrap();
+            drop(writer);
+            poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
+                !runtime.discovery.is_pending()
+            });
+            assert_eq!(runtime.scripts[0].source.as_deref(), Some("return 20"));
+        }
     }
 
     #[test]
