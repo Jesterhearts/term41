@@ -490,16 +490,20 @@ impl WorkerBackend {
         self.reconnect(deadline);
         check_read_deadline(deadline)?;
         let result = match &mut self.clipboard {
-            Some(PlatformClipboard::Direct(clipboard)) => clipboard.get_image().and_then(|image| {
-                if image.bytes.len() > super::MAX_CLIPBOARD_IMAGE_BYTES {
-                    return Err(super::worker_process::image_too_large());
-                }
-                Ok(ClipboardImage {
-                    width: image.width as u32,
-                    height: image.height as u32,
-                    rgba: image.bytes.into_owned(),
-                })
-            }),
+            Some(PlatformClipboard::Direct(clipboard)) => {
+                super::worker_process::native_image(clipboard, ClipboardKind::Clipboard).and_then(
+                    |image| {
+                        if image.bytes.len() > super::MAX_CLIPBOARD_IMAGE_BYTES {
+                            return Err(super::worker_process::image_too_large());
+                        }
+                        Ok(ClipboardImage {
+                            width: image.width as u32,
+                            height: image.height as u32,
+                            rgba: image.bytes.into_owned(),
+                        })
+                    },
+                )
+            }
             Some(PlatformClipboard::Process(clipboard)) => clipboard.get_image(deadline),
             None => Err(arboard::Error::ContentNotAvailable),
         };

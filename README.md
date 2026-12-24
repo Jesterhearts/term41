@@ -718,7 +718,8 @@ capture short runs.
 
 When a wallpaper paste uses native clipboard image conversion, term41 accepts up to 128 MiB of RGBA
 pixels. The clipboard helper also caps its memory use during conversion on Linux and Windows. On
-macOS, the size check applies to the pixels returned by the converter.
+macOS, term41 checks the encoded size and both TIFF and RGBA pixel sizes before conversion. It
+limits decoder allocations separately. These checks cannot cap allocations by the system pasteboard.
 
 term41 shows a notification when output recording starts. Saved recordings use the term41 cache
 directory. A recording stops at 128 MiB or when the storage cannot keep up with terminal output.

@@ -20,10 +20,16 @@ fn transferable(name: &str) -> bool {
 mod dib;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod extended;
+#[cfg(target_os = "macos")]
+mod pasteboard;
 
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) fn encoded_image() -> Result<Vec<u8>, Error> {
-    original_image(&extended::offered(), extended::read).ok_or(Error::ContentNotAvailable)
+    #[cfg(target_os = "macos")]
+    let read = pasteboard::read;
+    #[cfg(windows)]
+    let read = extended::read;
+    original_image(&extended::offered(), read).ok_or(Error::ContentNotAvailable)
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
@@ -168,6 +174,22 @@ fn native_get(
     cb.get()
 }
 
+pub(crate) fn native_image(
+    cb: &mut ArboardClipboard,
+    kind: ClipboardKind,
+) -> Result<arboard::ImageData<'static>, Error> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cb;
+        if kind != ClipboardKind::Clipboard {
+            return Err(Error::ClipboardNotSupported);
+        }
+        pasteboard::image()
+    }
+    #[cfg(not(target_os = "macos"))]
+    native_get(cb, kind).image()
+}
+
 fn native_set(
     cb: &mut ArboardClipboard,
     kind: ClipboardKind,
@@ -304,9 +326,7 @@ pub(crate) fn native_formats(
                 } else if name == HTML {
                     native_get(cb, kind).html().map(String::into_bytes)
                 } else if name == PNG {
-                    native_get(cb, kind)
-                        .image()
-                        .and_then(|image| encode_png(image, remaining))
+                    native_image(cb, kind).and_then(|image| encode_png(image, remaining))
                 } else if transferable(&name) {
                     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     if kind == ClipboardKind::Clipboard {

@@ -34,6 +34,7 @@ use crate::mime::{
 use crate::set_real;
 mod formats;
 pub(super) use formats::native_formats;
+pub(super) use formats::native_image;
 
 #[cfg(windows)]
 mod windows;
@@ -548,7 +549,7 @@ fn run_request(
         #[cfg(any(target_os = "macos", windows))]
         [READ_ENCODED_IMAGE] => response.extend(encoded_image()?),
         [READ_IMAGE] => {
-            let image = clipboard.get_image()?;
+            let image = native_image(clipboard, ClipboardKind::Clipboard)?;
             if image.bytes.len() > crate::MAX_CLIPBOARD_IMAGE_BYTES {
                 return Ok(vec![IMAGE_TOO_LARGE]);
             }
