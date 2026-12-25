@@ -1,4 +1,3 @@
-use font41::attrs::CellAttrs;
 use icu_properties::props::BinaryProperty;
 use icu_properties::props::EmojiModifier;
 use icu_properties::props::EmojiModifierBase;
@@ -16,12 +15,8 @@ use crate::screen::row::CellSpace;
 
 pub(super) const MAX_CELL_TEXT_BYTES: usize = 128;
 
-pub(super) fn grapheme_width(
-    text: &str,
-    attrs: CellAttrs,
-    widths: Option<&mut font41::GraphemeWidths>,
-) -> usize {
-    crate::grapheme_columns(text, || widths.map_or(1, |w| w.columns(text, attrs)))
+pub(super) fn grapheme_width(text: &str) -> usize {
+    crate::terminal_grapheme_columns(text)
 }
 
 pub(super) fn try_combine_cell_text(

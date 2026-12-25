@@ -542,7 +542,6 @@ fn apply_classified(
                 preserve_top_origin_scrollback,
                 legacy_emoji_compatibility,
                 terminal.modes.grapheme_mode,
-                terminal.metrics.grapheme_widths.as_mut(),
             );
             dispatch::PendingApplication::None
         }

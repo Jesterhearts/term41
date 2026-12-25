@@ -56,8 +56,23 @@ impl TextSlice {
     }
 }
 
-/// Grid columns for one grapheme. Only ambiguous characters need font metrics.
-pub fn grapheme_columns(
+/// Deterministic terminal grid columns for one grapheme under Mode 2027.
+/// East Asian Ambiguous characters always occupy one column, independent of
+/// font glyph advances.
+pub fn terminal_grapheme_columns(text: &str) -> usize {
+    // Image tiles, box drawing, and block elements must tile in adjacent cells.
+    if crate::image::is_kitty_unicode_placeholder_cell(text)
+        || matches!(text.chars().next(), Some('\u{2500}'..='\u{259F}'))
+    {
+        return 1;
+    }
+    text.width().min(2)
+}
+
+/// UI chrome columns for one grapheme where the caller owns both layout and
+/// rendering. Terminal PTY cell placement must use `terminal_grapheme_columns`
+/// so grid widths stay independent of font metrics.
+pub fn chrome_grapheme_columns(
     text: &str,
     ambiguous: impl FnOnce() -> usize,
 ) -> usize {

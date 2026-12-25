@@ -69,10 +69,9 @@ pub(crate) fn put_ascii_run(
     screen: &mut Screen,
     run: &[u8],
     context: WriteContext,
-    widths: Option<&mut font41::GraphemeWidths>,
 ) {
     if context.grapheme_mode {
-        put_grapheme_text(screen, str::from_utf8(run).unwrap(), context, widths);
+        put_grapheme_text(screen, str::from_utf8(run).unwrap(), context);
     } else {
         screen.grapheme_continuation = false;
         put_ascii_run_impl(
@@ -250,10 +249,9 @@ pub(crate) fn put_printable(
     screen: &mut Screen,
     s: SmolStr,
     context: WriteContext,
-    widths: Option<&mut font41::GraphemeWidths>,
 ) {
     if context.grapheme_mode {
-        put_grapheme_text(screen, s.as_str(), context, widths);
+        put_grapheme_text(screen, s.as_str(), context);
     } else {
         screen.grapheme_continuation = false;
         put_printable_impl(
@@ -287,10 +285,9 @@ pub(crate) fn put_text_run(
     screen: &mut Screen,
     run: &str,
     context: WriteContext,
-    widths: Option<&mut font41::GraphemeWidths>,
 ) {
     if context.grapheme_mode {
-        put_grapheme_text(screen, run, context, widths);
+        put_grapheme_text(screen, run, context);
     } else {
         screen.grapheme_continuation = false;
         put_text_run_impl(
@@ -608,7 +605,6 @@ fn put_grapheme_text(
     screen: &mut Screen,
     mut text: &str,
     context: WriteContext,
-    mut widths: Option<&mut font41::GraphemeWidths>,
 ) {
     let WriteContext {
         viewport,
@@ -658,13 +654,12 @@ fn put_grapheme_text(
                 target,
                 scalar,
                 insert_mode,
-                ExtensionMode::Unicode(widths.as_deref_mut()),
+                ExtensionMode::Unicode,
             ) == ExtensionResult::Extended
         {
             screen.grapheme_continuation = true;
         } else {
-            let attrs = target_style(screen, target).unwrap().pen.attrs;
-            let mut width = grapheme_width(scalar, attrs, widths.as_deref_mut());
+            let mut width = grapheme_width(scalar);
             if width == 0
                 && CodePointMapData::<GraphemeClusterBreak>::new().get(ch)
                     == GraphemeClusterBreak::Prepend

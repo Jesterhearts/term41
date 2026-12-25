@@ -141,8 +141,9 @@ pub use crate::screen::hyperlink::HyperlinkRegistry;
 pub use crate::screen::row::LineAttr;
 pub use crate::text_size::TextSize;
 pub use crate::text_size::TextSlice;
-pub use crate::text_size::grapheme_columns;
+pub use crate::text_size::chrome_grapheme_columns;
 pub use crate::text_size::sized_grapheme_width;
+pub use crate::text_size::terminal_grapheme_columns;
 
 mod text_size;
 pub use crate::screen::row::CellMeta;
@@ -1086,19 +1087,112 @@ mod emoji_compatibility_tests {
     }
 
     #[test]
-    fn grapheme_mode_uses_font_advances_for_ambiguous_symbols() {
+    fn grapheme_mode_keeps_ambiguous_symbols_one_column_wide_despite_wide_font_advances() {
+        let mut fonts = font41::FontSystem::embedded(16.0, 1);
+        fonts
+            .set_cell_dimensions(4, fonts.cell_height())
+            .expect("narrow test cell width");
+        let mut widths = fonts.grapheme_widths();
+        let ambiguous = [
+            "\u{2193}", // DOWNWARDS ARROW
+            "\u{25CF}", // BLACK CIRCLE
+            "\u{00B7}", // MIDDLE DOT
+            "\u{25CB}", // WHITE CIRCLE
+            "\u{2026}", // HORIZONTAL ELLIPSIS
+            "\u{2022}", // BULLET
+            "\u{00D7}", // MULTIPLICATION SIGN
+            "\u{E5E4}", // PUA with 2-cell advance in embedded Fairfax HD
+        ];
+        for sym in ambiguous {
+            assert_eq!(
+                widths.columns(sym, font41::attrs::CellAttrs::empty()),
+                2,
+                "fixture font must measure {sym:?} as 2 cells"
+            );
+        }
+
         let mut term = TestTerm::new_80x24();
-        // Embedded Fairfax HD has a one-cell triangle and a two-cell U+E5E4.
-        let fonts = font41::FontSystem::embedded(16.0, 1);
         term.set_grapheme_fonts(&fonts);
-        term.process("\x1b[?2027h▶\u{E5E4}X\x1b[6n".as_bytes());
+        term.process(b"\x1b[?2027h");
+        for sym in ambiguous {
+            term.process(sym.as_bytes());
+        }
+        // Combining marks attached to an ambiguous symbol must also keep width
+        // 1.
+        term.process("\u{2193}\u{0301}X\x1b[6n".as_bytes());
 
         let cells = &term.visible_row(0).cells;
-        assert_eq!(cells[0], "▶");
-        assert_eq!(cells[1], "\u{E5E4}");
-        assert!(cells[2].is_empty());
-        assert_eq!(cells[3], "X");
-        assert_eq!(term.take_pending_output(), b"\x1b[1;5R");
+        for (col, sym) in ambiguous.iter().enumerate() {
+            assert_eq!(cells[col], *sym, "ambiguous symbol at col {col}");
+        }
+        let next = ambiguous.len();
+        assert_eq!(cells[next], "\u{2193}\u{0301}");
+        assert_eq!(cells[next + 1], "X");
+        assert_eq!(
+            term.take_pending_output(),
+            format!("\x1b[1;{}R", next + 3).as_bytes()
+        );
+
+        // Fullwide / East Asian Wide characters and emoji clusters still take 2
+        // columns.
+        term.process(b"\r\n");
+        let wide_clusters = [
+            "\u{597D}",                   // CJK ideograph (East Asian Wide)
+            "\u{FF2D}",                   // Fullwidth Latin capital letter M
+            "\u{1F9D1}\u{200D}\u{1F33E}", // ZWJ emoji cluster
+            "\u{1F1FA}\u{1F1F8}",         // Regional indicator flag
+            "\u{2764}\u{FE0F}",           // Emoji presentation selector
+            "\u{1F44D}\u{1F3FD}",         // Emoji with skin tone modifier
+        ];
+        for cluster in wide_clusters {
+            term.process(cluster.as_bytes());
+        }
+        term.process(b"Z");
+        let row1 = &term.visible_row(1).cells;
+        for (idx, cluster) in wide_clusters.iter().enumerate() {
+            let col = idx * 2;
+            assert_eq!(row1[col], *cluster);
+            assert!(row1[col + 1].is_empty());
+        }
+        assert_eq!(row1[wide_clusters.len() * 2], "Z");
+        assert_eq!(term.cursor(), (1, (wide_clusters.len() * 2 + 1) as u32));
+    }
+
+    #[test]
+    fn grapheme_mode_exact_width_ambiguous_line_defers_wrap_and_keeps_cursor_row() {
+        let mut fonts = font41::FontSystem::embedded(16.0, 1);
+        fonts
+            .set_cell_dimensions(4, fonts.cell_height())
+            .expect("narrow test cell width");
+        let mut term = TestTerm::new(173, 45, 100, 16, 4);
+        term.set_grapheme_fonts(&fonts);
+        term.process(b"\x1b[?2027h");
+
+        // Populate row 42 (1-indexed) with a prompt border to verify it stays
+        // intact.
+        let border = "-".repeat(173);
+        term.process(format!("\x1b[42;1H{border}").as_bytes());
+
+        // Write an exact 173-column line on row 41 containing U+2193 and
+        // U+00B7.
+        let suffix = "\u{2193} 9 lines \u{00B7} 1 turn";
+        let pad = 173 - suffix.chars().count();
+        let line = format!("{}{suffix}", " ".repeat(pad));
+        term.process(format!("\x1b[41;1H{line}").as_bytes());
+
+        // Must end in pending-wrap on row 41 (0-indexed 40), without wrapping
+        // onto row 42.
+        assert_eq!(term.cursor(), (40, 173));
+        assert_eq!(term.row_text(41), border);
+
+        // Next frame moves down two rows to row 43 col 3, then back up two rows
+        // to row 41 col 1.
+        term.process(b"\r\n\n\x1b[3G");
+        assert_eq!(term.cursor(), (42, 2));
+        term.process(b"\r\x1b[2ASPINNER");
+        assert_eq!(term.cursor(), (40, 7));
+        assert!(term.row_text(40).starts_with("SPINNER"));
+        assert_eq!(term.row_text(41), border);
     }
 
     #[test]

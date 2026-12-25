@@ -38,8 +38,8 @@ use crate::apply::EmojiPolicy;
 use crate::parser::status::status_line_mut;
 use crate::screen;
 
-pub(super) enum ExtensionMode<'a> {
-    Unicode(Option<&'a mut font41::GraphemeWidths>),
+pub(super) enum ExtensionMode {
+    Unicode,
     Terminal(EmojiPolicy),
     Sized { grapheme_mode: bool },
 }
@@ -51,15 +51,15 @@ pub(super) enum ExtensionResult {
     Unchanged,
 }
 
-fn classify_grapheme_extension<'a>(
+fn classify_grapheme_extension(
     text: &str,
-    mode: &'a mut ExtensionMode<'_>,
-) -> Option<GraphemeExtension<'a>> {
+    mode: &ExtensionMode,
+) -> Option<GraphemeExtension> {
     match mode {
-        ExtensionMode::Unicode(widths) => Some(GraphemeExtension::Unicode(widths.as_deref_mut())),
+        ExtensionMode::Unicode => Some(GraphemeExtension::Unicode),
         ExtensionMode::Sized {
             grapheme_mode: true,
-        } => Some(GraphemeExtension::Unicode(None)),
+        } => Some(GraphemeExtension::Unicode),
         ExtensionMode::Terminal(EmojiPolicy::Combine) if is_single_regional_indicator(text) => {
             Some(GraphemeExtension::Flag)
         }
@@ -85,10 +85,10 @@ pub(super) fn extend_previous_cell(
     target: WriteTarget,
     text: &str,
     insert_mode: bool,
-    mut mode: ExtensionMode<'_>,
+    mode: ExtensionMode,
 ) -> ExtensionResult {
     use ExtensionResult::*;
-    let preserve_addressed_cursor = !matches!(mode, ExtensionMode::Unicode(_));
+    let preserve_addressed_cursor = !matches!(mode, ExtensionMode::Unicode);
     if extend_sized_and_record(
         screen,
         viewport,
@@ -114,13 +114,13 @@ pub(super) fn extend_previous_cell(
         }
         return Ignored;
     }
-    if let Some(extension) = classify_grapheme_extension(text, &mut mode)
+    if let Some(extension) = classify_grapheme_extension(text, &mode)
         && extend_grapheme(screen, viewport, target, text, insert_mode, extension)
     {
         return Extended;
     }
     let legacy = match mode {
-        ExtensionMode::Unicode(_) => return Unchanged,
+        ExtensionMode::Unicode => return Unchanged,
         ExtensionMode::Sized { .. } => false,
         ExtensionMode::Terminal(policy) if should_try_extend_prev_cell(text) => {
             policy != EmojiPolicy::Combine
@@ -135,8 +135,8 @@ pub(super) fn extend_previous_cell(
     }
 }
 
-enum GraphemeExtension<'a> {
-    Unicode(Option<&'a mut font41::GraphemeWidths>),
+enum GraphemeExtension {
+    Unicode,
     Flag,
     EmojiPresentation,
     EmojiModifier,
@@ -148,7 +148,7 @@ fn extend_grapheme(
     target: WriteTarget,
     scalar: &str,
     insert_mode: bool,
-    extension: GraphemeExtension<'_>,
+    extension: GraphemeExtension,
 ) -> bool {
     let end = target_cursor_col(screen, target).unwrap() as usize;
     let cols = target_cols(screen, viewport, target).unwrap() as usize;
@@ -193,9 +193,7 @@ fn extend_grapheme(
         old_width
     } else {
         match extension {
-            GraphemeExtension::Unicode(widths) => {
-                grapheme_width(&combined, row.meta[col].attrs, widths).max(old_width)
-            }
+            GraphemeExtension::Unicode => grapheme_width(&combined).max(old_width),
             GraphemeExtension::Flag => 2,
             GraphemeExtension::EmojiPresentation | GraphemeExtension::EmojiModifier => {
                 let width = combined.width().min(2);

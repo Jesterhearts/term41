@@ -606,8 +606,9 @@ impl Terminal {
         self.metrics.cell_height
     }
 
-    /// Use the renderer's font metrics for new ambiguous graphemes in mode
-    /// 2027.
+    /// Keep resident font coverage in sync with the renderer for glyph queries
+    /// and grid-metrics invalidation. Mode 2027 grid cell widths do not depend
+    /// on font glyph advances.
     pub fn set_grapheme_fonts(
         &mut self,
         fonts: &font41::FontSystem,

@@ -212,7 +212,6 @@ pub(super) fn apply_basic_action(
     preserve_top_origin_scrollback: bool,
     legacy_emoji_compatibility: crate::apply::EmojiPolicy,
     grapheme_mode: bool,
-    grapheme_widths: Option<&mut font41::GraphemeWidths>,
 ) {
     let context = WriteContext::new(
         active,
@@ -223,9 +222,9 @@ pub(super) fn apply_basic_action(
         legacy_emoji_compatibility,
     );
     match action {
-        BasicAction::PrintAscii(run) => put_ascii_run(active, run, context, grapheme_widths),
-        BasicAction::PrintText(run) => put_text_run(active, run, context, grapheme_widths),
-        BasicAction::Print(text) => put_printable(active, text, context, grapheme_widths),
+        BasicAction::PrintAscii(run) => put_ascii_run(active, run, context),
+        BasicAction::PrintText(run) => put_text_run(active, run, context),
+        BasicAction::Print(text) => put_printable(active, text, context),
         BasicAction::Print8Bit(byte) => put_8bit_byte(active, byte, context),
         BasicAction::Execute(byte) => {
             active.grapheme_continuation = false;
@@ -285,7 +284,7 @@ pub(super) fn apply_vt52_action(
         grapheme_mode,
         crate::apply::EmojiPolicy::Combine,
     );
-    put_ascii_run(active, trailing_ascii, context, None);
+    put_ascii_run(active, trailing_ascii, context);
 }
 
 pub(super) fn apply_osc_action(

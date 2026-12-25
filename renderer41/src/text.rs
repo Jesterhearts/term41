@@ -982,13 +982,13 @@ pub(crate) fn measured_cells(
 }
 
 pub(crate) fn chrome_grapheme_width(grapheme: &str) -> usize {
-    terminal41::grapheme_columns(grapheme, || 1).max(1)
+    terminal41::chrome_grapheme_columns(grapheme, || 1).max(1)
 }
 
 /// Hit testing, consent pagination and history checkpoints also run without a
 /// font context. Reserve enough space for either width of an ambiguous glyph.
 pub(crate) fn reserved_columns(grapheme: &str) -> usize {
-    terminal41::grapheme_columns(grapheme, || 2).max(1)
+    terminal41::chrome_grapheme_columns(grapheme, || 2).max(1)
 }
 
 pub(crate) fn label_columns(
@@ -996,7 +996,8 @@ pub(crate) fn label_columns(
     attrs: CellAttrs,
     grapheme: &str,
 ) -> usize {
-    terminal41::grapheme_columns(grapheme, || fonts.ambiguous_columns(grapheme, attrs)).max(1)
+    terminal41::chrome_grapheme_columns(grapheme, || fonts.ambiguous_columns(grapheme, attrs))
+        .max(1)
 }
 
 /// Fit a single-line label to the same grid used to shape its glyphs.
