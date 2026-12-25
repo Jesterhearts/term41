@@ -36,6 +36,7 @@ pub use tab_bar::TabBarButtonVisual;
 pub use tab_bar::TabBarLayout;
 pub use tab_bar::TabBarPlan;
 pub use tab_bar::TabBarRegion;
+pub use tab_bar::TabStatusIndicator;
 pub use tab_bar::TabTooltip;
 pub use tab_bar::TabVisual;
 pub use tab_bar::WindowButtonVisual;

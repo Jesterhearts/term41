@@ -159,11 +159,18 @@ impl TabBarLayout {
     }
 }
 
+pub struct TabStatusIndicator {
+    pub label: &'static str,
+    pub label_spec: ChromeLabelSpec,
+    pub color: Srgb<u8>,
+}
+
 pub struct TabVisual {
     pub x: f32,
     pub width: f32,
     bg: Srgb<u8>,
     active: bool,
+    pub indicator: Option<TabStatusIndicator>,
     pub label: String,
     pub label_spec: ChromeLabelSpec,
     activity: Option<ActivityVisual>,
@@ -280,13 +287,12 @@ fn push_tab_rects(
     let (top, bottom) = tab_vertical_bounds(height, tab.active);
     let left = tab.x.round();
     let right = (tab.x + tab.width).round();
-    let gap = (height * 0.04).min((right - left) * 0.15);
-    let flare = (right - left - 2.0 * gap).min(2.0 * cell_w) * 0.3;
+    let (gap, flare) = tab_side_metrics(right - left, cell_w, height);
     let side_length = (bottom - top).hypot(flare);
     let top_left = left + gap + flare;
     let top_width = right - gap - flare - top_left;
     let path_length = 2.0 * side_length + top_width;
-    let activity_rects = tab_activity_rects(tab, cell_w, height, bottom);
+    let activity_rects = tab_activity_rects(tab, height, bottom);
     let spark = tab
         .activity
         .as_ref()
@@ -507,75 +513,53 @@ fn tab_vertical_bounds(
     (top, bottom)
 }
 
+fn tab_side_metrics(
+    width: f32,
+    cell_w: f32,
+    height: f32,
+) -> (f32, f32) {
+    let gap = (height * 0.04).min(width * 0.15);
+    let flare = (width - 2.0 * gap).min(2.0 * cell_w) * 0.3;
+    (gap, flare)
+}
+
 fn tab_activity_rects(
     tab: &TabVisual,
-    cell_w: f32,
     bar_h: f32,
     bottom: f32,
 ) -> Vec<ChromeRect> {
     let Some(activity) = &tab.activity else {
         return Vec::new();
     };
-    let icon_slot = tab.width.min(cell_w);
-    if icon_slot < 6.0 || bar_h < 8.0 {
+    let Some(progress) = activity.progress else {
+        return Vec::new();
+    };
+    if bar_h < 8.0 {
         return Vec::new();
     }
-    let left = (tab.x + 0.75 * icon_slot).ceil();
-    let right = (tab.x + (1.5 * icon_slot).min(tab.width) - 1.0).floor();
-    let icon_width = right - left;
-    let bar_height = activity
-        .progress
-        .map_or(0.0, |_| (bar_h / 10.0).round().clamp(1.0, 3.0));
+    let x = (tab.x + TAB_PROGRESS_INSET).round();
+    let width = (tab.x + tab.width - TAB_PROGRESS_INSET).round() - x;
+    if width <= 0.0 {
+        return Vec::new();
+    }
+    let bar_height = (bar_h / 10.0).round().clamp(1.0, 3.0);
     let bar_y = bottom - bar_height;
-    let mut rects = if activity.state == ActivityState::Working || icon_width < 1.0 {
-        Vec::new()
-    } else {
-        let icon_size = icon_width.min(bar_y * 0.6);
-        let dot = (icon_size / 5.0).round().max(1.0);
-        let unit = (icon_size - dot) / 4.0;
-        let x = left + (icon_width - icon_size) / 2.0;
-        let y = (bar_y - icon_size) / 2.0;
-        let pixels: &[(i16, i16)] = match activity.state {
-            ActivityState::Paused => &[(1, 1), (1, 2), (1, 3), (3, 1), (3, 2), (3, 3)],
-            ActivityState::Blocked => &[(1, 0), (2, 0), (3, 0), (3, 1), (2, 2), (2, 4)],
-            ActivityState::Done => &[(0, 2), (1, 3), (2, 2), (3, 1), (4, 0)],
-            ActivityState::Error => &[(2, 0), (2, 1), (2, 2), (2, 4)],
-            ActivityState::Working => unreachable!(),
-        };
-        pixels
-            .iter()
-            .map(|&(col, row)| ChromeRect {
-                x: (x + f32::from(col) * unit).round(),
-                y: (y + f32::from(row) * unit).round(),
-                width: dot,
-                height: dot,
-                color: activity.color,
-            })
-            .collect()
-    };
-    if let Some(progress) = activity.progress {
-        let x = (tab.x + TAB_PROGRESS_INSET).round();
-        let width = (tab.x + tab.width - TAB_PROGRESS_INSET).round() - x;
-        if width <= 0.0 {
-            return rects;
-        }
+    let mut rects = vec![ChromeRect {
+        x,
+        y: bar_y,
+        width,
+        height: bar_height,
+        color: activity.track,
+    }];
+    if progress > 0 {
+        let width = (width * f32::from(progress) / 100.0).round().max(1.0);
         rects.push(ChromeRect {
             x,
             y: bar_y,
             width,
             height: bar_height,
-            color: activity.track,
+            color: activity.color,
         });
-        if progress > 0 {
-            let width = (width * f32::from(progress) / 100.0).round().max(1.0);
-            rects.push(ChromeRect {
-                x,
-                y: bar_y,
-                width,
-                height: bar_height,
-                color: activity.color,
-            });
-        }
     }
     rects
 }
@@ -663,7 +647,40 @@ pub fn build_tab_bar_plan(
                 drop_slot = Some((region, palette.ansi[12]));
                 return None;
             };
-            let (label_inset, label) = tab_label(tab, region.width, fonts);
+            let bg = if tab.active {
+                active_bg
+            } else if hovered_button == Some(TabBarHover::Tab(idx)) {
+                hover_bg
+            } else {
+                inactive_bg
+            };
+            let drag_left = tab.drag_left.filter(|_| region.width > 0.0);
+            let x = tab_left(drag_left, &region, &layout);
+            let activity = tab
+                .activity
+                .map(|activity| tab_activity(activity, palette, bg, label_fg));
+            let title_y = label_y + tab_title_offset(cell_h);
+            let indicator = activity.as_ref().and_then(|activity| {
+                tab_status_indicator(
+                    activity,
+                    x,
+                    region.width,
+                    cell_w,
+                    bar_h,
+                    ChromeLabelSpec {
+                        y: title_y,
+                        ..control
+                    },
+                )
+            });
+            let (label_inset, label) = tab_label(
+                tab,
+                region.width,
+                indicator
+                    .as_ref()
+                    .map(|indicator| indicator.label_spec.x - x),
+                fonts,
+            );
             if hovered_button == Some(TabBarHover::Tab(idx)) && region.width > 0.0 {
                 let title_truncated = label != tab.label;
                 if title_truncated || tab.activity.is_some() {
@@ -676,29 +693,19 @@ pub fn build_tab_bar_plan(
                     ));
                 }
             }
-            let bg = if tab.active {
-                active_bg
-            } else if hovered_button == Some(TabBarHover::Tab(idx)) {
-                hover_bg
-            } else {
-                inactive_bg
-            };
-            let drag_left = tab.drag_left.filter(|_| region.width > 0.0);
-            let x = tab_left(drag_left, &region, &layout);
             let visual = TabVisual {
                 x,
                 width: region.width,
                 bg,
                 active: tab.active,
+                indicator,
                 label_spec: ChromeLabelSpec {
                     x: x + label_inset,
-                    y: label_y + tab_title_offset(cell_h),
+                    y: title_y,
                     ..control
                 },
                 label,
-                activity: tab
-                    .activity
-                    .map(|activity| tab_activity(activity, palette, bg, label_fg)),
+                activity,
             };
             if drag_left.is_some() {
                 dragged_tab = Some(visual);
@@ -753,21 +760,59 @@ pub fn build_tab_bar_plan(
     }
 }
 
+fn status_indicator_label(state: ActivityState) -> Option<&'static str> {
+    match state {
+        ActivityState::Working => None,
+        // U+23F8 defaults to text presentation, so font41 keeps it monochrome
+        // and tints it with the tab activity color.
+        ActivityState::Paused => Some("\u{23F8}"),
+        ActivityState::Blocked => Some("?"),
+        ActivityState::Done => Some("\u{2713}"),
+        ActivityState::Error => Some("!"),
+    }
+}
+
+fn tab_status_indicator(
+    activity: &ActivityVisual,
+    x: f32,
+    width: f32,
+    cell_w: f32,
+    bar_h: f32,
+    control: ChromeLabelSpec,
+) -> Option<TabStatusIndicator> {
+    let label = status_indicator_label(activity.state)?;
+    let (gap, flare) = tab_side_metrics(width, cell_w, bar_h);
+    let top_inset = gap + flare;
+    if width - 2.0 * top_inset < cell_w {
+        return None;
+    }
+    // Align with normal tab titles when a full left margin fits, and center
+    // inside narrow titleless tabs so the glyph stays inside the flat top span.
+    let slot_x = if width >= 3.0 * cell_w {
+        (x + cell_w).clamp(x + top_inset, x + width - top_inset - cell_w)
+    } else {
+        x + (width - cell_w) * 0.5
+    };
+    Some(TabStatusIndicator {
+        label,
+        label_spec: ChromeLabelSpec {
+            x: slot_x,
+            centered_width: Some(cell_w),
+            ..control
+        },
+        color: activity.color,
+    })
+}
+
 fn tab_label(
     tab: &crate::TabInfo<'_>,
     width: f32,
+    indicator_inset: Option<f32>,
     fonts: &mut FontSystem,
 ) -> (f32, String) {
     let cell_w = fonts.cell_width() as f32;
     let margin = cell_w;
-    let has_status_icon = tab
-        .activity
-        .is_some_and(|a| a.state != ActivityState::Working);
-    let label_inset = if has_status_icon {
-        1.5 * margin
-    } else {
-        margin
-    };
+    let label_inset = indicator_inset.map_or(margin, |inset| inset + 1.5 * cell_w);
     let max_label_cells = ((width - label_inset - margin) / cell_w).max(0.0) as usize;
     let label = truncate_label(fonts, CellAttrs::empty(), tab.label, max_label_cells);
     (label_inset, label)
@@ -1230,8 +1275,8 @@ mod tests {
             let [idle, busy] = plan.tabs.as_slice() else {
                 panic!("expected two tabs");
             };
-            assert!(tab_activity_rects(idle, 10.0, 20.0, 20.0).is_empty());
-            let rects = tab_activity_rects(busy, 10.0, 20.0, 19.0);
+            assert!(tab_activity_rects(idle, 20.0, 20.0).is_empty());
+            let rects = tab_activity_rects(busy, 20.0, 19.0);
             let [track, fill] = rects.as_slice() else {
                 panic!("expected a progress bar without dots");
             };
@@ -1704,5 +1749,192 @@ mod tests {
             assert!(label_width <= label_budget);
             assert_eq!(plan.tooltip.is_some(), tooltip_visible);
         }
+    }
+
+    #[test]
+    fn tab_status_indicators_plan_full_character_glyphs_and_reserve_title_space() {
+        let palette = ColorPalette::default();
+        let mut fonts = test_fonts();
+        let cell_w = fonts.cell_width() as f32;
+        let cell_h = fonts.cell_height() as f32;
+        let bar_h = crate::layout::tab_bar_height(fonts.cell_height()) as f32;
+        let cases = [
+            (ActivityState::Paused, "\u{23F8}", palette.ansi[11]),
+            (ActivityState::Blocked, "?", palette.ansi[11]),
+            (ActivityState::Done, "\u{2713}", palette.ansi[10]),
+            (ActivityState::Error, "!", palette.ansi[9]),
+        ];
+        let reference_shaped = shape_chrome_label(&mut fonts, "A", CellAttrs::empty());
+        let reference_height = crate::paint::chrome_label_raster_request(
+            &fonts,
+            &reference_shaped[0],
+            CellAttrs::empty(),
+            [palette.fg.red, palette.fg.green, palette.fg.blue],
+        )
+        .rasterize(&fonts)
+        .height;
+
+        for (state, expected_label, expected_color) in cases {
+            let activity = TabActivity {
+                state,
+                progress: None,
+                detail: None,
+            };
+            let tabs = [TabBarEntry::Tab(crate::TabInfo {
+                label: "Build",
+                active: false,
+                activity: Some(&activity),
+                drag_left: None,
+            })];
+            let plan =
+                build_tab_bar_plan(&tabs, &palette, "+".into(), None, false, 400.0, &mut fonts);
+            let tab = &plan.tabs[0];
+            assert!(tab_activity_rects(tab, bar_h, bar_h - 1.0).is_empty());
+            let indicator = tab.indicator.as_ref().expect("status indicator");
+            assert_eq!(indicator.label, expected_label);
+            assert_eq!(indicator.color, expected_color);
+            assert_eq!(indicator.label_spec.x, tab.x + cell_w);
+            assert_eq!(indicator.label_spec.centered_width, Some(cell_w));
+            assert_eq!(indicator.label_spec.fitted_height, Some(cell_h));
+            assert_eq!(indicator.label_spec.y, tab.label_spec.y);
+            assert_eq!(tab.label_spec.x, tab.x + 2.5 * cell_w);
+
+            let shaped =
+                shape_chrome_label(&mut fonts, indicator.label, indicator.label_spec.attrs);
+            assert_eq!(shaped.len(), 1, "{state:?} should shape to one glyph");
+            assert_ne!(shaped[0].glyph_id, 0, "{state:?} should not produce tofu");
+            let raster = crate::paint::chrome_label_raster_request(
+                &fonts,
+                &shaped[0],
+                indicator.label_spec.attrs,
+                [
+                    expected_color.red,
+                    expected_color.green,
+                    expected_color.blue,
+                ],
+            )
+            .rasterize(&fonts);
+            assert!(!raster.is_color, "{state:?} should stay monochrome");
+            assert!(
+                raster.height * 3 >= reference_height * 2,
+                "{state:?} glyph height {} should be full-character scale (cap height \
+                 {reference_height})",
+                raster.height,
+            );
+        }
+
+        let working = TabActivity {
+            state: ActivityState::Working,
+            progress: Some(40),
+            detail: None,
+        };
+        let working_plan = build_tab_bar_plan(
+            &[TabBarEntry::Tab(crate::TabInfo {
+                label: "Build",
+                active: false,
+                activity: Some(&working),
+                drag_left: None,
+            })],
+            &palette,
+            "+".into(),
+            None,
+            false,
+            400.0,
+            &mut fonts,
+        );
+        assert!(working_plan.tabs[0].indicator.is_none());
+        assert_eq!(working_plan.tabs[0].label_spec.x, cell_w);
+    }
+
+    #[test]
+    fn narrow_and_dragged_tabs_keep_status_indicators_inside_tab_bounds() {
+        let palette = ColorPalette::default();
+        let mut fonts = test_fonts();
+        let cell_w = fonts.cell_width() as f32;
+        let bar_h = crate::layout::tab_bar_height(fonts.cell_height()) as f32;
+        let done = TabActivity {
+            state: ActivityState::Done,
+            progress: None,
+            detail: None,
+        };
+
+        // Narrow tab where title does not fit, but a full-character indicator
+        // still fits centered.
+        let narrow_surface = (BUTTONS_REGION_CELLS + MIN_TITLEBAR_DRAG_CELLS + 4.0) * cell_w + 12.5;
+        let narrow_plan = build_tab_bar_plan(
+            &[
+                TabBarEntry::Tab(crate::TabInfo {
+                    label: "Shell",
+                    active: true,
+                    activity: None,
+                    drag_left: None,
+                }),
+                TabBarEntry::Tab(crate::TabInfo {
+                    label: "Build",
+                    active: false,
+                    activity: Some(&done),
+                    drag_left: None,
+                }),
+            ],
+            &palette,
+            "+".into(),
+            None,
+            false,
+            narrow_surface,
+            &mut fonts,
+        );
+        let narrow_tab = &narrow_plan.tabs[1];
+        assert!(narrow_tab.label.is_empty());
+        let indicator = narrow_tab.indicator.as_ref().expect("centered indicator");
+        let (gap, flare) = tab_side_metrics(narrow_tab.width, cell_w, bar_h);
+        let top_left = narrow_tab.x + gap + flare;
+        let top_right = narrow_tab.x + narrow_tab.width - gap - flare;
+        assert!(indicator.label_spec.x >= top_left);
+        assert!(indicator.label_spec.x + cell_w <= top_right);
+
+        // Sliver tab too narrow for a full character omits the indicator.
+        let sliver_plan = build_tab_bar_plan(
+            &[TabBarEntry::Tab(crate::TabInfo {
+                label: "Build",
+                active: true,
+                activity: Some(&done),
+                drag_left: None,
+            })],
+            &palette,
+            "+".into(),
+            None,
+            false,
+            170.0,
+            &mut fonts,
+        );
+        assert!(sliver_plan.tabs[0].indicator.is_none());
+
+        // Dragged tab moves its indicator alongside the tab and title.
+        let dragged_plan = build_tab_bar_plan(
+            &[
+                TabBarEntry::Tab(crate::TabInfo {
+                    label: "Build",
+                    active: true,
+                    activity: Some(&done),
+                    drag_left: Some(45.0),
+                }),
+                TabBarEntry::Tab(crate::TabInfo {
+                    label: "Shell",
+                    active: false,
+                    activity: None,
+                    drag_left: None,
+                }),
+            ],
+            &palette,
+            "+".into(),
+            None,
+            false,
+            360.0,
+            &mut fonts,
+        );
+        let dragged = dragged_plan.dragged_tab.as_ref().expect("dragged tab");
+        let dragged_indicator = dragged.indicator.as_ref().expect("dragged indicator");
+        assert_eq!(dragged_indicator.label_spec.x, 45.0 + cell_w);
+        assert_eq!(dragged.label_spec.x, 45.0 + 2.5 * cell_w);
     }
 }

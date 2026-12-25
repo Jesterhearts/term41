@@ -54,6 +54,14 @@ pub(super) fn paint_tab_bar_layer(
         );
     }
     for tab in tabs {
+        if let Some(indicator) = &tab.indicator {
+            paint_chrome_label(
+                painter,
+                indicator.label,
+                indicator.label_spec,
+                indicator.color,
+            );
+        }
         paint_chrome_label(painter, &tab.label, tab.label_spec, plan.label_fg);
     }
     if !dragged {
@@ -569,5 +577,115 @@ mod tests {
         let second_line = (top as f32 + 1.25 * cell_h as f32).floor() as usize * width;
         assert_ne!(bold_buffer[..second_line], buffer[..second_line]);
         assert_eq!(bold_buffer[second_line..], buffer[second_line..]);
+    }
+
+    #[test]
+    fn software_tab_bar_paints_full_character_status_indicators() {
+        let mut fonts = FontSystem::embedded(18.0, 4);
+        let cell_w = fonts.cell_width() as usize;
+        let bar_h = tab_bar_height(fonts.cell_height()) as usize;
+        let width = 60 * cell_w;
+        let snap = test_snapshot(60, 1, &[0]);
+
+        let paint_single =
+            |fonts: &mut FontSystem, label: &str, activity: Option<&terminal41::TabActivity>| {
+                let tabs = [TabBarEntry::Tab(renderer41::TabInfo {
+                    label,
+                    active: false,
+                    activity,
+                    drag_left: None,
+                })];
+                let mut buffer = vec![0; width * bar_h];
+                let plan = paint_tab_bar(
+                    fonts,
+                    &mut GlyphCache::new(),
+                    &snap,
+                    &mut buffer,
+                    &tabs,
+                    SmolStr::new_inline("+"),
+                    cell_w as i32,
+                    width,
+                    bar_h,
+                    bar_h as i32,
+                    None,
+                    false,
+                    Duration::ZERO,
+                );
+                (plan, buffer)
+            };
+        let (_, blank) = paint_single(&mut fonts, "", None);
+        let (reference_plan, reference_painted) = paint_single(&mut fonts, "A", None);
+        let ref_left = reference_plan.tabs[0].label_spec.x.floor() as usize;
+        let ref_right = (reference_plan.tabs[0].label_spec.x + cell_w as f32).ceil() as usize;
+        let mut ref_min_y = usize::MAX;
+        let mut ref_max_y = 0usize;
+        for y in 0..bar_h {
+            for x in ref_left..ref_right {
+                if reference_painted[y * width + x] != blank[y * width + x] {
+                    ref_min_y = ref_min_y.min(y);
+                    ref_max_y = ref_max_y.max(y);
+                }
+            }
+        }
+        let reference_ink_height = ref_max_y + 1 - ref_min_y;
+
+        for (state, expected_color) in [
+            (terminal41::ActivityState::Paused, snap.palette.ansi[11]),
+            (terminal41::ActivityState::Blocked, snap.palette.ansi[11]),
+            (terminal41::ActivityState::Done, snap.palette.ansi[10]),
+            (terminal41::ActivityState::Error, snap.palette.ansi[9]),
+        ] {
+            let activity = terminal41::TabActivity {
+                state,
+                progress: None,
+                detail: None,
+            };
+            let (plan, painted) = paint_single(&mut fonts, "Build", Some(&activity));
+            let indicator = plan.tabs[0].indicator.as_ref().expect("indicator");
+            let slot_left = indicator.label_spec.x.floor() as usize;
+            let slot_right = (indicator.label_spec.x + cell_w as f32).ceil() as usize;
+            let mut min_y = usize::MAX;
+            let mut max_y = 0usize;
+            let mut painted_pixels = 0usize;
+            let mut has_expected_tint = false;
+            for y in 0..bar_h {
+                for x in slot_left..slot_right {
+                    let pixel = painted[y * width + x];
+                    if pixel != blank[y * width + x] {
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                        painted_pixels += 1;
+                        let r = ((pixel >> 16) & 0xFF) as i32;
+                        let g = ((pixel >> 8) & 0xFF) as i32;
+                        let b = (pixel & 0xFF) as i32;
+                        let bg = blank[y * width + x];
+                        let br = ((bg >> 16) & 0xFF) as i32;
+                        let bg_g = ((bg >> 8) & 0xFF) as i32;
+                        let bb = (bg & 0xFF) as i32;
+                        if (r - br).signum() == (i32::from(expected_color.red) - br).signum()
+                            && (g - bg_g).signum()
+                                == (i32::from(expected_color.green) - bg_g).signum()
+                            && (b - bb).signum() == (i32::from(expected_color.blue) - bb).signum()
+                        {
+                            has_expected_tint = true;
+                        }
+                    }
+                }
+            }
+            assert!(
+                painted_pixels > 0,
+                "{state:?} should paint pixels in indicator slot"
+            );
+            assert!(
+                has_expected_tint,
+                "{state:?} should paint in its activity color"
+            );
+            let ink_height = max_y + 1 - min_y;
+            assert!(
+                ink_height * 3 >= reference_ink_height * 2,
+                "{state:?} painted ink height {ink_height} should be full-character scale (cap \
+                 height {reference_ink_height})"
+            );
+        }
     }
 }
