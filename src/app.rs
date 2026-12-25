@@ -76,6 +76,12 @@ use crate::app_events::SpawnedSession;
 use crate::app_events::WindowPreparation;
 use crate::session::LaunchFailure;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowEventSource {
+    Live,
+    StartupReplay,
+}
+
 struct CapturedWindowEvent {
     event: WindowEvent,
     lock_keys: Option<KittyKeys>,
@@ -723,10 +729,10 @@ impl AppHost {
             .reconcile_startup_focus(id, focus_serial, focused, &input)
         {
             let event = self.capture_window_event(id, WindowEvent::Focused(true));
-            self.dispatch_window_event(event_loop, id, event);
+            self.dispatch_window_event(event_loop, id, event, WindowEventSource::StartupReplay);
         }
         for event in input.events {
-            self.dispatch_window_event(event_loop, id, event);
+            self.dispatch_window_event(event_loop, id, event, WindowEventSource::StartupReplay);
         }
         if input.canceled_input
             && let Some(host) = self.window_table.get_mut(address)
@@ -918,8 +924,17 @@ impl AppHost {
 
     #[cfg(target_os = "linux")]
     fn dispatch_wayland_tab_drag(&mut self) {
+        let update = self.wayland.tab_drag_update();
+        self.apply_wayland_drag_update(update);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn apply_wayland_drag_update(
+        &mut self,
+        update: wayland_tab_drag::WaylandDragUpdate,
+    ) {
         use wayland_tab_drag::WaylandDragUpdate;
-        match self.wayland.tab_drag_update() {
+        match update {
             WaylandDragUpdate::Inactive => {}
             WaylandDragUpdate::Dropped(drop) => {
                 self.drag.clear_tab_drop_slot(&self.window_table);
@@ -1011,22 +1026,37 @@ impl AppHost {
         event_loop: &ActiveEventLoop,
         id: WindowId,
         event: CapturedWindowEvent,
+        source: WindowEventSource,
     ) {
+        #[cfg(not(target_os = "linux"))]
+        let _ = source;
         #[cfg(target_os = "linux")]
-        if !matches!(
-            event.event,
-            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) | WindowEvent::RedrawRequested
-        ) || self
-            .wayland
-            .tab_drag
-            .as_ref()
-            .is_some_and(wayland_tab_drag::WaylandTabDrag::is_active)
-        {
-            self.dispatch_wayland_tab_drag();
-        }
-        #[cfg(target_os = "linux")]
-        if self.wayland.handle_wayland_drag_input(id, &event.event) {
-            return;
+        if source == WindowEventSource::Live {
+            if let Some(outcome) = self.wayland.handle_drag_escape(id, &event.event) {
+                self.apply_wayland_drag_update(outcome.update);
+                if outcome.consumed {
+                    return;
+                }
+            } else {
+                if !matches!(
+                    event.event,
+                    WindowEvent::KeyboardInput { .. }
+                        | WindowEvent::Ime(_)
+                        | WindowEvent::RedrawRequested
+                ) || self
+                    .wayland
+                    .tab_drag
+                    .as_ref()
+                    .is_some_and(wayland_tab_drag::WaylandTabDrag::is_active)
+                {
+                    self.dispatch_wayland_tab_drag();
+                }
+                self.wayland
+                    .release_pending_escape_on_input(id, &event.event);
+                if self.wayland.handle_wayland_drag_input(id, &event.event) {
+                    return;
+                }
+            }
         }
         let Some(host) = self.window_table.by_id(id) else {
             return;
@@ -1116,7 +1146,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
             self.drag
                 .take_x11_tab_motion_before_event(&self.window_table, id, &event.event)
         {
-            self.dispatch_window_event(event_loop, id, motion);
+            self.dispatch_window_event(event_loop, id, motion, WindowEventSource::Live);
         }
         if matches!(event.event, WindowEvent::Focused(true))
             && self.window_table.windows.contains_key(&id)
@@ -1124,7 +1154,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
             self.window_table.focus_serial += 1;
             self.window_table.last_focused = Some(id);
         }
-        self.dispatch_window_event(event_loop, id, event);
+        self.dispatch_window_event(event_loop, id, event, WindowEventSource::Live);
     }
 
     fn user_event(
@@ -1203,6 +1233,8 @@ impl ApplicationHandler<AppEvent> for AppHost {
         event_loop: &ActiveEventLoop,
     ) {
         #[cfg(target_os = "linux")]
+        let had_pending_tab_drop = self.wayland.has_pending_tab_drop();
+        #[cfg(target_os = "linux")]
         self.dispatch_wayland_tab_drag();
         #[cfg(target_os = "linux")]
         if let Some(keyboard) = &mut self.wayland.lock_keys {
@@ -1212,11 +1244,26 @@ impl ApplicationHandler<AppEvent> for AppHost {
         if self.wayland.dispatch_wayland_registry() {
             self.drag.clear_tab_drop_slot(&self.window_table);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(drop) = self.wayland.advance_pending_tab_drop() {
+            self.apply_wayland_drag_update(wayland_tab_drag::WaylandDragUpdate::Dropped(drop));
+        }
+        #[cfg(target_os = "linux")]
+        if had_pending_tab_drop && !self.wayland.has_pending_tab_drop() {
+            let dragging_window = self
+                .window_table
+                .windows
+                .iter()
+                .find_map(|(&id, host)| host.active_tab_drag().map(|_| id));
+            if let Some(id) = dragging_window {
+                self.maybe_start_wayland_tab_drag(id);
+            }
+        }
         self.advance_quit();
         let now = Instant::now();
         #[cfg(target_os = "linux")]
         if let Some((id, motion)) = self.drag.take_due_x11_tab_motion(&self.window_table, now) {
-            self.dispatch_window_event(event_loop, id, motion);
+            self.dispatch_window_event(event_loop, id, motion, WindowEventSource::Live);
         }
         #[cfg(target_os = "linux")]
         self.launch
