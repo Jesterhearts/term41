@@ -1054,6 +1054,90 @@ pub(super) mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bash_blesh_disables_multiline_replay_and_hands_backspace_to_the_shell() {
+        use pty_pipe41::test_support::read_output_until;
+
+        use super::super::test_support::HookedBashPty;
+        use super::super::test_support::hooked_bash_pty;
+
+        let timeout = std::time::Duration::from_secs(5);
+        for ble_env in ["BLE_VERSION=0.4.0-devel3", "BLE_ATTACHED=1"] {
+            let home = tempfile::tempdir().unwrap();
+            let HookedBashPty {
+                hooks,
+                mut endpoint,
+                pty: _pty,
+                mut reader,
+            } = hooked_bash_pty(
+                TabId(1),
+                home.path(),
+                &format!(
+                    "set -u\n{ble_env}\nPS1='test-prompt> '\nbind 'set enable-bracketed-paste \
+                     on'\nbind -x '\"\\e[99~\": printf \"\\\\nPOINT:%s:LINE:%q:END\\\\n\" \
+                     \"$READLINE_POINT\" \"$READLINE_LINE\"'"
+                ),
+            );
+            let ready = format!(
+                "test-prompt> \x1b]133;B;term41={}\x07",
+                hooks.prompt_token().unwrap()
+            );
+            let output = read_pty_until(&mut reader, ready.as_bytes(), timeout);
+            assert!(output.ends_with(ready.as_bytes()), "{output:?}");
+            terminal41::TerminalProcessor::new()
+                .process_bytes(&mut endpoint.terminal.lock(), &output);
+            {
+                let terminal = endpoint.terminal.lock();
+                assert!(terminal.trusted_shell_prompt(), "{output:?}");
+                assert!(terminal.modes.bracketed_paste, "{output:?}");
+                assert!(!terminal.bash_multiline_replay(), "{ble_env}: {output:?}");
+            }
+            endpoint.shell_editor.shell = Some(hooks41::Shell::Bash);
+            adopt_shell_input(&mut endpoint);
+            let settings = EditorSettings {
+                vim_mode: true,
+                ..EditorSettings::default()
+            };
+            for (key, text, cursor) in [
+                (VimKey::Text("o".into()), "\n", 1),
+                (VimKey::Text("abc".into()), "\nabc", 4),
+            ] {
+                apply_input(
+                    &mut endpoint.shell_editor.editor,
+                    EditorInput::Vim(key),
+                    &settings,
+                );
+                let mut view = endpoint.shell_editor.editor.view(&settings);
+                assert_eq!(
+                    sync_shell_input(&mut endpoint, &mut view, ShellEditPolicy::Local, None),
+                    Ok(true)
+                );
+                assert_eq!((view.text.as_str(), view.cursor), (text, cursor));
+            }
+            apply_input(
+                &mut endpoint.shell_editor.editor,
+                EditorInput::Vim(VimKey::Backspace),
+                &settings,
+            );
+            let mut view = endpoint.shell_editor.editor.view(&settings);
+            assert_eq!(
+                sync_shell_input(&mut endpoint, &mut view, ShellEditPolicy::Handoff, None),
+                Ok(false)
+            );
+            assert!(!shell_editing_active(&endpoint));
+            endpoint.writer.write(b"\x7f\x1b[99~").unwrap();
+            let expected = b"\r\nPOINT:3:LINE:$'\\nab':END\r\n";
+            let has_probe = |output: &[u8]| {
+                output
+                    .windows(expected.len())
+                    .any(|bytes| bytes == expected)
+            };
+            let output = read_output_until(&mut reader, timeout, |_, output| has_probe(output));
+            assert!(has_probe(&output), "{ble_env}: {output:?}");
+        }
+    }
+
     #[cfg(unix)]
     pub(in crate::window_host) fn endpoint_with_pending_submission(
         tab: crate::window_host::TabId,

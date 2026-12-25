@@ -179,6 +179,9 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   __term41_bash_multiline_replay() {
     [[ $- == *i* && -t 0 && -t 2 ]] || return 1
     (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 2) )) || return 1
+    # ble.sh replaces Readline, so Ctrl+A and Ctrl+K act on the current line
+    # instead of clearing the whole multiline buffer.
+    [[ -z ${BLE_VERSION-} && -z ${BLE_ATTACHED-} ]] || return 1
     local __term41_vars __term41_bindings __term41_binding __term41_key
     __term41_vars=$(builtin bind -v 2>/dev/null) || return 1
     [[ $'\n'$__term41_vars$'\n' == *$'\nset editing-mode emacs\n'* &&

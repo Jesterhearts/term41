@@ -235,6 +235,8 @@ pub(super) fn hooked_bash_pty(
         "POSIXLY_CORRECT",
         "SHELLOPTS",
         "BASHOPTS",
+        "BLE_VERSION",
+        "BLE_ATTACHED",
         "__TERM41_SHELL_INTEGRATION_INSTALLED",
     ] {
         environment.remove(std::ffi::OsStr::new(key));
