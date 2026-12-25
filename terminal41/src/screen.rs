@@ -606,6 +606,7 @@ pub(super) fn rendered_scrollback_len(
 #[derive(PartialEq, Eq)]
 pub(crate) struct ReadingShape {
     stored_rows: usize,
+    grid_rows: usize,
     archive_rows: usize,
     archive_base: u64,
     popped: usize,
@@ -631,6 +632,7 @@ pub(crate) fn reading_shape(
 ) -> ReadingShape {
     ReadingShape {
         stored_rows: stored_active_rows(screen, active_row_index(screen, viewport)),
+        grid_rows: screen.grid.rows.len(),
         archive_rows: screen.archive.rendered_rows(),
         archive_base: screen.archive.row_base(),
         popped: screen.grid.total_popped,
@@ -651,9 +653,7 @@ pub(crate) fn reading_position(
     if screen.offset == 0 || screen.is_alternate() || page_memory_active(screen) {
         return None;
     }
-    let rows = screen.archive.rendered_rows()
-        + active_block_rendered_rows_len_for_viewport(screen, viewport);
-    let max_offset = u32::try_from(rows.saturating_sub(viewport.rows as usize)).unwrap_or(u32::MAX);
+    let max_offset = rendered_scrollback_len(screen, viewport);
     Some(ReadingPosition {
         top: max_offset.saturating_sub(screen.offset),
         archived_rows: screen.archive.row_base(),

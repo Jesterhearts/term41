@@ -48,6 +48,14 @@ impl RenderedLayout {
         let active_view_top =
             super::screen_viewport(screen, viewport).top_index(screen.grid.rows.len());
         let viewport_rows = viewport_rows as usize;
+        // Once the active grid holds scrollback, keep the full live viewport
+        // pinned to active_view_top so trailing blank rows do not pull
+        // scrollback into view at offset 0.
+        let active_rows = if !fixed_view && active_view_top > 0 {
+            active_rows.max((active_view_top + viewport_rows).min(screen.grid.rows.len()))
+        } else {
+            active_rows
+        };
         let total_rows = archive_rows + active_rows;
         let visible_rows = if fixed_view {
             viewport_rows
@@ -351,5 +359,81 @@ mod tests {
         term.process(b"\x1b[3J");
         assert_eq!(term.active.archive.rendered_rows(), 0);
         assert_eq!(active_row_for_local_row(&term.active, 0), Some(0));
+    }
+
+    #[test]
+    fn main_screen_partial_scroll_with_trailing_blank_keeps_live_rows_aligned() {
+        let mut term = TestTerm::new(20, 45, 100, 16, 8);
+        // Populate rows 0..44 (1-indexed 1..44), leaving row 44 (1-indexed 45)
+        // blank.
+        for row in 0..44u32 {
+            term.process(format!("\x1b[{};1Hrow-{row:02}", row + 1).as_bytes());
+        }
+        // Move cursor to row 42 (1-indexed 43), then run top-origin partial
+        // DECSTBM scroll-up by 3 rows and reset the scroll region.
+        term.process(b"\x1b[43;1H\x1b[1;40r\x1b[40;1H\x1b[3S\x1b[;r\x1b[43;1H");
+
+        let assert_live_alignment = |term: &mut TestTerm| {
+            let layout = RenderedLayout::compute(&term.active, &term.viewport, term.viewport.rows);
+            assert_eq!(layout.active_view_top, 3);
+            assert_eq!(
+                layout.view_top,
+                layout.archive_rows + layout.active_view_top
+            );
+            assert_eq!(layout.row_offset, 0);
+            assert_eq!(layout.visible_rows, 45);
+
+            let snap = crate::snapshot::snapshot_terminal(&mut term.inner);
+            assert_eq!(snap.rows.len(), 45);
+            for row in 0..45u32 {
+                let expected = term.row_text(row);
+                let actual: String = snap.rows[row as usize]
+                    .cells
+                    .iter()
+                    .map(|c| c.as_str())
+                    .collect();
+                assert_eq!(actual, expected, "snapshot row {row} drifted from live row");
+                assert_eq!(snap.rows[row as usize].screen_row, row);
+            }
+            // Rows 0..37 show former rows 3..40; rows 37..40 are freshly
+            // scrolled-in blanks; rows 40..44 preserve the footer; row 44 is
+            // blank.
+            assert_eq!(term.row_text(0).trim_end(), "row-03");
+            assert_eq!(term.row_text(36).trim_end(), "row-39");
+            assert_eq!(term.row_text(37).trim_end(), "");
+            assert_eq!(term.row_text(39).trim_end(), "");
+            assert_eq!(term.row_text(40).trim_end(), "row-40");
+            assert_eq!(term.row_text(43).trim_end(), "row-43");
+            assert_eq!(term.row_text(44).trim_end(), "");
+        };
+
+        assert_live_alignment(&mut term);
+        let initial_view_top =
+            crate::navigation::rendered_view_top(&term.active, &term.viewport, 45);
+
+        // Moving the cursor onto the blank bottom row and back must not shift
+        // rendered_view_top or any rendered row index.
+        term.process(b"\x1b[45;1H");
+        assert_eq!(
+            crate::navigation::rendered_view_top(&term.active, &term.viewport, 45),
+            initial_view_top
+        );
+        assert_live_alignment(&mut term);
+
+        term.process(b"\x1b[43;1H");
+        assert_eq!(
+            crate::navigation::rendered_view_top(&term.active, &term.viewport, 45),
+            initial_view_top
+        );
+        assert_live_alignment(&mut term);
+
+        // Scrolling back reveals the 3 ejected rows without losing offset 0
+        // alignment.
+        assert_eq!(term.scroll_viewport_up(3), 3);
+        let scrolled = crate::snapshot::snapshot_terminal(&mut term.inner);
+        let top_row: String = scrolled.rows[0].cells.iter().map(|c| c.as_str()).collect();
+        assert_eq!(top_row.trim_end(), "row-00");
+        term.set_viewport_offset(0);
+        assert_live_alignment(&mut term);
     }
 }

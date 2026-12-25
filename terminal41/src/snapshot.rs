@@ -2182,12 +2182,37 @@ mod tests {
     }
 
     #[test]
-    fn cursor_snapshot_uses_rendered_active_row_after_retained_scrollback() {
+    fn cursor_snapshot_keeps_live_row_aligned_after_retained_scrollback() {
         let mut terminal = terminal();
         let mut processor = TerminalProcessor::new();
 
         processor.process_bytes(&mut terminal, b"one\r\ntwo\r\nthree\r\nfour");
         processor.process_bytes(&mut terminal, b"\x1b[H\x1b[J$ ");
+        let snap = snapshot_terminal(&mut terminal);
+        let prompt_row = snap
+            .rows
+            .iter()
+            .find(|row| snapshot_row_text(row).starts_with("$ "))
+            .expect("prompt row")
+            .screen_row;
+
+        assert_eq!(prompt_row, 0);
+        assert_eq!(snap.cursor, Some((0, 2)));
+        assert_eq!(snap.rows.len(), 3);
+        assert_eq!(
+            crate::view::scroll_viewport_up(&mut terminal.active, &terminal.viewport, 1),
+            1
+        );
+        let scrolled = snapshot_terminal(&mut terminal);
+        assert_eq!(snapshot_row_text(&scrolled.rows[0]).trim_end(), "one");
+    }
+
+    #[test]
+    fn cursor_snapshot_uses_rendered_active_row_after_archived_command_block() {
+        let mut terminal = terminal();
+        let mut processor = TerminalProcessor::new();
+
+        processor.process_bytes(&mut terminal, b"old\x1b]133;A\x07$ ");
         let snap = snapshot_terminal(&mut terminal);
         let prompt_row = snap
             .rows
