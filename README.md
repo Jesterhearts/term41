@@ -230,10 +230,10 @@ cargo run --release
 
 ### Installing
 
-Releases are source-only. To build and install from the GitLab tag into your Cargo binary directory:
+Releases are source-only. To build and install from the GitHub tag into your Cargo binary directory:
 
 ```sh
-cargo install --git https://gitlab.com/Jesterhearts/term41.git --tag 0.3.1 --locked term41
+cargo install --git https://github.com/Jesterhearts/term41.git --tag 0.3.1 --locked term41
 ```
 
 The default install enables OxideAV-backed GIF/video decoding, Vulkan rendering, and Wayland
@@ -241,7 +241,7 @@ data-control clipboard support. For software rendering without `renderer-hw41`, 
 default features, use:
 
 ```sh
-cargo install --git https://gitlab.com/Jesterhearts/term41.git --tag 0.3.1 --locked --no-default-features term41
+cargo install --git https://github.com/Jesterhearts/term41.git --tag 0.3.1 --locked --no-default-features term41
 ```
 
 After upgrading, close all term41 windows before launching the new version. Otherwise, the running
