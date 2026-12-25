@@ -2,7 +2,6 @@
 
 use std::io::Cursor;
 
-use arboard::Error;
 use arboard::ImageData;
 use image::ImageDecoder;
 use image::codecs::tiff::TiffDecoder;
@@ -11,7 +10,7 @@ use objc2_foundation::NSString;
 
 use super::PNG;
 use super::decode_png;
-use super::image_too_large;
+use crate::ClipboardError;
 use crate::MAX_CLIPBOARD_IMAGE_BYTES;
 
 const PNG_TYPE: &str = "public.png";
@@ -24,7 +23,7 @@ pub(super) fn read(name: &str) -> Option<Vec<u8>> {
     })
 }
 
-pub(super) fn image() -> Result<ImageData<'static>, Error> {
+pub(super) fn image() -> Result<ImageData<'static>, ClipboardError> {
     let representations = [PNG_TYPE, PNG, TIFF_TYPE]
         .into_iter()
         .filter_map(|name| read(name).map(|bytes| (name, bytes)));
@@ -33,8 +32,8 @@ pub(super) fn image() -> Result<ImageData<'static>, Error> {
 
 fn decode_image(
     representations: impl IntoIterator<Item = (&'static str, Vec<u8>)>
-) -> Result<ImageData<'static>, Error> {
-    let mut failure = Error::ContentNotAvailable;
+) -> Result<ImageData<'static>, ClipboardError> {
+    let mut failure = ClipboardError::ContentNotAvailable;
     for (name, bytes) in representations {
         let decoded = if name == TIFF_TYPE {
             decode_tiff(&bytes, MAX_CLIPBOARD_IMAGE_BYTES as u64)
@@ -52,20 +51,22 @@ fn decode_image(
 fn decode_tiff(
     bytes: &[u8],
     limit: u64,
-) -> Result<ImageData<'static>, Error> {
-    let mut decoder = TiffDecoder::new(Cursor::new(bytes)).map_err(|_| Error::ConversionFailure)?;
+) -> Result<ImageData<'static>, ClipboardError> {
+    let mut decoder =
+        TiffDecoder::new(Cursor::new(bytes)).map_err(|_| ClipboardError::ConversionFailed)?;
     let (width, height) = decoder.dimensions();
     // A grayscale source can fit the decoder budget but exceed it after
     // conversion to RGBA. Check both layouts before allocating either.
     if u64::from(width) * u64::from(height) > limit / 4 || decoder.total_bytes() > limit {
-        return Err(image_too_large());
+        return Err(ClipboardError::TooLarge);
     }
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(2 * limit);
     decoder
         .set_limits(limits)
-        .map_err(|_| Error::ConversionFailure)?;
-    let image = image::DynamicImage::from_decoder(decoder).map_err(|_| Error::ConversionFailure)?;
+        .map_err(|_| ClipboardError::ConversionFailed)?;
+    let image =
+        image::DynamicImage::from_decoder(decoder).map_err(|_| ClipboardError::ConversionFailed)?;
     Ok(ImageData {
         width: width as usize,
         height: height as usize,

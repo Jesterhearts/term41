@@ -294,22 +294,24 @@ mod raw_children {
     static CHILDREN: WorkerChildren<Mutex<Option<Child>>> = WorkerChildren::new();
 
     pub(super) fn spawn(command: &mut Command) -> Option<(RawChild, ChildStdout, ChildStderr)> {
-        start(&CHILDREN, command, Command::spawn)
-    }
-
-    fn start(
-        registry: &WorkerChildren<Mutex<Option<Child>>>,
-        command: &mut Command,
-        spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
-    ) -> Option<(RawChild, ChildStdout, ChildStderr)> {
-        if registry.is_closed() {
+        if CHILDREN.is_closed() {
             return None;
         }
+        register_child(&CHILDREN, spawn_child(command).ok()?)
+    }
+
+    fn spawn_child(command: &mut Command) -> io::Result<Child> {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = spawn(command).ok()?;
+            .stderr(Stdio::piped())
+            .spawn()
+    }
+
+    fn register_child(
+        registry: &WorkerChildren<Mutex<Option<Child>>>,
+        mut child: Child,
+    ) -> Option<(RawChild, ChildStdout, ChildStderr)> {
         let stdout = child.stdout.take().expect("piped clipboard stdout");
         let stderr = child.stderr.take().expect("piped clipboard stderr");
         let child = Arc::new(Mutex::new(Some(child)));
@@ -345,16 +347,10 @@ mod raw_children {
         let (resume, paused) = mpsc::channel();
         let opener_registry = registry.clone();
         let opener = std::thread::spawn(move || {
-            start(
-                &opener_registry,
-                Command::new("/bin/sleep").arg("30"),
-                |command| {
-                    let child = command.spawn()?;
-                    started.send(child.id()).unwrap();
-                    let _ = paused.recv();
-                    Ok(child)
-                },
-            )
+            let child = spawn_child(Command::new("/bin/sleep").arg("30")).unwrap();
+            started.send(child.id()).unwrap();
+            let _ = paused.recv();
+            register_child(&opener_registry, child)
         });
         let pid = start_result.recv_timeout(Duration::from_secs(3)).unwrap();
         let (completed, done) = mpsc::channel();

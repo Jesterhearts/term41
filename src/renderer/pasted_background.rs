@@ -258,7 +258,8 @@ fn read_wallpaper_paste(
     let destination = pasted_background_dir()
         .map(|dir| dir.join(SAVED_WALLPAPER))
         .ok_or_else(|| std::io::Error::other("no data directory is available"))?;
-    if let Some(bytes) = clip41::get_raw_image_bytes()
+    let clipboard = clip41::Clipboard::new();
+    if let Some(bytes) = clipboard.get_raw_image_bytes()
         && infer::get(&bytes).is_some()
         && let Some(prepared) = prepare_wallpaper_bytes(generation, &destination, bytes, canceled)?
     {
@@ -266,9 +267,7 @@ fn read_wallpaper_paste(
     }
 
     check_paste_canceled(canceled)?;
-    let image = clip41::Clipboard::new()
-        .read_image()
-        .map_err(std::io::Error::other)?;
+    let image = clipboard.read_image().map_err(std::io::Error::other)?;
     let mut bytes = Vec::new();
     utils41::encode_png_rgba(
         &mut bytes,

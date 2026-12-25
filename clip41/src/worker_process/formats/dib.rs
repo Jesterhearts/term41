@@ -1,6 +1,5 @@
 //! Prepare native Windows clipboard formats before replacing the clipboard.
 
-use super::Error;
 #[cfg(windows)]
 use super::Formats;
 #[cfg(windows)]
@@ -10,11 +9,10 @@ use super::PNG;
 #[cfg(windows)]
 use super::mime;
 #[cfg(windows)]
-use super::platform_error;
-#[cfg(windows)]
 use super::transferable;
+use crate::ClipboardError;
 
-fn dib(png: &[u8]) -> Result<Vec<u8>, Error> {
+fn dib(png: &[u8]) -> Result<Vec<u8>, ClipboardError> {
     let image = super::decode_png(png)?;
     let mut data = Vec::with_capacity(40 + image.bytes.len());
     // BITMAPINFOHEADER with negative height stores rows top to bottom.
@@ -35,10 +33,10 @@ fn dib(png: &[u8]) -> Result<Vec<u8>, Error> {
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-pub(super) fn register_format(name: &str) -> Result<u32, Error> {
+pub(super) fn register_format(name: &str) -> Result<u32, ClipboardError> {
     let mut wide: Vec<_> = name.encode_utf16().collect();
     if wide.is_empty() || wide.len() > 255 || wide.contains(&0) {
-        return Err(Error::ClipboardNotSupported);
+        return Err(ClipboardError::NotSupported);
     }
     wide.push(0);
     // SAFETY: The buffer contains a single NUL-terminated UTF-16 string and
@@ -46,7 +44,7 @@ pub(super) fn register_format(name: &str) -> Result<u32, Error> {
     // UTF-16 conversion buffer, which is one unit too short for some names.
     unsafe { clipboard_win::raw::register_raw_format(&wide) }
         .map(std::num::NonZeroU32::get)
-        .ok_or(Error::ClipboardNotSupported)
+        .ok_or(ClipboardError::NotSupported)
 }
 
 #[cfg(windows)]
@@ -58,14 +56,14 @@ enum Part<'a> {
 }
 
 #[cfg(windows)]
-fn prepare_write(parts: &Formats) -> Result<Vec<Part<'_>>, Error> {
+fn prepare_write(parts: &Formats) -> Result<Vec<Part<'_>>, ClipboardError> {
     let mut prepared = Vec::new();
     for (name, bytes) in parts {
-        let text = || std::str::from_utf8(bytes).map_err(|_| Error::ConversionFailure);
+        let text = || std::str::from_utf8(bytes).map_err(|_| ClipboardError::ConversionFailed);
         if mime::is_text(name) {
             prepared.push(Part::Text(text()?));
         } else if name == HTML {
-            let html = clipboard_win::formats::Html::new().ok_or(Error::ClipboardNotSupported)?;
+            let html = clipboard_win::formats::Html::new().ok_or(ClipboardError::NotSupported)?;
             prepared.push(Part::Html(html.code(), text()?));
         } else if transferable(name) {
             let target = if name == PNG { "PNG" } else { name };
@@ -74,14 +72,14 @@ fn prepare_write(parts: &Formats) -> Result<Vec<Part<'_>>, Error> {
                 prepared.push(Part::Bitmap(dib(bytes)?));
             }
         } else {
-            return Err(Error::ClipboardNotSupported);
+            return Err(ClipboardError::NotSupported);
         }
     }
     Ok(prepared)
 }
 
 #[cfg(windows)]
-pub(super) fn write_mixed(parts: &Formats) -> Result<(), Error> {
+pub(super) fn write_mixed(parts: &Formats) -> Result<(), ClipboardError> {
     use clipboard_win::Clipboard;
     use clipboard_win::formats;
     use clipboard_win::options;
@@ -89,8 +87,8 @@ pub(super) fn write_mixed(parts: &Formats) -> Result<(), Error> {
 
     // Reject the whole write before discarding anything the user has copied.
     let prepared = prepare_write(parts)?;
-    let _clipboard = Clipboard::new_attempts(10).map_err(|_| Error::ClipboardOccupied)?;
-    clipboard_win::empty().map_err(platform_error)?;
+    let _clipboard = Clipboard::new_attempts(10).map_err(|_| ClipboardError::Occupied)?;
+    clipboard_win::empty().map_err(ClipboardError::backend)?;
     for part in prepared {
         match part {
             Part::Text(text) => raw::set_string_with(text, options::NoClear),
@@ -98,7 +96,7 @@ pub(super) fn write_mixed(parts: &Formats) -> Result<(), Error> {
             Part::Bytes(format, data) => raw::set_without_clear(format, data),
             Part::Bitmap(data) => raw::set_without_clear(formats::CF_DIB, &data),
         }
-        .map_err(platform_error)?;
+        .map_err(ClipboardError::backend)?;
     }
     Ok(())
 }
@@ -115,7 +113,7 @@ fn custom_names_are_checked_before_replacing_the_clipboard() {
             // A valid first part must not make a rejected write publishable.
             assert!(matches!(
                 prepare_write(&parts),
-                Err(Error::ClipboardNotSupported)
+                Err(ClipboardError::NotSupported)
             ));
         } else {
             let prepared = prepare_write(&parts).unwrap();
@@ -129,7 +127,7 @@ fn custom_names_are_checked_before_replacing_the_clipboard() {
     parts[1].0 = "DELETE".into();
     assert!(matches!(
         prepare_write(&parts),
-        Err(Error::ClipboardNotSupported)
+        Err(ClipboardError::NotSupported)
     ));
 }
 

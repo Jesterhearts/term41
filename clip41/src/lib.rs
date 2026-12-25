@@ -16,10 +16,12 @@ use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::task::Poll;
 
+#[cfg(feature = "system-clipboard")]
+mod error;
+#[cfg(feature = "system-clipboard")]
+use error::ClipboardError;
 #[cfg(all(feature = "system-clipboard", target_os = "linux"))]
-use subprocess::RawClipboardRead;
-#[cfg(all(feature = "system-clipboard", target_os = "linux"))]
-use subprocess::bounded_clipboard_output;
+mod linux;
 use utils41::Instant;
 
 #[cfg(feature = "system-clipboard")]
@@ -143,7 +145,7 @@ impl PendingText {
 #[cfg(feature = "system-clipboard")]
 #[derive(Debug)]
 pub struct PendingText {
-    receiver: mpsc::Receiver<Result<String, arboard::Error>>,
+    receiver: mpsc::Receiver<Result<String, ClipboardError>>,
     deadline: utils41::Instant,
 }
 
@@ -556,85 +558,28 @@ impl Clipboard {
         };
         worker::get_image(cb)
     }
-}
 
-/// Try to read raw encoded image bytes from the system clipboard,
-/// preserving the original format (important for animated GIFs which
-/// `arboard` decodes to a single RGBA frame, losing animation).
-///
-/// Tries `image/gif` first so animated content is preserved when
-/// available, then falls back to `image/png`. Returns `None` when
-/// neither format is on the clipboard or the platform tools aren't
-/// installed.
-///
-/// On Linux this reserves a raw read while the clipboard worker is idle,
-/// then runs `wl-paste` (Wayland) or `xclip` (X11) separately. Returns `None`
-/// if either worker is busy or the platform is unsupported. The caller can
-/// fall back to [`Clipboard::get_image`].
-#[cfg(feature = "system-clipboard")]
-pub fn get_raw_image_bytes() -> Option<Vec<u8>> {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    {
-        let clipboard = Clipboard::new();
-        let Backend::Real(worker) = clipboard.backend.as_ref() else {
-            return None;
-        };
-        worker::get_raw_image(worker)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    None
-}
-
-#[cfg(feature = "system-clipboard")]
-#[cfg(target_os = "linux")]
-fn read_system_raw_image_bytes() -> Option<Vec<u8>> {
-    let wayland = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
-        .into_iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
-    let x11 = std::env::var_os("DISPLAY").is_some();
-    read_raw_image_bytes(wayland, x11, |helper, args| {
-        let mut command = std::process::Command::new(helper);
-        command.args(args);
-        command
-    })
-}
-
-#[cfg(feature = "system-clipboard")]
-#[cfg(target_os = "linux")]
-fn read_raw_image_bytes(
-    wayland: bool,
-    x11: bool,
-    mut command: impl FnMut(&str, &[&str]) -> std::process::Command,
-) -> Option<Vec<u8>> {
-    const MIME_TYPES: [&str; 2] = ["image/gif", "image/png"];
-    if wayland {
-        let mut result = RawClipboardRead::NoData;
-        for mime in MIME_TYPES {
-            result = bounded_clipboard_output(&mut command(
-                "wl-paste",
-                &["--no-newline", "--type", mime],
-            ));
-            if result != RawClipboardRead::NoData {
-                break;
-            }
+    /// Try to read raw encoded image bytes from the system clipboard,
+    /// preserving the original format (important for animated GIFs which
+    /// `arboard` decodes to a single RGBA frame, losing animation).
+    ///
+    /// Tries `image/gif` first so animated content is preserved when
+    /// available, then falls back to `image/png`. Returns `None` when
+    /// neither format is on the clipboard or the platform tools aren't
+    /// installed.
+    ///
+    /// On Linux this reserves a raw read while the clipboard worker is idle,
+    /// then runs `wl-paste` (Wayland) or `xclip` (X11) separately. Returns
+    /// `None` if either worker is busy or the platform is unsupported. The
+    /// caller can fall back to [`Clipboard::read_image`].
+    #[cfg(feature = "system-clipboard")]
+    pub fn get_raw_image_bytes(&self) -> Option<Vec<u8>> {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let Backend::Real(worker) = self.backend.as_ref() {
+            return worker::get_raw_image(worker);
         }
-        match result {
-            RawClipboardRead::Bytes(bytes) => return Some(bytes),
-            RawClipboardRead::NoData => return None,
-            RawClipboardRead::Unavailable => {}
-        }
+        None
     }
-    if x11 {
-        for mime in MIME_TYPES {
-            if let RawClipboardRead::Bytes(bytes) = bounded_clipboard_output(&mut command(
-                "xclip",
-                &["-selection", "clipboard", "-t", mime, "-o"],
-            )) {
-                return Some(bytes);
-            }
-        }
-    }
-    None
 }
 
 /// Owned RGBA pixel data from the system clipboard. `width * height * 4`
@@ -687,7 +632,7 @@ mod tests {
                 reader.get(ClipboardKind::Clipboard).as_deref(),
                 Some("local text")
             );
-            assert!(super::get_raw_image_bytes().is_none());
+            assert!(reader.get_raw_image_bytes().is_none());
             assert!(matches!(
                 reader.backend.as_ref(),
                 super::Backend::InMemory(_)
@@ -708,71 +653,6 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn raw_clipboard_falls_back_to_x11_for_unavailable_wayland() {
-        const GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\x21\xf9\x04\0\x0a\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x21\xf9\x04\0\x0a\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0\x3b";
-        for wayland_failure in [
-            None,
-            Some("echo 'Failed to connect to a Wayland server' >&2; exit 1"),
-        ] {
-            let mut calls = Vec::new();
-            let bytes = super::read_raw_image_bytes(true, true, |helper, args| {
-                calls.push(helper.to_owned());
-                match helper {
-                    "wl-paste" => {
-                        assert_eq!(args, ["--no-newline", "--type", "image/gif"]);
-                        match wayland_failure {
-                            Some(script) => shell_command(script),
-                            None => Command::new("/dev/null/wl-paste"),
-                        }
-                    }
-                    "xclip" => {
-                        assert_eq!(args, ["-selection", "clipboard", "-t", "image/gif", "-o"]);
-                        let octal: String =
-                            GIF.iter().map(|byte| format!("\\{byte:03o}")).collect();
-                        shell_command(&format!("printf '{octal}'"))
-                    }
-                    _ => unreachable!(),
-                }
-            });
-            assert_eq!(bytes.as_deref(), Some(GIF));
-            assert_eq!(calls, ["wl-paste", "xclip"]);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn raw_clipboard_does_not_use_x11_when_wayland_declines_a_format() {
-        for (png_script, expected) in [
-            ("printf wayland-png", Some(&b"wayland-png"[..])),
-            ("echo 'Nothing is copied' >&2; exit 1", None),
-        ] {
-            let mut formats = Vec::new();
-            let bytes = super::read_raw_image_bytes(true, true, |helper, args| {
-                assert_eq!(helper, "wl-paste");
-                formats.push(args[2].to_owned());
-                match args {
-                    ["--no-newline", "--type", "image/gif"] => shell_command(
-                        "echo 'Clipboard content is not available as requested type \
-                         \"image/gif\"' >&2; exit 1",
-                    ),
-                    ["--no-newline", "--type", "image/png"] => shell_command(png_script),
-                    _ => unreachable!(),
-                }
-            });
-            assert_eq!(bytes.as_deref(), expected);
-            assert_eq!(formats, ["image/gif", "image/png"]);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn shell_command(script: &str) -> std::process::Command {
-        let mut command = std::process::Command::new("/bin/sh");
-        command.args(["-c", script]);
-        command
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
     fn clipboard_helper_timeout_kills_and_reaps_the_child() {
         use std::time::Duration;
         use std::time::SystemTime;
@@ -784,7 +664,7 @@ mod tests {
             std::env::temp_dir().join(format!("clip41-timeout-{}-{stamp}", std::process::id()));
         std::fs::File::create_new(&pid_file).unwrap();
         let started = Instant::now();
-        let result = super::bounded_clipboard_output(
+        let result = super::subprocess::bounded_clipboard_output(
             Command::new("/bin/sh")
                 .args([
                     "-c",
@@ -795,7 +675,7 @@ mod tests {
         );
         let pid = std::fs::read_to_string(&pid_file).unwrap();
         std::fs::remove_file(pid_file).unwrap();
-        assert_eq!(result, super::RawClipboardRead::Unavailable);
+        assert_eq!(result, super::subprocess::RawClipboardRead::Unavailable);
         assert!(started.elapsed() >= Duration::from_secs(1));
         super::subprocess::assert_child_reaped(pid.parse().unwrap());
     }

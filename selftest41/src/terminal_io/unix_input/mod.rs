@@ -3,7 +3,6 @@ use std::fs::File;
 use std::io;
 use std::io::IsTerminal;
 use std::os::fd::AsFd;
-use std::os::fd::BorrowedFd;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -15,89 +14,32 @@ use rustix::event::PollFd;
 use rustix::event::PollFlags;
 use signal_hook::SigId;
 
-use super::paste::PASTE_END;
-use super::paste::PASTE_IDLE_TIMEOUT;
-use super::paste::PASTE_START;
-use super::paste::PasteFraming;
-use super::paste::PendingPaste;
-use super::paste::discard_paste;
-use super::reply::CLIPBOARD_REPLY_HEADERS;
-use super::reply::CsiReplyScan;
-use super::reply::CursorReportKind;
-use super::reply::REPLY_RECOVERY_TIMEOUT;
 use super::reply::Reply;
-use super::reply::ReplyTail;
-use super::reply::StringEnd;
-use super::reply::StringReplyFrame;
-use super::reply::StringReplyKind;
-use super::reply::clipboard_header_prefix;
-use super::reply::clipboard_header_wait_until;
-use super::reply::dcs_header_prefix;
-use super::reply::plain_cursor_report;
-use super::reply::string_reply_header;
-use crate::reply_bytes::Utf8Boundary;
 use crate::termination;
 use crate::termination::poll_until;
 
-// Cap retained input across the whole probe, including pasted bytes.
-// The menu has its own, larger limit for pastes read outside a probe.
-const MAX_PROBE_BYTES: usize = 64 * 1024;
+mod decoder;
+mod probe;
+mod stream;
 
-const ESCAPE_DELAY: Duration = Duration::from_millis(25);
-const CLIPBOARD_ESCAPE_DELAY: Duration = Duration::from_millis(250);
-const MAX_CSI_BYTES: usize = 1024;
-const MAX_PASTE_BYTES: usize = 1024 * 1024;
-// Leave room for the longest terminator and one byte to detect overflow.
-const MAX_PASTE_FRAME_BYTES: usize = MAX_PASTE_BYTES + b"\x1b[201~".len() + 1;
-pub(super) const CAPTURE_BATCH_BYTES: usize = 4096;
+use decoder::ClipboardCapture;
+use decoder::EventDecoder;
+pub(super) use probe::CAPTURE_BATCH_BYTES;
+use stream::TtyBytePipeline;
+use stream::input_closed;
+use stream::read;
 
-#[derive(Default)]
-struct TtyStream {
-    // Bytes read beyond a reply boundary still need their original framing.
-    read_ahead: VecDeque<u8>,
-    utf8: Utf8Boundary,
-}
-
-impl TtyStream {
-    fn fill_probe_buffer(
-        &mut self,
-        fd: BorrowedFd<'_>,
-        deadline: Instant,
-    ) -> io::Result<Option<usize>> {
-        let mut bytes = [0; 256];
-        let count = read_tty(fd, &mut bytes, deadline)?;
-        if let Some(count) = count {
-            self.read_ahead.extend(&bytes[..count]);
-        }
-        Ok(count)
-    }
-
-    fn take_read_ahead(
-        &mut self,
-        output: &mut [u8],
-    ) -> usize {
-        let count = output.len().min(self.read_ahead.len());
-        for (slot, byte) in output.iter_mut().zip(self.read_ahead.drain(..count)) {
-            *slot = byte;
-        }
-        count
-    }
-}
-
-pub(super) struct Input {
+pub(crate) struct Input {
     tty: OwnedFd,
     // Keep read-ahead and bytes skipped by a reply in wire order. Decode only
     // up to the event the caller requested, so a query or raw demo can start
     // without taking bytes away from a key that follows that event.
     unread: VecDeque<u8>,
     decoder: EventDecoder,
-    reply_tail: ReplyTail,
     clipboard_capture: ClipboardCapture,
     clipboard_reply_outstanding: bool,
     // Track the physical TTY stream across read-ahead, queries and capture.
-    stream: TtyStream,
-    // An oversized paste can outlive the probe that started draining it.
-    discarded_paste: Option<PendingPaste>,
+    stream: TtyBytePipeline,
     resize: UnixStream,
     resize_signal: SigId,
 }
@@ -122,11 +64,9 @@ impl Input {
             tty,
             unread: VecDeque::new(),
             decoder: EventDecoder::default(),
-            reply_tail: ReplyTail::default(),
             clipboard_capture: ClipboardCapture::default(),
             clipboard_reply_outstanding: false,
-            stream: TtyStream::default(),
-            discarded_paste: None,
+            stream: TtyBytePipeline::default(),
             resize,
             resize_signal,
         })
@@ -145,16 +85,17 @@ impl Input {
         loop {
             termination::check()?;
             self.poll_deadline(deadline)?;
-            if let Some(event) = self
-                .decoder
-                .next_event(&mut self.unread, &mut self.clipboard_reply_outstanding)?
-            {
+            if let Some(event) = self.decoder.next_event(
+                &mut self.unread,
+                &mut self.clipboard_reply_outstanding,
+                &mut self.stream,
+            )? {
                 return Ok(Some(event));
             }
             let wait_until = self.decoder.paste_wait_until(deadline);
             let wait_until = self.decoder.escape_wait_until(wait_until);
             let wait_until = self.poll_deadline(wait_until)?;
-            let count = if self.stream.read_ahead.is_empty() {
+            let count = if !self.stream.has_read_ahead() {
                 let ready = poll_until(&mut fds, wait_until)?;
                 self.poll_deadline(deadline)?;
                 if !ready {
@@ -172,10 +113,8 @@ impl Input {
             if count == 0 {
                 return Err(input_closed());
             }
-            self.stream.utf8.advance(&bytes[..count]);
-            let bytes = self.reply_tail.discard(&bytes[..count])?;
             self.unread
-                .extend(discard_paste(&mut self.discarded_paste, bytes));
+                .extend(self.stream.filter_menu_bytes(&bytes[..count])?);
         }
     }
 
@@ -183,7 +122,8 @@ impl Input {
         &self,
         deadline: Instant,
     ) -> io::Result<Instant> {
-        self.reply_tail
+        self.stream
+            .reply_tail
             .wait_until(self.decoder.recovery_deadline(deadline)?)
     }
 
@@ -192,249 +132,8 @@ impl Input {
         reply: &Reply,
         deadline: Instant,
     ) -> io::Result<Vec<u8>> {
-        read_terminal_reply_from_fd(self, reply, deadline)
+        probe::read_terminal_reply(self, reply, deadline)
     }
-
-    pub(super) fn capture_bytes(
-        &mut self,
-        deadline: Instant,
-    ) -> io::Result<Vec<u8>> {
-        // Each raw demo starts after a complete menu event. If a resize or
-        // timeout preceded the transition, any prefix still comes first.
-        self.decoder.retain_key_prefix(&mut self.unread);
-
-        let mut captured = Vec::new();
-        let mut bytes = [0; 256];
-        // If a reply tail is already pending, read-ahead precedes its header.
-        let buffered_before_reply = self.reply_tail.is_pending();
-        while !self.unread.is_empty() && captured.len() < CAPTURE_BATCH_BYTES {
-            // Leave room for a rejected header prefix. If the filter starts
-            // draining a reply, process its remaining read-ahead in this batch.
-            let remaining = (CAPTURE_BATCH_BYTES - captured.len())
-                .saturating_sub(self.clipboard_capture.prefix.len())
-                .max(1);
-            let count = self.unread.len().min(bytes.len()).min(remaining);
-            for (slot, byte) in bytes.iter_mut().zip(self.unread.drain(..count)) {
-                *slot = byte;
-            }
-            if buffered_before_reply {
-                captured.extend_from_slice(&bytes[..count]);
-            } else {
-                self.clipboard_capture.append(
-                    &mut self.reply_tail,
-                    &mut self.clipboard_reply_outstanding,
-                    &bytes[..count],
-                    &mut captured,
-                )?;
-            }
-        }
-        // Finish the current read even if it crosses the batch size. The demo
-        // scans each batch for quit and keeps only a bounded display preview.
-        while captured.len() < CAPTURE_BATCH_BYTES {
-            let until = self.clipboard_capture.wait_until(
-                &self.reply_tail,
-                self.clipboard_reply_outstanding,
-                deadline,
-            )?;
-            let count = if self.stream.read_ahead.is_empty() {
-                let Some(count) = read_tty(self.tty.as_fd(), &mut bytes, until)? else {
-                    break;
-                };
-                count
-            } else {
-                self.stream.take_read_ahead(&mut bytes)
-            };
-            if count == 0 {
-                return Err(input_closed());
-            }
-            self.stream.utf8.advance(&bytes[..count]);
-            let bytes = discard_paste(&mut self.discarded_paste, &bytes[..count]);
-            self.clipboard_capture.append(
-                &mut self.reply_tail,
-                &mut self.clipboard_reply_outstanding,
-                bytes,
-                &mut captured,
-            )?;
-            if Instant::now() >= deadline {
-                break;
-            }
-        }
-        self.clipboard_capture.wait_until(
-            &self.reply_tail,
-            self.clipboard_reply_outstanding,
-            deadline,
-        )?;
-        self.clipboard_capture.expire_paste();
-        self.clipboard_capture
-            .flush_idle_input(self.clipboard_reply_outstanding, &mut captured);
-        Ok(captured)
-    }
-
-    pub(super) fn retain_captured_tail(
-        &mut self,
-        bytes: &[u8],
-    ) {
-        self.unread.extend(bytes);
-        let capture = std::mem::take(&mut self.clipboard_capture);
-        let count = bytes.len() + capture.prefix.len();
-        self.unread.extend(capture.prefix);
-        self.unread.rotate_right(count);
-    }
-}
-
-fn read_terminal_reply_from_fd(
-    input: &mut Input,
-    reply: &Reply,
-    deadline: Instant,
-) -> io::Result<Vec<u8>> {
-    let fd = input.tty.as_fd();
-    let Input {
-        unread,
-        reply_tail,
-        clipboard_reply_outstanding,
-        stream,
-        discarded_paste,
-        ..
-    } = input;
-    let mut bytes = Vec::new();
-    let mut ambiguous_cursor_report = None;
-    let mut frame = None::<StringReplyFrame>;
-    let mut utf8 = stream.utf8;
-    let mut csi = CsiReplyScan::default();
-    // A prior probe or a menu read may have buffered the start of a paste.
-    let mut paste = PasteFraming::default();
-    let mut paste_start = None;
-    for (index, &byte) in unread.iter().enumerate() {
-        if matches!(reply, Reply::Osc52) && !paste.active && byte == 3 {
-            unread.remove(index);
-            *clipboard_reply_outstanding = true;
-            return Ok(Vec::new());
-        }
-        if let Some(len) = paste.push(byte) {
-            paste_start = paste.active.then_some(index + 1 - len);
-        }
-    }
-    paste.delimiter.utf8 = stream.utf8;
-    let mut paste_idle_until = Instant::now() + PASTE_IDLE_TIMEOUT;
-    while Instant::now() < deadline
-        && (paste.active
-            || discarded_paste.is_some()
-            || unread.len() + bytes.len() < MAX_PROBE_BYTES)
-    {
-        let mut wait_until = reply_tail.wait_until(deadline)?;
-        if paste.active {
-            wait_until = wait_until.min(paste_idle_until);
-        }
-        if stream.read_ahead.is_empty() {
-            match stream.fill_probe_buffer(fd, wait_until)? {
-                Some(count) if count > 0 => {}
-                None if paste.active && wait_until == paste_idle_until => {
-                    // Drop the unfinished frame before looking for fresh
-                    // input.
-                    unread.truncate(paste_start.take().unwrap());
-                    paste = PasteFraming::default();
-                    stream.utf8 = Utf8Boundary::default();
-                    utf8 = stream.utf8;
-                    continue;
-                }
-                _ => break,
-            }
-        }
-        let byte = stream.read_ahead.pop_front().unwrap();
-        let continuation = stream.utf8.continuation(byte);
-        let input = reply_tail.discard(std::slice::from_ref(&byte))?;
-        if discard_paste(discarded_paste, input).is_empty() {
-            // The next input byte starts at the live stream boundary, not
-            // after any partial key kept in unread while discarding the
-            // reply.
-            utf8 = stream.utf8;
-            paste.delimiter.utf8 = stream.utf8;
-            csi = CsiReplyScan::default();
-            continue;
-        }
-        if frame.is_none() {
-            let was_pasting = paste.active;
-            let delimiter = paste.push(byte);
-            if was_pasting || paste.active {
-                paste_idle_until = Instant::now() + PASTE_IDLE_TIMEOUT;
-                if !was_pasting {
-                    unread.extend(bytes.drain(..));
-                    paste_start = Some(unread.len() + 1 - delimiter.unwrap());
-                }
-                if unread.len() < MAX_PROBE_BYTES {
-                    unread.push_back(byte);
-                } else {
-                    // Drop the entire paste and continue scanning its end
-                    // even if this query returns before the paste finishes.
-                    unread.truncate(paste_start.take().unwrap());
-                    if paste.active {
-                        *discarded_paste = Some(PendingPaste {
-                            end: std::mem::take(&mut paste.delimiter),
-                            idle_until: paste_idle_until,
-                        });
-                        paste.active = false;
-                    }
-                }
-                utf8 = stream.utf8;
-                csi = CsiReplyScan::default();
-                continue;
-            }
-        }
-        if matches!(reply, Reply::Osc52) && byte == 3 {
-            if let Some(frame) = frame {
-                reply_tail.drain_frame(frame);
-            } else {
-                *clipboard_reply_outstanding = true;
-            }
-            unread.extend(bytes);
-            return Ok(Vec::new());
-        }
-        if let Some(current) = &mut frame {
-            if current.push(byte) {
-                return frame.take().unwrap().finish();
-            }
-            continue;
-        }
-        bytes.push(byte);
-        if let Some((kind, len)) = string_reply_header(&bytes, utf8) {
-            let header = bytes.split_off(bytes.len() - len);
-            unread.extend(bytes.drain(..));
-            utf8 = stream.utf8;
-            csi = CsiReplyScan::default();
-            paste = PasteFraming::default();
-            if kind == StringReplyKind::Clipboard {
-                *clipboard_reply_outstanding = false;
-            }
-            frame = reply_tail.begin_frame(reply, kind, header);
-            continue;
-        }
-        if let Some(range) = csi.push(reply, &bytes, continuation) {
-            if matches!(reply, Reply::CursorPosition)
-                && matches!(
-                    plain_cursor_report(&bytes[range.clone()]),
-                    Some((CursorReportKind::Ambiguous, _))
-                )
-            {
-                // Keep the bytes in input order while waiting for a report
-                // that cannot be a key. A real row-one report can still be
-                // returned if no better match arrives.
-                ambiguous_cursor_report =
-                    Some(unread.len() + range.start..unread.len() + range.end);
-                unread.extend(bytes.drain(..range.end));
-                utf8 = stream.utf8;
-                continue;
-            }
-            unread.extend(&bytes[..range.start]);
-            return Ok(bytes[range].to_vec());
-        }
-    }
-    let unanswered = frame.is_none() && matches!(reply, Reply::Osc52);
-    reply_tail.finish_read(deadline, frame)?;
-    if unanswered {
-        *clipboard_reply_outstanding = true;
-    }
-    unread.extend(bytes);
-    Ok(ambiguous_cursor_report.map_or_else(Vec::new, |range| unread.drain(range).collect()))
 }
 
 impl Drop for Input {
@@ -443,494 +142,10 @@ impl Drop for Input {
     }
 }
 
-#[derive(Default)]
-struct ClipboardCapture {
-    prefix: Vec<u8>,
-    prefix_deadline: Option<Instant>,
-    utf8: Utf8Boundary,
-    paste: PasteFraming,
-    paste_idle_until: Option<Instant>,
-}
-
-impl ClipboardCapture {
-    fn can_release_prefix(
-        &self,
-        reply_outstanding: bool,
-    ) -> bool {
-        // After a cancelled query only a lone Escape is still treated as a
-        // key at expiry. A longer header must expire as an incomplete reply.
-        !reply_outstanding || self.prefix == b"\x1b"
-    }
-
-    fn wait_until(
-        &self,
-        tail: &ReplyTail,
-        reply_outstanding: bool,
-        deadline: Instant,
-    ) -> io::Result<Instant> {
-        let deadline = self
-            .paste_idle_until
-            .map_or(deadline, |until| deadline.min(until));
-        if self.can_release_prefix(reply_outstanding)
-            && let Some(until) = self.prefix_deadline
-        {
-            return tail.wait_until(deadline.min(until));
-        }
-        tail.wait_until_with_clipboard_header(deadline, self.prefix_deadline)
-    }
-
-    fn flush_idle_input(
-        &mut self,
-        reply_outstanding: bool,
-        captured: &mut Vec<u8>,
-    ) {
-        if self.can_release_prefix(reply_outstanding)
-            && self
-                .prefix_deadline
-                .is_some_and(|until| Instant::now() >= until)
-        {
-            captured.append(&mut self.prefix);
-            self.prefix_deadline = None;
-        }
-    }
-
-    fn hold_prefix(
-        &mut self,
-        expecting_clipboard: bool,
-    ) {
-        let timeout = if expecting_clipboard {
-            clipboard_recovery_timeout(&self.prefix)
-        } else {
-            ESCAPE_DELAY
-        };
-        self.prefix_deadline = Some(Instant::now() + timeout);
-    }
-
-    fn expire_paste(&mut self) {
-        if self
-            .paste_idle_until
-            .is_some_and(|until| Instant::now() >= until)
-        {
-            self.paste = PasteFraming::default();
-            self.paste_idle_until = None;
-        }
-    }
-
-    fn append(
-        &mut self,
-        tail: &mut ReplyTail,
-        reply_outstanding: &mut bool,
-        bytes: &[u8],
-        captured: &mut Vec<u8>,
-    ) -> io::Result<()> {
-        self.wait_until(tail, *reply_outstanding, Instant::now())?;
-        self.expire_paste();
-        for &byte in bytes {
-            let continuation = self.utf8.continuation(byte);
-            if tail.is_pending() {
-                tail.discard(&[byte])?;
-                continue;
-            }
-            let was_pasting = self.paste.active;
-            self.paste.push(byte);
-            if was_pasting || self.paste.active {
-                self.paste_idle_until = self
-                    .paste
-                    .active
-                    .then(|| Instant::now() + PASTE_IDLE_TIMEOUT);
-                captured.push(byte);
-                continue;
-            }
-            if !self.prefix.is_empty() {
-                self.prefix.push(byte);
-                if CLIPBOARD_REPLY_HEADERS.contains(&self.prefix.as_slice()) {
-                    self.prefix.clear();
-                    self.prefix_deadline = None;
-                    *reply_outstanding = false;
-                    tail.start(StringReplyKind::Clipboard, StringEnd::default());
-                    continue;
-                }
-                if clipboard_header_prefix(&self.prefix) {
-                    self.hold_prefix(*reply_outstanding);
-                    continue;
-                }
-                // The mismatching byte may itself start another header.
-                self.prefix.pop();
-                captured.append(&mut self.prefix);
-                self.prefix_deadline = None;
-            }
-            if byte == 0x1b || (byte == 0x9d && !continuation) {
-                self.prefix.push(byte);
-                self.hold_prefix(*reply_outstanding);
-            } else {
-                captured.push(byte);
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct EventDecoder {
-    mode: DecoderMode,
-    interrupted_prefix: Vec<u8>,
-}
-
-enum DecoderMode {
-    Key(KeyPrefix),
-    Paste { frame: PendingPaste, bytes: Vec<u8> },
-    Reply(ReplyTail),
-    DiscardCsi,
-}
-
-impl Default for DecoderMode {
-    fn default() -> Self {
-        Self::Key(KeyPrefix::default())
-    }
-}
-
-#[derive(Default)]
-struct KeyPrefix {
-    bytes: Vec<u8>,
-    timing: KeyPrefixTiming,
-}
-
-#[derive(Clone, Copy, Default)]
-enum KeyPrefixTiming {
-    #[default]
-    None,
-    Escape(Instant),
-    Clipboard(Instant),
-}
-
-impl KeyPrefix {
-    fn hold_clipboard_prefix(
-        &mut self,
-        reply_outstanding: bool,
-    ) {
-        // Permission prompts can outlast the query. Start the recovery window
-        // when reply bytes arrive.
-        if reply_outstanding && clipboard_header_prefix(&self.bytes) {
-            self.timing = KeyPrefixTiming::Clipboard(
-                Instant::now() + clipboard_recovery_timeout(&self.bytes),
-            );
-        }
-    }
-}
-
-impl EventDecoder {
-    fn retain_key_prefix(
-        &mut self,
-        unread: &mut VecDeque<u8>,
-    ) {
-        if let DecoderMode::Key(key) = &mut self.mode {
-            for byte in std::mem::take(key).bytes.into_iter().rev() {
-                unread.push_front(byte);
-            }
-        }
-    }
-
-    fn escape_wait_until(
-        &mut self,
-        deadline: Instant,
-    ) -> Instant {
-        let DecoderMode::Key(key) = &mut self.mode else {
-            return deadline;
-        };
-        if matches!(key.timing, KeyPrefixTiming::Clipboard(_))
-            || !matches!(key.bytes.as_slice(), b"\x1b" | b"\x1b]" | b"\x1bP")
-        {
-            return deadline;
-        }
-        // Keep the escape deadline across redraws while the key is ambiguous.
-        let until = match key.timing {
-            KeyPrefixTiming::Escape(until) => until,
-            _ => Instant::now() + ESCAPE_DELAY,
-        };
-        key.timing = KeyPrefixTiming::Escape(until);
-        deadline.min(until)
-    }
-
-    fn recovery_deadline(
-        &self,
-        deadline: Instant,
-    ) -> io::Result<Instant> {
-        match &self.mode {
-            DecoderMode::Reply(tail) => tail.wait_until(deadline),
-            DecoderMode::Key(KeyPrefix {
-                bytes,
-                timing: KeyPrefixTiming::Clipboard(until),
-            }) => {
-                if bytes == b"\x1b" {
-                    // A lone Escape can still be an ordinary key.
-                    Ok(deadline.min(*until))
-                } else {
-                    clipboard_header_wait_until(deadline, *until)
-                }
-            }
-            _ => Ok(deadline),
-        }
-    }
-
-    fn paste_wait_until(
-        &self,
-        deadline: Instant,
-    ) -> Instant {
-        match &self.mode {
-            DecoderMode::Paste { frame, .. } => deadline.min(frame.idle_until),
-            _ => deadline,
-        }
-    }
-
-    fn finish_escape(
-        &mut self,
-        wait_until: Instant,
-    ) -> Option<Event> {
-        let DecoderMode::Key(key) = &mut self.mode else {
-            return None;
-        };
-        let until = match key.timing {
-            KeyPrefixTiming::Escape(until) => until,
-            KeyPrefixTiming::Clipboard(until) if key.bytes == b"\x1b" => until,
-            _ => return None,
-        };
-        if wait_until < until {
-            return None;
-        }
-        let event = terminput::Event::parse_from(&key.bytes).ok().flatten();
-        *key = KeyPrefix::default();
-        self.interrupted_prefix.clear();
-        terminput_crossterm::to_crossterm(event?).ok()
-    }
-
-    fn next_event(
-        &mut self,
-        unread: &mut VecDeque<u8>,
-        clipboard_reply_outstanding: &mut bool,
-    ) -> io::Result<Option<Event>> {
-        if matches!(&self.mode, DecoderMode::Paste { frame, .. } if Instant::now() >= frame.idle_until)
-        {
-            self.mode = DecoderMode::default();
-        }
-        while let Some(byte) = unread.pop_front() {
-            match &mut self.mode {
-                DecoderMode::Paste { frame, bytes } => {
-                    frame.idle_until = Instant::now() + PASTE_IDLE_TIMEOUT;
-                    // Drain oversized paste frames without turning their text
-                    // into menu commands.
-                    if bytes.len() < MAX_PASTE_FRAME_BYTES {
-                        bytes.push(byte);
-                    }
-                    if let Some(len) = frame.end.push(byte, PASTE_END) {
-                        bytes.truncate(bytes.len() - len);
-                        let event = (bytes.len() <= MAX_PASTE_BYTES)
-                            .then(|| Event::Paste(String::from_utf8_lossy(bytes).into_owned()));
-                        self.mode = DecoderMode::default();
-                        if event.is_some() {
-                            return Ok(event);
-                        }
-                    }
-                    continue;
-                }
-                DecoderMode::Reply(tail) => {
-                    tail.discard(&[byte])?;
-                    if !tail.is_pending() {
-                        self.resume_interrupted_key();
-                    }
-                    continue;
-                }
-                DecoderMode::DiscardCsi if matches!(byte, 0x1b | 0x9b) => {
-                    self.mode = DecoderMode::default();
-                }
-                DecoderMode::DiscardCsi => {
-                    if !matches!(byte, 0x20..=0x3f) {
-                        self.resume_interrupted_key();
-                    }
-                    continue;
-                }
-                DecoderMode::Key(_) => {}
-            }
-            let DecoderMode::Key(key) = &mut self.mode else {
-                unreachable!()
-            };
-            if matches!(key.timing, KeyPrefixTiming::Escape(_)) {
-                key.timing = KeyPrefixTiming::None;
-            }
-            let possible_string =
-                key.bytes.starts_with(b"\x1bP") || key.bytes.starts_with(b"\x1b]");
-            if byte == 0x9b {
-                let text = key.bytes.strip_prefix(b"\x1b").unwrap_or(&key.bytes);
-                if text
-                    .first()
-                    .is_some_and(|byte| (0xc0..=0xf7).contains(byte))
-                {
-                    let mut utf8 = Utf8Boundary::default();
-                    utf8.advance(text);
-                    if !utf8.continuation(byte) {
-                        key.bytes.clear();
-                    }
-                }
-            }
-            if key.bytes.len() > 1
-                && !possible_string
-                && (byte == 0x1b
-                    || (byte == 0x9b
-                        && key.bytes.starts_with(b"\x1b[")
-                        && !key.bytes.starts_with(b"\x1b[M")))
-            {
-                // A reply may begin in the middle of a split key. Keep the
-                // old prefix until the new sequence is classified.
-                if self.interrupted_prefix.is_empty() {
-                    std::mem::swap(&mut self.interrupted_prefix, &mut key.bytes);
-                } else {
-                    key.bytes.clear();
-                }
-            }
-            if key.bytes.is_empty() {
-                let introducer: &[u8] = match byte {
-                    0x90 => b"\x1bP",
-                    0x9b => b"\x1b[",
-                    0x9d => b"\x1b]",
-                    _ => &[],
-                };
-                if !introducer.is_empty() {
-                    key.bytes.extend_from_slice(introducer);
-                    key.hold_clipboard_prefix(*clipboard_reply_outstanding);
-                    continue;
-                }
-            }
-            key.bytes.push(byte);
-            if key.bytes == PASTE_START {
-                self.interrupted_prefix.clear();
-                self.mode = DecoderMode::Paste {
-                    frame: PendingPaste {
-                        end: Default::default(),
-                        idle_until: Instant::now() + PASTE_IDLE_TIMEOUT,
-                    },
-                    bytes: Vec::new(),
-                };
-                continue;
-            }
-
-            if let Some((kind, size)) = string_reply_header(&key.bytes, Utf8Boundary::default())
-                && key.bytes.len() == size
-            {
-                if kind == StringReplyKind::Clipboard {
-                    *clipboard_reply_outstanding = false;
-                }
-                let mut tail = ReplyTail::default();
-                tail.start(kind, StringEnd::default());
-                self.mode = DecoderMode::Reply(tail);
-                continue;
-            }
-            if clipboard_header_prefix(&key.bytes) {
-                key.hold_clipboard_prefix(*clipboard_reply_outstanding);
-                continue;
-            }
-            key.timing = KeyPrefixTiming::None;
-            if dcs_header_prefix(&key.bytes) {
-                continue;
-            }
-            // ESC P and ESC ] can also be Alt keys. Replay any bytes we
-            // looked at while checking for a reply header.
-            if possible_string {
-                for byte in key.bytes.drain(2..).rev() {
-                    unread.push_front(byte);
-                }
-            }
-            if key.bytes.len() >= MAX_CSI_BYTES
-                && key.bytes.starts_with(b"\x1b[")
-                && matches!(byte, 0x20..=0x3f)
-            {
-                self.mode = DecoderMode::DiscardCsi;
-                continue;
-            }
-            let csi_boundary = at_csi_boundary(&key.bytes);
-            let parsed = if csi_boundary
-                && matches!(
-                    plain_cursor_report(&key.bytes),
-                    Some((CursorReportKind::Unambiguous, _))
-                ) {
-                Ok(None)
-            } else {
-                terminput::Event::parse_from(&key.bytes)
-            };
-            if matches!(parsed, Ok(None)) && !csi_boundary {
-                continue;
-            }
-            let complete_csi = csi_boundary && matches!(key.bytes.last(), Some(0x40..=0x7e));
-            key.bytes.clear();
-            if let Ok(Some(event)) = parsed
-                && let Ok(event) = terminput_crossterm::to_crossterm(event)
-            {
-                self.interrupted_prefix.clear();
-                return Ok(Some(event));
-            }
-            if complete_csi {
-                self.resume_interrupted_key();
-            } else {
-                self.interrupted_prefix.clear();
-            }
-        }
-        Ok(None)
-    }
-
-    fn resume_interrupted_key(&mut self) {
-        self.mode = DecoderMode::Key(KeyPrefix {
-            bytes: std::mem::take(&mut self.interrupted_prefix),
-            timing: KeyPrefixTiming::None,
-        });
-    }
-}
-
-fn clipboard_recovery_timeout(prefix: &[u8]) -> Duration {
-    // A lone ESC can be an ordinary key. Give a split header more time than
-    // a regular escape sequence without making every Escape wait two seconds.
-    if prefix == b"\x1b" {
-        CLIPBOARD_ESCAPE_DELAY
-    } else {
-        REPLY_RECOVERY_TIMEOUT
-    }
-}
-
-fn at_csi_boundary(prefix: &[u8]) -> bool {
-    if !prefix.starts_with(b"\x1b[") || prefix.len() == 2 {
-        return false;
-    }
-    // X10 mouse has three data bytes after M. Linux console F1-F5
-    // have another final byte after the second '['.
-    if prefix.starts_with(b"\x1b[M") {
-        return prefix.len() >= 6;
-    }
-    if prefix == b"\x1b[[" {
-        return false;
-    }
-    // The event parser can return "need more" even after an unknown CSI
-    // reaches its final byte, for example a private-mode report ending in $y.
-    !matches!(prefix.last(), Some(0x20..=0x3f))
-}
-
-fn read_tty(
-    fd: BorrowedFd<'_>,
-    bytes: &mut [u8],
-    deadline: Instant,
-) -> io::Result<Option<usize>> {
-    let mut fds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
-    if poll_until(&mut fds, deadline)? {
-        return read(fd, bytes).map(Some);
-    }
-    Ok(None)
-}
-
-fn read(
-    fd: BorrowedFd<'_>,
-    bytes: &mut [u8],
-) -> io::Result<usize> {
-    rustix::io::retry_on_intr(|| rustix::io::read(fd, &mut *bytes)).map_err(io::Error::other)
-}
-
-fn input_closed() -> io::Error {
-    io::Error::new(io::ErrorKind::UnexpectedEof, "terminal input closed")
+#[cfg(test)]
+pub(crate) fn test_terminal_input() -> (UnixStream, Input) {
+    let (terminal, tty) = UnixStream::pair().unwrap();
+    (terminal, Input::from_tty(tty.into()).unwrap())
 }
 
 #[cfg(test)]
@@ -942,15 +157,23 @@ mod tests {
     use crossterm::event::KeyModifiers;
     use crossterm::event::MouseEventKind;
 
+    use super::super::paste::PASTE_END;
+    use super::super::paste::PASTE_IDLE_TIMEOUT;
+    use super::super::paste::PASTE_START;
+    use super::super::reply::CLIPBOARD_REPLY_HEADERS;
     use super::super::reply::CLIPBOARD_REPLY_LIMIT;
     use super::super::reply::Query;
+    use super::super::reply::REPLY_RECOVERY_TIMEOUT;
+    use super::super::reply::ReplyTail;
+    use super::decoder::DecoderMode;
+    use super::decoder::ESCAPE_DELAY;
+    use super::decoder::KeyPrefix;
+    use super::decoder::MAX_CSI_BYTES;
+    use super::decoder::MAX_PASTE_FRAME_BYTES;
+    use super::probe::MAX_PROBE_BYTES;
+    use super::test_terminal_input as input_pair;
     use super::*;
     use crate::demo;
-
-    fn input_pair() -> (UnixStream, Input) {
-        let (terminal, tty) = UnixStream::pair().unwrap();
-        (terminal, Input::from_tty(tty.into()).unwrap())
-    }
 
     #[test]
     fn cursor_probe_preserves_shift_f3_for_the_menu() {
@@ -1024,6 +247,7 @@ mod tests {
     #[test]
     fn escape_and_alt_right_bracket_are_available_without_a_clipboard_expectation() {
         let mut decoder = EventDecoder::default();
+        let mut stream = TtyBytePipeline::default();
         for (bytes, key) in [
             (b"\x1b".as_slice(), KeyCode::Esc.into()),
             (
@@ -1034,7 +258,7 @@ mod tests {
             let mut unread = VecDeque::from(bytes.to_vec());
             assert!(
                 decoder
-                    .next_event(&mut unread, &mut false)
+                    .next_event(&mut unread, &mut false, &mut stream)
                     .unwrap()
                     .is_none()
             );
@@ -1048,19 +272,20 @@ mod tests {
     #[test]
     fn every_strict_clipboard_header_prefix_is_held_during_recovery() {
         let mut decoder = EventDecoder::default();
+        let mut stream = TtyBytePipeline::default();
         let mut reply_outstanding = true;
         for &byte in &CLIPBOARD_REPLY_HEADERS[0][..CLIPBOARD_REPLY_HEADERS[0].len() - 1] {
             let mut unread = VecDeque::from([byte]);
             assert!(
                 decoder
-                    .next_event(&mut unread, &mut reply_outstanding)
+                    .next_event(&mut unread, &mut reply_outstanding, &mut stream)
                     .unwrap()
                     .is_none()
             );
             assert!(matches!(
                 decoder.mode,
                 DecoderMode::Key(KeyPrefix {
-                    timing: KeyPrefixTiming::Clipboard(_),
+                    recovery: Some(_),
                     ..
                 })
             ));
@@ -1167,22 +392,29 @@ mod tests {
 
         let mut unread = std::mem::take(&mut input.unread);
         let mut decoder = EventDecoder::default();
+        let mut stream = TtyBytePipeline::default();
         assert_eq!(
-            decoder.next_event(&mut unread, &mut false).unwrap(),
+            decoder
+                .next_event(&mut unread, &mut false, &mut stream)
+                .unwrap(),
             Some(Event::Key(KeyCode::Char('\u{00e9}').into()))
         );
         assert_eq!(
-            decoder.next_event(&mut unread, &mut false).unwrap(),
+            decoder
+                .next_event(&mut unread, &mut false, &mut stream)
+                .unwrap(),
             Some(Event::Key(KeyEvent::new(
                 KeyCode::Up,
                 KeyModifiers::CONTROL
             )))
         );
         assert!(
-            matches!(decoder.next_event(&mut unread, &mut false).unwrap(), Some(Event::Mouse(mouse)) if mouse.kind == MouseEventKind::ScrollUp && mouse.column == 2 && mouse.row == 1)
+            matches!(decoder.next_event(&mut unread, &mut false, &mut stream).unwrap(), Some(Event::Mouse(mouse)) if mouse.kind == MouseEventKind::ScrollUp && mouse.column == 2 && mouse.row == 1)
         );
         assert_eq!(
-            decoder.next_event(&mut unread, &mut false).unwrap(),
+            decoder
+                .next_event(&mut unread, &mut false, &mut stream)
+                .unwrap(),
             Some(Event::Paste(String::from("q")))
         );
         assert!(unread.is_empty());
@@ -1197,19 +429,29 @@ mod tests {
             for end in [b"\x1b[201~".as_slice(), b"\x9b201~"] {
                 let payload = b"q\xc3\x9b201~\xe2\x80\x9b201~\xf0\x9f\xa0\x9b201~\x1bP1$sq\x1b\\";
                 let mut decoder = EventDecoder::default();
+                let mut stream = TtyBytePipeline::default();
                 let frame = [start, payload, end].concat();
                 let mut unread = VecDeque::new();
                 for &byte in &frame[..frame.len() - 1] {
                     unread.push_back(byte);
-                    assert_eq!(decoder.next_event(&mut unread, &mut false).unwrap(), None);
+                    assert_eq!(
+                        decoder
+                            .next_event(&mut unread, &mut false, &mut stream)
+                            .unwrap(),
+                        None
+                    );
                 }
                 unread.extend(b"~q");
                 assert_eq!(
-                    decoder.next_event(&mut unread, &mut false).unwrap(),
+                    decoder
+                        .next_event(&mut unread, &mut false, &mut stream)
+                        .unwrap(),
                     Some(Event::Paste(String::from_utf8_lossy(payload).into_owned()))
                 );
                 assert_eq!(
-                    decoder.next_event(&mut unread, &mut false).unwrap(),
+                    decoder
+                        .next_event(&mut unread, &mut false, &mut stream)
+                        .unwrap(),
                     Some(Event::Key(KeyCode::Char('q').into()))
                 );
             }
@@ -1220,12 +462,15 @@ mod tests {
     fn c1_paste_delimiters_after_invalid_utf8_leads_are_still_controls() {
         for lead in [0xc0, 0xe0, 0xf4, 0xf5] {
             let mut decoder = EventDecoder::default();
+            let mut stream = TtyBytePipeline::default();
             let mut unread = VecDeque::from([lead]);
             unread.extend(b"\x9b200~");
             unread.push_back(lead);
             unread.extend(b"\x9b201~");
             assert_eq!(
-                decoder.next_event(&mut unread, &mut false).unwrap(),
+                decoder
+                    .next_event(&mut unread, &mut false, &mut stream)
+                    .unwrap(),
                 Some(Event::Paste(String::from("\u{fffd}")))
             );
         }
@@ -1235,9 +480,15 @@ mod tests {
     fn an_oversize_paste_does_not_emit_text_or_consume_the_next_key() {
         for end in [b"\x1b[201~".as_slice(), b"\x9b201~"] {
             let mut decoder = EventDecoder::default();
+            let mut stream = TtyBytePipeline::default();
             let mut unread = VecDeque::from(PASTE_START.to_vec());
             unread.extend(std::iter::repeat_n(b'q', MAX_PASTE_FRAME_BYTES + 1));
-            assert_eq!(decoder.next_event(&mut unread, &mut false).unwrap(), None);
+            assert_eq!(
+                decoder
+                    .next_event(&mut unread, &mut false, &mut stream)
+                    .unwrap(),
+                None
+            );
             assert!(
                 matches!(&decoder.mode, DecoderMode::Paste { bytes, .. } if bytes.len() == MAX_PASTE_FRAME_BYTES)
             );
@@ -1245,7 +496,9 @@ mod tests {
             unread.extend(end);
             unread.push_back(b'j');
             assert_eq!(
-                decoder.next_event(&mut unread, &mut false).unwrap(),
+                decoder
+                    .next_event(&mut unread, &mut false, &mut stream)
+                    .unwrap(),
                 Some(Event::Key(KeyCode::Char('j').into()))
             );
         }
@@ -1254,8 +507,14 @@ mod tests {
     #[test]
     fn an_idle_paste_is_abandoned_before_decoding_the_next_key() {
         let mut decoder = EventDecoder::default();
+        let mut stream = TtyBytePipeline::default();
         let mut unread = VecDeque::from(b"\x1b[200~q\x1b[20".to_vec());
-        assert_eq!(decoder.next_event(&mut unread, &mut false).unwrap(), None);
+        assert_eq!(
+            decoder
+                .next_event(&mut unread, &mut false, &mut stream)
+                .unwrap(),
+            None
+        );
         let DecoderMode::Paste { frame, .. } = &mut decoder.mode else {
             panic!("expected an unfinished bracketed paste");
         };
@@ -1263,7 +522,9 @@ mod tests {
 
         unread.push_back(b'j');
         assert_eq!(
-            decoder.next_event(&mut unread, &mut false).unwrap(),
+            decoder
+                .next_event(&mut unread, &mut false, &mut stream)
+                .unwrap(),
             Some(Event::Key(KeyCode::Char('j').into()))
         );
     }
@@ -1351,7 +612,7 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(input.unread, [b'q']);
-        assert!(input.discarded_paste.is_some());
+        assert!(input.stream.discarded_paste.is_some());
 
         terminal.write_all(b"1~j").unwrap();
         for byte in ['q', 'j'] {
@@ -1360,7 +621,7 @@ mod tests {
                 Some(Event::Key(KeyCode::Char(byte).into()))
             );
         }
-        assert!(input.discarded_paste.is_none());
+        assert!(input.stream.discarded_paste.is_none());
     }
 
     #[test]
@@ -1376,14 +637,14 @@ mod tests {
                 .is_empty()
         );
         assert!(input.unread.is_empty());
-        input.discarded_paste.as_mut().unwrap().idle_until = Instant::now();
+        input.stream.discarded_paste.as_mut().unwrap().idle_until = Instant::now();
 
         terminal.write_all(b"j").unwrap();
         assert_eq!(
             input.poll_event(wait).unwrap(),
             Some(Event::Key(KeyCode::Char('j').into()))
         );
-        assert!(input.discarded_paste.is_none());
+        assert!(input.stream.discarded_paste.is_none());
     }
 
     #[test]
@@ -1590,7 +851,7 @@ mod tests {
                         )
                         .unwrap();
                     assert!(!tail.is_pending());
-                    assert!(capture.prefix_deadline.is_none() || captured.is_empty());
+                    assert!(!capture.prefix.has_prefix() || captured.is_empty());
                 }
                 assert_eq!(captured, bytes);
                 assert!(!capture.paste.active);
@@ -1623,10 +884,10 @@ mod tests {
             )
             .unwrap();
         assert!(captured.is_empty());
-        assert!(capture.prefix_deadline.is_some());
+        assert!(capture.prefix.has_prefix());
 
-        capture.prefix_deadline = Some(Instant::now());
-        capture.flush_idle_input(clipboard_reply_outstanding, &mut captured);
+        capture.prefix.expire_at(Instant::now());
+        capture.flush_idle_input(&mut captured);
         assert_eq!(captured, b"\x1b");
     }
 
@@ -1651,9 +912,10 @@ mod tests {
         unread.extend(std::iter::repeat_n(b'1', 2 * MAX_CSI_BYTES));
         unread.extend(b"j\x1b[");
         let mut decoder = EventDecoder::default();
+        let mut stream = TtyBytePipeline::default();
         assert!(
             decoder
-                .next_event(&mut unread, &mut false)
+                .next_event(&mut unread, &mut false, &mut stream)
                 .unwrap()
                 .is_none()
         );
@@ -1663,18 +925,24 @@ mod tests {
 
         unread.extend(b"\x1b[?25;2$yF\x1b[1;5Rq");
         assert_eq!(
-            decoder.next_event(&mut unread, &mut false).unwrap(),
+            decoder
+                .next_event(&mut unread, &mut false, &mut stream)
+                .unwrap(),
             Some(Event::Key(KeyCode::End.into()))
         );
         assert_eq!(
-            decoder.next_event(&mut unread, &mut false).unwrap(),
+            decoder
+                .next_event(&mut unread, &mut false, &mut stream)
+                .unwrap(),
             Some(Event::Key(KeyEvent::new(
                 KeyCode::F(3),
                 KeyModifiers::CONTROL
             )))
         );
         assert_eq!(
-            decoder.next_event(&mut unread, &mut false).unwrap(),
+            decoder
+                .next_event(&mut unread, &mut false, &mut stream)
+                .unwrap(),
             Some(Event::Key(KeyCode::Char('q').into()))
         );
     }
@@ -1755,6 +1023,27 @@ mod tests {
     }
 
     #[test]
+    fn a_late_reply_detected_by_the_menu_is_drained_during_a_probe() {
+        let (mut terminal, mut input) = input_pair();
+        terminal.write_all(b"\x1b[\x1bP1$r63;1\"p\x1b").unwrap();
+        assert_eq!(input.poll_event(Duration::from_millis(25)).unwrap(), None);
+        assert!(input.stream.reply_tail.is_pending());
+
+        terminal.write_all(b"\\D\x1b[?63;4;7c").unwrap();
+        let wait = Duration::from_secs(1);
+        assert_eq!(
+            input
+                .read_reply(&Reply::Da1, Instant::now() + wait)
+                .unwrap(),
+            b"\x1b[?63;4;7c",
+        );
+        assert_eq!(
+            input.poll_event(wait).unwrap(),
+            Some(Event::Key(KeyCode::Left.into())),
+        );
+    }
+
+    #[test]
     fn a_dcs_reply_can_finish_during_the_next_query_without_leaking_its_tail() {
         let (mut output, mut input) = input_pair();
         output.write_all(b"x\x1bP1$r63;1\"p\x1b").unwrap();
@@ -1765,7 +1054,7 @@ mod tests {
             )
             .unwrap();
         assert!(first.is_empty());
-        assert!(input.reply_tail.is_pending());
+        assert!(input.stream.reply_tail.is_pending());
         assert_eq!(input.unread, [b'x']);
 
         output.write_all(b"\\q\x1b[?63;4;7c").unwrap();
@@ -1774,6 +1063,131 @@ mod tests {
             .unwrap();
         assert_eq!(next, b"\x1b[?63;4;7c");
         assert_eq!(input.unread, [b'x', b'q']);
+    }
+
+    #[test]
+    fn overlapping_dcs_and_clipboard_tails_are_drained_before_menu_keys() {
+        let dcs = b"\x1bP1$r63;1\"p".as_slice();
+        let clipboard = b"\x1b]52;c;clip".as_slice();
+        for (buffered, probe, late) in [
+            (dcs, clipboard, b"board\x07q\x1b\\j".as_slice()),
+            (clipboard, dcs, b"\x1b\\q\x07j"),
+        ] {
+            let (mut terminal, mut input) = input_pair();
+            input.retain_captured_tail(buffered);
+            terminal.write_all(probe).unwrap();
+            let timeout = Duration::from_millis(50);
+            assert!(
+                input
+                    .read_reply(&Reply::Da1, Instant::now() + timeout)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(input.stream.reply_tail.is_pending());
+
+            terminal.write_all(late).unwrap();
+            assert_eq!(
+                input.poll_event(Duration::from_secs(1)).unwrap(),
+                Some(Event::Key(KeyCode::Char('j').into()))
+            );
+            assert_eq!(input.poll_event(Duration::ZERO).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn nested_reply_headers_in_the_same_probe_are_drained_before_menu_keys() {
+        for (probe, late) in [
+            (
+                b"\x1b]52;c;clip\x1bP1$r63;1\"p".as_slice(),
+                b"\x1b\\q\x07j".as_slice(),
+            ),
+            (b"\x1bP1$r63;1\"p\x1b]52;c;clip", b"\x07q\x1b\\j"),
+            (b"\x9d52;c;clip\x901$r63;1\"p", b"\x9cq\x07j"),
+            (b"\x901$r63;1\"p\x9d52;c;clip", b"\x07q\x9cj"),
+            (b"\x1b]52;c;clip\x1bP1$", b"r63;1\"p\x1b\\q\x07j"),
+            (b"\x1b]52;c;\xc3\x901$r63;1\"p", b"q\x07j"),
+        ] {
+            let (mut terminal, mut input) = input_pair();
+            terminal.write_all(probe).unwrap();
+            let timeout = Duration::from_millis(50);
+            assert!(
+                input
+                    .read_reply(&Reply::Da1, Instant::now() + timeout)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(input.stream.reply_tail.is_pending());
+
+            terminal.write_all(late).unwrap();
+            assert_eq!(
+                input.poll_event(Duration::from_secs(1)).unwrap(),
+                Some(Event::Key(KeyCode::Char('j').into())),
+                "probe bytes: {probe:?}",
+            );
+            assert_eq!(input.poll_event(Duration::ZERO).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn expected_nested_replies_keep_their_outer_frame_until_it_terminates() {
+        for (reply, frame) in [
+            (
+                Reply::Osc52,
+                b"\x1b]52;c;clip\x1bP1$rinner\x1b\\q\x07".as_slice(),
+            ),
+            (
+                Query::CONFORMANCE_LEVEL.reply,
+                b"\x1bP1$router\x1b]52;c;clip\x1b\\q\x1b\\".as_slice(),
+            ),
+        ] {
+            let (mut terminal, mut input) = input_pair();
+            terminal.write_all(frame).unwrap();
+            terminal.write_all(b"j").unwrap();
+            assert_eq!(
+                input
+                    .read_reply(&reply, Instant::now() + Duration::from_secs(1))
+                    .unwrap(),
+                frame,
+            );
+            assert_eq!(
+                input.poll_event(Duration::from_secs(1)).unwrap(),
+                Some(Event::Key(KeyCode::Char('j').into())),
+            );
+            assert_eq!(input.poll_event(Duration::ZERO).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn timed_out_nested_replies_keep_their_pending_header_and_terminator() {
+        for (reply, early, late) in [
+            (
+                Reply::Osc52,
+                b"\x1b]52;c;clip\x1bP1$".as_slice(),
+                b"rinner\x1b\\q\x07j".as_slice(),
+            ),
+            (
+                Query::CONFORMANCE_LEVEL.reply,
+                b"\x1bP1$router\x1b]52;c;clip\x1b".as_slice(),
+                b"\\q\x1b\\j".as_slice(),
+            ),
+        ] {
+            let (mut terminal, mut input) = input_pair();
+            terminal.write_all(early).unwrap();
+            let is_clipboard = matches!(reply, Reply::Osc52);
+            let result = input.read_reply(&reply, Instant::now() + Duration::from_millis(50));
+            if is_clipboard {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            } else {
+                assert!(result.unwrap().is_empty());
+            }
+            assert!(input.stream.reply_tail.is_pending());
+            terminal.write_all(late).unwrap();
+            assert_eq!(
+                input.poll_event(Duration::from_secs(1)).unwrap(),
+                Some(Event::Key(KeyCode::Char('j').into())),
+            );
+            assert_eq!(input.poll_event(Duration::ZERO).unwrap(), None);
+        }
     }
 
     #[test]
@@ -1811,11 +1225,11 @@ mod tests {
         let clipboard = Query::CLIPBOARD.reply;
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                output.write_all(b"q\x1b]52;c;").unwrap();
+                output.write_all(b"q\x1b]52;c;\x1bP1$r").unwrap();
                 output
                     .write_all(&vec![b'A'; CLIPBOARD_REPLY_LIMIT])
                     .unwrap();
-                output.write_all(b"\x1b\\k").unwrap();
+                output.write_all(b"\x1b\\q\x07j").unwrap();
             });
             let error = input
                 .read_reply(&clipboard, Instant::now() + Duration::from_secs(3))
@@ -1823,12 +1237,12 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
             assert_eq!(input.unread, [b'q']);
         });
-        if input.stream.read_ahead.is_empty() {
-            input
-                .stream
-                .fill_probe_buffer(input.tty.as_fd(), Instant::now() + Duration::from_secs(1))
-                .unwrap();
+        for key in ['q', 'j'] {
+            assert_eq!(
+                input.poll_event(Duration::from_secs(1)).unwrap(),
+                Some(Event::Key(KeyCode::Char(key).into())),
+            );
         }
-        assert_eq!(input.stream.read_ahead, [b'k']);
+        assert_eq!(input.poll_event(Duration::ZERO).unwrap(), None);
     }
 }

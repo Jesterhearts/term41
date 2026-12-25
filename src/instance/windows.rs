@@ -588,7 +588,13 @@ mod tests {
         };
         assert!(broker.starts_with(prefix), "{broker}");
         let dir = root.join(broker);
-        let elect = |id| elect_before(&dir, &launch(id), Instant::now() + Duration::from_secs(5));
+        let elect = |id| {
+            elect_before(
+                &dir,
+                launch(id).borrowed(),
+                Instant::now() + Duration::from_secs(5),
+            )
+        };
         if case.ends_with("-client") {
             assert!(matches!(elect(1).unwrap(), Election::Forwarded));
             return;

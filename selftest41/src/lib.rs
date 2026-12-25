@@ -16,8 +16,6 @@ use app::AppCommand;
 use crossterm::event::Event;
 pub use demo::Demo;
 pub use demo::DemoId;
-pub use demo::Live;
-pub use demo::LiveId;
 pub use demo::catalog;
 #[cfg(unix)]
 #[doc(hidden)]

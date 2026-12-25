@@ -532,6 +532,221 @@ fn spawn_clipboard_worker() -> io::Result<std::process::Child> {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "writes to the native clipboard; requires an isolated Xvfb session"]
+fn clipboard_shutdown_releases_x11_backend_before_acknowledgement() {
+    assert_x11_clipboard_shutdown(None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "writes to the native clipboard; requires an isolated Xvfb session"]
+fn clipboard_shutdown_releases_mixed_x11_backend_before_acknowledgement() {
+    assert_x11_clipboard_shutdown(Some(&[0, 10, 255]));
+}
+
+#[cfg(target_os = "linux")]
+fn assert_x11_clipboard_shutdown(custom_bytes: Option<&[u8]>) {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::Instant;
+
+    use x11rb::connection::Connection;
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xproto::*;
+
+    assert_eq!(
+        std::env::var("TERM41_TEST_ISOLATED_CLIPBOARD").as_deref(),
+        Ok("1"),
+        "use the isolated Xvfb CI session for this test"
+    );
+    let (x11, screen) = x11rb::connect(None).unwrap();
+    let atom = |name| x11.intern_atom(false, name).unwrap().reply().unwrap().atom;
+    let clipboard = atom(b"CLIPBOARD");
+    let clipboard_manager = atom(b"CLIPBOARD_MANAGER");
+    let save_targets = atom(b"SAVE_TARGETS");
+    let utf8 = atom(b"UTF8_STRING");
+    let custom_mime = "application/term41-test";
+    let custom = atom(custom_mime.as_bytes());
+    let saved_data = atom(b"TERM41_TEST_SAVED_DATA");
+    let manager = x11.generate_id().unwrap();
+    x11.create_window(
+        0,
+        manager,
+        x11.setup().roots[screen].root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &CreateWindowAux::new(),
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    x11.set_selection_owner(manager, clipboard_manager, x11rb::CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
+
+    let (output, mut worker_output) = UnixStream::pair().unwrap();
+    output
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut worker = Command::new(TERM41)
+        .arg("--internal-clipboard-worker")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .stdin(Stdio::piped())
+        .stdout(OwnedFd::from(worker_output.try_clone().unwrap()))
+        .spawn()
+        .unwrap();
+    let mut pipes = (worker.stdin.take().unwrap(), output);
+    let mut exercise = || -> Result<(), Box<dyn std::error::Error>> {
+        const SHUTDOWN: u8 = 4;
+        const ACK: [u8; 5] = [1, 0, 0, 0, 0];
+        let text = b"save this text before acknowledging shutdown";
+        let write = if let Some(bytes) = custom_bytes {
+            // FORMATS, CLIPBOARD, WRITE followed by MIME parts.
+            let mut write = vec![5, 0, 2];
+            for (name, bytes) in [("text/plain", text.as_slice()), (custom_mime, bytes)] {
+                write.extend_from_slice(name.as_bytes());
+                write.push(0);
+                write.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                write.extend_from_slice(bytes);
+            }
+            write
+        } else {
+            let mut write = vec![2, 0];
+            write.extend_from_slice(text);
+            write
+        };
+        if clipboard_exchange(&mut pipes, &write)? != [0] {
+            return Err("worker did not write to the X11 clipboard".into());
+        }
+        let owner = x11.get_selection_owner(clipboard)?.reply()?.owner;
+        // Block the worker's acknowledgement until we can check ownership.
+        // Otherwise process exit could release the selection and hide a bug.
+        let fill = fill_clipboard_output(&mut worker_output)?;
+        let (input, output) = &mut pipes;
+        input.write_all(&[1, 0, 0, 0, SHUTDOWN])?;
+
+        let Event::SelectionRequest(save) = next_clipboard_event(&x11)? else {
+            return Err("clipboard manager did not receive a handoff request".into());
+        };
+        if (save.selection, save.target, save.requestor) != (clipboard_manager, save_targets, owner)
+        {
+            return Err("unexpected X11 clipboard handoff request".into());
+        }
+
+        let targets = [(utf8, text.as_slice())]
+            .into_iter()
+            .chain(custom_bytes.map(|bytes| (custom, bytes)));
+        for (target, expected) in targets {
+            x11.convert_selection(manager, clipboard, target, saved_data, save.time)?;
+            x11.flush()?;
+            let Event::SelectionNotify(saved) = next_clipboard_event(&x11)? else {
+                return Err("worker did not answer the clipboard manager's read".into());
+            };
+            if saved.target != target
+                || saved.property != saved_data
+                || x11
+                    .get_property(true, manager, saved_data, target, 0, 64)?
+                    .reply()?
+                    .value
+                    != expected
+            {
+                return Err("clipboard handoff did not transfer the written data".into());
+            }
+        }
+        x11.send_event(
+            false,
+            save.requestor,
+            EventMask::NO_EVENT,
+            SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: save.time,
+                requestor: save.requestor,
+                selection: save.selection,
+                target: save.target,
+                property: save.property,
+            },
+        )?;
+        x11.flush()?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while x11.get_selection_owner(clipboard)?.reply()?.owner == owner {
+            if Instant::now() >= deadline {
+                return Err("worker still owns the clipboard while acknowledging shutdown".into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if worker.try_wait()?.is_some() {
+            return Err("worker exited with its acknowledgement blocked".into());
+        }
+        let mut filler = vec![0; fill];
+        output.read_exact(&mut filler)?;
+        if filler.iter().any(|&byte| byte != b'x') {
+            return Err("shutdown acknowledgement arrived inside the test's output filler".into());
+        }
+        let mut reply = [0; ACK.len()];
+        output.read_exact(&mut reply)?;
+        if reply != ACK || x11.get_selection_owner(clipboard)?.reply()?.owner != x11rb::NONE {
+            return Err("shutdown acknowledgement did not follow clipboard release".into());
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if worker.try_wait()?.is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err("clipboard worker did not exit after shutdown".into())
+    };
+    let result = exercise();
+    if result.is_err() {
+        let _ = worker.kill();
+    }
+    let status = worker.wait().unwrap();
+    result.unwrap();
+    assert!(status.success());
+}
+
+#[cfg(target_os = "linux")]
+fn fill_clipboard_output(stream: &mut std::os::unix::net::UnixStream) -> io::Result<usize> {
+    stream.set_nonblocking(true)?;
+    let mut count = 0;
+    loop {
+        match stream.write(b"x") {
+            Ok(1) => count += 1,
+            Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => return Err(error),
+        }
+    }
+    stream.set_nonblocking(false)?;
+    Ok(count)
+}
+
+#[cfg(target_os = "linux")]
+fn next_clipboard_event(
+    x11: &impl x11rb::connection::Connection
+) -> Result<x11rb::protocol::Event, Box<dyn std::error::Error>> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Some(event) = x11.poll_for_event()? {
+            return Ok(event);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Err("no X11 clipboard event arrived".into())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 #[ignore = "writes to the native clipboard; requires an isolated Xvfb or Sway session"]
 fn clipboard_worker_transfers_text_between_native_clients() {
     assert_eq!(

@@ -1,11 +1,17 @@
 //! Offer all representations together on the native system clipboard.
 
-use clipboard_rs::Clipboard;
+#[cfg(target_os = "linux")]
+use std::cell::RefCell;
 #[cfg(not(windows))]
+use std::sync::Arc;
+
+use clipboard_rs::Clipboard;
+#[cfg(target_os = "macos")]
 use clipboard_rs::ClipboardContent;
 use clipboard_rs::ClipboardContext;
+#[cfg(target_os = "linux")]
+use x11rb::connection::RequestConnection;
 
-use super::Error;
 use super::Formats;
 use super::HTML;
 use super::Operation;
@@ -14,76 +20,116 @@ use super::collect_mime_names;
 use super::mime;
 #[cfg(not(windows))]
 use super::transferable;
+#[cfg(target_os = "linux")]
+use super::x11_selection::SelectionOwner;
+use crate::ClipboardError;
 
-// On X11 the selection owner must keep serving requests after set returns.
 thread_local! {
     static CONTEXT: Option<ClipboardContext> = ClipboardContext::new().ok();
+    // clipboard-rs keeps its X11 owner alive in a detached thread. Use our
+    // own window for writes so shutdown can release it synchronously.
+    #[cfg(target_os = "linux")]
+    static OWNER: RefCell<Option<SelectionOwner>> = const { RefCell::new(None) };
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn fits_selection(parts: &Formats) -> bool {
-    use x11rb::connection::RequestConnection;
+pub(in crate::worker_process) fn shutdown() -> Result<(), ClipboardError> {
+    if let Some(owner) = OWNER.take() {
+        owner.shutdown()?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn fits_request(
+    connection: &impl RequestConnection,
+    parts: &Formats,
+) -> bool {
     let largest = parts
         .iter()
         .map(|(_, bytes)| bytes.len())
         .max()
         .unwrap_or(0);
-    if largest <= 240 * 1024 {
-        return true;
-    }
-    // The selection owner sends each property in one ChangeProperty.
-    // Ask the same display for its BIG-REQUESTS limit before taking ownership.
-    let Ok((connection, _)) = x11rb::connect(None) else {
-        return false;
-    };
-    largest.next_multiple_of(4) + 24 + 4 <= connection.maximum_request_bytes()
+    // Each representation must fit in one ChangeProperty request.
+    largest <= 240 * 1024
+        || largest.next_multiple_of(4) + 24 + 4 <= connection.maximum_request_bytes()
+}
+
+#[cfg(all(target_os = "linux", test))]
+pub(super) fn fits_selection(parts: &Formats) -> bool {
+    x11rb::connect(None).is_ok_and(|(connection, _)| fits_request(&connection, parts))
 }
 
 #[cfg(not(windows))]
-fn native_name(name: &str) -> &str {
-    match name {
-        #[cfg(target_os = "macos")]
-        PNG => "public.png",
-        _ => name,
-    }
-}
-
-fn advertised(name: &str) -> &str {
-    match name {
-        "UTF8_STRING"
-        | "TEXT"
-        | "STRING"
-        | "public.utf8-plain-text"
-        | "CF_UNICODETEXT"
-        | mime::UTF8 => mime::TEXT,
-        "public.html" | "HTML Format" => HTML,
-        "public.png" | "PNG" | "CF_DIB" | "CF_DIBV5" => PNG,
-        _ => name,
-    }
+enum Representation<'a> {
+    Text(&'a str),
+    Html(&'a str),
+    Other(&'a str, &'a Arc<[u8]>),
 }
 
 #[cfg(not(windows))]
-fn representations(parts: &Formats) -> Result<Vec<ClipboardContent>, Error> {
-    let mut contents = Vec::new();
-    for (name, bytes) in parts {
-        let text = || String::from_utf8(bytes.to_vec()).map_err(|_| Error::ConversionFailure);
-        if mime::is_text(name) {
-            contents.push(ClipboardContent::Text(text()?));
-        } else if name == HTML {
-            contents.push(ClipboardContent::Html(text()?));
-        } else if transferable(name) {
-            if name == PNG {
-                super::decode_png(bytes)?;
+fn representations(parts: &Formats) -> Result<Vec<Representation<'_>>, ClipboardError> {
+    parts
+        .iter()
+        .map(|(name, bytes)| {
+            let text = || std::str::from_utf8(bytes).map_err(|_| ClipboardError::ConversionFailed);
+            if mime::is_text(name) {
+                Ok(Representation::Text(text()?))
+            } else if name == HTML {
+                Ok(Representation::Html(text()?))
+            } else if transferable(name) {
+                if name == PNG {
+                    super::decode_png(bytes)?;
+                }
+                Ok(Representation::Other(name, bytes))
+            } else {
+                Err(ClipboardError::NotSupported)
             }
-            contents.push(ClipboardContent::Other(
-                native_name(name).into(),
-                bytes.to_vec(),
-            ));
-        } else {
-            return Err(Error::ClipboardNotSupported);
-        }
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn write_mixed(parts: &Formats) -> Option<Result<(), ClipboardError>> {
+    let (connection, screen) = x11rb::connect(None).ok()?;
+    if !fits_request(&connection, parts) {
+        // Arboard supports incremental X11 image transfers.
+        return None;
     }
-    Ok(contents)
+    Some(representations(parts).and_then(|parts| {
+        let targets = parts
+            .into_iter()
+            .map(|part| match part {
+                Representation::Text(text) => ("UTF8_STRING", text.as_bytes().into()),
+                Representation::Html(html) => (HTML, html.as_bytes().into()),
+                Representation::Other(name, bytes) => (name, bytes.clone()),
+            })
+            .collect();
+        let owner = SelectionOwner::publish(connection, screen, targets)?;
+        OWNER.replace(Some(owner));
+        Ok(())
+    }))
+}
+
+#[cfg(target_os = "macos")]
+fn write_mixed(parts: &Formats) -> Option<Result<(), ClipboardError>> {
+    CONTEXT.with(|context| {
+        let clipboard = context.as_ref()?;
+        Some(representations(parts).and_then(|parts| {
+            let contents = parts
+                .into_iter()
+                .map(|part| match part {
+                    Representation::Text(text) => ClipboardContent::Text(text.into()),
+                    Representation::Html(html) => ClipboardContent::Html(html.into()),
+                    Representation::Other(name, bytes) => {
+                        let name = if name == PNG { "public.png" } else { name };
+                        ClipboardContent::Other(name.into(), bytes.to_vec())
+                    }
+                })
+                .collect();
+            clipboard.set(contents).map_err(ClipboardError::backend)
+        }))
+    })
 }
 
 pub(super) fn offered() -> Vec<String> {
@@ -106,7 +152,7 @@ pub(super) fn read(name: &str) -> Option<Vec<u8>> {
     CONTEXT.with(|ctx| ctx.as_ref()?.get_buffer(name).ok())
 }
 
-pub(super) fn transfer(op: &Operation) -> Option<Result<Formats, Error>> {
+pub(super) fn transfer(op: &Operation) -> Option<Result<Formats, ClipboardError>> {
     // Keep text, HTML and image reads on the same backend even for mixed
     // requests. Some native string getters return empty text on failure.
     match op {
@@ -119,26 +165,17 @@ pub(super) fn transfer(op: &Operation) -> Option<Result<Formats, Error>> {
         }
         Operation::List => {
             let names = offered();
-            let available = collect_mime_names(names.iter().map(|name| advertised(name)));
+            let available = collect_mime_names(
+                names
+                    .iter()
+                    .map(|name| mime::normalize_native_name(name, mime::NativeAliases::Extended)),
+            );
             (!available.is_empty()).then(|| Ok(mime::list(available.into_iter().map(String::from))))
         }
         #[cfg(windows)]
         Operation::Write(parts) => Some(super::dib::write_mixed(parts).map(|()| Vec::new())),
         #[cfg(not(windows))]
-        Operation::Write(parts) => {
-            #[cfg(target_os = "linux")]
-            if !fits_selection(parts) {
-                // Arboard supports incremental X11 image transfers.
-                return None;
-            }
-            CONTEXT.with(|context| {
-                let cb = context.as_ref()?;
-                Some(representations(parts).and_then(|contents| {
-                    cb.set(contents).map_err(super::platform_error)?;
-                    Ok(Vec::new())
-                }))
-            })
-        }
+        Operation::Write(parts) => write_mixed(parts).map(|result| result.map(|()| Vec::new())),
     }
 }
 
@@ -151,9 +188,13 @@ fn mixed_write_preserves_binary_and_rejects_selection_commands() {
     ];
     let data = representations(&parts).unwrap();
     assert!(
-        matches!(&data[1], ClipboardContent::Other(name, data) if name == "application/test" && data == &[0,255])
+        matches!(&data[1], Representation::Other("application/test", data) if data.as_ref() == [0, 255])
     );
+    drop(data);
     parts[1].0 = "DELETE".into();
     assert!(representations(&parts).is_err());
-    assert!(!transferable(advertised("DELETE")));
+    assert!(!transferable(mime::normalize_native_name(
+        "DELETE",
+        mime::NativeAliases::Extended
+    )));
 }

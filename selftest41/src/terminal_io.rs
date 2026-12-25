@@ -14,7 +14,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 #[cfg(not(unix))]
-use console_input::Input;
+pub(crate) use console_input::Input;
 use crossterm::cursor;
 #[cfg(unix)]
 use crossterm::event::DisableBracketedPaste;
@@ -34,13 +34,25 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 pub(crate) use reply::Query;
 #[cfg(unix)]
-use unix_input::Input;
+pub(crate) use unix_input::Input;
+#[cfg(all(unix, test))]
+pub(crate) use unix_input::test_terminal_input;
 
 use crate::capabilities;
 use crate::capabilities::CapabilityReport;
 use crate::demo;
 use crate::demo::DemoAction;
 use crate::demo::DemoScreen;
+
+impl Query {
+    pub(crate) fn read(
+        &self,
+        input: &mut Input,
+        timeout: Duration,
+    ) -> io::Result<Vec<u8>> {
+        input.read_reply(&self.reply, Instant::now() + timeout)
+    }
+}
 
 pub struct TerminalSession {
     terminal: Terminal<CrosstermBackend<Stdout>>,
@@ -185,14 +197,10 @@ impl TerminalSession {
             self.wait_for_demo_dismissal()?;
         } else {
             match plan.action {
-                DemoAction::Sample(render) => {
+                DemoAction::Sample => {
                     let size = terminal::size()?;
-                    let mut read_reply = |query: &Query, timeout| {
-                        self.input
-                            .read_reply(&query.reply, Instant::now() + timeout)
-                    };
                     restore.reset = plan.restore;
-                    demo::render_sample(out, render, capabilities, size, &mut read_reply)?;
+                    demo::render_sample(out, selected.id, capabilities, size, &mut self.input)?;
                     self.wait_for_demo_dismissal()?;
                 }
                 DemoAction::Capture(capture) => {

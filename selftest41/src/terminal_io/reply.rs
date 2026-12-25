@@ -1,6 +1,7 @@
 //! Byte-level matching and recovery for terminal query replies.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::io;
 use std::io::Write;
 use std::ops::Range;
@@ -103,19 +104,8 @@ pub(super) enum StringReplyKind {
     Dcs,
 }
 
-impl StringReplyKind {
-    fn ends(
-        self,
-        end: &mut StringEnd,
-        byte: u8,
-    ) -> bool {
-        end.push(byte, self == Self::Clipboard)
-            || (self == Self::Dcs && matches!(byte, 0x18 | 0x1a))
-    }
-}
-
 #[derive(Default)]
-pub(super) struct StringEnd {
+struct StringEnd {
     escaped: bool,
     utf8: Utf8Boundary,
 }
@@ -124,38 +114,120 @@ impl StringEnd {
     fn push(
         &mut self,
         byte: u8,
-        allow_bell: bool,
-    ) -> bool {
+        kind: StringReplyKind,
+    ) -> (bool, bool) {
         let continuation = self.utf8.continuation(byte);
         let finished = (byte == 0x9c && !continuation)
             || (self.escaped && byte == b'\\')
-            || (allow_bell && byte == 7);
+            || match kind {
+                StringReplyKind::Clipboard => byte == 7,
+                StringReplyKind::Dcs => matches!(byte, 0x18 | 0x1a),
+            };
         self.escaped = byte == 0x1b;
-        finished
+        (finished, continuation)
+    }
+}
+
+struct StringReplyNesting {
+    outer: StringReplyKind,
+    nested: Vec<StringReplyKind>,
+    end: StringEnd,
+    header: Vec<u8>,
+}
+
+impl StringReplyNesting {
+    fn new(outer: StringReplyKind) -> Self {
+        Self {
+            outer,
+            nested: Vec::new(),
+            end: StringEnd::default(),
+            header: Vec::new(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        byte: u8,
+    ) -> bool {
+        let active = self.nested.last().copied().unwrap_or(self.outer);
+        // A completed header or terminator ends at a character boundary,
+        // so the same byte tracker can follow every level of nesting.
+        let (finished, continuation) = self.end.push(byte, active);
+        if finished {
+            self.header.clear();
+            return self.nested.pop().is_none();
+        }
+        if let Some(kind) = self.nested_header(byte, continuation) {
+            self.nested.push(kind);
+        }
+        false
+    }
+
+    fn nested_header(
+        &mut self,
+        byte: u8,
+        continuation: bool,
+    ) -> Option<StringReplyKind> {
+        if byte == 0x1b || (!continuation && matches!(byte, 0x90 | 0x9d)) {
+            self.header.clear();
+        } else if self.header.is_empty() {
+            return None;
+        }
+        self.header.push(byte);
+        let kind = match match_header(&self.header, ReplyHeaders::ClipboardAndDcs) {
+            HeaderMatch::Prefix(_) => return None,
+            HeaderMatch::Complete(kind) => Some(kind),
+            HeaderMatch::Input => None,
+        };
+        self.header.clear();
+        kind
     }
 }
 
 #[derive(Default)]
 pub(super) struct ReplyTail {
-    pending: Option<(StringReplyKind, StringEnd, Instant)>,
+    pending: VecDeque<PendingReply>,
+}
+
+struct PendingReply {
+    nesting: StringReplyNesting,
+    deadline: Instant,
 }
 
 impl ReplyTail {
     pub(super) fn start(
         &mut self,
         kind: StringReplyKind,
-        end: StringEnd,
     ) {
-        self.start_until(kind, end, Instant::now() + REPLY_RECOVERY_TIMEOUT);
+        self.start_until(kind, Instant::now() + REPLY_RECOVERY_TIMEOUT);
     }
 
     pub(super) fn start_until(
         &mut self,
         kind: StringReplyKind,
-        end: StringEnd,
         deadline: Instant,
     ) {
-        self.pending = Some((kind, end, deadline));
+        self.pending.push_back(PendingReply {
+            nesting: StringReplyNesting::new(kind),
+            deadline,
+        });
+    }
+
+    #[cfg(unix)]
+    pub(super) fn drain_buffered(
+        &mut self,
+        kind: StringReplyKind,
+        unread: &mut VecDeque<u8>,
+    ) -> io::Result<()> {
+        // The bytes kept before the probe's reply belong to an older frame.
+        // Finish any probe tails first once we return to the live stream.
+        let mut buffered = Self::default();
+        buffered.start(kind);
+        let bytes = unread.make_contiguous();
+        let consumed = bytes.len() - buffered.discard(bytes)?.len();
+        unread.drain(..consumed);
+        self.pending.append(&mut buffered.pending);
+        Ok(())
     }
 
     pub(super) fn begin_frame(
@@ -165,7 +237,7 @@ impl ReplyTail {
         header: Vec<u8>,
     ) -> Option<StringReplyFrame> {
         if !reply.expects_string(kind, &header) {
-            self.start(kind, StringEnd::default());
+            self.start(kind);
             return None;
         }
         Some(StringReplyFrame::new(kind, header))
@@ -178,10 +250,11 @@ impl ReplyTail {
     ) -> io::Result<()> {
         self.wait_until(deadline)?;
         if let Some(frame) = frame {
-            if frame.kind == StringReplyKind::Clipboard {
+            let is_clipboard = frame.nesting.outer == StringReplyKind::Clipboard;
+            self.drain_frame(frame);
+            if is_clipboard {
                 return Err(incomplete_clipboard_reply());
             }
-            self.drain_frame(frame);
         }
         Ok(())
     }
@@ -190,72 +263,297 @@ impl ReplyTail {
         &mut self,
         frame: StringReplyFrame,
     ) {
-        self.start(frame.kind, frame.end);
+        self.pending.push_back(PendingReply {
+            nesting: frame.nesting,
+            deadline: Instant::now() + REPLY_RECOVERY_TIMEOUT,
+        });
+    }
+
+    pub(super) fn collect_frame(
+        &mut self,
+        frame: &mut Option<StringReplyFrame>,
+        bytes: &[u8],
+    ) -> io::Result<Option<Vec<u8>>> {
+        let current = frame.as_mut().expect("active reply frame");
+        for (index, &byte) in bytes.iter().enumerate() {
+            let complete = current.nesting.push(byte);
+            if current.bytes.len() == CLIPBOARD_REPLY_LIMIT {
+                let overflow = frame.take().unwrap();
+                if !complete {
+                    self.drain_frame(overflow);
+                    // A console event can carry the rest of a UTF-8 character.
+                    self.discard(&bytes[index + 1..])?;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    "terminal reply truncated",
+                ));
+            }
+            current.bytes.push(byte);
+            if complete {
+                return Ok(Some(frame.take().unwrap().finish()));
+            }
+        }
+        Ok(None)
     }
 
     pub(super) fn is_pending(&self) -> bool {
-        self.pending.is_some()
+        !self.pending.is_empty()
     }
 
     pub(super) fn wait_until(
         &self,
         deadline: Instant,
     ) -> io::Result<Instant> {
-        let Some((kind, _, tail_deadline)) = self.pending else {
+        let Some(tail) = self.pending.front() else {
             return Ok(deadline);
         };
-        if Instant::now() >= tail_deadline {
-            return Err(incomplete_reply_recovery(kind));
+        if Instant::now() >= tail.deadline {
+            return Err(incomplete_reply_recovery(tail.nesting.outer));
         }
-        Ok(deadline.min(tail_deadline))
-    }
-
-    pub(super) fn wait_until_with_clipboard_header(
-        &self,
-        deadline: Instant,
-        header_deadline: Option<Instant>,
-    ) -> io::Result<Instant> {
-        let Some(header_deadline) = header_deadline else {
-            return self.wait_until(deadline);
-        };
-        self.wait_until(clipboard_header_wait_until(deadline, header_deadline)?)
+        Ok(deadline.min(tail.deadline))
     }
 
     pub(super) fn discard<'a>(
         &mut self,
         bytes: &'a [u8],
     ) -> io::Result<&'a [u8]> {
-        self.wait_until(Instant::now())?;
-        let Some((kind, end, _)) = &mut self.pending else {
+        if !self.is_pending() {
             return Ok(bytes);
-        };
-        if let Some(index) = bytes.iter().position(|&byte| kind.ends(end, byte)) {
-            self.pending = None;
-            Ok(&bytes[index + 1..])
+        }
+        let now = Instant::now();
+        for (index, &byte) in bytes.iter().enumerate() {
+            let Some(tail) = self.pending.front_mut() else {
+                return Ok(&bytes[index..]);
+            };
+            if now >= tail.deadline {
+                return Err(incomplete_reply_recovery(tail.nesting.outer));
+            }
+            if tail.nesting.push(byte) {
+                self.pending.pop_front();
+            }
+        }
+        self.wait_until(now)?;
+        Ok(&[])
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ReplyHeaders {
+    #[cfg(unix)]
+    Clipboard,
+    ClipboardAndDcs,
+}
+
+pub(super) enum HeaderMatch {
+    Input,
+    Prefix(StringReplyKind),
+    Complete(StringReplyKind),
+}
+
+pub(super) fn match_header(
+    bytes: &[u8],
+    headers: ReplyHeaders,
+) -> HeaderMatch {
+    if let Some((kind, len)) = string_reply_header(bytes, Utf8Boundary::default())
+        && len == bytes.len()
+        && (kind == StringReplyKind::Clipboard || matches!(headers, ReplyHeaders::ClipboardAndDcs))
+    {
+        return HeaderMatch::Complete(kind);
+    }
+    if clipboard_header_prefix(bytes) {
+        HeaderMatch::Prefix(StringReplyKind::Clipboard)
+    } else if matches!(headers, ReplyHeaders::ClipboardAndDcs) && dcs_header_prefix(bytes) {
+        HeaderMatch::Prefix(StringReplyKind::Dcs)
+    } else {
+        HeaderMatch::Input
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HeaderTiming {
+    pub escape: Duration,
+    pub partial: Duration,
+    pub require_clipboard: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum HeaderRecovery {
+    Release(Instant),
+    IncompleteClipboard(Instant),
+}
+
+impl HeaderRecovery {
+    pub(super) fn hold(
+        bytes: &[u8],
+        kind: StringReplyKind,
+        timing: HeaderTiming,
+        now: Instant,
+    ) -> Self {
+        if bytes == b"\x1b" {
+            Self::Release(now + timing.escape)
+        } else if kind == StringReplyKind::Clipboard && timing.require_clipboard {
+            Self::IncompleteClipboard(now + timing.partial)
         } else {
-            Ok(&[])
+            Self::Release(now + timing.partial)
+        }
+    }
+
+    pub(super) fn wait_until(
+        self,
+        deadline: Instant,
+        now: Instant,
+    ) -> io::Result<Instant> {
+        match self {
+            Self::Release(until) => Ok(deadline.min(until)),
+            Self::IncompleteClipboard(until) if now < until => Ok(deadline.min(until)),
+            Self::IncompleteClipboard(_) => {
+                Err(incomplete_reply_recovery(StringReplyKind::Clipboard))
+            }
+        }
+    }
+
+    pub(super) fn can_release(
+        self,
+        now: Instant,
+    ) -> bool {
+        matches!(self, Self::Release(until) if now >= until)
+    }
+}
+
+pub(super) struct ReplyPrefixBuffer<T> {
+    bytes: Vec<u8>,
+    items: Vec<T>,
+    recovery: Option<HeaderRecovery>,
+}
+
+impl<T> Default for ReplyPrefixBuffer<T> {
+    fn default() -> Self {
+        Self {
+            bytes: Vec::new(),
+            items: Vec::new(),
+            recovery: None,
         }
     }
 }
 
-pub(super) fn clipboard_header_wait_until(
-    deadline: Instant,
-    header_deadline: Instant,
-) -> io::Result<Instant> {
-    if Instant::now() >= header_deadline {
-        return Err(incomplete_reply_recovery(StringReplyKind::Clipboard));
-    }
-    Ok(deadline.min(header_deadline))
+pub(super) struct PrefixStep<T> {
+    pub released: Vec<T>,
+    pub input: Option<T>,
+    pub reply: Option<(StringReplyKind, Vec<u8>)>,
 }
 
-pub(super) fn clipboard_header_prefix(bytes: &[u8]) -> bool {
+impl<T> ReplyPrefixBuffer<T> {
+    #[cfg(unix)]
+    pub(super) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub(super) fn into_input(self) -> Vec<T> {
+        self.items
+    }
+
+    pub(super) fn wait_until(
+        &self,
+        deadline: Instant,
+        now: Instant,
+    ) -> io::Result<Instant> {
+        self.recovery
+            .map_or(Ok(deadline), |recovery| recovery.wait_until(deadline, now))
+    }
+
+    pub(super) fn release_expired(
+        &mut self,
+        now: Instant,
+    ) -> Vec<T> {
+        if self
+            .recovery
+            .is_some_and(|recovery| recovery.can_release(now))
+        {
+            return std::mem::take(self).into_input();
+        }
+        Vec::new()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_prefix(&self) -> bool {
+        self.recovery.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_at(
+        &mut self,
+        now: Instant,
+    ) {
+        self.recovery = self.recovery.map(|recovery| match recovery {
+            HeaderRecovery::Release(_) => HeaderRecovery::Release(now),
+            HeaderRecovery::IncompleteClipboard(_) => HeaderRecovery::IncompleteClipboard(now),
+        });
+    }
+
+    pub(super) fn push(
+        &mut self,
+        item: T,
+        bytes: &[u8],
+        can_start: bool,
+        headers: ReplyHeaders,
+        timing: HeaderTiming,
+        now: Instant,
+    ) -> PrefixStep<T> {
+        if bytes.is_empty() {
+            // Non-key events do not interrupt a console reply header.
+            return PrefixStep {
+                released: Vec::new(),
+                input: Some(item),
+                reply: None,
+            };
+        }
+        let mut released = Vec::new();
+        self.bytes.extend_from_slice(bytes);
+        let mut matched = match_header(&self.bytes, headers);
+        if matches!(matched, HeaderMatch::Input) && !self.items.is_empty() {
+            // The bytes that broke the match can start a new header.
+            released = std::mem::take(&mut self.items);
+            self.bytes.clear();
+            self.bytes.extend_from_slice(bytes);
+            matched = match_header(&self.bytes, headers);
+        }
+        if self.items.is_empty() && !can_start {
+            matched = HeaderMatch::Input;
+        }
+        let (input, reply) = match matched {
+            HeaderMatch::Input => {
+                self.bytes.clear();
+                self.recovery = None;
+                (Some(item), None)
+            }
+            HeaderMatch::Prefix(kind) => {
+                self.recovery = Some(HeaderRecovery::hold(&self.bytes, kind, timing, now));
+                self.items.push(item);
+                (None, None)
+            }
+            HeaderMatch::Complete(kind) => {
+                self.items.clear();
+                self.recovery = None;
+                (None, Some((kind, std::mem::take(&mut self.bytes))))
+            }
+        };
+        PrefixStep {
+            released,
+            input,
+            reply,
+        }
+    }
+}
+
+fn clipboard_header_prefix(bytes: &[u8]) -> bool {
     !bytes.is_empty()
         && CLIPBOARD_REPLY_HEADERS
             .iter()
             .any(|header| header.starts_with(bytes))
 }
 
-pub(super) fn dcs_header_prefix(bytes: &[u8]) -> bool {
+fn dcs_header_prefix(bytes: &[u8]) -> bool {
     DCS_INTRODUCERS.iter().any(|introducer| {
         introducer.starts_with(bytes)
             || bytes.strip_prefix(*introducer).is_some_and(|body| {
@@ -308,9 +606,7 @@ pub(super) fn string_reply_header(
 
 pub(super) struct StringReplyFrame {
     bytes: Vec<u8>,
-    kind: StringReplyKind,
-    end: StringEnd,
-    truncated: bool,
+    nesting: StringReplyNesting,
 }
 
 impl StringReplyFrame {
@@ -320,40 +616,20 @@ impl StringReplyFrame {
     ) -> Self {
         Self {
             bytes: header,
-            kind,
-            end: StringEnd::default(),
-            truncated: false,
+            nesting: StringReplyNesting::new(kind),
         }
     }
 
-    pub(super) fn push(
-        &mut self,
-        byte: u8,
-    ) -> bool {
-        if self.bytes.len() < CLIPBOARD_REPLY_LIMIT {
-            self.bytes.push(byte);
-        } else {
-            self.truncated = true;
-        }
-        self.kind.ends(&mut self.end, byte)
-    }
-
-    pub(super) fn finish(self) -> io::Result<Vec<u8>> {
-        if self.kind == StringReplyKind::Dcs
+    fn finish(self) -> Vec<u8> {
+        if self.nesting.outer == StringReplyKind::Dcs
             && self
                 .bytes
                 .last()
                 .is_some_and(|byte| matches!(byte, 0x18 | 0x1a))
         {
-            return Ok(Vec::new());
+            return Vec::new();
         }
-        if self.truncated {
-            return Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                "terminal reply truncated",
-            ));
-        }
-        Ok(self.bytes)
+        self.bytes
     }
 }
 
@@ -460,11 +736,16 @@ impl Reply {
             }
             Self::Osc52 | Self::Dcs(_) => {
                 let mut end = StringEnd::default();
+                let kind = if matches!(self, Self::Osc52) {
+                    StringReplyKind::Clipboard
+                } else {
+                    StringReplyKind::Dcs
+                };
                 for (i, &byte) in payload.iter().enumerate() {
                     if matches!(byte, 0x18 | 0x1a) {
                         return None;
                     }
-                    if end.push(byte, matches!(self, Self::Osc52)) {
+                    if end.push(byte, kind).0 {
                         return Some(i + 1);
                     }
                 }

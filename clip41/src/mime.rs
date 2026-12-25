@@ -80,6 +80,41 @@ pub fn is_text(name: &str) -> bool {
     name.eq_ignore_ascii_case(TEXT) || name.eq_ignore_ascii_case(UTF8)
 }
 
+#[cfg(all(
+    feature = "system-clipboard",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+#[derive(Clone, Copy)]
+pub(super) enum NativeAliases {
+    #[cfg(target_os = "linux")]
+    X11,
+    #[cfg(all(target_os = "linux", feature = "wayland-data-control"))]
+    Wayland,
+    Extended,
+}
+
+#[cfg(all(
+    feature = "system-clipboard",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+pub(super) fn normalize_native_name(
+    name: &str,
+    aliases: NativeAliases,
+) -> &str {
+    match (name, aliases) {
+        ("UTF8_STRING", _) => TEXT,
+        #[cfg(target_os = "linux")]
+        ("STRING" | "TEXT" | UTF8, NativeAliases::X11) => TEXT,
+        (
+            "STRING" | "TEXT" | UTF8 | "public.utf8-plain-text" | "CF_UNICODETEXT",
+            NativeAliases::Extended,
+        ) => TEXT,
+        ("public.html" | "HTML Format", NativeAliases::Extended) => "text/html",
+        ("public.png" | "PNG" | "CF_DIB" | "CF_DIBV5", NativeAliases::Extended) => "image/png",
+        _ => name,
+    }
+}
+
 pub(super) fn snapshot_formats<T>(
     formats: impl Iterator<Item = T>,
     name: impl Fn(&T) -> &str,
@@ -181,7 +216,7 @@ impl Clipboard {
             }
             Backend::InMemory(selections) => {
                 let snapshot = selections.lock().unwrap().paste_formats(kind, scope);
-                complete(Some(snapshot));
+                complete((Instant::now() < deadline).then_some(snapshot));
                 true
             }
         }
@@ -206,9 +241,112 @@ impl Clipboard {
             }
             Backend::InMemory(selections) => {
                 let response = selections.lock().unwrap().submit_formats(kind, operation);
+                let response =
+                    if matches!(response, Response::Data(_)) && Instant::now() >= deadline {
+                        Response::Failed
+                    } else {
+                        response
+                    };
                 complete(response);
                 true
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn in_memory_paste_discards_a_snapshot_after_its_deadline() {
+        let result = read_after_deadline(|clipboard, deadline, complete| {
+            clipboard.paste_formats(
+                ClipboardKind::Clipboard,
+                PasteScope::All,
+                deadline,
+                move |snapshot| complete.send(snapshot).unwrap(),
+            )
+        });
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn in_memory_mime_reads_and_lists_fail_after_their_deadline() {
+        for operation in [Operation::Read(vec![TEXT.into()]), Operation::List] {
+            let result = read_after_deadline(move |clipboard, deadline, complete| {
+                clipboard.submit_formats(
+                    ClipboardKind::Clipboard,
+                    operation,
+                    deadline,
+                    move |response| complete.send(response).unwrap(),
+                )
+            });
+            assert!(matches!(result, Response::Failed));
+        }
+    }
+
+    fn read_after_deadline<T: Send + 'static>(
+        read: impl FnOnce(&Clipboard, Instant, mpsc::Sender<T>) -> bool + Send
+    ) -> T {
+        let clipboard = Clipboard::in_memory();
+        clipboard.set(ClipboardKind::Clipboard, "clipboard text");
+        let selections = match clipboard.backend.as_ref() {
+            Backend::InMemory(selections) => selections.lock().unwrap(),
+            #[cfg(feature = "system-clipboard")]
+            Backend::Real(_) => unreachable!(),
+        };
+        let (starting, started) = mpsc::channel();
+        let (complete, result) = mpsc::channel();
+        thread::scope(|scope| {
+            let clipboard = &clipboard;
+            let reader = scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_millis(200);
+                starting.send(deadline).unwrap();
+                assert!(read(clipboard, deadline, complete));
+            });
+            let deadline = started.recv().unwrap();
+            // Hold the selection lock until the accepted read will finish late.
+            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                thread::sleep(remaining);
+            }
+            drop(selections);
+            reader.join().unwrap();
+        });
+        result.try_recv().unwrap()
+    }
+}
+
+#[cfg(all(test, feature = "system-clipboard", target_os = "linux"))]
+#[test]
+fn target_aliases_keep_the_platform_specific_names() {
+    for (name, x11, extended) in [
+        ("UTF8_STRING", TEXT, TEXT),
+        ("STRING", TEXT, TEXT),
+        ("TEXT", TEXT, TEXT),
+        (UTF8, TEXT, TEXT),
+        ("public.utf8-plain-text", "public.utf8-plain-text", TEXT),
+        ("CF_UNICODETEXT", "CF_UNICODETEXT", TEXT),
+        ("public.html", "public.html", "text/html"),
+        ("HTML Format", "HTML Format", "text/html"),
+        ("public.png", "public.png", "image/png"),
+        ("CF_DIB", "CF_DIB", "image/png"),
+        ("application/json", "application/json", "application/json"),
+        ("DELETE", "DELETE", "DELETE"),
+    ] {
+        assert_eq!(normalize_native_name(name, NativeAliases::X11), x11);
+        assert_eq!(
+            normalize_native_name(name, NativeAliases::Extended),
+            extended
+        );
+        #[cfg(feature = "wayland-data-control")]
+        assert_eq!(
+            normalize_native_name(name, NativeAliases::Wayland),
+            if name == "UTF8_STRING" { TEXT } else { name },
+        );
     }
 }

@@ -35,7 +35,7 @@ graphics-and-clipboard:
       renderer::r#impl::tests::wayland_frames
   before_script:
     - apt-get update
-    - apt-get install -y --no-install-recommends libegl1 libgl1-mesa-dri libxkbcommon-dev mesa-vulkan-drivers xauth xvfb
+    - apt-get install -y --no-install-recommends libegl1 libgl1-mesa-dri libxkbcommon-dev mesa-vulkan-drivers wl-clipboard xauth xvfb
   script:
     - |
       (
@@ -63,6 +63,12 @@ graphics-and-clipboard:
           echo 'Expected two passing Xvfb clipboard tests' >&2
           exit 1
         fi
+        TERM41_TEST_ISOLATED_CLIPBOARD=1 xvfb-run -a \
+          cargo test --locked -p term41 --test worker_processes \
+          clipboard_shutdown_ -- --ignored --test-threads=1
+        TERM41_TEST_X11=1 xvfb-run -a \
+          cargo test --locked -p clip41 --features wayland-data-control --lib \
+          -- --ignored --test-threads=1
       )
 
 wayland-renderer:

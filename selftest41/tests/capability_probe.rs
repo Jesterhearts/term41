@@ -18,8 +18,6 @@ use pty_pipe41::PtyReader;
 use pty_pipe41::PtyWriter;
 use pty_pipe41::test_support::TEST_GEOMETRY;
 use selftest41::DemoId;
-use selftest41::LiveId;
-use selftest41::catalog;
 use support::advance_to_demo;
 use support::demo_index;
 use support::open_demo;
@@ -108,12 +106,7 @@ fn kitty_keyboard_displays_input_and_pops_flags_before_reprobe() {
     wait_for_output(&mut reader, b"\x1b[c");
     writer.write(b"\x1b[?64;4;7c").unwrap();
     wait_for_output(&mut reader, b"Feature");
-    let kitty_keyboard = catalog()
-        .into_iter()
-        .map(|demo| demo.id)
-        .find(|id| matches!(id, DemoId::Live(live) if live.id == LiveId::KittyKeyboard))
-        .unwrap();
-    writer.write(&open_demo(kitty_keyboard)).unwrap();
+    writer.write(&open_demo(DemoId::KittyKeyboard)).unwrap();
     wait_for_output(&mut reader, b"\x1b[?u");
     writer.write(b"\x1b[?31u\x1b[97;1:1;97u").unwrap();
     wait_for_output(&mut reader, b"97;1:1;97u");
@@ -125,16 +118,9 @@ fn kitty_keyboard_displays_input_and_pops_flags_before_reprobe() {
 
 #[test]
 fn disposable_demos_do_not_change_modes_without_opt_in() {
-    let dec_user_keys = catalog()
-        .into_iter()
-        .find_map(|demo| match demo.id {
-            DemoId::Live(live) if live.id == LiveId::DecUserKeys => Some(demo.id),
-            _ => None,
-        })
-        .unwrap();
     for (id, setup) in [
         (DemoId::ShellMarks, b"\x1b[22;0t".as_slice()),
-        (dec_user_keys, b"\x1bP1;1|"),
+        (DemoId::DecUserKeys, b"\x1bP1;1|"),
     ] {
         let (_pty, mut writer, mut reader, status) = spawn_selftest(&[]);
         answer_da1(&mut writer, &mut reader);

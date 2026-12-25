@@ -3,8 +3,6 @@
 
 use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::Condvar;
-use std::sync::Mutex;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::SyncSender;
@@ -12,32 +10,31 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
-use arboard::Clipboard as ArboardClipboard;
-
+use super::ClipboardError;
 use super::ClipboardImage;
 use super::ClipboardKind;
 use super::ClipboardWrite;
 pub(super) use super::REQUEST_TIMEOUT;
 use super::WriteAdmissionError;
 use super::WriteOutcome;
-use super::worker_process::ProcessClipboard;
-use super::worker_process::check_deadline;
-use super::worker_process::native_get;
-use super::worker_process::native_set;
-use super::worker_process::request_timeout;
 use crate::mime::Operation;
 use crate::mime::PasteFormats;
 use crate::mime::PasteScope;
 use crate::mime::Response;
-use crate::mime::snapshot_formats;
+mod backend;
+mod scheduler;
 
-const RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
+use backend::WorkerBackend;
+#[cfg(target_os = "linux")]
+use scheduler::RawImageRead;
+use scheduler::ScheduledRequest;
+use scheduler::Scheduler;
 
 thread_local! {
     static ON_CLIPBOARD_WORKER: Cell<bool> = const { Cell::new(false) };
 }
 
-type Reply<T> = SyncSender<Result<T, arboard::Error>>;
+type Reply<T> = SyncSender<Result<T, ClipboardError>>;
 type TextCallback = Box<dyn FnOnce(Option<String>) + Send>;
 type FormatCallback = Box<dyn FnOnce(Response) + Send>;
 type PasteCallback = Box<dyn FnOnce(Option<PasteFormats>) + Send>;
@@ -58,245 +55,14 @@ enum Request {
     BeginRawImage(SyncSender<RawImageRead>, Instant),
 }
 
-impl Request {
-    fn write_info(&self) -> Option<WriteInfo> {
-        let (kinds, deadline) = match self {
-            Self::Formats(kind, Operation::Write(_), _, deadline) => {
-                (std::slice::from_ref(kind), deadline)
-            }
-            Self::SetText(kind, _, _, deadline) => (std::slice::from_ref(kind), deadline),
-            Self::SetSelections(write, deadline) => (write.kinds.as_slice(), deadline),
-            Self::SetPrimarySelection(_, deadline) => (&[ClipboardKind::Primary][..], deadline),
-            _ => return None,
-        };
-        Some(WriteInfo {
-            deadline: *deadline,
-            selections: [
-                kinds.contains(&ClipboardKind::Clipboard),
-                kinds.contains(&ClipboardKind::Primary),
-            ],
-        })
-    }
-}
-
-struct WriteInfo {
-    deadline: Instant,
-    selections: [bool; 2],
-}
-
-struct DeferredRead {
-    request: Request,
-    deadline: Instant,
-    ordered_after_copy: bool,
-}
-
 #[derive(Default)]
 pub(super) struct ClipboardWorker {
     scheduler: Arc<Scheduler>,
 }
 
-#[derive(Default)]
-struct Scheduler {
-    state: Mutex<SchedulerState>,
-    ready: Condvar,
-}
-
-#[derive(Default)]
-enum ActiveRequest {
-    #[default]
-    Idle,
-    Ready(Request, Option<WriteInfo>),
-    Running(Option<WriteInfo>),
-}
-
-impl ActiveRequest {
-    fn write(&self) -> Option<&WriteInfo> {
-        match self {
-            Self::Idle => None,
-            Self::Ready(_, write) | Self::Running(write) => write.as_ref(),
-        }
-    }
-}
-
-type ScheduledRequest = (Request, bool);
-
-#[derive(Default)]
-struct SchedulerState {
-    active: ActiveRequest,
-    closed: bool,
-    // Automatic primary copies are coalesced until an ordered request
-    // takes their slot. After that they must keep their place in the queue.
-    selection_before_write: Option<(String, Instant)>,
-    queued_write: Option<Request>,
-    selection_before_read: Option<(String, Instant)>,
-    read: Option<DeferredRead>,
-    primary_selection: Option<(String, Instant)>,
-    #[cfg(target_os = "linux")]
-    raw_image: RawImageState,
-}
-
-impl SchedulerState {
-    fn pending_write_deadline(&self) -> Option<Instant> {
-        [
-            self.active.write().map(|write| write.deadline),
-            self.selection_before_write.as_ref().map(|(_, at)| *at),
-            self.queued_write
-                .as_ref()
-                .and_then(Request::write_info)
-                .map(|write| write.deadline),
-            self.selection_before_read.as_ref().map(|(_, at)| *at),
-            self.primary_selection.as_ref().map(|(_, at)| *at),
-        ]
-        .into_iter()
-        .flatten()
-        .max()
-    }
-
-    fn admit(
-        &mut self,
-        request: Request,
-        read_after_write: bool,
-        now: Instant,
-    ) -> Result<(), (WriteAdmissionError, Request)> {
-        if self.closed {
-            return Err((WriteAdmissionError::Stopped, request));
-        }
-        let write = request.write_info();
-        let ordered_write = matches!(
-            request,
-            Request::SetSelections(..) | Request::Formats(_, Operation::Write(_), ..)
-        );
-        if ordered_write && write.as_ref().is_some_and(|info| now >= info.deadline) {
-            return Err((WriteAdmissionError::Expired, request));
-        }
-        #[cfg(target_os = "linux")]
-        if matches!(request, Request::BeginRawImage(..))
-            && matches!(
-                self.raw_image,
-                RawImageState::Reading | RawImageState::Superseded
-            )
-        {
-            return Err((WriteAdmissionError::Busy, request));
-        }
-        if matches!(self.active, ActiveRequest::Idle) {
-            self.active = ActiveRequest::Ready(request, write);
-            return Ok(());
-        }
-        if let Request::SetPrimarySelection(text, deadline) = request {
-            self.primary_selection = Some((text, deadline));
-            return Ok(());
-        }
-        if ordered_write
-            && self
-                .active
-                .write()
-                .is_some_and(|write| now < write.deadline)
-            && self.queued_write.is_none()
-            && self.read.is_none()
-        {
-            self.selection_before_write = self.primary_selection.take();
-            self.queued_write = Some(request);
-            return Ok(());
-        }
-        if read_after_write
-            && self.read.is_none()
-            && self
-                .pending_write_deadline()
-                .is_some_and(|deadline| now < deadline)
-            && let Request::GetText(kind, _, _, deadline)
-            | Request::ReadText(kind, _, deadline)
-            | Request::Paste(kind, _, _, deadline)
-            | Request::Formats(kind, Operation::Read(_) | Operation::List, _, deadline) =
-                &request
-        {
-            let deadline = *deadline;
-            let index = kind.index();
-            // Waiting for unrelated writes must not carry over the outcome
-            // of a copy that finished before this read was admitted.
-            let ordered_after_copy = self
-                .active
-                .write()
-                .is_some_and(|write| write.selections[index])
-                || self
-                    .queued_write
-                    .as_ref()
-                    .and_then(Request::write_info)
-                    .is_some_and(|write| write.selections[index])
-                || (*kind == ClipboardKind::Primary
-                    && (self.selection_before_write.is_some() || self.primary_selection.is_some()));
-            self.selection_before_read = self.primary_selection.take();
-            self.read = Some(DeferredRead {
-                request,
-                deadline,
-                ordered_after_copy,
-            });
-            return Ok(());
-        }
-        Err((WriteAdmissionError::Busy, request))
-    }
-
-    fn take_ready(&mut self) -> Option<Request> {
-        if !matches!(self.active, ActiveRequest::Ready(..)) {
-            return None;
-        }
-        let ActiveRequest::Ready(request, write) = std::mem::take(&mut self.active) else {
-            unreachable!();
-        };
-        self.active = ActiveRequest::Running(write);
-        Some(request)
-    }
-
-    fn finish_and_pop(
-        &mut self,
-        now: Instant,
-    ) -> (Option<ScheduledRequest>, Completion) {
-        let primary_request = |(text, deadline)| Request::SetPrimarySelection(text, deadline);
-        let next_write = self
-            .selection_before_write
-            .take()
-            .map(primary_request)
-            .or_else(|| self.queued_write.take())
-            .or_else(|| self.selection_before_read.take().map(primary_request));
-        if let Some(write) = next_write {
-            self.active = ActiveRequest::Running(write.write_info());
-            return (Some((write, false)), Completion::None);
-        }
-        let expired = match self.read.take() {
-            Some(read) if now < read.deadline => {
-                self.active = ActiveRequest::Running(None);
-                return (
-                    Some((read.request, read.ordered_after_copy)),
-                    Completion::None,
-                );
-            }
-            Some(read) => Completion::expired_read(read.request),
-            None => Completion::None,
-        };
-        let next = self.primary_selection.take().map(primary_request);
-        self.active = match &next {
-            Some(write) => ActiveRequest::Running(write.write_info()),
-            None => ActiveRequest::Idle,
-        };
-        (next.map(|write| (write, false)), expired)
-    }
-}
-
-impl Scheduler {
-    fn wait_for_request(&self) -> Option<Request> {
-        let mut state = self
-            .ready
-            .wait_while(self.state.lock().unwrap(), |state| {
-                !state.closed && !matches!(state.active, ActiveRequest::Ready(..))
-            })
-            .unwrap();
-        state.take_ready()
-    }
-}
-
 impl Drop for ClipboardWorker {
     fn drop(&mut self) {
-        self.scheduler.state.lock().unwrap().closed = true;
-        self.scheduler.ready.notify_one();
+        self.scheduler.close();
     }
 }
 
@@ -305,61 +71,13 @@ struct WorkerExit<'a>(&'a Scheduler);
 
 impl Drop for WorkerExit<'_> {
     fn drop(&mut self) {
-        let abandoned = {
-            let mut state = self
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::replace(
-                &mut *state,
-                SchedulerState {
-                    closed: true,
-                    ..Default::default()
-                },
-            )
-        };
-        drop(abandoned);
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Default)]
-enum RawImageState {
-    #[default]
-    Idle,
-    Reading,
-    Superseded,
-    Observed,
-}
-
-#[cfg(target_os = "linux")]
-// The reservation stays with the helper until it stops, even if its caller
-// times out.
-struct RawImageRead {
-    scheduler: Arc<Scheduler>,
-    observed: bool,
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for RawImageRead {
-    fn drop(&mut self) {
-        let mut state = self.scheduler.state.lock().unwrap();
-        state.raw_image = if self.observed && matches!(state.raw_image, RawImageState::Reading) {
-            RawImageState::Observed
-        } else {
-            RawImageState::Idle
-        };
+        self.0.abandon();
     }
 }
 
 impl ClipboardWorker {
     pub(super) fn pending_write_deadline(&self) -> Option<Instant> {
-        self.scheduler
-            .state
-            .lock()
-            .unwrap()
-            .pending_write_deadline()
+        self.scheduler.pending_write_deadline()
     }
 }
 
@@ -371,373 +89,6 @@ pub(super) fn spawn() -> Result<ClipboardWorker, String> {
         .spawn(move || run(&scheduler, WorkerBackend::default()))
         .map_err(|error| format!("could not start clipboard worker: {error}"))?;
     Ok(worker)
-}
-
-#[derive(Default)]
-struct WorkerBackend {
-    clipboard: Option<PlatformClipboard>,
-    fallback: [FallbackText; 2],
-    retry_at: Option<Instant>,
-    write_outcomes: [Option<WriteOutcome>; 2],
-}
-
-#[derive(Default)]
-enum FallbackText {
-    #[default]
-    Empty,
-    Local(String),
-    System,
-}
-
-enum PlatformClipboard {
-    Direct(ArboardClipboard),
-    Process(ProcessClipboard),
-}
-
-impl PlatformClipboard {
-    fn open(deadline: Instant) -> Result<Self, arboard::Error> {
-        if let Some(executable) = super::worker_process::worker_executable() {
-            ProcessClipboard::open(executable, deadline).map(Self::Process)
-        } else {
-            ArboardClipboard::new().map(Self::Direct)
-        }
-    }
-}
-
-impl WorkerBackend {
-    fn local_formats(
-        &self,
-        kind: ClipboardKind,
-        operation: Operation,
-    ) -> Response {
-        match operation {
-            Operation::List => {
-                Response::Data(crate::mime::list(std::iter::once(crate::mime::TEXT.into())))
-            }
-            Operation::Read(names) => match &self.fallback[kind.index()] {
-                FallbackText::Local(text) => crate::mime::read_selection(names, &[], text),
-                FallbackText::Empty => Response::Data(vec![]),
-                FallbackText::System => Response::Failed,
-            },
-            Operation::Write(_) => Response::Unsupported,
-        }
-    }
-
-    fn paste(
-        &mut self,
-        kind: ClipboardKind,
-        scope: PasteScope,
-        ordered_after_copy: bool,
-        deadline: Instant,
-    ) -> Option<PasteFormats> {
-        let Response::Data(mut parts) =
-            self.formats(kind, Operation::List, ordered_after_copy, deadline)
-        else {
-            return None;
-        };
-        let (_, names) = parts.pop()?;
-        if names.is_empty() {
-            return None;
-        }
-        let offered = std::str::from_utf8(&names).ok()?.split_ascii_whitespace();
-        let requested: Vec<_> = snapshot_formats(offered, |name| name, scope)
-            .map(str::to_owned)
-            .collect();
-        let parts = if requested.is_empty() {
-            Vec::new()
-        } else {
-            let Response::Data(parts) = self.formats(
-                kind,
-                Operation::Read(requested),
-                ordered_after_copy,
-                deadline,
-            ) else {
-                return None;
-            };
-            parts
-        };
-        Some(PasteFormats { names, parts })
-    }
-
-    fn formats(
-        &mut self,
-        kind: ClipboardKind,
-        operation: Operation,
-        ordered_after_copy: bool,
-        deadline: Instant,
-    ) -> Response {
-        let writing = matches!(operation, Operation::Write(_));
-        let index = kind.index();
-        if writing {
-            // Even a write that expires before reaching the platform must
-            // prevent ordered reads from seeing older contents.
-            self.write_outcomes[index] = Some(WriteOutcome::Failed);
-        }
-        if Instant::now() >= deadline {
-            return Response::Failed;
-        }
-        // A failed or local copy must never expose older system contents.
-        if !writing && ordered_after_copy {
-            match self.write_outcomes[index] {
-                Some(WriteOutcome::Failed) => return Response::Failed,
-                Some(WriteOutcome::LocalOnly) => return self.local_formats(kind, operation),
-                _ => {}
-            }
-        }
-        if let Operation::Write(parts) = &operation
-            && parts.len() == 1
-            && crate::mime::is_text(&parts[0].0)
-        {
-            let text = std::str::from_utf8(&parts[0].1).expect("validated text");
-            return self
-                .set(kind, text, deadline)
-                .map(Response::Written)
-                .unwrap_or(Response::Failed);
-        }
-        if !cfg!(target_os = "linux") && kind == ClipboardKind::Primary && !writing {
-            return self.local_formats(kind, operation);
-        }
-        self.ensure_connected(deadline);
-        if writing && Instant::now() >= deadline {
-            return Response::Failed;
-        }
-        if self.clipboard.is_none() && !writing {
-            return self.local_formats(kind, operation);
-        }
-        let reading = matches!(operation, Operation::Read(_));
-        let local_read = (reading && kind == ClipboardKind::Primary).then(|| operation.clone());
-        let result = match &mut self.clipboard {
-            Some(PlatformClipboard::Process(cb)) => cb.formats(kind, operation, deadline),
-            Some(PlatformClipboard::Direct(cb)) => {
-                super::worker_process::native_formats(cb, kind, operation)
-            }
-            None => Err(arboard::Error::ClipboardNotSupported),
-        };
-        self.release_failed_worker();
-        if reading && result.as_ref().is_ok_and(|parts| !parts.is_empty()) {
-            self.fallback[index] = FallbackText::System;
-        }
-        if writing && result.is_ok() {
-            self.fallback[index] = FallbackText::System;
-            self.write_outcomes[index] = Some(WriteOutcome::System);
-        }
-        match result {
-            Ok(_) if writing => Response::Written(WriteOutcome::System),
-            Ok(data) => Response::Data(data),
-            Err(arboard::Error::ClipboardNotSupported) => match local_read {
-                Some(operation) => self.local_formats(kind, operation),
-                None => Response::Unsupported,
-            },
-            Err(_) => Response::Failed,
-        }
-    }
-
-    fn fallback_text(
-        &self,
-        kind: ClipboardKind,
-    ) -> Result<String, arboard::Error> {
-        match &self.fallback[kind.index()] {
-            FallbackText::Empty => Ok(String::new()),
-            FallbackText::Local(text) => Ok(text.clone()),
-            FallbackText::System => Err(arboard::Error::ContentNotAvailable),
-        }
-    }
-
-    fn ensure_connected(
-        &mut self,
-        deadline: Instant,
-    ) {
-        if self.clipboard.is_none()
-            && self
-                .retry_at
-                .is_none_or(|deadline| Instant::now() >= deadline)
-        {
-            match PlatformClipboard::open(deadline) {
-                Ok(clipboard) => self.clipboard = Some(clipboard),
-                Err(error) => {
-                    log::debug!("Clipboard unavailable; using the local buffer: {error}");
-                    self.retry_at = Some(Instant::now() + RECONNECT_INTERVAL);
-                }
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn get(
-        &mut self,
-        kind: ClipboardKind,
-        ordered_after_copy: bool,
-    ) -> Result<String, arboard::Error> {
-        self.get_before(kind, ordered_after_copy, Instant::now() + REQUEST_TIMEOUT)
-    }
-
-    fn get_before(
-        &mut self,
-        kind: ClipboardKind,
-        ordered_after_copy: bool,
-        deadline: Instant,
-    ) -> Result<String, arboard::Error> {
-        check_deadline(deadline)?;
-        if ordered_after_copy {
-            match self.write_outcomes[kind.index()] {
-                Some(WriteOutcome::Failed) => return Err(arboard::Error::ContentNotAvailable),
-                // A recovered backend may hold unrelated text because this copy
-                // was local.
-                Some(WriteOutcome::LocalOnly) => return self.fallback_text(kind),
-                Some(WriteOutcome::System) | None => {}
-            }
-        }
-        if !cfg!(target_os = "linux") && kind == ClipboardKind::Primary {
-            return self.fallback_text(kind);
-        }
-        self.ensure_connected(deadline);
-        check_deadline(deadline)?;
-        let result = match &mut self.clipboard {
-            Some(PlatformClipboard::Direct(clipboard)) => {
-                native_get(clipboard, kind).and_then(arboard::Get::text)
-            }
-            Some(PlatformClipboard::Process(clipboard)) => clipboard.get(kind, deadline),
-            None => {
-                let result = self.fallback_text(kind);
-                check_deadline(deadline)?;
-                return result;
-            }
-        };
-        if result.is_ok() {
-            self.fallback[kind.index()] = FallbackText::System;
-        }
-        self.release_failed_worker();
-        check_deadline(deadline)?;
-        match result {
-            Err(arboard::Error::ClipboardNotSupported) => self.fallback_text(kind),
-            result => result,
-        }
-    }
-
-    fn set(
-        &mut self,
-        kind: ClipboardKind,
-        text: &str,
-        deadline: Instant,
-    ) -> Result<WriteOutcome, arboard::Error> {
-        let selection = kind.index();
-        if Instant::now() >= deadline {
-            self.write_outcomes[selection] = Some(WriteOutcome::Failed);
-            return Err(request_timeout());
-        }
-        if !cfg!(target_os = "linux") && kind == ClipboardKind::Primary {
-            self.fallback[selection] = FallbackText::Local(text.into());
-            self.write_outcomes[selection] = Some(WriteOutcome::LocalOnly);
-            return Ok(WriteOutcome::LocalOnly);
-        }
-        self.ensure_connected(deadline);
-        if Instant::now() >= deadline {
-            self.write_outcomes[selection] = Some(WriteOutcome::Failed);
-            return Err(request_timeout());
-        }
-        let result = match &mut self.clipboard {
-            Some(PlatformClipboard::Direct(clipboard)) => native_set(clipboard, kind)
-                .and_then(|set| set.text(text))
-                .map(|()| WriteOutcome::System),
-            Some(PlatformClipboard::Process(clipboard)) => clipboard
-                .set(kind, text, deadline)
-                .map(|()| WriteOutcome::System),
-            None => Ok(WriteOutcome::LocalOnly),
-        };
-        let result = match result {
-            Err(arboard::Error::ClipboardNotSupported) => Ok(WriteOutcome::LocalOnly),
-            result => result,
-        };
-        match result {
-            Ok(WriteOutcome::LocalOnly) => {
-                self.fallback[selection] = FallbackText::Local(text.into());
-            }
-            Ok(WriteOutcome::System) => {
-                self.fallback[selection] = FallbackText::System;
-            }
-            _ => {}
-        }
-        self.write_outcomes[selection] =
-            Some(result.as_ref().copied().unwrap_or(WriteOutcome::Failed));
-        self.release_failed_worker();
-        result
-    }
-
-    fn set_primary_before(
-        &mut self,
-        text: &str,
-        deadline: Instant,
-    ) {
-        if let Err(error) = self.set(ClipboardKind::Primary, text, deadline) {
-            log::warn!("could not copy primary selection: {error}");
-        }
-    }
-
-    fn get_image(
-        &mut self,
-        deadline: Instant,
-    ) -> Result<ClipboardImage, arboard::Error> {
-        check_deadline(deadline)?;
-        self.ensure_connected(deadline);
-        check_deadline(deadline)?;
-        let result = match &mut self.clipboard {
-            Some(PlatformClipboard::Direct(clipboard)) => {
-                super::worker_process::native_image(clipboard, ClipboardKind::Clipboard).and_then(
-                    |image| {
-                        if image.bytes.len() > super::MAX_CLIPBOARD_IMAGE_BYTES {
-                            return Err(super::worker_process::image_too_large());
-                        }
-                        Ok(ClipboardImage {
-                            width: image.width as u32,
-                            height: image.height as u32,
-                            rgba: image.bytes.into_owned(),
-                        })
-                    },
-                )
-            }
-            Some(PlatformClipboard::Process(clipboard)) => clipboard.get_image(deadline),
-            None => Err(arboard::Error::ContentNotAvailable),
-        };
-        if result.is_ok() {
-            self.record_system_image();
-        }
-        self.release_failed_worker();
-        check_deadline(deadline)?;
-        result
-    }
-
-    #[cfg(any(target_os = "macos", windows))]
-    fn get_encoded_image(
-        &mut self,
-        deadline: Instant,
-    ) -> Result<Vec<u8>, arboard::Error> {
-        check_deadline(deadline)?;
-        self.ensure_connected(deadline);
-        check_deadline(deadline)?;
-        let result = match &mut self.clipboard {
-            Some(PlatformClipboard::Process(process)) => process.encoded_image(deadline),
-            Some(PlatformClipboard::Direct(_)) => super::worker_process::encoded_image(),
-            None => Err(arboard::Error::ContentNotAvailable),
-        };
-        if result.is_ok() {
-            self.record_system_image();
-        }
-        self.release_failed_worker();
-        check_deadline(deadline)?;
-        result
-    }
-
-    fn record_system_image(&mut self) {
-        self.fallback[ClipboardKind::Clipboard.index()] = FallbackText::System;
-    }
-
-    fn release_failed_worker(&mut self) {
-        if matches!(&self.clipboard, Some(PlatformClipboard::Process(process)) if process.failed())
-        {
-            self.clipboard = None;
-            self.retry_at = Some(Instant::now() + RECONNECT_INTERVAL);
-        }
-    }
 }
 
 fn run(
@@ -753,7 +104,7 @@ fn run(
             None => {
                 // An independent read can see a fresh selection set by another
                 // app.
-                backend.write_outcomes = [None; 2];
+                backend.begin_independent_request();
                 let Some(request) = scheduler.wait_for_request() else {
                     break;
                 };
@@ -761,12 +112,8 @@ fn run(
             }
         };
         #[cfg(target_os = "linux")]
-        {
-            let mut state = scheduler.state.lock().unwrap();
-            if matches!(state.raw_image, RawImageState::Observed) {
-                state.raw_image = RawImageState::Idle;
-                backend.record_system_image();
-            }
+        if scheduler.take_image_observation() {
+            backend.record_system_image();
         }
         let completion = execute_request(&mut backend, scheduler, request, ordered_after_copy);
         // Publish the next state before any completion can submit more work.
@@ -784,17 +131,17 @@ enum Completion {
     GetText(
         Reply<String>,
         Option<ReadWake>,
-        Result<String, arboard::Error>,
+        Result<String, ClipboardError>,
     ),
     ReadText(TextCallback, Option<String>),
-    SetText(Reply<()>, Result<(), arboard::Error>),
+    SetText(Reply<()>, Result<(), ClipboardError>),
     SetSelections(Box<dyn FnOnce(WriteOutcome) + Send>, WriteOutcome),
     Image(
         Reply<ClipboardImage>,
-        Result<ClipboardImage, arboard::Error>,
+        Result<ClipboardImage, ClipboardError>,
     ),
     #[cfg(any(target_os = "macos", windows))]
-    EncodedImage(Reply<Vec<u8>>, Result<Vec<u8>, arboard::Error>),
+    EncodedImage(Reply<Vec<u8>>, Result<Vec<u8>, ClipboardError>),
     #[cfg(target_os = "linux")]
     RawImage(SyncSender<RawImageRead>, Option<RawImageRead>),
 }
@@ -806,7 +153,7 @@ impl Completion {
             Request::Formats(_, _, callback, _) => Self::Formats(callback, Response::Failed),
             Request::ReadText(_, callback, _) => Self::ReadText(callback, None),
             Request::GetText(_, reply, wake, _) => {
-                Self::GetText(reply, wake, Err(request_timeout()))
+                Self::GetText(reply, wake, Err(ClipboardError::TimedOut))
             }
             _ => unreachable!("only ordered reads can use the deferred read slot"),
         }
@@ -906,14 +253,7 @@ fn execute_request(
         }
         #[cfg(target_os = "linux")]
         Request::BeginRawImage(reply, deadline) => {
-            let read = (Instant::now() < deadline).then(|| {
-                scheduler.state.lock().unwrap().raw_image = RawImageState::Reading;
-                RawImageRead {
-                    scheduler: scheduler.clone(),
-                    observed: false,
-                }
-            });
-            Completion::RawImage(reply, read)
+            Completion::RawImage(reply, RawImageRead::begin(scheduler, deadline))
         }
     }
 }
@@ -924,7 +264,7 @@ fn apply_copy(
     kind: ClipboardKind,
     text: &str,
     deadline: Instant,
-) -> Result<WriteOutcome, arboard::Error> {
+) -> Result<WriteOutcome, ClipboardError> {
     let outcome = backend.set(kind, text, deadline)?;
     note_copy(scheduler, kind);
     Ok(outcome)
@@ -935,14 +275,7 @@ fn note_copy(
     _kind: ClipboardKind,
 ) {
     #[cfg(target_os = "linux")]
-    if _kind == ClipboardKind::Clipboard {
-        // An image read started before this copy cannot invalidate its text.
-        let mut state = _scheduler.state.lock().unwrap();
-        state.raw_image = match state.raw_image {
-            RawImageState::Reading | RawImageState::Superseded => RawImageState::Superseded,
-            RawImageState::Idle | RawImageState::Observed => RawImageState::Idle,
-        };
-    }
+    _scheduler.note_copy(_kind);
 }
 
 fn complete_callback<T>(
@@ -955,11 +288,11 @@ fn complete_callback<T>(
 }
 
 fn finish_request(scheduler: &Scheduler) -> (Option<ScheduledRequest>, Completion) {
-    scheduler
-        .state
-        .lock()
-        .unwrap()
-        .finish_and_pop(Instant::now())
+    let (next, expired) = scheduler.finish_and_pop();
+    (
+        next,
+        expired.map_or(Completion::None, Completion::expired_read),
+    )
 }
 
 fn send(
@@ -982,16 +315,11 @@ fn try_admit(
     request: Request,
     read_after_write: bool,
 ) -> Result<(), (WriteAdmissionError, Request)> {
-    let mut state = worker.scheduler.state.lock().unwrap();
-    state.admit(request, read_after_write, Instant::now())?;
-    if matches!(state.active, ActiveRequest::Ready(..)) {
-        worker.scheduler.ready.notify_one();
-    }
-    Ok(())
+    worker.scheduler.admit(request, read_after_write)
 }
 
 fn receive<T>(
-    reply: Receiver<Result<T, arboard::Error>>,
+    reply: Receiver<Result<T, ClipboardError>>,
     timeout: Duration,
 ) -> Result<T, String> {
     reply
@@ -1057,7 +385,7 @@ fn begin_get_text(
     kind: ClipboardKind,
     wake: Option<ReadWake>,
     read_after_write: bool,
-) -> Result<Receiver<Result<String, arboard::Error>>, String> {
+) -> Result<Receiver<Result<String, ClipboardError>>, String> {
     begin_get_text_before(
         worker,
         kind,
@@ -1073,7 +401,7 @@ pub(super) fn begin_get_text_before(
     wake: Option<ReadWake>,
     read_after_write: bool,
     deadline: Instant,
-) -> Result<Receiver<Result<String, arboard::Error>>, String> {
+) -> Result<Receiver<Result<String, ClipboardError>>, String> {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     admit(
         worker,
@@ -1175,7 +503,7 @@ pub(super) fn get_raw_image(worker: &ClipboardWorker) -> Option<Vec<u8>> {
         .name("clipboard-raw-image".into())
         .spawn(move || {
             let bytes = (Instant::now() < deadline)
-                .then(super::read_system_raw_image_bytes)
+                .then(crate::linux::read_raw_image_bytes)
                 .flatten();
             read.observed = bytes.is_some();
             drop(read);
@@ -1189,23 +517,25 @@ pub(super) fn get_raw_image(worker: &ClipboardWorker) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
-    use arboard::Error;
 
     use super::super::Backend;
     use super::super::Clipboard;
     #[cfg(target_os = "linux")]
     use super::super::worker_process::scripted_test_worker;
+    use super::backend::FallbackText;
+    #[cfg(target_os = "linux")]
+    use super::backend::PlatformClipboard;
+    use super::backend::RECONNECT_INTERVAL;
     use super::*;
 
     fn take_ready(worker: &ClipboardWorker) -> Option<Request> {
-        worker.scheduler.state.lock().unwrap().take_ready()
+        worker.scheduler.take_ready()
     }
 
     fn complete<T>(
         scheduler: &Scheduler,
         reply: Reply<T>,
-        result: Result<T, arboard::Error>,
+        result: Result<T, ClipboardError>,
     ) {
         assert!(finish_request(scheduler).0.is_none());
         let _ = reply.send(result);
@@ -1216,6 +546,76 @@ mod tests {
             retry_at: Some(Instant::now() + retry_after),
             ..Default::default()
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mime_reads_fail_if_starting_the_backend_uses_the_deadline() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        const WORKER: &str = "TERM41_TEST_STALLED_MIME_WORKER";
+        if let Some(path) = std::env::var_os(WORKER) {
+            crate::configure_platform_worker(path.into());
+            let kind = ClipboardKind::Clipboard;
+            for operation in [
+                Operation::List,
+                Operation::Read(vec![crate::mime::TEXT.into()]),
+            ] {
+                let mut backend = WorkerBackend::default();
+                backend.fallback[kind.index()] = FallbackText::Local("old contents".into());
+                let deadline = Instant::now() + Duration::from_millis(100);
+                let response = backend.formats(kind, operation, false, deadline);
+                assert!(Instant::now() >= deadline);
+                assert!(backend.retry_at.is_some());
+                assert!(matches!(response, Response::Failed));
+            }
+            return;
+        }
+
+        let path =
+            std::env::temp_dir().join(format!("term41-stalled-mime-worker-{}", std::process::id()));
+        fs::write(&path, b"#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worker::tests::mime_reads_fail_if_starting_the_backend_uses_the_deadline",
+            ])
+            .env(WORKER, &path)
+            .output();
+        fs::remove_file(path).unwrap();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    #[test]
+    fn read_image_keeps_the_public_wording_for_size_and_deadline_errors() {
+        let worker = ClipboardWorker::default();
+        let scheduler = worker.scheduler.clone();
+        let clipboard = Clipboard {
+            backend: Arc::new(Backend::Real(worker)),
+        };
+        let server = thread::spawn(move || {
+            for error in [ClipboardError::TooLarge, ClipboardError::TimedOut] {
+                let Some(Request::GetImage(reply, _)) = scheduler.wait_for_request() else {
+                    panic!("expected an image request");
+                };
+                complete(&scheduler, reply, Err(error));
+            }
+        });
+        for expected in [
+            "Unknown error while interacting with the clipboard: Clipboard image exceeds the 128 \
+             MiB limit",
+            "Unknown error while interacting with the clipboard: Clipboard request timed out",
+        ] {
+            let Err(error) = clipboard.read_image() else {
+                panic!("expected an image error");
+            };
+            assert_eq!(error, expected);
+        }
+        server.join().unwrap();
     }
 
     #[test]
@@ -1235,7 +635,7 @@ mod tests {
             ));
             assert!(matches!(
                 backend.get(kind, true),
-                Err(arboard::Error::ContentNotAvailable)
+                Err(ClipboardError::ContentNotAvailable)
             ));
             assert!(
                 backend
@@ -1432,7 +832,7 @@ mod tests {
         drop(raw_read);
         assert_eq!(
             get_text(&worker, clipboard).unwrap_err(),
-            arboard::Error::ContentNotAvailable.to_string()
+            ClipboardError::ContentNotAvailable.to_string()
         );
         assert_eq!(get_text(&worker, primary).unwrap(), "selected text");
 
@@ -1681,8 +1081,7 @@ mod tests {
         let server = run_local_worker(&worker);
         assert!(matches!(
             notified.recv_timeout(REQUEST_TIMEOUT).unwrap(),
-            Ok(Err(arboard::Error::Unknown { description }))
-                if description == "Clipboard request timed out"
+            Ok(Err(ClipboardError::TimedOut))
         ));
         drop(worker);
         server.join().unwrap();
@@ -1835,17 +1234,17 @@ mod tests {
         );
         assert!(matches!(
             backend.get(clipboard, true),
-            Err(Error::ContentNotAvailable)
+            Err(ClipboardError::ContentNotAvailable)
         ));
         assert!(backend.clipboard.is_some());
         assert!(matches!(
             backend.get(clipboard, false),
-            Err(Error::Unknown { description }) if description == "lost"
+            Err(ClipboardError::BackendFailed(description)) if description == "lost"
         ));
         assert!(backend.clipboard.is_none());
         assert!(matches!(
             backend.get(clipboard, false),
-            Err(Error::ContentNotAvailable)
+            Err(ClipboardError::ContentNotAvailable)
         ));
         assert_eq!(backend.get(primary, false).unwrap(), "primary");
         assert_eq!(
@@ -1881,7 +1280,7 @@ mod tests {
         assert!(backend.clipboard.is_none());
         assert!(matches!(
             backend.get(clipboard, false),
-            Err(arboard::Error::ContentNotAvailable)
+            Err(ClipboardError::ContentNotAvailable)
         ));
         assert_eq!(backend.get(primary, false).unwrap(), "primary");
         peer.join().unwrap();
@@ -1915,7 +1314,7 @@ mod tests {
         assert!(backend.clipboard.is_none());
         assert!(matches!(
             backend.get(clipboard, false),
-            Err(arboard::Error::ContentNotAvailable)
+            Err(ClipboardError::ContentNotAvailable)
         ));
         assert_eq!(backend.get(primary, false).unwrap(), "primary");
         peer.join().unwrap();
@@ -1937,19 +1336,19 @@ mod tests {
         backend.fallback[kind.index()] = FallbackText::Local("previous selection".into());
         assert!(matches!(
             backend.get(kind, false),
-            Err(Error::ContentNotAvailable)
+            Err(ClipboardError::ContentNotAvailable)
         ));
         assert!(matches!(
             backend.set(kind, "blocked", Instant::now() + REQUEST_TIMEOUT),
-            Err(Error::ClipboardOccupied)
+            Err(ClipboardError::Occupied)
         ));
         assert!(matches!(
             backend.get(kind, true),
-            Err(Error::ContentNotAvailable)
+            Err(ClipboardError::ContentNotAvailable)
         ));
         assert!(matches!(
             backend.get(kind, false),
-            Err(Error::ConversionFailure)
+            Err(ClipboardError::ConversionFailed)
         ));
         assert_eq!(backend.fallback_text(kind).unwrap(), "previous selection");
         peer.join().unwrap();
@@ -2612,7 +2011,7 @@ mod tests {
         });
         assert_eq!(
             get_image(&worker).err().unwrap(),
-            arboard::Error::ContentNotAvailable.to_string()
+            ClipboardError::ContentNotAvailable.to_string()
         );
         assert_eq!(
             get_text(&worker, ClipboardKind::Clipboard).unwrap(),

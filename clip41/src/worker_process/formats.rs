@@ -1,10 +1,27 @@
 //! MIME transfers use the same deadline and process isolation as text.
 
-use super::*;
+#[cfg(all(target_os = "linux", feature = "wayland-data-control"))]
+use std::io::Read;
+use std::sync::Arc;
+
+use arboard::Clipboard as ArboardClipboard;
+
+use super::native::arboard_error;
+use super::native::native_get;
+use super::native::native_set;
+use crate::ClipboardError;
+use crate::ClipboardKind;
+#[cfg(target_os = "linux")]
+use crate::linux::DisplayEnv;
+#[cfg(target_os = "linux")]
+use crate::linux::xclip_read;
+use crate::mime::Formats;
+use crate::mime::Operation;
+use crate::mime::{
+    self,
+};
 #[cfg(target_os = "linux")]
 use crate::subprocess::RawClipboardRead;
-#[cfg(target_os = "linux")]
-use crate::subprocess::bounded_clipboard_output;
 
 const PNG: &str = "image/png";
 const HTML: &str = "text/html";
@@ -26,63 +43,58 @@ mod dib;
 mod extended;
 #[cfg(target_os = "macos")]
 mod pasteboard;
+#[cfg(target_os = "linux")]
+mod x11_selection;
+
+#[cfg(target_os = "linux")]
+pub(super) use extended::shutdown as shutdown_extended;
 
 #[cfg(any(target_os = "macos", windows))]
-pub(crate) fn encoded_image() -> Result<Vec<u8>, Error> {
-    #[cfg(target_os = "macos")]
-    let read = pasteboard::read;
+pub(crate) fn encoded_image() -> Result<Vec<u8>, ClipboardError> {
     #[cfg(windows)]
-    let read = extended::read;
-    original_image(&extended::offered(), read).ok_or(Error::ContentNotAvailable)
+    use extended::read;
+    #[cfg(target_os = "macos")]
+    use pasteboard::read;
+
+    image_targets(&extended::offered())
+        .filter_map(read)
+        .find(|bytes| is_encoded_image(bytes))
+        .ok_or(ClipboardError::ContentNotAvailable)
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
-fn original_image(
-    offered: &[String],
-    read: impl Fn(&str) -> Option<Vec<u8>>,
-) -> Option<Vec<u8>> {
-    // A static preview often accompanies a GIF. Prefer the original even
-    // when the owner lists its preview first.
-    for alias in [
+fn image_targets(offered: &[String]) -> impl Iterator<Item = &str> {
+    // A static preview often accompanies a GIF. Try the original first.
+    [
         "image/gif",
         "com.compuserve.gif",
         "GIF",
         "image/png",
         "public.png",
         "PNG",
-    ] {
-        if let Some(name) = offered.iter().find(|name| name.eq_ignore_ascii_case(alias))
-            && let Some(bytes) = read(name)
-            && bytes.len() <= crate::MAX_CLIPBOARD_IMAGE_BYTES
-            && (bytes.starts_with(b"GIF89a")
-                || bytes.starts_with(b"GIF87a")
-                || bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
-        {
-            return Some(bytes);
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .filter_map(|alias| offered.iter().find(|name| name.eq_ignore_ascii_case(alias)))
+    .map(String::as_str)
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn is_encoded_image(bytes: &[u8]) -> bool {
+    bytes.len() <= crate::MAX_CLIPBOARD_IMAGE_BYTES
+        && [b"GIF89a".as_slice(), b"GIF87a", b"\x89PNG\r\n\x1a\n"]
+            .iter()
+            .any(|signature| bytes.starts_with(signature))
 }
 
 #[test]
 fn native_images_prefer_animation_and_skip_unavailable_targets() {
     for (gif, png) in [("GIF", "PNG"), ("com.compuserve.gif", "public.png")] {
         let offered = [png.into(), gif.into()];
-        let preview = b"\x89PNG\r\n\x1a\n";
-        let original = b"GIF89a";
-        assert_eq!(
-            original_image(&offered, |name| Some(if name == gif {
-                original.to_vec()
-            } else {
-                preview.to_vec()
-            }))
-            .unwrap(),
-            original
-        );
-        assert_eq!(
-            original_image(&offered, |name| (name == png).then(|| preview.to_vec())).unwrap(),
-            preview
-        );
+        assert_eq!(image_targets(&offered).collect::<Vec<_>>(), [gif, png]);
+        assert!(is_encoded_image(b"\x89PNG\r\n\x1a\n"));
+        assert!(is_encoded_image(b"GIF89a"));
+        assert!(is_encoded_image(b"GIF87a"));
+        assert!(!is_encoded_image(b"image/png"));
     }
 }
 
@@ -90,24 +102,11 @@ fn native_images_prefer_animation_and_skip_unavailable_targets() {
 // contents just to determine which formats are available.
 fn native_names(kind: ClipboardKind) -> Formats {
     #[cfg(target_os = "linux")]
-    if std::env::var_os("DISPLAY").is_some() {
-        let selection = if kind == ClipboardKind::Primary {
-            "primary"
-        } else {
-            "clipboard"
-        };
-        if let RawClipboardRead::Bytes(bytes) =
-            bounded_clipboard_output(Command::new("xclip").args([
-                "-selection",
-                selection,
-                "-t",
-                "TARGETS",
-                "-o",
-            ]))
-            && let Ok(targets) = std::str::from_utf8(&bytes)
-        {
-            return x11_names(targets.split_ascii_whitespace());
-        }
+    if DisplayEnv::current().has_x11()
+        && let RawClipboardRead::Bytes(bytes) = xclip_read(kind, "TARGETS")
+        && let Ok(targets) = std::str::from_utf8(&bytes)
+    {
+        return x11_names(targets.split_ascii_whitespace());
     }
     let _ = kind;
     mime::list(std::iter::once(mime::TEXT.into()))
@@ -129,21 +128,20 @@ fn collect_mime_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> 
 
 #[cfg(target_os = "linux")]
 fn x11_names<'a>(targets: impl Iterator<Item = &'a str>) -> Formats {
-    let names = collect_mime_names(targets.map(|target| match target {
-        "UTF8_STRING" | "STRING" | "TEXT" | mime::TEXT | mime::UTF8 => mime::TEXT,
-        _ => target,
-    }));
+    let names = collect_mime_names(
+        targets.map(|name| mime::normalize_native_name(name, mime::NativeAliases::X11)),
+    );
     mime::list(names.into_iter().map(String::from))
 }
 
 fn encode_png(
     image: arboard::ImageData<'_>,
     budget: usize,
-) -> Result<Vec<u8>, Error> {
-    let width = u32::try_from(image.width).map_err(|_| Error::ConversionFailure)?;
-    let height = u32::try_from(image.height).map_err(|_| Error::ConversionFailure)?;
+) -> Result<Vec<u8>, ClipboardError> {
+    let width = u32::try_from(image.width).map_err(|_| ClipboardError::ConversionFailed)?;
+    let height = u32::try_from(image.height).map_err(|_| ClipboardError::ConversionFailed)?;
     if image.bytes.len() > crate::MAX_CLIPBOARD_IMAGE_BYTES {
-        return Err(image_too_large());
+        return Err(ClipboardError::TooLarge);
     }
     let mut data = Vec::new();
     utils41::encode_png_rgba(
@@ -153,16 +151,16 @@ fn encode_png(
         &image.bytes,
         png::Compression::Fast,
     )
-    .map_err(|_| Error::ConversionFailure)?;
+    .map_err(|_| ClipboardError::ConversionFailed)?;
     if data.len() > budget {
-        return Err(Error::ConversionFailure);
+        return Err(ClipboardError::ConversionFailed);
     }
     Ok(data)
 }
 
-fn decode_png(bytes: &[u8]) -> Result<arboard::ImageData<'static>, Error> {
+fn decode_png(bytes: &[u8]) -> Result<arboard::ImageData<'static>, ClipboardError> {
     let (width, height, rgba) = utils41::decode_png_rgba(bytes, crate::MAX_CLIPBOARD_IMAGE_BYTES)
-        .ok_or(Error::ConversionFailure)?;
+        .ok_or(ClipboardError::ConversionFailed)?;
     Ok(arboard::ImageData {
         width: width as usize,
         height: height as usize,
@@ -170,10 +168,10 @@ fn decode_png(bytes: &[u8]) -> Result<arboard::ImageData<'static>, Error> {
     })
 }
 
-pub(crate) fn native_get(
+pub(super) fn read_target(
     cb: &mut ArboardClipboard,
     kind: ClipboardKind,
-) -> Result<arboard::Get<'_>, Error> {
+) -> Result<arboard::Get<'_>, ClipboardError> {
     if kind == ClipboardKind::Primary {
         #[cfg(target_os = "linux")]
         {
@@ -181,7 +179,7 @@ pub(crate) fn native_get(
             return Ok(cb.get().clipboard(arboard::LinuxClipboardKind::Primary));
         }
         #[cfg(not(target_os = "linux"))]
-        return Err(Error::ClipboardNotSupported);
+        return Err(ClipboardError::NotSupported);
     }
     Ok(cb.get())
 }
@@ -189,23 +187,23 @@ pub(crate) fn native_get(
 pub(crate) fn native_image(
     cb: &mut ArboardClipboard,
     kind: ClipboardKind,
-) -> Result<arboard::ImageData<'static>, Error> {
+) -> Result<arboard::ImageData<'static>, ClipboardError> {
     #[cfg(target_os = "macos")]
     {
         let _ = cb;
         if kind != ClipboardKind::Clipboard {
-            return Err(Error::ClipboardNotSupported);
+            return Err(ClipboardError::NotSupported);
         }
         pasteboard::image()
     }
     #[cfg(not(target_os = "macos"))]
-    native_get(cb, kind)?.image()
+    read_target(cb, kind)?.image().map_err(arboard_error)
 }
 
-pub(crate) fn native_set(
+pub(super) fn write_target(
     cb: &mut ArboardClipboard,
     kind: ClipboardKind,
-) -> Result<arboard::Set<'_>, Error> {
+) -> Result<arboard::Set<'_>, ClipboardError> {
     if kind == ClipboardKind::Primary {
         #[cfg(target_os = "linux")]
         {
@@ -213,7 +211,7 @@ pub(crate) fn native_set(
             return Ok(cb.set().clipboard(arboard::LinuxClipboardKind::Primary));
         }
         #[cfg(not(target_os = "linux"))]
-        return Err(Error::ClipboardNotSupported);
+        return Err(ClipboardError::NotSupported);
     }
     Ok(cb.set())
 }
@@ -224,8 +222,8 @@ enum NativeWrite<'a> {
     Image(arboard::ImageData<'static>),
 }
 
-fn native_write(parts: &[(String, Arc<[u8]>)]) -> Result<NativeWrite<'_>, Error> {
-    let utf8 = |data| std::str::from_utf8(data).map_err(|_| Error::ConversionFailure);
+fn native_write(parts: &[(String, Arc<[u8]>)]) -> Result<NativeWrite<'_>, ClipboardError> {
+    let utf8 = |data| std::str::from_utf8(data).map_err(|_| ClipboardError::ConversionFailed);
     // Arboard can offer HTML with plain text, or an image. A second write
     // would replace the first, so reject any combination it cannot offer
     // together.
@@ -239,106 +237,28 @@ fn native_write(parts: &[(String, Arc<[u8]>)]) -> Result<NativeWrite<'_>, Error>
             } else if second == HTML && mime::is_text(first) {
                 (second_data, first_data)
             } else {
-                return Err(Error::ClipboardNotSupported);
+                return Err(ClipboardError::NotSupported);
             };
             Ok(NativeWrite::Html(utf8(html)?, Some(utf8(text)?)))
         }
-        _ => Err(Error::ClipboardNotSupported),
+        _ => Err(ClipboardError::NotSupported),
     }
-}
-
-impl ProcessClipboard {
-    pub(crate) fn formats(
-        &mut self,
-        kind: ClipboardKind,
-        operation: Operation,
-        deadline: Instant,
-    ) -> Result<Formats, Error> {
-        let mut request = vec![FORMATS, encode_selection(kind)];
-        match operation {
-            Operation::List => request.push(0),
-            Operation::Read(names) => {
-                request.push(1);
-                for name in names {
-                    request.extend(name.as_bytes());
-                    request.push(0);
-                }
-            }
-            Operation::Write(parts) => {
-                request.push(2);
-                encode(&parts, &mut request);
-            }
-        }
-        let response = self.exchange_before(request, deadline)?;
-        decode(&response.payload)
-    }
-}
-
-pub(super) fn encode(
-    parts: &Formats,
-    bytes: &mut Vec<u8>,
-) {
-    for (name, data) in parts {
-        bytes.extend(name.as_bytes());
-        bytes.push(0);
-        bytes.extend((data.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(data);
-    }
-}
-
-fn decode(mut bytes: &[u8]) -> Result<Formats, Error> {
-    let mut remaining = mime::MAX_BYTES;
-    let mut parts = Formats::new();
-    while !bytes.is_empty() {
-        let end = bytes
-            .iter()
-            .position(|b| *b == 0)
-            .ok_or(Error::ConversionFailure)?;
-        let name = std::str::from_utf8(&bytes[..end]).map_err(|_| Error::ConversionFailure)?;
-        if parts.len() >= mime::MAX_TYPES || (name != "." && !mime::valid_name(name)) {
-            return Err(Error::ConversionFailure);
-        }
-        let (length, rest) = bytes[end + 1..]
-            .split_first_chunk::<4>()
-            .ok_or(Error::ConversionFailure)?;
-        let len = u32::from_le_bytes(*length) as usize;
-        remaining = remaining.checked_sub(len).ok_or(Error::ConversionFailure)?;
-        let (data, tail) = rest.split_at_checked(len).ok_or(Error::ConversionFailure)?;
-        parts.push((name.into(), Arc::from(data)));
-        bytes = tail;
-    }
-    Ok(parts)
-}
-
-pub(super) fn decode_operation(
-    action: u8,
-    bytes: &[u8],
-) -> Result<Operation, Error> {
-    let op = match action {
-        0 if bytes.is_empty() => Operation::List,
-        1 if bytes.len() <= mime::MAX_TYPES * 257 => Operation::Read(
-            std::str::from_utf8(bytes)
-                .map_err(|_| Error::ConversionFailure)?
-                .split_terminator('\0')
-                .map(String::from)
-                .collect(),
-        ),
-        2 => Operation::Write(decode(bytes)?),
-        _ => return Err(Error::ConversionFailure),
-    };
-    op.valid().then_some(op).ok_or(Error::ConversionFailure)
 }
 
 pub(crate) fn native_formats(
     cb: &mut ArboardClipboard,
     kind: ClipboardKind,
     op: Operation,
-) -> Result<Formats, Error> {
+) -> Result<Formats, ClipboardError> {
     #[cfg(all(target_os = "linux", feature = "wayland-data-control"))]
-    if std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && let Some(result) = wayland(kind, &op)
     {
-        return result;
+        let display = DisplayEnv::current();
+        if display.has_mime_wayland()
+            && !display.has_inherited_wayland_socket()
+            && let Some(result) = wayland(kind, &op)
+        {
+            return result;
+        }
     }
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if kind == ClipboardKind::Clipboard
@@ -363,12 +283,10 @@ pub(crate) fn native_formats(
             };
             for name in names {
                 let result = if mime::is_text(&name) {
-                    native_get(cb, kind)
-                        .and_then(arboard::Get::text)
-                        .map(String::into_bytes)
+                    native_get(cb, kind).map(String::into_bytes)
                 } else if name == HTML {
-                    native_get(cb, kind)
-                        .and_then(arboard::Get::html)
+                    read_target(cb, kind)
+                        .and_then(|get| get.html().map_err(arboard_error))
                         .map(String::into_bytes)
                 } else if name == PNG {
                     native_image(cb, kind).and_then(|image| encode_png(image, remaining))
@@ -383,20 +301,12 @@ pub(crate) fn native_formats(
                         };
                         remaining = remaining
                             .checked_sub(bytes.len())
-                            .ok_or(Error::ConversionFailure)?;
+                            .ok_or(ClipboardError::ConversionFailed)?;
                         parts.push((name, bytes.into()));
                         continue;
                     }
                     #[cfg(target_os = "linux")]
-                    if let RawClipboardRead::Bytes(bytes) =
-                        bounded_clipboard_output(Command::new("xclip").args([
-                            "-selection",
-                            "primary",
-                            "-t",
-                            &name,
-                            "-o",
-                        ]))
-                    {
+                    if let RawClipboardRead::Bytes(bytes) = xclip_read(kind, &name) {
                         Ok(bytes)
                     } else {
                         continue;
@@ -407,28 +317,34 @@ pub(crate) fn native_formats(
                     continue;
                 };
                 let bytes = match result {
-                    Err(Error::ClipboardNotSupported)
+                    Err(ClipboardError::NotSupported)
                         if kind == ClipboardKind::Primary && mime::is_text(&name) =>
                     {
                         // The application worker owns the local primary
                         // selection.
-                        return Err(Error::ClipboardNotSupported);
+                        return Err(ClipboardError::NotSupported);
                     }
-                    Err(Error::ContentNotAvailable | Error::ClipboardNotSupported) => continue,
+                    Err(ClipboardError::ContentNotAvailable | ClipboardError::NotSupported) => {
+                        continue;
+                    }
                     result => result?,
                 };
                 remaining = remaining
                     .checked_sub(bytes.len())
-                    .ok_or(Error::ConversionFailure)?;
+                    .ok_or(ClipboardError::ConversionFailed)?;
                 parts.push((name, bytes.into()));
             }
             Ok(parts)
         }
         Operation::Write(parts) => {
             match native_write(&parts)? {
-                NativeWrite::Text(text) => native_set(cb, kind)?.text(text)?,
-                NativeWrite::Html(html, text) => native_set(cb, kind)?.html(html, text)?,
-                NativeWrite::Image(image) => native_set(cb, kind)?.image(image)?,
+                NativeWrite::Text(text) => native_set(cb, kind, text)?,
+                NativeWrite::Html(html, text) => write_target(cb, kind)?
+                    .html(html, text)
+                    .map_err(arboard_error)?,
+                NativeWrite::Image(image) => write_target(cb, kind)?
+                    .image(image)
+                    .map_err(arboard_error)?,
             }
             Ok(vec![])
         }
@@ -453,16 +369,16 @@ fn native_write_rejects_formats_it_cannot_offer_together() {
     for extra in [png.clone(), custom.clone()] {
         assert!(matches!(
             native_write(&[text.clone(), extra.clone()]),
-            Err(Error::ClipboardNotSupported)
+            Err(ClipboardError::NotSupported)
         ));
         assert!(matches!(
             native_write(&[html.clone(), text.clone(), extra]),
-            Err(Error::ClipboardNotSupported)
+            Err(ClipboardError::NotSupported)
         ));
     }
     assert!(matches!(
         native_write(&[png.clone(), custom]),
-        Err(Error::ClipboardNotSupported)
+        Err(ClipboardError::NotSupported)
     ));
     assert!(matches!(native_write(&[png]), Ok(NativeWrite::Image(_))));
     for parts in [[html.clone(), text.clone()], [text, html]] {
@@ -494,8 +410,8 @@ fn native_png_preserves_transparency_and_enforces_the_transfer_budget() {
 #[ignore = "requires an isolated Xvfb display with TERM41_TEST_X11 set"]
 fn mixed_x11_selection_round_trip() {
     assert!(std::env::var_os("TERM41_TEST_X11").is_some());
-    assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
-    let mut cb = ArboardClipboard::new().unwrap();
+    assert!(!DisplayEnv::current().has_raw_image_wayland());
+    let mut cb = super::native::open_native().unwrap();
     let kind = ClipboardKind::Clipboard;
     let parts: Formats = vec![
         (mime::TEXT.into(), b"text".as_slice().into()),
@@ -523,10 +439,7 @@ fn mixed_x11_selection_round_trip() {
     ];
     if extended::fits_selection(&large) {
         native_formats(&mut cb, kind, Operation::Write(large.clone())).unwrap();
-        assert_eq!(
-            native_get(&mut cb, kind).unwrap().text().unwrap(),
-            "fallback"
-        );
+        assert_eq!(native_get(&mut cb, kind).unwrap(), "fallback");
         assert_eq!(
             extended::read("application/test").unwrap(),
             large[1].1.as_ref()
@@ -534,9 +447,9 @@ fn mixed_x11_selection_round_trip() {
     } else {
         assert!(matches!(
             native_formats(&mut cb, kind, Operation::Write(large)),
-            Err(Error::ClipboardNotSupported)
+            Err(ClipboardError::NotSupported)
         ));
-        assert_eq!(native_get(&mut cb, kind).unwrap().text().unwrap(), "text");
+        assert_eq!(native_get(&mut cb, kind).unwrap(), "text");
     }
 }
 
@@ -579,7 +492,7 @@ fn x11_stops_scanning_after_collecting_the_supported_target_limit() {
 fn wayland(
     kind: ClipboardKind,
     op: &Operation,
-) -> Option<Result<Formats, Error>> {
+) -> Option<Result<Formats, ClipboardError>> {
     use wl_clipboard_rs::copy;
     use wl_clipboard_rs::paste;
     let selection = match kind {
@@ -614,7 +527,7 @@ fn wayland(
             options
                 .copy_multi(sources)
                 .map(|()| vec![])
-                .map_err(|_| Error::ConversionFailure)
+                .map_err(|_| ClipboardError::ConversionFailed)
         }
         Operation::Read(names) => {
             let mut remaining = mime::MAX_BYTES;
@@ -627,7 +540,7 @@ fn wayland(
                 let pipe = match paste::get_contents(selection, seat, requested) {
                     Ok((pipe, _)) => pipe,
                     Err(paste::Error::NoMimeType | paste::Error::ClipboardEmpty) => continue,
-                    Err(_) => return Some(Err(Error::ConversionFailure)),
+                    Err(_) => return Some(Err(ClipboardError::ConversionFailed)),
                 };
                 let mut data = Vec::new();
                 if pipe
@@ -636,7 +549,7 @@ fn wayland(
                     .is_err()
                     || data.len() > remaining
                 {
-                    return Some(Err(Error::ConversionFailure));
+                    return Some(Err(ClipboardError::ConversionFailed));
                 }
                 remaining -= data.len();
                 parts.push((name.clone(), data.into()));
@@ -648,10 +561,11 @@ fn wayland(
 
 #[cfg(all(target_os = "linux", feature = "wayland-data-control"))]
 fn wayland_names(offered: &[String]) -> Formats {
-    let names = collect_mime_names(offered.iter().map(|name| match name.as_str() {
-        "UTF8_STRING" => mime::TEXT,
-        name => name,
-    }));
+    let names = collect_mime_names(
+        offered
+            .iter()
+            .map(|name| mime::normalize_native_name(name, mime::NativeAliases::Wayland)),
+    );
     mime::list(names.into_iter().map(String::from))
 }
 
@@ -666,9 +580,12 @@ fn select_format<'a>(
             if !mime::is_text(requested) {
                 return None;
             }
-            offered
-                .iter()
-                .find(|name| mime::is_text(name) || *name == "UTF8_STRING")
+            offered.iter().find(|name| {
+                mime::is_text(mime::normalize_native_name(
+                    name,
+                    mime::NativeAliases::Wayland,
+                ))
+            })
         })
         .map(String::as_str)
 }
@@ -708,20 +625,4 @@ fn rich_text_does_not_stand_in_for_plain_text() {
     names.push(mime::UTF8.into());
     assert_eq!(select_format(&names, mime::TEXT), Some(mime::UTF8));
     assert_eq!(select_format(&names, "text/html"), Some("text/html"));
-}
-
-#[test]
-fn frames_preserve_binary_data_and_reject_incomplete_writes() {
-    let parts = vec![
-        ("image/png".into(), Arc::from([0, 255, 0])),
-        ("text/plain".into(), Arc::from(*b"hi")),
-    ];
-    let mut bytes = vec![];
-    encode(&parts, &mut bytes);
-    assert_eq!(
-        decode_operation(2, &bytes).unwrap(),
-        Operation::Write(parts)
-    );
-    bytes.pop();
-    assert!(decode_operation(2, &bytes).is_err());
 }

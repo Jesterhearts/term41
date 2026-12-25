@@ -9,14 +9,14 @@ pub mod reply_bytes;
 pub const DA1: &[u8] = b"\x1b[c";
 pub const SIXEL_SAMPLE: &str = include_str!("../resources/icon.six");
 
-fn heading(
+pub fn heading(
     out: &mut impl Write,
     title: &str,
 ) -> io::Result<()> {
     write!(out, "\x1b[1m{}\x1b[0m\r\n\r\n", title)
 }
 
-fn line(
+pub fn line(
     out: &mut impl Write,
     text: &str,
 ) -> io::Result<()> {
