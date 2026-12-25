@@ -178,9 +178,9 @@ pub struct TermSnapshot {
     pub current_title: Option<String>,
     pub current_directory: Option<Arc<std::path::Path>>,
     pub activity: Option<crate::TabActivity>,
-    /// True when the consumer should discard any cached rows before applying
-    /// this snapshot.
-    pub reset_cached_rows: bool,
+    /// Monotonic counter incremented whenever the snapshot shape changes and
+    /// consumers must discard cached rows before applying this snapshot.
+    pub reset_generation: u64,
 }
 
 /// Content that must be sampled from the same grid as the published rows.
@@ -330,6 +330,7 @@ pub(crate) struct SnapshotState {
     cached_sticky_prompt: Option<CachedStickyPrompt>,
     sticky_generation: u64,
     generation: u64,
+    reset_generation: u64,
     shape: Option<SnapshotShape>,
     published_layout: Option<crate::screen::RenderedLayout>,
 }
@@ -482,11 +483,12 @@ pub fn snapshot_at(
         viewport_cols: vp_cols,
         status_line_row,
     };
-    let reset_cached_rows = terminal.snapshot.shape != Some(shape);
-    if reset_cached_rows {
+    if terminal.snapshot.shape != Some(shape) {
         terminal.snapshot.mark_all();
         terminal.snapshot.cached_rows.clear();
         terminal.snapshot.shape = Some(shape);
+        terminal.snapshot.reset_generation =
+            terminal.snapshot.reset_generation.wrapping_add(1).max(1);
     }
     terminal.snapshot.published_layout = Some(layout);
     ensure_snapshot_len(&mut terminal.snapshot, total_rows as usize);
@@ -605,7 +607,7 @@ pub fn snapshot_at(
         current_title: terminal.metadata.current_title.clone(),
         current_directory,
         activity: terminal.activity.for_tab(),
-        reset_cached_rows,
+        reset_generation: terminal.snapshot.reset_generation,
     };
     if !synchronized_update_active {
         capture_visuals(now, terminal, &mut snapshot, layout);
@@ -1398,7 +1400,7 @@ mod tests {
 
         let snap = snapshot_terminal(&mut terminal);
 
-        assert!(snap.reset_cached_rows);
+        assert_eq!(snap.reset_generation, 1);
         assert_eq!(snap.rows.len(), 1);
         assert_eq!(
             snap.rows
@@ -1603,17 +1605,19 @@ mod tests {
         let main = snapshot_terminal(&mut term.inner);
         assert_eq!(main.rows.len(), 2);
 
+        let mut previous_reset = main.reset_generation;
         for (bytes, expected) in [
             (b"\x1b[?1049h\x1b[Halt".as_slice(), "alt  "),
             (b"\x1b[?1049l", "main "),
         ] {
             term.process(bytes);
             let switched = snapshot_terminal(&mut term.inner);
-            assert!(switched.reset_cached_rows);
+            assert!(switched.reset_generation > previous_reset);
             assert_eq!(snapshot_row_text(&switched.rows[0]), expected);
+            previous_reset = switched.reset_generation;
 
             let unchanged = snapshot_terminal(&mut term.inner);
-            assert!(!unchanged.reset_cached_rows);
+            assert_eq!(unchanged.reset_generation, switched.reset_generation);
             assert!(Arc::ptr_eq(&switched.rows[0], &unchanged.rows[0]));
         }
     }
@@ -1683,7 +1687,7 @@ mod tests {
 
         let snap = snapshot_terminal(&mut terminal);
 
-        assert!(!snap.reset_cached_rows);
+        assert_eq!(snap.reset_generation, first.reset_generation);
         assert_eq!(snap.rows.len(), first.rows.len());
         assert_eq!(
             snap.rows
@@ -1783,7 +1787,7 @@ mod tests {
         term.process(b"!");
         assert!(term.inner.snapshot.row_generations.is_empty());
         let updated = snapshot_terminal(&mut term.inner);
-        assert!(!updated.reset_cached_rows);
+        assert_eq!(updated.reset_generation, first.reset_generation);
         assert_eq!(snapshot_row_text(&updated.rows[2]), "three!  ");
         for (old, new) in first.rows.iter().zip(&updated.rows) {
             assert_ne!(old.generation, new.generation);
@@ -1803,7 +1807,7 @@ mod tests {
         TerminalProcessor::new().process_bytes(&mut terminal, b"A");
         let snap = snapshot_terminal(&mut terminal);
 
-        assert!(!snap.reset_cached_rows);
+        assert_eq!(snap.reset_generation, first.reset_generation);
         assert_eq!(snap.rows.len(), 1);
         assert_eq!(snap.rows[0].screen_row, 0);
         assert_eq!(snap.rows[0].cells[0].as_str(), "A");
@@ -2251,7 +2255,7 @@ mod tests {
         processor.process_bytes(&mut terminal, b"\r\n[sudo] password: ");
         let snap = snapshot_terminal(&mut terminal);
 
-        assert!(snap.reset_cached_rows);
+        assert!(snap.reset_generation > first.reset_generation);
         assert_eq!(
             snapshot_row_text(&snap.rows[2]).trim_end(),
             "[sudo] password:"
@@ -2406,7 +2410,7 @@ mod tests {
         let snap = snapshot_terminal(&mut terminal);
         let active = snap.rows.last().unwrap();
 
-        assert!(!snap.reset_cached_rows);
+        assert_eq!(snap.reset_generation, first.reset_generation);
         assert_eq!(snapshot_row_text(active), "new! ");
         assert_eq!(active.screen_row, 2);
         assert_ne!(active.generation, first_active.generation);

@@ -1346,7 +1346,7 @@ mod tests {
         let snap = output.read().clone();
 
         assert_eq!(view::viewport_offset(terminal.active()), 0);
-        assert!(!snap.reset_cached_rows);
+        assert_eq!(snap.reset_generation, first.reset_generation);
         assert!(
             snap.rows
                 .iter()

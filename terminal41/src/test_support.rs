@@ -62,7 +62,7 @@ pub fn empty_snapshot(
         current_title: None,
         current_directory: None,
         activity: None,
-        reset_cached_rows: true,
+        reset_generation: 0,
     }
 }
 

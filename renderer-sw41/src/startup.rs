@@ -1616,7 +1616,7 @@ mod tests {
         let mut snap = test_snapshot(10, 4, &[0, 4]);
         snap.total_rows = 5;
         snap.status_line_row = Some(4);
-        snap.reset_cached_rows = true;
+        snap.reset_generation = 1;
         let now = Instant::now();
         let frame = test_frame(&snap, &[], now);
         cache.prepare_frame(&frame, now);

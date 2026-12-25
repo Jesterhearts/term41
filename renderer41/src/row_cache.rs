@@ -9,13 +9,20 @@ use crate::TabId;
 use crate::frame_state::captured_selection_changed;
 use crate::paint::row_paintable_cols;
 
+#[derive(Clone, Copy)]
+struct LastSnapshot {
+    tab: TabId,
+    reset_generation: u64,
+    viewport_cols: u32,
+}
+
 #[derive(Default)]
 pub struct SnapshotRows {
     rows: Vec<Arc<RowSnapshot>>,
     // Compare new snapshots with the source, before captured highlights.
     sources: Vec<Option<Arc<RowSnapshot>>>,
     selection: Option<Arc<CapturedSelection>>,
-    last_snapshot: Option<(TabId, u64, u32)>,
+    last_snapshot: Option<LastSnapshot>,
     changed: Vec<usize>,
 }
 
@@ -62,14 +69,16 @@ impl SnapshotRows {
             .last()
             .map_or(0, |row| row.screen_row as usize + 1);
         let reset = self.rows.len() != count
-            || self
-                .last_snapshot
-                .is_none_or(|(old_tab, generation, cols)| {
-                    old_tab != tab
-                        || cols != snap.viewport_cols
-                        || (snap.reset_cached_rows && generation != snap.generation)
-                });
-        self.last_snapshot = Some((tab, snap.generation, snap.viewport_cols));
+            || self.last_snapshot.is_none_or(|last| {
+                last.tab != tab
+                    || last.viewport_cols != snap.viewport_cols
+                    || last.reset_generation != snap.reset_generation
+            });
+        self.last_snapshot = Some(LastSnapshot {
+            tab,
+            reset_generation: snap.reset_generation,
+            viewport_cols: snap.viewport_cols,
+        });
         self.changed.clear();
         let selection_changed = self.selection_changed(selection);
         self.selection = selection.cloned();
@@ -355,5 +364,85 @@ mod tests {
             RowChanges::Updated([1])
         ));
         assert!(Arc::ptr_eq(&cache.rows()[1], &edited.rows[1]));
+    }
+
+    #[test]
+    fn shape_change_during_synchronized_update_still_resets_row_cache_on_live_snapshot() {
+        use terminal41::test_support::TestTerm;
+
+        let mut term = TestTerm::new(8, 2, 10, 16, 8);
+        term.process(b"main0\r\nmain1");
+        let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let first = output.read().clone();
+        let tab = TabId(1);
+        let mut cache = SnapshotRows::default();
+        assert!(matches!(
+            cache.update_with_selection(tab, &first, None),
+            RowChanges::Reset
+        ));
+
+        // Change SnapshotShape (main -> alternate screen with identical size)
+        // while a synchronized update is active and publish an intermediate
+        // snapshot that the renderer skips while presenting synchronized_scene.
+        term.process(b"\x1b[?2026h\x1b[?1049h\x1b[Halt0\r\nalt1");
+        terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+        let partial = output.read().clone();
+        assert!(partial.synchronized_update_active);
+        assert!(partial.reset_generation > first.reset_generation);
+
+        // End the synchronized update and publish the final live snapshot.
+        term.process(b"\x1b[?2026l");
+        terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+        let final_live = output.read().clone();
+        assert!(!final_live.synchronized_update_active);
+        assert_eq!(final_live.reset_generation, partial.reset_generation);
+        assert_eq!(final_live.rows.len(), first.rows.len());
+
+        // Consuming only the final live snapshot must still return Reset.
+        assert!(matches!(
+            cache.update_with_selection(tab, &final_live, None),
+            RowChanges::Reset
+        ));
+        assert_eq!(cache.rows()[0].cells.concat().trim_end(), "alt0");
+        // Re-applying the same snapshot is idempotent.
+        assert!(matches!(
+            cache.update_with_selection(tab, &final_live, None),
+            RowChanges::Updated([])
+        ));
+    }
+
+    #[test]
+    fn dropped_intermediate_snapshot_after_shape_change_still_resets_row_cache() {
+        use terminal41::test_support::TestTerm;
+
+        let mut term = TestTerm::new(8, 2, 10, 16, 8);
+        term.process(b"main0\r\nmain1");
+        let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let first = output.read().clone();
+        let tab = TabId(1);
+        let mut cache = SnapshotRows::default();
+        assert!(matches!(
+            cache.update_with_selection(tab, &first, None),
+            RowChanges::Reset
+        ));
+
+        // Trigger a SnapshotShape change and publish two snapshots
+        // back-to-back into the triple buffer before the consumer reads,
+        // overwriting the first snapshot.
+        term.process(b"\x1b[?1049h\x1b[Halt0\r\nalt1");
+        terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+        term.process(b"!");
+        terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+        let latest = output.read().clone();
+        assert!(latest.reset_generation > first.reset_generation);
+        assert_eq!(latest.rows.len(), first.rows.len());
+
+        // Feeding only the second snapshot must still trigger
+        // RowChanges::Reset.
+        assert!(matches!(
+            cache.update_with_selection(tab, &latest, None),
+            RowChanges::Reset
+        ));
+        assert_eq!(cache.rows()[1].cells.concat().trim_end(), "alt1!");
     }
 }

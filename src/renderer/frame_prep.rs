@@ -710,7 +710,9 @@ pub(super) fn empty_window_snapshot(config: &Config) -> terminal41::TermSnapshot
         current_title: None,
         current_directory: None,
         activity: None,
-        // The last terminal may still own the row cache under active_tab_id.
-        reset_cached_rows: true,
+        // Sentinel 0 never matches live snapshots (>= 1), so reusing
+        // active_tab_id after closing the last terminal always resets cached
+        // rows.
+        reset_generation: 0,
     }
 }

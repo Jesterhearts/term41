@@ -180,7 +180,9 @@ pub fn initial_synchronized_snapshot(incoming: &TermSnapshot) -> TermSnapshot {
     snap.cursor = None;
     snap.input_caret = None;
     snap.command_editor_hidden = true;
-    snap.reset_cached_rows = true;
+    // Sentinel 0 never matches live snapshots (which start at 1), so replacing
+    // this placeholder with a live snapshot always resets cached rows.
+    snap.reset_generation = 0;
     snap
 }
 
@@ -383,7 +385,8 @@ mod tests {
         assert!(first.cursor.is_none());
         assert!(first.input_caret.is_none());
         assert!(first.command_editor_hidden);
-        assert!(first.reset_cached_rows);
+        assert_eq!(first.reset_generation, 0);
+        assert_ne!(first.reset_generation, incoming.reset_generation);
     }
 
     #[test]

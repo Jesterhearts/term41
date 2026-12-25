@@ -321,7 +321,7 @@ mod tests {
         snap.total_rows = 3;
         snap.status_line_row = Some(2);
         snap.status_display = StatusDisplayKind::Indicator;
-        snap.reset_cached_rows = false;
+        snap.reset_generation = 1;
         let mut row = local_status_line_row("/dir", 8, 2, generation, &snap.palette);
         row.status_padding = 4..8;
         snap.rows.push(row.into());
