@@ -111,24 +111,13 @@ fn render_banded_overlay_label(
         ) else {
             continue;
         };
-        let (u, v) = (slot.x() as f32, slot.y() as f32);
         push_fg_quad(
             fg,
             slot.page_index,
-            [
-                [placed.x.start, placed.y.start],
-                [placed.x.end, placed.y.start],
-                [placed.x.start, placed.y.end],
-                [placed.x.end, placed.y.end],
-            ],
-            [
-                u + placed.sample_x.start,
-                v + placed.sample_y.start,
-                u + placed.sample_x.end,
-                v + placed.sample_y.end,
-            ],
+            placed.atlas_quad([slot.x(), slot.y()]),
             color,
             slot.is_color,
+            placed.sampling,
         );
     }
     text_complete
@@ -173,13 +162,13 @@ fn atlas_pressure_preserves_label_spacing() {
         atlas.end_frame();
         fg.batches
             .into_iter()
-            .flat_map(|batch| batch.vertices)
-            .map(|vertex| vertex.pos)
+            .flat_map(|batch| batch.quads)
+            .map(|quad| (quad.top_x, quad.bottom_x, quad.y))
             .collect::<Vec<_>>()
     };
     let expected = render(&mut unrestricted);
-    assert_eq!(expected.len(), 8);
-    assert_eq!(expected[4][0] - expected[0][0], 2.0 * cell_w);
+    assert_eq!(expected.len(), 2);
+    assert_eq!(expected[1].0[0] - expected[0].0[0], 2.0 * cell_w);
     assert_eq!(render(&mut full), expected);
 }
 
@@ -226,13 +215,13 @@ fn gpu_toast_shapes_the_truncated_wide_path() {
         geometry
             .batches
             .into_iter()
-            .flat_map(|batch| batch.vertices)
-            .map(|vertex| vertex.pos)
+            .flat_map(|batch| batch.quads)
+            .map(|quad| (quad.top_x, quad.bottom_x, quad.y))
             .collect::<Vec<_>>()
     };
-    let vertices = shape(format!("/{}.rec", "\u{754c}".repeat(24)));
-    assert!(!vertices.is_empty());
-    assert_eq!(vertices, shape("/\u{754c}\u{2026}".to_owned()));
+    let quads = shape(format!("/{}.rec", "\u{754c}".repeat(24)));
+    assert!(!quads.is_empty());
+    assert_eq!(quads, shape("/\u{754c}\u{2026}".to_owned()));
     queue.submit([]);
     atlas.end_frame();
 }
@@ -294,8 +283,8 @@ fn gpu_shapes_the_last_page_of_long_permission_details() {
         assert!(
             fg.batches
                 .iter()
-                .flat_map(|batch| &batch.vertices)
-                .any(|vertex| vertex.pos[0] > suffix)
+                .flat_map(|batch| &batch.quads)
+                .any(|quad| quad.top_x[1] > suffix || quad.bottom_x[1] > suffix)
         );
     }
     queue.submit([]);

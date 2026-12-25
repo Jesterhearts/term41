@@ -1216,7 +1216,12 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
         geometry
             .batches
             .iter()
-            .flat_map(|batch| batch.vertices.iter().map(|v| (v.pos, v.color)))
+            .flat_map(|batch| {
+                batch
+                    .quads
+                    .iter()
+                    .map(|quad| ([quad.top_x[0], quad.y[0]], quad.color))
+            })
             .collect()
     };
     let open = build(None, None, Some(&editor));

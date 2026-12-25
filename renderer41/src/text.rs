@@ -173,6 +173,75 @@ impl CollectedGlyph {
     }
 }
 
+/// Texture filter mode for sampling a rasterized glyph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlyphSampling {
+    /// Point-sample texels to preserve hard pixel edges in grid-aligned shapes
+    /// and downloaded bitmaps.
+    Nearest,
+    /// Bilinearly filter inside the glyph's valid texel bounds so scaled
+    /// outlines and sloped edges do not drop or duplicate scanlines.
+    Linear,
+}
+
+pub fn glyph_sampling(
+    font_id: font41::FontId,
+    glyph_id: u16,
+) -> GlyphSampling {
+    match font_id {
+        font41::FontId::Drcs | font41::FontId::Missing => GlyphSampling::Nearest,
+        font41::FontId::CellGraphic => {
+            if font41::cell_graphic_has_diagonals(glyph_id) {
+                GlyphSampling::Linear
+            } else {
+                GlyphSampling::Nearest
+            }
+        }
+        font41::FontId::Face(_)
+        | font41::FontId::EmbeddedFallback
+        | font41::FontId::System(_)
+        | font41::FontId::Glossary => GlyphSampling::Linear,
+    }
+}
+
+/// Bitmap-relative texel bounds `[min_x, min_y, max_x, max_y]` used to clamp
+/// linear filtering. Restricts vertical filtering to the glyph's ink rows when
+/// the sample range stays inside them so fitted full-height glyphs do not bleed
+/// empty outline padding along row boundaries.
+pub fn glyph_sample_bounds(
+    [width, height]: [u32; 2],
+    sample_y: &Range<f32>,
+    ink_rows: Option<(u32, u32)>,
+) -> [f32; 4] {
+    // Allow float32 rounding when `glyph_axis` recovers integer ink boundaries
+    // from large screen-space coordinates.
+    const INK_BOUND_EPSILON: f32 = 1e-2;
+    let (min_y, max_y) = match ink_rows {
+        Some((first, end)) if first < end && end <= height => (
+            if sample_y.start >= first as f32 - INK_BOUND_EPSILON {
+                first as f32
+            } else {
+                0.0
+            },
+            if sample_y.end <= end as f32 + INK_BOUND_EPSILON {
+                end as f32
+            } else {
+                height as f32
+            },
+        ),
+        _ => (0.0, height as f32),
+    };
+    [0.0, min_y, width as f32, max_y]
+}
+
+/// Positioned glyph quad and atlas-space texel coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AtlasQuad {
+    pub positions: [[f32; 2]; 4],
+    pub samples: [f32; 4],
+    pub bounds: [f32; 4],
+}
+
 /// Bitmap metrics in texels, relative to the bitmap's own origin.
 pub struct GlyphRaster {
     pub size: [u32; 2],
@@ -185,36 +254,47 @@ pub struct TerminalGlyphPlacement {
     /// Draw range in screen pixels and sample range in bitmap-relative texels.
     pub x: (Range<f32>, Range<f32>),
     pub y: (Range<f32>, Range<f32>),
+    /// Bitmap-relative texel clamp bounds `[min_x, min_y, max_x, max_y]`.
+    pub sample_bounds: [f32; 4],
+    pub sampling: GlyphSampling,
     /// Shear coefficient and screen-space baseline.
     pub shear: (f32, f32),
 }
 
 impl TerminalGlyphPlacement {
-    /// Translate the sample ranges to the bitmap's position in the atlas.
+    /// Translate the sample ranges and clamp bounds to the bitmap's position
+    /// in the atlas.
     pub fn atlas_quad(
         &self,
         [atlas_x, atlas_y]: [u32; 2],
-    ) -> ([[f32; 2]; 4], [f32; 4]) {
+    ) -> AtlasQuad {
         let (x, tex_x) = &self.x;
         let (y, tex_y) = &self.y;
         let top = shear_offset(self.shear, y.start);
         let bottom = shear_offset(self.shear, y.end);
         let atlas_x = atlas_x as f32;
         let atlas_y = atlas_y as f32;
-        (
-            [
+        let [min_x, min_y, max_x, max_y] = self.sample_bounds;
+        AtlasQuad {
+            positions: [
                 [x.start + top, y.start],
                 [x.end + top, y.start],
                 [x.start + bottom, y.end],
                 [x.end + bottom, y.end],
             ],
-            [
+            samples: [
                 atlas_x + tex_x.start,
                 atlas_y + tex_y.start,
                 atlas_x + tex_x.end,
                 atlas_y + tex_y.end,
             ],
-        )
+            bounds: [
+                atlas_x + min_x,
+                atlas_y + min_y,
+                atlas_x + max_x,
+                atlas_y + max_y,
+            ],
+        }
     }
 }
 
@@ -242,21 +322,37 @@ pub fn place_terminal_glyph(
         0.0..width as f32,
         scale_x,
     )?;
+    let ink_rows = terminal_ink_rows(raster.ink_rows, raster.is_color, layout.cell_h, font_cell_h);
     let y = glyph.raster_y(
         row_edges,
         layout.cell_h,
         layout.baseline - bearing_y as f32 / scale_y - glyph.y_offset,
         0.0..height as f32,
-        terminal_ink_rows(raster.ink_rows, raster.is_color, layout.cell_h, font_cell_h),
+        ink_rows,
         scale_y,
     )?;
+    // Only single-row non-filling glyphs fit against `ink_rows`; full-cell and
+    // multi-row slices use the full bitmap bounds so hardware and software
+    // backends match regardless of cached ink metadata.
+    let clamp_ink_rows =
+        (!glyph.fills_cell && glyph.layout.columns.is_none() && glyph.layout.size.rows() == 1)
+            .then_some(ink_rows)
+            .flatten();
+    let sample_bounds = glyph_sample_bounds(raster.size, &y.1, clamp_ink_rows);
+    let sampling = glyph_sampling(glyph.font_id, glyph.glyph_id);
     let shear = (
         italic_shear(glyph.synth_italic, glyph.layout),
         glyph
             .layout
             .baseline_y(row_edges.0, layout.cell_h, layout.baseline),
     );
-    Some(TerminalGlyphPlacement { x, y, shear })
+    Some(TerminalGlyphPlacement {
+        x,
+        y,
+        sample_bounds,
+        sampling,
+        shear,
+    })
 }
 
 pub fn shear_offset(
@@ -309,12 +405,14 @@ fn clipped_italic_glyph_has_identical_placement_at_different_atlas_origins() {
     assert_eq!(placement.x, (21.0..35.0, 0.0..14.0));
     assert_eq!(placement.y, (20.25..40.5, 3.25..23.5));
     assert_eq!(placement.shear, (0.2126, 34.25));
-    let (bitmap_positions, bitmap_samples) = placement.atlas_quad([0, 0]);
-    let (atlas_positions, atlas_samples) = placement.atlas_quad([169, 321]);
-    assert_eq!(bitmap_positions, atlas_positions);
-    assert!(atlas_positions[0][0] > 21.0 && atlas_positions[2][0] < 21.0);
-    assert_eq!(bitmap_samples, [0.0, 3.25, 14.0, 23.5]);
-    assert_eq!(atlas_samples, [169.0, 324.25, 183.0, 344.5]);
+    let bitmap = placement.atlas_quad([0, 0]);
+    let atlas = placement.atlas_quad([169, 321]);
+    assert_eq!(bitmap.positions, atlas.positions);
+    assert!(atlas.positions[0][0] > 21.0 && atlas.positions[2][0] < 21.0);
+    assert_eq!(bitmap.samples, [0.0, 3.25, 14.0, 23.5]);
+    assert_eq!(atlas.samples, [169.0, 324.25, 183.0, 344.5]);
+    assert_eq!(bitmap.bounds, [0.0, 0.0, 14.0, 26.0]);
+    assert_eq!(atlas.bounds, [169.0, 321.0, 183.0, 347.0]);
 }
 
 #[derive(Clone, Copy)]
@@ -393,6 +491,39 @@ pub struct GlyphPlacement {
     pub y: Range<f32>,
     pub sample_x: Range<f32>,
     pub sample_y: Range<f32>,
+    pub sample_bounds: [f32; 4],
+    pub sampling: GlyphSampling,
+}
+
+impl GlyphPlacement {
+    pub fn atlas_quad(
+        &self,
+        [atlas_x, atlas_y]: [u32; 2],
+    ) -> AtlasQuad {
+        let atlas_x = atlas_x as f32;
+        let atlas_y = atlas_y as f32;
+        let [min_x, min_y, max_x, max_y] = self.sample_bounds;
+        AtlasQuad {
+            positions: [
+                [self.x.start, self.y.start],
+                [self.x.end, self.y.start],
+                [self.x.start, self.y.end],
+                [self.x.end, self.y.end],
+            ],
+            samples: [
+                atlas_x + self.sample_x.start,
+                atlas_y + self.sample_y.start,
+                atlas_x + self.sample_x.end,
+                atlas_y + self.sample_y.end,
+            ],
+            bounds: [
+                atlas_x + min_x,
+                atlas_y + min_y,
+                atlas_x + max_x,
+                atlas_y + max_y,
+            ],
+        }
+    }
 }
 
 pub fn place_overlay_glyph(
@@ -422,11 +553,15 @@ pub fn place_overlay_glyph(
         };
         (y..y + height, 0.0..height)
     };
+    let sample_bounds = glyph_sample_bounds(raster.size, &sample_y, raster.ink_rows);
+    let sampling = glyph_sampling(glyph.font_id, glyph.glyph_id);
     Some(GlyphPlacement {
         x: x..x + width,
         sample_x: 0.0..width,
         y,
         sample_y,
+        sample_bounds,
+        sampling,
     })
 }
 
@@ -1620,5 +1755,169 @@ mod tests {
         let glyphs = collect_row_glyphs(&mut fonts, snap, &snap.rows[0], 0, 5, None, false, false);
         let columns: Vec<_> = glyphs.into_iter().map(|glyph| glyph.col).collect();
         assert_eq!(columns, [0, 4]);
+    }
+
+    #[test]
+    fn glyph_sampling_uses_linear_for_outlines_and_sloped_cell_graphics_only() {
+        assert_eq!(
+            glyph_sampling(font41::FontId::Face(0), 42),
+            GlyphSampling::Linear
+        );
+        assert_eq!(
+            glyph_sampling(font41::FontId::EmbeddedFallback, 42),
+            GlyphSampling::Linear
+        );
+        assert_eq!(
+            glyph_sampling(font41::FontId::System(0), 42),
+            GlyphSampling::Linear
+        );
+        assert_eq!(
+            glyph_sampling(font41::FontId::Glossary, 1),
+            GlyphSampling::Linear
+        );
+        assert_eq!(
+            glyph_sampling(font41::FontId::Drcs, 0),
+            GlyphSampling::Nearest
+        );
+        assert_eq!(
+            glyph_sampling(font41::FontId::Missing, 0),
+            GlyphSampling::Nearest
+        );
+        assert_eq!(
+            glyph_sampling(font41::FontId::CellGraphic, 0x2594),
+            GlyphSampling::Nearest
+        );
+        assert_eq!(
+            glyph_sampling(font41::FontId::CellGraphic, 0xFB3C),
+            GlyphSampling::Linear
+        );
+    }
+
+    #[test]
+    fn fitted_oversized_outline_glyph_clamps_sampling_to_its_ink_rows() {
+        let layout = FrameLayout {
+            cell_w: 11.0,
+            cell_h: 22.05,
+            baseline: 17.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
+        };
+        let glyph = CollectedGlyph {
+            font_id: font41::FontId::Face(0),
+            glyph_id: 1,
+            cells_wide: 1,
+            col: 0,
+            x_scale: 1.0,
+            x_offset: 0.0,
+            y_offset: 0.0,
+            fg: palette::Srgba::new(255, 255, 255, 255),
+            synth_bold: false,
+            synth_italic: false,
+            layout: GlyphLayout::line(terminal41::LineAttr::Normal),
+            fills_cell: false,
+        };
+        // 23 ink rows with 1px transparent outline padding at top and bottom,
+        // tested at both near-origin and high-resolution screen coordinates.
+        for row_top in [12.2_f32, 2100.2_f32] {
+            let placement = place_terminal_glyph(
+                &glyph,
+                GlyphRaster {
+                    size: [12, 25],
+                    bearing: [0, 18],
+                    ink_rows: Some((1, 24)),
+                    is_color: false,
+                },
+                [1.0, 1.0],
+                (row_top, row_top + layout.cell_h),
+                11.0,
+                &layout,
+                22,
+            )
+            .unwrap();
+            assert_eq!(placement.sampling, GlyphSampling::Linear);
+            assert!((placement.y.1.start - 1.0).abs() < 1e-3);
+            assert!((placement.y.1.end - 24.0).abs() < 1e-3);
+            assert_eq!(placement.sample_bounds, [0.0, 1.0, 12.0, 24.0]);
+        }
+
+        // Unfitted glyphs with transparent border rows keep full bitmap bounds
+        // so empty rows are not filled by clamping to ink rows.
+        assert_eq!(
+            glyph_sample_bounds([12, 16], &(0.0..16.0), Some((2, 14))),
+            [0.0, 0.0, 12.0, 16.0]
+        );
+
+        // Full-cell and double-height glyphs bypass ink fitting and keep full
+        // bitmap bounds regardless of whether cached ink rows are present.
+        let glossary = CollectedGlyph {
+            font_id: font41::FontId::Glossary,
+            fills_cell: true,
+            layout: GlyphLayout::line(terminal41::LineAttr::DoubleHeightTop),
+            ..glyph
+        };
+        for ink_rows in [None, Some((0, 16))] {
+            let placed = place_terminal_glyph(
+                &glossary,
+                GlyphRaster {
+                    size: [12, 32],
+                    bearing: [0, 24],
+                    ink_rows,
+                    is_color: false,
+                },
+                [1.0, 2.0],
+                (0.0, 22.0),
+                11.0,
+                &layout,
+                22,
+            )
+            .unwrap();
+            assert_eq!(placed.sample_bounds, [0.0, 0.0, 12.0, 32.0]);
+        }
+
+        // Overlay labels fitted to a fractional text band also clamp to ink
+        // rows so empty outline padding does not dim edge scanlines.
+        let mut fonts = FontSystem::embedded(16.0, 4);
+        let cell_h = crate::layout::terminal_cell_pitch(390, fonts.cell_height(), 24, true);
+        let band = crate::overlay::search_bar_y(24, cell_h, 0.0);
+        let overlay_layout = FrameLayout {
+            cell_h,
+            ..FrameLayout::new(&fonts, 0, false, 390)
+        };
+        let label = crate::overlay::Label {
+            cells: vec!["\u{26a5}".into()],
+            x: 12.0,
+            y: band.start,
+            color: palette::Srgb::new(255, 255, 255),
+            round_y_up: false,
+            text_band: None,
+        };
+        let shaped = fonts.shape_plain_row(&label.cells).remove(0);
+        let raster = font41::GlyphRasterRequest::unscaled(&shaped, [255; 3]).rasterize(&fonts);
+        let ink_rows = raster.ink_rows().unwrap();
+        let placed = place_overlay_glyph(
+            &label,
+            &shaped,
+            GlyphRaster {
+                size: [raster.width, raster.height],
+                bearing: [raster.bearing_x, raster.bearing_y],
+                ink_rows: Some(ink_rows),
+                is_color: raster.is_color,
+            },
+            &overlay_layout,
+            Some((band.start, band.end)),
+            fonts.cell_height() as f32,
+        )
+        .unwrap();
+        assert_eq!(
+            placed.sample_bounds,
+            [
+                0.0,
+                ink_rows.0 as f32,
+                raster.width as f32,
+                ink_rows.1 as f32
+            ]
+        );
     }
 }

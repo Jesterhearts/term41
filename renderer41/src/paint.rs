@@ -157,6 +157,7 @@ pub struct ChromeLabelSpec {
 pub struct ChromeGlyphInk {
     pub origin: (f32, f32),
     pub size: (u32, u32),
+    pub sampling: crate::text::GlyphSampling,
 }
 
 impl ChromeGlyphInk {
@@ -172,6 +173,7 @@ impl ChromeGlyphInk {
                 cell.1 - bearing.1 as f32 - glyph.y_offset,
             ),
             size,
+            sampling: crate::text::glyph_sampling(glyph.font_id, glyph.glyph_id),
         }
     }
 }
@@ -186,7 +188,7 @@ impl ChromeLabelLayout {
         &self,
         ink: &ChromeGlyphInk,
     ) -> Option<crate::text::GlyphPlacement> {
-        place_chrome_label_glyph(self.origin, ink.origin, ink.size, self.clip)
+        place_chrome_label_glyph(self.origin, ink.origin, ink.size, ink.sampling, self.clip)
     }
 }
 
@@ -235,6 +237,7 @@ pub fn place_chrome_label_glyph(
     (x, y): (f32, f32),
     (gx, gy): (f32, f32),
     (width, height): (u32, u32),
+    sampling: crate::text::GlyphSampling,
     control: Option<(f32, f32)>,
 ) -> Option<crate::text::GlyphPlacement> {
     let gx = (x + gx).floor();
@@ -245,6 +248,8 @@ pub fn place_chrome_label_glyph(
         x,
         y: gy..gy + height as f32,
         sample_y: 0.0..height as f32,
+        sample_bounds: [0.0, 0.0, width as f32, height as f32],
+        sampling,
     })
 }
 

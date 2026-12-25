@@ -1,7 +1,7 @@
 use wgpu::TextureFormat;
 
 use super::BgVertex;
-use super::FgVertex;
+use super::FgQuad;
 use super::ImageVertex;
 use crate::renderer::background::BgImageVertex;
 
@@ -68,8 +68,14 @@ pub(super) fn build_pipeline_for_format(
         label: "fg_pipeline",
         layout: &layout("fg_pipeline_layout", Some(glyph_layout)),
         shader: &shader("fg_shader", include_str!("../shaders/fg.wgsl")),
-        vertex_buffer: vertex_layout::<FgVertex>(&wgpu::vertex_attr_array![
-            0 => Float32x2, 1 => Float32x2, 2 => Uint32, 3 => Uint32
+        vertex_buffer: instance_layout::<FgQuad>(&wgpu::vertex_attr_array![
+            0 => Float32x2,
+            1 => Float32x2,
+            2 => Float32x2,
+            3 => Float32x4,
+            4 => Float32x4,
+            5 => Uint32,
+            6 => Uint32,
         ]),
         blend: premultiplied,
     });
@@ -173,6 +179,14 @@ fn vertex_layout<V>(attributes: &[wgpu::VertexAttribute]) -> wgpu::VertexBufferL
     wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<V>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
+        attributes,
+    }
+}
+
+fn instance_layout<V>(attributes: &[wgpu::VertexAttribute]) -> wgpu::VertexBufferLayout<'_> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<V>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
         attributes,
     }
 }
@@ -1137,5 +1151,285 @@ mod tests {
             ..Default::default()
         });
         super::super::frame::draw_bg_upload(&mut pass, pipeline, screen, upload);
+    }
+
+    fn read_target_rows(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut encoder: wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+    ) -> Vec<Vec<[u8; 4]>> {
+        let width = texture.width();
+        let height = texture.height();
+        let bytes_per_row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(bytes_per_row) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &output,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            texture.size(),
+        );
+        queue.submit([encoder.finish()]);
+        output
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |result| result.expect("map pixels"));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("read rendered pixels");
+        let mapped = output.slice(..).get_mapped_range().unwrap();
+        let stride = bytes_per_row as usize;
+        (0..height as usize)
+            .map(|row| {
+                mapped[row * stride..row * stride + width as usize * 4]
+                    .as_chunks::<4>()
+                    .0
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn glyph_shader_filters_scaled_diagonals_without_padding_bleed_and_keeps_blocks_crisp() {
+        use renderer41::text::AtlasQuad;
+        use renderer41::text::GlyphSampling;
+
+        use super::super::geometry::FgGeometry;
+        use super::super::geometry::push_fg_quad;
+
+        let (device, queue) = crate::graphics_device();
+        let target_w = 20u32;
+        let target_h = 22u32;
+        let screen_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let screen_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::bytes_of(&[target_w as f32, target_h as f32, 0.0, 0.0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let screen = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &screen_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: screen_uniform.as_entire_binding(),
+            }],
+        });
+        let atlas = GlyphAtlas::new(&device);
+        let RenderPipelines { fg_pipeline, .. } = build_pipeline_for_format(
+            TextureFormat::Rgba8Unorm,
+            &device,
+            None,
+            &screen_layout,
+            &background::bind_group_layout(&device),
+            atlas.bind_group_layout(),
+            ImageAtlas::new(&device).bind_group_layout(),
+        );
+
+        let atlas_size = 64u32;
+        let mut texels = vec![0u8; (atlas_size * atlas_size * 4) as usize];
+        // Triangle glyph at atlas (4, 4), size 12x25, with 1px empty top/bottom
+        // padding rows and 23 ink rows (5..28 in atlas coordinates).
+        for ink_row in 0..23u32 {
+            let y = 5 + ink_row;
+            let reach = if ink_row <= 11 {
+                ink_row + 1
+            } else {
+                23 - ink_row
+            };
+            for x in 0..reach.min(12) {
+                let idx = ((y * atlas_size + (4 + x)) * 4 + 3) as usize;
+                texels[idx] = 255;
+            }
+        }
+        // Upper 1/8 block glyph at atlas (32, 4), size 4x16 (rows 0..2 filled).
+        for y in 4..6u32 {
+            for x in 32..36u32 {
+                let idx = ((y * atlas_size + x) * 4 + 3) as usize;
+                texels[idx] = 255;
+            }
+        }
+        let atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: atlas_size,
+                height: atlas_size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        queue.write_texture(
+            atlas_tex.as_image_copy(),
+            &texels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(atlas_size * 4),
+                rows_per_image: Some(atlas_size),
+            },
+            atlas_tex.size(),
+        );
+        let atlas_view = atlas_tex.create_view(&Default::default());
+        let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let atlas_size_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&[atlas_size as f32, atlas_size as f32]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let atlas_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: atlas.bind_group_layout(),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&atlas_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: atlas_size_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut fg = FgGeometry::default();
+        // Left side (x=0..12): 23-row triangle fitted to a fractional 22.05px
+        // row starting at y=0.2, clamped to ink rows [5, 28].
+        push_fg_quad(
+            &mut fg,
+            0,
+            AtlasQuad {
+                positions: [[0.0, 0.2], [12.0, 0.2], [0.0, 22.25], [12.0, 22.25]],
+                samples: [4.0, 5.0, 16.0, 28.0],
+                bounds: [4.0, 5.0, 16.0, 28.0],
+            },
+            0xFFFF_FFFF,
+            false,
+            GlyphSampling::Linear,
+        );
+        // Right side (x=14..18): 16-row upper 1/8 block stretched to 17px
+        // using nearest sampling.
+        push_fg_quad(
+            &mut fg,
+            0,
+            AtlasQuad {
+                positions: [[14.0, 0.0], [18.0, 0.0], [14.0, 17.0], [18.0, 17.0]],
+                samples: [32.0, 4.0, 36.0, 20.0],
+                bounds: [32.0, 4.0, 36.0, 20.0],
+            },
+            0xFFFF_FFFF,
+            false,
+            GlyphSampling::Nearest,
+        );
+
+        let batch = &fg.batches[0];
+        let instance_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&batch.quads),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: target_w,
+                height: target_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = target.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&fg_pipeline);
+            pass.set_bind_group(0, &screen, &[]);
+            pass.set_bind_group(1, &atlas_bg, &[]);
+            pass.set_vertex_buffer(0, instance_buf.slice(..));
+            pass.draw(0..6, 0..batch.quads.len() as u32);
+        }
+
+        let rows = read_target_rows(&device, &queue, encoder, &target);
+        // Clamped linear filtering prevents top/bottom empty padding bleed.
+        assert_eq!(rows[0][0], [255, 255, 255, 255]);
+        assert_eq!(rows[21][0], [255, 255, 255, 255]);
+        // Triangle diagonal advances smoothly with no dropped-scanline notch.
+        let row_sums: Vec<i32> = rows
+            .iter()
+            .map(|row| row[0..12].iter().map(|px| i32::from(px[3])).sum())
+            .collect();
+        for pair in row_sums[..10].windows(2) {
+            let step = pair[1] - pair[0];
+            assert!(
+                (200..=320).contains(&step),
+                "unexpected upper diagonal step {step} in {row_sums:?}"
+            );
+        }
+        for pair in row_sums[11..].windows(2) {
+            let step = pair[0] - pair[1];
+            assert!(
+                (200..=320).contains(&step),
+                "unexpected lower diagonal step {step} in {row_sums:?}"
+            );
+        }
+        // Nearest-sampled rectilinear block keeps a hard edge at row 2.
+        for (y, row) in rows[..17].iter().enumerate() {
+            let expected = if y < 2 {
+                [255, 255, 255, 255]
+            } else {
+                [0, 0, 0, 0]
+            };
+            assert_eq!(&row[14..18], &[expected; 4], "block row {y}");
+        }
     }
 }

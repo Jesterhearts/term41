@@ -801,15 +801,15 @@ fn append_row_glyphs(
             continue;
         };
 
-        let (positions, samples) = placement.atlas_quad([slot.x(), slot.y()]);
+        let quad = placement.atlas_quad([slot.x(), slot.y()]);
         let fg_color = pack_color(&glyph.fg.color, glyph.fg.alpha);
         push_fg_quad(
             geometry.fg,
             slot.page_index,
-            positions,
-            samples,
+            quad,
             fg_color,
             slot.is_color,
+            placement.sampling,
         );
     }
 }
@@ -847,26 +847,46 @@ mod tests {
 
     #[test]
     fn rows_share_adjacent_glyph_batches_but_reset_retries() {
+        let quad = renderer41::text::AtlasQuad {
+            positions: [[0.0; 2]; 4],
+            samples: [0.0; 4],
+            bounds: [0.0; 4],
+        };
         let mut frame = RenderGeometry::default();
         let mut first = frame.begin_row();
         first.retry_glyphs = true;
-        push_fg_quad(first.fg, 2, [[0.0; 2]; 4], [0.0; 4], 1, false);
+        push_fg_quad(
+            first.fg,
+            2,
+            quad,
+            1,
+            false,
+            renderer41::text::GlyphSampling::Nearest,
+        );
         assert!(first.retry_glyphs);
 
         let second = frame.begin_row();
         assert!(!second.retry_glyphs);
         for (page, color) in [(2, 2), (1, 3), (2, 4)] {
-            push_fg_quad(second.fg, page, [[0.0; 2]; 4], [0.0; 4], color, false);
+            push_fg_quad(
+                second.fg,
+                page,
+                quad,
+                color,
+                false,
+                renderer41::text::GlyphSampling::Nearest,
+            );
         }
         let batches = &frame.terminal.fg.batches;
         assert_eq!(batches.len(), 3);
         assert_eq!(batches[0].page_index, 2);
-        assert_eq!(batches[0].vertices[0].color, 1);
-        assert_eq!(batches[0].vertices[4].color, 2);
-        assert_eq!(&batches[0].indices[6..], &[4, 5, 6, 6, 5, 7]);
+        assert_eq!(batches[0].quads.len(), 2);
+        assert_eq!(batches[0].quads[0].color, 1);
+        assert_eq!(batches[0].quads[1].color, 2);
         assert_eq!(batches[1].page_index, 1);
+        assert_eq!(batches[1].quads.len(), 1);
         assert_eq!(batches[2].page_index, 2);
-        assert_eq!(batches[2].indices, [0, 1, 2, 2, 1, 3]);
+        assert_eq!(batches[2].quads.len(), 1);
     }
 
     #[test]

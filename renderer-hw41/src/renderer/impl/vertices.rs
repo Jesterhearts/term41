@@ -8,14 +8,22 @@ pub(super) struct BgVertex {
     pub(super) color: u32,
 }
 
-/// Packed vertex for foreground (glyph) quads: position + UV + color + flags.
-/// `flags & 1` selects the color-glyph shader path (sample atlas RGBA as-is
-/// instead of tinting it by `color`).
+/// Packed per-glyph instance for foreground quads: sheared top/bottom X spans,
+/// top/bottom Y edges, atlas UV rect, texel clamp bounds, color, and flags.
+/// Storing one 64-byte instance per glyph avoids four-vertex duplication and
+/// index buffers while keeping dense terminal repaints within GPU buffer
+/// limits.
+/// - `flags & 1`: selects the color-glyph shader path (sample atlas RGBA as-is
+///   instead of tinting it by `color`).
+/// - `flags & 2`: selects clamped linear filtering instead of nearest sampling.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub(super) struct FgVertex {
-    pub(super) pos: [f32; 2],
-    pub(super) uv: [f32; 2],
+pub(super) struct FgQuad {
+    pub(super) top_x: [f32; 2],
+    pub(super) bottom_x: [f32; 2],
+    pub(super) y: [f32; 2],
+    pub(super) uv: [f32; 4],
+    pub(super) uv_bounds: [f32; 4],
     pub(super) color: u32,
     pub(super) flags: u32,
 }

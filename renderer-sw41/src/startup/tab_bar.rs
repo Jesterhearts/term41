@@ -19,6 +19,7 @@ use renderer41::paint::tab_bar_rects;
 use renderer41::paint::tab_tooltip_layout;
 
 use super::overlays::OverlayPainter;
+use super::raster::GlyphBlit;
 use super::raster::blit_glyph_region;
 
 pub(super) fn paint_tab_bar_layer(
@@ -112,11 +113,15 @@ pub(super) fn paint_chrome_label(
             painter.surface.pixels,
             painter.surface.width,
             painter.surface.height,
-            (placed.x, placed.sample_x),
-            (placed.y, placed.sample_y),
+            GlyphBlit {
+                x: (placed.x, placed.sample_x),
+                y: (placed.y, placed.sample_y),
+                sample_bounds: placed.sample_bounds,
+                sampling: placed.sampling,
+                shear: (0.0, 0.0),
+            },
             &raster,
             color,
-            (0.0, 0.0),
         );
     }
 }

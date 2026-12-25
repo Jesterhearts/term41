@@ -71,6 +71,15 @@ fn decode(glyph_id: u16) -> u32 {
     if v >= 0xFB00 { 0x10000 + v } else { v }
 }
 
+/// True for built-in legacy shapes with sloped edges that should be linearly
+/// filtered when scaled to fractional cell dimensions.
+pub fn has_diagonal_edges(glyph_id: u16) -> bool {
+    matches!(
+        decode(glyph_id),
+        0x1FB3C..=0x1FB6F | 0x1FB9A..=0x1FB9F | 0x1FBA0..=0x1FBAE
+    )
+}
+
 /// Rasterise a single legacy glyph. `glyph_id` must have come from
 /// [`encode_single`]; `cell_width`/`cell_height` are the live (DPI-adjusted)
 /// cell dimensions; `ascent_px` is the cell ascent so the bitmap's top edge
@@ -1493,5 +1502,41 @@ mod tests {
         let down = (mid_y * w as usize + (w / 2) as usize) * 4 + 3;
         assert!(g.bitmap[left] > 0, "corner missing horizontal arm");
         assert!(g.bitmap[down] > 0, "corner missing vertical arm");
+    }
+
+    #[test]
+    fn diagonal_edge_classification_separates_sloped_and_rectilinear_shapes() {
+        for ch in [
+            '\u{1FB3C}',
+            '\u{1FB68}',
+            '\u{1FB9A}',
+            '\u{1FB9F}',
+            '\u{1FBA0}',
+            '\u{1FBAE}',
+        ] {
+            let id = encode(ch).expect("supported legacy shape");
+            assert!(
+                has_diagonal_edges(id),
+                "expected sloped shape for U+{:X}",
+                ch as u32
+            );
+        }
+        for ch in [
+            '\u{2500}',
+            '\u{2588}',
+            '\u{2594}',
+            '\u{28FF}',
+            '\u{1FB00}',
+            '\u{1FB70}',
+            '\u{1FB95}',
+            '\u{1FBAF}',
+        ] {
+            let id = encode(ch).expect("supported legacy shape");
+            assert!(
+                !has_diagonal_edges(id),
+                "expected rectilinear shape for U+{:X}",
+                ch as u32
+            );
+        }
     }
 }

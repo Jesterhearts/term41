@@ -1,9 +1,10 @@
 use renderer41::frame_overlay::OverlayLayer;
 
-use super::FgVertex;
+use super::FgQuad;
 use super::ImageGeometry;
 use super::ImageLayer;
 use super::ImageVertex;
+use super::geometry::FgGeometry;
 use super::geometry::PageGeometry;
 use super::geometry::PaintLayer;
 
@@ -12,6 +13,13 @@ pub(super) struct PageDrawRange {
     pub(super) page_index: usize,
     pub(super) index_start: u32,
     pub(super) index_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FgDrawRange {
+    pub(super) page_index: usize,
+    pub(super) instance_start: u32,
+    pub(super) instance_count: u32,
 }
 
 #[derive(Default)]
@@ -209,9 +217,59 @@ fn upload_page_geometry<V: bytemuck::Pod>(
 }
 
 #[derive(Default)]
+pub(super) struct FgGeometryUpload {
+    pub(super) quads: Vec<FgQuad>,
+    pub(super) ranges: Vec<FgDrawRange>,
+    pub(super) instance_buffer: UploadBuffer,
+    pub(super) has_instances: bool,
+}
+
+impl FgGeometryUpload {
+    fn prepare_batches(
+        &mut self,
+        geometry: &FgGeometry,
+    ) {
+        self.quads.clear();
+        self.ranges.clear();
+        self.has_instances = false;
+        for batch in &geometry.batches {
+            if batch.quads.is_empty() {
+                continue;
+            }
+            let instance_start = self.quads.len() as u32;
+            self.quads.extend_from_slice(&batch.quads);
+            self.ranges.push(FgDrawRange {
+                page_index: batch.page_index,
+                instance_start,
+                instance_count: batch.quads.len() as u32,
+            });
+        }
+    }
+
+    pub(super) fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &'static str,
+    ) {
+        self.has_instances = self.instance_buffer.write(
+            device,
+            queue,
+            label,
+            wgpu::BufferUsages::VERTEX,
+            &self.quads,
+        );
+    }
+
+    pub(super) fn is_drawable(&self) -> bool {
+        self.has_instances && !self.ranges.is_empty()
+    }
+}
+
+#[derive(Default)]
 pub(super) struct PaintLayerUpload {
     pub(super) bg: GeometryUpload,
-    pub(super) fg: PageGeometryUpload<FgVertex>,
+    pub(super) fg: FgGeometryUpload,
 }
 
 impl PaintLayerUpload {
@@ -230,7 +288,8 @@ impl PaintLayerUpload {
             &layer.bg.vertices,
             &layer.bg.indices,
         );
-        upload_page_geometry(device, queue, &mut self.fg, &layer.fg, "fg_verts", "fg_idx");
+        self.fg.prepare_batches(&layer.fg);
+        self.fg.upload(device, queue, "fg_quads");
     }
 }
 
@@ -273,10 +332,14 @@ mod tests {
             push_fg_quad(
                 &mut foreground,
                 page,
-                [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
-                [0.0, 0.0, 1.0, 1.0],
+                renderer41::text::AtlasQuad {
+                    positions: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+                    samples: [0.0, 0.0, 1.0, 1.0],
+                    bounds: [0.0, 0.0, 1.0, 1.0],
+                },
                 index as u32,
                 false,
+                renderer41::text::GlyphSampling::Nearest,
             );
             let vertices = clip_image_quad(
                 ImageQuad {
@@ -295,12 +358,29 @@ mod tests {
             push_page_quad(&mut images, page, &vertices);
         }
 
-        let mut foreground_upload = PageGeometryUpload::default();
+        let mut foreground_upload = FgGeometryUpload::default();
         foreground_upload.prepare_batches(&foreground);
         let mut image_upload = PageGeometryUpload::default();
         image_upload.prepare_batches(&images);
 
-        let expected_ranges = [
+        let expected_fg_ranges = [
+            FgDrawRange {
+                page_index: 2,
+                instance_start: 0,
+                instance_count: 2,
+            },
+            FgDrawRange {
+                page_index: 3,
+                instance_start: 2,
+                instance_count: 1,
+            },
+            FgDrawRange {
+                page_index: 2,
+                instance_start: 3,
+                instance_count: 1,
+            },
+        ];
+        let expected_image_ranges = [
             PageDrawRange {
                 page_index: 2,
                 index_start: 0,
@@ -320,12 +400,11 @@ mod tests {
         let expected_indices = [
             0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7, 8, 9, 10, 10, 9, 11, 12, 13, 14, 14, 13, 15,
         ];
-        assert_eq!(foreground_upload.ranges, expected_ranges);
-        assert_eq!(image_upload.ranges, expected_ranges);
-        assert_eq!(foreground_upload.indices, expected_indices);
+        assert_eq!(foreground_upload.ranges, expected_fg_ranges);
+        assert_eq!(image_upload.ranges, expected_image_ranges);
         assert_eq!(image_upload.indices, expected_indices);
         for index in 0..4 {
-            assert_eq!(foreground_upload.vertices[index * 4].color, index as u32);
+            assert_eq!(foreground_upload.quads[index].color, index as u32);
             assert_eq!(image_upload.vertices[index * 4].uv[0], index as f32 / 4.0);
         }
     }

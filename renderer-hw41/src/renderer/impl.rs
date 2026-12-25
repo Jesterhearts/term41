@@ -82,7 +82,7 @@ use uploads::PageGeometryUpload;
 use uploads::RendererUploads;
 use uploads::upload_image_geometry;
 use vertices::BgVertex;
-use vertices::FgVertex;
+use vertices::FgQuad;
 use vertices::ImageVertex;
 use vertices::pack_color;
 use vertices::push_rect;

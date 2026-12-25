@@ -18,6 +18,7 @@ use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 
 use super::glyph_cache::GlyphCache;
+use super::raster::GlyphBlit;
 use super::raster::blit_glyph_region;
 use super::raster::fill_rect;
 use super::raster::fill_rect_rgba;
@@ -62,11 +63,15 @@ pub(super) fn paint_status_line_chrome(
         buffer,
         width,
         height,
-        (rect.left..rect.right, 0.0..raster.width as f32),
-        (rect.top..rect.bottom, 0.0..raster.height as f32),
+        GlyphBlit {
+            x: (rect.left..rect.right, 0.0..raster.width as f32),
+            y: (rect.top..rect.bottom, 0.0..raster.height as f32),
+            sample_bounds: [0.0, 0.0, raster.width as f32, raster.height as f32],
+            sampling: renderer41::text::glyph_sampling(glyph.font_id, glyph.glyph_id),
+            shear: (0.0, 0.0),
+        },
         &raster,
         color,
-        (0.0, 0.0),
     );
 }
 

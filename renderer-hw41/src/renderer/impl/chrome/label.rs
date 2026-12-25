@@ -56,24 +56,13 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
         let Some(placed) = layout.place(&ink) else {
             continue;
         };
-        let (u, v) = (slot.x() as f32, slot.y() as f32);
         push_fg_quad(
             fg,
             slot.page_index,
-            [
-                [placed.x.start, placed.y.start],
-                [placed.x.end, placed.y.start],
-                [placed.x.start, placed.y.end],
-                [placed.x.end, placed.y.end],
-            ],
-            [
-                u + placed.sample_x.start,
-                v + placed.sample_y.start,
-                u + placed.sample_x.end,
-                v + placed.sample_y.end,
-            ],
+            placed.atlas_quad([slot.x(), slot.y()]),
             color,
             slot.is_color,
+            placed.sampling,
         );
     }
 }

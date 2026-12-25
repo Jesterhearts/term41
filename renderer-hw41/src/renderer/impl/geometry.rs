@@ -1,7 +1,7 @@
 use renderer41::frame_overlay::OverlayLayer;
 
 use super::BgVertex;
-use super::FgVertex;
+use super::FgQuad;
 use super::push_rect;
 
 #[derive(Clone, Default)]
@@ -10,7 +10,44 @@ pub(super) struct BgGeometry {
     pub(super) indices: Vec<u32>,
 }
 
-pub(super) type FgGeometry = PageGeometry<FgVertex>;
+#[derive(Clone, Default)]
+pub(super) struct FgGeometry {
+    pub(super) batches: Vec<FgDrawBatch>,
+    spare_batches: Vec<FgDrawBatch>,
+}
+
+#[derive(Clone)]
+pub(super) struct FgDrawBatch {
+    pub(super) page_index: usize,
+    pub(super) quads: Vec<FgQuad>,
+}
+
+impl FgGeometry {
+    pub(super) fn clear(&mut self) {
+        self.spare_batches.extend(self.batches.drain(..).rev());
+    }
+}
+
+fn fg_batch_for_page(
+    geometry: &mut FgGeometry,
+    page_index: usize,
+) -> &mut FgDrawBatch {
+    // Only adjacent draws can share a batch without changing compositing order.
+    if !geometry
+        .batches
+        .last()
+        .is_some_and(|batch| batch.page_index == page_index)
+    {
+        let mut batch = geometry.spare_batches.pop().unwrap_or_else(|| FgDrawBatch {
+            page_index,
+            quads: Vec::new(),
+        });
+        batch.page_index = page_index;
+        batch.quads.clear();
+        geometry.batches.push(batch);
+    }
+    geometry.batches.last_mut().unwrap()
+}
 
 #[derive(Clone)]
 pub(super) struct PageGeometry<V> {
@@ -79,22 +116,33 @@ pub(super) fn push_page_quad<V: Copy>(
         .extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
 }
 
+const FG_FLAG_COLOR: u32 = 1 << 0;
+const FG_FLAG_LINEAR: u32 = 1 << 1;
+
 pub(super) fn push_fg_quad(
     geometry: &mut FgGeometry,
     page_index: usize,
-    positions: [[f32; 2]; 4],
-    [u0, v0, u1, v1]: [f32; 4],
+    quad: renderer41::text::AtlasQuad,
     color: u32,
     is_color: bool,
+    sampling: renderer41::text::GlyphSampling,
 ) {
-    let uv = [[u0, v0], [u1, v0], [u0, v1], [u1, v1]];
-    let vertices: [_; 4] = std::array::from_fn(|index| FgVertex {
-        pos: positions[index],
-        uv: uv[index],
+    let flags = if is_color { FG_FLAG_COLOR } else { 0 }
+        | if sampling == renderer41::text::GlyphSampling::Linear {
+            FG_FLAG_LINEAR
+        } else {
+            0
+        };
+    let batch = fg_batch_for_page(geometry, page_index);
+    batch.quads.push(FgQuad {
+        top_x: [quad.positions[0][0], quad.positions[1][0]],
+        bottom_x: [quad.positions[2][0], quad.positions[3][0]],
+        y: [quad.positions[0][1], quad.positions[2][1]],
+        uv: quad.samples,
+        uv_bounds: quad.bounds,
         color,
-        flags: u32::from(is_color),
+        flags,
     });
-    push_page_quad(geometry, page_index, &vertices);
 }
 
 pub(super) struct RowGeometry<'a> {

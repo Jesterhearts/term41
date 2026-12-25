@@ -179,20 +179,20 @@ mod tests {
             let indicator = plan.tabs[0].indicator.as_ref().expect("indicator");
             let slot_left = indicator.label_spec.x;
             let slot_right = slot_left + cell_w;
-            let indicator_vertices: Vec<_> = layer
+            let indicator_quads: Vec<_> = layer
                 .fg
                 .batches
                 .iter()
-                .flat_map(|batch| &batch.vertices)
-                .filter(|vertex| {
-                    vertex.color == expected
-                        && vertex.pos[0] >= slot_left
-                        && vertex.pos[0] <= slot_right
+                .flat_map(|batch| &batch.quads)
+                .filter(|quad| {
+                    quad.color == expected
+                        && quad.top_x[0] >= slot_left
+                        && quad.top_x[1] <= slot_right
                 })
                 .collect();
             assert!(
-                !indicator_vertices.is_empty(),
-                "{state:?} should emit foreground quad vertices in its indicator slot"
+                !indicator_quads.is_empty(),
+                "{state:?} should emit foreground quads in its indicator slot"
             );
         }
 

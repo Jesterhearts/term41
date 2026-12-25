@@ -24,6 +24,7 @@ use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 
 use super::glyph_cache::GlyphCache;
+use super::raster::GlyphBlit;
 use super::raster::blit_tinted_glyph_region;
 use super::raster::fill_rect_rgba;
 #[cfg(test)]
@@ -253,11 +254,15 @@ pub(super) fn paint_content(
                 buffer,
                 width,
                 blit_height,
-                placement.x,
-                placement.y,
+                GlyphBlit {
+                    x: placement.x,
+                    y: placement.y,
+                    sample_bounds: placement.sample_bounds,
+                    sampling: placement.sampling,
+                    shear: placement.shear,
+                },
                 &raster,
                 glyph.fg,
-                placement.shear,
             );
         }
     }

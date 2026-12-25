@@ -5,6 +5,7 @@ use renderer41::overlay::Overlay;
 
 use super::chrome::paint_card_spans;
 use super::glyph_cache::GlyphCache;
+use super::raster::GlyphBlit;
 use super::raster::blit_glyph_region;
 
 pub(super) struct PixelSurface<'a> {
@@ -91,11 +92,15 @@ impl<'a> OverlayPainter<'a> {
                 self.surface.pixels,
                 self.surface.width,
                 self.surface.height,
-                (placed.x, placed.sample_x),
-                (placed.y, placed.sample_y),
+                GlyphBlit {
+                    x: (placed.x, placed.sample_x),
+                    y: (placed.y, placed.sample_y),
+                    sample_bounds: placed.sample_bounds,
+                    sampling: placed.sampling,
+                    shear: (0.0, 0.0),
+                },
                 &raster,
                 label.color,
-                (0.0, 0.0),
             );
         }
     }

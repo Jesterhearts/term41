@@ -57,23 +57,23 @@ pub(in crate::renderer::r#impl) fn render_status_line_chrome(
     let Some(rect) = status_line_marker_rect(layout, y, slot.width(), slot.height()) else {
         return;
     };
-    let (u, v) = (slot.x(), slot.y());
+    let (u, v) = (slot.x() as f32, slot.y() as f32);
+    let bounds = [u, v, u + slot.width() as f32, v + slot.height() as f32];
     push_fg_quad(
         &mut layer.fg,
         slot.page_index,
-        [
-            [rect.left, rect.top],
-            [rect.right, rect.top],
-            [rect.left, rect.bottom],
-            [rect.right, rect.bottom],
-        ],
-        [
-            u as f32,
-            v as f32,
-            (u + slot.width()) as f32,
-            (v + slot.height()) as f32,
-        ],
+        renderer41::text::AtlasQuad {
+            positions: [
+                [rect.left, rect.top],
+                [rect.right, rect.top],
+                [rect.left, rect.bottom],
+                [rect.right, rect.bottom],
+            ],
+            samples: bounds,
+            bounds,
+        },
         border,
         slot.is_color,
+        renderer41::text::glyph_sampling(glyph.font_id, glyph.glyph_id),
     );
 }

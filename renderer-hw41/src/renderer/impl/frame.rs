@@ -12,7 +12,7 @@ use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
 
 use super::ClipRect;
-use super::FgVertex;
+use super::FgQuad;
 use super::FrameLayout;
 use super::GeometryUpload;
 use super::ImageGeometry;
@@ -40,6 +40,7 @@ use super::row_cache::RowPaintContext;
 use super::row_cache::RowRenderInput;
 use super::row_cache::render_terminal_rows;
 use super::upload_image_geometry;
+use super::uploads::FgGeometryUpload;
 use crate::renderer::background::Background;
 use crate::renderer::glyph_atlas::GlyphAtlas;
 use crate::renderer::image_atlas::IMAGE_ATLAS_SIZE;
@@ -1014,31 +1015,26 @@ fn draw_fg_upload<'pass>(
     fg_pipeline: &'pass wgpu::RenderPipeline,
     screen_size_bind_group: &'pass wgpu::BindGroup,
     glyph_atlas: &'pass GlyphAtlas,
-    fg_upload: &'pass PageGeometryUpload<FgVertex>,
+    fg_upload: &'pass FgGeometryUpload,
 ) {
     if !fg_upload.is_drawable() {
         return;
     }
-    let Some(vertex_buffer) = fg_upload.vertex_buffer.buffer() else {
-        return;
-    };
-    let Some(index_buffer) = fg_upload.index_buffer.buffer() else {
+    let Some(instance_buffer) = fg_upload.instance_buffer.buffer() else {
         return;
     };
 
+    let stride = std::mem::size_of::<FgQuad>() as u64;
     pass.set_pipeline(fg_pipeline);
     pass.set_bind_group(0, screen_size_bind_group, &[]);
-    pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-    pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
     for range in &fg_upload.ranges {
         let Some(bind_group) = glyph_atlas.bind_group(range.page_index) else {
             continue;
         };
+        let start = u64::from(range.instance_start) * stride;
+        let end = u64::from(range.instance_start + range.instance_count) * stride;
         pass.set_bind_group(1, bind_group, &[]);
-        pass.draw_indexed(
-            range.index_start..range.index_start + range.index_count,
-            0,
-            0..1,
-        );
+        pass.set_vertex_buffer(0, instance_buffer.slice(start..end));
+        pass.draw(0..6, 0..range.instance_count);
     }
 }

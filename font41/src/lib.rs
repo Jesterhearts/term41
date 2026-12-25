@@ -104,6 +104,7 @@ pub use self::drcs::encode_char as encode_drcs_char;
 pub use self::drcs::fills_cell as drcs_fills_cell;
 pub use self::glyph_request::GlyphCacheKey;
 pub use self::glyph_request::GlyphRasterRequest;
+pub use self::legacy::has_diagonal_edges as cell_graphic_has_diagonals;
 
 /// Identifies the source of a glyph within the current font snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
