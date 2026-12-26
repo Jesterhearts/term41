@@ -5,6 +5,7 @@ use serde::Deserialize;
 use smol_str::SmolStr;
 use smol_str::ToSmolStr;
 
+use crate::BackgroundBlur;
 use crate::BellMode;
 use crate::BuiltinShader;
 use crate::Config;
@@ -26,6 +27,7 @@ use crate::compatibility::build_shell_integration;
 use crate::deserialize::HistoryLimit;
 use crate::deserialize::KeybindingEntries;
 use crate::deserialize::allow_shift_escape_opt;
+use crate::deserialize::background_blur_opt;
 use crate::deserialize::bell_mode_opt;
 use crate::deserialize::cursor_blink_opt;
 use crate::deserialize::cursor_shape_opt;
@@ -62,6 +64,9 @@ pub(crate) struct ConfigFile {
     #[serde(deserialize_with = "float_opt")]
     #[serde(default)]
     opacity: Option<f32>,
+    #[serde(deserialize_with = "background_blur_opt")]
+    #[serde(default)]
+    background_blur: Option<BackgroundBlur>,
     #[serde(default)]
     fonts: Option<String>,
     #[serde(deserialize_with = "float_opt")]
@@ -353,6 +358,7 @@ fn parse_settings(
         fullscreen: file.fullscreen.unwrap_or_default(),
         dimensions: file.dimensions.unwrap_or_default(),
         opacity: bounded_setting(file.opacity, "opacity", 1.0, 0.0, 1.0),
+        background_blur: file.background_blur.unwrap_or_default(),
         fonts: file.fonts,
         font_size: bounded_setting(file.font_size, "font_size", 24.0, 1.0, 256.0),
         scrollback_lines,

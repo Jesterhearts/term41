@@ -1,8 +1,10 @@
 use serde::Deserialize;
 use smol_str::SmolStr;
 
+use crate::BackgroundBlur;
 use crate::BellMode;
 use crate::CursorShape;
+use crate::MAX_BACKGROUND_BLUR_RADIUS;
 use crate::PowerPreference;
 use crate::StatusLineMode;
 use crate::VSync;
@@ -174,6 +176,39 @@ where
         Ok(None) => Ok(None),
         Err(error) => {
             warn!("failed to parse shaders in config: {error}");
+            Ok(None)
+        }
+    }
+}
+
+pub(crate) fn background_blur_opt<'de, D>(
+    deserializer: D
+) -> Result<Option<BackgroundBlur>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<toml::Value>::deserialize(deserializer) {
+        Ok(Some(toml::Value::Boolean(enabled))) => Ok(Some(BackgroundBlur::from_bool(enabled))),
+        Ok(Some(toml::Value::Integer(radius))) => {
+            if !(0..=i64::from(MAX_BACKGROUND_BLUR_RADIUS)).contains(&radius) {
+                warn!(
+                    "background_blur value {radius} out of range [0, \
+                     {MAX_BACKGROUND_BLUR_RADIUS}]; clamping"
+                );
+            }
+            let clamped = radius.clamp(0, i64::from(MAX_BACKGROUND_BLUR_RADIUS)) as u32;
+            Ok(Some(BackgroundBlur::from_radius(clamped)))
+        }
+        Ok(Some(other)) => {
+            warn!(
+                "failed to parse background_blur in config: expected boolean or integer, got {}",
+                other.type_str()
+            );
+            Ok(None)
+        }
+        Ok(None) => Ok(None),
+        Err(error) => {
+            warn!("failed to parse background_blur in config: {error}");
             Ok(None)
         }
     }

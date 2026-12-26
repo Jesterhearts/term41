@@ -6,6 +6,7 @@ extern crate palette as palette_crate;
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -85,6 +86,8 @@ pub(crate) fn dedupe_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<Path
 }
 
 pub const DEFAULT_SCROLLBACK: u32 = 10_000;
+pub const DEFAULT_BACKGROUND_BLUR_RADIUS: u32 = 20;
+pub const MAX_BACKGROUND_BLUR_RADIUS: u32 = 100;
 pub const MAX_MACRO_BYTES: usize = 6 * 1024;
 pub const MAX_MACRO_INVOCATION_DEPTH: usize = 32;
 pub const MAX_UDK_BYTES: usize = 256;
@@ -247,6 +250,60 @@ pub enum ShaderSource {
     Path(PathBuf),
 }
 
+/// Validated backdrop blur radius in `[1, MAX_BACKGROUND_BLUR_RADIUS]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackgroundBlurRadius(NonZeroU32);
+
+impl BackgroundBlurRadius {
+    pub const DEFAULT: Self = Self(NonZeroU32::new(DEFAULT_BACKGROUND_BLUR_RADIUS).unwrap());
+
+    pub fn new(radius: u32) -> Option<Self> {
+        let clamped = radius.min(MAX_BACKGROUND_BLUR_RADIUS);
+        NonZeroU32::new(clamped).map(Self)
+    }
+
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+/// Window backdrop blur requested from the OS compositor when the window is
+/// translucent (`opacity < 1.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackgroundBlur {
+    #[default]
+    Disabled,
+    Enabled(BackgroundBlurRadius),
+}
+
+impl BackgroundBlur {
+    pub fn from_bool(enabled: bool) -> Self {
+        if enabled {
+            Self::Enabled(BackgroundBlurRadius::DEFAULT)
+        } else {
+            Self::Disabled
+        }
+    }
+
+    pub fn from_radius(radius: u32) -> Self {
+        match BackgroundBlurRadius::new(radius) {
+            Some(radius) => Self::Enabled(radius),
+            None => Self::Disabled,
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled(_))
+    }
+
+    pub fn radius(self) -> Option<u32> {
+        match self {
+            Self::Disabled => None,
+            Self::Enabled(radius) => Some(radius.get()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub log_level: log::LevelFilter,
@@ -254,6 +311,7 @@ pub struct Config {
     pub fullscreen: bool,
     pub dimensions: WindowDimensions,
     pub opacity: f32,
+    pub background_blur: BackgroundBlur,
     pub fonts: Option<String>,
     pub font_size: f32,
     pub scrollback_lines: u32,
@@ -299,6 +357,7 @@ impl Default for Config {
             fullscreen: false,
             dimensions: WindowDimensions::default(),
             opacity: 1.0,
+            background_blur: BackgroundBlur::Disabled,
             fonts: None,
             font_size: 24.0,
             scrollback_lines: DEFAULT_SCROLLBACK,
@@ -989,6 +1048,47 @@ max_persistent_history_per_dir = 75
         assert_eq!(cfg.background_opacity, 1.0);
         let cfg = parse("background_opacity = -0.3");
         assert_eq!(cfg.background_opacity, 0.0);
+    }
+
+    #[test]
+    fn background_blur_defaults_to_disabled_and_accepts_booleans_or_radii() {
+        assert_eq!(parse("").background_blur, BackgroundBlur::Disabled);
+        assert!(!parse("").background_blur.is_enabled());
+        assert_eq!(parse("").background_blur.radius(), None);
+
+        assert_eq!(
+            parse("background_blur = false").background_blur,
+            BackgroundBlur::Disabled
+        );
+        assert_eq!(
+            parse("background_blur = true").background_blur,
+            BackgroundBlur::Enabled(BackgroundBlurRadius::DEFAULT)
+        );
+        assert_eq!(
+            parse("background_blur = true").background_blur.radius(),
+            Some(DEFAULT_BACKGROUND_BLUR_RADIUS)
+        );
+        assert_eq!(
+            parse("background_blur = 0").background_blur,
+            BackgroundBlur::Disabled
+        );
+        assert_eq!(
+            parse("background_blur = 32").background_blur.radius(),
+            Some(32)
+        );
+        assert_eq!(
+            parse("background_blur = 250").background_blur.radius(),
+            Some(MAX_BACKGROUND_BLUR_RADIUS)
+        );
+        assert_eq!(
+            parse("background_blur = -5").background_blur,
+            BackgroundBlur::Disabled
+        );
+        for invalid in ["'heavy'", "12.5", "[]"] {
+            let cfg = parse(&format!("background_blur = {invalid}\ngutter = false"));
+            assert_eq!(cfg.background_blur, BackgroundBlur::Disabled);
+            assert!(!cfg.gutter);
+        }
     }
 
     #[test]
