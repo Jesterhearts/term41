@@ -643,7 +643,7 @@ mod tests {
     fn endpoint_proof_cannot_be_read_at_low_integrity() {
         let scratch = TestDir::unused_path();
         let _directory = create_private_dir(&scratch.0).unwrap();
-        let path = scratch.0.join("endpoint-v2");
+        let path = scratch.0.join("endpoint-v3");
         create_endpoint(&path).unwrap().write_all(b"proof").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"proof");
 

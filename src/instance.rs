@@ -39,6 +39,8 @@ use tokio::time::timeout;
 
 use crate::session::unconfirmed_launch_message;
 
+const LAUNCH_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_VERSION_BYTES: usize = 256;
 const RETRY_INTERVAL: Duration = Duration::from_millis(25);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const PROOF_TIMEOUT: Duration = Duration::from_millis(500);
@@ -47,6 +49,7 @@ const ELECTION_TIMEOUT: Duration = Duration::from_secs(30);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(55);
 const TOKEN_BYTES: usize = 16;
+const ENDPOINT_HEADER_BYTES: usize = 2 + 2 * TOKEN_BYTES + 2;
 const MAX_CONNECTIONS: usize = 128;
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const REQUEST_FRAME_BUDGET: usize = 64 * 1024 * 1024;
@@ -85,12 +88,15 @@ where
     }
 }
 
-// Keep the old request shape for interoperability. Only the wire type can
-// carry a command, so it cannot reach the app's forwarded window path.
+// Only the wire type can carry a version or command, so rejected requests
+// cannot reach the app's forwarded window path.
 #[derive(Serialize, Deserialize)]
-struct WireLaunch<Shell> {
+struct WireLaunch<Shell, Version = Option<String>> {
+    #[serde(default)]
+    version: Version,
     #[serde(flatten)]
     shell: Shell,
+    #[serde(default)]
     command: Option<Vec<OsString>>,
 }
 
@@ -106,8 +112,12 @@ impl RequestFrame {
 }
 
 impl<'a> ShellLaunchRef<'a> {
-    fn wire_request(self) -> WireLaunch<Self> {
+    fn wire_request(
+        self,
+        version: &'a str,
+    ) -> WireLaunch<Self, &'a str> {
         WireLaunch {
+            version,
             shell: self,
             command: None,
         }
@@ -124,8 +134,11 @@ impl ShellLaunch {
         }
     }
 
-    fn wire_request(&self) -> WireLaunch<ShellLaunchRef<'_>> {
-        self.borrowed().wire_request()
+    fn wire_request<'a>(
+        &'a self,
+        version: &'a str,
+    ) -> WireLaunch<ShellLaunchRef<'a>, &'a str> {
+        self.borrowed().wire_request(version)
     }
 }
 
@@ -135,6 +148,7 @@ pub(crate) enum LaunchReply {
     Failed(String),
     PossiblyStarted(String),
     Retry,
+    VersionMismatch { server_version: String },
 }
 
 pub(crate) enum Election {
@@ -144,8 +158,10 @@ pub(crate) enum Election {
 }
 
 pub(crate) struct Master {
+    version: &'static str,
     endpoint_path: PathBuf,
-    // All contenders must open the same file, even across master generations.
+    // All contenders for a version must open the same file, even across master
+    // generations.
     _lock: File,
     _dir: PrivateDir,
 }
@@ -406,6 +422,33 @@ fn display_scope(get: impl Fn(&str) -> Option<OsString>) -> Option<String> {
     Some(format!("{hash:016x}"))
 }
 
+fn version_slot(version: &str) -> String {
+    format!(
+        "{:016x}",
+        scope_hash([OsStr::new("version"), OsStr::new(version)])
+    )
+}
+
+fn version_paths(
+    dir: &Path,
+    version: &str,
+) -> (PathBuf, PathBuf) {
+    let slot = version_slot(version);
+    // Keep each version in its own lock and endpoint slot so a new release
+    // elects its own master instead of forwarding to an older running process.
+    (
+        dir.join(format!("master-v3-{slot}.lock")),
+        dir.join(format!("endpoint-v3-{slot}")),
+    )
+}
+
+fn version_mismatch_message(
+    expected: &str,
+    found: &str,
+) -> String {
+    format!("term41 master version {found} does not match {expected}")
+}
+
 fn elect_in(
     dir: &Path,
     launch: ShellLaunchRef<'_>,
@@ -418,42 +461,55 @@ fn elect_before(
     launch: ShellLaunchRef<'_>,
     deadline: Instant,
 ) -> io::Result<Election> {
+    elect_before_for_version(dir, LAUNCH_VERSION, launch, deadline)
+}
+
+fn elect_before_for_version(
+    dir: &Path,
+    version: &'static str,
+    launch: ShellLaunchRef<'_>,
+    deadline: Instant,
+) -> io::Result<Election> {
     let private_dir = match create_private_dir(dir) {
         Ok(private_dir) => private_dir,
         Err(error) => return Ok(election_setup_failed(dir, error)),
     };
+    let (lock_path, endpoint_path) = version_paths(dir, version);
     let lock = File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join("master.lock"));
+        .open(&lock_path);
     let lock = match lock {
         Ok(lock) => lock,
-        Err(error) => return Ok(election_setup_failed(dir, error)),
+        Err(error) => return Ok(election_setup_failed(&lock_path, error)),
     };
-    #[cfg(unix)]
-    let endpoint_path = dir.join("endpoint-v1");
-    #[cfg(windows)]
-    let endpoint_path = dir.join("endpoint-v2");
     loop {
         match lock.try_lock() {
             Ok(()) => {
                 return Ok(Election::Master(Master {
+                    version,
                     endpoint_path,
                     _lock: lock,
                     _dir: private_dir,
                 }));
             }
             Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(error)) => return Ok(election_setup_failed(dir, error)),
+            Err(TryLockError::Error(error)) => {
+                return Ok(election_setup_failed(&lock_path, error));
+            }
         }
-        let connection_error = match connect(&endpoint_path) {
+        let connection_error = match connect(&endpoint_path, version) {
             Ok(mut stream) => {
-                write_frame(&mut stream, &launch.wire_request(), MAX_REQUEST_BYTES)?;
-                // After authentication, only an explicit rejection is safe to
-                // retry. A lost reply could mean the requested command already
-                // ran.
+                write_frame(
+                    &mut stream,
+                    &launch.wire_request(version),
+                    MAX_REQUEST_BYTES,
+                )?;
+                // After authentication, only an explicit pre-admission
+                // rejection is safe to retry or fall back from. A lost reply
+                // could mean the requested shell already started.
                 let reply =
                     read_frame(&mut stream, MAX_REPLY_BYTES, REPLY_TIMEOUT).map_err(|error| {
                         io::Error::new(
@@ -469,19 +525,29 @@ fn elect_before(
                     LaunchReply::PossiblyStarted(error) => {
                         return Err(io::Error::other(unconfirmed_launch_message(error)));
                     }
+                    LaunchReply::VersionMismatch { server_version } => {
+                        return Ok(Election::Independent {
+                            warning: Some(version_mismatch_message(version, &server_version)),
+                        });
+                    }
                     LaunchReply::Retry => {}
                 }
                 None
             }
-            Err(error) => Some(error),
+            Err(ConnectError::VersionMismatch { found }) => {
+                return Ok(Election::Independent {
+                    warning: Some(version_mismatch_message(version, &found)),
+                });
+            }
+            Err(ConnectError::Io(error)) => Some(error),
         };
         if Instant::now() >= deadline {
             let message = "timed out waiting for the term41 master";
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                connection_error
-                    .map_or_else(|| message.to_owned(), |error| format!("{message}: {error}")),
-            ));
+            let warning = connection_error
+                .map_or_else(|| message.to_owned(), |error| format!("{message}: {error}"));
+            return Ok(Election::Independent {
+                warning: Some(warning),
+            });
         }
         thread::sleep(RETRY_INTERVAL);
     }
@@ -516,7 +582,8 @@ impl Master {
         notify: impl Fn(LaunchId, ShellLaunch) -> bool + Send + Sync + 'static,
     ) -> Option<Server> {
         let endpoint_path = self.endpoint_path.clone();
-        match listen_at(&endpoint_path, notify, move || drop(self)) {
+        let version = self.version;
+        match listen_at(&endpoint_path, version, notify, move || drop(self)) {
             Ok(server) => Some(server),
             Err(error) => {
                 warn!("Could not publish launch listener; opening locally: {error}");
@@ -530,12 +597,90 @@ impl Master {
         &self,
         notify: impl Fn(LaunchId, ShellLaunch) -> bool + Send + Sync + 'static,
     ) -> io::Result<Server> {
-        listen_at(&self.endpoint_path, notify, || {})
+        listen_at(&self.endpoint_path, self.version, notify, || {})
     }
+}
+
+#[cfg_attr(test, derive(Debug))]
+struct Endpoint {
+    port: u16,
+    client_token: [u8; TOKEN_BYTES],
+    server_token: [u8; TOKEN_BYTES],
+    version: String,
+}
+
+enum ConnectError {
+    VersionMismatch { found: String },
+    Io(io::Error),
+}
+
+impl From<io::Error> for ConnectError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+fn encode_endpoint(
+    port: u16,
+    client_token: [u8; TOKEN_BYTES],
+    server_token: [u8; TOKEN_BYTES],
+    version: &str,
+) -> io::Result<Vec<u8>> {
+    if version.is_empty() || version.len() > MAX_VERSION_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid term41 version for launch endpoint",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(ENDPOINT_HEADER_BYTES + version.len());
+    bytes.extend_from_slice(&port.to_be_bytes());
+    bytes.extend_from_slice(&client_token);
+    bytes.extend_from_slice(&server_token);
+    bytes.extend_from_slice(&(version.len() as u16).to_be_bytes());
+    bytes.extend_from_slice(version.as_bytes());
+    Ok(bytes)
+}
+
+fn decode_endpoint(bytes: &[u8]) -> io::Result<Endpoint> {
+    if bytes.len() < ENDPOINT_HEADER_BYTES {
+        return Err(io::Error::other("incomplete term41 endpoint"));
+    }
+    let port = u16::from_be_bytes([bytes[0], bytes[1]]);
+    let client_token = bytes[2..2 + TOKEN_BYTES].try_into().unwrap();
+    let server_token = bytes[2 + TOKEN_BYTES..2 + 2 * TOKEN_BYTES]
+        .try_into()
+        .unwrap();
+    let version_len_offset = 2 + 2 * TOKEN_BYTES;
+    let version_len =
+        u16::from_be_bytes([bytes[version_len_offset], bytes[version_len_offset + 1]]) as usize;
+    if version_len == 0
+        || version_len > MAX_VERSION_BYTES
+        || bytes.len() != ENDPOINT_HEADER_BYTES + version_len
+    {
+        return Err(io::Error::other("incomplete term41 endpoint"));
+    }
+    let version = std::str::from_utf8(&bytes[ENDPOINT_HEADER_BYTES..])
+        .map_err(|_| io::Error::other("invalid term41 endpoint"))?
+        .to_owned();
+    Ok(Endpoint {
+        port,
+        client_token,
+        server_token,
+        version,
+    })
+}
+
+fn read_endpoint(path: &Path) -> io::Result<Endpoint> {
+    let file = File::open(path)?;
+    let max_bytes = ENDPOINT_HEADER_BYTES + MAX_VERSION_BYTES;
+    let mut bytes = Vec::with_capacity(ENDPOINT_HEADER_BYTES + LAUNCH_VERSION.len());
+    file.take((max_bytes + 1) as u64).read_to_end(&mut bytes)?;
+    decode_endpoint(&bytes)
 }
 
 fn listen_at(
     endpoint_path: &Path,
+    version: &'static str,
     notify: impl Fn(LaunchId, ShellLaunch) -> bool + Send + Sync + 'static,
     listener_stopped: impl FnOnce() + Send + 'static,
 ) -> io::Result<Server> {
@@ -549,11 +694,11 @@ fn listen_at(
     let addr = listener.local_addr()?;
     // Each side proves it read the private endpoint file. An old port
     // can be reused by an unrelated process after a master crashes.
-    let mut endpoint = [0; 2 + 2 * TOKEN_BYTES];
-    endpoint[..2].copy_from_slice(&addr.port().to_be_bytes());
-    getrandom::fill(&mut endpoint[2..]).map_err(|error| io::Error::other(error.to_string()))?;
-    let client_token = endpoint[2..2 + TOKEN_BYTES].try_into().unwrap();
-    let server_token = endpoint[2 + TOKEN_BYTES..].try_into().unwrap();
+    let mut client_token = [0; TOKEN_BYTES];
+    let mut server_token = [0; TOKEN_BYTES];
+    getrandom::fill(&mut client_token).map_err(|error| io::Error::other(error.to_string()))?;
+    getrandom::fill(&mut server_token).map_err(|error| io::Error::other(error.to_string()))?;
+    let endpoint = encode_endpoint(addr.port(), client_token, server_token, version)?;
     match fs::remove_file(endpoint_path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -569,6 +714,7 @@ fn listen_at(
         async move || listener.accept().await.map(|(client, _)| client),
         client_token,
         server_token,
+        version,
         worker_admission,
         notify,
         listener_stopped,
@@ -586,18 +732,29 @@ impl Drop for Master {
     }
 }
 
-fn connect(path: &Path) -> io::Result<TcpStream> {
-    let endpoint: [u8; 2 + 2 * TOKEN_BYTES] = fs::read(path)?
-        .try_into()
-        .map_err(|_| io::Error::other("incomplete term41 endpoint"))?;
-    let port = u16::from_be_bytes([endpoint[0], endpoint[1]]);
-    let mut stream =
-        TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), CONNECT_TIMEOUT)?;
+fn connect(
+    path: &Path,
+    expected_version: &str,
+) -> Result<TcpStream, ConnectError> {
+    let endpoint = read_endpoint(path)?;
+    if endpoint.version != expected_version {
+        return Err(ConnectError::VersionMismatch {
+            found: endpoint.version,
+        });
+    }
+    connect_endpoint(&endpoint).map_err(ConnectError::Io)
+}
+
+fn connect_endpoint(endpoint: &Endpoint) -> io::Result<TcpStream> {
+    let mut stream = TcpStream::connect_timeout(
+        &(Ipv4Addr::LOCALHOST, endpoint.port).into(),
+        CONNECT_TIMEOUT,
+    )?;
     stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    stream.write_all(&endpoint[2..2 + TOKEN_BYTES])?;
+    stream.write_all(&endpoint.client_token)?;
     let mut proof = [0; TOKEN_BYTES];
     read_before(&mut stream, &mut proof, Instant::now() + HANDSHAKE_TIMEOUT)?;
-    if proof != endpoint[2 + TOKEN_BYTES..] {
+    if proof != endpoint.server_token {
         return Err(io::Error::other("unrecognized term41 master"));
     }
     Ok(stream)
@@ -607,6 +764,7 @@ async fn serve(
     accept: impl AsyncFn() -> io::Result<Client>,
     client_token: [u8; TOKEN_BYTES],
     server_token: [u8; TOKEN_BYTES],
+    expected_version: &'static str,
     admission: Arc<Mutex<Admission>>,
     notify: impl Fn(LaunchId, ShellLaunch) -> bool + Send + Sync + 'static,
     listener_stopped: impl FnOnce(),
@@ -639,6 +797,7 @@ async fn serve(
                         stream,
                         &client_token,
                         &server_token,
+                        expected_version,
                         &proof,
                         &request_budget,
                         &admission,
@@ -694,6 +853,7 @@ async fn serve_launch(
     mut stream: Client,
     client_token: &[u8; TOKEN_BYTES],
     server_token: &[u8; TOKEN_BYTES],
+    expected_version: &'static str,
     unverified: &Mutex<bool>,
     request_budget: &Arc<Semaphore>,
     admission: &Mutex<Admission>,
@@ -706,7 +866,7 @@ async fn serve_launch(
     }
     timeout(HANDSHAKE_TIMEOUT, stream.write_all(server_token)).await??;
     let request = timeout(HANDSHAKE_TIMEOUT, read_request(&mut stream, request_budget)).await??;
-    let mut reply = launch_request(request, admission, notify).await?;
+    let mut reply = launch_request(request, expected_version, admission, notify).await?;
     if let LaunchReply::Failed(message) | LaunchReply::PossiblyStarted(message) = &mut reply {
         // JSON can use six bytes for a single control byte.
         let limit = (MAX_REPLY_BYTES - 128) / 6;
@@ -742,6 +902,7 @@ async fn read_request(
 
 async fn launch_request(
     request: RequestFrame,
+    expected_version: &str,
     admission: &Mutex<Admission>,
     notify: &impl Fn(LaunchId, ShellLaunch) -> bool,
 ) -> io::Result<LaunchReply> {
@@ -773,6 +934,11 @@ async fn launch_request(
             }
         },
     };
+    if launch.version.as_deref() != Some(expected_version) {
+        return Ok(LaunchReply::VersionMismatch {
+            server_version: expected_version.to_owned(),
+        });
+    }
     if launch.command.is_some() {
         return Ok(LaunchReply::Failed(
             "Only shell launches can be forwarded. Run the command in a separate term41 instance."
@@ -979,21 +1145,292 @@ mod tests {
     }
 
     #[test]
-    fn shell_requests_keep_the_legacy_wire_format() {
+    fn shell_requests_encode_version_and_decode_legacy_fields() {
         let request = launch(1);
-        let legacy = serde_json::json!({
+        let versioned = serde_json::json!({
+            "version": LAUNCH_VERSION,
             "cwd": request.cwd,
             "command": null,
             "environment": request.environment,
             "umask": request.umask,
         });
         assert_eq!(
-            serde_json::to_value(request.wire_request()).unwrap(),
-            legacy
+            serde_json::to_value(request.wire_request(LAUNCH_VERSION)).unwrap(),
+            versioned
         );
-        let decoded: WireLaunch<ShellLaunch> = serde_json::from_value(legacy).unwrap();
+        let decoded: WireLaunch<ShellLaunch> = serde_json::from_value(versioned).unwrap();
+        assert_eq!(decoded.version.as_deref(), Some(LAUNCH_VERSION));
         assert!(decoded.command.is_none());
         assert_eq!(decoded.shell, request);
+
+        let unversioned = serde_json::json!({
+            "cwd": request.cwd,
+            "command": null,
+            "environment": request.environment,
+            "umask": request.umask,
+        });
+        let decoded: WireLaunch<ShellLaunch> = serde_json::from_value(unversioned).unwrap();
+        assert!(decoded.version.is_none());
+        assert!(decoded.command.is_none());
+        assert_eq!(decoded.shell, request);
+    }
+
+    #[test]
+    fn endpoint_encoding_rejects_partial_oversized_and_invalid_utf8_payloads() {
+        let encoded = encode_endpoint(4141, [1; TOKEN_BYTES], [2; TOKEN_BYTES], "0.4.0").unwrap();
+        let decoded = decode_endpoint(&encoded).unwrap();
+        assert_eq!(decoded.port, 4141);
+        assert_eq!(decoded.client_token, [1; TOKEN_BYTES]);
+        assert_eq!(decoded.server_token, [2; TOKEN_BYTES]);
+        assert_eq!(decoded.version, "0.4.0");
+
+        for prefix_len in 0..encoded.len() {
+            let error = decode_endpoint(&encoded[..prefix_len]).unwrap_err();
+            assert!(error.to_string().contains("incomplete term41 endpoint"));
+        }
+
+        let mut extra = encoded.clone();
+        extra.push(b'x');
+        assert!(decode_endpoint(&extra).is_err());
+
+        let mut bad_utf8 = encoded.clone();
+        *bad_utf8.last_mut().unwrap() = 0xff;
+        let error = decode_endpoint(&bad_utf8).unwrap_err();
+        assert!(error.to_string().contains("invalid term41 endpoint"));
+
+        assert!(encode_endpoint(4141, [0; TOKEN_BYTES], [0; TOKEN_BYTES], "").is_err());
+        let too_long = "1".repeat(MAX_VERSION_BYTES + 1);
+        assert!(encode_endpoint(4141, [0; TOKEN_BYTES], [0; TOKEN_BYTES], &too_long).is_err());
+    }
+
+    #[test]
+    fn different_versions_elect_separate_masters_and_forward_to_matching_version() {
+        let dir = TestDir::new();
+        let Election::Master(old_master) = elect_before_for_version(
+            &dir.0,
+            "0.3.1",
+            launch(1).borrowed(),
+            Instant::now() + ELECTION_TIMEOUT,
+        )
+        .unwrap() else {
+            panic!("expected 0.3.1 to elect its own master");
+        };
+        let (old_tx, old_rx) = mpsc::channel();
+        let old_server = old_master
+            .listen(move |id, req| old_tx.send((id, req)).is_ok())
+            .unwrap();
+
+        let Election::Master(new_master) = elect_before_for_version(
+            &dir.0,
+            "0.3.2",
+            launch(2).borrowed(),
+            Instant::now() + ELECTION_TIMEOUT,
+        )
+        .unwrap() else {
+            panic!("expected 0.3.2 to elect its own master while 0.3.1 is running");
+        };
+        let (new_tx, new_rx) = mpsc::channel();
+        let new_server = new_master
+            .listen(move |id, req| new_tx.send((id, req)).is_ok())
+            .unwrap();
+
+        thread::scope(|scope| {
+            let forward_new = scope.spawn(|| {
+                elect_before_for_version(
+                    &dir.0,
+                    "0.3.2",
+                    launch(3).borrowed(),
+                    Instant::now() + ELECTION_TIMEOUT,
+                )
+            });
+            let (id, forwarded) = new_rx.recv_timeout(ELECTION_TIMEOUT).unwrap();
+            assert_eq!(forwarded, launch(3));
+            new_server.complete(id, LaunchReply::Opened);
+            assert!(matches!(
+                forward_new.join().unwrap().unwrap(),
+                Election::Forwarded
+            ));
+            assert!(old_rx.try_recv().is_err());
+
+            let forward_old = scope.spawn(|| {
+                elect_before_for_version(
+                    &dir.0,
+                    "0.3.1",
+                    launch(4).borrowed(),
+                    Instant::now() + ELECTION_TIMEOUT,
+                )
+            });
+            let (id, forwarded) = old_rx.recv_timeout(ELECTION_TIMEOUT).unwrap();
+            assert_eq!(forwarded, launch(4));
+            old_server.complete(id, LaunchReply::Opened);
+            assert!(matches!(
+                forward_old.join().unwrap().unwrap(),
+                Election::Forwarded
+            ));
+            assert!(new_rx.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn legacy_master_does_not_receive_versioned_launches() {
+        let dir = TestDir::new();
+        let legacy_lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.0.join("master.lock"))
+            .unwrap();
+        legacy_lock.try_lock().unwrap();
+        let legacy_listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        legacy_listener.set_nonblocking(true).unwrap();
+        let mut legacy_endpoint = [0; 2 + 2 * TOKEN_BYTES];
+        legacy_endpoint[..2]
+            .copy_from_slice(&legacy_listener.local_addr().unwrap().port().to_be_bytes());
+        #[cfg(unix)]
+        fs::write(dir.0.join("endpoint-v1"), legacy_endpoint).unwrap();
+        #[cfg(windows)]
+        fs::write(dir.0.join("endpoint-v2"), legacy_endpoint).unwrap();
+
+        let Election::Master(master) = elect_in(&dir.0, launch(1).borrowed()).unwrap() else {
+            panic!(
+                "versioned launch should elect its own master when a legacy master holds \
+                 master.lock"
+            );
+        };
+        let (tx, rx) = mpsc::channel();
+        let server = master
+            .listen(move |id, req| tx.send((id, req)).is_ok())
+            .unwrap();
+        thread::scope(|scope| {
+            let forwarded = scope.spawn(|| elect_in(&dir.0, launch(2).borrowed()));
+            let (id, req) = rx.recv_timeout(ELECTION_TIMEOUT).unwrap();
+            assert_eq!(req, launch(2));
+            server.complete(id, LaunchReply::Opened);
+            assert!(matches!(
+                forwarded.join().unwrap().unwrap(),
+                Election::Forwarded
+            ));
+        });
+        assert_eq!(
+            legacy_listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn endpoint_version_mismatch_falls_back_to_independent_window() {
+        let dir = TestDir::new();
+        let Election::Master(master) = elect_before_for_version(
+            &dir.0,
+            "0.3.2",
+            launch(0).borrowed(),
+            Instant::now() + ELECTION_TIMEOUT,
+        )
+        .unwrap() else {
+            panic!("expected a cold start");
+        };
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mismatched = encode_endpoint(
+            listener.local_addr().unwrap().port(),
+            [1; TOKEN_BYTES],
+            [2; TOKEN_BYTES],
+            "0.3.1",
+        )
+        .unwrap();
+        fs::write(&master.endpoint_path, mismatched).unwrap();
+
+        let started = Instant::now();
+        let election = elect_before_for_version(
+            &dir.0,
+            "0.3.2",
+            launch(1).borrowed(),
+            started + ELECTION_TIMEOUT,
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(matches!(
+            election,
+            Election::Independent { warning: Some(warning) }
+                if warning.contains("0.3.1") && warning.contains("0.3.2")
+        ));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn wire_version_mismatch_is_rejected_without_admission_and_falls_back_to_independent() {
+        let dir = TestDir::new();
+        let request = launch(1);
+        let Election::Master(master) = elect_before_for_version(
+            &dir.0,
+            "0.3.1",
+            request.borrowed(),
+            Instant::now() + ELECTION_TIMEOUT,
+        )
+        .unwrap() else {
+            panic!("expected a cold start");
+        };
+        let server = master
+            .listen(|_, _| panic!("mismatched version was admitted"))
+            .unwrap();
+
+        // Direct wire checks: both wrong version and missing version must be
+        // rejected.
+        let endpoint = read_endpoint(&master.endpoint_path).unwrap();
+        for payload in [
+            serde_json::to_value(request.wire_request("0.3.2")).unwrap(),
+            serde_json::json!({
+                "cwd": request.cwd,
+                "environment": request.environment,
+                "umask": request.umask,
+            }),
+        ] {
+            let mut stream = connect_endpoint(&endpoint).unwrap();
+            write_frame(&mut stream, &payload, MAX_REQUEST_BYTES).unwrap();
+            assert!(matches!(
+                read_frame(&mut stream, MAX_REPLY_BYTES, HANDSHAKE_TIMEOUT).unwrap(),
+                LaunchReply::VersionMismatch { server_version } if server_version == "0.3.1"
+            ));
+        }
+
+        // Client fallback check: if an endpoint claims 0.3.2 but the server
+        // enforces 0.3.1, the client receives VersionMismatch and opens an
+        // independent window.
+        let (lock_path, endpoint_path) = version_paths(&dir.0, "0.3.2");
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        lock.try_lock().unwrap();
+        let spoofed_endpoint = encode_endpoint(
+            endpoint.port,
+            endpoint.client_token,
+            endpoint.server_token,
+            "0.3.2",
+        )
+        .unwrap();
+        fs::write(&endpoint_path, spoofed_endpoint).unwrap();
+
+        let election = elect_before_for_version(
+            &dir.0,
+            "0.3.2",
+            request.borrowed(),
+            Instant::now() + ELECTION_TIMEOUT,
+        )
+        .unwrap();
+        assert!(matches!(
+            election,
+            Election::Independent { warning: Some(warning) }
+                if warning.contains("0.3.1") && warning.contains("0.3.2")
+        ));
+        assert_eq!(server.admission.lock().next_id, 0);
     }
 
     #[cfg(unix)]
@@ -1025,8 +1462,11 @@ mod tests {
             .listen(|_, _| panic!("legacy command was admitted"))
             .unwrap();
         for command in [vec!["legacy command".into(), OsString::new()], Vec::new()] {
-            let mut stream = connect(&master.endpoint_path).unwrap();
+            let mut stream = connect(&master.endpoint_path, LAUNCH_VERSION)
+                .ok()
+                .expect("expected matching version connection");
             let legacy_request = WireLaunch {
+                version: LAUNCH_VERSION,
                 shell: &request,
                 command: Some(command),
             };
@@ -1169,17 +1609,18 @@ mod tests {
     }
 
     #[test]
-    fn election_timeout_reports_the_invalid_endpoint() {
+    fn election_timeout_falls_back_to_independent_window_with_endpoint_warning() {
         let dir = TestDir::new();
         let Election::Master(master) = elect_in(&dir.0, launch(0).borrowed()).unwrap() else {
             panic!("fresh election did not elect a master");
         };
         fs::write(&master.endpoint_path, b"short").unwrap();
-        let Err(error) = elect_before(&dir.0, launch(1).borrowed(), Instant::now()) else {
-            panic!("invalid endpoint unexpectedly accepted");
-        };
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(error.to_string().contains("incomplete term41 endpoint"));
+        assert!(matches!(
+            elect_before(&dir.0, launch(1).borrowed(), Instant::now()).unwrap(),
+            Election::Independent { warning: Some(warning) }
+                if warning.contains("timed out waiting for the term41 master")
+                    && warning.contains("incomplete term41 endpoint")
+        ));
     }
 
     #[test]
@@ -1223,6 +1664,7 @@ mod tests {
             async || Err(io::Error::other("injected listener failure")),
             [0; TOKEN_BYTES],
             [0; TOKEN_BYTES],
+            LAUNCH_VERSION,
             Arc::new(Mutex::new(Admission::default())),
             |_, _| panic!("the failed listener accepted a launch"),
             move || drop(master),
@@ -1249,7 +1691,7 @@ mod tests {
     #[test]
     fn an_unusable_election_lock_does_not_prevent_startup() {
         let dir = TestDir::new();
-        let lock = dir.0.join("master.lock");
+        let (lock, _) = version_paths(&dir.0, LAUNCH_VERSION);
         fs::create_dir(&lock).unwrap();
         assert!(matches!(
             elect_in(&dir.0, launch(0).borrowed()).unwrap(),
@@ -1291,6 +1733,7 @@ mod tests {
         let (send, stopped) = mpsc::channel();
         let server = listen_at(
             &dir.0.join("endpoint"),
+            LAUNCH_VERSION,
             |_, _| panic!("unexpected launch"),
             move || send.send(()).unwrap(),
         )
@@ -1346,6 +1789,7 @@ mod tests {
                     accept,
                     [0; TOKEN_BYTES],
                     [0; TOKEN_BYTES],
+                    LAUNCH_VERSION,
                     admission,
                     |_, _| panic!("silent client was admitted"),
                     || {},
@@ -1408,9 +1852,16 @@ mod tests {
         let server = master
             .listen(|_, _| panic!("launch admitted after shutdown"))
             .unwrap();
-        let mut stream = connect(&master.endpoint_path).unwrap();
+        let mut stream = connect(&master.endpoint_path, LAUNCH_VERSION)
+            .ok()
+            .expect("expected matching version connection");
         assert!(server.close_if_idle());
-        write_frame(&mut stream, &request.wire_request(), MAX_REQUEST_BYTES).unwrap();
+        write_frame(
+            &mut stream,
+            &request.wire_request(LAUNCH_VERSION),
+            MAX_REQUEST_BYTES,
+        )
+        .unwrap();
         assert!(matches!(
             read_frame(&mut stream, MAX_REPLY_BYTES, HANDSHAKE_TIMEOUT).unwrap(),
             LaunchReply::Retry
@@ -1494,7 +1945,7 @@ mod tests {
                 let _ = blocked.recv();
             });
             waiting.await.unwrap();
-            let bytes = serde_json::to_vec(&launch(1).wire_request()).unwrap();
+            let bytes = serde_json::to_vec(&launch(1).wire_request(LAUNCH_VERSION)).unwrap();
             let budget = Arc::new(Semaphore::new(2 * bytes.len()));
             for shutdown in [false, true] {
                 let admission = Admission {
@@ -1518,7 +1969,7 @@ mod tests {
                         .unwrap(),
                 };
                 let notify = |_, _| panic!("delayed request was admitted");
-                let request = launch_request(frame, &server.admission, &notify);
+                let request = launch_request(frame, LAUNCH_VERSION, &server.admission, &notify);
                 tokio::pin!(request);
                 if shutdown {
                     std::future::poll_fn(|cx| {
@@ -1702,8 +2153,15 @@ mod tests {
             .unwrap();
         server.admission.lock().launch_timeout = Duration::from_millis(50);
 
-        let mut stream = connect(&master.endpoint_path).unwrap();
-        write_frame(&mut stream, &launch(1).wire_request(), MAX_REQUEST_BYTES).unwrap();
+        let mut stream = connect(&master.endpoint_path, LAUNCH_VERSION)
+            .ok()
+            .expect("expected matching version connection");
+        write_frame(
+            &mut stream,
+            &launch(1).wire_request(LAUNCH_VERSION),
+            MAX_REQUEST_BYTES,
+        )
+        .unwrap();
         let id = launch_rx.recv_timeout(HANDSHAKE_TIMEOUT).unwrap();
         assert!(matches!(
             read_frame(&mut stream, MAX_REPLY_BYTES, HANDSHAKE_TIMEOUT).unwrap(),
@@ -1724,15 +2182,31 @@ mod tests {
         let server = master
             .listen(move |id, _| launch_tx.send(id).is_ok())
             .unwrap();
-        let mut first = connect(&master.endpoint_path).unwrap();
-        write_frame(&mut first, &launch(1).wire_request(), MAX_REQUEST_BYTES).unwrap();
+        let mut first = connect(&master.endpoint_path, LAUNCH_VERSION)
+            .ok()
+            .expect("expected matching version connection");
+        write_frame(
+            &mut first,
+            &launch(1).wire_request(LAUNCH_VERSION),
+            MAX_REQUEST_BYTES,
+        )
+        .unwrap();
         let first_id = launch_rx.recv_timeout(HANDSHAKE_TIMEOUT).unwrap();
 
         // Complete this handshake without sending a request, as if the client
         // stalled.
-        let stalled = connect(&master.endpoint_path).unwrap();
-        let mut second = connect(&master.endpoint_path).unwrap();
-        write_frame(&mut second, &launch(2).wire_request(), MAX_REQUEST_BYTES).unwrap();
+        let stalled = connect(&master.endpoint_path, LAUNCH_VERSION)
+            .ok()
+            .expect("expected matching version connection");
+        let mut second = connect(&master.endpoint_path, LAUNCH_VERSION)
+            .ok()
+            .expect("expected matching version connection");
+        write_frame(
+            &mut second,
+            &launch(2).wire_request(LAUNCH_VERSION),
+            MAX_REQUEST_BYTES,
+        )
+        .unwrap();
         let second_id = launch_rx.recv_timeout(HANDSHAKE_TIMEOUT / 2).unwrap();
         assert_ne!(first_id, second_id);
         server.complete(second_id, LaunchReply::Opened);

@@ -236,8 +236,10 @@ default features, use:
 cargo install --git https://github.com/Jesterhearts/term41.git --tag 0.3.1 --locked --no-default-features term41
 ```
 
-After upgrading, close all term41 windows before launching the new version. Otherwise, the running
-process may open the new window.
+New versions match only running term41 processes of the same version when opening additional
+windows. After upgrading while an older version is still open, launching the new version starts a
+separate process for the new version instead of opening a window in the older process. If term41
+cannot locate a matching launcher, it opens an individual window.
 
 From a local checkout, use:
 
