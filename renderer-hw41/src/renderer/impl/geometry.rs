@@ -227,10 +227,11 @@ pub(super) struct RenderGeometry {
     pub(super) terminal_dirty_rects: Vec<LayerRect>,
     pub(super) terminal_decorations: BgGeometry,
     pub(super) terminal_cursor: BgGeometry,
+    pub(super) status_line: PaintLayer,
     pub(super) chrome: PaintLayer,
     pub(super) terminal: PaintLayer,
     pub(super) overlays: [PaintLayer; OverlayLayer::COUNT],
-    pub(super) bell_and_status: PaintLayer,
+    pub(super) bell: PaintLayer,
     pub(super) dragged_tab: PaintLayer,
     pub(super) tab_tooltip: PaintLayer,
 }
@@ -242,8 +243,9 @@ impl RenderGeometry {
         self.terminal_cursor.clear();
         for layer in [
             &mut self.terminal,
+            &mut self.status_line,
             &mut self.chrome,
-            &mut self.bell_and_status,
+            &mut self.bell,
             &mut self.dragged_tab,
             &mut self.tab_tooltip,
         ]

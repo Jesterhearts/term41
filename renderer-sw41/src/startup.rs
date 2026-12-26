@@ -135,7 +135,7 @@ mod tests {
             Instant::now(),
             &mut None,
         );
-        super::painter::paint_overlay_passes(painter, &mut scene, snap, layout, Duration::ZERO);
+        super::painter::paint_overlay_passes(painter, &mut scene, layout, Duration::ZERO);
         scene.ime_anchor
     }
 
@@ -258,6 +258,106 @@ mod tests {
         assert_eq!(dragged[pixel], flashed_drag[pixel]);
         assert_ne!(normal[pixel], flashed_normal[pixel]);
         assert_ne!(dragged[0], flashed_drag[0]);
+    }
+
+    #[test]
+    fn visual_bell_tints_status_line_border_in_single_and_split_frames() {
+        use renderer41::frame_state::PaneFrame;
+        use renderer41::frame_state::SplitFrame;
+        use view41::ViewId;
+        use view41::ViewRect;
+
+        let now = Instant::now();
+        let fonts = FontSystem::embedded(16.0, 1);
+        let width = fonts.cell_width() * 12;
+        let cell_h = fonts.cell_height();
+        let height = cell_h * 2;
+        let mut snap = test_snapshot(12, 1, &[0]);
+        snap.total_rows = 2;
+        snap.status_line_row = Some(1);
+        snap.cursor = None;
+        let border = Srgb::new(200, 40, 40);
+        let palette = std::sync::Arc::make_mut(&mut snap.palette);
+        palette.bg = Srgb::new(0, 0, 0);
+        palette.status_line_fg_override = Some(border);
+        palette.status_line_bg_override = Some(Srgb::new(0, 0, 0));
+        snap.rows
+            .push(renderer41::paint::local_status_line_row("", 12, 1, 2, &snap.palette).into());
+
+        let mut painter = Painter::terminal(fonts, now);
+        let border_pixel = (cell_h * width + width / 2) as usize;
+
+        let mut single_plain = vec![0; (width * height) as usize];
+        painter.draw(
+            &mut single_plain,
+            (width, height),
+            test_frame(&snap, &[], now),
+            &Overlays::default().resolve(),
+            StartupChrome {
+                sampled_at: Some(now),
+                ..StartupChrome::default()
+            },
+        );
+        assert_eq!(single_plain[border_pixel], pack_rgb(border));
+
+        painter.bell(now);
+        let mut single_bell = vec![0; (width * height) as usize];
+        painter.draw(
+            &mut single_bell,
+            (width, height),
+            test_frame(&snap, &[], now),
+            &Overlays::default().resolve(),
+            StartupChrome {
+                sampled_at: Some(now),
+                ..StartupChrome::default()
+            },
+        );
+        assert_ne!(single_bell[border_pixel], pack_rgb(border));
+
+        let split_w = width * 2;
+        let panes = [
+            PaneFrame {
+                view_id: ViewId(1),
+                rect: ViewRect::new(0, 0, width, height),
+                focused: true,
+                terminal: TerminalFrame {
+                    view_id: ViewId(1),
+                    ..test_frame(&snap, &[], now)
+                },
+                command_editor: None,
+            },
+            PaneFrame {
+                view_id: ViewId(2),
+                rect: ViewRect::new(width, 0, width, height),
+                focused: false,
+                terminal: TerminalFrame {
+                    view_id: ViewId(2),
+                    ..test_frame(&snap, &[], now)
+                },
+                command_editor: None,
+            },
+        ];
+        let split = SplitFrame {
+            panes: &panes,
+            dividers: &[],
+            inactive_dim: 0.0,
+        };
+        painter.bell(now);
+        let mut split_bell = vec![0; (split_w * height) as usize];
+        painter.draw_split(
+            &mut split_bell,
+            (split_w, height),
+            split,
+            &Overlays::default().resolve(),
+            StartupChrome {
+                sampled_at: Some(now),
+                ..StartupChrome::default()
+            },
+        );
+        let focused_border = (cell_h * split_w + width / 2) as usize;
+        let unfocused_border = (cell_h * split_w + width + width / 2) as usize;
+        assert_ne!(split_bell[focused_border], pack_rgb(border));
+        assert_eq!(split_bell[unfocused_border], pack_rgb(border));
     }
 
     #[test]

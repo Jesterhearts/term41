@@ -651,6 +651,19 @@ fn paint_single_pane(
         surface_alpha,
     );
 
+    if snap.status_line_row.is_some() {
+        paint_status_line_chrome(
+            &mut painter.font_system,
+            &mut painter.glyph_cache,
+            snap,
+            &mut painter.pane_scratch,
+            pane_w,
+            pane_h,
+            &layout,
+            surface_alpha,
+        );
+    }
+
     if pane.focused
         && let Some(bell) = bell
     {
@@ -661,19 +674,6 @@ fn paint_single_pane(
             rect_i32(0.0, 0.0, pane_w as f32, pane_h as f32),
             bell.color,
             bell.alpha,
-            surface_alpha,
-        );
-    }
-
-    if snap.status_line_row.is_some() {
-        paint_status_line_chrome(
-            &mut painter.font_system,
-            &mut painter.glyph_cache,
-            snap,
-            &mut painter.pane_scratch,
-            pane_w,
-            pane_h,
-            &layout,
             surface_alpha,
         );
     }

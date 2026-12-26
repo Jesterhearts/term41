@@ -73,7 +73,8 @@ pub(super) struct PaneUploads {
     pub(super) terminal: PaintLayerUpload,
     pub(super) images: [PageGeometryUpload<ImageVertex>; ImageLayer::COUNT],
     pub(super) pane_bg_clear: GeometryUpload,
-    pub(super) bell_and_status: PaintLayerUpload,
+    pub(super) status_line: PaintLayerUpload,
+    pub(super) bell: GeometryUpload,
     pub(super) local_overlays: PaintLayerUpload,
     pub(super) pane_dim: GeometryUpload,
 }
@@ -85,7 +86,8 @@ pub(super) struct PaneGpuState {
     pub(super) geometry: RenderGeometry,
     pub(super) image_geometry: [ImageGeometry; ImageLayer::COUNT],
     pub(super) pane_bg_clear_geometry: BgGeometry,
-    pub(super) bell_and_status_geometry: PaintLayer,
+    pub(super) status_line_geometry: PaintLayer,
+    pub(super) bell_geometry: BgGeometry,
     pub(super) local_overlay_geometry: PaintLayer,
     pub(super) pane_dim_geometry: BgGeometry,
     pub(super) uploads: PaneUploads,
@@ -141,7 +143,8 @@ impl PaneGpuState {
             geometry: RenderGeometry::default(),
             image_geometry: Default::default(),
             pane_bg_clear_geometry: BgGeometry::default(),
-            bell_and_status_geometry: PaintLayer::default(),
+            status_line_geometry: PaintLayer::default(),
+            bell_geometry: BgGeometry::default(),
             local_overlay_geometry: PaintLayer::default(),
             pane_dim_geometry: BgGeometry::default(),
             uploads: PaneUploads::default(),
@@ -623,7 +626,8 @@ impl Renderer {
 
             pane_state.geometry.clear();
             pane_state.pane_bg_clear_geometry.clear();
-            pane_state.bell_and_status_geometry.clear();
+            pane_state.status_line_geometry.clear();
+            pane_state.bell_geometry.clear();
             pane_state.local_overlay_geometry.clear();
             pane_state.pane_dim_geometry.clear();
 
@@ -672,8 +676,18 @@ impl Renderer {
                 combined_text_blink = combined_text_blink.into_iter().chain(text_deadline).min();
             }
 
-            // Paint visual bell before status line chrome and pane overlays to
-            // match single-pane pass ordering.
+            // Status line border and marker live in terminal space so
+            // post-processing shaders warp them with the status line row.
+            if snap.status_line_row.is_some() {
+                render_status_line_chrome(
+                    &mut uploader,
+                    font_system,
+                    snap,
+                    pane_w as f32,
+                    &pane_layout,
+                    &mut pane_state.status_line_geometry,
+                );
+            }
             if pane.focused
                 && let Some(bell) = bell
             {
@@ -683,18 +697,8 @@ impl Renderer {
                     pane_w as f32,
                     pane_h as f32,
                     pack_color(&bell.color, bell.alpha),
-                    &mut pane_state.bell_and_status_geometry.bg.vertices,
-                    &mut pane_state.bell_and_status_geometry.bg.indices,
-                );
-            }
-            if snap.status_line_row.is_some() {
-                render_status_line_chrome(
-                    &mut uploader,
-                    font_system,
-                    snap,
-                    pane_w as f32,
-                    &pane_layout,
-                    &mut pane_state.bell_and_status_geometry,
+                    &mut pane_state.bell_geometry.vertices,
+                    &mut pane_state.bell_geometry.indices,
                 );
             }
 
@@ -1026,11 +1030,19 @@ fn upload_pane_geometry(
         &pane.pane_bg_clear_geometry.vertices,
         &pane.pane_bg_clear_geometry.indices,
     );
-    pane.uploads.bell_and_status.upload(
+    pane.uploads.status_line.upload(
         device,
         queue,
-        &pane.bell_and_status_geometry,
-        ("pane_bell_status_bg", "pane_bell_status_idx"),
+        &pane.status_line_geometry,
+        ("pane_status_line_bg", "pane_status_line_idx"),
+    );
+    pane.uploads.bell.upload(
+        device,
+        queue,
+        "pane_bell_bg",
+        "pane_bell_idx",
+        &pane.bell_geometry.vertices,
+        &pane.bell_geometry.indices,
     );
     pane.uploads.local_overlays.upload(
         device,
@@ -1128,8 +1140,8 @@ fn submit_split_passes(
         );
     }
 
-    // Encode pane-local bell, status chrome, find/preedit/completion overlays,
-    // and inactive pane dimming on `view` clipped to each pane rectangle.
+    // Encode pane-local bell, find/preedit/completion overlays, and inactive
+    // pane dimming on `view` clipped to each pane rectangle.
     encode_pane_local_overlays(renderer, &mut encoder, view, panes);
 
     // Encode window-level overlays above all panes.
@@ -1367,6 +1379,24 @@ fn encode_split_terminal_scene(
         ) {
             return false;
         }
+
+        if pane.uploads.status_line.bg.has_indices || pane.uploads.status_line.fg.is_drawable() {
+            let mut pass = frame::surface_content_pass(encoder, target);
+            set_pane_viewport(&mut pass, rect);
+            frame::draw_bg_upload(
+                &mut pass,
+                &renderer.pipelines.bg_pipeline.overlay,
+                &pane.screen_size_bind_group,
+                &pane.uploads.status_line.bg,
+            );
+            frame::draw_fg_upload(
+                &mut pass,
+                &renderer.pipelines.fg_pipeline,
+                &pane.screen_size_bind_group,
+                &renderer.glyph_atlas,
+                &pane.uploads.status_line.fg,
+            );
+        }
     }
 
     if renderer.divider_upload.has_indices {
@@ -1390,8 +1420,7 @@ fn encode_pane_local_overlays(
 ) {
     let any_pane_overlay = panes.iter().any(|meta| {
         renderer.pane_caches.get(&meta.view_id).is_some_and(|pane| {
-            pane.uploads.bell_and_status.bg.has_indices
-                || pane.uploads.bell_and_status.fg.is_drawable()
+            pane.uploads.bell.has_indices
                 || pane.uploads.local_overlays.bg.has_indices
                 || pane.uploads.local_overlays.fg.is_drawable()
                 || (pane.has_dim && pane.uploads.pane_dim.has_indices)
@@ -1410,21 +1439,25 @@ fn encode_pane_local_overlays(
             continue;
         }
         set_pane_viewport(&mut pass, pane.rect);
-        for layer in [&pane.uploads.bell_and_status, &pane.uploads.local_overlays] {
-            frame::draw_bg_upload(
-                &mut pass,
-                &renderer.pipelines.bg_pipeline.overlay,
-                &pane.screen_size_bind_group,
-                &layer.bg,
-            );
-            frame::draw_fg_upload(
-                &mut pass,
-                &renderer.pipelines.fg_pipeline,
-                &pane.screen_size_bind_group,
-                &renderer.glyph_atlas,
-                &layer.fg,
-            );
-        }
+        frame::draw_bg_upload(
+            &mut pass,
+            &renderer.pipelines.bg_pipeline.overlay,
+            &pane.screen_size_bind_group,
+            &pane.uploads.bell,
+        );
+        frame::draw_bg_upload(
+            &mut pass,
+            &renderer.pipelines.bg_pipeline.overlay,
+            &pane.screen_size_bind_group,
+            &pane.uploads.local_overlays.bg,
+        );
+        frame::draw_fg_upload(
+            &mut pass,
+            &renderer.pipelines.fg_pipeline,
+            &pane.screen_size_bind_group,
+            &renderer.glyph_atlas,
+            &pane.uploads.local_overlays.fg,
+        );
         if pane.has_dim {
             frame::draw_bg_upload(
                 &mut pass,

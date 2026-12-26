@@ -280,7 +280,7 @@ pub(super) fn build_render_geometry(
     );
 
     if let Some(bell) = scene.bell {
-        let bg = &mut geometry.bell_and_status.bg;
+        let bg = &mut geometry.bell.bg;
         push_rect(
             0.0,
             0.0,
@@ -291,14 +291,14 @@ pub(super) fn build_render_geometry(
             &mut bg.indices,
         );
     }
-    if scene.status_line {
+    if snap.status_line_row.is_some() {
         render_status_line_chrome(
             &mut uploader,
             font_system,
             snap,
             surface_size.0,
             layout,
-            &mut geometry.bell_and_status,
+            &mut geometry.status_line,
         );
     }
     let elapsed = now.saturating_duration_since(renderer.timers.app_started);
@@ -466,6 +466,12 @@ pub(super) fn upload_render_geometry(renderer: &mut Renderer) {
         &geometry.terminal,
         ("terminal_bg_verts", "terminal_bg_idx"),
     );
+    renderer.uploads.status_line.upload(
+        device,
+        queue,
+        &geometry.status_line,
+        ("status_line_bg", "status_line_indices"),
+    );
     renderer
         .uploads
         .chrome
@@ -479,10 +485,7 @@ pub(super) fn upload_render_geometry(renderer: &mut Renderer) {
         );
     }
     for (upload, paint) in [
-        (
-            &mut renderer.uploads.bell_and_status,
-            &geometry.bell_and_status,
-        ),
+        (&mut renderer.uploads.bell, &geometry.bell),
         (&mut renderer.uploads.dragged_tab, &geometry.dragged_tab),
         (&mut renderer.uploads.tab_tooltip, &geometry.tab_tooltip),
     ] {
@@ -578,7 +581,7 @@ fn encode_overlays(
 
 fn overlay_uploads(uploads: &RendererUploads) -> [&super::uploads::PaintLayerUpload; 8] {
     OverlayPass::ORDER.map(|pass| match pass {
-        OverlayPass::BellAndStatus => &uploads.bell_and_status,
+        OverlayPass::Bell => &uploads.bell,
         OverlayPass::Layer(layer) => &uploads.overlays[layer as usize],
         OverlayPass::DraggedTab => &uploads.dragged_tab,
         OverlayPass::TabTooltip => &uploads.tab_tooltip,
@@ -591,7 +594,7 @@ fn hardware_orders_overlay_uploads_back_to_front() {
     let uploads = RendererUploads::default();
     let layers = overlay_uploads(&uploads);
     let expected = [
-        &uploads.bell_and_status,
+        &uploads.bell,
         &uploads.overlays[OverlayLayer::Terminal as usize],
         &uploads.dragged_tab,
         &uploads.overlays[OverlayLayer::Overlay as usize],
@@ -606,6 +609,308 @@ fn hardware_orders_overlay_uploads_back_to_front() {
             .zip(expected)
             .all(|(actual, expected)| std::ptr::eq(actual, expected))
     );
+    assert!(
+        layers
+            .into_iter()
+            .all(|layer| !std::ptr::eq(layer, &uploads.status_line))
+    );
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a graphics adapter"]
+fn status_line_highlight_and_marker_run_through_post_process_shaders() {
+    use config41::BuiltinShader;
+    use config41::ShaderSource;
+    use palette::Srgb;
+    use wgpu::TextureFormat;
+    use wgpu::util::DeviceExt;
+
+    use super::geometry::PaintLayer;
+    use super::pipelines::build_pipeline_for_format;
+    use super::vertices::pack_color;
+    use crate::renderer::background;
+    use crate::renderer::post_process::PostProcess;
+    use crate::renderer::post_process::PostProcessFrameInput;
+
+    let (device, queue) = crate::graphics_device();
+    let format = TextureFormat::Rgba8Unorm;
+    let mut fonts = FontSystem::embedded(16.0, 1);
+    fonts.set_cell_dimensions(8, 16).unwrap();
+
+    let tab_bar_h = renderer41::layout::tab_bar_height(fonts.cell_height());
+    let gutter = renderer41::compute_gutter_width(fonts.cell_width());
+    let width = gutter + 16 * fonts.cell_width();
+    let height = tab_bar_h + 4 * fonts.cell_height();
+
+    let mut snap = super::tests::snapshot(16, 3);
+    snap.total_rows = 4;
+    snap.status_line_row = Some(3);
+    snap.cursor = None;
+    let border_rgb = Srgb::new(255, 0, 0);
+    let status_bg = Srgb::new(0, 0, 0);
+    std::sync::Arc::make_mut(&mut snap.palette).bg = Srgb::new(0, 0, 0);
+    std::sync::Arc::make_mut(&mut snap.palette).status_line_fg_override = Some(border_rgb);
+    std::sync::Arc::make_mut(&mut snap.palette).status_line_bg_override = Some(status_bg);
+    snap.rows
+        .push(renderer41::paint::local_status_line_row("", 16, 3, 2, &snap.palette).into());
+
+    let layout = FrameLayout::for_snapshot(&fonts, gutter, true, height, &snap);
+    let screen_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("test_screen_size"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let screen_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("test_screen_uniform"),
+        contents: bytemuck::cast_slice(&[width as f32, height as f32, 0.0, 0.0]),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let screen = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("test_screen_bg"),
+        layout: &screen_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: screen_uniform.as_entire_binding(),
+        }],
+    });
+
+    let mut glyph_atlas = GlyphAtlas::new(&device);
+    let image_atlas = ImageAtlas::new(&device);
+    let pipelines = build_pipeline_for_format(
+        format,
+        &device,
+        None,
+        &screen_layout,
+        &background::bind_group_layout(&device),
+        glyph_atlas.bind_group_layout(),
+        image_atlas.bind_group_layout(),
+    );
+    let nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
+        ..Default::default()
+    });
+    let linear = device.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let layer = TerminalLayer::new(
+        &device,
+        image_atlas.bind_group_layout(),
+        &nearest,
+        format,
+        width,
+        height,
+    );
+
+    glyph_atlas.begin_frame(snap.drcs_generation);
+    let mut status_geometry = PaintLayer::default();
+    let mut uploader = GlyphUploader {
+        device: &device,
+        queue: &queue,
+        atlas: &mut glyph_atlas,
+    };
+    render_status_line_chrome(
+        &mut uploader,
+        &mut fonts,
+        &snap,
+        width as f32,
+        &layout,
+        &mut status_geometry,
+    );
+    let mut chrome_geometry = PaintLayer::default();
+    push_rect(
+        0.0,
+        0.0,
+        width as f32,
+        tab_bar_h as f32,
+        pack_color(&Srgb::new(0, 255, 0), 255),
+        &mut chrome_geometry.bg.vertices,
+        &mut chrome_geometry.bg.indices,
+    );
+
+    let mut uploads = RendererUploads::default();
+    uploads.status_line.upload(
+        &device,
+        &queue,
+        &status_geometry,
+        ("status_line_bg", "status_line_indices"),
+    );
+    uploads
+        .chrome
+        .upload(&device, &queue, &chrome_geometry, ("bg_verts", "bg_idx"));
+
+    let pp_layout = crate::renderer::filterable_texture_layout(&device, "test_pp_tex");
+    let mut post_process =
+        PostProcess::new(&device, format, pp_layout, nearest, linear, Instant::now());
+    let dst = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test_status_dst"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let dst_view = dst.create_view(&Default::default());
+
+    let readback = |device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture| {
+        let bytes_per_row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test_readback"),
+            size: u64::from(bytes_per_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            texture.size(),
+        );
+        queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mut out = Vec::with_capacity((width * height) as usize);
+        for row in 0..height as usize {
+            let row_start = row * bytes_per_row as usize;
+            for col in 0..width as usize {
+                let offset = row_start + col * 4;
+                out.push([
+                    data[offset],
+                    data[offset + 1],
+                    data[offset + 2],
+                    data[offset + 3],
+                ]);
+            }
+        }
+        drop(data);
+        buffer.unmap();
+        out
+    };
+
+    let render_with_shaders = |post_process: &mut PostProcess, sources: &[ShaderSource]| {
+        let warnings = post_process.set_shaders(&device, sources);
+        assert!(
+            warnings.is_empty(),
+            "unexpected shader warnings: {warnings:?}"
+        );
+        post_process.prepare_frame(
+            &device,
+            &queue,
+            PostProcessFrameInput {
+                surface_width: width,
+                surface_height: height,
+                tab_bar_height: layout.tab_bar_h,
+                opacity: 1.0,
+                focused: true,
+                now: Instant::now(),
+                snap: &snap,
+                layout: &layout,
+                cursor_shape: None,
+            },
+        );
+        let scene = TerminalScene {
+            device: &device,
+            queue: &queue,
+            screen: &screen,
+            background_pipeline: &pipelines.bg_pipeline,
+            layer_pipeline: &pipelines.layer_pipeline,
+            glyph_pipeline: &pipelines.fg_pipeline,
+            image_pipeline: &pipelines.image_pipeline,
+            glyph_atlas: &glyph_atlas,
+            image_atlas: &image_atlas,
+            layer: &layer,
+            uploads: &uploads,
+            wallpaper: None,
+        };
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let scene_view = post_process.scene_view().expect("active shader scene view");
+        assert!(encode_terminal_scene(&mut encoder, scene_view, &scene));
+        post_process.encode(&mut encoder, &dst_view, wgpu::Color::BLACK);
+        encode_chrome(&mut encoder, &dst_view, &scene);
+        queue.submit([encoder.finish()]);
+        readback(&device, &queue, &dst)
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let invert_path = dir.path().join("invert.glsl");
+    std::fs::write(
+        &invert_path,
+        r#"
+        void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+            vec2 uv = fragCoord / iResolution.xy;
+            vec4 c = texture(iChannel0, uv);
+            fragColor = vec4(1.0 - c.rgb, c.a);
+        }
+        "#,
+    )
+    .unwrap();
+
+    let inverted = render_with_shaders(&mut post_process, &[ShaderSource::Path(invert_path)]);
+    let status_top = tab_bar_h as usize + 3 * fonts.cell_height() as usize;
+    let border_px = renderer41::layout::status_border_thickness(layout.cell_h) as usize;
+    // Tab bar stays unshaded green.
+    assert_eq!(inverted[4 * width as usize + 8], [0, 255, 0, 255]);
+    // Status line border was red [255, 0, 0] and becomes cyan [0, 255, 255].
+    assert_eq!(
+        inverted[status_top * width as usize + (width as usize / 2)],
+        [0, 255, 255, 255]
+    );
+    // Gutter marker glyph was tinted red over black, so after inversion it
+    // shows shaded pixels distinct from the inverted black background [255; 3].
+    let mut marker_shaded = false;
+    for y in (status_top + border_px)..(height as usize - border_px) {
+        for x in border_px..gutter as usize {
+            let px = inverted[y * width as usize + x];
+            if px[0] < 255 && px[1] == 255 && px[2] == 255 {
+                marker_shaded = true;
+            }
+        }
+    }
+    assert!(
+        marker_shaded,
+        "status line gutter marker should pass through terminal shaders"
+    );
+
+    let crt = render_with_shaders(
+        &mut post_process,
+        &[ShaderSource::Builtin(BuiltinShader::Crt)],
+    );
+    // Tab bar still stays unshaded green.
+    assert_eq!(crt[4 * width as usize + 8], [0, 255, 0, 255]);
+    // CRT rounded bezel clips the bottom-left status border corner to black.
+    assert_eq!(crt[(height as usize - 1) * width as usize], [0, 0, 0, 255]);
+    glyph_atlas.end_frame();
 }
 
 pub(super) struct TerminalScene<'a> {
@@ -707,12 +1012,42 @@ pub(super) fn encode_terminal_scene(
         }
     }
 
-    submit_image_pass(
+    if !submit_image_pass(
         scene,
         encoder,
         view,
         &scene.uploads.images[ImageLayer::Over as usize],
-    )
+    ) {
+        return false;
+    }
+
+    encode_status_line(encoder, view, scene);
+    true
+}
+
+fn encode_status_line(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    scene: &TerminalScene<'_>,
+) {
+    let status_line = &scene.uploads.status_line;
+    if !status_line.bg.has_indices && !status_line.fg.is_drawable() {
+        return;
+    }
+    let mut pass = surface_content_pass(encoder, view);
+    draw_bg_upload(
+        &mut pass,
+        &scene.background_pipeline.overlay,
+        scene.screen,
+        &status_line.bg,
+    );
+    draw_fg_upload(
+        &mut pass,
+        scene.glyph_pipeline,
+        scene.screen,
+        scene.glyph_atlas,
+        &status_line.fg,
+    );
 }
 
 pub(super) fn encode_chrome(

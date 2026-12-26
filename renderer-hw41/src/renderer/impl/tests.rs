@@ -78,6 +78,7 @@ fn wayland_frames() {
     initial_screen_uniform_matches_the_configured_surface(&event_loop);
     frame_waits_are_local_to_each_window(&event_loop);
     dragged_tab_paints_over_the_visual_bell(&event_loop);
+    crt_shader_warps_status_line_highlight_in_single_and_split_frames(&event_loop);
     #[cfg(feature = "oxideav")]
     wallpaper_replays_presented_chrome(&event_loop);
     resize_during_acquisition(&event_loop);
@@ -95,6 +96,165 @@ fn wayland_frames() {
     frozen_terminal_retries_incomplete_rows(&event_loop);
     terminal_rows_reuse_pixels_after_an_oversized_glyph(&event_loop);
     changing_snapshots_and_completed_rows_keep_glyph_retries_scheduled(&event_loop);
+}
+
+#[cfg(target_os = "linux")]
+fn crt_shader_warps_status_line_highlight_in_single_and_split_frames(
+    event_loop: &winit::event_loop::EventLoop<()>
+) {
+    use config41::BuiltinShader;
+    use config41::ShaderSource;
+    use renderer41::frame_state::PaneFrame;
+    use renderer41::frame_state::SplitFrame;
+    use view41::ViewRect;
+
+    let started = Instant::now();
+    let mut fonts = FontSystem::embedded(16.0, 1);
+    fonts.set_cell_dimensions(8, 16).unwrap();
+    let bar_h = renderer41::layout::tab_bar_height(fonts.cell_height());
+    let size = PhysicalSize::new(320, bar_h + 6 * fonts.cell_height());
+    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
+    renderer.resize(size);
+
+    let make_status_snap = |cols: u32, rows: u32| {
+        let mut snap = snapshot(cols, rows);
+        snap.total_rows = rows + 1;
+        snap.status_line_row = Some(rows);
+        snap.cursor = None;
+        let palette = std::sync::Arc::make_mut(&mut snap.palette);
+        palette.bg = palette::Srgb::new(0, 0, 0);
+        palette.status_line_fg_override = Some(palette::Srgb::new(255, 0, 0));
+        palette.status_line_bg_override = Some(palette::Srgb::new(0, 0, 0));
+        snap.rows.push(
+            renderer41::paint::local_status_line_row("status", cols, rows, 2, &snap.palette).into(),
+        );
+        snap
+    };
+
+    let tabs = [TabBarEntry::Tab(renderer41::TabInfo {
+        label: "Shell",
+        active: true,
+        activity: None,
+        drag_left: None,
+    })];
+    let chrome = || FrameChrome {
+        tabs: &tabs,
+        ..FrameChrome::default()
+    };
+    let single_snap = make_status_snap(36, 5);
+    let bottom_y = size.height as usize - 1;
+    let right_x = size.width as usize - 1;
+
+    // Single pane without shader: unwarped status border reaches both bottom
+    // corners.
+    let frame = ready_frame(&mut renderer);
+    let source = frame.0.clone();
+    assert!(
+        renderer
+            .render_frame(
+                frame,
+                &mut fonts,
+                test_frame(&single_snap, started),
+                chrome(),
+                Overlays::default(),
+            )
+            .is_some()
+    );
+    let plain_single = frame_pixels(&renderer, &source);
+    assert_ne!(plain_single[bottom_y][0][..3], [0, 0, 0]);
+    assert_ne!(plain_single[bottom_y][right_x][..3], [0, 0, 0]);
+
+    // Single pane with CRT shader: bezel clips bottom corners of status border
+    // to black.
+    assert!(
+        renderer
+            .set_shaders(&[ShaderSource::Builtin(BuiltinShader::Crt)])
+            .is_empty()
+    );
+    let frame = ready_frame(&mut renderer);
+    let source = frame.0.clone();
+    assert!(
+        renderer
+            .render_frame(
+                frame,
+                &mut fonts,
+                test_frame(&single_snap, started),
+                chrome(),
+                Overlays::default(),
+            )
+            .is_some()
+    );
+    let crt_single = frame_pixels(&renderer, &source);
+    assert_eq!(crt_single[bottom_y][0][..3], [0, 0, 0]);
+    assert_eq!(crt_single[bottom_y][right_x][..3], [0, 0, 0]);
+    // Tab bar remains unaffected by the CRT shader.
+    assert_eq!(
+        crt_single[bar_h as usize / 2],
+        plain_single[bar_h as usize / 2]
+    );
+
+    // Multi-pane split with CRT shader: both panes' status borders pass through
+    // CRT.
+    let content_h = size.height - bar_h;
+    let left_w = size.width / 2 - 1;
+    let right_w = size.width - left_w - 2;
+    let left_snap = make_status_snap(16, 5);
+    let right_snap = make_status_snap(16, 5);
+    let panes = [
+        PaneFrame {
+            view_id: ViewId(10),
+            rect: ViewRect::new(0, bar_h, left_w, content_h),
+            focused: true,
+            terminal: TerminalFrame {
+                view_id: ViewId(10),
+                ..test_frame(&left_snap, started)
+            },
+            command_editor: None,
+        },
+        PaneFrame {
+            view_id: ViewId(11),
+            rect: ViewRect::new(left_w + 2, bar_h, right_w, content_h),
+            focused: false,
+            terminal: TerminalFrame {
+                view_id: ViewId(11),
+                ..test_frame(&right_snap, started)
+            },
+            command_editor: None,
+        },
+    ];
+    let split = || SplitFrame {
+        panes: &panes,
+        dividers: &[],
+        inactive_dim: 0.0,
+    };
+
+    assert!(renderer.set_shaders(&[]).is_empty());
+    let frame = ready_frame(&mut renderer);
+    let source = frame.0.clone();
+    assert!(
+        renderer
+            .render_split_frame(frame, &mut fonts, split(), chrome(), Overlays::default())
+            .is_some()
+    );
+    let plain_split = frame_pixels(&renderer, &source);
+    assert_ne!(plain_split[bottom_y][0][..3], [0, 0, 0]);
+    assert_ne!(plain_split[bottom_y][right_x][..3], [0, 0, 0]);
+
+    assert!(
+        renderer
+            .set_shaders(&[ShaderSource::Builtin(BuiltinShader::Crt)])
+            .is_empty()
+    );
+    let frame = ready_frame(&mut renderer);
+    let source = frame.0.clone();
+    assert!(
+        renderer
+            .render_split_frame(frame, &mut fonts, split(), chrome(), Overlays::default())
+            .is_some()
+    );
+    let crt_split = frame_pixels(&renderer, &source);
+    assert_eq!(crt_split[bottom_y][0][..3], [0, 0, 0]);
+    assert_eq!(crt_split[bottom_y][right_x][..3], [0, 0, 0]);
 }
 
 #[cfg(target_os = "linux")]

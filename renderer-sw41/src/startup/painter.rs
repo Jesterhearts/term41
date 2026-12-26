@@ -539,6 +539,18 @@ pub(super) fn paint_frame_with_alpha(
         None,
         surface_alpha,
     );
+    if snap.status_line_row.is_some() {
+        paint_status_line_chrome(
+            font_system,
+            glyph_cache,
+            snap,
+            buffer,
+            width,
+            height,
+            &layout,
+            surface_alpha,
+        );
+    }
     let mut painter = OverlayPainter::with_alpha(
         font_system,
         glyph_cache,
@@ -546,7 +558,7 @@ pub(super) fn paint_frame_with_alpha(
         (width, height),
         surface_alpha,
     );
-    paint_overlay_passes(&mut painter, &mut scene, snap, &layout, elapsed);
+    paint_overlay_passes(&mut painter, &mut scene, &layout, elapsed);
     let bell_deadline = scene
         .bell
         .map(|_| tab_sampled_at + Duration::from_millis(16));
@@ -572,7 +584,6 @@ pub(super) fn paint_frame_with_alpha(
 pub(super) fn paint_overlay_passes(
     painter: &mut OverlayPainter<'_>,
     scene: &mut FrameOverlayScene<'_>,
-    snap: &TermSnapshot,
     layout: &FrameLayout,
     elapsed: Duration,
 ) {
@@ -580,7 +591,7 @@ pub(super) fn paint_overlay_passes(
     let surface_alpha = painter.surface.surface_alpha;
     for pass in OverlayPass::ORDER {
         match pass {
-            OverlayPass::BellAndStatus => {
+            OverlayPass::Bell => {
                 if let Some(bell) = scene.bell {
                     fill_rect_rgba(
                         painter.surface.pixels,
@@ -589,18 +600,6 @@ pub(super) fn paint_overlay_passes(
                         rect_i32(0.0, 0.0, width as f32, height as f32),
                         bell.color,
                         bell.alpha,
-                        surface_alpha,
-                    );
-                }
-                if scene.status_line {
-                    paint_status_line_chrome(
-                        painter.font_system,
-                        painter.glyph_cache,
-                        snap,
-                        painter.surface.pixels,
-                        width,
-                        height,
-                        layout,
                         surface_alpha,
                     );
                 }

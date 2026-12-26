@@ -43,7 +43,7 @@ impl OverlayLayer {
 /// Paint over the terminal and base tab bar in this back-to-front order.
 #[derive(Clone, Copy)]
 pub enum OverlayPass {
-    BellAndStatus,
+    Bell,
     Layer(OverlayLayer),
     DraggedTab,
     TabTooltip,
@@ -51,7 +51,7 @@ pub enum OverlayPass {
 
 impl OverlayPass {
     pub const ORDER: [Self; 8] = [
-        Self::BellAndStatus,
+        Self::Bell,
         Self::Layer(OverlayLayer::Terminal),
         Self::DraggedTab,
         Self::Layer(OverlayLayer::Overlay),
@@ -76,7 +76,6 @@ pub struct FrameOverlayScene<'a> {
     pub top_overlay: TopPopups,
     pub toast: Option<Overlay>,
     pub dialog: Option<Overlay>,
-    pub status_line: bool,
     pub bell: Option<Srgba<u8>>,
 }
 
@@ -225,7 +224,6 @@ pub fn build_frame_overlay_scene<'a>(
         },
         toast,
         dialog,
-        status_line: snap.status_line_row.is_some(),
         bell,
     }
 }
