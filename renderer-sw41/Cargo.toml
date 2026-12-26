@@ -1,30 +1,65 @@
 [package]
-name    = "renderer-sw41"
+name = "renderer-sw41"
 version = "0.3.1"
 edition = "2024"
 license = "Unlicense"
 
 [dependencies]
 command-data41.workspace = true
-config41.workspace       = true
-font41.workspace         = true
-image41.workspace        = true
-log.workspace            = true
-lru.workspace            = true
-palette.workspace        = true
-renderer41.workspace     = true
-smol_str.workspace       = true
-softbuffer               = { version = "0.4.8", optional = true }
-terminal41.workspace     = true
-utils41                  = { workspace = true, features = ["palette", "web-time"] }
-winit                    = { workspace = true, optional = true }
+config41.workspace = true
+font41.workspace = true
+image41.workspace = true
+log.workspace = true
+lru.workspace = true
+palette.workspace = true
+raw-window-handle = { version = "0.6.2", optional = true }
+renderer41.workspace = true
+smol_str.workspace = true
+softbuffer = { version = "0.4.8", optional = true }
+terminal41.workspace = true
+utils41 = { workspace = true, features = ["palette", "web-time"] }
+winit = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 image41 = { workspace = true, features = ["wallpaper"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true, optional = true }
+memmap2 = { version = "0.9.12", optional = true }
+rustix = { workspace = true, features = ["fs"], optional = true }
+wayland-client = { version = "0.31.15", features = ["dlopen", "system"], optional = true }
+x11rb = { version = "0.14.0", features = ["allow-unsafe-code", "dl-libxcb"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.5", default-features = false, features = ["std"], optional = true }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes", "std"], optional = true }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGColorSpace", "CGDataProvider", "CGImage", "objc2", "std"], optional = true }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSDictionary", "NSGeometry", "NSKeyValueObserving", "NSString", "NSThread", "NSValue", "objc2-core-foundation", "std"], optional = true }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "CATransaction", "objc2-core-foundation", "std"], optional = true }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi"], optional = true }
+
 [features]
 oxideav = ["image41/oxideav"]
-window  = ["dep:softbuffer", "dep:winit", "image41/wallpaper", "terminal41/native-session"]
+window = [
+  "dep:libc",
+  "dep:memmap2",
+  "dep:objc2",
+  "dep:objc2-core-foundation",
+  "dep:objc2-core-graphics",
+  "dep:objc2-foundation",
+  "dep:objc2-quartz-core",
+  "dep:raw-window-handle",
+  "dep:rustix",
+  "dep:softbuffer",
+  "dep:wayland-client",
+  "dep:windows-sys",
+  "dep:winit",
+  "dep:x11rb",
+  "image41/wallpaper",
+  "terminal41/native-session",
+]
 
 [lints]
 workspace = true

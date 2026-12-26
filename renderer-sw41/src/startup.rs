@@ -10,6 +10,8 @@ mod presenter;
 mod raster;
 mod rows;
 mod shaped_rows;
+#[cfg(feature = "window")]
+mod surface;
 mod tab_bar;
 mod wallpaper;
 
@@ -95,6 +97,8 @@ use renderer41::layout::terminal_block_y_offset_rows;
 use renderer41::paint::status_line_marker_glyph;
 #[cfg(test)]
 use smol_str::SmolStr;
+#[cfg(feature = "window")]
+pub use surface::PresentError;
 #[cfg(test)]
 use terminal41::TermSnapshot;
 #[cfg(test)]
