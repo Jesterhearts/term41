@@ -1,0 +1,27 @@
+[package]
+name = "blur41"
+version = "0.3.1"
+edition = "2024"
+license = "Unlicense"
+
+[dependencies]
+raw-window-handle = "0.6.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+wayland-client = { version = "0.31.15", features = ["dlopen", "system"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+wayland-protocols-plasma = { version = "0.3.12", features = ["client"] }
+x11rb = { version = "0.14.0", features = ["allow-unsafe-code", "dl-libxcb"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+log.workspace = true
+objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSResponder", "NSView", "NSWindow", "std"] }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader", "Win32_UI_Controls"] }
+
+[lints]
+workspace = true

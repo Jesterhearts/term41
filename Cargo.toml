@@ -8,6 +8,7 @@ default-run  = "term41"
 
 [workspace]
 members = [
+  "blur41",
   "clip41",
   "command-data41",
   "commands41",
