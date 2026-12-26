@@ -19,7 +19,7 @@ use crate::prompt;
 use crate::screen::ActiveDisplay;
 use crate::selection::is_document_cell_active_match;
 use crate::selection::is_document_cell_match;
-use crate::selection::is_rendered_cell_selected;
+use crate::selection::is_rendered_row_cell_selected;
 use crate::selection::search_active;
 use crate::selection::search_state;
 use crate::view;
@@ -771,6 +771,7 @@ fn snapshot_highlights(
             cols
         };
         let text = grid_row.text();
+        let columns_per_cell = u32::from(grid_row.line_attr.text_layout().0.columns_per_cell());
         // Ordinary rows visit anchors in column order. Lower slices of sized
         // text can jump back to earlier rows, so keep point lookups for those.
         let sequential = grid_row.sized_text.is_empty();
@@ -790,10 +791,12 @@ fn snapshot_highlights(
             if let Some(selection) = &terminal.selection
                 && (terminal.search_selection_cells.is_none() || searchable)
             {
-                selected[index] = is_rendered_cell_selected(
+                let scale = if offset == 0 { columns_per_cell } else { 1 };
+                selected[index] = is_rendered_row_cell_selected(
                     Some(selection),
                     absolute.saturating_sub(offset),
                     col,
+                    scale,
                 );
             }
             if highlight && searchable {

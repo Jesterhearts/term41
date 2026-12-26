@@ -380,7 +380,7 @@ impl CommandArchive {
                         .iter()
                         .filter(|slice| u32::from(slice.size.rows()) > new_rows)
                     {
-                        edits.record_damage(base + row, slice.columns());
+                        edits.record_damage(base + row, slice.columns(), 1);
                     }
                 }
             }

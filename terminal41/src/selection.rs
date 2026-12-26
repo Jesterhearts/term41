@@ -29,14 +29,17 @@ pub(crate) use document::extend_selection_from_start;
 #[cfg(test)]
 pub(crate) use document::is_cell_selected;
 pub use document::is_rendered_cell_selected;
+pub(crate) use document::is_rendered_row_cell_selected;
 pub use document::rendered_document_row_at_viewport_row;
 pub(crate) use document::rendered_row_ref;
 pub(crate) use document::rendered_selection_point;
+pub use document::restart_document_selection;
 pub use document::start_document_selection;
 pub use document::start_rendered_selection;
 #[cfg(test)]
 pub(crate) use document::start_selection;
 pub use model::Selection;
+pub use model::SelectionExtend;
 pub use model::SelectionMode;
 pub use model::SelectionPoint;
 pub use search::close_search;
@@ -980,5 +983,216 @@ mod integration_tests {
             Some("copy-me")
         );
         assert!(term.has_selection());
+    }
+
+    #[test]
+    fn block_selection_copies_column_rectangle_in_all_drag_directions() {
+        let mut term = TestTerm::new(10, 4, 100, 16, 8);
+        term.process(b"abcdef\r\n123456\r\nABCDEF");
+        let corners = [
+            ((1, 0), (3, 2)),
+            ((3, 2), (1, 0)),
+            ((3, 0), (1, 2)),
+            ((1, 2), (3, 0)),
+        ];
+        for ((c0, r0), (c1, r1)) in corners {
+            let start = start_selection(
+                &term.inner.active,
+                &term.inner.viewport,
+                c0,
+                r0,
+                SelectionMode::Block,
+            )
+            .unwrap();
+            assert!(start.is_empty());
+            let sel =
+                extend_selection(&start, &term.inner.active, &term.inner.viewport, c1, r1).unwrap();
+            assert_eq!(
+                selection_text(Some(&sel), &term.inner.active).as_deref(),
+                Some("bcd\n234\nBCD")
+            );
+            term.set_selection(Some(sel));
+            let snap = crate::snapshot::snapshot_terminal(&mut term.inner);
+            for row in snap.rows.iter().take(3) {
+                assert_eq!(&row.selected[..6], &[false, true, true, true, false, false]);
+            }
+        }
+    }
+
+    #[test]
+    fn block_selection_separates_soft_wrapped_rows_with_newlines() {
+        let mut term = TestTerm::new(4, 4, 100, 16, 8);
+        term.process(b"abcdefghijkl");
+        assert!(term.visible_row(0).wrapped);
+        assert!(term.visible_row(1).wrapped);
+
+        let start = start_selection(
+            &term.inner.active,
+            &term.inner.viewport,
+            1,
+            0,
+            SelectionMode::Block,
+        )
+        .unwrap();
+        let sel = extend_selection(&start, &term.inner.active, &term.inner.viewport, 2, 2).unwrap();
+        assert_eq!(
+            selection_text(Some(&sel), &term.inner.active).as_deref(),
+            Some("bc\nfg\njk")
+        );
+    }
+
+    #[test]
+    fn block_selection_trims_unprinted_padding_and_keeps_printed_spaces_and_blank_rows() {
+        let mut term = TestTerm::new(10, 4, 100, 16, 8);
+        // Row 0 has printed trailing spaces; row 1 is shorter (blank inside
+        // cols 2..=5); row 2 has text up to col 3 followed by unprinted cells.
+        term.process(b"ab  \r\nx\r\n0123");
+        let start = start_selection(
+            &term.inner.active,
+            &term.inner.viewport,
+            1,
+            0,
+            SelectionMode::Block,
+        )
+        .unwrap();
+        let sel = extend_selection(&start, &term.inner.active, &term.inner.viewport, 5, 2).unwrap();
+        assert_eq!(
+            selection_text(Some(&sel), &term.inner.active).as_deref(),
+            Some("b  \n\n123")
+        );
+    }
+
+    #[test]
+    fn block_selection_matches_wide_character_highlights_and_copied_text() {
+        let mut term = TestTerm::new(8, 3, 100, 16, 8);
+        term.process("a\u{754c}b\r\n0123".as_bytes());
+
+        // Left edge lands on the continuation cell (col 2) of the wide glyph:
+        // neither half is highlighted and only 'b' is copied on row 0.
+        let start = start_selection(
+            &term.inner.active,
+            &term.inner.viewport,
+            2,
+            0,
+            SelectionMode::Block,
+        )
+        .unwrap();
+        let sel = extend_selection(&start, &term.inner.active, &term.inner.viewport, 3, 1).unwrap();
+        assert_eq!(
+            selection_text(Some(&sel), &term.inner.active).as_deref(),
+            Some("b\n23")
+        );
+        term.set_selection(Some(sel));
+        let snap = crate::snapshot::snapshot_terminal(&mut term.inner);
+        assert_eq!(&snap.rows[0].selected[..4], &[false, false, false, true]);
+        assert_eq!(&snap.rows[1].selected[..4], &[false, false, true, true]);
+
+        // Right edge lands on the anchor cell (col 1) of the wide glyph: both
+        // halves are highlighted and the wide glyph is copied on row 0.
+        let start = start_selection(
+            &term.inner.active,
+            &term.inner.viewport,
+            0,
+            0,
+            SelectionMode::Block,
+        )
+        .unwrap();
+        let sel = extend_selection(&start, &term.inner.active, &term.inner.viewport, 1, 1).unwrap();
+        assert_eq!(
+            selection_text(Some(&sel), &term.inner.active).as_deref(),
+            Some("a\u{754c}\n01")
+        );
+        term.set_selection(Some(sel));
+        let snap = crate::snapshot::snapshot_terminal(&mut term.inner);
+        assert_eq!(&snap.rows[0].selected[..4], &[true, true, true, false]);
+        assert_eq!(&snap.rows[1].selected[..4], &[true, true, false, false]);
+    }
+
+    #[test]
+    fn block_selection_aligns_double_width_rows_and_excludes_hidden_cells() {
+        let mut term = TestTerm::new(9, 3, 100, 16, 8);
+        term.process(b"01234567\r\n\x1b#6ABCD\r\nabcdefgh\x1b[88;2;5;2;5$x");
+        assert_eq!(term.cell_char(1, 4), 'X');
+
+        // Screen columns 2..=5 cover '2345', double-width 'BC', and 'cdef'.
+        let start = start_selection(
+            &term.inner.active,
+            &term.inner.viewport,
+            2,
+            0,
+            SelectionMode::Block,
+        )
+        .unwrap();
+        let sel = extend_selection(&start, &term.inner.active, &term.inner.viewport, 5, 2).unwrap();
+        assert_eq!(
+            selection_text(Some(&sel), &term.inner.active).as_deref(),
+            Some("2345\nBC\ncdef")
+        );
+        term.set_selection(Some(sel));
+        let snap = crate::snapshot::snapshot_terminal(&mut term.inner);
+        assert_eq!(
+            &snap.rows[0].selected[..8],
+            &[false, false, true, true, true, true, false, false]
+        );
+        assert_eq!(&snap.rows[1].selected[..4], &[false, true, true, false]);
+        assert_eq!(
+            &snap.rows[2].selected[..8],
+            &[false, false, true, true, true, true, false, false]
+        );
+
+        // Extending to physical column 8 still excludes the inaccessible cell
+        // 'X'.
+        let full =
+            extend_selection(&start, &term.inner.active, &term.inner.viewport, 8, 2).unwrap();
+        assert_eq!(
+            selection_text(Some(&full), &term.inner.active).as_deref(),
+            Some("234567\nBCD\ncdefgh")
+        );
+    }
+
+    #[test]
+    fn block_selection_watch_ignores_outside_columns_and_invalidates_inside_edits() {
+        let mut term = TestTerm::new(10, 3, 100, 16, 8);
+        term.process(b"01234567\r\n\x1b#6ABCD\r\nabcdefgh");
+        let start = start_selection(
+            &term.inner.active,
+            &term.inner.viewport,
+            2,
+            0,
+            SelectionMode::Block,
+        )
+        .unwrap();
+        let sel = extend_selection(&start, &term.inner.active, &term.inner.viewport, 5, 2).unwrap();
+        term.set_selection(Some(sel));
+        let revision = term.selection_revision();
+
+        // Edits strictly outside columns 2..=5 do not even compare rows.
+        ROWS_COMPARED.set(0);
+        term.process(b"\x1b[1;1HZ\x1b[3;8HY\x1b[2;1HQ");
+        assert_eq!(ROWS_COMPARED.get(), 0);
+        assert_eq!(term.selection_revision(), revision);
+        assert_eq!(
+            selection_text(term.selection(), term.active()).as_deref(),
+            Some("2345\nBC\ncdef")
+        );
+
+        // Editing logical column 1 ('B', physical columns 2..=3) on the
+        // double-width row invalidates the rectangular selection.
+        term.process(b"\x1b[2;2H!");
+        assert!(term.selection().is_none());
+    }
+
+    #[test]
+    fn block_selection_copies_across_completed_command_block_separator() {
+        let mut term = TestTerm::new(10, 5, 100, 16, 8);
+        term.process(
+            b"\x1b]133;A\x07$ echo\r\n\x1b]133;C\x07hello\x1b]133;D;0\x07\x1b]133;A\x07$ next",
+        );
+        let start = start_document_selection(term.active(), 0, 2, SelectionMode::Block).unwrap();
+        let sel = extend_document_selection(&start, term.active(), 3, 5).unwrap();
+        assert_eq!(
+            selection_text(Some(&sel), term.active()).as_deref(),
+            Some("echo\nllo\n\nnext")
+        );
     }
 }

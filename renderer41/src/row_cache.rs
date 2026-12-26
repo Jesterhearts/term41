@@ -307,6 +307,7 @@ mod tests {
 
     #[test]
     fn captured_selection_reuses_untouched_rows_and_updates_changed_content() {
+        use terminal41::selection::SelectionExtend;
         use terminal41::selection::SelectionMode;
         use terminal41::test_support::TestTerm;
 
@@ -315,7 +316,11 @@ mod tests {
         let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let original = output.read().clone();
         let start = CapturedSelection::start(original.clone(), 1, 0, SelectionMode::Char).unwrap();
-        let selection = Arc::new(start.extend(original.clone(), 1, 2, false).unwrap());
+        let selection = Arc::new(
+            start
+                .extend(original.clone(), 1, 2, SelectionExtend::Drag)
+                .unwrap(),
+        );
         let tab = ViewId(1);
         let mut cache = SnapshotRows::default();
         cache.update(tab, &original);
@@ -337,7 +342,7 @@ mod tests {
         ));
         assert!(Arc::ptr_eq(&cache.rows()[1], &highlighted));
         assert_eq!(cache.rows()[2].cells[5], "!");
-        let replacement = Arc::new(start.extend(original, 1, 2, false).unwrap());
+        let replacement = Arc::new(start.extend(original, 1, 2, SelectionExtend::Drag).unwrap());
         assert!(matches!(
             cache.update_with_selection(tab, &next, Some(&replacement)),
             RowChanges::Updated([])

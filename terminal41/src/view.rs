@@ -228,15 +228,28 @@ impl crate::Terminal {
             .filter(|selection| !selection.is_empty())
             .map(|selection| {
                 let (start, end) = selection.ordered();
-                let whole_rows = selection.mode == selection::SelectionMode::Line;
+                let columns = match selection.mode {
+                    selection::SelectionMode::Line => screen::grid::CellWatchColumns::Linear {
+                        first_col: 0,
+                        last_col: usize::MAX,
+                    },
+                    selection::SelectionMode::Block => {
+                        let (left, right) = selection.column_bounds();
+                        screen::grid::CellWatchColumns::Rectangular {
+                            left_col: left as usize,
+                            right_col: right as usize,
+                        }
+                    }
+                    selection::SelectionMode::Char
+                    | selection::SelectionMode::Exact
+                    | selection::SelectionMode::Word => screen::grid::CellWatchColumns::Linear {
+                        first_col: start.col as usize,
+                        last_col: end.col as usize,
+                    },
+                };
                 screen::grid::CellWatch {
                     rows: start.row..=end.row,
-                    first_col: if whole_rows { 0 } else { start.col as usize },
-                    last_col: if whole_rows {
-                        usize::MAX
-                    } else {
-                        end.col as usize
-                    },
+                    columns,
                 }
             });
     }

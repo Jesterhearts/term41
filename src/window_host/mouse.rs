@@ -3766,4 +3766,152 @@ mod displayed_selection_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn alt_and_ctrl_alt_drags_select_rectangles_and_shift_extends_them() {
+        let (mut host, _) = headless_host();
+        let tab = ViewId(1);
+        let mut term = TestTerm::new(12, 4, 100, 16, 8);
+        term.clipboard = clip41::Clipboard::in_memory();
+        // Put an OSC 8 hyperlink on row 0 so we also verify Ctrl+Alt+drag
+        // starts rectangular selection instead of opening the link.
+        term.process(
+            b"\x1b[?1049h\x1b]8;;https://example.com\x07abcdef\x1b]8;;\x07\r\n123456\r\nABCDEF",
+        );
+        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        install_active_tab(&mut host, tab, endpoint, 0);
+        let tab_bar_h = layout_snapshot(&host.render).tab_bar_height();
+        host.metrics.window_size = (12 * 8, tab_bar_h + 4 * 16);
+        let cell_pos =
+            |col: u32, row: u32| (f64::from(col * 8 + 4), f64::from(tab_bar_h + row * 16 + 8));
+
+        // 1. Alt+drag from (col 4, row 0) to (col 2, row 1), releasing Alt
+        // mid-drag: mode stays locked as rectangular.
+        host.keyboard.modifiers = ModifiersState::ALT;
+        handle_cursor_moved(&mut host, cell_pos(4, 0).0, cell_pos(4, 0).1, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        host.keyboard.modifiers = ModifiersState::empty();
+        handle_cursor_moved(&mut host, cell_pos(2, 1).0, cell_pos(2, 1).1, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert_eq!(
+            host.input.endpoints[&tab]
+                .terminal
+                .lock()
+                .clipboard
+                .get(ClipboardKind::Primary)
+                .as_deref(),
+            Some("cde\n345")
+        );
+
+        // 2. Shift+click without Alt extends the rectangular selection as
+        // rectangular from its top-left corner (col 2, row 0).
+        host.keyboard.modifiers = ModifiersState::SHIFT;
+        handle_cursor_moved(&mut host, cell_pos(3, 2).0, cell_pos(3, 2).1, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert_eq!(
+            host.input.endpoints[&tab]
+                .terminal
+                .lock()
+                .clipboard
+                .get(ClipboardKind::Primary)
+                .as_deref(),
+            Some("cd\n34\nCD")
+        );
+
+        // 3. Ctrl+Alt+drag over the OSC 8 hyperlink starts rectangular
+        // selection instead of queuing a link-open permission request.
+        host.keyboard.modifiers = ModifiersState::CONTROL | ModifiersState::ALT;
+        handle_cursor_moved(&mut host, cell_pos(1, 0).0, cell_pos(1, 0).1, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        assert!(host.modals.active_modal().is_none());
+        handle_cursor_moved(&mut host, cell_pos(2, 2).0, cell_pos(2, 2).1, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert_eq!(
+            host.input.endpoints[&tab]
+                .terminal
+                .lock()
+                .clipboard
+                .get(ClipboardKind::Primary)
+                .as_deref(),
+            Some("bc\n23\nBC")
+        );
+
+        // 4. Normal Char selection converted to rectangular via
+        //    Shift+Alt+click.
+        host.keyboard.modifiers = ModifiersState::empty();
+        handle_cursor_moved(&mut host, cell_pos(1, 0).0, cell_pos(1, 0).1, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_cursor_moved(&mut host, cell_pos(4, 0).0, cell_pos(4, 0).1, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert_eq!(
+            host.input.endpoints[&tab]
+                .terminal
+                .lock()
+                .clipboard
+                .get(ClipboardKind::Primary)
+                .as_deref(),
+            Some("bcde")
+        );
+        host.keyboard.modifiers = ModifiersState::SHIFT | ModifiersState::ALT;
+        handle_cursor_moved(&mut host, cell_pos(2, 2).0, cell_pos(2, 2).1, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert_eq!(
+            host.input.endpoints[&tab]
+                .terminal
+                .lock()
+                .clipboard
+                .get(ClipboardKind::Primary)
+                .as_deref(),
+            Some("bc\n23\nBC")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shift_alt_drag_bypasses_mouse_tracking_and_alt_clicks_do_not_escalate() {
+        let (mut host, _) = headless_host();
+        let tab = ViewId(1);
+        let mut term = TestTerm::new(12, 4, 100, 16, 8);
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006habcdef\r\n123456\r\nABCDEF");
+        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        install_active_tab(&mut host, tab, endpoint, 0);
+        let tab_bar_h = layout_snapshot(&host.render).tab_bar_height();
+        host.metrics.window_size = (12 * 8, tab_bar_h + 4 * 16);
+        let cell_pos =
+            |col: u32, row: u32| (f64::from(col * 8 + 4), f64::from(tab_bar_h + row * 16 + 8));
+
+        // Repeated Alt+Shift clicks on the same cell stay in Block mode rather
+        // than escalating to Word or Line mode, and bypass app mouse tracking.
+        host.keyboard.modifiers = ModifiersState::SHIFT | ModifiersState::ALT;
+        for _ in 0..2 {
+            handle_cursor_moved(&mut host, cell_pos(1, 0).0, cell_pos(1, 0).1, false);
+            handle_mouse_input(&mut host, true, MouseButton::Left, false);
+            handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        }
+        assert!(
+            host.input.endpoints[&tab]
+                .terminal
+                .lock()
+                .selection()
+                .is_none()
+        );
+
+        handle_cursor_moved(&mut host, cell_pos(1, 0).0, cell_pos(1, 0).1, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_cursor_moved(&mut host, cell_pos(2, 1).0, cell_pos(2, 1).1, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert_eq!(
+            host.input.endpoints[&tab]
+                .terminal
+                .lock()
+                .clipboard
+                .get(ClipboardKind::Primary)
+                .as_deref(),
+            Some("bc\n23")
+        );
+    }
 }

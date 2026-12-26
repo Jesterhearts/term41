@@ -89,8 +89,9 @@ impl BrowserTerminal {
         y: u32,
         clicks: u32,
         extend: bool,
+        rectangular: bool,
     ) -> bool {
-        self.app.select(x, y, clicks, extend)
+        self.app.select(x, y, clicks, extend, rectangular)
     }
 
     pub fn state(&self) -> String {

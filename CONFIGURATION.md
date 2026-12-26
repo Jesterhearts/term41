@@ -209,6 +209,11 @@ Put these settings at the top of the file.
   Shift-clicks, Shift-drags and Shift-wheel events. Set it to `false` to keep Shift available for
   selecting text and scrolling in term41.
 
+Hold `Alt` (or `Ctrl+Alt`) and drag with the left mouse button to select a rectangular block of
+cells. When a program tracks the mouse, hold `Shift+Alt` (or `Ctrl+Alt+Shift`) to bypass mouse
+reporting and select a rectangle. `Shift+click` keeps an existing rectangular selection rectangular,
+and `Shift+Alt+click` converts an existing selection into a rectangle.
+
 ## Keyboard shortcuts
 
 **A `keybindings` list replaces all default bindings.** Include every shortcut you want to keep. For

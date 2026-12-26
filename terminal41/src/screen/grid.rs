@@ -126,10 +126,15 @@ pub(crate) struct GridEditJournal {
 }
 
 #[derive(Debug)]
+pub(crate) enum CellWatchColumns {
+    Linear { first_col: usize, last_col: usize },
+    Rectangular { left_col: usize, right_col: usize },
+}
+
+#[derive(Debug)]
 pub(crate) struct CellWatch {
     pub(crate) rows: std::ops::RangeInclusive<u64>,
-    pub(crate) first_col: usize,
-    pub(crate) last_col: usize,
+    pub(crate) columns: CellWatchColumns,
 }
 
 #[derive(Debug)]
@@ -143,15 +148,30 @@ impl GridEditJournal {
         &mut self,
         row: u64,
         columns: Range<usize>,
+        columns_per_cell: usize,
     ) {
         let Some(watch) = &self.cell_watch else {
             return;
         };
-        if !watch.rows.contains(&row)
-            || columns.is_empty()
-            || (row == *watch.rows.start() && columns.end <= watch.first_col)
-            || (row == *watch.rows.end() && columns.start > watch.last_col)
-        {
+        let outside = match watch.columns {
+            CellWatchColumns::Linear {
+                first_col,
+                last_col,
+            } => {
+                (row == *watch.rows.start() && columns.end <= first_col)
+                    || (row == *watch.rows.end() && columns.start > last_col)
+            }
+            CellWatchColumns::Rectangular {
+                left_col,
+                right_col,
+            } => {
+                let scale = columns_per_cell.max(1);
+                let start = columns.start.saturating_mul(scale);
+                let end = columns.end.saturating_mul(scale);
+                end <= left_col || start > right_col
+            }
+        };
+        if !watch.rows.contains(&row) || columns.is_empty() || outside {
             return;
         }
         if let Some(last) = self.damaged_rows.last_mut()
@@ -266,7 +286,7 @@ impl Grid {
         local: usize,
     ) {
         let document = self.edits.document_offset + (self.total_popped + local) as u64;
-        self.edits.record_damage(document, 0..usize::MAX);
+        self.edits.record_damage(document, 0..usize::MAX, 1);
     }
 
     #[inline]
@@ -282,7 +302,9 @@ impl Grid {
         if !watch.rows.contains(&document) || columns.is_empty() {
             return;
         }
+        let mut columns_per_cell = 1;
         if let Some(row) = self.rows.get(local) {
+            columns_per_cell = usize::from(row.line_attr.text_layout().0.columns_per_cell());
             if row.has_wide_cells {
                 // An overwrite can also erase the part of a wide cell outside
                 // its range.
@@ -299,7 +321,8 @@ impl Grid {
                 columns.end = row.cells.len();
             }
         }
-        self.edits.record_damage(document, columns);
+        self.edits
+            .record_damage(document, columns, columns_per_cell);
     }
 
     pub(crate) fn watched_rows_overlap(

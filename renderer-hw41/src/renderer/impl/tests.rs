@@ -299,6 +299,7 @@ fn late_acquisition_presents_only_the_latest_dialog(event_loop: &winit::event_lo
 #[cfg(target_os = "linux")]
 fn discarded_selection_matches_clean_pixels(event_loop: &winit::event_loop::EventLoop<()>) {
     use terminal41::selection::CapturedSelection;
+    use terminal41::selection::SelectionExtend;
     use terminal41::selection::SelectionMode;
 
     let mut fonts = FontSystem::new(None, 16.0, 1);
@@ -310,7 +311,11 @@ fn discarded_selection_matches_clean_pixels(event_loop: &winit::event_loop::Even
     let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let snap = output.read().clone();
     let selection = CapturedSelection::start(snap.clone(), 0, 0, SelectionMode::Char).unwrap();
-    let selection = Arc::new(selection.extend(snap.clone(), 0, 5, false).unwrap());
+    let selection = Arc::new(
+        selection
+            .extend(snap.clone(), 0, 5, SelectionExtend::Drag)
+            .unwrap(),
+    );
     let mut render = |renderer: &mut Renderer, frame: AcquiredFrame, mode, selection| {
         renderer.render_frame(
             frame,

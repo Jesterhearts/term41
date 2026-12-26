@@ -157,12 +157,26 @@ pub(super) fn append_selected_text(
     end: SelectionPoint,
 ) {
     let continues = abs_row < end.row;
-    let newline = continues && !row.wrapped;
+    let newline = match mode {
+        // Rectangular selections keep each visual row on its own line, even
+        // across soft-wrapped text.
+        SelectionMode::Block => continues,
+        _ => continues && !row.wrapped,
+    };
     if !row.cells.is_empty() {
         let last_col = row.cells.len() as u32 - 1;
         let (first, last, trim) = match mode {
             SelectionMode::Line => (0, last_col, !continues || newline),
-            _ => {
+            SelectionMode::Block => {
+                let scale = u32::from(row.line_attr.text_layout().0.columns_per_cell());
+                let (left, right) = if start.col <= end.col {
+                    (start.col, end.col)
+                } else {
+                    (end.col, start.col)
+                };
+                (left / scale, right / scale, true)
+            }
+            SelectionMode::Char | SelectionMode::Exact | SelectionMode::Word => {
                 let first = if abs_row == start.row { start.col } else { 0 };
                 let last = if continues { last_col } else { end.col };
                 (first, last, newline)

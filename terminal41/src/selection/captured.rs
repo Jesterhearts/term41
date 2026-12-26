@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use super::Selection;
+use super::SelectionExtend;
 use super::SelectionMode;
 use super::SelectionPoint;
 use super::document::rendered_row_ref;
@@ -107,7 +108,7 @@ impl CapturedSelection {
         col: u32,
         mode: SelectionMode,
     ) -> Option<Self> {
-        let hit = hit(&snapshot, row, col)?;
+        let hit = hit(&snapshot, row, col, mode)?;
         let selection = start_at_hit(hit, mode);
         let document_rows = Arc::new(DocumentRows::new(&snapshot));
         Self::new(snapshot, document_rows, selection)
@@ -137,17 +138,11 @@ impl CapturedSelection {
         snapshot: Arc<TermSnapshot>,
         row: u32,
         col: u32,
-        restart: bool,
+        extend: SelectionExtend,
     ) -> Option<Self> {
         if !self.matches_scene(&snapshot) {
             return None;
         }
-        let selection = if restart {
-            self.selection.restart_at_ordered_start()
-        } else {
-            self.selection.clone()
-        };
-        let hit = hit(&snapshot, row, col)?;
         // Reuse the index across highlight and status updates. Only the
         // document ID at each vector position determines the index.
         let document_rows = if Arc::ptr_eq(&self.snapshot, &snapshot)
@@ -162,6 +157,28 @@ impl CapturedSelection {
         } else {
             Arc::new(DocumentRows::new(&snapshot))
         };
+        let selection = match extend {
+            SelectionExtend::Drag => self.selection.clone(),
+            SelectionExtend::FromStart | SelectionExtend::FromStartBlock => {
+                let rectangular = extend == SelectionExtend::FromStartBlock;
+                let (start, _) = self.selection.ordered();
+                let scale = document_rows
+                    .at_or_after(start.row)
+                    .first()
+                    .filter(|&&(id, _)| id == start.row)
+                    .map_or(1, |&(_, position)| {
+                        u32::from(
+                            snapshot.rows[position]
+                                .line_attr
+                                .text_layout()
+                                .0
+                                .columns_per_cell(),
+                        )
+                    });
+                self.selection.restart_for_extension(rectangular, scale)
+            }
+        };
+        let hit = hit(&snapshot, row, col, selection.mode)?;
         let &(id, position) = document_rows.at_or_after(selection.origin.row).first()?;
         if id != selection.origin.row {
             return None;
@@ -194,7 +211,7 @@ impl CapturedSelection {
         {
             return None;
         }
-        let hit = hit(snapshot, screen_row, col)?;
+        let hit = hit(snapshot, screen_row, col, selection.mode)?;
         let screen = terminal.active();
         let origin = rendered_row_ref(screen, selection.origin.row)?;
         let extended = extend_to_hit(selection, origin.text(), hit);
@@ -349,11 +366,15 @@ impl CapturedSelection {
         let columns_per_cell = u32::from(row.line_attr.text_layout().0.columns_per_cell());
         let cols = row.line_attr.display_cols(row.cells.len() as u32);
         let mut flags = (0..cols).map(|col| {
-            let (offset, col) = text_row.text_hit(col * columns_per_cell);
+            let (offset, col) = text_row.logical_text_hit(col);
+            let scale = if offset == 0 { columns_per_cell } else { 1 };
             metadata
                 .row
                 .checked_sub(u64::from(offset))
-                .is_some_and(|row| self.selection.contains(SelectionPoint { row, col }))
+                .is_some_and(|row| {
+                    self.selection
+                        .contains_in_row(SelectionPoint { row, col }, scale)
+                })
         });
         let Some(first) = flags.position(|selected| selected) else {
             return Some(Vec::new());
@@ -380,6 +401,7 @@ fn hit(
     snapshot: &TermSnapshot,
     screen_row: u32,
     col: u32,
+    mode: SelectionMode,
 ) -> Option<(SelectionPoint, RowText<'_>)> {
     let source = snapshot
         .rows
@@ -390,6 +412,15 @@ fn hit(
         .as_ref()
         .filter(|_| !source.block_separator)?;
     let row = metadata.text_row(source);
+    if mode == SelectionMode::Block {
+        return (col < snapshot.viewport_cols.max(row.cells.len() as u32)).then_some((
+            SelectionPoint {
+                row: metadata.row,
+                col,
+            },
+            row,
+        ));
+    }
     let (offset, col) = row.text_hit(col);
     let index = metadata.row.checked_sub(u64::from(offset))?;
     if offset != 0 {
@@ -417,17 +448,24 @@ mod tests {
         let drag = CapturedSelection::start(snapshot.clone(), 0, 0, SelectionMode::Char).unwrap();
         let mut scene = (*snapshot).clone();
         Arc::make_mut(&mut scene.rows[0]).selected = vec![true];
-        let extended = drag.extend(Arc::new(scene.clone()), 0, 1, false).unwrap();
+        let extended = drag
+            .extend(Arc::new(scene.clone()), 0, 1, SelectionExtend::Drag)
+            .unwrap();
         assert_eq!(extended.text(), Some("on"));
         assert!(Arc::ptr_eq(&drag.document_rows, &extended.document_rows));
 
         scene.rows.swap(1, 2);
-        let extended = drag.extend(Arc::new(scene.clone()), 2, 4, false).unwrap();
+        let extended = drag
+            .extend(Arc::new(scene.clone()), 2, 4, SelectionExtend::Drag)
+            .unwrap();
         assert_eq!(extended.text(), Some("one\ntwo\nthree"));
         assert!(!Arc::ptr_eq(&drag.document_rows, &extended.document_rows));
 
         Arc::make_mut(&mut scene.rows[2]).selection_row = None;
-        assert!(drag.extend(Arc::new(scene), 2, 4, false).is_none());
+        assert!(
+            drag.extend(Arc::new(scene), 2, 4, SelectionExtend::Drag)
+                .is_none()
+        );
     }
 
     #[test]
@@ -441,7 +479,7 @@ mod tests {
             let snapshot = Arc::new(snapshot_terminal(&mut term.inner));
             let drag = CapturedSelection::start(snapshot.clone(), 2, 1, SelectionMode::Char)
                 .unwrap()
-                .extend(snapshot.clone(), 2, 3, false)
+                .extend(snapshot.clone(), 2, 3, SelectionExtend::Drag)
                 .unwrap();
 
             let live = drag.as_live_selection(&snapshot, &term.inner).unwrap();
@@ -453,5 +491,76 @@ mod tests {
             let captured = CapturedSelection::from_live(snapshot, &term.inner).unwrap();
             assert_eq!(captured.text(), Some("our"));
         }
+    }
+
+    #[test]
+    fn captured_block_drag_highlights_double_width_rows_and_converts_on_shift_alt() {
+        let mut term = TestTerm::new(8, 3, 100, 16, 8);
+        term.process(b"01234567\r\n\x1b#6ABCD\r\nabcdefgh");
+        let snapshot = Arc::new(snapshot_terminal(&mut term.inner));
+
+        // Drag top-right (row 0, col 5) to bottom-left (row 2, col 2).
+        let block = CapturedSelection::start(snapshot.clone(), 0, 5, SelectionMode::Block)
+            .unwrap()
+            .extend(snapshot.clone(), 2, 2, SelectionExtend::Drag)
+            .unwrap();
+        assert_eq!(block.text(), Some("2345\nBC\ncdef"));
+        assert_eq!(
+            block.highlight_mask(&snapshot.rows[0]).as_deref(),
+            Some(&[false, false, true, true, true, true, false, false][..])
+        );
+        assert_eq!(
+            block.highlight_mask(&snapshot.rows[1]).as_deref(),
+            Some(&[false, true, true, false][..])
+        );
+
+        // Shift-click without Alt keeps rectangular mode from top-left (0, 2).
+        let shifted = block
+            .extend(snapshot.clone(), 1, 3, SelectionExtend::FromStart)
+            .unwrap();
+        assert_eq!(shifted.selection.mode, SelectionMode::Block);
+        assert_eq!(shifted.text(), Some("23\nB"));
+
+        // Round-trip through live selection.
+        let live = block.as_live_selection(&snapshot, &term.inner).unwrap();
+        term.set_selection(Some(live.clone()));
+        let from_live = CapturedSelection::from_live(snapshot.clone(), &term.inner).unwrap();
+        assert_eq!(from_live.text(), Some("2345\nBC\ncdef"));
+
+        // Shift+Alt-click on a Char selection starting on the double-width row
+        // at 'B' (logical col 1 = screen col 2) converts to Block at col 2.
+        let linear = CapturedSelection::start(snapshot.clone(), 1, 2, SelectionMode::Char)
+            .unwrap()
+            .extend(snapshot.clone(), 1, 5, SelectionExtend::Drag)
+            .unwrap();
+        assert_eq!(linear.text(), Some("BC"));
+        let converted = linear
+            .extend(snapshot.clone(), 2, 5, SelectionExtend::FromStartBlock)
+            .unwrap();
+        assert_eq!(converted.selection.mode, SelectionMode::Block);
+        assert_eq!(converted.text(), Some("BC\ncdef"));
+    }
+
+    #[test]
+    fn captured_block_extends_live_from_offscreen_origin() {
+        let mut term = TestTerm::new(8, 2, 100, 16, 8);
+        term.process(b"012345\r\nabcdef\r\nABCDEF");
+        let start =
+            crate::selection::start_document_selection(term.active(), 0, 2, SelectionMode::Block)
+                .unwrap();
+        let initial =
+            crate::selection::extend_document_selection(&start, term.active(), 1, 4).unwrap();
+        term.set_selection(Some(initial));
+
+        // Scroll viewport down to rows 1..=2 so row 0 (origin) is offscreen.
+        let snapshot = Arc::new(snapshot_terminal(&mut term.inner));
+        let extended =
+            CapturedSelection::extend_live_from_offscreen_origin(&snapshot, &term.inner, 1, 3)
+                .unwrap();
+        assert_eq!(extended.mode, SelectionMode::Block);
+        assert_eq!(
+            selection_text(Some(&extended), term.active()).as_deref(),
+            Some("23\ncd\nCD")
+        );
     }
 }

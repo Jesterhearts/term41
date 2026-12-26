@@ -1634,6 +1634,7 @@ mod tests {
     #[test]
     fn software_frames_reuse_highlighted_rows_until_selection_clears() {
         use terminal41::selection::CapturedSelection;
+        use terminal41::selection::SelectionExtend;
         use terminal41::selection::SelectionMode;
         use terminal41::test_support::TestTerm;
 
@@ -1643,7 +1644,11 @@ mod tests {
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let snap = output.read().clone();
         let capture = CapturedSelection::start(snap.clone(), 0, 0, SelectionMode::Char).unwrap();
-        let selection = Arc::new(capture.extend(snap.clone(), 0, 2, false).unwrap());
+        let selection = Arc::new(
+            capture
+                .extend(snap.clone(), 0, 2, SelectionExtend::Drag)
+                .unwrap(),
+        );
         let mut cache = TerminalFrameCache::default();
         let mut prepare = |selection| {
             cache.prepare_frame(
@@ -1667,6 +1672,7 @@ mod tests {
     #[test]
     fn borrowed_frame_paints_captured_selection_without_changing_snapshot() {
         use terminal41::selection::CapturedSelection;
+        use terminal41::selection::SelectionExtend;
         use terminal41::selection::SelectionMode;
 
         let now = Instant::now();
@@ -1683,7 +1689,11 @@ mod tests {
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let snap = output.read().clone();
         let capture = CapturedSelection::start(snap.clone(), 0, 0, SelectionMode::Char).unwrap();
-        let selection = Arc::new(capture.extend(snap.clone(), 0, 2, false).unwrap());
+        let selection = Arc::new(
+            capture
+                .extend(snap.clone(), 0, 2, SelectionExtend::Drag)
+                .unwrap(),
+        );
         let mut painter = Painter::terminal(fonts, now);
         let mut draw = |selection| {
             let mut pixels = vec![0; (size.0 * size.1) as usize];

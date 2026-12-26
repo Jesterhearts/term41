@@ -68,7 +68,7 @@ limits, and security defaults.
 | Command palette                        | Yes     | Yes     | Yes     | Yes     | Yes     | No        | No      | Yes     |
 | Scrollback search                      | Yes     | Yes     | Yes     | Yes     | Yes     | Yes       | Yes     | Yes     |
 | Regex scrollback search                | No      | No      | Yes     | Yes     | Yes     | Yes       | Yes     | Yes     |
-| Rectangular / block selection          | No      | Yes     | Yes     | Yes     | Yes     | Yes       | Yes     | Yes     |
+| Rectangular / block selection          | Yes     | Yes     | Yes     | Yes     | Yes     | Yes       | Yes     | Yes     |
 | Clickable `OSC 8` hyperlinks           | Yes     | Yes     | Yes     | Yes     | Yes     | Yes       | Partial | Yes     |
 | Plain-text URL auto-detection          | No      | Yes     | Yes     | Yes     | Yes     | Yes       | Yes     | Yes     |
 | Prompt-integrated command editor       | Yes     | No      | No      | Partial | No      | No        | No      | No      |
@@ -307,8 +307,8 @@ chrome.
   Unix domains, Kitty provides remote control and `kitten ssh`, and iTerm2 integrates with
   `tmux -CC`. term41 provides local windows, tabs, and split panes and leaves detached or remote
   session multiplexing to tools such as `tmux` or `zellij`.
-- **Selection and search extras:** term41 does not yet support rectangular/block selection, regex
-  scrollback search, or automatic plain-text URL detection (only explicit `OSC 8` hyperlinks).
+- **Selection and search extras:** term41 does not yet support regex scrollback search or automatic
+  plain-text URL detection (only explicit `OSC 8` hyperlinks).
 - **Full-lifecycle scripting and remote control:** Kitty, iTerm2, and WezTerm expose broader
   scripting and remote-control APIs for driving windows, panes, and sessions, whereas term41
   intentionally limits Lua scripting to isolated title and status-line customization.

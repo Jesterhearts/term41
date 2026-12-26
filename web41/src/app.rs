@@ -421,6 +421,7 @@ impl App {
         y: u32,
         clicks: u32,
         extend: bool,
+        rectangular: bool,
     ) -> bool {
         let (col, row) = self.pixel_to_cell(x, y);
         let term = &mut self.terminal;
@@ -430,7 +431,8 @@ impl App {
             let Some(current) = term.selection() else {
                 return false;
             };
-            let anchor = extend.then(|| current.restart_at_ordered_start());
+            let anchor =
+                extend.then(|| selection::restart_document_selection(current, screen, rectangular));
             let current = anchor.as_ref().unwrap_or(current);
             let Some(next) =
                 selection::extend_rendered_selection(current, screen, viewport, col, row)
@@ -439,10 +441,14 @@ impl App {
             };
             Some(next)
         } else {
-            let mode = match clicks {
-                1 => SelectionMode::Char,
-                2 => SelectionMode::Word,
-                _ => SelectionMode::Line,
+            let mode = if rectangular {
+                SelectionMode::Block
+            } else {
+                match clicks {
+                    1 => SelectionMode::Char,
+                    2 => SelectionMode::Word,
+                    _ => SelectionMode::Line,
+                }
             };
             selection::start_rendered_selection(screen, viewport, col, row, mode)
         };
@@ -813,9 +819,28 @@ mod tests {
         app.output(b"\x1b[?1049halpha beta", now);
         let cw = app.terminal.cell_width();
         assert!(!app.has_selection());
-        assert!(app.select(8 * cw, 0, 1, false));
-        assert!(app.select(6 * cw, 0, 0, false));
+        assert!(app.select(8 * cw, 0, 1, false, false));
+        assert!(app.select(6 * cw, 0, 0, false, false));
         assert!(app.has_selection());
         assert_eq!(app.selected_text().as_deref(), Some("bet"));
+    }
+
+    #[test]
+    fn rectangular_pointer_selection_copies_column_slice_and_shift_extends() {
+        let now = Instant::now();
+        let mut app = App::new(now).unwrap();
+        app.fresh();
+        app.output(b"\x1b[?1049habcdef\r\n123456\r\nABCDEF", now);
+        let cw = app.terminal.cell_width();
+        let ch = app.terminal.cell_height();
+
+        assert!(app.select(4 * cw, 0, 1, false, true));
+        assert!(app.select(2 * cw, ch, 0, false, false));
+        assert_eq!(app.selected_text().as_deref(), Some("cde\n345"));
+
+        // Shift-click without Alt keeps rectangular mode from the top-left
+        // corner.
+        assert!(app.select(3 * cw, 2 * ch, 1, true, false));
+        assert_eq!(app.selected_text().as_deref(), Some("cd\n34\nCD"));
     }
 }

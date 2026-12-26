@@ -676,7 +676,12 @@ mod tests {
         let selection = Arc::new(
             CapturedSelection::start(snap.clone(), 0, 8, SelectionMode::Char)
                 .unwrap()
-                .extend(snap.clone(), 0, 9, false)
+                .extend(
+                    snap.clone(),
+                    0,
+                    9,
+                    terminal41::selection::SelectionExtend::Drag,
+                )
                 .unwrap(),
         );
         let style = CardStyle::new(&snap.palette, layout.cell_h);

@@ -204,6 +204,7 @@ function mount({ BrowserTerminal }) {
       ...point,
       Math.max(1, e.detail),
       e.shiftKey && !app.mouse_active(),
+      e.altKey,
     );
     e.preventDefault();
     if (changed) request();
@@ -235,6 +236,7 @@ function mount({ BrowserTerminal }) {
           ...point,
           type === "pointerdown" ? 1 : 0,
           false,
+          type === "pointerdown" && e.altKey,
         );
         if (type === "pointerup") selecting = undefined;
         e.preventDefault();

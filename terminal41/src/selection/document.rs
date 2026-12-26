@@ -52,6 +52,27 @@ pub(crate) fn rendered_selection_point(
     ))
 }
 
+pub(crate) fn rendered_selection_point_for_mode(
+    screen: &Screen,
+    rendered_row: u64,
+    col: u32,
+    mode: SelectionMode,
+) -> Option<(SelectionPoint, &Row)> {
+    if mode == SelectionMode::Block {
+        // Rectangular selection tracks screen columns directly so mixed
+        // double-width rows and wide characters stay aligned to the drag box.
+        let row = rendered_row_ref(screen, rendered_row)?;
+        return Some((
+            SelectionPoint {
+                row: rendered_row,
+                col,
+            },
+            row,
+        ));
+    }
+    rendered_selection_point(screen, rendered_row, col)
+}
+
 #[must_use]
 pub fn start_rendered_selection(
     screen: &Screen,
@@ -71,8 +92,22 @@ pub fn start_document_selection(
     col: u32,
     mode: SelectionMode,
 ) -> Option<Selection> {
-    let (point, row) = rendered_selection_point(screen, rendered_row, col)?;
+    let (point, row) = rendered_selection_point_for_mode(screen, rendered_row, col, mode)?;
     Some(start_at_hit((point, row.text()), mode))
+}
+
+/// Anchor a Shift-click extension at the selection's top-left corner, scaling
+/// the start column into screen coordinates when switching to rectangular mode.
+pub fn restart_document_selection(
+    selection: &Selection,
+    screen: &Screen,
+    rectangular: bool,
+) -> Selection {
+    let (start, _) = selection.ordered();
+    let scale = rendered_row_ref(screen, start.row).map_or(1, |row| {
+        u32::from(row.line_attr.text_layout().0.columns_per_cell())
+    });
+    selection.restart_for_extension(rectangular, scale)
 }
 
 #[must_use]
@@ -94,7 +129,8 @@ pub fn extend_document_selection(
     rendered_row: u64,
     col: u32,
 ) -> Option<Selection> {
-    let (point, head_row) = rendered_selection_point(screen, rendered_row, col)?;
+    let (point, head_row) =
+        rendered_selection_point_for_mode(screen, rendered_row, col, selection.mode)?;
     let origin_row = rendered_row_ref(screen, selection.origin.row)?;
     Some(extend_to_hit(
         selection,
@@ -108,16 +144,28 @@ pub fn is_rendered_cell_selected(
     rendered_row: u64,
     screen_col: u32,
 ) -> bool {
+    is_rendered_row_cell_selected(selection, rendered_row, screen_col, 1)
+}
+
+pub(crate) fn is_rendered_row_cell_selected(
+    selection: Option<&Selection>,
+    rendered_row: u64,
+    col: u32,
+    columns_per_cell: u32,
+) -> bool {
     let Some(selection) = selection else {
         return false;
     };
     if selection.is_empty() {
         return false;
     }
-    selection.contains(SelectionPoint {
-        row: rendered_row,
-        col: screen_col,
-    })
+    selection.contains_in_row(
+        SelectionPoint {
+            row: rendered_row,
+            col,
+        },
+        columns_per_cell,
+    )
 }
 
 #[cfg(test)]
@@ -131,9 +179,19 @@ fn selection_hit<'a>(
     viewport: &Viewport,
     screen_row: u32,
     col: u32,
+    mode: SelectionMode,
 ) -> Option<(SelectionPoint, &'a Row)> {
     let abs_row = screen_row_to_absolute(screen, viewport, screen_row);
     let local = absolute_row_to_local(screen, abs_row)?;
+    if mode == SelectionMode::Block {
+        return Some((
+            SelectionPoint {
+                row: screen::active_document_offset(screen) + abs_row,
+                col,
+            },
+            &screen.grid.rows[local],
+        ));
+    }
     let (offset, col) = screen.grid.rows[local].text_hit(col);
     let row = &screen.grid.rows[local.checked_sub(usize::from(offset))?];
     Some((
@@ -155,7 +213,7 @@ pub fn start_selection(
     screen_row: u32,
     mode: SelectionMode,
 ) -> Option<Selection> {
-    let (point, row) = selection_hit(screen, viewport, screen_row, col)?;
+    let (point, row) = selection_hit(screen, viewport, screen_row, col, mode)?;
     Some(start_at_hit((point, row.text()), mode))
 }
 
@@ -169,7 +227,7 @@ pub fn extend_selection(
     col: u32,
     screen_row: u32,
 ) -> Option<Selection> {
-    let (point, head_row) = selection_hit(screen, viewport, screen_row, col)?;
+    let (point, head_row) = selection_hit(screen, viewport, screen_row, col, selection.mode)?;
     let origin_local = absolute_row_to_local(
         screen,
         selection
@@ -198,7 +256,7 @@ pub fn extend_selection_from_start(
     screen_row: u32,
 ) -> Option<Selection> {
     extend_selection(
-        &selection.restart_at_ordered_start(),
+        &restart_document_selection(selection, screen, false),
         screen,
         viewport,
         col,
@@ -215,6 +273,15 @@ pub fn is_cell_selected(
     screen_row: u32,
     screen_col: u32,
 ) -> bool {
-    selection_hit(screen, viewport, screen_row, screen_col)
-        .is_some_and(|(point, _)| is_rendered_cell_selected(selection, point.row, point.col))
+    selection_hit(
+        screen,
+        viewport,
+        screen_row,
+        screen_col,
+        SelectionMode::Char,
+    )
+    .is_some_and(|(point, row)| {
+        let scale = u32::from(row.line_attr.text_layout().0.columns_per_cell());
+        is_rendered_row_cell_selected(selection, point.row, point.col, scale)
+    })
 }

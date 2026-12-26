@@ -469,8 +469,10 @@ mod tests {
         assert!(!grid.rows[1].sized_text.is_empty());
         grid.edits.cell_watch = Some(super::grid::CellWatch {
             rows: 0..=0,
-            first_col: 0,
-            last_col: usize::MAX,
+            columns: super::grid::CellWatchColumns::Linear {
+                first_col: 0,
+                last_col: usize::MAX,
+            },
         });
         super::resize_without_autowrap(grid, 1, 4, 23, &mut []);
         assert!(grid.rows[1].sized_text.is_empty());

@@ -11,7 +11,7 @@ fn expanded_columns(
     row: RowText<'_>,
 ) -> (u32, u32) {
     match mode {
-        SelectionMode::Char | SelectionMode::Exact => (point.col, point.col),
+        SelectionMode::Char | SelectionMode::Block | SelectionMode::Exact => (point.col, point.col),
         SelectionMode::Word => word_columns(row, point.col),
         SelectionMode::Line => line_columns(row),
     }

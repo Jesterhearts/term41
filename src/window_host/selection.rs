@@ -7,9 +7,11 @@ use commands41::EditOutcome;
 use commands41::clear_selection as clear_editor_selection;
 use commands41::selected_text;
 use terminal41::selection::CapturedSelection;
+use terminal41::selection::SelectionExtend;
 use terminal41::selection::SelectionMode;
 use terminal41::selection::extend_document_selection;
 use terminal41::selection::extend_rendered_selection;
+use terminal41::selection::restart_document_selection;
 use terminal41::selection::selection_text;
 use terminal41::selection::start_document_selection;
 use terminal41::selection::start_rendered_selection;
@@ -292,7 +294,7 @@ fn extend_presented_selection(
     snapshot: &Arc<terminal41::TermSnapshot>,
 ) -> Option<CapturedSelection> {
     let (col, _, row) = captured_cell(pointer, snapshot)?;
-    selection.extend(snapshot.clone(), row, col, false)
+    selection.extend(snapshot.clone(), row, col, SelectionExtend::Drag)
 }
 
 #[cfg(test)]
@@ -357,7 +359,7 @@ pub(super) fn extend_pointer_selection(
     let mut new_sel = if frozen {
         None
     } else {
-        extend_mouse_selection(target, terminal, cell, false)
+        extend_mouse_selection(target, terminal, cell, SelectionExtend::Drag)
     };
     if let Some(scene) = scene
         && (frozen || !terminal.matches_render_snapshot(&scene.snapshot))
@@ -572,7 +574,9 @@ fn apply_selection_autoscroll(
     if !matches!(step, AutoscrollStep::Scrolled) {
         return step;
     }
-    if let Some(new_sel) = extend_mouse_selection(target, &terminal, (pos.col, pos.row), false) {
+    if let Some(new_sel) =
+        extend_mouse_selection(target, &terminal, (pos.col, pos.row), SelectionExtend::Drag)
+    {
         terminal.set_selection(Some(new_sel));
     }
     terminal.invalidate_snapshot_rows();
@@ -665,20 +669,30 @@ pub(super) fn finish_mouse_selection(
 struct SelectionClick {
     cell: (u32, u32),
     count: u32,
+    rectangular: bool,
 }
 
 impl SelectionClick {
     fn at(
         mouse: &MouseRuntime,
         cell: (u32, u32),
+        rectangular: bool,
     ) -> Self {
         Self {
             cell,
-            count: next_click_count(mouse, cell),
+            count: if rectangular {
+                0
+            } else {
+                next_click_count(mouse, cell)
+            },
+            rectangular,
         }
     }
 
     fn mode(&self) -> SelectionMode {
+        if self.rectangular {
+            return SelectionMode::Block;
+        }
         match self.count {
             2 => SelectionMode::Word,
             3 => SelectionMode::Line,
@@ -708,8 +722,8 @@ fn begin_selection_drag(
     let extended = matches!(gesture, SelectionGesture::Extend);
     if let SelectionGesture::Start(click) = gesture {
         host.mouse.click_count = click.count;
-        host.mouse.last_click_cell = Some(click.cell);
-        host.mouse.last_click_time = Some(Instant::now());
+        host.mouse.last_click_cell = (!click.rectangular).then_some(click.cell);
+        host.mouse.last_click_time = (!click.rectangular).then(Instant::now);
     }
     clear_command_editor_selection_for_tab(host, tab_id);
     host.mouse.left_drag_active = true;
@@ -739,6 +753,7 @@ pub(super) fn start_terminal_selection(
     let (col, viewport_row) = (position.col, position.row);
     let modifiers = host.keyboard.effective_modifiers();
     let shift = modifiers.shift_key();
+    let alt = modifiers.alt_key();
     let press = target.route.with_presentation(|presented, captured| {
         if host.window.is_some() && (!pane_presented || presented.is_none()) {
             return SelectionPress::AwaitingFrame;
@@ -758,6 +773,7 @@ pub(super) fn start_terminal_selection(
                     &scene.snapshot,
                     captured,
                     shift,
+                    alt,
                 )
             });
             return SelectionPress::Captured(gesture);
@@ -790,15 +806,23 @@ pub(super) fn start_terminal_selection(
         SelectionPress::Live(snapshot) => snapshot,
     };
     let prompt = sticky_prompt_at_pointer(target, &terminal, viewport_row);
+    // Ctrl+Alt+drag selects a rectangle on desktops that reserve Alt+drag for
+    // window movement, so only open hyperlinks when Alt is not held.
     if modifiers.control_key()
+        && !alt
         && let Some(url) =
             super::mouse::terminal_hyperlink_at(&terminal, prompt.as_ref(), col, viewport_row)
     {
         return Some((tab_id, url.to_owned()));
     }
+    let shift_extend = if alt {
+        SelectionExtend::FromStartBlock
+    } else {
+        SelectionExtend::FromStart
+    };
     if shift
         && let Some(selection) =
-            extend_mouse_selection(target, &terminal, (col, viewport_row), true)
+            extend_mouse_selection(target, &terminal, (col, viewport_row), shift_extend)
     {
         terminal.set_selection(Some(selection));
         host.mouse.live_drag_anchor = snapshot.and_then(|snapshot| {
@@ -815,7 +839,7 @@ pub(super) fn start_terminal_selection(
         );
         return None;
     }
-    let click = SelectionClick::at(&host.mouse, (col, viewport_row));
+    let click = SelectionClick::at(&host.mouse, (col, viewport_row), alt);
     let mode = click.mode();
     let selection = if let Some(prompt) = prompt {
         start_document_selection(terminal.active(), prompt.rendered_row, col, mode)
@@ -885,20 +909,26 @@ fn capture_mouse_press(
     snapshot: &Arc<terminal41::TermSnapshot>,
     captured: &mut Option<Arc<terminal41::selection::CapturedSelection>>,
     shift: bool,
+    alt: bool,
 ) -> Option<SelectionGesture> {
     use terminal41::selection::CapturedSelection;
 
     let (col, display_row, row) = captured_selection_cell_in_rect(host, layout, rect, snapshot)?;
     let extended = if shift {
+        let extend = if alt {
+            SelectionExtend::FromStartBlock
+        } else {
+            SelectionExtend::FromStart
+        };
         captured
             .as_ref()
-            .and_then(|selection| selection.extend(snapshot.clone(), row, col, true))
+            .and_then(|selection| selection.extend(snapshot.clone(), row, col, extend))
             .or_else(|| {
                 CapturedSelection::from_live(snapshot.clone(), terminal)?.extend(
                     snapshot.clone(),
                     row,
                     col,
-                    true,
+                    extend,
                 )
             })
     } else {
@@ -907,7 +937,7 @@ fn capture_mouse_press(
     let (selection, gesture) = if let Some(selection) = extended {
         (selection, SelectionGesture::Extend)
     } else {
-        let click = SelectionClick::at(&host.mouse, (col, display_row));
+        let click = SelectionClick::at(&host.mouse, (col, display_row), alt);
         let selection = CapturedSelection::start(snapshot.clone(), row, col, click.mode())?;
         (selection, SelectionGesture::Start(click))
     };
@@ -996,15 +1026,20 @@ fn extend_mouse_selection(
     target: &InputEndpoint,
     terminal: &terminal41::Terminal,
     (col, row): (u32, u32),
-    restart_at_start: bool,
+    extend: SelectionExtend,
 ) -> Option<terminal41::selection::Selection> {
     let selection = terminal.selection()?;
     let restarted;
-    let selection = if restart_at_start {
-        restarted = selection.restart_at_ordered_start();
-        &restarted
-    } else {
-        selection
+    let selection = match extend {
+        SelectionExtend::Drag => selection,
+        SelectionExtend::FromStart => {
+            restarted = restart_document_selection(selection, terminal.active(), false);
+            &restarted
+        }
+        SelectionExtend::FromStartBlock => {
+            restarted = restart_document_selection(selection, terminal.active(), true);
+            &restarted
+        }
     };
     if let Some(prompt) = sticky_prompt_at_pointer(target, terminal, row) {
         extend_document_selection(selection, terminal.active(), prompt.rendered_row, col)
