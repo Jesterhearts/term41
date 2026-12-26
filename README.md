@@ -41,8 +41,9 @@ The desktop app supports:
 - DEC/VT screen controls, status lines, downloadable fonts, and opt-in macros and user-defined keys
 - A command palette, live configuration reloads, and Lua scripts for titles and status lines
 
-See the [changelog](CHANGELOG.md) for features in each release. The separate [browser demo](web41/)
-runs local examples and supports mouse selection and copying.
+See the [changelog](CHANGELOG.md) for features in each release and the
+[feature comparison](COMPARISON.md) for how term41 compares to other major terminal emulators. The
+separate [browser demo](web41/) runs local examples and supports mouse selection and copying.
 
 <details>
 <summary><strong>Protocol and Spec Compatibility</strong></summary>
