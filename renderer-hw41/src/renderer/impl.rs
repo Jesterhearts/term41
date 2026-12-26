@@ -147,6 +147,8 @@ struct PresentationState {
     surface_config: wgpu::SurfaceConfiguration,
     surface_view_format: wgpu::TextureFormat,
     surface_occluded: bool,
+    #[cfg(windows)]
+    clear_redirection_bitmap: bool,
 }
 
 struct WallpaperState {
@@ -435,24 +437,100 @@ fn shared_gpu(
     Some(gpu)
 }
 
+fn configure_instance_descriptor(desc: &mut wgpu::InstanceDescriptor) {
+    desc.backends = cfg_select! {
+        target_os = "macos" => wgpu::Backends::METAL,
+        windows => wgpu::Backends::DX12,
+        feature = "vulkan" => wgpu::Backends::VULKAN,
+        _ => wgpu::Backends::GL,
+    };
+    #[cfg(windows)]
+    {
+        // HWND swapchains on DX12 only expose opaque alpha modes. Use
+        // DirectComposition so translucent windows and OS backdrop blur receive
+        // premultiplied alpha, while still honoring explicit env overrides.
+        desc.backend_options.dx12.presentation_system =
+            wgpu::Dx12SwapchainKind::DxgiFromVisual.with_env();
+    }
+}
+
+/// Clear the HWND's GDI redirection bitmap to transparent black (`0x00000000`).
+///
+/// DirectComposition draws above the HWND's existing redirection bitmap rather
+/// than replacing it. Clearing after the first translucent GPU frame presents
+/// removes pixels left behind by the software startup presenter so translucent
+/// GPU frames do not composite over a frozen startup image, while keeping the
+/// startup image intact if GPU initialization falls back to software.
+#[cfg(windows)]
+fn clear_window_redirection_bitmap(
+    window: &Window,
+    min_width: u32,
+    min_height: u32,
+) -> bool {
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::BLACKNESS;
+    use windows_sys::Win32::Graphics::Gdi::BitBlt;
+    use windows_sys::Win32::Graphics::Gdi::GetDC;
+    use windows_sys::Win32::Graphics::Gdi::ReleaseDC;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    use winit::raw_window_handle::HasWindowHandle;
+    use winit::raw_window_handle::RawWindowHandle;
+
+    let Ok(handle) = window.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return false;
+    };
+    let hwnd = win32.hwnd.get() as HWND;
+    // SAFETY: `window` keeps `hwnd` alive for the duration of the call, and
+    // `GetDC`/`BitBlt`/`ReleaseDC` operate only on its client redirection
+    // bitmap.
+    unsafe {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let (client_w, client_h) = if GetClientRect(hwnd, &mut rect) != 0 {
+            (
+                rect.right.saturating_sub(rect.left).max(0),
+                rect.bottom.saturating_sub(rect.top).max(0),
+            )
+        } else {
+            (0, 0)
+        };
+        let width = client_w.max(i32::try_from(min_width).unwrap_or(i32::MAX));
+        let height = client_h.max(i32::try_from(min_height).unwrap_or(i32::MAX));
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        let hdc = GetDC(hwnd);
+        if hdc.is_null() {
+            return false;
+        }
+        let cleared = BitBlt(hdc, 0, 0, width, height, ptr::null_mut(), 0, 0, BLACKNESS) != 0;
+        ReleaseDC(hwnd, hdc);
+        cleared
+    }
+}
+
 async fn open_gpu(
     display: OwnedDisplayHandle,
     power_preference: PowerPreference,
 ) -> Option<SharedGpu> {
-    let backend = cfg_select! {
-        target_os = "macos" => wgpu::Backends::METAL,
-        feature = "vulkan" => wgpu::Backends::VULKAN,
-        _ => wgpu::Backends::GL,
-    };
+    let mut desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
+    configure_instance_descriptor(&mut desc);
+    let backend = desc.backends;
     if !wgpu::Instance::enabled_backend_features().contains(backend) {
         error!("gpu: {backend:?} backend is not compiled in");
         return None;
     }
-    let instance = tracing::debug_span!("create_instance").in_scope(|| {
-        let mut desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
-        desc.backends = backend;
-        wgpu::Instance::new(desc)
-    });
+    let instance = tracing::debug_span!("create_instance").in_scope(|| wgpu::Instance::new(desc));
 
     let adapter = {
         let _s = tracing::debug_span!("request_adapter").entered();
@@ -704,6 +782,8 @@ impl Renderer {
                 surface_config,
                 surface_view_format,
                 surface_occluded: false,
+                #[cfg(windows)]
+                clear_redirection_bitmap: alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
             },
             wallpaper: WallpaperState {
                 background: None,
@@ -1216,7 +1296,19 @@ impl Renderer {
             .in_scope(|| self.queue.present(frame));
         self.presentation.awaiting_redraw = true;
         self.presentation.surface_failed |= !submitted;
-        !self.lost_device_or_surface()
+        let ok = !self.lost_device_or_surface();
+        #[cfg(windows)]
+        if ok
+            && self.presentation.clear_redirection_bitmap
+            && clear_window_redirection_bitmap(
+                &self.presentation.window,
+                self.presentation.surface_config.width,
+                self.presentation.surface_config.height,
+            )
+        {
+            self.presentation.clear_redirection_bitmap = false;
+        }
+        ok
     }
 
     fn handle_surface_failure(

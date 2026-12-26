@@ -31,6 +31,10 @@ tempfile.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "31.0.1", default-features = false, features = ["metal"] }
 
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["dx12"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+
 [features]
 oxideav = ["image41/oxideav"]
 vulkan = ["dep:atomic-write-file", "dep:dirs", "wgpu/vulkan"]
