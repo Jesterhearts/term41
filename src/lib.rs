@@ -5,6 +5,8 @@ pub use runtime41::RenderWake;
 #[doc(hidden)]
 pub use scripting41 as scripting;
 
+pub mod split;
+
 pub mod cli {
     use std::ffi::OsStr;
 

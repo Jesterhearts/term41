@@ -48,6 +48,8 @@ use crate::keybindings::KeybindingConfig;
 use crate::keybindings::Keybindings;
 use crate::palette::ColorsConfig;
 use crate::palette::build_palette;
+use crate::panes::PanesSettings;
+use crate::panes::build_panes;
 #[cfg(feature = "file-config")]
 use crate::runtime::expand_path;
 use crate::security::SecuritySettings;
@@ -163,6 +165,8 @@ pub(crate) struct ConfigFile {
     shell_integration: Option<ShellIntegrationSettings>,
     #[serde(default)]
     command_editor: Option<CommandEditorSettings>,
+    #[serde(default)]
+    panes: Option<PanesSettings>,
 }
 
 fn bounded_setting(
@@ -313,6 +317,7 @@ fn parse_settings(
     let security = build_security(file.security);
     let compatibility = build_compatibility(file.compatibility);
     let shell_integration = build_shell_integration(file.shell_integration);
+    let panes = build_panes(file.panes);
     let invalid_history = InvalidHistoryLimits {
         scrollback_lines: file.scrollback_lines.take_error(),
         max_history: file
@@ -388,6 +393,7 @@ fn parse_settings(
         compatibility,
         shell_integration,
         command_editor,
+        panes,
         new_tab_text,
     };
     Ok(ParsedConfig {

@@ -18,6 +18,7 @@ mod compatibility;
 mod deserialize;
 pub mod keybindings;
 mod palette;
+mod panes;
 #[cfg(feature = "file-config")]
 mod runtime;
 mod schema;
@@ -35,6 +36,12 @@ pub use compatibility::ShellIntegrationConfig;
 pub use palette::ColorPalette;
 pub use palette::default_bg;
 pub use palette::default_fg;
+pub use panes::DEFAULT_INACTIVE_PANE_DIM;
+pub use panes::DEFAULT_PANE_DIVIDER_WIDTH;
+pub use panes::MAX_INACTIVE_PANE_DIM;
+pub use panes::MAX_PANE_DIVIDER_WIDTH;
+pub use panes::MIN_PANE_DIVIDER_WIDTH;
+pub use panes::PanesConfig;
 #[cfg(feature = "file-config")]
 pub use runtime::ConfigChange;
 #[cfg(feature = "file-config")]
@@ -348,6 +355,7 @@ pub struct Config {
     pub compatibility: CompatibilityConfig,
     pub shell_integration: ShellIntegrationConfig,
     pub command_editor: CommandEditorConfig,
+    pub panes: PanesConfig,
 }
 
 impl Default for Config {
@@ -382,6 +390,7 @@ impl Default for Config {
             compatibility: CompatibilityConfig::default(),
             shell_integration: ShellIntegrationConfig::default(),
             command_editor: CommandEditorConfig::default(),
+            panes: PanesConfig::default(),
         }
     }
 }
