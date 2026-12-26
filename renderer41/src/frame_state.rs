@@ -74,6 +74,30 @@ pub struct TerminalFrame<'a> {
     pub selection: Option<&'a Arc<CapturedSelection>>,
 }
 
+/// One terminal view placed inside a multi-pane window frame.
+pub struct PaneFrame<'a> {
+    pub view_id: view41::ViewId,
+    pub rect: view41::ViewRect,
+    pub focused: bool,
+    pub terminal: TerminalFrame<'a>,
+    pub command_editor: Option<&'a CommandLineView>,
+}
+
+/// Divider rectangle painted between split panes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaneDivider {
+    pub rect: view41::ViewRect,
+}
+
+/// Multi-pane layout contents to composite inside one window frame.
+pub struct SplitFrame<'a> {
+    pub panes: &'a [PaneFrame<'a>],
+    pub dividers: &'a [PaneDivider],
+    /// Dimming strength in `[0.0, 0.85]` applied over unfocused panes when
+    /// more than one pane is visible.
+    pub inactive_dim: f32,
+}
+
 pub struct FrameChrome<'a> {
     pub tabs: &'a [TabBarEntry<'a>],
     pub new_tab_text: smol_str::SmolStr,

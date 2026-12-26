@@ -4331,6 +4331,7 @@ dependencies = [
  "softbuffer",
  "terminal41",
  "utils41",
+ "view41",
  "wayland-client",
  "windows-sys 0.101.0",
  "winit",

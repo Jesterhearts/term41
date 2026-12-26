@@ -70,6 +70,34 @@ pub struct Overlay {
     pub ime_anchor: Option<ImeAnchor>,
 }
 
+impl Overlay {
+    /// Shift all geometry and anchors in this overlay by `(dx, dy)` pixels.
+    pub fn translate(
+        &mut self,
+        dx: f32,
+        dy: f32,
+    ) {
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        for paint in &mut self.rects {
+            paint.rect.0 += dx;
+            paint.rect.1 += dy;
+        }
+        for label in &mut self.labels {
+            label.translate(dx, dy);
+        }
+        if let Some((top, bottom)) = &mut self.text_band {
+            *top += dy;
+            *bottom += dy;
+        }
+        if let Some((x, y, _, _)) = &mut self.ime_anchor {
+            *x += dx;
+            *y += dy;
+        }
+    }
+}
+
 pub struct Label {
     pub cells: Vec<SmolStr>,
     pub x: f32,
@@ -80,6 +108,19 @@ pub struct Label {
 }
 
 impl Label {
+    pub fn translate(
+        &mut self,
+        dx: f32,
+        dy: f32,
+    ) {
+        self.x += dx;
+        self.y += dy;
+        if let Some((top, bottom)) = &mut self.text_band {
+            *top += dy;
+            *bottom += dy;
+        }
+    }
+
     fn new(
         cells: Vec<SmolStr>,
         x: f32,

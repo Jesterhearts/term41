@@ -557,6 +557,21 @@ pub fn bell_color(
     bell
 }
 
+/// Color used to draw dividers between split panes, blended from the theme's
+/// default foreground and background so it stays visible on light and dark
+/// palettes.
+pub fn divider_color(palette: &ColorPalette) -> Srgb<u8> {
+    blend(palette.bg, palette.fg, 0.28)
+}
+
+/// Convert `inactive_dim` in `[0.0, 0.85]` to an overlay alpha in `0..=217`.
+pub fn inactive_pane_dim_alpha(inactive_dim: f32) -> u8 {
+    if !inactive_dim.is_finite() || inactive_dim <= 0.0 {
+        return 0;
+    }
+    (inactive_dim.clamp(0.0, config41::MAX_INACTIVE_PANE_DIM) * 255.0).round() as u8
+}
+
 fn rgba(
     rgb: Srgb<u8>,
     setting: Option<Srgba<u8>>,

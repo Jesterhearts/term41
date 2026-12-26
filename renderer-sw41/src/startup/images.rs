@@ -56,23 +56,49 @@ pub(super) fn paint_startup_preview(
     dim: f32,
     surface_alpha: SurfaceAlpha,
 ) -> bool {
+    paint_startup_preview_rect(
+        buffer,
+        (width, height),
+        (0, 0, width, height),
+        frame,
+        dim,
+        surface_alpha,
+    )
+}
+
+#[cfg(feature = "window")]
+pub(super) fn paint_startup_preview_rect(
+    buffer: &mut [u32],
+    (surface_w, surface_h): (usize, usize),
+    (pane_x, pane_y, pane_w, pane_h): (usize, usize, usize, usize),
+    frame: &BackgroundFrame,
+    dim: f32,
+    surface_alpha: SurfaceAlpha,
+) -> bool {
     let (w, h) = (frame.width as usize, frame.height as usize);
     let pixels = frame.pixels.as_chunks::<4>().0;
-    if width == 0 || height == 0 || w == 0 || h == 0 || w.checked_mul(h) != Some(pixels.len()) {
+    if surface_w == 0
+        || surface_h == 0
+        || pane_w == 0
+        || pane_h == 0
+        || w == 0
+        || h == 0
+        || w.checked_mul(h) != Some(pixels.len())
+    {
         return false;
     }
     let [left, top, span_x, span_y] = renderer41::layout::wallpaper_cover_rect(
-        [width as f32, height as f32],
+        [surface_w as f32, surface_h as f32],
         [w as f32, h as f32],
     );
     let scale_x = w as f32 / span_x;
     let scale_y = h as f32 / span_y;
-    let columns: Vec<_> = (0..width)
-        .map(|x| (((x as f32 + 0.5 - left) * scale_x) as usize).min(w - 1))
+    let columns: Vec<_> = (0..pane_w)
+        .map(|x| ((((pane_x + x) as f32 + 0.5 - left) * scale_x) as usize).min(w - 1))
         .collect();
     let channels: [u8; 256] = std::array::from_fn(|value| (value as f32 * dim).round() as u8);
-    for (y, row) in buffer.chunks_exact_mut(width).enumerate() {
-        let source_y = (((y as f32 + 0.5 - top) * scale_y) as usize).min(h - 1);
+    for (y, row) in buffer.chunks_exact_mut(pane_w).take(pane_h).enumerate() {
+        let source_y = ((((pane_y + y) as f32 + 0.5 - top) * scale_y) as usize).min(h - 1);
         let source = &pixels[source_y * w..][..w];
         for (dst, &x) in row.iter_mut().zip(&columns) {
             let [r, g, b, a] = source[x];
@@ -97,19 +123,39 @@ pub(super) fn paint_scaled_wallpaper(
     dim: f32,
     surface_alpha: SurfaceAlpha,
 ) -> bool {
-    if dim == 0.0 {
+    paint_scaled_wallpaper_rect(
+        buffer,
+        (width, height),
+        (0, 0, width, height),
+        frame,
+        dim,
+        surface_alpha,
+    )
+}
+
+#[cfg(any(feature = "window", all(test, not(target_arch = "wasm32"))))]
+pub(super) fn paint_scaled_wallpaper_rect(
+    buffer: &mut [u32],
+    (surface_w, surface_h): (usize, usize),
+    (pane_x, pane_y, pane_w, pane_h): (usize, usize, usize, usize),
+    frame: &BackgroundFrame,
+    dim: f32,
+    surface_alpha: SurfaceAlpha,
+) -> bool {
+    if dim == 0.0 || surface_w == 0 || surface_h == 0 || pane_w == 0 || pane_h == 0 {
         return false;
     }
-    let window = [width as f32, height as f32];
-    let [dst_x, dst_y, dst_w, dst_h] =
-        renderer41::layout::wallpaper_cover_rect(window, [frame.width as f32, frame.height as f32]);
+    let [dst_x, dst_y, dst_w, dst_h] = renderer41::layout::wallpaper_cover_rect(
+        [surface_w as f32, surface_h as f32],
+        [frame.width as f32, frame.height as f32],
+    );
     blit_scaled_rgba_with_blend(
         buffer,
-        width,
-        height,
-        [0.0, 0.0, window[0], window[1]],
-        dst_x,
-        dst_y,
+        pane_w,
+        pane_h,
+        [0.0, 0.0, pane_w as f32, pane_h as f32],
+        dst_x - pane_x as f32,
+        dst_y - pane_y as f32,
         dst_w,
         dst_h,
         frame.width as usize,

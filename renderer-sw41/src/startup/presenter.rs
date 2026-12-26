@@ -6,6 +6,7 @@ use palette::Srgb;
 use renderer41::DialogPresentation;
 use renderer41::Overlays;
 use renderer41::frame_state::FrameChrome;
+use renderer41::frame_state::SplitFrame;
 use renderer41::frame_state::TerminalFrame;
 use renderer41::layout::window_grid_dimensions;
 use renderer41::overlay::ImeAnchor;
@@ -208,10 +209,58 @@ impl StartupPresenter {
             })
             .inspect_err(|err| warn!("startup presenter: surface draw failed: {err}"))?;
         overlays.record_dialog_presentation(
-            if presented.is_ok() {
-                DialogPresentation::Complete
-            } else {
-                DialogPresentation::Failed
+            match (presented.is_ok(), painted.dialog_painted) {
+                (true, true) => DialogPresentation::Complete,
+                (true, false) => DialogPresentation::Incomplete,
+                (false, _) => DialogPresentation::Failed,
+            },
+            painted.consent_geometry,
+            painted.gutter_px,
+            Instant::now(),
+        );
+        if let Err(err) = presented {
+            warn!("startup presenter: present failed: {err}");
+            self.painter.invalidate();
+            return Err(err);
+        }
+
+        self.ime_cursor.update(window, painted.ime_anchor);
+
+        Ok(painted.next_redraw)
+    }
+
+    pub fn present_split_frame(
+        &mut self,
+        window: &Arc<Window>,
+        split: SplitFrame<'_>,
+        chrome: FrameChrome<'_>,
+        overlays: &Overlays,
+    ) -> Result<Option<Instant>, PresentError> {
+        let size = window.inner_size();
+        let width = NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN);
+        let height = NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN);
+
+        let overlays = overlays.resolve();
+        let (painted, presented) = self
+            .surface
+            .present_with(window, width, height, |buffer| {
+                self.painter.draw_split(
+                    buffer,
+                    (width.get(), height.get()),
+                    split,
+                    &overlays,
+                    StartupChrome {
+                        sampled_at: None,
+                        frame: chrome,
+                    },
+                )
+            })
+            .inspect_err(|err| warn!("startup presenter: surface draw failed: {err}"))?;
+        overlays.record_dialog_presentation(
+            match (presented.is_ok(), painted.dialog_painted) {
+                (true, true) => DialogPresentation::Complete,
+                (true, false) => DialogPresentation::Incomplete,
+                (false, _) => DialogPresentation::Failed,
             },
             painted.consent_geometry,
             painted.gutter_px,

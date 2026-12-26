@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -59,19 +60,21 @@ use super::tab_bar::paint_tab_bar_layer;
 use super::wallpaper::CachedBackground;
 use super::wallpaper::paint_background;
 
-/// Persistent shaping, glyph and image caches for a single terminal.
+/// Persistent shaping, glyph and image caches for terminal rendering.
 pub struct Painter {
     pub(super) font_system: FontSystem,
-    app_started: Instant,
+    pub(super) app_started: Instant,
     pub(super) glyph_cache: GlyphCache,
-    drcs_glyphs: Option<font41::DrcsGlyphMap>,
-    gutter_enabled: bool,
-    surface_alpha: SurfaceAlpha,
+    pub(super) drcs_glyphs: Option<font41::DrcsGlyphMap>,
+    pub(super) gutter_enabled: bool,
+    pub(super) surface_alpha: SurfaceAlpha,
     pub(super) background: Option<CachedBackground>,
     #[cfg(feature = "window")]
     font_state: Arc<()>,
-    bell_started: Option<Instant>,
-    terminal: TerminalFrameCache,
+    pub(super) bell_started: Option<Instant>,
+    pub(super) terminal: TerminalFrameCache,
+    pub(super) pane_caches: HashMap<view41::ViewId, TerminalFrameCache>,
+    pub(super) pane_scratch: Vec<u32>,
 }
 #[derive(Debug)]
 pub struct FrameResult {
@@ -103,6 +106,8 @@ impl Painter {
             font_state: Arc::default(),
             bell_started: None,
             terminal: TerminalFrameCache::default(),
+            pane_caches: HashMap::new(),
+            pane_scratch: Vec::new(),
         }
     }
 
@@ -126,6 +131,7 @@ impl Painter {
     /// Call after a failed presentation or a change of terminal identity.
     pub fn invalidate(&mut self) {
         self.terminal = TerminalFrameCache::default();
+        self.pane_caches.clear();
     }
 
     pub fn bell(
@@ -317,6 +323,7 @@ pub(super) struct TerminalFrameCache {
     pub(super) frozen: bool,
     pub(super) rows: SnapshotRows,
     pub(super) row_blinks: Vec<Option<CellAttrs>>,
+    pub(super) drcs_glyphs: Option<font41::DrcsGlyphMap>,
     pub(super) paint: TerminalPaintCache,
 }
 
@@ -332,6 +339,8 @@ pub(super) struct PaintedFrame {
     pub(super) consent_geometry: renderer41::card::ConsentGeometry,
     #[cfg(any(feature = "window", test))]
     pub(super) gutter_px: f32,
+    #[cfg(any(feature = "window", test))]
+    pub(super) dialog_painted: bool,
     pub(super) next_redraw: Option<Instant>,
 }
 
@@ -544,6 +553,8 @@ pub(super) fn paint_frame_with_alpha(
         consent_geometry: scene.consent_geometry,
         #[cfg(any(feature = "window", test))]
         gutter_px: scene.chrome_layout.gutter_px,
+        #[cfg(any(feature = "window", test))]
+        dialog_painted: true,
         next_redraw: spark_deadline
             .into_iter()
             .chain(background_deadline)
@@ -738,7 +749,7 @@ pub(super) fn next_startup_redraw_deadline(
         .min()
 }
 
-fn visible_blink_attrs(
+pub(super) fn visible_blink_attrs(
     snap: &TermSnapshot,
     rows: &[Arc<RowSnapshot>],
     row_blinks: &mut [Option<CellAttrs>],

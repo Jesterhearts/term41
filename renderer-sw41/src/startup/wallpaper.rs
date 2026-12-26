@@ -199,6 +199,49 @@ pub(super) fn paint_background(
     (false, None)
 }
 
+/// Composite the already-selected wallpaper frame over a pane sub-rectangle
+/// with its own backing color.
+pub(super) fn paint_background_rect(
+    background: Option<&CachedBackground>,
+    buffer: &mut [u32],
+    surface_size: (usize, usize),
+    pane_rect: (usize, usize, usize, usize),
+    backing: u32,
+    surface_alpha: SurfaceAlpha,
+) -> bool {
+    buffer.fill(backing);
+    #[cfg(feature = "window")]
+    if let Some(background) = background {
+        if background.dim == 0.0 {
+            return false;
+        }
+        if let Some(frame) = &background.frame {
+            return if background.startup {
+                images::paint_startup_preview_rect(
+                    buffer,
+                    surface_size,
+                    pane_rect,
+                    frame,
+                    background.dim,
+                    surface_alpha,
+                )
+            } else {
+                images::paint_scaled_wallpaper_rect(
+                    buffer,
+                    surface_size,
+                    pane_rect,
+                    frame,
+                    background.dim,
+                    surface_alpha,
+                )
+            };
+        }
+    }
+    #[cfg(not(feature = "window"))]
+    let _ = (background, surface_size, pane_rect, surface_alpha);
+    false
+}
+
 #[cfg(not(feature = "window"))]
 pub(super) enum CachedBackground {}
 

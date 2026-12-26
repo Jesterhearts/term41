@@ -10,6 +10,7 @@ mod presenter;
 mod raster;
 mod rows;
 mod shaped_rows;
+mod split;
 #[cfg(feature = "window")]
 mod surface;
 mod tab_bar;

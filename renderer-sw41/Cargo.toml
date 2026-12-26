@@ -18,6 +18,7 @@ smol_str.workspace = true
 softbuffer = { version = "0.4.8", optional = true }
 terminal41.workspace = true
 utils41 = { workspace = true, features = ["palette", "web-time"] }
+view41.workspace = true
 winit = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
