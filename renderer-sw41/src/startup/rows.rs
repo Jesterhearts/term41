@@ -23,9 +23,11 @@ use renderer41::text::place_terminal_glyph;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 
+use super::alpha::SurfaceAlpha;
 use super::glyph_cache::GlyphCache;
 use super::raster::GlyphBlit;
 use super::raster::blit_tinted_glyph_region;
+use super::raster::fill_rect_replace_rgba;
 use super::raster::fill_rect_rgba;
 #[cfg(test)]
 use super::raster::pack_rgb;
@@ -40,6 +42,7 @@ pub(super) struct RowPaint<'a> {
     pub(super) width: usize,
     pub(super) height: usize,
     pub(super) has_wallpaper: bool,
+    pub(super) surface_alpha: SurfaceAlpha,
 }
 
 pub(super) struct VisibleCursor {
@@ -119,8 +122,10 @@ pub(super) fn paint_backgrounds(
         width,
         height,
         has_wallpaper,
+        surface_alpha,
         ..
     } = *paint;
+    let bg_alpha = surface_alpha.bg_alpha();
     let gutter_w = layout.gutter_px;
     for drawable in drawable_rows(paint, cursor).filter(|drawable| !drawable.row.block_separator) {
         let DrawableRow {
@@ -143,14 +148,15 @@ pub(super) fn paint_backgrounds(
                 && let Some(gutter_bg) =
                     gutter_fill_bg_for_col0(snap, row, index, block_cursor, has_wallpaper)
             {
-                let fill = renderer41::paint::background_paint(gutter_bg, 255, has_wallpaper);
-                fill_rect_rgba(
+                let fill = renderer41::paint::background_paint(gutter_bg, bg_alpha, has_wallpaper);
+                fill_rect_replace_rgba(
                     buffer,
                     width,
                     height,
                     rect_from_edges(0., top, gutter_w, bottom),
                     fill.color,
                     fill.alpha,
+                    surface_alpha,
                 );
             }
             for span in cell_background_spans(
@@ -162,16 +168,23 @@ pub(super) fn paint_backgrounds(
                 has_wallpaper,
                 (layout.gutter_px, cell_w, width as f32),
             ) {
-                span.paint_rects((top, bottom), 255, has_wallpaper, coverage, |rect, fill| {
-                    fill_rect_rgba(
-                        buffer,
-                        width,
-                        height,
-                        rect_from_edges(rect.left, rect.top, rect.right, rect.bottom),
-                        fill.color,
-                        fill.alpha,
-                    );
-                });
+                span.paint_rects(
+                    (top, bottom),
+                    bg_alpha,
+                    has_wallpaper,
+                    coverage,
+                    |rect, fill| {
+                        fill_rect_replace_rgba(
+                            buffer,
+                            width,
+                            height,
+                            rect_from_edges(rect.left, rect.top, rect.right, rect.bottom),
+                            fill.color,
+                            fill.alpha,
+                            surface_alpha,
+                        );
+                    },
+                );
             }
         }
     }
@@ -193,6 +206,7 @@ pub(super) fn paint_content(
         width,
         height,
         has_wallpaper,
+        surface_alpha,
         ..
     } = *paint;
     shaped.begin_frame(snap, font_system);
@@ -216,6 +230,7 @@ pub(super) fn paint_content(
                 rect_i32(x, y, w, h),
                 renderer41::paint::block_separator_foreground(snap, has_wallpaper),
                 72,
+                surface_alpha,
             );
             continue;
         }
@@ -263,6 +278,7 @@ pub(super) fn paint_content(
                 },
                 &raster,
                 glyph.fg,
+                surface_alpha,
             );
         }
     }
@@ -281,6 +297,7 @@ fn paint_decorations(
         width,
         height,
         has_wallpaper,
+        surface_alpha,
         ..
     } = *paint;
     let DrawableRow {
@@ -329,6 +346,7 @@ fn paint_decorations(
                     rect_from_edges(x, y.max(top), x + w, (y + h).min(bottom)),
                     color,
                     painted.fg.alpha,
+                    surface_alpha,
                 );
             },
         );
@@ -348,6 +366,7 @@ pub(super) fn paint_cursor_overlay(
         layout,
         width,
         height,
+        surface_alpha,
         ..
     } = *paint;
     let VisibleCursor { shape, text } = cursor;
@@ -370,6 +389,7 @@ pub(super) fn paint_cursor_overlay(
             rect_from_edges(x, y, x + w, y + h),
             color.color,
             color.alpha,
+            surface_alpha,
         );
     }
 }
@@ -424,6 +444,7 @@ mod tests {
             width: 40,
             height: 16,
             has_wallpaper: false,
+            surface_alpha: SurfaceAlpha::Opaque,
         };
         let mut pixels = [0; 40 * 16];
         let drawable = drawable_rows(&paint, None).next().unwrap();
@@ -456,6 +477,7 @@ mod tests {
                 width: WIDTH,
                 height: HEIGHT,
                 has_wallpaper: false,
+                surface_alpha: SurfaceAlpha::Opaque,
             };
             let mut pixels = [0; WIDTH * HEIGHT];
             for drawable in drawable_rows(&paint, None) {
@@ -493,6 +515,7 @@ mod tests {
             width: 24,
             height: 16,
             has_wallpaper: false,
+            surface_alpha: SurfaceAlpha::Opaque,
         };
         let mut fonts = FontSystem::embedded(16.0, 1);
         let mut glyph_cache = GlyphCache::new();
@@ -544,6 +567,7 @@ mod tests {
             width: WIDTH,
             height: HEIGHT,
             has_wallpaper: false,
+            surface_alpha: SurfaceAlpha::Opaque,
         };
         let mut fonts = FontSystem::embedded(16.0, 1);
         let mut glyph_cache = GlyphCache::new();
@@ -590,6 +614,7 @@ mod tests {
                 width: 2,
                 height: 1,
                 has_wallpaper: has_background_image,
+                surface_alpha: SurfaceAlpha::Opaque,
             };
             paint_backgrounds(&mut buffer, &paint, None, &ImageCoverage::default());
             assert_eq!(buffer, expected);
@@ -626,6 +651,7 @@ mod tests {
                 width: 10,
                 height: 1,
                 has_wallpaper: has_background_image,
+                surface_alpha: SurfaceAlpha::Opaque,
             };
             let cursor = visible_cursor(&snap, CursorShape::Block);
             paint_backgrounds(
@@ -655,6 +681,7 @@ mod tests {
                 width,
                 height: 1,
                 has_wallpaper: false,
+                surface_alpha: SurfaceAlpha::Opaque,
             };
             paint_backgrounds(&mut buffer, &paint, None, &ImageCoverage::default());
             assert_eq!(&buffer[..4], &[0xff0000; 4]);
@@ -680,6 +707,7 @@ mod tests {
                 width: 32,
                 height: 16,
                 has_wallpaper: false,
+                surface_alpha: SurfaceAlpha::Opaque,
             };
             let cursor = visible_cursor(snap, shape);
             paint_cursor_overlay(buffer, &paint, Some(&cursor));
@@ -711,6 +739,7 @@ mod tests {
             width: WIDTH,
             height: HEIGHT,
             has_wallpaper: false,
+            surface_alpha: SurfaceAlpha::Opaque,
         };
         let background = pack_rgb(snap.palette.bg);
 
@@ -759,6 +788,7 @@ mod tests {
             width: 8,
             height: 16,
             has_wallpaper: false,
+            surface_alpha: SurfaceAlpha::Opaque,
         };
         for shape in [CursorShape::Beam, CursorShape::Underline] {
             let off = [0xff0000; 8 * 16];

@@ -363,7 +363,16 @@ mod tests {
         let layout = FrameLayout::for_snapshot(&fonts, 12, false, 48, &snap);
         let mut pixels = [0; 64 * 48];
         let mut paint = |cache: &mut GlyphCache| {
-            paint_status_line_chrome(&mut fonts, cache, &snap, &mut pixels, 64, 48, &layout);
+            paint_status_line_chrome(
+                &mut fonts,
+                cache,
+                &snap,
+                &mut pixels,
+                64,
+                48,
+                &layout,
+                crate::startup::alpha::SurfaceAlpha::Opaque,
+            );
         };
         paint(&mut cache);
         assert_eq!(cache.rasters.len(), 1);

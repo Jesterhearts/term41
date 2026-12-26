@@ -17,12 +17,12 @@ use renderer41::paint::status_line_marker_rect;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 
+use super::alpha::SurfaceAlpha;
 use super::glyph_cache::GlyphCache;
 use super::raster::GlyphBlit;
-use super::raster::blit_glyph_region;
+use super::raster::blit_glyph_region_with_alpha;
 use super::raster::fill_rect;
 use super::raster::fill_rect_rgba;
-use super::raster::pack_rgb;
 use super::raster::pixel_span;
 use super::raster::rect_i32;
 
@@ -34,6 +34,7 @@ pub(super) fn paint_status_line_chrome(
     width: usize,
     height: usize,
     layout: &FrameLayout,
+    surface_alpha: SurfaceAlpha,
 ) {
     let Some(row) = snap.status_line_row else {
         return;
@@ -43,7 +44,16 @@ pub(super) fn paint_status_line_chrome(
     for (x, y, w, h) in status_line_border_rects(top, bottom, width as f32, layout.cell_h) {
         let (left, w) = pixel_span(x, x + w);
         let (top, h) = pixel_span(y, y + h);
-        fill_rect(buffer, width, height, left, top, w, h, pack_rgb(color));
+        fill_rect(
+            buffer,
+            width,
+            height,
+            left,
+            top,
+            w,
+            h,
+            surface_alpha.pack_opaque(color),
+        );
     }
 
     if layout.gutter_px <= 0.0 {
@@ -59,7 +69,7 @@ pub(super) fn paint_status_line_chrome(
     let Some(rect) = status_line_marker_rect(layout, top, raster.width, raster.height) else {
         return;
     };
-    blit_glyph_region(
+    blit_glyph_region_with_alpha(
         buffer,
         width,
         height,
@@ -72,6 +82,7 @@ pub(super) fn paint_status_line_chrome(
         },
         &raster,
         color,
+        surface_alpha,
     );
 }
 
@@ -82,6 +93,7 @@ pub(super) fn paint_gutter_markers(
     snap: &TermSnapshot,
     rows: &[Arc<RowSnapshot>],
     layout: &FrameLayout,
+    surface_alpha: SurfaceAlpha,
 ) {
     for row in rows {
         if !row.prompt_start {
@@ -100,6 +112,7 @@ pub(super) fn paint_gutter_markers(
             rect_i32(x, y, w, h),
             Srgb::new(r, g, b),
             255,
+            surface_alpha,
         );
     }
 }
@@ -109,6 +122,7 @@ pub(super) fn paint_card_spans(
     width: usize,
     height: usize,
     paint: Vec<CardPaint>,
+    surface_alpha: SurfaceAlpha,
 ) {
     for CardPaint {
         rect: (x, y, w, h),
@@ -116,6 +130,14 @@ pub(super) fn paint_card_spans(
         alpha,
     } in paint
     {
-        fill_rect_rgba(buffer, width, height, rect_i32(x, y, w, h), color, alpha);
+        fill_rect_rgba(
+            buffer,
+            width,
+            height,
+            rect_i32(x, y, w, h),
+            color,
+            alpha,
+            surface_alpha,
+        );
     }
 }

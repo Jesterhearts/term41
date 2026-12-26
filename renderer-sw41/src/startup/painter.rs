@@ -36,6 +36,7 @@ use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
 use utils41::Instant;
 
+use super::alpha::SurfaceAlpha;
 use super::chrome::paint_gutter_markers;
 use super::chrome::paint_status_line_chrome;
 use super::glyph_cache::GlyphCache;
@@ -47,7 +48,6 @@ use super::overlays::OverlayPainter;
 #[cfg(feature = "window")]
 use super::presenter::startup_grid_dimensions;
 use super::raster::fill_rect_rgba;
-use super::raster::pack_rgb;
 use super::raster::rect_i32;
 use super::rows::RowPaint;
 use super::rows::{
@@ -66,6 +66,7 @@ pub struct Painter {
     pub(super) glyph_cache: GlyphCache,
     drcs_glyphs: Option<font41::DrcsGlyphMap>,
     gutter_enabled: bool,
+    surface_alpha: SurfaceAlpha,
     pub(super) background: Option<CachedBackground>,
     #[cfg(feature = "window")]
     font_state: Arc<()>,
@@ -96,6 +97,7 @@ impl Painter {
             glyph_cache: GlyphCache::new(),
             drcs_glyphs: None,
             gutter_enabled,
+            surface_alpha: SurfaceAlpha::Opaque,
             background: None,
             #[cfg(feature = "window")]
             font_state: Arc::default(),
@@ -131,6 +133,20 @@ impl Painter {
         now: Instant,
     ) {
         self.bell_started = Some(now)
+    }
+
+    /// Set the window background opacity in `[0.0, 1.0]`. Values below `1.0`
+    /// switch frame output from opaque `0x00RRGGBB` to premultiplied
+    /// `0xAARRGGBB`.
+    pub fn set_opacity(
+        &mut self,
+        opacity: f32,
+    ) {
+        self.surface_alpha = SurfaceAlpha::from_opacity(opacity);
+    }
+
+    pub fn is_translucent(&self) -> bool {
+        self.surface_alpha.is_translucent()
     }
 
     /// Rewrite the caller's entire row-major 0x00RRGGBB frame (stride = width).
@@ -203,7 +219,7 @@ impl Painter {
             self.terminal.paint.shaped.clear();
             self.drcs_glyphs = Some(snap.drcs_glyphs.clone());
         }
-        let mut painted = paint_frame(
+        let mut painted = paint_frame_with_alpha(
             buffer,
             size,
             &mut self.font_system,
@@ -214,6 +230,7 @@ impl Painter {
             terminal.mode,
             self.app_started,
             self.gutter_enabled,
+            self.surface_alpha,
             self.background.as_mut(),
             &mut self.bell_started,
             overlays,
@@ -268,15 +285,19 @@ impl Painter {
         buffer: &mut [u32],
         width: usize,
         height: usize,
-        backing: u32,
+        backing: palette::Srgb<u8>,
         now: Instant,
     ) -> (bool, Option<Instant>) {
+        let backing = self
+            .surface_alpha
+            .pack_premultiplied(backing, self.surface_alpha.bg_alpha());
         paint_background(
             self.background.as_mut(),
             buffer,
             width,
             height,
             backing,
+            self.surface_alpha,
             now,
         )
     }
@@ -322,6 +343,7 @@ pub(super) struct StartupChrome<'a> {
     pub(super) frame: FrameChrome<'a>,
 }
 
+#[cfg(test)]
 pub(super) fn paint_frame(
     buffer: &mut [u32],
     size: (u32, u32),
@@ -333,6 +355,42 @@ pub(super) fn paint_frame(
     mode: TerminalFrameMode,
     app_started: Instant,
     gutter_enabled: bool,
+    background: Option<&mut CachedBackground>,
+    bell_started: &mut Option<Instant>,
+    overlays: &ResolvedOverlays<'_>,
+    chrome: StartupChrome<'_>,
+) -> PaintedFrame {
+    paint_frame_with_alpha(
+        buffer,
+        size,
+        font_system,
+        glyph_cache,
+        terminal,
+        rows,
+        frame,
+        mode,
+        app_started,
+        gutter_enabled,
+        SurfaceAlpha::Opaque,
+        background,
+        bell_started,
+        overlays,
+        chrome,
+    )
+}
+
+pub(super) fn paint_frame_with_alpha(
+    buffer: &mut [u32],
+    size: (u32, u32),
+    font_system: &mut FontSystem,
+    glyph_cache: &mut GlyphCache,
+    terminal: &mut TerminalPaintCache,
+    rows: &[Arc<RowSnapshot>],
+    frame: StartupFrame<'_>,
+    mode: TerminalFrameMode,
+    app_started: Instant,
+    gutter_enabled: bool,
+    surface_alpha: SurfaceAlpha,
     background: Option<&mut CachedBackground>,
     bell_started: &mut Option<Instant>,
     overlays: &ResolvedOverlays<'_>,
@@ -361,7 +419,7 @@ pub(super) fn paint_frame(
 
     let base = renderer41::paint::background_paint(
         renderer41::paint::terminal_base_paint(snap),
-        255,
+        surface_alpha.bg_alpha(),
         false,
     );
     let tab_sampled_at = sampled_at.unwrap_or_else(Instant::now);
@@ -370,7 +428,8 @@ pub(super) fn paint_frame(
         buffer,
         width,
         height,
-        pack_rgb(base.color),
+        surface_alpha.pack_premultiplied(base.color, base.alpha),
+        surface_alpha,
         tab_sampled_at,
     );
     let elapsed = tab_sampled_at.saturating_duration_since(app_started);
@@ -398,6 +457,7 @@ pub(super) fn paint_frame(
         &layout,
         image_clip,
         (!has_wallpaper).then_some(&mut deep_image_rects),
+        surface_alpha,
     );
     let deep_image_coverage = renderer41::paint::ImageCoverage::new(deep_image_rects);
     let cursor = terminal_cursor(snap, scene.command_editor, frame.cursor_blink_off)
@@ -409,10 +469,11 @@ pub(super) fn paint_frame(
         width,
         height,
         has_wallpaper,
+        surface_alpha,
     };
     rows::paint_backgrounds(buffer, &row_paint, cursor.as_ref(), &deep_image_coverage);
     if layout.gutter_px > 0.0 {
-        paint_gutter_markers(buffer, width, height, snap, rows, &layout);
+        paint_gutter_markers(buffer, width, height, snap, rows, &layout, surface_alpha);
     }
     images::paint_images(
         &mut terminal.images,
@@ -423,6 +484,7 @@ pub(super) fn paint_frame(
         &layout,
         image_clip,
         None,
+        surface_alpha,
     );
     rows::paint_content(
         buffer,
@@ -438,7 +500,13 @@ pub(super) fn paint_frame(
     rows::paint_cursor_overlay(buffer, &row_paint, cursor.as_ref());
     if let Some(plan) = scene.tab_bar.as_ref() {
         paint_tab_bar_layer(
-            &mut OverlayPainter::new(font_system, glyph_cache, buffer, (width, height)),
+            &mut OverlayPainter::with_alpha(
+                font_system,
+                glyph_cache,
+                buffer,
+                (width, height),
+                surface_alpha,
+            ),
             plan,
             layout.tab_bar_h,
             elapsed,
@@ -454,8 +522,15 @@ pub(super) fn paint_frame(
         &layout,
         image_clip,
         None,
+        surface_alpha,
     );
-    let mut painter = OverlayPainter::new(font_system, glyph_cache, buffer, (width, height));
+    let mut painter = OverlayPainter::with_alpha(
+        font_system,
+        glyph_cache,
+        buffer,
+        (width, height),
+        surface_alpha,
+    );
     paint_overlay_passes(&mut painter, &mut scene, snap, &layout, elapsed);
     let bell_deadline = scene
         .bell
@@ -485,6 +560,7 @@ pub(super) fn paint_overlay_passes(
     elapsed: Duration,
 ) {
     let (width, height) = (painter.surface.width, painter.surface.height);
+    let surface_alpha = painter.surface.surface_alpha;
     for pass in OverlayPass::ORDER {
         match pass {
             OverlayPass::BellAndStatus => {
@@ -496,6 +572,7 @@ pub(super) fn paint_overlay_passes(
                         rect_i32(0.0, 0.0, width as f32, height as f32),
                         bell.color,
                         bell.alpha,
+                        surface_alpha,
                     );
                 }
                 if scene.status_line {
@@ -507,6 +584,7 @@ pub(super) fn paint_overlay_passes(
                         width,
                         height,
                         layout,
+                        surface_alpha,
                     );
                 }
             }
@@ -712,5 +790,72 @@ fn software_clears_the_bell_timer_when_the_flash_expires() {
     assert_eq!(
         paint(&mut painter, now + Duration::from_secs(2)).next_redraw,
         None
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn translucent_painter_outputs_premultiplied_base_explicit_cell_and_opaque_tab_bar() {
+    let now = Instant::now();
+    let mut painter = Painter::terminal(FontSystem::embedded(16.0, 1), now);
+    painter.set_opacity(0.5);
+    assert!(painter.is_translucent());
+
+    let mut snap = super::tests::test_snapshot(2, 1, &[0]);
+    std::sync::Arc::make_mut(&mut snap.palette).bg = palette::Srgb::new(20, 40, 80);
+    let row = Arc::make_mut(&mut snap.rows[0]);
+    row.bg[0] = palette::Srgb::new(20, 40, 80);
+    row.bg[1] = palette::Srgb::new(200, 100, 50);
+    row.bg_source[1] = terminal41::ColorSource::Direct;
+    let width = 2 * painter.fonts().cell_width();
+    let tab_bar_h = renderer41::layout::tab_bar_height(painter.fonts().cell_height());
+    let height = tab_bar_h + painter.fonts().cell_height();
+    let mut pixels = vec![0; (width * height) as usize];
+    let tabs = [renderer41::TabBarEntry::Tab(renderer41::TabInfo {
+        label: "Shell",
+        active: true,
+        activity: None,
+        drag_left: None,
+    })];
+    let chrome = FrameChrome {
+        tabs: &tabs,
+        ..FrameChrome::default()
+    };
+    painter.draw(
+        &mut pixels,
+        (width, height),
+        TerminalFrame {
+            tab_id: TabId(0),
+            snapshot: &snap,
+            images: &[],
+            mode: TerminalFrameMode::Live,
+            blink_sampled_at: now,
+            selection: None,
+        },
+        &Overlays::default().resolve(),
+        StartupChrome {
+            sampled_at: Some(now),
+            frame: chrome,
+        },
+    );
+
+    let w = width as usize;
+    // Tab bar chrome stays fully opaque (alpha = 255).
+    assert_eq!(pixels[0] >> 24, 255);
+
+    // Default-background cell 0 carries window opacity (~127) and premultiplied
+    // RGB.
+    let cell0 = pixels[tab_bar_h as usize * w + 1];
+    assert_eq!(
+        cell0,
+        SurfaceAlpha::Premultiplied(127).pack_premultiplied(palette::Srgb::new(20, 40, 80), 127)
+    );
+
+    // Explicit SGR background cell 1 replaces the base at window opacity (127)
+    // without double-blending against cell 0's base color.
+    let cell1 = pixels[tab_bar_h as usize * w + painter.fonts().cell_width() as usize + 1];
+    assert_eq!(
+        cell1,
+        SurfaceAlpha::Premultiplied(127).pack_premultiplied(palette::Srgb::new(200, 100, 50), 127)
     );
 }

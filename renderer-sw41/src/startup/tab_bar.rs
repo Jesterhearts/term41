@@ -20,7 +20,7 @@ use renderer41::paint::tab_tooltip_layout;
 
 use super::overlays::OverlayPainter;
 use super::raster::GlyphBlit;
-use super::raster::blit_glyph_region;
+use super::raster::blit_glyph_region_with_alpha;
 
 pub(super) fn paint_tab_bar_layer(
     painter: &mut OverlayPainter<'_>,
@@ -51,7 +51,7 @@ pub(super) fn paint_tab_bar_layer(
             rect.y as i32,
             rect.width as i32,
             rect.height as i32,
-            super::raster::pack_rgb(rect.color),
+            painter.surface.surface_alpha.pack_opaque(rect.color),
         );
     }
     for tab in tabs {
@@ -109,7 +109,7 @@ pub(super) fn paint_chrome_label(
         let Some(placed) = layout.place(&ink) else {
             continue;
         };
-        blit_glyph_region(
+        blit_glyph_region_with_alpha(
             painter.surface.pixels,
             painter.surface.width,
             painter.surface.height,
@@ -122,6 +122,7 @@ pub(super) fn paint_chrome_label(
             },
             &raster,
             color,
+            painter.surface.surface_alpha,
         );
     }
 }

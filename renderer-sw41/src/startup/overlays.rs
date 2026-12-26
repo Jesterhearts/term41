@@ -3,15 +3,17 @@ use renderer41::layout::FrameLayout;
 use renderer41::overlay;
 use renderer41::overlay::Overlay;
 
+use super::alpha::SurfaceAlpha;
 use super::chrome::paint_card_spans;
 use super::glyph_cache::GlyphCache;
 use super::raster::GlyphBlit;
-use super::raster::blit_glyph_region;
+use super::raster::blit_glyph_region_with_alpha;
 
 pub(super) struct PixelSurface<'a> {
     pub pixels: &'a mut [u32],
     pub(super) width: usize,
     pub(super) height: usize,
+    pub(super) surface_alpha: SurfaceAlpha,
 }
 
 impl PixelSurface<'_> {
@@ -19,7 +21,13 @@ impl PixelSurface<'_> {
         &mut self,
         spans: Vec<renderer41::card::CardPaint>,
     ) {
-        paint_card_spans(self.pixels, self.width, self.height, spans);
+        paint_card_spans(
+            self.pixels,
+            self.width,
+            self.height,
+            spans,
+            self.surface_alpha,
+        );
     }
 }
 
@@ -34,7 +42,17 @@ impl<'a> OverlayPainter<'a> {
         font_system: &'a mut FontSystem,
         glyph_cache: &'a mut GlyphCache,
         pixels: &'a mut [u32],
+        size: (usize, usize),
+    ) -> Self {
+        Self::with_alpha(font_system, glyph_cache, pixels, size, SurfaceAlpha::Opaque)
+    }
+
+    pub(super) fn with_alpha(
+        font_system: &'a mut FontSystem,
+        glyph_cache: &'a mut GlyphCache,
+        pixels: &'a mut [u32],
         (width, height): (usize, usize),
+        surface_alpha: SurfaceAlpha,
     ) -> Self {
         Self {
             font_system,
@@ -43,6 +61,7 @@ impl<'a> OverlayPainter<'a> {
                 pixels,
                 width,
                 height,
+                surface_alpha,
             },
         }
     }
@@ -88,7 +107,7 @@ impl<'a> OverlayPainter<'a> {
             ) else {
                 continue;
             };
-            blit_glyph_region(
+            blit_glyph_region_with_alpha(
                 self.surface.pixels,
                 self.surface.width,
                 self.surface.height,
@@ -101,6 +120,7 @@ impl<'a> OverlayPainter<'a> {
                 },
                 &raster,
                 label.color,
+                self.surface.surface_alpha,
             );
         }
     }

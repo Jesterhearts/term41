@@ -158,7 +158,7 @@ impl StartupPresenter {
             &mut buffer,
             width.get() as usize,
             height.get() as usize,
-            0,
+            palette::Srgb::new(0, 0, 0),
             Instant::now(),
         );
         present_buffer(window, buffer)?;

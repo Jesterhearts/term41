@@ -5,6 +5,8 @@ use palette::Srgb;
 use renderer41::paint::pixel_edge;
 use renderer41::text::GlyphSampling;
 
+use super::alpha::SurfaceAlpha;
+
 /// Match the GPU's coverage rule: a pixel belongs to the span containing its
 /// center.
 pub(super) fn pixel_span(
@@ -16,6 +18,7 @@ pub(super) fn pixel_span(
     (first, limit - first)
 }
 
+#[cfg(test)]
 pub(super) fn blend_rgba_over(
     dst: u32,
     r: u8,
@@ -23,35 +26,7 @@ pub(super) fn blend_rgba_over(
     b: u8,
     a: u8,
 ) -> u32 {
-    if a == 255 {
-        return pack_rgb(Srgb::new(r, g, b));
-    }
-    if a == 0 {
-        return dst;
-    }
-    let alpha = a as u32;
-    let inv = 255 - alpha;
-    let dr = (dst >> 16) & 0xff;
-    let dg = (dst >> 8) & 0xff;
-    let db = dst & 0xff;
-    let out_r = (r as u32 * alpha + dr * inv + 127) / 255;
-    let out_g = (g as u32 * alpha + dg * inv + 127) / 255;
-    let out_b = (b as u32 * alpha + db * inv + 127) / 255;
-    (out_r << 16) | (out_g << 8) | out_b
-}
-
-fn blend_premultiplied_rgba_over(
-    dst: u32,
-    r: u8,
-    g: u8,
-    b: u8,
-    a: u8,
-) -> u32 {
-    let inv = 255 - a as u32;
-    let out_r = r as u32 + ((dst >> 16) & 0xff) * inv / 255;
-    let out_g = g as u32 + ((dst >> 8) & 0xff) * inv / 255;
-    let out_b = b as u32 + (dst & 0xff) * inv / 255;
-    (out_r << 16) | (out_g << 8) | out_b
+    SurfaceAlpha::Opaque.blend_rgba_over(dst, r, g, b, a)
 }
 
 pub(super) struct GlyphBlit {
@@ -74,7 +49,7 @@ pub(super) fn blit_glyph(
 ) {
     let glyph_w = glyph.width as f32;
     let glyph_h = glyph.height as f32;
-    blit_glyph_region(
+    blit_glyph_region_with_alpha(
         buffer,
         width,
         height,
@@ -87,9 +62,11 @@ pub(super) fn blit_glyph(
         },
         glyph,
         fg,
+        SurfaceAlpha::Opaque,
     );
 }
 
+#[cfg(test)]
 pub(super) fn blit_glyph_region(
     buffer: &mut [u32],
     width: usize,
@@ -98,6 +75,18 @@ pub(super) fn blit_glyph_region(
     glyph: &RasterizedGlyph,
     fg: Srgb<u8>,
 ) {
+    blit_glyph_region_with_alpha(buffer, width, height, blit, glyph, fg, SurfaceAlpha::Opaque);
+}
+
+pub(super) fn blit_glyph_region_with_alpha(
+    buffer: &mut [u32],
+    width: usize,
+    height: usize,
+    blit: GlyphBlit,
+    glyph: &RasterizedGlyph,
+    fg: Srgb<u8>,
+    surface_alpha: SurfaceAlpha,
+) {
     blit_tinted_glyph_region(
         buffer,
         width,
@@ -105,6 +94,7 @@ pub(super) fn blit_glyph_region(
         blit,
         glyph,
         palette::Srgba::new(fg.red, fg.green, fg.blue, 255),
+        surface_alpha,
     );
 }
 
@@ -124,6 +114,7 @@ fn blend_sampled_pixel(
     [r, g, b, a]: [u8; 4],
     fg: palette::Srgba<u8>,
     is_color: bool,
+    surface_alpha: SurfaceAlpha,
 ) {
     use renderer41::paint::scale_alpha;
     let opacity = fg.alpha;
@@ -132,7 +123,7 @@ fn blend_sampled_pixel(
         return;
     }
     *dst = if is_color {
-        blend_premultiplied_rgba_over(
+        surface_alpha.blend_premultiplied_over(
             *dst,
             scale_alpha(r, opacity),
             scale_alpha(g, opacity),
@@ -140,7 +131,7 @@ fn blend_sampled_pixel(
             alpha,
         )
     } else {
-        blend_rgba_over(*dst, fg.red, fg.green, fg.blue, alpha)
+        surface_alpha.blend_rgba_over(*dst, fg.red, fg.green, fg.blue, alpha)
     };
 }
 
@@ -174,6 +165,7 @@ pub(super) fn blit_tinted_glyph_region(
     blit: GlyphBlit,
     glyph: &RasterizedGlyph,
     fg: palette::Srgba<u8>,
+    surface_alpha: SurfaceAlpha,
 ) {
     let GlyphBlit {
         x: (x, tex_x),
@@ -220,7 +212,13 @@ pub(super) fn blit_tinted_glyph_region(
                         glyph.bitmap[src + 2],
                         glyph.bitmap[src + 3],
                     ];
-                    blend_sampled_pixel(&mut buffer[dst_row + px], texel, fg, glyph.is_color);
+                    blend_sampled_pixel(
+                        &mut buffer[dst_row + px],
+                        texel,
+                        fg,
+                        glyph.is_color,
+                        surface_alpha,
+                    );
                 }
             }
             return;
@@ -248,7 +246,13 @@ pub(super) fn blit_tinted_glyph_region(
                         glyph.bitmap[src + 2],
                         glyph.bitmap[src + 3],
                     ];
-                    blend_sampled_pixel(&mut buffer[dst_row + px], texel, fg, glyph.is_color);
+                    blend_sampled_pixel(
+                        &mut buffer[dst_row + px],
+                        texel,
+                        fg,
+                        glyph.is_color,
+                        surface_alpha,
+                    );
                 }
             }
         }
@@ -300,7 +304,13 @@ pub(super) fn blit_tinted_glyph_region(
                     } else {
                         [0, 0, 0, sample_channel(3)]
                     };
-                    blend_sampled_pixel(&mut buffer[dst_row + px], texel, fg, glyph.is_color);
+                    blend_sampled_pixel(
+                        &mut buffer[dst_row + px],
+                        texel,
+                        fg,
+                        glyph.is_color,
+                        surface_alpha,
+                    );
                 }
             }
         }
@@ -341,6 +351,7 @@ pub(super) fn fill_rect_rgba(
     rect: PixelRect,
     color: Srgb<u8>,
     alpha: u8,
+    surface_alpha: SurfaceAlpha,
 ) {
     if alpha == 255 {
         fill_rect(
@@ -351,7 +362,7 @@ pub(super) fn fill_rect_rgba(
             rect.y,
             rect.w,
             rect.h,
-            pack_rgb(color),
+            surface_alpha.pack_opaque(color),
         );
         return;
     }
@@ -367,8 +378,34 @@ pub(super) fn fill_rect_rgba(
         let start = row * width + left as usize;
         let end = row * width + right as usize;
         for pixel in &mut buffer[start..end] {
-            *pixel = blend_rgba_over(*pixel, color.red, color.green, color.blue, alpha);
+            *pixel =
+                surface_alpha.blend_rgba_over(*pixel, color.red, color.green, color.blue, alpha);
         }
+    }
+}
+
+pub(super) fn fill_rect_replace_rgba(
+    buffer: &mut [u32],
+    width: usize,
+    height: usize,
+    rect: PixelRect,
+    color: Srgb<u8>,
+    alpha: u8,
+    surface_alpha: SurfaceAlpha,
+) {
+    if surface_alpha.is_translucent() {
+        fill_rect(
+            buffer,
+            width,
+            height,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            surface_alpha.pack_premultiplied(color, alpha),
+        );
+    } else {
+        fill_rect_rgba(buffer, width, height, rect, color, alpha, surface_alpha);
     }
 }
 

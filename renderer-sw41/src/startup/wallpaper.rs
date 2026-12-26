@@ -9,6 +9,7 @@ use image41::background::BackgroundFrame;
 use image41::background::BackgroundPlayback;
 use utils41::Instant;
 
+use super::alpha::SurfaceAlpha;
 #[cfg(feature = "window")]
 use super::images::paint_scaled_wallpaper;
 #[cfg(feature = "window")]
@@ -41,6 +42,7 @@ struct WallpaperKey {
     height: usize,
     dim: f32,
     backing: u32,
+    surface_alpha: SurfaceAlpha,
 }
 
 #[derive(Default)]
@@ -85,7 +87,14 @@ fn paint_live_wallpaper(
     }
 
     buffer.fill(key.backing);
-    let painted = paint_scaled_wallpaper(buffer, key.width, key.height, frame, key.dim);
+    let painted = paint_scaled_wallpaper(
+        buffer,
+        key.width,
+        key.height,
+        frame,
+        key.dim,
+        key.surface_alpha,
+    );
     if painted {
         scaled.store(key, buffer);
     } else {
@@ -114,6 +123,7 @@ impl CachedBackground {
         width: usize,
         height: usize,
         backing: u32,
+        surface_alpha: SurfaceAlpha,
         now: Instant,
     ) -> (bool, Option<Instant>) {
         if self.dim == 0.0 {
@@ -128,7 +138,7 @@ impl CachedBackground {
                 self.frame = self.playback.snapshot();
             }
             let painted = self.frame.as_ref().is_some_and(|frame| {
-                images::paint_startup_preview(buffer, width, height, frame, self.dim)
+                images::paint_startup_preview(buffer, width, height, frame, self.dim, surface_alpha)
             });
             return (painted, None);
         }
@@ -158,6 +168,7 @@ impl CachedBackground {
                     height,
                     dim: self.dim,
                     backing,
+                    surface_alpha,
                 },
             )
         } else {
@@ -175,14 +186,15 @@ pub(super) fn paint_background(
     width: usize,
     height: usize,
     backing: u32,
+    surface_alpha: SurfaceAlpha,
     now: Instant,
 ) -> (bool, Option<Instant>) {
     #[cfg(feature = "window")]
     if let Some(background) = background {
-        return background.paint(buffer, width, height, backing, now);
+        return background.paint(buffer, width, height, backing, surface_alpha, now);
     }
     #[cfg(not(feature = "window"))]
-    let _ = (background, width, height, now);
+    let _ = (background, width, height, surface_alpha, now);
     buffer.fill(backing);
     (false, None)
 }
@@ -299,6 +311,7 @@ mod tests {
             height: 1,
             dim: 0.5,
             backing: 0x0000ff,
+            surface_alpha: SurfaceAlpha::Opaque,
         };
         for (changed, source) in [
             (WallpaperKey { sequence: 2, ..key }, &next),
@@ -320,6 +333,15 @@ mod tests {
                 },
                 &frame,
             ),
+            (
+                WallpaperKey {
+                    surface_alpha: SurfaceAlpha::Premultiplied(128),
+                    backing: SurfaceAlpha::Premultiplied(128)
+                        .pack_premultiplied(palette::Srgb::new(0, 0, 255), 128),
+                    ..key
+                },
+                &frame,
+            ),
         ] {
             let mut scaled = ScaledWallpaper::default();
             let mut first = [0; 2];
@@ -336,6 +358,7 @@ mod tests {
                 changed.height,
                 source,
                 changed.dim,
+                changed.surface_alpha,
             );
             assert_ne!(expected, first);
             let mut redrawn = vec![0; expected.len()];
@@ -358,6 +381,7 @@ mod tests {
             height: 1,
             dim: 1.0,
             backing: 0,
+            surface_alpha: SurfaceAlpha::Opaque,
         };
         scaled.store(key, &[0; 2]);
         let width = 4097;
@@ -398,14 +422,18 @@ mod tests {
         };
         let mut buffer = [0; 2];
         assert_eq!(
-            background.paint(&mut buffer, 2, 1, 0, Instant::now()),
+            background.paint(&mut buffer, 2, 1, 0, SurfaceAlpha::Opaque, Instant::now()),
             (true, None)
         );
         assert_eq!(buffer, [0x643214, 0x3c140a]);
         assert!(background.scaled.key.is_none());
         let live = background.playback.clone().first_frame().unwrap();
         background.set_dim(0.5);
-        assert!(background.paint(&mut buffer, 2, 1, 0, Instant::now()).0);
+        assert!(
+            background
+                .paint(&mut buffer, 2, 1, 0, SurfaceAlpha::Opaque, Instant::now())
+                .0
+        );
         assert!(Arc::ptr_eq(background.frame.as_ref().unwrap(), &live));
         assert_eq!(background.scaled.pixels.as_ref(), &buffer);
     }
@@ -428,17 +456,18 @@ mod tests {
         };
         let mut buffer = [0; 1];
         assert_eq!(
-            background.paint(&mut buffer, 1, 1, 0, Instant::now()),
+            background.paint(&mut buffer, 1, 1, 0, SurfaceAlpha::Opaque, Instant::now()),
             (false, None)
         );
         assert!(Arc::ptr_eq(background.frame.as_ref().unwrap(), &first));
         background.set_dim(f32::EPSILON / 2.0);
-        let (visible, deadline) = background.paint(&mut buffer, 1, 1, 0, Instant::now());
+        let (visible, deadline) =
+            background.paint(&mut buffer, 1, 1, 0, SurfaceAlpha::Opaque, Instant::now());
         assert!(visible);
         assert!(deadline.is_some());
         background.set_dim(0.0);
         assert_eq!(
-            background.paint(&mut buffer, 1, 1, 0, Instant::now()),
+            background.paint(&mut buffer, 1, 1, 0, SurfaceAlpha::Opaque, Instant::now()),
             (false, None)
         );
         assert_eq!(buffer, [0]);
@@ -469,6 +498,7 @@ mod tests {
                 16,
                 16,
                 0,
+                SurfaceAlpha::Opaque,
                 Instant::now()
             ),
             (true, None)
@@ -480,6 +510,7 @@ mod tests {
             16,
             16,
             0,
+            SurfaceAlpha::Opaque,
             Instant::now(),
         );
         assert!(painted);

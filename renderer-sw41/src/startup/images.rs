@@ -17,7 +17,33 @@ use renderer41::layout::ClipRect;
 use renderer41::layout::FrameLayout;
 use terminal41::VisibleImage;
 
+use super::alpha::SurfaceAlpha;
+#[cfg(test)]
 use super::raster::blend_rgba_over;
+
+#[derive(Clone, Copy)]
+enum BlitBlend {
+    SourceOver(SurfaceAlpha),
+    #[cfg(any(test, feature = "window"))]
+    Wallpaper(SurfaceAlpha),
+}
+
+impl BlitBlend {
+    fn blend(
+        self,
+        dst: u32,
+        r: u8,
+        g: u8,
+        b: u8,
+        a: u8,
+    ) -> u32 {
+        match self {
+            Self::SourceOver(surface_alpha) => surface_alpha.blend_rgba_over(dst, r, g, b, a),
+            #[cfg(any(test, feature = "window"))]
+            Self::Wallpaper(surface_alpha) => surface_alpha.blend_wallpaper_over(dst, r, g, b, a),
+        }
+    }
+}
 
 /// Sample the held startup frame once per output pixel. Full filtering can
 /// otherwise delay the first window configuration, especially for 4K video.
@@ -28,6 +54,7 @@ pub(super) fn paint_startup_preview(
     height: usize,
     frame: &BackgroundFrame,
     dim: f32,
+    surface_alpha: SurfaceAlpha,
 ) -> bool {
     let (w, h) = (frame.width as usize, frame.height as usize);
     let pixels = frame.pixels.as_chunks::<4>().0;
@@ -49,7 +76,7 @@ pub(super) fn paint_startup_preview(
         let source = &pixels[source_y * w..][..w];
         for (dst, &x) in row.iter_mut().zip(&columns) {
             let [r, g, b, a] = source[x];
-            *dst = blend_rgba_over(
+            *dst = surface_alpha.blend_wallpaper_over(
                 *dst,
                 channels[r as usize],
                 channels[g as usize],
@@ -68,6 +95,7 @@ pub(super) fn paint_scaled_wallpaper(
     height: usize,
     frame: &BackgroundFrame,
     dim: f32,
+    surface_alpha: SurfaceAlpha,
 ) -> bool {
     if dim == 0.0 {
         return false;
@@ -75,7 +103,7 @@ pub(super) fn paint_scaled_wallpaper(
     let window = [width as f32, height as f32];
     let [dst_x, dst_y, dst_w, dst_h] =
         renderer41::layout::wallpaper_cover_rect(window, [frame.width as f32, frame.height as f32]);
-    blit_scaled_rgba(
+    blit_scaled_rgba_with_blend(
         buffer,
         width,
         height,
@@ -89,6 +117,7 @@ pub(super) fn paint_scaled_wallpaper(
         [0, 0, frame.width as usize, frame.height as usize],
         &frame.pixels,
         dim,
+        BlitBlend::Wallpaper(surface_alpha),
     )
     .is_some()
 }
@@ -209,6 +238,7 @@ pub(super) fn paint_visible_images(
         layout,
         content_clip,
         None,
+        SurfaceAlpha::Opaque,
     );
 }
 
@@ -221,6 +251,7 @@ pub(super) fn paint_images(
     layout: &FrameLayout,
     content_clip: ClipRect,
     mut coverage: Option<&mut Vec<ClipRect>>,
+    surface_alpha: SurfaceAlpha,
 ) {
     for image in visible_images {
         let image = image.borrow();
@@ -263,11 +294,11 @@ pub(super) fn paint_images(
             for (y, samples) in (top..bottom).zip(samples.chunks_exact(right - left)) {
                 let row = &mut buffer[y * width + left..y * width + right];
                 for (dst, &[r, g, b, a]) in row.iter_mut().zip(samples) {
-                    *dst = blend_rgba_over(*dst, r, g, b, a);
+                    *dst = surface_alpha.blend_rgba_over(*dst, r, g, b, a);
                 }
             }
         } else {
-            scaled.paint(buffer, width, 1.0);
+            scaled.paint(buffer, width, 1.0, BlitBlend::SourceOver(surface_alpha));
         }
         if let Some(coverage) = coverage.as_deref_mut() {
             coverage.push(scaled.coverage());
@@ -275,7 +306,7 @@ pub(super) fn paint_images(
     }
 }
 
-#[cfg(any(test, feature = "window"))]
+#[cfg(test)]
 fn blit_scaled_rgba(
     buffer: &mut [u32],
     width: usize,
@@ -291,6 +322,41 @@ fn blit_scaled_rgba(
     pixels: &[u8],
     dim: f32,
 ) -> Option<ClipRect> {
+    blit_scaled_rgba_with_blend(
+        buffer,
+        width,
+        height,
+        clip,
+        dst_x,
+        dst_y,
+        dst_w,
+        dst_h,
+        stride,
+        rows,
+        crop,
+        pixels,
+        dim,
+        BlitBlend::SourceOver(SurfaceAlpha::Opaque),
+    )
+}
+
+#[cfg(any(test, feature = "window"))]
+fn blit_scaled_rgba_with_blend(
+    buffer: &mut [u32],
+    width: usize,
+    height: usize,
+    clip: [f32; 4],
+    dst_x: f32,
+    dst_y: f32,
+    dst_w: f32,
+    dst_h: f32,
+    stride: usize,
+    rows: usize,
+    crop: [usize; 4],
+    pixels: &[u8],
+    dim: f32,
+    blend: BlitBlend,
+) -> Option<ClipRect> {
     let scaled = ScaledRgba::new(
         [width, height],
         clip,
@@ -300,7 +366,7 @@ fn blit_scaled_rgba(
         crop,
         pixels,
     )?;
-    scaled.paint(buffer, width, dim);
+    scaled.paint(buffer, width, dim, blend);
     Some(scaled.coverage())
 }
 
@@ -374,11 +440,12 @@ impl<'a> ScaledRgba<'a> {
         buffer: &mut [u32],
         width: usize,
         dim: f32,
+        blend: BlitBlend,
     ) {
         self.sample(|[x, y], [r, g, b, alpha]| {
             let idx = y * width + x;
             let dim_channel = |channel| (f32::from(channel) * dim).round() as u8;
-            buffer[idx] = blend_rgba_over(
+            buffer[idx] = blend.blend(
                 buffer[idx],
                 dim_channel(r),
                 dim_channel(g),
@@ -650,7 +717,14 @@ mod tests {
                 delay: None,
             };
             let mut buffer = [0; 6];
-            paint_scaled_wallpaper(&mut buffer, window_w, window_h, &frame, 1.0);
+            paint_scaled_wallpaper(
+                &mut buffer,
+                window_w,
+                window_h,
+                &frame,
+                1.0,
+                SurfaceAlpha::Opaque,
+            );
             assert_eq!(buffer, [0xa00000; 6]);
         }
     }
@@ -672,7 +746,7 @@ mod tests {
         ] {
             let mut buffer = [0x0000ff; 3];
             assert_eq!(
-                paint_scaled_wallpaper(&mut buffer, 3, 1, &frame, dim),
+                paint_scaled_wallpaper(&mut buffer, 3, 1, &frame, dim, SurfaceAlpha::Opaque),
                 dim != 0.0
             );
             assert_eq!(buffer, expected, "dim {dim}");
@@ -1116,6 +1190,7 @@ mod tests {
                 &layout,
                 clip,
                 None,
+                SurfaceAlpha::Opaque,
             );
             assert_eq!(buffer, expected);
             assert_eq!(cache.samples.len(), 1);
@@ -1166,6 +1241,7 @@ mod tests {
                 &layout,
                 clip,
                 None,
+                SurfaceAlpha::Opaque,
             );
             assert_eq!(buffer, expected);
         }
@@ -1203,6 +1279,7 @@ mod tests {
                 &layout,
                 clip,
                 None,
+                SurfaceAlpha::Opaque,
             );
             buffer
         };

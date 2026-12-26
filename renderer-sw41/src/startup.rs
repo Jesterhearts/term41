@@ -1,3 +1,4 @@
+mod alpha;
 mod chrome;
 mod drag_preview;
 mod glyph_cache;
