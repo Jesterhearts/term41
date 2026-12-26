@@ -98,10 +98,11 @@ separate [browser demo](web41/) runs local examples and supports mouse selection
 
 OSC 21 accepts up to 64 KiB and processes the first 1024 fields in order. For example,
 `printf '\e]21;transparent_background_color1=#ff0000@0.5\e\\'` makes red cell backgrounds half
-transparent. On opaque windows they blend with the wallpaper or black. On transparent GPU windows
-the compositor sees the requested alpha instead. The software presenter uses an opaque surface. Omit
-`@0.5` to use window opacity, reported as `@-1`. Send the key without `=` to clear the rule. Term41
-also honors and reports alpha on indexed colors, text, selections, cursors, and the visual bell.
+transparent. On opaque windows they blend with the wallpaper or black. On translucent windows (both
+GPU and software) the compositor sees the requested alpha instead, falling back to opaque colors
+when the surface cannot preserve alpha. Omit `@0.5` to use window opacity, reported as `@-1`. Send
+the key without `=` to clear the rule. Term41 also honors and reports alpha on indexed colors, text,
+selections, cursors, and the visual bell.
 
 The color stack preserves runtime overrides so inherited colors follow theme reloads. A push at
 depth ten drops the oldest entry. A hard reset clears the stack. `CSI # R` replies with

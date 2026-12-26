@@ -31,7 +31,7 @@ limits, and security defaults.
 | Truecolor (24-bit RGB)                            | Yes    | Yes     | Yes      | Yes         | Yes     | Yes       | Yes     | Yes     |
 | Underline styles (`SGR 4:x`) and color (`SGR 58`) | Yes    | Yes     | Yes      | Yes         | Yes     | Yes       | Yes     | Yes     |
 | Window transparency                               | Yes    | Yes     | Yes      | Yes         | Yes     | Yes       | Yes     | Yes     |
-| Background blur                                   | No     | Yes     | Yes      | Yes         | Partial | Partial   | Partial | Yes     |
+| Background blur                                   | Yes    | Yes     | Yes      | Yes         | Partial | Partial   | Partial | Yes     |
 | Static background image                           | Yes    | Yes     | Yes      | Yes         | Yes     | No        | No      | Yes     |
 | Animated or video background                      | Yes    | No      | No       | No          | Partial | No        | No      | Partial |
 | Custom GPU shaders                                | Yes    | Yes     | Yes      | No          | No      | No        | No      | Yes     |
@@ -45,9 +45,12 @@ limits, and security defaults.
   runtime fallback and a `--no-default-features` build option. Foot renders on the CPU by design
   using pixman and Wayland shared memory. Ghostty, Kitty, and Alacritty require GPU backends
   (external software OpenGL such as Mesa llvmpipe is not counted as built-in fallback).
-- **Background blur:** Depends on OS and compositor support. WezTerm supports blur on macOS,
-  Windows, and KDE; Alacritty supports blur on macOS; Foot supports blur on Wayland compositors that
-  implement `ext-background-effect-v1`; Windows Terminal supports Acrylic and Mica.
+- **Background blur:** Depends on OS and compositor support. term41 supports backdrop blur in both
+  hardware and software rendering on Wayland (`ext-background-effect-v1` and KWin blur), X11
+  (`_KDE_NET_WM_BLUR_BEHIND_REGION`), macOS (configurable radius), and Windows (Acrylic). WezTerm
+  supports blur on macOS, Windows, and KDE; Alacritty supports blur on macOS; Foot supports blur on
+  Wayland compositors that implement `ext-background-effect-v1`; Windows Terminal supports Acrylic
+  and Mica.
 - **Animated or video backgrounds:** term41 decodes animated GIF and video wallpapers in pure Rust
   via OxideAV. WezTerm and Windows Terminal support animated GIF backgrounds.
 - **Custom GPU shaders:** term41 supports built-in (`"crt"`) and chained Shadertoy-compatible GLSL
@@ -301,8 +304,6 @@ chrome.
   provide built-in split panes; WezTerm also includes a full remote multiplexer, and iTerm2
   integrates with `tmux -CC`. term41 focuses on windows and tabs and leaves pane multiplexing to
   tools such as `tmux` or `zellij`.
-- **Visual effects:** Most GPU peers support compositor background blur, which term41 does not yet
-  implement.
 - **Selection and search extras:** term41 does not yet support rectangular/block selection, regex
   scrollback search, or automatic plain-text URL detection (only explicit `OSC 8` hyperlinks).
 - **Full-lifecycle scripting and remote control:** Kitty, iTerm2, and WezTerm expose broader

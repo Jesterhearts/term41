@@ -72,10 +72,22 @@ font_size = 20.0
   processing time and memory. The default is `4`.
 - `dpi_scale` overrides your system's display scale. Use `1.0` to turn scaling off, or choose a
   value from `0.25` to `4.0`. Omit it to follow the system.
+- `opacity` controls window transparency in both hardware and software rendering. `0.0` is
+  transparent and `1.0` (the default) is opaque.
+- `background_blur` blurs content behind translucent windows (`opacity` below `1.0`). Set it to
+  `false` (the default) to turn blur off, `true` to turn it on with the default radius (`20`), or an
+  integer from `0` to `100` (`0` turns blur off). Changes apply immediately to open translucent
+  windows. Support depends on your OS and compositor (Wayland compositors with
+  `ext-background-effect-v1` or KWin blur, X11 compositors that read
+  `_KDE_NET_WM_BLUR_BEHIND_REGION`, macOS with configurable radius, and Windows Acrylic).
+
+```toml
+opacity = 0.85
+background_blur = true
+```
 
 With hardware acceleration, you can also adjust these settings:
 
-- `opacity` controls window transparency. `0.0` is transparent and `1.0` (the default) is opaque.
 - `power_preference` tells term41 which graphics processor to prefer. Choose `"auto"` (default),
   `"low-power"` or `"high-performance"`.
 - `vsync` controls when term41 displays each frame. Use `"auto"` (default) to let the system choose,
