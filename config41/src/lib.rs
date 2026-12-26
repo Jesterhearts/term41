@@ -236,6 +236,17 @@ impl TryFrom<String> for WindowDimensions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuiltinShader {
+    Crt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ShaderSource {
+    Builtin(BuiltinShader),
+    Path(PathBuf),
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub log_level: log::LevelFilter,
@@ -263,6 +274,9 @@ pub struct Config {
     pub background_image: Option<PathBuf>,
     /// RGB multiplier applied to the background image. Always in `[0.0, 1.0]`.
     pub background_opacity: f32,
+    /// Ordered list of terminal-only post-processing shaders (hardware renderer
+    /// only).
+    pub shaders: Vec<ShaderSource>,
     /// Supersampling factor for font rasterization. Higher values produce
     /// smoother results at the cost of increased CPU usage and memory
     /// consumption. Default is 4.
@@ -299,6 +313,7 @@ impl Default for Config {
             dpi_scale: None,
             background_image: None,
             background_opacity: 1.0,
+            shaders: Vec::new(),
             font_supersampling: 4,
             palette: ColorPalette::default(),
             feature_permissions: FeaturePermissions::default(),

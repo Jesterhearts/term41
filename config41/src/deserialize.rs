@@ -142,6 +142,43 @@ where
     }
 }
 
+pub(crate) fn shaders_opt<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<toml::Value>::deserialize(deserializer) {
+        Ok(Some(toml::Value::String(single))) => Ok(Some(vec![single])),
+        Ok(Some(toml::Value::Array(items))) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (index, item) in items.into_iter().enumerate() {
+                match item {
+                    toml::Value::String(text) => out.push(text),
+                    other => {
+                        warn!(
+                            "ignoring shader entry {}: expected string, got {}",
+                            index + 1,
+                            other.type_str()
+                        );
+                    }
+                }
+            }
+            Ok(Some(out))
+        }
+        Ok(Some(other)) => {
+            warn!(
+                "failed to parse shaders in config: expected string or list of strings, got {}",
+                other.type_str()
+            );
+            Ok(None)
+        }
+        Ok(None) => Ok(None),
+        Err(error) => {
+            warn!("failed to parse shaders in config: {error}");
+            Ok(None)
+        }
+    }
+}
+
 pub(crate) fn bool_default<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: serde::Deserializer<'de>,

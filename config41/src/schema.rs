@@ -6,11 +6,13 @@ use smol_str::SmolStr;
 use smol_str::ToSmolStr;
 
 use crate::BellMode;
+use crate::BuiltinShader;
 use crate::Config;
 use crate::CursorShape;
 use crate::CursorStyle;
 use crate::DEFAULT_SCROLLBACK;
 use crate::PowerPreference;
+use crate::ShaderSource;
 use crate::StatusLineMode;
 use crate::VSync;
 use crate::command_editor::CommandEditorSettings;
@@ -34,6 +36,7 @@ use crate::deserialize::gutter_opt;
 use crate::deserialize::keybindings_opt;
 use crate::deserialize::log_level_opt;
 use crate::deserialize::power_preference_opt;
+use crate::deserialize::shaders_opt;
 use crate::deserialize::smolstr_opt;
 use crate::deserialize::status_line_mode_opt;
 use crate::deserialize::u32_opt;
@@ -126,6 +129,11 @@ pub(crate) struct ConfigFile {
     #[serde(deserialize_with = "float_opt")]
     #[serde(default)]
     background_opacity: Option<f32>,
+    /// Ordered list of terminal-only post-processing shaders (built-in names
+    /// such as `"crt"` or paths to Shadertoy-compatible GLSL files).
+    #[serde(deserialize_with = "shaders_opt")]
+    #[serde(default)]
+    shaders: Option<Vec<String>>,
 
     #[serde(deserialize_with = "smolstr_opt")]
     #[serde(default)]
@@ -365,6 +373,7 @@ fn parse_settings(
             0.0,
             1.0,
         ),
+        shaders: build_shaders(file.shaders, expand_path),
         font_supersampling: bounded_integer(file.font_supersampling, "font_supersampling", 4, 1, 8),
         palette,
         feature_permissions: security.feature_permissions,
@@ -430,6 +439,28 @@ fn build_keybindings(
     Keybindings::from_config(out)
 }
 
+fn build_shaders(
+    raw: Option<Vec<String>>,
+    expand_path: fn(PathBuf) -> PathBuf,
+) -> Vec<ShaderSource> {
+    let Some(entries) = raw else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.trim().is_empty() {
+            warn!("ignoring empty shader entry in config");
+            continue;
+        }
+        if entry.eq_ignore_ascii_case("crt") {
+            out.push(ShaderSource::Builtin(BuiltinShader::Crt));
+        } else {
+            out.push(ShaderSource::Path(expand_path(PathBuf::from(entry))));
+        }
+    }
+    out
+}
+
 /// Map the optional shape + blink toml fields onto a [`CursorStyle`]. Falls
 /// back to [`CursorStyle::default`] when both are absent. Unknown shape names
 /// log a warning and default to block.
@@ -487,5 +518,39 @@ mod numeric_tests {
         assert_eq!(config.scrollback_lines, 1);
         assert_eq!(config.command_editor.max_history, 2);
         assert_eq!(config.command_editor.max_persistent_history_per_dir, 3);
+    }
+
+    #[test]
+    fn shaders_accepts_builtins_paths_single_string_and_ignores_invalid_entries() {
+        use std::path::PathBuf;
+
+        use crate::BuiltinShader;
+        use crate::ShaderSource;
+
+        let defaults = Config::parse_embedded("", Vec::new()).unwrap();
+        assert!(defaults.shaders.is_empty());
+
+        let single = Config::parse_embedded("shaders = \"CRT\"", Vec::new()).unwrap();
+        assert_eq!(
+            single.shaders,
+            vec![ShaderSource::Builtin(BuiltinShader::Crt)]
+        );
+
+        let chain = Config::parse_embedded(
+            "shaders = [\"/tmp/bloom.glsl\", \"crt\", \"\", 42, \"./crt\"]",
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            chain.shaders,
+            vec![
+                ShaderSource::Path(PathBuf::from("/tmp/bloom.glsl")),
+                ShaderSource::Builtin(BuiltinShader::Crt),
+                ShaderSource::Path(PathBuf::from("./crt")),
+            ]
+        );
+
+        let wrong_type = Config::parse_embedded("shaders = 123", Vec::new()).unwrap();
+        assert!(wrong_type.shaders.is_empty());
     }
 }
