@@ -17,7 +17,6 @@ use font41::FontSystem;
 use renderer41::DialogPresentation;
 use renderer41::Overlays;
 use renderer41::TabBarEntry;
-use renderer41::TabId;
 use renderer41::compute_gutter_width;
 use renderer41::frame_state::FrameChrome;
 use renderer41::frame_state::TerminalFrame;
@@ -33,6 +32,7 @@ use renderer41::row_cache::SnapshotRows;
 use renderer41::text::collect_row_glyphs;
 #[cfg(test)]
 use terminal41::TermSnapshot;
+use view41::ViewId;
 #[cfg(feature = "vulkan")]
 use wgpu::TextureFormat;
 use winit::dpi::PhysicalSize;
@@ -167,7 +167,7 @@ struct FrameTimers {
     bell_started: Option<Instant>,
     frame_retry_at: Option<Instant>,
     glyph_retries: u8,
-    glyph_retry_snapshot: Option<(TabId, u64)>,
+    glyph_retry_snapshot: Option<(ViewId, u64)>,
     cursor_blink_deadline: Instant,
     text_blink_deadline: Option<Instant>,
 }
@@ -196,7 +196,7 @@ impl ImageLayer {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TerminalLayerKey {
-    tab_id: TabId,
+    view_id: ViewId,
     generation: u64,
     blink_sampled_at: Instant,
     layout: row_cache::RowLayoutKey,
@@ -1378,7 +1378,7 @@ impl Renderer {
         let prepare = tracing::trace_span!(target: "term41_render", "prepare_geometry").entered();
         let resolved = overlays.resolve();
         let TerminalFrame {
-            tab_id,
+            view_id,
             snapshot: snap,
             images: visible_images,
             selection,
@@ -1387,7 +1387,7 @@ impl Renderer {
         let mut layout = frame::frame_layout(self, font_system, chrome.tabs, snap);
         let block_y_offset_rows = apply_terminal_layout_offsets(&mut layout, snap);
         let layer_key = TerminalLayerKey {
-            tab_id,
+            view_id,
             generation: snap.generation,
             blink_sampled_at: terminal.blink_sampled_at,
             layout: row_cache::RowLayoutKey::from(&layout),
@@ -1420,13 +1420,13 @@ impl Renderer {
             }
             row_cache::apply_terminal_snapshot_rows(
                 &mut self.terminal,
-                tab_id,
+                view_id,
                 snap,
                 block_y_offset_rows,
                 selection,
             );
         }
-        let snapshot = (tab_id, snap.generation);
+        let snapshot = (view_id, snap.generation);
         if self.timers.glyph_retry_snapshot.replace(snapshot) != Some(snapshot) {
             self.timers.glyph_retries = 0;
         }
@@ -1447,7 +1447,7 @@ impl Renderer {
             &self.device,
             &self.queue,
             &mut self.image_atlas,
-            tab_id,
+            view_id,
             images.behind_background,
             &layout,
             image_clip,
@@ -1459,7 +1459,7 @@ impl Renderer {
             &self.device,
             &self.queue,
             &mut self.image_atlas,
-            tab_id,
+            view_id,
             images.between_background_and_text,
             &layout,
             image_clip,
@@ -1483,7 +1483,7 @@ impl Renderer {
             &self.device,
             &self.queue,
             &mut self.image_atlas,
-            tab_id,
+            view_id,
             images.above_text,
             &layout,
             image_clip,

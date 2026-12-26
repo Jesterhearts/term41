@@ -27,7 +27,7 @@ use super::reporting::mouse_modifiers;
 use super::reporting::mouse_report_position_on_live_scene;
 use super::reporting::mouse_report_scene;
 use crate::window_host::ModalInput;
-use crate::window_host::TabId;
+use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
 use crate::window_host::command_palette::move_host_command_palette_selection;
 use crate::window_host::geometry::LayoutMetrics;
@@ -43,9 +43,9 @@ const MAX_WHEEL_REPORTS_PER_AXIS: u32 = 64;
 enum WheelDestination {
     CommandPalette,
     HistoryDeletion,
-    Terminal(TabId),
-    MouseTracking(TabId),
-    AlternateScroll(TabId),
+    Terminal(ViewId),
+    MouseTracking(ViewId),
+    AlternateScroll(ViewId),
 }
 
 #[derive(Default)]
@@ -202,7 +202,7 @@ pub(crate) fn handle_mouse_wheel(
 
 fn scroll_terminal(
     host: &mut WindowHost,
-    tab: TabId,
+    tab: ViewId,
     chrome: PointerChromeSnapshot,
     (raw_x, raw_y): (f64, f64),
     pixels: bool,
@@ -531,7 +531,7 @@ mod destination_tests {
 
     fn viewport_offset(
         host: &WindowHost,
-        tab: TabId,
+        tab: ViewId,
     ) -> u32 {
         view::viewport_offset(host.input.endpoints[&tab].terminal.lock().active())
     }
@@ -546,7 +546,7 @@ mod destination_tests {
         use term41::Redraw;
 
         let mut host = wheel_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (mut endpoint, _pty, _reader) = test_pty(tab, scrollback().inner, "exec cat");
         let snapshot_wake = Arc::new(tokio::sync::Notify::new());
         endpoint.terminal_thread = snapshot_wake.clone().into();
@@ -583,7 +583,7 @@ mod destination_tests {
         use winit::event::WindowEvent;
 
         let mut host = wheel_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (endpoint, _pty, _reader) = test_pty(tab, scrollback().inner, "exec cat");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -621,7 +621,7 @@ mod destination_tests {
     fn wheel_reports_full_pty_input_queue_for_tracking_and_alternate_scroll() {
         for modes in [b"\x1b[?1000;1006h".as_slice(), b"\x1b[?1049;1007h"] {
             let mut host = wheel_host();
-            let tab = TabId(1);
+            let tab = ViewId(1);
             let mut term = scrollback();
             term.process(modes);
             let (mut endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
@@ -654,7 +654,7 @@ mod destination_tests {
         let tracking_off = b"\x1b[?1000l";
         for live_tracking in [false, true] {
             let mut host = wheel_host();
-            let tab = TabId(1);
+            let tab = ViewId(1);
             let mut term = scrollback();
             if !live_tracking {
                 term.process(tracking_on);
@@ -727,7 +727,7 @@ mod destination_tests {
             (b"\x1b[?1049;1007h", b"", b"\x1b[A|"),
         ] {
             let mut host = wheel_host();
-            let tab = TabId(1);
+            let tab = ViewId(1);
             let mut term = scrollback();
             term.process(shown_modes);
             let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
@@ -775,7 +775,7 @@ mod destination_tests {
             (b"\x1b[?1049;1007h", alternate_arrows),
         ] {
             let mut host = wheel_host();
-            let tab = TabId(1);
+            let tab = ViewId(1);
             let mut term = scrollback();
             term.process(modes);
             let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
@@ -808,7 +808,7 @@ mod destination_tests {
             (b"\x1b[?1049;1007h", b"\x1b[A|"),
         ] {
             let mut host = wheel_host();
-            let tab = TabId(1);
+            let tab = ViewId(1);
             let mut term = scrollback();
             term.process(modes);
             let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
@@ -837,7 +837,7 @@ mod destination_tests {
     #[test]
     fn fractional_wheel_input_starts_fresh_at_each_modal_destination() {
         let mut host = wheel_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (endpoint, _pty, _reader) = test_pty(tab, scrollback().inner, "exec cat");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -910,8 +910,10 @@ mod destination_tests {
     #[test]
     fn fractional_wheel_input_does_not_follow_tab_switches_or_cross_tab_chrome() {
         let mut host = wheel_host();
-        let first = TabId(1);
-        let second = TabId(2);
+        let first_tab = crate::window_host::TabId(10);
+        let second_tab = crate::window_host::TabId(20);
+        let first = ViewId(1);
+        let second = ViewId(2);
         let (first_endpoint, _first_pty, _first_reader) =
             test_pty(first, scrollback().inner, "exec cat");
         let (second_endpoint, _second_pty, _second_reader) =
@@ -919,11 +921,18 @@ mod destination_tests {
         host.input.endpoints.insert(first, first_endpoint);
         host.input.endpoints.insert(second, second_endpoint);
         host.input.active_tab = Some(first);
+        {
+            let mut state = host.render.input_state.lock();
+            state.splits.add_single_tab(first_tab, first, None);
+            state.splits.add_single_tab(second_tab, second, None);
+            state.tab_order = vec![first_tab, second_tab];
+            state.tab_count = 2;
+        }
         let half_line_up = |host: &mut WindowHost| handle_mouse_wheel(host, 0.0, 0.5, false);
 
         half_line_up(&mut host);
         assert_eq!(viewport_offset(&host, first), 0);
-        select_input_tab(&mut host, second);
+        select_input_tab(&mut host, second_tab);
         half_line_up(&mut host);
         assert_eq!(viewport_offset(&host, second), 0);
 
@@ -936,8 +945,8 @@ mod destination_tests {
         assert_eq!(viewport_offset(&host, second), 1);
 
         half_line_up(&mut host);
-        select_input_tab(&mut host, first);
-        select_input_tab(&mut host, second);
+        select_input_tab(&mut host, first_tab);
+        select_input_tab(&mut host, second_tab);
         half_line_up(&mut host);
         assert_eq!(viewport_offset(&host, second), 1);
         assert_eq!(viewport_offset(&host, first), 0);

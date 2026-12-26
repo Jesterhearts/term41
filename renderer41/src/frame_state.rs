@@ -8,8 +8,8 @@ use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::selection::CapturedSelection;
 use utils41::Instant;
+use view41::ViewId;
 
-use super::TabId;
 use crate::GutterPopup;
 use crate::TabBarEntry;
 use crate::TabBarHover;
@@ -66,7 +66,7 @@ impl TerminalFrameMode {
 
 /// The scene to paint, independent of any backend's cached pixels.
 pub struct TerminalFrame<'a> {
-    pub tab_id: TabId,
+    pub view_id: ViewId,
     pub snapshot: &'a TermSnapshot,
     pub images: &'a [terminal41::VisibleImage],
     pub mode: TerminalFrameMode,

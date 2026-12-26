@@ -7,7 +7,6 @@ use font41::attrs::CellAttrs;
 use renderer41::Overlays;
 use renderer41::ResolvedOverlays;
 use renderer41::TAB_SPARK_INTERVAL;
-use renderer41::TabId;
 use renderer41::compute_gutter_width;
 use renderer41::frame_overlay::FrameOverlayScene;
 use renderer41::frame_overlay::OverlayLayer;
@@ -36,6 +35,7 @@ use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
 use utils41::Instant;
+use view41::ViewId;
 
 use super::alpha::SurfaceAlpha;
 use super::chrome::paint_gutter_markers;
@@ -180,7 +180,7 @@ impl Painter {
             &mut pixels[..len],
             (width, height),
             TerminalFrame {
-                tab_id: TabId(0),
+                view_id: ViewId(0),
                 snapshot: &snap,
                 images: &images,
                 mode: TerminalFrameMode::Live,
@@ -678,7 +678,7 @@ impl TerminalFrameCache {
     ) -> StartupFrame<'a> {
         let snap = terminal.snapshot;
         let mode = terminal.mode;
-        self.paint.images.set_tab(terminal.tab_id);
+        self.paint.images.set_view(terminal.view_id);
         let frozen = mode.is_frozen();
         if self.frozen != frozen || matches!(mode, TerminalFrameMode::Frozen { refresh_rows: true })
         {
@@ -689,7 +689,7 @@ impl TerminalFrameCache {
         let block_y_offset_rows = terminal_block_y_offset_rows(&snap.rows, snap);
         match self
             .rows
-            .update_with_selection(terminal.tab_id, snap, terminal.selection)
+            .update_with_selection(terminal.view_id, snap, terminal.selection)
         {
             RowChanges::Reset => {
                 self.paint.shaped.clear();
@@ -842,7 +842,7 @@ fn translucent_painter_outputs_premultiplied_base_explicit_cell_and_opaque_tab_b
         &mut pixels,
         (width, height),
         TerminalFrame {
-            tab_id: TabId(0),
+            view_id: ViewId(0),
             snapshot: &snap,
             images: &[],
             mode: TerminalFrameMode::Live,

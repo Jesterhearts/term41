@@ -2,7 +2,6 @@ use std::time::Instant;
 
 use font41::FontSystem;
 use renderer41::ResolvedOverlays;
-use renderer41::TabId;
 use renderer41::consent::ConsentGeometry;
 use renderer41::frame_overlay::OverlayLayer;
 use renderer41::frame_overlay::OverlayPass;
@@ -10,6 +9,7 @@ use renderer41::overlay::ImeAnchor;
 use renderer41::paint::ImageCoverage;
 use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
+use view41::ViewId;
 
 use super::ClipRect;
 use super::FgQuad;
@@ -66,7 +66,7 @@ pub(super) fn fill_image_geometry(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     image_atlas: &mut ImageAtlas,
-    tab_id: TabId,
+    view_id: ViewId,
     ordered_images: &[&VisibleImage],
     layout: &FrameLayout,
     content_clip: ClipRect,
@@ -113,7 +113,7 @@ pub(super) fn fill_image_geometry(
                 continue;
             }
             let tile =
-                image_atlas.ensure_tile(device, queue, (tab_id, vis.into()), &pixels, &region);
+                image_atlas.ensure_tile(device, queue, (view_id, vis.into()), &pixels, &region);
             let a = tile.alloc;
             let [left, top, right, bottom] = region.padding;
             let u0 = a.x as f32 / IMAGE_ATLAS_SIZE as f32;
@@ -149,7 +149,7 @@ pub(super) fn build_image_geometry(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     image_atlas: &mut ImageAtlas,
-    tab_id: TabId,
+    view_id: ViewId,
     ordered_images: &[&VisibleImage],
     layout: &FrameLayout,
     content_clip: ClipRect,
@@ -160,7 +160,7 @@ pub(super) fn build_image_geometry(
         device,
         queue,
         image_atlas,
-        tab_id,
+        view_id,
         ordered_images,
         layout,
         content_clip,

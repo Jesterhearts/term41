@@ -32,6 +32,7 @@ use crate::window_host::InputEndpoint;
 use crate::window_host::SessionLaunchData;
 use crate::window_host::TabId;
 use crate::window_host::TabMessage;
+use crate::window_host::ViewId;
 
 pub(crate) type LaunchEnvironment = Arc<[(OsString, OsString)]>;
 
@@ -295,9 +296,14 @@ pub(crate) fn next_tab_id() -> TabId {
     TabId(NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed))
 }
 
+pub(crate) fn next_view_id() -> ViewId {
+    static NEXT_VIEW_ID: AtomicU64 = AtomicU64::new(0);
+    ViewId(NEXT_VIEW_ID.fetch_add(1, Ordering::Relaxed))
+}
+
 /// Everything that differs between one session and the next.
 pub(crate) struct SessionRequest {
-    pub(crate) id: TabId,
+    pub(crate) id: ViewId,
     /// Terminal grid width in cells.
     pub(crate) cols: u32,
     /// Terminal grid height in cells, including the status row when visible.
@@ -405,7 +411,7 @@ pub(super) enum CompletionState {
 
 #[derive(Clone)]
 pub(super) struct LaunchCommandCompletion {
-    pub(super) id: TabId,
+    pub(super) id: ViewId,
     pub(super) events: WindowEventSender,
     pub(super) state: Arc<Mutex<CompletionState>>,
 }
@@ -676,7 +682,7 @@ fn spawn_session_inner(
 }
 
 fn prepare_terminal_worker(
-    id: TabId,
+    id: ViewId,
     events: WindowEventSender,
     endpoint: &InputEndpoint,
     pty: &Pty,
@@ -733,7 +739,7 @@ fn prepare_terminal_worker(
 }
 
 fn handle_pty_output(
-    id: TabId,
+    id: ViewId,
     bytes: &[u8],
     recorder: &RecorderControl,
     #[cfg(target_os = "linux")] events: &WindowEventSender,
@@ -748,7 +754,7 @@ fn handle_pty_output(
 }
 
 fn handle_terminal_shutdown(
-    id: TabId,
+    id: ViewId,
     input: &pty_pipe41::InputShutdown,
     route: &SessionRoute,
     recorder: &RecorderControl,

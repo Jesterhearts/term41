@@ -40,8 +40,8 @@ use winit::keyboard::ModifiersState;
 use super::InputEndpoint;
 use super::KeyboardRuntime;
 use super::PermissionRequest;
-use super::TabId;
 use super::TabMessage;
+use super::ViewId;
 use super::WindowHost;
 use super::command_editor_input_allowed;
 use super::command_runtime::apply_command_editor_paste;
@@ -108,7 +108,7 @@ impl PendingLocalPaste {
 
 pub(crate) fn request_editor_paste(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     kind: ClipboardKind,
 ) -> bool {
     if !command_editor_config(&host.render).enabled {
@@ -129,7 +129,7 @@ pub(crate) fn request_editor_paste(
 
 pub(crate) fn request_local_paste(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     kind: ClipboardKind,
     destination: LocalPasteDestination,
 ) {
@@ -292,7 +292,7 @@ fn cancel_pending_paste(
     endpoint: &mut InputEndpoint,
     pending: &PendingLocalPaste,
     devices: (&mut KeyboardRuntime, &mut MouseRuntime),
-    tab_id: TabId,
+    tab_id: ViewId,
 ) -> bool {
     // The queued input may submit a command that depended on the pasted text.
     match &pending.input {
@@ -311,7 +311,7 @@ fn cancel_pending_paste(
 
 pub(super) fn cancel_raw_paste_on_detach(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) {
     if let Some(endpoint) = host.input.endpoints.get_mut(&tab_id)
         && let Some(pending) = endpoint
@@ -330,7 +330,7 @@ pub(super) fn cancel_raw_paste_on_detach(
 pub(super) fn cancel_paste_for_interrupt(
     endpoint: &mut InputEndpoint,
     devices: (&mut KeyboardRuntime, &mut MouseRuntime),
-    tab_id: TabId,
+    tab_id: ViewId,
 ) -> bool {
     if let Some(pending) = endpoint
         .pending_local_paste
@@ -356,7 +356,7 @@ fn show_paste_cancellation(
 
 pub(crate) fn finish_local_paste(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     id: PasteId,
     paste: PreparedLocalPaste,
 ) -> Option<PermissionRequest> {
@@ -439,7 +439,7 @@ enum PasteFailure {
 
 fn fail_local_paste(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     pending: &PendingLocalPaste,
     reason: &'static str,
     failure: PasteFailure,

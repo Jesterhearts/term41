@@ -83,6 +83,7 @@ fn spawn_render_thread(
         font_system,
         render_thread_handle,
         tab_id,
+        view_id,
         ..
     } = prepared;
     let proxy = render.event_proxy.clone();
@@ -110,9 +111,10 @@ fn spawn_render_thread(
                     config,
                     input_state,
                     render_thread_handle,
-                    tab_id,
+                    view_id,
                     cwd,
                 );
+                renderer.set_initial_tab_id(tab_id, view_id);
                 renderer.run(
                     window,
                     display,
@@ -168,9 +170,11 @@ pub(in crate::app) fn assemble_window(
         font_system,
         render_thread_handle,
         tab_id,
+        view_id,
         ..
     } = &prepared;
     let tab_id = *tab_id;
+    let view_id = *view_id;
     let (cell_width, cell_height) = (font_system.cell_width(), font_system.cell_height());
 
     let (event_tx, event_rx) = mpsc::channel::<RenderEvent>();
@@ -178,26 +182,34 @@ pub(in crate::app) fn assemble_window(
     let (transfer_tx, transfer_rx) = mpsc::channel();
     let config_reload = Arc::new(crate::renderer::PendingConfigReload::default());
     let active_tab = session.as_ref().map(|session| session.tab.id);
+    let mut splits = crate::split_state::TabSplits::default();
     let (tabs, endpoints, start_terminal) = match session {
         Some(session) => {
             if presenter.is_some() {
                 session.tab.route.set_startup_redraw(Some(proxy.clone()));
             }
+            splits.add_single_tab(tab_id, view_id, None);
             (
                 vec![session.tab],
-                HashMap::from([(tab_id, session.endpoint)]),
+                HashMap::from([(view_id, session.endpoint)]),
                 Some(session.start_terminal),
             )
         }
         None => (Vec::new(), HashMap::new(), None),
     };
 
+    let tab_order = splits.tab_ids();
     let input_state = Arc::new(Mutex::new(InputState {
         first_paint_started_at: Some(start_time),
         keybindings: config.keybindings.clone(),
         command_editor_config: config.command_editor.clone().into(),
-        tab_count: tabs.len(),
-        tab_order: active_tab.into_iter().collect(),
+        tab_count: tab_order.len(),
+        tab_order,
+        splits,
+        active_tab_bar_id: active_tab.map(|_| tab_id),
+        visible_panes: active_tab.into_iter().collect(),
+        pane_divider_width: config.panes.divider_width,
+        inactive_pane_dim: config.panes.inactive_dim,
         cell_width,
         cell_height,
         gutter_width: if config.gutter {

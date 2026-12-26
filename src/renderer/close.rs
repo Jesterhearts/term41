@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 #[cfg(test)]
 use super::RenderHost;
 use super::SessionState;
+use super::TabCloseRequest;
 use super::tab_ui::other_tab_ids;
 use super::tab_ui::window_close_needs_confirmation;
 use crate::app_events::WindowLifecycleEvent;
@@ -12,6 +13,7 @@ use crate::window_host::TabId;
 #[cfg(test)]
 use crate::window_host::TabLifecycleMessage;
 use crate::window_host::TabRecordingClose;
+use crate::window_host::ViewId;
 use crate::window_host::WindowMessage;
 
 #[derive(Default)]
@@ -49,51 +51,71 @@ impl WindowClose {
 impl SessionState {
     pub(super) fn request_close_tab(
         &mut self,
-        id: TabId,
+        request: &TabCloseRequest,
     ) {
-        if self.close.quit_pending() || !self.tabs.iter().any(|tab| tab.id == id) {
-            self.cancel_tab_closures(vec![id]);
-        } else if self.tabs.len() == 1 && !self.close.recordings_pending() {
+        let views = self.splits.panes_in_tab(request.tab_id);
+        if self.close.quit_pending() || views.is_empty() {
+            self.cancel_tab_closures(request.views.clone());
+        } else if views.len() == self.tabs.len() && !self.close.recordings_pending() {
             self.request_close_window(None);
         } else {
-            self.request_tab_recording_close(TabRecordingClose::Tab(id));
+            self.request_tab_recording_close(
+                TabRecordingClose::Tab {
+                    tab_id: request.tab_id,
+                    views,
+                },
+                &request.views,
+            );
         }
     }
 
     pub(super) fn request_close_other_tabs(
         &mut self,
         keep: TabId,
-        closing: &[TabId],
+        closing: &[TabCloseRequest],
     ) {
+        let marked_views = |requests: &[TabCloseRequest]| -> Vec<ViewId> {
+            requests
+                .iter()
+                .flat_map(|request| request.views.iter().copied())
+                .collect()
+        };
         if self.close.quit_pending() {
-            self.cancel_tab_closures(closing.to_vec());
+            self.cancel_tab_closures(marked_views(closing));
             return;
         }
-        let Some(other_ids) = other_tab_ids(self.tabs.iter().map(|tab| tab.id), keep) else {
-            self.cancel_tab_closures(closing.to_vec());
+        let Some(other_ids) = other_tab_ids(self.splits.tab_ids().into_iter(), keep) else {
+            self.cancel_tab_closures(marked_views(closing));
             return;
         };
         let (accepted, rejected): (Vec<_>, Vec<_>) = closing
             .iter()
-            .copied()
-            .partition(|id| other_ids.contains(id));
+            .cloned()
+            .partition(|request| other_ids.contains(&request.tab_id));
         if !rejected.is_empty() {
-            self.cancel_tab_closures(rejected);
+            self.cancel_tab_closures(marked_views(&rejected));
         }
         if !accepted.is_empty() {
-            self.request_tab_recording_close(TabRecordingClose::OtherTabs {
-                keep,
-                tabs: accepted,
-            });
+            let tabs: Vec<TabId> = accepted.iter().map(|request| request.tab_id).collect();
+            let views = tabs
+                .iter()
+                .flat_map(|&tab_id| self.splits.panes_in_tab(tab_id))
+                .collect();
+            let cancel_views = marked_views(&accepted);
+            self.request_tab_recording_close(
+                TabRecordingClose::OtherTabs { keep, tabs, views },
+                &cancel_views,
+            );
         }
     }
 
     fn request_tab_recording_close(
         &mut self,
         close: TabRecordingClose,
+        cancel_views: &[ViewId],
     ) {
         if self.close.recordings_pending() {
-            self.cancel_tab_closures(close.tabs().to_vec());
+            self.cancel_tab_closures(cancel_views.to_vec());
             return;
         }
         self.close.waiting_for_recordings = true;
@@ -105,7 +127,7 @@ impl SessionState {
 
     fn cancel_tab_closures(
         &self,
-        tabs: Vec<TabId>,
+        tabs: Vec<ViewId>,
     ) {
         self.proxy
             .send_event(WindowMessage::Close(CloseMessage::CancelTabClosures(tabs)));
@@ -114,7 +136,7 @@ impl SessionState {
 
     pub(super) fn request_close_window(
         &mut self,
-        confirmed: Option<&[TabId]>,
+        confirmed: Option<&[ViewId]>,
     ) {
         if self.close.recordings_pending() {
             if confirmed.is_some() {
@@ -134,7 +156,7 @@ impl SessionState {
 
     fn confirm_close_sessions(
         &mut self,
-        confirmed: Option<&[TabId]>,
+        confirmed: Option<&[ViewId]>,
     ) -> bool {
         let live_tabs: Vec<_> = self
             .tabs
@@ -155,7 +177,7 @@ impl SessionState {
 
     pub(super) fn confirm_window_close(
         &mut self,
-        tabs: &[TabId],
+        tabs: &[ViewId],
     ) {
         match self.close.quit {
             Some(QuitReview::Sessions) => {
@@ -181,7 +203,7 @@ impl SessionState {
 
     pub(super) fn close_window_after_recordings(
         &mut self,
-        tabs: &[TabId],
+        tabs: &[ViewId],
     ) {
         self.close.waiting_for_recordings = false;
         let has_later_tabs = self.tabs.iter().any(|tab| !tabs.contains(&tab.id));
@@ -204,9 +226,7 @@ impl SessionState {
         id: TabId,
     ) {
         self.close.waiting_for_recordings = false;
-        if let Some(idx) = self.tabs.iter().position(|tab| tab.id == id) {
-            self.close_tab(idx);
-        }
+        self.close_tab_group(id);
         self.continue_quit_window();
     }
 
@@ -216,16 +236,22 @@ impl SessionState {
         closing: &[TabId],
     ) {
         self.close.waiting_for_recordings = false;
+        let closing_views: Vec<ViewId> = closing
+            .iter()
+            .flat_map(|&tab_id| self.splits.panes_in_tab(tab_id))
+            .collect();
         // The targets were fixed before draining. The preferred tab can exit
         // while we wait, and newly attached tabs are outside those targets.
         for idx in (0..self.tabs.len()).rev() {
             let id = self.tabs[idx].id;
-            if closing.contains(&id) && !self.has_uncommitted_attachment(id) {
+            if closing_views.contains(&id) && !self.has_uncommitted_attachment(id) {
                 self.take_tab(idx, true);
             }
         }
-        if self.tabs.iter().any(|tab| tab.id == keep) {
-            self.active_tab_id = keep;
+        if let Some(keep_view) = self.splits.focused_pane_of_tab(keep)
+            && self.tabs.iter().any(|tab| tab.id == keep_view)
+        {
+            self.active_tab_id = keep_view;
         }
         self.sync_after_tabs_removed(0, PaneRemoval::NotFound);
         self.continue_quit_window();
@@ -252,7 +278,7 @@ impl SessionState {
 
     fn review_quit_sessions(
         &mut self,
-        confirmed: Option<&[TabId]>,
+        confirmed: Option<&[ViewId]>,
     ) {
         if self.confirm_close_sessions(confirmed) {
             self.close.quit = Some(QuitReview::Recordings);
@@ -319,7 +345,7 @@ mod tests {
     use crate::window_host::settle_close_recording;
     use crate::window_host::test_running_pty;
 
-    fn window_with_tabs(ids: &[TabId]) -> (WindowHost, RenderHost, mpsc::Receiver<AppEvent>) {
+    fn window_with_tabs(ids: &[ViewId]) -> (WindowHost, RenderHost, mpsc::Receiver<AppEvent>) {
         let (mut window, messages) = headless_host();
         let mut renderer = connect_renderer(&mut window, ids[0]);
         let tabs = ids
@@ -339,8 +365,9 @@ mod tests {
 
     #[test]
     fn quit_reviews_remaining_tabs_after_tab_recording_finalization() {
-        let [keep, closing] = [TabId(1), TabId(2)];
+        let [keep, closing] = [ViewId(1), ViewId(2)];
         let (mut window, mut renderer, messages) = window_with_tabs(&[keep, closing]);
+        let closing_tab = renderer.session.splits.tab_id_for_pane(closing).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let (finished, completed) = mpsc::channel();
         let recorder = &window.input.endpoints[&closing].recorder;
@@ -353,17 +380,20 @@ mod tests {
             .unwrap();
         recorder.write_chunk(b"before Quit");
 
-        renderer.handle_render_event(&RenderEvent::CloseTab(closing));
+        renderer.handle_render_event(&RenderEvent::CloseTab(TabCloseRequest {
+            tab_id: closing_tab,
+            views: vec![closing],
+        }));
         let Ok(AppEvent::Window(
             _,
             finalize @ WindowMessage::Close(CloseMessage::FinalizeTabRecordings(
-                TabRecordingClose::Tab(id),
+                TabRecordingClose::Tab { tab_id: id, .. },
             )),
         )) = messages.try_recv()
         else {
             panic!("expected the window to finalize the closing tab's recording");
         };
-        assert_eq!(id, closing);
+        assert_eq!(id, closing_tab);
         window.handle_message(finalize).unwrap();
         confirm_recording_close(&mut window);
         assert!(matches!(
@@ -385,7 +415,10 @@ mod tests {
         assert!(!renderer.session.should_exit);
         assert!(matches!(
             messages.try_recv(),
-            Ok(AppEvent::Window(_, WindowMessage::Tab(TabLifecycleMessage::Remove(id)))) if id == closing
+            Ok(AppEvent::Window(
+                _,
+                WindowMessage::Tab(TabLifecycleMessage::Remove { view_id: id, .. })
+            )) if id == closing
         ));
         let review = messages
             .try_iter()
@@ -425,7 +458,7 @@ mod tests {
 
     #[test]
     fn canceling_an_existing_close_review_cancels_quit_and_allows_a_fresh_review() {
-        let ids = [TabId(1), TabId(2)];
+        let ids = [ViewId(1), ViewId(2)];
         let (_window, mut renderer, messages) = window_with_tabs(&ids);
         renderer.session.request_close_window(None);
         assert!(matches!(

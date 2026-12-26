@@ -9,8 +9,8 @@ use winit::window::Window;
 use super::InputRuntime;
 use super::RenderRuntime;
 use super::StartupState;
-use super::TabId;
 use super::ToastView;
+use super::ViewId;
 use super::WindowHost;
 use crate::renderer::RenderEvent;
 
@@ -85,7 +85,7 @@ impl WindowHost {
 
     pub(super) fn redraw_interaction(
         &self,
-        snapshot_tab: Option<TabId>,
+        snapshot_tab: Option<ViewId>,
     ) {
         redraw_interaction(
             &self.input,
@@ -102,7 +102,7 @@ impl WindowHost {
 
     pub(super) fn redraw_after_forwarded_key(
         &self,
-        snapshot_tab: Option<TabId>,
+        snapshot_tab: Option<ViewId>,
     ) {
         // Echo wakes the renderer when the terminal publishes it. Only local
         // changes need a frame before then, including for keys with no echo.
@@ -160,7 +160,7 @@ fn redraw_interaction(
     render: &RenderRuntime,
     startup: &StartupState,
     window: Option<&Arc<Window>>,
-    snapshot_tab: Option<TabId>,
+    snapshot_tab: Option<ViewId>,
 ) {
     if let Some(target) = snapshot_tab.and_then(|tab| input.endpoints.get(&tab)) {
         target.terminal_thread.notify();
@@ -298,7 +298,7 @@ impl WindowHost {
         };
 
         if let Some(gutter) = gutter
-            && let Some(endpoint) = self.input.endpoints.get(&gutter.tab_id)
+            && let Some(endpoint) = self.input.endpoints.get(&gutter.view_id)
         {
             super::selection::clear_endpoint_selection(endpoint);
         }

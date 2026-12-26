@@ -27,7 +27,7 @@ use winit::keyboard::PhysicalKey;
 #[cfg(unix)]
 use super::InputEndpoint;
 #[cfg(unix)]
-use super::TabId;
+use super::ViewId;
 use super::WindowHost;
 use super::WindowHostInit;
 use super::state::RenderRuntime;
@@ -153,7 +153,7 @@ pub(super) fn reserve_remaining_input(
 
 #[cfg(unix)]
 pub(crate) fn test_pty(
-    id: TabId,
+    id: ViewId,
     terminal: Terminal,
     script: &str,
 ) -> (InputEndpoint, pty_pipe41::Pty, pty_pipe41::PtyReader) {
@@ -175,7 +175,7 @@ pub(super) const BASH_PTY_PROMPT: &str = "test-prompt> ";
 
 #[cfg(target_os = "linux")]
 pub(super) fn ready_bash_pty(
-    id: TabId,
+    id: ViewId,
     terminal: Terminal,
     home: &std::path::Path,
     locale: &str,
@@ -212,7 +212,7 @@ pub(super) struct HookedBashPty {
 
 #[cfg(target_os = "linux")]
 pub(super) fn hooked_bash_pty(
-    id: TabId,
+    id: ViewId,
     root: &std::path::Path,
     profile_setup: &str,
 ) -> HookedBashPty {
@@ -279,7 +279,7 @@ pub(super) fn hooked_bash_pty(
 #[cfg(unix)]
 #[track_caller]
 pub(crate) fn ready_echo_pty(
-    id: TabId,
+    id: ViewId,
     terminal: Terminal,
 ) -> (InputEndpoint, pty_pipe41::Pty, pty_pipe41::PtyReader) {
     let (endpoint, pty, mut reader) =
@@ -295,7 +295,7 @@ pub(crate) fn ready_echo_pty(
 #[cfg(unix)]
 pub(super) fn attach_echo_pty(
     host: &mut WindowHost,
-    id: TabId,
+    id: ViewId,
     terminal: Terminal,
 ) -> (pty_pipe41::Pty, PtyReader) {
     let (endpoint, pty, reader) = ready_echo_pty(id, terminal);
@@ -306,7 +306,7 @@ pub(super) fn attach_echo_pty(
 
 #[cfg(unix)]
 pub(crate) fn echo_editor_pty(
-    id: TabId
+    id: ViewId
 ) -> (
     WindowHost,
     std::sync::mpsc::Receiver<crate::app_events::AppEvent>,
@@ -326,7 +326,7 @@ pub(crate) fn echo_editor_pty(
 
 #[cfg(unix)]
 pub(crate) fn test_pty_with_wakeup(
-    id: TabId,
+    id: ViewId,
     terminal: Terminal,
     script: &str,
     thread: impl Into<pty_pipe41::ConsumerWake>,
@@ -348,7 +348,7 @@ pub(crate) fn test_pty_with_wakeup(
 
 #[cfg(unix)]
 fn test_pty_with_options(
-    id: TabId,
+    id: ViewId,
     mut terminal: Terminal,
     options: PtyLaunchOptions<'_>,
     thread: impl Into<pty_pipe41::ConsumerWake>,
@@ -388,7 +388,7 @@ fn test_pty_with_options(
 
 #[cfg(unix)]
 pub(crate) fn test_running_pty(
-    id: TabId,
+    id: ViewId,
     terminal: Terminal,
     script: &str,
 ) -> (

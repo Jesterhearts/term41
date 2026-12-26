@@ -4,10 +4,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
 use parking_lot::Mutex;
-#[cfg(test)]
-use renderer41::TabId;
 use terminal41::TerminalOutputEnd;
 use terminal41::selection::CapturedSelection;
+#[cfg(test)]
+use view41::ViewId;
 
 use super::effects::PendingPermissions;
 use crate::app_events::WindowProxy;
@@ -236,7 +236,7 @@ pub(crate) fn snapshot_for_tab_preview<'a>(
 #[cfg(all(test, unix))]
 #[test]
 fn tab_preview_uses_the_latest_synchronized_capture_before_presentation() {
-    let (tab, _, _reader) = crate::renderer::test_support::test_tab_pty(TabId(1), "exec cat");
+    let (tab, _, _reader) = crate::renderer::test_support::test_tab_pty(ViewId(1), "exec cat");
     let mut terminal = terminal41::test_support::TestTerm::new_80x24();
     let snapshot = |terminal: &mut terminal41::Terminal| {
         let (_, mut output) = terminal41::terminal_snapshot_buffer(terminal);

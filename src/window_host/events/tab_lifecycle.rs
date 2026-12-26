@@ -6,10 +6,12 @@ use winit::keyboard::PhysicalKey;
 
 use super::sizing::request_window_size_for_tab;
 use crate::renderer::RenderEvent;
+use crate::renderer::TabCloseRequest;
 use crate::renderer::TabReorderDestination;
 use crate::window_host::ImeOwner;
 use crate::window_host::NewTabEvent;
 use crate::window_host::TabId;
+use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
 use crate::window_host::actions::launch_from_endpoint;
 use crate::window_host::command_runtime::refresh_command_editor_view;
@@ -51,8 +53,11 @@ impl WindowHost {
                 }
                 self.replay_pending_tab_input(tab_id, input);
             }
-            TabLifecycleMessage::Remove(tab_id) => {
-                self.take_input_endpoint(tab_id);
+            TabLifecycleMessage::Remove {
+                view_id,
+                closed_tab,
+            } => {
+                self.take_input_endpoint(view_id, closed_tab);
             }
             TabLifecycleMessage::SetActive {
                 tab_id,
@@ -94,7 +99,7 @@ impl WindowHost {
     pub(super) fn finish_tab_focus(
         &mut self,
         focus_request: u64,
-        tab_id: Option<TabId>,
+        tab_id: Option<ViewId>,
     ) -> Option<crate::window_host::NewTabInput> {
         if self.input.pending_tab_focus != Some(focus_request) {
             return None;
@@ -115,12 +120,13 @@ impl WindowHost {
     pub(crate) fn finish_attached_tab(
         &mut self,
         tab_id: TabId,
+        view_id: ViewId,
         activated_at: Option<u64>,
     ) {
         self.update_monitor_size(true);
         if activated_at.is_some() && activated_at == self.tab_transfer_focus_generation() {
-            activate_input_tab(self, Some(tab_id));
-            self.finish_input_transfer(tab_id);
+            activate_input_tab(self, Some(view_id));
+            self.finish_input_transfer(tab_id, view_id);
         } else {
             sync_all_tab_visibilities(self);
         }
@@ -129,6 +135,7 @@ impl WindowHost {
     pub(crate) fn finish_input_transfer(
         &mut self,
         tab_id: TabId,
+        view_id: ViewId,
     ) {
         if self
             .input
@@ -140,8 +147,8 @@ impl WindowHost {
             return;
         }
         let input = self.input.new_tab_input.take();
-        activate_input_tab(self, Some(tab_id));
-        self.replay_pending_tab_input(tab_id, input);
+        activate_input_tab(self, Some(view_id));
+        self.replay_pending_tab_input(view_id, input);
     }
 
     pub(super) fn handle_tab_launch_failure(
@@ -169,7 +176,7 @@ impl WindowHost {
 
     pub(super) fn replay_pending_tab_input(
         &mut self,
-        tab_id: TabId,
+        tab_id: ViewId,
         input: Option<crate::window_host::NewTabInput>,
     ) {
         let Some(input) = input else { return };
@@ -246,7 +253,8 @@ impl WindowHost {
 
     pub(crate) fn take_input_endpoint(
         &mut self,
-        tab_id: TabId,
+        tab_id: ViewId,
+        closed_tab: Option<TabId>,
     ) -> Option<crate::window_host::InputEndpoint> {
         crate::window_host::input::release_tab_keys(self, tab_id);
         crate::window_host::mouse::release_tab_mouse_buttons(self, tab_id);
@@ -273,7 +281,13 @@ impl WindowHost {
         if cancel_preedit {
             self.keyboard.ime_owner = Some(ImeOwner::Canceled);
         }
-        let picker_closed = self.modals.remove_tab_picker(tab_id);
+        let owner_tab = closed_tab.or_else(|| {
+            let state = self.render.input_state.lock();
+            state.splits.tab_id_for_pane(tab_id).filter(|&owner| {
+                !state.splits.is_pane_split(tab_id) || state.splits.tab(owner).is_none()
+            })
+        });
+        let picker_closed = owner_tab.is_some_and(|owner| self.modals.remove_tab_picker(owner));
         if self.input.window_focused
             && self.input.active_tab == Some(tab_id)
             && let Some(endpoint) = endpoint.as_mut()
@@ -284,8 +298,9 @@ impl WindowHost {
         let (dismissed_overlay, dismissed_gutter) = {
             let mut state = self.render.input_state.lock();
             state.command_editor_views.remove(&tab_id);
-            let menu = state.tab_context_menu.take_if(|menu| menu.tab_id == tab_id);
-            let gutter = state.gutter_popup.take_if(|popup| popup.tab_id == tab_id);
+            let menu = owner_tab
+                .and_then(|owner| state.tab_context_menu.take_if(|menu| menu.tab_id == owner));
+            let gutter = state.gutter_popup.take_if(|popup| popup.view_id == tab_id);
             if cancel_preedit {
                 state.preedit = None;
             }
@@ -390,7 +405,7 @@ impl WindowHost {
 
 pub(crate) fn activate_input_tab(
     host: &mut WindowHost,
-    tab_id: Option<TabId>,
+    tab_id: Option<ViewId>,
 ) {
     let previous = host.input.active_tab;
     set_input_tab(host, tab_id);
@@ -405,7 +420,7 @@ pub(crate) fn activate_input_tab(
 
 pub(super) fn set_input_tab(
     host: &mut WindowHost,
-    tab_id: Option<TabId>,
+    tab_id: Option<ViewId>,
 ) {
     let previous = host.input.active_tab;
     let tab_id = tab_id.filter(|id| {
@@ -439,13 +454,15 @@ pub(crate) fn select_input_tab(
     host: &mut WindowHost,
     tab_id: TabId,
 ) {
-    let target_pane = host
+    let Some(target_pane) = host
         .render
         .input_state
         .lock()
         .splits
         .focused_pane_of_tab(tab_id)
-        .unwrap_or(tab_id);
+    else {
+        return;
+    };
     if !host.input.can_select_tab(target_pane) {
         return;
     }
@@ -465,7 +482,7 @@ pub(crate) fn select_input_tab(
     set_input_tab(host, Some(target_pane));
     send(
         &host.render,
-        RenderEvent::SetActiveTab(target_pane, focus_request),
+        RenderEvent::SetActiveTab(tab_id, focus_request),
     );
 }
 
@@ -473,35 +490,72 @@ pub(crate) fn request_close_tab(
     host: &mut WindowHost,
     tab_id: TabId,
 ) {
-    if !host.input.closing_tabs.insert(tab_id) {
+    let panes = host.render.input_state.lock().splits.panes_in_tab(tab_id);
+    if panes.is_empty() {
         return;
     }
-    if host.input.active_tab == Some(tab_id) {
+    let marked: Vec<ViewId> = panes
+        .iter()
+        .copied()
+        .filter(|&pane| host.input.closing_tabs.insert(pane))
+        .collect();
+    if marked.is_empty() {
+        return;
+    }
+    if host.input.active_tab.is_some_and(|id| panes.contains(&id)) {
         set_input_tab(host, None);
     }
-    send(&host.render, RenderEvent::CloseTab(tab_id));
+    send(
+        &host.render,
+        RenderEvent::CloseTab(TabCloseRequest {
+            tab_id,
+            views: marked,
+        }),
+    );
 }
 
 pub(crate) fn request_close_other_tabs(
     host: &mut WindowHost,
     keep: TabId,
 ) {
-    if host.input.closing_tabs.contains(&keep) {
+    let (keep_panes, other_tabs) = {
+        let state = host.render.input_state.lock();
+        let keep_panes = state.splits.panes_in_tab(keep);
+        let others: Vec<(TabId, Vec<ViewId>)> = state
+            .tab_order
+            .iter()
+            .copied()
+            .filter(|&id| id != keep)
+            .map(|id| (id, state.splits.panes_in_tab(id)))
+            .collect();
+        (keep_panes, others)
+    };
+    if keep_panes.is_empty()
+        || keep_panes
+            .iter()
+            .any(|pane| host.input.closing_tabs.contains(pane))
+    {
         return;
     }
-    let closing: Vec<_> = host
-        .render
-        .input_state
-        .lock()
-        .tab_order
-        .iter()
-        .copied()
-        .filter(|&id| id != keep && host.input.closing_tabs.insert(id))
-        .collect();
+    let mut closing = Vec::new();
+    let mut closing_panes = Vec::new();
+    for (tab_id, panes) in other_tabs {
+        let marked: Vec<ViewId> = panes
+            .into_iter()
+            .filter(|&pane| host.input.closing_tabs.insert(pane))
+            .collect();
+        if !marked.is_empty() {
+            closing_panes.extend_from_slice(&marked);
+            closing.push(TabCloseRequest {
+                tab_id,
+                views: marked,
+            });
+        }
+    }
     if host
         .input
         .active_tab
-        .is_some_and(|id| closing.contains(&id))
+        .is_some_and(|id| closing_panes.contains(&id))
     {
         set_input_tab(host, None);
     }
@@ -537,7 +591,16 @@ pub(crate) fn open_input_tab_from(
     host: &mut WindowHost,
     tab: TabId,
 ) {
-    let Some(endpoint) = host.input.endpoints.get(&tab) else {
+    let Some(view_id) = host
+        .render
+        .input_state
+        .lock()
+        .splits
+        .focused_pane_of_tab(tab)
+    else {
+        return;
+    };
+    let Some(endpoint) = host.input.endpoints.get(&view_id) else {
         return;
     };
     let launch = launch_from_endpoint(endpoint, None);
@@ -575,7 +638,7 @@ pub(super) fn set_window_focus(
 
 pub(super) fn report_tab_focus(
     host: &mut WindowHost,
-    tab_id: Option<TabId>,
+    tab_id: Option<ViewId>,
     focused: bool,
 ) {
     if let Some(endpoint) = tab_id.and_then(|id| host.input.endpoints.get_mut(&id))

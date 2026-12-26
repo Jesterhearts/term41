@@ -7,6 +7,7 @@ use terminal41::TermSnapshotOutput;
 use terminal41::Terminal;
 use terminal41::TerminalThread;
 pub(crate) use view41::ViewGridStamp as StartupTabGrid;
+use view41::ViewId;
 
 use crate::app_events::WindowAddress;
 use crate::session::SessionRoute;
@@ -23,6 +24,7 @@ pub(crate) enum TabDestination {
 pub(crate) enum TabTransfer {
     Detach(TabId),
     Attach {
+        tab_id: TabId,
         tab: Arc<TabAttachment>,
         before: Option<TabId>,
         focus_generation: Option<u64>,
@@ -100,7 +102,7 @@ pub(crate) struct TabRestore {
 }
 
 pub(crate) struct Tab {
-    pub(crate) id: TabId,
+    pub(crate) id: ViewId,
     pub(crate) terminal: Arc<Mutex<Terminal>>,
     pub(crate) snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
     /// Signal the terminal task to stop before dropping the PTY.
@@ -116,7 +118,7 @@ pub(crate) struct Tab {
 
 impl Tab {
     pub(crate) fn new(
-        id: TabId,
+        id: ViewId,
         terminal: Arc<Mutex<Terminal>>,
         snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
         terminal_thread: Arc<TerminalThread>,

@@ -5,7 +5,7 @@ use winit::keyboard::ModifiersState;
 use super::PendingPasteInput;
 use super::show_paste_cancellation;
 use crate::window_host::InputEndpoint;
-use crate::window_host::TabId;
+use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
 use crate::window_host::command_runtime::EDITOR_PASTE_UNAVAILABLE;
 use crate::window_host::command_runtime::apply_command_editor_paste;
@@ -18,7 +18,7 @@ use crate::window_host::terminal_state::PasteTerminalState;
 
 pub(in crate::window_host) fn insert_command_editor_paste(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     text: String,
     expected: Option<PasteTerminalState>,
 ) -> Result<EditorPasteOutcome, &'static str> {
@@ -42,7 +42,7 @@ pub(in crate::window_host) fn insert_command_editor_paste(
 #[cfg(test)]
 pub(in crate::window_host) fn insert_command_editor_text(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     text: String,
 ) -> Result<EditorPasteOutcome, &'static str> {
     insert_command_editor_paste(host, tab_id, text, None)
@@ -79,7 +79,7 @@ pub(in crate::window_host) fn pending_editor_actions(
 
 pub(super) fn replay_editor_actions(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     target: PasteTerminalState,
     actions: Vec<DeferredEditorAction>,
 ) {

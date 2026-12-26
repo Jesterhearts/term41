@@ -12,7 +12,7 @@ use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
 
 use super::InputState;
-use super::TabId;
+use super::ViewId;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CommandEditorContext {
@@ -76,7 +76,7 @@ pub(crate) fn command_editor_view_context(terminal: &Terminal) -> Option<Command
 
 pub(crate) fn command_editor_view_for_input_tab(
     input_state: &InputState,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) -> Option<&CommandLineView> {
     if !input_state.command_editor_config.enabled {
         return None;
@@ -86,7 +86,7 @@ pub(crate) fn command_editor_view_for_input_tab(
 
 pub(crate) fn command_editor_view_open_for_input_tab(
     input_state: &InputState,
-    tab_id: Option<TabId>,
+    tab_id: Option<ViewId>,
 ) -> bool {
     tab_id
         .and_then(|tab_id| command_editor_view_for_input_tab(input_state, tab_id))
@@ -292,8 +292,8 @@ mod command_editor_input_tests {
     fn command_editor_view_requires_enabled_editor_for_the_selected_tab() {
         let (host, _events) = crate::window_host::test_support::headless_host();
         let mut state = host.render.input_state.lock();
-        let first_tab = TabId(7);
-        let second_tab = TabId(8);
+        let first_tab = ViewId(7);
+        let second_tab = ViewId(8);
         let settings = EditorSettings::default();
         for (tab, command) in [(first_tab, "cargo test"), (second_tab, "cargo check")] {
             let mut editor = CommandEditor::new();
@@ -321,7 +321,7 @@ mod command_editor_input_tests {
         assert!(!command_editor_view_open_for_input_tab(&state, None));
         assert!(!command_editor_view_open_for_input_tab(
             &state,
-            Some(TabId(9))
+            Some(ViewId(9))
         ));
         assert!(command_editor_view_open_for_input_tab(
             &state,

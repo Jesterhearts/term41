@@ -10,7 +10,7 @@ use commands41::PathCompletionRequest;
 use commands41::PathCompletionResult;
 use commands41::PathCompletionSource;
 
-use super::TabId;
+use super::ViewId;
 use super::WindowHost;
 use super::WindowMessage;
 use crate::window_host::CommandMessage;
@@ -18,7 +18,7 @@ use crate::window_host::command_runtime::refresh_command_editor_view;
 
 pub(super) fn path_completion_request(
     host: &WindowHost,
-    id: TabId,
+    id: ViewId,
     settings: &EditorSettings,
 ) -> Option<PathCompletionRequest> {
     host.input
@@ -71,7 +71,7 @@ impl Drop for PathScanSlot<'_> {
 
 #[derive(Default)]
 pub(crate) struct PathCompletions {
-    desired: Option<(TabId, PathCompletionRequest)>,
+    desired: Option<(ViewId, PathCompletionRequest)>,
     listing: Option<(Instant, Arc<PathCompletionCache>)>,
     generation: u64,
     in_flight: Option<(u64, Instant)>,
@@ -85,7 +85,7 @@ pub(crate) struct PathCompletions {
 impl PathCompletions {
     pub(super) fn update(
         &mut self,
-        id: TabId,
+        id: ViewId,
         request: Option<PathCompletionRequest>,
     ) {
         let desired = request.map(|request| (id, request));
@@ -121,14 +121,14 @@ impl PathCompletions {
 
     pub(crate) fn source(
         &self,
-        id: TabId,
+        id: ViewId,
     ) -> PathCompletionSource {
         self.source_at(id, Instant::now())
     }
 
     fn source_at(
         &self,
-        id: TabId,
+        id: ViewId,
         now: Instant,
     ) -> PathCompletionSource {
         if self.desired.as_ref().is_none_or(|(tab, _)| *tab != id) {
@@ -150,7 +150,7 @@ impl PathCompletions {
 
     pub(crate) fn retry_exhausted_request(
         &mut self,
-        id: TabId,
+        id: ViewId,
     ) {
         if self.desired.as_ref().is_some_and(|(tab, _)| *tab == id)
             && self.retries == MAX_PATH_SCAN_FAILURES
@@ -189,7 +189,7 @@ impl PathCompletions {
         scan: impl FnOnce(PathCompletionRequest, Instant, &PathCompletionCache) -> PathCompletionResult
         + Send
         + 'static,
-        deliver: impl FnOnce(TabId, u64, PathCompletionResult) + Send + 'static,
+        deliver: impl FnOnce(ViewId, u64, PathCompletionResult) + Send + 'static,
     ) -> std::io::Result<()> {
         self.expire(now);
         let Some((id, request)) = &self.desired else {
@@ -234,7 +234,7 @@ impl PathCompletions {
 
     fn finish(
         &mut self,
-        id: TabId,
+        id: ViewId,
         generation: u64,
         result: PathCompletionResult,
         now: Instant,
@@ -319,7 +319,7 @@ pub(super) fn tick_path_completion(
 
 pub(crate) fn finish_path_completion(
     host: &mut WindowHost,
-    id: TabId,
+    id: ViewId,
     generation: u64,
     result: PathCompletionResult,
 ) {
@@ -377,7 +377,7 @@ mod tests {
         );
         let context = command_editor_view_context(&term.inner).unwrap();
         let (mut host, _events) = super::super::test_support::headless_host();
-        let id = TabId(1);
+        let id = ViewId(1);
         let (mut endpoint, _pty, _reader) =
             super::super::test_support::test_pty(id, term.inner, "exec cat");
         endpoint.shell_editor.shell = Some(hooks41::Shell::Fish);
@@ -444,7 +444,7 @@ mod tests {
         symlink(&second, &logical).unwrap();
 
         let (mut host, events) = super::super::test_support::headless_host();
-        let id = TabId(1);
+        let id = ViewId(1);
         let (mut endpoint, _pty, _reader) =
             super::super::test_support::test_pty(id, term.inner, "exec cat");
         endpoint.launch.environment = Some(vec![("PATH".into(), "bin".into())].into());
@@ -548,7 +548,7 @@ mod tests {
     fn start_test_scan(
         paths: &mut PathCompletions,
         now: Instant,
-    ) -> std::sync::mpsc::Receiver<(TabId, u64, PathCompletionResult)> {
+    ) -> std::sync::mpsc::Receiver<(ViewId, u64, PathCompletionResult)> {
         let (send, receive) = std::sync::mpsc::channel();
         paths
             .start(
@@ -574,7 +574,7 @@ mod tests {
         };
         let mut editor = commands41::CommandEditor::new();
         let mut paths = PathCompletions::default();
-        let id = TabId(1);
+        let id = ViewId(1);
         let run = |paths: &mut PathCompletions| {
             let now = paths.scan_at.unwrap();
             let receive = start_test_scan(paths, now);
@@ -627,7 +627,7 @@ mod tests {
             &settings,
         );
         let request = editor.path_completion_request((&settings).into()).unwrap();
-        let id = TabId(1);
+        let id = ViewId(1);
         let mut paths = PathCompletions::default();
         paths.update(id, Some(request.clone()));
         for _ in 0..MAX_PATH_SCAN_FAILURES {
@@ -703,7 +703,7 @@ mod tests {
             &settings,
         );
         let mut paths = PathCompletions::default();
-        let id = TabId(1);
+        let id = ViewId(1);
         let request = editor.path_completion_request((&settings).into()).unwrap();
         paths.update(id, Some(request.clone()));
         let now = Instant::now();
@@ -788,7 +788,7 @@ mod tests {
             .as_bytes(),
         );
         let (mut host, _events) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (endpoint, _pty, _reader) = test_pty(tab, terminal.inner, "exec cat");
         host.input.active_tab = Some(tab);
         host.input.endpoints.insert(tab, endpoint);
@@ -840,8 +840,8 @@ mod tests {
         let mut paths = PathCompletions::default();
         let mut first = CommandEditor::new();
         let mut second = CommandEditor::new();
-        let first_tab = TabId(1);
-        let second_tab = TabId(2);
+        let first_tab = ViewId(1);
+        let second_tab = ViewId(2);
         let mut settings_one = EditorSettings {
             current_dir: Some(first_dir),
             path_completion: paths.source(first_tab),

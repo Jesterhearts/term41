@@ -430,7 +430,7 @@ mod tests {
             ..Overlays::default()
         };
         let gutter = GutterPopup {
-            tab_id: crate::TabId(1),
+            view_id: view41::ViewId(1),
             text: Default::default(),
             anchor_x: 0.0,
             anchor_y: 24.0,

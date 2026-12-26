@@ -420,7 +420,7 @@ fn session_request(
     command: Option<LaunchCommand>,
 ) -> session::SessionRequest {
     session::SessionRequest {
-        id: prepared.tab_id,
+        id: prepared.view_id,
         cols,
         rows,
         cwd: prepared.cwd.clone(),

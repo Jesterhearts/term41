@@ -1,9 +1,9 @@
 #[cfg(not(feature = "testonly-perf-ctrl-c"))]
 mod disabled {
-    use crate::window_host::TabId;
+    use crate::window_host::ViewId;
 
     pub(crate) fn record_ctrl_c_write<T, E>(
-        _tab_id: TabId,
+        _tab_id: ViewId,
         _start: Option<std::time::Instant>,
         write: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
@@ -11,12 +11,12 @@ mod disabled {
     }
 
     pub(crate) fn observe_pty_output(
-        _tab_id: TabId,
+        _tab_id: ViewId,
         _bytes: &[u8],
     ) {
     }
 
-    pub(crate) fn forget_tab(_tab_id: TabId) {}
+    pub(crate) fn forget_tab(_tab_id: ViewId) {}
 }
 
 #[cfg(not(feature = "testonly-perf-ctrl-c"))]
@@ -37,7 +37,7 @@ mod enabled {
 
     use parking_lot::Mutex;
 
-    use crate::window_host::TabId;
+    use crate::window_host::ViewId;
 
     const CTRL_C: u8 = 0x03;
     const MAX_PENDING_HITS: usize = 256;
@@ -101,7 +101,7 @@ mod enabled {
 
     #[derive(Default)]
     struct CtrlCPerf {
-        tabs: HashMap<TabId, TabCtrlCPerf>,
+        tabs: HashMap<ViewId, TabCtrlCPerf>,
         // Removing a hit can leave an earlier deadline. A stale deadline only
         // triggers an extra sweep, and active output avoids sweeping each tab.
         next_expiry: Option<Instant>,
@@ -136,7 +136,7 @@ mod enabled {
         LazyLock::new(|| Mutex::new(CtrlCPerf::default()));
 
     pub(crate) fn record_ctrl_c_write<T, E>(
-        tab_id: TabId,
+        tab_id: ViewId,
         start: Option<Instant>,
         write: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
@@ -172,7 +172,7 @@ mod enabled {
     }
 
     pub(crate) fn observe_pty_output(
-        tab_id: TabId,
+        tab_id: ViewId,
         bytes: &[u8],
     ) {
         if ACTIVE_TABS.load(Ordering::Relaxed) == 0 {
@@ -204,7 +204,7 @@ mod enabled {
         }
     }
 
-    pub(crate) fn forget_tab(tab_id: TabId) {
+    pub(crate) fn forget_tab(tab_id: ViewId) {
         let mut perf = CTRL_C_HITS.lock();
         if perf.tabs.remove(&tab_id).is_some() {
             ACTIVE_TABS.fetch_sub(1, Ordering::Relaxed);
@@ -237,7 +237,7 @@ mod enabled {
 
         #[test]
         fn only_accepted_writes_create_a_latency_sample() {
-            let id = TabId(u64::MAX);
+            let id = ViewId(u64::MAX);
             let start = Instant::now();
             assert_eq!(
                 record_ctrl_c_write(id, Some(start), || Err::<(), _>("queue full")),
@@ -251,7 +251,7 @@ mod enabled {
 
         #[test]
         fn completed_expired_and_closed_tabs_leave_no_probe_state() {
-            let id = TabId(u64::MAX - 2);
+            let id = ViewId(u64::MAX - 2);
             let press = |start| record_ctrl_c_write(id, Some(start), || Ok::<_, ()>(())).unwrap();
             press(Instant::now());
             observe_pty_output(id, b"^C");
@@ -268,8 +268,8 @@ mod enabled {
 
         #[test]
         fn output_from_another_tab_expires_a_silent_tabs_observation() {
-            let silent = TabId(u64::MAX - 4);
-            let other = TabId(u64::MAX - 5);
+            let silent = ViewId(u64::MAX - 4);
+            let other = ViewId(u64::MAX - 5);
             let expired = Instant::now() - ECHO_TIMEOUT;
             record_ctrl_c_write(silent, Some(expired), || Ok::<_, ()>(())).unwrap();
 
@@ -378,7 +378,7 @@ mod enabled {
             use crate::window_host::read_pty_until;
             use crate::window_host::test_pty;
 
-            let id = TabId(u64::MAX - 1);
+            let id = ViewId(u64::MAX - 1);
             let (mut endpoint, _pty, mut reader) = test_pty(
                 id,
                 TestTerm::new_80x24().inner,

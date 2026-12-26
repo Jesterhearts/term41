@@ -413,7 +413,7 @@ fn dropping_a_pending_paste_does_not_wait_for_a_blocked_worker() {
 #[test]
 fn clearing_pasted_background_releases_the_pending_worker() {
     let (mut window, _messages) = crate::window_host::headless_host();
-    let mut renderer = super::test_support::connect_renderer(&mut window, renderer41::TabId(1));
+    let mut renderer = super::test_support::connect_renderer(&mut window, view41::ViewId(1));
     let (result, receiver) = mpsc::sync_channel(1);
     let (release_staging, staging_released) = mpsc::channel();
     let canceled = Arc::new(AtomicBool::new(false));

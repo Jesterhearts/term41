@@ -7,6 +7,7 @@ use super::ImeOwner;
 use super::InputEndpoint;
 use super::TabDrag;
 use super::TabId;
+use super::ViewId;
 use super::WindowHost;
 use crate::app_events::WindowAddress;
 use crate::app_events::WindowProxy;
@@ -23,22 +24,52 @@ impl WindowHost {
         &self.render.event_proxy
     }
 
-    pub(crate) fn has_tab(
+    pub(crate) fn has_view(
         &self,
-        id: TabId,
+        id: ViewId,
     ) -> bool {
         self.input.endpoints.contains_key(&id)
     }
 
+    pub(crate) fn has_tab(
+        &self,
+        id: TabId,
+    ) -> bool {
+        self.render
+            .input_state
+            .lock()
+            .splits
+            .focused_pane_of_tab(id)
+            .is_some_and(|view| self.input.endpoints.contains_key(&view))
+    }
+
     pub(crate) fn tab_count(&self) -> usize {
-        self.input.endpoints.len()
+        let count = self.render.input_state.lock().splits.tab_count();
+        if count > 0 {
+            count
+        } else {
+            self.input.endpoints.len()
+        }
+    }
+
+    pub(crate) fn view_endpoint(
+        &self,
+        id: ViewId,
+    ) -> Option<&InputEndpoint> {
+        self.input.endpoints.get(&id)
     }
 
     pub(crate) fn tab_endpoint(
         &self,
         id: TabId,
     ) -> Option<&InputEndpoint> {
-        self.input.endpoints.get(&id)
+        let view = self
+            .render
+            .input_state
+            .lock()
+            .splits
+            .focused_pane_of_tab(id)?;
+        self.input.endpoints.get(&view)
     }
 
     pub(crate) fn active_tab_drag(&self) -> Option<TabDrag> {
@@ -51,7 +82,7 @@ impl WindowHost {
 
     pub(crate) fn install_moved_endpoint(
         &mut self,
-        id: TabId,
+        id: ViewId,
         endpoint: InputEndpoint,
     ) {
         // The receiving renderer owns the tab before its first frame.

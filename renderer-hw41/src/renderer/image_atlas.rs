@@ -11,11 +11,11 @@ use atomic_refcell::AtomicRefCell;
 use image41::DecodedImage;
 use image41::Frame;
 use lru::LruCache;
-use renderer41::TabId;
 use renderer41::image::ImageSourceId;
 use renderer41::image::needs_area_filter;
 use renderer41::image::sample_area;
 use renderer41::image::source_span;
+use view41::ViewId;
 
 use crate::renderer::shelf::Allocation;
 use crate::renderer::shelf::ShelfPacker;
@@ -30,7 +30,7 @@ const MAX_OVERFLOW_SUBMISSIONS: usize = 4;
 /// Keep each component intact: kitty virtual placements use full-width ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ImageKey {
-    tab_id: TabId,
+    tab_id: ViewId,
     image_id: ImageSourceId,
     frame_allocation: usize,
     frame_index: usize,
@@ -42,7 +42,7 @@ struct ImageKey {
 
 impl ImageKey {
     fn new(
-        (tab_id, image_id): (TabId, ImageSourceId),
+        (tab_id, image_id): (ViewId, ImageSourceId),
         pixels: &ImagePixels<'_>,
         region: &TileRegion,
     ) -> Self {
@@ -341,7 +341,7 @@ impl ImageAtlas {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        source: (TabId, ImageSourceId),
+        source: (ViewId, ImageSourceId),
         pixels: &ImagePixels<'_>,
         region: &TileRegion,
     ) -> ImageTile {
@@ -519,7 +519,7 @@ fn create_page(
 
 #[cfg(test)]
 fn atlas_key(
-    tab_id: TabId,
+    tab_id: ViewId,
     image_id: u64,
     frame_index: usize,
 ) -> ImageKey {
@@ -705,7 +705,7 @@ mod tests {
             let tile = atlas.ensure_tile(
                 &device,
                 &queue,
-                (TabId(1), ImageSourceId::Inline(id)),
+                (ViewId(1), ImageSourceId::Inline(id)),
                 &pixels,
                 &pixels.regions().next().unwrap(),
             );
@@ -729,7 +729,7 @@ mod tests {
                 atlas.ensure_tile(
                     &device,
                     &queue,
-                    (TabId(1), ImageSourceId::Inline(1)),
+                    (ViewId(1), ImageSourceId::Inline(1)),
                     &pixels,
                     &region,
                 )
@@ -758,7 +758,7 @@ mod tests {
             let tile = atlas.ensure_tile(
                 &device,
                 &queue,
-                (TabId(1), ImageSourceId::Inline(id as u64)),
+                (ViewId(1), ImageSourceId::Inline(id as u64)),
                 &pixels,
                 &pixels.regions().next().unwrap(),
             );
@@ -769,7 +769,7 @@ mod tests {
         let tile = atlas.ensure_tile(
             &device,
             &queue,
-            (TabId(1), ImageSourceId::Inline(MAX_ATLAS_PAGES as u64 + 1)),
+            (ViewId(1), ImageSourceId::Inline(MAX_ATLAS_PAGES as u64 + 1)),
             &pixels,
             &pixels.regions().next().unwrap(),
         );
@@ -790,7 +790,7 @@ mod tests {
             let tile = atlas.ensure_tile(
                 &device,
                 &queue,
-                (TabId(1), ImageSourceId::Inline(index as u64)),
+                (ViewId(1), ImageSourceId::Inline(index as u64)),
                 &pixels,
                 &pixels.regions().next().unwrap(),
             );
@@ -842,7 +842,7 @@ mod tests {
             atlas.ensure_tile(
                 &device,
                 &queue,
-                (TabId(1), image.into()),
+                (ViewId(1), image.into()),
                 &pixels,
                 &pixels.regions().next().unwrap(),
             );
@@ -869,10 +869,10 @@ mod tests {
         assert_ne!(red.image.frames[0].pixels, blue.image.frames[0].pixels);
 
         let tiles: Vec<_> = [
-            (TabId(1), &red),
-            (TabId(2), &blue),
-            (TabId(1), &red),
-            (TabId(2), &blue),
+            (ViewId(1), &red),
+            (ViewId(2), &blue),
+            (ViewId(1), &red),
+            (ViewId(2), &blue),
         ]
         .into_iter()
         .map(|(tab_id, image)| cached_tile(&mut atlas, &device, &queue, tab_id, image))
@@ -902,18 +902,18 @@ mod tests {
             let mut red_tiles = Vec::new();
             for _ in 0..previous_outputs {
                 let red = sixel_output(&mut previous_terminal, RED_SIXEL);
-                red_tiles.push(cached_tile(&mut atlas, &device, &queue, TabId(1), &red));
+                red_tiles.push(cached_tile(&mut atlas, &device, &queue, ViewId(1), &red));
             }
 
             let mut terminal = terminal41::test_support::TestTerm::new_80x24();
             let red = sixel_output(&mut terminal, RED_SIXEL);
-            red_tiles.push(cached_tile(&mut atlas, &device, &queue, TabId(2), &red));
+            red_tiles.push(cached_tile(&mut atlas, &device, &queue, ViewId(2), &red));
             let reused_red_tiles: Vec<_> = (1..=4)
                 .map(|id| {
                     let blue = sixel_output(&mut terminal, BLUE_SIXEL);
                     assert_eq!(blue.id, id);
                     assert_eq!(blue.image.frames[0].pixels, [0, 0, 255, 255].repeat(6));
-                    let tile = cached_tile(&mut atlas, &device, &queue, TabId(2), &blue);
+                    let tile = cached_tile(&mut atlas, &device, &queue, ViewId(2), &blue);
                     red_tiles.contains(&tile)
                 })
                 .collect();
@@ -951,11 +951,11 @@ mod tests {
         assert_eq!(left.id, right.id);
         assert_eq!(left.source_bounds(), [0, 0, 1, 1]);
         assert_eq!(right.source_bounds(), [1, 0, 1, 1]);
-        let left_tile = cached_tile(&mut atlas, &device, &queue, TabId(1), &left);
-        let right_tile = cached_tile(&mut atlas, &device, &queue, TabId(1), &right);
+        let left_tile = cached_tile(&mut atlas, &device, &queue, ViewId(1), &left);
+        let right_tile = cached_tile(&mut atlas, &device, &queue, ViewId(1), &right);
         assert_ne!(left_tile, right_tile);
         assert_eq!(
-            cached_tile(&mut atlas, &device, &queue, TabId(1), &left),
+            cached_tile(&mut atlas, &device, &queue, ViewId(1), &left),
             left_tile
         );
     }
@@ -966,7 +966,7 @@ mod tests {
         let (device, queue) = graphics_device();
         let mut atlas = ImageAtlas::new(&device);
         let source = (
-            TabId(1),
+            ViewId(1),
             ImageSourceId::Kitty {
                 id: 42,
                 revision: 1,
@@ -999,7 +999,7 @@ mod tests {
         atlas: &mut ImageAtlas,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        tab_id: TabId,
+        tab_id: ViewId,
         image: &terminal41::VisibleImage,
     ) -> (usize, u32, u32) {
         let pixels = ImagePixels::new(
@@ -1041,13 +1041,13 @@ mod tests {
     #[test]
     fn cache_keys_keep_tabs_images_and_frames_distinct() {
         let keys = [
-            atlas_key(TabId(1), 0, 0),
-            atlas_key(TabId(2), 0, 0),
-            atlas_key(TabId(1), 1, 0),
-            atlas_key(TabId(1), 1 << 48, 0),
-            atlas_key(TabId(1), 1 << 63, 0),
-            atlas_key(TabId(1), 0, 1),
-            atlas_key(TabId(1), 0, 1 << 16),
+            atlas_key(ViewId(1), 0, 0),
+            atlas_key(ViewId(2), 0, 0),
+            atlas_key(ViewId(1), 1, 0),
+            atlas_key(ViewId(1), 1 << 48, 0),
+            atlas_key(ViewId(1), 1 << 63, 0),
+            atlas_key(ViewId(1), 0, 1),
+            atlas_key(ViewId(1), 0, 1 << 16),
         ];
         assert_eq!(HashSet::from(keys).len(), keys.len());
     }
@@ -1055,7 +1055,7 @@ mod tests {
     #[test]
     fn cache_keys_include_the_frame_allocation() {
         let source = (
-            TabId(1),
+            ViewId(1),
             ImageSourceId::Kitty {
                 id: 42,
                 revision: 1,
@@ -1169,10 +1169,10 @@ mod tests {
     fn unpinned_eviction_skips_entries_used_by_current_frame() {
         let mut cache = LruCache::new(NonZeroUsize::new(4).unwrap());
         let keys = [
-            atlas_key(TabId(1), 0, 0),
-            atlas_key(TabId(1), 1, 0),
-            atlas_key(TabId(2), 0, 0),
-            atlas_key(TabId(2), 1, 0),
+            atlas_key(ViewId(1), 0, 0),
+            atlas_key(ViewId(1), 1, 0),
+            atlas_key(ViewId(2), 0, 0),
+            atlas_key(ViewId(2), 1, 0),
         ];
         let image = DecodedImage::single_frame(1, 1, vec![0; 4]);
         let pixels = ImagePixels::new(&image, 0, [0, 0, 1, 1], [1.0; 2]).unwrap();

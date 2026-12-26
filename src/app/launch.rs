@@ -305,6 +305,7 @@ fn prepare_window(
         WindowStart::Transfer { id, .. } => *id,
         WindowStart::Shell | WindowStart::Command(_) => session::next_tab_id(),
     };
+    let view_id = session::next_view_id();
     PreparedWindow {
         window: WindowSetup {
             wallpaper: Some(wallpaper),
@@ -315,6 +316,7 @@ fn prepare_window(
             font_system,
             render_thread_handle,
             tab_id,
+            view_id,
             #[cfg(target_os = "linux")]
             activation: DesktopActivation::default(),
         },

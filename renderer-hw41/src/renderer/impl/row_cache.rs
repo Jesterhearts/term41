@@ -5,7 +5,6 @@ use config41::CursorShape;
 use font41::FontSystem;
 use font41::attrs::CellAttrs;
 use palette::Srgba;
-use renderer41::TabId;
 use renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::blink_phase_off;
@@ -30,6 +29,7 @@ use renderer41::text::place_terminal_glyph;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::selection::CapturedSelection;
+use view41::ViewId;
 
 use super::AtlasMiss;
 use super::CursorRenderState;
@@ -52,7 +52,7 @@ use super::visible_row_cols;
 
 pub(super) fn apply_terminal_snapshot_rows(
     cache: &mut TerminalCache,
-    tab_id: TabId,
+    view_id: ViewId,
     snap: &TermSnapshot,
     block_y_offset_rows: u32,
     selection: Option<&Arc<CapturedSelection>>,
@@ -61,7 +61,7 @@ pub(super) fn apply_terminal_snapshot_rows(
     cache.terminal_block_y_offset_rows = block_y_offset_rows;
     let changes = cache
         .terminal_rows
-        .update_with_selection(tab_id, snap, selection);
+        .update_with_selection(view_id, snap, selection);
     let reset = matches!(changes, RowChanges::Reset);
     if let RowChanges::Updated(indices) = changes {
         for &index in indices {

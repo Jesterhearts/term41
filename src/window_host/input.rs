@@ -49,7 +49,7 @@ use super::LocalKeyOwner;
 use super::ModalInput;
 #[cfg(test)]
 use super::PermissionRequest;
-use super::TabId;
+use super::ViewId;
 use super::WindowHost;
 use super::actions::dispatch_action;
 use super::enqueue_persistent_command_history;
@@ -121,7 +121,7 @@ pub(super) fn emit_popup_rerun_paste(
 #[cfg(test)]
 pub(crate) fn apply_terminal_effects(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     effects: terminal41::TerminalEffects,
 ) {
     let writer = host.input.endpoints[&tab_id].writer.reply_writer();
@@ -132,7 +132,7 @@ pub(crate) fn apply_terminal_effects(
 
 pub(super) fn apply_window_effects(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     effects: crate::session::WindowEffects,
 ) {
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
@@ -688,7 +688,7 @@ fn prepare_key_paste_guard(
 
 fn dispatch_key_shortcut(
     host: &mut WindowHost,
-    active_tab_id: TabId,
+    active_tab_id: ViewId,
     physical: PhysicalKey,
     action: Action,
 ) {
@@ -711,7 +711,7 @@ fn dispatch_key_shortcut(
 
 fn shortcut_repeat_owner(
     action: Action,
-    tab: TabId,
+    tab: ViewId,
 ) -> Option<LocalKeyOwner> {
     action.repeats_on_hold().then_some(LocalKeyOwner::Shortcut {
         action,
@@ -808,7 +808,7 @@ const DEC_MODIFIERS: [(terminal41::DecModifierKey, ModifiersState); 3] = [
 
 fn send_dec_modifier_press(
     target: &mut InputEndpoint,
-    tab_id: TabId,
+    tab_id: ViewId,
     key: terminal41::DecModifierKey,
 ) -> std::io::Result<Option<super::ModifierPress>> {
     let (bytes, release_bytes) = {
@@ -851,7 +851,7 @@ fn send_dec_modifier_release(
 
 pub(crate) fn release_tab_keys(
     host: &mut WindowHost,
-    tab: TabId,
+    tab: ViewId,
 ) {
     let keys: Vec<_> = host
         .keyboard
@@ -936,7 +936,7 @@ pub(super) fn route_local_input(
     key: &Key,
     source: InputSource,
     produced_text: Option<&smol_str::SmolStr>,
-) -> Option<TabId> {
+) -> Option<ViewId> {
     let (target, config, _) = capture_input_target(host);
     let interrupt_key =
         plain_control_character_key(key, source.modifiers(&host.keyboard), "c").then_some(key);
@@ -961,7 +961,7 @@ fn route_input(
     produced_text: Option<&smol_str::SmolStr>,
     queued_preedit: Option<bool>,
     interrupt_key: Option<&Key>,
-) -> Option<TabId> {
+) -> Option<ViewId> {
     let modifiers = source.modifiers(&host.keyboard);
     if source != InputSource::Ime
         && matches!(key, Key::Character(_))
@@ -1060,7 +1060,7 @@ fn route_input(
 
 fn route_find_input(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     key: &Key,
     modifiers: ModifiersState,
 ) {
@@ -1086,7 +1086,7 @@ fn route_find_input(
 pub(super) enum InputTarget {
     Overlay(InputOverlay),
     Tab {
-        id: TabId,
+        id: ViewId,
         owner: LocalKeyOwner,
         editor_prompt: Option<u64>,
         keyboard_locked: bool,
@@ -1369,7 +1369,7 @@ mod tests {
     fn popup_rerun_rejects_stale_bracketed_paste_framing() {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?2004h");
-        let (mut endpoint, _pty, mut reader) = ready_echo_pty(TabId(1), term.inner);
+        let (mut endpoint, _pty, mut reader) = ready_echo_pty(ViewId(1), term.inner);
         let expected = endpoint.paste_target(&endpoint.terminal.lock());
         let text = "first\nsecond";
         let timeout = Duration::from_secs(5);
@@ -1430,7 +1430,7 @@ mod tests {
             (b"\x1b[>11u", b"\x1b[99;5:1u\x1b[99;5:3u|"),
         ] {
             let (mut host, _replies) = headless_host();
-            let tab = TabId(1);
+            let tab = ViewId(1);
             let mut term = TestTerm::new_80x24();
             term.clipboard = clip41::Clipboard::in_memory();
             term.clipboard.set(ClipboardKind::Clipboard, "stale");
@@ -1466,7 +1466,7 @@ mod tests {
             resume.display(),
         );
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?2004h");
         let (mut endpoint, _pty, mut reader) = test_pty(tab, term.inner, &script);
@@ -1500,7 +1500,7 @@ mod tests {
     #[test]
     fn a_rerun_does_not_consume_a_deferred_clipboard_paste() {
         let (mut endpoint, _pty, mut reader) =
-            ready_echo_pty(TabId(1), TestTerm::new_80x24().inner);
+            ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
         let expected = endpoint.paste_target(&endpoint.terminal.lock());
         endpoint.writer.begin_deferred_write().unwrap();
         endpoint.writer.write(b"held").unwrap();
@@ -1523,7 +1523,7 @@ mod tests {
     #[test]
     fn vt52_ime_commits_send_plain_text_until_ansi_resumes() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[>24u\x1b[?2l");
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
@@ -1545,7 +1545,7 @@ mod tests {
         use winit::event::Ime;
 
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
 
         host.handle_window_event(WindowEvent::Ime(Ime::Preedit("next".into(), None)), false);
@@ -1636,7 +1636,7 @@ mod tests {
         use renderer41::PermissionChoice;
 
         let (mut host, _) = super::super::test_support::headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         host.input.active_tab = Some(tab);
         host.handle_window_event(WindowEvent::Focused(true), false);
         host.metrics.window_size = (640, 360);
@@ -1774,8 +1774,10 @@ mod tests {
         let (mut host, _) = headless_host();
         let (sender, actions) = mpsc::channel();
         host.render.event_tx = sender;
-        let first = TabId(1);
-        let second = TabId(2);
+        let first_tab = crate::window_host::TabId(10);
+        let second_tab = crate::window_host::TabId(20);
+        let first = ViewId(1);
+        let second = ViewId(2);
         let mut term = TestTerm::new_80x24();
         term.update_search(SearchAction::Open);
         let (first_endpoint, _first_pty, _first_reader) = test_pty(first, term.inner, "exec cat");
@@ -1786,7 +1788,9 @@ mod tests {
         host.input.active_tab = Some(first);
         {
             let mut state = host.render.input_state.lock();
-            state.tab_order = vec![first, second];
+            state.splits.add_single_tab(first_tab, first, None);
+            state.splits.add_single_tab(second_tab, second, None);
+            state.tab_order = state.splits.tab_ids();
             state.keybindings = config41::keybindings::Keybindings::defaults();
         }
         let press = |host: &mut WindowHost, repeat| {
@@ -1809,7 +1813,7 @@ mod tests {
         assert_eq!(host.input.active_tab, Some(second));
         assert!(matches!(
             actions.try_recv(),
-            Ok(RenderEvent::SetActiveTab(id, _)) if id == second
+            Ok(RenderEvent::SetActiveTab(id, _)) if id == second_tab
         ));
     }
 
@@ -1817,7 +1821,7 @@ mod tests {
     #[test]
     fn repeating_copy_after_releasing_shift_does_not_interrupt_the_editor() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let timeout = Duration::from_secs(5);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("copy-test"));
@@ -1856,7 +1860,7 @@ mod tests {
     #[test]
     fn adding_control_while_c_repeats_does_not_interrupt_the_editor() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("repeat-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=repeat-test\x07");
@@ -1897,7 +1901,7 @@ mod tests {
     #[test]
     fn blocked_focus_reports_retry_only_the_latest_transition() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1004h");
         let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
@@ -1938,7 +1942,7 @@ mod tests {
     #[test]
     fn focus_retry_surfaces_a_closed_writer_and_clears_the_pending_report() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1004h");
         let (mut endpoint, _pty, _reader) = ready_echo_pty(tab, term.inner);
@@ -1961,7 +1965,7 @@ mod tests {
     #[test]
     fn repeating_prompt_scroll_after_releasing_modifiers_does_not_recall_history() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("scroll-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=scroll-test\x07");
@@ -2007,7 +2011,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn shift_enter_before_modifiers_changed_inserts_a_newline_without_submitting() {
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (mut host, _events, _pty, mut reader) = echo_editor_pty(tab);
         handle_ime_commit(&mut host, "draft");
         sync_modifier_key_from_keyboard_event(
@@ -2042,7 +2046,7 @@ mod tests {
     #[test]
     fn repeating_physical_ctrl_m_on_russian_layout_does_not_submit_an_editor_draft() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("repeat-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=repeat-test\x07");
@@ -2076,7 +2080,7 @@ mod tests {
     fn stalled_window_does_not_delay_replies_or_accumulate_effects() {
         use terminal41::TerminalEffects;
 
-        let (endpoint, _pty, mut reader) = ready_echo_pty(TabId(1), TestTerm::new_80x24().inner);
+        let (endpoint, _pty, mut reader) = ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
         let writer = endpoint.writer.reply_writer();
         let pending = crate::session::PendingEffects::default();
         let mut term = TestTerm::new_80x24();
@@ -2126,7 +2130,7 @@ mod tests {
     #[test]
     fn color_table_and_cursor_queries_leave_room_for_typing_and_ctrl_c() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
         let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
         // Simulate a full shared queue without allocating 128 MiB of replies.
@@ -2163,7 +2167,7 @@ mod tests {
     fn rejected_clipboard_reply_reports_failure_and_stops_the_reply_batch() {
         use super::super::test_support::PTY_MARKER;
 
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         let mut config = config41::Config::default();
         config.feature_permissions.clipboard.read = config41::PermissionPolicy::Ask;
@@ -2216,7 +2220,7 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("ime-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=ime-test\x07");
-        let id = TabId(1);
+        let id = ViewId(1);
         let (mut endpoint, _pty, _reader) = test_pty(id, term.inner, "exec cat");
         crate::window_host::shell_editing::adopt_shell_input(&mut endpoint);
         assert!(crate::window_host::shell_editing::shell_editing_active(
@@ -2244,7 +2248,7 @@ mod tests {
     #[test]
     fn rejected_ime_commit_preserves_history_until_shell_confirmation() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("ime-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=ime-test\x07");
@@ -2651,7 +2655,7 @@ mod tests {
             .unwrap();
 
         let (mut host, events) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("keyboard-test"));
         term.process(
@@ -2765,7 +2769,7 @@ mod tests {
                 path,
                 proxy.event_sender(),
             );
-        let id = TabId(1);
+        let id = ViewId(1);
         let timeout = std::time::Duration::from_secs(5);
         let (_pty, mut reader) = attach_echo_pty(&mut host, id, TestTerm::new_80x24().inner);
 
@@ -2896,7 +2900,7 @@ mod tests {
                 b"\x1bb".as_slice(),
             ),
         ] {
-            let id = TabId(1);
+            let id = ViewId(1);
             let (mut host, _, _pty, mut reader) = echo_editor_pty(id);
 
             let press = |host: &mut WindowHost, key: Key, code, text| {
@@ -2956,7 +2960,7 @@ mod tests {
     #[test]
     fn unsupported_multiline_up_keeps_the_draft_and_does_not_write_native_keys() {
         let timeout = Duration::from_secs(5);
-        let tab = TabId(1);
+        let tab = ViewId(1);
         for (shell, draft, deferred) in [
             (Some(hooks41::Shell::Bash), "one\ncafe\u{301}", false),
             (Some(hooks41::Shell::Bash), "one\ntwo\tthree", true),
@@ -3062,7 +3066,7 @@ mod tests {
         prompt: &[u8],
     ) {
         let timeout = Duration::from_secs(5);
-        let tab = TabId(1);
+        let tab = ViewId(1);
         for vim_mode in [false, true] {
             let (mut host, _) = headless_host();
             let mut term = TestTerm::new_80x24();
@@ -3103,7 +3107,7 @@ mod tests {
     #[test]
     fn zsh_history_skips_multiline_and_tab_entries_with_bracketed_paste() {
         let timeout = Duration::from_secs(5);
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (mut host, _, _pty, mut reader) = echo_editor_pty(tab);
         let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
         endpoint.shell_editor.shell = Some(hooks41::Shell::Zsh);
@@ -3139,7 +3143,7 @@ mod tests {
     #[test]
     fn bash_multiline_up_down_replay_preserves_the_live_buffer_and_exact_cursor() {
         let timeout = Duration::from_secs(5);
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let home = tempfile::tempdir().unwrap();
         for application_cursor in [false, true] {
             let (mut host, _) = headless_host();
@@ -3200,7 +3204,7 @@ mod tests {
     #[test]
     fn bash_multiline_history_replay_preserves_position_without_submitting() {
         let timeout = Duration::from_secs(5);
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let root = tempfile::tempdir().unwrap();
         let marker = root.path().join("executed");
         let HookedBashPty {
@@ -3331,7 +3335,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let timeout = Duration::from_secs(5);
         let (mut host, events) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("keyboard-test"));
         term.process(
@@ -3424,7 +3428,7 @@ mod tests {
     #[test]
     fn escape_cancels_nonportable_default_drafts_without_replaying_them() {
         let timeout = Duration::from_secs(5);
-        let tab = TabId(1);
+        let tab = ViewId(1);
         for (draft, deferred) in [("cafe\u{301}", false), ("one\ntwo", true)] {
             let (mut host, replies, _pty, mut reader) = echo_editor_pty(tab);
             host.input.endpoints[&tab]
@@ -3521,7 +3525,7 @@ mod tests {
         let history = home.path().join(".bash_history");
         let original_history = b"echo existing-user-command\n";
         std::fs::write(&history, original_history).unwrap();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("keyboard-test"));
         term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
@@ -3609,7 +3613,7 @@ mod tests {
     fn vim_escape_keeps_normal_mode_when_the_shell_cursor_cannot_move_portably() {
         use commands41::CommandEditorCursorStyle;
 
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (mut host, _, _pty, mut reader) = echo_editor_pty(tab);
         let timeout = Duration::from_secs(5);
         std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
@@ -3654,8 +3658,8 @@ mod tests {
         use crate::window_host::events::activate_input_tab;
 
         let (mut host, messages) = headless_host();
-        let active = TabId(1);
-        let background = TabId(2);
+        let active = ViewId(1);
+        let background = ViewId(2);
         let mut renderer = connect_renderer(&mut host, active);
         let mut tabs = Vec::new();
         let mut readers = Vec::new();
@@ -3737,7 +3741,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     impl BashHistoryFixture {
-        const TAB: TabId = TabId(1);
+        const TAB: ViewId = ViewId(1);
 
         fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
@@ -4009,7 +4013,7 @@ mod tests {
             );
         std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
             .enabled = true;
-        let id = TabId(1);
+        let id = ViewId(1);
         host.input.active_tab = Some(id);
         let press = |host: &mut WindowHost, key: Key, code, text| {
             handle_key_press(
@@ -4130,7 +4134,7 @@ mod tests {
             ),
         ] {
             let (mut host, _) = headless_host();
-            let tab = TabId(1);
+            let tab = ViewId(1);
             let mut term = TestTerm::new_80x24();
             term.process(mode);
             let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
@@ -4180,7 +4184,7 @@ mod tests {
     #[test]
     fn intermediate_compose_space_does_not_enter_local_text_fields() {
         let (mut host, _) = headless_host();
-        host.input.active_tab = Some(TabId(1));
+        host.input.active_tab = Some(ViewId(1));
         crate::window_host::command_palette::open_command_palette(&mut host);
         let key = Key::Named(NamedKey::Space);
         let physical = PhysicalKey::Code(KeyCode::Space);
@@ -4222,7 +4226,7 @@ mod tests {
             ),
         ] {
             let (mut host, _) = headless_host();
-            let tab = TabId(1);
+            let tab = ViewId(1);
             let mut term = TestTerm::new_80x24();
             term.process(mode);
             let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
@@ -4264,7 +4268,7 @@ mod tests {
         term.set_shell_prompt_token(Some("keyboard-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
         let (mut host, _) = headless_host();
-        let id = TabId(1);
+        let id = ViewId(1);
         let (endpoint, _pty, _reader) = test_pty(id, term.inner, "exec cat");
         host.input.endpoints.insert(id, endpoint);
         host.input.active_tab = Some(id);
@@ -4305,7 +4309,7 @@ mod tests {
         assert_eq!(draft(&mut host), expected);
 
         host.render.input_state.lock().gutter_popup = Some(renderer41::GutterPopup {
-            tab_id: id,
+            view_id: id,
             text: Default::default(),
             anchor_x: 0.0,
             anchor_y: 0.0,
@@ -4401,7 +4405,7 @@ mod tests {
             host.modals.history_deletion = Some(history);
             crate::window_host::command_palette::publish_command_palette(&mut host);
             crate::window_host::history_actions::publish_history_deletion(&mut host);
-            handle_command_palette_key(&mut host, TabId(1), &backspace, ModifiersState::CONTROL);
+            handle_command_palette_key(&mut host, ViewId(1), &backspace, ModifiersState::CONTROL);
             handle_history_deletion_key(&mut host, &backspace, ModifiersState::CONTROL);
             finish_pending_history_filters(&mut host, &events);
 
@@ -4434,7 +4438,7 @@ mod tests {
     fn dec_modifier_press_reports_backpressure_without_an_orphan_release() {
         for headroom in [0, b"\x1b_:0040\x1b\\".len()] {
             let (mut host, _) = headless_host();
-            let tab = TabId(1);
+            let tab = ViewId(1);
             let (mut endpoint, _pty, mut reader) =
                 ready_echo_pty(tab, dec_modifier_test_terminal());
             let release_room = endpoint.writer.reserve_write(headroom).unwrap();
@@ -4465,7 +4469,7 @@ mod tests {
     fn dec_modifier_release_reports_a_closed_writer() {
         for cleanup in [false, true] {
             let (mut host, _) = headless_host();
-            let tab = TabId(1);
+            let tab = ViewId(1);
             let (endpoint, _pty, mut reader) = ready_echo_pty(tab, dec_modifier_test_terminal());
             let shutdown = endpoint.writer.input_shutdown_handle();
             host.input.endpoints.insert(tab, endpoint);
@@ -4496,14 +4500,22 @@ mod tests {
     fn dec_modifier_release_returns_to_the_tab_that_received_the_press() {
         let (mut host, _) = headless_host();
         let spawn = |id| ready_echo_pty(id, dec_modifier_test_terminal());
-        let first = TabId(1);
-        let second = TabId(2);
+        let first = ViewId(1);
+        let first_tab = crate::window_host::TabId(10);
+        let second_tab = crate::window_host::TabId(20);
+        let second = ViewId(2);
         let (first_endpoint, _first_pty, mut first_reader) = spawn(first);
         let (second_endpoint, _second_pty, mut second_reader) = spawn(second);
         let timeout = Duration::from_secs(5);
         host.input.endpoints.insert(first, first_endpoint);
         host.input.endpoints.insert(second, second_endpoint);
         host.input.active_tab = Some(first);
+        {
+            let mut state = host.render.input_state.lock();
+            state.splits.add_single_tab(first_tab, first, None);
+            state.splits.add_single_tab(second_tab, second, None);
+            state.tab_order = state.splits.tab_ids();
+        }
         handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
         let press_bytes = b"\x1b_:0041\x1b\\";
         assert_eq!(
@@ -4513,7 +4525,7 @@ mod tests {
         let other_input = super::super::test_support::reserve_remaining_input(
             &mut host.input.endpoints.get_mut(&first).unwrap().writer,
         );
-        super::super::events::select_input_tab(&mut host, second);
+        super::super::events::select_input_tab(&mut host, second_tab);
         drop(other_input);
         host.input.endpoints[&second]
             .terminal
@@ -4542,7 +4554,7 @@ mod tests {
     #[test]
     fn empty_fish_prompt_keeps_editor_ownership_after_ctrl_c() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
@@ -4580,8 +4592,8 @@ mod tests {
         use crate::output_recording::PreparedRecording;
         use crate::renderer::RenderHost;
 
-        let original = TabId(2);
-        let keeper = TabId(3);
+        let original = ViewId(2);
+        let keeper = ViewId(3);
         let timeout = Duration::from_secs(5);
         let press = |host: &mut WindowHost, key: Key, code| {
             let text = match &key {
@@ -4618,7 +4630,7 @@ mod tests {
             );
             let mut readers = Vec::new();
             let mut tabs = Vec::new();
-            for id in [TabId(1), original, keeper] {
+            for id in [ViewId(1), original, keeper] {
                 let (mut endpoint, pty, reader) = ready_echo_pty(id, TestTerm::new_80x24().inner);
                 let terminal_thread = Arc::new(terminal41::TerminalThread::new());
                 endpoint.terminal_worker = Arc::downgrade(&terminal_thread);
@@ -4636,7 +4648,7 @@ mod tests {
                 host.input.endpoints.insert(id, endpoint);
                 readers.push((id, reader));
             }
-            let recorder = host.input.endpoints[&TabId(1)].recorder.clone();
+            let recorder = host.input.endpoints[&ViewId(1)].recorder.clone();
             let prepared =
                 PreparedRecording::with_test_writer("close-other-tabs.rec".into(), Vec::new())
                     .unwrap();
@@ -4652,7 +4664,14 @@ mod tests {
                     RenderEvent::Action(crate::window_host::RenderAction::CloseWindow),
                 );
             }
-            super::super::events::request_close_other_tabs(&mut host, keeper);
+            let keeper_tab = host
+                .render
+                .input_state
+                .lock()
+                .splits
+                .tab_id_for_pane(keeper)
+                .unwrap();
+            super::super::events::request_close_other_tabs(&mut host, keeper_tab);
             renderer.drain_render_events();
             for event in events.try_iter() {
                 if let AppEvent::Window(_, message) = event {
@@ -4694,16 +4713,23 @@ mod tests {
         let (mut host, _) = headless_host();
         let (send, actions) = mpsc::channel();
         host.render.event_tx = send;
-        host.render.input_state.lock().keybindings = config41::keybindings::Keybindings::defaults();
-        host.render.input_state.lock().tab_order = vec![TabId(1), TabId(2)];
+        let tab_1 = crate::window_host::TabId(10);
+        let tab_2 = crate::window_host::TabId(20);
+        {
+            let mut state = host.render.input_state.lock();
+            state.keybindings = config41::keybindings::Keybindings::defaults();
+            state.splits.add_single_tab(tab_1, ViewId(1), None);
+            state.splits.add_single_tab(tab_2, ViewId(2), None);
+            state.tab_order = state.splits.tab_ids();
+        }
         let mut ptys = Vec::new();
         let timeout = Duration::from_secs(5);
-        for id in [TabId(1), TabId(2)] {
+        for id in [ViewId(1), ViewId(2)] {
             let (endpoint, pty, reader) = ready_echo_pty(id, TestTerm::new_80x24().inner);
             host.input.endpoints.insert(id, endpoint);
             ptys.push((pty, reader));
         }
-        host.input.active_tab = Some(TabId(1));
+        host.input.active_tab = Some(ViewId(1));
         host.keyboard.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
         let press = |host: &mut WindowHost, repeat| {
             handle_key_press(
@@ -4719,11 +4745,11 @@ mod tests {
         press(&mut host, false);
         assert!(matches!(
             actions.try_recv(),
-            Ok(RenderEvent::CloseTab(TabId(1)))
+            Ok(RenderEvent::CloseTab(request)) if request.tab_id == tab_1
         ));
         assert!(host.input.active_tab.is_none());
         host.handle_message(WindowMessage::Tab(TabLifecycleMessage::SetActive {
-            tab_id: Some(TabId(1)),
+            tab_id: Some(ViewId(1)),
             focus_request: None,
         }))
         .unwrap();
@@ -4741,7 +4767,7 @@ mod tests {
             Some("x".into()),
         );
         host.handle_message(WindowMessage::Tab(TabLifecycleMessage::SetActive {
-            tab_id: Some(TabId(2)),
+            tab_id: Some(ViewId(2)),
             focus_request: None,
         }))
         .unwrap();
@@ -4770,9 +4796,9 @@ mod tests {
                 Some("x".into()),
             );
         }
-        let writer = &mut host.input.endpoints.get_mut(&TabId(1)).unwrap().writer;
+        let writer = &mut host.input.endpoints.get_mut(&ViewId(1)).unwrap().writer;
         assert_eq!(capture_pty_input(writer, &mut ptys[0].1, timeout), b"|");
-        let writer = &mut host.input.endpoints.get_mut(&TabId(2)).unwrap().writer;
+        let writer = &mut host.input.endpoints.get_mut(&ViewId(2)).unwrap().writer;
         assert_eq!(
             capture_pty_input(writer, &mut ptys[1].1, timeout),
             b"\rxxx|"
@@ -4801,7 +4827,7 @@ mod tests {
             state.cell_height = 16;
             state.tab_count = 2;
         }
-        let tabs = vec![TabId(1), TabId(2)];
+        let tabs = vec![ViewId(1), ViewId(2)];
         crate::window_host::modals::open_close_window_confirmation(&mut host, tabs.clone());
         {
             let state = host.render.input_state.lock();
@@ -4850,7 +4876,7 @@ mod tests {
         use std::sync::Arc;
 
         let (mut host, _) = super::super::test_support::headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let worker = Arc::new(terminal41::TerminalThread::new());
         let (mut endpoint, _pty, mut output) = super::super::test_support::test_pty_with_wakeup(
             tab,
@@ -4916,7 +4942,7 @@ mod tests {
             state.cell_height = 16;
             state.tab_count = 2;
         }
-        let tabs = vec![TabId(1), TabId(2)];
+        let tabs = vec![ViewId(1), ViewId(2)];
         super::super::modals::open_close_window_confirmation(&mut host, tabs.clone());
         let enter = |host: &mut WindowHost| {
             let key = Key::Named(NamedKey::Enter);
@@ -4990,7 +5016,7 @@ mod tests {
     #[test]
     fn recording_confirmation_requires_a_fresh_enter_press() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
         let timeout = Duration::from_secs(5);
 

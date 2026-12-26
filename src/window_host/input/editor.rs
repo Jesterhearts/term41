@@ -13,7 +13,7 @@ use winit::keyboard::NamedKey;
 
 use super::is_standalone_modifier;
 use crate::window_host::InputEndpoint;
-use crate::window_host::TabId;
+use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
 use crate::window_host::command_editor_input;
 use crate::window_host::command_editor_input_allowed;
@@ -93,7 +93,7 @@ fn resolve_editor_input(
 
 pub(in crate::window_host) fn handle_command_editor_input(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     key: &Key,
     modifiers: ModifiersState,
     produced_text: Option<&SmolStr>,
@@ -115,7 +115,7 @@ pub(in crate::window_host) fn handle_command_editor_input(
 
 pub(in crate::window_host) fn handle_command_editor_input_with_config(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     config: &CommandEditorConfig,
     key: &Key,
     modifiers: ModifiersState,
@@ -293,7 +293,7 @@ fn apply_editor_key(
         &mut super::KeyboardRuntime,
         &mut crate::window_host::state::MouseRuntime,
     ),
-    tab_id: TabId,
+    tab_id: ViewId,
     event: &EditorKey<'_>,
     edit: &EditorEdit,
     config: &CommandEditorConfig,
@@ -453,7 +453,7 @@ mod tests {
         use crate::window_host::test_support::ready_echo_pty;
 
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");

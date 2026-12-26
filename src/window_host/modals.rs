@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::HistoryConfirmationView;
-use super::TabId;
+use super::ViewId;
 use super::WindowHost;
 use super::geometry::consent_geometry;
 use super::history_actions::close_history_deletion;
@@ -18,7 +18,7 @@ use crate::renderer::RenderEvent;
 
 pub(crate) fn open_close_window_confirmation(
     host: &mut WindowHost,
-    tabs: Vec<TabId>,
+    tabs: Vec<ViewId>,
 ) {
     if matches!(&host.modals.confirmation, Some(Confirmation::CloseWindow(reviewed)) if *reviewed == tabs)
     {
@@ -65,7 +65,7 @@ pub(super) fn advance_pending_modals(host: &mut WindowHost) {
 
 fn show_close_window_confirmation(
     host: &mut WindowHost,
-    tabs: Vec<TabId>,
+    tabs: Vec<ViewId>,
 ) {
     // A key queued for a starting tab cannot answer a later confirmation.
     host.cancel_pending_tab_input("Queued input canceled when the close confirmation opened");
@@ -333,7 +333,7 @@ impl WindowHost {
 #[test]
 fn repeated_window_close_requests_share_one_confirmation() {
     let (mut host, _) = super::test_support::headless_host();
-    let tabs = vec![TabId(1), TabId(2)];
+    let tabs = vec![ViewId(1), ViewId(2)];
 
     open_close_window_confirmation(&mut host, tabs.clone());
     open_close_window_confirmation(&mut host, tabs);

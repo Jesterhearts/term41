@@ -4,7 +4,7 @@ use std::time::Instant;
 use notify41::Urgency;
 
 use super::InputRuntime;
-use super::TabId;
+use super::ViewId;
 use super::WindowHost;
 use crate::notifications::Banner;
 use crate::notifications::Recipient;
@@ -27,7 +27,7 @@ fn window_allows_notifications(
 
 pub(super) fn command_finished(
     host: &WindowHost,
-    id: TabId,
+    id: ViewId,
     exit: Option<i64>,
 ) {
     if host.input.window_focused {
@@ -46,7 +46,7 @@ pub(super) fn command_finished(
 
 fn completion_message(
     input: &InputRuntime,
-    id: TabId,
+    id: ViewId,
     focus: Option<bool>,
     enabled: bool,
     exit: Option<i64>,
@@ -66,7 +66,7 @@ fn completion_message(
 
 fn matches_occasion(
     input: &InputRuntime,
-    tab: TabId,
+    tab: ViewId,
     occasion: terminal41::Occasion,
 ) -> bool {
     use terminal41::Occasion;
@@ -80,7 +80,7 @@ fn matches_occasion(
 
 pub(super) fn kitty_message(
     host: &WindowHost,
-    tab: TabId,
+    tab: ViewId,
     message: terminal41::DesktopNotification,
 ) {
     use terminal41::DesktopNotification;
@@ -211,7 +211,7 @@ mod tests {
     #[test]
     fn hidden_tabs_are_unfocused_even_before_the_focus_event() {
         use terminal41::Occasion;
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (mut host, _events, _pty, _reader) = super::super::test_support::echo_editor_pty(tab);
         let input = &mut host.input;
         input.active_tab = Some(tab);
@@ -219,7 +219,7 @@ mod tests {
         input.window_focused = true;
         assert!(matches_occasion(input, tab, Occasion::Always));
         assert!(!matches_occasion(input, tab, Occasion::Unfocused));
-        assert!(matches_occasion(input, TabId(2), Occasion::Invisible));
+        assert!(matches_occasion(input, ViewId(2), Occasion::Invisible));
         input.window_hidden = true;
         assert!(matches_occasion(input, tab, Occasion::Invisible));
         assert!(matches_occasion(input, tab, Occasion::Unfocused));
@@ -231,10 +231,10 @@ mod tests {
 
     #[test]
     fn inactive_tabs_only_notify_in_an_unfocused_window() {
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (mut host, _events, _pty, _reader) = super::super::test_support::echo_editor_pty(tab);
         let input = &mut host.input;
-        input.active_tab = Some(TabId(2));
+        input.active_tab = Some(ViewId(2));
         let message = |input: &InputRuntime, focus, enabled| {
             completion_message(input, tab, focus, enabled, Some(23))
         };
@@ -260,7 +260,7 @@ mod tests {
     fn detaching_a_tab_applies_the_source_windows_deferred_job_watch_reset() {
         use winit::event::WindowEvent;
 
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (mut host, _events, _pty, _reader) = super::super::test_support::echo_editor_pty(tab);
         let now = Instant::now();
         let mut watch = JobWatch::default();
@@ -272,7 +272,7 @@ mod tests {
         host.handle_window_event(WindowEvent::Focused(false), false);
         assert!(host.input.reset_job_watches);
 
-        let endpoint = host.take_input_endpoint(tab).unwrap();
+        let endpoint = host.take_input_endpoint(tab, None).unwrap();
         assert!(host.input.reset_job_watches);
         let mut watch = endpoint.job_watch.unwrap();
         assert!(watch.sample_due(now));
@@ -285,7 +285,7 @@ mod tests {
         use super::super::test_support::hooked_bash_pty;
 
         let root = tempfile::tempdir().unwrap();
-        let mut bash = hooked_bash_pty(TabId(1), root.path(), "PS1='test> '");
+        let mut bash = hooked_bash_pty(ViewId(1), root.path(), "PS1='test> '");
         let ready = format!(
             "test> \x1b]133;B;term41={}\x07",
             bash.hooks.prompt_token().unwrap()
@@ -343,7 +343,7 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let (mut endpoint, _pty, mut reader) =
-            ready_bash_pty(TabId(1), TestTerm::new_80x24().inner, root.path(), "C");
+            ready_bash_pty(ViewId(1), TestTerm::new_80x24().inner, root.path(), "C");
         let timeout = Duration::from_secs(5);
         endpoint
             .writer

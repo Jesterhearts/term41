@@ -52,7 +52,7 @@ use crate::tab_transfer::Tab;
 use crate::window_host::SoftwareRendererUpdate;
 #[cfg(feature = "hardware-accelerated")]
 use crate::window_host::SurfaceMessage;
-use crate::window_host::TabId;
+use crate::window_host::ViewId;
 use crate::window_host::WindowMessage;
 #[cfg(all(test, unix))]
 use crate::window_host::headless_host;
@@ -61,7 +61,7 @@ use crate::window_host::headless_host;
 pub(super) struct HardwareDriver {
     pub(super) renderer: Option<Renderer>,
     pending_tab: Option<PendingWindowFrame>,
-    pub(super) last_rendered_tab_id: Option<TabId>,
+    pub(super) last_rendered_tab_id: Option<ViewId>,
     last_rendered_is_split: bool,
     // Whether the last presented scene freezes focused terminal contents.
     pub(super) terminal_area_suspended: bool,
@@ -624,7 +624,7 @@ impl HardwareDriver {
             acquired,
             &mut session.font_system,
             TerminalFrame {
-                tab_id: session.active_tab_id,
+                view_id: session.active_tab_id,
                 snapshot: &snapshot,
                 images: &[],
                 mode: TerminalFrameMode::Live,
@@ -723,7 +723,7 @@ impl HardwareDriver {
                 .panes
                 .iter()
                 .filter_map(|slot| {
-                    let pane_id = TabId(slot.view_id.0);
+                    let pane_id = slot.view_id;
                     let pane = session.tabs.iter().find(|t| t.id == pane_id)?;
                     Some(SplitPaneSource {
                         source: WindowFrameSource {
@@ -974,7 +974,7 @@ fn render_wait_uses_the_earliest_pending_animation_frame() {
 #[cfg(all(test, unix))]
 #[test]
 fn resizing_without_a_live_publisher_stops_terminal_frame_wakeups() {
-    let (tab, _endpoint, _reader) = test_support::test_tab_pty(TabId(1), "exec cat");
+    let (tab, _endpoint, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
     let incoming = {
         let mut terminal = tab.terminal.lock();
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal);
@@ -1015,7 +1015,7 @@ fn resizing_without_a_live_publisher_stops_terminal_frame_wakeups() {
 fn first_paint_is_recorded_once_in_either_presenter_order() {
     for software_first in [false, true] {
         let (mut window, _) = headless_host();
-        let tab_id = TabId(1);
+        let tab_id = ViewId(1);
         let mut renderer = test_support::connect_renderer(&mut window, tab_id);
         let (tab, _, _reader) = test_support::test_tab_pty(tab_id, "exec cat");
         let shared = window.render.input_state.clone();

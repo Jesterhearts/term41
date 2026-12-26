@@ -264,7 +264,7 @@ impl Drop for ActiveRecording {
 pub(crate) fn spawn_prepare(
     path: PathBuf,
     proxy: crate::app_events::WindowProxy,
-    id: renderer41::TabId,
+    id: view41::ViewId,
 ) -> io::Result<()> {
     let preparation = RecordingActivity::new();
     runtime41::spawn_blocking(move || {

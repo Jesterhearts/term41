@@ -4,14 +4,14 @@ use config41::ColorPalette;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::selection::CapturedSelection;
+use view41::ViewId;
 
-use crate::TabId;
 use crate::frame_state::captured_selection_changed;
 use crate::paint::row_paintable_cols;
 
 #[derive(Clone, Copy)]
 struct LastSnapshot {
-    tab: TabId,
+    view: ViewId,
     reset_generation: u64,
     viewport_cols: u32,
 }
@@ -44,10 +44,10 @@ impl SnapshotRows {
     /// Snapshot rows arrive in increasing screen order.
     pub fn update(
         &mut self,
-        tab: TabId,
+        view: ViewId,
         snap: &TermSnapshot,
     ) -> RowChanges<'_> {
-        self.update_with_selection(tab, snap, None)
+        self.update_with_selection(view, snap, None)
     }
 
     pub fn selection_changed(
@@ -60,7 +60,7 @@ impl SnapshotRows {
     /// Project captured highlights only when the capture or source row changes.
     pub fn update_with_selection(
         &mut self,
-        tab: TabId,
+        view: ViewId,
         snap: &TermSnapshot,
         selection: Option<&Arc<CapturedSelection>>,
     ) -> RowChanges<'_> {
@@ -70,12 +70,12 @@ impl SnapshotRows {
             .map_or(0, |row| row.screen_row as usize + 1);
         let reset = self.rows.len() != count
             || self.last_snapshot.is_none_or(|last| {
-                last.tab != tab
+                last.view != view
                     || last.viewport_cols != snap.viewport_cols
                     || last.reset_generation != snap.reset_generation
             });
         self.last_snapshot = Some(LastSnapshot {
-            tab,
+            view,
             reset_generation: snap.reset_generation,
             viewport_cols: snap.viewport_cols,
         });
@@ -220,7 +220,7 @@ mod tests {
             blank_row(0, 80, &snap.palette).into(),
             blank_row(1, 80, &snap.palette).into(),
         ];
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut cache = SnapshotRows::default();
         cache.update(tab, &snap);
         assert_eq!(cache.rows().len(), 2);
@@ -263,7 +263,7 @@ mod tests {
         let mut snap = output.read().as_ref().clone();
         snap.rows.truncate(1);
         let mut cache = SnapshotRows::default();
-        cache.update(TabId(1), &snap);
+        cache.update(ViewId(1), &snap);
         let first = cache.rows()[0].clone();
 
         snap.status_line_row = Some(4);
@@ -291,7 +291,7 @@ mod tests {
         pinned.sticky_prompt = true;
         pinned.cells[0] = "$".into();
 
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut cache = SnapshotRows::default();
         cache.update(tab, &snap);
         snap.rows[0] = pinned.into();
@@ -316,7 +316,7 @@ mod tests {
         let original = output.read().clone();
         let start = CapturedSelection::start(original.clone(), 1, 0, SelectionMode::Char).unwrap();
         let selection = Arc::new(start.extend(original.clone(), 1, 2, false).unwrap());
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut cache = SnapshotRows::default();
         cache.update(tab, &original);
 
@@ -374,7 +374,7 @@ mod tests {
         term.process(b"main0\r\nmain1");
         let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let first = output.read().clone();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut cache = SnapshotRows::default();
         assert!(matches!(
             cache.update_with_selection(tab, &first, None),
@@ -419,7 +419,7 @@ mod tests {
         term.process(b"main0\r\nmain1");
         let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let first = output.read().clone();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut cache = SnapshotRows::default();
         assert!(matches!(
             cache.update_with_selection(tab, &first, None),

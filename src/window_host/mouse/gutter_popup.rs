@@ -20,6 +20,7 @@ use crate::window_host::InputState;
 use crate::window_host::PopupRerunPasteTarget;
 use crate::window_host::RenderRuntime;
 use crate::window_host::TabId;
+use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
 use crate::window_host::WindowMetrics;
 use crate::window_host::command_runtime::command_editor_config;
@@ -40,7 +41,7 @@ pub(crate) fn close_gutter_popup(
 ) {
     let popup = render.input_state.lock().gutter_popup.take();
     if let Some(popup) = popup
-        && let Some(target) = input.endpoints.get(&popup.tab_id)
+        && let Some(target) = input.endpoints.get(&popup.view_id)
     {
         crate::window_host::selection::clear_endpoint_selection(target);
     }
@@ -129,7 +130,7 @@ pub(super) fn open_gutter_popup(
     update_gutter_popup(
         &host.render,
         Some(renderer41::GutterPopup {
-            tab_id,
+            view_id: tab_id,
             text: Arc::new(GutterPopupText {
                 rerun,
                 command: block.command,
@@ -147,7 +148,7 @@ pub(super) fn open_gutter_popup(
 
 fn prepare_popup_rerun(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) -> Option<PasteTerminalState> {
     let target = host.input.endpoints.get_mut(&tab_id)?;
     let mut terminal = target.terminal.lock();
@@ -192,7 +193,7 @@ pub(super) fn execute_popup_action(
     let Some(popup) = popup else {
         return;
     };
-    let tab_id = popup.tab_id;
+    let tab_id = popup.view_id;
     if host.input.active_tab != Some(tab_id) {
         return;
     }

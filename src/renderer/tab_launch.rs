@@ -194,7 +194,7 @@ impl SessionState {
     ) -> std::io::Result<PendingTabLaunch> {
         let worker = acquire_tab_launch_worker(&TAB_LAUNCH_WORKERS)?;
         let deadline = Instant::now() + TAB_LAUNCH_TIMEOUT;
-        let id = session::next_tab_id();
+        let id = session::next_view_id();
         let grid = self.current_window_grid_size();
         let (cols, rows) = grid.unwrap_or_else(|| config41::WindowDimensions::default().grid());
         let mut session_config = self.config.clone();
@@ -268,7 +268,7 @@ impl SessionState {
             update_terminal_cell_dimensions(&session.tab, &self.font_system);
         }
         self.tabs.push(session.tab);
-        self.splits.add_single_tab(id, None);
+        self.splits.add_single_tab(session::next_tab_id(), id, None);
         if active {
             self.reconcile_active_tab_grid();
         } else {
@@ -302,7 +302,7 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use crate::renderer::RenderEvent;
-    use crate::window_host::TabId;
+    use crate::window_host::ViewId;
 
     #[cfg(all(test, unix))]
     #[test]
@@ -318,7 +318,7 @@ mod tests {
 
         for selection_reaches_renderer_first in [true, false] {
             let (mut window, messages) = headless_host();
-            let [original, selected, opened] = [TabId(1), TabId(2), TabId(3)];
+            let [original, selected, opened] = [ViewId(1), ViewId(2), ViewId(3)];
             let mut renderer = connect_renderer(&mut window, original);
             let timeout = Duration::from_secs(5);
             let make_ready_tab = |id| {
@@ -394,10 +394,11 @@ mod tests {
             assert_eq!(renderer.session.active_tab_id, selected);
             assert_eq!(window.input.active_tab, Some(selected));
             assert!(window.input.pending_tab_focus.is_none());
-            assert_eq!(
-                window.render.input_state.lock().tab_order,
-                [original, selected, opened]
-            );
+            let expected_order = {
+                let state = window.render.input_state.lock();
+                [original, selected, opened].map(|view| state.splits.tab_id_for_pane(view).unwrap())
+            };
+            assert_eq!(window.render.input_state.lock().tab_order, expected_order);
             window.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh".into())), false);
             window
                 .input
@@ -429,7 +430,7 @@ mod tests {
             (None, false),
         ] {
             let (mut window, messages) = headless_host();
-            let [original, replacement] = [TabId(1), TabId(2)];
+            let [original, replacement] = [ViewId(1), ViewId(2)];
             let mut renderer = connect_renderer(&mut window, original);
             let (tab, _endpoint, _) = test_tab_pty(original, "exec cat");
             let route = tab.route.clone();
@@ -570,7 +571,7 @@ mod tests {
 
         for (succeeds, focus_request) in [(true, 0), (true, 1), (false, 0)] {
             let (mut window, messages) = headless_host();
-            let [original, replacement] = [TabId(1), TabId(2)];
+            let [original, replacement] = [ViewId(1), ViewId(2)];
             let mut renderer = connect_renderer(&mut window, original);
             let (tab, _endpoint, _reader) = test_tab_pty(original, "exec cat");
             #[cfg(feature = "hardware-accelerated")]
@@ -596,7 +597,8 @@ mod tests {
                 result,
             });
 
-            for transfer in [TabTransfer::Detach(original), TabTransfer::FinishDetach] {
+            let original_tab = renderer.session.splits.tab_id_for_pane(original).unwrap();
+            for transfer in [TabTransfer::Detach(original_tab), TabTransfer::FinishDetach] {
                 window.render.transfer_tx.send(transfer).unwrap();
             }
             assert!(renderer.session_tick());
@@ -690,7 +692,7 @@ mod tests {
         };
         for succeeds in [true, false] {
             let (mut window, messages) = headless_host();
-            let [failed, replacement] = [TabId(1), TabId(2)];
+            let [failed, replacement] = [ViewId(1), ViewId(2)];
             let mut renderer = connect_renderer(&mut window, failed);
             renderer.accept_startup_tabs(Vec::new());
             assert!(run_local_action(&mut window, Action::NewTab, failed));
@@ -783,7 +785,7 @@ mod tests {
             Config::default(),
             window.render.input_state.clone(),
             Default::default(),
-            TabId(1),
+            ViewId(1),
             None,
         );
         let (started, running) = mpsc::channel();
@@ -855,7 +857,7 @@ mod tests {
         static WORKERS: runtime41::BoundedSlots =
             runtime41::BoundedSlots::new(MAX_TAB_LAUNCH_WORKERS);
         let (mut window, messages) = headless_host();
-        let id = TabId(1);
+        let id = ViewId(1);
         let mut renderer = connect_renderer(&mut window, id);
         let (started, running) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
@@ -944,7 +946,7 @@ mod tests {
                 Config::default(),
                 input_state,
                 thread_handle,
-                TabId(1),
+                ViewId(1),
                 None,
             );
             renderer.session.tab_launches.pending = Some(PendingTabLaunch {
@@ -982,7 +984,7 @@ mod tests {
     #[test]
     fn new_tabs_install_hooks_after_enabling_the_command_editor_at_runtime() {
         let (mut window, events) = crate::window_host::headless_host();
-        let id = TabId(1);
+        let id = ViewId(1);
         let mut config = Config::default();
         config.shell_integration.hooks = false;
         config.command_editor.enabled = false;

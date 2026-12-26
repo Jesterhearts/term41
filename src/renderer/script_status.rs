@@ -12,14 +12,14 @@ use crate::scripting::ScriptRuntime;
 use crate::scripting::StatusText;
 use crate::tab_transfer::Tab;
 use crate::window_host::SoftwareRendererUpdate;
-use crate::window_host::TabId;
+use crate::window_host::ViewId;
 use crate::window_host::WindowMessage;
 
 const SCRIPT_STATUS_GENERATION_BIT: u64 = 1 << 63;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SoftwareScriptOutput {
-    pub tab_id: renderer41::TabId,
+    pub tab_id: view41::ViewId,
     pub title: Option<String>,
     pub status: Option<StatusText>,
     pub generation: u64,
@@ -74,7 +74,7 @@ impl ScriptPresentation {
 
     pub(super) fn forget_tab(
         &mut self,
-        tab_id: TabId,
+        tab_id: ViewId,
     ) {
         self.scripts.forget_tab(tab_id.0);
     }

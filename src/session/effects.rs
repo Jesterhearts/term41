@@ -2,10 +2,10 @@ use std::io;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use renderer41::TabId;
 use terminal41::Terminal;
 use terminal41::TerminalEffects;
 use terminal41::io::clipboard::ClipboardApproval;
+use view41::ViewId;
 
 use super::launch::pty_geometry;
 use super::route::SessionRoute;
@@ -137,7 +137,7 @@ impl PendingEffects {
 }
 
 pub(super) struct PtyEffects {
-    pub(super) id: TabId,
+    pub(super) id: ViewId,
     pub(super) events: WindowEventSender,
     pub(super) route: Arc<SessionRoute>,
     pub(super) terminal: Arc<Mutex<Terminal>>,

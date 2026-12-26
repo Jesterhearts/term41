@@ -11,7 +11,7 @@ use winit::window::Window;
 
 use super::tab_lifecycle::sync_window_visibility;
 use crate::renderer::RenderEvent;
-use crate::window_host::TabId;
+use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
 use crate::window_host::command_runtime::refresh_command_editor_view;
 use crate::window_host::geometry::LayoutMetrics;
@@ -251,7 +251,7 @@ pub(crate) fn request_window_grid_size(
 
 pub(crate) fn request_window_size_for_tab(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) {
     if host.window.as_deref().is_some_and(window_is_expanded) {
         return;

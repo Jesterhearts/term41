@@ -1,4 +1,5 @@
 use crate::window_host::TabId;
+use crate::window_host::ViewId;
 
 pub(crate) fn move_tab<T>(
     tabs: &mut Vec<T>,
@@ -28,8 +29,8 @@ pub(super) fn other_tab_ids(
 }
 
 pub(super) fn window_close_needs_confirmation(
-    live: &[TabId],
-    confirmed: Option<&[TabId]>,
+    live: &[ViewId],
+    confirmed: Option<&[ViewId]>,
 ) -> bool {
     if let Some(confirmed) = confirmed {
         live.iter().any(|id| !confirmed.contains(id))
@@ -78,7 +79,7 @@ mod tests {
 
     #[test]
     fn close_window_confirmation_applies_only_to_sessions_in_the_prompt() {
-        let [a, b, new] = [TabId(1), TabId(2), TabId(3)];
+        let [a, b, new] = [ViewId(1), ViewId(2), ViewId(3)];
         assert!(!window_close_needs_confirmation(&[a], None));
         assert!(window_close_needs_confirmation(&[a, b], None));
         assert!(!window_close_needs_confirmation(&[b, a], Some(&[a, b])));

@@ -13,6 +13,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use renderer41::TabId;
+use view41::ViewId;
 use winit::event_loop::EventLoopProxy;
 use winit::window::WindowId;
 
@@ -42,7 +43,7 @@ pub(crate) enum AppEvent {
     SessionPrepared(WindowAddress, Result<Box<SpawnedSession>, LaunchFailure>),
     Window(WindowAddress, WindowMessage),
     WindowLifecycle(WindowAddress, WindowLifecycleEvent),
-    Tab(TabId, TabMessage),
+    Tab(ViewId, TabMessage),
     ConfigChanged(config41::ConfigChange),
     StartupWallpaperReady,
     HistoryChanged,
@@ -64,6 +65,7 @@ pub(crate) enum WindowLifecycleEvent {
     TabDetached(TabId, Option<DetachedTab>),
     TabAttached {
         id: TabId,
+        view_id: ViewId,
         activated_at: Option<u64>,
     },
     TabReturned(TabId),
@@ -214,7 +216,7 @@ impl WindowProxy {
 
     pub(crate) fn send_tab_event(
         &self,
-        id: TabId,
+        id: ViewId,
         message: TabMessage,
     ) {
         self.proxy.send(AppEvent::Tab(id, message));

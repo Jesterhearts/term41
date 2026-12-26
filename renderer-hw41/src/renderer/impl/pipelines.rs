@@ -721,7 +721,7 @@ mod tests {
             let tile = image_atlas.ensure_tile(
                 &device,
                 &queue,
-                (renderer41::TabId(1), ImageSourceId::Inline(0)),
+                (view41::ViewId(1), ImageSourceId::Inline(0)),
                 &pixels,
                 &pixels.regions().next().unwrap(),
             );
@@ -869,7 +869,7 @@ mod tests {
                 &device,
                 &queue,
                 &mut image_atlas,
-                renderer41::TabId(1),
+                view41::ViewId(1),
                 layers.behind_background,
                 &layout,
                 subpixel_clip,
@@ -882,7 +882,7 @@ mod tests {
                 &device,
                 &queue,
                 &mut image_atlas,
-                renderer41::TabId(1),
+                view41::ViewId(1),
                 images,
                 &layout,
                 clip,

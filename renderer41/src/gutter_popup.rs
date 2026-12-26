@@ -61,7 +61,7 @@ pub struct GutterPopupText {
 /// State of the gutter popup while it is open.
 #[derive(Clone)]
 pub struct GutterPopup {
-    pub tab_id: crate::TabId,
+    pub view_id: view41::ViewId,
     pub text: Arc<GutterPopupText>,
     /// Mouse X position where the popup was opened, in window pixels.
     pub anchor_x: f32,
@@ -240,7 +240,7 @@ mod tests {
     #[test]
     fn rerun_requires_the_entire_preview_to_fit() {
         let popup = GutterPopup {
-            tab_id: crate::TabId(1),
+            view_id: view41::ViewId(1),
             text: Arc::new(GutterPopupText {
                 rerun: Some(" echo hello world again \nnext".into()),
                 ..Default::default()
@@ -275,7 +275,7 @@ mod tests {
     #[test]
     fn short_window_keeps_actions_visible_at_the_expense_of_the_header() {
         let popup = GutterPopup {
-            tab_id: crate::TabId(1),
+            view_id: view41::ViewId(1),
             text: Default::default(),
             anchor_x: 3.0,
             anchor_y: 50.0,
@@ -304,7 +304,7 @@ mod tests {
     fn hit_testing_uses_the_visible_action_rows_with_or_without_a_header() {
         for duration in [None, Some("\u{e9}".repeat(20))] {
             let popup = GutterPopup {
-                tab_id: crate::TabId(1),
+                view_id: view41::ViewId(1),
                 text: Default::default(),
                 anchor_x: 3.0,
                 anchor_y: 51.75,

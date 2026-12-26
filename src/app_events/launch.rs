@@ -4,6 +4,7 @@ use std::sync::Arc;
 use font41::FontSystem;
 use pty_pipe41::LaunchCommand;
 use renderer41::TabId;
+use view41::ViewId;
 
 use crate::instance::LaunchId;
 use crate::renderer::startup_background::StartupWallpaper;
@@ -46,6 +47,7 @@ pub(crate) struct WindowSetup {
     pub(crate) font_system: FontSystem,
     pub(crate) render_thread_handle: Arc<term41::RenderWake>,
     pub(crate) tab_id: TabId,
+    pub(crate) view_id: ViewId,
     #[cfg(target_os = "linux")]
     pub(crate) activation: DesktopActivation,
 }

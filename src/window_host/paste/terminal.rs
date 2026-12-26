@@ -11,7 +11,7 @@ use super::fail_local_paste;
 use crate::window_host::InputEndpoint;
 use crate::window_host::InputRuntime;
 use crate::window_host::PermissionDecision;
-use crate::window_host::TabId;
+use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
 use crate::window_host::input::reset_viewport_and_invalidate;
 use crate::window_host::terminal_state::PASTE_TARGET_CHANGED;
@@ -118,7 +118,7 @@ impl RawPasteReview {
 
 pub(in crate::window_host) fn advance_raw_paste_review(
     input: &mut InputRuntime,
-    tab_id: TabId,
+    tab_id: ViewId,
     id: PasteId,
     target: PasteTerminalState,
     now: Instant,
@@ -151,7 +151,7 @@ pub(in crate::window_host) fn advance_raw_paste_review(
 
 pub(in crate::window_host) fn raw_paste_pending(
     input: &InputRuntime,
-    tab_id: TabId,
+    tab_id: ViewId,
     id: PasteId,
 ) -> bool {
     input.endpoints.get(&tab_id).is_some_and(|endpoint| {
@@ -164,7 +164,7 @@ pub(in crate::window_host) fn raw_paste_pending(
 
 pub(in crate::window_host) fn resolve_raw_paste(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     id: PasteId,
     target: PasteTerminalState,
     text: String,

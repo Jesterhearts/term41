@@ -9,8 +9,10 @@ use winit::keyboard::Key;
 use winit::keyboard::NamedKey;
 
 use super::RecordingPopupView;
+#[cfg(test)]
 use super::TabId;
 use super::TabMessage;
+use super::ViewId;
 use super::WindowHost;
 use super::modals::advance_pending_modals;
 use super::state::Confirmation;
@@ -36,7 +38,7 @@ pub(crate) enum RecordingModalState {
     #[default]
     Idle,
     PendingStart {
-        tab_id: TabId,
+        tab_id: ViewId,
         path: PathBuf,
     },
     PendingClose(RecordingCloseSession),
@@ -82,7 +84,7 @@ impl RecordingModalState {
 
 pub(crate) struct RecordingCloseSession {
     close: RecordingCloseTracker,
-    recorders: Vec<(TabId, RecorderControl)>,
+    recorders: Vec<(ViewId, RecorderControl)>,
 }
 
 pub(crate) struct FinishingRecordings {
@@ -166,12 +168,12 @@ impl RecordingCloseTracker {
 
 enum RecordingCloseTarget {
     Tabs(TabRecordingClose),
-    Window(Vec<TabId>),
-    Quit(Vec<TabId>),
+    Window(Vec<ViewId>),
+    Quit(Vec<ViewId>),
 }
 
 impl RecordingCloseTarget {
-    fn tabs(&self) -> &[TabId] {
+    fn tabs(&self) -> &[ViewId] {
         match self {
             Self::Tabs(close) => close.tabs(),
             Self::Window(tabs) | Self::Quit(tabs) => tabs,
@@ -188,7 +190,7 @@ fn blocks_recording_start(host: &WindowHost) -> bool {
 
 pub(super) fn toggle_output_recording(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) {
     let Some(endpoint) = host.input.endpoints.get_mut(&tab_id) else {
         return;
@@ -211,7 +213,7 @@ pub(super) fn toggle_output_recording(
 
 pub(super) fn dismiss_pending_start_for_tab(
     host: &mut WindowHost,
-    tab: TabId,
+    tab: ViewId,
 ) -> bool {
     if pending_start_tab(&host.modals.recording) == Some(tab) {
         dismiss_recording_popup(host);
@@ -227,7 +229,7 @@ pub(super) fn dismiss_pending_start(host: &mut WindowHost) {
     }
 }
 
-fn pending_start_tab(state: &RecordingModalState) -> Option<TabId> {
+fn pending_start_tab(state: &RecordingModalState) -> Option<ViewId> {
     match state {
         RecordingModalState::PendingStart { tab_id, .. } => Some(*tab_id),
         _ => None,
@@ -236,7 +238,7 @@ fn pending_start_tab(state: &RecordingModalState) -> Option<TabId> {
 
 pub(crate) fn show_recording_start_popup(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     path: PathBuf,
 ) {
     if blocks_recording_start(host) {
@@ -254,7 +256,7 @@ pub(crate) fn show_recording_start_popup(
 
 pub(crate) fn prepare_recording_start(
     host: &mut WindowHost,
-    id: TabId,
+    id: ViewId,
     path: PathBuf,
 ) {
     if blocks_recording_start(host) {
@@ -285,7 +287,7 @@ pub(crate) fn prepare_recording_start(
 
 pub(crate) fn finish_recording_start(
     host: &mut WindowHost,
-    id: TabId,
+    id: ViewId,
     prepared: std::io::Result<PreparedRecording>,
 ) {
     let Some(target) = host.input.endpoints.get_mut(&id) else {
@@ -418,12 +420,26 @@ fn show_recording_close_view(
 
 pub(crate) fn finalize_recordings_before_close(
     host: &mut WindowHost,
-    tabs: Vec<TabId>,
+    tabs: Vec<ViewId>,
 ) {
-    if let [id] = tabs.as_slice()
-        && host.input.closing_tabs.contains(id)
-    {
-        finalize_tab_recordings(host, TabRecordingClose::Tab(*id));
+    let closing_tab = (!tabs.is_empty()
+        && tabs.iter().all(|id| host.input.closing_tabs.contains(id)))
+    .then(|| {
+        let splits = &host.render.input_state.lock().splits;
+        let tab_id = splits.tab_id_for_pane(tabs[0])?;
+        tabs.iter()
+            .all(|&id| splits.tab_id_for_pane(id) == Some(tab_id))
+            .then_some(tab_id)
+    })
+    .flatten();
+    if let Some(tab_id) = closing_tab {
+        finalize_tab_recordings(
+            host,
+            TabRecordingClose::Tab {
+                tab_id,
+                views: tabs,
+            },
+        );
     } else {
         request_recording_close(host, RecordingCloseTarget::Window(tabs));
     }
@@ -450,7 +466,7 @@ fn request_recording_close(
         return;
     }
     let (title, confirm) = match session.close.target {
-        RecordingCloseTarget::Tabs(TabRecordingClose::Tab(_)) => (
+        RecordingCloseTarget::Tabs(TabRecordingClose::Tab { .. }) => (
             "Stop recording and close this tab?",
             "Enter: stop and close",
         ),
@@ -480,7 +496,7 @@ fn request_recording_close(
 
 fn would_stop_recording(
     host: &WindowHost,
-    tabs: &[TabId],
+    tabs: &[ViewId],
 ) -> bool {
     tabs.iter().any(|id| {
         host.input.endpoints.get(id).is_some_and(|endpoint| {
@@ -493,8 +509,8 @@ fn would_stop_recording(
 
 fn close_recorders(
     host: &WindowHost,
-    tabs: &[TabId],
-) -> Vec<(TabId, RecorderControl)> {
+    tabs: &[ViewId],
+) -> Vec<(ViewId, RecorderControl)> {
     // Keep the recording state alive if a tab exits while close is under
     // review.
     tabs.iter()
@@ -507,7 +523,7 @@ fn close_recorders(
 
 pub(super) fn review_quit_recordings(
     host: &mut WindowHost,
-    tabs: Vec<TabId>,
+    tabs: Vec<ViewId>,
 ) {
     request_recording_close(host, RecordingCloseTarget::Quit(tabs));
 }
@@ -529,7 +545,7 @@ fn approve_recording_close(
 
 pub(super) fn finalize_quit_recordings(
     host: &mut WindowHost,
-    tabs: Vec<TabId>,
+    tabs: Vec<ViewId>,
 ) {
     let Some(mut session) = host.modals.recording.take_quit_approved() else {
         return;
@@ -588,7 +604,7 @@ fn finalize_recordings(
         return;
     }
     let close_message = match close.target {
-        RecordingCloseTarget::Tabs(TabRecordingClose::Tab(_)) => {
+        RecordingCloseTarget::Tabs(TabRecordingClose::Tab { .. }) => {
             "This tab will close when the file is ready."
         }
         _ => "The requested tabs will close when the files are ready.",
@@ -653,10 +669,10 @@ fn close_after_recordings(
         .active_tab
         .is_some_and(|id| !target.tabs().contains(&id) && host.input.endpoints.contains_key(&id));
     let close = match target {
-        RecordingCloseTarget::Tabs(TabRecordingClose::Tab(tab)) => {
-            RenderEvent::CloseTabAfterRecordings(tab)
+        RecordingCloseTarget::Tabs(TabRecordingClose::Tab { tab_id, .. }) => {
+            RenderEvent::CloseTabAfterRecordings(tab_id)
         }
-        RecordingCloseTarget::Tabs(TabRecordingClose::OtherTabs { keep, tabs }) => {
+        RecordingCloseTarget::Tabs(TabRecordingClose::OtherTabs { keep, tabs, .. }) => {
             RenderEvent::CloseOtherTabsAfterRecordings {
                 keep,
                 closing: tabs,
@@ -726,7 +742,7 @@ pub(crate) fn handle_recording_popup_key(
 #[cfg(test)]
 pub(crate) fn set_test_finishing_recordings(
     host: &mut WindowHost,
-    tabs: Vec<TabId>,
+    tabs: Vec<ViewId>,
     recordings: Vec<ClosingRecording>,
 ) {
     host.modals.recording = RecordingModalState::Finishing(FinishingRecordings {
@@ -738,7 +754,7 @@ pub(crate) fn set_test_finishing_recordings(
 #[cfg(test)]
 pub(super) fn set_test_recording_close_prompt(
     host: &mut WindowHost,
-    tabs: Vec<TabId>,
+    tabs: Vec<ViewId>,
 ) {
     host.modals.recording = RecordingModalState::PendingClose(RecordingCloseSession {
         close: RecordingCloseTracker::new(RecordingCloseTarget::Window(tabs)),
@@ -752,7 +768,7 @@ pub(super) fn set_test_recording_close_prompt(
 
 #[cfg(test)]
 impl RecordingCloseSession {
-    pub(super) fn tabs(&self) -> &[TabId] {
+    pub(super) fn tabs(&self) -> &[ViewId] {
         self.close.target.tabs()
     }
 }
@@ -769,7 +785,7 @@ mod tests {
         let (mut host, _) = super::super::test_support::headless_host();
         let (send, actions) = std::sync::mpsc::channel();
         host.render.event_tx = send;
-        let id = TabId(1);
+        let id = ViewId(1);
         let (mut endpoint, _pty, _reader) =
             super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
         endpoint.recording_start = RecordingStart::Preparing;
@@ -816,7 +832,7 @@ mod tests {
                 state.cell_width = 8;
                 state.cell_height = 16;
             }
-            let [recording, remaining] = [TabId(1), TabId(2)];
+            let [recording, remaining] = [ViewId(1), ViewId(2)];
             let (mut endpoint, _pty, _reader) = super::super::test_support::test_pty(
                 recording,
                 TestTerm::new_80x24().inner,
@@ -852,8 +868,11 @@ mod tests {
             else {
                 panic!("expected the recording to finish");
             };
-            host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(recording)))
-                .unwrap();
+            host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove {
+                view_id: recording,
+                closed_tab: None,
+            }))
+            .unwrap();
             let mut result = Some(result);
             if delivered_before_commit {
                 let result = result.take().unwrap();
@@ -900,7 +919,7 @@ mod tests {
             let (mut host, events) = super::super::test_support::headless_host();
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("session.rec");
-            let id = TabId(1);
+            let id = ViewId(1);
             let (mut endpoint, _pty, _worker) = super::super::test_support::test_running_pty(
                 id,
                 TestTerm::new_80x24().inner,
@@ -949,7 +968,7 @@ mod tests {
         let (mut host, events) = super::super::test_support::headless_host();
         let (send, actions) = std::sync::mpsc::channel();
         host.render.event_tx = send;
-        let id = TabId(1);
+        let id = ViewId(1);
         let (mut endpoint, _pty, _reader) =
             super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
         // Leave the worker unstarted so the manual stop remains in its drain
@@ -1013,7 +1032,7 @@ mod tests {
         let (mut host, events) = super::super::test_support::headless_host();
         let (send, actions) = std::sync::mpsc::channel();
         host.render.event_tx = send;
-        let id = TabId(1);
+        let id = ViewId(1);
         let (mut endpoint, _pty, _reader) =
             super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
         endpoint.recording_start = RecordingStart::Preparing;
@@ -1062,7 +1081,7 @@ mod tests {
         let (mut host, events) = super::super::test_support::headless_host();
         let (send, actions) = mpsc::channel();
         host.render.event_tx = send;
-        let id = TabId(1);
+        let id = ViewId(1);
         let (mut endpoint, _pty, _reader) =
             super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
         endpoint.recording_start = RecordingStart::Preparing;
@@ -1078,8 +1097,11 @@ mod tests {
             .recorder
             .finish_session(TerminalOutputEnd::Pty(PtyOutputEnd::Eof));
         gate.started.recv_timeout(timeout).unwrap();
-        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(id)))
-            .unwrap();
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove {
+            view_id: id,
+            closed_tab: None,
+        }))
+        .unwrap();
 
         confirm_recording_close(&mut host);
         assert!(matches!(
@@ -1119,7 +1141,7 @@ mod tests {
             state.cell_width = 8;
             state.cell_height = 16;
         }
-        let id = TabId(1);
+        let id = ViewId(1);
         let (mut endpoint, _pty, _reader) =
             super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
         endpoint.recording_start = RecordingStart::Preparing;
@@ -1135,8 +1157,11 @@ mod tests {
         acknowledge_recording_prompt(&host);
 
         recorder.finish_session(TerminalOutputEnd::Pty(PtyOutputEnd::ReadFailed));
-        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(id)))
-            .unwrap();
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove {
+            view_id: id,
+            closed_tab: None,
+        }))
+        .unwrap();
         let AppEvent::Tab(_, TabMessage::RecordingFinished(result)) =
             events.recv_timeout(Duration::from_secs(5)).unwrap()
         else {
@@ -1181,7 +1206,7 @@ mod tests {
             state.cell_width = 8;
             state.cell_height = 16;
         }
-        let id = TabId(1);
+        let id = ViewId(1);
         let (endpoint, _pty, _reader) =
             super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
         host.input.endpoints.insert(id, endpoint);
@@ -1208,8 +1233,11 @@ mod tests {
         assert!(host.modals.permissions.active().is_none());
         assert_eq!(host.modals.permissions.queued().len(), 1);
 
-        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(id)))
-            .unwrap();
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove {
+            view_id: id,
+            closed_tab: None,
+        }))
+        .unwrap();
         assert!(host.render.input_state.lock().permission_modal.is_none());
         assert!(host.modals.permissions.queued().is_empty());
     }
@@ -1227,7 +1255,8 @@ mod tests {
         let (mut host, events) = super::super::test_support::headless_host();
         let (send, actions) = std::sync::mpsc::channel();
         host.render.event_tx = send;
-        let [keep, closing, survivor] = [TabId(1), TabId(2), TabId(3)];
+        let [keep_tab, closing_tab] = [TabId(10), TabId(20)];
+        let [keep, closing, survivor] = [ViewId(1), ViewId(2), ViewId(3)];
         let mut sessions = Vec::new();
         for id in [keep, closing, survivor] {
             let (endpoint, pty, reader) =
@@ -1250,13 +1279,17 @@ mod tests {
         finalize_tab_recordings(
             &mut host,
             TabRecordingClose::OtherTabs {
-                keep,
-                tabs: vec![closing],
+                keep: keep_tab,
+                tabs: vec![closing_tab],
+                views: vec![closing],
             },
         );
 
-        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(keep)))
-            .unwrap();
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove {
+            view_id: keep,
+            closed_tab: Some(keep_tab),
+        }))
+        .unwrap();
         host.handle_message(WindowMessage::Tab(TabLifecycleMessage::SetActive {
             tab_id: Some(survivor),
             focus_request: None,
@@ -1272,8 +1305,11 @@ mod tests {
         host.input.endpoints[&closing]
             .recorder
             .finish_session(TerminalOutputEnd::Pty(PtyOutputEnd::Eof));
-        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(closing)))
-            .unwrap();
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove {
+            view_id: closing,
+            closed_tab: Some(closing_tab),
+        }))
+        .unwrap();
         let AppEvent::Tab(_, TabMessage::RecordingFinished(result)) =
             events.recv_timeout(Duration::from_secs(5)).unwrap()
         else {
@@ -1285,7 +1321,7 @@ mod tests {
         assert!(matches!(
             actions.try_recv(),
             Ok(RenderEvent::CloseOtherTabsAfterRecordings { keep: original, closing: targets })
-                if original == keep && targets == [closing]
+                if original == keep_tab && targets == [closing_tab]
         ));
         assert!(host.modals.permissions.queued().is_empty());
         assert_eq!(
@@ -1318,7 +1354,7 @@ mod tests {
                 state.cell_width = 8;
                 state.cell_height = 16;
             }
-            let id = TabId(1);
+            let id = ViewId(1);
             let (mut endpoint, _pty, _reader) =
                 super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
             endpoint.recording_start = RecordingStart::Preparing;
@@ -1377,7 +1413,7 @@ mod tests {
         let (mut host, events) = super::super::test_support::headless_host();
         let (send, actions) = std::sync::mpsc::channel();
         host.render.event_tx = send;
-        let tabs = vec![TabId(1), TabId(2), TabId(3)];
+        let tabs = vec![ViewId(1), ViewId(2), ViewId(3)];
         let sessions: Vec<_> = tabs
             .iter()
             .map(|&id| {
@@ -1447,8 +1483,8 @@ mod tests {
 
         let (mut host, _) = super::super::test_support::headless_host();
         let dir = tempfile::tempdir().unwrap();
-        let active = TabId(1);
-        let pending = TabId(2);
+        let active = ViewId(1);
+        let pending = ViewId(2);
         let spawn =
             |id| super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
         let (active_endpoint, _active_pty, _active_reader) = spawn(active);
@@ -1486,7 +1522,8 @@ mod tests {
             let (mut host, _) = super::super::test_support::headless_host();
             let (send, actions) = mpsc::channel();
             host.render.event_tx = send;
-            let id = TabId(1);
+            let tab_id = TabId(10);
+            let id = ViewId(1);
             let (endpoint, _pty, _worker) = super::super::test_support::test_running_pty(
                 id,
                 TestTerm::new_80x24().inner,
@@ -1507,7 +1544,13 @@ mod tests {
             let request_close = |host: &mut WindowHost| {
                 if close_tab {
                     host.input.closing_tabs.insert(id);
-                    finalize_tab_recordings(host, TabRecordingClose::Tab(id));
+                    finalize_tab_recordings(
+                        host,
+                        TabRecordingClose::Tab {
+                            tab_id,
+                            views: vec![id],
+                        },
+                    );
                 } else {
                     finalize_recordings_before_close(host, vec![id]);
                 }
@@ -1565,7 +1608,9 @@ mod tests {
             settle_close_recording(&mut host, &result, &result.summary_message());
             let close = actions.try_recv().unwrap();
             if close_tab {
-                assert!(matches!(close, RenderEvent::CloseTabAfterRecordings(tab) if tab == id));
+                assert!(
+                    matches!(close, RenderEvent::CloseTabAfterRecordings(tab) if tab == tab_id)
+                );
             } else {
                 assert!(
                     matches!(close, RenderEvent::CloseWindowAfterRecordings(tabs) if tabs == [id])
@@ -1637,7 +1682,7 @@ mod tests {
             };
             let (failed, fail, failure) = start_flush("failed.rec");
             let (remaining, release, finished) = start_flush("remaining.rec");
-            let tabs = vec![TabId(1), TabId(2)];
+            let tabs = vec![ViewId(1), ViewId(2)];
             set_test_finishing_recordings(&mut host, tabs.clone(), vec![failed, remaining]);
             fail.send(Err(io::Error::other("test flush failure")))
                 .unwrap();

@@ -97,6 +97,7 @@ use super::PopupRerunPasteTarget;
 #[cfg(test)]
 use super::TabDrag;
 use super::TabId;
+use super::ViewId;
 use super::WindowHost;
 #[cfg(test)]
 use super::command_editor_view_open_for_input_tab;
@@ -291,7 +292,7 @@ fn move_terminal_pointer(
 
 fn reported_motion_press(
     mouse: &super::state::MouseRuntime,
-    tab: TabId,
+    tab: ViewId,
 ) -> Option<(MouseButton, &super::MouseDelivery)> {
     let buttons = &mouse.mouse_buttons;
     [
@@ -507,7 +508,7 @@ fn paste_or_copy_at_pointer(
 
 fn active_mouse_tab_is_presented(
     host: &WindowHost,
-    presented: Option<TabId>,
+    presented: Option<ViewId>,
 ) -> bool {
     if host.input.active_tab == presented {
         return true;
@@ -689,12 +690,12 @@ fn handle_search_mouse_input(
 }
 
 fn search_bar_tab_at_pointer(
-    tab: TabId,
+    tab: ViewId,
     layout: LayoutMetrics,
     window_size: (u32, u32),
     pos: (f64, f64),
     rows: Option<u32>,
-) -> Option<TabId> {
+) -> Option<ViewId> {
     let rows = rows?;
     let bar_height = layout.tab_bar_height();
     let pitch = layout.row_pitch(window_size.1, rows, true);
@@ -731,7 +732,7 @@ pub(crate) fn execute_tab_menu_action(
 #[derive(Clone, Copy)]
 enum PointerHit {
     Popup(PopupHit),
-    Find(TabId),
+    Find(ViewId),
     Status,
     Gutter,
     Other,
@@ -811,7 +812,7 @@ fn pointer_hit_at(
 }
 
 fn terminal_pointer_hit(
-    tab: TabId,
+    tab: ViewId,
     layout: LayoutMetrics,
     window_size: (u32, u32),
     pos: (f64, f64),
@@ -852,15 +853,18 @@ mod tab_drag_tests {
         let (sender, events) = std::sync::mpsc::channel();
         host.render.event_tx = sender;
         host.metrics.window_size = (400, 120);
-        let [a, b, c] = [TabId(1), TabId(2), TabId(3)];
+        let [a, b, c] = [TabId(10), TabId(20), TabId(30)];
+        let [a_view, b_view, c_view] = [ViewId(1), ViewId(2), ViewId(3)];
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
             state.cell_height = 16;
-            state.last_presented_tab = Some(a);
+            state.last_presented_tab = Some(a_view);
             let (slots, entries) = FramePresentationState::capture(&mut state, None, false)
                 .entries([a, b, c].into_iter().map(|id| (id, None, None)), a, None);
             state.presented_tab_bar = Some(PresentedTabBar::new(400, 8, 16, slots, &entries));
+            state.splits.add_single_tab(b, b_view, None);
+            state.splits.add_single_tab(c, c_view, None);
             state.tab_order = vec![b, c];
             state.tab_count = 2;
         }
@@ -879,14 +883,17 @@ mod tab_drag_tests {
         handle_cursor_moved(&mut host, f64::from(x), 10.0, false);
         handle_mouse_input(&mut host, true, MouseButton::Middle, false);
         handle_mouse_input(&mut host, false, MouseButton::Middle, false);
-        assert!(matches!(events.try_recv(), Ok(RenderEvent::CloseTab(id)) if id == b));
-        assert!(host.input.closing_tabs.contains(&b));
-        assert!(!host.input.closing_tabs.contains(&c));
+        assert!(
+            matches!(events.try_recv(), Ok(RenderEvent::CloseTab(request)) if request.tab_id == b)
+        );
+        assert!(host.input.closing_tabs.contains(&b_view));
+        assert!(!host.input.closing_tabs.contains(&c_view));
     }
 
     #[test]
     fn tab_menu_actions_work_during_launch_even_over_the_tab_bar() {
-        let tab = TabId(1);
+        let tab = TabId(10);
+        let view = ViewId(1);
         for height in [120, 48] {
             let (mut host, _) = super::super::test_support::headless_host();
             let (sender, events) = std::sync::mpsc::channel();
@@ -895,9 +902,10 @@ mod tab_drag_tests {
                 let mut state = host.render.input_state.lock();
                 state.cell_width = 8;
                 state.cell_height = 16;
+                state.splits.add_single_tab(tab, view, None);
                 state.tab_order = vec![tab];
                 state.tab_count = 1;
-                state.last_presented_tab = Some(tab);
+                state.last_presented_tab = Some(view);
             }
             host.metrics.window_size = (400, height);
             super::super::events::open_input_tab(&mut host);
@@ -930,7 +938,9 @@ mod tab_drag_tests {
             handle_mouse_input(&mut host, true, MouseButton::Left, false);
 
             assert!(host.render.input_state.lock().tab_context_menu.is_none());
-            assert!(matches!(events.try_recv(), Ok(RenderEvent::CloseTab(id)) if id == tab));
+            assert!(
+                matches!(events.try_recv(), Ok(RenderEvent::CloseTab(request)) if request.tab_id == tab)
+            );
         }
     }
 
@@ -1005,7 +1015,7 @@ mod tab_drag_tests {
 fn set_mouse_grid(
     host: &WindowHost,
     tab_count: usize,
-    presented: Option<TabId>,
+    presented: Option<ViewId>,
 ) {
     let mut state = host.render.input_state.lock();
     state.cell_width = 8;
@@ -1019,7 +1029,7 @@ fn set_mouse_grid(
 #[cfg(all(test, unix))]
 fn install_active_tab(
     host: &mut WindowHost,
-    tab: TabId,
+    tab: ViewId,
     endpoint: InputEndpoint,
     gutter_width: u32,
 ) {
@@ -1028,7 +1038,8 @@ fn install_active_tab(
     host.input.active_tab = Some(tab);
     set_mouse_grid(host, 1, None);
     let mut state = host.render.input_state.lock();
-    state.tab_order = vec![tab];
+    state.splits.add_single_tab(TabId(tab.0), tab, None);
+    state.tab_order = state.splits.tab_ids();
     state.gutter_width = gutter_width;
 }
 
@@ -1134,7 +1145,7 @@ mod tests {
         use term41::Redraw;
 
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"some text");
         let (mut endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
@@ -1201,7 +1212,7 @@ mod tests {
     #[test]
     fn palette_click_cancels_if_the_row_changes_or_the_cursor_leaves() {
         let (mut host, _) = crate::window_host::test_support::headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         host.input.active_tab = Some(tab);
         host.metrics.window_size = (640, 408);
         host.mouse.pos = (
@@ -1255,7 +1266,7 @@ mod tests {
     #[test]
     fn mouse_release_is_queued_even_when_all_other_input_capacity_is_reserved() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
@@ -1282,7 +1293,7 @@ mod tests {
     #[test]
     fn shift_escape_reports_click_drag_release_and_wheel_to_the_pty() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1049;1002;1006h\x1b[>1s");
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
@@ -1306,7 +1317,7 @@ mod tests {
     #[test]
     fn mouse_release_over_chrome_uses_the_last_reported_drag_position() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1049;1002;1006h");
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
@@ -1330,7 +1341,7 @@ mod tests {
     #[test]
     fn mouse_press_reports_full_pty_input_queue() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1049;1000;1006h");
         let (mut endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
@@ -1357,7 +1368,7 @@ mod tests {
         use crate::window_host::shell_editing::tests::endpoint_with_pending_submission;
 
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1000h\x1b[?1006h");
         let (mut endpoint, _pty) = endpoint_with_pending_submission(tab, term);
@@ -1530,7 +1541,7 @@ mod tests {
             (GutterCopyAction::Output, "ok"),
         ] {
             let (mut host, _) = headless_host();
-            let tab = TabId(1);
+            let tab = ViewId(1);
             let mut term = TestTerm::new(6, 8, 100, 16, 8);
             term.set_shell_prompt_token(Some("local"));
             term.clipboard = clip41::Clipboard::in_memory();
@@ -1586,7 +1597,7 @@ mod tests {
         use crate::session::PresentedTerminalScene;
 
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07a\x1b]133;C\x07\x1b]133;D;0\x07\r\n");
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07b\x1b]133;C\x07\x1b]133;D;0\x07\r\n");
@@ -1642,7 +1653,7 @@ mod tests {
     #[test]
     fn find_band_is_not_a_gutter_target_and_still_dismisses_the_menu() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new(20, 4, 100, 16, 8);
         term.clipboard = clip41::Clipboard::in_memory();
         term.clipboard
@@ -1734,7 +1745,7 @@ mod tests {
     #[test]
     fn closed_find_row_consumes_clicks_until_the_next_presentation() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new(20, 4, 100, 16, 8);
         term.clipboard = clip41::Clipboard::in_memory();
         term.clipboard.set(ClipboardKind::Primary, "primary text");
@@ -1783,7 +1794,7 @@ mod tests {
     #[test]
     fn single_content_row_hits_output_instead_of_the_pinned_prompt() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new(16, 2, 100, 16, 8);
         term.clipboard = clip41::Clipboard::in_memory();
         term.process(b"\x1b[1$~\x1b]133;A\x07$ prompt\r\noutput");
@@ -1816,7 +1827,7 @@ mod tests {
     #[test]
     fn mouse_selection_hits_live_row_when_a_command_homes_the_cursor() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new(8, 3, 100, 16, 8);
         term.clipboard = clip41::Clipboard::in_memory();
         term.process(
@@ -1859,7 +1870,7 @@ mod tests {
     #[test]
     fn status_row_does_not_forward_mouse_input_to_the_terminal() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new(20, 4, 100, 16, 8);
         term.clipboard = clip41::Clipboard::in_memory();
         term.process(b"\x1b[1$~one\r\ntwo\r\nthree\r\n\x1b]8;;https://example.com\x07last row\x1b]8;;\x07\x1b[?1000;1006h");
@@ -1977,7 +1988,7 @@ mod tests {
         use winit::window::CursorIcon;
 
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new(20, 4, 100, 16, 8);
         term.process(b"\x1b[1$~one\r\ntwo\r\nthree\x1b[?1003;1006h\x1b]22;text\x07");
         let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
@@ -2006,8 +2017,10 @@ mod tests {
         use crate::window_host::select_input_tab;
 
         let (mut host, _) = headless_host();
-        let first = TabId(1);
-        let second = TabId(2);
+        let first_tab = TabId(10);
+        let second_tab = TabId(20);
+        let first = ViewId(1);
+        let second = ViewId(2);
         let spawn = |tab| {
             let mut term = TestTerm::new(10, 3, 100, 16, 8);
             term.process(b"one\r\ntwo\r\nthree\x1b[?1003;1006h");
@@ -2020,7 +2033,9 @@ mod tests {
         host.input.active_tab = Some(first);
         {
             let mut state = host.render.input_state.lock();
-            state.tab_order = vec![first, second];
+            state.splits.add_single_tab(first_tab, first, None);
+            state.splits.add_single_tab(second_tab, second, None);
+            state.tab_order = state.splits.tab_ids();
             state.tab_count = 2;
             state.cell_width = 8;
             state.cell_height = 16;
@@ -2030,7 +2045,7 @@ mod tests {
 
         handle_cursor_moved(&mut host, 10.0, f64::from(tab_bar + 8), false);
         handle_cursor_moved(&mut host, 11.0, f64::from(tab_bar + 8), false);
-        select_input_tab(&mut host, second);
+        select_input_tab(&mut host, second_tab);
         handle_cursor_moved(&mut host, 11.0, f64::from(tab_bar + 8), false);
 
         for (tab, reader) in [(first, &mut first_reader), (second, &mut second_reader)] {
@@ -2121,7 +2136,7 @@ mod tests {
     #[test]
     fn alternate_screen_uses_the_gutter_for_mouse_reports() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new(8, 3, 100, 16, 8);
         term.process(b"\x1b[?1049h");
         let (_, captured) = terminal41::terminal_snapshot_buffer(&mut term.inner);
@@ -2175,7 +2190,7 @@ mod tests {
     #[test]
     fn pty_alternate_scroll_respects_screen_tracking_and_local_overrides() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         term.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1007h");
         let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
@@ -2241,7 +2256,7 @@ mod tests {
     fn one_shot_locator_refreshes_the_window_cursor_without_motion() {
         use winit::window::CursorIcon;
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         let mut config = config41::Config::default();
         config.compatibility.default_pointer = CursorIcon::Text;
@@ -2264,7 +2279,7 @@ mod tests {
     #[test]
     fn pty_locator_forwards_release_only_events() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         term.process(b"\x1b[?1049h\x1b[1'z\x1b[3'{");
         let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
@@ -2300,7 +2315,7 @@ mod tests {
     #[test]
     fn pty_mouse_reports_skip_history_and_encode_live_clicks_and_horizontal_wheels() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         term.clipboard = clip41::Clipboard::in_memory();
         term.process(b"\x1b]133;A\x07one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1002h\x1b[?1006h");
@@ -2385,7 +2400,7 @@ mod displayed_selection_tests {
     #[test]
     fn right_click_outside_tab_context_menu_dismisses_it_without_pasting() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.clipboard = clip41::Clipboard::in_memory();
         term.clipboard.set(ClipboardKind::Clipboard, "clipboard");
@@ -2415,7 +2430,7 @@ mod displayed_selection_tests {
         resumes_editor: bool,
     ) {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         if resumes_editor {
             term.set_shell_prompt_token(Some("test"));
@@ -2520,7 +2535,7 @@ mod displayed_selection_tests {
     #[test]
     fn synchronized_mouse_reports_require_the_displayed_screen() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1003;1006hvisible");
         term.clipboard = clip41::Clipboard::in_memory();
@@ -2576,8 +2591,8 @@ mod displayed_selection_tests {
     #[test]
     fn clicks_and_wheels_wait_for_the_selected_tab_to_be_presented() {
         let (mut host, _) = headless_host();
-        let first = TabId(1);
-        let tab = TabId(2);
+        let first = ViewId(1);
+        let tab = ViewId(2);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1049;1003;1006h");
         term.clipboard = clip41::Clipboard::in_memory();
@@ -2613,7 +2628,7 @@ mod displayed_selection_tests {
     #[test]
     fn synchronized_mouse_selection_copies_the_displayed_word() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.clipboard = clip41::Clipboard::in_memory();
         term.process(b"visible text\x1b[?2026h\rprivate text");
@@ -2716,7 +2731,7 @@ mod displayed_selection_tests {
     #[test]
     fn synchronized_output_clearing_a_displayed_selection_does_not_enable_right_click_paste() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.clipboard = clip41::Clipboard::in_memory();
         term.clipboard.set(ClipboardKind::Clipboard, "do not paste");
@@ -2770,7 +2785,7 @@ mod displayed_selection_tests {
             (b"\x1b[1;1Hprivate".as_slice(), false),
         ] {
             let (mut host, _) = headless_host();
-            let tab = TabId(1);
+            let tab = ViewId(1);
             let mut term = TestTerm::new_80x24();
             term.clipboard = clip41::Clipboard::in_memory();
             term.process(b"visible text\r\nsecond row");
@@ -2877,7 +2892,7 @@ mod displayed_selection_tests {
     #[test]
     fn captured_drag_resumes_autoscroll_when_presentation_catches_up() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.clipboard = clip41::Clipboard::in_memory();
         let lines = (0..25)
@@ -2940,7 +2955,7 @@ mod displayed_selection_tests {
     #[test]
     fn autoscrolled_drag_can_return_inside_with_its_origin_offscreen() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.clipboard = clip41::Clipboard::in_memory();
         let lines = (0..10)
@@ -3013,7 +3028,7 @@ mod displayed_selection_tests {
     fn drag_started_live_copies_the_displayed_row(synchronized: bool) {
         for drag_before_update in [false, true] {
             let (mut host, _) = headless_host();
-            let tab = TabId(1);
+            let tab = ViewId(1);
             let mut term = TestTerm::new_80x24();
             term.clipboard = clip41::Clipboard::in_memory();
             term.process(b"visible text\r\nsecond row");

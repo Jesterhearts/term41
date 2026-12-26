@@ -35,8 +35,8 @@ use super::CommandMessage;
 use super::ImeOwner;
 use super::NewTabEvent;
 use super::PhysicalModifierState;
-use super::TabId;
 use super::TabMessage;
+use super::ViewId;
 use super::WindowHost;
 use super::WindowMessage;
 use super::command_runtime::command_editor_config;
@@ -137,7 +137,7 @@ impl WindowHost {
 
     pub(crate) fn handle_tab_message(
         &mut self,
-        id: TabId,
+        id: ViewId,
         message: TabMessage,
     ) {
         match message {

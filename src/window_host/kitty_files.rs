@@ -15,8 +15,8 @@ use tokio::task::JoinSet;
 
 use super::InputEndpoint;
 use super::PermissionDecision;
-use super::TabId;
 use super::TabMessage;
+use super::ViewId;
 use super::WindowHost;
 use super::interaction::PtyWriteKind;
 use crate::app_events::WindowProxy;
@@ -26,7 +26,7 @@ const WORKERS: usize = 2;
 const QUEUE_CAPACITY: usize = 4;
 
 struct KittyFileJob {
-    tab_id: TabId,
+    tab_id: ViewId,
     request: KittyFileRequest,
     route: Weak<SessionRoute>,
     terminal: Weak<Mutex<Terminal>>,
@@ -50,7 +50,7 @@ enum KittyFileReply {
 impl PendingKittyFileReplies {
     fn has_room(
         &mut self,
-        tab_id: TabId,
+        tab_id: ViewId,
     ) -> bool {
         if self.replies.len() < MAX_PENDING_KITTY_FILE_REPLIES {
             self.warned_full = false;
@@ -73,7 +73,7 @@ impl PendingKittyFileReplies {
 
 pub(super) fn kitty_file_reply_queue_with_room(
     target: &mut InputEndpoint,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) -> Option<&mut PendingKittyFileReplies> {
     let pending = &mut target.pending_kitty_file_replies;
     (!target.route.exited.load(Ordering::Acquire) && pending.has_room(tab_id)).then_some(pending)
@@ -81,7 +81,7 @@ pub(super) fn kitty_file_reply_queue_with_room(
 
 pub(super) fn queue_kitty_file_denial(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     reply: Vec<u8>,
 ) {
     if reply.is_empty() {
@@ -101,7 +101,7 @@ pub(super) fn queue_kitty_file_denial(
 
 pub(super) fn resolve_kitty_file_request(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     request: KittyFileRequest,
     decision: PermissionDecision,
 ) {
@@ -173,7 +173,7 @@ impl KittyFileQueue {
 
     fn take_ready(
         &self,
-        active: &[(tokio::task::Id, TabId)],
+        active: &[(tokio::task::Id, ViewId)],
     ) -> Option<KittyFileJob> {
         let mut pending = self.pending.lock();
         // A later job on another tab can run while this tab waits for its
@@ -261,7 +261,7 @@ fn prepare_kitty_file(job: KittyFileJob) -> PreparedKittyFile {
 
 fn send_kitty_file_reply(
     proxy: &WindowProxy,
-    tab_id: TabId,
+    tab_id: ViewId,
     file: PreparedKittyFile,
 ) {
     proxy.send_tab_event(tab_id, TabMessage::KittyFileReady(Box::new(file)));
@@ -269,7 +269,7 @@ fn send_kitty_file_reply(
 
 pub(super) fn finish_kitty_file_request(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     file: PreparedKittyFile,
 ) {
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
@@ -289,7 +289,7 @@ pub(super) fn finish_kitty_file_request(
 
 fn flush_kitty_file_denials(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) {
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return;
@@ -320,7 +320,7 @@ fn flush_kitty_file_denials(
 
 fn apply_kitty_file_reply(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     file: PreparedKittyFile,
 ) {
     let Some(target) = host.input.endpoints.get(&tab_id) else {
@@ -371,7 +371,7 @@ mod tests {
 
     fn receive_file_reply(
         events: &Receiver<AppEvent>,
-        tab: TabId,
+        tab: ViewId,
     ) -> TabMessage {
         match events.recv_timeout(TIMEOUT).unwrap() {
             AppEvent::Tab(id, message @ TabMessage::KittyFileReady(_)) if id == tab => message,
@@ -381,7 +381,7 @@ mod tests {
 
     fn take_replies(
         host: &WindowHost,
-        tab: TabId,
+        tab: ViewId,
     ) -> Vec<u8> {
         TerminalProcessor::new()
             .process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), b"")
@@ -390,7 +390,7 @@ mod tests {
 
     fn request_file_permission(
         host: &mut WindowHost,
-        tab: TabId,
+        tab: ViewId,
         request: KittyFileRequest,
     ) {
         request_permission(host, tab, PermissionRequest::KittyFile(Box::new(request)));
@@ -402,7 +402,7 @@ mod tests {
         let mut terminal = TestTerm::new_80x24();
         let approved = file_query(&mut terminal, 7);
         let denied = file_query(&mut terminal, 8);
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (endpoint, _pty, _reader) = test_pty(tab, terminal.inner, "exec cat");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -437,7 +437,7 @@ mod tests {
 
     fn check_reply_limit() {
         let (mut host, events) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (endpoint, _pty, _reader) = test_pty(tab, TestTerm::new_80x24().inner, "exec cat");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -497,7 +497,7 @@ mod tests {
 
     fn check_fifo_across_overflows() {
         let (mut host, events) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (endpoint, _pty, _reader) = test_pty(tab, TestTerm::new_80x24().inner, "exec cat");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -547,14 +547,14 @@ mod tests {
     }
 
     struct WorkerBlocker {
-        id: TabId,
+        id: ViewId,
         terminal: Arc<Mutex<Terminal>>,
         route: Arc<SessionRoute>,
     }
 
     fn worker_blockers() -> [WorkerBlocker; WORKERS] {
         std::array::from_fn(|index| WorkerBlocker {
-            id: TabId(2 + index as u64),
+            id: ViewId(2 + index as u64),
             terminal: Arc::new(Mutex::new(TestTerm::new_80x24().inner)),
             route: Arc::new(SessionRoute::new(Default::default(), false)),
         })
@@ -637,7 +637,7 @@ mod tests {
         let mut terminal = TestTerm::new_80x24();
         let first = file_query(&mut terminal, 7);
         let second = file_query(&mut terminal, 8);
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (endpoint, _pty, _reader) = test_pty(tab, terminal.inner, "exec cat");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -679,7 +679,7 @@ mod tests {
     fn file_job(
         host: &WindowHost,
         endpoint: &InputEndpoint,
-        tab_id: TabId,
+        tab_id: ViewId,
         request: KittyFileRequest,
     ) -> KittyFileJob {
         KittyFileJob {
@@ -706,8 +706,8 @@ mod tests {
         second_terminal.process(query);
         let first_request = first_terminal.effects.kitty_file_requests.pop().unwrap();
         let second_request = second_terminal.effects.kitty_file_requests.pop().unwrap();
-        let first = TabId(1);
-        let second = TabId(2);
+        let first = ViewId(1);
+        let second = ViewId(2);
         let (first_endpoint, _first_pty, _first_reader) =
             test_pty(first, first_terminal.inner, "exec cat");
         let (second_endpoint, _second_pty, _second_reader) =

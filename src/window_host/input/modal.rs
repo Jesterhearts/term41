@@ -8,7 +8,7 @@ use crate::window_host as host;
 use crate::window_host::ModalInput;
 use crate::window_host::PermissionDecision;
 use crate::window_host::PermissionRequest;
-use crate::window_host::TabId;
+use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
 use crate::window_host::actions::dispatch_action;
 use crate::window_host::command_palette::accept_command_palette_selection;
@@ -172,7 +172,7 @@ pub(super) fn handle_history_deletion_key(
 
 pub(crate) fn handle_command_palette_key(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     key: &Key,
     modifiers: ModifiersState,
 ) -> bool {

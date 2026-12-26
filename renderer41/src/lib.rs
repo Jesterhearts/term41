@@ -69,8 +69,8 @@ pub use ui_state::ResolvedChrome;
 pub use ui_state::ResolvedOverlays;
 pub use ui_state::Toast;
 
-/// Stable identifier for a tab. The host assigns IDs and does not reuse them,
-/// so cached content stays associated with the session that produced it.
+/// Stable identifier for a tab-bar entry. The host assigns IDs and does not
+/// reuse them across tabs in the same session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TabId(pub u64);
 

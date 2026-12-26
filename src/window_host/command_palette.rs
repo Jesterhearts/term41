@@ -49,7 +49,7 @@ pub(super) enum PaletteOverlay {
 pub(crate) struct PalettePress {
     overlay: PaletteOverlay,
     row: usize,
-    active_tab: Option<super::TabId>,
+    active_tab: Option<super::ViewId>,
     geometry: renderer41::card::ConsentGeometry,
 }
 
@@ -615,7 +615,7 @@ mod tests {
 
         use terminal41::test_support::TestTerm;
 
-        use super::super::TabId;
+        use super::super::ViewId;
         use super::super::actions::dispatch_action;
         use super::super::test_support::headless_host;
         use super::super::test_support::test_pty;
@@ -627,7 +627,7 @@ mod tests {
         let work = home.path().join("work  ");
         std::fs::create_dir(&work).unwrap();
         let (mut host, events) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (mut endpoint, _pty, _reader) = test_pty(tab, TestTerm::new_80x24().inner, "exec cat");
         endpoint.launch.environment =
             Some(vec![("HOME".into(), home.path().as_os_str().to_owned())].into());

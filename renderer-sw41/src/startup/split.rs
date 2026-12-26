@@ -8,7 +8,6 @@ use font41::attrs::CellAttrs;
 use renderer41::Overlays;
 use renderer41::ResolvedOverlays;
 use renderer41::TAB_SPARK_INTERVAL;
-use renderer41::TabId;
 use renderer41::card::CardStyle;
 use renderer41::consent::ConsentGeometry;
 use renderer41::frame_state::FrameChrome;
@@ -123,7 +122,7 @@ impl Painter {
                     buffer,
                     size,
                     TerminalFrame {
-                        tab_id: TabId(pane.view_id.0),
+                        view_id: pane.view_id,
                         ..pane.terminal
                     },
                     overlays,
@@ -496,7 +495,7 @@ fn paint_single_pane(
     }
 
     let pane_terminal = TerminalFrame {
-        tab_id: TabId(pane.view_id.0),
+        view_id: pane.view_id,
         ..pane.terminal
     };
     let snap = pane_terminal.snapshot;
@@ -881,7 +880,7 @@ mod tests {
                 rect: ViewRect::new(0, 0, pane_w, pane_h),
                 focused: true,
                 terminal: TerminalFrame {
-                    tab_id: TabId(1),
+                    view_id: ViewId(1),
                     snapshot: &left_snap,
                     images: &[],
                     mode: TerminalFrameMode::Live,
@@ -895,7 +894,7 @@ mod tests {
                 rect: ViewRect::new(pane_w + divider_w, 0, pane_w, pane_h),
                 focused: false,
                 terminal: TerminalFrame {
-                    tab_id: TabId(2),
+                    view_id: ViewId(2),
                     snapshot: &right_snap,
                     images: &[],
                     mode: TerminalFrameMode::Live,
@@ -978,7 +977,7 @@ mod tests {
                 rect: ViewRect::new(0, 0, pane_w, pane_h),
                 focused: false,
                 terminal: TerminalFrame {
-                    tab_id: TabId(10),
+                    view_id: ViewId(10),
                     snapshot: &top_snap,
                     images: &[],
                     mode: TerminalFrameMode::Live,
@@ -992,7 +991,7 @@ mod tests {
                 rect: ViewRect::new(0, pane_h + divider_h, pane_w, pane_h),
                 focused: true,
                 terminal: TerminalFrame {
-                    tab_id: TabId(20),
+                    view_id: ViewId(20),
                     snapshot: &bottom_snap,
                     images: &[],
                     mode: TerminalFrameMode::Live,
@@ -1031,7 +1030,7 @@ mod tests {
             rect: ViewRect::new(0, 0, width, height),
             focused: true,
             terminal: TerminalFrame {
-                tab_id: TabId(20),
+                view_id: ViewId(20),
                 snapshot: &bottom_snap,
                 images: &[],
                 mode: TerminalFrameMode::Live,
@@ -1117,7 +1116,7 @@ mod tests {
                     rect: ViewRect::new(0, 0, 64, 64),
                     focused: true,
                     terminal: TerminalFrame {
-                        tab_id: TabId(1),
+                        view_id: ViewId(1),
                         snapshot: &snap,
                         images: &[],
                         mode: left_mode,
@@ -1131,7 +1130,7 @@ mod tests {
                     rect: ViewRect::new(64, 0, 64, 64),
                     focused: false,
                     terminal: TerminalFrame {
-                        tab_id: TabId(2),
+                        view_id: ViewId(2),
                         snapshot: &snap,
                         images: &images,
                         mode: right_mode,
@@ -1208,7 +1207,7 @@ mod tests {
                 rect: ViewRect::new(0, 0, 4 * cell_w, height),
                 focused: true,
                 terminal: TerminalFrame {
-                    tab_id: TabId(1),
+                    view_id: ViewId(1),
                     snapshot: &snap,
                     images: &[],
                     mode: TerminalFrameMode::Live,
@@ -1222,7 +1221,7 @@ mod tests {
                 rect: ViewRect::new(4 * cell_w, 0, 4 * cell_w, height),
                 focused: false,
                 terminal: TerminalFrame {
-                    tab_id: TabId(2),
+                    view_id: ViewId(2),
                     snapshot: &snap,
                     images: &[],
                     mode: TerminalFrameMode::Live,

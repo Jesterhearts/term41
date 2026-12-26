@@ -13,7 +13,6 @@ use renderer41::frame_state::apply_sticky_prompt;
 use renderer41::frame_state::sticky_prompt_can_cover_top_row;
 #[cfg(all(test, unix))]
 use terminal41::TerminalProcessor;
-use view41::ViewId;
 use view41::ViewRect;
 
 use super::script_status;
@@ -27,7 +26,7 @@ use crate::scripting::StatusText;
 use crate::session;
 use crate::split_state::TabSplits;
 use crate::window_host::InputState;
-use crate::window_host::TabId;
+use crate::window_host::ViewId;
 use crate::window_host::command_editor_view_for_input_tab;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,7 +46,7 @@ pub(crate) struct PreparedTerminalFrame {
 }
 
 pub(crate) struct WindowFrameSource<'a> {
-    pub id: TabId,
+    pub id: ViewId,
     pub route: &'a Arc<session::SessionRoute>,
     pub terminal: &'a Mutex<terminal41::Terminal>,
     pub worker_failed: bool,
@@ -57,19 +56,19 @@ pub(crate) struct WindowFrameSource<'a> {
 pub(crate) struct PreparedWindowFrame {
     pub terminal: PreparedTerminalFrame,
     pub interaction: FramePresentationState,
-    snapshots: Vec<(TabId, Arc<terminal41::TermSnapshot>)>,
-    id: TabId,
+    snapshots: Vec<(ViewId, Arc<terminal41::TermSnapshot>)>,
+    id: ViewId,
     route: Arc<session::SessionRoute>,
 }
 
 pub(crate) struct PendingPaneFrame {
-    pub(crate) id: TabId,
+    pub(crate) id: ViewId,
     pub(crate) terminal: PreparedTerminalFrame,
     pub(crate) route: Arc<session::SessionRoute>,
 }
 
 pub(crate) struct PendingWindowFrame {
-    pub(crate) id: TabId,
+    pub(crate) id: ViewId,
     pub(crate) panes: Vec<PendingPaneFrame>,
     pub(crate) tab_bar: PresentedTabBar,
 }
@@ -131,7 +130,7 @@ pub(crate) struct SplitPaneSource<'a> {
 }
 
 pub(crate) struct PreparedPane {
-    pub(crate) id: TabId,
+    pub(crate) id: ViewId,
     pub(crate) rect: ViewRect,
     pub(crate) focused: bool,
     pub(crate) terminal: PreparedTerminalFrame,
@@ -140,11 +139,11 @@ pub(crate) struct PreparedPane {
 }
 
 pub(crate) struct PreparedSplitWindowFrame {
-    pub(crate) active_id: TabId,
+    pub(crate) active_id: ViewId,
     pub(crate) panes: Vec<PreparedPane>,
     pub(crate) dividers: Vec<PaneDivider>,
     pub(crate) interaction: FramePresentationState,
-    snapshots: Vec<(TabId, Arc<terminal41::TermSnapshot>)>,
+    snapshots: Vec<(ViewId, Arc<terminal41::TermSnapshot>)>,
 }
 
 pub(crate) fn read_snapshot(
@@ -154,7 +153,7 @@ pub(crate) fn read_snapshot(
 }
 
 pub(crate) struct WindowSnapshots {
-    tabs: Vec<(TabId, Arc<terminal41::TermSnapshot>)>,
+    tabs: Vec<(ViewId, Arc<terminal41::TermSnapshot>)>,
     active: Arc<terminal41::TermSnapshot>,
 }
 
@@ -166,7 +165,7 @@ impl WindowSnapshots {
 
     pub(crate) fn snapshot_for(
         &self,
-        id: TabId,
+        id: ViewId,
     ) -> Option<&Arc<terminal41::TermSnapshot>> {
         self.tabs
             .iter()
@@ -176,8 +175,8 @@ impl WindowSnapshots {
 }
 
 pub(crate) fn collect_window_snapshots<'a>(
-    snapshots: impl Iterator<Item = (TabId, &'a Mutex<terminal41::TermSnapshotOutput>)>,
-    active: TabId,
+    snapshots: impl Iterator<Item = (ViewId, &'a Mutex<terminal41::TermSnapshotOutput>)>,
+    active: ViewId,
     active_output: &Mutex<terminal41::TermSnapshotOutput>,
 ) -> WindowSnapshots {
     let mut tabs: Vec<_> = snapshots
@@ -203,7 +202,7 @@ pub(crate) fn prepare_window_frame(
     snapshots: WindowSnapshots,
     active_output: &Mutex<terminal41::TermSnapshotOutput>,
     row_pitch: FrameRowPitch,
-    editing_tab: Option<TabId>,
+    editing_tab: Option<ViewId>,
     script_status: Option<(&StatusText, u64)>,
     input: &Mutex<InputState>,
 ) -> PreparedWindowFrame {
@@ -230,12 +229,12 @@ pub(crate) fn prepare_window_frame(
 }
 
 pub(crate) fn prepare_split_window_frame(
-    active_id: TabId,
+    active_id: ViewId,
     pane_sources: &[SplitPaneSource<'_>],
     dividers: &[term41::split::Divider],
     snapshots: WindowSnapshots,
     cell_height: u32,
-    editing_tab: Option<TabId>,
+    editing_tab: Option<ViewId>,
     script_status: Option<(&StatusText, u64)>,
     input: &Mutex<InputState>,
 ) -> PreparedSplitWindowFrame {
@@ -310,13 +309,13 @@ pub(crate) fn prepare_split_window_frame(
 pub(crate) fn build_tab_bar_entries<'a>(
     interaction: &FramePresentationState,
     splits: &TabSplits,
-    snapshots: &'a [(TabId, Arc<terminal41::TermSnapshot>)],
-    active_pane: TabId,
+    snapshots: &'a [(ViewId, Arc<terminal41::TermSnapshot>)],
+    active_pane: ViewId,
     script_title: Option<&'a str>,
     surface_width: u32,
     cell: (u32, u32),
 ) -> (PresentedTabBar, Vec<renderer41::TabBarEntry<'a>>) {
-    let snapshot_of = |id: TabId| {
+    let snapshot_of = |id: ViewId| {
         snapshots
             .iter()
             .find(|(tab_id, _)| *tab_id == id)
@@ -326,16 +325,18 @@ pub(crate) fn build_tab_bar_entries<'a>(
         interaction.entries(
             snapshots.iter().map(|(id, snapshot)| {
                 (
-                    *id,
+                    renderer41::TabId(id.0),
                     snapshot.current_title.as_deref(),
                     snapshot.activity.as_ref(),
                 )
             }),
-            active_pane,
+            renderer41::TabId(active_pane.0),
             script_title,
         )
     } else {
-        let displayed_tab = splits.tab_id_for_pane(active_pane).unwrap_or(active_pane);
+        let displayed_tab = splits
+            .tab_id_for_pane(active_pane)
+            .unwrap_or(renderer41::TabId(active_pane.0));
         interaction.entries(
             splits.tabs().iter().map(|split_tab| {
                 let focused = split_tab.focused_pane();
@@ -438,7 +439,7 @@ impl PreparedSplitWindowFrame {
         self.panes
             .iter()
             .map(|pane| PaneFrame {
-                view_id: ViewId(pane.id.0),
+                view_id: pane.id,
                 rect: pane.rect,
                 focused: pane.focused,
                 terminal: pane.terminal.render_input(pane.id),
@@ -619,10 +620,10 @@ impl PreparedTerminalFrame {
 
     pub(crate) fn render_input(
         &self,
-        tab_id: TabId,
+        view_id: ViewId,
     ) -> TerminalFrame<'_> {
         TerminalFrame {
-            tab_id,
+            view_id,
             snapshot: &self.scene.snapshot,
             images: &self.scene.images,
             mode: self.mode(),
@@ -841,7 +842,7 @@ pub(crate) fn prepare_terminal_frame(
 #[cfg(all(test, unix))]
 #[test]
 fn sticky_prompt_reuses_the_published_row_and_skips_cloning_when_covered() {
-    let (tab, _, _reader) = test_support::test_tab_pty(TabId(1), "exec cat");
+    let (tab, _, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
     let mut snapshot = terminal41::test_support::empty_snapshot(80, 24);
     let mut prompt = renderer41::local_status_line_row("prompt", 80, 0, 1, &snapshot.palette);
     prompt.sticky_prompt = true;
@@ -874,7 +875,7 @@ fn sticky_prompt_reuses_the_published_row_and_skips_cloning_when_covered() {
 fn synchronized_status_refresh_preserves_host_text_and_does_not_repeat_script_text() {
     use terminal41::StatusDisplayKind;
 
-    let (tab, _endpoint, _reader) = test_support::test_tab_pty(TabId(1), "exec cat");
+    let (tab, _endpoint, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
     let mut processor = TerminalProcessor::new();
     let mut publish = |bytes: &[u8], cols| {
         let mut terminal = tab.terminal.lock();
@@ -939,7 +940,7 @@ fn synchronized_status_refresh_preserves_host_text_and_does_not_repeat_script_te
 #[cfg(all(test, unix))]
 #[test]
 fn newer_parser_output_cannot_starve_published_rows_or_mix_image_generations() {
-    let (tab, _endpoint, _reader) = test_support::test_tab_pty(TabId(1), "exec cat");
+    let (tab, _endpoint, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
     let mut processor = terminal41::TerminalProcessor::new();
     let mut publish = |bytes: &[u8]| {
         let mut terminal = tab.terminal.lock();

@@ -25,6 +25,7 @@ use smol_str::SmolStr;
 use terminal41::TermSnapshotOutput;
 use terminal41::Terminal;
 use terminal41::TerminalThread;
+pub(crate) use view41::ViewId;
 use winit::event::MouseButton;
 use winit::keyboard::Key;
 use winit::keyboard::KeyLocation;
@@ -119,18 +120,21 @@ pub(crate) enum SurfaceMessage {
 pub(crate) enum TabLifecycleMessage {
     Open {
         focus_request: u64,
-        tab_id: TabId,
+        tab_id: ViewId,
         endpoint: Box<InputEndpoint>,
         start_terminal: crate::session::PendingTerminalWorker,
     },
-    Remove(TabId),
+    Remove {
+        view_id: ViewId,
+        closed_tab: Option<TabId>,
+    },
     SetActive {
-        tab_id: Option<TabId>,
+        tab_id: Option<ViewId>,
         focus_request: Option<u64>,
     },
     LaunchFailed {
         focus_request: u64,
-        tab_id: Option<TabId>,
+        tab_id: Option<ViewId>,
         error: crate::session::LaunchFailure,
     },
 }
@@ -149,18 +153,18 @@ pub(crate) enum CommandMessage {
     CatalogLoaded(CommandCatalog),
     EditorConfigChanged,
     PathCompletionLoaded {
-        tab_id: TabId,
+        tab_id: ViewId,
         generation: u64,
         result: commands41::PathCompletionResult,
     },
 }
 
 pub(crate) enum CloseMessage {
-    CancelTabClosures(Vec<TabId>),
-    ShowWindowConfirmation(Vec<TabId>),
-    ReviewQuitRecordings(Vec<TabId>),
-    FinalizeQuitRecordings(Vec<TabId>),
-    FinalizeWindowRecordings { tabs: Vec<TabId> },
+    CancelTabClosures(Vec<ViewId>),
+    ShowWindowConfirmation(Vec<ViewId>),
+    ReviewQuitRecordings(Vec<ViewId>),
+    FinalizeQuitRecordings(Vec<ViewId>),
+    FinalizeWindowRecordings { tabs: Vec<ViewId> },
     FinalizeTabRecordings(TabRecordingClose),
 }
 
@@ -304,7 +308,7 @@ pub(crate) use renderer41::HistoryConfirmationModal as HistoryConfirmationView;
 
 pub(crate) enum Confirmation {
     Limits(config41::HistoryLimits),
-    CloseWindow(Vec<TabId>),
+    CloseWindow(Vec<ViewId>),
     History(HistoryConfirmation),
 }
 
@@ -361,15 +365,21 @@ impl RecordingPopupSlot {
 }
 
 pub(crate) enum TabRecordingClose {
-    Tab(TabId),
-    OtherTabs { keep: TabId, tabs: Vec<TabId> },
+    Tab {
+        tab_id: TabId,
+        views: Vec<ViewId>,
+    },
+    OtherTabs {
+        keep: TabId,
+        tabs: Vec<TabId>,
+        views: Vec<ViewId>,
+    },
 }
 
 impl TabRecordingClose {
-    pub(crate) fn tabs(&self) -> &[TabId] {
+    pub(crate) fn tabs(&self) -> &[ViewId] {
         match self {
-            Self::Tab(tab) => std::slice::from_ref(tab),
-            Self::OtherTabs { tabs, .. } => tabs,
+            Self::Tab { views, .. } | Self::OtherTabs { views, .. } => views,
         }
     }
 }
@@ -378,16 +388,16 @@ impl TabRecordingClose {
 pub(crate) struct InputState {
     pub(crate) keybindings: Keybindings,
     pub(crate) command_editor_config: Arc<CommandEditorConfig>,
-    pub(crate) command_editor_views: HashMap<TabId, CommandLineView>,
+    pub(crate) command_editor_views: HashMap<ViewId, CommandLineView>,
     pub(crate) tab_count: usize,
     pub(crate) tab_order: Vec<TabId>,
     pub(crate) splits: crate::split_state::TabSplits,
     pub(crate) active_tab_bar_id: Option<TabId>,
     pub(crate) active_split_layout: term41::split::SplitLayout,
-    pub(crate) visible_panes: Vec<TabId>,
+    pub(crate) visible_panes: Vec<ViewId>,
     pub(crate) pane_divider_width: u32,
     pub(crate) inactive_pane_dim: f32,
-    pub(crate) last_presented_tab: Option<TabId>,
+    pub(crate) last_presented_tab: Option<ViewId>,
     pub(crate) presented_tab_bar: Option<renderer::tab_presentation::PresentedTabBar>,
     pub(crate) first_paint_started_at: Option<Instant>,
     pub(crate) tab_focus_generation: u64,
@@ -411,7 +421,7 @@ pub(crate) struct InputState {
     pub(crate) history_deletion: Option<HistoryDeletionSlot>,
     pub(crate) toast: Option<ToastView>,
     pub(crate) preedit: Option<PreeditState>,
-    pub(crate) pending_bell: Option<TabId>,
+    pub(crate) pending_bell: Option<ViewId>,
 }
 
 impl InputState {
@@ -423,7 +433,7 @@ impl InputState {
 
     pub(crate) fn record_terminal_presentation(
         &mut self,
-        tab_id: TabId,
+        tab_id: ViewId,
         tab_bar: renderer::tab_presentation::PresentedTabBar,
         image_tooltips_possible: bool,
     ) {
@@ -568,8 +578,8 @@ pub(crate) struct WindowHostInit {
     pub(crate) backdrop: super::WindowBackdrop,
     pub(crate) window: Option<Arc<Window>>,
     pub(crate) startup: StartupState,
-    pub(crate) endpoints: HashMap<TabId, InputEndpoint>,
-    pub(crate) active_tab: Option<TabId>,
+    pub(crate) endpoints: HashMap<ViewId, InputEndpoint>,
+    pub(crate) active_tab: Option<ViewId>,
     pub(crate) transferring_tab: Option<TabId>,
     pub(crate) launch_environment: Option<LaunchEnvironment>,
     pub(crate) launch_umask: Option<u16>,
@@ -629,9 +639,9 @@ pub(crate) struct StartupState {
 pub(crate) struct InputRuntime {
     pub(in crate::window_host) job_monitor: pty_pipe41::JobMonitor,
     pub(super) reset_job_watches: bool,
-    pub(crate) endpoints: HashMap<TabId, InputEndpoint>,
-    pub(crate) closing_tabs: HashSet<TabId>,
-    pub(crate) active_tab: Option<TabId>,
+    pub(crate) endpoints: HashMap<ViewId, InputEndpoint>,
+    pub(crate) closing_tabs: HashSet<ViewId>,
+    pub(crate) active_tab: Option<ViewId>,
     pub(crate) pending_tab_focus: Option<u64>,
     pub(crate) new_tab_input: Option<NewTabInput>,
     pub(in crate::window_host) window_hidden: bool,
@@ -647,7 +657,7 @@ impl InputRuntime {
 
     pub(super) fn can_select_tab(
         &self,
-        tab: TabId,
+        tab: ViewId,
     ) -> bool {
         self.endpoints.contains_key(&tab) && !self.closing_tabs.contains(&tab)
     }
@@ -763,15 +773,15 @@ pub(crate) enum LocalKeyOwner {
     Shortcut {
         action: config41::keybindings::Action,
         // Tab navigation keeps ownership when the shortcut changes tabs.
-        tab: Option<TabId>,
+        tab: Option<ViewId>,
     },
-    Find(TabId),
-    Editor(TabId),
-    Terminal(TabId),
+    Find(ViewId),
+    Editor(ViewId),
+    Terminal(ViewId),
 }
 
 impl LocalKeyOwner {
-    pub(super) fn tab_id(self) -> Option<TabId> {
+    pub(super) fn tab_id(self) -> Option<ViewId> {
         match self {
             Self::Modal(_) => None,
             Self::Shortcut { tab, .. } => tab,
@@ -783,7 +793,7 @@ impl LocalKeyOwner {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImeOwner {
     Tab {
-        tab: TabId,
+        tab: ViewId,
         owner: LocalKeyOwner,
         // The same editor on a new shell prompt cannot finish an old
         // composition.
@@ -794,14 +804,14 @@ pub(crate) enum ImeOwner {
 }
 
 pub(crate) struct ModifierPress {
-    pub(crate) tab_id: TabId,
+    pub(crate) tab_id: ViewId,
     pub(crate) delivery: pty_pipe41::InputDelivery,
     pub(crate) release_bytes: Vec<u8>,
     pub(crate) release: pty_pipe41::WriteReservation,
 }
 
 pub(crate) struct ForwardedKey {
-    pub(crate) tab_id: TabId,
+    pub(crate) tab_id: ViewId,
     pub(crate) delivery: pty_pipe41::InputDelivery,
     pub(crate) encoding: ForwardedKeyEncoding,
     pub(crate) release: Option<(KittyKeyIdentity, pty_pipe41::WriteReservation)>,
@@ -840,7 +850,7 @@ pub(crate) struct MouseRuntime {
 }
 
 pub(crate) struct ReportedMousePress {
-    pub(crate) tab: TabId,
+    pub(crate) tab: ViewId,
     pub(crate) last_position: MouseReportPosition,
     pub(crate) delivery: MouseDelivery,
     pub(crate) release: pty_pipe41::WriteReservation,
@@ -897,7 +907,7 @@ pub(crate) struct ModalRuntime {
 }
 
 pub(super) struct PendingCloseConfirmation {
-    pub(super) tabs: Vec<TabId>,
+    pub(super) tabs: Vec<ViewId>,
     pub(super) after_history_review: bool,
 }
 
@@ -1099,11 +1109,11 @@ mod tests {
         host.modals.history_deletion = Some(super::super::history_deletion_view(Vec::new()));
         crate::window_host::history_actions::publish_history_deletion(&mut host);
         crate::window_host::command_palette::open_command_palette(&mut host);
-        host.modals.confirmation = Some(Confirmation::CloseWindow(vec![TabId(1), TabId(2)]));
+        host.modals.confirmation = Some(Confirmation::CloseWindow(vec![ViewId(1), ViewId(2)]));
         host.set_history_confirmation_view(Some(confirmation.clone()));
         host.modals.permissions.enqueue(
-            Some(TabId(1)),
-            TabId(1),
+            Some(ViewId(1)),
+            ViewId(1),
             PermissionRequest::OpenLink("https://example.com".into()),
         );
         host.modals.permissions.show_next();

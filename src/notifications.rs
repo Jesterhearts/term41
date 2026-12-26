@@ -8,10 +8,10 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
-use crate::window_host::TabId;
 use crate::window_host::TabMessage;
+use crate::window_host::ViewId;
 
-pub(crate) type Key = (TabId, String);
+pub(crate) type Key = (ViewId, String);
 
 pub(crate) struct Recipient {
     // A desktop banner can outlive its tab. Never retain the PTY here.
@@ -307,7 +307,7 @@ mod tests {
         use crate::window_host::test_support::capture_pty_input;
         use crate::window_host::test_support::echo_editor_pty;
         assert!(std::env::var_os("TERM41_MOCK_NOTIFICATIONS").is_some());
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (mut host, events, _pty, mut reader) = echo_editor_pty(tab);
         let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
         endpoint
@@ -319,7 +319,7 @@ mod tests {
         runtime41::io_runtime().unwrap().block_on(async {
             let mut bus = notify41::Service::default();
             let mut ids = std::collections::VecDeque::new();
-            let key = |tab| (TabId(tab), "build".to_owned());
+            let key = |tab| (ViewId(tab), "build".to_owned());
             for (tab, rejected) in [(1, false), (2, false), (1, false), (1, true)] {
                 let request = Request::Show(
                     Some(key(tab)),

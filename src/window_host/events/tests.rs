@@ -23,8 +23,8 @@ fn removing_a_tab_discards_its_gutter_popup_composition_recording_and_keys() {
     use crate::window_host::test_pty;
 
     let (mut host, _) = crate::window_host::headless_host();
-    let tab = TabId(1);
-    let other = TabId(2);
+    let tab = ViewId(1);
+    let other = ViewId(2);
     let mut term = TestTerm::new_80x24();
     term.process(b"echo draft");
     let selection = start_document_selection(term.active(), 0, 0, SelectionMode::Line).unwrap();
@@ -38,7 +38,7 @@ fn removing_a_tab_discards_its_gutter_popup_composition_recording_and_keys() {
     );
     crate::window_host::recording::show_recording_start_popup(&mut host, tab, "recording".into());
     host.render.input_state.lock().gutter_popup = Some(renderer41::GutterPopup {
-        tab_id: tab,
+        view_id: tab,
         text: Default::default(),
         anchor_x: 0.0,
         anchor_y: 50.0,
@@ -82,14 +82,17 @@ fn removing_a_tab_discards_its_gutter_popup_composition_recording_and_keys() {
     ));
     assert!(host.render.input_state.lock().preedit.is_some());
 
-    host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(TabId(3))))
-        .unwrap();
+    host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove {
+        view_id: ViewId(3),
+        closed_tab: None,
+    }))
+    .unwrap();
     assert!(host.render.input_state.lock().gutter_popup.is_some());
     assert!(host.render.input_state.lock().preedit.is_some());
     assert!(host.render.input_state.lock().recording_popup.is_some());
     assert!(host.input.endpoints[&tab].terminal.lock().has_selection());
 
-    let endpoint = host.take_input_endpoint(tab).unwrap();
+    let endpoint = host.take_input_endpoint(tab, None).unwrap();
 
     assert!(!endpoint.terminal.lock().has_selection());
     assert_eq!(host.keyboard.ime_owner, Some(ImeOwner::Canceled));
@@ -118,7 +121,8 @@ fn cursor_exit_clears_overlay_hover_without_closing_overlays() {
     use winit::event::DeviceId;
 
     let (mut host, _) = crate::window_host::headless_host();
-    let tab_id = TabId(1);
+    let tab_id = crate::window_host::TabId(10);
+    let view_id = ViewId(1);
     {
         let mut state = host.render.input_state.lock();
         let mut permission = PermissionModal::new("Clipboard access".into());
@@ -130,7 +134,7 @@ fn cursor_exit_clears_overlay_hover_without_closing_overlays() {
             hovered_item: Some(0),
         });
         state.gutter_popup = Some(GutterPopup {
-            tab_id,
+            view_id,
             text: Default::default(),
             anchor_x: 0.0,
             anchor_y: 50.0,
@@ -235,8 +239,8 @@ mod ime_tests {
         let (mut host, _) = headless_host();
         let (send, actions) = std::sync::mpsc::channel();
         host.render.event_tx = send;
-        let tab = TabId(3);
-        let tabs = vec![TabId(1), TabId(2), tab];
+        let tab = ViewId(3);
+        let tabs = vec![ViewId(1), ViewId(2), tab];
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
@@ -333,8 +337,9 @@ mod ime_tests {
         use winit::event::MouseButton;
 
         let (mut host, _) = headless_host();
-        let original = TabId(1);
-        let launched = TabId(2);
+        let original_tab = crate::window_host::TabId(10);
+        let original = ViewId(1);
+        let launched = ViewId(2);
         let spawn = |tab| ready_echo_pty(tab, TestTerm::new_80x24().inner);
         let (original_endpoint, _original_pty, mut original_reader) = spawn(original);
         let (launched_endpoint, _launched_pty, mut launched_reader) = spawn(launched);
@@ -344,7 +349,8 @@ mod ime_tests {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
             state.cell_height = 16;
-            state.tab_order = vec![original];
+            state.splits.add_single_tab(original_tab, original, None);
+            state.tab_order = vec![original_tab];
             state.tab_count = 1;
             state.last_presented_tab = Some(original);
         }
@@ -380,7 +386,7 @@ mod ime_tests {
                 .tab_context_menu
                 .as_ref()
                 .map(|menu| menu.tab_id),
-            Some(original)
+            Some(original_tab)
         );
 
         host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Open {
@@ -409,7 +415,7 @@ mod ime_tests {
     #[test]
     fn ime_composition_does_not_move_from_a_dismissed_palette_to_the_child() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
         let timeout = Duration::from_secs(5);
 
@@ -427,7 +433,7 @@ mod ime_tests {
         use crate::window_host::paste::request_editor_paste;
 
         let (mut host, replies) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("paste-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07");
@@ -499,7 +505,7 @@ mod ime_tests {
         use renderer41::Dialog;
         use renderer41::PreeditField;
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.update_search(view::SearchAction::Open);
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
@@ -589,7 +595,7 @@ mod ime_tests {
     #[test]
     fn find_ime_preedit_is_not_committed_until_the_ime_sends_a_commit() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.update_search(view::SearchAction::Open);
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
@@ -627,8 +633,8 @@ mod ime_tests {
         let (mut host, _) = headless_host();
         let (send, actions) = std::sync::mpsc::channel();
         host.render.event_tx = send;
-        let original = TabId(1);
-        let new = TabId(2);
+        let original = ViewId(1);
+        let new = ViewId(2);
         let spawn = |id| ready_echo_pty(id, TestTerm::new_80x24().inner);
         let timeout = Duration::from_secs(5);
         let (endpoint, _original_pty, mut original_reader) = spawn(original);
@@ -681,7 +687,13 @@ mod ime_tests {
                 editor_prompt: None,
             })
         );
-        select_input_tab(&mut host, original);
+        let original_tab = crate::window_host::TabId(10);
+        host.render
+            .input_state
+            .lock()
+            .splits
+            .add_single_tab(original_tab, original, None);
+        select_input_tab(&mut host, original_tab);
         assert!(host.render.input_state.lock().overlays().preedit.is_none());
         host.handle_window_event(WindowEvent::Ime(Ime::Commit("next".into())), false);
         for (id, reader) in [(original, &mut original_reader), (new, &mut new_reader)] {
@@ -693,7 +705,7 @@ mod ime_tests {
     #[test]
     fn pending_tab_overflow_discards_preedit_and_its_late_commit() {
         let (mut host, _) = headless_host();
-        let [first, second] = [TabId(1), TabId(2)];
+        let [first, second] = [ViewId(1), ViewId(2)];
         let (first_endpoint, _first_pty, mut first_reader) =
             ready_echo_pty(first, TestTerm::new_80x24().inner);
         let (second_endpoint, _second_pty, mut second_reader) =
@@ -759,15 +771,19 @@ mod ime_tests {
         use crate::window_host::test_support::press_test_key;
 
         let (mut host, _) = headless_host();
-        let original = TabId(1);
-        let launched = TabId(2);
+        let original_tab = crate::window_host::TabId(10);
+        let launched_tab = crate::window_host::TabId(20);
+        let original = ViewId(1);
+        let launched = ViewId(2);
         let spawn = |id| ready_echo_pty(id, TestTerm::new_80x24().inner);
         let (endpoint, _original_pty, mut original_reader) = spawn(original);
         host.input.endpoints.insert(original, endpoint);
         host.input.active_tab = Some(original);
         {
             let mut state = host.render.input_state.lock();
-            state.tab_order = vec![original, launched];
+            state.splits.add_single_tab(original_tab, original, None);
+            state.splits.add_single_tab(launched_tab, launched, None);
+            state.tab_order = vec![original_tab, launched_tab];
             state.keybindings = Keybindings::defaults();
         }
         open_input_tab(&mut host);
@@ -811,8 +827,8 @@ mod ime_tests {
     #[test]
     fn pending_composition_follows_queued_tab_actions_to_find() {
         let (mut host, _) = headless_host();
-        let first = TabId(1);
-        let second = TabId(2);
+        let first = ViewId(1);
+        let second = ViewId(2);
         let (first_endpoint, _first_pty, mut first_reader) =
             ready_echo_pty(first, TestTerm::new_80x24().inner);
         let (second_endpoint, _second_pty, mut second_reader) =
@@ -873,7 +889,7 @@ mod ime_tests {
         let (mut host, _) = headless_host();
         let (sender, actions) = std::sync::mpsc::channel();
         host.render.event_tx = sender;
-        let failed = TabId(1);
+        let failed = ViewId(1);
         let (endpoint, _pty, mut reader) = ready_echo_pty(failed, TestTerm::new_80x24().inner);
 
         open_input_tab(&mut host);
@@ -930,7 +946,7 @@ mod ime_tests {
     fn focus_loss_cancels_active_tab_composition_without_ime_disabled() {
         for delayed_commit in [false, true] {
             let (mut host, _) = headless_host();
-            let tab = TabId(1);
+            let tab = ViewId(1);
             let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
 
             host.handle_window_event(WindowEvent::Focused(true), false);
@@ -962,7 +978,7 @@ mod ime_tests {
     #[test]
     fn focus_loss_cancels_composition_while_a_tab_is_opening() {
         let (mut host, _) = headless_host();
-        let tab_id = TabId(1);
+        let tab_id = ViewId(1);
         let (endpoint, _pty, mut reader) = ready_echo_pty(tab_id, TestTerm::new_80x24().inner);
 
         host.handle_window_event(WindowEvent::Focused(true), false);
@@ -994,14 +1010,20 @@ mod ime_tests {
     #[test]
     fn selecting_an_existing_tab_cancels_ime_composition_from_a_pending_tab() {
         let (mut host, _) = headless_host();
-        let original = TabId(1);
+        let original = ViewId(1);
         let (_pty, mut reader) = attach_echo_pty(&mut host, original, TestTerm::new_80x24().inner);
         let timeout = Duration::from_secs(5);
 
         open_input_tab(&mut host);
         host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
         host.handle_window_event(WindowEvent::Ime(Ime::Preedit("stale".into(), None)), false);
-        select_input_tab(&mut host, original);
+        let original_tab = crate::window_host::TabId(10);
+        host.render
+            .input_state
+            .lock()
+            .splits
+            .add_single_tab(original_tab, original, None);
+        select_input_tab(&mut host, original_tab);
         assert!(
             host.render
                 .input_state
@@ -1055,7 +1077,7 @@ fn a_queued_key_bound_to_new_tab_can_edit_find_after_launch() {
     let (mut host, _) = crate::window_host::headless_host();
     let (sender, events) = std::sync::mpsc::channel();
     host.render.event_tx = sender;
-    let tab = TabId(1);
+    let tab = ViewId(1);
     let (endpoint, _pty, _reader) = test_pty(tab, TestTerm::new_80x24().inner, "exec cat");
     host.input.endpoints.insert(tab, endpoint);
     host.render.input_state.lock().keybindings = Keybindings::from_config(vec![
@@ -1132,29 +1154,42 @@ fn removing_a_tab_dismisses_only_its_menu_and_window_picker() {
     use crate::window_host::test_support::test_pty;
 
     let (mut host, _) = crate::window_host::headless_host();
-    let tab_id = TabId(1);
-    let other_id = TabId(2);
+    let tab_bar_id = crate::window_host::TabId(10);
+    let other_bar_id = crate::window_host::TabId(20);
+    let tab_id = ViewId(1);
+    let other_id = ViewId(2);
     let (tab, _tab_pty, _tab_reader) = test_pty(tab_id, TestTerm::new_80x24().inner, "exec cat");
     let (other, _other_pty, _other_reader) =
         test_pty(other_id, TestTerm::new_80x24().inner, "exec cat");
     host.input.endpoints.insert(tab_id, tab);
     host.input.endpoints.insert(other_id, other);
-    crate::window_host::window_picker::open_window_picker(&mut host, tab_id, Vec::new());
+    {
+        let mut state = host.render.input_state.lock();
+        state.splits.add_single_tab(tab_bar_id, tab_id, None);
+        state.splits.add_single_tab(other_bar_id, other_id, None);
+    }
+    crate::window_host::window_picker::open_window_picker(&mut host, tab_bar_id, Vec::new());
     host.render.input_state.lock().tab_context_menu = Some(renderer41::TabContextMenu {
-        tab_id,
+        tab_id: tab_bar_id,
         x: 0.0,
         hovered_item: None,
     });
 
-    host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(other_id)))
-        .unwrap();
+    host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove {
+        view_id: other_id,
+        closed_tab: None,
+    }))
+    .unwrap();
     {
         let state = host.render.input_state.lock();
         assert!(state.window_picker.is_some());
         assert!(state.tab_context_menu.is_some());
     }
-    host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(tab_id)))
-        .unwrap();
+    host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove {
+        view_id: tab_id,
+        closed_tab: Some(tab_bar_id),
+    }))
+    .unwrap();
     let state = host.render.input_state.lock();
     assert!(state.window_picker.is_none());
     assert!(state.tab_context_menu.is_none());
@@ -1177,7 +1212,7 @@ fn recording_close_keys_bypass_pending_tab_input() {
         let physical = PhysicalKey::Code(code);
         assert!(host.should_buffer_tab_key(physical, ElementState::Pressed, false, false));
 
-        crate::window_host::recording::set_test_recording_close_prompt(&mut host, vec![TabId(1)]);
+        crate::window_host::recording::set_test_recording_close_prompt(&mut host, vec![ViewId(1)]);
         assert!(!host.should_buffer_tab_key(physical, ElementState::Pressed, false, false));
 
         host.keyboard
@@ -1202,7 +1237,7 @@ fn tab_context_menu_keys_bypass_pending_tab_input() {
     assert!(host.should_buffer_tab_key(physical, ElementState::Pressed, false, false));
 
     host.render.input_state.lock().tab_context_menu = Some(renderer41::TabContextMenu {
-        tab_id: TabId(1),
+        tab_id: crate::window_host::TabId(1),
         x: 0.0,
         hovered_item: None,
     });

@@ -20,6 +20,7 @@ use crate::window_host::InputState;
 use crate::window_host::ModalInput;
 use crate::window_host::TabDrag;
 use crate::window_host::TabId;
+use crate::window_host::ViewId;
 use crate::window_host::WindowButton;
 use crate::window_host::WindowHost;
 use crate::window_host::WindowMetrics;
@@ -133,7 +134,6 @@ pub(super) fn update_tab_drag(
         renderer::move_tab(&mut state.tab_order, from_idx, to_idx);
         (drag.tab_id, destination)
     };
-    renderer::reorder_tab(&mut host.startup.tabs, |tab| tab.id, tab_id, destination);
     send(
         &host.render,
         RenderEvent::ReorderTab {
@@ -283,14 +283,14 @@ enum TabBarHit {
 pub(super) struct PointerChromeSnapshot {
     pub(super) modal: Option<ModalInput>,
     pub(super) tab_drag: Option<TabDrag>,
-    pub(super) last_presented_tab: Option<TabId>,
+    pub(super) last_presented_tab: Option<ViewId>,
     pub(super) layout: LayoutMetrics,
     pub(super) in_tab_bar: bool,
     tab_bar_hit: Option<TabBarHit>,
     hover_at_pointer: Option<TabBarHover>,
     pub(super) popup_hit: Option<PopupHit>,
     pub(super) tab_menu_open: bool,
-    pub(super) gutter_popup_tab: Option<TabId>,
+    pub(super) gutter_popup_tab: Option<ViewId>,
     pub(super) editor_open: bool,
     pub(super) history_deletion_open: bool,
     pub(super) permission_button: Option<(
@@ -363,7 +363,7 @@ fn snapshot(
         hover_at_pointer,
         popup_hit,
         tab_menu_open: state.tab_context_menu.is_some(),
-        gutter_popup_tab: state.gutter_popup.as_ref().map(|popup| popup.tab_id),
+        gutter_popup_tab: state.gutter_popup.as_ref().map(|popup| popup.view_id),
         editor_open: command_editor_view_open_for_input_tab(state, host.input.active_tab),
         history_deletion_open: state.history_deletion.is_some(),
         permission_button: if modal == Some(ModalInput::Permission)

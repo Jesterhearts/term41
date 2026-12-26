@@ -13,7 +13,7 @@ use terminal41::ItermDownload;
 use tokio::sync::oneshot;
 
 use super::PermissionRequest;
-use super::TabId;
+use super::ViewId;
 use super::WindowHost;
 use super::WindowMessage;
 use crate::window_host::interaction::show_toast;
@@ -43,7 +43,7 @@ impl Drop for FileWrite {
 }
 
 pub(crate) struct PendingDownload {
-    tab_id: TabId,
+    tab_id: ViewId,
     approval: Arc<AtomicBool>,
     _picker_open: oneshot::Sender<()>,
 }
@@ -56,7 +56,7 @@ pub(crate) enum SaveOutcome {
 
 pub(super) fn cancel_for_tab(
     slot: &mut Option<PendingDownload>,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) {
     if slot
         .as_ref()
@@ -121,7 +121,7 @@ pub(super) fn save_copy_permission_details(path: &Path) -> String {
 
 pub(super) fn start_save(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     download: ItermDownload,
 ) {
     let Some(window) = host.window.clone() else {
@@ -151,7 +151,7 @@ pub(super) fn start_save(
 
 pub(super) fn save_copy(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     path: PathBuf,
     bytes: Vec<u8>,
 ) {
@@ -162,7 +162,7 @@ pub(super) fn save_copy(
 
 fn run_save_worker(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     work: impl FnOnce(&AtomicBool, oneshot::Receiver<()>) -> io::Result<SaveOutcome> + Send + 'static,
 ) {
     let approval = Arc::new(AtomicBool::new(true));
@@ -303,7 +303,7 @@ fn save_staged_download(
 
 pub(super) enum SaveFollowup {
     AdvanceModals,
-    ConfirmCopy(TabId, PermissionRequest),
+    ConfirmCopy(ViewId, PermissionRequest),
 }
 
 pub(super) fn finish_save(
@@ -379,7 +379,7 @@ mod tests {
                 .init();
 
             let (mut host, events) = super::super::headless_host();
-            let id = TabId(1);
+            let id = ViewId(1);
             host.input.active_tab = Some(id);
             run_save_worker(&mut host, id, |approval, picker_closed| {
                 choose_destination_and_save(
@@ -487,7 +487,7 @@ mod tests {
     #[test]
     fn a_failed_worker_releases_the_permission_queue() {
         let (mut host, events) = super::super::headless_host();
-        let id = TabId(1);
+        let id = ViewId(1);
         host.input.active_tab = Some(id);
         run_save_worker(&mut host, id, |_, _| panic!("test worker failure"));
         crate::window_host::permission_dispatch::request_permission(
@@ -514,7 +514,7 @@ mod tests {
         use crate::window_host::permission_dispatch::settle_permission_modal;
 
         let (mut host, events) = super::super::headless_host();
-        let id = TabId(1);
+        let id = ViewId(1);
         host.input.active_tab = Some(id);
         let terminal = terminal41::test_support::TestTerm::new_80x24().inner;
         let (endpoint, _pty, _reader) =
@@ -567,16 +567,16 @@ mod tests {
         for close_window in [false, true] {
             let approval = Arc::new(AtomicBool::new(true));
             let mut pending = Some(PendingDownload {
-                tab_id: TabId(1),
+                tab_id: ViewId(1),
                 approval: approval.clone(),
                 _picker_open: oneshot::channel().0,
             });
-            cancel_for_tab(&mut pending, TabId(2));
+            cancel_for_tab(&mut pending, ViewId(2));
             assert!(approval.load(Ordering::Acquire));
             if close_window {
                 drop(pending);
             } else {
-                cancel_for_tab(&mut pending, TabId(1));
+                cancel_for_tab(&mut pending, ViewId(1));
             }
             assert!(!approval.load(Ordering::Acquire));
         }
@@ -586,8 +586,8 @@ mod tests {
     #[test]
     fn a_canceled_save_does_not_hold_the_next_tabs_permission_prompt() {
         let (mut host, events) = super::super::headless_host();
-        let old = TabId(1);
-        let new = TabId(2);
+        let old = ViewId(1);
+        let new = ViewId(2);
         let terminal = || terminal41::test_support::TestTerm::new_80x24().inner;
         let (old_endpoint, _old_pty, _old_reader) =
             super::super::test_support::test_pty(old, terminal(), "exec cat");
@@ -642,7 +642,7 @@ mod tests {
         let (blocked, writer_blocked) = mpsc::channel();
         let (resume, writer_resume) = mpsc::channel();
         let destination = path.clone();
-        run_save_worker(&mut host, TabId(1), move |approval, _| {
+        run_save_worker(&mut host, ViewId(1), move |approval, _| {
             save_staged_download(
                 destination,
                 b"incoming".to_vec(),

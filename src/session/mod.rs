@@ -23,7 +23,7 @@ mod tests {
     use config41::Config;
     use parking_lot::Mutex;
     use pty_pipe41::LaunchCommand;
-    use renderer41::TabId;
+    use view41::ViewId;
 
     use super::effects::PendingPermissions;
     use super::effects::queue_permission_requests;
@@ -61,7 +61,7 @@ mod tests {
     fn explicit_command_completion_reports_an_unknown_exit_status() {
         for endpoint_ready in [false, true] {
             let (send, events) = mpsc::channel();
-            let id = TabId(1);
+            let id = ViewId(1);
             let completion = LaunchCommandCompletion {
                 id,
                 events: WindowEventSender::Headless(send),

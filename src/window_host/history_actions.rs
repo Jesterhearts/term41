@@ -2,7 +2,7 @@ use super::HistoryConfirmation;
 use super::HistoryConfirmationView;
 #[cfg(test)]
 use super::RenderRuntime;
-use super::TabId;
+use super::ViewId;
 use super::WindowHost;
 use super::WindowMessage;
 use super::history_deletion::HistoryDeletionLoad;
@@ -195,7 +195,7 @@ pub(crate) fn open_clear_all_history_confirmation(host: &mut WindowHost) {
 
 pub(crate) fn open_clear_directory_history_confirmation(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) {
     let Some(target) = host.input.endpoints.get(&tab_id) else {
         return;
@@ -579,7 +579,7 @@ mod tests {
         )
         .unwrap();
         let (mut host, _) = super::super::test_support::headless_host();
-        let id = TabId(1);
+        let id = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.inner.set_shell_prompt_token(Some("test-token"));
         term.process(format!("\x1b]7;file://remote{}\x07", cwd.display()).as_bytes());
@@ -641,8 +641,8 @@ mod tests {
         let root = std::fs::canonicalize(temp.path()).unwrap();
         let (mut host, _) = super::super::test_support::headless_host();
         for (id, name, uri_name, escaped) in [
-            (TabId(1), b"dir\xfe", "dir%FE", r"dir\xFE"),
-            (TabId(2), b"dir\xff", "dir%FF", r"dir\xFF"),
+            (ViewId(1), b"dir\xfe", "dir%FE", r"dir\xFE"),
+            (ViewId(2), b"dir\xff", "dir%FF", r"dir\xFF"),
         ] {
             std::fs::create_dir(root.join(OsStr::from_bytes(name))).unwrap();
             let uri = format!("file://localhost{}/{uri_name}", root.display());

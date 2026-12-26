@@ -53,7 +53,7 @@ fn test_frame(
     blink_sampled_at: Instant,
 ) -> TerminalFrame<'_> {
     TerminalFrame {
-        tab_id: TabId(1),
+        view_id: ViewId(1),
         snapshot,
         images: &[],
         mode: TerminalFrameMode::Live,
@@ -131,7 +131,7 @@ fn dragged_tab_paints_over_the_visual_bell(event_loop: &winit::event_loop::Event
             drag_left,
         })];
         let layout = frame::frame_layout(&renderer, &fonts, &tabs, &snap);
-        row_cache::apply_terminal_snapshot_rows(&mut renderer.terminal, TabId(1), &snap, 0, None);
+        row_cache::apply_terminal_snapshot_rows(&mut renderer.terminal, ViewId(1), &snap, 0, None);
         renderer.glyph_atlas.begin_frame(snap.drcs_generation);
         frame::build_render_geometry(
             &mut renderer,
@@ -373,19 +373,19 @@ fn terminal_layer_reuse_tracks_submitted_frame(event_loop: &winit::event_loop::E
     let newest = output.read();
     assert_ne!(previous.generation, newest.generation);
 
-    let first = TabId(1);
-    let second = TabId(2);
+    let first = ViewId(1);
+    let second = ViewId(2);
     let live = TerminalFrameMode::Live;
     let frozen = TerminalFrameMode::Frozen {
         refresh_rows: false,
     };
     let refresh = TerminalFrameMode::Frozen { refresh_rows: true };
-    let mut render = |renderer: &mut Renderer, target, snapshot: &TermSnapshot, tab_id, mode| {
+    let mut render = |renderer: &mut Renderer, target, snapshot: &TermSnapshot, view_id, mode| {
         renderer.render_frame(
             target,
             &mut fonts,
             TerminalFrame {
-                tab_id,
+                view_id,
                 mode,
                 ..test_frame(snapshot, started)
             },
@@ -650,13 +650,13 @@ fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loo
     renderer.terminal.terminal_layer.background.view = target.create_view(&Default::default());
 
     let mut paint = |snap: &TermSnapshot| {
-        row_cache::apply_terminal_snapshot_rows(&mut renderer.terminal, TabId(1), snap, 0, None);
+        row_cache::apply_terminal_snapshot_rows(&mut renderer.terminal, ViewId(1), snap, 0, None);
         renderer.glyph_atlas.begin_frame(snap.drcs_generation);
         frame::build_render_geometry(
             &mut renderer,
             &mut fonts,
             &TerminalFrame {
-                tab_id: TabId(1),
+                view_id: ViewId(1),
                 snapshot: snap,
                 images: &[],
                 mode: TerminalFrameMode::Live,
@@ -1174,7 +1174,7 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
         candidate_index: 1,
     };
     let gutter = GutterPopup {
-        tab_id: TabId(1),
+        view_id: ViewId(1),
         text: Default::default(),
         anchor_x: 0.0,
         anchor_y: layout.tab_bar_h,
@@ -1188,7 +1188,7 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
                 &mut renderer,
                 &mut fonts,
                 &TerminalFrame {
-                    tab_id: TabId(1),
+                    view_id: ViewId(1),
                     snapshot: snap,
                     images: &[],
                     mode: TerminalFrameMode::Live,
@@ -1627,7 +1627,7 @@ mod geometry_tests {
 
             super::super::row_cache::apply_terminal_snapshot_rows(
                 &mut renderer.terminal,
-                renderer41::TabId(1),
+                view41::ViewId(1),
                 &snap,
                 0,
                 None,
@@ -1637,7 +1637,7 @@ mod geometry_tests {
                 &mut renderer,
                 &mut fonts,
                 &super::TerminalFrame {
-                    tab_id: renderer41::TabId(1),
+                    view_id: view41::ViewId(1),
                     snapshot: &snap,
                     images: &[],
                     mode: super::TerminalFrameMode::Live,

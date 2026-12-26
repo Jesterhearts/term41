@@ -15,7 +15,9 @@ use winit::window::Window;
 use super::InputRuntime;
 use super::InputState;
 use super::StartupState;
+#[cfg(test)]
 use super::TabId;
+use super::ViewId;
 use super::WindowHost;
 use super::state::SoftwareRendererUpdate;
 #[cfg(feature = "hardware-accelerated")]
@@ -43,7 +45,7 @@ pub(crate) const MAX_PRESENT_FAILURES: u8 = 3;
 
 #[derive(Debug, PartialEq, Eq)]
 enum SoftwareScene {
-    Terminal(TabId),
+    Terminal(ViewId),
     Background,
 }
 
@@ -60,35 +62,23 @@ fn software_scene(
 fn startup_displayed_tab(
     input: &InputRuntime,
     state: &InputState,
-) -> Option<TabId> {
+) -> Option<ViewId> {
     if let Some(id) = input
         .active_tab
         .filter(|id| input.endpoints.contains_key(id))
     {
         return Some(id);
     }
-    let retained_ids: Vec<TabId> = if state.splits.tab_count() > 0 {
-        state
-            .splits
-            .tabs()
-            .iter()
-            .map(crate::split_state::SplitTab::focused_pane)
-            .filter(|id| input.endpoints.contains_key(id))
-            .collect()
-    } else {
-        state
-            .tab_order
-            .iter()
-            .copied()
-            .filter(|id| input.endpoints.contains_key(id))
-            .collect()
-    };
+    let retained_ids: Vec<ViewId> = state
+        .splits
+        .tabs()
+        .iter()
+        .map(crate::split_state::SplitTab::focused_pane)
+        .filter(|id| input.endpoints.contains_key(id))
+        .collect();
     state
         .last_presented_tab
-        .filter(|id| {
-            (state.splits.contains_pane(*id) || state.tab_order.contains(id))
-                && input.endpoints.contains_key(id)
-        })
+        .filter(|id| state.splits.contains_pane(*id) && input.endpoints.contains_key(id))
         .or_else(|| {
             retained_ids
                 .iter()
@@ -99,7 +89,7 @@ fn startup_displayed_tab(
 }
 
 fn software_frame_source(
-    tab_id: TabId,
+    tab_id: ViewId,
     tab: &super::InputEndpoint,
     startup_grid: Option<(u32, u32)>,
 ) -> WindowFrameSource<'_> {
@@ -123,7 +113,7 @@ fn prepare_software_terminal_frame(
 ) -> PreparedTerminalFrame {
     prepare_window_terminal(
         snapshot,
-        &software_frame_source(TabId(0), tab, startup_grid),
+        &software_frame_source(ViewId(0), tab, startup_grid),
         FrameRowPitch::Fixed(16.0),
         None,
     )
@@ -151,14 +141,13 @@ pub(crate) fn present_startup_frame(
     if size.width == 0 || size.height == 0 {
         return false;
     }
-    let (scene, tab_order, splits, pane_divider_width, inactive_pane_dim) = {
+    let (scene, splits, pane_divider_width, inactive_pane_dim) = {
         let state = host.render.input_state.lock();
         let Some(scene) = software_scene(&host.input, host.startup.launch_presented, &state) else {
             return false;
         };
         (
             scene,
-            state.tab_order.clone(),
             state.splits.clone(),
             state.pane_divider_width,
             state.inactive_pane_dim,
@@ -208,14 +197,14 @@ pub(crate) fn present_startup_frame(
         content_rect,
         layout_constraints(cell.0, cell.1, gutter_width, pane_divider_width),
     );
-    let snapshot_ids: Vec<TabId> = if splits.tab_count() > 0 {
+    let snapshot_ids: Vec<ViewId> = if splits.tab_count() > 0 {
         splits
             .tabs()
             .iter()
             .flat_map(crate::split_state::SplitTab::panes)
             .collect()
     } else {
-        tab_order
+        vec![tab_id]
     };
     let snapshots = collect_window_snapshots(
         snapshot_ids.into_iter().filter_map(|id| {
@@ -236,7 +225,7 @@ pub(crate) fn present_startup_frame(
     if split_layout.panes.len() > 1 {
         let mut startup_grids = Vec::with_capacity(split_layout.panes.len());
         for slot in &split_layout.panes {
-            let pane_id = TabId(slot.view_id.0);
+            let pane_id = slot.view_id;
             let startup_grid = host
                 .startup
                 .tabs
@@ -601,7 +590,7 @@ fn established_surfaces_keep_retrying_after_the_startup_failure_limit() {
 #[test]
 fn software_draws_background_between_tabs_only_after_launch_presentation() {
     let (mut host, _) = super::headless_host();
-    let tab_id = TabId(1);
+    let tab_id = ViewId(1);
     assert_eq!(
         software_scene(
             &host.input,
@@ -711,7 +700,7 @@ fn software_background_only_frame_schedules_live_wallpaper_redraw() {
 #[test]
 fn software_can_paint_controls_while_the_resized_grid_is_unpublished() {
     let (tab, _pty, _reader) = super::test_pty(
-        TabId(1),
+        ViewId(1),
         terminal41::test_support::TestTerm::new_80x24().inner,
         "exec cat",
     );
@@ -761,7 +750,7 @@ fn software_presents_retained_rows_after_a_failed_worker_cannot_publish_the_new_
     use crate::renderer::test_support::fail_terminal_worker;
     use crate::renderer::test_support::test_tab_pty;
 
-    let (tab, mut endpoint, reader) = test_tab_pty(TabId(1), "exec cat");
+    let (tab, mut endpoint, reader) = test_tab_pty(ViewId(1), "exec cat");
     let saved = {
         let mut terminal = tab.terminal.lock();
         terminal41::TerminalProcessor::new().process_bytes(
@@ -802,7 +791,7 @@ fn synchronized_scene_survives_failed_presentation_handoff_and_resume() {
     use renderer41::frame_state::TerminalFrameMode;
 
     let (tab, _pty, _reader) = super::test_pty(
-        TabId(1),
+        ViewId(1),
         terminal41::test_support::TestTerm::new_80x24().inner,
         "exec cat",
     );
@@ -905,8 +894,10 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
     let (mut host, _) = headless_host();
     let (render_tx, render_rx) = std::sync::mpsc::channel();
     host.render.event_tx = render_tx;
-    let earlier = TabId(1);
-    let recording = TabId(2);
+    let earlier_tab = TabId(10);
+    let recording_tab = TabId(20);
+    let earlier = ViewId(1);
+    let recording = ViewId(2);
     let terminal = || terminal41::test_support::TestTerm::new_80x24().inner;
     let (earlier_endpoint, _earlier_pty, _earlier_reader) =
         test_pty(earlier, terminal(), "exec cat");
@@ -918,8 +909,10 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
         |host: &WindowHost| startup_displayed_tab(&host.input, &host.render.input_state.lock());
     {
         let mut state = host.render.input_state.lock();
+        state.splits.add_single_tab(earlier_tab, earlier, None);
+        state.splits.add_single_tab(recording_tab, recording, None);
         state.tab_count = 2;
-        state.tab_order = vec![earlier, recording];
+        state.tab_order = state.splits.tab_ids();
         state.last_presented_tab = Some(earlier);
         state.cell_width = 8;
         state.cell_height = 16;
@@ -974,11 +967,22 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
     ));
     assert!(host.input.active_endpoint().is_none());
 
-    host.render.input_state.lock().tab_order = vec![earlier];
+    {
+        let mut state = host.render.input_state.lock();
+        state.splits.remove_pane(recording);
+        state.tab_order = state.splits.tab_ids();
+    }
     assert_eq!(displayed_tab(&host), Some(earlier));
-    host.render.input_state.lock().tab_order = vec![earlier, recording];
-    host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(recording)))
-        .unwrap();
+    {
+        let mut state = host.render.input_state.lock();
+        state.splits.add_single_tab(recording_tab, recording, None);
+        state.tab_order = state.splits.tab_ids();
+    }
+    host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove {
+        view_id: recording,
+        closed_tab: Some(recording_tab),
+    }))
+    .unwrap();
     assert_eq!(displayed_tab(&host), Some(earlier));
     assert!(host.input.active_endpoint().is_none());
     let focus_request = host.input.pending_tab_focus.unwrap();
@@ -989,7 +993,10 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
     .unwrap();
     assert_eq!(host.input.active_tab, Some(earlier));
     assert_eq!(displayed_tab(&host), Some(earlier));
-    host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(earlier)))
-        .unwrap();
+    host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove {
+        view_id: earlier,
+        closed_tab: None,
+    }))
+    .unwrap();
     assert_eq!(displayed_tab(&host), None);
 }

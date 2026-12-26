@@ -6,7 +6,9 @@ use terminal41::view::ScrollTarget;
 use terminal41::view::SearchAction;
 
 use super::InputEndpoint;
+#[cfg(test)]
 use super::TabId;
+use super::ViewId;
 use super::WindowHost;
 use super::paste::LocalPasteDestination;
 use super::paste::discard_search_paste;
@@ -38,7 +40,7 @@ pub(crate) enum RenderAction {
 pub(super) fn dispatch_action(
     host: &mut WindowHost,
     invocation: CommandPaletteInvocation,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) {
     if let Some(action) = run_command_palette_invocation(host, invocation, tab_id) {
         send(&host.render, RenderEvent::Action(action));
@@ -51,7 +53,7 @@ pub(super) fn dispatch_action(
 pub(crate) fn run_local_action(
     host: &mut WindowHost,
     action: Action,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) -> bool {
     run_action(host, action, tab_id).is_none()
 }
@@ -59,7 +61,7 @@ pub(crate) fn run_local_action(
 fn run_action(
     host: &mut WindowHost,
     action: Action,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) -> Option<RenderAction> {
     match action {
         Action::CloseWindow => return Some(RenderAction::CloseWindow),
@@ -77,22 +79,49 @@ fn run_action(
         Action::RestoreLogLevel => change_log_level(host, None),
         Action::ToggleCommandEditor => toggle_command_editor(host),
         Action::MoveTabToNewWindow => {
-            host.render
-                .event_proxy
-                .send_lifecycle_event(WindowLifecycleEvent::MoveTab(
-                    tab_id,
-                    super::TabDestination::NewWindow(None),
-                ))
+            if let Some(owner_tab) = host
+                .render
+                .input_state
+                .lock()
+                .splits
+                .tab_id_for_pane(tab_id)
+            {
+                host.render
+                    .event_proxy
+                    .send_lifecycle_event(WindowLifecycleEvent::MoveTab(
+                        owner_tab,
+                        super::TabDestination::NewWindow(None),
+                    ));
+            }
         }
-        Action::MoveTabToWindow => host
-            .render
-            .event_proxy
-            .send_lifecycle_event(WindowLifecycleEvent::PickTabDestination(tab_id)),
+        Action::MoveTabToWindow => {
+            if let Some(owner_tab) = host
+                .render
+                .input_state
+                .lock()
+                .splits
+                .tab_id_for_pane(tab_id)
+            {
+                host.render
+                    .event_proxy
+                    .send_lifecycle_event(WindowLifecycleEvent::PickTabDestination(owner_tab));
+            }
+        }
         Action::ClearAllHistory => open_clear_all_history_confirmation(host),
         Action::ApplyHistoryLimits => super::modals::review_limits(host),
         Action::ClearDirectoryHistory => open_clear_directory_history_confirmation(host, tab_id),
         Action::ClearHistoryEntries => open_history_deletion(host),
-        Action::CloseActiveTab => super::events::request_close_tab(host, tab_id),
+        Action::CloseActiveTab => {
+            let owner_tab = host
+                .render
+                .input_state
+                .lock()
+                .splits
+                .tab_id_for_pane(tab_id);
+            if let Some(owner_tab) = owner_tab {
+                super::events::request_close_tab(host, owner_tab);
+            }
+        }
         Action::Copy => {
             stop_selection_drag(&mut host.mouse);
             let editor_open = command_editor_is_open_for_tab(&host.render, tab_id);
@@ -157,34 +186,33 @@ fn change_log_level(
 
 fn select_adjacent_tab(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     forward: bool,
 ) {
     let destination = {
         let state = host.render.input_state.lock();
-        let current_tab = state.splits.tab_id_for_pane(tab_id).unwrap_or(tab_id);
+        let current_tab = state.splits.tab_id_for_pane(tab_id);
         let tabs = &state.tab_order;
-        tabs.iter()
-            .position(|id| *id == current_tab)
+        current_tab
+            .and_then(|current| tabs.iter().position(|id| *id == current))
             .and_then(|idx| {
                 let (before, from_current) = tabs.split_at(idx);
                 let after = &from_current[1..];
-                let resolve = |candidate: TabId| {
-                    let pane = state
+                let can_select = |candidate: &renderer41::TabId| {
+                    state
                         .splits
-                        .focused_pane_of_tab(candidate)
-                        .unwrap_or(candidate);
-                    host.input.can_select_tab(pane).then_some(pane)
+                        .focused_pane_of_tab(*candidate)
+                        .is_some_and(|pane| host.input.can_select_tab(pane))
                 };
                 if forward {
-                    after.iter().chain(before).copied().find_map(resolve)
+                    after.iter().chain(before).copied().find(can_select)
                 } else {
                     before
                         .iter()
                         .rev()
                         .chain(after.iter().rev())
                         .copied()
-                        .find_map(resolve)
+                        .find(can_select)
                 }
             })
     };
@@ -195,7 +223,7 @@ fn select_adjacent_tab(
 
 fn paste_into_active_field(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) {
     let kind = ClipboardKind::Clipboard;
     let find_open = host
@@ -212,7 +240,7 @@ fn paste_into_active_field(
 
 fn scroll_page(
     host: &WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     up: bool,
 ) {
     if let Some(endpoint) = host.input.endpoints.get(&tab_id) {
@@ -228,7 +256,7 @@ fn scroll_page(
 
 fn scroll_to(
     host: &WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     target: ScrollTarget,
 ) {
     if let Some(endpoint) = host.input.endpoints.get(&tab_id) {
@@ -239,7 +267,7 @@ fn scroll_to(
 fn run_command_palette_invocation(
     host: &mut WindowHost,
     invocation: CommandPaletteInvocation,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) -> Option<RenderAction> {
     match invocation.argument {
         Some(CommandPaletteArgument::WorkingDirectory(argument))
@@ -349,7 +377,7 @@ mod tests {
         let from_file = std::env::var("RUST_LOG").unwrap().is_empty();
         crate::logging::apply_config(LevelFilter::Trace);
         let (mut host, _) = super::super::test_support::headless_host();
-        let mut choose = |action| assert!(run_local_action(&mut host, action, TabId(1)));
+        let mut choose = |action| assert!(run_local_action(&mut host, action, ViewId(1)));
         let info_enabled = || tracing::enabled!(tracing::Level::INFO);
         assert!(info_enabled());
         assert_eq!(log::log_enabled!(log::Level::Trace), from_file);
@@ -370,7 +398,7 @@ mod tests {
         let (mut host, _) = super::super::test_support::headless_host();
         let (sender, actions) = mpsc::channel();
         host.render.event_tx = sender;
-        host.input.active_tab = Some(TabId(1));
+        host.input.active_tab = Some(ViewId(1));
         let key = Key::Character("x".into());
         let binding = config41::keybindings::Keybinding::from_config_entry(
             config41::keybindings::KeybindingConfig {
@@ -405,7 +433,7 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("local"));
         term.process(b"\x1b]7;file://localhost/logical\x07\x1b]133;P;term41=local;file://localhost/physical\x07\x1b]133;A\x07$ \x1b]133;B;term41=local\x07\x1b]7;file://localhost/other\x07");
-        let (endpoint, _pty, _reader) = test_pty(TabId(1), term.inner, "exec cat");
+        let (endpoint, _pty, _reader) = test_pty(ViewId(1), term.inner, "exec cat");
         let launch = super::launch_from_endpoint(&endpoint, None);
         assert_eq!(
             launch.directory_source.unwrap().reported.as_deref(),
@@ -420,7 +448,7 @@ mod tests {
         use crate::app_events::AppEvent;
 
         let (mut host, replies) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (send, actions) = mpsc::channel();
         host.render.event_tx = send;
         let (mut endpoint, _pty, mut reader) = test_pty(
@@ -509,19 +537,23 @@ mod tests {
         let (mut host, _) = headless_host();
         let (sender, actions) = mpsc::channel();
         host.render.event_tx = sender;
-        let tabs = [TabId(1), TabId(2), TabId(3)];
+        let tabs = [TabId(10), TabId(20), TabId(30)];
+        let views = [ViewId(1), ViewId(2), ViewId(3)];
         {
             let mut state = host.render.input_state.lock();
             state.keybindings = config41::keybindings::Keybindings::defaults();
+            for (tab, view) in tabs.into_iter().zip(views) {
+                state.splits.add_single_tab(tab, view, None);
+            }
             state.tab_order = tabs.to_vec();
         }
         let mut ptys = Vec::new();
-        for id in tabs {
+        for id in views {
             let (input, pty, reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
             host.input.endpoints.insert(id, input);
             ptys.push((pty, reader));
         }
-        host.input.active_tab = Some(tabs[0]);
+        host.input.active_tab = Some(views[0]);
         host.keyboard.modifiers = ModifiersState::CONTROL;
         let press = |host: &mut WindowHost, repeat| {
             handle_key_press(
@@ -534,22 +566,28 @@ mod tests {
                 None,
             );
         };
-        for (repeat, expected) in [(false, tabs[1]), (true, tabs[2]), (true, tabs[0])] {
+        for (repeat, expected_tab, expected_view) in [
+            (false, tabs[1], views[1]),
+            (true, tabs[2], views[2]),
+            (true, tabs[0], views[0]),
+        ] {
             press(&mut host, repeat);
             assert!(
-                matches!(actions.try_recv(), Ok(RenderEvent::SetActiveTab(id, _)) if id == expected)
+                matches!(actions.try_recv(), Ok(RenderEvent::SetActiveTab(id, _)) if id == expected_tab)
             );
-            host.input.active_tab = Some(expected);
+            host.input.active_tab = Some(expected_view);
         }
         super::super::events::request_close_tab(&mut host, tabs[1]);
-        assert!(matches!(actions.try_recv(), Ok(RenderEvent::CloseTab(id)) if id == tabs[1]));
+        assert!(
+            matches!(actions.try_recv(), Ok(RenderEvent::CloseTab(request)) if request.tab_id == tabs[1])
+        );
         press(&mut host, true);
-        assert_eq!(host.input.active_tab, Some(tabs[2]));
+        assert_eq!(host.input.active_tab, Some(views[2]));
         assert!(
             matches!(actions.try_recv(), Ok(RenderEvent::SetActiveTab(id, _)) if id == tabs[2])
         );
-        select_adjacent_tab(&mut host, tabs[2], false);
-        assert_eq!(host.input.active_tab, Some(tabs[0]));
+        select_adjacent_tab(&mut host, views[2], false);
+        assert_eq!(host.input.active_tab, Some(views[0]));
         assert!(
             matches!(actions.try_recv(), Ok(RenderEvent::SetActiveTab(id, _)) if id == tabs[0])
         );
@@ -565,20 +603,24 @@ mod tests {
         let (mut host, _) = super::super::test_support::headless_host();
         let (send, actions) = mpsc::channel();
         host.render.event_tx = send;
-        let tab = TabId(1);
+        let tab_id = TabId(10);
+        let other_tab_id = TabId(20);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.update_search(SearchAction::Open);
         let (endpoint, _pty, _reader) =
             super::super::test_support::test_pty(tab, term.inner, "exec cat");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        let other = TabId(2);
+        let other = ViewId(2);
         let (endpoint, _other_pty, _other_reader) =
             super::super::test_support::test_pty(other, TestTerm::new_80x24().inner, "exec cat");
         host.input.endpoints.insert(other, endpoint);
         {
             let mut state = host.render.input_state.lock();
-            state.tab_order = vec![tab, other];
+            state.splits.add_single_tab(tab_id, tab, None);
+            state.splits.add_single_tab(other_tab_id, other, None);
+            state.tab_order = vec![tab_id, other_tab_id];
             state.keybindings = Keybindings::defaults();
         }
 
@@ -605,7 +647,9 @@ mod tests {
                 None,
             );
         }
-        assert!(matches!(actions.try_recv(), Ok(RenderEvent::SetActiveTab(id, _)) if id == other));
+        assert!(
+            matches!(actions.try_recv(), Ok(RenderEvent::SetActiveTab(id, _)) if id == other_tab_id)
+        );
         assert_eq!(host.input.active_tab, Some(other));
         host.input.endpoints[&other]
             .terminal

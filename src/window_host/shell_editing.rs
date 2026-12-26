@@ -919,7 +919,7 @@ pub(super) mod tests {
     use winit::keyboard::Key;
 
     #[cfg(unix)]
-    use super::super::TabId;
+    use super::super::ViewId;
     #[cfg(unix)]
     use super::super::input::apply_terminal_effects;
     #[cfg(unix)]
@@ -963,7 +963,7 @@ pub(super) mod tests {
             pty: _pty,
             mut reader,
         } = hooked_bash_pty(
-            TabId(1),
+            ViewId(1),
             home.path(),
             "PS1='test-prompt> '\nbind 'set enable-bracketed-paste on'\nbind -x '\"\\e[99~\": \
              printf \"\\\\nPOINT:%s:LINE:%q:END\\\\n\" \"$READLINE_POINT\" \"$READLINE_LINE\"'",
@@ -1071,7 +1071,7 @@ pub(super) mod tests {
                 pty: _pty,
                 mut reader,
             } = hooked_bash_pty(
-                TabId(1),
+                ViewId(1),
                 home.path(),
                 &format!(
                     "set -u\n{ble_env}\nPS1='test-prompt> '\nbind 'set enable-bracketed-paste \
@@ -1140,7 +1140,7 @@ pub(super) mod tests {
 
     #[cfg(unix)]
     pub(in crate::window_host) fn endpoint_with_pending_submission(
-        tab: crate::window_host::TabId,
+        tab: crate::window_host::ViewId,
         mut term: TestTerm,
     ) -> (InputEndpoint, pty_pipe41::Pty) {
         term.set_shell_prompt_token(Some("test-token"));
@@ -1187,7 +1187,7 @@ pub(super) mod tests {
     #[test]
     fn rejected_editor_interrupt_preserves_pending_shell_history() {
         let (mut endpoint, _pty) =
-            endpoint_with_pending_submission(TabId(1), TestTerm::new_80x24());
+            endpoint_with_pending_submission(ViewId(1), TestTerm::new_80x24());
         let prompt = endpoint.terminal.lock().shell_prompt_id();
         endpoint.writer.shutdown();
         assert_eq!(
@@ -1335,7 +1335,7 @@ pub(super) mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
-        let (mut endpoint, _pty, _reader) = ready_echo_pty(TabId(1), term.inner);
+        let (mut endpoint, _pty, _reader) = ready_echo_pty(ViewId(1), term.inner);
         adopt_shell_input(&mut endpoint);
         let settings = EditorSettings::default();
         for input in [
@@ -1410,7 +1410,7 @@ pub(super) mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
-        let (mut endpoint, _pty, _reader) = ready_echo_pty(TabId(1), term.inner);
+        let (mut endpoint, _pty, _reader) = ready_echo_pty(ViewId(1), term.inner);
         adopt_shell_input(&mut endpoint);
         let settings = EditorSettings {
             vim_mode: true,
@@ -1476,7 +1476,7 @@ pub(super) mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
-        let tab = crate::window_host::TabId(1);
+        let tab = crate::window_host::ViewId(1);
         let (mut endpoint, _pty, _reader) =
             super::super::test_support::test_pty(tab, term.inner, "exec cat");
         adopt_shell_input(&mut endpoint);
@@ -1499,7 +1499,7 @@ pub(super) mod tests {
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
         let prompt = term.shell_prompt_id();
-        let (mut endpoint, _pty, mut reader) = ready_echo_pty(TabId(1), term.inner);
+        let (mut endpoint, _pty, mut reader) = ready_echo_pty(ViewId(1), term.inner);
         let timeout = Duration::from_secs(5);
         endpoint.shell_editor.shell = Some(hooks41::Shell::Fish);
         adopt_shell_input(&mut endpoint);
@@ -1578,7 +1578,7 @@ pub(super) mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
-        let (mut endpoint, _pty, mut reader) = ready_echo_pty(TabId(1), term.inner);
+        let (mut endpoint, _pty, mut reader) = ready_echo_pty(ViewId(1), term.inner);
         let (original, _) = prepare_editor_paste(&mut endpoint, None).unwrap().unwrap();
 
         // The original paste passed validation, but the shell and editor now
@@ -1635,7 +1635,7 @@ pub(super) mod tests {
         term.process(
             b"\x1b]133;A;term41=test-token;fish=1;abbreviations=1\x07$ \x1b]133;B;term41=test-token\x07",
         );
-        let (mut endpoint, _pty, mut reader) = ready_echo_pty(TabId(1), term.inner);
+        let (mut endpoint, _pty, mut reader) = ready_echo_pty(ViewId(1), term.inner);
         endpoint.shell_editor.shell = Some(hooks41::Shell::Fish);
         adopt_shell_input(&mut endpoint);
         let settings = EditorSettings::default();
@@ -1690,7 +1690,7 @@ pub(super) mod tests {
         use super::super::input::handle_key_press;
         use super::super::keyboard::handle_key_release;
 
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(
@@ -1771,7 +1771,7 @@ pub(super) mod tests {
             b"\x1b]133;A;term41=test-token;fish=1;abbreviations=list:ll\x07$ \x1b]133;B;term41=test-token\x07",
         );
         let prompt = term.shell_prompt_id();
-        let (mut endpoint, _pty, mut reader) = ready_echo_pty(TabId(1), term.inner);
+        let (mut endpoint, _pty, mut reader) = ready_echo_pty(ViewId(1), term.inner);
         endpoint.shell_editor.shell = Some(hooks41::Shell::Fish);
         adopt_shell_input(&mut endpoint);
         let settings = EditorSettings::default();
@@ -1824,7 +1824,7 @@ pub(super) mod tests {
         use super::super::input::editor::handle_command_editor_input;
 
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
@@ -1891,7 +1891,7 @@ pub(super) mod tests {
     #[cfg(unix)]
     fn batched_shell_transition_discards_the_previous_prompt_draft() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
@@ -1947,7 +1947,7 @@ pub(super) mod tests {
         let path = root.path().join("term41-history.sqlite3");
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
         let terminal = endpoint.terminal.clone();
@@ -2165,7 +2165,7 @@ pub(super) mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A;term41=test-token;fish=1\x07$ \x1b]133;B;term41=test-token\x07");
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
         adopt_shell_input(&mut endpoint);

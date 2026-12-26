@@ -12,19 +12,19 @@ use winit::keyboard::PhysicalKey;
 use super::LocalPasteDestination;
 use super::show_paste_cancellation;
 use crate::window_host::KeyboardRuntime;
-use crate::window_host::TabId;
+use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
 use crate::window_host::interaction::show_toast;
 
 pub(crate) struct RejectedPasteSubmit {
-    pub(super) tab_id: TabId,
+    pub(super) tab_id: ViewId,
     pub(super) deadline: Instant,
 }
 
 impl RejectedPasteSubmit {
     pub(in crate::window_host) fn blocks(
         &self,
-        command_tab: Option<TabId>,
+        command_tab: Option<ViewId>,
         now: Instant,
     ) -> bool {
         command_tab == Some(self.tab_id) && now < self.deadline
@@ -35,7 +35,7 @@ const REJECTED_PASTE_SUBMIT_WINDOW: Duration = Duration::from_millis(250);
 
 pub(super) fn arm_rejected_paste_submit(
     keyboard: &mut KeyboardRuntime,
-    tab_id: TabId,
+    tab_id: ViewId,
     destination: LocalPasteDestination,
 ) {
     if destination != LocalPasteDestination::Search {
@@ -48,7 +48,7 @@ pub(super) fn arm_rejected_paste_submit(
 
 pub(super) fn reject_local_paste(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     destination: LocalPasteDestination,
     reason: &str,
 ) {

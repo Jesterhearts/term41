@@ -20,8 +20,8 @@ use super::InputEndpoint;
 use super::MouseReportPosition;
 use super::SelectionAutoscroll;
 use super::SelectionCopySource;
-use super::TabId;
 use super::TabMessage;
+use super::ViewId;
 use super::WindowHost;
 use super::geometry::LayoutMetrics;
 use super::geometry::TerminalViewportGeometry;
@@ -53,7 +53,7 @@ pub(super) fn captured_or_live_text(
 
 pub(crate) fn clear_terminal_selection_for_tab(
     host: &WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) -> bool {
     let Some(target) = host.input.endpoints.get(&tab_id) else {
         return false;
@@ -69,7 +69,7 @@ pub(super) fn clear_endpoint_selection(target: &InputEndpoint) -> bool {
 
 pub(crate) fn clear_command_editor_selection_for_tab(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) -> bool {
     let changed = {
         let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
@@ -99,7 +99,7 @@ fn selection_copy_source(
 
 pub(crate) fn copy_active_selection_to_clipboard(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     kind: ClipboardKind,
     clear_after_copy: bool,
     editor_open: bool,
@@ -196,7 +196,7 @@ pub(crate) enum CopySelection {
 pub(super) fn start_clipboard_copy(
     clipboard: &clip41::Clipboard,
     proxy: &crate::app_events::WindowProxy,
-    tab_id: TabId,
+    tab_id: ViewId,
     kind: ClipboardKind,
     text: String,
     clear: Option<(CopySelection, String)>,
@@ -222,7 +222,7 @@ pub(super) fn report_clipboard_write_outcome(
 
 pub(crate) fn finish_copy_selection(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     outcome: clip41::WriteOutcome,
     clear: Option<(CopySelection, String)>,
 ) {
@@ -694,7 +694,7 @@ enum SelectionSurface {
 
 fn begin_selection_drag(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     gesture: SelectionGesture,
     surface: SelectionSurface,
     layout: LayoutMetrics,
@@ -722,8 +722,8 @@ fn begin_selection_drag(
 pub(super) fn start_terminal_selection(
     host: &mut WindowHost,
     layout: LayoutMetrics,
-    last_presented_tab: Option<TabId>,
-) -> Option<(TabId, String)> {
+    last_presented_tab: Option<ViewId>,
+) -> Option<(ViewId, String)> {
     let tab_id = host.input.active_tab?;
     let target = host.input.endpoints.get(&tab_id)?;
     let mut terminal = target.terminal.lock();

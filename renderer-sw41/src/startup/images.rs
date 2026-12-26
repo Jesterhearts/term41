@@ -6,7 +6,6 @@ use image41::Frame;
 #[cfg(any(feature = "window", all(test, not(target_arch = "wasm32"))))]
 use image41::background::BackgroundFrame;
 use lru::LruCache;
-use renderer41::TabId;
 use renderer41::image::AreaSample;
 use renderer41::image::ImageSourceId;
 use renderer41::image::mix_area_bands;
@@ -16,6 +15,7 @@ use renderer41::image::source_span;
 use renderer41::layout::ClipRect;
 use renderer41::layout::FrameLayout;
 use terminal41::VisibleImage;
+use view41::ViewId;
 
 use super::alpha::SurfaceAlpha;
 #[cfg(test)]
@@ -198,7 +198,7 @@ struct ImageSamples {
 }
 
 pub(super) struct ImageCache {
-    tab: Option<TabId>,
+    view: Option<ViewId>,
     samples: LruCache<(usize, SampleKey), ImageSamples>,
     bytes: usize,
 }
@@ -206,7 +206,7 @@ pub(super) struct ImageCache {
 impl Default for ImageCache {
     fn default() -> Self {
         Self {
-            tab: None,
+            view: None,
             samples: LruCache::new(IMAGE_CACHE_ENTRIES),
             bytes: 0,
         }
@@ -214,11 +214,11 @@ impl Default for ImageCache {
 }
 
 impl ImageCache {
-    pub(super) fn set_tab(
+    pub(super) fn set_view(
         &mut self,
-        tab: TabId,
+        view: ViewId,
     ) {
-        if self.tab.replace(tab) != Some(tab) {
+        if self.view.replace(view) != Some(view) {
             self.samples.clear();
             self.bytes = 0;
         }
@@ -1313,7 +1313,7 @@ mod tests {
         let snap = crate::startup::tests::test_snapshot(1, 1, &[]);
         let clip = layout.terminal_image_clip(&snap, 3.0, 1.0);
         let mut cache = ImageCache::default();
-        cache.set_tab(TabId(1));
+        cache.set_view(ViewId(1));
         let paint = |cache: &mut ImageCache, image: &VisibleImage| {
             let mut buffer = [0; 3];
             paint_images(
@@ -1350,7 +1350,7 @@ mod tests {
         Arc::make_mut(&mut image.image.frames)[0].pixels[0] = 255;
         assert_eq!(paint(&mut cache, &image), [0xffffff; 3]);
 
-        cache.set_tab(TabId(2));
+        cache.set_view(ViewId(2));
         assert!(cache.samples.is_empty());
         image.image = image41::DecodedImage::single_frame(2, 1, vec![255, 255, 0, 255, 0, 0, 0, 0]);
         assert_eq!(paint(&mut cache, &image), [0xffff00; 3]);

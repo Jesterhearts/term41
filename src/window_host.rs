@@ -141,6 +141,7 @@ pub(crate) use state::TabLifecycleMessage;
 pub(crate) use state::TabMessage;
 pub(crate) use state::TabRecordingClose;
 use state::ToastView;
+pub(crate) use state::ViewId;
 use state::WindowButton;
 pub(crate) use state::WindowHost;
 pub(crate) use state::WindowHostInit;

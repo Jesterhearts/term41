@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use renderer41::TabId;
+use view41::ViewId;
 use winit::window::WindowId;
 
 use crate::app_events::WindowAddress;
@@ -58,9 +58,9 @@ impl WindowTable {
 
     pub(super) fn tab_owner_mut(
         &mut self,
-        id: TabId,
+        id: ViewId,
     ) -> Option<&mut WindowHost> {
-        self.windows.values_mut().find(|host| host.has_tab(id))
+        self.windows.values_mut().find(|host| host.has_view(id))
     }
 
     pub(super) fn allocate_address(

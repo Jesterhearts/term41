@@ -411,7 +411,8 @@ fn startup_replays_text_and_pointer_position_without_mouse_actions() {
     use winit::event::TouchPhase;
 
     let (mut host, _) = crate::window_host::headless_host();
-    let tab = TabId(1);
+    let tab_id = TabId(10);
+    let tab = crate::window_host::ViewId(1);
     let mut term = terminal41::test_support::TestTerm::new_80x24();
     term.process(b"\x1b[?1049;1000;1006h");
     let (endpoint, _pty, mut reader) = crate::window_host::test_pty(
@@ -428,7 +429,8 @@ fn startup_replays_text_and_pointer_position_without_mouse_actions() {
     host.input.active_tab = Some(tab);
     {
         let mut state = host.render.input_state.lock();
-        state.tab_order = vec![tab];
+        state.splits.add_single_tab(tab_id, tab, None);
+        state.tab_order = vec![tab_id];
         state.tab_count = 1;
         state.last_presented_tab = Some(tab);
         state.cell_width = 8;
@@ -980,7 +982,7 @@ fn a_blocked_session_worker_does_not_hold_input_in_another_window() {
     use crate::window_host::test_pty;
 
     let (mut open_window, _) = headless_host();
-    let id = TabId(1);
+    let id = crate::window_host::ViewId(1);
     let (endpoint, _pty, mut reader) = test_pty(
         id,
         terminal41::test_support::TestTerm::new_80x24().inner,

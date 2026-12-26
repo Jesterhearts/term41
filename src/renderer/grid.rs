@@ -213,11 +213,11 @@ mod tests {
     use super::pty_geometry;
     use super::resize_tab_to_grid;
     use crate::renderer::test_support::test_tab_pty;
-    use crate::window_host::TabId;
+    use crate::window_host::ViewId;
 
     #[test]
     fn startup_redraw_reuses_the_grid_while_the_terminal_is_busy() {
-        let (mut tab, _endpoint, _reader) = test_tab_pty(TabId(0), "exec cat");
+        let (mut tab, _endpoint, _reader) = test_tab_pty(ViewId(0), "exec cat");
         let fonts = font41::FontSystem::embedded(16.0, 1);
         let font_state = Arc::default();
         let grid = (80, 24);
@@ -238,7 +238,7 @@ mod tests {
 
     #[test]
     fn startup_grid_refits_after_live_changes_and_retries_pty_size() {
-        let (mut tab, _endpoint, _reader) = test_tab_pty(TabId(0), "exec cat");
+        let (mut tab, _endpoint, _reader) = test_tab_pty(ViewId(0), "exec cat");
         let fonts = font41::FontSystem::embedded(16.0, 1);
         let font_state = Arc::default();
         let grid = (80, 24);
@@ -286,7 +286,7 @@ mod tests {
     #[test]
     fn resize_preserves_app_margins_and_tabs_when_the_grid_is_unchanged() {
         let terminal_thread = Arc::new(TerminalThread::new());
-        let id = TabId(0);
+        let id = ViewId(0);
         let (pty, mut writer, reader) = Pty::spawn_with_options(
             id,
             TEST_GEOMETRY,

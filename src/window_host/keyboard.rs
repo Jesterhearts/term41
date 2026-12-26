@@ -23,7 +23,7 @@ use super::ForwardedKey;
 use super::ForwardedKeyEncoding;
 use super::InputEndpoint;
 use super::KeyboardRuntime;
-use super::TabId;
+use super::ViewId;
 use super::WindowHost;
 use super::paste::submit_guard::cancel_rejected_paste_submit;
 use super::paste::submit_guard::legacy_paste_submit_bytes;
@@ -152,7 +152,7 @@ impl TerminalKeySnapshot {
 
 pub(super) fn forward_key_press(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     snapshot: TerminalKeySnapshot,
     event: DesktopKeyEvent<'_>,
     native_text: Option<&str>,
@@ -230,11 +230,11 @@ pub(super) fn forward_key_press(
 fn deliver_press(
     target: &mut InputEndpoint,
     devices: (&mut KeyboardRuntime, &mut MouseRuntime),
-    tab_id: TabId,
+    tab_id: ViewId,
     physical: PhysicalKey,
     bytes: EncodedKey,
     terminal: Option<TerminalPress>,
-) -> std::io::Result<Option<TabId>> {
+) -> std::io::Result<Option<ViewId>> {
     let (delivery, reservation, snapshot_tab) = write_key_press(
         target,
         (&mut *devices.0, &mut *devices.1),
@@ -259,18 +259,18 @@ fn deliver_press(
 }
 
 fn accepted_key(
-    tab: TabId,
+    tab: ViewId,
     terminal: &mut Terminal,
     bytes: &[u8],
-) -> Option<TabId> {
+) -> Option<ViewId> {
     let echoed = terminal.echo_keyboard_input(bytes);
     return_to_live_view(tab, terminal).or(echoed.then_some(tab))
 }
 
 fn return_to_live_view(
-    tab: TabId,
+    tab: ViewId,
     terminal: &mut Terminal,
-) -> Option<TabId> {
+) -> Option<ViewId> {
     // PTY output wakes the worker independently. Only scrolling back to the
     // live view needs a new snapshot before the application responds.
     (terminal.scroll_viewport_down(u32::MAX) != 0).then_some(tab)
@@ -279,10 +279,10 @@ fn return_to_live_view(
 fn write_key_press(
     target: &mut InputEndpoint,
     devices: (&mut KeyboardRuntime, &mut MouseRuntime),
-    tab_id: TabId,
+    tab_id: ViewId,
     bytes: &[u8],
     terminal: Option<&TerminalPress>,
-) -> std::io::Result<(InputDelivery, Option<WriteReservation>, Option<TabId>)> {
+) -> std::io::Result<(InputDelivery, Option<WriteReservation>, Option<ViewId>)> {
     // Releases have no associated text. CSI, up to three Unicode key codes,
     // modifiers and the event type fit within 64 bytes.
     let (interrupt, release_bytes, ctrl_c_started) = terminal.map_or((false, 0, None), |press| {
@@ -328,7 +328,7 @@ fn write_key_press(
 
 pub(super) fn discard_unforwarded_input(
     (keyboard, mouse): (&mut KeyboardRuntime, &mut MouseRuntime),
-    tab_id: TabId,
+    tab_id: ViewId,
 ) {
     keyboard
         .forwarded_keys
@@ -712,7 +712,7 @@ mod tests {
     }
     #[test]
     fn forwarded_key_requests_a_snapshot_only_when_leaving_scrollback() {
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         for _ in 0..50 {
             term.process(b"line\r\n");
@@ -729,7 +729,7 @@ mod tests {
     #[ignore = "counts redraws before the terminal publishes any echo"]
     fn bench_forwarded_key_redraws() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[>11u");
         let (_pty, _reader) = attach_echo_pty(&mut host, tab, term.inner);
@@ -757,7 +757,7 @@ mod tests {
     #[test]
     fn forwarded_keys_skip_immediate_redraw_at_the_live_bottom() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[>11u");
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
@@ -783,7 +783,7 @@ mod tests {
         use crate::session::spawn_session;
 
         let (mut host, _messages) = headless_host();
-        let id = TabId(1);
+        let id = ViewId(1);
         let wake = host.render.thread_handle.clone();
         wake.set(std::thread::current()).unwrap();
         let session = spawn_session(
@@ -835,7 +835,7 @@ mod tests {
     #[test]
     fn forwarding_redraws_local_changes_without_waiting_for_echo() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(&b"line\r\n".repeat(50));
         assert_eq!(term.inner.scroll_viewport_up(12), 12);
@@ -946,7 +946,7 @@ mod tests {
             ),
         ] {
             let (mut host, _) = headless_host();
-            let tab = TabId(1);
+            let tab = ViewId(1);
             let mut term = TestTerm::new_80x24();
             term.process(query);
             let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
@@ -982,7 +982,7 @@ mod tests {
         use winit::event::ElementState;
 
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
         let control = |host: &mut WindowHost, state| {
             sync_modifier_key_from_keyboard_event(
@@ -1016,7 +1016,7 @@ mod tests {
         use winit::event::ElementState;
 
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         let config = config41::Config {
             feature_permissions: config41::FeaturePermissions {
@@ -1105,7 +1105,7 @@ mod tests {
             ),
         ] {
             let (mut host, _) = headless_host();
-            let tab = TabId(1);
+            let tab = ViewId(1);
             let mut term = TestTerm::new_80x24();
             term.process(query);
             let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
@@ -1147,7 +1147,7 @@ mod tests {
             (b"\x1b[>3u", true, b"\x1b[97;5:1u\x1b[97;1:2u|".as_slice()),
         ] {
             let (mut host, _) = headless_host();
-            let tab = TabId(1);
+            let tab = ViewId(1);
             let mut term = TestTerm::new_80x24();
             term.process(mode);
             let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
@@ -1222,7 +1222,7 @@ mod tests {
     #[test]
     fn kitty_repeats_and_releases_a_modified_reset_key_with_current_modifiers() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[>3u");
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
@@ -1251,7 +1251,7 @@ mod tests {
 
         let (mut host, _) = headless_host();
         host.render.input_state.lock().keybindings = Keybindings::defaults();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         for _ in 0..50 {
             term.process(b"line\r\n");
@@ -1292,7 +1292,7 @@ mod tests {
     #[test]
     fn application_keypad_uses_physical_keys_for_presses_and_repeats() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b=");
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
@@ -1382,7 +1382,7 @@ mod tests {
     #[test]
     fn vt52_key_presses_and_repeats_use_legacy_sequences() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1h\x1b[>11u\x1b[?2l\x1b=");
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
@@ -1448,7 +1448,7 @@ mod tests {
     #[test]
     fn detaching_a_tab_releases_its_held_kitty_key() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[>11u");
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
@@ -1456,7 +1456,7 @@ mod tests {
 
         let physical = PhysicalKey::Code(KeyCode::KeyA);
         press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
-        let mut detached = host.take_input_endpoint(tab).unwrap();
+        let mut detached = host.take_input_endpoint(tab, None).unwrap();
         handle_key_release(&mut host, physical);
         assert_eq!(
             capture_pty_input(&mut detached.writer, &mut reader, timeout),
@@ -1482,7 +1482,7 @@ mod tests {
         use winit::event::WindowEvent;
 
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         let config = config41::Config {
             feature_permissions: config41::FeaturePermissions {
@@ -1502,13 +1502,13 @@ mod tests {
             let mut state = host.render.input_state.lock();
             if tab_menu {
                 state.tab_context_menu = Some(renderer41::TabContextMenu {
-                    tab_id: tab,
+                    tab_id: renderer41::TabId(1),
                     x: 0.0,
                     hovered_item: None,
                 });
             } else {
                 state.gutter_popup = Some(renderer41::GutterPopup {
-                    tab_id: tab,
+                    view_id: tab,
                     text: Default::default(),
                     anchor_x: 0.0,
                     anchor_y: 0.0,
@@ -1558,7 +1558,7 @@ mod tests {
     fn a_delayed_paste_cannot_put_a_kitty_repeat_after_its_release() {
         for committed in [false, true] {
             let (mut host, _) = headless_host();
-            let tab = TabId(1);
+            let tab = ViewId(1);
             let mut term = TestTerm::new_80x24();
             term.process(b"\x1b[>11u");
             let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
@@ -1622,7 +1622,7 @@ mod tests {
     #[cfg(unix)]
     fn a_forwarded_key_stops_repeating_when_find_takes_input() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
         let timeout = Duration::from_secs(5);
 
@@ -1642,7 +1642,7 @@ mod tests {
     #[cfg(unix)]
     fn keyboard_lock_stops_presses_until_reset() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[2h");
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
@@ -1661,7 +1661,7 @@ mod tests {
     #[cfg(unix)]
     fn legacy_return_and_repeat_follow_ansi_newline_mode() {
         let (mut host, _) = headless_host();
-        let tab = TabId(1);
+        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[20h");
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);

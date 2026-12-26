@@ -10,7 +10,7 @@ use config41::CommandEditorConfig;
 
 use super::CommandMessage;
 use super::RenderRuntime;
-use super::TabId;
+use super::ViewId;
 use super::WindowHost;
 use super::WindowMessage;
 use super::command_editor_history_entries;
@@ -30,7 +30,7 @@ pub(super) fn command_editor_config(render: &RenderRuntime) -> Arc<CommandEditor
 
 pub(crate) fn command_editor_is_open_for_tab(
     render: &RenderRuntime,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) -> bool {
     let state = render.input_state.lock();
     command_editor_view_open_for_input_tab(&state, Some(tab_id))
@@ -38,7 +38,7 @@ pub(crate) fn command_editor_is_open_for_tab(
 
 pub(crate) fn set_command_editor_view(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     mut view: Option<CommandLineView>,
     settings: Option<&EditorSettings>,
     policy: super::shell_editing::ShellEditPolicy,
@@ -101,7 +101,7 @@ pub(crate) fn refresh_command_editor_view(host: &mut WindowHost) {
 
 pub(crate) fn refresh_command_editor_view_for_tab(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) {
     let (view, settings) = command_editor_view_and_settings(host, tab_id);
     if let Err(error) = set_command_editor_view(
@@ -118,7 +118,7 @@ pub(crate) fn refresh_command_editor_view_for_tab(
 
 fn command_editor_view_and_settings(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) -> (Option<CommandLineView>, Option<EditorSettings>) {
     let config = command_editor_config(&host.render);
     let settings = command_editor_settings_for_view(host, tab_id, &config);
@@ -135,7 +135,7 @@ fn command_editor_view_and_settings(
 
 pub(super) fn command_editor_settings_for_view(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     config: &CommandEditorConfig,
 ) -> Option<EditorSettings> {
     if !config.enabled {
@@ -164,7 +164,7 @@ pub(super) struct EditorPasteTarget {
 
 pub(super) fn editor_paste_target(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     expected: Option<PasteTerminalState>,
 ) -> Result<EditorPasteTarget, &'static str> {
     let config = command_editor_config(&host.render);
@@ -187,7 +187,7 @@ pub(super) fn editor_paste_target(
 
 pub(super) fn apply_command_editor_paste(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     text: String,
     expected: Option<PasteTerminalState>,
 ) -> Result<(), &'static str> {
@@ -197,7 +197,7 @@ pub(super) fn apply_command_editor_paste(
 
 pub(super) fn apply_prepared_editor_paste(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     text: String,
     target: EditorPasteTarget,
 ) -> Result<(), &'static str> {
@@ -248,7 +248,7 @@ pub(super) fn apply_prepared_editor_paste(
 
 fn editor_command_words(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     config: &CommandEditorConfig,
     current_dir: Option<&Path>,
 ) -> crate::command_catalog::CommandCatalog {
@@ -275,7 +275,7 @@ fn editor_command_words(
 
 pub(super) fn prepare_command_editor_settings(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     config: &CommandEditorConfig,
     context: super::CommandEditorContext,
     retry_path_completion: bool,
@@ -381,7 +381,7 @@ mod tests {
     fn configured_completions_reuse_the_snapshot_until_a_nested_argument_changes() {
         use commands41::EditorInput;
 
-        let id = TabId(1);
+        let id = ViewId(1);
         let (mut host, _events) = headless_host();
         let (endpoint, _pty, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
         host.input.endpoints.insert(id, endpoint);
@@ -434,7 +434,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn enabling_editor_explains_when_the_active_tab_needs_hooks() {
-        let id = TabId(1);
+        let id = ViewId(1);
         for (hooked_shell, token, markers, expect_editor, expect_hooks_warning) in [
             (None, None, b"".as_slice(), false, true),
             (None, None, b"\x1b]133;A\x07\x1b]133;B\x07", false, true),
@@ -489,7 +489,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn reenabling_editor_explains_when_editing_resumes() {
-        let id = TabId(1);
+        let id = ViewId(1);
         let (mut host, _events) = headless_host();
         let mut terminal = TestTerm::new_80x24();
         terminal.set_shell_prompt_token(Some("test"));

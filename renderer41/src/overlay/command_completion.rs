@@ -259,13 +259,13 @@ mod tests {
     use terminal41::selection::SelectionMode;
     use terminal41::terminal_snapshot_buffer;
     use terminal41::test_support::TestTerm;
+    use view41::ViewId;
 
     use super::*;
     use crate::Overlays;
     use crate::PreeditField;
     use crate::PreeditState;
     use crate::RecordingPopup;
-    use crate::TabId;
     use crate::overlay::test_fonts;
     use crate::row_cache::SnapshotRows;
 
@@ -684,7 +684,7 @@ mod tests {
         let mut fonts = test_fonts();
 
         for selection in [None, Some(&selection), None] {
-            rows.update_with_selection(TabId(1), snap, selection);
+            rows.update_with_selection(ViewId(1), snap, selection);
             assert_eq!(
                 rows.rows()[0].selected.get(9).copied().unwrap_or(false),
                 selection.is_some()

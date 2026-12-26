@@ -6,8 +6,8 @@ use terminal41::io::clipboard::ClipboardApproval;
 
 use super::PermissionDecision;
 use super::PermissionRequest;
-use super::TabId;
 use super::TabMessage;
+use super::ViewId;
 use super::WindowHost;
 use super::WindowMessage;
 use super::kitty_files::kitty_file_reply_queue_with_room;
@@ -79,7 +79,7 @@ pub(super) fn navigate_permission_modal_at(
 
 pub(super) fn receive_permission_requests(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) {
     let Some(target) = host.input.endpoints.get(&tab_id) else {
         return;
@@ -193,7 +193,7 @@ fn launch_browser(
 
 fn resolve_clipboard_request(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     request: ClipboardApproval,
     process_group: Option<u32>,
     decision: PermissionDecision,
@@ -221,7 +221,7 @@ fn resolve_clipboard_request(
 
 pub(crate) fn request_permission(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     request: PermissionRequest,
 ) {
     let dropped = apply_queue_outcome(host, tab_id, request);
@@ -244,7 +244,7 @@ fn notify_dropped_downloads(
 
 fn apply_queue_outcome(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     request: PermissionRequest,
 ) -> usize {
     let mut kitty_replies = None;
@@ -319,8 +319,10 @@ pub(super) fn show_next_permission_modal(host: &mut WindowHost) {
     let detail = modal.request.prompt_detail();
     let position = {
         let state = host.render.input_state.lock();
-        let owner_tab = state.splits.tab_id_for_pane(tab_id).unwrap_or(tab_id);
-        state.tab_order.iter().position(|id| *id == owner_tab)
+        state
+            .splits
+            .tab_id_for_pane(tab_id)
+            .and_then(|owner_tab| state.tab_order.iter().position(|id| *id == owner_tab))
     };
     let title = position.map_or_else(
         || "Active tab".to_owned(),
@@ -356,7 +358,7 @@ pub(super) fn discard_stale_raw_paste_permissions(host: &mut WindowHost) {
 
 pub(crate) fn discard_tab_permissions(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
 ) {
     super::downloads::cancel_for_tab(&mut host.modals.pending_download, tab_id);
     let (active, queued) = host.modals.permissions.discard_tab(tab_id);
@@ -397,7 +399,7 @@ mod tests {
     fn approve_file_and_wait_for_worker(
         host: &mut WindowHost,
         events: &std::sync::mpsc::Receiver<crate::app_events::AppEvent>,
-        id: TabId,
+        id: ViewId,
         request: terminal41::KittyFileRequest,
     ) -> TabMessage {
         host.input.active_tab = Some(id);
@@ -416,7 +418,7 @@ mod tests {
     #[cfg(unix)]
     fn drain_terminal_replies(
         host: &mut WindowHost,
-        tab_id: TabId,
+        tab_id: ViewId,
         processor: &mut TerminalProcessor,
     ) {
         let effects =
@@ -437,7 +439,7 @@ mod tests {
     #[test]
     fn unverified_clipboard_reads_do_not_open_permission_prompts() {
         let (mut host, _) = headless_host();
-        let tab_id = TabId(1);
+        let tab_id = ViewId(1);
         host.input.active_tab = Some(tab_id);
         let read = clipboard_approvals(b"\x1b]52;c;?\x07").pop().unwrap();
         request_permission(&mut host, tab_id, PermissionRequest::Clipboard(read, None));
@@ -452,7 +454,7 @@ mod tests {
     #[test]
     fn clipboard_reads_each_get_a_prompt() {
         let (mut host, _) = headless_host();
-        let id = TabId(1);
+        let id = ViewId(1);
         host.input.active_tab = Some(id);
         for approval in
             clipboard_approvals(b"\x1b]52;c;?\x07\x1b]52;c;?\x07\x1b]52;c;bmV3\x07\x1b]52;c;?\x07")
@@ -480,7 +482,7 @@ mod tests {
         use crate::window_host::recording::set_test_recording_close_prompt;
         use crate::window_host::state::Confirmation;
 
-        let id = TabId(1);
+        let id = ViewId(1);
         for case in 0..3 {
             let (mut host, _) = headless_host();
             host.input.active_tab = Some(id);
@@ -512,7 +514,7 @@ mod tests {
     #[test]
     fn full_permission_queue_reports_a_dropped_clipboard_read() {
         let (mut host, _) = headless_host();
-        let id = TabId(1);
+        let id = ViewId(1);
         host.input.active_tab = Some(id);
         request_permission(
             &mut host,
@@ -558,9 +560,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn inactive_tab_kitty_denial_follows_status_replies_held_by_a_clipboard_read() {
-        let id = TabId(1);
+        let id = ViewId(1);
         let (mut host, _) = headless_host();
-        host.input.active_tab = Some(TabId(2));
+        host.input.active_tab = Some(ViewId(2));
         let mut term = TestTerm::new_80x24();
         let mut config = config41::Config::default();
         config.feature_permissions.clipboard.read = PermissionPolicy::Ask;
@@ -599,7 +601,7 @@ mod tests {
         use super::super::test_support::reserve_remaining_input;
 
         for worker_result in [false, true] {
-            let id = TabId(1);
+            let id = ViewId(1);
             let (mut host, events) = headless_host();
             let mut term = TestTerm::new_80x24();
             term.process(KITTY_FILE_QUERY);
@@ -632,11 +634,11 @@ mod tests {
         let (mut host, events) = headless_host();
         for (id, exited, expected) in [
             (
-                TabId(1),
+                ViewId(1),
                 false,
                 b"\x1b_Gi=7;EINVAL: invalid data\x1b\\|".as_slice(),
             ),
-            (TabId(2), true, b"|".as_slice()),
+            (ViewId(2), true, b"|".as_slice()),
         ] {
             let mut term = TestTerm::new_80x24();
             term.process(KITTY_FILE_QUERY);
@@ -666,8 +668,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn downloads_use_the_permission_queue_only_for_the_active_tab() {
-        let id = TabId(1);
-        for active_tab in [TabId(2), id] {
+        let id = ViewId(1);
+        for active_tab in [ViewId(2), id] {
             let (mut host, _) = headless_host();
             let mut term = TestTerm::new_80x24();
             term.process(b"\x1b]1337;File=name=YS50eHQ=:YQ==\x07");
@@ -701,7 +703,7 @@ mod tests {
     #[test]
     fn download_overflow_from_both_queues_is_reported_together() {
         let (mut host, _) = headless_host();
-        let id = TabId(1);
+        let id = ViewId(1);
         let (endpoint, _pty, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
         let route = endpoint.route.clone();
         host.input.endpoints.insert(id, endpoint);

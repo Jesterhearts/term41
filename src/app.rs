@@ -38,6 +38,7 @@ use crate::tab_transfer::DetachedTab;
 use crate::window_host::BackdropHost;
 use crate::window_host::TabId;
 use crate::window_host::TabMessage;
+use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
 use crate::window_host::WindowMessage;
 
@@ -244,7 +245,7 @@ impl AppHost {
 
     fn handle_recording_finished(
         &mut self,
-        id: TabId,
+        id: ViewId,
         result: crate::output_recording::RecordingResult,
     ) {
         let summary = result.summary_message();
@@ -405,9 +406,21 @@ impl AppHost {
             }
             (DropTab(tab, position), Some(_)) => self.drop_tab(address, tab, position),
             (TabDetached(id, tab), Some(_)) => self.finish_tab_detach(address, id, tab),
-            (TabAttached { id, activated_at }, Some(_)) => {
-                self.moves
-                    .finish_tab_attach(&mut self.window_table, address, id, activated_at);
+            (
+                TabAttached {
+                    id,
+                    view_id,
+                    activated_at,
+                },
+                Some(_),
+            ) => {
+                self.moves.finish_tab_attach(
+                    &mut self.window_table,
+                    address,
+                    id,
+                    view_id,
+                    activated_at,
+                );
             }
             (TabReturned(id), Some(_)) => {
                 self.moves

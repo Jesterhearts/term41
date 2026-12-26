@@ -193,8 +193,8 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
     use crate::renderer::test_support::test_tab_pty;
 
     let (mut host, messages) = headless_host();
-    let first = crate::session::next_tab_id();
-    let second = crate::session::next_tab_id();
+    let first = crate::session::next_view_id();
+    let second = crate::session::next_view_id();
     let mut renderer = connect_renderer(&mut host, first);
     let (first_tab, mut first_endpoint, _first_reader) = test_tab_pty(first, "exec cat");
     let (second_tab, second_endpoint, _second_reader) = test_tab_pty(second, "exec cat");
@@ -375,7 +375,7 @@ fn find_owns_its_row_and_detaching_a_tab_releases_its_reported_mouse_press() {
     use std::time::Duration;
 
     let (mut host, _) = headless_host();
-    let tab = TabId(1);
+    let tab = ViewId(1);
     let mut term = TestTerm::new_80x24();
     term.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
     term.update_search(view::SearchAction::Open);
@@ -385,7 +385,8 @@ fn find_owns_its_row_and_detaching_a_tab_releases_its_reported_mouse_press() {
     host.input.active_tab = Some(tab);
     {
         let mut state = host.render.input_state.lock();
-        state.tab_order = vec![tab];
+        state.tab_order = vec![TabId(1)];
+        state.splits.add_single_tab(TabId(1), tab, None);
         state.tab_count = 1;
         state.cell_width = 8;
         state.cell_height = 16;
@@ -401,7 +402,7 @@ fn find_owns_its_row_and_detaching_a_tab_releases_its_reported_mouse_press() {
 
     handle_cursor_moved(&mut host, 12.0, 385.0, false);
     handle_mouse_input(&mut host, true, MouseButton::Left, false);
-    let mut endpoint = host.take_input_endpoint(tab).unwrap();
+    let mut endpoint = host.take_input_endpoint(tab, None).unwrap();
     handle_mouse_input(&mut host, false, MouseButton::Left, false);
     assert_eq!(
         capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
@@ -419,8 +420,10 @@ fn finishing_a_single_tab_close_does_not_close_a_newly_attached_tab() {
     let (mut host, _) = headless_host();
     let (send, actions) = mpsc::channel();
     host.render.event_tx = send;
-    let original = TabId(1);
-    let newly_attached = TabId(2);
+    let original = ViewId(1);
+    let newly_attached = ViewId(2);
+    let original_tab = TabId(10);
+    let attached_tab = TabId(20);
     let term = || TestTerm::new_80x24().inner;
     let (original_endpoint, _original_pty, _original_reader) =
         test_pty(original, term(), "exec cat");
@@ -431,11 +434,19 @@ fn finishing_a_single_tab_close_does_not_close_a_newly_attached_tab() {
         .endpoints
         .insert(newly_attached, attached_endpoint);
     host.input.active_tab = Some(newly_attached);
+    {
+        let mut state = host.render.input_state.lock();
+        state.splits.add_single_tab(original_tab, original, None);
+        state
+            .splits
+            .add_single_tab(attached_tab, newly_attached, None);
+        state.tab_order = state.splits.tab_ids();
+    }
     host.input.closing_tabs.insert(original);
     super::recording::finalize_recordings_before_close(&mut host, vec![original]);
     assert!(matches!(
         actions.try_recv(),
-        Ok(RenderEvent::CloseTabAfterRecordings(tab)) if tab == original
+        Ok(RenderEvent::CloseTabAfterRecordings(tab)) if tab == original_tab
     ));
     assert_eq!(host.input.active_tab, Some(newly_attached));
     assert!(host.modals.confirmation.is_none());
@@ -464,9 +475,12 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
         (true, true, false),
     ] {
         let (mut host, events) = headless_host();
-        let closing = TabId(1);
-        let keep = TabId(2);
-        let late = TabId(3);
+        let closing = ViewId(1);
+        let keep = ViewId(2);
+        let late = ViewId(3);
+        let closing_tab = TabId(10);
+        let keep_tab = TabId(20);
+        let late_tab = TabId(30);
         let mut renderer = connect_renderer(&mut host, keep);
         let worker = Arc::new(terminal41::TerminalThread::new());
         let (mut endpoint, pty, mut output) = test_pty_with_wakeup(
@@ -509,9 +523,15 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
                 |_| {},
             )
             .unwrap();
-        renderer.accept_startup_tabs(vec![
-            tab_from_pty(closing, &endpoint, pty, worker.clone()),
-            tab_from_pty(keep, &keeper, keep_pty, Default::default()),
+        renderer.accept_startup_tabs_with_ids(vec![
+            (
+                closing_tab,
+                tab_from_pty(closing, &endpoint, pty, worker.clone()),
+            ),
+            (
+                keep_tab,
+                tab_from_pty(keep, &keeper, keep_pty, Default::default()),
+            ),
         ]);
         host.input.endpoints.insert(closing, endpoint);
         host.input.endpoints.insert(keep, keeper);
@@ -528,9 +548,9 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
             std::thread::sleep(Duration::from_millis(1));
         }
         if close_others {
-            super::events::request_close_other_tabs(&mut host, keep);
+            super::events::request_close_other_tabs(&mut host, keep_tab);
         } else {
-            super::events::request_close_tab(&mut host, closing);
+            super::events::request_close_tab(&mut host, closing_tab);
         }
         renderer.drain_render_events();
         deliver_window_messages(&mut host, &events);
@@ -571,6 +591,7 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
             host.render
                 .transfer_tx
                 .send(TabTransfer::Attach {
+                    tab_id: late_tab,
                     tab: Arc::new(TabAttachment::new(tab_from_pty(
                         late,
                         &attached,
@@ -618,8 +639,8 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
         assert_eq!(
             host.render.input_state.lock().tab_order,
             [
-                (!keeper_exits).then_some(keep),
-                late_arrives.then_some(late)
+                (!keeper_exits).then_some(keep_tab),
+                late_arrives.then_some(late_tab)
             ]
             .into_iter()
             .flatten()
@@ -665,7 +686,7 @@ fn canceled_paste_keeps_only_mouse_releases_the_child_is_owed() {
     use std::time::Instant;
 
     let (mut host, events) = headless_host();
-    let tab = TabId(1);
+    let tab = ViewId(1);
     let mut term = TestTerm::new_80x24();
     term.clipboard = clip41::Clipboard::in_memory();
     term.clipboard.set(ClipboardKind::Clipboard, "paste");
@@ -747,7 +768,7 @@ fn tab_menu_presses_do_not_reach_the_terminal_below_it() {
 
     for mouse_reporting in [false, true] {
         let (mut host, _) = headless_host();
-        let id = TabId(1);
+        let id = ViewId(1);
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.clipboard = clip41::Clipboard::in_memory();
         term.clipboard.set(ClipboardKind::Clipboard, "clipboard");
@@ -767,7 +788,7 @@ fn tab_menu_presses_do_not_reach_the_terminal_below_it() {
             state.cell_width = 8;
             state.cell_height = 16;
             state.tab_context_menu = Some(renderer41::TabContextMenu {
-                tab_id: id,
+                tab_id: TabId(1),
                 x: 32.0,
                 hovered_item: None,
             });
@@ -796,7 +817,8 @@ fn tab_and_gutter_menus_replace_each_other_and_route_the_visible_action() {
     use crate::app_events::AppEvent;
 
     let (mut host, actions) = headless_host();
-    let tab = TabId(1);
+    let tab = ViewId(1);
+    let tab_bar_id = TabId(10);
     let mut term = TestTerm::new(10, 4, 100, 16, 8);
     term.clipboard = clip41::Clipboard::in_memory();
     term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07ab\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
@@ -807,7 +829,8 @@ fn tab_and_gutter_menus_replace_each_other_and_route_the_visible_action() {
     host.input.active_tab = Some(tab);
     {
         let mut state = host.render.input_state.lock();
-        state.tab_order = vec![tab];
+        state.tab_order = vec![tab_bar_id];
+        state.splits.add_single_tab(tab_bar_id, tab, None);
         state.tab_count = 1;
         state.cell_width = 8;
         state.cell_height = 16;
@@ -871,7 +894,7 @@ fn tab_and_gutter_menus_replace_each_other_and_route_the_visible_action() {
     assert!(matches!(
         actions.try_recv(),
         Ok(AppEvent::WindowLifecycle(_, crate::app_events::WindowLifecycleEvent::MoveTab(id, TabDestination::NewWindow(None))))
-            if id == tab
+            if id == tab_bar_id
     ));
 }
 
@@ -881,7 +904,7 @@ fn terminal_mouse_protocol_ignores_chrome_and_unmatched_releases() {
     use std::time::Duration;
 
     let (mut host, _) = headless_host();
-    let id = TabId(1);
+    let id = ViewId(1);
     let mut terminal = TestTerm::new_80x24();
     terminal.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
     let (endpoint, _pty, mut reader) = ready_echo_pty(id, terminal.inner);
@@ -890,7 +913,8 @@ fn terminal_mouse_protocol_ignores_chrome_and_unmatched_releases() {
     host.input.active_tab = Some(id);
     {
         let mut state = host.render.input_state.lock();
-        state.tab_order = vec![id];
+        state.tab_order = vec![TabId(1)];
+        state.splits.add_single_tab(TabId(1), id, None);
         state.tab_count = 1;
         state.cell_width = 8;
         state.cell_height = 16;
@@ -923,7 +947,7 @@ fn outside_middle_press_dismisses_tab_menu_without_reporting_the_click() {
     use std::time::Duration;
 
     let (mut host, _) = headless_host();
-    let id = TabId(1);
+    let id = ViewId(1);
     let mut term = TestTerm::new_80x24();
     term.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
     let (endpoint, _pty, mut reader) = ready_echo_pty(id, term.inner);
@@ -932,12 +956,13 @@ fn outside_middle_press_dismisses_tab_menu_without_reporting_the_click() {
     host.input.active_tab = Some(id);
     {
         let mut state = host.render.input_state.lock();
-        state.tab_order = vec![id];
+        state.tab_order = vec![TabId(1)];
+        state.splits.add_single_tab(TabId(1), id, None);
         state.tab_count = 1;
         state.cell_width = 8;
         state.cell_height = 16;
         state.tab_context_menu = Some(renderer41::TabContextMenu {
-            tab_id: id,
+            tab_id: TabId(1),
             x: 32.0,
             hovered_item: None,
         });
@@ -967,7 +992,7 @@ fn outside_middle_press_dismisses_menus_without_pasting_primary_selection() {
     use std::time::Duration;
 
     let (mut host, _) = headless_host();
-    let tab = TabId(1);
+    let tab = ViewId(1);
     let mut term = TestTerm::new_80x24();
     term.clipboard = clip41::Clipboard::in_memory();
     term.clipboard.set(ClipboardKind::Primary, "primary text");
@@ -976,12 +1001,13 @@ fn outside_middle_press_dismisses_menus_without_pasting_primary_selection() {
     host.input.active_tab = Some(tab);
     {
         let mut state = host.render.input_state.lock();
-        state.tab_order = vec![tab];
+        state.tab_order = vec![TabId(1)];
+        state.splits.add_single_tab(TabId(1), tab, None);
         state.cell_width = 8;
         state.cell_height = 16;
         state.gutter_width = 12;
         state.tab_context_menu = Some(renderer41::TabContextMenu {
-            tab_id: tab,
+            tab_id: TabId(1),
             x: 32.0,
             hovered_item: None,
         });
@@ -994,7 +1020,7 @@ fn outside_middle_press_dismisses_menus_without_pasting_primary_selection() {
     assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
 
     host.render.input_state.lock().gutter_popup = Some(renderer41::GutterPopup {
-        tab_id: tab,
+        view_id: tab,
         text: Default::default(),
         anchor_x: 32.0,
         anchor_y: 48.0,
@@ -1025,7 +1051,7 @@ fn a_new_shell_uses_home_after_the_launch_directory_disappears() {
     std::fs::create_dir(&initial).unwrap();
     std::fs::create_dir(&home).unwrap();
     let (pty, _writer, mut reader) = pty_pipe41::Pty::spawn_with_options(
-        TabId(1),
+        ViewId(1),
         TEST_GEOMETRY,
         PtyLaunchOptions {
             command: Some(LaunchCommand::Argv(vec![
@@ -1079,7 +1105,7 @@ fn a_new_shell_uses_home_after_the_launch_directory_disappears() {
     let launch = prepare(source).unwrap();
     assert_eq!(launch.cwd.as_deref(), Some(home.as_path()));
     let (_child, _writer, mut reader) = pty_pipe41::Pty::spawn_with_options(
-        TabId(2),
+        ViewId(2),
         TEST_GEOMETRY,
         PtyLaunchOptions {
             command: Some(LaunchCommand::Argv(vec![
@@ -1105,8 +1131,8 @@ fn a_new_shell_uses_home_after_the_launch_directory_disappears() {
 #[test]
 fn recording_confirmation_cannot_start_on_the_replacement_tab() {
     let (mut host, _) = headless_host();
-    let original = TabId(1);
-    let replacement = TabId(2);
+    let original = ViewId(1);
+    let replacement = ViewId(2);
     let (endpoint, _original_pty, _original_reader) =
         test_pty(original, TestTerm::new_80x24().inner, "exec cat");
     host.input.endpoints.insert(original, endpoint);
@@ -1155,7 +1181,7 @@ fn history_mutation_removes_selected_completions_from_every_tab() {
         ..Default::default()
     };
     let mut ptys = Vec::new();
-    for id in [TabId(1), TabId(2)] {
+    for id in [ViewId(1), ViewId(2)] {
         let (mut endpoint, pty, reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
         ptys.push((pty, reader));
         let editor = &mut endpoint.shell_editor.editor;
@@ -1189,7 +1215,7 @@ fn selection_copy_waits_for_success_and_keeps_a_new_selection() {
     use crate::app_events::AppEvent;
 
     let (mut host, replies) = headless_host();
-    let tab = TabId(1);
+    let tab = ViewId(1);
     let mut term = TestTerm::new_80x24();
     term.clipboard = clip41::Clipboard::in_memory();
     let (mut endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
@@ -1282,8 +1308,8 @@ fn focus_reports_follow_the_active_tab_without_resetting_its_viewport() {
         host.input.endpoints.insert(id, endpoint);
         (pty, reader)
     };
-    let a = TabId(1);
-    let b = TabId(2);
+    let a = ViewId(1);
+    let b = ViewId(2);
     let (_pty_a, mut reader_a) = attach(&mut host, a);
     let (_pty_b, mut reader_b) = attach(&mut host, b);
 
@@ -1322,7 +1348,7 @@ fn focus_reports_follow_the_active_tab_without_resetting_its_viewport() {
 #[test]
 fn canceling_recording_close_resumes_pending_permissions() {
     let (mut host, _) = headless_host();
-    let id = TabId(1);
+    let id = ViewId(1);
     let (endpoint, _pty, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
     host.input.endpoints.insert(id, endpoint);
     host.input.active_tab = Some(id);
@@ -1350,9 +1376,10 @@ fn a_new_transfer_window_delivers_queued_text_only_when_its_tab_attaches() {
     let (mut host, _) = headless_host();
     let (events, actions) = std::sync::mpsc::channel();
     host.render.event_tx = events;
-    let id = TabId(4);
+    let tab_id = TabId(40);
+    let id = ViewId(4);
     host.input.new_tab_input = Some(NewTabInput {
-        transferring_tab: Some(id),
+        transferring_tab: Some(tab_id),
         ..Default::default()
     });
     host.handle_window_event(
@@ -1365,7 +1392,7 @@ fn a_new_transfer_window_delivers_queued_text_only_when_its_tab_attaches() {
             .try_iter()
             .all(|action| !matches!(action, crate::renderer::RenderEvent::SpawnNewTab(..)))
     );
-    host.finish_input_transfer(TabId(2));
+    host.finish_input_transfer(TabId(20), ViewId(2));
     assert!(
         host.input
             .new_tab_input
@@ -1381,8 +1408,8 @@ fn a_new_transfer_window_delivers_queued_text_only_when_its_tab_attaches() {
     )];
     endpoint.launch.environment = Some(environment.clone().into());
     host.input.endpoints.insert(id, endpoint);
-    host.finish_input_transfer(id);
-    host.finish_input_transfer(id);
+    host.finish_input_transfer(tab_id, id);
+    host.finish_input_transfer(tab_id, id);
     let launch = actions
         .try_iter()
         .find_map(|action| match action {
@@ -1402,7 +1429,7 @@ fn session_stops_posting_startup_redraws_at_gpu_handoff() {
     use crate::session::notify_snapshot_ready;
 
     let (mut host, events) = headless_host();
-    let tab_id = TabId(1);
+    let tab_id = ViewId(1);
     let (endpoint, _pty, _reader) = test_pty(
         tab_id,
         terminal41::test_support::TestTerm::new_80x24().inner,
@@ -1453,7 +1480,7 @@ fn palette_owns_mouse_motion_wheel_and_release_until_dismissed() {
     use std::time::Duration;
 
     let (mut host, _) = headless_host();
-    let tab_id = TabId(1);
+    let tab_id = ViewId(1);
     let mut term = terminal41::test_support::TestTerm::new_80x24();
     term.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
     let (endpoint, _pty, mut reader) = ready_echo_pty(tab_id, term.inner);
@@ -1496,7 +1523,7 @@ fn palette_owns_mouse_motion_wheel_and_release_until_dismissed() {
 #[test]
 fn ctrl_click_routes_full_osc8_url_to_permission_review() {
     let (mut host, _) = headless_host();
-    let tab = TabId(1);
+    let tab = ViewId(1);
     let url = format!("https://example.test/{}?tail=END", "x".repeat(4030));
     let mut terminal = TestTerm::new_80x24();
     terminal.process(format!("\x1b[?1049h\x1b]8;;{url}\x07link\x1b]8;;\x07").as_bytes());
@@ -1508,7 +1535,8 @@ fn ctrl_click_routes_full_osc8_url_to_permission_review() {
         state.cell_width = 8;
         state.cell_height = 16;
         state.tab_count = 1;
-        state.tab_order = vec![tab];
+        state.tab_order = vec![TabId(1)];
+        state.splits.add_single_tab(TabId(1), tab, None);
     }
     host.keyboard.modifiers = ModifiersState::CONTROL;
     handle_cursor_moved(&mut host, 12.0, 32.0, false);

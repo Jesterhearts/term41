@@ -11,6 +11,7 @@ use crate::window_host::InputState;
 use crate::window_host::TabDrag;
 use crate::window_host::TabDropSlot;
 use crate::window_host::TabId;
+use crate::window_host::ViewId;
 use crate::window_host::command_editor_view_for_input_tab;
 use crate::window_host::tab_bar_entries;
 
@@ -56,7 +57,7 @@ impl PresentedTabBar {
 impl FramePresentationState {
     pub(crate) fn capture(
         state: &mut InputState,
-        editing_tab: Option<TabId>,
+        editing_tab: Option<ViewId>,
         image_tooltips_possible: bool,
     ) -> Self {
         // A pointer move must wake the renderer even before a named image has

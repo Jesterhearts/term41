@@ -13,8 +13,8 @@ use terminal41::ShellHistoryFile;
 
 use super::CommandEditorContext;
 use super::InputEndpoint;
-use super::TabId;
 use super::TabMessage;
+use super::ViewId;
 use super::WindowHost;
 use super::WindowMessage;
 use crate::history_runtime;
@@ -263,7 +263,7 @@ impl MergedHistory {
 
 pub(crate) fn command_editor_history_entries(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     config: &CommandEditorConfig,
     context: &CommandEditorContext,
 ) -> Arc<[HistoryEntry]> {
@@ -285,7 +285,7 @@ fn update_shell_history_provider(endpoint: &mut InputEndpoint) {
 
 fn shell_history_entries(
     host: &mut WindowHost,
-    tab_id: TabId,
+    tab_id: ViewId,
     config: &CommandEditorConfig,
     context: &CommandEditorContext,
 ) -> Arc<[HistoryEntry]> {
@@ -600,7 +600,7 @@ mod tests {
     #[cfg(all(test, unix))]
     fn test_history_entries(
         host: &mut WindowHost,
-        tab: TabId,
+        tab: ViewId,
         config: &CommandEditorConfig,
         cwd: Option<&Path>,
     ) -> Arc<[HistoryEntry]> {
@@ -612,7 +612,7 @@ mod tests {
     #[cfg(all(test, unix))]
     fn test_shell_history_entries(
         host: &mut WindowHost,
-        tab: TabId,
+        tab: ViewId,
         config: &CommandEditorConfig,
     ) -> Arc<[HistoryEntry]> {
         let context = test_editor_context(host, tab);
@@ -622,7 +622,7 @@ mod tests {
     #[cfg(all(test, unix))]
     fn test_editor_context(
         host: &WindowHost,
-        tab: TabId,
+        tab: ViewId,
     ) -> CommandEditorContext {
         let terminal = host.input.endpoints[&tab].terminal.lock();
         crate::window_host::command_editor::command_editor_view_context(&terminal)
@@ -654,7 +654,7 @@ mod tests {
             let (mut host, events) = super::super::test_support::headless_host();
             host.render.input_state.lock().command_editor_config =
                 config.command_editor.clone().into();
-            let tab_id = TabId(index);
+            let tab_id = ViewId(index);
             let session = session::spawn_session(
                 session::SessionRequest {
                     id: tab_id,
@@ -740,7 +740,7 @@ mod tests {
         )
             .as_bytes(),
         );
-        let id = TabId(1);
+        let id = ViewId(1);
         let (mut endpoint, _pty, _reader) =
             super::super::test_support::test_pty(id, term.inner, "exec cat");
         endpoint.shell_editor.shell = Some(hooks41::Shell::PowerShell);
@@ -846,7 +846,7 @@ mod tests {
                 crate::app_events::WindowEventSender::discarded_for_test(),
             );
         assert!(host.command.history_writer.is_running());
-        let id = TabId(1);
+        let id = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test"));
         term.process(
@@ -957,7 +957,7 @@ mod tests {
             ..Default::default()
         };
         host.render.input_state.lock().command_editor_config = config.clone().into();
-        let id = TabId(1);
+        let id = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test"));
         let (endpoint, _pty, _reader) =
@@ -1051,31 +1051,31 @@ mod tests {
         );
         for (id, format, contents, expected) in [
             (
-                TabId(1),
+                ViewId(1),
                 "bash",
                 b"#1700000000\necho bash\n".as_slice(),
                 &["echo bash"][..],
             ),
             (
-                TabId(2),
+                ViewId(2),
                 "zsh",
                 b": 1700000000:0;echo zsh\n".as_slice(),
                 &["echo zsh"][..],
             ),
             (
-                TabId(3),
+                ViewId(3),
                 "bash=3B",
                 capped.as_slice(),
                 &["echo custom\n#1700000002\nlast line"][..],
             ),
             (
-                TabId(4),
+                ViewId(4),
                 "bash-lines=C3",
                 b"echo first\n#1700000001\necho second\n".as_slice(),
                 &["echo first", "#1700000001", "echo second"][..],
             ),
             (
-                TabId(5),
+                ViewId(5),
                 "bash-lines=C3",
                 b"echo plain prefix\n\xC31700000000\nprintf 'first\n#1700000001\nsecond'\n\
               \xC31700000002\ncat <<'EOF'\necho heredoc payload\nEOF\necho plain tail\n"
@@ -1083,13 +1083,13 @@ mod tests {
                 &["echo plain prefix", "printf 'first\n#1700000001\nsecond'"][..],
             ),
             (
-                TabId(6),
+                ViewId(6),
                 "bash-unframed",
                 b"printf '%s\\n' 'first\necho only quoted text\nlast'\n".as_slice(),
                 &[][..],
             ),
             (
-                TabId(7),
+                ViewId(7),
                 "bash-unframed=3B",
                 b"echo unframed prefix\n;1700000000\nprintf 'first\nsecond'\n;1700000001\n\
               echo unframed tail\necho fragment\n"
@@ -1165,7 +1165,7 @@ mod tests {
     fn directory_history_loads_independently_and_failure_refreshes_the_active_editor() {
         use crate::app_events::AppEvent;
 
-        let id = TabId(1);
+        let id = ViewId(1);
         let (mut host, events, _pty, _reader) = super::super::test_support::echo_editor_pty(id);
         let root = tempfile::tempdir().unwrap();
         let mut directories = ["first", "second", "active"].map(|name| root.path().join(name));

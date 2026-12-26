@@ -14,7 +14,7 @@ use crate::window_host::InputEndpoint;
 use crate::window_host::KeyboardRuntime;
 use crate::window_host::MouseDelivery;
 use crate::window_host::MouseReportPosition;
-use crate::window_host::TabId;
+use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
 use crate::window_host::geometry::LayoutMetrics;
 use crate::window_host::geometry::TerminalViewportGeometry;
@@ -35,7 +35,7 @@ pub(super) fn terminal_mouse_button(button: MouseButton) -> Option<TermMouseButt
 
 pub(crate) fn release_tab_mouse_buttons(
     host: &mut WindowHost,
-    tab: TabId,
+    tab: ViewId,
 ) {
     for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
         if let std::collections::hash_map::Entry::Occupied(entry) =
@@ -134,7 +134,7 @@ pub(super) fn report_mouse_press_to_app(
 
 pub(super) fn release_reported_mouse_button(
     host: &mut WindowHost,
-    tab: TabId,
+    tab: ViewId,
     button: TermMouseButton,
     pos: MouseReportPosition,
     delivery: &MouseDelivery,
@@ -247,7 +247,7 @@ pub(super) fn send_reported_mouse_button(
 
 pub(super) fn finish_mouse_report(
     host: &mut WindowHost,
-    tab: TabId,
+    tab: ViewId,
     report: MouseReportOutcome,
 ) -> Option<MouseDelivery> {
     if report.pointer_changed && host.input.active_tab == Some(tab) {

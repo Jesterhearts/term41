@@ -85,6 +85,7 @@ use crate::window_host::SoftwareRendererUpdate;
 use crate::window_host::SurfaceMessage;
 use crate::window_host::TabId;
 use crate::window_host::TabLifecycleMessage;
+use crate::window_host::ViewId;
 use crate::window_host::WindowMessage;
 #[cfg(all(test, any(unix, feature = "hardware-accelerated")))]
 use crate::window_host::headless_host;
@@ -122,6 +123,14 @@ pub(crate) fn reorder_tab<T>(
     )
 }
 
+/// Tab close target paired with the views the window thread marked closing,
+/// so the renderer can cancel those view marks even if the tab already left.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TabCloseRequest {
+    pub(crate) tab_id: TabId,
+    pub(crate) views: Vec<ViewId>,
+}
+
 /// Ordered window actions sent to the rendering thread. Terminal bells use
 /// a separate coalesced notification because the PTY can generate them.
 #[derive(Debug)]
@@ -138,12 +147,12 @@ pub(crate) enum RenderEvent {
         tab_id: TabId,
         destination: TabReorderDestination,
     },
-    CloseTab(TabId),
-    DiscardFailedTab(TabId),
+    CloseTab(TabCloseRequest),
+    DiscardFailedTab(ViewId),
     TabLaunchFailureHandled(u64),
     CloseOtherTabs {
         keep: TabId,
-        closing: Vec<TabId>,
+        closing: Vec<TabCloseRequest>,
     },
     ReviewQuitWindow,
     ReturnUnpresentedTab(TabId),
@@ -151,9 +160,9 @@ pub(crate) enum RenderEvent {
     QuitRecordingsCanceled,
     CancelQuitWindow,
     CommitQuitWindow,
-    CloseWindowConfirmed(Vec<TabId>),
+    CloseWindowConfirmed(Vec<ViewId>),
     CloseWindowConfirmationCanceled,
-    CloseWindowAfterRecordings(Vec<TabId>),
+    CloseWindowAfterRecordings(Vec<ViewId>),
     CloseTabAfterRecordings(TabId),
     CloseOtherTabsAfterRecordings {
         keep: TabId,
@@ -273,10 +282,11 @@ struct SessionState {
 
     tabs: Vec<Tab>,
     splits: TabSplits,
-    uncommitted_attachments: HashMap<TabId, Weak<TabAttachment>>,
+    uncommitted_attachments: HashMap<TabId, (ViewId, Weak<TabAttachment>)>,
     pending_departures: usize,
     startup_complete: bool,
-    active_tab_id: TabId,
+    initial_tab_id: Option<(TabId, ViewId)>,
+    active_tab_id: ViewId,
     launch_directory: Option<PathBuf>,
     font_system: FontSystem,
 
@@ -345,7 +355,7 @@ impl RenderHost {
         config: Config,
         input_state: Arc<Mutex<InputState>>,
         render_thread_handle: Arc<term41::RenderWake>,
-        initial_tab_id: TabId,
+        initial_tab_id: ViewId,
         launch_directory: Option<PathBuf>,
     ) -> Self {
         let script_presentation = ScriptPresentation::new(&config, render_thread_handle.clone());
@@ -365,6 +375,7 @@ impl RenderHost {
                 uncommitted_attachments: HashMap::new(),
                 pending_departures: 0,
                 startup_complete: false,
+                initial_tab_id: None,
                 active_tab_id: initial_tab_id,
                 launch_directory,
                 font_system,
@@ -384,6 +395,14 @@ impl RenderHost {
                 close: close::WindowClose::default(),
             },
         }
+    }
+
+    pub(crate) fn set_initial_tab_id(
+        &mut self,
+        tab_id: TabId,
+        view_id: ViewId,
+    ) {
+        self.session.initial_tab_id = Some((tab_id, view_id));
     }
 
     // -- Main loop ----------------------------------------------------------
@@ -786,7 +805,14 @@ impl RenderHost {
         self.session.drain_child_exit_notifications();
     }
 
-    pub(crate) fn active_tab_for_test(&self) -> Option<TabId> {
+    pub(crate) fn accept_startup_tabs_with_ids(
+        &mut self,
+        startup_tabs: Vec<(TabId, Tab)>,
+    ) {
+        self.session.accept_startup_tabs_with_ids(startup_tabs);
+    }
+
+    pub(crate) fn active_tab_for_test(&self) -> Option<ViewId> {
         self.session.active_tab_for_test()
     }
 
@@ -900,15 +926,32 @@ impl SessionState {
         &mut self,
         startup_tabs: Vec<Tab>,
     ) {
-        for tab in &startup_tabs {
+        let initial_tab = self.initial_tab_id.take();
+        let pairs = startup_tabs
+            .into_iter()
+            .map(|tab| {
+                let tab_id = initial_tab
+                    .filter(|(_, view_id)| *view_id == tab.id)
+                    .map_or_else(session::next_tab_id, |(tab_id, _)| tab_id);
+                (tab_id, tab)
+            })
+            .collect();
+        self.accept_startup_tabs_with_ids(pairs);
+    }
+
+    pub(crate) fn accept_startup_tabs_with_ids(
+        &mut self,
+        startup_tabs: Vec<(TabId, Tab)>,
+    ) {
+        self.initial_tab_id = None;
+        self.tabs.clear();
+        self.splits = TabSplits::default();
+        for (tab_id, tab) in startup_tabs {
             // The renderer now wakes for snapshots and requests redraws while
             // the software surface is still presenting.
             tab.route.set_startup_redraw(None);
-        }
-        self.tabs = startup_tabs;
-        self.splits = TabSplits::default();
-        for tab in &self.tabs {
-            self.splits.add_single_tab(tab.id, None);
+            self.splits.add_single_tab(tab_id, tab.id, None);
+            self.tabs.push(tab);
         }
         self.startup_complete = true;
         if self.tabs.is_empty() {
@@ -948,35 +991,42 @@ impl SessionState {
             && let Ok(transfer) = self.transfer_rx.try_recv()
         {
             match transfer {
-                TabTransfer::Detach(id) => {
+                TabTransfer::Detach(tab_id) => {
                     if self.close.recordings_pending() {
                         self.proxy
-                            .send_lifecycle_event(WindowLifecycleEvent::TabDetached(id, None));
+                            .send_lifecycle_event(WindowLifecycleEvent::TabDetached(tab_id, None));
                         continue;
                     }
-                    let tab = self.tabs.iter().position(|tab| tab.id == id).map(|idx| {
-                        self.pending_departures += 1;
-                        let next_tab_id = self
-                            .splits
-                            .tabs()
-                            .iter()
-                            .position(|tab| tab.tab_id == id)
-                            .and_then(|tab_idx| {
-                                self.splits.tabs().get(tab_idx + 1).map(|tab| tab.tab_id)
-                            })
-                            .or_else(|| self.tabs.get(idx + 1).map(|tab| tab.id));
-                        let restore = crate::tab_transfer::TabRestore {
-                            before: next_tab_id,
-                            was_active: self.active_tab_id == id,
-                        };
-                        let (tab, removal) = self.take_tab(idx, false);
-                        self.sync_after_tabs_removed(idx, removal);
-                        crate::tab_transfer::DetachedTab { tab, restore }
-                    });
+                    let detached = self
+                        .splits
+                        .tab(tab_id)
+                        .filter(|tab| !tab.tree.is_split())
+                        .map(|tab| tab.focused_pane())
+                        .and_then(|view_id| self.tabs.iter().position(|tab| tab.id == view_id))
+                        .map(|idx| {
+                            let view_id = self.tabs[idx].id;
+                            self.pending_departures += 1;
+                            let next_tab_id = self
+                                .splits
+                                .tabs()
+                                .iter()
+                                .position(|tab| tab.tab_id == tab_id)
+                                .and_then(|tab_idx| {
+                                    self.splits.tabs().get(tab_idx + 1).map(|tab| tab.tab_id)
+                                });
+                            let restore = crate::tab_transfer::TabRestore {
+                                before: next_tab_id,
+                                was_active: self.active_tab_id == view_id,
+                            };
+                            let (tab, removal) = self.take_tab(idx, false);
+                            self.sync_after_tabs_removed(idx, removal);
+                            crate::tab_transfer::DetachedTab { tab, restore }
+                        });
                     self.proxy
-                        .send_lifecycle_event(WindowLifecycleEvent::TabDetached(id, tab));
+                        .send_lifecycle_event(WindowLifecycleEvent::TabDetached(tab_id, detached));
                 }
                 TabTransfer::Attach {
+                    tab_id,
                     tab,
                     before,
                     focus_generation,
@@ -987,18 +1037,21 @@ impl SessionState {
                     };
                     attached.window_sync_epoch = None;
                     attached.synced_grid = None;
-                    let id = attached.id;
+                    let view_id = attached.id;
                     if recover_on_stop {
                         self.uncommitted_attachments
-                            .retain(|_, slot| slot.strong_count() != 0);
+                            .retain(|_, (_, slot)| slot.strong_count() != 0);
                         self.uncommitted_attachments
-                            .insert(id, Arc::downgrade(&tab));
+                            .insert(tab_id, (view_id, Arc::downgrade(&tab)));
                     }
                     let idx = before
-                        .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
+                        .and_then(|anchor| self.splits.focused_pane_of_tab(anchor))
+                        .and_then(|anchor_view| {
+                            self.tabs.iter().position(|tab| tab.id == anchor_view)
+                        })
                         .unwrap_or(self.tabs.len());
                     self.tabs.insert(idx, attached);
-                    self.splits.add_single_tab(id, before);
+                    self.splits.add_single_tab(tab_id, view_id, before);
                     let attached = &self.tabs[idx];
                     // The source can already have adopted a higher scrollback
                     // limit before this renderer receives its reload event.
@@ -1008,29 +1061,31 @@ impl SessionState {
                         let state = self.input_state.lock();
                         let generation = state.tab_focus_generation;
                         if self.tabs.len() == 1 || focus_generation == Some(generation) {
-                            self.active_tab_id = id;
+                            self.active_tab_id = view_id;
                             Some(generation)
                         } else {
                             None
                         }
                     };
-                    if self.active_tab_id == id {
-                        self.splits.focus_pane(id);
+                    if self.active_tab_id == view_id {
+                        self.splits.focus_pane(view_id);
                     }
                     let grid_size = self.current_window_grid_size();
-                    if self.active_tab_id != id || grid_size.is_none() {
+                    if self.active_tab_id != view_id || grid_size.is_none() {
                         // Background tabs keep their grid until selected, but
                         // the terminal and PTY need the destination cell size.
                         update_terminal_cell_dimensions(attached, &self.font_system);
                     }
-                    if self.active_tab_id == id {
+                    if self.active_tab_id == view_id {
                         self.reconcile_active_tab_grid();
                     } else {
+                        self.sync_pane_host_resize_permissions();
                         self.sync_input_state();
                     }
                     self.proxy
                         .send_lifecycle_event(WindowLifecycleEvent::TabAttached {
-                            id,
+                            id: tab_id,
+                            view_id,
                             activated_at,
                         });
                 }
@@ -1038,10 +1093,8 @@ impl SessionState {
                     self.pending_departures -= 1;
                     self.exit_if_no_tabs_or_launches();
                 }
-                TabTransfer::Close(id) => {
-                    if let Some(idx) = self.tabs.iter().position(|tab| tab.id == id) {
-                        self.close_tab(idx);
-                    }
+                TabTransfer::Close(tab_id) => {
+                    self.close_tab_group(tab_id);
                 }
             }
         }
@@ -1055,7 +1108,7 @@ impl SessionState {
     }
 
     #[cfg(all(test, unix))]
-    pub(crate) fn active_tab_for_test(&self) -> Option<TabId> {
+    pub(crate) fn active_tab_for_test(&self) -> Option<ViewId> {
         self.active_tab().map(|tab| tab.id)
     }
 
@@ -1135,12 +1188,7 @@ impl SessionState {
                 self.enqueue_tab_launch(launch, *focus_request);
             }
             RenderEvent::SetActiveTab(tab_id, focus_request) => {
-                let target_pane = self
-                    .splits
-                    .focused_pane_of_tab(*tab_id)
-                    .or_else(|| self.splits.contains_pane(*tab_id).then_some(*tab_id))
-                    .or_else(|| self.tabs.iter().find(|t| t.id == *tab_id).map(|t| t.id));
-                if let Some(pane_id) = target_pane {
+                if let Some(pane_id) = self.splits.focused_pane_of_tab(*tab_id) {
                     self.activate_pane(pane_id);
                 }
                 self.proxy
@@ -1153,9 +1201,7 @@ impl SessionState {
                 tab_id,
                 destination,
             } => {
-                let split_changed = self.splits.reorder(*tab_id, *destination);
-                let flat_changed = reorder_tab(&mut self.tabs, |tab| tab.id, *tab_id, *destination);
-                if split_changed || flat_changed {
+                if self.splits.reorder(*tab_id, *destination) {
                     self.sync_input_state();
                 }
             }
@@ -1183,7 +1229,7 @@ impl SessionState {
             RenderEvent::RestoreConfiguredBackground(generation) => {
                 self.restore_configured_background(*generation);
             }
-            RenderEvent::CloseTab(tab_id) => self.request_close_tab(*tab_id),
+            RenderEvent::CloseTab(request) => self.request_close_tab(request),
             RenderEvent::DiscardFailedTab(tab_id) => {
                 if let Some(idx) = self.tabs.iter().position(|tab| tab.id == *tab_id) {
                     self.close_tab(idx);
@@ -1353,7 +1399,7 @@ impl SessionState {
             .layout_for_pane(self.active_tab_id, content_rect, self.layout_constraints())
     }
 
-    fn visible_pane_ids(&self) -> Vec<TabId> {
+    fn visible_pane_ids(&self) -> Vec<ViewId> {
         if self.tabs.is_empty() {
             return Vec::new();
         }
@@ -1398,7 +1444,7 @@ impl SessionState {
             );
             let epoch = Some(self.window_resize_epoch);
             for slot in &layout.panes {
-                let pane_id = TabId(slot.view_id.0);
+                let pane_id = slot.view_id;
                 let grid = view41::view_grid_dimensions(
                     &self.font_system,
                     self.config.gutter,
@@ -1450,7 +1496,7 @@ impl SessionState {
 
     fn handle_child_exited(
         &mut self,
-        tab_id: TabId,
+        tab_id: ViewId,
     ) {
         if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
             let route = &self.tabs[idx].route;
@@ -1611,7 +1657,7 @@ impl SessionState {
         if gutter_changed && !self.config.gutter {
             let popup = self.input_state.lock().gutter_popup.take();
             if let Some(popup) = popup
-                && let Some(tab) = self.tabs.iter().find(|tab| tab.id == popup.tab_id)
+                && let Some(tab) = self.tabs.iter().find(|tab| tab.id == popup.view_id)
             {
                 tab.terminal.lock().clear_selection();
                 tab.terminal_thread.wake.notify_one();
@@ -1703,7 +1749,7 @@ impl SessionState {
 
     fn handle_bell(
         &mut self,
-        tab_id: TabId,
+        tab_id: ViewId,
     ) {
         if !self.visible_pane_ids().contains(&tab_id) {
             return;
@@ -1734,15 +1780,8 @@ impl SessionState {
         &mut self,
         editor_sync: CommandEditorConfigSync,
     ) {
-        let tab_order: Vec<TabId> = if self.splits.tab_count() > 0 {
-            self.splits.tab_ids()
-        } else {
-            self.tabs.iter().map(|tab| tab.id).collect()
-        };
-        let active_tab_bar_id = self
-            .splits
-            .tab_id_for_pane(self.active_tab_id)
-            .or_else(|| self.active_tab().map(|tab| tab.id));
+        let tab_order = self.splits.tab_ids();
+        let active_tab_bar_id = self.splits.tab_id_for_pane(self.active_tab_id);
         let visible_panes = self.visible_pane_ids();
         let active_split_layout = self.active_split_layout();
         let mut input_state = self.input_state.lock();
@@ -1821,7 +1860,7 @@ impl SessionState {
 
     fn activate_pane(
         &mut self,
-        pane_id: TabId,
+        pane_id: ViewId,
     ) {
         if !self.tabs.iter().any(|tab| tab.id == pane_id) {
             return;
@@ -1844,22 +1883,20 @@ impl SessionState {
 
     fn has_uncommitted_attachment(
         &self,
-        id: TabId,
+        id: ViewId,
     ) -> bool {
         self.uncommitted_attachments
-            .get(&id)
-            .is_some_and(|slot| slot.strong_count() != 0)
+            .values()
+            .any(|(view_id, slot)| *view_id == id && slot.strong_count() != 0)
     }
 
     fn return_unpresented_tab(
         &mut self,
         id: TabId,
     ) {
-        if let Some(slot) = self
-            .uncommitted_attachments
-            .remove(&id)
-            .and_then(|slot| slot.upgrade())
-            && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
+        if let Some((view_id, slot)) = self.uncommitted_attachments.remove(&id)
+            && let Some(slot) = slot.upgrade()
+            && let Some(index) = self.tabs.iter().position(|tab| tab.id == view_id)
         {
             let (tab, removal) = self.take_tab(index, false);
             slot.return_from_renderer(tab);
@@ -1867,6 +1904,30 @@ impl SessionState {
         }
         self.proxy
             .send_lifecycle_event(WindowLifecycleEvent::TabReturned(id));
+    }
+
+    fn close_tab_group(
+        &mut self,
+        tab_id: TabId,
+    ) {
+        let views = self.splits.panes_in_tab(tab_id);
+        if views.is_empty() {
+            return;
+        }
+        let fallback_idx = self
+            .splits
+            .tabs()
+            .iter()
+            .position(|tab| tab.tab_id == tab_id)
+            .unwrap_or(0);
+        let mut last_removal = PaneRemoval::NotFound;
+        for idx in (0..self.tabs.len()).rev() {
+            if views.contains(&self.tabs[idx].id) {
+                let (_, removal) = self.take_tab(idx, true);
+                last_removal = removal;
+            }
+        }
+        self.sync_after_tabs_removed(fallback_idx, last_removal);
     }
 
     fn close_tab(
@@ -1887,12 +1948,19 @@ impl SessionState {
     ) -> (Tab, PaneRemoval) {
         let tab = self.tabs.remove(idx);
         let removal = self.splits.remove_pane(tab.id);
+        let closed_tab = match removal {
+            PaneRemoval::RemovedTab { tab_id, .. } => Some(tab_id),
+            PaneRemoval::RemovedFromSplit { .. } | PaneRemoval::NotFound => None,
+        };
         tab.route
             .set_snapshot_foreground(true, &tab.snapshot_output);
         self.script_presentation.forget_tab(tab.id);
         if close_endpoint {
             self.proxy
-                .send_event(WindowMessage::Tab(TabLifecycleMessage::Remove(tab.id)));
+                .send_event(WindowMessage::Tab(TabLifecycleMessage::Remove {
+                    view_id: tab.id,
+                    closed_tab,
+                }));
         }
         (tab, removal)
     }
@@ -1901,9 +1969,9 @@ impl SessionState {
 impl Drop for SessionState {
     fn drop(&mut self) {
         // The attachment decides whether the app still needs the tab back.
-        for (id, slot) in self.uncommitted_attachments.drain() {
+        for (_, (view_id, slot)) in self.uncommitted_attachments.drain() {
             if let Some(slot) = slot.upgrade()
-                && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
+                && let Some(index) = self.tabs.iter().position(|tab| tab.id == view_id)
             {
                 let tab = self.tabs.remove(index);
                 tab.route
@@ -1918,7 +1986,7 @@ impl Drop for SessionState {
 #[test]
 fn startup_snapshot_redraws_switch_to_the_renderer_at_tab_handoff() {
     let (mut host, messages) = headless_host();
-    let id = TabId(1);
+    let id = ViewId(1);
     let mut renderer = test_support::connect_renderer(&mut host, id);
     let (tab, endpoint, _reader) = test_support::test_tab_pty(id, "exec cat");
     let route = tab.route.clone();
@@ -1973,7 +2041,7 @@ fn background_snapshots_wake_for_tab_header_changes_and_resume_on_activation() {
     use terminal41::terminal_snapshot_buffer;
 
     let (mut host, _) = crate::window_host::headless_host();
-    let [first, second] = [TabId(1), TabId(2)];
+    let [first, second] = [ViewId(1), ViewId(2)];
     let mut renderer = test_support::connect_renderer(&mut host, first);
     let (mut tab, _endpoint, _reader) = test_support::test_tab_pty(second, "exec cat");
     let (other_tab, _other_endpoint, _other_reader) = test_support::test_tab_pty(first, "exec cat");
@@ -2069,7 +2137,7 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("startup.rec");
     let mut recording = Some((recording_gate, recording_finished));
-    let [first, second] = [TabId(1), TabId(2)];
+    let [first, second] = [ViewId(1), ViewId(2)];
     window.render.event_tx = events;
     window.render.transfer_tx = transfers;
     window.startup.release_tx = Some(release_tabs);
@@ -2254,7 +2322,7 @@ fn reload_preserves_startup_settings_while_gpu_preparation_is_blocked() {
         initial.clone(),
         window.render.input_state.clone(),
         window.render.thread_handle.clone(),
-        TabId(1),
+        ViewId(1),
         None,
     );
     let reload_gutter = reloaded.gutter;
@@ -2311,7 +2379,7 @@ fn gpu_startup_shutdown_leaves_a_pending_config_reload_unprocessed() {
         Config::default(),
         window.render.input_state.clone(),
         window.render.thread_handle.clone(),
-        TabId(1),
+        ViewId(1),
         None,
     );
 
@@ -2337,7 +2405,7 @@ pub(crate) mod test_support {
 
     pub(crate) fn connect_renderer(
         window: &mut WindowHost,
-        first_tab: TabId,
+        first_tab: ViewId,
     ) -> RenderHost {
         let (event_tx, event_rx) = mpsc::channel();
         let (transfer_tx, transfer_rx) = mpsc::channel();
@@ -2377,7 +2445,7 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn tab_from_pty(
-        id: TabId,
+        id: ViewId,
         endpoint: &InputEndpoint,
         pty: pty_pipe41::Pty,
         terminal_thread: Arc<terminal41::TerminalThread>,
@@ -2398,7 +2466,7 @@ pub(crate) mod test_support {
     /// Spawn the child without a terminal worker so the test can read PTY
     /// output.
     pub(crate) fn test_tab_pty(
-        id: TabId,
+        id: ViewId,
         script: &str,
     ) -> (Tab, InputEndpoint, pty_pipe41::PtyReader) {
         let terminal = terminal41::test_support::TestTerm::new_80x24().inner;
@@ -2447,7 +2515,7 @@ pub(crate) mod test_support {
 #[test]
 fn software_tick_leaves_a_redraw_signaled_during_the_tick_pending() {
     let (mut window, messages) = crate::window_host::headless_host();
-    let mut renderer = test_support::connect_renderer(&mut window, TabId(1));
+    let mut renderer = test_support::connect_renderer(&mut window, ViewId(1));
     let wake = renderer.session.render_thread_handle.clone();
     let input_state = renderer.session.input_state.clone();
     window
@@ -2526,7 +2594,7 @@ fn software_wallpaper_opacity_update_preserves_pending_replacement() {
 #[test]
 fn delayed_clear_leaves_a_newer_committed_wallpaper_in_place() {
     let (mut window, messages) = crate::window_host::headless_host();
-    let mut renderer = test_support::connect_renderer(&mut window, TabId(1));
+    let mut renderer = test_support::connect_renderer(&mut window, ViewId(1));
     renderer.finish_clear_pasted_background(Ok(1));
     let clear_generation = messages
         .try_iter()
@@ -2564,12 +2632,19 @@ fn tab_reorder_resolves_the_drop_destination_after_an_exit() {
     let (mut window, _messages) = crate::window_host::headless_host();
     let [exiting, dragged, middle, anchor, tail] =
         [TabId(1), TabId(2), TabId(3), TabId(4), TabId(5)];
-    let mut renderer = test_support::connect_renderer(&mut window, dragged);
-    let tabs = [exiting, dragged, middle, anchor, tail]
+    let views = [
+        (exiting, ViewId(11)),
+        (dragged, ViewId(12)),
+        (middle, ViewId(13)),
+        (anchor, ViewId(14)),
+        (tail, ViewId(15)),
+    ];
+    let mut renderer = test_support::connect_renderer(&mut window, ViewId(12));
+    let tabs = views
         .into_iter()
-        .map(|id| test_support::test_tab_pty(id, "exec cat").0)
+        .map(|(tab_id, view_id)| (tab_id, test_support::test_tab_pty(view_id, "exec cat").0))
         .collect();
-    renderer.accept_startup_tabs(tabs);
+    renderer.accept_startup_tabs_with_ids(tabs);
 
     window.reorder_dropped_tab(dragged, Some(anchor));
     renderer.session.close_tab(0);
@@ -2599,7 +2674,7 @@ fn tab_reorder_resolves_the_drop_destination_after_an_exit() {
 #[test]
 fn session_tick_skips_config_reload_after_event_channel_disconnects() {
     let (mut window, _messages) = crate::window_host::headless_host();
-    let mut renderer = test_support::connect_renderer(&mut window, TabId(1));
+    let mut renderer = test_support::connect_renderer(&mut window, ViewId(1));
     renderer.session.config_reload.queue(ConfigChange::SETTINGS);
     drop(window);
 
@@ -2612,7 +2687,7 @@ fn session_tick_skips_config_reload_after_event_channel_disconnects() {
 #[test]
 fn completion_catalog_update_preserves_script_status() {
     let (mut window, messages) = headless_host();
-    let mut renderer = connect_renderer(&mut window, TabId(1));
+    let mut renderer = connect_renderer(&mut window, ViewId(1));
     let status = StatusText::Replace("script status".into());
     renderer
         .session
@@ -2675,7 +2750,7 @@ fn a_redraw_releases_the_waiting_renderer_without_consuming_input() {
             Config::default(),
             input,
             wake,
-            TabId(1),
+            ViewId(1),
             None,
         );
         let ready = Arc::new(AtomicBool::new(false));
@@ -2704,7 +2779,7 @@ fn a_redraw_releases_the_waiting_renderer_without_consuming_input() {
 #[test]
 fn a_covered_window_can_exit_without_a_frame_callback() {
     let (mut window, _messages) = crate::window_host::headless_host();
-    let mut renderer = connect_renderer(&mut window, TabId(1));
+    let mut renderer = connect_renderer(&mut window, ViewId(1));
     drop(window);
     let ready = Arc::new(AtomicBool::new(false));
     assert!(
@@ -2721,7 +2796,7 @@ fn a_covered_window_can_exit_without_a_frame_callback() {
 #[ignore = "measures title synchronization while the parser holds the terminal lock"]
 fn bench_frame_metadata() {
     let (mut window, _messages) = crate::window_host::headless_host();
-    let id = TabId(1);
+    let id = ViewId(1);
     let (tab, endpoint, _reader) = test_support::test_tab_pty(id, "exec cat");
     let mut renderer = test_support::connect_renderer(&mut window, id);
     renderer.accept_startup_tabs(vec![tab]);
@@ -2770,7 +2845,7 @@ fn bench_frame_metadata() {
 #[test]
 fn synchronized_output_publishes_script_metadata_before_the_grid_changes() {
     let (mut window, messages) = crate::window_host::headless_host();
-    let id = TabId(1);
+    let id = ViewId(1);
     let (mut tab, endpoint, _reader) = test_support::test_tab_pty(id, "exec cat");
     let mut renderer = test_support::connect_renderer(&mut window, id);
     let mut terminal = endpoint.terminal.lock();
@@ -2817,7 +2892,7 @@ fn synchronized_output_publishes_script_metadata_before_the_grid_changes() {
 #[test]
 fn reloading_after_script_removal_restores_the_default_window_title() {
     let (mut window, messages) = headless_host();
-    let id = TabId(1);
+    let id = ViewId(1);
     let (tab, _endpoint, _reader) = test_tab_pty(id, "exec cat");
     let mut renderer = connect_renderer(&mut window, id);
     renderer.accept_startup_tabs(vec![tab]);
@@ -2896,7 +2971,7 @@ fn terminal_output_outcome_reaches_the_title_and_recording() {
         ),
     ] {
         let (mut window, messages) = headless_host();
-        let id = TabId(1);
+        let id = ViewId(1);
         let (tab, endpoint, _reader) = test_tab_pty(id, "exec cat");
         let mut renderer = connect_renderer(&mut window, id);
         renderer.accept_startup_tabs(vec![tab]);
@@ -2942,7 +3017,7 @@ fn terminal_output_outcome_reaches_the_title_and_recording() {
 #[test]
 fn final_discovery_fits_to_the_window_startup_pitch() {
     let (mut window, messages) = headless_host();
-    let mut renderer = connect_renderer(&mut window, TabId(1));
+    let mut renderer = connect_renderer(&mut window, ViewId(1));
     let deadline = Instant::now() + Duration::from_secs(5);
     renderer
         .session
@@ -2989,7 +3064,7 @@ fn final_discovery_fits_to_the_window_startup_pitch() {
 #[test]
 fn font_reload_cancels_a_pending_initial_fit() {
     let (mut window, _) = headless_host();
-    let mut renderer = connect_renderer(&mut window, TabId(1));
+    let mut renderer = connect_renderer(&mut window, ViewId(1));
     renderer.session.initial_font_pitch = Some((
         renderer.session.font_system.cell_width(),
         renderer.session.font_system.cell_height(),
@@ -3026,7 +3101,7 @@ fn consent_requires_repaint_after_font_gutter_or_window_geometry_round_trip() {
     }
 
     let (mut window, _) = headless_host();
-    let mut renderer = connect_renderer(&mut window, TabId(1));
+    let mut renderer = connect_renderer(&mut window, ViewId(1));
     let config = Config {
         font_size: 16.0,
         gutter: true,
@@ -3118,7 +3193,7 @@ fn combined_gutter_and_font_reload_keeps_scrollback() {
     use terminal41::view::rendered_rows_len;
 
     let (mut window, _messages) = headless_host();
-    let id = TabId(1);
+    let id = ViewId(1);
     let mut renderer = connect_renderer(&mut window, id);
     let scrollback_lines = 40;
     let config = Config {
@@ -3167,7 +3242,7 @@ fn combined_gutter_and_font_reload_keeps_scrollback() {
 #[test]
 fn config_reload_updates_allow_shift_escape() {
     let (mut window, _) = headless_host();
-    let id = TabId(1);
+    let id = ViewId(1);
     let (tab, endpoint, _reader) = test_tab_pty(id, "exec cat");
     let mut renderer = connect_renderer(&mut window, id);
     renderer.accept_startup_tabs(vec![tab]);
@@ -3194,7 +3269,7 @@ fn config_reload_updates_allow_shift_escape() {
 #[test]
 fn attaching_opening_and_closing_tabs_preserve_the_window_grid_epoch() {
     let (mut window, _) = headless_host();
-    let [original, attached, opened] = [TabId(1), TabId(2), TabId(3)];
+    let [original, attached, opened] = [ViewId(1), ViewId(2), ViewId(3)];
     let mut renderer = connect_renderer(&mut window, original);
     let (tab, original_endpoint, _original_reader) = test_tab_pty(original, "exec cat");
     renderer.accept_startup_tabs(vec![tab]);
@@ -3221,6 +3296,7 @@ fn attaching_opening_and_closing_tabs_preserve_the_window_grid_epoch() {
         .render
         .transfer_tx
         .send(TabTransfer::Attach {
+            tab_id: TabId(100),
             tab: Arc::new(TabAttachment::new(tab)),
             before: None,
             focus_generation: None,
@@ -3280,8 +3356,8 @@ fn attaching_opening_and_closing_tabs_preserve_the_window_grid_epoch() {
 #[test]
 fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
     let (mut window, messages) = headless_host();
-    let original = TabId(1);
-    let moved = TabId(2);
+    let original = ViewId(1);
+    let moved = ViewId(2);
     let mut renderer = connect_renderer(&mut window, original);
     let (first, _first_endpoint, _first_reader) = test_tab_pty(original, "exec cat");
     renderer.accept_startup_tabs(vec![first]);
@@ -3304,10 +3380,12 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
         destination_pitch
     );
     update_terminal_cell_dimensions(&tab, &source_fonts);
+    let moved_tab = TabId(20);
     window
         .render
         .transfer_tx
         .send(TabTransfer::Attach {
+            tab_id: moved_tab,
             tab: Arc::new(TabAttachment::new(tab)),
             before: None,
             focus_generation: None,
@@ -3318,7 +3396,8 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
     assert_eq!(renderer.session.active_tab_id, original);
     assert!(messages.try_iter().any(|event| matches!(
         event,
-        AppEvent::WindowLifecycle(_, WindowLifecycleEvent::TabAttached { id, activated_at: None }) if id == moved
+        AppEvent::WindowLifecycle(_, WindowLifecycleEvent::TabAttached { id, view_id, activated_at: None })
+            if id == moved_tab && view_id == moved
     )));
     let pty_matches_grid = |tab: &Tab, (cols, rows)| {
         let terminal = tab.terminal.lock();
@@ -3337,7 +3416,7 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
     assert!(source_epoch > destination_epoch);
     assert!(pty_matches_grid(&renderer.session.tabs[1], (80, 24)));
 
-    renderer.handle_render_event(&RenderEvent::SetActiveTab(moved, 1));
+    renderer.handle_render_event(&RenderEvent::SetActiveTab(moved_tab, 1));
     assert!(matches!(
         messages.try_recv(),
         Ok(AppEvent::Window(_, WindowMessage::Tab(TabLifecycleMessage::SetActive {
@@ -3356,8 +3435,8 @@ fn queued_close_ignores_a_tab_that_exits_before_the_event_is_delivered() {
     use crate::window_host::read_pty_until;
 
     let (mut window, messages) = headless_host();
-    let first = TabId(1);
-    let second = TabId(2);
+    let first = ViewId(1);
+    let second = ViewId(2);
     let mut renderer = connect_renderer(&mut window, first);
     let timeout = Duration::from_secs(5);
     let mut readers = Vec::new();
@@ -3421,7 +3500,7 @@ fn palette_close_click_does_not_follow_the_active_tab_after_exit() {
     use crate::window_host::update_command_palette_query;
 
     let (mut window, messages) = headless_host();
-    let [first, second] = [TabId(1), TabId(2)];
+    let [first, second] = [ViewId(1), ViewId(2)];
     let mut renderer = connect_renderer(&mut window, first);
     let (first_tab, first_endpoint, mut first_reader) =
         test_tab_pty(first, "stty raw -echo; printf ready; read line");
@@ -3504,7 +3583,7 @@ fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
     use crate::window_host::test_pty_with_wakeup;
 
     let (window, messages) = headless_host();
-    let ids = [TabId(1), TabId(2)];
+    let ids = [ViewId(1), ViewId(2)];
     let mut renderer = RenderHost::new(
         mpsc::channel().1,
         mpsc::channel().1,
@@ -3593,7 +3672,7 @@ fn confirmed_window_recording_close_does_not_reopen_confirmation_for_a_later_tab
     use crate::window_host::test_pty;
 
     let (window, messages) = headless_host();
-    let [closing, later] = [TabId(1), TabId(2)];
+    let [closing, later] = [ViewId(1), ViewId(2)];
     let mut renderer = RenderHost::new(
         mpsc::channel().1,
         mpsc::channel().1,
@@ -3647,7 +3726,7 @@ fn confirmed_window_recording_close_does_not_reopen_confirmation_for_a_later_tab
 #[test]
 fn frame_wait_pauses_until_a_replacement_tab_arrives() {
     let (mut window, _messages) = headless_host();
-    let id = TabId(1);
+    let id = ViewId(1);
     let mut renderer = test_support::connect_renderer(&mut window, id);
     let (tab, _endpoint, _reader) = test_support::test_tab_pty(id, "exec cat");
     renderer.accept_startup_tabs(vec![tab]);
@@ -3658,10 +3737,11 @@ fn frame_wait_pauses_until_a_replacement_tab_arrives() {
         Some(Duration::ZERO)
     );
 
+    let tab_id = renderer.session.splits.tab_id_for_pane(id).unwrap();
     window
         .render
         .transfer_tx
-        .send(TabTransfer::Detach(id))
+        .send(TabTransfer::Detach(tab_id))
         .unwrap();
     assert!(renderer.session_tick());
     assert_eq!(renderer.session.pending_departures, 1);
@@ -3672,12 +3752,13 @@ fn frame_wait_pauses_until_a_replacement_tab_arrives() {
         None
     );
 
-    let replacement = TabId(2);
+    let replacement = ViewId(2);
     let (tab, _endpoint, _reader) = test_support::test_tab_pty(replacement, "exec cat");
     window
         .render
         .transfer_tx
         .send(TabTransfer::Attach {
+            tab_id: TabId(20),
             tab: Arc::new(TabAttachment::new(tab)),
             before: None,
             focus_generation: None,
@@ -3754,7 +3835,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
     let (mut window, messages) = headless_host();
     let (send, actions) = mpsc::channel();
     window.render.event_tx = send;
-    let id = TabId(1);
+    let id = ViewId(1);
     let mut renderer = RenderHost::new(
         actions,
         mpsc::channel().1,
@@ -3821,6 +3902,9 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
     };
     let route = tab.route.clone();
     renderer.session.tabs.push(tab);
+    renderer.session.splits.add_single_tab(TabId(1), id, None);
+    renderer.session.startup_complete = true;
+    renderer.session.sync_input_state();
     let path = dir.path().join("session.rec");
     let (writing, write_started) = mpsc::channel();
     let (resume, resume_write) = mpsc::channel();
@@ -3948,7 +4032,7 @@ fn split_tab_reconciles_each_pane_grid_and_publishes_split_visibility_and_tab_ba
     use terminal41::terminal_snapshot_buffer;
 
     let (mut window, messages) = headless_host();
-    let [left, right, other] = [TabId(1), TabId(2), TabId(3)];
+    let [left, right, other] = [ViewId(1), ViewId(2), ViewId(3)];
     let mut renderer = connect_renderer(&mut window, left);
     renderer.session.window_size = (1000, 600);
 
@@ -3983,12 +4067,15 @@ fn split_tab_reconciles_each_pane_grid_and_publishes_split_visibility_and_tab_ba
     renderer.session.sync_active_input_tab();
     test_support::deliver_window_messages(&mut window, &messages);
 
+    let left_tab_id = renderer.session.splits.tab_id_for_pane(left).unwrap();
+    let other_tab_id = renderer.session.splits.tab_id_for_pane(other).unwrap();
+
     // Tab bar lists 2 tabs, while the active tab exposes both split panes.
     {
         let state = window.render.input_state.lock();
         assert_eq!(state.tab_count, 2);
-        assert_eq!(state.tab_order, vec![left, other]);
-        assert_eq!(state.active_tab_bar_id, Some(left));
+        assert_eq!(state.tab_order, vec![left_tab_id, other_tab_id]);
+        assert_eq!(state.active_tab_bar_id, Some(left_tab_id));
         assert_eq!(state.visible_panes, vec![left, right]);
         assert_eq!(state.active_split_layout.panes.len(), 2);
         assert_eq!(state.active_split_layout.dividers.len(), 1);
@@ -4044,7 +4131,7 @@ fn split_tab_reconciles_each_pane_grid_and_publishes_split_visibility_and_tab_ba
     let wake = window.render.thread_handle.clone();
     wake.take_request();
     let mut processor = TerminalProcessor::new();
-    let mut publish_pane = |pane_id: TabId,
+    let mut publish_pane = |pane_id: ViewId,
                             pub_slot: &mut terminal41::TermSnapshotPublisher,
                             bytes: &[u8],
                             renderer: &RenderHost| {
@@ -4136,7 +4223,7 @@ fn split_tab_reconciles_each_pane_grid_and_publishes_split_visibility_and_tab_ba
             1000,
             (8, 16),
         );
-        assert_eq!(bar.slots, vec![Some(left), Some(other)]);
+        assert_eq!(bar.slots, vec![Some(left_tab_id), Some(other_tab_id)]);
         let [
             renderer41::TabBarEntry::Tab(first_entry),
             renderer41::TabBarEntry::Tab(second_entry),
@@ -4197,7 +4284,7 @@ fn split_tab_selection_routes_to_focused_pane_and_survives_root_pane_exit() {
     use term41::split::SplitAxis;
 
     let (mut window, messages) = headless_host();
-    let [left, right, other] = [TabId(1), TabId(2), TabId(3)];
+    let [left, right, other] = [ViewId(1), ViewId(2), ViewId(3)];
     let mut renderer = connect_renderer(&mut window, left);
     renderer.session.window_size = (1000, 600);
 
@@ -4234,31 +4321,35 @@ fn split_tab_selection_routes_to_focused_pane_and_survives_root_pane_exit() {
     test_support::deliver_window_messages(&mut window, &messages);
     assert_eq!(renderer.session.active_tab_id, other);
 
-    // Selecting tab-bar entry `left` routes window input immediately to its
-    // focused pane `right` even before the renderer replies.
-    crate::window_host::select_input_tab(&mut window, left);
+    let left_tab_id = renderer.session.splits.tab_id_for_pane(left).unwrap();
+    let other_tab_id = renderer.session.splits.tab_id_for_pane(other).unwrap();
+
+    // Selecting tab-bar entry `left_tab_id` routes window input immediately to
+    // its focused pane `right` even before the renderer replies.
+    crate::window_host::select_input_tab(&mut window, left_tab_id);
     assert_eq!(window.input.active_tab, Some(right));
     renderer.drain_render_events();
     test_support::deliver_window_messages(&mut window, &messages);
     assert_eq!(renderer.session.active_tab_id, right);
     assert_eq!(window.input.active_tab, Some(right));
 
-    // If the original root pane `left` exits, the surviving tab promotes its
-    // tab-bar ID to `right` and stays selectable after switching away.
+    // If the original root pane `left` exits, the surviving tab keeps its
+    // stable tab-bar ID `left_tab_id` and stays selectable after switching
+    // away.
     renderer.session.handle_child_exited(left);
     test_support::deliver_window_messages(&mut window, &messages);
     assert!(!window.input.endpoints.contains_key(&left));
     assert_eq!(
         window.render.input_state.lock().tab_order,
-        vec![right, other]
+        vec![left_tab_id, other_tab_id]
     );
 
-    crate::window_host::select_input_tab(&mut window, other);
+    crate::window_host::select_input_tab(&mut window, other_tab_id);
     renderer.drain_render_events();
     test_support::deliver_window_messages(&mut window, &messages);
     assert_eq!(window.input.active_tab, Some(other));
 
-    crate::window_host::select_input_tab(&mut window, right);
+    crate::window_host::select_input_tab(&mut window, left_tab_id);
     assert_eq!(window.input.active_tab, Some(right));
     renderer.drain_render_events();
     test_support::deliver_window_messages(&mut window, &messages);
@@ -4271,7 +4362,7 @@ fn host_resize_is_suppressed_and_restored_for_split_panes() {
     use term41::split::SplitAxis;
 
     let (mut window, messages) = headless_host();
-    let [left, right] = [TabId(1), TabId(2)];
+    let [left, right] = [ViewId(1), ViewId(2)];
     let mut renderer = connect_renderer(&mut window, left);
     renderer.session.window_size = (1000, 600);
 
@@ -4364,5 +4455,110 @@ fn host_resize_is_suppressed_and_restored_for_split_panes() {
             .protocol
             .feature_permissions
             .host_resize
+    );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn closed_background_tab_dismisses_owned_overlays_after_split_sync() {
+    use term41::split::SplitAxis;
+
+    let (mut window, messages) = headless_host();
+    let [active, bg_left, bg_right] = [ViewId(1), ViewId(2), ViewId(3)];
+    let [active_tab, bg_tab] = [TabId(10), TabId(20)];
+    let mut renderer = connect_renderer(&mut window, active);
+    let (active_t, active_ep, _r1) = test_tab_pty(active, "exec cat");
+    let (bg_left_t, bg_left_ep, _r2) = test_tab_pty(bg_left, "exec cat");
+    let (bg_right_t, bg_right_ep, _r3) = test_tab_pty(bg_right, "exec cat");
+    window.input.endpoints.insert(active, active_ep);
+    window.input.endpoints.insert(bg_left, bg_left_ep);
+    window.input.endpoints.insert(bg_right, bg_right_ep);
+    renderer.accept_startup_tabs_with_ids(vec![(active_tab, active_t), (bg_tab, bg_left_t)]);
+    renderer.session.tabs.push(bg_right_t);
+    assert!(
+        renderer
+            .session
+            .splits
+            .split_pane(bg_left, SplitAxis::Horizontal, bg_right)
+    );
+    renderer.session.sync_input_state();
+    test_support::deliver_window_messages(&mut window, &messages);
+
+    crate::window_host::open_window_picker(&mut window, bg_tab, Vec::new());
+    window.render.input_state.lock().tab_context_menu = Some(renderer41::TabContextMenu {
+        tab_id: bg_tab,
+        x: 0.0,
+        hovered_item: None,
+    });
+
+    // Closing one pane of the background split tab leaves the tab alive, so its
+    // tab context menu and window picker stay open.
+    renderer.session.handle_child_exited(bg_left);
+    test_support::deliver_window_messages(&mut window, &messages);
+    {
+        let state = window.render.input_state.lock();
+        assert!(state.tab_context_menu.is_some());
+        assert!(state.window_picker.is_some());
+    }
+
+    // Closing the final pane of the background tab removes the tab from
+    // `input_state.splits` before the window thread processes `Remove`, yet
+    // both tab-owned overlays must still be dismissed.
+    renderer.session.handle_child_exited(bg_right);
+    assert!(
+        window
+            .render
+            .input_state
+            .lock()
+            .splits
+            .tab(bg_tab)
+            .is_none()
+    );
+    test_support::deliver_window_messages(&mut window, &messages);
+    let state = window.render.input_state.lock();
+    assert!(state.tab_context_menu.is_none());
+    assert!(state.window_picker.is_none());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn detaching_a_split_tab_is_rejected_without_splitting_tab_ownership() {
+    use term41::split::SplitAxis;
+
+    let (mut window, messages) = headless_host();
+    let [left, right] = [ViewId(1), ViewId(2)];
+    let tab_id = TabId(10);
+    let mut renderer = connect_renderer(&mut window, left);
+    let (left_t, left_ep, _r1) = test_tab_pty(left, "exec cat");
+    let (right_t, right_ep, _r2) = test_tab_pty(right, "exec cat");
+    window.input.endpoints.insert(left, left_ep);
+    window.input.endpoints.insert(right, right_ep);
+    renderer.accept_startup_tabs_with_ids(vec![(tab_id, left_t)]);
+    renderer.session.tabs.push(right_t);
+    assert!(
+        renderer
+            .session
+            .splits
+            .split_pane(left, SplitAxis::Horizontal, right)
+    );
+    renderer.session.sync_input_state();
+    test_support::deliver_window_messages(&mut window, &messages);
+
+    window
+        .render
+        .transfer_tx
+        .send(TabTransfer::Detach(tab_id))
+        .unwrap();
+    renderer.drain_transfers();
+
+    assert!(messages.try_iter().any(|event| matches!(
+        event,
+        AppEvent::WindowLifecycle(_, WindowLifecycleEvent::TabDetached(id, None)) if id == tab_id
+    )));
+    assert_eq!(renderer.session.tabs.len(), 2);
+    assert_eq!(renderer.session.pending_departures, 0);
+    assert_eq!(
+        renderer.session.splits.panes_in_tab(tab_id),
+        vec![left, right]
     );
 }

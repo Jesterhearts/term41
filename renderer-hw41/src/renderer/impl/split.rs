@@ -6,7 +6,6 @@ use std::time::Instant;
 
 use font41::FontSystem;
 use renderer41::Overlays;
-use renderer41::TabId;
 use renderer41::card::CardStyle;
 use renderer41::consent::ConsentGeometry;
 use renderer41::frame_overlay::OverlayLayer;
@@ -230,7 +229,7 @@ impl Renderer {
                     acquired,
                     font_system,
                     TerminalFrame {
-                        tab_id: TabId(pane.view_id.0),
+                        view_id: pane.view_id,
                         ..pane.terminal
                     },
                     frame_chrome,
@@ -358,7 +357,7 @@ impl Renderer {
                 .rotate_left(7)
                 .wrapping_add(pane.view_id.0 ^ pane.terminal.snapshot.generation);
         }
-        let retry_key = (TabId(focused_pane.view_id.0), combined_generation);
+        let retry_key = (focused_pane.view_id, combined_generation);
         if self.timers.glyph_retry_snapshot.replace(retry_key) != Some(retry_key) {
             self.timers.glyph_retries = 0;
         }
@@ -479,7 +478,7 @@ impl Renderer {
                 continue;
             }
             let clamped_rect = ViewRect::new(pane_x, pane_y, pane_w, pane_h);
-            let pane_tab_id = TabId(pane.view_id.0);
+            let pane_view_id = pane.view_id;
             let snap = pane.terminal.snapshot;
 
             let pane_state = self.pane_caches.entry(pane.view_id).or_insert_with(|| {
@@ -507,7 +506,7 @@ impl Renderer {
                 FrameLayout::for_snapshot(font_system, gutter, false, pane_h, snap);
             let block_y_offset_rows = apply_terminal_layout_offsets(&mut pane_layout, snap);
             let layer_key = TerminalLayerKey {
-                tab_id: pane_tab_id,
+                view_id: pane_view_id,
                 generation: snap.generation,
                 blink_sampled_at: pane.terminal.blink_sampled_at,
                 layout: row_cache::RowLayoutKey::from(&pane_layout),
@@ -543,7 +542,7 @@ impl Renderer {
                 }
                 row_cache::apply_terminal_snapshot_rows(
                     &mut pane_state.cache,
-                    pane_tab_id,
+                    pane_view_id,
                     snap,
                     block_y_offset_rows,
                     pane.terminal.selection,
@@ -560,7 +559,7 @@ impl Renderer {
                 &self.device,
                 &self.queue,
                 &mut self.image_atlas,
-                pane_tab_id,
+                pane_view_id,
                 ordered.behind_background,
                 &pane_layout,
                 image_clip,
@@ -572,7 +571,7 @@ impl Renderer {
                 &self.device,
                 &self.queue,
                 &mut self.image_atlas,
-                pane_tab_id,
+                pane_view_id,
                 ordered.between_background_and_text,
                 &pane_layout,
                 image_clip,
@@ -597,7 +596,7 @@ impl Renderer {
                 &self.device,
                 &self.queue,
                 &mut self.image_atlas,
-                pane_tab_id,
+                pane_view_id,
                 ordered.above_text,
                 &pane_layout,
                 image_clip,

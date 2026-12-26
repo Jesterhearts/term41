@@ -170,7 +170,7 @@ fn outside_click_dismisses_the_picker_even_without_destinations() {
 
     let (mut host, events) = super::test_support::headless_host();
     let tab = TabId(1);
-    host.input.active_tab = Some(tab);
+    host.input.active_tab = Some(super::ViewId(1));
     host.metrics.window_size = (360, 240);
     {
         let mut state = host.render.input_state.lock();
@@ -207,7 +207,7 @@ fn picker_moves_only_when_a_press_and_release_hit_the_same_row() {
 
     let (mut host, events) = super::test_support::headless_host();
     let tab = TabId(1);
-    host.input.active_tab = Some(tab);
+    host.input.active_tab = Some(super::ViewId(1));
     host.metrics.window_size = (360, 240);
     {
         let mut state = host.render.input_state.lock();

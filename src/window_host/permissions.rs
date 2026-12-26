@@ -7,7 +7,7 @@ use winit::keyboard::Key;
 use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
 
-use super::TabId;
+use super::ViewId;
 use super::terminal_state::PasteId;
 use super::terminal_state::PasteTerminalState;
 
@@ -49,7 +49,7 @@ impl PermissionRequest {
 }
 
 pub(crate) struct PermissionModalState {
-    pub(crate) tab_id: TabId,
+    pub(crate) tab_id: ViewId,
     pub(crate) request: PermissionRequest,
 }
 
@@ -62,7 +62,7 @@ pub(super) enum QueueOutcome {
 }
 
 pub(super) struct SettledPermission {
-    pub(super) tab_id: TabId,
+    pub(super) tab_id: ViewId,
     pub(super) request: PermissionRequest,
     pub(super) decision: PermissionDecision,
 }
@@ -98,8 +98,8 @@ impl PermissionQueue {
 
     pub(super) fn enqueue(
         &mut self,
-        active_tab: Option<TabId>,
-        tab_id: TabId,
+        active_tab: Option<ViewId>,
+        tab_id: ViewId,
         request: PermissionRequest,
     ) -> QueueOutcome {
         let pending = PermissionModalState { tab_id, request };
@@ -139,7 +139,7 @@ impl PermissionQueue {
 
     pub(super) fn discard_tab(
         &mut self,
-        tab_id: TabId,
+        tab_id: ViewId,
     ) -> (Option<SettledPermission>, Vec<SettledPermission>) {
         let active = self
             .active
@@ -157,7 +157,7 @@ impl PermissionQueue {
         (active, denied)
     }
 
-    pub(super) fn raw_pastes(&self) -> impl Iterator<Item = (TabId, PasteId)> + '_ {
+    pub(super) fn raw_pastes(&self) -> impl Iterator<Item = (ViewId, PasteId)> + '_ {
         self.queued
             .iter()
             .chain(self.active.iter())
@@ -169,7 +169,7 @@ impl PermissionQueue {
 
     pub(super) fn discard_raw_paste(
         &mut self,
-        tab_id: TabId,
+        tab_id: ViewId,
         id: PasteId,
     ) -> Option<SettledPermission> {
         let matches = |modal: &PermissionModalState| {

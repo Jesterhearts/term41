@@ -155,9 +155,9 @@ impl ShapedRows {
 mod tests {
     use std::sync::Arc;
 
-    use renderer41::TabId;
     use renderer41::frame_state::TerminalFrameMode;
     use utils41::Instant;
+    use view41::ViewId;
 
     use super::super::GlyphCache;
     use super::super::Overlays;
@@ -185,7 +185,7 @@ mod tests {
             let mut paint = |terminal: &mut TerminalFrameCache| {
                 let mut frame = terminal.prepare_frame(
                     &renderer41::frame_state::TerminalFrame {
-                        tab_id: TabId(tab),
+                        view_id: ViewId(tab),
                         ..test_frame(snap, &[], now)
                     },
                     now,

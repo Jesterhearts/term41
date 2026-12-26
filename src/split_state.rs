@@ -22,26 +22,25 @@ pub(crate) struct SplitTab {
 }
 
 impl SplitTab {
-    pub(crate) fn single(tab_id: TabId) -> Self {
+    pub(crate) fn single(
+        tab_id: TabId,
+        view_id: ViewId,
+    ) -> Self {
         Self {
             tab_id,
-            tree: SplitTree::single(ViewId(tab_id.0)),
+            tree: SplitTree::single(view_id),
         }
     }
 
-    pub(crate) fn focused_pane(&self) -> TabId {
-        TabId(self.tree.focused().0)
+    pub(crate) fn focused_pane(&self) -> ViewId {
+        self.tree.focused()
     }
 
-    pub(crate) fn panes(&self) -> Vec<TabId> {
-        self.tree
-            .views()
-            .into_iter()
-            .map(|view| TabId(view.0))
-            .collect()
+    pub(crate) fn panes(&self) -> Vec<ViewId> {
+        self.tree.views()
     }
 
-    pub(crate) fn visible_panes(&self) -> Vec<TabId> {
+    pub(crate) fn visible_panes(&self) -> Vec<ViewId> {
         if self.tree.is_zoomed() {
             vec![self.focused_pane()]
         } else {
@@ -54,7 +53,7 @@ impl SplitTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PaneRemoval {
     NotFound,
-    RemovedFromSplit { tab_id: TabId, new_focus: TabId },
+    RemovedFromSplit { tab_id: TabId, new_focus: ViewId },
     RemovedTab { tab_id: TabId, tab_index: usize },
 }
 
@@ -79,10 +78,9 @@ impl TabSplits {
 
     pub(crate) fn contains_pane(
         &self,
-        pane_id: TabId,
+        pane_id: ViewId,
     ) -> bool {
-        let view = ViewId(pane_id.0);
-        self.tabs.iter().any(|tab| tab.tree.contains(view))
+        self.tabs.iter().any(|tab| tab.tree.contains(pane_id))
     }
 
     pub(crate) fn tab(
@@ -94,23 +92,21 @@ impl TabSplits {
 
     pub(crate) fn tab_for_pane(
         &self,
-        pane_id: TabId,
+        pane_id: ViewId,
     ) -> Option<&SplitTab> {
-        let view = ViewId(pane_id.0);
-        self.tabs.iter().find(|tab| tab.tree.contains(view))
+        self.tabs.iter().find(|tab| tab.tree.contains(pane_id))
     }
 
     fn tab_for_pane_mut(
         &mut self,
-        pane_id: TabId,
+        pane_id: ViewId,
     ) -> Option<&mut SplitTab> {
-        let view = ViewId(pane_id.0);
-        self.tabs.iter_mut().find(|tab| tab.tree.contains(view))
+        self.tabs.iter_mut().find(|tab| tab.tree.contains(pane_id))
     }
 
     pub(crate) fn tab_id_for_pane(
         &self,
-        pane_id: TabId,
+        pane_id: ViewId,
     ) -> Option<TabId> {
         self.tab_for_pane(pane_id).map(|tab| tab.tab_id)
     }
@@ -118,21 +114,28 @@ impl TabSplits {
     pub(crate) fn focused_pane_of_tab(
         &self,
         tab_id: TabId,
-    ) -> Option<TabId> {
+    ) -> Option<ViewId> {
         self.tab(tab_id).map(SplitTab::focused_pane)
+    }
+
+    pub(crate) fn panes_in_tab(
+        &self,
+        tab_id: TabId,
+    ) -> Vec<ViewId> {
+        self.tab(tab_id).map_or_else(Vec::new, SplitTab::panes)
     }
 
     pub(crate) fn visible_panes_for_pane(
         &self,
-        active_pane: TabId,
-    ) -> Vec<TabId> {
+        active_pane: ViewId,
+    ) -> Vec<ViewId> {
         self.tab_for_pane(active_pane)
             .map_or_else(|| vec![active_pane], SplitTab::visible_panes)
     }
 
     pub(crate) fn is_pane_split(
         &self,
-        pane_id: TabId,
+        pane_id: ViewId,
     ) -> bool {
         self.tab_for_pane(pane_id)
             .is_some_and(|tab| tab.tree.is_split())
@@ -142,12 +145,13 @@ impl TabSplits {
     pub(crate) fn add_single_tab(
         &mut self,
         tab_id: TabId,
+        view_id: ViewId,
         before: Option<TabId>,
     ) {
-        if self.tab(tab_id).is_some() || self.contains_pane(tab_id) {
+        if self.tab(tab_id).is_some() || self.contains_pane(view_id) {
             return;
         }
-        self.insert_split_tab(SplitTab::single(tab_id), before);
+        self.insert_split_tab(SplitTab::single(tab_id, view_id), before);
     }
 
     pub(crate) fn insert_split_tab(
@@ -176,9 +180,9 @@ impl TabSplits {
     #[cfg(test)]
     pub(crate) fn split_pane(
         &mut self,
-        target_pane: TabId,
+        target_pane: ViewId,
         axis: SplitAxis,
-        new_pane: TabId,
+        new_pane: ViewId,
     ) -> bool {
         if self.contains_pane(new_pane) {
             return false;
@@ -186,25 +190,24 @@ impl TabSplits {
         let Some(tab) = self.tab_for_pane_mut(target_pane) else {
             return false;
         };
-        tab.tree
-            .split_view(ViewId(target_pane.0), axis, ViewId(new_pane.0))
+        tab.tree.split_view(target_pane, axis, new_pane)
     }
 
     /// Update the owning tab's focused pane to `pane_id`.
     pub(crate) fn focus_pane(
         &mut self,
-        pane_id: TabId,
+        pane_id: ViewId,
     ) -> bool {
         let Some(tab) = self.tab_for_pane_mut(pane_id) else {
             return false;
         };
-        tab.tree.focus(ViewId(pane_id.0))
+        tab.tree.focus(pane_id)
     }
 
     #[cfg(test)]
     pub(crate) fn toggle_zoom(
         &mut self,
-        active_pane: TabId,
+        active_pane: ViewId,
     ) -> Option<bool> {
         let tab = self.tab_for_pane_mut(active_pane)?;
         if !tab.tree.is_split() {
@@ -217,30 +220,20 @@ impl TabSplits {
     /// the last pane.
     pub(crate) fn remove_pane(
         &mut self,
-        pane_id: TabId,
+        pane_id: ViewId,
     ) -> PaneRemoval {
-        let view = ViewId(pane_id.0);
-        let Some(tab_index) = self.tabs.iter().position(|tab| tab.tree.contains(view)) else {
+        let Some(tab_index) = self.tabs.iter().position(|tab| tab.tree.contains(pane_id)) else {
             return PaneRemoval::NotFound;
         };
         let tab_id = self.tabs[tab_index].tab_id;
-        match self.tabs[tab_index].tree.close_view(view) {
+        match self.tabs[tab_index].tree.close_view(pane_id) {
             CloseViewOutcome::NotFound => PaneRemoval::NotFound,
             CloseViewOutcome::ClosedLast => {
                 self.tabs.remove(tab_index);
                 PaneRemoval::RemovedTab { tab_id, tab_index }
             }
             CloseViewOutcome::Closed { new_focus } => {
-                let new_focus = TabId(new_focus.0);
-                // Keep each tab-bar entry's ID tied to a live pane inside that
-                // tab.
-                if self.tabs[tab_index].tab_id == pane_id {
-                    self.tabs[tab_index].tab_id = new_focus;
-                }
-                PaneRemoval::RemovedFromSplit {
-                    tab_id: self.tabs[tab_index].tab_id,
-                    new_focus,
-                }
+                PaneRemoval::RemovedFromSplit { tab_id, new_focus }
             }
         }
     }
@@ -248,7 +241,7 @@ impl TabSplits {
     /// Resolve the active tab's split layout inside `content_rect`.
     pub(crate) fn layout_for_pane(
         &self,
-        active_pane: TabId,
+        active_pane: ViewId,
         content_rect: ViewRect,
         constraints: LayoutConstraints,
     ) -> SplitLayout {
@@ -257,7 +250,7 @@ impl TabSplits {
         } else {
             SplitLayout {
                 panes: vec![term41::split::PaneSlot {
-                    view_id: ViewId(active_pane.0),
+                    view_id: active_pane,
                     rect: content_rect,
                 }],
                 dividers: Vec::new(),
@@ -288,59 +281,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_focus_and_close_preserve_tab_bar_invariants() {
+    fn split_focus_and_close_preserve_stable_tab_ids() {
         let mut splits = TabSplits::default();
-        splits.add_single_tab(TabId(1), None);
-        splits.add_single_tab(TabId(2), None);
-        assert_eq!(splits.tab_ids(), vec![TabId(1), TabId(2)]);
+        splits.add_single_tab(TabId(10), ViewId(1), None);
+        splits.add_single_tab(TabId(20), ViewId(2), None);
+        assert_eq!(splits.tab_ids(), vec![TabId(10), TabId(20)]);
 
-        assert!(splits.split_pane(TabId(1), SplitAxis::Horizontal, TabId(3)));
-        // Tab bar still has two tabs; tab 1 now owns panes 1 and 3.
-        assert_eq!(splits.tab_ids(), vec![TabId(1), TabId(2)]);
-        assert_eq!(splits.focused_pane_of_tab(TabId(1)), Some(TabId(3)));
-        assert_eq!(splits.tab_id_for_pane(TabId(3)), Some(TabId(1)));
-        assert!(splits.is_pane_split(TabId(1)));
-        assert!(splits.is_pane_split(TabId(3)));
-        assert!(!splits.is_pane_split(TabId(2)));
+        assert!(splits.split_pane(ViewId(1), SplitAxis::Horizontal, ViewId(3)));
+        assert_eq!(splits.tab_ids(), vec![TabId(10), TabId(20)]);
+        assert_eq!(splits.focused_pane_of_tab(TabId(10)), Some(ViewId(3)));
+        assert_eq!(splits.tab_id_for_pane(ViewId(3)), Some(TabId(10)));
+        assert!(splits.is_pane_split(ViewId(1)));
+        assert!(splits.is_pane_split(ViewId(3)));
+        assert!(!splits.is_pane_split(ViewId(2)));
 
-        // Removing the original pane promotes the surviving pane as the tab's
-        // ID.
+        // Removing the original pane keeps the tab's own TabId stable.
         assert_eq!(
-            splits.remove_pane(TabId(1)),
+            splits.remove_pane(ViewId(1)),
             PaneRemoval::RemovedFromSplit {
-                tab_id: TabId(3),
-                new_focus: TabId(3),
+                tab_id: TabId(10),
+                new_focus: ViewId(3),
             }
         );
-        assert_eq!(splits.tab_ids(), vec![TabId(3), TabId(2)]);
-        assert!(!splits.is_pane_split(TabId(3)));
+        assert_eq!(splits.tab_ids(), vec![TabId(10), TabId(20)]);
+        assert!(!splits.is_pane_split(ViewId(3)));
 
-        // Removing the only pane in a tab removes the tab itself.
+        // Removing the last pane removes the tab itself.
         assert_eq!(
-            splits.remove_pane(TabId(3)),
+            splits.remove_pane(ViewId(3)),
             PaneRemoval::RemovedTab {
-                tab_id: TabId(3),
+                tab_id: TabId(10),
                 tab_index: 0,
             }
         );
-        assert_eq!(splits.tab_ids(), vec![TabId(2)]);
+        assert_eq!(splits.tab_ids(), vec![TabId(20)]);
     }
 
     #[test]
     fn zoom_reduces_visible_panes_to_focused_pane_only() {
         let mut splits = TabSplits::default();
-        splits.add_single_tab(TabId(1), None);
-        assert!(splits.split_pane(TabId(1), SplitAxis::Vertical, TabId(2)));
+        splits.add_single_tab(TabId(10), ViewId(1), None);
+        assert!(splits.split_pane(ViewId(1), SplitAxis::Vertical, ViewId(2)));
         assert_eq!(
-            splits.visible_panes_for_pane(TabId(2)),
-            vec![TabId(1), TabId(2)]
+            splits.visible_panes_for_pane(ViewId(2)),
+            vec![ViewId(1), ViewId(2)]
         );
-        assert_eq!(splits.toggle_zoom(TabId(2)), Some(true));
-        assert_eq!(splits.visible_panes_for_pane(TabId(2)), vec![TabId(2)]);
-        assert_eq!(splits.toggle_zoom(TabId(2)), Some(false));
+        assert_eq!(splits.toggle_zoom(ViewId(2)), Some(true));
+        assert_eq!(splits.visible_panes_for_pane(ViewId(2)), vec![ViewId(2)]);
+        assert_eq!(splits.toggle_zoom(ViewId(2)), Some(false));
         assert_eq!(
-            splits.visible_panes_for_pane(TabId(2)),
-            vec![TabId(1), TabId(2)]
+            splits.visible_panes_for_pane(ViewId(2)),
+            vec![ViewId(1), ViewId(2)]
         );
     }
 }

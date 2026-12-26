@@ -71,8 +71,6 @@ use renderer41::TabBarEntry;
 #[cfg(test)]
 use renderer41::TabContextMenu;
 #[cfg(test)]
-use renderer41::TabId;
-#[cfg(test)]
 use renderer41::TabMenuLayout;
 #[cfg(test)]
 use renderer41::card::CardStyle;
@@ -106,6 +104,8 @@ use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
 #[cfg(test)]
 use utils41::Instant;
+#[cfg(test)]
+use view41::ViewId;
 
 #[cfg(test)]
 mod tests {
@@ -179,7 +179,7 @@ mod tests {
         blink_sampled_at: Instant,
     ) -> TerminalFrame<'a> {
         TerminalFrame {
-            tab_id: TabId(1),
+            view_id: ViewId(1),
             snapshot,
             images,
             mode: TerminalFrameMode::Live,
