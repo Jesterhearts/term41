@@ -4275,6 +4275,7 @@ dependencies = [
  "pollster",
  "renderer41",
  "smol_str 0.3.7",
+ "tempfile",
  "terminal41",
  "tracing",
  "wgpu",

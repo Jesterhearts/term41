@@ -1035,24 +1035,22 @@ mod tests {
                             load,
                         );
                     }
-                    assert!(encode_terminal_scene(
-                        &mut encoder,
-                        &view,
-                        &TerminalScene {
-                            device: &device,
-                            queue: &queue,
-                            screen: &screen,
-                            background_pipeline: &bg,
-                            layer_pipeline: &layer_pipeline,
-                            glyph_pipeline: &glyph,
-                            image_pipeline: &image,
-                            glyph_atlas: &glyph_atlas,
-                            image_atlas: &image_atlas,
-                            layer: &layer,
-                            uploads: &uploads,
-                            wallpaper: has_wallpaper.then_some((&wall, &wallpaper, opacity)),
-                        },
-                    ));
+                    let scene = TerminalScene {
+                        device: &device,
+                        queue: &queue,
+                        screen: &screen,
+                        background_pipeline: &bg,
+                        layer_pipeline: &layer_pipeline,
+                        glyph_pipeline: &glyph,
+                        image_pipeline: &image,
+                        glyph_atlas: &glyph_atlas,
+                        image_atlas: &image_atlas,
+                        layer: &layer,
+                        uploads: &uploads,
+                        wallpaper: has_wallpaper.then_some((&wall, &wallpaper, opacity)),
+                    };
+                    assert!(encode_terminal_scene(&mut encoder, &view, &scene));
+                    encode_chrome(&mut encoder, &view, &scene);
                     let base = layer.surface_clear_color;
                     let base_pixel = if has_wallpaper {
                         [0, opacity, 0, opacity]

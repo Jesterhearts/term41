@@ -761,6 +761,72 @@ pub fn gutter_fill_bg_for_col0(
     painted.fill_bg
 }
 
+/// Resolve the full rendered rectangle and color of the terminal cursor across
+/// block, beam, and underline shapes (including wide glyphs, sized text,
+/// configured cursor color, SGR cell colors, and reverse video).
+pub fn cursor_rect_and_color(
+    snap: &TermSnapshot,
+    cursor: (u32, u32),
+    shape: CursorShape,
+    layout: &FrameLayout,
+) -> Option<([f32; 4], Srgba<u8>)> {
+    let (row, col) = cursor;
+    let at_cursor_row = |snap_row: &&std::sync::Arc<RowSnapshot>| {
+        snap_row.screen_row == row && !snap_row.sticky_prompt
+    };
+    let snap_row = snap
+        .rows
+        .get(row as usize)
+        .filter(at_cursor_row)
+        .or_else(|| snap.rows.iter().find(at_cursor_row))
+        .map(AsRef::as_ref);
+    if snap_row.is_some_and(|row| row.block_separator) {
+        return None;
+    }
+
+    let text = crate::layout::text_cursor(snap, row, col);
+    let first_row = text.rows.start.max(0) as u32;
+    let last_row = text.rows.end.saturating_sub(1).max(first_row as i32) as u32;
+    let (top, _) = crate::layout::snapshot_row_y_edges(first_row, snap, layout);
+    let (_, bottom) = crate::layout::snapshot_row_y_edges(last_row, snap, layout);
+    if top >= bottom {
+        return None;
+    }
+
+    let cell_width = snap_row.map_or(layout.cell_w, |row| {
+        crate::layout::physical_cell_width(row, layout)
+    });
+    let x = layout.gutter_px + text.col as f32 * cell_width;
+    let span_width = cell_width * text.width as f32;
+
+    if shape != CursorShape::Block
+        && let Some(row_snapshot) = snap_row
+        && let Some((mut rect, color)) =
+            bar_cursor_rect(snap, row_snapshot, text.col, shape, layout, (top, bottom))
+    {
+        if shape == CursorShape::Underline {
+            rect[2] = rect[2].max(span_width);
+        }
+        return Some((rect, color));
+    }
+
+    let rect = match shape {
+        CursorShape::Block => [x, top, span_width, bottom - top],
+        CursorShape::Beam => [x, top, (cell_width * 0.12).max(2.0), bottom - top],
+        CursorShape::Underline => {
+            let underline_top = (bottom - (layout.cell_h * 0.12).max(2.0)).max(top);
+            [x, underline_top, span_width, bottom - underline_top]
+        }
+    };
+    let color = snap
+        .palette
+        .cursor
+        .map(|color| rgba(color, snap.runtime_colors.cursor()))
+        .or_else(|| snap_row.and_then(|row| default_cursor_color(snap, row, text.col as usize)))
+        .unwrap_or_else(|| rgba(snap.palette.fg, None));
+    Some((rect, color))
+}
+
 /// The visible slice of a beam or underline on a single snapshot row.
 pub fn bar_cursor_rect(
     snap: &TermSnapshot,

@@ -691,22 +691,21 @@ fn update_cursor_uniforms(
         return;
     };
     let shape = shape.unwrap_or(snap.cursor_style.shape);
-    let (x, y_top_surface, cell_w, cell_h) =
-        renderer41::layout::cursor_cell_rect(snap, cursor, layout);
-    let (cx, cy_top_surface, cw, ch) = match shape {
-        CursorShape::Block => (x, y_top_surface, cell_w, cell_h),
-        CursorShape::Beam => (x, y_top_surface, (cell_w * 0.125).max(1.0), cell_h),
-        CursorShape::Underline => {
-            let thickness = (cell_h * 0.125).max(1.0);
-            (x, y_top_surface + cell_h - thickness, cell_w, thickness)
-        }
+    let Some(([cx, cy_top_surface, cw, ch], color)) =
+        renderer41::paint::cursor_rect_and_color(snap, cursor, shape, layout)
+    else {
+        return;
     };
     // Ghostty / Shadertoy convention: .x = left, .y = top edge measured upward
     // from the bottom of the terminal viewport, .z = width, .w = height.
     let y_in_term = cy_top_surface - term_top as f32;
     let current = [cx, term_height as f32 - y_in_term, cw, ch];
-    let color = snap.palette.cursor.unwrap_or(snap.palette.fg);
-    let current_color = srgb_to_vec4(color, 1.0);
+    let current_color = [
+        f32::from(color.color.red) / 255.0,
+        f32::from(color.color.green) / 255.0,
+        f32::from(color.color.blue) / 255.0,
+        f32::from(color.alpha) / 255.0,
+    ];
 
     match state.last_cursor {
         Some((prev_rect, prev_color)) if prev_rect != current => {
@@ -949,6 +948,61 @@ mod tests {
         assert_eq!(state.uniforms.current_cursor, [40.0, 44.0, 8.0, 16.0]);
         assert_eq!(state.uniforms.previous_cursor, [16.0, 76.0, 8.0, 16.0]);
         assert_eq!(state.uniforms.state[0], 2.25);
+    }
+
+    #[test]
+    fn cursor_uniforms_match_rendered_bar_width_wide_glyph_span_and_cell_color() {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        // Reverse-video red-on-blue wide glyph at row 0, col 0.
+        term.process("\x1b[7;38;2;255;0;0;48;2;0;0;255m中".as_bytes());
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let mut snap = output.read().as_ref().clone();
+        std::sync::Arc::make_mut(&mut snap.palette).cursor = None;
+        snap.cursor = Some((0, 0));
+
+        let mut state = ShaderFrameState::new(Instant::now());
+        let layout = dummy_layout(0.0);
+
+        // Block cursor covers both columns of the wide glyph and uses the
+        // reverse-video cell foreground (blue).
+        update_cursor_uniforms(
+            &mut state,
+            &snap,
+            &layout,
+            Some(CursorShape::Block),
+            0,
+            64,
+            1.0,
+        );
+        assert_eq!(state.uniforms.current_cursor, [0.0, 64.0, 16.0, 16.0]);
+        assert_eq!(state.uniforms.current_cursor_color, [0.0, 0.0, 1.0, 1.0]);
+
+        // Beam cursor in an 8px cell matches bar_cursor_rect's 2px minimum.
+        update_cursor_uniforms(
+            &mut state,
+            &snap,
+            &layout,
+            Some(CursorShape::Beam),
+            0,
+            64,
+            2.0,
+        );
+        assert_eq!(state.uniforms.current_cursor, [0.0, 64.0, 2.0, 16.0]);
+        assert_eq!(state.uniforms.previous_cursor, [0.0, 64.0, 16.0, 16.0]);
+        assert_eq!(state.uniforms.previous_cursor_color, [0.0, 0.0, 1.0, 1.0]);
+
+        // Underline cursor spans the wide glyph with bar_cursor_rect's 2px
+        // height.
+        update_cursor_uniforms(
+            &mut state,
+            &snap,
+            &layout,
+            Some(CursorShape::Underline),
+            0,
+            64,
+            3.0,
+        );
+        assert_eq!(state.uniforms.current_cursor, [0.0, 50.0, 16.0, 2.0]);
     }
 
     #[test]

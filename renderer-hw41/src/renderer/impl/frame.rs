@@ -714,7 +714,7 @@ pub(super) fn encode_terminal_scene(
     )
 }
 
-fn encode_chrome(
+pub(super) fn encode_chrome(
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
     scene: &TerminalScene<'_>,
