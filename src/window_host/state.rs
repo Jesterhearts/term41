@@ -545,6 +545,7 @@ impl InputState {
 }
 
 pub(crate) struct WindowHost {
+    pub(crate) backdrop: super::WindowBackdrop,
     pub(crate) window: Option<Arc<Window>>,
     pub(in crate::window_host) window_occluded: bool,
     pub(crate) startup: StartupState,
@@ -558,6 +559,7 @@ pub(crate) struct WindowHost {
 }
 
 pub(crate) struct WindowHostInit {
+    pub(crate) backdrop: super::WindowBackdrop,
     pub(crate) window: Option<Arc<Window>>,
     pub(crate) startup: StartupState,
     pub(crate) endpoints: HashMap<TabId, InputEndpoint>,
@@ -573,6 +575,7 @@ pub(crate) struct WindowHostInit {
 impl WindowHost {
     pub(crate) fn new(init: WindowHostInit) -> Self {
         Self {
+            backdrop: init.backdrop,
             window: init.window,
             window_occluded: false,
             startup: init.startup,

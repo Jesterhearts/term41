@@ -56,8 +56,10 @@ use crate::session::run_guarded_spawn;
 use crate::session::{
     self,
 };
+use crate::window_host::BackdropHost;
 use crate::window_host::SessionLaunchData;
 use crate::window_host::TabId;
+use crate::window_host::WindowBackdrop;
 use crate::window_host::WindowHost;
 use crate::window_host::create_window;
 
@@ -73,6 +75,7 @@ pub(super) enum WindowLaunchPhase {
 }
 
 pub(in crate::app) struct PendingSurface {
+    pub(in crate::app) backdrop: WindowBackdrop,
     pub(in crate::app) window: Arc<Window>,
     pub(in crate::app) presenter: Option<StartupPresenter>,
     pub(in crate::app) wallpaper: StartupWallpaper,
@@ -100,6 +103,33 @@ impl PendingSurface {
     ) {
         let changed = self.wallpaper.reconcile(config);
         if self.wallpaper.update(self.presenter.as_mut(), changed) {
+            self.repaint();
+        }
+    }
+
+    pub(super) fn refresh_config(
+        &mut self,
+        config: &config41::Config,
+    ) {
+        let wallpaper_changed = self.wallpaper.reconcile(config);
+        let wallpaper_needs_repaint = self
+            .wallpaper
+            .update(self.presenter.as_mut(), wallpaper_changed);
+        let backdrop_needs_commit = self
+            .backdrop
+            .set_blur(config.background_blur)
+            .needs_surface_commit();
+        if wallpaper_needs_repaint || backdrop_needs_commit {
+            self.repaint();
+        }
+    }
+
+    pub(super) fn sync_backdrop_size(&mut self) {
+        if self
+            .backdrop
+            .sync_window_size(&self.window)
+            .needs_surface_commit()
+        {
             self.repaint();
         }
     }
@@ -169,14 +199,31 @@ impl PendingWindow {
             WindowEvent::ScaleFactorChanged {
                 scale_factor,
                 inner_size_writer: ref writer,
-            } => match &mut self.phase {
-                WindowLaunchPhase::Configuring(config) => {
-                    config.scale_changed(&self.surface, scale_factor, writer.clone(), now);
-                    false
+            } => {
+                let blur_commit = self
+                    .surface
+                    .backdrop
+                    .set_physical_size(self.surface.window.inner_size(), scale_factor)
+                    .needs_surface_commit();
+                match &mut self.phase {
+                    WindowLaunchPhase::Configuring(config) => {
+                        config.scale_changed(&self.surface, scale_factor, writer.clone(), now);
+                        false
+                    }
+                    WindowLaunchPhase::StartingSession(_) => {
+                        if blur_commit {
+                            self.surface.repaint();
+                        }
+                        true
+                    }
                 }
-                WindowLaunchPhase::StartingSession(_) => true,
-            },
+            }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
+                let blur_commit = self
+                    .surface
+                    .backdrop
+                    .set_physical_size(size, self.surface.window.scale_factor())
+                    .needs_surface_commit();
                 match &mut self.phase {
                     WindowLaunchPhase::Configuring(config) => {
                         let target = config.font_resize_target().or(config.scale_resize);
@@ -190,6 +237,8 @@ impl PendingWindow {
                                 self.surface.repaint();
                             }
                             config.resized(size, now);
+                        } else if blur_commit && target != Some(size) {
+                            self.surface.repaint();
                         }
                         false
                     }
@@ -238,6 +287,7 @@ impl SessionSetup {
 
 pub(super) fn create_pending_surface(
     event_loop: &ActiveEventLoop,
+    backdrop_host: &BackdropHost,
     mut prepared: PreparedWindow,
     shell: Option<StartingShell>,
     start_time: Instant,
@@ -287,12 +337,26 @@ pub(super) fn create_pending_surface(
             }
         }
     }
+    let blur_size = if size.current.width > 0 && size.current.height > 0 {
+        size.current
+    } else {
+        initial_pixels
+    };
+    let (backdrop, _) = backdrop_host.attach(
+        window.clone(),
+        render_settings.opacity,
+        config.background_blur,
+        blur_size,
+        native_scale,
+    );
     let scale = config.dpi_scale.map_or(native_scale, f64::from);
-    let mut presenter = StartupPresenter::new(
+    let mut presenter = StartupPresenter::with_opacity(
         window.clone(),
         prepared.window.font_system.fork(),
         scale,
         config.gutter,
+        render_settings.opacity,
+        config.palette.bg,
         app_started,
     );
     let mut wallpaper = prepared
@@ -328,6 +392,7 @@ pub(super) fn create_pending_surface(
         shell.is_some(),
     )?;
     let surface = PendingSurface {
+        backdrop,
         window,
         presenter,
         wallpaper,
@@ -619,6 +684,15 @@ impl LaunchState {
         }
     }
 
+    pub(in crate::app) fn refresh_pending_config(
+        &mut self,
+        config: &config41::Config,
+    ) {
+        for pending in self.pending_windows.values_mut() {
+            pending.surface.refresh_config(config);
+        }
+    }
+
     pub(in crate::app) fn prepare_broker_window_async(
         &mut self,
         server: Option<&Server>,
@@ -686,6 +760,7 @@ impl LaunchState {
             if matches!(event.event, WindowEvent::Focused(true)) {
                 *focus_serial += 1;
                 pending.surface.focus_serial = *focus_serial;
+                pending.surface.sync_backdrop_size();
             }
             pending.handle_event(event, Instant::now());
             None
@@ -740,6 +815,7 @@ impl LaunchState {
     pub(in crate::app) fn begin_window_launch(
         &mut self,
         event_loop: &ActiveEventLoop,
+        backdrop: &BackdropHost,
         server: Option<&Server>,
         events: &WindowEventSender,
         app_started: Instant,
@@ -779,6 +855,7 @@ impl LaunchState {
         };
         match create_pending_surface(
             event_loop,
+            backdrop,
             prepared,
             shell,
             start_time,
@@ -1177,6 +1254,7 @@ impl LaunchState {
 }
 pub(in crate::app) fn settle_transfer_window(
     event_loop: &ActiveEventLoop,
+    backdrop: &BackdropHost,
     mut prepared: PreparedWindow,
     start_time: Instant,
     app_started: Instant,
@@ -1185,6 +1263,7 @@ pub(in crate::app) fn settle_transfer_window(
     prepared.window.reconcile_config(config41::config());
     let (mut surface, config) = create_pending_surface(
         event_loop,
+        backdrop,
         prepared,
         None,
         start_time,

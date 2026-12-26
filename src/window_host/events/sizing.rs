@@ -195,6 +195,14 @@ impl WindowHost {
         {
             self.metrics.initial_size = None;
         }
+        if let Some(scale_factor) = self.window.as_ref().map(|window| window.scale_factor())
+            && self
+                .backdrop
+                .set_physical_size(size, scale_factor)
+                .needs_surface_commit()
+        {
+            self.request_surface_commit();
+        }
         sync_window_visibility(self);
         update_hovered_tab_bar_button(&self.render, None);
         if self.metrics.window_size != size.into() {

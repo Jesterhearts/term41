@@ -5080,6 +5080,7 @@ version = "0.3.1"
 dependencies = [
  "ashpd",
  "bitflags 2.13.2",
+ "blur41",
  "cfg-if",
  "clip41",
  "commands41",

@@ -1,6 +1,7 @@
 use crate::tab_transfer::TabDestination;
 
 mod actions;
+mod backdrop;
 mod command_editor;
 mod command_palette;
 mod command_runtime;
@@ -41,6 +42,8 @@ pub(crate) use actions::RenderAction;
 pub(crate) use actions::launch_from_endpoint;
 #[cfg(test)]
 pub(crate) use actions::run_local_action;
+pub(crate) use backdrop::BackdropHost;
+pub(crate) use backdrop::WindowBackdrop;
 use command_editor::CommandEditorContext;
 use command_editor::command_editor_input;
 use command_editor::command_editor_input_allowed;

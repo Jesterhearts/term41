@@ -59,6 +59,8 @@ fn reconcile_open_window_config(
             .painter_mut()
             .set_layout(prepared.font_system.fork(), prepared.config.gutter);
     }
+    surface.backdrop.set_blur(prepared.config.background_blur);
+    surface.backdrop.sync_window_size(&surface.window);
 }
 
 fn spawn_render_thread(
@@ -145,6 +147,7 @@ pub(in crate::app) fn assemble_window(
 ) -> Result<AssembledWindow, LaunchFailure> {
     reconcile_open_window_config(&mut surface, &mut spawned);
     let PendingSurface {
+        backdrop,
         window,
         presenter,
         wallpaper,
@@ -205,6 +208,7 @@ pub(in crate::app) fn assemble_window(
         ..Default::default()
     }));
     let mut host = WindowHost::new(WindowHostInit {
+        backdrop,
         window: Some(window.clone()),
         startup: StartupState {
             launch_presented: false,

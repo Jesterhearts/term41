@@ -179,6 +179,9 @@ impl WindowConfiguration {
             // not already chosen a different window size.
             if let Some(size) = window.request_inner_size(target) {
                 surface.size.resize(size, Some(target));
+                surface
+                    .backdrop
+                    .set_physical_size(size, window.scale_factor());
             } else {
                 self.extend_settle_time(now);
                 self.sizing = InitialSizing::WaitingForResize(target);

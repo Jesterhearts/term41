@@ -1508,6 +1508,12 @@ impl SessionState {
             );
             requested.opacity = next.opacity;
         }
+        if next.background_blur.is_enabled()
+            && next.background_blur != self.config.background_blur
+            && next.opacity >= 1.0
+        {
+            warn!("config: background_blur has no effect while opacity is 1.0");
+        }
         if requested.power_preference != next.power_preference {
             warn!(
                 "config: power_preference changed ({:?} to {:?}); restart to apply",

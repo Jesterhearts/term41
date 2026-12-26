@@ -44,6 +44,7 @@ arc-swap             = "1.9.5"
 atomic_refcell       = "0.1.14"
 base64               = "0.23.1"
 bitflags             = "2.13.2"
+blur41               = { path = "blur41" }
 clip41               = { path = "clip41", default-features = false }
 command-data41       = { path = "command-data41" }
 commands41           = { path = "commands41" }
@@ -130,6 +131,7 @@ name    = "vte_parse"
 
 [dependencies]
 bitflags.workspace             = true
+blur41.workspace               = true
 cfg-if                         = "1.0.5"
 clip41                         = { workspace = true, features = ["system-clipboard"] }
 commands41.workspace           = true

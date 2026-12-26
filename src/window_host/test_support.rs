@@ -42,6 +42,7 @@ pub(crate) fn headless_host() -> (
 
     let (app_tx, app_rx) = mpsc::channel();
     let mut host = WindowHost::new(WindowHostInit {
+        backdrop: super::WindowBackdrop::inactive(1.0),
         window: None,
         startup: StartupState {
             launch_presented: false,

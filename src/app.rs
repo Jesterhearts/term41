@@ -35,6 +35,7 @@ use crate::instance::ShellLaunchRef;
 use crate::renderer::RenderEvent;
 use crate::session;
 use crate::tab_transfer::DetachedTab;
+use crate::window_host::BackdropHost;
 use crate::window_host::TabId;
 use crate::window_host::TabMessage;
 use crate::window_host::WindowHost;
@@ -140,6 +141,7 @@ impl InitialLaunch {
 struct AppHost {
     launch: LaunchState,
     window_table: WindowTable,
+    backdrop: BackdropHost,
     moves: TabMoveState,
     drag: TabDragState,
     #[cfg(target_os = "linux")]
@@ -212,6 +214,7 @@ impl AppHost {
         Self {
             launch: LaunchState::new(initial_launch),
             window_table: WindowTable::default(),
+            backdrop: BackdropHost::default(),
             moves: TabMoveState::default(),
             drag: TabDragState::default(),
             #[cfg(target_os = "linux")]
@@ -644,6 +647,7 @@ impl AppHost {
             .launch
             .begin_window_launch(
                 event_loop,
+                &self.backdrop,
                 self.server.as_ref(),
                 &self.proxy,
                 self.start_time,
@@ -664,6 +668,7 @@ impl AppHost {
     ) -> Result<WindowAddress, LaunchFailure> {
         let (surface, spawned) = launch::settle_transfer_window(
             event_loop,
+            &self.backdrop,
             prepared,
             start_time,
             self.start_time,
@@ -1109,6 +1114,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
         &mut self,
         event_loop: &ActiveEventLoop,
     ) {
+        self.backdrop.connect(event_loop);
         #[cfg(target_os = "linux")]
         let starting = self.launch.initial_launch.is_some();
         self.start_initial_window(event_loop);
@@ -1203,7 +1209,11 @@ impl ApplicationHandler<AppEvent> for AppHost {
                         crate::logging::apply_config(level);
                     }
                     self.apply_history_config(change);
-                    self.launch.refresh_pending_wallpapers();
+                    let config = config41::config();
+                    self.launch.refresh_pending_config(&config);
+                    for host in self.window_table.windows.values_mut() {
+                        host.update_backdrop_blur(config.background_blur);
+                    }
                 }
                 for host in self.window_table.windows.values() {
                     host.queue_config_reload(change);
@@ -1232,6 +1242,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
         &mut self,
         event_loop: &ActiveEventLoop,
     ) {
+        self.backdrop.dispatch_pending();
         #[cfg(target_os = "linux")]
         let had_pending_tab_drop = self.wayland.has_pending_tab_drop();
         #[cfg(target_os = "linux")]

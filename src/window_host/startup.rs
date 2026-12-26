@@ -431,11 +431,13 @@ impl WindowHost {
             .dpi_scale
             .map(f64::from)
             .unwrap_or_else(|| window.scale_factor());
-        self.startup.presenter = StartupPresenter::new(
+        self.startup.presenter = StartupPresenter::with_opacity(
             window.clone(),
             fonts,
             scale_factor,
             config.gutter,
+            self.backdrop.opacity(),
+            config.palette.bg,
             self.startup.app_started,
         );
         self.startup.present_failures = 0;

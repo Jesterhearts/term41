@@ -245,6 +245,38 @@ impl WindowHost {
             .min()
     }
 
+    pub(crate) fn request_surface_commit(&self) {
+        if self.startup.presenter.is_some() {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        } else {
+            self.render.thread_handle.notify();
+        }
+    }
+
+    pub(crate) fn update_backdrop_blur(
+        &mut self,
+        blur: config41::BackgroundBlur,
+    ) {
+        if self.backdrop.set_blur(blur).needs_surface_commit() {
+            self.request_surface_commit();
+        }
+    }
+
+    pub(in crate::window_host) fn sync_backdrop_size(&mut self) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        if self
+            .backdrop
+            .sync_window_size(window)
+            .needs_surface_commit()
+        {
+            self.request_surface_commit();
+        }
+    }
+
     pub(crate) fn handle_message(
         &mut self,
         event: WindowMessage,
@@ -450,6 +482,7 @@ impl WindowHost {
                 }
                 set_window_focus(self, f);
                 if f {
+                    self.sync_backdrop_size();
                     super::mouse::update_pointer(self);
                 }
                 self.notify_interaction_changed();
@@ -489,6 +522,14 @@ impl WindowHost {
 
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.update_monitor_size(false);
+                if let Some(size) = self.window.as_ref().map(|window| window.inner_size())
+                    && self
+                        .backdrop
+                        .set_physical_size(size, scale_factor)
+                        .needs_surface_commit()
+                {
+                    self.request_surface_commit();
+                }
                 update_hovered_tab_bar_button(&self.render, None);
                 RenderEvent::ScaleFactorChanged { scale_factor }
             }
