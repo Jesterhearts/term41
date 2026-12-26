@@ -36,6 +36,7 @@ existing heading.
 ## Find a setting
 
 - [Window size, fonts and display](#window-size-fonts-and-display)
+- [Split panes](#split-panes)
 - [Post-processing shaders](#post-processing-shaders)
 - [Colors and background images](#colors-and-background-images)
 - [Cursor, bell and mouse](#cursor-bell-and-mouse)
@@ -93,6 +94,27 @@ With hardware acceleration, you can also adjust these settings:
 - `vsync` controls when term41 displays each frame. Use `"auto"` (default) to let the system choose,
   `"on"` to wait for the screen to refresh or `"fast"` to reduce the wait where supported. `"off"`
   can cause parts of different frames to appear together.
+
+## Split panes
+
+Each tab can hold a tree of split panes. Put these settings under `[panes]` to adjust how dividers
+and unfocused panes look. Changes reload immediately for open windows.
+
+```toml
+[panes]
+divider_width = 2
+inactive_dim = 0.15
+```
+
+- `divider_width` sets the width (for vertical dividers) or height (for horizontal dividers) between
+  split panes, in physical pixels. Values range from `1` to `8`. The default is `2`.
+- `inactive_dim` darkens unfocused panes when a tab has more than one pane. Set it to `0.0` to turn
+  dimming off, or up to `0.85`. The default is `0.15`.
+
+New split panes inherit the focused pane's working directory when reported by the shell. Each pane
+keeps its own prompt gutter and status line. While a tab has more than one pane, host window resize
+requests (`security.features.host_resize`) are suppressed so one pane cannot resize the window out
+from under its siblings.
 
 ## Post-processing shaders
 
@@ -209,9 +231,10 @@ Use `keybindings = []` to clear the list. Remove the whole setting to restore th
 shortcuts below assume you use the defaults.
 
 Unbound actions can still be added to `keybindings` and are available from the command palette.
-Examples include `JumpToPreviousFailed`, `JumpToPreviousCommand`, `JumpToPreviousSuccessful`,
-`QuitApplication`, and `ApplyHistoryLimits`. Existing configs using `OpenNewWindow` continue to work
-as an alias for `OpenWindow`.
+Examples include `FocusNextPane`, `FocusPrevPane`, `EqualizePanes`, `BreakPaneToTab`,
+`JumpToPreviousFailed`, `JumpToPreviousCommand`, `JumpToPreviousSuccessful`, `QuitApplication`, and
+`ApplyHistoryLimits`. Existing configs using `OpenNewWindow` continue to work as an alias for
+`OpenWindow`.
 
 ### Default shortcuts
 
@@ -223,6 +246,18 @@ as an alias for `OpenWindow`.
 | `Ctrl+Shift+F`         | `OpenSearch`              |
 | `Ctrl+Shift+N`         | `OpenWindow`              |
 | `Ctrl+Shift+T`         | `NewTab`                  |
+| `Ctrl+Shift+O`         | `SplitRight`              |
+| `Ctrl+Shift+E`         | `SplitDown`               |
+| `Alt+Shift+W`          | `ClosePane`               |
+| `Ctrl+Alt+Left`        | `FocusPaneLeft`           |
+| `Ctrl+Alt+Right`       | `FocusPaneRight`          |
+| `Ctrl+Alt+Up`          | `FocusPaneUp`             |
+| `Ctrl+Alt+Down`        | `FocusPaneDown`           |
+| `Ctrl+Alt+Shift+Left`  | `ResizePaneLeft`          |
+| `Ctrl+Alt+Shift+Right` | `ResizePaneRight`         |
+| `Ctrl+Alt+Shift+Up`    | `ResizePaneUp`            |
+| `Ctrl+Alt+Shift+Down`  | `ResizePaneDown`          |
+| `Ctrl+Shift+Z`         | `TogglePaneZoom`          |
 | `Ctrl+Shift+W`         | `CloseActiveTab`          |
 | `Ctrl+PageUp`          | `PrevTab`                 |
 | `Ctrl+PageDown`        | `NextTab`                 |

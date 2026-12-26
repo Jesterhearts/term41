@@ -63,7 +63,7 @@ limits, and security defaults.
 | -------------------------------------- | ------- | ------- | ------- | ------- | ------- | --------- | ------- | ------- |
 | Built-in tabs                          | Yes     | Yes     | Yes     | Yes     | Yes     | Partial   | No      | Yes     |
 | Move tabs between windows              | Yes     | Yes     | Yes     | Yes     | Yes     | Partial   | No      | Yes     |
-| Split panes                            | No      | Yes     | Yes     | Yes     | Yes     | No        | No      | Yes     |
+| Split panes                            | Yes     | Yes     | Yes     | Yes     | Yes     | No        | No      | Yes     |
 | Built-in multiplexer / remote sessions | No      | No      | Partial | Partial | Yes     | No        | No      | No      |
 | Command palette                        | Yes     | Yes     | Yes     | Yes     | Yes     | No        | No      | Yes     |
 | Scrollback search                      | Yes     | Yes     | Yes     | Yes     | Yes     | Yes       | Yes     | Yes     |
@@ -81,6 +81,9 @@ limits, and security defaults.
 
 - **Tabs in Alacritty:** Alacritty supports native macOS window tabs (`Cmd+T` and macOS tab
   dragging) but does not implement built-in tabs on Linux or Windows.
+- **Split panes:** term41 supports nested binary split trees per tab in both GPU and software
+  renderers, with keyboard and mouse focus, divider dragging, pane zoom, size equalization,
+  break-pane-to-tab, and multi-pane tab transfers between windows.
 - **Multiplexer and remote sessions:** WezTerm includes a built-in multiplexer with SSH, TLS, and
   Unix domains. iTerm2 integrates with `tmux -CC` control mode. Kitty provides remote control and
   `kitten ssh`. Foot provides a local server/client daemon (`foot --server`) for fast window
@@ -300,10 +303,10 @@ chrome.
 
 ### Where other terminals offer more today
 
-- **Pane management and multiplexing:** Ghostty, Kitty, iTerm2, WezTerm, and Windows Terminal
-  provide built-in split panes; WezTerm also includes a full remote multiplexer, and iTerm2
-  integrates with `tmux -CC`. term41 focuses on windows and tabs and leaves pane multiplexing to
-  tools such as `tmux` or `zellij`.
+- **Multiplexing and remote sessions:** WezTerm includes a built-in multiplexer with SSH, TLS, and
+  Unix domains, Kitty provides remote control and `kitten ssh`, and iTerm2 integrates with
+  `tmux -CC`. term41 provides local windows, tabs, and split panes and leaves detached or remote
+  session multiplexing to tools such as `tmux` or `zellij`.
 - **Selection and search extras:** term41 does not yet support rectangular/block selection, regex
   scrollback search, or automatic plain-text URL detection (only explicit `OSC 8` hyperlinks).
 - **Full-lifecycle scripting and remote control:** Kitty, iTerm2, and WezTerm expose broader

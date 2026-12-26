@@ -33,8 +33,8 @@ Yes, it is my primary shell. I use it for quite a large portion of the day every
 The desktop app supports:
 
 - GPU and software rendering, Unicode shaping, fallback fonts, and color emoji
-- Tabs that you can move between windows in the same process, scrollback search, bookmarks,
-  hyperlinks, and output recording
+- Tabs and split panes that you can move between windows in the same process, scrollback search,
+  bookmarks, hyperlinks, and output recording
 - Shell integration with prompt navigation, command status, and completion notifications
 - An optional command editor with history, completions, and Vim bindings
 - Sixel, Kitty graphics, and iTerm2 inline images, plus image and video wallpapers
@@ -391,11 +391,19 @@ converted into a shell command string, and `.bat` and `.cmd` files cannot be lau
 - Choose `Quit application` in the command palette to close all windows in the current process after
   a confirmation prompt. Windows running in separate processes stay open.
 - Drag a tab along the tab bar to reorder it, drop it on another term41 window's tab bar to move it
-  there, or drag it outside a window to open a new window. Moving a tab keeps its running session
-  and closes the source window if it was the last tab. On Wayland, dropping outside term41 windows
-  opens a new window once the compositor starts the drag; compositors that handle Escape without
-  sending it to term41 may treat canceling that way as dropping outside a window. You can also use
-  `Move Tab to New Window` or `Move Tab to Window` from the tab context menu or command palette.
+  there, or drag it outside a window to open a new window. Moving a tab keeps its running sessions
+  (including all split panes in the tab) and closes the source window if it was the last tab. On
+  Wayland, dropping outside term41 windows opens a new window once the compositor starts the drag;
+  compositors that handle Escape without sending it to term41 may treat canceling that way as
+  dropping outside a window. You can also use `Move Tab to New Window` or `Move Tab to Window` from
+  the tab context menu or command palette.
+- Split the active pane side by side with `Ctrl+Shift+O` or top to bottom with `Ctrl+Shift+E`. Move
+  focus between panes with `Ctrl+Alt+Left`/`Right`/`Up`/`Down` or by clicking a pane, resize with
+  `Ctrl+Alt+Shift+Left`/`Right`/`Up`/`Down` or by dragging a divider, toggle pane zoom with
+  `Ctrl+Shift+Z`, and close a single pane with `Alt+Shift+W`. You can also equalize pane sizes or
+  move a pane into its own tab from the command palette (`Ctrl+Shift+P`). Each split pane keeps its
+  own scrollback, gutter, and status line, and you can scroll an unfocused pane with the mouse wheel
+  without moving keyboard focus.
 
 ## Security Model
 
@@ -544,6 +552,7 @@ hooks = true
 ### Configuration topics
 
 - [Window size, fonts, and display](CONFIGURATION.md#window-size-fonts-and-display)
+- [Split panes](CONFIGURATION.md#split-panes)
 - [Colors and background images](CONFIGURATION.md#colors-and-background-images)
 - [Cursor, bell, and mouse](CONFIGURATION.md#cursor-bell-and-mouse)
 - [Keyboard shortcuts](CONFIGURATION.md#keyboard-shortcuts)
