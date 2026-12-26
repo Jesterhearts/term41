@@ -6,6 +6,7 @@ use super::SessionState;
 use super::tab_ui::other_tab_ids;
 use super::tab_ui::window_close_needs_confirmation;
 use crate::app_events::WindowLifecycleEvent;
+use crate::split_state::PaneRemoval;
 use crate::window_host::CloseMessage;
 use crate::window_host::TabId;
 #[cfg(test)]
@@ -191,7 +192,7 @@ impl SessionState {
             }
         }
         if has_later_tabs {
-            self.sync_after_tabs_removed(0);
+            self.sync_after_tabs_removed(0, PaneRemoval::NotFound);
             self.continue_quit_window();
         } else {
             self.should_exit = true;
@@ -226,7 +227,7 @@ impl SessionState {
         if self.tabs.iter().any(|tab| tab.id == keep) {
             self.active_tab_id = keep;
         }
-        self.sync_after_tabs_removed(0);
+        self.sync_after_tabs_removed(0, PaneRemoval::NotFound);
         self.continue_quit_window();
     }
 }

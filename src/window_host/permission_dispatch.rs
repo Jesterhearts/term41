@@ -317,13 +317,11 @@ pub(super) fn show_next_permission_modal(host: &mut WindowHost) {
     };
     let tab_id = modal.tab_id;
     let detail = modal.request.prompt_detail();
-    let position = host
-        .render
-        .input_state
-        .lock()
-        .tab_order
-        .iter()
-        .position(|id| *id == tab_id);
+    let position = {
+        let state = host.render.input_state.lock();
+        let owner_tab = state.splits.tab_id_for_pane(tab_id).unwrap_or(tab_id);
+        state.tab_order.iter().position(|id| *id == owner_tab)
+    };
     let title = position.map_or_else(
         || "Active tab".to_owned(),
         |index| format!("Tab {}", index + 1),

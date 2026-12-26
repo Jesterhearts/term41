@@ -65,6 +65,11 @@ impl Terminal {
         self.modes.smooth_scroll && self.modes.synchronized_update_since.is_none()
     }
 
+    /// Return whether the session view is currently marked hidden.
+    pub fn is_view_hidden(&self) -> bool {
+        self.view_hidden
+    }
+
     /// Update the session view's visibility. Use `false` when it may be visible
     /// or when the host cannot determine visibility. Returns whether a new
     /// report is pending so the host can wake the terminal thread.

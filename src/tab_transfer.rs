@@ -108,6 +108,8 @@ pub(crate) struct Tab {
     pub(crate) pty: Pty,
     /// The window grid this tab matches, if it has been fitted in this window.
     pub(crate) window_sync_epoch: Option<u64>,
+    /// Last pane grid dimensions `(cols, rows)` fitted to this tab.
+    pub(crate) synced_grid: Option<(u32, u32)>,
     pub(crate) startup_grid: Option<StartupTabGrid>,
     pub(crate) route: Arc<SessionRoute>,
 }
@@ -129,6 +131,7 @@ impl Tab {
             terminal_thread,
             pty,
             window_sync_epoch,
+            synced_grid: None,
             startup_grid: None,
             route,
         }

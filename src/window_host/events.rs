@@ -10,6 +10,8 @@ pub(crate) use sizing::create_window;
 use sizing::initial_window_dimensions;
 pub(crate) use sizing::initial_window_size;
 #[cfg(test)]
+pub(crate) use sizing::request_window_grid_size;
+#[cfg(test)]
 pub(crate) use tab_lifecycle::activate_input_tab;
 pub(crate) use tab_lifecycle::open_input_tab;
 pub(crate) use tab_lifecycle::open_input_tab_from;

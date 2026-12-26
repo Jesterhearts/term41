@@ -170,9 +170,18 @@ pub(super) fn apply_window_effects(
     {
         request_window_grid_size(host, cols, rows);
     }
-    if bell && host.input.active_tab == Some(tab_id) {
-        host.render.input_state.lock().pending_bell = Some(tab_id);
-        host.render.thread_handle.notify();
+    if bell {
+        let bell_visible = host.input.active_tab == Some(tab_id)
+            || host
+                .render
+                .input_state
+                .lock()
+                .visible_panes
+                .contains(&tab_id);
+        if bell_visible {
+            host.render.input_state.lock().pending_bell = Some(tab_id);
+            host.render.thread_handle.notify();
+        }
     }
     if let Some(exit) = command_finished {
         super::notifications::command_finished(host, tab_id, Some(exit.into()));
@@ -4619,6 +4628,7 @@ mod tests {
                     snapshot_output: endpoint.snapshot_output.clone(),
                     pty,
                     window_sync_epoch: None,
+                    synced_grid: None,
                     startup_grid: None,
                     terminal_thread,
                     route: endpoint.route.clone(),

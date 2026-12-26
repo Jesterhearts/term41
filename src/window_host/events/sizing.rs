@@ -234,6 +234,16 @@ pub(crate) fn request_window_grid_size(
     cols: u32,
     rows: u32,
 ) {
+    if host
+        .input
+        .active_tab
+        .is_some_and(|tab_id| host.render.input_state.lock().splits.is_pane_split(tab_id))
+    {
+        // Refit the active split layout in case an in-flight DECSCPP mutated
+        // the pane grid before split host-resize suppression took effect.
+        send(&host.render, RenderEvent::ReconcileActiveGrid);
+        return;
+    }
     let layout = layout_snapshot(&host.render);
     let size = layout.grid_pixels((cols, rows));
     host.request_inner_size(size.into());
@@ -244,6 +254,9 @@ pub(crate) fn request_window_size_for_tab(
     tab_id: TabId,
 ) {
     if host.window.as_deref().is_some_and(window_is_expanded) {
+        return;
+    }
+    if host.render.input_state.lock().splits.is_pane_split(tab_id) {
         return;
     }
     let Some(endpoint) = host.input.endpoints.get(&tab_id) else {

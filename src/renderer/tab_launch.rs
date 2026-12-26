@@ -268,6 +268,7 @@ impl SessionState {
             update_terminal_cell_dimensions(&session.tab, &self.font_system);
         }
         self.tabs.push(session.tab);
+        self.splits.add_single_tab(id, None);
         if active {
             self.reconcile_active_tab_grid();
         } else {

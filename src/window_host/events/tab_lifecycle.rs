@@ -8,7 +8,6 @@ use super::sizing::request_window_size_for_tab;
 use crate::renderer::RenderEvent;
 use crate::renderer::TabReorderDestination;
 use crate::window_host::ImeOwner;
-use crate::window_host::InputRuntime;
 use crate::window_host::NewTabEvent;
 use crate::window_host::TabId;
 use crate::window_host::WindowHost;
@@ -38,7 +37,7 @@ impl WindowHost {
                 self.input.endpoints.insert(tab_id, *endpoint);
                 self.update_monitor_size(true);
                 let input = self.finish_tab_focus(focus_request, Some(tab_id));
-                sync_tab_visibility(&self.input, tab_id);
+                sync_all_tab_visibilities(self);
                 if let Err(error) = start_terminal.start() {
                     self.handle_tab_launch_failure(
                         "Could not start terminal",
@@ -123,7 +122,7 @@ impl WindowHost {
             activate_input_tab(self, Some(tab_id));
             self.finish_input_transfer(tab_id);
         } else {
-            sync_tab_visibility(&self.input, tab_id);
+            sync_all_tab_visibilities(self);
         }
     }
 
@@ -430,12 +429,9 @@ pub(super) fn set_input_tab(
         }
         if let Some(previous) = previous {
             discard_tab_permissions(host, previous);
-            sync_tab_visibility(&host.input, previous);
         }
     }
-    if let Some(tab_id) = tab_id {
-        sync_tab_visibility(&host.input, tab_id);
-    }
+    sync_all_tab_visibilities(host);
     refresh_command_editor_view(host);
 }
 
@@ -443,7 +439,14 @@ pub(crate) fn select_input_tab(
     host: &mut WindowHost,
     tab_id: TabId,
 ) {
-    if !host.input.can_select_tab(tab_id) {
+    let target_pane = host
+        .render
+        .input_state
+        .lock()
+        .splits
+        .focused_pane_of_tab(tab_id)
+        .unwrap_or(tab_id);
+    if !host.input.can_select_tab(target_pane) {
         return;
     }
     let focus_request = host.begin_tab_focus();
@@ -459,10 +462,10 @@ pub(crate) fn select_input_tab(
     }
     // Route keys now, but fit the window only after the renderer reconciles
     // the selected tab's grid with any intervening resize.
-    set_input_tab(host, Some(tab_id));
+    set_input_tab(host, Some(target_pane));
     send(
         &host.render,
-        RenderEvent::SetActiveTab(tab_id, focus_request),
+        RenderEvent::SetActiveTab(target_pane, focus_request),
     );
 }
 
@@ -592,21 +595,26 @@ pub(super) fn sync_window_visibility(host: &mut WindowHost) {
             .is_some_and(|window| window.is_minimized() == Some(true));
     if host.input.window_hidden != hidden {
         host.input.window_hidden = hidden;
-        if let Some(tab_id) = host.input.active_tab {
-            sync_tab_visibility(&host.input, tab_id);
-        }
+        sync_all_tab_visibilities(host);
     }
 }
 
-pub(super) fn sync_tab_visibility(
-    input: &InputRuntime,
-    tab_id: TabId,
-) {
-    let Some(endpoint) = input.endpoints.get(&tab_id) else {
-        return;
+pub(super) fn sync_all_tab_visibilities(host: &WindowHost) {
+    let visible = if host.input.window_hidden {
+        Vec::new()
+    } else if let Some(active) = host.input.active_tab {
+        host.render
+            .input_state
+            .lock()
+            .splits
+            .visible_panes_for_pane(active)
+    } else {
+        Vec::new()
     };
-    let hidden = input.window_hidden || input.active_tab != Some(tab_id);
-    if endpoint.terminal.lock().set_view_hidden(hidden) {
-        endpoint.terminal_thread.notify();
+    for (&pane_id, endpoint) in &host.input.endpoints {
+        let hidden = !visible.contains(&pane_id);
+        if endpoint.terminal.lock().set_view_hidden(hidden) {
+            endpoint.terminal_thread.notify();
+        }
     }
 }

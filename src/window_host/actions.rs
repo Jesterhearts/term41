@@ -162,22 +162,31 @@ fn select_adjacent_tab(
 ) {
     let destination = {
         let state = host.render.input_state.lock();
+        let current_tab = state.splits.tab_id_for_pane(tab_id).unwrap_or(tab_id);
         let tabs = &state.tab_order;
-        tabs.iter().position(|id| *id == tab_id).and_then(|idx| {
-            let (before, from_current) = tabs.split_at(idx);
-            let after = &from_current[1..];
-            let can_select = |id: &TabId| host.input.can_select_tab(*id);
-            if forward {
-                after.iter().chain(before).copied().find(can_select)
-            } else {
-                before
-                    .iter()
-                    .rev()
-                    .chain(after.iter().rev())
-                    .copied()
-                    .find(can_select)
-            }
-        })
+        tabs.iter()
+            .position(|id| *id == current_tab)
+            .and_then(|idx| {
+                let (before, from_current) = tabs.split_at(idx);
+                let after = &from_current[1..];
+                let resolve = |candidate: TabId| {
+                    let pane = state
+                        .splits
+                        .focused_pane_of_tab(candidate)
+                        .unwrap_or(candidate);
+                    host.input.can_select_tab(pane).then_some(pane)
+                };
+                if forward {
+                    after.iter().chain(before).copied().find_map(resolve)
+                } else {
+                    before
+                        .iter()
+                        .rev()
+                        .chain(after.iter().rev())
+                        .copied()
+                        .find_map(resolve)
+                }
+            })
     };
     if let Some(id) = destination {
         super::events::select_input_tab(host, id);

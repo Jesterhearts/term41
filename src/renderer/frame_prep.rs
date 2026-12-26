@@ -5,12 +5,16 @@ use std::time::Instant;
 use config41::Config;
 use parking_lot::Mutex;
 use renderer41::frame_state::FrameChrome;
+use renderer41::frame_state::PaneDivider;
+use renderer41::frame_state::PaneFrame;
 use renderer41::frame_state::TerminalFrame;
 use renderer41::frame_state::TerminalFrameMode;
 use renderer41::frame_state::apply_sticky_prompt;
 use renderer41::frame_state::sticky_prompt_can_cover_top_row;
 #[cfg(all(test, unix))]
 use terminal41::TerminalProcessor;
+use view41::ViewId;
+use view41::ViewRect;
 
 use super::script_status;
 use super::tab_presentation::FramePresentationState;
@@ -21,8 +25,10 @@ use crate::app_events::WindowLifecycleEvent;
 use crate::app_events::WindowProxy;
 use crate::scripting::StatusText;
 use crate::session;
+use crate::split_state::TabSplits;
 use crate::window_host::InputState;
 use crate::window_host::TabId;
+use crate::window_host::command_editor_view_for_input_tab;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TerminalFrameSource {
@@ -56,11 +62,89 @@ pub(crate) struct PreparedWindowFrame {
     route: Arc<session::SessionRoute>,
 }
 
+pub(crate) struct PendingPaneFrame {
+    pub(crate) id: TabId,
+    pub(crate) terminal: PreparedTerminalFrame,
+    pub(crate) route: Arc<session::SessionRoute>,
+}
+
 pub(crate) struct PendingWindowFrame {
-    pub id: TabId,
-    pub terminal: PreparedTerminalFrame,
-    pub route: Arc<session::SessionRoute>,
-    pub tab_bar: PresentedTabBar,
+    pub(crate) id: TabId,
+    pub(crate) panes: Vec<PendingPaneFrame>,
+    pub(crate) tab_bar: PresentedTabBar,
+}
+
+impl PendingWindowFrame {
+    #[cfg(feature = "hardware-accelerated")]
+    pub(crate) fn is_split(&self) -> bool {
+        self.panes.len() > 1
+    }
+
+    #[cfg(feature = "hardware-accelerated")]
+    pub(crate) fn focused_is_frozen(&self) -> bool {
+        self.panes
+            .iter()
+            .find(|pane| pane.id == self.id)
+            .or_else(|| self.panes.first())
+            .is_some_and(|pane| pane.terminal.mode().is_frozen())
+    }
+
+    #[cfg(feature = "hardware-accelerated")]
+    pub(crate) fn all_panes_frozen(&self) -> bool {
+        !self.panes.is_empty()
+            && self
+                .panes
+                .iter()
+                .all(|pane| pane.terminal.mode().is_frozen())
+    }
+
+    #[cfg(feature = "hardware-accelerated")]
+    pub(crate) fn live_visible_images(&self) -> Arc<[terminal41::VisibleImage]> {
+        if self.panes.len() == 1 {
+            let pane = &self.panes[0];
+            return if pane.terminal.mode().is_frozen() {
+                Arc::new([])
+            } else {
+                pane.terminal.scene.images.clone()
+            };
+        }
+        let images: Vec<_> = self
+            .panes
+            .iter()
+            .filter(|pane| !pane.terminal.mode().is_frozen())
+            .flat_map(|pane| pane.terminal.scene.images.iter().cloned())
+            .collect();
+        images.into()
+    }
+
+    fn image_tooltips_possible(&self) -> bool {
+        self.panes
+            .iter()
+            .any(|pane| pane.terminal.image_tooltips_possible())
+    }
+}
+
+pub(crate) struct SplitPaneSource<'a> {
+    pub(crate) source: WindowFrameSource<'a>,
+    pub(crate) output: &'a Mutex<terminal41::TermSnapshotOutput>,
+    pub(crate) rect: ViewRect,
+}
+
+pub(crate) struct PreparedPane {
+    pub(crate) id: TabId,
+    pub(crate) rect: ViewRect,
+    pub(crate) focused: bool,
+    pub(crate) terminal: PreparedTerminalFrame,
+    route: Arc<session::SessionRoute>,
+    pub(crate) command_editor: Option<commands41::CommandLineView>,
+}
+
+pub(crate) struct PreparedSplitWindowFrame {
+    pub(crate) active_id: TabId,
+    pub(crate) panes: Vec<PreparedPane>,
+    pub(crate) dividers: Vec<PaneDivider>,
+    pub(crate) interaction: FramePresentationState,
+    snapshots: Vec<(TabId, Arc<terminal41::TermSnapshot>)>,
 }
 
 pub(crate) fn read_snapshot(
@@ -74,10 +158,20 @@ pub(crate) struct WindowSnapshots {
     active: Arc<terminal41::TermSnapshot>,
 }
 
-#[cfg(feature = "hardware-accelerated")]
 impl WindowSnapshots {
+    #[cfg(feature = "hardware-accelerated")]
     pub(crate) fn active(&self) -> &terminal41::TermSnapshot {
         &self.active
+    }
+
+    pub(crate) fn snapshot_for(
+        &self,
+        id: TabId,
+    ) -> Option<&Arc<terminal41::TermSnapshot>> {
+        self.tabs
+            .iter()
+            .find(|(tab_id, _)| *tab_id == id)
+            .map(|(_, snapshot)| snapshot)
     }
 }
 
@@ -135,27 +229,153 @@ pub(crate) fn prepare_window_frame(
     }
 }
 
-impl PreparedWindowFrame {
-    pub(crate) fn tabs<'a>(
-        &'a self,
-        script_title: Option<&'a str>,
-        surface_width: u32,
-        cell: (u32, u32),
-    ) -> (PresentedTabBar, Vec<renderer41::TabBarEntry<'a>>) {
-        let (slots, entries) = self.interaction.entries(
-            self.snapshots.iter().map(|(id, snapshot)| {
+pub(crate) fn prepare_split_window_frame(
+    active_id: TabId,
+    pane_sources: &[SplitPaneSource<'_>],
+    dividers: &[term41::split::Divider],
+    snapshots: WindowSnapshots,
+    cell_height: u32,
+    editing_tab: Option<TabId>,
+    script_status: Option<(&StatusText, u64)>,
+    input: &Mutex<InputState>,
+) -> PreparedSplitWindowFrame {
+    let mut panes = Vec::with_capacity(pane_sources.len());
+    for pane in pane_sources {
+        let refreshed = pane
+            .output
+            .try_lock()
+            .map(|mut output| output.read().clone());
+        let fallback = snapshots
+            .snapshot_for(pane.source.id)
+            .unwrap_or(&snapshots.active);
+        let incoming = refreshed.as_ref().unwrap_or(fallback);
+        let focused = pane.source.id == active_id;
+        let terminal = prepare_window_terminal(
+            incoming,
+            &pane.source,
+            FrameRowPitch::FitPane {
+                cell_height,
+                pane_height: pane.rect.height,
+            },
+            focused.then_some(script_status).flatten(),
+        );
+        panes.push(PreparedPane {
+            id: pane.source.id,
+            rect: pane.rect,
+            focused,
+            terminal,
+            route: pane.source.route.clone(),
+            command_editor: None,
+        });
+    }
+    let any_tooltips = panes
+        .iter()
+        .any(|pane| pane.terminal.image_tooltips_possible());
+    let mut interaction = {
+        let mut state = input.lock();
+        if editing_tab.is_some() {
+            for pane in &mut panes {
+                if !pane.terminal.is_suspended_interaction() {
+                    pane.command_editor =
+                        command_editor_view_for_input_tab(&state, pane.id).cloned();
+                }
+            }
+        }
+        FramePresentationState::capture(&mut state, editing_tab, any_tooltips)
+    };
+    let saved_hover = interaction.overlays.image_hover_pointer;
+    if let Some(focused) = panes.iter().find(|pane| pane.focused) {
+        focused.terminal.filter_interaction(&mut interaction);
+        if focused.terminal.is_suspended_interaction()
+            && panes
+                .iter()
+                .any(|pane| !pane.focused && pane.terminal.image_tooltips_possible())
+        {
+            interaction.overlays.image_hover_pointer = saved_hover;
+        }
+    }
+    let dividers = dividers
+        .iter()
+        .map(|divider| PaneDivider { rect: divider.rect })
+        .collect();
+    PreparedSplitWindowFrame {
+        active_id,
+        panes,
+        dividers,
+        interaction,
+        snapshots: snapshots.tabs,
+    }
+}
+
+pub(crate) fn build_tab_bar_entries<'a>(
+    interaction: &FramePresentationState,
+    splits: &TabSplits,
+    snapshots: &'a [(TabId, Arc<terminal41::TermSnapshot>)],
+    active_pane: TabId,
+    script_title: Option<&'a str>,
+    surface_width: u32,
+    cell: (u32, u32),
+) -> (PresentedTabBar, Vec<renderer41::TabBarEntry<'a>>) {
+    let snapshot_of = |id: TabId| {
+        snapshots
+            .iter()
+            .find(|(tab_id, _)| *tab_id == id)
+            .map(|(_, snapshot)| snapshot.as_ref())
+    };
+    let (slots, entries) = if splits.tab_count() == 0 {
+        interaction.entries(
+            snapshots.iter().map(|(id, snapshot)| {
                 (
                     *id,
                     snapshot.current_title.as_deref(),
                     snapshot.activity.as_ref(),
                 )
             }),
+            active_pane,
+            script_title,
+        )
+    } else {
+        let displayed_tab = splits.tab_id_for_pane(active_pane).unwrap_or(active_pane);
+        interaction.entries(
+            splits.tabs().iter().map(|split_tab| {
+                let focused = split_tab.focused_pane();
+                let focused_snap = snapshot_of(focused);
+                let title = focused_snap.and_then(|snap| snap.current_title.as_deref());
+                let activity = focused_snap
+                    .and_then(|snap| snap.activity.as_ref())
+                    .or_else(|| {
+                        split_tab.panes().into_iter().find_map(|pane| {
+                            snapshot_of(pane).and_then(|snap| snap.activity.as_ref())
+                        })
+                    });
+                (split_tab.tab_id, title, activity)
+            }),
+            displayed_tab,
+            script_title,
+        )
+    };
+    (
+        PresentedTabBar::new(surface_width, cell.0, cell.1, slots, &entries),
+        entries,
+    )
+}
+
+impl PreparedWindowFrame {
+    pub(crate) fn tabs<'a>(
+        &'a self,
+        splits: &TabSplits,
+        script_title: Option<&'a str>,
+        surface_width: u32,
+        cell: (u32, u32),
+    ) -> (PresentedTabBar, Vec<renderer41::TabBarEntry<'a>>) {
+        build_tab_bar_entries(
+            &self.interaction,
+            splits,
+            &self.snapshots,
             self.id,
             script_title,
-        );
-        (
-            PresentedTabBar::new(surface_width, cell.0, cell.1, slots, &entries),
-            entries,
+            surface_width,
+            cell,
         )
     }
 
@@ -166,20 +386,7 @@ impl PreparedWindowFrame {
         maximized: bool,
         focused: bool,
     ) -> FrameChrome<'a> {
-        let interaction = &self.interaction;
-        FrameChrome {
-            tabs,
-            new_tab_text,
-            hovered_button: interaction.hovered_button,
-            maximized,
-            focused,
-            tab_menu: interaction
-                .tab_context_menu
-                .as_ref()
-                .map(|menu| (menu.x, menu.hovered_item)),
-            gutter_popup: interaction.gutter_popup.as_ref(),
-            command_editor: interaction.command_editor.as_ref(),
-        }
+        frame_chrome(&self.interaction, tabs, new_tab_text, maximized, focused)
     }
 
     pub(crate) fn into_pending(
@@ -188,10 +395,97 @@ impl PreparedWindowFrame {
     ) -> PendingWindowFrame {
         PendingWindowFrame {
             id: self.id,
-            terminal: self.terminal,
-            route: self.route,
+            panes: vec![PendingPaneFrame {
+                id: self.id,
+                terminal: self.terminal,
+                route: self.route,
+            }],
             tab_bar,
         }
+    }
+}
+
+impl PreparedSplitWindowFrame {
+    pub(crate) fn tabs<'a>(
+        &'a self,
+        splits: &TabSplits,
+        script_title: Option<&'a str>,
+        surface_width: u32,
+        cell: (u32, u32),
+    ) -> (PresentedTabBar, Vec<renderer41::TabBarEntry<'a>>) {
+        build_tab_bar_entries(
+            &self.interaction,
+            splits,
+            &self.snapshots,
+            self.active_id,
+            script_title,
+            surface_width,
+            cell,
+        )
+    }
+
+    pub(crate) fn chrome<'a>(
+        &'a self,
+        tabs: &'a [renderer41::TabBarEntry<'a>],
+        new_tab_text: smol_str::SmolStr,
+        maximized: bool,
+        focused: bool,
+    ) -> FrameChrome<'a> {
+        frame_chrome(&self.interaction, tabs, new_tab_text, maximized, focused)
+    }
+
+    pub(crate) fn pane_frames(&self) -> Vec<PaneFrame<'_>> {
+        self.panes
+            .iter()
+            .map(|pane| PaneFrame {
+                view_id: ViewId(pane.id.0),
+                rect: pane.rect,
+                focused: pane.focused,
+                terminal: pane.terminal.render_input(pane.id),
+                command_editor: pane.command_editor.as_ref(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn into_pending(
+        self,
+        tab_bar: PresentedTabBar,
+    ) -> PendingWindowFrame {
+        PendingWindowFrame {
+            id: self.active_id,
+            panes: self
+                .panes
+                .into_iter()
+                .map(|pane| PendingPaneFrame {
+                    id: pane.id,
+                    terminal: pane.terminal,
+                    route: pane.route,
+                })
+                .collect(),
+            tab_bar,
+        }
+    }
+}
+
+fn frame_chrome<'a>(
+    interaction: &'a FramePresentationState,
+    tabs: &'a [renderer41::TabBarEntry<'a>],
+    new_tab_text: smol_str::SmolStr,
+    maximized: bool,
+    focused: bool,
+) -> FrameChrome<'a> {
+    FrameChrome {
+        tabs,
+        new_tab_text,
+        hovered_button: interaction.hovered_button,
+        maximized,
+        focused,
+        tab_menu: interaction
+            .tab_context_menu
+            .as_ref()
+            .map(|menu| (menu.x, menu.hovered_item)),
+        gutter_popup: interaction.gutter_popup.as_ref(),
+        command_editor: interaction.command_editor.as_ref(),
     }
 }
 
@@ -202,18 +496,20 @@ pub(crate) fn commit_window_frame(
     launch_presented: &mut bool,
     proxy: &WindowProxy,
 ) {
-    let PendingWindowFrame {
-        id,
-        terminal,
-        route,
-        tab_bar,
-    } = frame;
-    terminal.commit_if_presented(&route, presented);
+    let image_tooltips_possible = frame.image_tooltips_possible();
+    let PendingWindowFrame { id, panes, tab_bar } = frame;
+    let mut acknowledged_launch = false;
+    for pane in &panes {
+        pane.terminal.commit_if_presented(&pane.route, presented);
+        if presented && pane.id == id && pane.terminal.acknowledge_launch(launch_presented) {
+            acknowledged_launch = true;
+        }
+    }
     if presented {
         input
             .lock()
-            .record_terminal_presentation(id, tab_bar, terminal.image_tooltips_possible());
-        if terminal.acknowledge_launch(launch_presented) {
+            .record_terminal_presentation(id, tab_bar, image_tooltips_possible);
+        if acknowledged_launch {
             proxy.send_lifecycle_event(WindowLifecycleEvent::LaunchPresented);
         }
     }
@@ -224,6 +520,10 @@ pub(crate) enum FrameRowPitch {
     Fit {
         cell_height: u32,
         surface_height: u32,
+    },
+    FitPane {
+        cell_height: u32,
+        pane_height: u32,
     },
     #[cfg(test)]
     Fixed(f32),
@@ -245,6 +545,15 @@ impl FrameRowPitch {
                 true,
                 surface_height,
                 snapshot,
+            ),
+            Self::FitPane {
+                cell_height,
+                pane_height,
+            } => view41::terminal_cell_pitch(
+                pane_height,
+                cell_height,
+                snapshot.total_rows,
+                snapshot.search_active,
             ),
             #[cfg(test)]
             Self::Fixed(pitch) => pitch,
@@ -324,6 +633,10 @@ impl PreparedTerminalFrame {
 
     fn is_pending_snapshot(&self) -> bool {
         matches!(self.source, TerminalFrameSource::PendingSnapshot { .. })
+    }
+
+    fn is_suspended_interaction(&self) -> bool {
+        self.is_pending_snapshot() || self.source == TerminalFrameSource::RetainedAfterWorkerFailure
     }
 
     /// After a successful paint, mark the launch complete once terminal rows

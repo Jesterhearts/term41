@@ -37,8 +37,11 @@ use config41::keybindings::Action;
 use font41::FontSystem;
 use parking_lot::Mutex;
 use renderer41::compute_gutter_width;
+use term41::split::LayoutConstraints;
+use term41::split::SplitLayout;
 #[cfg(all(test, unix))]
 use terminal41::TerminalProcessor;
+use view41::ViewRect;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
@@ -65,6 +68,9 @@ use crate::scripting::ScriptOutput;
 #[cfg(all(test, unix))]
 use crate::scripting::StatusText;
 use crate::session;
+use crate::split_state::PaneRemoval;
+use crate::split_state::TabSplits;
+use crate::split_state::layout_constraints;
 use crate::tab_transfer::Tab;
 use crate::tab_transfer::TabAttachment;
 use crate::tab_transfer::TabTransfer;
@@ -124,6 +130,7 @@ pub(crate) enum RenderEvent {
         width: u32,
         height: u32,
     },
+    ReconcileActiveGrid,
     Action(RenderAction),
     SpawnNewTab(session::SessionLaunch, u64),
     SetActiveTab(TabId, u64),
@@ -265,6 +272,7 @@ struct SessionState {
     proxy: WindowProxy,
 
     tabs: Vec<Tab>,
+    splits: TabSplits,
     uncommitted_attachments: HashMap<TabId, Weak<TabAttachment>>,
     pending_departures: usize,
     startup_complete: bool,
@@ -353,6 +361,7 @@ impl RenderHost {
                 config_reload,
                 proxy,
                 tabs: Vec::new(),
+                splits: TabSplits::default(),
                 uncommitted_attachments: HashMap::new(),
                 pending_departures: 0,
                 startup_complete: false,
@@ -478,9 +487,11 @@ impl RenderHost {
                 .position(|tab| tab.id == session.active_tab_id)
         {
             let snapshot = frame_prep::read_snapshot(&session.tabs[active_idx].snapshot_output);
+            let tab_position = session.active_tab_position(active_idx);
             session.script_presentation.sync_software_script(
                 &session.tabs,
                 active_idx,
+                tab_position,
                 &snapshot,
                 &session.proxy,
             );
@@ -895,6 +906,10 @@ impl SessionState {
             tab.route.set_startup_redraw(None);
         }
         self.tabs = startup_tabs;
+        self.splits = TabSplits::default();
+        for tab in &self.tabs {
+            self.splits.add_single_tab(tab.id, None);
+        }
         self.startup_complete = true;
         if self.tabs.is_empty() {
             self.sync_input_state();
@@ -903,6 +918,7 @@ impl SessionState {
         if !self.tabs.iter().any(|tab| tab.id == self.active_tab_id) {
             self.active_tab_id = self.tabs[0].id;
         }
+        self.splits.focus_pane(self.active_tab_id);
         self.update_unfitted_tab_cell_dimensions();
         self.reconcile_active_tab_grid();
         self.sync_active_input_tab();
@@ -940,12 +956,21 @@ impl SessionState {
                     }
                     let tab = self.tabs.iter().position(|tab| tab.id == id).map(|idx| {
                         self.pending_departures += 1;
+                        let next_tab_id = self
+                            .splits
+                            .tabs()
+                            .iter()
+                            .position(|tab| tab.tab_id == id)
+                            .and_then(|tab_idx| {
+                                self.splits.tabs().get(tab_idx + 1).map(|tab| tab.tab_id)
+                            })
+                            .or_else(|| self.tabs.get(idx + 1).map(|tab| tab.id));
                         let restore = crate::tab_transfer::TabRestore {
-                            before: self.tabs.get(idx + 1).map(|tab| tab.id),
+                            before: next_tab_id,
                             was_active: self.active_tab_id == id,
                         };
-                        let tab = self.take_tab(idx, false);
-                        self.sync_after_tabs_removed(idx);
+                        let (tab, removal) = self.take_tab(idx, false);
+                        self.sync_after_tabs_removed(idx, removal);
                         crate::tab_transfer::DetachedTab { tab, restore }
                     });
                     self.proxy
@@ -961,6 +986,7 @@ impl SessionState {
                         continue;
                     };
                     attached.window_sync_epoch = None;
+                    attached.synced_grid = None;
                     let id = attached.id;
                     if recover_on_stop {
                         self.uncommitted_attachments
@@ -972,6 +998,7 @@ impl SessionState {
                         .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
                         .unwrap_or(self.tabs.len());
                     self.tabs.insert(idx, attached);
+                    self.splits.add_single_tab(id, before);
                     let attached = &self.tabs[idx];
                     // The source can already have adopted a higher scrollback
                     // limit before this renderer receives its reload event.
@@ -987,6 +1014,9 @@ impl SessionState {
                             None
                         }
                     };
+                    if self.active_tab_id == id {
+                        self.splits.focus_pane(id);
+                    }
                     let grid_size = self.current_window_grid_size();
                     if self.active_tab_id != id || grid_size.is_none() {
                         // Background tabs keep their grid until selected, but
@@ -1095,6 +1125,9 @@ impl SessionState {
                     self.notify_window_grid_changed();
                 }
             }
+            RenderEvent::ReconcileActiveGrid => {
+                self.reconcile_active_tab_grid();
+            }
             RenderEvent::Action(action) => {
                 self.run_action(*action);
             }
@@ -1102,8 +1135,13 @@ impl SessionState {
                 self.enqueue_tab_launch(launch, *focus_request);
             }
             RenderEvent::SetActiveTab(tab_id, focus_request) => {
-                if let Some(idx) = self.tabs.iter().position(|tab| tab.id == *tab_id) {
-                    self.activate_tab_idx(idx);
+                let target_pane = self
+                    .splits
+                    .focused_pane_of_tab(*tab_id)
+                    .or_else(|| self.splits.contains_pane(*tab_id).then_some(*tab_id))
+                    .or_else(|| self.tabs.iter().find(|t| t.id == *tab_id).map(|t| t.id));
+                if let Some(pane_id) = target_pane {
+                    self.activate_pane(pane_id);
                 }
                 self.proxy
                     .send_event(WindowMessage::Tab(TabLifecycleMessage::SetActive {
@@ -1115,7 +1153,9 @@ impl SessionState {
                 tab_id,
                 destination,
             } => {
-                if reorder_tab(&mut self.tabs, |tab| tab.id, *tab_id, *destination) {
+                let split_changed = self.splits.reorder(*tab_id, *destination);
+                let flat_changed = reorder_tab(&mut self.tabs, |tab| tab.id, *tab_id, *destination);
+                if split_changed || flat_changed {
                     self.sync_input_state();
                 }
             }
@@ -1268,27 +1308,126 @@ impl SessionState {
 
     // -- Resize -------------------------------------------------------------
 
+    fn active_content_rect(&self) -> Option<ViewRect> {
+        let (width, height) = self.window_size;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let tab_bar_h = if self.tabs.is_empty() && self.splits.tab_count() == 0 {
+            0
+        } else {
+            renderer41::layout::tab_bar_height(self.font_system.cell_height())
+        };
+        Some(ViewRect::new(
+            0,
+            tab_bar_h,
+            width,
+            height.saturating_sub(tab_bar_h),
+        ))
+    }
+
+    fn layout_constraints(&self) -> LayoutConstraints {
+        let cell_width = self.font_system.cell_width();
+        let cell_height = self.font_system.cell_height();
+        let gutter_width = if self.config.gutter {
+            compute_gutter_width(cell_width)
+        } else {
+            0
+        };
+        layout_constraints(
+            cell_width,
+            cell_height,
+            gutter_width,
+            self.config.panes.divider_width,
+        )
+    }
+
+    fn active_split_layout(&self) -> SplitLayout {
+        if self.tabs.is_empty() {
+            return SplitLayout::default();
+        }
+        let Some(content_rect) = self.active_content_rect() else {
+            return SplitLayout::default();
+        };
+        self.splits
+            .layout_for_pane(self.active_tab_id, content_rect, self.layout_constraints())
+    }
+
+    fn visible_pane_ids(&self) -> Vec<TabId> {
+        if self.tabs.is_empty() {
+            return Vec::new();
+        }
+        self.splits.visible_panes_for_pane(self.active_tab_id)
+    }
+
+    fn active_tab_position(
+        &self,
+        active_idx: usize,
+    ) -> (usize, usize) {
+        if self.splits.tab_count() > 0 {
+            let tab_idx = self
+                .splits
+                .tab_id_for_pane(self.active_tab_id)
+                .and_then(|tab_id| {
+                    self.splits
+                        .tabs()
+                        .iter()
+                        .position(|tab| tab.tab_id == tab_id)
+                })
+                .unwrap_or(0);
+            (tab_idx, self.splits.tab_count())
+        } else {
+            (active_idx, self.tabs.len())
+        }
+    }
+
     fn notify_window_grid_changed(&mut self) {
         self.window_resize_epoch += 1;
         self.reconcile_active_tab_grid();
     }
 
     fn reconcile_active_tab_grid(&mut self) {
-        if let Some((cols, rows)) = self.current_window_grid_size()
-            && let Some(tab) = self
-                .tabs
-                .iter_mut()
-                .find(|tab| tab.id == self.active_tab_id)
+        self.sync_pane_host_resize_permissions();
+        if !self.tabs.is_empty()
+            && let Some(content_rect) = self.active_content_rect()
         {
+            let layout = self.splits.layout_for_pane(
+                self.active_tab_id,
+                content_rect,
+                self.layout_constraints(),
+            );
             let epoch = Some(self.window_resize_epoch);
-            if tab.window_sync_epoch != epoch {
-                resize_tab_to_grid(tab, cols, rows, &self.font_system);
-                tab.window_sync_epoch = epoch;
-            } else {
-                grid::retry_tab_pty_size(tab, &self.font_system);
+            for slot in &layout.panes {
+                let pane_id = TabId(slot.view_id.0);
+                let grid = view41::view_grid_dimensions(
+                    &self.font_system,
+                    self.config.gutter,
+                    (slot.rect.width, slot.rect.height),
+                );
+                let is_split = self.splits.is_pane_split(pane_id);
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == pane_id) {
+                    if is_split || tab.window_sync_epoch != epoch || tab.synced_grid != Some(grid) {
+                        resize_tab_to_grid(tab, grid.0, grid.1, &self.font_system);
+                        tab.window_sync_epoch = epoch;
+                        tab.synced_grid = Some(grid);
+                    } else {
+                        grid::retry_tab_pty_size(tab, &self.font_system);
+                    }
+                }
             }
         }
         self.sync_input_state();
+    }
+
+    fn sync_pane_host_resize_permissions(&self) {
+        let configured = self.config.feature_permissions.host_resize;
+        for tab in &self.tabs {
+            let allow = configured && !self.splits.is_pane_split(tab.id);
+            let mut terminal = tab.terminal.lock();
+            if terminal.protocol.feature_permissions.host_resize != allow {
+                terminal.protocol.feature_permissions.host_resize = allow;
+            }
+        }
     }
 
     fn current_window_grid_size(&self) -> Option<(u32, u32)> {
@@ -1330,14 +1469,15 @@ impl SessionState {
                 self.request_close_window(None);
                 return;
             }
-            self.take_tab(idx, true);
-            self.sync_after_tabs_removed(idx);
+            let (_, removal) = self.take_tab(idx, true);
+            self.sync_after_tabs_removed(idx, removal);
         }
     }
 
     fn sync_after_tabs_removed(
         &mut self,
         fallback_idx: usize,
+        removal: PaneRemoval,
     ) {
         if self.tabs.is_empty() {
             self.sync_input_state();
@@ -1346,9 +1486,30 @@ impl SessionState {
             return;
         }
         if !self.tabs.iter().any(|tab| tab.id == self.active_tab_id) {
-            let new_idx = fallback_idx.min(self.tabs.len() - 1);
-            self.active_tab_id = self.tabs[new_idx].id;
+            let split_focus = match removal {
+                PaneRemoval::RemovedFromSplit { new_focus, .. }
+                    if self.tabs.iter().any(|tab| tab.id == new_focus) =>
+                {
+                    Some(new_focus)
+                }
+                PaneRemoval::RemovedTab { tab_index, .. } if self.splits.tab_count() > 0 => {
+                    let next_idx = tab_index.min(self.splits.tab_count() - 1);
+                    Some(self.splits.tabs()[next_idx].focused_pane())
+                }
+                _ if self.splits.tab_count() > 0 => {
+                    let next_idx = fallback_idx.min(self.splits.tab_count() - 1);
+                    Some(self.splits.tabs()[next_idx].focused_pane())
+                }
+                _ => None,
+            };
+            self.active_tab_id = split_focus
+                .filter(|id| self.tabs.iter().any(|tab| tab.id == *id))
+                .unwrap_or_else(|| {
+                    let new_idx = fallback_idx.min(self.tabs.len() - 1);
+                    self.tabs[new_idx].id
+                });
         }
+        self.splits.focus_pane(self.active_tab_id);
         self.reconcile_active_tab_grid();
         self.sync_active_input_tab();
     }
@@ -1415,6 +1576,9 @@ impl SessionState {
         };
         let editor_changed = self.config.command_editor != next.command_editor;
         let gutter_changed = self.config.gutter != next.gutter;
+        let panes_layout_changed = self.config.panes.divider_width != next.panes.divider_width;
+        let panes_visual_changed =
+            (self.config.panes.inactive_dim - next.panes.inactive_dim).abs() > f32::EPSILON;
         let font_layout_changed = next.fonts != self.config.fonts
             || (next.font_size - self.config.font_size).abs() > f32::EPSILON
             || next.font_supersampling != self.config.font_supersampling;
@@ -1437,6 +1601,7 @@ impl SessionState {
         for tab in &self.tabs {
             grid::apply_tab_settings(tab, &self.config, allow_scrollback_trim);
         }
+        self.sync_pane_host_resize_permissions();
         self.reload_scripts();
         self.sync_input_state_with_editor_config(editor_sync);
         if editor_changed {
@@ -1465,8 +1630,14 @@ impl SessionState {
             self.render_updates
                 .push(SessionRenderUpdate::ResetGlyphAtlas);
             self.sync_tab_font_dimensions();
-        } else if gutter_changed {
+        } else if gutter_changed || panes_layout_changed {
             self.notify_window_grid_changed();
+        }
+        if panes_visual_changed {
+            #[cfg(feature = "hardware-accelerated")]
+            self.render_updates
+                .push(SessionRenderUpdate::InvalidateFrame);
+            self.render_thread_handle.notify();
         }
         self.render_updates.push(SessionRenderUpdate::Layout);
         if background_changed {
@@ -1534,7 +1705,7 @@ impl SessionState {
         &mut self,
         tab_id: TabId,
     ) {
-        if self.active_tab_id != tab_id {
+        if !self.visible_pane_ids().contains(&tab_id) {
             return;
         }
         match self.config.bell {
@@ -1552,9 +1723,10 @@ impl SessionState {
     }
 
     fn sync_snapshot_visibility(&self) {
+        let visible = self.visible_pane_ids();
         for tab in &self.tabs {
             tab.route
-                .set_snapshot_foreground(tab.id == self.active_tab_id, &tab.snapshot_output);
+                .set_snapshot_foreground(visible.contains(&tab.id), &tab.snapshot_output);
         }
     }
 
@@ -1562,6 +1734,17 @@ impl SessionState {
         &mut self,
         editor_sync: CommandEditorConfigSync,
     ) {
+        let tab_order: Vec<TabId> = if self.splits.tab_count() > 0 {
+            self.splits.tab_ids()
+        } else {
+            self.tabs.iter().map(|tab| tab.id).collect()
+        };
+        let active_tab_bar_id = self
+            .splits
+            .tab_id_for_pane(self.active_tab_id)
+            .or_else(|| self.active_tab().map(|tab| tab.id));
+        let visible_panes = self.visible_pane_ids();
+        let active_split_layout = self.active_split_layout();
         let mut input_state = self.input_state.lock();
         input_state.keybindings = self.config.keybindings.clone();
         let new_config = synced_command_editor_config(
@@ -1585,25 +1768,25 @@ impl SessionState {
         };
         let cell_changed =
             (input_state.cell_width, input_state.cell_height) != (cell_width, cell_height);
-        if !input_state
-            .tab_order
-            .iter()
-            .copied()
-            .eq(self.tabs.iter().map(|tab| tab.id))
-            || cell_changed
-        {
+        if input_state.tab_order != tab_order || cell_changed {
             input_state.hovered_tab_bar_button = None;
         }
         if cell_changed
             || input_state.gutter_width != gutter_width
-            || (self.startup_complete && (input_state.tab_count == 0) != self.tabs.is_empty())
+            || (self.startup_complete && (input_state.tab_count == 0) != tab_order.is_empty())
         {
             input_state.invalidate_consent_presentations();
         }
         if self.startup_complete {
-            input_state.tab_count = self.tabs.len();
-            input_state.tab_order = self.tabs.iter().map(|tab| tab.id).collect();
+            input_state.tab_count = tab_order.len();
+            input_state.tab_order = tab_order;
+            input_state.splits = self.splits.clone();
+            input_state.active_tab_bar_id = active_tab_bar_id;
+            input_state.active_split_layout = active_split_layout;
+            input_state.visible_panes = visible_panes;
         }
+        input_state.pane_divider_width = self.config.panes.divider_width;
+        input_state.inactive_pane_dim = self.config.panes.inactive_dim;
         input_state.cell_width = cell_width;
         input_state.cell_height = cell_height;
         input_state.gutter_width = gutter_width;
@@ -1615,9 +1798,13 @@ impl SessionState {
     }
 
     fn update_unfitted_tab_cell_dimensions(&self) {
-        let has_window_grid = self.current_window_grid_size().is_some();
+        let visible = if self.active_content_rect().is_some() {
+            self.visible_pane_ids()
+        } else {
+            Vec::new()
+        };
         for tab in &self.tabs {
-            if has_window_grid && tab.id == self.active_tab_id {
+            if visible.contains(&tab.id) {
                 continue;
             }
             update_terminal_cell_dimensions(tab, &self.font_system);
@@ -1632,6 +1819,19 @@ impl SessionState {
             }));
     }
 
+    fn activate_pane(
+        &mut self,
+        pane_id: TabId,
+    ) {
+        if !self.tabs.iter().any(|tab| tab.id == pane_id) {
+            return;
+        }
+        self.active_tab_id = pane_id;
+        self.splits.focus_pane(pane_id);
+        self.reconcile_active_tab_grid();
+    }
+
+    #[cfg(all(test, unix))]
     fn activate_tab_idx(
         &mut self,
         tab_idx: usize,
@@ -1639,8 +1839,7 @@ impl SessionState {
         let Some(tab) = self.tabs.get(tab_idx) else {
             return;
         };
-        self.active_tab_id = tab.id;
-        self.reconcile_active_tab_grid();
+        self.activate_pane(tab.id);
     }
 
     fn has_uncommitted_attachment(
@@ -1662,9 +1861,9 @@ impl SessionState {
             .and_then(|slot| slot.upgrade())
             && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
         {
-            let tab = self.take_tab(index, false);
+            let (tab, removal) = self.take_tab(index, false);
             slot.return_from_renderer(tab);
-            self.sync_after_tabs_removed(index);
+            self.sync_after_tabs_removed(index, removal);
         }
         self.proxy
             .send_lifecycle_event(WindowLifecycleEvent::TabReturned(id));
@@ -1677,16 +1876,17 @@ impl SessionState {
         if tab_idx >= self.tabs.len() {
             return;
         }
-        self.take_tab(tab_idx, true);
-        self.sync_after_tabs_removed(tab_idx);
+        let (_, removal) = self.take_tab(tab_idx, true);
+        self.sync_after_tabs_removed(tab_idx, removal);
     }
 
     fn take_tab(
         &mut self,
         idx: usize,
         close_endpoint: bool,
-    ) -> Tab {
+    ) -> (Tab, PaneRemoval) {
         let tab = self.tabs.remove(idx);
+        let removal = self.splits.remove_pane(tab.id);
         tab.route
             .set_snapshot_foreground(true, &tab.snapshot_output);
         self.script_presentation.forget_tab(tab.id);
@@ -1694,7 +1894,7 @@ impl SessionState {
             self.proxy
                 .send_event(WindowMessage::Tab(TabLifecycleMessage::Remove(tab.id)));
         }
-        tab
+        (tab, removal)
     }
 }
 
@@ -1818,7 +2018,7 @@ fn background_snapshots_wake_for_tab_header_changes_and_resume_on_activation() {
     renderer.session.activate_tab_idx(0);
     assert_eq!(publish(b" after switching away"), Redraw::None);
 
-    let detached = renderer.session.take_tab(1, false);
+    let (detached, _) = renderer.session.take_tab(1, false);
     let target_wake = Arc::new(term41::RenderWake::default());
     route.view.lock().renderer = target_wake.clone();
     assert_eq!(publish(b" during transfer"), Redraw::None);
@@ -1903,6 +2103,7 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
             route: endpoint.route.clone(),
             pty,
             window_sync_epoch: None,
+            synced_grid: None,
             startup_grid: None,
             terminal_thread,
         });
@@ -2188,6 +2389,7 @@ pub(crate) mod test_support {
             route: endpoint.route.clone(),
             pty,
             window_sync_epoch: None,
+            synced_grid: None,
             startup_grid: None,
             terminal_thread,
         }
@@ -2549,6 +2751,7 @@ fn bench_frame_metadata() {
             std::hint::black_box(renderer.session.script_presentation.sync_active_tab_script(
                 0,
                 &renderer.session.tabs,
+                (0, renderer.session.tabs.len()),
                 &snapshot,
                 &renderer.session.proxy,
             ));
@@ -2590,12 +2793,18 @@ fn synchronized_output_publishes_script_metadata_before_the_grid_changes() {
         .read()
         .clone();
     assert!(snapshot.synchronized_update_active);
-    let input = script_status::script_input(&renderer.session.tabs, 0, &snapshot);
+    let input = script_status::script_input(
+        &renderer.session.tabs,
+        0,
+        (0, renderer.session.tabs.len()),
+        &snapshot,
+    );
     assert_eq!(input.tab_title.as_deref(), Some("Compiling"));
     assert_eq!(input.cwd.as_deref(), Some("project"));
     renderer.session.script_presentation.sync_active_tab_script(
         0,
         &renderer.session.tabs,
+        (0, renderer.session.tabs.len()),
         &snapshot,
         &renderer.session.proxy,
     );
@@ -2626,6 +2835,7 @@ fn reloading_after_script_removal_restores_the_default_window_title() {
     renderer.session.script_presentation.sync_window_title(
         0,
         &renderer.session.tabs,
+        (0, renderer.session.tabs.len()),
         None,
         &renderer.session.proxy,
         &output,
@@ -2636,6 +2846,7 @@ fn reloading_after_script_removal_restores_the_default_window_title() {
     renderer.session.script_presentation.sync_window_title(
         0,
         &renderer.session.tabs,
+        (0, renderer.session.tabs.len()),
         None,
         &renderer.session.proxy,
         &ScriptOutput::default(),
@@ -2704,6 +2915,7 @@ fn terminal_output_outcome_reaches_the_title_and_recording() {
         renderer.session.script_presentation.sync_window_title(
             0,
             &renderer.session.tabs,
+            (0, renderer.session.tabs.len()),
             None,
             &renderer.session.proxy,
             &ScriptOutput::default(),
@@ -3340,6 +3552,7 @@ fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
             route: endpoint.route.clone(),
             pty,
             window_sync_epoch: None,
+            synced_grid: None,
             terminal_thread: worker,
             startup_grid: None,
         });
@@ -3402,6 +3615,7 @@ fn confirmed_window_recording_close_does_not_reopen_confirmation_for_a_later_tab
             route: endpoint.route,
             pty,
             window_sync_epoch: None,
+            synced_grid: None,
             terminal_thread: Arc::new(terminal41::TerminalThread::new()),
             startup_grid: None,
         });
@@ -3599,6 +3813,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
             route: endpoint.route.clone(),
             pty,
             window_sync_epoch: None,
+            synced_grid: None,
             startup_grid: None,
             terminal_thread,
         };
@@ -3719,5 +3934,435 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
     assert_eq!(
         std::fs::read(path).unwrap(),
         b"accepted before close with a queued tail"
+    );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn split_tab_reconciles_each_pane_grid_and_publishes_split_visibility_and_tab_bar() {
+    use term41::Redraw;
+    use term41::split::SplitAxis;
+    use terminal41::ActivityState;
+    use terminal41::TabActivity;
+    use terminal41::publish_terminal_snapshot;
+    use terminal41::terminal_snapshot_buffer;
+
+    let (mut window, messages) = headless_host();
+    let [left, right, other] = [TabId(1), TabId(2), TabId(3)];
+    let mut renderer = connect_renderer(&mut window, left);
+    renderer.session.window_size = (1000, 600);
+
+    let make_pane = |id| {
+        let (mut tab, endpoint, _reader) = test_tab_pty(id, "exec cat");
+        let (publisher, snapshots) = terminal_snapshot_buffer(&mut tab.terminal.lock());
+        tab.snapshot_output = Arc::new(Mutex::new(snapshots));
+        tab.route.view.lock().renderer = window.render.thread_handle.clone();
+        (tab, endpoint, publisher)
+    };
+    let (left_tab, left_ep, mut left_pub) = make_pane(left);
+    let (right_tab, right_ep, mut right_pub) = make_pane(right);
+    let (other_tab, other_ep, mut other_pub) = make_pane(other);
+
+    window.input.endpoints.insert(left, left_ep);
+    window.input.endpoints.insert(right, right_ep);
+    window.input.endpoints.insert(other, other_ep);
+
+    renderer.accept_startup_tabs(vec![left_tab, other_tab]);
+    let full_cols = renderer.session.tabs[0].terminal.lock().viewport().cols;
+
+    // Split the first tab horizontally with `right`.
+    renderer.session.tabs.push(right_tab);
+    assert!(
+        renderer
+            .session
+            .splits
+            .split_pane(left, SplitAxis::Horizontal, right)
+    );
+    renderer.session.active_tab_id = right;
+    renderer.session.reconcile_active_tab_grid();
+    renderer.session.sync_active_input_tab();
+    test_support::deliver_window_messages(&mut window, &messages);
+
+    // Tab bar lists 2 tabs, while the active tab exposes both split panes.
+    {
+        let state = window.render.input_state.lock();
+        assert_eq!(state.tab_count, 2);
+        assert_eq!(state.tab_order, vec![left, other]);
+        assert_eq!(state.active_tab_bar_id, Some(left));
+        assert_eq!(state.visible_panes, vec![left, right]);
+        assert_eq!(state.active_split_layout.panes.len(), 2);
+        assert_eq!(state.active_split_layout.dividers.len(), 1);
+    }
+
+    // Both split panes received narrower column counts than a full-width tab.
+    let left_cols = renderer
+        .session
+        .tabs
+        .iter()
+        .find(|t| t.id == left)
+        .unwrap()
+        .terminal
+        .lock()
+        .viewport()
+        .cols;
+    let right_cols = renderer
+        .session
+        .tabs
+        .iter()
+        .find(|t| t.id == right)
+        .unwrap()
+        .terminal
+        .lock()
+        .viewport()
+        .cols;
+    assert!(left_cols < full_cols);
+    assert!(right_cols < full_cols);
+
+    // DECSET 2033 view visibility marks both split panes visible and `other`
+    // hidden.
+    assert!(
+        !window.input.endpoints[&left]
+            .terminal
+            .lock()
+            .is_view_hidden()
+    );
+    assert!(
+        !window.input.endpoints[&right]
+            .terminal
+            .lock()
+            .is_view_hidden()
+    );
+    assert!(
+        window.input.endpoints[&other]
+            .terminal
+            .lock()
+            .is_view_hidden()
+    );
+
+    // Snapshot visibility keeps BOTH visible split panes in foreground mode,
+    // while `other` stays in background mode.
+    let wake = window.render.thread_handle.clone();
+    wake.take_request();
+    let mut processor = TerminalProcessor::new();
+    let mut publish_pane = |pane_id: TabId,
+                            pub_slot: &mut terminal41::TermSnapshotPublisher,
+                            bytes: &[u8],
+                            renderer: &RenderHost| {
+        let tab = renderer
+            .session
+            .tabs
+            .iter()
+            .find(|t| t.id == pane_id)
+            .unwrap();
+        {
+            let mut terminal = tab.terminal.lock();
+            processor.process_bytes(&mut terminal, bytes);
+            publish_terminal_snapshot(&mut terminal, pub_slot);
+        }
+        tab.route.notify_published_snapshot(&tab.snapshot_output);
+        wake.take_request()
+    };
+    assert_eq!(
+        publish_pane(left, &mut left_pub, b"left output", &renderer),
+        Redraw::Snapshot
+    );
+    assert_eq!(
+        publish_pane(right, &mut right_pub, b"right output", &renderer),
+        Redraw::Snapshot
+    );
+    assert_eq!(
+        publish_pane(other, &mut other_pub, b"other output", &renderer),
+        Redraw::None
+    );
+
+    // Tab bar aggregates title from the focused pane (`right`) and activity
+    // from a sibling pane (`left`) when the focused pane has none.
+    {
+        let mut left_snap = (*renderer
+            .session
+            .tabs
+            .iter()
+            .find(|t| t.id == left)
+            .unwrap()
+            .snapshot_output
+            .lock()
+            .read()
+            .clone())
+        .clone();
+        left_snap.current_title = Some("Left".into());
+        left_snap.activity = Some(TabActivity {
+            state: ActivityState::Working,
+            progress: None,
+            detail: None,
+        });
+        let mut right_snap = (*renderer
+            .session
+            .tabs
+            .iter()
+            .find(|t| t.id == right)
+            .unwrap()
+            .snapshot_output
+            .lock()
+            .read()
+            .clone())
+        .clone();
+        right_snap.current_title = Some("Right".into());
+        let other_snap = renderer
+            .session
+            .tabs
+            .iter()
+            .find(|t| t.id == other)
+            .unwrap()
+            .snapshot_output
+            .lock()
+            .read()
+            .clone();
+        let snapshots = vec![
+            (left, Arc::new(left_snap)),
+            (right, Arc::new(right_snap)),
+            (other, other_snap),
+        ];
+        let interaction = tab_presentation::FramePresentationState::capture(
+            &mut window.render.input_state.lock(),
+            Some(right),
+            false,
+        );
+        let (bar, entries) = frame_prep::build_tab_bar_entries(
+            &interaction,
+            &renderer.session.splits,
+            &snapshots,
+            right,
+            None,
+            1000,
+            (8, 16),
+        );
+        assert_eq!(bar.slots, vec![Some(left), Some(other)]);
+        let [
+            renderer41::TabBarEntry::Tab(first_entry),
+            renderer41::TabBarEntry::Tab(second_entry),
+        ] = entries.as_slice()
+        else {
+            panic!("expected 2 tab bar entries");
+        };
+        assert_eq!(first_entry.label, "Right");
+        assert!(first_entry.active);
+        assert!(first_entry.activity.is_some());
+        assert!(!second_entry.active);
+    }
+
+    // Zooming the focused pane expands it back to full width and marks `left`
+    // hidden for both snapshot publishing and DECSET 2033.
+    assert_eq!(renderer.session.splits.toggle_zoom(right), Some(true));
+    renderer.session.reconcile_active_tab_grid();
+    renderer.session.sync_active_input_tab();
+    test_support::deliver_window_messages(&mut window, &messages);
+
+    let zoomed_right_cols = renderer
+        .session
+        .tabs
+        .iter()
+        .find(|t| t.id == right)
+        .unwrap()
+        .terminal
+        .lock()
+        .viewport()
+        .cols;
+    assert_eq!(zoomed_right_cols, full_cols);
+    assert!(
+        window.input.endpoints[&left]
+            .terminal
+            .lock()
+            .is_view_hidden()
+    );
+    assert!(
+        !window.input.endpoints[&right]
+            .terminal
+            .lock()
+            .is_view_hidden()
+    );
+    window.render.thread_handle.take_request();
+    assert_eq!(
+        publish_pane(left, &mut left_pub, b"while zoomed", &renderer),
+        Redraw::None
+    );
+    assert_eq!(
+        publish_pane(right, &mut right_pub, b"while zoomed", &renderer),
+        Redraw::Snapshot
+    );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn split_tab_selection_routes_to_focused_pane_and_survives_root_pane_exit() {
+    use term41::split::SplitAxis;
+
+    let (mut window, messages) = headless_host();
+    let [left, right, other] = [TabId(1), TabId(2), TabId(3)];
+    let mut renderer = connect_renderer(&mut window, left);
+    renderer.session.window_size = (1000, 600);
+
+    let (left_tab, left_ep, _left_reader) = test_tab_pty(left, "exec cat");
+    let (right_tab, right_ep, _right_reader) = test_tab_pty(right, "exec cat");
+    let (other_tab, other_ep, _other_reader) = test_tab_pty(other, "exec cat");
+    window.input.endpoints.insert(left, left_ep);
+    window.input.endpoints.insert(right, right_ep);
+    window.input.endpoints.insert(other, other_ep);
+
+    renderer.accept_startup_tabs(vec![left_tab, other_tab]);
+    renderer.session.tabs.push(right_tab);
+    assert!(
+        renderer
+            .session
+            .splits
+            .split_pane(left, SplitAxis::Horizontal, right)
+    );
+    renderer.session.active_tab_id = right;
+    renderer.session.reconcile_active_tab_grid();
+    renderer.session.sync_active_input_tab();
+    test_support::deliver_window_messages(&mut window, &messages);
+    assert_eq!(window.input.active_tab, Some(right));
+
+    // NextTab from non-primary focused pane `right` moves to `other`, and
+    // PrevTab returns directly to `right` (not `left`).
+    assert!(crate::window_host::run_local_action(
+        &mut window,
+        Action::NextTab,
+        right,
+    ));
+    assert_eq!(window.input.active_tab, Some(other));
+    renderer.drain_render_events();
+    test_support::deliver_window_messages(&mut window, &messages);
+    assert_eq!(renderer.session.active_tab_id, other);
+
+    // Selecting tab-bar entry `left` routes window input immediately to its
+    // focused pane `right` even before the renderer replies.
+    crate::window_host::select_input_tab(&mut window, left);
+    assert_eq!(window.input.active_tab, Some(right));
+    renderer.drain_render_events();
+    test_support::deliver_window_messages(&mut window, &messages);
+    assert_eq!(renderer.session.active_tab_id, right);
+    assert_eq!(window.input.active_tab, Some(right));
+
+    // If the original root pane `left` exits, the surviving tab promotes its
+    // tab-bar ID to `right` and stays selectable after switching away.
+    renderer.session.handle_child_exited(left);
+    test_support::deliver_window_messages(&mut window, &messages);
+    assert!(!window.input.endpoints.contains_key(&left));
+    assert_eq!(
+        window.render.input_state.lock().tab_order,
+        vec![right, other]
+    );
+
+    crate::window_host::select_input_tab(&mut window, other);
+    renderer.drain_render_events();
+    test_support::deliver_window_messages(&mut window, &messages);
+    assert_eq!(window.input.active_tab, Some(other));
+
+    crate::window_host::select_input_tab(&mut window, right);
+    assert_eq!(window.input.active_tab, Some(right));
+    renderer.drain_render_events();
+    test_support::deliver_window_messages(&mut window, &messages);
+    assert_eq!(renderer.session.active_tab_id, right);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn host_resize_is_suppressed_and_restored_for_split_panes() {
+    use term41::split::SplitAxis;
+
+    let (mut window, messages) = headless_host();
+    let [left, right] = [TabId(1), TabId(2)];
+    let mut renderer = connect_renderer(&mut window, left);
+    renderer.session.window_size = (1000, 600);
+
+    let mut host_resize_config = Config::default();
+    host_resize_config.feature_permissions.host_resize = true;
+    renderer.apply_config(host_resize_config, false);
+
+    let (left_tab, left_ep, _left_reader) = test_tab_pty(left, "exec cat");
+    let (right_tab, right_ep, _right_reader) = test_tab_pty(right, "exec cat");
+    window.input.endpoints.insert(left, left_ep);
+    window.input.endpoints.insert(right, right_ep);
+
+    renderer.accept_startup_tabs(vec![left_tab]);
+    assert!(
+        renderer.session.tabs[0]
+            .terminal
+            .lock()
+            .protocol
+            .feature_permissions
+            .host_resize
+    );
+
+    // Split the tab: host_resize permission is suppressed on both panes.
+    renderer.session.tabs.push(right_tab);
+    assert!(
+        renderer
+            .session
+            .splits
+            .split_pane(left, SplitAxis::Horizontal, right)
+    );
+    renderer.session.active_tab_id = right;
+    renderer.session.reconcile_active_tab_grid();
+    renderer.session.sync_active_input_tab();
+    test_support::deliver_window_messages(&mut window, &messages);
+
+    let assigned_cols = renderer
+        .session
+        .tabs
+        .iter()
+        .find(|t| t.id == right)
+        .unwrap()
+        .terminal
+        .lock()
+        .viewport()
+        .cols;
+    for tab in &renderer.session.tabs {
+        assert!(!tab.terminal.lock().protocol.feature_permissions.host_resize);
+    }
+
+    // DECSCPP (132-column mode) must not widen a split pane.
+    let mut parser = TerminalProcessor::new();
+    let effects = {
+        let mut terminal = window.input.endpoints[&right].terminal.lock();
+        parser.process_bytes(&mut terminal, b"\x1b[?3h")
+    };
+    assert_eq!(effects.resize_request, None);
+    assert_eq!(
+        window.input.endpoints[&right]
+            .terminal
+            .lock()
+            .viewport()
+            .cols,
+        assigned_cols
+    );
+
+    // Even if an in-flight DECSCPP mutated the terminal before the split took
+    // effect, rejecting the resize request refits the pane back to its split
+    // slot.
+    window.input.endpoints[&right]
+        .terminal
+        .lock()
+        .resize(132, 24);
+    crate::window_host::request_window_grid_size(&mut window, 132, 24);
+    renderer.drain_render_events();
+    assert_eq!(
+        window.input.endpoints[&right]
+            .terminal
+            .lock()
+            .viewport()
+            .cols,
+        assigned_cols
+    );
+
+    // Closing the sibling restores the configured host_resize permission.
+    renderer.session.handle_child_exited(left);
+    assert!(
+        renderer.session.tabs[0]
+            .terminal
+            .lock()
+            .protocol
+            .feature_permissions
+            .host_resize
     );
 }

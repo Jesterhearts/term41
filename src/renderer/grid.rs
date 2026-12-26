@@ -31,6 +31,22 @@ pub(crate) fn fit_startup_tab(
     grid
 }
 
+/// Fit a startup pane tab to its assigned pixel rectangle inside a split view.
+pub(crate) fn fit_startup_tab_in_rect(
+    tab: &mut Tab,
+    presenter: &StartupPresenter,
+    rect: view41::ViewRect,
+) -> (u32, u32) {
+    let painter = presenter.painter();
+    let grid = view41::view_grid_dimensions(
+        painter.fonts(),
+        painter.gutter_enabled(),
+        (rect.width, rect.height),
+    );
+    fit_startup_grid(tab, grid, painter.fonts(), painter.font_state());
+    grid
+}
+
 fn fit_startup_grid(
     tab: &mut Tab,
     grid: (u32, u32),

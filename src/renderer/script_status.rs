@@ -96,10 +96,11 @@ impl ScriptPresentation {
         &mut self,
         tabs: &[Tab],
         active_idx: usize,
+        tab_position: (usize, usize),
         snapshot: &TermSnapshot,
         proxy: &WindowProxy,
     ) {
-        let script = self.sync_active_tab_script(active_idx, tabs, snapshot, proxy);
+        let script = self.sync_active_tab_script(active_idx, tabs, tab_position, snapshot, proxy);
         let display = SoftwareScriptOutput {
             tab_id: tabs[active_idx].id,
             title: script.title,
@@ -128,6 +129,7 @@ impl ScriptPresentation {
         &mut self,
         active_idx: usize,
         tabs: &[Tab],
+        tab_position: (usize, usize),
         published_title: Option<&str>,
         proxy: &WindowProxy,
         script_output: &ScriptOutput,
@@ -136,7 +138,8 @@ impl ScriptPresentation {
         use terminal41::TerminalOutputEnd;
 
         let tab = &tabs[active_idx];
-        let position = (tabs.len() > 1).then_some((active_idx + 1, tabs.len()));
+        let (tab_index, tab_count) = tab_position;
+        let position = (tab_count > 1).then_some((tab_index + 1, tab_count));
         let exit_status = (tab.route.retain_on_exit && tab.route.exited.load(Ordering::Acquire))
             .then(|| {
                 tab.route
@@ -192,6 +195,7 @@ impl ScriptPresentation {
         &mut self,
         active_idx: usize,
         tabs: &[Tab],
+        tab_position: (usize, usize),
         snapshot: &TermSnapshot,
         proxy: &WindowProxy,
     ) -> ScriptOutput {
@@ -199,11 +203,12 @@ impl ScriptPresentation {
             ScriptOutput::default()
         } else {
             self.scripts
-                .update(script_input(tabs, active_idx, snapshot))
+                .update(script_input(tabs, active_idx, tab_position, snapshot))
         };
         self.sync_window_title(
             active_idx,
             tabs,
+            tab_position,
             snapshot.current_title.as_deref(),
             proxy,
             &output,
@@ -216,8 +221,10 @@ impl ScriptPresentation {
 pub(super) fn script_input(
     tabs: &[Tab],
     active_idx: usize,
+    tab_position: (usize, usize),
     snapshot: &terminal41::TermSnapshot,
 ) -> ScriptInput {
+    let (tab_index, tab_count) = tab_position;
     ScriptInput {
         tab_id: tabs[active_idx].id.0,
         tab_title: snapshot.current_title.clone(),
@@ -225,8 +232,8 @@ pub(super) fn script_input(
             .current_directory
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned()),
-        tab_count: tabs.len(),
-        active_tab_index: active_idx + 1,
+        tab_count,
+        active_tab_index: tab_index + 1,
     }
 }
 

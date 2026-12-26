@@ -381,6 +381,12 @@ pub(crate) struct InputState {
     pub(crate) command_editor_views: HashMap<TabId, CommandLineView>,
     pub(crate) tab_count: usize,
     pub(crate) tab_order: Vec<TabId>,
+    pub(crate) splits: crate::split_state::TabSplits,
+    pub(crate) active_tab_bar_id: Option<TabId>,
+    pub(crate) active_split_layout: term41::split::SplitLayout,
+    pub(crate) visible_panes: Vec<TabId>,
+    pub(crate) pane_divider_width: u32,
+    pub(crate) inactive_pane_dim: f32,
     pub(crate) last_presented_tab: Option<TabId>,
     pub(crate) presented_tab_bar: Option<renderer::tab_presentation::PresentedTabBar>,
     pub(crate) first_paint_started_at: Option<Instant>,
@@ -1171,34 +1177,15 @@ mod tests {
     #[test]
     fn modal_suppresses_tooltips_but_not_window_button_hover() {
         let mut state = InputState {
-            keybindings: Keybindings::default(),
-            command_editor_config: Arc::default(),
-            command_editor_views: HashMap::new(),
             tab_count: 1,
             tab_order: vec![TabId(0)],
-            last_presented_tab: None,
-            presented_tab_bar: None,
-            first_paint_started_at: None,
-            tab_focus_generation: 0,
-            tab_drag: None,
-            tab_drop_slot: None,
             cell_width: 10,
             cell_height: 20,
             gutter_width: 0,
             hovered_tab_bar_button: Some(renderer41::TabBarHover::Tab(0)),
             image_hover_pointer: Some((12.0, 40.0)),
             image_tooltips_possible: true,
-            tab_context_menu: None,
-            gutter_popup: None,
-            recording_popup: None,
-            permission_modal: None,
-            command_palette: None,
-            window_picker: None,
-            history_confirmation: None,
-            history_deletion: None,
-            toast: None,
-            preedit: None,
-            pending_bell: None,
+            ..InputState::default()
         };
         assert_eq!(state.tab_bar_hover(), Some(renderer41::TabBarHover::Tab(0)));
         assert_eq!(state.overlays().image_hover_pointer, Some((12.0, 40.0)));

@@ -8,6 +8,8 @@ use config41::Config;
 use font41::FontSystem;
 #[cfg(feature = "hardware-accelerated")]
 use renderer_sw41::StartupPresenter;
+use renderer41::frame_state::SplitFrame;
+use view41::ViewRect;
 use winit::window::Window;
 
 use super::InputRuntime;
@@ -21,13 +23,17 @@ use super::state::SurfaceMessage;
 use crate::renderer::frame_prep::FrameRowPitch;
 #[cfg(all(test, unix))]
 use crate::renderer::frame_prep::PreparedTerminalFrame;
+use crate::renderer::frame_prep::SplitPaneSource;
 use crate::renderer::frame_prep::WindowFrameSource;
 use crate::renderer::frame_prep::collect_window_snapshots;
 use crate::renderer::frame_prep::commit_window_frame;
+use crate::renderer::frame_prep::prepare_split_window_frame;
 use crate::renderer::frame_prep::prepare_window_frame;
 #[cfg(all(test, unix))]
 use crate::renderer::frame_prep::prepare_window_terminal;
 use crate::renderer::grid::fit_startup_tab;
+use crate::renderer::grid::fit_startup_tab_in_rect;
+use crate::split_state::layout_constraints;
 #[cfg(test)]
 use crate::window_host::CloseMessage;
 #[cfg(test)]
@@ -61,18 +67,35 @@ fn startup_displayed_tab(
     {
         return Some(id);
     }
-    let retained = || {
+    let retained_ids: Vec<TabId> = if state.splits.tab_count() > 0 {
+        state
+            .splits
+            .tabs()
+            .iter()
+            .map(crate::split_state::SplitTab::focused_pane)
+            .filter(|id| input.endpoints.contains_key(id))
+            .collect()
+    } else {
         state
             .tab_order
             .iter()
             .copied()
             .filter(|id| input.endpoints.contains_key(id))
+            .collect()
     };
     state
         .last_presented_tab
-        .filter(|id| state.tab_order.contains(id) && input.endpoints.contains_key(id))
-        .or_else(|| retained().find(|id| input.closing_tabs.contains(id)))
-        .or_else(|| retained().next())
+        .filter(|id| {
+            (state.splits.contains_pane(*id) || state.tab_order.contains(id))
+                && input.endpoints.contains_key(id)
+        })
+        .or_else(|| {
+            retained_ids
+                .iter()
+                .copied()
+                .find(|id| input.closing_tabs.contains(id))
+        })
+        .or_else(|| retained_ids.first().copied())
 }
 
 fn software_frame_source(
@@ -128,12 +151,18 @@ pub(crate) fn present_startup_frame(
     if size.width == 0 || size.height == 0 {
         return false;
     }
-    let (scene, tab_order) = {
+    let (scene, tab_order, splits, pane_divider_width, inactive_pane_dim) = {
         let state = host.render.input_state.lock();
         let Some(scene) = software_scene(&host.input, host.startup.launch_presented, &state) else {
             return false;
         };
-        (scene, state.tab_order.clone())
+        (
+            scene,
+            state.tab_order.clone(),
+            state.splits.clone(),
+            state.pane_divider_width,
+            state.inactive_pane_dim,
+        )
     };
     let tab_id = match scene {
         SoftwareScene::Terminal(tab_id) => tab_id,
@@ -160,22 +189,119 @@ pub(crate) fn present_startup_frame(
         .script_output
         .as_ref()
         .filter(|output| output.tab_id == tab_id);
-    let startup_grid = host
-        .startup
-        .tabs
-        .iter_mut()
-        .find(|tab| tab.id == tab_id)
-        .map(|tab| fit_startup_tab(tab, presenter, size));
     let fonts = presenter.painter().fonts();
     let cell = (fonts.cell_width(), fonts.cell_height());
+    let gutter_width = if presenter.painter().gutter_enabled() {
+        renderer41::compute_gutter_width(cell.0)
+    } else {
+        0
+    };
+    let tab_bar_h = renderer41::layout::tab_bar_height(cell.1);
+    let content_rect = ViewRect::new(
+        0,
+        tab_bar_h,
+        size.width,
+        size.height.saturating_sub(tab_bar_h),
+    );
+    let split_layout = splits.layout_for_pane(
+        tab_id,
+        content_rect,
+        layout_constraints(cell.0, cell.1, gutter_width, pane_divider_width),
+    );
+    let snapshot_ids: Vec<TabId> = if splits.tab_count() > 0 {
+        splits
+            .tabs()
+            .iter()
+            .flat_map(crate::split_state::SplitTab::panes)
+            .collect()
+    } else {
+        tab_order
+    };
     let snapshots = collect_window_snapshots(
-        tab_order.into_iter().filter_map(|id| {
+        snapshot_ids.into_iter().filter_map(|id| {
             let endpoint = host.input.endpoints.get(&id)?;
             Some((id, endpoint.snapshot_output.as_ref()))
         }),
         tab_id,
         &tab.snapshot_output,
     );
+    let editing_tab = host.input.active_tab.filter(|active| *active == tab_id);
+    let script_status = script.and_then(|output| {
+        output
+            .status
+            .as_ref()
+            .map(|status| (status, output.generation))
+    });
+
+    if split_layout.panes.len() > 1 {
+        let mut startup_grids = Vec::with_capacity(split_layout.panes.len());
+        for slot in &split_layout.panes {
+            let pane_id = TabId(slot.view_id.0);
+            let startup_grid = host
+                .startup
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.id == pane_id)
+                .map(|tab| fit_startup_tab_in_rect(tab, presenter, slot.rect));
+            startup_grids.push((pane_id, slot.rect, startup_grid));
+        }
+        let pane_sources: Vec<_> = startup_grids
+            .into_iter()
+            .filter_map(|(pane_id, rect, startup_grid)| {
+                let endpoint = host.input.endpoints.get(&pane_id)?;
+                Some(SplitPaneSource {
+                    source: software_frame_source(pane_id, endpoint, startup_grid),
+                    output: &endpoint.snapshot_output,
+                    rect,
+                })
+            })
+            .collect();
+        let frame = prepare_split_window_frame(
+            tab_id,
+            &pane_sources,
+            &split_layout.dividers,
+            snapshots,
+            cell.1,
+            editing_tab,
+            script_status,
+            &host.render.input_state,
+        );
+        let (tab_bar, tabs) = frame.tabs(
+            &splits,
+            script.and_then(|output| output.title.as_deref()),
+            size.width,
+            cell,
+        );
+        let chrome = frame.chrome(
+            &tabs,
+            host.metrics.new_tab_text.clone(),
+            super::window_is_expanded(window),
+            window.has_focus(),
+        );
+        let pane_frames = frame.pane_frames();
+        let split = SplitFrame {
+            panes: &pane_frames,
+            dividers: &frame.dividers,
+            inactive_dim: inactive_pane_dim,
+        };
+        let delay =
+            presenter.present_split_frame(window, split, chrome, &frame.interaction.overlays);
+        commit_window_frame(
+            frame.into_pending(tab_bar),
+            delay.is_ok(),
+            &host.render.input_state,
+            &mut host.startup.launch_presented,
+            &host.render.event_proxy,
+        );
+        return finish_software_presentation(&mut host.startup, window, delay);
+    }
+
+    let startup_grid = host
+        .startup
+        .tabs
+        .iter_mut()
+        .find(|tab| tab.id == tab_id)
+        .map(|tab| fit_startup_tab(tab, presenter, size));
     let frame = prepare_window_frame(
         software_frame_source(tab_id, tab, startup_grid),
         snapshots,
@@ -184,16 +310,12 @@ pub(crate) fn present_startup_frame(
             cell_height: cell.1,
             surface_height: size.height,
         },
-        host.input.active_tab.filter(|active| *active == tab_id),
-        script.and_then(|output| {
-            output
-                .status
-                .as_ref()
-                .map(|status| (status, output.generation))
-        }),
+        editing_tab,
+        script_status,
         &host.render.input_state,
     );
     let (tab_bar, tabs) = frame.tabs(
+        &splits,
         script.and_then(|output| output.title.as_deref()),
         size.width,
         cell,

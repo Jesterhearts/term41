@@ -12,10 +12,12 @@ use renderer_hw41::PreparedRenderer;
 use renderer_hw41::PresentedScene;
 use renderer_hw41::Renderer;
 use renderer41::TAB_SPARK_INTERVAL;
+use renderer41::frame_state::SplitFrame;
 use renderer41::frame_state::TerminalFrame;
 use renderer41::frame_state::TerminalFrameMode;
 use renderer41::frame_state::terminal_cursor_blinks;
 use terminal41::VisibleImage;
+use view41::ViewRect;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
@@ -24,11 +26,15 @@ use super::RenderHost;
 use super::SessionState;
 use super::apply_render_updates;
 use super::frame_prep::FrameRowPitch;
+#[cfg(all(test, unix))]
+use super::frame_prep::PendingPaneFrame;
 use super::frame_prep::PendingWindowFrame;
+use super::frame_prep::SplitPaneSource;
 use super::frame_prep::WindowFrameSource;
 use super::frame_prep::collect_window_snapshots;
 use super::frame_prep::commit_window_frame;
 use super::frame_prep::empty_window_snapshot;
+use super::frame_prep::prepare_split_window_frame;
 #[cfg(all(test, unix))]
 use super::frame_prep::prepare_terminal_frame;
 use super::frame_prep::prepare_window_frame;
@@ -56,8 +62,10 @@ pub(super) struct HardwareDriver {
     pub(super) renderer: Option<Renderer>,
     pending_tab: Option<PendingWindowFrame>,
     pub(super) last_rendered_tab_id: Option<TabId>,
-    // Whether the last presented scene freezes terminal contents.
+    last_rendered_is_split: bool,
+    // Whether the last presented scene freezes focused terminal contents.
     pub(super) terminal_area_suspended: bool,
+    all_panes_suspended: bool,
     tab_spark_visible: bool,
     last_visible_images: Arc<[VisibleImage]>,
     ime_cursor: renderer_sw41::ImeCursorTracker,
@@ -406,6 +414,7 @@ impl HardwareDriver {
                 .in_scope(|| {
                     if wallpaper_only
                         && self.last_rendered_tab_id == Some(session.active_tab_id)
+                        && !self.last_rendered_is_split
                         && !self.terminal_area_suspended
                         && !self.tab_spark_visible
                         && !session.render_thread_handle.redraw_requested()
@@ -497,31 +506,53 @@ impl HardwareDriver {
         let output = tab.snapshot_output.lock();
         let snap = output.output_buffer();
         let cursor_blinks = terminal_cursor_blinks(snap);
-        let (suspended, spark, images) = match &self.pending_tab {
-            Some(tab) => (
-                tab.terminal.mode().is_frozen(),
+        let active_synchronized = snap.synchronized_update_active;
+        drop(output);
+        let (focused_suspended, all_suspended, spark, images) = match &self.pending_tab {
+            Some(pending) => (
+                pending.focused_is_frozen(),
+                pending.all_panes_frozen(),
                 renderer.pending_tab_spark_animates(),
-                &tab.terminal.scene.images,
+                pending.live_visible_images(),
             ),
             None => (
                 self.terminal_area_suspended,
+                self.all_panes_suspended,
                 self.tab_spark_visible,
-                &self.last_visible_images,
+                self.last_visible_images.clone(),
             ),
         };
-        let terminal_frozen = suspended || snap.synchronized_update_active;
-        drop(output);
-        let image = images
-            .iter()
-            .filter(|_| !suspended)
-            .filter_map(|image| image.next_frame_in)
-            .min();
+        let focused_frozen = focused_suspended || active_synchronized;
+        let visible_panes = session.visible_pane_ids();
+        let all_frozen = if visible_panes.len() <= 1 {
+            focused_frozen
+        } else {
+            all_suspended
+                || visible_panes.iter().all(|&pane_id| {
+                    session
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == pane_id)
+                        .is_none_or(|pane| {
+                            pane.snapshot_output
+                                .lock()
+                                .output_buffer()
+                                .synchronized_update_active
+                        })
+                })
+        };
+        let image = images.iter().filter_map(|image| image.next_frame_in).min();
         terminal_blink_wait(
-            terminal_frozen,
+            focused_frozen,
             cursor_blinks.then(|| renderer.cursor_blink_wait()),
-            renderer.text_blink_wait(),
+            None,
         )
         .into_iter()
+        .chain(terminal_blink_wait(
+            all_frozen,
+            None,
+            renderer.text_blink_wait(),
+        ))
         .chain(animation_frame_wait(
             last_frame_duration,
             bell || shader_animates,
@@ -616,6 +647,8 @@ impl HardwareDriver {
         session: &SessionState,
     ) {
         self.terminal_area_suspended = false;
+        self.all_panes_suspended = false;
+        self.last_rendered_is_split = false;
         self.last_rendered_tab_id = None;
         self.last_visible_images = Arc::new([]);
         self.tab_spark_visible = false;
@@ -655,13 +688,113 @@ impl HardwareDriver {
             active_tab_id,
             &tab.snapshot_output,
         );
+        let tab_position = session.active_tab_position(active_idx);
         let script_output = session.script_presentation.sync_active_tab_script(
             active_idx,
             &session.tabs,
+            tab_position,
             snapshots.active(),
             &session.proxy,
         );
         let renderer = self.renderer.as_mut()?;
+        let surface_width = renderer.surface_width();
+        let surface_height = renderer.surface_height();
+        let cell_width = session.font_system.cell_width();
+        let cell_height = session.font_system.cell_height();
+        let tab_bar_h = renderer41::layout::tab_bar_height(cell_height);
+        let content_rect = ViewRect::new(
+            0,
+            tab_bar_h,
+            surface_width,
+            surface_height.saturating_sub(tab_bar_h),
+        );
+        let split_layout = session.splits.layout_for_pane(
+            active_tab_id,
+            content_rect,
+            session.layout_constraints(),
+        );
+        let script_status = script_output
+            .status_text
+            .as_ref()
+            .map(|status| (status, session.script_presentation.status_generation()));
+
+        if split_layout.panes.len() > 1 {
+            let pane_sources: Vec<_> = split_layout
+                .panes
+                .iter()
+                .filter_map(|slot| {
+                    let pane_id = TabId(slot.view_id.0);
+                    let pane = session.tabs.iter().find(|t| t.id == pane_id)?;
+                    Some(SplitPaneSource {
+                        source: WindowFrameSource {
+                            id: pane.id,
+                            route: &pane.route,
+                            terminal: &pane.terminal,
+                            worker_failed: pane.terminal_thread.has_failed(),
+                            startup_grid: None,
+                        },
+                        output: &pane.snapshot_output,
+                        rect: slot.rect,
+                    })
+                })
+                .collect();
+            let mut frame = prepare_split_window_frame(
+                active_tab_id,
+                &pane_sources,
+                &split_layout.dividers,
+                snapshots,
+                cell_height,
+                Some(active_tab_id),
+                script_status,
+                &session.input_state,
+            );
+            drop(prepare);
+            let (acquired, background) = acquire_with_background(renderer)?;
+            let sampled_at = Instant::now();
+            for pane in &mut frame.panes {
+                if !pane.terminal.mode().is_frozen() {
+                    pane.terminal.scene.blink_sampled_at = sampled_at;
+                }
+            }
+            let overlays = std::mem::take(&mut frame.interaction.overlays);
+            let (tab_bar, tabs) = frame.tabs(
+                &session.splits,
+                script_output.title.as_deref(),
+                surface_width,
+                (cell_width, cell_height),
+            );
+            let chrome = frame.chrome(
+                &tabs,
+                session.config.new_tab_text.clone(),
+                window.is_some_and(crate::window_host::window_is_expanded),
+                window.is_none_or(Window::has_focus),
+            );
+            let pane_frames = frame.pane_frames();
+            let split = SplitFrame {
+                panes: &pane_frames,
+                dividers: &frame.dividers,
+                inactive_dim: session.config.panes.inactive_dim,
+            };
+            let presented = renderer.render_split_frame(
+                acquired,
+                &mut session.font_system,
+                split,
+                chrome,
+                overlays,
+            );
+            let presentation = frame.into_pending(tab_bar);
+            if let Some(presented) = presented {
+                self.record_tab_presentation(session, window, presentation, presented);
+            } else {
+                self.last_rendered_tab_id = None;
+                self.last_rendered_is_split = false;
+                if renderer.has_pending_frame() {
+                    self.pending_tab = Some(presentation);
+                }
+            }
+            return Some(background);
+        }
+
         let mut frame = prepare_window_frame(
             WindowFrameSource {
                 id: active_tab_id,
@@ -673,14 +806,11 @@ impl HardwareDriver {
             snapshots,
             &tab.snapshot_output,
             FrameRowPitch::Fit {
-                cell_height: session.font_system.cell_height(),
-                surface_height: renderer.surface_height(),
+                cell_height,
+                surface_height,
             },
             Some(active_tab_id),
-            script_output
-                .status_text
-                .as_ref()
-                .map(|status| (status, session.script_presentation.status_generation())),
+            script_status,
             &session.input_state,
         );
         drop(prepare);
@@ -691,12 +821,10 @@ impl HardwareDriver {
         }
         let overlays = std::mem::take(&mut frame.interaction.overlays);
         let (tab_bar, tabs) = frame.tabs(
+            &session.splits,
             script_output.title.as_deref(),
-            renderer.surface_width(),
-            (
-                session.font_system.cell_width(),
-                session.font_system.cell_height(),
-            ),
+            surface_width,
+            (cell_width, cell_height),
         );
         let chrome = frame.chrome(
             &tabs,
@@ -717,6 +845,7 @@ impl HardwareDriver {
         } else {
             // The cached layer may now differ from the last presented scene.
             self.last_rendered_tab_id = None;
+            self.last_rendered_is_split = false;
             if renderer.has_pending_frame() {
                 self.pending_tab = Some(presentation);
             }
@@ -732,9 +861,11 @@ impl HardwareDriver {
         presented: PresentedScene,
     ) {
         self.tab_spark_visible = presented.tab_spark_animates;
-        self.terminal_area_suspended = tab.terminal.mode().is_frozen();
+        self.last_rendered_is_split = tab.is_split();
+        self.terminal_area_suspended = tab.focused_is_frozen();
+        self.all_panes_suspended = tab.all_panes_frozen();
         self.last_rendered_tab_id = Some(tab.id);
-        self.last_visible_images = tab.terminal.scene.images.clone();
+        self.last_visible_images = tab.live_visible_images();
         commit_window_frame(
             tab,
             true,
@@ -930,15 +1061,18 @@ fn first_paint_is_recorded_once_in_either_presenter_order() {
                 None,
                 PendingWindowFrame {
                     id: tab_id,
-                    route: tab.route.clone(),
-                    terminal: prepare_terminal_frame(
-                        &snapshot,
-                        &tab.route,
-                        &tab.terminal,
-                        false,
-                        FrameRowPitch::Fixed(16.0),
-                        None,
-                    ),
+                    panes: vec![PendingPaneFrame {
+                        id: tab_id,
+                        route: tab.route.clone(),
+                        terminal: prepare_terminal_frame(
+                            &snapshot,
+                            &tab.route,
+                            &tab.terminal,
+                            false,
+                            FrameRowPitch::Fixed(16.0),
+                            None,
+                        ),
+                    }],
                     tab_bar: tab_bar(),
                 },
                 PresentedScene {

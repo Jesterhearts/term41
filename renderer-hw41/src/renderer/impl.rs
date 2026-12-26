@@ -1374,6 +1374,7 @@ impl Renderer {
     ) -> Option<PresentedScene> {
         let now = Instant::now();
         self.presentation.reusable = None;
+        self.pane_caches.clear();
         let prepare = tracing::trace_span!(target: "term41_render", "prepare_geometry").entered();
         let resolved = overlays.resolve();
         let TerminalFrame {

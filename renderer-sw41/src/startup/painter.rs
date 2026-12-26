@@ -115,6 +115,10 @@ impl Painter {
         &self.font_system
     }
 
+    pub fn gutter_enabled(&self) -> bool {
+        self.gutter_enabled
+    }
+
     pub fn replace_fonts(
         &mut self,
         fonts: FontSystem,
@@ -203,6 +207,7 @@ impl Painter {
         overlays: &ResolvedOverlays<'_>,
         chrome: StartupChrome<'_>,
     ) -> PaintedFrame {
+        self.pane_caches.clear();
         let frame = self.terminal.prepare_frame(&terminal, self.app_started);
         let rows = self.terminal.rows.rows();
         let terminal_deadline = (!terminal.mode.is_frozen())
@@ -294,6 +299,7 @@ impl Painter {
         backing: palette::Srgb<u8>,
         now: Instant,
     ) -> (bool, Option<Instant>) {
+        self.pane_caches.clear();
         let backing = self
             .surface_alpha
             .pack_premultiplied(backing, self.surface_alpha.bg_alpha());

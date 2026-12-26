@@ -61,6 +61,8 @@ use editor_history::enqueue_persistent_command_history;
 pub(crate) use events::activate_input_tab;
 pub(crate) use events::create_window;
 pub(crate) use events::initial_window_size;
+#[cfg(test)]
+pub(crate) use events::request_window_grid_size;
 pub(crate) use events::sizing::window_is_expanded;
 pub(crate) use geometry::consent_geometry;
 #[cfg(test)]
