@@ -34,7 +34,7 @@ limits, and security defaults.
 | Background blur                                   | No     | Yes     | Yes      | Yes         | Partial | Partial   | Partial | Yes     |
 | Static background image                           | Yes    | Yes     | Yes      | Yes         | Yes     | No        | No      | Yes     |
 | Animated or video background                      | Yes    | No      | No       | No          | Partial | No        | No      | Partial |
-| Custom GPU shaders                                | No     | Yes     | Yes      | No          | No      | No        | No      | Yes     |
+| Custom GPU shaders                                | Yes    | Yes     | Yes      | No          | No      | No        | No      | Yes     |
 | Input Method Editor (IME)                         | Yes    | Yes     | Yes      | Yes         | Yes     | Yes       | Yes     | Yes     |
 
 ### Notes
@@ -50,6 +50,9 @@ limits, and security defaults.
   implement `ext-background-effect-v1`; Windows Terminal supports Acrylic and Mica.
 - **Animated or video backgrounds:** term41 decodes animated GIF and video wallpapers in pure Rust
   via OxideAV. WezTerm and Windows Terminal support animated GIF backgrounds.
+- **Custom GPU shaders:** term41 supports built-in (`"crt"`) and chained Shadertoy-compatible GLSL
+  post-processing shaders over the terminal area when hardware acceleration is active, leaving the
+  tab bar and UI overlays unaffected.
 
 ## Window Management, UI, and Workflow
 
@@ -298,8 +301,8 @@ chrome.
   provide built-in split panes; WezTerm also includes a full remote multiplexer, and iTerm2
   integrates with `tmux -CC`. term41 focuses on windows and tabs and leaves pane multiplexing to
   tools such as `tmux` or `zellij`.
-- **Visual effects:** Ghostty, Kitty, and Windows Terminal support custom GPU shaders; most GPU
-  peers support compositor background blur.
+- **Visual effects:** Most GPU peers support compositor background blur, which term41 does not yet
+  implement.
 - **Selection and search extras:** term41 does not yet support rectangular/block selection, regex
   scrollback search, or automatic plain-text URL detection (only explicit `OSC 8` hyperlinks).
 - **Full-lifecycle scripting and remote control:** Kitty, iTerm2, and WezTerm expose broader

@@ -36,6 +36,7 @@ existing heading.
 ## Find a setting
 
 - [Window size, fonts and display](#window-size-fonts-and-display)
+- [Post-processing shaders](#post-processing-shaders)
 - [Colors and background images](#colors-and-background-images)
 - [Cursor, bell and mouse](#cursor-bell-and-mouse)
 - [Keyboard shortcuts](#keyboard-shortcuts)
@@ -80,6 +81,42 @@ With hardware acceleration, you can also adjust these settings:
 - `vsync` controls when term41 displays each frame. Use `"auto"` (default) to let the system choose,
   `"on"` to wait for the screen to refresh or `"fast"` to reduce the wait where supported. `"off"`
   can cause parts of different frames to appear together.
+
+## Post-processing shaders
+
+With hardware acceleration, `shaders` applies one or more post-processing shaders to the terminal
+area. The tab bar, search bar, menus, tooltips, toasts, and dialogs stay sharp and unaffected.
+Software rendering ignores `shaders`.
+
+Put `shaders` at the top of `config.toml` as a list of built-in names or paths to
+Shadertoy-compatible GLSL files. Shaders run in order, with each pass receiving the previous pass's
+output in `iChannel0`.
+
+```toml
+shaders = ["crt"]
+```
+
+Or chain a custom shader with the built-in CRT effect:
+
+```toml
+shaders = ["~/shaders/bloom.glsl", "crt"]
+```
+
+- Built-in shaders: `"crt"` applies screen curvature, scanlines, phosphor ghosting, a VGA shadow
+  mask, and rounded corners.
+- Custom shaders: write a Shadertoy GLSL fragment shader defining
+  `void mainImage(out vec4 fragColor, in vec2 fragCoord)`. Use an absolute path, `~/`, or
+  environment variables such as `"${HOME}/shaders/retro.glsl"`.
+- Live reload: saving `config.toml` reloads the shader list and re-reads custom shader files from
+  disk. If a shader fails to load or compile, term41 logs the error, shows a toast, and skips only
+  the broken pass.
+- Coordinates and uniforms: `fragCoord` and `iChannel0` use Shadertoy's bottom-left origin over the
+  terminal viewport. Available uniforms include `iResolution`, `iTime`, `iTimeDelta`, `iFrameRate`,
+  `iFrame`, `iChannelTime`, `iChannelResolution`, `iMouse`, `iDate`, `iSampleRate`, `iChannel0`,
+  `iCurrentCursor`, `iPreviousCursor`, `iCurrentCursorColor`, `iPreviousCursorColor`,
+  `iTimeCursorChange`, `iFocus`, `iTimeFocus`, `iPalette`, `iBackgroundColor`, `iForegroundColor`,
+  and `iOpacity`. Shaders that do not read time or date uniforms only redraw when the terminal
+  changes.
 
 ## Colors and background images
 
