@@ -112,6 +112,7 @@ pub(super) struct RowRenderInput<'a> {
     pub deep_image_coverage: &'a ImageCoverage,
     pub command_editor: Option<&'a command_data41::CommandLineView>,
     pub suspend_terminal_area: bool,
+    pub allow_cursor_blink: bool,
     pub frame_time: Instant,
 }
 
@@ -122,7 +123,7 @@ pub(super) fn render_terminal_rows(
     font_system: &mut FontSystem,
     input: RowRenderInput<'_>,
     geometry: &mut RenderGeometry,
-) {
+) -> Option<Instant> {
     let RowRenderInput {
         paint,
         snap,
@@ -130,12 +131,18 @@ pub(super) fn render_terminal_rows(
         deep_image_coverage,
         command_editor,
         suspend_terminal_area,
+        allow_cursor_blink,
         frame_time,
     } = input;
     let rows = cache.terminal_rows.rows();
     let elapsed = frame_time.duration_since(timers.app_started);
-    let (cursor_off, cursor_deadline) = cursor_blink_phase(frame_time, elapsed);
-    timers.cursor_blink_deadline = cursor_deadline;
+    let cursor_off = if allow_cursor_blink {
+        let (off, cursor_deadline) = cursor_blink_phase(frame_time, elapsed);
+        timers.cursor_blink_deadline = cursor_deadline;
+        off
+    } else {
+        false
+    };
     let cursor = terminal_cursor(snap, command_editor, cursor_off).map(|cursor| {
         (
             cursor.shape,
@@ -296,7 +303,9 @@ pub(super) fn render_terminal_rows(
             retry_glyphs: row_geometry.retry_glyphs,
         });
     }
-    timers.text_blink_deadline = next_text_blink_deadline(frame_time, elapsed, visible_blink_attrs);
+    let text_deadline = next_text_blink_deadline(frame_time, elapsed, visible_blink_attrs);
+    timers.text_blink_deadline = text_deadline;
+    text_deadline
 }
 
 fn push_terminal_dirty_rect(

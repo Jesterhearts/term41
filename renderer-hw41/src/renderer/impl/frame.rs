@@ -273,6 +273,7 @@ pub(super) fn build_render_geometry(
             deep_image_coverage,
             command_editor: scene.command_editor,
             suspend_terminal_area: reuse_terminal_layer,
+            allow_cursor_blink: true,
             frame_time: terminal.blink_sampled_at,
         },
         geometry,
@@ -871,7 +872,7 @@ pub(super) fn draw_terminal_ink<'a>(
     );
 }
 
-fn terminal_texture_pass<'a>(
+pub(super) fn terminal_texture_pass<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
     repaint: bool,
@@ -884,14 +885,14 @@ fn terminal_texture_pass<'a>(
     color_pass(encoder, view, "terminal_layer_update", load)
 }
 
-fn surface_content_pass<'a>(
+pub(super) fn surface_content_pass<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
 ) -> wgpu::RenderPass<'a> {
     color_pass(encoder, view, "main_content_pass", wgpu::LoadOp::Load)
 }
 
-fn color_pass<'a>(
+pub(super) fn color_pass<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
     label: &str,
@@ -918,6 +919,30 @@ fn submit_image_pass(
     view: &wgpu::TextureView,
     image_upload: &PageGeometryUpload<ImageVertex>,
 ) -> bool {
+    submit_image_pass_in_rect(
+        scene.device,
+        scene.queue,
+        scene.image_pipeline,
+        scene.screen,
+        scene.image_atlas,
+        encoder,
+        view,
+        image_upload,
+        None,
+    )
+}
+
+pub(super) fn submit_image_pass_in_rect(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    image_pipeline: &wgpu::RenderPipeline,
+    screen: &wgpu::BindGroup,
+    image_atlas: &ImageAtlas,
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    image_upload: &PageGeometryUpload<ImageVertex>,
+    viewport_scissor: Option<(u32, u32, u32, u32)>,
+) -> bool {
     if !image_upload.is_drawable() {
         return true;
     }
@@ -936,14 +961,11 @@ fn submit_image_pass(
     while start < ranges.len() {
         let page_index = ranges[start].page_index;
         let (end, overflow) = if ImageAtlas::is_overflow(page_index) {
-            if let Err(error) = scene.image_atlas.wait_for_overflow_capacity(scene.device) {
+            if let Err(error) = image_atlas.wait_for_overflow_capacity(device) {
                 warn!("could not reclaim inline image upload capacity: {error}");
                 return false;
             }
-            let Some(bind_group) =
-                scene
-                    .image_atlas
-                    .encode_overflow_upload(scene.device, encoder, page_index)
+            let Some(bind_group) = image_atlas.encode_overflow_upload(device, encoder, page_index)
             else {
                 return false;
             };
@@ -956,13 +978,16 @@ fn submit_image_pass(
             (start + cached, None)
         };
         let mut pass = color_pass(encoder, view, "image_pass", wgpu::LoadOp::Load);
-        pass.set_pipeline(scene.image_pipeline);
-        pass.set_bind_group(0, scene.screen, &[]);
+        if let Some((x, y, w, h)) = viewport_scissor {
+            pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
+            pass.set_scissor_rect(x, y, w, h);
+        }
+        pass.set_pipeline(image_pipeline);
+        pass.set_bind_group(0, screen, &[]);
         pass.set_vertex_buffer(0, vertex_buffer.slice(..));
         pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         for range in &ranges[start..end] {
-            let Some(bind_group) =
-                overflow.or_else(|| scene.image_atlas.bind_group(range.page_index))
+            let Some(bind_group) = overflow.or_else(|| image_atlas.bind_group(range.page_index))
             else {
                 return false;
             };
@@ -977,21 +1002,20 @@ fn submit_image_pass(
         if overflow.is_some() {
             let _overflow =
                 tracing::trace_span!(target: "term41_render", "flush_image_batch").entered();
-            let next_encoder = scene
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            let next_encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
             let commands = std::mem::replace(encoder, next_encoder).finish();
-            let Some(submission) = scene.queue.submit([commands]) else {
+            let Some(submission) = queue.submit([commands]) else {
                 return false;
             };
-            scene.image_atlas.record_overflow_submission(submission);
+            image_atlas.record_overflow_submission(submission);
         }
         start = end;
     }
     true
 }
 
-fn draw_terminal_layer_quad<'pass>(
+pub(super) fn draw_terminal_layer_quad<'pass>(
     pass: &mut wgpu::RenderPass<'pass>,
     layer_pipeline: &'pass wgpu::RenderPipeline,
     screen_size_bind_group: &'pass wgpu::BindGroup,
@@ -1032,7 +1056,7 @@ pub(super) fn draw_bg_upload<'pass>(
     pass.draw_indexed(0..upload.index_count, 0, 0..1);
 }
 
-fn draw_fg_upload<'pass>(
+pub(super) fn draw_fg_upload<'pass>(
     pass: &mut wgpu::RenderPass<'pass>,
     fg_pipeline: &'pass wgpu::RenderPipeline,
     screen_size_bind_group: &'pass wgpu::BindGroup,

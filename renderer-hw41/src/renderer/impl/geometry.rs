@@ -203,7 +203,7 @@ pub(super) fn dirty_rect_clear_geometry<'a>(
 }
 
 impl BgGeometry {
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.vertices.clear();
         self.indices.clear();
     }
@@ -213,6 +213,13 @@ impl BgGeometry {
 pub(super) struct PaintLayer {
     pub(super) bg: BgGeometry,
     pub(super) fg: FgGeometry,
+}
+
+impl PaintLayer {
+    pub(super) fn clear(&mut self) {
+        self.bg.clear();
+        self.fg.clear();
+    }
 }
 
 #[derive(Default)]

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -59,6 +60,7 @@ mod images;
 mod layers;
 mod pipelines;
 mod row_cache;
+mod split;
 mod uploads;
 mod vertices;
 
@@ -132,6 +134,9 @@ pub struct Renderer {
     post_process: PostProcess,
     geometry: RenderGeometry,
     image_geometry: [ImageGeometry; ImageLayer::COUNT],
+    pane_caches: HashMap<view41::ViewId, split::PaneGpuState>,
+    divider_geometry: geometry::BgGeometry,
+    divider_upload: GeometryUpload,
 }
 
 struct PresentationState {
@@ -810,6 +815,9 @@ impl Renderer {
             post_process,
             geometry: RenderGeometry::default(),
             image_geometry: Default::default(),
+            pane_caches: HashMap::new(),
+            divider_geometry: geometry::BgGeometry::default(),
+            divider_upload: GeometryUpload::default(),
         };
         renderer.update_screen_size();
 
@@ -1063,6 +1071,9 @@ impl Renderer {
     ) {
         if had_wallpaper != self.has_wallpaper() {
             row_cache::invalidate_terminal_layer(&mut self.terminal);
+            for pane in self.pane_caches.values_mut() {
+                pane.invalidate_layer();
+            }
         }
     }
 
@@ -1681,12 +1692,18 @@ impl Renderer {
     /// metrics.
     pub fn reset_glyph_atlas(&mut self) {
         row_cache::invalidate_terminal_layer(&mut self.terminal);
+        for pane in self.pane_caches.values_mut() {
+            pane.invalidate_layer();
+        }
     }
 
     pub fn invalidate_terminal_rows(&mut self) {
         self.presentation.reusable = None;
         self.terminal.terminal_layer_frame = None;
         self.terminal.terminal_rows.invalidate();
+        for pane in self.pane_caches.values_mut() {
+            pane.invalidate_rows();
+        }
     }
 
     /// Trigger a visual bell flash. Idempotent within the flash window:

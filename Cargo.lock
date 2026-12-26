@@ -4301,6 +4301,7 @@ dependencies = [
  "tempfile",
  "terminal41",
  "tracing",
+ "view41",
  "wgpu",
  "windows-sys 0.101.0",
  "winit",

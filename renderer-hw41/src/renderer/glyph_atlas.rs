@@ -370,6 +370,15 @@ impl GlyphAtlas {
         self.capacity_blockers = None;
     }
 
+    /// Switch the active downloaded glyph generation between panes in one
+    /// frame.
+    pub(super) fn set_drcs_generation(
+        &mut self,
+        drcs_generation: u64,
+    ) {
+        self.drcs_id = drcs_generation;
+    }
+
     pub(super) fn capacity_missed(&self) -> bool {
         self.capacity_missed
     }
