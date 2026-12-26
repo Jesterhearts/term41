@@ -521,10 +521,21 @@ pub(super) fn submit_scene(
         update_terminal_layer(renderer, &mut encoder);
     }
 
-    if !encode_terminal_scene(&mut encoder, view, &TerminalScene::from_renderer(renderer)) {
+    let scene = TerminalScene::from_renderer(renderer);
+    if let Some(scene_view) = renderer.post_process.scene_view() {
+        if !encode_terminal_scene(&mut encoder, scene_view, &scene) {
+            return false;
+        }
+        renderer.post_process.encode(
+            &mut encoder,
+            view,
+            renderer.terminal.terminal_layer.surface_clear_color,
+        );
+    } else if !encode_terminal_scene(&mut encoder, view, &scene) {
         return false;
     }
 
+    encode_chrome(&mut encoder, view, &scene);
     encode_overlays(renderer, &mut encoder, view);
 
     drop(encode);
@@ -693,19 +704,6 @@ pub(super) fn encode_terminal_scene(
                 &ink.bind_group,
             );
         }
-        draw_bg_upload(
-            &mut pass,
-            &scene.background_pipeline.replace,
-            scene.screen,
-            &scene.uploads.chrome.bg,
-        );
-        draw_fg_upload(
-            &mut pass,
-            scene.glyph_pipeline,
-            scene.screen,
-            scene.glyph_atlas,
-            &scene.uploads.chrome.fg,
-        );
     }
 
     submit_image_pass(
@@ -714,6 +712,30 @@ pub(super) fn encode_terminal_scene(
         view,
         &scene.uploads.images[ImageLayer::Over as usize],
     )
+}
+
+fn encode_chrome(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    scene: &TerminalScene<'_>,
+) {
+    if !scene.uploads.chrome.bg.has_indices && !scene.uploads.chrome.fg.is_drawable() {
+        return;
+    }
+    let mut pass = surface_content_pass(encoder, view);
+    draw_bg_upload(
+        &mut pass,
+        &scene.background_pipeline.replace,
+        scene.screen,
+        &scene.uploads.chrome.bg,
+    );
+    draw_fg_upload(
+        &mut pass,
+        scene.glyph_pipeline,
+        scene.screen,
+        scene.glyph_atlas,
+        &scene.uploads.chrome.fg,
+    );
 }
 
 fn draw_cell_backgrounds<'pass>(

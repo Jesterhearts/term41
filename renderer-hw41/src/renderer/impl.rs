@@ -46,6 +46,8 @@ use crate::renderer::glyph_atlas::GlyphAtlasResources;
 use crate::renderer::glyph_atlas::SceneGlyphs;
 use crate::renderer::image_atlas::ImageAtlas;
 use crate::renderer::image_atlas::ImageAtlasResources;
+use crate::renderer::post_process::PostProcess;
+use crate::renderer::post_process::PostProcessFrameInput;
 
 mod acquisition;
 mod chrome;
@@ -127,6 +129,7 @@ pub struct Renderer {
     wallpaper: WallpaperState,
     timers: FrameTimers,
     terminal: TerminalCache,
+    post_process: PostProcess,
     geometry: RenderGeometry,
     image_geometry: [ImageGeometry; ImageLayer::COUNT],
 }
@@ -668,6 +671,14 @@ impl Renderer {
         let acquisition = acquisition::Acquisition::new(surface.clone())
             .inspect_err(|err| error!("gpu: cannot start surface acquisition: {err}"))
             .ok()?;
+        let post_process = PostProcess::new(
+            &device,
+            surface_view_format,
+            gpu.image_atlas_layout.clone(),
+            gpu.nearest_sampler.clone(),
+            gpu.linear_sampler.clone(),
+            app_started,
+        );
         let renderer = Self {
             device_lost,
             device,
@@ -716,6 +727,7 @@ impl Renderer {
                 row_colors: None,
                 terminal_layer,
             },
+            post_process,
             geometry: RenderGeometry::default(),
             image_geometry: Default::default(),
         };
@@ -742,6 +754,7 @@ impl Renderer {
         ) != (size.width, size.height)
         {
             self.presentation.targets = None;
+            self.post_process.invalidate_targets();
         }
         self.presentation.surface_config.width = size.width;
         self.presentation.surface_config.height = size.height;
@@ -766,6 +779,18 @@ impl Renderer {
         if let Some(background) = self.wallpaper.background.as_mut() {
             background.resize(&self.queue, (size.width, size.height));
         }
+    }
+
+    pub fn set_shaders(
+        &mut self,
+        sources: &[config41::ShaderSource],
+    ) -> Vec<String> {
+        self.presentation.reusable = None;
+        self.post_process.set_shaders(&self.device, sources)
+    }
+
+    pub fn has_animated_shaders(&self) -> bool {
+        self.post_process.has_animated_shaders()
     }
 
     pub fn terminal_layer_needs_repaint(&self) -> bool {
@@ -1364,6 +1389,10 @@ impl Renderer {
         let replay_chrome_free = chrome.gutter_popup.is_none()
             && chrome.tab_menu.is_none()
             && chrome.command_editor.is_none();
+        let focused = chrome.focused;
+        let cursor_shape = chrome.command_editor.map(|editor| {
+            renderer41::layout::command_cursor_shape(snap.cursor_style.shape, Some(editor))
+        });
         let frame::FrameGeometry {
             ime_anchor,
             dialog_text_complete,
@@ -1381,13 +1410,29 @@ impl Renderer {
             &deep_image_coverage,
             reuse_terminal_layer,
         );
+        self.post_process.prepare_frame(
+            &self.device,
+            &self.queue,
+            PostProcessFrameInput {
+                surface_width: self.presentation.surface_config.width,
+                surface_height: self.presentation.surface_config.height,
+                tab_bar_height: layout.tab_bar_h,
+                opacity: f32::from(self.wallpaper.bg_alpha) / 255.0,
+                focused,
+                now,
+                snap,
+                layout: &layout,
+                cursor_shape,
+            },
+        );
         drop(prepare);
         let submitted = frame::submit_render_passes(self, &acquired.0);
         self.presentation.surface_failed |= !submitted;
         // Image tiles may expire on submission. Dialogs and transient UI
         // also have independent presentation and interaction lifetimes.
-        let replay = (self.has_wallpaper()
-            && self.has_animated_background()
+        let has_live_animation =
+            (self.has_wallpaper() && self.has_animated_background()) || self.has_animated_shaders();
+        let replay = (has_live_animation
             && !self.uploads.terminal.fg.is_drawable()
             && visible_images.is_empty()
             && !reuse_terminal_layer
@@ -1431,6 +1476,8 @@ impl Renderer {
     /// A submitted frame can still await asynchronous surface acquisition.
     pub fn render_wallpaper(&mut self) -> Option<Duration> {
         let scene = self.presentation.reusable.as_ref()?;
+        let background_due = self.background_frame_wait() == Some(Duration::ZERO);
+        let shader_due = self.has_animated_shaders();
         if self.loading_background()
             || self.surface_occluded()
             || self.frame_retry_wait().is_some()
@@ -1438,7 +1485,7 @@ impl Renderer {
             || self.visual_bell_needs_frame()
             || (scene.cursor_blinks && self.cursor_blink_wait().is_zero())
             || self.text_blink_wait() == Some(Duration::ZERO)
-            || self.background_frame_wait() != Some(Duration::ZERO)
+            || (!background_due && !shader_due)
         {
             return None;
         }
@@ -1452,7 +1499,12 @@ impl Renderer {
         };
         let start =
             tracing::enabled!(target: "term41_pacing", tracing::Level::TRACE).then(Instant::now);
-        self.advance_background_frame();
+        if background_due {
+            self.advance_background_frame();
+        }
+        if shader_due {
+            self.post_process.advance_time(&self.queue, Instant::now());
+        }
         let elapsed = start.map_or(Duration::ZERO, |at| at.elapsed());
         scene.source = acquired.0;
         let submitted = frame::submit_scene(self, &scene.source, false);

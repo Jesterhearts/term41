@@ -74,16 +74,31 @@ pub struct TerminalFrame<'a> {
     pub selection: Option<&'a Arc<CapturedSelection>>,
 }
 
-#[derive(Default)]
 pub struct FrameChrome<'a> {
     pub tabs: &'a [TabBarEntry<'a>],
     pub new_tab_text: smol_str::SmolStr,
     pub hovered_button: Option<TabBarHover>,
     pub maximized: bool,
+    pub focused: bool,
     /// Horizontal anchor and hovered item of the open tab menu.
     pub tab_menu: Option<(f32, Option<usize>)>,
     pub gutter_popup: Option<&'a GutterPopup>,
     pub command_editor: Option<&'a CommandLineView>,
+}
+
+impl Default for FrameChrome<'_> {
+    fn default() -> Self {
+        Self {
+            tabs: &[],
+            new_tab_text: smol_str::SmolStr::default(),
+            hovered_button: None,
+            maximized: false,
+            focused: true,
+            tab_menu: None,
+            gutter_popup: None,
+            command_editor: None,
+        }
+    }
 }
 
 /// A capture stays unchanged only while both frames share the same selection,

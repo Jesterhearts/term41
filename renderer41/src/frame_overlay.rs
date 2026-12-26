@@ -110,6 +110,7 @@ pub fn build_frame_overlay_scene<'a>(
         new_tab_text,
         hovered_button,
         maximized,
+        focused: _,
         tab_menu,
         gutter_popup,
         command_editor,
