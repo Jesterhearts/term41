@@ -113,6 +113,16 @@ symbolic links can reference a regular file in the same directory by file ID. Ex
 absolute links and incomplete transfers are rejected. The download limit includes archive padding.
 The archive uses private permissions and discards remote ownership and timestamps.
 
+For Kitty clipboard (OSC 5522), Wayland data control and the in-memory clipboard support arbitrary
+MIME formats. The system clipboard on Linux, macOS, and Windows also supports mixed writes and MIME
+target discovery, though native applications may use platform-specific names that term41 cannot map.
+On X11, mixed writes with custom data or images use the display's `BIG-REQUESTS` limit for
+representations above 240 KiB; writes that cannot fit in one request fall back to HTML with optional
+text, then PNG, then plain text, and a custom-only write above that limit fails. On Windows, mixed
+image writes include both the original PNG with transparency and a legacy bitmap (`CF_DIB`) without
+transparency. The primary selection uses `xclip` for additional X11 read targets and keeps the text,
+HTML, or PNG write fallback.
+
 ### iTerm2 / OSC 1337
 
 `OSC 1337;SetMark ST` bookmarks the current main-screen row. Use "Scroll to previous mark" and
@@ -199,8 +209,6 @@ handling with `CSI ? 2027 l`. While enabled, it takes precedence over the legacy
 setting. East Asian Ambiguous characters use one or two cells based on the selected font's advance.
 Box-drawing and block characters still occupy one cell so terminal artwork stays aligned.
 
-</details>
-
 Tab headers show a spinner while work is running and a small bar when a percentage is available.
 Paused, blocked, done, and error states have their own icons. Hover over a tab to see its reported
 status and any message. A new `OSC 9;4` progress report can replace an earlier `OSC 7501` completion
@@ -209,6 +217,8 @@ set. On the main screen, term41 clears unfinished `OSC 9;4` progress when shell 
 a new prompt (`OSC 133;A` or `OSC 633;A`). Once the shell hook authenticates a prompt start, only a
 fresh authenticated prompt clears unfinished activity. Redraws and ordinary nested shell prompts
 preserve it.
+
+</details>
 
 ### Installing
 
@@ -366,68 +376,132 @@ term41 --cmd 'type "source file.txt" > "copied file.txt"'
 converted into a shell command string, and `.bat` and `.cmd` files cannot be launched directly. Use
 `--cmd` with an explicit command string to run a batch file.
 
+## Windows and Tabs
+
+- Running `term41` with no command opens a new window in the running term41 process, using the
+  launcher's working directory and environment. To switch to a newly installed version, close all
+  existing term41 windows before launching it again.
+- Press `Ctrl+Shift+N` or choose `Open new window` in the command palette (`Ctrl+Shift+P`) to open a
+  new shell window. Closing a window closes only its tabs; term41 exits after the last window closes
+  unless another launch is waiting to open one.
+- Choose `Quit application` in the command palette to close all windows in the current process after
+  a confirmation prompt. Windows running in separate processes stay open.
+- Drag a tab along the tab bar to reorder it, drop it on another term41 window's tab bar to move it
+  there, or drag it outside a window to open a new window. Moving a tab keeps its running session
+  and closes the source window if it was the last tab. On Wayland, dropping outside term41 windows
+  opens a new window once the compositor starts the drag; compositors that handle Escape without
+  sending it to term41 may treat canceling that way as dropping outside a window. You can also use
+  `Move Tab to New Window` or `Move Tab to Window` from the tab context menu or command palette.
+
 ## Security Model
 
-While there is a broad feature set implemented, certain features carry security considerations
-because they go beyond ordinary terminal text output and could potentially be used for spoofing,
-injection, system fingerprinting, or data exfiltration.
+Programs writing to a terminal, including remote programs over SSH, can send escape sequences that
+go beyond drawing text. Without limits, those sequences can spoof output, inject input, fingerprint
+your system, or read local data.
 
-In practice, extensions that allow either of these should be default-deny:
+Because of this, term41 defaults to denying features that let a program either:
 
-1. Target-controlled content outside standard text output
-1. Target-controlled emulator behavior
+1. Place target-controlled content outside standard terminal text output.
+1. Change emulator behavior or access local resources.
 
-So the default is: do nothing unless the user explicitly opted in, or the feature has a real
-authorization path.
+A sensitive feature stays off unless you enable it in `config.toml` or approve each request in a
+terminal-owned dialog.
 
-VT420 macros and DEC user-defined keys stay denied unless you explicitly allow them. This is
-currently a binary toggle between None/All processes. As far as I know, there's no reliable way to
-say "these bytes in the pty came from this process", so there's no safe way to authenticate that
-some set of bytes in the input is from `good` vs `evil`. If such a way becomes available, I'm open
-to adding a per-process allowlist.
+| Feature                                               | Default                  | Configuration key                         |
+| ----------------------------------------------------- | ------------------------ | ----------------------------------------- |
+| Clipboard read and write (OSC 52, 5522, 1337 `Copy`)  | Ask each time            | `[security.clipboard]` (`read`, `write`)  |
+| Kitty graphics local files (`t=f`)                    | Ask each time            | `security.kitty_graphics.files`           |
+| Kitty graphics temp files and shared memory (`t=t/s`) | Denied                   | `security.kitty_graphics.temporary_media` |
+| File downloads (iTerm2, Kitty OSC 5113)               | Ask and choose save path | Always requires approval                  |
+| VT420 macros (`DECDMAC`, `DECINVM`)                   | Denied                   | `security.features.macros`                |
+| DEC user-defined keys (UDKs)                          | Denied                   | `security.features.udks`                  |
+| Host window resize requests                           | Denied                   | `security.features.host_resize`           |
+| Host desktop notifications (OSC 9, 99, 777)           | Denied                   | `security.features.notifications`         |
+| Screen content checksums (`DECRQCRA`)                 | Denied                   | `security.features.screen_checksums`      |
+| Lua script capabilities                               | Denied per script        | `[security.scripts.<name>]`               |
 
-OSC 52 clipboard reads and writes default to asking for each request. Allowing from the confirmation
-modal applies only to the single clipboard request that triggered the prompt. Read approvals require
-a foreground process group the terminal can verify. If the platform or session does not provide one,
-the read is canceled. OSC 52 writes accept up to 1 MiB of base64 text, including whitespace. Reads
-accept up to 1 MiB of clipboard text before encoding. Larger writes are ignored. Larger reads return
-an empty reply and ring the bell. These limits also apply when you allow access without a prompt.
+### Opt-in protocol features
 
-OSC 5522 uses the same permissions. It accepts up to 64 MiB of decoded data across 32 formats
-(including aliases). Wayland data control and the in-memory clipboard support arbitrary MIME
-formats. The system clipboard on Linux, macOS and Windows also supports mixed writes and discovery
-of MIME targets. Native applications may use platform-specific names that term41 cannot map. On X11
-mixed writes with custom data or images use the display's BIG-REQUESTS limit for representations
-above 240 KiB. Writes that cannot fit in one request fall back to HTML with optional text, then PNG,
-then plain text. A custom-only write above that limit fails. On Windows, mixed image writes include
-both the original PNG with transparency and a legacy bitmap (`CF_DIB`) without transparency. The
-primary selection uses `xclip` for additional X11 read targets and retains the text, HTML or PNG
-write fallback. Listing formats does not prompt for access.
+VT420 macros and DEC user-defined keys stay denied unless you set them to `"all"` under
+`[security.features]`. This is a binary toggle between denying everything and allowing everything.
+There is no reliable way to verify which process produced a given set of bytes on a PTY, so term41
+cannot safely distinguish a trusted process from an untrusted one. If a reliable mechanism becomes
+available, a per-process allowlist may be added.
 
-When `CSI ? 5522 h` is active, a terminal paste sends a MIME list instead of the text, even if
-bracketed paste is active. When the desktop can verify the foreground process group and capture
-data, it includes a one-time password in the `OK` packet. For ten seconds, the recipient can use the
-password and a nonempty `name` to request the captured data from the same selection. The default
-policy captures only plain text. Explicitly allowing reads also captures rich text and binary
-formats. Later reads follow the normal read policy. term41 does not store reusable passwords. Use
-`CSI ? 5522 l` to restore normal pasting. If clipboard reads are denied, user pastes keep their
-normal behavior.
+Host window resize requests, host-triggered desktop notifications, and rectangular screen checksums
+(`DECRQCRA`) are also off by default under `[security.features]`.
 
-The terminal limits titles, directory reports, hyperlinks, and text sizing commands to 16 KiB. Most
-other OSC metadata has a 128 KiB limit. Bulk image data retains the 32 MiB parser ceiling. The
-terminal discards unfinished OSC, APC and DCS payloads after 30 seconds of inactivity. It still
-recognizes the end of the sequence so the remaining payload cannot appear as ordinary text. Kitty
-file transfers also expire after 30 seconds without progress. All unfinished Kitty downloads in a
-tab share `inline_graphics_payload_bytes` (32 MiB by default) for decoded file data.
+Host-controlled UI and external I/O surfaces are intentionally not implemented. This includes
+printer and media-copy controls, profile switching, focus stealing, host-defined buttons, silent
+file uploads or downloads, and host-driven tabs or windows.
 
-Only a complete string terminator commits a DCS operation. CAN, SUB or an interrupting escape
-sequence discards the pending command without a reply. Canceling a known OSC command leaves
-unrelated multipart transfers intact.
+### Clipboard access
 
-<details>
-<summary><strong>Configuration</strong></summary>
+OSC 52, OSC 5522, and OSC 1337 `Copy` all share the `[security.clipboard]` policy, which defaults to
+`"ask"` for both reads and writes:
 
-See [Configure term41](CONFIGURATION.md) for setup instructions, examples and troubleshooting.
+- **Single-request approval:** Approving a prompt authorizes only the single request that triggered
+  it. Listing available formats in OSC 5522 does not prompt.
+- **Foreground verification for reads:** Read approvals require a foreground process group that
+  term41 can verify. If the platform or session cannot provide one, term41 cancels the read.
+- **Size limits:** Limits apply even when access is set to `"allow"`. OSC 52 accepts up to 1 MiB of
+  base64 text on writes (including whitespace) and 1 MiB of clipboard text before encoding on reads;
+  larger writes are ignored, and larger reads return an empty reply and ring the bell. OSC 5522
+  accepts up to 64 MiB of decoded data across up to 32 formats (including aliases).
+- **Paste events (`CSI ? 5522 h`):** While active, a user paste sends a MIME list instead of the
+  pasted text, even when bracketed paste is on. When term41 can verify the foreground process group
+  and capture data, it includes a one-time password in the `OK` packet. For 10 seconds, the program
+  can use that password with a nonempty `name` to read the captured data from the same selection.
+  The default policy captures plain text only; explicitly allowing reads also captures rich text and
+  binary formats. Later reads follow the normal read policy, term41 never stores reusable passwords,
+  and if clipboard reads are denied, user pastes keep their normal behavior.
+
+### File access and downloads
+
+- **Kitty graphics local files (`t=f`):** Default to `"ask"`. The prompt shows the requested file
+  path before term41 reads it.
+- **Kitty temporary files (`t=t`) and shared memory (`t=s`):** Disabled by default
+  (`security.kitty_graphics.temporary_media = false`). Enabling this option extends the `files`
+  policy to temporary images and shared memory, including queries. A successful decode removes the
+  temporary file or unlinks the POSIX shared memory name (on Windows, term41 closes its view of the
+  named mapping); if decoding fails, the sender must clean up the source. Keep `files = "ask"` to
+  review each request. Temporary files must be directly in the system temporary directory with
+  `tty-graphics-protocol` in the filename, symlinks are rejected, and on Unix the file must belong
+  to the current user with one link. Another process running as the same user can still replace a
+  name between the final check and removal.
+- **Downloads:** iTerm2 and Kitty OSC 5113 downloads always require user approval and a destination
+  chosen in the system save dialog. Terminal output cannot read local files for upload or save a
+  download silently.
+
+### Lua scripts
+
+Lua scripts placed in `scripts/*.lua` next to `config.toml` run in separate worker processes,
+isolated from the main terminal process. By default, a script gets only basic Lua standard libraries
+(`string`, `table`, `math`, `utf8`) plus `require("terminal")`.
+
+Optional capabilities (`filesystem`, `shell`, `process_info`, and `resource_usage`) are off by
+default and granted per script under `[security.scripts.<name>]`. Each worker enforces a Lua
+instruction limit, a memory cap (see [Lua script limits](scripting41/README.md)), and a 3-second
+response timeout that also stops blocked native calls.
+
+### Parser bounds and stream safety
+
+- **Input size limits:** Titles, directory reports, hyperlinks, and text sizing commands are capped
+  at 16 KiB. Most other OSC metadata is capped at 128 KiB. Bulk image data uses the 32 MiB parser
+  ceiling, and all unfinished Kitty downloads in a tab share `inline_graphics_payload_bytes` (32 MiB
+  by default) for decoded file data. You can tune per-feature storage and payload budgets under
+  `[security.limits]`.
+- **Inactivity timeouts:** Unfinished OSC, APC, and DCS payloads are discarded after 30 seconds of
+  inactivity. term41 still tracks the sequence terminator so leftover payload bytes cannot appear as
+  ordinary text. Stalled Kitty file transfers also expire after 30 seconds.
+- **Strict termination:** Only a complete string terminator commits a DCS operation. `CAN`, `SUB`,
+  or an interrupting escape sequence discards the pending command without a reply. Canceling a known
+  OSC command leaves unrelated multipart transfers intact.
+
+## Configuration
+
+Every setting in `config.toml` is optional. See [Configure term41](CONFIGURATION.md) for the full
+setup guide, examples, and troubleshooting.
 
 | Platform | Configuration file                                                                                       |
 | -------- | -------------------------------------------------------------------------------------------------------- |
@@ -435,135 +509,46 @@ See [Configure term41](CONFIGURATION.md) for setup instructions, examples and tr
 | macOS    | `~/Library/Application Support/term41/config.toml`                                                       |
 | Windows  | `%APPDATA%\term41\config.toml`                                                                           |
 
-Everything is optional. At startup, a missing or unparseable file uses built-in defaults. Most
-settings live-reload on save. If a reload cannot read or parse the file, term41 logs the error and
-keeps the last valid configuration until a later save succeeds.
+For example, put top-level settings above the first `[section]` heading:
 
-A lower `scrollback_lines` limit applies to existing tabs only when the configuration watcher can
-confirm a completed save. On macOS and Windows, an in-place save may only update the limit for new
-tabs.
+```toml
+dimensions = "120x40"
+fonts = "JetBrains Mono, monospace"
+font_size = 20.0
+cursor_shape = "beam"
 
-Term41 applies a lower `[command_editor].max_persistent_history_per_dir` only after confirming the
-save. While running, it keeps the previous limit if it cannot confirm a reduction. On Linux and
-Windows, term41 can usually confirm the configuration at launch. If a writer is still active, term41
-launches without waiting and retries in the background. On Windows, an in-place save while term41 is
-running may require quitting and relaunching after the save has finished.
+[shell_integration]
+hooks = true
+```
 
-On macOS, term41 cannot rule out a writer, even after an atomic replacement. If `config.toml` exists
-at launch, term41 keeps all persistent history, including when it saves new commands. Restarting
-does not apply the configured limit. The same protection applies on Linux when the filesystem or
-file permissions make a read lease unavailable. On Linux, a later save can apply the limit once
-term41 can acquire a read lease. When there is no `config.toml` at launch, the built-in retention
-limit applies.
+### How configuration works
 
-To apply unconfirmed limits manually, choose `Apply history limits` (`ApplyHistoryLimits`) in the
-command palette. Review the values from the last successfully loaded file. Enter discards older
-history and Escape cancels. Approval applies to this process and can trim the shared history
-database. On macOS you may need to repeat this after restarting.
+- **Live reload and fallback:** Most settings reload automatically when you save `config.toml`. At
+  startup, a missing or unreadable file falls back to built-in defaults. On reload, a read or parse
+  error is logged and term41 keeps the last valid configuration until a later save succeeds. Run
+  with `warn` logging to inspect ignored or invalid individual values.
+- **History and scrollback protection:** Lowering `scrollback_lines` or
+  `[command_editor].max_persistent_history_per_dir` trims existing tabs or saved history only after
+  term41 confirms that the save completed. When it cannot confirm a save automatically, you can
+  review and apply pending limits with `Apply history limits` in the command palette.
+- **Keybindings:** Setting `keybindings` replaces the default shortcuts instead of merging with
+  them. Unbound actions remain accessible from the command palette (`Ctrl+Shift+P`).
+- **Lua scripts:** Put `.lua` files in a `scripts` directory next to `config.toml` to customize tab
+  titles and the indicator status line with `require("terminal")`. Each window runs its own script
+  workers; see [Lua script limits](scripting41/README.md) for resource caps.
 
-Choose `Clear history entries...` in the command palette to delete individual commands from
-persistent history. The picker starts with the 4,000 newest distinct command and directory pairs.
-Type a filter to search all retained entries, including older ones. The picker shows up to 4,000 of
-the best matches. Narrow the filter or repeat the deletion if more matches remain. Enter opens a
-confirmation for the listed results. Confirming removes all saved occurrences of each listed command
-in its exact directory. Matches outside the list and the shell's own history remain unchanged.
+### Configuration topics
 
-Relative `background_image` and `command_editor.completion_files` paths are resolved from the first
-launcher's working directory. Use absolute or home-relative paths to make them work from desktop
-shortcuts as well.
-
-A completion catalog keeps its last valid entries if it cannot be read or parsed. To remove those
-entries, remove the file from `completion_files` or replace its contents with `[]`.
-
-Some individual settings accept invalid values by using their field defaults. Run with `warn` level
-logging to see parsing issues.
-
-### Shortcuts and window behavior
-
-- `keybindings` replaces the default binding set rather than merging with it.
-
-- Unbound actions can still be listed in `keybindings` and appear in the command palette.
-  Shell-integration jump actions include `JumpToPreviousFailed`, `JumpToPreviousCommand`, and
-  `JumpToPreviousSuccessful`.
-
-- Running `term41` again opens a window in the running term41 process. The shell or command in that
-  window uses the launcher's working directory and environment. The launcher returns once the master
-  opens the window. To start using a newly installed version, close all existing term41 windows and
-  then launch it again.
-
-- Use `Ctrl+Shift+N` or choose `Open new window` in the command palette to start a new shell in a
-  separate window. Closing a window closes only its tabs. Term41 exits after the last window closes
-  unless another launch is already waiting to open a window. The keybinding action is `OpenWindow`;
-  `OpenNewWindow` still works in existing configs.
-
-- Choose `Quit application` in the command palette to close all windows in the current process. You
-  can cancel during review before term41 closes the windows. The keybinding action is
-  `QuitApplication`. Windows running in separate processes stay open.
-
-- Drag a tab along its tab bar to reorder it, or drop it on another term41 window's tab bar to move
-  it there. The receiving tab bar opens a gap where the tab will land. Elsewhere, a thumbnail
-  follows the pointer while you drag the tab out into a new window. On Wayland, dropping outside
-  term41 windows opens a new window once the compositor starts the drag; compositors that handle
-  Escape without sending the key to term41 may treat that cancellation the same as dropping outside
-  a window. You can also choose `Move Tab to New Window` from the tab context menu or command
-  palette, or choose `Move Tab to Window` from the palette to pick a destination with the arrow keys
-  and Enter, or by clicking a window. Moving a tab keeps its running session and closes the source
-  window if it was the last tab.
-
-### Status line and permissions
-
-- `status_line = "indicator"` enables the emulator-owned DEC indicator line by default; when UDKs
-  are enabled, it also shows UDK status and programmed key badges such as `[F6]`.
-
-- `security.features.macros` and `security.features.udks` can be `"all"` or omitted/default-denied.
-
-- `security.clipboard.read` and `security.clipboard.write` default to `"ask"`;
-  `"allow"`/`"all"`/`"*"` skips the prompt, while `"deny"`/`"no"`/`"none"` blocks OSC 52 and OSC
-  5522 access.
-
-- `security.kitty_graphics.files` defaults to `"ask"` for Kitty graphics `t=f` local-file payload
-  reads. Ask mode shows the requested path in the trusted permission modal; deny mode rejects the
-  image request.
-
-- `security.kitty_graphics.temporary_media` defaults to `false`. Set it to `true` only for trusted
-  programs. It extends the `files` policy to temporary images (`t=t`) and shared memory (`t=s`),
-  including queries. Successful decoding removes the temporary file or POSIX shared memory name.
-  Windows closes its view of a named mapping. If decoding fails, the sender must clean up the
-  source. Keep `files = "ask"` to review each request.
-
-  Use a single shared memory name with no directory components. Windows needs an explicit byte
-  length (`S`) for compressed or encoded mappings. Temporary files must contain
-  `tty-graphics-protocol` in the filename and be directly in `/tmp` on Linux, the system temporary
-  directory on Windows, or either directory on macOS. On Windows, use the same directory spelling
-  and case as `std::env::temp_dir()` in term41. Symlinks are rejected. On Unix, temporary files must
-  belong to the current user and have one link. Another process running as the same user can replace
-  a name between the final check and removal.
-
-- `[security.limits]` settings live-reload for new protocol actions. They control how much
-  macro/UDK/DRCS/kitty graphics state term41 accepts or retains.
-
-- Lua scripts are discovered from `scripts/*.lua` next to `config.toml`. Each script runs in a
-  separate process and can `require("terminal")` to read the active tab title/cwd and set the
-  current tab title or indicator status text. Limits apply per script. Each window starts its own
-  workers for the installed scripts.
-
-- `[security.scripts.<script_name>]` controls which optional libraries a script receives. The
-  default sandbox has only basic string/table/math/utf8 support plus `require("terminal")`. The Lua
-  instruction limit applies to interpreted Lua code. The terminal stops a script worker if it does
-  not respond within three seconds, including when a native call blocks.
-
-### Shell integration and command editing
-
-  If the system `zshenv` unconditionally changes `ZDOTDIR`, Zsh can skip term41's startup wrapper.
-  Add this to the end of the `.zshrc` that Zsh loads in that directory:
-
-  ```zsh
-  if [[ -n ${TERM41_ZSH_HOOK:-} ]]; then
-    builtin source -- "$TERM41_ZSH_HOOK"
-  fi
-  ```
-
-</details>
+- [Window size, fonts, and display](CONFIGURATION.md#window-size-fonts-and-display)
+- [Colors and background images](CONFIGURATION.md#colors-and-background-images)
+- [Cursor, bell, and mouse](CONFIGURATION.md#cursor-bell-and-mouse)
+- [Keyboard shortcuts](CONFIGURATION.md#keyboard-shortcuts)
+- [Shell prompts and notifications](CONFIGURATION.md#shell-prompts-and-notifications)
+- [Command editing and completions](CONFIGURATION.md#command-editing-and-completions)
+- [Scrollback and command history](CONFIGURATION.md#scrollback-and-command-history)
+- [Permissions for programs and scripts](CONFIGURATION.md#permissions-for-programs-and-scripts)
+- [Compatibility with other programs](CONFIGURATION.md#compatibility-with-other-programs)
+- [Troubleshooting](CONFIGURATION.md#if-a-change-has-no-effect)
 
 ## License
 

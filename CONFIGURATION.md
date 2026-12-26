@@ -159,6 +159,11 @@ match wins.
 Use `keybindings = []` to clear the list. Remove the whole setting to restore the defaults. The
 shortcuts below assume you use the defaults.
 
+Unbound actions can still be added to `keybindings` and are available from the command palette.
+Examples include `JumpToPreviousFailed`, `JumpToPreviousCommand`, `JumpToPreviousSuccessful`,
+`QuitApplication`, and `ApplyHistoryLimits`. Existing configs using `OpenNewWindow` continue to work
+as an alias for `OpenWindow`.
+
 ### Default shortcuts
 
 | Shortcut               | Action                    |
@@ -198,12 +203,22 @@ notify_on_finish = false
 
 - `gutter` shows a colored dot beside each prompt when the shell reports command results. It
   defaults to `true`. The standalone `status_line` setting shows an extra row of status information
-  when set to `"indicator"`. Its default is `"off"`.
+  when set to `"indicator"` (including UDK status and programmed key badges such as `[F6]` when UDKs
+  are enabled). Its default is `"off"`.
 - `hooks` defaults to `false`. Set it to `true` for Bash, Zsh, Fish, PowerShell or Nushell. In
   Nushell, also enable `osc133` and `osc7` under `$env.config.shell_integration`.
 - `notify_on_finish` defaults to `true`. term41 sends a desktop notification when it detects that a
   command finished while another window had focus. Switching tabs in the same window does not
   trigger it. The example turns these notifications off.
+
+If the system `zshenv` unconditionally changes `ZDOTDIR`, Zsh can skip term41's startup wrapper. Add
+this to the end of the `.zshrc` that Zsh loads in that directory:
+
+```zsh
+if [[ -n ${TERM41_ZSH_HOOK:-} ]]; then
+  builtin source -- "$TERM41_ZSH_HOOK"
+fi
+```
 
 ## Command editing and completions
 
@@ -256,9 +271,17 @@ values before pressing Enter. This can delete older saved commands from every di
 cancels. Approval lasts for this process.
 
 Without manual approval on Windows, you may need to close all windows and start term41 again after
-saving. On macOS, when `config.toml` exists at startup, term41 keeps all saved commands even after a
-restart. This can also happen on Linux if term41 cannot prevent other programs from writing to the
-file while it reads it.
+saving. On Linux and Windows, if another writer is still active at startup, term41 launches without
+waiting and retries in the background. On macOS, when `config.toml` exists at startup, term41 keeps
+all saved commands even after a restart, so you may need to run `Apply history limits` again after
+restarting. The same protection applies on Linux if term41 cannot acquire a read lease on the file.
+
+To delete individual commands from persistent history, choose `Clear history entries...` in the
+command palette. The picker starts with the 4,000 newest distinct command and directory pairs. Type
+a filter to search all retained entries, including older ones; the picker displays up to 4,000 of
+the best matches. Narrow the filter or repeat the deletion if more matches remain. Press Enter to
+confirm removing all saved occurrences of each listed command in its exact directory. Matches
+outside the list and your shell's own history stay unchanged.
 
 ## Permissions for programs and scripts
 
@@ -282,8 +305,18 @@ temporary_media = false
 ```
 
 Keep `temporary_media` off unless you trust the sender. Setting it to `true` extends the `files`
-policy to temporary files and shared memory. After decoding an image, term41 can remove the
-temporary file or shared memory name.
+policy to temporary files (`t=t`) and shared memory (`t=s`), including queries. After decoding an
+image, term41 removes the temporary file or POSIX shared memory name (Windows closes its view of a
+named mapping). If decoding fails, the sender must clean up the source. Keep `files = "ask"` to
+review each request.
+
+Shared memory requests must use a single name with no directory components, and Windows requires an
+explicit byte length (`S`) for compressed or encoded mappings. Temporary files must contain
+`tty-graphics-protocol` in the filename and live directly in `/tmp` on Linux, the system temporary
+directory on Windows (using the same spelling and case as `std::env::temp_dir()` in term41), or
+either directory on macOS. Symlinks are rejected. On Unix, temporary files must belong to the
+current user and have one link; another process running as the same user can still replace a name
+between the final check and removal.
 
 ### Other program requests
 
@@ -322,8 +355,15 @@ inline_graphics_decoded_bytes = 134217728
 
 ### Lua scripts
 
-Put Lua files in a `scripts` folder beside `config.toml`. Each script has its own permissions. For
-`scripts/status.lua`, use the following section. All four permissions start off.
+Put Lua files in a `scripts` folder beside `config.toml`. Each script runs in its own worker process
+per window and can call `require("terminal")` to read the active tab title and working directory and
+set the tab title or indicator status text. By default, a script gets only basic `string`, `table`,
+`math`, and `utf8` libraries plus `require("terminal")`. Workers enforce instruction limits, a
+3-second response timeout (including blocked native calls), and the memory and slot caps described
+in [Lua script limits](scripting41/README.md).
+
+Each script has its own permissions. For `scripts/status.lua`, use the following section. All four
+permissions start off.
 
 ```toml
 [security.scripts.status]
