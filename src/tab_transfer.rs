@@ -11,6 +11,7 @@ use view41::ViewId;
 
 use crate::app_events::WindowAddress;
 use crate::session::SessionRoute;
+use crate::split_state::SplitTab;
 
 #[derive(Clone, Copy)]
 pub(crate) enum TabDestination {
@@ -34,40 +35,71 @@ pub(crate) enum TabTransfer {
     Close(TabId),
 }
 
+/// One tab-bar entry and all of its split-pane terminal views moving together.
+pub(crate) struct TabGroup {
+    pub(crate) split_tab: SplitTab,
+    pub(crate) panes: Vec<Tab>,
+}
+
+impl TabGroup {
+    #[cfg(test)]
+    pub(crate) fn single(
+        tab_id: TabId,
+        tab: Tab,
+    ) -> Self {
+        Self {
+            split_tab: SplitTab::single(tab_id, tab.id),
+            panes: vec![tab],
+        }
+    }
+
+    pub(crate) fn focused_pane(&self) -> ViewId {
+        self.split_tab.focused_pane()
+    }
+
+    pub(crate) fn pane_ids(&self) -> Vec<ViewId> {
+        self.panes.iter().map(|tab| tab.id).collect()
+    }
+
+    pub(crate) fn visible_panes(&self) -> Vec<ViewId> {
+        self.split_tab.visible_panes()
+    }
+}
+
 /// Serializes the app's commit with the renderer returning a tab on shutdown.
 pub(crate) struct TabAttachment(Mutex<AttachmentState>);
 
 enum AttachmentState {
-    Available(Box<Tab>),
+    Available(Box<TabGroup>),
     Attached,
     Finished,
 }
 
 impl TabAttachment {
-    pub(crate) fn new(tab: Tab) -> Self {
-        Self(Mutex::new(AttachmentState::Available(Box::new(tab))))
+    pub(crate) fn new(group: TabGroup) -> Self {
+        Self(Mutex::new(AttachmentState::Available(Box::new(group))))
     }
 
-    pub(crate) fn attach(&self) -> Option<Tab> {
+    pub(crate) fn attach(&self) -> Option<TabGroup> {
         self.take_available(AttachmentState::Attached)
     }
 
-    pub(crate) fn recover(&self) -> Option<Tab> {
+    pub(crate) fn recover(&self) -> Option<TabGroup> {
         self.take_available(AttachmentState::Finished)
     }
 
     fn take_available(
         &self,
         next: AttachmentState,
-    ) -> Option<Tab> {
+    ) -> Option<TabGroup> {
         let mut state = self.0.lock();
         if !matches!(*state, AttachmentState::Available(_)) {
             return None;
         }
-        let AttachmentState::Available(tab) = std::mem::replace(&mut *state, next) else {
+        let AttachmentState::Available(group) = std::mem::replace(&mut *state, next) else {
             unreachable!();
         };
-        Some(*tab)
+        Some(*group)
     }
 
     pub(crate) fn commit(&self) -> bool {
@@ -81,17 +113,17 @@ impl TabAttachment {
 
     pub(crate) fn return_from_renderer(
         &self,
-        tab: Tab,
+        group: TabGroup,
     ) {
         let mut state = self.0.lock();
         if matches!(*state, AttachmentState::Attached) {
-            *state = AttachmentState::Available(Box::new(tab));
+            *state = AttachmentState::Available(Box::new(group));
         }
     }
 }
 
 pub(crate) struct DetachedTab {
-    pub(crate) tab: Tab,
+    pub(crate) group: TabGroup,
     pub(crate) restore: TabRestore,
 }
 

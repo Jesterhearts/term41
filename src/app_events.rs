@@ -65,7 +65,8 @@ pub(crate) enum WindowLifecycleEvent {
     TabDetached(TabId, Option<DetachedTab>),
     TabAttached {
         id: TabId,
-        view_id: ViewId,
+        views: Vec<ViewId>,
+        focused_view: ViewId,
         activated_at: Option<u64>,
     },
     TabReturned(TabId),

@@ -315,10 +315,12 @@ impl SessionState {
         };
         let active = first_tab || requested_focus;
         let previous_focus = split_target
+            .filter(|(target, _)| !self.has_uncommitted_attachment(*target))
             .and_then(|(target, _)| self.splits.tab_for_pane(target))
             .map(crate::split_state::SplitTab::focused_pane);
-        let split_installed =
-            split_target.is_some_and(|(target, axis)| self.splits.split_pane(target, axis, id));
+        let split_installed = split_target.is_some_and(|(target, axis)| {
+            !self.has_uncommitted_attachment(target) && self.splits.split_pane(target, axis, id)
+        });
         if !split_installed {
             self.splits.add_single_tab(session::next_tab_id(), id, None);
         }

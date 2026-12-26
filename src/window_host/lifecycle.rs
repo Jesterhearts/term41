@@ -31,16 +31,30 @@ impl WindowHost {
         self.input.endpoints.contains_key(&id)
     }
 
+    /// Whether this window owns only `tab_id` (checking both renderer split
+    /// state and installed input endpoints so an in-flight second tab awaiting
+    /// its `Open` message is not discarded).
+    pub(crate) fn only_has_tab(
+        &self,
+        tab_id: TabId,
+        views: &[ViewId],
+    ) -> bool {
+        let splits = &self.render.input_state.lock().splits;
+        if splits.tab_count() > 0 && (splits.tab_count() != 1 || splits.tab(tab_id).is_none()) {
+            return false;
+        }
+        !self.input.endpoints.is_empty() && self.input.endpoints.keys().all(|id| views.contains(id))
+    }
+
     pub(crate) fn has_tab(
         &self,
         id: TabId,
     ) -> bool {
-        self.render
-            .input_state
-            .lock()
-            .splits
-            .focused_pane_of_tab(id)
-            .is_some_and(|view| self.input.endpoints.contains_key(&view))
+        let panes = self.render.input_state.lock().splits.panes_in_tab(id);
+        !panes.is_empty()
+            && panes.iter().all(|view| {
+                self.input.endpoints.contains_key(view) && !self.input.closing_tabs.contains(view)
+            })
     }
 
     pub(crate) fn tab_count(&self) -> usize {

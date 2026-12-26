@@ -409,7 +409,8 @@ impl AppHost {
             (
                 TabAttached {
                     id,
-                    view_id,
+                    views,
+                    focused_view,
                     activated_at,
                 },
                 Some(_),
@@ -418,7 +419,8 @@ impl AppHost {
                     &mut self.window_table,
                     address,
                     id,
-                    view_id,
+                    views,
+                    focused_view,
                     activated_at,
                 );
             }

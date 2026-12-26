@@ -151,9 +151,6 @@ impl TabSplits {
         view_id: ViewId,
         before: Option<TabId>,
     ) {
-        if self.tab(tab_id).is_some() || self.contains_pane(view_id) {
-            return;
-        }
         self.insert_split_tab(SplitTab::single(tab_id, view_id), before);
     }
 
@@ -161,7 +158,15 @@ impl TabSplits {
         &mut self,
         split_tab: SplitTab,
         before: Option<TabId>,
-    ) {
+    ) -> bool {
+        if self.tab(split_tab.tab_id).is_some()
+            || split_tab
+                .panes()
+                .into_iter()
+                .any(|pane_id| self.contains_pane(pane_id))
+        {
+            return false;
+        }
         if let Some(anchor) = before
             && let Some(index) = self.tabs.iter().position(|tab| tab.tab_id == anchor)
         {
@@ -169,6 +174,16 @@ impl TabSplits {
         } else {
             self.tabs.push(split_tab);
         }
+        true
+    }
+
+    /// Remove an entire tab and its split tree, returning its former index.
+    pub(crate) fn remove_tab(
+        &mut self,
+        tab_id: TabId,
+    ) -> Option<(usize, SplitTab)> {
+        let index = self.tabs.iter().position(|tab| tab.tab_id == tab_id)?;
+        Some((index, self.tabs.remove(index)))
     }
 
     pub(crate) fn reorder(

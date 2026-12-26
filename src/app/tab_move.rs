@@ -13,9 +13,9 @@ use crate::app_events::PreparedWindow;
 use crate::app_events::WindowPosition;
 use crate::session::LaunchFailure;
 use crate::tab_transfer::DetachedTab;
-use crate::tab_transfer::Tab;
 use crate::tab_transfer::TabAttachment;
 use crate::tab_transfer::TabDestination;
+use crate::tab_transfer::TabGroup;
 use crate::tab_transfer::TabRestore;
 use crate::tab_transfer::TabTransfer;
 #[cfg(test)]
@@ -50,7 +50,7 @@ struct MovePreparation {
     // A late worker can finish after another attempt to move the same tab.
     request: u64,
     task: PreparationDeadline,
-    tab: Box<Tab>,
+    group: Box<TabGroup>,
 }
 
 #[derive(Clone, Copy)]
@@ -64,7 +64,8 @@ pub(super) struct MoveOrigin {
 struct MoveAttachment {
     origin: MoveOrigin,
     target: WindowAddress,
-    view_id: ViewId,
+    views: Vec<ViewId>,
+    visible_views: Vec<ViewId>,
     // The destination renderer returns the tab here if it stops before commit.
     slot: Arc<TabAttachment>,
 }
@@ -146,7 +147,7 @@ impl From<TabDestination> for MoveDestination {
 pub(super) struct NewWindowMove {
     pub(super) id: TabId,
     origin: MoveOrigin,
-    tab: Tab,
+    group: TabGroup,
     pub(super) position: Option<WindowPosition>,
     pub(super) launch: crate::window_host::SessionLaunchData,
 }
@@ -188,14 +189,22 @@ impl WindowTable {
         host.send_transfer(transfer)
     }
 
-    pub(super) fn remove_moved_endpoint(
+    pub(super) fn remove_moved_endpoints(
         &mut self,
         address: WindowAddress,
         tab_id: TabId,
-        id: ViewId,
-    ) -> Option<crate::window_host::InputEndpoint> {
-        let host = self.get_mut(address)?;
-        host.take_input_endpoint(id, Some(tab_id))
+        views: &[ViewId],
+    ) -> Vec<(ViewId, crate::window_host::InputEndpoint)> {
+        let Some(host) = self.get_mut(address) else {
+            return Vec::new();
+        };
+        views
+            .iter()
+            .filter_map(|&view_id| {
+                host.take_input_endpoint(view_id, Some(tab_id))
+                    .map(|endpoint| (view_id, endpoint))
+            })
+            .collect()
     }
 }
 
@@ -269,30 +278,30 @@ impl TabMoveState {
         else {
             unreachable!("checked detaching phase");
         };
-        let DetachedTab { tab, restore } = tab?;
+        let DetachedTab { group, restore } = tab?;
         let origin = MoveOrigin {
             source,
             restore,
             focus: source_focus,
         };
-        if !matches!(quit, super::quit::Quit::Idle) || !can_present_moved_tab(&tab) {
-            self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(tab)));
+        if !matches!(quit, super::quit::Quit::Idle) || !can_present_moved_tab(&group) {
+            self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(group)));
             return None;
         }
         match destination {
             MoveDestination::Existing { window, before } => {
-                self.attach_moved_tab(windows, id, origin, tab, window, before, target_focus);
+                self.attach_moved_tab(windows, id, origin, group, window, before, target_focus);
             }
             MoveDestination::NewWindow(position) => {
                 let launch = windows
                     .get(source)
-                    .and_then(|host| host.view_endpoint(tab.id))
+                    .and_then(|host| host.view_endpoint(group.focused_pane()))
                     .map(|endpoint| endpoint.launch.clone())
                     .unwrap_or_default();
                 return Some(NewWindowMove {
                     id,
                     origin,
-                    tab,
+                    group,
                     position,
                     launch,
                 });
@@ -308,7 +317,7 @@ impl TabMoveState {
         preparation: std::io::Result<(u64, PreparationDeadline)>,
     ) {
         let NewWindowMove {
-            id, origin, tab, ..
+            id, origin, group, ..
         } = moved;
         match preparation {
             Ok((request, task)) => self.set_move_phase(
@@ -317,12 +326,12 @@ impl TabMoveState {
                     origin,
                     request,
                     task,
-                    tab: Box::new(tab),
+                    group: Box::new(group),
                 }),
             ),
             Err(error) => {
                 warn!("failed to prepare window for moved tab: {error}");
-                self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(tab)));
+                self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(group)));
             }
         }
     }
@@ -334,20 +343,23 @@ impl TabMoveState {
         request: u64,
         now: Instant,
         prepared: Result<Box<PreparedWindow>, LaunchFailure>,
-    ) -> Option<(MoveOrigin, Tab, Box<PreparedWindow>)> {
+    ) -> Option<(MoveOrigin, TabGroup, Box<PreparedWindow>)> {
         let preparation = self.pending_moves.get(&id)?.preparation()?;
         if preparation.request != request {
             return None;
         }
         let MovePreparation {
-            origin, task, tab, ..
+            origin,
+            task,
+            group,
+            ..
         } = self.take_move_preparation(id);
         if now >= task.deadline() {
             warn!("timed out preparing window for moved tab");
         } else {
             match prepared {
-                Ok(prepared) if can_present_moved_tab(&tab) => {
-                    return Some((origin, *tab, prepared));
+                Ok(prepared) if can_present_moved_tab(&group) => {
+                    return Some((origin, *group, prepared));
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -355,7 +367,7 @@ impl TabMoveState {
                 }
             }
         }
-        self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(*tab)));
+        self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(*group)));
         None
     }
 
@@ -389,9 +401,9 @@ impl TabMoveState {
             })
             .collect();
         for id in expired {
-            let MovePreparation { origin, tab, .. } = self.take_move_preparation(id);
+            let MovePreparation { origin, group, .. } = self.take_move_preparation(id);
             warn!("timed out preparing window for moved tab");
-            self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(*tab)));
+            self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(*group)));
         }
     }
 
@@ -400,13 +412,14 @@ impl TabMoveState {
         windows: &WindowTable,
         id: TabId,
         origin: MoveOrigin,
-        tab: Tab,
+        group: TabGroup,
         target: WindowAddress,
         before: Option<TabId>,
         focus_generation: Option<u64>,
     ) {
-        let view_id = tab.id;
-        let tab = Arc::new(TabAttachment::new(tab));
+        let views = group.pane_ids();
+        let visible_views = group.visible_panes();
+        let tab = Arc::new(TabAttachment::new(group));
         if windows.send_transfer(
             target,
             TabTransfer::Attach {
@@ -422,7 +435,8 @@ impl TabMoveState {
                 MovePhase::Attaching(MoveAttachment {
                     origin,
                     target,
-                    view_id,
+                    views,
+                    visible_views,
                     slot: tab,
                 }),
             );
@@ -481,13 +495,21 @@ impl TabMoveState {
         for id in ids {
             let attachment = self.pending_moves[&id].destination_attachment().unwrap();
             let origin = attachment.origin;
-            let view_id = attachment.view_id;
+            let views = attachment.views.clone();
             // Taking from the slot also prevents a closing renderer from
             // picking the tab up after we have decided to restore it.
-            let tab = attachment.slot.recover();
-            if let Some(tab) = tab {
+            let group = attachment.slot.recover();
+            if let Some(group) = group {
+                let returned_views = group.pane_ids();
+                if let Some(source) = windows.get_mut(origin.source) {
+                    for view_id in views {
+                        if !returned_views.contains(&view_id) {
+                            source.take_input_endpoint(view_id, None);
+                        }
+                    }
+                }
                 self.pending_moves.remove(&id);
-                self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(tab)));
+                self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(group)));
             } else if windows.running_renderers.contains(&closed) {
                 // Only the source can still have the endpoint. The closing
                 // renderer may hold the tab until it sends RenderStopped.
@@ -496,7 +518,7 @@ impl TabMoveState {
                 // RenderStopped is the last chance for the renderer to return
                 // the tab.
                 self.pending_moves.remove(&id);
-                windows.remove_moved_endpoint(origin.source, id, view_id);
+                windows.remove_moved_endpoints(origin.source, id, &views);
                 windows.send_transfer(origin.source, TabTransfer::FinishDetach);
             }
         }
@@ -515,13 +537,20 @@ impl TabMoveState {
             let source_address = attachment.origin.source;
             if attachment.target == target
                 && let Some(source) = windows.get_mut(source_address)
-                && let Some(endpoint) =
-                    closing.take_input_endpoint(attachment.view_id, Some(tab_id))
             {
-                source.install_moved_endpoint(attachment.view_id, endpoint);
-                let _ = source.handle_message(WindowMessage::ShowToast(
-                    "The new window closed before displaying the tab. The tab was restored.".into(),
-                ));
+                let mut restored_any = false;
+                for &view_id in &attachment.views {
+                    if let Some(endpoint) = closing.take_input_endpoint(view_id, Some(tab_id)) {
+                        source.install_moved_endpoint(view_id, endpoint);
+                        restored_any = true;
+                    }
+                }
+                if restored_any {
+                    let _ = source.handle_message(WindowMessage::ShowToast(
+                        "The new window closed before displaying the tab. The tab was restored."
+                            .into(),
+                    ));
+                }
             }
         }
     }
@@ -567,7 +596,8 @@ impl TabMoveState {
         windows: &mut WindowTable,
         target: WindowAddress,
         id: TabId,
-        view_id: ViewId,
+        views: Vec<ViewId>,
+        focused_view: ViewId,
         activated_at: Option<u64>,
     ) {
         let Some(pending) = self.pending_moves.get(&id) else {
@@ -591,9 +621,12 @@ impl TabMoveState {
         }
         let pending = self.pending_moves.remove(&id).unwrap();
         if source != target {
-            if let Some(endpoint) = windows.remove_moved_endpoint(source, id, view_id) {
+            let endpoints = windows.remove_moved_endpoints(source, id, &views);
+            if endpoints.len() == views.len() {
                 let host = windows.get_mut(target).unwrap();
-                host.install_moved_endpoint(view_id, endpoint);
+                for (view_id, endpoint) in endpoints {
+                    host.install_moved_endpoint(view_id, endpoint);
+                }
             } else {
                 // Explicitly closing the source during a move closes its tab.
                 windows.send_transfer(target, TabTransfer::Close(id));
@@ -601,7 +634,7 @@ impl TabMoveState {
             }
         }
         let host = windows.get_mut(target).unwrap();
-        host.finish_attached_tab(id, view_id, activated_at);
+        host.finish_attached_tab(id, focused_view, activated_at);
         host.notify_renderer();
         if source != target
             && let Some(window) = &host.window
@@ -731,8 +764,8 @@ impl TabMoveState {
             .filter_map(|(&id, pending)| pending.preparation().map(|_| id))
             .collect();
         for id in preparing {
-            let MovePreparation { origin, tab, .. } = self.take_move_preparation(id);
-            self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(*tab)));
+            let MovePreparation { origin, group, .. } = self.take_move_preparation(id);
+            self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(*group)));
         }
         for (&id, pending) in &mut self.pending_moves {
             let MovePhase::Presenting {
@@ -777,15 +810,19 @@ impl TabMoveState {
             return;
         }
         let origin = attachment.origin;
-        let view_id = attachment.view_id;
-        let tab = attachment.slot.recover();
+        let fallback_views = attachment.views.clone();
+        let group = attachment.slot.recover();
         self.pending_moves.remove(&id);
-        let endpoint = windows.remove_moved_endpoint(target, id, view_id);
-        if let (Some(tab), Some(endpoint)) = (tab, endpoint)
+        let returned_views = group.as_ref().map_or(fallback_views, TabGroup::pane_ids);
+        let endpoints = windows.remove_moved_endpoints(target, id, &returned_views);
+        if let Some(group) = group
+            && endpoints.len() == returned_views.len()
             && let Some(source) = windows.get_mut(origin.source)
         {
-            source.install_moved_endpoint(view_id, endpoint);
-            self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(tab)));
+            for (view_id, endpoint) in endpoints {
+                source.install_moved_endpoint(view_id, endpoint);
+            }
+            self.restore_tab(windows, id, origin, Arc::new(TabAttachment::new(group)));
         } else {
             windows.send_transfer(origin.source, TabTransfer::FinishDetach);
         }
@@ -796,8 +833,8 @@ impl TabMoveState {
         windows: &WindowTable,
     ) -> std::collections::HashMap<WindowId, Result<(), &'static str>> {
         self.pending_moves
-            .values()
-            .filter_map(|pending| {
+            .iter()
+            .filter_map(|(&tab_id, pending)| {
                 let attachment = pending.destination_with_endpoint()?;
                 let target = attachment.target;
                 let host = windows.get(target)?;
@@ -809,23 +846,41 @@ impl TabMoveState {
                 }
                 // A transfer window can close to restore its only tab. Leave
                 // other tabs in place so they can finish presenting.
-                if host.tab_count() != 1 {
+                if !host.only_has_tab(tab_id, &attachment.views) {
                     return None;
                 }
-                let endpoint = host.view_endpoint(attachment.view_id)?;
-                let worker = endpoint.terminal_worker.upgrade()?;
-                // There is no publisher to finish the resize and no scene the
-                // presenter can fall back to. Closing returns the tab to its
-                // source.
-                (worker.has_failed() && endpoint.route.presented_scene().is_none())
-                    .then_some((target.id, Ok(())))
+                let visible = host
+                    .render
+                    .input_state
+                    .lock()
+                    .splits
+                    .tab(tab_id)
+                    .map(crate::split_state::SplitTab::visible_panes)
+                    .filter(|panes| !panes.is_empty())
+                    .unwrap_or_else(|| attachment.visible_views.clone());
+                // If any visible pane has no publisher to finish the resize and
+                // no scene the presenter can fall back to, closing returns the
+                // tab group to its source.
+                let unpresentable = visible.into_iter().any(|view_id| {
+                    host.view_endpoint(view_id).is_some_and(|endpoint| {
+                        endpoint.terminal_worker.upgrade().is_some_and(|worker| {
+                            worker.has_failed() && endpoint.route.presented_scene().is_none()
+                        })
+                    })
+                });
+                unpresentable.then_some((target.id, Ok(())))
             })
             .collect()
     }
 }
 
-fn can_present_moved_tab(tab: &Tab) -> bool {
-    !tab.terminal_thread.has_failed() || tab.route.presented_scene().is_some()
+fn can_present_moved_tab(group: &TabGroup) -> bool {
+    let visible = group.visible_panes();
+    group
+        .panes
+        .iter()
+        .filter(|tab| visible.contains(&tab.id))
+        .all(|tab| !tab.terminal_thread.has_failed() || tab.route.presented_scene().is_some())
 }
 
 #[cfg(all(test, unix))]
@@ -844,6 +899,7 @@ mod tests {
     use crate::renderer::test_support::connect_renderer;
     use crate::renderer::test_support::fail_terminal_worker;
     use crate::renderer::test_support::test_tab_pty;
+    use crate::tab_transfer::Tab;
     use crate::window_host::TabMessage;
     use crate::window_host::TabRecordingClose;
     use crate::window_host::headless_host;
@@ -868,7 +924,7 @@ mod tests {
     fn attachment_ack(
         events: &mpsc::Receiver<AppEvent>,
         id: TabId,
-    ) -> (ViewId, Option<u64>) {
+    ) -> (Vec<ViewId>, ViewId, Option<u64>) {
         events
             .try_iter()
             .find_map(|event| match event {
@@ -876,10 +932,11 @@ mod tests {
                     _,
                     WindowLifecycleEvent::TabAttached {
                         id: tab_id,
-                        view_id,
+                        views,
+                        focused_view,
                         activated_at,
                     },
-                ) if tab_id == id => Some((view_id, activated_at)),
+                ) if tab_id == id => Some((views, focused_view, activated_at)),
                 _ => None,
             })
             .expect("attached tab acknowledgment")
@@ -1048,7 +1105,8 @@ mod tests {
                 }
             }
             target_renderer.drain_transfers();
-            let (moved_view, focus) = attachment_ack(&target_events, moved);
+            let (moved_views, moved_view, focus) = attachment_ack(&target_events, moved);
+            assert_eq!(moved_views, vec![view_for(moved)]);
             assert_eq!(moved_view, view_for(moved));
             if matches!(select, BeforeAttachPending) {
                 assert_eq!(
@@ -1079,6 +1137,7 @@ mod tests {
                 &mut app.window_table,
                 destination,
                 moved,
+                moved_views,
                 moved_view,
                 focus,
             );
@@ -1185,6 +1244,7 @@ mod tests {
                 &mut transfer.app.window_table,
                 transfer.destination,
                 MOVED,
+                vec![view_for(MOVED)],
                 view_for(MOVED),
                 Some(0),
             );
@@ -1537,12 +1597,13 @@ mod tests {
             target_renderer: &mut RenderHost,
         ) {
             target_renderer.drain_transfers();
-            let (view_id, focus) = attachment_ack(&self.target_events, MOVED);
+            let (views, focused_view, focus) = attachment_ack(&self.target_events, MOVED);
             self.app.moves.finish_tab_attach(
                 &mut self.app.window_table,
                 self.destination,
                 MOVED,
-                view_id,
+                views,
+                focused_view,
                 focus,
             );
         }
@@ -1590,12 +1651,13 @@ mod tests {
             expected_active: TabId,
         ) {
             self.source_renderer.drain_transfers();
-            let (view_id, focus) = attachment_ack(&self.source_events, MOVED);
+            let (views, focused_view, focus) = attachment_ack(&self.source_events, MOVED);
             self.app.moves.finish_tab_attach(
                 &mut self.app.window_table,
                 self.origin,
                 MOVED,
-                view_id,
+                views,
+                focused_view,
                 focus,
             );
             self.assert_completed(self.origin, expected_active);
@@ -1756,12 +1818,13 @@ mod tests {
             transfer.begin_move_to_existing_window();
             transfer.queue_existing_window_attachment();
             target_renderer.drain_transfers();
-            let (view_id, activated_at) = attachment_ack(&transfer.target_events, MOVED);
+            let (views, view_id, activated_at) = attachment_ack(&transfer.target_events, MOVED);
             if !already_presented {
                 transfer.app.moves.finish_tab_attach(
                     &mut transfer.app.window_table,
                     transfer.destination,
                     MOVED,
+                    views.clone(),
                     view_id,
                     activated_at,
                 );
@@ -1776,6 +1839,7 @@ mod tests {
                     &mut transfer.app.window_table,
                     transfer.destination,
                     MOVED,
+                    views,
                     view_id,
                     activated_at,
                 );
@@ -1816,7 +1880,7 @@ mod tests {
         transfer.begin_move_to_existing_window();
         transfer.queue_existing_window_attachment();
         target_renderer.drain_transfers();
-        let (view_id, late_ack) = attachment_ack(&transfer.target_events, MOVED);
+        let (views, view_id, late_ack) = attachment_ack(&transfer.target_events, MOVED);
 
         transfer.app.window_table.last_focused = Some(transfer.origin.id);
         transfer.app.quit.request();
@@ -1831,6 +1895,7 @@ mod tests {
             &mut transfer.app.window_table,
             transfer.destination,
             MOVED,
+            views.clone(),
             view_id,
             late_ack,
         );
@@ -1839,6 +1904,7 @@ mod tests {
             &mut transfer.app.window_table,
             transfer.destination,
             MOVED,
+            views,
             view_id,
             late_ack,
         );
@@ -1895,11 +1961,12 @@ mod tests {
         target_renderer.drain_transfers();
         transfer.app.close_window(transfer.origin.id, Ok(()));
 
-        let (view_id, activated_at) = attachment_ack(&transfer.target_events, MOVED);
+        let (views, view_id, activated_at) = attachment_ack(&transfer.target_events, MOVED);
         transfer.app.moves.finish_tab_attach(
             &mut transfer.app.window_table,
             transfer.destination,
             MOVED,
+            views,
             view_id,
             activated_at,
         );
@@ -2096,7 +2163,7 @@ mod tests {
             );
             let detached = transfer.take_detached_tab();
             let old_snapshot = {
-                let mut terminal = detached.tab.terminal.lock();
+                let mut terminal = detached.group.panes[0].terminal.lock();
                 terminal41::TerminalProcessor::new().process_bytes(&mut terminal, b"saved");
                 let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal);
                 output.read().clone()
@@ -2105,15 +2172,15 @@ mod tests {
                 crate::renderer::frame_prep::prepare_terminal_frame(
                     &old_snapshot,
                     &transfer.route,
-                    &detached.tab.terminal,
+                    &detached.group.panes[0].terminal,
                     false,
                     crate::renderer::frame_prep::FrameRowPitch::Fixed(16.0),
                     None,
                 )
                 .commit_if_presented(&transfer.route, true);
             }
-            let terminal = detached.tab.terminal.clone();
-            let worker = detached.tab.terminal_thread.clone();
+            let terminal = detached.group.panes[0].terminal.clone();
+            let worker = detached.group.panes[0].terminal_thread.clone();
             if source_presented {
                 transfer.fail_worker_at(transfer.origin, &worker);
             }
@@ -2177,7 +2244,7 @@ mod tests {
             TabDestination::NewWindow(None).into(),
         );
         let detached = transfer.take_detached_tab();
-        transfer.fail_worker_at(transfer.origin, &detached.tab.terminal_thread);
+        transfer.fail_worker_at(transfer.origin, &detached.group.panes[0].terminal_thread);
         transfer
             .app
             .finish_tab_detach(transfer.origin, MOVED, Some(detached));
@@ -2330,5 +2397,577 @@ mod tests {
 
         transfer.stop_target_renderer(target_renderer);
         transfer.finish_restoration(NEIGHBOR);
+    }
+
+    #[test]
+    fn moving_a_split_tab_to_an_existing_window_preserves_panes_ratios_and_focus() {
+        use term41::split::ResizeDirection;
+        use term41::split::SplitAxis;
+
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[NEIGHBOR, MOVED], MOVED);
+        transfer.present_target();
+        let target = transfer
+            .app
+            .window_table
+            .get_mut(transfer.destination)
+            .unwrap();
+        let dest_tab = TabId(30);
+        let (dest_pane, _dest_reader) = test_tab(target, view_for(dest_tab), "exec cat");
+        target_renderer.accept_startup_tabs_with_ids(vec![(dest_tab, dest_pane)]);
+
+        let right_pane = ViewId(902);
+        let source = transfer.app.window_table.get_mut(transfer.origin).unwrap();
+        let (right_tab, _right_reader) = test_tab(source, right_pane, "exec cat");
+        transfer.source_renderer.install_split_pane_for_test(
+            view_for(MOVED),
+            SplitAxis::Horizontal,
+            right_tab,
+            Some((ResizeDirection::Left, 0.2)),
+            false,
+        );
+        let expected_tree = transfer.source_renderer.split_tree_for_test(MOVED).unwrap();
+
+        transfer.begin_move_to_existing_window();
+        transfer.queue_existing_window_attachment();
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        transfer.source_renderer.drain_transfers();
+
+        assert!(transfer.app.moves.pending_moves.is_empty());
+        assert_eq!(transfer.source_renderer.pending_departures_for_test(), 0);
+        assert_eq!(
+            transfer.source_renderer.active_tab_for_test(),
+            Some(view_for(NEIGHBOR))
+        );
+        let source = &transfer.app.window_table.windows[&transfer.origin.id];
+        assert!(!source.input.endpoints.contains_key(&view_for(MOVED)));
+        assert!(!source.input.endpoints.contains_key(&right_pane));
+
+        let target = &transfer.app.window_table.windows[&transfer.destination.id];
+        assert!(target.input.endpoints.contains_key(&view_for(MOVED)));
+        assert!(target.input.endpoints.contains_key(&right_pane));
+        assert_eq!(target.input.active_tab, Some(right_pane));
+        assert_eq!(target_renderer.active_tab_for_test(), Some(right_pane));
+        assert_eq!(
+            target_renderer.split_tree_for_test(MOVED),
+            Some(expected_tree)
+        );
+    }
+
+    #[test]
+    fn moving_a_zoomed_split_tab_to_a_new_window_and_restoring_on_stop_preserves_state() {
+        use term41::split::ResizeDirection;
+        use term41::split::SplitAxis;
+
+        for complete_presentation in [true, false] {
+            let (mut transfer, mut target_renderer) =
+                TransferFixture::new(&[NEIGHBOR, MOVED], MOVED);
+            let right_pane = ViewId(903);
+            let source = transfer.app.window_table.get_mut(transfer.origin).unwrap();
+            let (right_tab, _right_reader) = test_tab(source, right_pane, "exec cat");
+            transfer.source_renderer.install_split_pane_for_test(
+                view_for(MOVED),
+                SplitAxis::Vertical,
+                right_tab,
+                Some((ResizeDirection::Up, 0.15)),
+                true,
+            );
+            let expected_tree = transfer.source_renderer.split_tree_for_test(MOVED).unwrap();
+
+            transfer.move_to_new_window();
+            transfer.acknowledge_target_attachment(&mut target_renderer);
+            transfer.assert_departure_pending();
+
+            let target = &transfer.app.window_table.windows[&transfer.destination.id];
+            assert!(target.input.endpoints.contains_key(&view_for(MOVED)));
+            assert!(target.input.endpoints.contains_key(&right_pane));
+            assert_eq!(target.input.active_tab, Some(right_pane));
+            assert_eq!(target_renderer.active_tab_for_test(), Some(right_pane));
+            assert_eq!(
+                target_renderer.split_tree_for_test(MOVED).as_ref(),
+                Some(&expected_tree)
+            );
+
+            if complete_presentation {
+                transfer.present_target();
+                transfer.source_renderer.drain_transfers();
+                assert!(transfer.app.moves.pending_moves.is_empty());
+                assert_eq!(transfer.source_renderer.pending_departures_for_test(), 0);
+                let target = &transfer.app.window_table.windows[&transfer.destination.id];
+                assert!(target.input.endpoints.contains_key(&view_for(MOVED)));
+                assert!(target.input.endpoints.contains_key(&right_pane));
+                assert_eq!(
+                    target_renderer.split_tree_for_test(MOVED),
+                    Some(expected_tree)
+                );
+            } else {
+                transfer.stop_target_renderer(target_renderer);
+                transfer.source_renderer.drain_transfers();
+                let (views, focused_view, focus) = attachment_ack(&transfer.source_events, MOVED);
+                assert_eq!(views, vec![view_for(MOVED), right_pane]);
+                assert_eq!(focused_view, right_pane);
+                transfer.app.moves.finish_tab_attach(
+                    &mut transfer.app.window_table,
+                    transfer.origin,
+                    MOVED,
+                    views,
+                    focused_view,
+                    focus,
+                );
+                transfer.source_renderer.drain_transfers();
+                assert!(transfer.app.moves.pending_moves.is_empty());
+                assert_eq!(transfer.source_renderer.pending_departures_for_test(), 0);
+                let source = &transfer.app.window_table.windows[&transfer.origin.id];
+                assert!(source.input.endpoints.contains_key(&view_for(MOVED)));
+                assert!(source.input.endpoints.contains_key(&right_pane));
+                assert_eq!(source.input.active_tab, Some(right_pane));
+                assert_eq!(
+                    transfer.source_renderer.active_tab_for_test(),
+                    Some(right_pane)
+                );
+                assert_eq!(
+                    transfer.source_renderer.split_tree_for_test(MOVED),
+                    Some(expected_tree)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn failing_a_visible_sibling_pane_in_an_unpresented_split_transfer_restores_the_group() {
+        use term41::split::SplitAxis;
+
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        let right_pane = ViewId(904);
+        let source = transfer.app.window_table.get_mut(transfer.origin).unwrap();
+        let (right_tab, right_reader) = test_tab(source, right_pane, "exec cat");
+        let right_worker = right_tab.terminal_thread.clone();
+        transfer.source_renderer.install_split_pane_for_test(
+            view_for(MOVED),
+            SplitAxis::Horizontal,
+            right_tab,
+            None,
+            false,
+        );
+        let expected_tree = transfer.source_renderer.split_tree_for_test(MOVED).unwrap();
+
+        transfer.app.begin_tab_move(
+            transfer.origin,
+            MOVED,
+            TabDestination::NewWindow(None).into(),
+        );
+        let detached = transfer.take_detached_tab();
+        let left_worker = detached.group.panes[0].terminal_thread.clone();
+        transfer.prepare_new_window_attachment(detached, None);
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        transfer.assert_departure_pending();
+
+        // Fail the unfocused visible sibling (`view_for(MOVED)`) while the
+        // focused pane (`right_pane`) stays healthy.
+        transfer.fail_worker_at(transfer.destination, &left_worker);
+        drop((right_worker, right_reader));
+
+        transfer.app.recover_unpresented_moves();
+        assert!(
+            !transfer
+                .app
+                .window_table
+                .windows
+                .contains_key(&transfer.destination.id)
+        );
+        transfer.stop_target_renderer(target_renderer);
+        transfer.source_renderer.drain_transfers();
+        let (views, focused_view, focus) = attachment_ack(&transfer.source_events, MOVED);
+        transfer.app.moves.finish_tab_attach(
+            &mut transfer.app.window_table,
+            transfer.origin,
+            MOVED,
+            views,
+            focused_view,
+            focus,
+        );
+        transfer.source_renderer.drain_transfers();
+        let source = &transfer.app.window_table.windows[&transfer.origin.id];
+        assert!(source.input.endpoints.contains_key(&view_for(MOVED)));
+        assert!(source.input.endpoints.contains_key(&right_pane));
+        assert_eq!(
+            transfer.source_renderer.split_tree_for_test(MOVED),
+            Some(expected_tree)
+        );
+    }
+
+    #[test]
+    fn quit_returns_an_unpresented_split_tab_with_all_endpoints_and_tree_intact() {
+        use term41::split::ResizeDirection;
+        use term41::split::SplitAxis;
+
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[NEIGHBOR, MOVED], MOVED);
+        let right_pane = ViewId(905);
+        let source = transfer.app.window_table.get_mut(transfer.origin).unwrap();
+        let (right_tab, _right_reader) = test_tab(source, right_pane, "exec cat");
+        transfer.source_renderer.install_split_pane_for_test(
+            view_for(MOVED),
+            SplitAxis::Horizontal,
+            right_tab,
+            Some((ResizeDirection::Right, 0.2)),
+            false,
+        );
+        let expected_tree = transfer.source_renderer.split_tree_for_test(MOVED).unwrap();
+
+        transfer.move_to_new_window();
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        transfer.assert_departure_pending();
+
+        transfer.app.window_table.last_focused = Some(transfer.origin.id);
+        transfer.app.quit.request();
+        transfer.app.advance_quit();
+        target_renderer.drain_render_events();
+        assert!(transfer.target_events.try_iter().any(|event| matches!(
+            event,
+            AppEvent::WindowLifecycle(_, WindowLifecycleEvent::TabReturned(MOVED))
+        )));
+        transfer.app.moves.finish_tab_return(
+            &mut transfer.app.window_table,
+            transfer.destination,
+            MOVED,
+        );
+
+        transfer.source_renderer.drain_transfers();
+        let (views, focused_view, focus) = attachment_ack(&transfer.source_events, MOVED);
+        assert_eq!(views, vec![view_for(MOVED), right_pane]);
+        assert_eq!(focused_view, right_pane);
+        transfer.app.moves.finish_tab_attach(
+            &mut transfer.app.window_table,
+            transfer.origin,
+            MOVED,
+            views,
+            focused_view,
+            focus,
+        );
+        transfer.source_renderer.drain_transfers();
+
+        assert!(transfer.app.moves.pending_moves.is_empty());
+        assert_eq!(transfer.source_renderer.pending_departures_for_test(), 0);
+        let source = &transfer.app.window_table.windows[&transfer.origin.id];
+        assert!(source.input.endpoints.contains_key(&view_for(MOVED)));
+        assert!(source.input.endpoints.contains_key(&right_pane));
+        let target = &transfer.app.window_table.windows[&transfer.destination.id];
+        assert!(!target.input.endpoints.contains_key(&view_for(MOVED)));
+        assert!(!target.input.endpoints.contains_key(&right_pane));
+        assert_eq!(
+            transfer.source_renderer.split_tree_for_test(MOVED),
+            Some(expected_tree)
+        );
+    }
+
+    #[test]
+    fn recovery_keeps_a_new_tab_awaiting_its_input_endpoint() {
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        target_renderer.accept_startup_tabs_with_ids(Vec::new());
+        transfer.app.begin_tab_move(
+            transfer.origin,
+            MOVED,
+            TabDestination::NewWindow(None).into(),
+        );
+        let detached = transfer.take_detached_tab();
+        let moved_worker = detached.group.panes[0].terminal_thread.clone();
+        transfer.prepare_new_window_attachment(detached, None);
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        transfer.assert_departure_pending();
+
+        // Install a second tab on the destination renderer without yet
+        // delivering its `Open` message to the window host's endpoint map.
+        let extra_view = ViewId(906);
+        let (extra_tab, extra_endpoint, _extra_reader) = test_tab_pty(extra_view, "exec cat");
+        let (started_tx, _started_rx) = mpsc::channel();
+        target_renderer.install_new_tab_for_test(
+            crate::session::Session {
+                tab: extra_tab,
+                endpoint: extra_endpoint,
+                start_terminal: crate::session::PendingTerminalWorker::for_test(
+                    crate::session::TestTerminalStart::Notify(started_tx),
+                ),
+            },
+            0,
+            None,
+        );
+        assert!(
+            !transfer.app.window_table.windows[&transfer.destination.id]
+                .input
+                .endpoints
+                .contains_key(&extra_view)
+        );
+
+        transfer.fail_worker_at(transfer.destination, &moved_worker);
+        transfer.app.recover_unpresented_moves();
+        assert!(
+            transfer
+                .app
+                .window_table
+                .get(transfer.destination)
+                .is_some(),
+            "recovery must not close a window that owns an unrelated new tab"
+        );
+    }
+
+    #[test]
+    fn split_and_break_do_not_mutate_uncommitted_attachment_before_quit_return() {
+        use term41::split::SplitAxis;
+
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[NEIGHBOR, MOVED], MOVED);
+        target_renderer.accept_startup_tabs_with_ids(Vec::new());
+        transfer.move_to_new_window();
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        transfer.assert_departure_pending();
+
+        // A queued split finishing before the destination's first frame must
+        // not mutate the uncommitted attachment's pane membership; it opens as
+        // a separate tab in the destination instead.
+        let extra_view = ViewId(907);
+        let (extra_tab, extra_endpoint, _extra_reader) = test_tab_pty(extra_view, "exec cat");
+        let (started_tx, _started_rx) = mpsc::channel();
+        target_renderer.install_new_tab_for_test(
+            crate::session::Session {
+                tab: extra_tab,
+                endpoint: extra_endpoint,
+                start_terminal: crate::session::PendingTerminalWorker::for_test(
+                    crate::session::TestTerminalStart::Notify(started_tx),
+                ),
+            },
+            0,
+            Some((view_for(MOVED), SplitAxis::Horizontal)),
+        );
+        for event in transfer.target_events.try_iter() {
+            if let AppEvent::Window(_, message) = event {
+                transfer
+                    .app
+                    .window_table
+                    .get_mut(transfer.destination)
+                    .unwrap()
+                    .handle_message(message)
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            target_renderer.split_tree_for_test(MOVED).unwrap().views(),
+            vec![view_for(MOVED)]
+        );
+
+        // Requesting quit returns `MOVED` cleanly with all of its endpoints
+        // intact while leaving the newly opened sibling tab in `destination`.
+        transfer.app.window_table.last_focused = Some(transfer.origin.id);
+        transfer.app.quit.request();
+        transfer.app.advance_quit();
+        target_renderer.drain_render_events();
+        assert!(transfer.target_events.try_iter().any(|event| matches!(
+            event,
+            AppEvent::WindowLifecycle(_, WindowLifecycleEvent::TabReturned(MOVED))
+        )));
+        transfer.app.moves.finish_tab_return(
+            &mut transfer.app.window_table,
+            transfer.destination,
+            MOVED,
+        );
+        transfer.finish_restoration(MOVED);
+        let source = &transfer.app.window_table.windows[&transfer.origin.id];
+        assert!(source.input.endpoints.contains_key(&view_for(MOVED)));
+        assert!(!source.input.endpoints.contains_key(&extra_view));
+        let target = &transfer.app.window_table.windows[&transfer.destination.id];
+        assert!(target.input.endpoints.contains_key(&extra_view));
+    }
+
+    #[test]
+    fn stopping_target_after_optimistic_break_pane_still_restores_all_endpoints() {
+        use term41::split::SplitAxis;
+
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[NEIGHBOR, MOVED], MOVED);
+        target_renderer.accept_startup_tabs_with_ids(Vec::new());
+        let right_pane = ViewId(908);
+        let source = transfer.app.window_table.get_mut(transfer.origin).unwrap();
+        let (right_tab, _right_reader) = test_tab(source, right_pane, "exec cat");
+        transfer.source_renderer.install_split_pane_for_test(
+            view_for(MOVED),
+            SplitAxis::Horizontal,
+            right_tab,
+            None,
+            false,
+        );
+        let expected_tree = transfer.source_renderer.split_tree_for_test(MOVED).unwrap();
+
+        transfer.move_to_new_window();
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        transfer.assert_departure_pending();
+
+        // Optimistically run BreakPaneToTab on the unpresented destination
+        // window thread (which mutates `input_state.splits`), then stop the
+        // destination renderer before it drains that event.
+        let target = transfer
+            .app
+            .window_table
+            .get_mut(transfer.destination)
+            .unwrap();
+        assert!(run_local_action(target, Action::BreakPaneToTab, right_pane));
+
+        transfer.stop_target_renderer(target_renderer);
+        transfer.source_renderer.drain_transfers();
+        let (views, focused_view, focus) = attachment_ack(&transfer.source_events, MOVED);
+        assert_eq!(views, vec![view_for(MOVED), right_pane]);
+        assert_eq!(focused_view, right_pane);
+        transfer.app.moves.finish_tab_attach(
+            &mut transfer.app.window_table,
+            transfer.origin,
+            MOVED,
+            views,
+            focused_view,
+            focus,
+        );
+        transfer.source_renderer.drain_transfers();
+
+        let source = &transfer.app.window_table.windows[&transfer.origin.id];
+        assert!(source.input.endpoints.contains_key(&view_for(MOVED)));
+        assert!(source.input.endpoints.contains_key(&right_pane));
+        assert_eq!(
+            transfer.source_renderer.split_tree_for_test(MOVED),
+            Some(expected_tree)
+        );
+    }
+
+    #[test]
+    fn recovering_zoomed_split_transfer_checks_newly_focused_pane_worker() {
+        use term41::split::SplitAxis;
+
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        target_renderer.accept_startup_tabs_with_ids(Vec::new());
+        let right_pane = ViewId(909);
+        let source = transfer.app.window_table.get_mut(transfer.origin).unwrap();
+        let (right_tab, _right_reader) = test_tab(source, right_pane, "exec cat");
+        // Zoom on `right_pane` so `view_for(MOVED)` is initially hidden.
+        transfer.source_renderer.install_split_pane_for_test(
+            view_for(MOVED),
+            SplitAxis::Horizontal,
+            right_tab,
+            None,
+            true,
+        );
+
+        transfer.app.begin_tab_move(
+            transfer.origin,
+            MOVED,
+            TabDestination::NewWindow(None).into(),
+        );
+        let detached = transfer.take_detached_tab();
+        let left_worker = detached.group.panes[0].terminal_thread.clone();
+        transfer.prepare_new_window_attachment(detached, None);
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        transfer.assert_departure_pending();
+
+        // Switch focus in the unpresented destination so `view_for(MOVED)`
+        // becomes visible, then fail its worker without a saved scene.
+        let target = transfer
+            .app
+            .window_table
+            .get_mut(transfer.destination)
+            .unwrap();
+        assert!(run_local_action(target, Action::FocusPaneLeft, right_pane));
+        target_renderer.drain_render_events();
+        transfer.fail_worker_at(transfer.destination, &left_worker);
+
+        transfer.app.recover_unpresented_moves();
+        assert!(
+            !transfer
+                .app
+                .window_table
+                .windows
+                .contains_key(&transfer.destination.id),
+            "recovery must inspect the destination's current visible panes"
+        );
+        transfer.stop_target_renderer(target_renderer);
+        transfer.source_renderer.drain_transfers();
+        let (views, focused_view, focus) = attachment_ack(&transfer.source_events, MOVED);
+        transfer.app.moves.finish_tab_attach(
+            &mut transfer.app.window_table,
+            transfer.origin,
+            MOVED,
+            views,
+            focused_view,
+            focus,
+        );
+        transfer.source_renderer.drain_transfers();
+        let source = &transfer.app.window_table.windows[&transfer.origin.id];
+        assert!(source.input.endpoints.contains_key(&view_for(MOVED)));
+        assert!(source.input.endpoints.contains_key(&right_pane));
+    }
+
+    #[test]
+    fn recovering_transfer_drops_endpoint_for_pane_closed_before_window_stop() {
+        use term41::split::SplitAxis;
+
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[NEIGHBOR, MOVED], MOVED);
+        target_renderer.accept_startup_tabs_with_ids(Vec::new());
+        let right_pane = ViewId(910);
+        let source = transfer.app.window_table.get_mut(transfer.origin).unwrap();
+        let (right_tab, _right_reader) = test_tab(source, right_pane, "exec cat");
+        transfer.source_renderer.install_split_pane_for_test(
+            view_for(MOVED),
+            SplitAxis::Horizontal,
+            right_tab,
+            None,
+            false,
+        );
+
+        transfer.move_to_new_window();
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        transfer.assert_departure_pending();
+
+        // Close `right_pane` on the unpresented destination renderer, then
+        // close the destination window BEFORE its queued `Remove(right_pane)`
+        // message is handled on the window thread.
+        let target = transfer
+            .app
+            .window_table
+            .get_mut(transfer.destination)
+            .unwrap();
+        assert!(run_local_action(target, Action::ClosePane, right_pane));
+        target_renderer.drain_render_events();
+        for event in transfer.target_events.try_iter() {
+            if let AppEvent::Window(_, message @ WindowMessage::Close(_)) = event {
+                transfer
+                    .app
+                    .window_table
+                    .get_mut(transfer.destination)
+                    .unwrap()
+                    .handle_message(message)
+                    .unwrap();
+            }
+        }
+        target_renderer.drain_render_events();
+        assert!(
+            transfer.app.window_table.windows[&transfer.destination.id]
+                .input
+                .endpoints
+                .contains_key(&right_pane)
+        );
+
+        transfer.app.close_window(transfer.destination.id, Ok(()));
+        transfer.stop_target_renderer(target_renderer);
+        transfer.source_renderer.drain_transfers();
+        let (views, focused_view, focus) = attachment_ack(&transfer.source_events, MOVED);
+        assert_eq!(views, vec![view_for(MOVED)]);
+        assert_eq!(focused_view, view_for(MOVED));
+        transfer.app.moves.finish_tab_attach(
+            &mut transfer.app.window_table,
+            transfer.origin,
+            MOVED,
+            views,
+            focused_view,
+            focus,
+        );
+        transfer.source_renderer.drain_transfers();
+
+        let source = &transfer.app.window_table.windows[&transfer.origin.id];
+        assert!(source.input.endpoints.contains_key(&view_for(MOVED)));
+        assert!(
+            !source.input.endpoints.contains_key(&right_pane),
+            "closed pane endpoint must not leak in the source window"
+        );
     }
 }

@@ -303,7 +303,7 @@ struct SessionState {
 
     tabs: Vec<Tab>,
     splits: TabSplits,
-    uncommitted_attachments: HashMap<TabId, (ViewId, Weak<TabAttachment>)>,
+    uncommitted_attachments: HashMap<TabId, (Vec<ViewId>, Weak<TabAttachment>)>,
     pending_departures: usize,
     startup_complete: bool,
     initial_tab_id: Option<(TabId, ViewId)>,
@@ -845,6 +845,44 @@ impl RenderHost {
         self.session.is_stopping_for_test()
     }
 
+    pub(crate) fn install_split_pane_for_test(
+        &mut self,
+        target: ViewId,
+        axis: term41::split::SplitAxis,
+        pane: Tab,
+        resize: Option<(term41::split::ResizeDirection, f32)>,
+        zoom: bool,
+    ) {
+        let pane_id = pane.id;
+        self.session.tabs.push(pane);
+        assert!(self.session.splits.split_pane(target, axis, pane_id));
+        if let Some((direction, delta)) = resize {
+            assert!(self.session.splits.resize_pane(pane_id, direction, delta));
+        }
+        if zoom {
+            assert_eq!(self.session.splits.toggle_zoom(pane_id), Some(true));
+        }
+        self.session.active_tab_id = pane_id;
+        self.session.reconcile_active_tab_grid();
+    }
+
+    pub(crate) fn split_tree_for_test(
+        &self,
+        tab_id: TabId,
+    ) -> Option<term41::split::SplitTree> {
+        self.session.splits.tab(tab_id).map(|tab| tab.tree.clone())
+    }
+
+    pub(crate) fn install_new_tab_for_test(
+        &mut self,
+        session: session::Session,
+        focus_request: u64,
+        split_target: Option<(ViewId, term41::split::SplitAxis)>,
+    ) {
+        self.session
+            .install_new_tab(session, focus_request, split_target);
+    }
+
     fn session_tick(&mut self) -> bool {
         run_session_tick(
             &mut self.session,
@@ -1063,28 +1101,39 @@ impl SessionState {
                     }
                     let detached = self
                         .splits
-                        .tab(tab_id)
-                        .filter(|tab| !tab.tree.is_split())
-                        .map(|tab| tab.focused_pane())
-                        .and_then(|view_id| self.tabs.iter().position(|tab| tab.id == view_id))
-                        .map(|idx| {
-                            let view_id = self.tabs[idx].id;
-                            self.pending_departures += 1;
-                            let next_tab_id = self
-                                .splits
-                                .tabs()
+                        .tabs()
+                        .iter()
+                        .position(|tab| tab.tab_id == tab_id)
+                        .filter(|&tab_idx| {
+                            self.splits.tabs()[tab_idx]
+                                .panes()
                                 .iter()
-                                .position(|tab| tab.tab_id == tab_id)
-                                .and_then(|tab_idx| {
-                                    self.splits.tabs().get(tab_idx + 1).map(|tab| tab.tab_id)
-                                });
+                                .all(|pane_id| self.tabs.iter().any(|tab| tab.id == *pane_id))
+                        })
+                        .map(|tab_idx| {
+                            self.pending_departures += 1;
+                            let next_tab_id =
+                                self.splits.tabs().get(tab_idx + 1).map(|tab| tab.tab_id);
+                            let was_active =
+                                self.splits.tab_id_for_pane(self.active_tab_id) == Some(tab_id);
                             let restore = crate::tab_transfer::TabRestore {
                                 before: next_tab_id,
-                                was_active: self.active_tab_id == view_id,
+                                was_active,
                             };
-                            let (tab, removal) = self.take_tab(idx, false);
-                            self.sync_after_tabs_removed(idx, removal);
-                            crate::tab_transfer::DetachedTab { tab, restore }
+                            let (_, split_tab) = self.splits.remove_tab(tab_id).unwrap();
+                            let pane_ids = split_tab.panes();
+                            let panes = self.take_detached_panes(&pane_ids);
+                            self.sync_after_tabs_removed(
+                                tab_idx,
+                                PaneRemoval::RemovedTab {
+                                    tab_id,
+                                    tab_index: tab_idx,
+                                },
+                            );
+                            crate::tab_transfer::DetachedTab {
+                                group: crate::tab_transfer::TabGroup { split_tab, panes },
+                                restore,
+                            }
                         });
                     self.proxy
                         .send_lifecycle_event(WindowLifecycleEvent::TabDetached(tab_id, detached));
@@ -1096,51 +1145,75 @@ impl SessionState {
                     focus_generation,
                     recover_on_stop,
                 } => {
-                    let Some(mut attached) = tab.attach() else {
+                    let Some(mut group) = tab.attach() else {
                         continue;
                     };
-                    attached.window_sync_epoch = None;
-                    attached.synced_grid = None;
-                    let view_id = attached.id;
-                    if recover_on_stop {
-                        self.uncommitted_attachments
-                            .retain(|_, (_, slot)| slot.strong_count() != 0);
-                        self.uncommitted_attachments
-                            .insert(tab_id, (view_id, Arc::downgrade(&tab)));
+                    if group.split_tab.tab_id != tab_id || group.panes.is_empty() {
+                        continue;
                     }
+                    let was_empty = self.tabs.is_empty();
+                    let views = group.pane_ids();
+                    let focused_view = group.focused_pane();
                     let idx = before
-                        .and_then(|anchor| self.splits.focused_pane_of_tab(anchor))
+                        .and_then(|anchor| self.splits.panes_in_tab(anchor).into_iter().next())
                         .and_then(|anchor_view| {
                             self.tabs.iter().position(|tab| tab.id == anchor_view)
                         })
                         .unwrap_or(self.tabs.len());
-                    self.tabs.insert(idx, attached);
-                    self.splits.add_single_tab(tab_id, view_id, before);
-                    let attached = &self.tabs[idx];
+                    if !self.splits.insert_split_tab(group.split_tab, before) {
+                        continue;
+                    }
+                    for attached in &mut group.panes {
+                        attached.window_sync_epoch = None;
+                        attached.synced_grid = None;
+                    }
+                    if recover_on_stop {
+                        self.uncommitted_attachments
+                            .retain(|_, (_, slot)| slot.strong_count() != 0);
+                        self.uncommitted_attachments
+                            .insert(tab_id, (views.clone(), Arc::downgrade(&tab)));
+                    }
+                    let pane_count = group.panes.len();
+                    self.tabs.splice(idx..idx, group.panes);
                     // The source can already have adopted a higher scrollback
                     // limit before this renderer receives its reload event.
                     let latest = config_snapshot();
-                    grid::apply_tab_settings(attached, &latest, latest.allows_scrollback_trim());
+                    for attached in &self.tabs[idx..idx + pane_count] {
+                        grid::apply_tab_settings(
+                            attached,
+                            &latest,
+                            latest.allows_scrollback_trim(),
+                        );
+                    }
                     let activated_at = {
                         let state = self.input_state.lock();
                         let generation = state.tab_focus_generation;
-                        if self.tabs.len() == 1 || focus_generation == Some(generation) {
-                            self.active_tab_id = view_id;
+                        if was_empty || focus_generation == Some(generation) {
+                            self.active_tab_id = focused_view;
                             Some(generation)
                         } else {
                             None
                         }
                     };
-                    if self.active_tab_id == view_id {
-                        self.splits.focus_pane(view_id);
+                    if self.active_tab_id == focused_view {
+                        self.splits.focus_pane(focused_view);
                     }
                     let grid_size = self.current_window_grid_size();
-                    if self.active_tab_id != view_id || grid_size.is_none() {
-                        // Background tabs keep their grid until selected, but
-                        // the terminal and PTY need the destination cell size.
-                        update_terminal_cell_dimensions(attached, &self.font_system);
+                    let visible_after_attach =
+                        if self.active_tab_id == focused_view && grid_size.is_some() {
+                            self.splits.visible_panes_for_pane(focused_view)
+                        } else {
+                            Vec::new()
+                        };
+                    for attached in &self.tabs[idx..idx + pane_count] {
+                        if !visible_after_attach.contains(&attached.id) {
+                            // Background or zoomed-out panes keep their grid
+                            // until shown, but their terminals and PTYs need
+                            // the destination cell size.
+                            update_terminal_cell_dimensions(attached, &self.font_system);
+                        }
                     }
-                    if self.active_tab_id == view_id {
+                    if self.active_tab_id == focused_view {
                         self.reconcile_active_tab_grid();
                     } else {
                         self.sync_pane_host_resize_permissions();
@@ -1149,7 +1222,8 @@ impl SessionState {
                     self.proxy
                         .send_lifecycle_event(WindowLifecycleEvent::TabAttached {
                             id: tab_id,
-                            view_id,
+                            views,
+                            focused_view,
                             activated_at,
                         });
                 }
@@ -1316,6 +1390,7 @@ impl SessionState {
             } => {
                 if !self.close.recordings_pending()
                     && !self.close.quit_pending()
+                    && !self.has_uncommitted_attachment(*pane_id)
                     && self.splits.break_pane_to_tab(*pane_id, *new_tab_id)
                 {
                     self.reconcile_active_tab_grid();
@@ -2016,20 +2091,46 @@ impl SessionState {
     ) -> bool {
         self.uncommitted_attachments
             .values()
-            .any(|(view_id, slot)| *view_id == id && slot.strong_count() != 0)
+            .any(|(views, slot)| views.contains(&id) && slot.strong_count() != 0)
+    }
+
+    fn take_detached_panes(
+        &mut self,
+        pane_ids: &[ViewId],
+    ) -> Vec<Tab> {
+        let mut panes = Vec::with_capacity(pane_ids.len());
+        for &pane_id in pane_ids {
+            if let Some(index) = self.tabs.iter().position(|tab| tab.id == pane_id) {
+                let tab = self.tabs.remove(index);
+                tab.route
+                    .set_snapshot_foreground(true, &tab.snapshot_output);
+                self.script_presentation.forget_tab(tab.id);
+                panes.push(tab);
+            }
+        }
+        panes
     }
 
     fn return_unpresented_tab(
         &mut self,
         id: TabId,
     ) {
-        if let Some((view_id, slot)) = self.uncommitted_attachments.remove(&id)
+        if let Some((_, slot)) = self.uncommitted_attachments.remove(&id)
             && let Some(slot) = slot.upgrade()
-            && let Some(index) = self.tabs.iter().position(|tab| tab.id == view_id)
+            && let Some((tab_idx, split_tab)) = self.splits.remove_tab(id)
         {
-            let (tab, removal) = self.take_tab(index, false);
-            slot.return_from_renderer(tab);
-            self.sync_after_tabs_removed(index, removal);
+            let pane_ids = split_tab.panes();
+            let panes = self.take_detached_panes(&pane_ids);
+            if panes.len() == pane_ids.len() {
+                slot.return_from_renderer(crate::tab_transfer::TabGroup { split_tab, panes });
+            }
+            self.sync_after_tabs_removed(
+                tab_idx,
+                PaneRemoval::RemovedTab {
+                    tab_id: id,
+                    tab_index: tab_idx,
+                },
+            );
         }
         self.proxy
             .send_lifecycle_event(WindowLifecycleEvent::TabReturned(id));
@@ -2098,14 +2199,23 @@ impl SessionState {
 impl Drop for SessionState {
     fn drop(&mut self) {
         // The attachment decides whether the app still needs the tab back.
-        for (_, (view_id, slot)) in self.uncommitted_attachments.drain() {
+        for (tab_id, (_, slot)) in self.uncommitted_attachments.drain() {
             if let Some(slot) = slot.upgrade()
-                && let Some(index) = self.tabs.iter().position(|tab| tab.id == view_id)
+                && let Some((_, split_tab)) = self.splits.remove_tab(tab_id)
             {
-                let tab = self.tabs.remove(index);
-                tab.route
-                    .set_snapshot_foreground(true, &tab.snapshot_output);
-                slot.return_from_renderer(tab);
+                let pane_ids = split_tab.panes();
+                let mut panes = Vec::with_capacity(pane_ids.len());
+                for &pane_id in &pane_ids {
+                    if let Some(index) = self.tabs.iter().position(|tab| tab.id == pane_id) {
+                        let tab = self.tabs.remove(index);
+                        tab.route
+                            .set_snapshot_foreground(true, &tab.snapshot_output);
+                        panes.push(tab);
+                    }
+                }
+                if panes.len() == pane_ids.len() {
+                    slot.return_from_renderer(crate::tab_transfer::TabGroup { split_tab, panes });
+                }
             }
         }
     }
@@ -3421,12 +3531,16 @@ fn attaching_opening_and_closing_tabs_preserve_the_window_grid_epoch() {
     enable_reports(&mut processor, &original_endpoint.terminal);
 
     let (tab, _attached_endpoint, _attached_reader) = test_tab_pty(attached, "exec cat");
+    let attached_tab = session::next_tab_id();
     window
         .render
         .transfer_tx
         .send(TabTransfer::Attach {
-            tab_id: TabId(100),
-            tab: Arc::new(TabAttachment::new(tab)),
+            tab_id: attached_tab,
+            tab: Arc::new(TabAttachment::new(crate::tab_transfer::TabGroup::single(
+                attached_tab,
+                tab,
+            ))),
             before: None,
             focus_generation: None,
             recover_on_stop: false,
@@ -3510,13 +3624,15 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
         destination_pitch
     );
     update_terminal_cell_dimensions(&tab, &source_fonts);
-    let moved_tab = TabId(20);
+    let moved_tab = session::next_tab_id();
     window
         .render
         .transfer_tx
         .send(TabTransfer::Attach {
             tab_id: moved_tab,
-            tab: Arc::new(TabAttachment::new(tab)),
+            tab: Arc::new(TabAttachment::new(crate::tab_transfer::TabGroup::single(
+                moved_tab, tab,
+            ))),
             before: None,
             focus_generation: None,
             recover_on_stop: false,
@@ -3526,8 +3642,15 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
     assert_eq!(renderer.session.active_tab_id, original);
     assert!(messages.try_iter().any(|event| matches!(
         event,
-        AppEvent::WindowLifecycle(_, WindowLifecycleEvent::TabAttached { id, view_id, activated_at: None })
-            if id == moved_tab && view_id == moved
+        AppEvent::WindowLifecycle(
+            _,
+            WindowLifecycleEvent::TabAttached {
+                id,
+                views,
+                focused_view,
+                activated_at: None,
+            }
+        ) if id == moved_tab && views == vec![moved] && focused_view == moved
     )));
     let pty_matches_grid = |tab: &Tab, (cols, rows)| {
         let terminal = tab.terminal.lock();
@@ -3883,13 +4006,17 @@ fn frame_wait_pauses_until_a_replacement_tab_arrives() {
     );
 
     let replacement = ViewId(2);
+    let replacement_tab = session::next_tab_id();
     let (tab, _endpoint, _reader) = test_support::test_tab_pty(replacement, "exec cat");
     window
         .render
         .transfer_tx
         .send(TabTransfer::Attach {
-            tab_id: TabId(20),
-            tab: Arc::new(TabAttachment::new(tab)),
+            tab_id: replacement_tab,
+            tab: Arc::new(TabAttachment::new(crate::tab_transfer::TabGroup::single(
+                replacement_tab,
+                tab,
+            ))),
             before: None,
             focus_generation: None,
             recover_on_stop: false,
@@ -4652,44 +4779,107 @@ fn closed_background_tab_dismisses_owned_overlays_after_split_sync() {
 
 #[cfg(all(test, unix))]
 #[test]
-fn detaching_a_split_tab_is_rejected_without_splitting_tab_ownership() {
+fn detaching_and_attaching_a_split_tab_preserves_tree_ratios_zoom_and_focus() {
+    use term41::split::ResizeDirection;
     use term41::split::SplitAxis;
 
-    let (mut window, messages) = headless_host();
+    let (mut source, source_messages) = headless_host();
+    let (mut target, target_messages) = headless_host();
     let [left, right] = [ViewId(1), ViewId(2)];
     let tab_id = TabId(10);
-    let mut renderer = connect_renderer(&mut window, left);
+    let mut source_renderer = connect_renderer(&mut source, left);
+    let mut target_renderer = connect_renderer(&mut target, left);
+    source_renderer.session.window_size = (1000, 600);
+    target_renderer.session.window_size = (800, 500);
+
     let (left_t, left_ep, _r1) = test_tab_pty(left, "exec cat");
     let (right_t, right_ep, _r2) = test_tab_pty(right, "exec cat");
-    window.input.endpoints.insert(left, left_ep);
-    window.input.endpoints.insert(right, right_ep);
-    renderer.accept_startup_tabs_with_ids(vec![(tab_id, left_t)]);
-    renderer.session.tabs.push(right_t);
+    source.input.endpoints.insert(left, left_ep);
+    source.input.endpoints.insert(right, right_ep);
+    source_renderer.accept_startup_tabs_with_ids(vec![(tab_id, left_t)]);
+    source_renderer.session.tabs.push(right_t);
     assert!(
-        renderer
+        source_renderer
             .session
             .splits
             .split_pane(left, SplitAxis::Horizontal, right)
     );
-    renderer.session.sync_input_state();
-    test_support::deliver_window_messages(&mut window, &messages);
+    assert!(
+        source_renderer
+            .session
+            .splits
+            .resize_pane(right, ResizeDirection::Left, 0.2)
+    );
+    assert_eq!(
+        source_renderer.session.splits.toggle_zoom(right),
+        Some(true)
+    );
+    source_renderer.session.active_tab_id = right;
+    source_renderer.session.reconcile_active_tab_grid();
+    let expected_tree = source_renderer
+        .session
+        .splits
+        .tab(tab_id)
+        .unwrap()
+        .tree
+        .clone();
+    test_support::deliver_window_messages(&mut source, &source_messages);
 
-    window
+    source
         .render
         .transfer_tx
         .send(TabTransfer::Detach(tab_id))
         .unwrap();
-    renderer.drain_transfers();
+    source_renderer.drain_transfers();
 
-    assert!(messages.try_iter().any(|event| matches!(
+    let detached = source_messages
+        .try_iter()
+        .find_map(|event| match event {
+            AppEvent::WindowLifecycle(_, WindowLifecycleEvent::TabDetached(id, Some(detached)))
+                if id == tab_id =>
+            {
+                Some(detached)
+            }
+            _ => None,
+        })
+        .expect("detached split tab");
+    assert_eq!(source_renderer.session.tabs.len(), 0);
+    assert_eq!(source_renderer.session.pending_departures, 1);
+    assert!(detached.restore.was_active);
+    assert_eq!(detached.group.pane_ids(), vec![left, right]);
+    assert_eq!(detached.group.focused_pane(), right);
+    assert_eq!(detached.group.split_tab.tree, expected_tree);
+
+    target
+        .render
+        .transfer_tx
+        .send(TabTransfer::Attach {
+            tab_id,
+            tab: Arc::new(TabAttachment::new(detached.group)),
+            before: None,
+            focus_generation: None,
+            recover_on_stop: true,
+        })
+        .unwrap();
+    target_renderer.drain_transfers();
+
+    assert!(target_messages.try_iter().any(|event| matches!(
         event,
-        AppEvent::WindowLifecycle(_, WindowLifecycleEvent::TabDetached(id, None)) if id == tab_id
+        AppEvent::WindowLifecycle(
+            _,
+            WindowLifecycleEvent::TabAttached {
+                id,
+                views,
+                focused_view,
+                activated_at: Some(_),
+            }
+        ) if id == tab_id && views == vec![left, right] && focused_view == right
     )));
-    assert_eq!(renderer.session.tabs.len(), 2);
-    assert_eq!(renderer.session.pending_departures, 0);
+    assert_eq!(target_renderer.session.active_tab_id, right);
+    assert_eq!(target_renderer.session.tabs.len(), 2);
     assert_eq!(
-        renderer.session.splits.panes_in_tab(tab_id),
-        vec![left, right]
+        target_renderer.session.splits.tab(tab_id).unwrap().tree,
+        expected_tree
     );
 }
 

@@ -592,11 +592,9 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
                 .transfer_tx
                 .send(TabTransfer::Attach {
                     tab_id: late_tab,
-                    tab: Arc::new(TabAttachment::new(tab_from_pty(
-                        late,
-                        &attached,
-                        late_pty,
-                        Default::default(),
+                    tab: Arc::new(TabAttachment::new(crate::tab_transfer::TabGroup::single(
+                        late_tab,
+                        tab_from_pty(late, &attached, late_pty, Default::default()),
                     ))),
                     before: None,
                     focus_generation: None,
