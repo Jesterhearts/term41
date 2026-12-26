@@ -69,6 +69,31 @@ impl SessionState {
         }
     }
 
+    pub(super) fn request_close_pane(
+        &mut self,
+        view_id: ViewId,
+    ) {
+        if self.close.quit_pending() || !self.tabs.iter().any(|tab| tab.id == view_id) {
+            self.cancel_tab_closures(vec![view_id]);
+        } else if self.tabs.len() == 1 && !self.close.recordings_pending() {
+            self.request_close_window(None);
+        } else if !self.splits.is_pane_split(view_id) {
+            if let Some(tab_id) = self.splits.tab_id_for_pane(view_id) {
+                self.request_tab_recording_close(
+                    TabRecordingClose::Tab {
+                        tab_id,
+                        views: vec![view_id],
+                    },
+                    &[view_id],
+                );
+            } else {
+                self.cancel_tab_closures(vec![view_id]);
+            }
+        } else {
+            self.request_tab_recording_close(TabRecordingClose::Pane(view_id), &[view_id]);
+        }
+    }
+
     pub(super) fn request_close_other_tabs(
         &mut self,
         keep: TabId,
@@ -227,6 +252,17 @@ impl SessionState {
     ) {
         self.close.waiting_for_recordings = false;
         self.close_tab_group(id);
+        self.continue_quit_window();
+    }
+
+    pub(super) fn close_pane_after_recordings(
+        &mut self,
+        id: ViewId,
+    ) {
+        self.close.waiting_for_recordings = false;
+        if let Some(idx) = self.tabs.iter().position(|tab| tab.id == id) {
+            self.close_tab(idx);
+        }
         self.continue_quit_window();
     }
 

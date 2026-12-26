@@ -18,10 +18,10 @@ use terminal41::host;
 use terminal41::view;
 
 use super::PointerHit;
-use super::active_mouse_tab_is_presented;
 use super::chrome::PointerChromeSnapshot;
 use super::chrome::capture_pointer_chrome;
-use super::pointer_hit_at;
+use super::pane_is_presented;
+use super::pointer_hit_for_pane;
 use super::reporting::MouseReportScene;
 use super::reporting::mouse_modifiers;
 use super::reporting::mouse_report_position_on_live_scene;
@@ -77,32 +77,46 @@ impl WheelScroll {
 fn route_wheel(
     host: &WindowHost,
     chrome: PointerChromeSnapshot,
-) -> Option<WheelDestination> {
+) -> Option<(WheelDestination, view41::ViewRect)> {
     if !host.mouse.position_known {
         return None;
     }
     match chrome.modal {
-        Some(ModalInput::CommandPalette) => return Some(WheelDestination::CommandPalette),
+        Some(ModalInput::CommandPalette) => {
+            return Some((WheelDestination::CommandPalette, chrome.active_pane_rect));
+        }
         Some(ModalInput::HistoryDeletion) if chrome.history_deletion_open => {
-            return Some(WheelDestination::HistoryDeletion);
+            return Some((WheelDestination::HistoryDeletion, chrome.active_pane_rect));
         }
         Some(_) => return None,
         None => {}
     }
-    if chrome.in_tab_bar
-        || !active_mouse_tab_is_presented(host, chrome.last_presented_tab)
+    if chrome.in_tab_bar || chrome.popup_hit.is_some() {
+        return None;
+    }
+    let (tab, rect, presented) = match chrome.split_hit {
+        term41::split::SplitHit::Divider(_) => return None,
+        term41::split::SplitHit::Pane { view_id, rect } => {
+            (view_id, rect, chrome.hit_pane_presented)
+        }
+        term41::split::SplitHit::None => (
+            host.input.active_tab?,
+            chrome.active_pane_rect,
+            chrome.active_pane_presented,
+        ),
+    };
+    if !pane_is_presented(host, presented, chrome.last_presented_tab)
         || matches!(
-            pointer_hit_at(host, chrome).0,
+            pointer_hit_for_pane(host, chrome, tab, rect).0,
             PointerHit::Find(_) | PointerHit::Popup(_) | PointerHit::Status
         )
     {
         return None;
     }
-    let tab = host.input.active_tab?;
     host.input
         .endpoints
         .contains_key(&tab)
-        .then_some(WheelDestination::Terminal(tab))
+        .then_some((WheelDestination::Terminal(tab), rect))
 }
 
 /// Convert a raw wheel delta into whole scroll lines, carrying the sub-line
@@ -171,13 +185,13 @@ pub(crate) fn handle_mouse_wheel(
     pixels: bool,
 ) {
     let chrome = capture_pointer_chrome(host);
-    let Some(destination) = route_wheel(host, chrome) else {
+    let Some((destination, pane_rect)) = route_wheel(host, chrome) else {
         host.mouse.wheel.reset();
         return;
     };
     let layout = chrome.layout;
     if let WheelDestination::Terminal(tab) = destination {
-        scroll_terminal(host, tab, chrome, (raw_x, raw_y), pixels);
+        scroll_terminal(host, tab, pane_rect, chrome, (raw_x, raw_y), pixels);
         return;
     }
     let LayoutMetrics {
@@ -203,6 +217,7 @@ pub(crate) fn handle_mouse_wheel(
 fn scroll_terminal(
     host: &mut WindowHost,
     tab: ViewId,
+    pane_rect: view41::ViewRect,
     chrome: PointerChromeSnapshot,
     (raw_x, raw_y): (f64, f64),
     pixels: bool,
@@ -235,7 +250,7 @@ fn scroll_terminal(
                     target,
                     &terminal,
                     layout,
-                    host.metrics.window_size.1,
+                    pane_rect,
                     host.mouse.pos,
                 )
             } else {
@@ -320,7 +335,7 @@ fn scroll_terminal(
         host.show_pty_write_error(error, PtyWriteKind::Input);
         return;
     }
-    host.notify_interaction_changed();
+    host.redraw_interaction(Some(tab));
 }
 
 fn alternate_scroll_bytes(

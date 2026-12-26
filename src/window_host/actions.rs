@@ -68,6 +68,46 @@ fn run_action(
         Action::PasteAsBackground => return Some(RenderAction::PasteAsBackground),
         Action::ClearPastedBackground => return Some(RenderAction::ClearPastedBackground),
         Action::NewTab => open_tab_in_current_directory(host),
+        Action::SplitRight => {
+            super::events::request_split_pane(host, tab_id, term41::split::SplitAxis::Horizontal)
+        }
+        Action::SplitDown => {
+            super::events::request_split_pane(host, tab_id, term41::split::SplitAxis::Vertical)
+        }
+        Action::ClosePane => super::events::request_close_pane(host, tab_id),
+        Action::FocusPaneLeft => {
+            focus_pane_in_direction(host, tab_id, term41::split::FocusDirection::Left)
+        }
+        Action::FocusPaneRight => {
+            focus_pane_in_direction(host, tab_id, term41::split::FocusDirection::Right)
+        }
+        Action::FocusPaneUp => {
+            focus_pane_in_direction(host, tab_id, term41::split::FocusDirection::Up)
+        }
+        Action::FocusPaneDown => {
+            focus_pane_in_direction(host, tab_id, term41::split::FocusDirection::Down)
+        }
+        Action::FocusNextPane => focus_adjacent_pane(host, tab_id, true),
+        Action::FocusPrevPane => focus_adjacent_pane(host, tab_id, false),
+        Action::ResizePaneLeft => send(
+            &host.render,
+            RenderEvent::ResizePane(term41::split::ResizeDirection::Left),
+        ),
+        Action::ResizePaneRight => send(
+            &host.render,
+            RenderEvent::ResizePane(term41::split::ResizeDirection::Right),
+        ),
+        Action::ResizePaneUp => send(
+            &host.render,
+            RenderEvent::ResizePane(term41::split::ResizeDirection::Up),
+        ),
+        Action::ResizePaneDown => send(
+            &host.render,
+            RenderEvent::ResizePane(term41::split::ResizeDirection::Down),
+        ),
+        Action::TogglePaneZoom => send(&host.render, RenderEvent::TogglePaneZoom),
+        Action::EqualizePanes => send(&host.render, RenderEvent::EqualizePanes),
+        Action::BreakPaneToTab => break_pane_to_tab(host, tab_id),
         Action::QuitApplication => host
             .render
             .event_proxy
@@ -218,6 +258,116 @@ fn select_adjacent_tab(
     };
     if let Some(id) = destination {
         super::events::select_input_tab(host, id);
+    }
+}
+
+fn break_pane_to_tab(
+    host: &mut WindowHost,
+    pane_id: ViewId,
+) {
+    if host.input.closing_tabs.contains(&pane_id) {
+        return;
+    }
+    let new_tab_id = {
+        let mut state = host.render.input_state.lock();
+        if !state.splits.is_pane_split(pane_id) {
+            return;
+        }
+        let new_tab_id = crate::session::next_tab_id();
+        if !state.splits.break_pane_to_tab(pane_id, new_tab_id) {
+            return;
+        }
+        state.tab_order = state.splits.tab_ids();
+        state.tab_count = state.tab_order.len();
+        if host.input.active_tab == Some(pane_id) {
+            state.active_tab_bar_id = Some(new_tab_id);
+        }
+        new_tab_id
+    };
+    send(
+        &host.render,
+        RenderEvent::BreakPaneToTab {
+            pane_id,
+            new_tab_id,
+        },
+    );
+}
+
+fn focus_pane_in_direction(
+    host: &mut WindowHost,
+    pane_id: ViewId,
+    direction: term41::split::FocusDirection,
+) {
+    let destination = {
+        let state = host.render.input_state.lock();
+        let tab = state.splits.tab_for_pane(pane_id);
+        let from_active_layout = tab.is_some_and(|tab| {
+            let panes = tab.panes();
+            tab.tree.is_split()
+                && !tab.tree.is_zoomed()
+                && state.active_split_layout.panes.len() == panes.len()
+                && state.active_split_layout.pane_rect(pane_id).is_some()
+                && state
+                    .active_split_layout
+                    .panes
+                    .iter()
+                    .all(|slot| panes.contains(&slot.view_id))
+        });
+        let candidate = if from_active_layout {
+            term41::split::find_neighbor_pane(&state.active_split_layout, pane_id, direction)
+        } else {
+            let layout = super::geometry::LayoutMetrics::from(&*state);
+            let content_rect = layout.content_rect(host.metrics.window_size);
+            let constraints = crate::split_state::layout_constraints(
+                layout.cell_width,
+                layout.cell_height,
+                layout.gutter_width,
+                state.pane_divider_width,
+            );
+            state
+                .splits
+                .neighbor_pane(pane_id, direction, content_rect, constraints)
+        };
+        candidate.filter(|&candidate| {
+            tab.is_some_and(|tab| tab.panes().contains(&candidate))
+                && host.input.can_select_tab(candidate)
+        })
+    };
+    if let Some(target) = destination {
+        super::events::select_input_pane(host, target);
+    }
+}
+
+fn focus_adjacent_pane(
+    host: &mut WindowHost,
+    pane_id: ViewId,
+    forward: bool,
+) {
+    let destination = {
+        let state = host.render.input_state.lock();
+        let panes = state
+            .splits
+            .tab_for_pane(pane_id)
+            .map(crate::split_state::SplitTab::panes)
+            .unwrap_or_default();
+        panes.iter().position(|&id| id == pane_id).and_then(|idx| {
+            let (before, from_current) = panes.split_at(idx);
+            let after = &from_current[1..];
+            let can_select = |candidate: &ViewId| host.input.can_select_tab(*candidate);
+            if forward {
+                after.iter().chain(before).copied().find(can_select)
+            } else {
+                before
+                    .iter()
+                    .rev()
+                    .chain(after.iter().rev())
+                    .copied()
+                    .find(can_select)
+            }
+        })
+    };
+    if let Some(target) = destination {
+        super::events::select_input_pane(host, target);
     }
 }
 

@@ -45,10 +45,12 @@ use winit::keyboard::ModifiersState;
 use winit::window::ResizeDirection;
 
 use self::chrome::PointerChromeSnapshot;
+pub(super) use self::chrome::active_pane_rect;
 use self::chrome::capture_pointer_button;
 #[cfg(test)]
 use self::chrome::capture_pointer_chrome;
 use self::chrome::capture_pointer_move;
+use self::chrome::divider_cursor_icon;
 pub(crate) use self::chrome::finish_tab_drag;
 use self::chrome::handle_tab_bar_mouse_input;
 #[cfg(not(target_os = "macos"))]
@@ -74,9 +76,11 @@ use self::gutter_popup::popup_copy_command_text;
 #[cfg(test)]
 use self::gutter_popup::popup_rerun_paste;
 use self::reporting::app_mouse_motion_at;
+#[cfg(test)]
 use self::reporting::app_mouse_report_position_at;
 #[cfg(test)]
 use self::reporting::app_mouse_report_position_for_terminal;
+use self::reporting::app_mouse_report_position_in_rect;
 #[cfg(test)]
 use self::reporting::mouse_modifiers;
 use self::reporting::mouse_report;
@@ -164,6 +168,26 @@ pub(crate) fn handle_cursor_moved(
         return;
     }
 
+    if let Some((tab_id, divider)) = host.mouse.divider_drag {
+        let constraints = crate::split_state::layout_constraints(
+            chrome.layout.cell_width,
+            chrome.layout.cell_height,
+            chrome.layout.gutter_width,
+            chrome.pane_divider_width,
+        );
+        let ratio = term41::split::divider_ratio_at(divider, x, y, constraints);
+        super::interaction::send(
+            &host.render,
+            crate::renderer::RenderEvent::SetDividerRatio {
+                tab_id,
+                node_id: divider.node_id,
+                ratio,
+            },
+        );
+        host.set_cursor_icon(divider_cursor_icon(divider.axis));
+        return;
+    }
+
     let motion = move_terminal_pointer(host, chrome);
     update_pointer_for_hit(host, Some(motion.hit), chrome.in_tab_bar, motion.icon);
     if let Some(error) = motion.error {
@@ -193,37 +217,62 @@ fn move_terminal_pointer(
         changed: false,
         error: None,
     };
-    let ready = active_mouse_tab_is_presented(host, chrome.last_presented_tab);
-    let Some(tab) = host.input.active_tab else {
+    let active_press = host
+        .input
+        .active_tab
+        .is_some_and(|active| reported_motion_press(&host.mouse, active).is_some());
+    let locked_to_active = host.mouse.left_drag_active || active_press;
+    if !locked_to_active && let term41::split::SplitHit::Divider(divider) = chrome.split_hit {
+        if let Some(prev) = host.mouse.hovered_pane.take() {
+            super::events::notify_pointer_left(host, prev);
+        }
+        host.mouse.last_motion_position = None;
+        motion.hit = PointerHit::Divider(divider.axis);
+        motion.icon = divider_cursor_icon(divider.axis);
         return motion;
+    }
+    let (tab, pane_rect, pane_presented) = if !locked_to_active
+        && let term41::split::SplitHit::Pane { view_id, rect } = chrome.split_hit
+    {
+        (view_id, rect, chrome.hit_pane_presented)
+    } else {
+        let Some(active) = host.input.active_tab else {
+            return motion;
+        };
+        (
+            active,
+            chrome.active_pane_rect,
+            chrome.active_pane_presented,
+        )
     };
+    if let Some(prev) = host.mouse.hovered_pane.replace(tab)
+        && prev != tab
+    {
+        super::events::notify_pointer_left(host, prev);
+    }
+    let ready = pane_is_presented(host, pane_presented, chrome.last_presented_tab);
     let Some(target) = host.input.endpoints.get_mut(&tab) else {
         return motion;
     };
     let pointer = SelectionPointer {
         mouse: &host.mouse,
         layout: chrome.layout,
-        window_height: host.metrics.window_size.1,
+        rect: pane_rect,
     };
     let modifiers = reporting::mouse_modifiers(&host.keyboard);
     let shared_terminal = Arc::clone(&target.terminal);
     let mut terminal = shared_terminal.lock();
     let (selection, report, autoscroll) = target.route.with_presentation(|scene, captured| {
         let snapshot = PointerTerminalSnapshot::capture(target, &terminal, scene, pointer);
-        motion.hit = terminal_pointer_hit(
-            tab,
-            chrome.layout,
-            host.metrics.window_size,
-            pointer.mouse.pos,
-            snapshot,
-        );
+        motion.hit =
+            terminal_pointer_hit(tab, chrome.layout, pane_rect, pointer.mouse.pos, snapshot);
         if !ready {
             return (SelectionExtension::Unchanged, None, None);
         }
         if matches!(motion.hit, PointerHit::Status) {
             return (SelectionExtension::Unchanged, None, None);
         }
-        let selection = if pointer.mouse.left_drag_active {
+        let selection = if pointer.mouse.left_drag_active && host.input.active_tab == Some(tab) {
             extend_pointer_selection(pointer, target, &mut terminal, scene, captured)
         } else {
             SelectionExtension::Unchanged
@@ -250,6 +299,7 @@ fn move_terminal_pointer(
         host.mouse.selection_drag_moved = true;
         motion.changed = true;
     } else if let Some((position, motion_key)) = report {
+        let motion_key = (tab, motion_key);
         if host.mouse.last_motion_position != Some(motion_key) {
             let press = reported_motion_press(&host.mouse, tab);
             let button = press
@@ -323,18 +373,29 @@ pub(crate) fn handle_mouse_input(
     if pressed && !host.mouse.position_known {
         return;
     }
-    let (chrome, hover_cleared) = capture_pointer_button(host, pressed);
+    let (mut chrome, hover_cleared) = capture_pointer_button(host, pressed);
     if !pressed {
         host.mouse.mouse_buttons.set(button, false);
+        if button == MouseButton::Left && host.mouse.divider_drag.take().is_some() {
+            update_pointer(host);
+            return;
+        }
         if let Some(press) = host.mouse.reported_presses.remove(&button) {
             let position = if host.mouse.position_known
                 && host.input.active_tab == Some(press.tab)
-                && active_mouse_tab_is_presented(host, chrome.last_presented_tab)
-                && !matches!(pointer_hit_at(host, chrome).0, PointerHit::Find(_))
-            {
-                app_mouse_report_position_at(
+                && pane_is_presented(
+                    host,
+                    chrome.active_pane_presented,
+                    chrome.last_presented_tab,
+                )
+                && !matches!(
+                    pointer_hit_for_pane(host, chrome, press.tab, chrome.active_pane_rect).0,
+                    PointerHit::Find(_)
+                ) {
+                app_mouse_report_position_in_rect(
                     host,
                     chrome.layout,
+                    chrome.active_pane_rect,
                     host.mouse.pos.0,
                     host.mouse.pos.1,
                 )
@@ -403,16 +464,52 @@ pub(crate) fn handle_mouse_input(
     if pressed && handle_tab_bar_mouse_input(host, chrome, button) {
         return;
     }
-    let terminal_ready = !pressed || active_mouse_tab_is_presented(host, chrome.last_presented_tab);
-    let hit = if terminal_ready {
-        pointer_hit_at(host, chrome).0
-    } else {
+    if pressed
+        && button == MouseButton::Left
+        && !chrome.tab_menu_open
+        && chrome.gutter_popup_tab.is_none()
+        && let term41::split::SplitHit::Divider(divider) = chrome.split_hit
+        && let Some(tab_id) = chrome.split_tab_id
+    {
+        host.mouse.divider_drag = Some((tab_id, divider));
+        host.set_cursor_icon(divider_cursor_icon(divider.axis));
+        host.notify_interaction_changed();
+        return;
+    }
+    if pressed
+        && !chrome.tab_menu_open
+        && let term41::split::SplitHit::Pane { view_id, rect } = chrome.split_hit
+        && host.input.active_tab != Some(view_id)
+    {
+        super::events::select_input_pane(host, view_id);
+        if host.input.active_tab != Some(view_id) {
+            return;
+        }
+        chrome.active_pane_rect = rect;
+        chrome.active_pane_presented = chrome.hit_pane_presented;
+        chrome.editor_open =
+            super::command_runtime::command_editor_is_open_for_tab(&host.render, view_id);
+    }
+    let terminal_ready = !pressed
+        || pane_is_presented(
+            host,
+            chrome.active_pane_presented,
+            chrome.last_presented_tab,
+        );
+    let hit = if !terminal_ready {
         PointerHit::Other
+    } else if let term41::split::SplitHit::Divider(divider) = chrome.split_hit {
+        PointerHit::Divider(divider.axis)
+    } else {
+        match host.input.active_tab {
+            Some(active) => pointer_hit_for_pane(host, chrome, active, chrome.active_pane_rect).0,
+            None => PointerHit::Other,
+        }
     };
     if handle_popup_mouse_input(host, chrome, pressed, button, hit) == MouseHandling::Handled
         || !terminal_ready
         || handle_search_mouse_input(host, pressed, button, hit) == MouseHandling::Handled
-        || matches!(hit, PointerHit::Status) && pressed
+        || matches!(hit, PointerHit::Status | PointerHit::Divider(_)) && pressed
     {
         return;
     }
@@ -421,8 +518,13 @@ pub(crate) fn handle_mouse_input(
     }
     if finish_mouse_selection(host, pressed, button)
         || (pressed
-            && report_mouse_press_to_app(host, chrome.layout, button, term_button)
-                == MouseHandling::Handled)
+            && report_mouse_press_to_app(
+                host,
+                chrome.layout,
+                chrome.active_pane_rect,
+                button,
+                term_button,
+            ) == MouseHandling::Handled)
     {
         return;
     }
@@ -431,14 +533,15 @@ pub(crate) fn handle_mouse_input(
     }
     match button {
         MouseButton::Left => {
-            if let Some((tab, url)) =
-                start_terminal_selection(host, chrome.layout, chrome.last_presented_tab)
-                && url.split_once("://").is_some_and(|(scheme, rest)| {
-                    !rest.is_empty()
-                        && (scheme.eq_ignore_ascii_case("https")
-                            || scheme.eq_ignore_ascii_case("http"))
-                })
-            {
+            if let Some((tab, url)) = start_terminal_selection(
+                host,
+                chrome.layout,
+                chrome.active_pane_rect,
+                chrome.active_pane_presented,
+            ) && url.split_once("://").is_some_and(|(scheme, rest)| {
+                !rest.is_empty()
+                    && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+            }) {
                 super::permission_dispatch::request_permission(
                     host,
                     tab,
@@ -506,17 +609,18 @@ fn paste_or_copy_at_pointer(
     }
 }
 
-fn active_mouse_tab_is_presented(
+fn pane_is_presented(
     host: &WindowHost,
-    presented: Option<ViewId>,
+    pane_presented: bool,
+    last_presented_tab: Option<ViewId>,
 ) -> bool {
-    if host.input.active_tab == presented {
+    if pane_presented {
         return true;
     }
     if let Some(window) = &host.window {
         window.request_redraw();
     }
-    host.window.is_none() && presented.is_none()
+    host.window.is_none() && last_presented_tab.is_none()
 }
 
 pub(super) fn cancel_overlay_mouse_press(mouse: &mut super::state::MouseRuntime) {
@@ -623,7 +727,11 @@ fn handle_popup_mouse_input(
                     host.notify_interaction_changed();
                 }
                 PopupHit::Gutter(action, _)
-                    if active_mouse_tab_is_presented(host, chrome.last_presented_tab) =>
+                    if pane_is_presented(
+                        host,
+                        chrome.active_pane_presented,
+                        chrome.last_presented_tab,
+                    ) =>
                 {
                     execute_popup_action(host, action);
                 }
@@ -692,15 +800,14 @@ fn handle_search_mouse_input(
 fn search_bar_tab_at_pointer(
     tab: ViewId,
     layout: LayoutMetrics,
-    window_size: (u32, u32),
+    pane_rect: view41::ViewRect,
     pos: (f64, f64),
     rows: Option<u32>,
 ) -> Option<ViewId> {
     let rows = rows?;
-    let bar_height = layout.tab_bar_height();
-    let pitch = layout.row_pitch(window_size.1, rows, true);
-    let bounds = renderer41::overlay::search_bar_y(rows, pitch, bar_height as f32);
-    ((0.0..f64::from(window_size.0)).contains(&pos.0)
+    let pitch = layout.pane_row_pitch(pane_rect.height, rows, true);
+    let bounds = renderer41::overlay::search_bar_y(rows, pitch, pane_rect.y as f32);
+    ((f64::from(pane_rect.x)..f64::from(pane_rect.right())).contains(&pos.0)
         && (f64::from(bounds.start)..f64::from(bounds.end)).contains(&pos.1))
     .then_some(tab)
 }
@@ -732,6 +839,7 @@ pub(crate) fn execute_tab_menu_action(
 #[derive(Clone, Copy)]
 enum PointerHit {
     Popup(PopupHit),
+    Divider(term41::split::SplitAxis),
     Find(ViewId),
     Status,
     Gutter,
@@ -767,7 +875,7 @@ impl PointerTerminalSnapshot {
                 terminal,
                 scene,
                 pointer.layout,
-                pointer.window_height,
+                pointer.rect,
                 pointer.mouse.pos.1,
             ),
             alt_screen: scene.map_or_else(
@@ -785,9 +893,33 @@ fn pointer_hit_at(
     if let Some(hit) = chrome.popup_hit {
         return (PointerHit::Popup(hit), Default::default());
     }
-    let Some(tab) = host.input.active_tab else {
-        return (PointerHit::Other, Default::default());
+    if let term41::split::SplitHit::Divider(divider) = chrome.split_hit {
+        return (
+            PointerHit::Divider(divider.axis),
+            divider_cursor_icon(divider.axis),
+        );
+    }
+    let (tab, rect) = match chrome.split_hit {
+        term41::split::SplitHit::Pane { view_id, rect } => (view_id, rect),
+        _ => {
+            let Some(active) = host.input.active_tab else {
+                return (PointerHit::Other, Default::default());
+            };
+            (active, chrome.active_pane_rect)
+        }
     };
+    pointer_hit_for_pane(host, chrome, tab, rect)
+}
+
+fn pointer_hit_for_pane(
+    host: &WindowHost,
+    chrome: PointerChromeSnapshot,
+    tab: ViewId,
+    pane_rect: view41::ViewRect,
+) -> (PointerHit, winit::window::CursorIcon) {
+    if let Some(hit) = chrome.popup_hit {
+        return (PointerHit::Popup(hit), Default::default());
+    }
     let Some(target) = host.input.endpoints.get(&tab) else {
         return (PointerHit::Other, Default::default());
     };
@@ -796,17 +928,11 @@ fn pointer_hit_at(
     let pointer = SelectionPointer {
         mouse: &host.mouse,
         layout: chrome.layout,
-        window_height: host.metrics.window_size.1,
+        rect: pane_rect,
     };
     let snapshot = PointerTerminalSnapshot::capture(target, &terminal, scene.as_ref(), pointer);
     (
-        terminal_pointer_hit(
-            tab,
-            chrome.layout,
-            host.metrics.window_size,
-            host.mouse.pos,
-            snapshot,
-        ),
+        terminal_pointer_hit(tab, chrome.layout, pane_rect, host.mouse.pos, snapshot),
         terminal.modes.pointer,
     )
 }
@@ -814,24 +940,24 @@ fn pointer_hit_at(
 fn terminal_pointer_hit(
     tab: ViewId,
     layout: LayoutMetrics,
-    window_size: (u32, u32),
+    pane_rect: view41::ViewRect,
     pos: (f64, f64),
     snapshot: PointerTerminalSnapshot,
 ) -> PointerHit {
-    if let Some(tab_id) = search_bar_tab_at_pointer(
-        tab,
-        layout,
-        window_size,
-        pos,
-        snapshot.displayed_search_rows,
-    )
-    .or_else(|| search_bar_tab_at_pointer(tab, layout, window_size, pos, snapshot.live_search_rows))
+    let gutter_right = pane_rect
+        .x
+        .saturating_add(layout.gutter_width.min(pane_rect.width));
+    if let Some(tab_id) =
+        search_bar_tab_at_pointer(tab, layout, pane_rect, pos, snapshot.displayed_search_rows)
+            .or_else(|| {
+                search_bar_tab_at_pointer(tab, layout, pane_rect, pos, snapshot.live_search_rows)
+            })
     {
         PointerHit::Find(tab_id)
     } else if snapshot.over_status {
         PointerHit::Status
-    } else if (0.0..f64::from(layout.gutter_width.min(window_size.0))).contains(&pos.0)
-        && (0.0..f64::from(window_size.1)).contains(&pos.1)
+    } else if (f64::from(pane_rect.x)..f64::from(gutter_right)).contains(&pos.0)
+        && (f64::from(pane_rect.y)..f64::from(pane_rect.bottom())).contains(&pos.1)
         && !snapshot.alt_screen
     {
         PointerHit::Gutter
@@ -1999,7 +2125,7 @@ mod tests {
         let text_y = f64::from(tab_bar + 40);
         handle_cursor_moved(&mut host, 20.0, text_y, false);
         assert_eq!(host.mouse.last_cursor, Some(CursorIcon::Text));
-        assert_eq!(host.mouse.last_motion_position, Some((1, 2)));
+        assert_eq!(host.mouse.last_motion_position, Some((tab, (1, 2))));
         handle_cursor_moved(&mut host, 20.0, f64::from(tab_bar + 56), false);
         assert_eq!(host.mouse.last_cursor, Some(CursorIcon::Default));
         assert_eq!(host.mouse.last_motion_position, None);
@@ -2661,7 +2787,12 @@ mod displayed_selection_tests {
 
         for _ in 0..2 {
             let chrome = capture_pointer_chrome(&host);
-            start_terminal_selection(&mut host, chrome.layout, chrome.last_presented_tab);
+            start_terminal_selection(
+                &mut host,
+                chrome.layout,
+                chrome.active_pane_rect,
+                chrome.active_pane_presented,
+            );
             assert!(host.mouse.left_drag_active);
             handle_mouse_input(&mut host, false, MouseButton::Left, false);
         }
@@ -2690,7 +2821,12 @@ mod displayed_selection_tests {
 
         host.mouse.last_click_time = None;
         let chrome = capture_pointer_chrome(&host);
-        start_terminal_selection(&mut host, chrome.layout, chrome.last_presented_tab);
+        start_terminal_selection(
+            &mut host,
+            chrome.layout,
+            chrome.active_pane_rect,
+            chrome.active_pane_presented,
+        );
         host.mouse.pos.0 = 9.0 * 8.0;
         let layout = layout_snapshot(&host.render);
         assert!(extend_selection_to_mouse(&mut host, layout));
@@ -3090,6 +3226,544 @@ mod displayed_selection_tests {
                     .as_deref(),
                 Some("visible text\nsecond")
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn split_pane_mouse_focus_divider_drag_and_unfocused_wheel() {
+        use term41::split::SplitAxis;
+        use terminal41::test_support::TestTerm;
+
+        let (mut host, _) = super::super::test_support::headless_host();
+        let (tx, events) = std::sync::mpsc::channel();
+        host.render.event_tx = tx;
+        let [left, right] = [ViewId(1), ViewId(2)];
+        let tab_id = TabId(10);
+
+        let mut left_term = TestTerm::new(40, 20, 100, 16, 8);
+        for i in 0..30 {
+            left_term.process(format!("left line {i}\r\n").as_bytes());
+        }
+        let mut right_term = TestTerm::new(40, 20, 100, 16, 8);
+        for i in 0..30 {
+            right_term.process(format!("right line {i}\r\n").as_bytes());
+        }
+        right_term.process(b"\x1b[?1000h\x1b[?1006h");
+
+        let (left_ep, _left_pty, _left_worker) =
+            super::super::test_support::test_running_pty(left, left_term.inner, "exec cat");
+        let (right_ep, _right_pty, mut right_reader) =
+            super::super::test_support::ready_echo_pty(right, right_term.inner);
+        host.input.endpoints.insert(left, left_ep);
+        host.input.endpoints.insert(right, right_ep);
+        host.input.active_tab = Some(left);
+        host.metrics.window_size = (800, 400);
+
+        let bar_h = renderer41::layout::tab_bar_height(16);
+        let content_rect = view41::ViewRect::new(0, bar_h, 800, 400 - bar_h);
+        let constraints = crate::split_state::layout_constraints(8, 16, 0, 2);
+        let (divider_x, right_rect) = {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.gutter_width = 0;
+            state.tab_count = 1;
+            state.pane_divider_width = 2;
+            state.splits.add_single_tab(tab_id, left, None);
+            assert!(state.splits.split_pane(left, SplitAxis::Horizontal, right));
+            state.splits.focus_pane(left);
+            state.tab_order = vec![tab_id];
+            state.active_tab_bar_id = Some(tab_id);
+            state.visible_panes = vec![left, right];
+            state.last_presented_tab = Some(left);
+            state.active_split_layout =
+                state
+                    .splits
+                    .layout_for_pane(left, content_rect, constraints);
+            state.presented_split_layout = state.active_split_layout.clone();
+            let div = state.active_split_layout.dividers[0];
+            let right_rect = state.active_split_layout.pane_rect(right).unwrap();
+            (f64::from(div.rect.x), right_rect)
+        };
+
+        // Hovering the vertical divider sets the column-resize cursor.
+        handle_cursor_moved(&mut host, divider_x, f64::from(bar_h + 40), false);
+        assert_eq!(
+            host.mouse.last_cursor,
+            Some(winit::window::CursorIcon::ColResize)
+        );
+
+        // Dragging the divider emits SetDividerRatio and ends cleanly on
+        // release.
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        assert!(host.mouse.divider_drag.is_some());
+        handle_cursor_moved(&mut host, divider_x + 120.0, f64::from(bar_h + 40), false);
+        let dragged_ratio = events
+            .try_iter()
+            .find_map(|event| match event {
+                RenderEvent::SetDividerRatio { ratio, .. } => Some(ratio),
+                _ => None,
+            })
+            .expect("divider drag emits SetDividerRatio");
+        assert!(dragged_ratio > 0.6);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert!(host.mouse.divider_drag.is_none());
+
+        // Wheel over the unfocused `left` pane after focusing `right` scrolls
+        // `left` without stealing keyboard focus from `right`.
+        let click_x = f64::from(right_rect.x + 12);
+        let click_y = f64::from(right_rect.y + 8);
+        handle_cursor_moved(&mut host, click_x, click_y, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert_eq!(host.input.active_tab, Some(right));
+        assert!(events.try_iter().any(|event| matches!(
+            event,
+            RenderEvent::FocusPane(id, _) if id == right
+        )));
+
+        // The click on `right` reported local pane coordinates (col 2, row 1),
+        // not window-global coordinates offset by `right_rect.x`.
+        let timeout = Duration::from_secs(5);
+        let right_writer = &mut host.input.endpoints.get_mut(&right).unwrap().writer;
+        right_writer.write(b"|").unwrap();
+        let reported = super::super::test_support::read_pty_until(&mut right_reader, b"|", timeout);
+        assert_eq!(reported, b"\x1b[<0;2;1M\x1b[<0;2;1m|");
+
+        // Scrolling over unfocused `left` scrolls `left` while `right` stays
+        // focused, and wakes `left`'s terminal worker so its published snapshot
+        // updates without needing another event.
+        assert_eq!(
+            host.input.endpoints[&left]
+                .snapshot_output
+                .lock()
+                .read()
+                .viewport_offset,
+            0
+        );
+        handle_cursor_moved(&mut host, 40.0, f64::from(bar_h + 40), false);
+        super::handle_mouse_wheel(&mut host, 0.0, 2.0, false);
+        assert_eq!(host.input.active_tab, Some(right));
+        assert!(
+            terminal41::view::viewport_offset(host.input.endpoints[&left].terminal.lock().active())
+                > 0
+        );
+        let deadline = Instant::now() + timeout;
+        while host.input.endpoints[&left]
+            .snapshot_output
+            .lock()
+            .read()
+            .viewport_offset
+            == 0
+        {
+            assert!(
+                Instant::now() < deadline,
+                "scrolling an unfocused pane must wake its terminal worker to publish the new \
+                 viewport"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn split_mouse_guards_unpresented_unzoom_divider_buttons_and_sibling_motion() {
+        use term41::split::SplitAxis;
+        use terminal41::test_support::TestTerm;
+
+        let (mut host, _) = super::super::test_support::headless_host();
+        let [left, right] = [ViewId(1), ViewId(2)];
+        let tab_id = TabId(10);
+
+        let mut left_term = TestTerm::new(40, 20, 100, 16, 8);
+        left_term.clipboard = clip41::Clipboard::in_memory();
+        left_term.clipboard.set(ClipboardKind::Clipboard, "CLIP");
+        left_term.clipboard.set(ClipboardKind::Primary, "PRIM");
+        left_term.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
+        let mut right_term = TestTerm::new(40, 20, 100, 16, 8);
+        right_term.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
+
+        let (left_ep, _left_pty, mut left_reader) =
+            super::super::test_support::ready_echo_pty(left, left_term.inner);
+        let (right_ep, _right_pty, mut right_reader) =
+            super::super::test_support::ready_echo_pty(right, right_term.inner);
+        host.input.endpoints.insert(left, left_ep);
+        host.input.endpoints.insert(right, right_ep);
+        host.metrics.window_size = (800, 400);
+
+        let bar_h = renderer41::layout::tab_bar_height(16);
+        let content_rect = view41::ViewRect::new(0, bar_h, 800, 400 - bar_h);
+        let constraints = crate::split_state::layout_constraints(8, 16, 0, 2);
+        let (split_layout, divider_x, left_rect, right_rect) = {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.gutter_width = 0;
+            state.tab_count = 1;
+            state.pane_divider_width = 2;
+            state.splits.add_single_tab(tab_id, left, None);
+            assert!(state.splits.split_pane(left, SplitAxis::Horizontal, right));
+            state.splits.focus_pane(right);
+            state.tab_order = vec![tab_id];
+            state.active_tab_bar_id = Some(tab_id);
+            state.visible_panes = vec![left, right];
+            // Last presented frame was zoomed `left` (empty
+            // presented_split_layout), while `active_split_layout` already
+            // published unzoomed `[left, right]`.
+            state.last_presented_tab = Some(left);
+            state.active_split_layout =
+                state
+                    .splits
+                    .layout_for_pane(right, content_rect, constraints);
+            let layout = state.active_split_layout.clone();
+            let div = layout.dividers[0];
+            (
+                layout.clone(),
+                f64::from(div.rect.x),
+                layout.pane_rect(left).unwrap(),
+                layout.pane_rect(right).unwrap(),
+            )
+        };
+        host.input.active_tab = Some(right);
+        let timeout = Duration::from_secs(5);
+
+        // 1. Before the unzoomed split frame presents, mouse events must not
+        // reach `right`.
+        handle_cursor_moved(
+            &mut host,
+            f64::from(right_rect.x + 12),
+            f64::from(right_rect.y + 8),
+            false,
+        );
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        host.input
+            .endpoints
+            .get_mut(&right)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(
+            super::super::test_support::read_pty_until(&mut right_reader, b"|", timeout),
+            b"|"
+        );
+
+        // Now present the unzoomed split layout.
+        host.render.input_state.lock().presented_split_layout = split_layout;
+
+        // 2. Moving directly from local cell (2, 1) in `left` to local cell
+        // (2, 1) in `right` must deliver motion to both panes.
+        handle_cursor_moved(
+            &mut host,
+            f64::from(left_rect.x + 12),
+            f64::from(left_rect.y + 8),
+            false,
+        );
+        handle_cursor_moved(
+            &mut host,
+            f64::from(right_rect.x + 12),
+            f64::from(right_rect.y + 8),
+            false,
+        );
+        host.input
+            .endpoints
+            .get_mut(&left)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        host.input
+            .endpoints
+            .get_mut(&right)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(
+            super::super::test_support::read_pty_until(&mut left_reader, b"|", timeout),
+            b"\x1b[<35;2;1M|"
+        );
+        assert_eq!(
+            super::super::test_support::read_pty_until(&mut right_reader, b"|", timeout),
+            b"\x1b[<35;2;1M|"
+        );
+
+        // 3. Right- or middle-clicking a split divider must not paste into the
+        // active pane.
+        host.input.active_tab = Some(left);
+        host.input.endpoints[&left]
+            .terminal
+            .lock()
+            .modes
+            .mouse_tracking = terminal41::MouseTracking::Off;
+        handle_cursor_moved(&mut host, divider_x, f64::from(bar_h + 40), false);
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            handle_mouse_input(&mut host, true, button, false);
+            handle_mouse_input(&mut host, false, button, false);
+            assert!(host.input.endpoints[&left].pending_local_paste.is_none());
+        }
+        host.input
+            .endpoints
+            .get_mut(&left)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        // 4. Switching to another split tab before it presents must not allow
+        // dragging the previous tab's presented divider.
+        let other_pane = ViewId(3);
+        let other_tab = TabId(20);
+        let (other_ep, _other_pty, _other_reader) =
+            super::super::test_support::ready_echo_pty(other_pane, TestTerm::new_80x24().inner);
+        host.input.endpoints.insert(other_pane, other_ep);
+        {
+            let mut state = host.render.input_state.lock();
+            state.splits.add_single_tab(other_tab, other_pane, None);
+            state.tab_order.push(other_tab);
+            state.tab_count = 2;
+        }
+        host.input.active_tab = Some(other_pane);
+        handle_cursor_moved(&mut host, divider_x, f64::from(bar_h + 40), false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        assert!(host.mouse.divider_drag.is_none());
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+
+        // 5. Leaving the window from a hovered unfocused pane delivers
+        // PointerLeft so its DEC locator forgets the stale position.
+        host.input.active_tab = Some(left);
+        terminal41::TerminalProcessor::new().process_bytes(
+            &mut host.input.endpoints[&right].terminal.lock(),
+            b"\x1b[1;2'z",
+        );
+        handle_cursor_moved(
+            &mut host,
+            f64::from(right_rect.x + 12),
+            f64::from(right_rect.y + 8),
+            false,
+        );
+        let before = terminal41::TerminalProcessor::new()
+            .process_bytes(
+                &mut host.input.endpoints[&right].terminal.lock(),
+                b"\x1b['|",
+            )
+            .host_bytes;
+        assert_eq!(before, b"\x1b[1;0;1;2;1&w");
+        host.handle_window_event(
+            winit::event::WindowEvent::CursorLeft {
+                device_id: winit::event::DeviceId::dummy(),
+            },
+            false,
+        );
+        let after = terminal41::TerminalProcessor::new()
+            .process_bytes(
+                &mut host.input.endpoints[&right].terminal.lock(),
+                b"\x1b['|",
+            )
+            .host_bytes;
+        assert_eq!(after, b"\x1b[0&w");
+
+        // 6. Switching to another tab while hovering an unfocused pane also
+        // delivers PointerLeft so the hidden pane forgets its locator position.
+        handle_cursor_moved(
+            &mut host,
+            f64::from(right_rect.x + 12),
+            f64::from(right_rect.y + 8),
+            false,
+        );
+        let hovered_before_switch = terminal41::TerminalProcessor::new()
+            .process_bytes(
+                &mut host.input.endpoints[&right].terminal.lock(),
+                b"\x1b['|",
+            )
+            .host_bytes;
+        assert_eq!(hovered_before_switch, b"\x1b[1;0;1;2;1&w");
+        super::super::events::select_input_tab(&mut host, other_tab);
+        assert!(
+            host.input.endpoints[&right]
+                .terminal
+                .lock()
+                .is_view_hidden()
+        );
+        let hidden_after_switch = terminal41::TerminalProcessor::new()
+            .process_bytes(
+                &mut host.input.endpoints[&right].terminal.lock(),
+                b"\x1b['|",
+            )
+            .host_bytes;
+        assert_eq!(hidden_after_switch, b"\x1b[0&w");
+
+        // 7. While a split launch is pending (`active_tab == None`,
+        // `new_tab_input.is_some()`), clicking a visible presented pane
+        // refocuses it and cancels the pending launch input queue.
+        super::super::events::select_input_tab(&mut host, tab_id);
+        super::super::events::select_input_pane(&mut host, left);
+        assert_eq!(host.input.active_tab, Some(left));
+        super::super::events::request_split_pane(&mut host, left, SplitAxis::Horizontal);
+        assert_eq!(host.input.active_tab, None);
+        assert!(host.input.new_tab_input.is_some());
+        handle_cursor_moved(
+            &mut host,
+            f64::from(right_rect.x + 12),
+            f64::from(right_rect.y + 8),
+            false,
+        );
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert_eq!(host.input.active_tab, Some(right));
+        assert!(host.input.new_tab_input.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scrolling_sibling_pane_dismisses_gutter_popup_and_wakes_popup_owner() {
+        use term41::split::SplitAxis;
+
+        let (mut host, _) = headless_host();
+        let [left, right] = [ViewId(1), ViewId(2)];
+        let tab_id = TabId(10);
+
+        let mut left_term = TestTerm::new(40, 3, 100, 16, 8);
+        left_term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi\x1b]133;C\x07hi\x1b]133;D;0\x07");
+        left_term.process(b"\x1b]133;A\x07$ next");
+
+        let mut right_term = TestTerm::new(40, 10, 100, 16, 8);
+        for i in 0..25 {
+            right_term.process(format!("right line {i}\r\n").as_bytes());
+        }
+
+        let (left_ep, _left_pty, _left_worker) =
+            super::super::test_support::test_running_pty(left, left_term.inner, "exec cat");
+        let (right_ep, _right_pty, _right_worker) =
+            super::super::test_support::test_running_pty(right, right_term.inner, "exec cat");
+        host.input.endpoints.insert(left, left_ep);
+        host.input.endpoints.insert(right, right_ep);
+        host.input.active_tab = Some(left);
+        host.metrics.window_size = (800, 400);
+
+        let bar_h = renderer41::layout::tab_bar_height(16);
+        let content_rect = view41::ViewRect::new(0, bar_h, 800, 400 - bar_h);
+        let constraints = crate::split_state::layout_constraints(8, 16, 12, 2);
+        let (left_rect, right_rect) = {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.gutter_width = 12;
+            state.tab_count = 1;
+            state.pane_divider_width = 2;
+            state.splits.add_single_tab(tab_id, left, None);
+            assert!(state.splits.split_pane(left, SplitAxis::Horizontal, right));
+            state.splits.focus_pane(left);
+            state.tab_order = vec![tab_id];
+            state.active_tab_bar_id = Some(tab_id);
+            state.visible_panes = vec![left, right];
+            state.last_presented_tab = Some(left);
+            state.active_split_layout =
+                state
+                    .splits
+                    .layout_for_pane(left, content_rect, constraints);
+            state.presented_split_layout = state.active_split_layout.clone();
+            (
+                state.active_split_layout.pane_rect(left).unwrap(),
+                state.active_split_layout.pane_rect(right).unwrap(),
+            )
+        };
+
+        // Open a gutter popup on `left`, which selects the command block and
+        // publishes a snapshot with highlighted rows.
+        host.mouse.pos = (f64::from(left_rect.x + 4), f64::from(left_rect.y + 8));
+        let chrome = capture_pointer_chrome(&host);
+        assert!(open_gutter_popup(&mut host, chrome));
+        assert!(
+            host.input.endpoints[&left].terminal.lock().has_selection(),
+            "open_gutter_popup did not select command on left"
+        );
+        host.input.endpoints[&left].terminal_thread.notify();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !host.input.endpoints[&left]
+            .snapshot_output
+            .lock()
+            .read()
+            .rows
+            .iter()
+            .any(|row| row.selected.contains(&true))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "popup owner did not publish highlighted selection"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Scroll over unfocused sibling `right`. That dismisses `left`'s popup
+        // and must wake `left`'s worker so the highlight clears from `left`'s
+        // published snapshot too.
+        handle_cursor_moved(
+            &mut host,
+            f64::from(right_rect.x + 24),
+            f64::from(right_rect.y + 24),
+            false,
+        );
+        super::handle_mouse_wheel(&mut host, 0.0, 2.0, false);
+        assert!(host.render.input_state.lock().gutter_popup.is_none());
+
+        let clear_deadline = Instant::now() + Duration::from_secs(2);
+        while host.input.endpoints[&left]
+            .snapshot_output
+            .lock()
+            .read()
+            .rows
+            .iter()
+            .any(|row| row.selected.contains(&true))
+        {
+            assert!(
+                Instant::now() < clear_deadline,
+                "popup owner worker did not publish cleared selection after sibling scroll"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Re-open the gutter popup on `left` and move focus to sibling `right`
+        // via `select_input_pane`. Dismissing the popup during pane focus
+        // change must also wake `left`'s worker to clear its published
+        // highlight.
+        host.mouse.pos = (f64::from(left_rect.x + 4), f64::from(left_rect.y + 8));
+        let chrome = capture_pointer_chrome(&host);
+        assert!(open_gutter_popup(&mut host, chrome));
+        host.input.endpoints[&left].terminal_thread.notify();
+        let highlight_deadline = Instant::now() + Duration::from_secs(2);
+        while !host.input.endpoints[&left]
+            .snapshot_output
+            .lock()
+            .read()
+            .rows
+            .iter()
+            .any(|row| row.selected.contains(&true))
+        {
+            assert!(
+                Instant::now() < highlight_deadline,
+                "popup owner did not publish highlighted selection before focus switch"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        super::super::events::select_input_pane(&mut host, right);
+        assert!(host.render.input_state.lock().gutter_popup.is_none());
+        let focus_clear_deadline = Instant::now() + Duration::from_secs(2);
+        while host.input.endpoints[&left]
+            .snapshot_output
+            .lock()
+            .read()
+            .rows
+            .iter()
+            .any(|row| row.selected.contains(&true))
+        {
+            assert!(
+                Instant::now() < focus_clear_deadline,
+                "popup owner worker did not publish cleared selection after pane focus switch"
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 }

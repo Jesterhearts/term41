@@ -1029,9 +1029,12 @@ fn first_paint_is_recorded_once_in_either_presenter_order() {
             .finish();
         let tab_bar = || PresentedTabBar::new(640, 8, 16, Vec::new(), &[]);
         let software = || {
-            shared
-                .lock()
-                .record_terminal_presentation(tab_id, tab_bar(), false);
+            shared.lock().record_terminal_presentation(
+                tab_id,
+                tab_bar(),
+                term41::split::SplitLayout::default(),
+                false,
+            );
         };
         let samples = || {
             std::fs::read_to_string(trace.path())
@@ -1073,6 +1076,7 @@ fn first_paint_is_recorded_once_in_either_presenter_order() {
                             None,
                         ),
                     }],
+                    split_layout: term41::split::SplitLayout::default(),
                     tab_bar: tab_bar(),
                 },
                 PresentedScene {

@@ -244,6 +244,11 @@ impl WindowHost {
                         open_or_queue_input_tab(self, NewTabEvent::OpenFromShortcut);
                     }
                 }
+                NewTabEvent::Split(axis) => {
+                    if let Some(active) = self.input.active_tab {
+                        request_split_pane(self, active, axis);
+                    }
+                }
             }
         }
         self.keyboard.modifiers = modifiers;
@@ -270,6 +275,9 @@ impl WindowHost {
             *watch = Default::default();
         }
         self.input.closing_tabs.remove(&tab_id);
+        if self.mouse.hovered_pane == Some(tab_id) {
+            self.mouse.hovered_pane = None;
+        }
         if self.input.active_tab == Some(tab_id) {
             crate::window_host::mouse::cancel_overlay_mouse_press(&mut self.mouse);
         }
@@ -486,6 +494,82 @@ pub(crate) fn select_input_tab(
     );
 }
 
+pub(crate) fn select_input_pane(
+    host: &mut WindowHost,
+    pane_id: ViewId,
+) {
+    if !host.input.can_select_tab(pane_id) {
+        return;
+    }
+    let focus_request = host.begin_tab_focus();
+    let abandoned_input = host.input.new_tab_input.take();
+    if abandoned_input
+        .as_ref()
+        .is_some_and(crate::window_host::NewTabInput::has_queued_events)
+    {
+        show_toast(host, "Queued actions canceled when switching panes");
+    }
+    if abandoned_input.is_some() && host.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
+        host.keyboard.ime_owner = Some(ImeOwner::Canceled);
+    }
+    host.render.input_state.lock().splits.focus_pane(pane_id);
+    set_input_tab(host, Some(pane_id));
+    send(&host.render, RenderEvent::FocusPane(pane_id, focus_request));
+}
+
+pub(crate) fn request_split_pane(
+    host: &mut WindowHost,
+    target: ViewId,
+    axis: term41::split::SplitAxis,
+) {
+    if let Some(input) = &mut host.input.new_tab_input {
+        input.push(NewTabEvent::Split(axis));
+        return;
+    }
+    let Some(endpoint) = host.input.endpoints.get(&target) else {
+        return;
+    };
+    let launch = launch_from_endpoint(endpoint, None);
+    host.input.new_tab_input = Some(Default::default());
+    let focus_request = host.begin_tab_focus();
+    activate_input_tab(host, None);
+    send(
+        &host.render,
+        RenderEvent::SplitPane {
+            target,
+            axis,
+            launch,
+            focus_request,
+        },
+    );
+}
+
+pub(crate) fn request_close_pane(
+    host: &mut WindowHost,
+    view_id: ViewId,
+) {
+    let (is_split, owner_tab) = {
+        let state = host.render.input_state.lock();
+        (
+            state.splits.is_pane_split(view_id),
+            state.splits.tab_id_for_pane(view_id),
+        )
+    };
+    if !is_split {
+        if let Some(owner_tab) = owner_tab {
+            request_close_tab(host, owner_tab);
+        }
+        return;
+    }
+    if !host.input.closing_tabs.insert(view_id) {
+        return;
+    }
+    if host.input.active_tab == Some(view_id) {
+        set_input_tab(host, None);
+    }
+    send(&host.render, RenderEvent::ClosePane(view_id));
+}
+
 pub(crate) fn request_close_tab(
     host: &mut WindowHost,
     tab_id: TabId,
@@ -662,7 +746,7 @@ pub(super) fn sync_window_visibility(host: &mut WindowHost) {
     }
 }
 
-pub(super) fn sync_all_tab_visibilities(host: &WindowHost) {
+pub(super) fn sync_all_tab_visibilities(host: &mut WindowHost) {
     let visible = if host.input.window_hidden {
         Vec::new()
     } else if let Some(active) = host.input.active_tab {
@@ -674,6 +758,12 @@ pub(super) fn sync_all_tab_visibilities(host: &WindowHost) {
     } else {
         Vec::new()
     };
+    if let Some(hovered) = host.mouse.hovered_pane
+        && !visible.contains(&hovered)
+    {
+        host.mouse.hovered_pane = None;
+        super::notify_pointer_left(host, hovered);
+    }
     for (&pane_id, endpoint) in &host.input.endpoints {
         let hidden = !visible.contains(&pane_id);
         if endpoint.terminal.lock().set_view_hidden(hidden) {

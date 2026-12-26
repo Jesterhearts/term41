@@ -239,6 +239,7 @@ impl WindowHost {
         }
         if !matches!(scope, InteractionResetScope::CursorLeft) {
             super::selection::stop_selection_drag(&mut self.mouse);
+            self.mouse.divider_drag = None;
         }
         if !matches!(scope, InteractionResetScope::ModalOpen) {
             self.mouse.last_motion_position = None;

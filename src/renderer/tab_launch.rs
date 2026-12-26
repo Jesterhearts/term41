@@ -7,6 +7,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use config41::config_snapshot;
+use term41::split::SplitAxis;
+use view41::ViewId;
 
 #[cfg(test)]
 use super::RenderHost;
@@ -23,9 +25,15 @@ use crate::window_host::CloseMessage;
 use crate::window_host::TabLifecycleMessage;
 use crate::window_host::WindowMessage;
 
+struct QueuedTabLaunch {
+    launch: session::SessionLaunch,
+    focus_request: u64,
+    split_target: Option<(ViewId, SplitAxis)>,
+}
+
 #[derive(Default)]
 pub(super) struct TabLaunches {
-    queued: VecDeque<(session::SessionLaunch, u64)>,
+    queued: VecDeque<QueuedTabLaunch>,
     pending: Option<PendingTabLaunch>,
     last_unhandled_failure: Option<u64>,
 }
@@ -56,6 +64,7 @@ fn acquire_tab_launch_worker(
 
 struct PendingTabLaunch {
     focus_request: u64,
+    split_target: Option<(ViewId, SplitAxis)>,
     start: SessionSpawnGuard,
     result: mpsc::Receiver<(Instant, Result<session::Session, LaunchFailure>)>,
 }
@@ -63,6 +72,7 @@ struct PendingTabLaunch {
 fn spawn_tab_launch_worker(
     worker: runtime41::SlotPermit<'static>,
     focus_request: u64,
+    split_target: Option<(ViewId, SplitAxis)>,
     deadline: Instant,
     wake: Arc<term41::RenderWake>,
     prepare: impl FnOnce(&SessionSpawn) -> Result<session::Session, LaunchFailure> + Send + 'static,
@@ -82,6 +92,7 @@ fn spawn_tab_launch_worker(
     })?;
     Ok(PendingTabLaunch {
         focus_request,
+        split_target,
         start,
         result,
     })
@@ -92,11 +103,14 @@ impl SessionState {
         &mut self,
         launch: &session::SessionLaunch,
         focus_request: u64,
+        split_target: Option<(ViewId, SplitAxis)>,
     ) {
         if self.tab_launches.queued.len() < 128 {
-            self.tab_launches
-                .queued
-                .push_back((launch.clone(), focus_request));
+            self.tab_launches.queued.push_back(QueuedTabLaunch {
+                launch: launch.clone(),
+                focus_request,
+                split_target,
+            });
         } else {
             self.report_tab_launch_failure(
                 focus_request,
@@ -138,20 +152,21 @@ impl SessionState {
                 )),
             };
             let focus_request = pending.focus_request;
+            let split_target = pending.split_target;
             self.tab_launches.pending.take();
             match result {
-                Ok(session) => self.install_new_tab(session, focus_request),
+                Ok(session) => self.install_new_tab(session, focus_request, split_target),
                 Err(error) => self.report_tab_launch_failure(focus_request, error),
             }
         }
-        while let Some((launch, focus_request)) = self.tab_launches.queued.pop_front() {
-            match self.start_tab_launch(launch, focus_request) {
+        while let Some(queued) = self.tab_launches.queued.pop_front() {
+            match self.start_tab_launch(queued.launch, queued.focus_request, queued.split_target) {
                 Ok(pending) => {
                     self.tab_launches.pending = Some(pending);
                     break;
                 }
                 Err(error) => self.report_tab_launch_failure(
-                    focus_request,
+                    queued.focus_request,
                     LaunchFailure::NotStarted(error.to_string()),
                 ),
             }
@@ -187,27 +202,65 @@ impl SessionState {
         }
     }
 
+    fn initial_split_grid(
+        &self,
+        target: ViewId,
+        axis: SplitAxis,
+    ) -> Option<(u32, u32)> {
+        let content_rect = self.active_content_rect()?;
+        let constraints = self.layout_constraints();
+        let target_rect = self
+            .splits
+            .layout_for_pane(target, content_rect, constraints)
+            .pane_rect(target)
+            .unwrap_or(content_rect);
+        let (width, height) = match axis {
+            SplitAxis::Horizontal => (
+                target_rect.width.saturating_sub(constraints.divider_px) / 2,
+                target_rect.height,
+            ),
+            SplitAxis::Vertical => (
+                target_rect.width,
+                target_rect.height.saturating_sub(constraints.divider_px) / 2,
+            ),
+        };
+        Some(view41::view_grid_dimensions(
+            &self.font_system,
+            self.config.gutter,
+            (width, height),
+        ))
+    }
+
     fn start_tab_launch(
         &self,
         launch: session::SessionLaunch,
         focus_request: u64,
+        split_target: Option<(ViewId, SplitAxis)>,
     ) -> std::io::Result<PendingTabLaunch> {
         let worker = acquire_tab_launch_worker(&TAB_LAUNCH_WORKERS)?;
         let deadline = Instant::now() + TAB_LAUNCH_TIMEOUT;
         let id = session::next_view_id();
-        let grid = self.current_window_grid_size();
+        let grid = match split_target {
+            Some((target, axis)) if self.splits.contains_pane(target) => {
+                self.initial_split_grid(target, axis)
+            }
+            _ => self.current_window_grid_size(),
+        };
         let (cols, rows) = grid.unwrap_or_else(|| config41::WindowDimensions::default().grid());
         let mut session_config = self.config.clone();
         let configured_editor = session_config.command_editor.enabled;
         let runtime_editor = self.input_state.lock().command_editor_config.enabled;
         let launch_directory = self.launch_directory.clone();
-        let resize_epoch = grid.map(|_| self.window_resize_epoch);
+        let resize_epoch = grid
+            .filter(|_| split_target.is_none())
+            .map(|_| self.window_resize_epoch);
         let fonts = self.font_system.fork();
         let wake = self.render_thread_handle.clone();
         let events = self.proxy.event_sender();
         spawn_tab_launch_worker(
             worker,
             focus_request,
+            split_target,
             deadline,
             wake.clone(),
             move |spawn| {
@@ -250,6 +303,7 @@ impl SessionState {
         &mut self,
         session: session::Session,
         focus_request: u64,
+        split_target: Option<(ViewId, SplitAxis)>,
     ) {
         let id = session.tab.id;
         let latest = config_snapshot();
@@ -257,21 +311,35 @@ impl SessionState {
         let first_tab = self.tabs.is_empty();
         let requested_focus = {
             let state = self.input_state.lock();
-            let requested_focus = state.tab_focus_generation == focus_request;
-            if first_tab || requested_focus {
-                self.active_tab_id = id;
-            }
-            requested_focus
+            state.tab_focus_generation == focus_request
         };
         let active = first_tab || requested_focus;
-        if !active || self.current_window_grid_size().is_none() {
+        let previous_focus = split_target
+            .and_then(|(target, _)| self.splits.tab_for_pane(target))
+            .map(crate::split_state::SplitTab::focused_pane);
+        let split_installed =
+            split_target.is_some_and(|(target, axis)| self.splits.split_pane(target, axis, id));
+        if !split_installed {
+            self.splits.add_single_tab(session::next_tab_id(), id, None);
+        }
+        if active {
+            self.active_tab_id = id;
+            self.splits.focus_pane(id);
+        } else if split_installed && let Some(previous) = previous_focus {
+            // Keep the target tab's existing focused pane when this launch no
+            // longer owns focus, even if the user switched to another tab.
+            self.splits.focus_pane(previous);
+        }
+        let in_active_tab =
+            self.splits.tab_id_for_pane(self.active_tab_id) == self.splits.tab_id_for_pane(id);
+        if (!active && !in_active_tab) || self.current_window_grid_size().is_none() {
             update_terminal_cell_dimensions(&session.tab, &self.font_system);
         }
         self.tabs.push(session.tab);
-        self.splits.add_single_tab(session::next_tab_id(), id, None);
-        if active {
+        if active || in_active_tab {
             self.reconcile_active_tab_grid();
         } else {
+            self.sync_pane_host_resize_permissions();
             self.sync_input_state();
         }
 
@@ -343,10 +411,17 @@ mod tests {
             window.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
             let event = renderer.session.event_rx.try_recv().unwrap();
             renderer.handle_render_event(&event);
-            let (_, focus_request) = renderer.session.tab_launches.queued.pop_front().unwrap();
+            let focus_request = renderer
+                .session
+                .tab_launches
+                .queued
+                .pop_front()
+                .unwrap()
+                .focus_request;
             let (finish, result) = mpsc::channel();
             renderer.session.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request,
+                split_target: None,
                 start: SessionSpawnGuard::new(Instant::now() + TAB_LAUNCH_TIMEOUT),
                 result,
             });
@@ -448,11 +523,18 @@ mod tests {
             assert!(!route.reported_exit.load(Ordering::Acquire));
             assert!(messages.try_recv().is_err());
 
-            let (_, focus_request) = renderer.session.tab_launches.queued.pop_front().unwrap();
+            let focus_request = renderer
+                .session
+                .tab_launches
+                .queued
+                .pop_front()
+                .unwrap()
+                .focus_request;
             let (finish, result) = mpsc::channel();
             let spawn = Arc::new(SessionSpawn::default());
             renderer.session.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request,
+                split_target: None,
                 start: SessionSpawnGuard {
                     deadline: Instant::now() + TAB_LAUNCH_TIMEOUT,
                     spawn: spawn.clone(),
@@ -593,6 +675,7 @@ mod tests {
             let (finish, result) = mpsc::channel();
             renderer.session.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request,
+                split_target: None,
                 start: SessionSpawnGuard::new(Instant::now() + TAB_LAUNCH_TIMEOUT),
                 result,
             });
@@ -681,10 +764,17 @@ mod tests {
                 panic!("expected a replacement launch");
             };
             renderer.handle_render_event(&event);
-            let (_, focus_request) = renderer.session.tab_launches.queued.pop_front().unwrap();
+            let focus_request = renderer
+                .session
+                .tab_launches
+                .queued
+                .pop_front()
+                .unwrap()
+                .focus_request;
             let (finish, result) = mpsc::channel();
             renderer.session.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request,
+                split_target: None,
                 start: SessionSpawnGuard::new(Instant::now() + TAB_LAUNCH_TIMEOUT),
                 result,
             });
@@ -796,6 +886,7 @@ mod tests {
             spawn_tab_launch_worker(
                 acquire_tab_launch_worker(&WORKERS).unwrap(),
                 7,
+                None,
                 deadline,
                 Default::default(),
                 move |spawn| {
@@ -866,6 +957,7 @@ mod tests {
         let mut pending = spawn_tab_launch_worker(
             acquire_tab_launch_worker(&WORKERS).unwrap(),
             7,
+            None,
             deadline,
             Default::default(),
             move |spawn| {
@@ -951,6 +1043,7 @@ mod tests {
             );
             renderer.session.tab_launches.pending = Some(PendingTabLaunch {
                 focus_request: 7,
+                split_target: None,
                 start: SessionSpawnGuard::new(Instant::now() + Duration::from_millis(20)),
                 result,
             });
@@ -1020,6 +1113,7 @@ mod tests {
                     ..Default::default()
                 },
                 0,
+                None,
             )
             .unwrap();
         let (_, session) = pending.result.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1027,7 +1121,7 @@ mod tests {
         let id = session.tab.id;
         renderer
             .session
-            .install_new_tab(session, pending.focus_request);
+            .install_new_tab(session, pending.focus_request, None);
         assert_eq!(renderer.session.active_tab_id, id);
         let endpoint = events
             .try_iter()

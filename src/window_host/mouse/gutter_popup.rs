@@ -84,7 +84,7 @@ pub(super) fn open_gutter_popup(
     // belongs to the frame the user clicked.
     let presented = target.route.presented_scene();
     let frame_missing =
-        host.window.is_some() && (chrome.last_presented_tab != Some(tab_id) || presented.is_none());
+        host.window.is_some() && (!chrome.active_pane_presented || presented.is_none());
     let previous_popup_tab = chrome.gutter_popup_tab;
     let frame_stale = presented
         .as_ref()
@@ -98,7 +98,7 @@ pub(super) fn open_gutter_popup(
     let screen_row = terminal_mouse_position(
         terminal,
         chrome.layout,
-        host.metrics.window_size.1,
+        chrome.active_pane_rect,
         host.mouse.pos,
     )
     .row;

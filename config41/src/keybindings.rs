@@ -60,6 +60,41 @@ pub enum Action {
     /// Open a new tab in the current window. The new session inherits the
     /// active tab's working directory (via OSC 7) when available.
     NewTab,
+    /// Split the active pane side by side, opening a new pane to the right.
+    SplitRight,
+    /// Split the active pane top to bottom, opening a new pane below.
+    SplitDown,
+    /// Close the active pane. If it is the only pane in its tab, close the tab.
+    ClosePane,
+    /// Move focus to the nearest split pane to the left.
+    FocusPaneLeft,
+    /// Move focus to the nearest split pane to the right.
+    FocusPaneRight,
+    /// Move focus to the nearest split pane above.
+    FocusPaneUp,
+    /// Move focus to the nearest split pane below.
+    FocusPaneDown,
+    /// Cycle focus to the next split pane in traversal order. Unbound by
+    /// default.
+    FocusNextPane,
+    /// Cycle focus to the previous split pane in traversal order. Unbound by
+    /// default.
+    FocusPrevPane,
+    /// Move the active pane's horizontal split boundary left.
+    ResizePaneLeft,
+    /// Move the active pane's horizontal split boundary right.
+    ResizePaneRight,
+    /// Move the active pane's vertical split boundary up.
+    ResizePaneUp,
+    /// Move the active pane's vertical split boundary down.
+    ResizePaneDown,
+    /// Temporarily expand the active split pane to fill the tab, or restore the
+    /// split.
+    TogglePaneZoom,
+    /// Reset split ratios in the active tab to equal sizes. Unbound by default.
+    EqualizePanes,
+    /// Detach the active split pane into its own tab. Unbound by default.
+    BreakPaneToTab,
     /// Close the active tab. If it's the last tab, close the window.
     CloseActiveTab,
     /// Close the current window and all its tabs.
@@ -120,6 +155,16 @@ impl Action {
                 | Self::JumpToPreviousSuccessful
                 | Self::NextTab
                 | Self::PrevTab
+                | Self::FocusPaneLeft
+                | Self::FocusPaneRight
+                | Self::FocusPaneUp
+                | Self::FocusPaneDown
+                | Self::FocusNextPane
+                | Self::FocusPrevPane
+                | Self::ResizePaneLeft
+                | Self::ResizePaneRight
+                | Self::ResizePaneUp
+                | Self::ResizePaneDown
         )
     }
 
@@ -151,6 +196,22 @@ impl Action {
             Action::MoveTabToNewWindow => "Move Tab to New Window",
             Action::MoveTabToWindow => "Move Tab to Window",
             Action::NewTab => "New tab",
+            Action::SplitRight => "Split pane right",
+            Action::SplitDown => "Split pane down",
+            Action::ClosePane => "Close pane",
+            Action::FocusPaneLeft => "Focus pane left",
+            Action::FocusPaneRight => "Focus pane right",
+            Action::FocusPaneUp => "Focus pane up",
+            Action::FocusPaneDown => "Focus pane down",
+            Action::FocusNextPane => "Focus next pane",
+            Action::FocusPrevPane => "Focus previous pane",
+            Action::ResizePaneLeft => "Resize pane left",
+            Action::ResizePaneRight => "Resize pane right",
+            Action::ResizePaneUp => "Resize pane up",
+            Action::ResizePaneDown => "Resize pane down",
+            Action::TogglePaneZoom => "Toggle pane zoom",
+            Action::EqualizePanes => "Equalize pane sizes",
+            Action::BreakPaneToTab => "Move pane to new tab",
             Action::CloseActiveTab => "Close active tab",
             Action::CloseWindow => "Close window",
             Action::QuitApplication => "Quit application",
@@ -265,8 +326,11 @@ impl Keybindings {
 
         let shift = KeyModifiers::SHIFT;
         let ctrl = KeyModifiers::CONTROL;
+        let alt = KeyModifiers::ALT;
         let ctrl_shift = ctrl | shift;
-        let alt_shift = KeyModifiers::ALT | shift;
+        let ctrl_alt = ctrl | alt;
+        let ctrl_alt_shift = ctrl | alt | shift;
+        let alt_shift = alt | shift;
         let bindings = [
             (shift, Named(NamedKey::PageUp), Action::ScrollPageUp),
             (shift, Named(NamedKey::PageDown), Action::ScrollPageDown),
@@ -285,6 +349,38 @@ impl Keybindings {
             ),
             (ctrl_shift, Char('n'), Action::OpenWindow),
             (ctrl_shift, Char('t'), Action::NewTab),
+            (ctrl_shift, Char('o'), Action::SplitRight),
+            (ctrl_shift, Char('e'), Action::SplitDown),
+            (alt_shift, Char('w'), Action::ClosePane),
+            (ctrl_alt, Named(NamedKey::ArrowLeft), Action::FocusPaneLeft),
+            (
+                ctrl_alt,
+                Named(NamedKey::ArrowRight),
+                Action::FocusPaneRight,
+            ),
+            (ctrl_alt, Named(NamedKey::ArrowUp), Action::FocusPaneUp),
+            (ctrl_alt, Named(NamedKey::ArrowDown), Action::FocusPaneDown),
+            (
+                ctrl_alt_shift,
+                Named(NamedKey::ArrowLeft),
+                Action::ResizePaneLeft,
+            ),
+            (
+                ctrl_alt_shift,
+                Named(NamedKey::ArrowRight),
+                Action::ResizePaneRight,
+            ),
+            (
+                ctrl_alt_shift,
+                Named(NamedKey::ArrowUp),
+                Action::ResizePaneUp,
+            ),
+            (
+                ctrl_alt_shift,
+                Named(NamedKey::ArrowDown),
+                Action::ResizePaneDown,
+            ),
+            (ctrl_shift, Char('z'), Action::TogglePaneZoom),
             (ctrl_shift, Char('w'), Action::CloseActiveTab),
             (ctrl, Named(NamedKey::PageDown), Action::NextTab),
             (ctrl, Named(NamedKey::PageUp), Action::PrevTab),
@@ -711,5 +807,90 @@ mod tests {
         assert_eq!(b.mods, KeyModifiers::CONTROL | KeyModifiers::ALT);
         assert!(matches!(b.key, KeySpec::Char('F')));
         assert_eq!(b.action, Action::JumpToPreviousFailed);
+    }
+
+    #[test]
+    fn defaults_include_split_pane_shortcuts_without_conflicts() {
+        let bindings = Keybindings::defaults();
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        let alt_shift = KeyModifiers::ALT | KeyModifiers::SHIFT;
+        let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let ctrl_alt_shift = ctrl_alt | KeyModifiers::SHIFT;
+
+        assert_eq!(
+            bindings.lookup_key(&KeySpec::Char('o'), ctrl_shift),
+            Some(Action::SplitRight)
+        );
+        assert_eq!(
+            bindings.lookup_key(&KeySpec::Char('e'), ctrl_shift),
+            Some(Action::SplitDown)
+        );
+        assert_eq!(
+            bindings.lookup_key(&KeySpec::Char('w'), alt_shift),
+            Some(Action::ClosePane)
+        );
+        assert_eq!(
+            bindings.lookup_key(&KeySpec::Char('z'), ctrl_shift),
+            Some(Action::TogglePaneZoom)
+        );
+        assert_eq!(
+            bindings.lookup_key(&KeySpec::Named(NamedKey::ArrowLeft), ctrl_alt),
+            Some(Action::FocusPaneLeft)
+        );
+        assert_eq!(
+            bindings.lookup_key(&KeySpec::Named(NamedKey::ArrowRight), ctrl_alt),
+            Some(Action::FocusPaneRight)
+        );
+        assert_eq!(
+            bindings.lookup_key(&KeySpec::Named(NamedKey::ArrowUp), ctrl_alt),
+            Some(Action::FocusPaneUp)
+        );
+        assert_eq!(
+            bindings.lookup_key(&KeySpec::Named(NamedKey::ArrowDown), ctrl_alt),
+            Some(Action::FocusPaneDown)
+        );
+        assert_eq!(
+            bindings.lookup_key(&KeySpec::Named(NamedKey::ArrowLeft), ctrl_alt_shift),
+            Some(Action::ResizePaneLeft)
+        );
+        assert_eq!(
+            bindings.lookup_key(&KeySpec::Named(NamedKey::ArrowRight), ctrl_alt_shift),
+            Some(Action::ResizePaneRight)
+        );
+        assert_eq!(
+            bindings.lookup_key(&KeySpec::Named(NamedKey::ArrowUp), ctrl_alt_shift),
+            Some(Action::ResizePaneUp)
+        );
+        assert_eq!(
+            bindings.lookup_key(&KeySpec::Named(NamedKey::ArrowDown), ctrl_alt_shift),
+            Some(Action::ResizePaneDown)
+        );
+
+        for (i, left) in bindings.bindings.iter().enumerate() {
+            for right in &bindings.bindings[i + 1..] {
+                assert!(
+                    left.mods != right.mods || !keys_match(&left.key, &right.key),
+                    "duplicate default binding for {:?} + {:?}: {:?} vs {:?}",
+                    left.mods,
+                    left.key,
+                    left.action,
+                    right.action
+                );
+            }
+        }
+
+        let palette = Action::command_palette_actions();
+        for action in [
+            Action::SplitRight,
+            Action::SplitDown,
+            Action::ClosePane,
+            Action::FocusNextPane,
+            Action::FocusPrevPane,
+            Action::TogglePaneZoom,
+            Action::EqualizePanes,
+            Action::BreakPaneToTab,
+        ] {
+            assert!(palette.contains(&action));
+        }
     }
 }

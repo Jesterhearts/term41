@@ -62,6 +62,7 @@ pub(crate) fn release_tab_mouse_buttons(
 pub(super) fn report_mouse_press_to_app(
     host: &mut WindowHost,
     layout: LayoutMetrics,
+    pane_rect: view41::ViewRect,
     button: MouseButton,
     term_button: TermMouseButton,
 ) -> MouseHandling {
@@ -85,13 +86,9 @@ pub(super) fn report_mouse_press_to_app(
     if !tracking {
         return MouseHandling::Unhandled;
     }
-    let Some(pos) = mouse_report_position_on_live_scene(
-        target,
-        &terminal,
-        layout,
-        host.metrics.window_size.1,
-        host.mouse.pos,
-    ) else {
+    let Some(pos) =
+        mouse_report_position_on_live_scene(target, &terminal, layout, pane_rect, host.mouse.pos)
+    else {
         return MouseHandling::Unhandled;
     };
     // A release can also cross a DEC locator filter. Reserve space for
@@ -274,17 +271,36 @@ pub(crate) fn mouse_modifiers(keyboard: &KeyboardRuntime) -> MouseModifiers {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn app_mouse_report_position_at(
     host: &WindowHost,
     layout: LayoutMetrics,
     x: f64,
     y: f64,
 ) -> Option<MouseReportPosition> {
-    let window_height = host.metrics.window_size.1;
+    let rect = {
+        let state = host.render.input_state.lock();
+        super::active_pane_rect(
+            &state,
+            host.input.active_tab,
+            layout,
+            host.metrics.window_size,
+        )
+    };
+    app_mouse_report_position_in_rect(host, layout, rect, x, y)
+}
+
+pub(super) fn app_mouse_report_position_in_rect(
+    host: &WindowHost,
+    layout: LayoutMetrics,
+    pane_rect: view41::ViewRect,
+    x: f64,
+    y: f64,
+) -> Option<MouseReportPosition> {
     let target = host.input.active_endpoint()?;
     let terminal = target.terminal.lock();
     let scene = target.route.presented_scene();
-    if pointer_over_status(&terminal, scene.as_ref(), layout, window_height, y)
+    if pointer_over_status(&terminal, scene.as_ref(), layout, pane_rect, y)
         || matches!(
             mouse_report_scene_at(target, &terminal, scene.as_ref()),
             MouseReportScene::Stale { .. }
@@ -292,18 +308,18 @@ pub(crate) fn app_mouse_report_position_at(
     {
         return None;
     }
-    mouse_report_position_on_live_scene(target, &terminal, layout, window_height, (x, y))
+    mouse_report_position_on_live_scene(target, &terminal, layout, pane_rect, (x, y))
 }
 
 pub(super) fn mouse_report_position_on_live_scene(
     target: &InputEndpoint,
     terminal: &terminal41::Terminal,
     layout: LayoutMetrics,
-    window_height: u32,
+    pane_rect: view41::ViewRect,
     position: (f64, f64),
 ) -> Option<MouseReportPosition> {
-    let geometry = TerminalViewportGeometry::live(layout, window_height, terminal);
-    if !geometry.contains(window_height, position) {
+    let geometry = TerminalViewportGeometry::live_in_rect(layout, pane_rect, terminal);
+    if !geometry.contains(position) {
         return None;
     }
     let pos = geometry.mouse_position(position);
@@ -420,7 +436,7 @@ pub(super) fn app_mouse_motion_at(
         target,
         terminal,
         pointer.layout,
-        pointer.window_height,
+        pointer.rect,
         pointer.mouse.pos,
     )?;
     let pixel_reporting = match terminal.modes.mouse_tracking {

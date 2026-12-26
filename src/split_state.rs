@@ -2,11 +2,14 @@
 
 use renderer41::TabId;
 use term41::split::CloseViewOutcome;
+use term41::split::FocusDirection;
 use term41::split::LayoutConstraints;
-#[cfg(test)]
+use term41::split::ResizeDirection;
 use term41::split::SplitAxis;
 use term41::split::SplitLayout;
+use term41::split::SplitNodeId;
 use term41::split::SplitTree;
+use term41::split::find_neighbor_pane;
 use term41::split::layout_split_tree;
 use view41::ViewId;
 use view41::ViewRect;
@@ -177,7 +180,6 @@ impl TabSplits {
     }
 
     /// Split `target_pane` along `axis`, adding `new_pane` and focusing it.
-    #[cfg(test)]
     pub(crate) fn split_pane(
         &mut self,
         target_pane: ViewId,
@@ -204,7 +206,29 @@ impl TabSplits {
         tab.tree.focus(pane_id)
     }
 
-    #[cfg(test)]
+    /// Find the neighboring pane in `direction` from `active_pane` using the
+    /// unzoomed layout so spatial navigation still works while zoomed.
+    pub(crate) fn neighbor_pane(
+        &self,
+        active_pane: ViewId,
+        direction: FocusDirection,
+        content_rect: ViewRect,
+        constraints: LayoutConstraints,
+    ) -> Option<ViewId> {
+        let tab = self.tab_for_pane(active_pane)?;
+        if !tab.tree.is_split() {
+            return None;
+        }
+        let layout = if tab.tree.is_zoomed() {
+            let mut unzoomed = tab.tree.clone();
+            unzoomed.clear_zoom();
+            layout_split_tree(&unzoomed, content_rect, constraints)
+        } else {
+            layout_split_tree(&tab.tree, content_rect, constraints)
+        };
+        find_neighbor_pane(&layout, active_pane, direction)
+    }
+
     pub(crate) fn toggle_zoom(
         &mut self,
         active_pane: ViewId,
@@ -214,6 +238,77 @@ impl TabSplits {
             return None;
         }
         Some(tab.tree.toggle_zoom())
+    }
+
+    pub(crate) fn resize_pane(
+        &mut self,
+        active_pane: ViewId,
+        direction: ResizeDirection,
+        delta: f32,
+    ) -> bool {
+        let Some(tab) = self.tab_for_pane_mut(active_pane) else {
+            return false;
+        };
+        if !tab.tree.is_split() || tab.tree.is_zoomed() {
+            return false;
+        }
+        tab.tree.resize_pane(active_pane, direction, delta)
+    }
+
+    pub(crate) fn set_divider_ratio(
+        &mut self,
+        tab_id: TabId,
+        node_id: SplitNodeId,
+        ratio: f32,
+    ) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.tab_id == tab_id) else {
+            return false;
+        };
+        if !tab.tree.is_split() || tab.tree.is_zoomed() {
+            return false;
+        }
+        tab.tree.set_branch_ratio(node_id, ratio)
+    }
+
+    pub(crate) fn equalize(
+        &mut self,
+        active_pane: ViewId,
+    ) -> bool {
+        let Some(tab) = self.tab_for_pane_mut(active_pane) else {
+            return false;
+        };
+        if !tab.tree.is_split() {
+            return false;
+        }
+        tab.tree.equalize();
+        true
+    }
+
+    /// Detach `pane_id` from a split tab into a new single-pane tab placed
+    /// immediately after its original tab.
+    pub(crate) fn break_pane_to_tab(
+        &mut self,
+        pane_id: ViewId,
+        new_tab_id: TabId,
+    ) -> bool {
+        if self.tab(new_tab_id).is_some() {
+            return false;
+        }
+        let Some(tab_index) = self.tabs.iter().position(|tab| tab.tree.contains(pane_id)) else {
+            return false;
+        };
+        if !self.tabs[tab_index].tree.is_split() {
+            return false;
+        }
+        if !matches!(
+            self.tabs[tab_index].tree.close_view(pane_id),
+            CloseViewOutcome::Closed { .. }
+        ) {
+            return false;
+        }
+        self.tabs
+            .insert(tab_index + 1, SplitTab::single(new_tab_id, pane_id));
+        true
     }
 
     /// Remove `pane_id` from its split tree, or remove the whole tab if it was
@@ -333,5 +428,46 @@ mod tests {
             splits.visible_panes_for_pane(ViewId(2)),
             vec![ViewId(1), ViewId(2)]
         );
+    }
+
+    #[test]
+    fn neighbor_resize_equalize_and_break_pane_work() {
+        let mut splits = TabSplits::default();
+        splits.add_single_tab(TabId(10), ViewId(1), None);
+        assert!(!splits.break_pane_to_tab(ViewId(1), TabId(20)));
+        assert!(splits.split_pane(ViewId(1), SplitAxis::Horizontal, ViewId(2)));
+        assert!(splits.split_pane(ViewId(2), SplitAxis::Vertical, ViewId(3)));
+
+        let area = ViewRect::new(0, 0, 1000, 600);
+        let constraints = layout_constraints(8, 16, 12, 2);
+        assert_eq!(
+            splits.neighbor_pane(ViewId(3), FocusDirection::Left, area, constraints),
+            Some(ViewId(1))
+        );
+        assert_eq!(
+            splits.neighbor_pane(ViewId(3), FocusDirection::Up, area, constraints),
+            Some(ViewId(2))
+        );
+
+        // Zoomed navigation still resolves neighbors from the unzoomed layout.
+        assert_eq!(splits.toggle_zoom(ViewId(3)), Some(true));
+        assert_eq!(
+            splits.neighbor_pane(ViewId(3), FocusDirection::Left, area, constraints),
+            Some(ViewId(1))
+        );
+        assert!(!splits.resize_pane(ViewId(3), ResizeDirection::Left, 0.05));
+        assert_eq!(splits.toggle_zoom(ViewId(3)), Some(false));
+
+        assert!(splits.resize_pane(ViewId(3), ResizeDirection::Left, 0.05));
+        let layout = splits.layout_for_pane(ViewId(3), area, constraints);
+        assert!(
+            layout.pane_rect(ViewId(1)).unwrap().width < layout.pane_rect(ViewId(3)).unwrap().width
+        );
+        assert!(splits.equalize(ViewId(3)));
+
+        assert!(splits.break_pane_to_tab(ViewId(3), TabId(20)));
+        assert_eq!(splits.tab_ids(), vec![TabId(10), TabId(20)]);
+        assert_eq!(splits.panes_in_tab(TabId(10)), vec![ViewId(1), ViewId(2)]);
+        assert_eq!(splits.panes_in_tab(TabId(20)), vec![ViewId(3)]);
     }
 }

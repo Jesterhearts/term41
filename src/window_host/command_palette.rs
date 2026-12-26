@@ -461,7 +461,11 @@ mod tests {
                 .iter()
                 .map(|item| item.action)
                 .collect::<Vec<Action>>(),
-            vec![Action::CloseActiveTab, Action::CloseWindow]
+            vec![
+                Action::CloseActiveTab,
+                Action::ClosePane,
+                Action::CloseWindow,
+            ]
         );
     }
 

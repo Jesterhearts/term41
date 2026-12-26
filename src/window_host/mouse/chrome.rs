@@ -32,6 +32,37 @@ use crate::window_host::interaction::update_tab_context_menu;
 use crate::window_host::window_is_expanded;
 
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
+const DIVIDER_HIT_SLOP: u32 = 4;
+
+pub(super) fn divider_cursor_icon(axis: term41::split::SplitAxis) -> winit::window::CursorIcon {
+    match axis {
+        term41::split::SplitAxis::Horizontal => winit::window::CursorIcon::ColResize,
+        term41::split::SplitAxis::Vertical => winit::window::CursorIcon::RowResize,
+    }
+}
+
+fn input_split_layout(state: &InputState) -> &term41::split::SplitLayout {
+    if !state.presented_split_layout.panes.is_empty() {
+        &state.presented_split_layout
+    } else if state.last_presented_tab.is_none() {
+        &state.active_split_layout
+    } else {
+        // The last presented frame was a single pane; keep hit-testing against
+        // that single-pane presentation until a split frame actually presents.
+        &state.presented_split_layout
+    }
+}
+
+pub(in crate::window_host) fn active_pane_rect(
+    state: &InputState,
+    pane_id: Option<ViewId>,
+    layout: LayoutMetrics,
+    window_size: (u32, u32),
+) -> view41::ViewRect {
+    pane_id
+        .and_then(|id| input_split_layout(state).pane_rect(id))
+        .unwrap_or_else(|| layout.fallback_pane_rect(window_size))
+}
 
 #[cfg(not(target_os = "macos"))]
 pub(super) fn handle_window_resize(
@@ -247,6 +278,10 @@ pub(super) fn update_pointer_for_hit(
         .and_then(|_| resize_direction_at(host.mouse.pos, host.metrics.window_size));
     let icon = if let Some(direction) = direction {
         direction.into()
+    } else if let Some((_, divider)) = host.mouse.divider_drag {
+        divider_cursor_icon(divider.axis)
+    } else if let Some(PointerHit::Divider(axis)) = hit {
+        divider_cursor_icon(axis)
     } else if matches!(hit, Some(PointerHit::Other)) && !in_tab_bar {
         terminal_icon
     } else {
@@ -293,6 +328,12 @@ pub(super) struct PointerChromeSnapshot {
     pub(super) gutter_popup_tab: Option<ViewId>,
     pub(super) editor_open: bool,
     pub(super) history_deletion_open: bool,
+    pub(super) split_hit: term41::split::SplitHit,
+    pub(super) split_tab_id: Option<TabId>,
+    pub(super) active_pane_rect: view41::ViewRect,
+    pub(super) pane_divider_width: u32,
+    pub(super) active_pane_presented: bool,
+    pub(super) hit_pane_presented: bool,
     pub(super) permission_button: Option<(
         renderer41::PermissionChoice,
         renderer41::card::ConsentGeometry,
@@ -353,6 +394,50 @@ fn snapshot(
         } else {
             (None, None)
         };
+    let split_layout = input_split_layout(state);
+    let layout_matches_window = match host.input.active_tab {
+        Some(active) => split_layout.pane_rect(active).is_some(),
+        None if host.input.new_tab_input.is_some() => state
+            .last_presented_tab
+            .is_some_and(|presented| split_layout.pane_rect(presented).is_some()),
+        None => false,
+    };
+    let split_tab_id = layout_matches_window
+        .then(|| {
+            host.input
+                .active_tab
+                .or(state.last_presented_tab)
+                .and_then(|pane| state.splits.tab_id_for_pane(pane))
+        })
+        .flatten();
+    let split_hit = if modal.is_none()
+        && !in_tab_bar
+        && popup_hit.is_none()
+        && layout_matches_window
+        && split_layout.panes.len() > 1
+    {
+        term41::split::hit_test_layout(split_layout, pos.0, pos.1, DIVIDER_HIT_SLOP)
+    } else {
+        term41::split::SplitHit::None
+    };
+    let active_pane_rect = active_pane_rect(
+        state,
+        host.input.active_tab,
+        layout,
+        host.metrics.window_size,
+    );
+    let pane_presented = |pane: ViewId| {
+        if !state.presented_split_layout.panes.is_empty() {
+            state.presented_split_layout.pane_rect(pane).is_some()
+        } else {
+            state.last_presented_tab == Some(pane)
+        }
+    };
+    let active_pane_presented = host.input.active_tab.is_some_and(pane_presented);
+    let hit_pane_presented = match split_hit {
+        term41::split::SplitHit::Pane { view_id, .. } => pane_presented(view_id),
+        _ => active_pane_presented,
+    };
     PointerChromeSnapshot {
         modal,
         tab_drag: state.tab_drag,
@@ -366,6 +451,12 @@ fn snapshot(
         gutter_popup_tab: state.gutter_popup.as_ref().map(|popup| popup.view_id),
         editor_open: command_editor_view_open_for_input_tab(state, host.input.active_tab),
         history_deletion_open: state.history_deletion.is_some(),
+        split_hit,
+        split_tab_id,
+        active_pane_rect,
+        pane_divider_width: state.pane_divider_width,
+        active_pane_presented,
+        hit_pane_presented,
         permission_button: if modal == Some(ModalInput::Permission)
             && !matches!(event, PointerEvent::Routing)
         {

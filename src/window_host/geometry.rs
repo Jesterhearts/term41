@@ -40,6 +40,24 @@ impl LayoutMetrics {
         ViewRect::new(0, top, width, height.saturating_sub(top))
     }
 
+    pub(super) fn fallback_pane_rect(
+        self,
+        (width, height): (u32, u32),
+    ) -> ViewRect {
+        let width = if width == 0 { u32::MAX } else { width };
+        self.content_rect((width, height))
+    }
+
+    pub(super) fn pane_row_pitch(
+        self,
+        pane_height: u32,
+        rows: u32,
+        search_active: bool,
+    ) -> f32 {
+        self.view_metrics()
+            .row_pitch(pane_height, rows, search_active)
+    }
+
     pub(super) fn consent_geometry(
         self,
         (width, height): (u32, u32),
@@ -51,6 +69,7 @@ impl LayoutMetrics {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn row_pitch(
         self,
         window_height: u32,
@@ -109,12 +128,11 @@ pub(super) struct TerminalViewportGeometry {
 }
 
 impl TerminalViewportGeometry {
-    pub(super) fn live(
+    pub(super) fn live_in_rect(
         layout: LayoutMetrics,
-        window_height: u32,
+        rect: ViewRect,
         terminal: &Terminal,
     ) -> Self {
-        let rect = layout.content_rect((u32::MAX, window_height));
         let viewport = ViewViewport::live(layout.view_metrics(), rect, terminal);
         Self {
             viewport,
@@ -122,12 +140,11 @@ impl TerminalViewportGeometry {
         }
     }
 
-    pub(super) fn presented(
+    pub(super) fn presented_in_rect(
         layout: LayoutMetrics,
-        window_height: u32,
+        rect: ViewRect,
         snapshot: &TermSnapshot,
     ) -> Self {
-        let rect = layout.content_rect((u32::MAX, window_height));
         let viewport = ViewViewport::presented(layout.view_metrics(), rect, snapshot);
         Self {
             viewport,
@@ -155,10 +172,9 @@ impl TerminalViewportGeometry {
 
     pub(super) fn contains(
         self,
-        window_height: u32,
         (x, y): (f64, f64),
     ) -> bool {
-        self.viewport.contains((x, y)) && y < f64::from(window_height)
+        self.viewport.contains((x, y))
     }
 
     pub(super) fn bottom(self) -> f64 {
@@ -252,7 +268,7 @@ mod tests {
             false,
             layout.row_pitch(size.1, 3, false),
         );
-        assert!(geometry.contains(size.1, (8.0, 0.0)));
+        assert!(geometry.contains((8.0, 0.0)));
         assert_eq!(geometry.mouse_position((8.0, 20.0)).row, 1);
         assert!(geometry.status_contains(Some(3), 60.0));
     }

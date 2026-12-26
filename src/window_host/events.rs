@@ -17,7 +17,10 @@ pub(crate) use tab_lifecycle::open_input_tab;
 pub(crate) use tab_lifecycle::open_input_tab_from;
 pub(crate) use tab_lifecycle::queue_input_tab;
 pub(crate) use tab_lifecycle::request_close_other_tabs;
+pub(crate) use tab_lifecycle::request_close_pane;
 pub(crate) use tab_lifecycle::request_close_tab;
+pub(crate) use tab_lifecycle::request_split_pane;
+pub(crate) use tab_lifecycle::select_input_pane;
 pub(crate) use tab_lifecycle::select_input_tab;
 use tab_lifecycle::set_window_focus;
 use tab_lifecycle::sync_window_visibility;
@@ -548,19 +551,14 @@ impl WindowHost {
 
             WindowEvent::CursorLeft { .. } => {
                 self.reset_transient_interaction(InteractionResetScope::CursorLeft);
+                let hovered = self.mouse.hovered_pane.take();
+                if let Some(tab) = hovered {
+                    notify_pointer_left(self, tab);
+                }
                 if let Some(tab) = self.input.active_tab
-                    && let Some(target) = self.input.endpoints.get_mut(&tab)
+                    && Some(tab) != hovered
                 {
-                    let effects = terminal41::apply_host_input(
-                        &mut target.terminal.lock(),
-                        terminal41::HostInput::PointerLeft,
-                    );
-                    if !effects.is_empty() {
-                        target.terminal_thread.notify();
-                        if let Err(error) = target.writer.write_owned_reply(effects.host_bytes) {
-                            self.show_pty_write_error(error, PtyWriteKind::Reply);
-                        }
-                    }
+                    notify_pointer_left(self, tab);
                 }
                 self.notify_interaction_changed();
                 return;
@@ -591,6 +589,25 @@ impl WindowHost {
             _ => return,
         };
         send(&self.render, ev);
+    }
+}
+
+pub(super) fn notify_pointer_left(
+    host: &mut WindowHost,
+    tab: ViewId,
+) {
+    let Some(target) = host.input.endpoints.get_mut(&tab) else {
+        return;
+    };
+    let effects = terminal41::apply_host_input(
+        &mut target.terminal.lock(),
+        terminal41::HostInput::PointerLeft,
+    );
+    if !effects.is_empty() {
+        target.terminal_thread.notify();
+        if let Err(error) = target.writer.write_owned_reply(effects.host_bytes) {
+            host.show_pty_write_error(error, PtyWriteKind::Reply);
+        }
     }
 }
 

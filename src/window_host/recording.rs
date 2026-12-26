@@ -470,6 +470,10 @@ fn request_recording_close(
             "Stop recording and close this tab?",
             "Enter: stop and close",
         ),
+        RecordingCloseTarget::Tabs(TabRecordingClose::Pane(_)) => (
+            "Stop recording and close this pane?",
+            "Enter: stop and close",
+        ),
         RecordingCloseTarget::Tabs(TabRecordingClose::OtherTabs { .. }) => (
             "Stop recordings and close the other tabs?",
             "Enter: stop and close",
@@ -607,6 +611,9 @@ fn finalize_recordings(
         RecordingCloseTarget::Tabs(TabRecordingClose::Tab { .. }) => {
             "This tab will close when the file is ready."
         }
+        RecordingCloseTarget::Tabs(TabRecordingClose::Pane(_)) => {
+            "This pane will close when the file is ready."
+        }
         _ => "The requested tabs will close when the files are ready.",
     };
     host.modals.recording =
@@ -671,6 +678,9 @@ fn close_after_recordings(
     let close = match target {
         RecordingCloseTarget::Tabs(TabRecordingClose::Tab { tab_id, .. }) => {
             RenderEvent::CloseTabAfterRecordings(tab_id)
+        }
+        RecordingCloseTarget::Tabs(TabRecordingClose::Pane(view_id)) => {
+            RenderEvent::ClosePaneAfterRecordings(view_id)
         }
         RecordingCloseTarget::Tabs(TabRecordingClose::OtherTabs { keep, tabs, .. }) => {
             RenderEvent::CloseOtherTabsAfterRecordings {

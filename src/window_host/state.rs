@@ -369,6 +369,7 @@ pub(crate) enum TabRecordingClose {
         tab_id: TabId,
         views: Vec<ViewId>,
     },
+    Pane(ViewId),
     OtherTabs {
         keep: TabId,
         tabs: Vec<TabId>,
@@ -380,6 +381,7 @@ impl TabRecordingClose {
     pub(crate) fn tabs(&self) -> &[ViewId] {
         match self {
             Self::Tab { views, .. } | Self::OtherTabs { views, .. } => views,
+            Self::Pane(view) => std::slice::from_ref(view),
         }
     }
 }
@@ -398,6 +400,7 @@ pub(crate) struct InputState {
     pub(crate) pane_divider_width: u32,
     pub(crate) inactive_pane_dim: f32,
     pub(crate) last_presented_tab: Option<ViewId>,
+    pub(crate) presented_split_layout: term41::split::SplitLayout,
     pub(crate) presented_tab_bar: Option<renderer::tab_presentation::PresentedTabBar>,
     pub(crate) first_paint_started_at: Option<Instant>,
     pub(crate) tab_focus_generation: u64,
@@ -427,6 +430,7 @@ pub(crate) struct InputState {
 impl InputState {
     pub(crate) fn clear_terminal_presentation(&mut self) {
         self.last_presented_tab = None;
+        self.presented_split_layout = term41::split::SplitLayout::default();
         self.presented_tab_bar = None;
         self.image_tooltips_possible = false;
     }
@@ -435,6 +439,7 @@ impl InputState {
         &mut self,
         tab_id: ViewId,
         tab_bar: renderer::tab_presentation::PresentedTabBar,
+        split_layout: term41::split::SplitLayout,
         image_tooltips_possible: bool,
     ) {
         // A pending terminal frame can paint before launch is acknowledged.
@@ -443,6 +448,7 @@ impl InputState {
             tracing::info!("TTFP: {} ms", started_at.elapsed().as_millis());
         }
         self.last_presented_tab = Some(tab_id);
+        self.presented_split_layout = split_layout;
         self.presented_tab_bar = Some(tab_bar);
         self.image_tooltips_possible = image_tooltips_possible;
     }
@@ -688,13 +694,14 @@ pub(crate) enum NewTabEvent {
     Open(crate::session::SessionLaunch),
     OpenFromActiveTab,
     OpenFromShortcut,
+    Split(term41::split::SplitAxis),
 }
 
 impl NewTabEvent {
     pub(crate) fn opens_tab(&self) -> bool {
         matches!(
             self,
-            Self::Open(_) | Self::OpenFromActiveTab | Self::OpenFromShortcut
+            Self::Open(_) | Self::OpenFromActiveTab | Self::OpenFromShortcut | Self::Split(_)
         )
     }
 }
@@ -835,7 +842,7 @@ pub(crate) struct MouseRuntime {
     pub(crate) position_known: bool,
     pub(in crate::window_host) mouse_buttons: MouseButtonState,
     pub(in crate::window_host) reported_presses: HashMap<MouseButton, ReportedMousePress>,
-    pub(in crate::window_host) last_motion_position: Option<(u32, u32)>,
+    pub(in crate::window_host) last_motion_position: Option<(ViewId, (u32, u32))>,
     pub(in crate::window_host) last_click_time: Option<Instant>,
     pub(in crate::window_host) last_titlebar_click: Option<(Instant, (f64, f64))>,
     pub(in crate::window_host) last_click_cell: Option<(u32, u32)>,
@@ -846,6 +853,8 @@ pub(crate) struct MouseRuntime {
     pub(in crate::window_host) selection_drag_moved: bool,
     pub(in crate::window_host) selection_autoscroll_direction: Option<SelectionAutoscroll>,
     pub(in crate::window_host) selection_autoscroll_next: Option<Instant>,
+    pub(in crate::window_host) divider_drag: Option<(TabId, term41::split::Divider)>,
+    pub(in crate::window_host) hovered_pane: Option<ViewId>,
     pub(in crate::window_host) wheel: super::mouse::WheelScroll,
 }
 

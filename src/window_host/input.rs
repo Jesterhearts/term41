@@ -715,7 +715,17 @@ fn shortcut_repeat_owner(
 ) -> Option<LocalKeyOwner> {
     action.repeats_on_hold().then_some(LocalKeyOwner::Shortcut {
         action,
-        tab: if matches!(action, Action::NextTab | Action::PrevTab) {
+        tab: if matches!(
+            action,
+            Action::NextTab
+                | Action::PrevTab
+                | Action::FocusPaneLeft
+                | Action::FocusPaneRight
+                | Action::FocusPaneUp
+                | Action::FocusPaneDown
+                | Action::FocusNextPane
+                | Action::FocusPrevPane
+        ) {
             None
         } else {
             Some(tab)

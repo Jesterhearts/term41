@@ -70,6 +70,7 @@ pub(crate) struct PendingPaneFrame {
 pub(crate) struct PendingWindowFrame {
     pub(crate) id: ViewId,
     pub(crate) panes: Vec<PendingPaneFrame>,
+    pub(crate) split_layout: term41::split::SplitLayout,
     pub(crate) tab_bar: PresentedTabBar,
 }
 
@@ -142,6 +143,7 @@ pub(crate) struct PreparedSplitWindowFrame {
     pub(crate) active_id: ViewId,
     pub(crate) panes: Vec<PreparedPane>,
     pub(crate) dividers: Vec<PaneDivider>,
+    split_layout: term41::split::SplitLayout,
     pub(crate) interaction: FramePresentationState,
     snapshots: Vec<(ViewId, Arc<terminal41::TermSnapshot>)>,
 }
@@ -293,6 +295,16 @@ pub(crate) fn prepare_split_window_frame(
             interaction.overlays.image_hover_pointer = saved_hover;
         }
     }
+    let split_layout = term41::split::SplitLayout {
+        panes: panes
+            .iter()
+            .map(|pane| term41::split::PaneSlot {
+                view_id: pane.id,
+                rect: pane.rect,
+            })
+            .collect(),
+        dividers: dividers.to_vec(),
+    };
     let dividers = dividers
         .iter()
         .map(|divider| PaneDivider { rect: divider.rect })
@@ -301,6 +313,7 @@ pub(crate) fn prepare_split_window_frame(
         active_id,
         panes,
         dividers,
+        split_layout,
         interaction,
         snapshots: snapshots.tabs,
     }
@@ -401,6 +414,7 @@ impl PreparedWindowFrame {
                 terminal: self.terminal,
                 route: self.route,
             }],
+            split_layout: term41::split::SplitLayout::default(),
             tab_bar,
         }
     }
@@ -463,6 +477,7 @@ impl PreparedSplitWindowFrame {
                     route: pane.route,
                 })
                 .collect(),
+            split_layout: self.split_layout,
             tab_bar,
         }
     }
@@ -498,7 +513,12 @@ pub(crate) fn commit_window_frame(
     proxy: &WindowProxy,
 ) {
     let image_tooltips_possible = frame.image_tooltips_possible();
-    let PendingWindowFrame { id, panes, tab_bar } = frame;
+    let PendingWindowFrame {
+        id,
+        panes,
+        split_layout,
+        tab_bar,
+    } = frame;
     let mut acknowledged_launch = false;
     for pane in &panes {
         pane.terminal.commit_if_presented(&pane.route, presented);
@@ -507,9 +527,12 @@ pub(crate) fn commit_window_frame(
         }
     }
     if presented {
-        input
-            .lock()
-            .record_terminal_presentation(id, tab_bar, image_tooltips_possible);
+        input.lock().record_terminal_presentation(
+            id,
+            tab_bar,
+            split_layout,
+            image_tooltips_possible,
+        );
         if acknowledged_launch {
             proxy.send_lifecycle_event(WindowLifecycleEvent::LaunchPresented);
         }
