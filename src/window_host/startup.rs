@@ -202,6 +202,7 @@ pub(crate) fn present_startup_frame(
         &tabs,
         host.metrics.new_tab_text.clone(),
         super::window_is_expanded(window),
+        window.has_focus(),
     );
     let delay = presenter.present_frame(
         window,

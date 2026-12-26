@@ -164,6 +164,7 @@ impl PreparedWindowFrame {
         tabs: &'a [renderer41::TabBarEntry<'a>],
         new_tab_text: smol_str::SmolStr,
         maximized: bool,
+        focused: bool,
     ) -> FrameChrome<'a> {
         let interaction = &self.interaction;
         FrameChrome {
@@ -171,6 +172,7 @@ impl PreparedWindowFrame {
             new_tab_text,
             hovered_button: interaction.hovered_button,
             maximized,
+            focused,
             tab_menu: interaction
                 .tab_context_menu
                 .as_ref()

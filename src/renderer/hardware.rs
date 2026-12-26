@@ -133,6 +133,12 @@ impl RenderHost {
         let Some(prepared) = prepared else {
             drop(background);
             error!("gpu: initialization failed; continuing with software rendering");
+            if !self.session.config.shaders.is_empty() {
+                warn!(
+                    "shaders require hardware acceleration; ignoring configured shaders in \
+                     software rendering"
+                );
+            }
             self.session
                 .proxy
                 .send_event(WindowMessage::Software(SoftwareRendererUpdate::Use));
@@ -178,6 +184,12 @@ impl RenderHost {
 
     fn restore_software_renderer(&mut self) {
         warn!("GPU surface or device unavailable; continuing with software rendering");
+        if !self.session.config.shaders.is_empty() {
+            warn!(
+                "shaders require hardware acceleration; ignoring configured shaders in software \
+                 rendering"
+            );
+        }
         self.hardware.renderer = None;
         self.hardware.last_visible_images = Arc::new([]);
         self.session
@@ -294,6 +306,10 @@ impl HardwareDriver {
             );
         } else {
             renderer.set_background(path.as_deref(), config.background_opacity);
+        }
+        let shader_warnings = renderer.set_shaders(&config.shaders);
+        if let Some(first) = shader_warnings.first() {
+            proxy.send_event(WindowMessage::ShowToast(format!("Shader error: {first}")));
         }
         Ok((renderer, generation))
     }
@@ -469,9 +485,11 @@ impl HardwareDriver {
             return retry;
         }
         let bell = renderer.visual_bell_needs_frame();
+        let shader_animates = renderer.has_animated_shaders();
         let Some(tab) = session.active_tab() else {
-            // The empty window can still show wallpaper or a fading bell.
-            return animation_frame_wait(last_frame_duration, bell, false, None)
+            // The empty window can still show wallpaper, a fading bell, or an
+            // animated post-process shader.
+            return animation_frame_wait(last_frame_duration, bell || shader_animates, false, None)
                 .into_iter()
                 .chain(renderer.background_frame_wait())
                 .min();
@@ -506,7 +524,7 @@ impl HardwareDriver {
         .into_iter()
         .chain(animation_frame_wait(
             last_frame_duration,
-            bell,
+            bell || shader_animates,
             spark,
             image,
         ))
@@ -684,6 +702,7 @@ impl HardwareDriver {
             &tabs,
             session.config.new_tab_text.clone(),
             window.is_some_and(crate::window_host::window_is_expanded),
+            window.is_none_or(Window::has_focus),
         );
         let presented = renderer.render_frame(
             acquired,

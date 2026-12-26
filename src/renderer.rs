@@ -310,6 +310,8 @@ enum SessionRenderUpdate {
         opacity: f32,
         replace: bool,
     },
+    #[cfg(feature = "hardware-accelerated")]
+    Shaders(Vec<config41::ShaderSource>),
     PastedBackgroundCleared(u64),
     Bell,
 }
@@ -415,6 +417,12 @@ impl RenderHost {
             } else {
                 let _ = (display, start_time, app_started, background);
                 info!("hardware acceleration disabled; using software rendering");
+                if !self.session.config.shaders.is_empty() {
+                    warn!(
+                        "shaders require hardware acceleration; ignoring configured shaders in \
+                         software rendering"
+                    );
+                }
                 self.run_software_loop(&startup_release_rx);
                 Ok(())
             }
@@ -535,6 +543,15 @@ fn apply_render_updates(
                 }
                 SessionRenderUpdate::ResetGlyphAtlas => {}
                 #[cfg(feature = "hardware-accelerated")]
+                SessionRenderUpdate::Shaders(shaders) => {
+                    if !shaders.is_empty() {
+                        warn!(
+                            "shaders require hardware acceleration; ignoring configured shaders \
+                             in software rendering"
+                        );
+                    }
+                }
+                #[cfg(feature = "hardware-accelerated")]
                 SessionRenderUpdate::Resize(..)
                 | SessionRenderUpdate::InvalidateFrame
                 | SessionRenderUpdate::InvalidateImeCursorArea => {}
@@ -571,6 +588,15 @@ fn apply_render_updates(
                         renderer.replace_background(path.as_deref(), opacity);
                     } else {
                         renderer.set_background(path.as_deref(), opacity);
+                    }
+                }
+                (Some(renderer), SessionRenderUpdate::Shaders(shaders)) => {
+                    let warnings = renderer.set_shaders(&shaders);
+                    driver.last_rendered_tab_id = None;
+                    if let Some(first) = warnings.first() {
+                        session
+                            .proxy
+                            .send_event(WindowMessage::ShowToast(format!("Shader error: {first}")));
                     }
                 }
                 (Some(renderer), SessionRenderUpdate::Bell) => renderer.notify_bell(),
@@ -1395,6 +1421,11 @@ impl SessionState {
         let background_changed = next.background_image != self.config.background_image
             || (next.background_opacity - self.config.background_opacity).abs() > f32::EPSILON
             || (next.background_opacity == 0.0) != (self.config.background_opacity == 0.0);
+        let shaders_changed = next.shaders != self.config.shaders
+            || next
+                .shaders
+                .iter()
+                .any(|shader| matches!(shader, config41::ShaderSource::Path(_)));
 
         self.warn_about_restart_settings(&next);
         // The native window and GPU can still be starting while we reload.
@@ -1443,6 +1474,18 @@ impl SessionState {
             let replace = generation.is_some() && generation != self.pasted_background_generation;
             self.update_background(path, replace);
             self.pasted_background_generation = generation;
+        }
+        if shaders_changed {
+            #[cfg(feature = "hardware-accelerated")]
+            self.render_updates
+                .push(SessionRenderUpdate::Shaders(self.config.shaders.clone()));
+            #[cfg(not(feature = "hardware-accelerated"))]
+            if !self.config.shaders.is_empty() {
+                warn!(
+                    "shaders require hardware acceleration; ignoring configured shaders in \
+                     software rendering"
+                );
+            }
         }
     }
 
