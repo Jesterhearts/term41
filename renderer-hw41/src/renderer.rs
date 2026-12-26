@@ -2,6 +2,7 @@ mod background;
 mod glyph_atlas;
 mod image_atlas;
 mod r#impl;
+mod post_process;
 mod shelf;
 
 fn filterable_texture_layout(

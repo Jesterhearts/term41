@@ -1,35 +1,36 @@
 [package]
-name    = "renderer-hw41"
+name = "renderer-hw41"
 version = "0.3.1"
 edition = "2024"
 license = "Unlicense"
 
 [dependencies]
 atomic_refcell.workspace = true
-atomic-write-file        = { version = "0.3.1", optional = true }
-bytemuck                 = { version = "1.25.2", features = ["derive", "extern_crate_alloc"] }
+atomic-write-file = { version = "0.3.1", optional = true }
+bytemuck = { version = "1.25.2", features = ["derive", "extern_crate_alloc"] }
 command-data41.workspace = true
-config41.workspace       = true
-dirs                     = { workspace = true, optional = true }
-font41                   = { workspace = true, features = ["system-fonts"] }
-image41                  = { workspace = true, features = ["wallpaper"] }
-log.workspace            = true
-lru.workspace            = true
-palette.workspace        = true
-pollster                 = "1.0.3"
-renderer41.workspace     = true
-smol_str.workspace       = true
-terminal41.workspace     = true
-tracing.workspace        = true
-wgpu                     = { version = "31.0.1", default-features = false, features = ["gles", "serde", "wgsl"] }
-winit.workspace          = true
+config41.workspace = true
+dirs = { workspace = true, optional = true }
+font41 = { workspace = true, features = ["system-fonts"] }
+image41 = { workspace = true, features = ["wallpaper"] }
+log.workspace = true
+lru.workspace = true
+naga = { version = "31.0.1", default-features = false, features = ["glsl-in"] }
+palette.workspace = true
+pollster = "1.0.3"
+renderer41.workspace = true
+smol_str.workspace = true
+terminal41.workspace = true
+tracing.workspace = true
+wgpu = { version = "31.0.1", default-features = false, features = ["gles", "naga-ir", "serde", "wgsl"] }
+winit.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "31.0.1", default-features = false, features = ["metal"] }
 
 [features]
 oxideav = ["image41/oxideav"]
-vulkan  = ["dep:atomic-write-file", "dep:dirs", "wgpu/vulkan"]
+vulkan = ["dep:atomic-write-file", "dep:dirs", "wgpu/vulkan"]
 
 [lints]
 workspace = true
