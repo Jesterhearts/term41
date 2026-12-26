@@ -37,26 +37,22 @@ fn fit_startup_grid(
     fonts: &FontSystem,
     font_state: &Arc<()>,
 ) {
-    if tab.startup_grid.as_ref().is_some_and(|applied| {
-        applied.grid == grid
-            && Arc::ptr_eq(&applied.fonts, font_state)
-            && tab.pty.is_current_geometry(applied.pty)
-            && applied.terminal.is_current()
-    }) {
+    if tab
+        .startup_grid
+        .as_ref()
+        .is_some_and(|applied| applied.is_current(grid, font_state, &tab.pty))
+    {
         return;
     }
 
     let mut terminal = tab.terminal.lock();
-    let resized = apply_grid(&mut terminal, grid.0, grid.1, fonts);
-    let pty = pty_geometry(&terminal);
-    if resized || !tab.pty.is_current_geometry(pty) {
-        finish_tab_resize(tab, &mut terminal);
-    }
+    let outcome = view41::sync_view_grid(&mut terminal, &tab.pty, grid, fonts);
+    handle_sync_outcome(tab, outcome);
     tab.startup_grid = Some(StartupTabGrid {
         grid,
         fonts: font_state.clone(),
         terminal: terminal.grid_metrics_stamp(),
-        pty,
+        pty: pty_geometry(&terminal),
     });
 }
 
@@ -67,41 +63,8 @@ pub(crate) fn resize_tab_to_grid(
     fonts: &FontSystem,
 ) {
     let mut terminal = tab.terminal.lock();
-    let resized = apply_grid(&mut terminal, cols, rows, fonts);
-    if resized || !tab.pty.is_current_geometry(pty_geometry(&terminal)) {
-        finish_tab_resize(tab, &mut terminal);
-    }
-}
-
-fn apply_grid(
-    terminal: &mut Terminal,
-    cols: u32,
-    rows: u32,
-    fonts: &FontSystem,
-) -> bool {
-    terminal.set_grapheme_fonts(fonts);
-    let (cell_width, cell_height) = (fonts.cell_width(), fonts.cell_height());
-    let cell_size_changed =
-        (terminal.cell_width(), terminal.cell_height()) != (cell_width, cell_height);
-    if cell_size_changed {
-        terminal.set_cell_dimensions(cell_width, cell_height);
-    }
-    // A tab can catch up after a window resize without changing grid size.
-    // Preserve its scrolling margins and tab stops in that case.
-    let grid_changed = !matches_grid(terminal, cols, rows);
-    if grid_changed {
-        terminal.resize(cols, rows);
-    }
-    cell_size_changed || grid_changed
-}
-
-fn matches_grid(
-    terminal: &Terminal,
-    cols: u32,
-    rows: u32,
-) -> bool {
-    let viewport = terminal.viewport();
-    viewport.cols == cols && terminal41::view::total_rows(terminal.active(), viewport) == rows
+    let outcome = view41::sync_view_grid(&mut terminal, &tab.pty, (cols, rows), fonts);
+    handle_sync_outcome(tab, outcome);
 }
 
 pub(super) fn update_terminal_cell_dimensions(
@@ -109,13 +72,8 @@ pub(super) fn update_terminal_cell_dimensions(
     fonts: &FontSystem,
 ) {
     let mut terminal = tab.terminal.lock();
-    terminal.set_grapheme_fonts(fonts);
-    let (cell_width, cell_height) = (fonts.cell_width(), fonts.cell_height());
-    if (terminal.cell_width(), terminal.cell_height()) == (cell_width, cell_height) {
-        return;
-    }
-    terminal.set_cell_dimensions(cell_width, cell_height);
-    finish_tab_resize(tab, &mut terminal);
+    let outcome = view41::sync_view_cell_dimensions(&mut terminal, &tab.pty, fonts);
+    handle_sync_outcome(tab, outcome);
 }
 
 fn finish_tab_resize(
@@ -136,10 +94,23 @@ pub(super) fn retry_tab_pty_size(
     fonts: &FontSystem,
 ) {
     let mut terminal = tab.terminal.lock();
-    // A fallback can load while a tab launches without changing the grid epoch.
-    terminal.set_grapheme_fonts(fonts);
-    if !tab.pty.is_current_geometry(pty_geometry(&terminal)) {
-        finish_tab_resize(tab, &mut terminal);
+    let outcome = view41::retry_view_pty_size(&mut terminal, &tab.pty, fonts);
+    handle_sync_outcome(tab, outcome);
+}
+
+fn handle_sync_outcome(
+    tab: &Tab,
+    outcome: view41::ViewSyncOutcome,
+) {
+    match outcome {
+        view41::ViewSyncOutcome::Unchanged => {}
+        view41::ViewSyncOutcome::Resized => {
+            tab.terminal_thread.wake.notify_one();
+        }
+        view41::ViewSyncOutcome::ResizeFailed(error) => {
+            warn!("could not resize PTY for tab {}: {error}", tab.id.0);
+            tab.terminal_thread.wake.notify_one();
+        }
     }
 }
 

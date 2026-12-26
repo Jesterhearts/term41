@@ -1,10 +1,10 @@
 [package]
-name         = "term41"
-version      = "0.3.1"
-edition      = "2024"
+name = "term41"
+version = "0.3.1"
+edition = "2024"
 rust-version = "1.95.0"
-license      = "Unlicense"
-default-run  = "term41"
+license = "Unlicense"
+default-run = "term41"
 
 [workspace]
 members = [
@@ -34,174 +34,174 @@ members = [
   "sized-text41",
   "terminal41",
   "utils41",
+  "view41",
   "vte-mode41",
   "vtepp",
   "web41",
 ]
 
 [workspace.dependencies]
-arc-swap             = "1.9.5"
-atomic_refcell       = "0.1.14"
-base64               = "0.23.1"
-bitflags             = "2.13.2"
-blur41               = { path = "blur41" }
-clip41               = { path = "clip41", default-features = false }
-command-data41       = { path = "command-data41" }
-commands41           = { path = "commands41" }
-config41             = { path = "config41", default-features = false }
-demos41              = { path = "demos41" }
-dirs                 = "7.0.0"
-flate2               = "1.1.11"
-font41               = { path = "font41", default-features = false }
-fontdb               = "0.24.0"
-foreground41         = { path = "foreground41" }
-getrandom            = "0.4.4"
-harfrust             = "0.16.2"
-history41            = { path = "history41" }
-hooks41              = { path = "hooks41" }
-icu_properties       = "2.4.0"
-image41              = { path = "image41", default-features = false }
-infer                = { version = "0.22.0", default-features = false }
-input-encoding41     = { path = "input-encoding41" }
-libc                 = "0.2.191"
-log                  = "0.4.35"
-lru                  = "0.19.2"
-notify41             = { path = "notify41" }
-nucleo-matcher       = "0.3.1"
-osc41                = { path = "osc41" }
-palette              = {
-  version          = "0.7.7",
+arc-swap = "1.9.5"
+atomic_refcell = "0.1.14"
+base64 = "0.23.1"
+bitflags = "2.13.2"
+blur41 = { path = "blur41" }
+clip41 = { path = "clip41", default-features = false }
+command-data41 = { path = "command-data41" }
+commands41 = { path = "commands41" }
+config41 = { path = "config41", default-features = false }
+demos41 = { path = "demos41" }
+dirs = "7.0.0"
+flate2 = "1.1.11"
+font41 = { path = "font41", default-features = false }
+fontdb = "0.24.0"
+foreground41 = { path = "foreground41" }
+getrandom = "0.4.4"
+harfrust = "0.16.2"
+history41 = { path = "history41" }
+hooks41 = { path = "hooks41" }
+icu_properties = "2.4.0"
+image41 = { path = "image41", default-features = false }
+infer = { version = "0.22.0", default-features = false }
+input-encoding41 = { path = "input-encoding41" }
+libc = "0.2.191"
+log = "0.4.35"
+lru = "0.19.2"
+notify41 = { path = "notify41" }
+nucleo-matcher = "0.3.1"
+osc41 = { path = "osc41" }
+palette = {
+  version = "0.7.7",
   default-features = false,
-  features         = [
+  features = [
     "named",
     "named_from_str",
     "std",
   ]
 }
-parking_lot          = { version = "0.13.0" }
-png                  = "0.18.1"
-pty-pipe41           = { path = "pty-pipe41" }
-renderer-hw41        = { path = "renderer-hw41" }
-renderer-sw41        = { path = "renderer-sw41", default-features = false }
-renderer41           = { path = "renderer41" }
-runtime41            = { path = "runtime41" }
-rusqlite             = { version = "0.44.0", features = ["bundled"] }
-rustix               = "1.1.6"
-scripting41          = { path = "scripting41" }
-serde                = { version = "1.0.230", features = ["derive"] }
-serde_json           = "1.0.157"
-shellhist41          = { path = "shellhist41" }
-sized-text41         = { path = "sized-text41" }
-smol_str             = { version = "0.3.7", features = ["serde"] }
-tempfile             = "3.27.0"
-terminal41           = { path = "terminal41", default-features = false }
-tether-map           = "0.2.1"
-thiserror            = "2.0.21"
-tokio                = "1.55.0"
-tracing              = "0.1.44"
-triple_buffer        = "9.0.1"
+parking_lot = { version = "0.13.0" }
+png = "0.18.1"
+pty-pipe41 = { path = "pty-pipe41" }
+renderer-hw41 = { path = "renderer-hw41" }
+renderer-sw41 = { path = "renderer-sw41", default-features = false }
+renderer41 = { path = "renderer41" }
+runtime41 = { path = "runtime41" }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+rustix = "1.1.6"
+scripting41 = { path = "scripting41" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+shellhist41 = { path = "shellhist41" }
+sized-text41 = { path = "sized-text41" }
+smol_str = { version = "0.3.7", features = ["serde"] }
+tempfile = "3.27.0"
+terminal41 = { path = "terminal41", default-features = false }
+tether-map = "0.2.1"
+thiserror = "2.0.21"
+tokio = "1.55.0"
+tracing = "0.1.44"
+triple_buffer = "9.0.1"
 unicode-segmentation = "1.14.0"
-unicode-width        = "0.2.3"
-utils41              = { path = "utils41", default-features = false }
-vte-mode41           = { path = "vte-mode41" }
-vtepp                = { path = "vtepp" }
-windows-sys          = "0.101.0"
-winit                = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "x11"] }
+unicode-width = "0.2.3"
+utils41 = { path = "utils41", default-features = false }
+view41 = { path = "view41", default-features = false }
+vte-mode41 = { path = "vte-mode41" }
+vtepp = { path = "vtepp" }
+windows-sys = "0.101.0"
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "x11"] }
 
 [workspace.lints.clippy]
 too_many_arguments = "allow"
 
 [[bin]]
-name              = "term41-desktop"
-path              = "src/windows_launcher.rs"
+name = "term41-desktop"
+path = "src/windows_launcher.rs"
 required-features = ["windows-desktop-launcher"]
 
 [[test]]
-harness           = false
-name              = "macos_gpu_startup"
+harness = false
+name = "macos_gpu_startup"
 required-features = ["hardware-accelerated"]
 
 [[test]]
 harness = false
-name    = "macos_native_quit"
+name = "macos_native_quit"
 
 [[bench]]
 harness = false
-name    = "vte_parse"
+name = "vte_parse"
 
 [dependencies]
-bitflags.workspace             = true
-blur41.workspace               = true
-cfg-if                         = "1.0.5"
-clip41                         = { workspace = true, features = ["system-clipboard"] }
-commands41.workspace           = true
-config41                       = { workspace = true, features = [
-  "file-config",
-  "winit"
-] }
-dirs.workspace                 = true
-flate2.workspace               = true
-font41                         = { workspace = true, features = ["system-fonts"] }
-fontdb.workspace               = true
-getrandom.workspace            = true
-harfrust.workspace             = true
-history41.workspace            = true
-hooks41.workspace              = true
-image41                        = { workspace = true, features = ["wallpaper"] }
-infer.workspace                = true
-input-encoding41               = { workspace = true, features = ["winit"] }
-log.workspace                  = true
-notify41.workspace             = true
-nucleo-matcher.workspace       = true
-open                           = "5.4.5"
-osc41.workspace                = true
-parking_lot.workspace          = true
-png.workspace                  = true
-pty-pipe41.workspace           = true
-renderer-hw41                  = { workspace = true, optional = true }
-renderer-sw41                  = { workspace = true, features = ["window"] }
-renderer41.workspace           = true
-runtime41.workspace            = true
-scripting41.workspace          = true
-serde.workspace                = true
-serde_json.workspace           = true
-shellhist41.workspace          = true
-smol_str.workspace             = true
-tempfile.workspace             = true
-terminal41                     = { workspace = true, features = ["file-media", "native-session"] }
-time                           = { version = "0.3.55", features = ["formatting", "local-offset", "macros"] }
-tokio                          = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-tracing.workspace              = true
-tracing-appender               = "0.2.5"
-tracing-subscriber             = { version = "0.3.23", features = ["env-filter"] }
+bitflags.workspace = true
+blur41.workspace = true
+cfg-if = "1.0.5"
+clip41 = { workspace = true, features = ["system-clipboard"] }
+commands41.workspace = true
+config41 = { workspace = true, features = ["file-config", "winit"] }
+dirs.workspace = true
+flate2.workspace = true
+font41 = { workspace = true, features = ["system-fonts"] }
+fontdb.workspace = true
+getrandom.workspace = true
+harfrust.workspace = true
+history41.workspace = true
+hooks41.workspace = true
+image41 = { workspace = true, features = ["wallpaper"] }
+infer.workspace = true
+input-encoding41 = { workspace = true, features = ["winit"] }
+log.workspace = true
+notify41.workspace = true
+nucleo-matcher.workspace = true
+open = "5.4.5"
+osc41.workspace = true
+parking_lot.workspace = true
+png.workspace = true
+pty-pipe41.workspace = true
+renderer-hw41 = { workspace = true, optional = true }
+renderer-sw41 = { workspace = true, features = ["window"] }
+renderer41.workspace = true
+runtime41.workspace = true
+scripting41.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shellhist41.workspace = true
+smol_str.workspace = true
+tempfile.workspace = true
+terminal41 = { workspace = true, features = ["file-media", "native-session"] }
+time = { version = "0.3.55", features = ["formatting", "local-offset", "macros"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tracing.workspace = true
+tracing-appender = "0.2.5"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 unicode-segmentation.workspace = true
-utils41                        = { workspace = true, features = ["png"] }
-vtepp.workspace                = true
-winit.workspace                = true
+utils41 = { workspace = true, features = ["png"] }
+view41 = { workspace = true, features = ["pty"] }
+vtepp.workspace = true
+winit.workspace = true
 
 [dev-dependencies]
-criterion          = { version = "0.8.2", default-features = false, features = ["html_reports"] }
-pty-pipe41         = { workspace = true, features = ["test-support"] }
+criterion = { version = "0.8.2", default-features = false, features = ["html_reports"] }
+pty-pipe41 = { workspace = true, features = ["test-support"] }
 rusqlite.workspace = true
 
 [build-dependencies]
 embed-resource = "3.0.12"
-ico            = "0.6.0"
+ico = "0.6.0"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rfd = "0.18.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd            = { version = "0.14.3", default-features = false, features = ["async-io", "file_chooser", "raw_handle", "wayland"] }
+ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "file_chooser", "raw_handle", "wayland"] }
 percent-encoding = "2.3.2"
-tokio            = { workspace = true, features = ["process"] }
-wayland-client   = { version = "0.31.15", features = ["system"] }
-x11rb            = { version = "0.14.0", features = ["xkb"] }
-xkbcommon-dl     = "0.4.2"
+tokio = { workspace = true, features = ["process"] }
+wayland-client = { version = "0.31.15", features = ["system"] }
+x11rb = { version = "0.14.0", features = ["xkb"] }
+xkbcommon-dl = "0.4.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2            = { version = "0.6.5", default-features = false, features = ["std"] }
-objc2-app-kit    = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSResponder", "NSScreen", "NSView", "NSWindow", "std"] }
+objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSResponder", "NSScreen", "NSView", "NSWindow", "std"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSGeometry", "NSObjCRuntime", "NSRunLoop", "std"] }
 
 [target."cfg(unix)".dependencies]
@@ -211,16 +211,16 @@ rustix = { workspace = true, features = ["fs", "process"] }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
-default                  = ["hardware-accelerated", "oxideav", "vulkan", "wayland-data-control"]
-deadlock-detection       = ["parking_lot/deadlock_detection"]
+default = ["hardware-accelerated", "oxideav", "vulkan", "wayland-data-control"]
+deadlock-detection = ["parking_lot/deadlock_detection"]
 # Use the GPU renderer. Without this feature, keep the software presenter.
-hardware-accelerated     = ["dep:renderer-hw41"]
+hardware-accelerated = ["dep:renderer-hw41"]
 # Optional in-memory GIF and video decoding.
-oxideav                  = ["renderer-hw41?/oxideav", "renderer-sw41/oxideav"]
+oxideav = ["renderer-hw41?/oxideav", "renderer-sw41/oxideav"]
 # Adds a hook which tracks Ctrl+C hits in the PTY output stream, allowing us
 # to measure end-to-end latency of Ctrl+C for performance testing. Used only
 # for development.
-testonly-perf-ctrl-c     = []
+testonly-perf-ctrl-c = []
 # Pulls in the wgpu vulkan feature, enabling pipeline caching on Vulkan.
 # The cache can improve startup times by avoiding shader compilation,
 # but vulkan sometimes just takes O(seconds) to startup even with caching.
@@ -229,12 +229,12 @@ testonly-perf-ctrl-c     = []
 # W/ software startup, the delay should be hidden, but if you want the fastest
 # time to handoff from software to GPU rendering, you can disable this and use
 # wgpu's OpenGL backend.
-vulkan                   = ["renderer-hw41?/vulkan"]
+vulkan = ["renderer-hw41?/vulkan"]
 # Enables arboard's zwlr_data_control_manager_v1 backend on Wayland, giving
 # access to compositors that implement the protocol (sway, wayfire, Hyprland,
 # etc.) without requiring a focused-window hack. Disable only for
 # environments where the dependency is unavailable.
-wayland-data-control     = ["clip41/wayland-data-control"]
+wayland-data-control = ["clip41/wayland-data-control"]
 windows-desktop-launcher = []
 
 [lints]
@@ -242,4 +242,4 @@ workspace = true
 
 [profile.release-debug]
 inherits = "release"
-debug    = true
+debug = true

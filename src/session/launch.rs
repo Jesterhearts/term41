@@ -455,13 +455,7 @@ pub(super) fn notify_launch_command_exit(
 }
 
 pub(crate) fn pty_geometry(terminal: &Terminal) -> PtyGeometry {
-    let viewport = terminal.viewport();
-    PtyGeometry {
-        cols: viewport.cols,
-        rows: viewport.rows,
-        cell_width: terminal.cell_width(),
-        cell_height: terminal.cell_height(),
-    }
+    view41::pty_geometry(terminal)
 }
 
 pub(super) fn launch_command_line(command: &LaunchCommand) -> String {

@@ -2,22 +2,14 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use pty_pipe41::Pty;
-use pty_pipe41::PtyGeometry;
 use renderer41::TabId;
-use terminal41::GridMetricsStamp;
 use terminal41::TermSnapshotOutput;
 use terminal41::Terminal;
 use terminal41::TerminalThread;
+pub(crate) use view41::ViewGridStamp as StartupTabGrid;
 
 use crate::app_events::WindowAddress;
 use crate::session::SessionRoute;
-
-pub(crate) struct StartupTabGrid {
-    pub(crate) grid: (u32, u32),
-    pub(crate) fonts: Arc<()>,
-    pub(crate) terminal: GridMetricsStamp,
-    pub(crate) pty: PtyGeometry,
-}
 
 #[derive(Clone, Copy)]
 pub(crate) enum TabDestination {

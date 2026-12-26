@@ -1,21 +1,19 @@
 [package]
-name    = "renderer41"
+name = "renderer41"
 version = "0.3.1"
 edition = "2024"
 license = "Unlicense"
 
 [dependencies]
-command-data41.workspace       = true
-config41.workspace             = true
-font41.workspace               = true
-palette.workspace              = true
-smol_str.workspace             = true
-terminal41.workspace           = true
+command-data41.workspace = true
+config41.workspace = true
+font41.workspace = true
+palette.workspace = true
+smol_str.workspace = true
+terminal41.workspace = true
 unicode-segmentation.workspace = true
-utils41                        = { workspace = true, features = [
-  "palette",
-  "web-time"
-] }
+utils41 = { workspace = true, features = ["palette", "web-time"] }
+view41.workspace = true
 
 [dev-dependencies]
 commands41.workspace = true

@@ -7,52 +7,10 @@ use terminal41::ItermCellFit;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
-
-/// Keep the number of whole font cells and share leftover pixels between them.
-pub fn fitted_cell_pitch(
-    available: u32,
-    nominal: u32,
-) -> f32 {
-    let count = available / nominal.max(1);
-    if count == 0 {
-        nominal.max(1) as f32
-    } else {
-        available as f32 / count as f32
-    }
-}
-
-pub fn terminal_cell_pitch(
-    available: u32,
-    nominal: u32,
-    total_rows: u32,
-    find_open: bool,
-) -> f32 {
-    if find_open {
-        available.max(1) as f32 / total_rows.saturating_add(1) as f32
-    } else {
-        fitted_cell_pitch(available, nominal)
-    }
-}
-
-pub fn compute_gutter_width(cell_width: u32) -> u32 {
-    (cell_width / 3).max(12)
-}
-
-/// Share the primary screen's gutter across alternate screen columns so
-/// switching screens does not resize the PTY or reflow the primary screen.
-pub fn terminal_columns(
-    cell_width: u32,
-    gutter: u32,
-    cols: u32,
-    on_alt_screen: bool,
-) -> (u32, f32) {
-    let width = cell_width.max(1) as f32;
-    if on_alt_screen {
-        (0, width + gutter as f32 / cols.max(1) as f32)
-    } else {
-        (gutter, width)
-    }
-}
+pub use view41::compute_gutter_width;
+pub use view41::fitted_cell_pitch;
+pub use view41::terminal_cell_pitch;
+pub use view41::terminal_columns;
 
 pub fn tab_bar_height(cell_height: u32) -> u32 {
     cell_height.saturating_add(cell_height.div_ceil(2))
@@ -65,14 +23,13 @@ pub fn window_grid_dimensions(
     gutter_enabled: bool,
     (width, height): (u32, u32),
 ) -> (u32, u32) {
-    let gutter = if gutter_enabled {
-        compute_gutter_width(fonts.cell_width())
-    } else {
-        0
-    };
-    fonts.grid_dimensions(
-        width.saturating_sub(gutter),
-        height.saturating_sub(tab_bar_height(fonts.cell_height())),
+    view41::view_grid_dimensions(
+        fonts,
+        gutter_enabled,
+        (
+            width,
+            height.saturating_sub(tab_bar_height(fonts.cell_height())),
+        ),
     )
 }
 

@@ -1,0 +1,16 @@
+[package]
+name = "view41"
+version = "0.3.1"
+edition = "2024"
+license = "Unlicense"
+
+[dependencies]
+font41.workspace = true
+pty-pipe41 = { workspace = true, optional = true }
+terminal41.workspace = true
+
+[features]
+pty = ["dep:pty-pipe41", "terminal41/native-session"]
+
+[lints]
+workspace = true
