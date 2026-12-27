@@ -1,3 +1,5 @@
+mod glyphs;
+
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io;
@@ -33,8 +35,14 @@ impl LineEnding {
 /// Output mode selected for `term41 --about`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AboutFormat {
-    /// Full terminal display with Kitty graphics, OSC 66 sized text, TrueColor
-    /// gradients, and ANSI palette swatches.
+    /// Full terminal display targeting term41's protocol set (Kitty graphics,
+    /// OSC 66 sized text, embedded APC 25a1 vector row icons, TrueColor
+    /// gradients, and ANSI palette swatches).
+    ///
+    /// Rich mode intentionally writes silent (`reply=0`) APC 25a1 registrations
+    /// without probing stdin (see `src/about/glyphs.rs` for the rationale). On
+    /// terminals that do not implement APC 25a1, the four row icons will not
+    /// render as symbols.
     Rich,
     /// Plain text summary without terminal escape sequences.
     Plain(LineEnding),
@@ -113,7 +121,7 @@ struct GradientStop {
 
 #[derive(Debug, Clone, Copy)]
 struct SpecRow {
-    icon: &'static str,
+    icon: char,
     icon_color: Rgb,
     label: &'static str,
     value: &'static str,
@@ -530,29 +538,34 @@ fn write_spec_rows(
     out: &mut String,
     info: &AboutInfo,
 ) {
-    // Use standard, neutral-width Unicode symbols covered by term41's embedded
-    // Fairfax HD fallback font instead of Private Use Area code points.
+    // Intentionally emit silent (`reply=0`) APC 25a1 `glyf` registrations
+    // without interactive stdin probing (see `glyphs.rs` for rationale). Rich
+    // mode assumes a terminal supporting term41's protocol set and uses the top
+    // four namespace slots (`U+1003FC..=U+1003FF`) to avoid colliding with
+    // typical `U+100000+` allocations.
+    glyphs::write_apc_registrations(out);
+
     let rows = [
         SpecRow {
-            icon: "\u{2726}",
+            icon: glyphs::PROCESSOR_ICON,
             icon_color: Rgb::new(0x8c, 0x3b, 0xff),
             label: "Render ",
             value: info.render,
         },
         SpecRow {
-            icon: "\u{2756}",
+            icon: glyphs::IMAGE_ICON,
             icon_color: Rgb::new(0xd9, 0x36, 0xf2),
             label: "Media  ",
             value: info.media,
         },
         SpecRow {
-            icon: "\u{2318}",
+            icon: glyphs::KEYBOARD_ICON,
             icon_color: Rgb::new(0xe8, 0x56, 0x84),
             label: "VT420  ",
             value: info.vt420,
         },
         SpecRow {
-            icon: "\u{25b8}",
+            icon: glyphs::TRANSLATE_ICON,
             icon_color: Rgb::new(0xf5, 0x9b, 0x1a),
             label: "Text   ",
             value: info.text_rich,
@@ -968,6 +981,7 @@ mod tests {
         let lf = render_about(&info, AboutFormat::Plain(LineEnding::Lf));
         assert!(!lf.contains('\x1b'));
         assert!(!lf.contains('\r'));
+        assert!(!lf.chars().any(is_private_use));
         assert!(lf.starts_with(&format!("term41 v{}\n", info.version)));
         assert!(lf.contains(&format!("{}Rust", info.tagline_prefix)));
         assert!(lf.contains(info.render));
@@ -1017,9 +1031,33 @@ mod tests {
         assert!(output.contains("\x1b]66;s=2;t\x1b\\"));
         assert!(!contains_csi_final_byte(&output, b'H'));
         assert!(!contains_csi_final_byte(&output, b'f'));
+
+        let registered_icons = [
+            glyphs::PROCESSOR_ICON,
+            glyphs::IMAGE_ICON,
+            glyphs::KEYBOARD_ICON,
+            glyphs::TRANSLATE_ICON,
+        ];
+        for cp in registered_icons {
+            let reg_prefix = format!("\x1b_25a1;r;cp={:x};fmt=glyf;reply=0;", u32::from(cp));
+            let reg_pos = output.find(&reg_prefix).unwrap_or_else(|| {
+                panic!("missing APC 25a1 registration for U+{:X}", u32::from(cp))
+            });
+            let use_pos = output
+                .find(cp)
+                .unwrap_or_else(|| panic!("missing icon character U+{:X}", u32::from(cp)));
+            assert!(
+                reg_pos < use_pos,
+                "APC 25a1 glyph U+{:X} must be registered before it is printed",
+                u32::from(cp)
+            );
+        }
         assert!(
-            !output.chars().any(is_private_use),
-            "rich output must not depend on Private Use Area font glyphs"
+            output
+                .chars()
+                .filter(|&ch| is_private_use(ch))
+                .all(|ch| registered_icons.contains(&ch)),
+            "rich output must only emit Private Use Area characters registered via APC 25a1"
         );
         assert!(output.ends_with("\x1b[0m\r\n"));
     }
@@ -1055,6 +1093,12 @@ mod tests {
     #[test]
     fn rich_output_renders_aligned_without_onlcr_at_min_width_and_scrolled_bottom() {
         let info = current_about_info();
+        let slots = [
+            glyphs::PROCESSOR_ICON,
+            glyphs::IMAGE_ICON,
+            glyphs::KEYBOARD_ICON,
+            glyphs::TRANSLATE_ICON,
+        ];
         let rendered = render_about(&info, AboutFormat::Rich);
         let expected_tagline = format!("{}Rust", info.tagline_prefix);
         let min_cols = u32::from(min_rich_cols(&info));
@@ -1077,6 +1121,7 @@ mod tests {
                     );
                     let mut proc = TerminalProcessor::new();
                     if grapheme_mode {
+                        term.set_grapheme_fonts(&font41::FontSystem::embedded(18.0, 1));
                         let _ = proc.process_bytes(&mut term, b"\x1b[?2027h");
                     }
                     for line in 0..prefill_lines {
@@ -1085,8 +1130,21 @@ mod tests {
                     }
 
                     // Feed unmodified output directly (no ONLCR translation).
-                    let _ = proc.process_bytes(&mut term, rendered.as_bytes());
+                    let effects = proc.process_bytes(&mut term, rendered.as_bytes());
+                    assert!(
+                        effects.host_bytes.is_empty(),
+                        "rich --about output must not trigger terminal replies"
+                    );
                     let snap = snapshot_terminal(&mut term);
+
+                    for cp in slots {
+                        let slot = font41::glyph::Slot::new(cp).unwrap();
+                        assert!(
+                            snap.drcs_glyphs.registration(slot).is_some(),
+                            "missing APC 25a1 registration for U+{:X}",
+                            u32::from(cp)
+                        );
+                    }
 
                     assert_eq!(
                         snap.visuals.images.len(),
@@ -1133,9 +1191,15 @@ mod tests {
                         "version badge must align with middle row of icon (cols={cols})"
                     );
 
-                    // Every spec row must start cleanly at column 1 without
-                    // staggering.
-                    for expected in [info.render, info.media, info.vt420] {
+                    // Every spec row must start cleanly at column 1 with its
+                    // registered APC 25a1 icon followed by a space so `width=2`
+                    // can span the icon+space slot without colliding with text.
+                    for (icon, expected) in [
+                        (slots[0], info.render),
+                        (slots[1], info.media),
+                        (slots[2], info.vt420),
+                        (slots[3], info.text_rich),
+                    ] {
                         let row = snap
                             .rows
                             .iter()
@@ -1144,7 +1208,8 @@ mod tests {
                                 panic!("missing spec row `{expected}` (cols={cols})")
                             });
                         assert_eq!(row.cells[0], " ");
-                        assert_ne!(row.cells[1], " ");
+                        assert_eq!(row.cells[1], icon.to_string());
+                        assert_eq!(row.cells[2], " ");
                     }
 
                     // Ribbon and ANSI swatch rows must not wrap in term41.
