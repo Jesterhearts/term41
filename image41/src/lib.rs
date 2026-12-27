@@ -15,6 +15,9 @@ pub mod sixel;
 #[cfg(feature = "oxideav")]
 pub mod oxideav_decoder;
 
+/// Whether OxideAV GIF/video decoding was compiled into `image41`.
+pub const OXIDEAV_ENABLED: bool = cfg!(feature = "oxideav");
+
 use std::sync::Arc;
 use std::time::Duration;
 

@@ -140,7 +140,11 @@ fn console_and_desktop_executables_have_distinct_pe_subsystems() {
 
 #[test]
 fn cli_reports_help_version_and_errors_with_redirected_streams() {
-    for (arg, expected) in [("--help", "Usage: term41"), ("--version", "term41 ")] {
+    for (arg, expected) in [
+        ("--help", "Usage: term41"),
+        ("--version", "term41 "),
+        ("--about", "term41 v"),
+    ] {
         let output = capture_output(
             Command::new(CLI).arg(arg).stdin(Stdio::null()),
             LAUNCH_TIMEOUT,
@@ -163,7 +167,7 @@ fn cli_reports_help_version_and_errors_with_redirected_streams() {
 
 #[test]
 fn desktop_launch_passes_through_cli_help_version_and_usage_errors() {
-    for arg in ["--help", "--version", "--cmd"] {
+    for arg in ["--help", "--version", "--about", "--cmd"] {
         let cli = capture_output(
             Command::new(CLI).arg(arg).stdin(Stdio::null()),
             LAUNCH_TIMEOUT,

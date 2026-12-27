@@ -14,6 +14,35 @@ pub use renderer::PresentedScene;
 pub use renderer::Renderer;
 pub use renderer::SurfaceFactory;
 
+/// Graphics backend compiled into `renderer-hw41` for the current target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompiledBackend {
+    Metal,
+    Dx12,
+    Vulkan,
+    OpenGl,
+}
+
+impl CompiledBackend {
+    pub const fn current() -> Self {
+        cfg_select! {
+            target_os = "macos" => Self::Metal,
+            windows => Self::Dx12,
+            feature = "vulkan" => Self::Vulkan,
+            _ => Self::OpenGl,
+        }
+    }
+
+    pub(crate) const fn wgpu_backends(self) -> wgpu::Backends {
+        match self {
+            Self::Metal => wgpu::Backends::METAL,
+            Self::Dx12 => wgpu::Backends::DX12,
+            Self::Vulkan => wgpu::Backends::VULKAN,
+            Self::OpenGl => wgpu::Backends::GL,
+        }
+    }
+}
+
 #[cfg(test)]
 fn graphics_device() -> (wgpu::Device, wgpu::Queue) {
     pollster::block_on(async {

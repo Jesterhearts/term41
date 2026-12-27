@@ -204,6 +204,14 @@ fn ordinary_cli_preserves_argv_after_the_separator() {
         panic!("expected ordinary argv");
     };
     assert_eq!(parsed, argv.map(OsString::from));
+
+    let literal_about = ["--", "--about"].map(OsString::from).into();
+    let LaunchTarget::Command(LaunchCommand::Argv(parsed)) =
+        parse_launch_command(literal_about).unwrap()
+    else {
+        panic!("expected literal --about command after separator");
+    };
+    assert_eq!(parsed, [OsString::from("--about")]);
 }
 
 #[test]
@@ -254,7 +262,7 @@ fn main() -> ExitCode {
                 "Usage: term41 [--] [COMMAND [ARG ...]]\n       term41 [--terminal-uri] \
                  terminal://[localhost]/PATH\n\nOpen a local directory in the default \
                  shell.\n\nOptions:\n  -h, --help     Show this help\n  -V, --version  Show the \
-                 version"
+                 version\n      --about    Show terminal feature summary"
             );
             #[cfg(windows)]
             println!(
@@ -272,6 +280,23 @@ fn main() -> ExitCode {
         FirstArg::Version => {
             println!("term41 {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
+        }
+        FirstArg::About => {
+            if args.len() > 1 {
+                eprintln!("term41: --about does not accept extra arguments");
+                return ExitCode::FAILURE;
+            }
+            let info = term41::about::current_about_info();
+            let format = term41::about::detect_format(&info);
+            let mut stdout = std::io::stdout().lock();
+            return match term41::about::write_about(&mut stdout, &info, format) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("term41: failed to write about output: {error}");
+                    ExitCode::FAILURE
+                }
+            };
         }
         _ => {}
     }

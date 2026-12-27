@@ -348,6 +348,10 @@ RUST_LOG=info cargo run --release
 `term41 [--] [COMMAND [ARG ...]]` starts a shell by default or launches a program with the specified
 arguments. Use `--` to stop term41 from interpreting the first argument as an option.
 
+`term41 --about` prints a terminal feature summary (with inline icon, scaled title, and color
+swatches on VT-capable interactive terminals wide enough for the layout, or plain text when
+redirected, narrow, non-VT, or `NO_COLOR` is set).
+
 When you specify a command, term41 displays it once before the first output or prompt. For example,
 `term41 sleep 3` displays `sleep 3` while the program waits. Arguments are visible in scrollback, so
 avoid passing secrets on the command line. Starting the default shell adds no command line.

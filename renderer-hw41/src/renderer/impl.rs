@@ -443,12 +443,7 @@ fn shared_gpu(
 }
 
 fn configure_instance_descriptor(desc: &mut wgpu::InstanceDescriptor) {
-    desc.backends = cfg_select! {
-        target_os = "macos" => wgpu::Backends::METAL,
-        windows => wgpu::Backends::DX12,
-        feature = "vulkan" => wgpu::Backends::VULKAN,
-        _ => wgpu::Backends::GL,
-    };
+    desc.backends = crate::CompiledBackend::current().wgpu_backends();
     #[cfg(windows)]
     {
         // HWND swapchains on DX12 only expose opaque alpha modes. Use
