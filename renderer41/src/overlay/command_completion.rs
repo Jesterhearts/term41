@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use command_data41::CommandLineView;
@@ -5,6 +6,7 @@ use palette::Srgb;
 use palette::color_difference::Wcag21RelativeContrast;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
+use terminal41::selection::CapturedSelection;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::Label;
@@ -27,6 +29,141 @@ pub enum CompletionPaint {
         background: Srgb<u8>,
         ghost: bool,
     },
+}
+
+struct CompletionPopupGeometry<'a> {
+    candidates: &'a [String],
+    selected_index: usize,
+    first_index: usize,
+    visible_rows: usize,
+    list_cells: usize,
+    rect: (f32, f32, f32, f32),
+    completion_y: f32,
+}
+
+fn resolve_completion_popup<'a>(
+    snap: &TermSnapshot,
+    completion: &crate::layout::CommandCompletionLayout,
+    editor: &'a CommandLineView,
+    layout: &FrameLayout,
+    inline_drawn: bool,
+    mut measure: impl FnMut(&str) -> usize,
+) -> Option<CompletionPopupGeometry<'a>> {
+    let preview = editor.completion.as_ref().filter(|text| !text.is_empty());
+    let (candidates, selected_index) = if editor.candidates.is_empty() {
+        let preview = preview.filter(|_| !inline_drawn)?;
+        (std::slice::from_ref(preview), 0)
+    } else {
+        (editor.candidates.as_slice(), editor.candidate_index)
+    };
+    let (list_y, visible_rows) =
+        command_completion_popup(completion, candidates.len(), snap, layout)?;
+    let first_index = selected_index
+        .saturating_add(1)
+        .saturating_sub(visible_rows)
+        .min(candidates.len() - visible_rows);
+    let list_cells = candidates
+        .iter()
+        .map(|candidate| {
+            candidate
+                .graphemes(true)
+                .take(snap.viewport_cols as usize)
+                .map(&mut measure)
+                .sum::<usize>()
+                + 2
+        })
+        .max()
+        .unwrap_or(1)
+        .min(snap.viewport_cols as usize);
+    if list_cells == 0 {
+        return None;
+    }
+    let list_w = list_cells as f32 * layout.cell_w;
+    let list_h = visible_rows as f32 * layout.cell_h;
+    let list_x = completion
+        .x
+        .min(layout.gutter_px + snap.viewport_cols as f32 * layout.cell_w - list_w);
+    Some(CompletionPopupGeometry {
+        candidates,
+        selected_index,
+        first_index,
+        visible_rows,
+        list_cells,
+        rect: (list_x, list_y, list_w, list_h),
+        completion_y: completion.y,
+    })
+}
+
+fn pixel_aligned_rect((x, y, w, h): (f32, f32, f32, f32)) -> Option<(f32, f32, f32, f32)> {
+    let left = x.round();
+    let top = y.round();
+    let width = (x + w).round() - left;
+    let height = (y + h).round() - top;
+    (width > 0.0 && height > 0.0).then_some((left, top, width, height))
+}
+
+fn caret_row_with_selection<'a>(
+    snap: &'a TermSnapshot,
+    selection: Option<&CapturedSelection>,
+    row: u32,
+) -> Option<Cow<'a, RowSnapshot>> {
+    let incoming = snap.rows.iter().find(|r| r.screen_row == row)?;
+    if let Some(mask) = selection.and_then(|sel| sel.highlight_mask(incoming)) {
+        let mut highlighted = (**incoming).clone();
+        highlighted.selected = mask;
+        Some(Cow::Owned(highlighted))
+    } else {
+        Some(Cow::Borrowed(incoming.as_ref()))
+    }
+}
+
+/// Return the pixel-aligned bounding box `(x, y, width, height)` of the
+/// command completion candidate popup in `layout`'s coordinate space when one
+/// would be drawn for `editor` on `snap`. Shares the exact layout computation
+/// used by [`command_completion`], including captured selection highlights on
+/// the caret row and font-measured glyph widths when `fonts` is provided.
+pub fn command_completion_popup_rect(
+    snap: &TermSnapshot,
+    selection: Option<&CapturedSelection>,
+    editor: &CommandLineView,
+    layout: &FrameLayout,
+    mut fonts: Option<&mut font41::FontSystem>,
+) -> Option<(f32, f32, f32, f32)> {
+    let editor = crate::layout::visible_command_editor(Some(editor), snap)?;
+    let (row, col) = snap.input_caret?;
+    let caret_row = caret_row_with_selection(snap, selection, row);
+    let caret_ref = caret_row.as_deref();
+    let completion = command_completion_layout(snap, layout, (row, col), caret_ref);
+    let preview = editor.completion.as_ref().filter(|text| !text.is_empty());
+    let inline_drawn = preview
+        .filter(|_| editor.cursor == editor.text.len())
+        .is_some_and(|text| {
+            let cells = match fonts.as_deref_mut() {
+                Some(fonts) => super::truncated_cells(fonts, text, completion.cols),
+                None => crate::text::measured_cells(
+                    text,
+                    completion.cols,
+                    crate::text::reserved_columns,
+                ),
+            };
+            inline_preview_background(snap, caret_ref, col, cells.len()).is_some()
+        });
+    let popup = match fonts {
+        Some(fonts) => {
+            resolve_completion_popup(snap, &completion, editor, layout, inline_drawn, |g| {
+                super::columns(fonts, g)
+            })
+        }
+        None => resolve_completion_popup(
+            snap,
+            &completion,
+            editor,
+            layout,
+            inline_drawn,
+            crate::text::reserved_columns,
+        ),
+    }?;
+    pixel_aligned_rect(popup.rect)
 }
 
 /// Paint operations in order: ghost text, popup card, then each candidate.
@@ -61,59 +198,24 @@ pub fn command_completion(
             fonts,
         ));
     }
-    let (candidates, selected_index) = if editor.candidates.is_empty() {
-        let Some(preview) = preview.filter(|_| paint.is_empty()) else {
-            return paint;
-        };
-        (std::slice::from_ref(preview), 0)
-    } else {
-        (editor.candidates.as_slice(), editor.candidate_index)
-    };
-    let Some((list_y, visible_rows)) =
-        command_completion_popup(&completion, candidates.len(), snap, layout)
+    let Some(popup) =
+        resolve_completion_popup(snap, &completion, editor, layout, !paint.is_empty(), |g| {
+            super::columns(fonts, g)
+        })
     else {
         return paint;
     };
-    let first_index = selected_index
-        .saturating_add(1)
-        .saturating_sub(visible_rows)
-        .min(candidates.len() - visible_rows);
-    let list_cells = candidates
-        .iter()
-        .map(|candidate| {
-            candidate
-                .graphemes(true)
-                .take(snap.viewport_cols as usize)
-                .map(|g| super::columns(fonts, g))
-                .sum::<usize>()
-                + 2
-        })
-        .max()
-        .unwrap_or(1)
-        .min(snap.viewport_cols as usize);
-    if list_cells == 0 {
-        return paint;
-    }
-    let label_indent = usize::from(list_cells > 1);
-    let list_w = list_cells as f32 * layout.cell_w;
-    let list_h = visible_rows as f32 * layout.cell_h;
-    let list_x = completion
-        .x
-        .min(layout.gutter_px + snap.viewport_cols as f32 * layout.cell_w - list_w);
-    let card = completion_card(
-        (list_x, list_y, list_w, list_h),
-        completion.y,
-        snap,
-        layout,
-        style,
-    );
+    let (list_x, list_y, list_w, _) = popup.rect;
+    let label_indent = usize::from(popup.list_cells > 1);
+    let card = completion_card(popup.rect, popup.completion_y, snap, layout, style);
     paint.push(CompletionPaint::Rects(card));
-    for (row, candidate) in candidates[first_index..first_index + visible_rows]
+    for (row, candidate) in popup.candidates
+        [popup.first_index..popup.first_index + popup.visible_rows]
         .iter()
         .enumerate()
     {
         let y = list_y + row as f32 * layout.cell_h;
-        let color = if first_index + row == selected_index {
+        let color = if popup.first_index + row == popup.selected_index {
             paint.push(CompletionPaint::Rects(card_item_paint(
                 (list_x, y, list_w, layout.cell_h),
                 style,
@@ -125,7 +227,7 @@ pub fn command_completion(
         };
         paint.push(CompletionPaint::Label {
             label: Label::new(
-                super::truncated_cells(fonts, candidate, list_cells - label_indent),
+                super::truncated_cells(fonts, candidate, popup.list_cells - label_indent),
                 list_x + label_indent as f32 * layout.cell_w,
                 y,
                 color,
@@ -695,6 +797,14 @@ mod tests {
                 selection.is_some()
             );
             let paint = command_completion(snap, rows.rows(), &editor, &layout, &style, &mut fonts);
+            let popup_rect = command_completion_popup_rect(
+                snap,
+                selection.map(Arc::as_ref),
+                &editor,
+                &layout,
+                Some(&mut fonts),
+            );
+            assert_eq!(popup_rect.is_some(), selection.is_some());
             if selection.is_some() {
                 assert!(matches!(
                     paint.as_slice(),

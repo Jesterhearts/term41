@@ -214,6 +214,8 @@ impl WindowHost {
                 .invalidate_consent_presentations();
         }
         self.metrics.window_size = size.into();
+        let in_resize_border = crate::window_host::mouse::pointer_on_window_resize_border(self);
+        self.render.input_state.lock().pointer_in_resize_border = in_resize_border;
         refresh_command_editor_view(self);
         send(
             &self.render,

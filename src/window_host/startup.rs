@@ -254,6 +254,7 @@ pub(crate) fn present_startup_frame(
             editing_tab,
             script_status,
             &host.render.input_state,
+            Some(presenter.painter_mut().fonts_mut()),
         );
         let (tab_bar, tabs) = frame.tabs(
             &splits,
@@ -302,6 +303,7 @@ pub(crate) fn present_startup_frame(
         editing_tab,
         script_status,
         &host.render.input_state,
+        Some(presenter.painter_mut().fonts_mut()),
     );
     let (tab_bar, tabs) = frame.tabs(
         &splits,

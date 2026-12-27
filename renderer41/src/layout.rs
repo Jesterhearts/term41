@@ -298,6 +298,65 @@ impl FrameLayout {
         layout
     }
 
+    /// Build a `FrameLayout` with block offsets applied using numeric cell
+    /// metrics when no `FontSystem` is available (for hit testing overlays).
+    pub fn for_snapshot_metrics(
+        cell_width: u32,
+        cell_height: u32,
+        gutter: u32,
+        tab_bar_visible: bool,
+        window_height: u32,
+        snap: &TermSnapshot,
+    ) -> Self {
+        let (gutter, pitch) =
+            terminal_columns(cell_width, gutter, snap.viewport_cols, snap.on_alt_screen);
+        let tab_bar = if tab_bar_visible {
+            tab_bar_height(cell_height)
+        } else {
+            0
+        };
+        let mut layout = Self {
+            cell_w: pitch,
+            cell_h: Self::snapshot_row_pitch(cell_height, tab_bar_visible, window_height, snap),
+            baseline: 0.0,
+            gutter_px: gutter as f32,
+            tab_bar_h: tab_bar as f32,
+            block_y_offset: 0.0,
+            sticky_prompt_at_top: has_sticky_prompt_at_top(snap),
+        };
+        apply_terminal_layout_offsets(&mut layout, snap);
+        layout
+    }
+
+    /// Return whether any foreground image (`z_index >= 0`) covers `pointer`
+    /// inside this layout's clipped terminal image area, using the same
+    /// pixel-center boundaries as the hardware and software image painters.
+    pub fn foreground_image_contains(
+        &self,
+        snap: &TermSnapshot,
+        images: &[VisibleImage],
+        (surface_w, surface_h): (f32, f32),
+        pointer: (f32, f32),
+    ) -> bool {
+        let content = self.terminal_image_clip(snap, surface_w, surface_h);
+        images
+            .iter()
+            .filter(|image| image.z_index >= 0)
+            .any(|image| {
+                let clip = content.for_image(image, self);
+                let (left, top, width, height) = self.image_rect(image);
+                let min_x = crate::paint::pixel_edge(left.max(clip.left)) as f32;
+                let min_y = crate::paint::pixel_edge(top.max(clip.top)) as f32;
+                let max_x = crate::paint::pixel_edge((left + width).min(clip.right)) as f32;
+                let max_y = crate::paint::pixel_edge((top + height).min(clip.bottom)) as f32;
+                point_in_rect(
+                    pointer.0,
+                    pointer.1,
+                    (min_x, min_y, max_x - min_x, max_y - min_y),
+                )
+            })
+    }
+
     pub fn new(
         fonts: &font41::FontSystem,
         gutter: u32,

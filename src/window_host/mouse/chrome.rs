@@ -32,7 +32,6 @@ use crate::window_host::interaction::update_tab_context_menu;
 use crate::window_host::window_is_expanded;
 
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
-const DIVIDER_HIT_SLOP: u32 = 4;
 
 pub(super) fn divider_cursor_icon(axis: term41::split::SplitAxis) -> winit::window::CursorIcon {
     match axis {
@@ -251,7 +250,28 @@ fn resize_direction_at(
     }
 }
 
+pub(super) fn window_resize_direction(host: &WindowHost) -> Option<winit::window::ResizeDirection> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = host;
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Check cheap pointer coordinates before querying `window_is_expanded`,
+        // which can issue a synchronous X11 `_NET_WM_STATE` round trip.
+        let direction = resize_direction_at(host.mouse.pos, host.metrics.window_size)?;
+        let window = host.window.as_ref()?;
+        (!window_is_expanded(window)).then_some(direction)
+    }
+}
+
+pub(in crate::window_host) fn pointer_on_window_resize_border(host: &WindowHost) -> bool {
+    window_resize_direction(host).is_some()
+}
+
 pub(in crate::window_host) fn update_pointer(host: &mut WindowHost) {
+    let resize_direction = window_resize_direction(host);
     let chrome = capture_pointer_chrome(host);
     let (hit, icon) = if chrome.modal.is_none() {
         let (hit, icon) = pointer_hit_at(host, chrome);
@@ -259,7 +279,7 @@ pub(in crate::window_host) fn update_pointer(host: &mut WindowHost) {
     } else {
         (None, Default::default())
     };
-    update_pointer_for_hit(host, hit, chrome.in_tab_bar, icon);
+    update_pointer_for_hit(host, hit, chrome.in_tab_bar, icon, resize_direction);
 }
 
 pub(super) fn update_pointer_for_hit(
@@ -267,16 +287,9 @@ pub(super) fn update_pointer_for_hit(
     hit: Option<PointerHit>,
     in_tab_bar: bool,
     terminal_icon: winit::window::CursorIcon,
+    resize_direction: Option<winit::window::ResizeDirection>,
 ) {
-    #[cfg(target_os = "macos")]
-    let direction: Option<winit::window::ResizeDirection> = None;
-    #[cfg(not(target_os = "macos"))]
-    let direction = host
-        .window
-        .as_ref()
-        .filter(|window| !window_is_expanded(window))
-        .and_then(|_| resize_direction_at(host.mouse.pos, host.metrics.window_size));
-    let icon = if let Some(direction) = direction {
+    let icon = if let Some(direction) = resize_direction {
         direction.into()
     } else if let Some((_, divider)) = host.mouse.divider_drag {
         divider_cursor_icon(divider.axis)
@@ -416,7 +429,7 @@ fn snapshot(
         && layout_matches_window
         && split_layout.panes.len() > 1
     {
-        term41::split::hit_test_layout(split_layout, pos.0, pos.1, DIVIDER_HIT_SLOP)
+        term41::split::hit_test_layout(split_layout, pos.0, pos.1, term41::split::DIVIDER_HIT_SLOP)
     } else {
         term41::split::SplitHit::None
     };
@@ -509,9 +522,79 @@ fn classify_tab_bar_hit(
     (hover.filter(|_| pos.1 >= 0.0), hit)
 }
 
-pub(super) fn capture_pointer_move(host: &WindowHost) -> (PointerChromeSnapshot, bool) {
+fn url_hover_cell_at(
+    host: &WindowHost,
+    state: &InputState,
+    pointer: Option<(f32, f32)>,
+) -> Option<(ViewId, u32, u32)> {
+    let (px, py) = pointer?;
+    let layout = LayoutMetrics::from(state);
+    if layout.cell_width == 0 || layout.cell_height == 0 {
+        return None;
+    }
+    let pos = (f64::from(px), f64::from(py));
+    if (0.0..f64::from(layout.tab_bar_height())).contains(&pos.1) {
+        return None;
+    }
+    let split_layout = input_split_layout(state);
+    let layout_matches_window = match host.input.active_tab {
+        Some(active) => split_layout.pane_rect(active).is_some(),
+        None if host.input.new_tab_input.is_some() => state
+            .last_presented_tab
+            .is_some_and(|presented| split_layout.pane_rect(presented).is_some()),
+        None => false,
+    };
+    let (pane, rect) = if layout_matches_window && split_layout.panes.len() > 1 {
+        match term41::split::hit_test_layout(
+            split_layout,
+            pos.0,
+            pos.1,
+            term41::split::DIVIDER_HIT_SLOP,
+        ) {
+            term41::split::SplitHit::Pane { view_id, rect } => (view_id, rect),
+            _ => return None,
+        }
+    } else {
+        let active = host.input.active_tab?;
+        (
+            active,
+            active_pane_rect(state, Some(active), layout, host.metrics.window_size),
+        )
+    };
+    if let Some(endpoint) = host.input.endpoints.get(&pane)
+        && let Some(scene) = endpoint.route.presented_scene()
+    {
+        let snapshot = &scene.snapshot;
+        let geometry = view41::ViewViewport::presented(layout.view_metrics(), rect, snapshot);
+        if !geometry.contains(pos)
+            || geometry.status_contains(snapshot.status_line_row, pos.1)
+            || pos.1 >= geometry.bottom()
+        {
+            return None;
+        }
+        let hit = geometry.mouse_position_with_offset(pos, 0);
+        return Some((pane, hit.col, hit.row));
+    }
+    if !rect.contains_point(pos.0, pos.1) {
+        return None;
+    }
+    let (local_x, local_y) = rect.local_point(pos.0, pos.1);
+    let col = (local_x / f64::from(layout.cell_width)) as u32;
+    let row = (local_y / f64::from(layout.cell_height)) as u32;
+    Some((pane, col, row))
+}
+
+pub(super) fn capture_pointer_move(
+    host: &WindowHost,
+    pointer_in_resize_border: bool,
+) -> (PointerChromeSnapshot, bool) {
     let mut state = host.render.input_state.lock();
     let chrome = snapshot(host, &state, PointerEvent::Move);
+    let old_tooltip = state.tooltip_pointer();
+    let old_url_pointer = state.url_hover_pointer();
+    let (x, y) = host.mouse.pos;
+    state.image_hover_pointer = Some((x as f32, y as f32));
+    state.pointer_in_resize_border = pointer_in_resize_border;
     if let Some(owner) = chrome.modal {
         let changed = if owner == ModalInput::Permission
             && let Some(modal) = state.permission_modal.as_mut()
@@ -525,10 +608,12 @@ pub(super) fn capture_pointer_move(host: &WindowHost) -> (PointerChromeSnapshot,
         };
         return (chrome, changed);
     }
-    let old_tooltip = state.tooltip_pointer();
-    let (x, y) = host.mouse.pos;
-    state.image_hover_pointer = Some((x as f32, y as f32));
-    let mut changed = state.image_tooltips_possible && old_tooltip != state.tooltip_pointer();
+    let new_url_pointer = state.url_hover_pointer();
+    let url_hover_changed = (old_url_pointer.is_some() || new_url_pointer.is_some())
+        && url_hover_cell_at(host, &state, old_url_pointer)
+            != url_hover_cell_at(host, &state, new_url_pointer);
+    let mut changed = (state.image_tooltips_possible && old_tooltip != state.tooltip_pointer())
+        || url_hover_changed;
     let hovered = chrome
         .hover_at_pointer
         .filter(|_| chrome.tab_drag.is_none() && chrome.popup_hit.is_none());

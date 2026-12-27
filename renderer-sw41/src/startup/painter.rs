@@ -115,6 +115,10 @@ impl Painter {
         &self.font_system
     }
 
+    pub fn fonts_mut(&mut self) -> &mut FontSystem {
+        &mut self.font_system
+    }
+
     pub fn gutter_enabled(&self) -> bool {
         self.gutter_enabled
     }
@@ -186,6 +190,7 @@ impl Painter {
                 mode: TerminalFrameMode::Live,
                 blink_sampled_at: now,
                 selection: None,
+                hovered_link: None,
             },
             &Overlays::default().resolve(),
             StartupChrome {
@@ -686,10 +691,12 @@ impl TerminalFrameCache {
         self.frozen = frozen;
         // Only the rows in the snapshot count toward command block height.
         let block_y_offset_rows = terminal_block_y_offset_rows(&snap.rows, snap);
-        match self
-            .rows
-            .update_with_selection(terminal.view_id, snap, terminal.selection)
-        {
+        match self.rows.update_with_overlays(
+            terminal.view_id,
+            snap,
+            terminal.selection,
+            terminal.hovered_link,
+        ) {
             RowChanges::Reset => {
                 self.paint.shaped.clear();
                 self.row_blinks.clear();
@@ -847,6 +854,7 @@ fn translucent_painter_outputs_premultiplied_base_explicit_cell_and_opaque_tab_b
             mode: TerminalFrameMode::Live,
             blink_sampled_at: now,
             selection: None,
+            hovered_link: None,
         },
         &Overlays::default().resolve(),
         StartupChrome {

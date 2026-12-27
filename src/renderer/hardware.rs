@@ -630,6 +630,7 @@ impl HardwareDriver {
                 mode: TerminalFrameMode::Live,
                 blink_sampled_at: Instant::now(),
                 selection: None,
+                hovered_link: None,
             },
             Default::default(),
             Default::default(),
@@ -747,6 +748,7 @@ impl HardwareDriver {
                 Some(active_tab_id),
                 script_status,
                 &session.input_state,
+                Some(&mut session.font_system),
             );
             drop(prepare);
             let (acquired, background) = acquire_with_background(renderer)?;
@@ -812,6 +814,7 @@ impl HardwareDriver {
             Some(active_tab_id),
             script_status,
             &session.input_state,
+            Some(&mut session.font_system),
         );
         drop(prepare);
         let (acquired, background) = acquire_with_background(renderer)?;
@@ -1078,6 +1081,7 @@ fn first_paint_is_recorded_once_in_either_presenter_order() {
                     }],
                     split_layout: term41::split::SplitLayout::default(),
                     tab_bar: tab_bar(),
+                    completion_popup: None,
                 },
                 PresentedScene {
                     frame: renderer_hw41::PresentedFrame {

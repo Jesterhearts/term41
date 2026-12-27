@@ -72,6 +72,7 @@ pub struct TerminalFrame<'a> {
     pub mode: TerminalFrameMode,
     pub blink_sampled_at: Instant,
     pub selection: Option<&'a Arc<CapturedSelection>>,
+    pub hovered_link: Option<&'a [terminal41::HoveredUrlRow]>,
 }
 
 /// One terminal view placed inside a multi-pane window frame.

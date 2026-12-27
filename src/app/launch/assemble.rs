@@ -203,6 +203,7 @@ pub(in crate::app) fn assemble_window(
         first_paint_started_at: Some(start_time),
         keybindings: config.keybindings.clone(),
         command_editor_config: config.command_editor.clone().into(),
+        detect_urls_disabled: !config.detect_urls,
         tab_count: tab_order.len(),
         tab_order,
         splits,

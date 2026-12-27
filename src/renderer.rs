@@ -1990,6 +1990,7 @@ impl SessionState {
         let active_split_layout = self.active_split_layout();
         let mut input_state = self.input_state.lock();
         input_state.keybindings = self.config.keybindings.clone();
+        input_state.set_detect_urls(self.config.detect_urls);
         let new_config = synced_command_editor_config(
             &self.config.command_editor,
             &input_state.command_editor_config,
@@ -3501,6 +3502,30 @@ fn config_reload_updates_allow_shift_escape() {
         let mut terminal = endpoint.terminal.lock();
         processor.process_bytes(&mut terminal, b"\x1b[?1000h\x1b[>1s");
         assert_eq!(terminal.modes.reports_shift_mouse(), allow_shift_escape);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn config_reload_updates_detect_urls() {
+    let (mut window, _) = headless_host();
+    let id = ViewId(1);
+    let (tab, _endpoint, _reader) = test_tab_pty(id, "exec cat");
+    let mut renderer = connect_renderer(&mut window, id);
+    renderer.accept_startup_tabs(vec![tab]);
+    for detect_urls in [false, true] {
+        renderer.apply_config(
+            Config {
+                detect_urls,
+                ..renderer.session.config.clone()
+            },
+            false,
+        );
+        assert_eq!(renderer.session.config.detect_urls, detect_urls);
+        assert_eq!(
+            renderer.session.input_state.lock().detect_urls(),
+            detect_urls
+        );
     }
 }
 

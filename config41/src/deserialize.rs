@@ -59,6 +59,7 @@ tolerant_options! {
     bell_mode_opt: BellMode => "bell mode",
     gutter_opt: bool => "gutter setting",
     allow_shift_escape_opt: bool => "allow_shift_escape",
+    detect_urls_opt: bool => "detect_urls",
     status_line_mode_opt: StatusLineMode => "status_line mode",
     program_allowlist_opt: ProgramAllowlist => "feature allowlist",
     clipboard_permission_opt: PermissionPolicy => "clipboard permission",

@@ -56,12 +56,13 @@ pub(super) fn apply_terminal_snapshot_rows(
     snap: &TermSnapshot,
     block_y_offset_rows: u32,
     selection: Option<&Arc<CapturedSelection>>,
+    hovered_link: Option<&[terminal41::HoveredUrlRow]>,
 ) {
     let layout_changed = cache.terminal_block_y_offset_rows != block_y_offset_rows;
     cache.terminal_block_y_offset_rows = block_y_offset_rows;
     let changes = cache
         .terminal_rows
-        .update_with_selection(view_id, snap, selection);
+        .update_with_overlays(view_id, snap, selection, hovered_link);
     let reset = matches!(changes, RowChanges::Reset);
     if let RowChanges::Updated(indices) = changes {
         for &index in indices {

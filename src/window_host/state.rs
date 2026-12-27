@@ -386,6 +386,12 @@ impl TabRecordingClose {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UrlHoverModifiers {
+    pub(crate) ctrl_no_alt: bool,
+    pub(crate) shift: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct InputState {
     pub(crate) keybindings: Keybindings,
@@ -414,6 +420,9 @@ pub(crate) struct InputState {
     /// Keep tracking motion while either a visible or pending frame can show a
     /// tooltip.
     pub(crate) image_tooltips_possible: bool,
+    pub(crate) detect_urls_disabled: bool,
+    pub(crate) pointer_in_resize_border: bool,
+    pub(crate) url_hover_modifiers: UrlHoverModifiers,
     pub(crate) tab_context_menu: Option<TabContextMenu>,
     pub(crate) gutter_popup: Option<renderer41::GutterPopup>,
     pub(crate) recording_popup: Option<RecordingPopupSlot>,
@@ -550,6 +559,25 @@ impl InputState {
         })
     }
 
+    pub(crate) fn detect_urls(&self) -> bool {
+        !self.detect_urls_disabled
+    }
+
+    pub(crate) fn set_detect_urls(
+        &mut self,
+        enabled: bool,
+    ) {
+        self.detect_urls_disabled = !enabled;
+    }
+
+    pub(crate) fn url_hover_pointer(&self) -> Option<(f32, f32)> {
+        self.tooltip_pointer().filter(|_| {
+            self.detect_urls()
+                && self.url_hover_modifiers.ctrl_no_alt
+                && !self.pointer_in_resize_border
+        })
+    }
+
     pub(super) fn tooltip_pointer(&self) -> Option<(f32, f32)> {
         self.image_hover_pointer.filter(|_| {
             self.tab_drag.is_none()
@@ -559,7 +587,7 @@ impl InputState {
         })
     }
 
-    fn popups_cover_terminal(&self) -> bool {
+    pub(super) fn popups_cover_terminal(&self) -> bool {
         self.tab_context_menu.is_some()
             || self.gutter_popup.is_some()
             || self.rendered_modal().is_some()
@@ -1228,5 +1256,13 @@ mod tests {
             field: renderer41::PreeditField::Terminal,
         });
         assert_eq!(state.overlays().image_hover_pointer, None);
+
+        state.preedit = None;
+        state.url_hover_modifiers.ctrl_no_alt = true;
+        assert_eq!(state.url_hover_pointer(), Some((12.0, 40.0)));
+        state.pointer_in_resize_border = true;
+        assert_eq!(state.url_hover_pointer(), None);
+        state.pointer_in_resize_border = false;
+        assert_eq!(state.url_hover_pointer(), Some((12.0, 40.0)));
     }
 }

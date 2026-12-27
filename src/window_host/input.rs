@@ -772,6 +772,33 @@ fn handle_key_repeat(
     }
 }
 
+pub(super) fn sync_url_hover_modifiers(host: &mut WindowHost) {
+    let mods = host.keyboard.effective_modifiers();
+    let new_url_mods = super::state::UrlHoverModifiers {
+        ctrl_no_alt: mods.control_key() && !mods.alt_key(),
+        shift: mods.shift_key(),
+    };
+    let in_resize_border =
+        new_url_mods.ctrl_no_alt && super::mouse::pointer_on_window_resize_border(host);
+    let notify_url_hover = {
+        let mut state = host.render.input_state.lock();
+        let prev = state.url_hover_modifiers;
+        let prev_border = state.pointer_in_resize_border;
+        state.url_hover_modifiers = new_url_mods;
+        if new_url_mods.ctrl_no_alt {
+            state.pointer_in_resize_border = in_resize_border;
+        }
+        let next_border = state.pointer_in_resize_border;
+        state.detect_urls()
+            && state.tooltip_pointer().is_some()
+            && ((!prev_border && prev.ctrl_no_alt) != (!next_border && new_url_mods.ctrl_no_alt)
+                || (!next_border && new_url_mods.ctrl_no_alt && prev.shift != new_url_mods.shift))
+    };
+    if notify_url_hover {
+        host.redraw_pointer();
+    }
+}
+
 pub(crate) fn handle_modifiers_changed(
     host: &mut WindowHost,
     mods: ModifiersState,
@@ -786,6 +813,7 @@ pub(crate) fn handle_modifiers_changed(
     };
     let old = host.keyboard.modifiers;
     host.keyboard.modifiers = mods;
+    sync_url_hover_modifiers(host);
 
     for (index, (key, flag)) in DEC_MODIFIERS.into_iter().enumerate() {
         if old.contains(flag) == mods.contains(flag) {

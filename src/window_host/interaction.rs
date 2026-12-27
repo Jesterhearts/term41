@@ -274,11 +274,14 @@ impl WindowHost {
                     }
                     state.hovered_tab_bar_button = None;
                     state.image_hover_pointer = None;
+                    state.pointer_in_resize_border = false;
+                    state.url_hover_modifiers = super::state::UrlHoverModifiers::default();
                 }
                 InteractionResetScope::CursorLeft => {
                     self.mouse.position_known = false;
                     state.hovered_tab_bar_button = None;
                     state.image_hover_pointer = None;
+                    state.pointer_in_resize_border = false;
                     if let Some(modal) = state.permission_modal.as_mut() {
                         modal.hovered = None;
                     }

@@ -59,6 +59,7 @@ fn test_frame(
         mode: TerminalFrameMode::Live,
         blink_sampled_at,
         selection: None,
+        hovered_link: None,
     }
 }
 
@@ -291,7 +292,14 @@ fn dragged_tab_paints_over_the_visual_bell(event_loop: &winit::event_loop::Event
             drag_left,
         })];
         let layout = frame::frame_layout(&renderer, &fonts, &tabs, &snap);
-        row_cache::apply_terminal_snapshot_rows(&mut renderer.terminal, ViewId(1), &snap, 0, None);
+        row_cache::apply_terminal_snapshot_rows(
+            &mut renderer.terminal,
+            ViewId(1),
+            &snap,
+            0,
+            None,
+            None,
+        );
         renderer.glyph_atlas.begin_frame(snap.drcs_generation);
         frame::build_render_geometry(
             &mut renderer,
@@ -815,7 +823,14 @@ fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loo
     renderer.terminal.terminal_layer.background.view = target.create_view(&Default::default());
 
     let mut paint = |snap: &TermSnapshot| {
-        row_cache::apply_terminal_snapshot_rows(&mut renderer.terminal, ViewId(1), snap, 0, None);
+        row_cache::apply_terminal_snapshot_rows(
+            &mut renderer.terminal,
+            ViewId(1),
+            snap,
+            0,
+            None,
+            None,
+        );
         renderer.glyph_atlas.begin_frame(snap.drcs_generation);
         frame::build_render_geometry(
             &mut renderer,
@@ -827,6 +842,7 @@ fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loo
                 mode: TerminalFrameMode::Live,
                 blink_sampled_at: started,
                 selection: None,
+                hovered_link: None,
             },
             started,
             FrameChrome::default(),
@@ -1359,6 +1375,7 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
                     mode: TerminalFrameMode::Live,
                     blink_sampled_at: started,
                     selection: None,
+                    hovered_link: None,
                 },
                 started,
                 FrameChrome {
@@ -1796,6 +1813,7 @@ mod geometry_tests {
                 &snap,
                 0,
                 None,
+                None,
             );
             renderer.glyph_atlas.begin_frame(snap.drcs_generation);
             frame::build_render_geometry(
@@ -1808,6 +1826,7 @@ mod geometry_tests {
                     mode: super::TerminalFrameMode::Live,
                     blink_sampled_at: sampled_at,
                     selection: None,
+                    hovered_link: None,
                 },
                 sampled_at,
                 super::FrameChrome::default(),

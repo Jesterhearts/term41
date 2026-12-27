@@ -208,6 +208,14 @@ Put these settings at the top of the file.
 - `allow_shift_escape` defaults to `true`. Programs that track the mouse can ask to receive
   Shift-clicks, Shift-drags and Shift-wheel events. Set it to `false` to keep Shift available for
   selecting text and scrolling in term41.
+- `detect_urls` defaults to `true`. Hold `Ctrl` and hover over an ASCII plain-text `http://` or
+  `https://` URL (including wrapped lines) to underline it, and `Ctrl+click` to open it after
+  confirmation. Set it to `false` to disable plain-text URL detection while keeping explicit `OSC 8`
+  hyperlinks enabled.
+
+Use `Ctrl+click` on a link to review and open it in your browser. When a program tracks the mouse,
+hold `Ctrl+Shift` to highlight and click links locally (when the program has not claimed Shift via
+`XTSHIFTESCAPE`).
 
 Hold `Alt` (or `Ctrl+Alt`) and drag with the left mouse button to select a rectangular block of
 cells. When a program tracks the mouse, hold `Shift+Alt` (or `Ctrl+Alt+Shift`) to bypass mouse

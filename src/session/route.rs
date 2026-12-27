@@ -33,6 +33,9 @@ struct PresentationState {
     // The last complete scene survives surface replacement and tab moves.
     scene: Option<PresentedTerminalScene>,
     selection: Option<Arc<CapturedSelection>>,
+    /// Window-space rect of the completion candidate popup painted with
+    /// `scene`.
+    completion_popup: Option<(f32, f32, f32, f32)>,
 }
 
 #[derive(Clone)]
@@ -102,8 +105,27 @@ impl SessionRoute {
         update: impl FnOnce(Option<&PresentedTerminalScene>, &mut Option<Arc<CapturedSelection>>) -> T,
     ) -> T {
         let mut presentation = self.presentation.lock();
-        let PresentationState { scene, selection } = &mut *presentation;
+        let PresentationState {
+            scene, selection, ..
+        } = &mut *presentation;
         update(scene.as_ref(), selection)
+    }
+
+    pub(crate) fn with_presentation_and_popup<T>(
+        &self,
+        update: impl FnOnce(
+            Option<&PresentedTerminalScene>,
+            &mut Option<Arc<CapturedSelection>>,
+            Option<(f32, f32, f32, f32)>,
+        ) -> T,
+    ) -> T {
+        let mut presentation = self.presentation.lock();
+        let PresentationState {
+            scene,
+            selection,
+            completion_popup,
+        } = &mut *presentation;
+        update(scene.as_ref(), selection, *completion_popup)
     }
 
     #[cfg(test)]
@@ -156,9 +178,18 @@ impl SessionRoute {
         notify_snapshot_ready(&view);
     }
 
+    #[cfg(test)]
     pub(crate) fn commit_presentation(
         &self,
         scene: PresentedTerminalScene,
+    ) {
+        self.commit_presentation_with_completion_popup(scene, None);
+    }
+
+    pub(crate) fn commit_presentation_with_completion_popup(
+        &self,
+        scene: PresentedTerminalScene,
+        completion_popup: Option<(f32, f32, f32, f32)>,
     ) {
         let mut presentation = self.presentation.lock();
         if presentation
@@ -169,6 +200,14 @@ impl SessionRoute {
             presentation.selection.take();
         }
         presentation.scene = Some(scene);
+        presentation.completion_popup = completion_popup;
+    }
+
+    pub(crate) fn set_completion_popup(
+        &self,
+        completion_popup: Option<(f32, f32, f32, f32)>,
+    ) {
+        self.presentation.lock().completion_popup = completion_popup;
     }
 }
 

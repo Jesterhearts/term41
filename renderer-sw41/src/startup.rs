@@ -185,6 +185,7 @@ mod tests {
             mode: TerminalFrameMode::Live,
             blink_sampled_at,
             selection: None,
+            hovered_link: None,
         }
     }
 

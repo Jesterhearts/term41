@@ -31,6 +31,7 @@ use crate::deserialize::background_blur_opt;
 use crate::deserialize::bell_mode_opt;
 use crate::deserialize::cursor_blink_opt;
 use crate::deserialize::cursor_shape_opt;
+use crate::deserialize::detect_urls_opt;
 use crate::deserialize::dimensions_opt;
 use crate::deserialize::float_opt;
 use crate::deserialize::fullscreen_opt;
@@ -107,6 +108,9 @@ pub(crate) struct ConfigFile {
     gutter: Option<bool>,
     #[serde(default, deserialize_with = "allow_shift_escape_opt")]
     allow_shift_escape: Option<bool>,
+    /// Detect plain-text http:// and https:// URLs in terminal output.
+    #[serde(default, deserialize_with = "detect_urls_opt")]
+    detect_urls: Option<bool>,
     /// Preferred power mode for the GPU. See wgpu::PowerPreference docs for
     /// details.
     #[serde(deserialize_with = "power_preference_opt")]
@@ -373,6 +377,7 @@ fn parse_settings(
         bell: file.bell.unwrap_or_default(),
         gutter: file.gutter.unwrap_or(true),
         allow_shift_escape: file.allow_shift_escape.unwrap_or(true),
+        detect_urls: file.detect_urls.unwrap_or(true),
         power_preference: file.power_preference.unwrap_or_default(),
         vsync: file.vsync.unwrap_or(VSync::Auto),
         dpi_scale: bounded_optional_setting(file.dpi_scale, "dpi_scale", 0.25, 4.0),

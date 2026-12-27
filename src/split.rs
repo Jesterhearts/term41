@@ -657,6 +657,10 @@ fn layout_node(
     }
 }
 
+/// Extra hit-testing margin (in physical pixels) around each split divider so
+/// pointer clicks and URL hover agree on the divider resize zone.
+pub const DIVIDER_HIT_SLOP: u32 = 4;
+
 /// Hit-test `(x, y)` in host pixel coordinates against dividers (expanded by
 /// `divider_hit_slop`) and then panes.
 pub fn hit_test_layout(

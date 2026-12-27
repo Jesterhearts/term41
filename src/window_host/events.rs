@@ -357,12 +357,16 @@ impl WindowHost {
         queued_preedit: Option<bool>,
     ) {
         if let WindowEvent::KeyboardInput { event, .. } = &event {
+            let prev_effective = self.keyboard.effective_modifiers();
             sync_modifier_key_from_keyboard_event(
                 &mut self.keyboard,
                 event.physical_key,
                 &event.logical_key,
                 event.state,
             );
+            if self.keyboard.effective_modifiers() != prev_effective {
+                super::input::sync_url_hover_modifiers(self);
+            }
         }
         if let WindowEvent::Ime(ime) = event {
             self.handle_ime_event(ime);

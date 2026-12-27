@@ -747,6 +747,50 @@ pub(super) fn start_terminal_selection(
 ) -> Option<(ViewId, String)> {
     let tab_id = host.input.active_tab?;
     let target = host.input.endpoints.get(&tab_id)?;
+    let (detect_urls, composing, fallback_completion_editor) = {
+        let state = host.render.input_state.lock();
+        let composing = state.preedit.as_ref().is_some_and(|preedit| {
+            preedit.field == renderer41::PreeditField::Terminal && !preedit.text.is_empty()
+        });
+        let fallback_editor =
+            (host.window.is_none() && !state.popups_cover_terminal() && !composing)
+                .then(|| crate::window_host::command_editor_view_for_input_tab(&state, tab_id))
+                .flatten()
+                .cloned();
+        (state.detect_urls(), composing, fallback_editor)
+    };
+    let pointer_f32 = (host.mouse.pos.0 as f32, host.mouse.pos.1 as f32);
+    let covered_by_completion =
+        |snap: &terminal41::TermSnapshot,
+         captured_selection: Option<&terminal41::selection::CapturedSelection>,
+         presented_popup: Option<(f32, f32, f32, f32)>| {
+            if let Some(popup_rect) = presented_popup {
+                return crate::renderer::frame_prep::rect_contains(popup_rect, pointer_f32);
+            }
+            fallback_completion_editor.as_ref().is_some_and(|editor| {
+                crate::renderer::frame_prep::completion_popup_rect(
+                    snap,
+                    captured_selection,
+                    editor,
+                    layout.view_metrics(),
+                    rect,
+                    None,
+                )
+                .is_some_and(|popup_rect| {
+                    crate::renderer::frame_prep::rect_contains(popup_rect, pointer_f32)
+                })
+            })
+        };
+    let covered_by_image = |snap: &terminal41::TermSnapshot,
+                            images: &[terminal41::VisibleImage]| {
+        crate::renderer::frame_prep::foreground_image_contains(
+            snap,
+            images,
+            layout.view_metrics(),
+            rect,
+            pointer_f32,
+        )
+    };
     let mut terminal = target.terminal.lock();
     let frozen = terminal_output_is_synchronized(target, &terminal);
     let position = terminal_mouse_position(&terminal, layout, rect, host.mouse.pos);
@@ -754,39 +798,107 @@ pub(super) fn start_terminal_selection(
     let modifiers = host.keyboard.effective_modifiers();
     let shift = modifiers.shift_key();
     let alt = modifiers.alt_key();
-    let press = target.route.with_presentation(|presented, captured| {
-        if host.window.is_some() && (!pane_presented || presented.is_none()) {
-            return SelectionPress::AwaitingFrame;
-        }
-        if frozen
-            || presented.is_some_and(|scene| {
-                scene.is_synchronized() || !terminal.matches_render_snapshot(&scene.snapshot)
-            })
-            || shift && captured.is_some()
-        {
-            let gesture = presented.and_then(|scene| {
-                capture_mouse_press(
-                    host,
-                    layout,
-                    rect,
-                    &terminal,
-                    &scene.snapshot,
-                    captured,
-                    shift,
-                    alt,
+    let press = target
+        .route
+        .with_presentation_and_popup(|presented, captured, presented_popup| {
+            if host.window.is_some() && (!pane_presented || presented.is_none()) {
+                return SelectionPress::AwaitingFrame;
+            }
+            let content_differs = frozen
+                || presented.is_some_and(|scene| {
+                    scene.is_synchronized() || !terminal.matches_render_snapshot(&scene.snapshot)
+                });
+            if content_differs {
+                if modifiers.control_key()
+                    && !alt
+                    && !composing
+                    && detect_urls
+                    && let Some(scene) = presented
+                    && !covered_by_completion(&scene.snapshot, captured.as_deref(), presented_popup)
+                    && !covered_by_image(&scene.snapshot, &scene.images)
+                    && let Some(url) = captured_plain_text_url(
+                        SelectionPointer {
+                            mouse: &host.mouse,
+                            layout,
+                            rect,
+                        },
+                        &scene.snapshot,
+                    )
+                {
+                    return SelectionPress::Link(url);
+                }
+                let gesture = presented.and_then(|scene| {
+                    capture_mouse_press(
+                        host,
+                        layout,
+                        rect,
+                        &terminal,
+                        &scene.snapshot,
+                        captured,
+                        shift,
+                        alt,
+                    )
+                });
+                return SelectionPress::Captured(gesture);
+            }
+            if shift && captured.is_some() {
+                // When the live terminal already matches the presented frame,
+                // let Ctrl+Shift clicks over openable links (including OSC 8
+                // links when Shift bypasses mouse tracking) open the link
+                // instead of extending the captured selection.
+                let prompt = sticky_prompt_at_pointer(target, &terminal, viewport_row);
+                if modifiers.control_key()
+                    && !alt
+                    && !composing
+                    && !presented.is_some_and(|scene| {
+                        covered_by_completion(&scene.snapshot, captured.as_deref(), presented_popup)
+                            || covered_by_image(&scene.snapshot, &scene.images)
+                    })
+                    && TerminalViewportGeometry::live_in_rect(layout, rect, &terminal)
+                        .contains(host.mouse.pos)
+                    && let Some(url) = super::mouse::terminal_link_at(
+                        &terminal,
+                        prompt.as_ref(),
+                        detect_urls,
+                        col,
+                        viewport_row,
+                    )
+                    && terminal41::is_openable_url(&url)
+                {
+                    return SelectionPress::Link(url.into_owned());
+                }
+                let gesture = presented.and_then(|scene| {
+                    capture_mouse_press(
+                        host,
+                        layout,
+                        rect,
+                        &terminal,
+                        &scene.snapshot,
+                        captured,
+                        shift,
+                        alt,
+                    )
+                });
+                return SelectionPress::Captured(gesture);
+            }
+            captured.take();
+            SelectionPress::Live(presented.map(|scene| {
+                (
+                    scene.snapshot.clone(),
+                    scene.images.clone(),
+                    presented_popup,
                 )
-            });
-            return SelectionPress::Captured(gesture);
-        }
-        captured.take();
-        SelectionPress::Live(presented.map(|scene| scene.snapshot.clone()))
-    });
-    let snapshot = match press {
+            }))
+        });
+    let live_scene = match press {
         SelectionPress::AwaitingFrame => {
             if let Some(window) = &host.window {
                 window.request_redraw();
             }
             return None;
+        }
+        SelectionPress::Link(url) => {
+            return Some((tab_id, url));
         }
         SelectionPress::Captured(gesture) => {
             if let Some(gesture) = gesture {
@@ -803,17 +915,40 @@ pub(super) fn start_terminal_selection(
             }
             return None;
         }
-        SelectionPress::Live(snapshot) => snapshot,
+        SelectionPress::Live(scene) => scene,
+    };
+    let snapshot = live_scene.as_ref().map(|(snap, _, _)| snap.clone());
+    let overlay_blocks_live = if modifiers.control_key() && !alt && !composing {
+        match live_scene.as_ref() {
+            Some((snap, images, popup)) => {
+                covered_by_completion(snap, None, *popup) || covered_by_image(snap, images)
+            }
+            None => {
+                let snap = terminal41::snapshot_terminal(&mut terminal);
+                covered_by_completion(&snap, None, None)
+                    || covered_by_image(&snap, &snap.visuals.images)
+            }
+        }
+    } else {
+        false
     };
     let prompt = sticky_prompt_at_pointer(target, &terminal, viewport_row);
     // Ctrl+Alt+drag selects a rectangle on desktops that reserve Alt+drag for
     // window movement, so only open hyperlinks when Alt is not held.
     if modifiers.control_key()
         && !alt
-        && let Some(url) =
-            super::mouse::terminal_hyperlink_at(&terminal, prompt.as_ref(), col, viewport_row)
+        && !composing
+        && !overlay_blocks_live
+        && TerminalViewportGeometry::live_in_rect(layout, rect, &terminal).contains(host.mouse.pos)
+        && let Some(url) = super::mouse::terminal_link_at(
+            &terminal,
+            prompt.as_ref(),
+            detect_urls,
+            col,
+            viewport_row,
+        )
     {
-        return Some((tab_id, url.to_owned()));
+        return Some((tab_id, url.into_owned()));
     }
     let shift_extend = if alt {
         SelectionExtend::FromStartBlock
@@ -873,8 +1008,15 @@ pub(super) fn start_terminal_selection(
 
 enum SelectionPress {
     AwaitingFrame,
+    Link(String),
     Captured(Option<SelectionGesture>),
-    Live(Option<Arc<terminal41::TermSnapshot>>),
+    Live(
+        Option<(
+            Arc<terminal41::TermSnapshot>,
+            Arc<[terminal41::VisibleImage]>,
+            Option<(f32, f32, f32, f32)>,
+        )>,
+    ),
 }
 
 pub(super) fn terminal_scene_is_frozen(
@@ -977,6 +1119,19 @@ fn captured_selection_cell_in_rect(
         },
         snapshot,
     )
+}
+
+fn captured_plain_text_url(
+    pointer: SelectionPointer<'_>,
+    snapshot: &terminal41::TermSnapshot,
+) -> Option<String> {
+    let geometry =
+        TerminalViewportGeometry::presented_in_rect(pointer.layout, pointer.rect, snapshot);
+    if !geometry.contains(pointer.mouse.pos) {
+        return None;
+    }
+    let (col, _, row) = captured_cell(pointer, snapshot)?;
+    terminal41::url::plain_text_url_at_snapshot(snapshot, row, col).map(|hovered| hovered.url)
 }
 
 fn captured_cell(

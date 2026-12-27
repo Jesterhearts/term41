@@ -56,6 +56,7 @@ use self::chrome::handle_tab_bar_mouse_input;
 #[cfg(not(target_os = "macos"))]
 use self::chrome::handle_window_resize;
 use self::chrome::in_drop_bar;
+pub(super) use self::chrome::pointer_on_window_resize_border;
 #[cfg(test)]
 use self::chrome::tab_drag_target_at_x;
 pub(crate) use self::chrome::tab_drop_before;
@@ -65,6 +66,7 @@ use self::chrome::try_window_resize;
 pub(super) use self::chrome::update_pointer;
 use self::chrome::update_pointer_for_hit;
 use self::chrome::update_tab_drag;
+use self::chrome::window_resize_direction;
 use self::gutter_popup::PopupHit;
 pub(super) use self::gutter_popup::close_gutter_popup;
 use self::gutter_popup::execute_popup_action;
@@ -145,11 +147,18 @@ pub(crate) fn handle_cursor_moved(
 ) {
     host.mouse.pos = (x, y);
     host.mouse.position_known = true;
-    let (chrome, hover_changed) = capture_pointer_move(host);
+    let resize_direction = window_resize_direction(host);
+    let (chrome, hover_changed) = capture_pointer_move(host, resize_direction.is_some());
     if chrome.modal.is_some() || chrome.popup_hit.is_some() {
         host.mouse.last_motion_position = None;
         if chrome.modal.is_some() {
-            update_pointer_for_hit(host, None, chrome.in_tab_bar, Default::default());
+            update_pointer_for_hit(
+                host,
+                None,
+                chrome.in_tab_bar,
+                Default::default(),
+                resize_direction,
+            );
         }
         if hover_changed {
             host.redraw_pointer();
@@ -189,7 +198,13 @@ pub(crate) fn handle_cursor_moved(
     }
 
     let motion = move_terminal_pointer(host, chrome);
-    update_pointer_for_hit(host, Some(motion.hit), chrome.in_tab_bar, motion.icon);
+    update_pointer_for_hit(
+        host,
+        Some(motion.hit),
+        chrome.in_tab_bar,
+        motion.icon,
+        resize_direction,
+    );
     if let Some(error) = motion.error {
         host.show_pty_write_error(error, super::interaction::PtyWriteKind::Input);
     }
@@ -538,10 +553,8 @@ pub(crate) fn handle_mouse_input(
                 chrome.layout,
                 chrome.active_pane_rect,
                 chrome.active_pane_presented,
-            ) && url.split_once("://").is_some_and(|(scheme, rest)| {
-                !rest.is_empty()
-                    && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
-            }) {
+            ) && terminal41::is_openable_url(&url)
+            {
                 super::permission_dispatch::request_permission(
                     host,
                     tab,
@@ -556,19 +569,27 @@ pub(crate) fn handle_mouse_input(
     }
 }
 
-pub(super) fn terminal_hyperlink_at<'a>(
+pub(super) fn terminal_link_at<'a>(
     terminal: &'a Terminal,
-    prompt: Option<&view::StickyPrompt<'a>>,
+    prompt: Option<&'a view::StickyPrompt<'a>>,
+    detect_urls: bool,
     col: u32,
     viewport_row: u32,
-) -> Option<&'a str> {
+) -> Option<std::borrow::Cow<'a, str>> {
     if let Some(prompt) = prompt {
-        view::hyperlink_in_row(&prompt.row, &terminal.hyperlinks, col)
+        view::sticky_prompt_link_at(
+            terminal.active(),
+            prompt,
+            &terminal.hyperlinks,
+            detect_urls,
+            col,
+        )
     } else {
-        view::rendered_hyperlink_at(
+        view::rendered_link_at(
             terminal.active(),
             terminal.viewport(),
             &terminal.hyperlinks,
+            detect_urls,
             viewport_row,
             col,
         )

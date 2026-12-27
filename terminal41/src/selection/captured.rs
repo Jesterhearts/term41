@@ -36,7 +36,15 @@ impl CapturedRow {
         }
     }
 
-    fn text_row<'a>(
+    pub(crate) fn row_id(&self) -> u64 {
+        self.row
+    }
+
+    pub(crate) fn is_wrapped(&self) -> bool {
+        self.wrapped
+    }
+
+    pub(crate) fn text_row<'a>(
         &'a self,
         snapshot: &'a RowSnapshot,
     ) -> RowText<'a> {
@@ -51,7 +59,7 @@ impl CapturedRow {
         }
     }
 
-    fn matches_live_row(
+    pub(crate) fn matches_live_row(
         &self,
         snapshot: &RowSnapshot,
         live: &Row,
@@ -562,5 +570,24 @@ mod tests {
             selection_text(Some(&extended), term.active()).as_deref(),
             Some("23\ncd\nCD")
         );
+    }
+
+    #[test]
+    fn matches_scene_keeps_selection_when_preceding_row_loses_wrap() {
+        let mut term = TestTerm::new(10, 4, 100, 16, 8);
+        term.process(b"0123456789word");
+        let before = Arc::new(snapshot_terminal(&mut term.inner));
+        assert!(before.rows[1].wrapped_from_prev);
+
+        let captured = CapturedSelection::start(before.clone(), 1, 0, SelectionMode::Char)
+            .unwrap()
+            .extend(before, 1, 3, SelectionExtend::Drag)
+            .unwrap();
+        assert_eq!(captured.text(), Some("word"));
+
+        // Erasing row 0 clears row 0's wrap bit without changing row 1's text.
+        term.process(b"\x1b[1;1H\x1b[2K");
+        let after = Arc::new(snapshot_terminal(&mut term.inner));
+        assert!(captured.matches_scene(&after));
     }
 }

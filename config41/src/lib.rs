@@ -330,6 +330,8 @@ pub struct Config {
     /// Allow applications to request Shift-modified mouse events with
     /// XTSHIFTESCAPE.
     pub allow_shift_escape: bool,
+    /// Detect plain-text http:// and https:// URLs in terminal output.
+    pub detect_urls: bool,
     pub power_preference: PowerPreference,
     pub vsync: VSync,
     /// Override the monitor's DPI scale factor. `None` = automatic (use the
@@ -375,6 +377,7 @@ impl Default for Config {
             bell: BellMode::default(),
             gutter: true,
             allow_shift_escape: true,
+            detect_urls: true,
             power_preference: PowerPreference::default(),
             vsync: VSync::Auto,
             dpi_scale: None,
@@ -595,6 +598,14 @@ mod tests {
         assert!(parse("").allow_shift_escape);
         assert!(parse("allow_shift_escape = true").allow_shift_escape);
         assert!(!parse("allow_shift_escape = false").allow_shift_escape);
+    }
+
+    #[test]
+    fn detect_urls_defaults_to_enabled_and_accepts_a_boolean() {
+        assert!(parse("").detect_urls);
+        assert!(parse("detect_urls = true").detect_urls);
+        assert!(!parse("detect_urls = false").detect_urls);
+        assert!(parse("detect_urls = \"invalid\"").detect_urls);
     }
 
     #[test]

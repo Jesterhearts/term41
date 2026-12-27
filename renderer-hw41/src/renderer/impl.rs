@@ -1382,6 +1382,7 @@ impl Renderer {
             snapshot: snap,
             images: visible_images,
             selection,
+            hovered_link,
             ..
         } = terminal;
         let mut layout = frame::frame_layout(self, font_system, chrome.tabs, snap);
@@ -1404,7 +1405,11 @@ impl Renderer {
                 .terminal
                 .terminal_layer_frame
                 .is_some_and(|(previous, _)| previous == layer_key)
-            && !self.terminal.terminal_rows.selection_changed(selection);
+            && !self.terminal.terminal_rows.selection_changed(selection)
+            && !self
+                .terminal
+                .terminal_rows
+                .hovered_link_changed(hovered_link);
         if reuse_terminal_layer {
             row_cache::apply_terminal_snapshot_status_row(&mut self.terminal, snap);
         } else {
@@ -1424,6 +1429,7 @@ impl Renderer {
                 snap,
                 block_y_offset_rows,
                 selection,
+                hovered_link,
             );
         }
         let snapshot = (view_id, snap.generation);

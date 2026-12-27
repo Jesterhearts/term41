@@ -55,6 +55,8 @@ mod state;
 pub mod test_support;
 #[cfg(feature = "native-session")]
 mod thread;
+/// Plain-text HTTP/HTTPS URL detection helpers.
+pub mod url;
 /// Read-only view/navigation helpers for renderer and UI code.
 pub mod view;
 
@@ -144,6 +146,9 @@ pub use crate::text_size::TextSlice;
 pub use crate::text_size::chrome_grapheme_columns;
 pub use crate::text_size::sized_grapheme_width;
 pub use crate::text_size::terminal_grapheme_columns;
+pub use crate::url::HoveredUrl;
+pub use crate::url::HoveredUrlRow;
+pub use crate::url::is_openable_url;
 
 mod text_size;
 pub use crate::screen::row::CellMeta;

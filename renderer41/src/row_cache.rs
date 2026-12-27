@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use config41::ColorPalette;
+use terminal41::HoveredUrlRow;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::selection::CapturedSelection;
@@ -22,6 +23,7 @@ pub struct SnapshotRows {
     // Compare new snapshots with the source, before captured highlights.
     sources: Vec<Option<Arc<RowSnapshot>>>,
     selection: Option<Arc<CapturedSelection>>,
+    hovered_link: Vec<HoveredUrlRow>,
     last_snapshot: Option<LastSnapshot>,
     changed: Vec<usize>,
 }
@@ -57,12 +59,32 @@ impl SnapshotRows {
         captured_selection_changed(self.selection.as_ref(), selection)
     }
 
+    pub fn hovered_link_changed(
+        &self,
+        hovered_link: Option<&[HoveredUrlRow]>,
+    ) -> bool {
+        self.hovered_link.as_slice() != hovered_link.unwrap_or(&[])
+    }
+
     /// Project captured highlights only when the capture or source row changes.
     pub fn update_with_selection(
         &mut self,
         view: ViewId,
         snap: &TermSnapshot,
         selection: Option<&Arc<CapturedSelection>>,
+    ) -> RowChanges<'_> {
+        self.update_with_overlays(view, snap, selection, None)
+    }
+
+    /// Project captured selection highlights and hovered plain-text URL
+    /// underlines onto cached rows, reporting only the rows whose painted
+    /// output changed.
+    pub fn update_with_overlays(
+        &mut self,
+        view: ViewId,
+        snap: &TermSnapshot,
+        selection: Option<&Arc<CapturedSelection>>,
+        hovered_link: Option<&[HoveredUrlRow]>,
     ) -> RowChanges<'_> {
         let count = snap
             .rows
@@ -83,6 +105,12 @@ impl SnapshotRows {
         let selection_changed = self.selection_changed(selection);
         self.selection = selection.cloned();
         let selection = selection.map(Arc::as_ref);
+        let hovered_slice = hovered_link.unwrap_or(&[]);
+        let hovered_changed = self.hovered_link.as_slice() != hovered_slice;
+        if hovered_changed {
+            self.hovered_link.clear();
+            self.hovered_link.extend_from_slice(hovered_slice);
+        }
 
         let mut incoming = snap.rows.iter().peekable();
         if reset {
@@ -94,7 +122,8 @@ impl SnapshotRows {
                 self.rows.push(match row {
                     Some(row) => {
                         let mask = selection.and_then(|selection| selection.highlight_mask(row));
-                        highlighted_row(row, mask)
+                        let links = hovered_link_mask(row, hovered_slice);
+                        highlighted_row(row, mask, links)
                     }
                     None => blank_row(index as u32, snap.viewport_cols, &snap.palette).into(),
                 });
@@ -104,7 +133,15 @@ impl SnapshotRows {
 
         for (index, (cached, source)) in self.rows.iter_mut().zip(&mut self.sources).enumerate() {
             if let Some(row) = incoming.next_if(|row| row.screen_row as usize == index) {
-                if update_row(row, cached, source, selection, selection_changed) {
+                if update_row(
+                    row,
+                    cached,
+                    source,
+                    selection,
+                    selection_changed,
+                    hovered_slice,
+                    hovered_changed,
+                ) {
                     self.changed.push(index);
                 }
             } else if source.is_some()
@@ -138,6 +175,8 @@ impl SnapshotRows {
             &mut self.sources[index],
             self.selection.as_deref(),
             false,
+            &[],
+            false,
         )
         .then_some(index)
     }
@@ -149,21 +188,47 @@ fn update_row(
     source: &mut Option<Arc<RowSnapshot>>,
     selection: Option<&CapturedSelection>,
     selection_changed: bool,
+    hovered_link: &[HoveredUrlRow],
+    hovered_changed: bool,
 ) -> bool {
     let compare_contents = selection.is_some() || selection_changed;
     let same_source = source
         .as_ref()
         .is_some_and(|old| same_source_row(old, incoming, compare_contents));
-    if same_source && !selection_changed {
+    if same_source && !selection_changed && !hovered_changed {
         return false;
     }
     let mask = selection.and_then(|selection| selection.highlight_mask(incoming));
-    if same_source && cached.selected == mask.as_deref().unwrap_or(&incoming.selected) {
+    let links = hovered_link_mask(incoming, hovered_link);
+    if same_source
+        && cached.selected == mask.as_deref().unwrap_or(&incoming.selected)
+        && cached.has_link == links.as_deref().unwrap_or(&incoming.has_link)
+    {
         return false;
     }
     *source = Some(incoming.clone());
-    *cached = highlighted_row(incoming, mask);
+    *cached = highlighted_row(incoming, mask, links);
     true
+}
+
+fn hovered_link_mask(
+    row: &RowSnapshot,
+    hovered_link: &[HoveredUrlRow],
+) -> Option<Vec<bool>> {
+    let mut mask: Option<Vec<bool>> = None;
+    for span in hovered_link {
+        if span.screen_row != row.screen_row {
+            continue;
+        }
+        let start = (span.start_col as usize).min(row.has_link.len());
+        let end = (span.end_col as usize).min(row.has_link.len());
+        if start >= end || row.has_link[start..end].iter().all(|&linked| linked) {
+            continue;
+        }
+        let links = mask.get_or_insert_with(|| row.has_link.clone());
+        links[start..end].fill(true);
+    }
+    mask
 }
 
 fn same_source_row(
@@ -186,12 +251,18 @@ fn same_source_row(
 fn highlighted_row(
     row: &Arc<RowSnapshot>,
     mask: Option<Vec<bool>>,
+    links: Option<Vec<bool>>,
 ) -> Arc<RowSnapshot> {
-    if let Some(mask) = mask
-        && row.selected != mask
-    {
+    let replace_selected = mask.as_ref().is_some_and(|mask| row.selected != *mask);
+    let replace_links = links.is_some();
+    if replace_selected || replace_links {
         let mut highlighted = row.as_ref().clone();
-        highlighted.selected = mask;
+        if replace_selected && let Some(mask) = mask {
+            highlighted.selected = mask;
+        }
+        if let Some(links) = links {
+            highlighted.has_link = links;
+        }
         return highlighted.into();
     }
     row.clone()
@@ -449,5 +520,47 @@ mod tests {
             RowChanges::Reset
         ));
         assert_eq!(cache.rows()[1].cells.concat().trim_end(), "alt1!");
+    }
+
+    #[test]
+    fn hovered_link_overlay_updates_only_affected_rows() {
+        use terminal41::test_support::TestTerm;
+
+        let mut term = TestTerm::new(30, 3, 10, 16, 8);
+        term.process(b"\x1b[?1049hrow0\r\nvisit https://example.com\r\nrow2");
+        let snap = terminal41::snapshot_terminal(&mut term.inner);
+        let tab = ViewId(1);
+        let mut cache = SnapshotRows::default();
+        assert!(matches!(
+            cache.update_with_overlays(tab, &snap, None, None),
+            RowChanges::Reset
+        ));
+        assert!(cache.rows()[1].has_link.iter().all(|&linked| !linked));
+
+        let hovered = [HoveredUrlRow {
+            screen_row: 1,
+            start_col: 6,
+            end_col: 25,
+        }];
+        assert!(matches!(
+            cache.update_with_overlays(tab, &snap, None, Some(&hovered)),
+            RowChanges::Updated([1])
+        ));
+        assert!(!cache.rows()[1].has_link[5]);
+        assert!(cache.rows()[1].has_link[6..25].iter().all(|&linked| linked));
+        assert!(!cache.rows()[1].has_link[25]);
+
+        // Re-applying the same hovered link is a no-op.
+        assert!(matches!(
+            cache.update_with_overlays(tab, &snap, None, Some(&hovered)),
+            RowChanges::Updated([])
+        ));
+
+        // Clearing the hovered link restores only row 1.
+        assert!(matches!(
+            cache.update_with_overlays(tab, &snap, None, None),
+            RowChanges::Updated([1])
+        ));
+        assert!(cache.rows()[1].has_link.iter().all(|&linked| !linked));
     }
 }

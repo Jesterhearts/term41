@@ -9,6 +9,7 @@ mod toast;
 
 pub use command_completion::CompletionPaint;
 pub use command_completion::command_completion;
+pub use command_completion::command_completion_popup_rect;
 pub use command_palette::command_palette;
 pub use command_palette::command_palette_can_accept;
 pub use command_palette::command_palette_contains;

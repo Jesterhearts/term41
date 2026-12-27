@@ -471,6 +471,69 @@ pub fn hyperlink_in_row<'a>(
     hyperlinks.get(id)
 }
 
+/// Resolve an OSC 8 hyperlink or, when `detect_urls` is enabled, a plain-text
+/// HTTP/HTTPS URL at `(viewport_row, col)` in the rendered document.
+pub fn rendered_link_at<'a>(
+    screen: &'a Screen,
+    viewport: &Viewport,
+    hyperlinks: &'a HyperlinkRegistry,
+    detect_urls: bool,
+    viewport_row: u32,
+    col: u32,
+) -> Option<std::borrow::Cow<'a, str>> {
+    if col >= viewport.cols {
+        return None;
+    }
+    let row = selection::rendered_document_row_at_viewport_row(screen, viewport, viewport_row)?;
+    link_at_document_row(screen, hyperlinks, detect_urls, row, col)
+}
+
+/// Resolve an OSC 8 hyperlink or plain-text URL on a sticky prompt row.
+pub fn sticky_prompt_link_at<'a>(
+    screen: &'a Screen,
+    prompt: &'a StickyPrompt<'a>,
+    hyperlinks: &'a HyperlinkRegistry,
+    detect_urls: bool,
+    screen_col: u32,
+) -> Option<std::borrow::Cow<'a, str>> {
+    if selection::rendered_row_ref(screen, prompt.rendered_row).is_some() {
+        return link_at_document_row(
+            screen,
+            hyperlinks,
+            detect_urls,
+            prompt.rendered_row,
+            screen_col,
+        );
+    }
+    let (_, col) = prompt.row.text_hit(screen_col);
+    if let Some(id) = prompt.row.meta.get(col as usize)?.link {
+        return hyperlinks.get(id).map(std::borrow::Cow::Borrowed);
+    }
+    if !detect_urls {
+        return None;
+    }
+    crate::url::plain_text_url_in_row(&prompt.row, screen_col, 0)
+        .map(|hovered| std::borrow::Cow::Owned(hovered.url))
+}
+
+fn link_at_document_row<'a>(
+    screen: &'a Screen,
+    hyperlinks: &'a HyperlinkRegistry,
+    detect_urls: bool,
+    document_row: u64,
+    col: u32,
+) -> Option<std::borrow::Cow<'a, str>> {
+    let (point, row) = selection::rendered_selection_point(screen, document_row, col)?;
+    if let Some(id) = row.meta.get(point.col as usize)?.link {
+        return hyperlinks.get(id).map(std::borrow::Cow::Borrowed);
+    }
+    if !detect_urls {
+        return None;
+    }
+    crate::url::plain_text_url_at_document_row(screen, point.row, point.col)
+        .map(std::borrow::Cow::Owned)
+}
+
 /// Scroll the viewport upward into scrollback. Returns the actual delta.
 pub fn scroll_viewport_up(
     screen: &mut Screen,

@@ -70,7 +70,7 @@ limits, and security defaults.
 | Regex scrollback search                | No      | No      | Yes     | Yes     | Yes     | Yes       | Yes     | Yes     |
 | Rectangular / block selection          | Yes     | Yes     | Yes     | Yes     | Yes     | Yes       | Yes     | Yes     |
 | Clickable `OSC 8` hyperlinks           | Yes     | Yes     | Yes     | Yes     | Yes     | Yes       | Partial | Yes     |
-| Plain-text URL auto-detection          | No      | Yes     | Yes     | Yes     | Yes     | Yes       | Yes     | Yes     |
+| Plain-text URL auto-detection          | Yes     | Yes     | Yes     | Yes     | Yes     | Yes       | Yes     | Yes     |
 | Prompt-integrated command editor       | Yes     | No      | No      | Partial | No      | No        | No      | No      |
 | Session output recording               | Yes     | No      | No      | Yes     | Yes     | No        | No      | No      |
 | Live configuration reload              | Yes     | Yes     | Yes     | Yes     | Yes     | Yes       | No      | Yes     |
@@ -270,9 +270,9 @@ chrome.
   and Kitty ask on reads but allow writes by default. Alacritty allows writes and blocks reads by
   default. WezTerm and Windows Terminal allow writes by default and do not implement `OSC 52` reads.
   iTerm2 blocks `OSC 52` by default.
-- **Link confirmation:** term41 always prompts before opening an `OSC 8` link. Ghostty 1.4 prompts
-  on macOS before opening custom URL schemes, including `OSC 8` links. Kitty supports an optional
-  confirmation prompt via `allow_hyperlinks ask`.
+- **Link confirmation:** term41 always prompts before opening an `OSC 8` hyperlink or a detected
+  plain-text URL. Ghostty 1.4 prompts on macOS before opening custom URL schemes, including `OSC 8`
+  links. Kitty supports an optional confirmation prompt via `allow_hyperlinks ask`.
 - **Host notifications and resize:** Most terminals disable host window resize by default (or omit
   it) while enabling desktop notifications by default. term41 disables both by default. Windows
   Terminal also gates `OSC 777` notifications off by default and ignores host resize requests.
@@ -292,9 +292,9 @@ chrome.
   binary.
 - **Deep VT420 fidelity:** Implements DEC status lines, DRCS soft fonts, VT420 pages, rectangular
   area edits, double-width/double-height lines, DEC locator, and opt-in UDKs and macros.
-- **Security-first defaults:** Prompts or denies by default for clipboard reads/writes, `OSC 8` link
-  clicks, local image files, downloads, host notifications, host resizes, macros, UDKs, and Lua
-  script capabilities.
+- **Security-first defaults:** Prompts or denies by default for clipboard reads/writes, hyperlink
+  and plain-text URL clicks, local image files, downloads, host notifications, host resizes, macros,
+  UDKs, and Lua script capabilities.
 - **Built-in shell workflow features:** Combines shell integration hooks, sticky prompts, command
   exit-status gutters, completion notifications, output recording, and an optional prompt-integrated
   command editor with persistent per-directory SQLite history and Vim bindings.
@@ -307,8 +307,7 @@ chrome.
   Unix domains, Kitty provides remote control and `kitten ssh`, and iTerm2 integrates with
   `tmux -CC`. term41 provides local windows, tabs, and split panes and leaves detached or remote
   session multiplexing to tools such as `tmux` or `zellij`.
-- **Selection and search extras:** term41 does not yet support regex scrollback search or automatic
-  plain-text URL detection (only explicit `OSC 8` hyperlinks).
+- **Selection and search extras:** term41 does not yet support regex scrollback search.
 - **Full-lifecycle scripting and remote control:** Kitty, iTerm2, and WezTerm expose broader
   scripting and remote-control APIs for driving windows, panes, and sessions, whereas term41
   intentionally limits Lua scripting to isolated title and status-line customization.

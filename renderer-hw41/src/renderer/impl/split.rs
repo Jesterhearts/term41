@@ -528,7 +528,11 @@ impl Renderer {
                 && !pane_state
                     .cache
                     .terminal_rows
-                    .selection_changed(pane.terminal.selection);
+                    .selection_changed(pane.terminal.selection)
+                && !pane_state
+                    .cache
+                    .terminal_rows
+                    .hovered_link_changed(pane.terminal.hovered_link);
 
             if reuse_terminal_layer {
                 row_cache::apply_terminal_snapshot_status_row(&mut pane_state.cache, snap);
@@ -549,6 +553,7 @@ impl Renderer {
                     snap,
                     block_y_offset_rows,
                     pane.terminal.selection,
+                    pane.terminal.hovered_link,
                 );
             }
 
