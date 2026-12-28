@@ -15,6 +15,7 @@ pub(crate) struct ScreenBuffers<'a> {
     pub active: &'a mut crate::Screen,
     pub stash: &'a mut crate::Screen,
     pub viewport: &'a mut crate::Viewport,
+    pub primary_scroll_offset: Option<&'a mut u32>,
     pub default_status_display: &'a mut crate::StatusDisplayKind,
     pub cell_width: u32,
     pub cell_height: u32,
@@ -53,12 +54,14 @@ pub(crate) struct ControlState<'a> {
 
 impl<'a> ControlState<'a> {
     pub fn new(terminal: &'a mut Terminal) -> Self {
+        terminal.sync_scrollback_reset_epoch();
         let legacy_emoji_compatibility = crate::apply::emoji_policy(terminal);
         Self {
             screens: ScreenBuffers {
                 active: &mut terminal.active,
                 stash: &mut terminal.stash,
                 viewport: &mut terminal.viewport,
+                primary_scroll_offset: Some(&mut terminal.viewport_offset),
                 default_status_display: &mut terminal.default_status_display,
                 cell_width: terminal.metrics.cell_width,
                 cell_height: terminal.metrics.cell_height,
@@ -130,7 +133,7 @@ impl<'a> ControlState<'a> {
             screen::deactivate_page_memory(screen, viewport);
             screen.active_command_block_started = false;
             screen.cursor = screen::grid::Cursor::default();
-            screen.offset = 0;
+            screen.note_scrollback_reset();
             screen.active_display = screen::ActiveDisplay::Main;
             screen.status_display = crate::StatusDisplayKind::None;
             screen.status_line = None;
@@ -140,6 +143,7 @@ impl<'a> ControlState<'a> {
                 viewport.cols,
                 *default_status_display,
                 palette,
+                None,
                 None,
             );
             let rows = total_rows

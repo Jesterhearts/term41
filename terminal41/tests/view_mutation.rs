@@ -14,10 +14,23 @@ use terminal41::view::SearchAction;
 fn moving_the_cursor_above_trailing_blank_rows_clears_their_selection() {
     let mut term = TestTerm::new(8, 3, 100, 16, 8);
     term.process(b"abc\r\n\r\n");
-    let selection =
-        start_rendered_selection(term.active(), term.viewport(), 0, 0, SelectionMode::Char)
-            .unwrap();
-    let selection = extend_rendered_selection(&selection, term.active(), term.viewport(), 1, 2);
+    let selection = start_rendered_selection(
+        term.active(),
+        term.viewport(),
+        term.viewport_offset(),
+        0,
+        0,
+        SelectionMode::Char,
+    )
+    .unwrap();
+    let selection = extend_rendered_selection(
+        &selection,
+        term.active(),
+        term.viewport(),
+        term.viewport_offset(),
+        1,
+        2,
+    );
     term.set_selection(selection);
     assert!(term.has_selection());
 
@@ -29,10 +42,23 @@ fn moving_the_cursor_above_trailing_blank_rows_clears_their_selection() {
 fn height_only_resize_clears_a_selection_on_rows_drawn_only_for_a_kitty_image() {
     let mut term = TestTerm::new(8, 3, 100, 16, 8);
     term.process(b"abc\r\n\r\n\x1b[H\x1b_Ga=T,f=32,s=1,v=1,r=3,C=1,q=2;/wAA/w==\x1b\\");
-    let selection =
-        start_rendered_selection(term.active(), term.viewport(), 0, 0, SelectionMode::Char)
-            .unwrap();
-    let selection = extend_rendered_selection(&selection, term.active(), term.viewport(), 1, 2);
+    let selection = start_rendered_selection(
+        term.active(),
+        term.viewport(),
+        term.viewport_offset(),
+        0,
+        0,
+        SelectionMode::Char,
+    )
+    .unwrap();
+    let selection = extend_rendered_selection(
+        &selection,
+        term.active(),
+        term.viewport(),
+        term.viewport_offset(),
+        1,
+        2,
+    );
     term.set_selection(selection);
     assert!(selection_text(term.selection(), term.active()).is_some());
 
@@ -146,8 +172,14 @@ fn selection_and_search_changes_publish_highlights_without_manual_invalidation()
     output.update();
     let generation = output.read().rows[0].generation;
 
-    let selection =
-        start_rendered_selection(term.active(), term.viewport(), 1, 0, SelectionMode::Word);
+    let selection = start_rendered_selection(
+        term.active(),
+        term.viewport(),
+        term.viewport_offset(),
+        1,
+        0,
+        SelectionMode::Word,
+    );
     term.set_selection(selection);
     publish_terminal_snapshot(&mut term, &mut publisher);
     output.update();
@@ -178,6 +210,7 @@ fn select_word_at(
     let selection = start_rendered_selection(
         term.active(),
         term.viewport(),
+        term.viewport_offset(),
         col,
         row,
         SelectionMode::Word,
@@ -395,6 +428,7 @@ fn a_mouse_selection_spanning_the_scroll_region_is_cleared() {
         term.selection().unwrap(),
         term.active(),
         term.viewport(),
+        term.viewport_offset(),
         2,
         0,
     );
@@ -483,8 +517,14 @@ fn closing_search_makes_one_cell_copyable_but_a_click_does_not() {
         );
 
         let row = if alternate { 0 } else { 2 };
-        let click =
-            start_rendered_selection(term.active(), term.viewport(), 1, row, SelectionMode::Char);
+        let click = start_rendered_selection(
+            term.active(),
+            term.viewport(),
+            term.viewport_offset(),
+            1,
+            row,
+            SelectionMode::Char,
+        );
         assert!(click.is_some());
         term.set_selection(click);
         assert!(!term.has_selection());
@@ -541,9 +581,9 @@ fn search_navigation_publishes_visible_matches_and_bounded_offsets() {
     );
 
     term.set_viewport_offset(u32::MAX);
-    assert_eq!(terminal41::view::viewport_offset(term.active()), 4);
+    assert_eq!(term.viewport_offset(), 4);
     term.set_viewport_offset(0);
-    assert_eq!(terminal41::view::viewport_offset(term.active()), 0);
+    assert_eq!(term.viewport_offset(), 0);
 }
 
 #[test]
@@ -768,8 +808,14 @@ fn opening_another_search_clears_only_the_previous_search_selection() {
     assert_eq!(&row.active_match[6..10], &[true; 4]);
 
     term.update_search(SearchAction::Close);
-    let selection =
-        start_rendered_selection(term.active(), term.viewport(), 1, 0, SelectionMode::Word);
+    let selection = start_rendered_selection(
+        term.active(),
+        term.viewport(),
+        term.viewport_offset(),
+        1,
+        0,
+        SelectionMode::Word,
+    );
     term.set_selection(selection);
     term.update_search(SearchAction::Open);
     term.update_search(SearchAction::Append("missing"));
@@ -881,5 +927,334 @@ fn settings_recolor_both_screens_and_keep_row_arrays_aligned_after_resize() {
             assert!(row.fg.iter().all(|fg| *fg == config.palette.fg));
             assert!(row.bg.iter().all(|bg| *bg == config.palette.bg));
         }
+    }
+}
+
+#[test]
+fn alternate_screen_preserves_primary_viewport_offset_while_reporting_zero() {
+    let mut term = TestTerm::new(16, 3, 100, 16, 8);
+    term.process(b"row0\r\nrow1\r\nrow2\r\nrow3\r\nrow4\r\nrow5");
+    assert_eq!(term.scroll_viewport_up(2), 2);
+    assert_eq!(term.viewport_offset(), 2);
+
+    let (mut publisher, mut output) = terminal_snapshot_buffer(&mut term);
+    output.update();
+    assert_eq!(output.read().viewport_offset, 2);
+    assert_eq!(output.read().rows[0].cells.concat().trim_end(), "row1");
+
+    term.process(b"\x1b[?1049h\x1b[Halt-top");
+    publish_terminal_snapshot(&mut term, &mut publisher);
+    output.update();
+    assert_eq!(term.viewport_offset(), 0);
+    assert_eq!(output.read().viewport_offset, 0);
+    assert_eq!(output.read().rows[0].cells.concat().trim_end(), "alt-top");
+
+    // Scrolling on the alternate screen is a no-op and does not corrupt
+    // primary scrollback offset.
+    assert_eq!(term.scroll_viewport_up(5), 0);
+    term.set_viewport_offset(5);
+    assert_eq!(term.viewport_offset(), 0);
+
+    term.process(b"\x1b[?1049l");
+    publish_terminal_snapshot(&mut term, &mut publisher);
+    output.update();
+    assert_eq!(term.viewport_offset(), 2);
+    assert_eq!(output.read().viewport_offset, 2);
+    assert_eq!(output.read().rows[0].cells.concat().trim_end(), "row1");
+}
+
+#[test]
+fn scrollback_reset_sequences_clear_scrolled_viewport_offset() {
+    for sequence in [
+        b"\x1bc".as_slice(),
+        b"\x1b[3J".as_slice(),
+        b"\x1b[1U".as_slice(),
+    ] {
+        let mut term = TestTerm::new(16, 3, 100, 16, 8);
+        term.process(b"row0\r\nrow1\r\nrow2\r\nrow3\r\nrow4\r\nrow5");
+        assert_eq!(term.scroll_viewport_up(2), 2);
+        assert_eq!(term.viewport_offset(), 2);
+
+        term.process(sequence);
+        assert_eq!(term.viewport_offset(), 0, "sequence={sequence:?}");
+        let (_, mut output) = terminal_snapshot_buffer(&mut term);
+        output.update();
+        assert_eq!(output.read().viewport_offset, 0, "sequence={sequence:?}");
+    }
+}
+
+#[test]
+fn zoom_and_resize_on_alt_screen_preserves_primary_reading_position() {
+    const PNG: &str = concat!(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+        "iZk9HQAAAABJRU5ErkJggg==",
+    );
+    let mut term = TestTerm::new(16, 6, 100, 16, 8);
+    term.process(b"zero\r\none\r\ntwo\x1b]133;A\x07next");
+    term.process(
+        format!(
+            "\x1b]1337;File=inline=1;doNotMoveCursor=1;width=8px;height=48px;\
+             preserveAspectRatio=0:{PNG}\x07"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(term.scroll_viewport_up(1), 1);
+
+    term.process(b"\x1b[?1049halt");
+    term.set_cell_dimensions(16, 32);
+    term.resize(8, 3);
+    term.process(b"\x1b[?1049l");
+
+    assert_eq!(term.viewport_offset(), 3);
+}
+
+#[test]
+fn apply_settings_scrollback_policy_reconciles_primary_offset_without_eviction() {
+    const PNG: &str = concat!(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+        "iZk9HQAAAABJRU5ErkJggg==",
+    );
+    let mut term = TestTerm::new(16, 6, 100, 16, 8);
+    term.process(b"zero\r\none\r\ntwo\x1b]133;A\x07next");
+    term.process(
+        format!(
+            "\x1b]1337;File=inline=1;doNotMoveCursor=1;width=8px;height=48px;\
+             preserveAspectRatio=0:{PNG}\x07"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(term.scroll_viewport_up(1), 1);
+
+    term.process(b"\x1b[?1049halt");
+    term.set_cell_dimensions(16, 32);
+    let config = config41::Config {
+        scrollback_lines: 1,
+        ..Default::default()
+    };
+    term.apply_settings(terminal41::settings::RuntimeSettings::from(&config));
+    term.process(b"\x1b[?1049l");
+
+    assert_eq!(term.viewport_offset(), 0);
+    let snap = terminal41::snapshot_terminal(&mut term);
+    assert_eq!(snap.viewport_offset, 0);
+    assert!(snap.cursor.is_some());
+}
+
+#[test]
+fn public_scroll_helpers_clamp_stale_caller_offsets_before_computing_deltas() {
+    let mut term = TestTerm::new(10, 3, 100, 16, 8);
+    term.process(b"row0\r\nrow1\r\nrow2\r\nrow3\r\nrow4\r\nrow5");
+    let mut caller_offset = 0;
+    assert_eq!(
+        terminal41::view::scroll_viewport_up(term.active(), term.viewport(), &mut caller_offset, 3),
+        3
+    );
+    assert_eq!(caller_offset, 3);
+
+    // Growing the viewport reduces max scrollback from 3 to 1 while the
+    // caller still holds its previous offset of 3.
+    term.resize(10, 5);
+    assert_eq!(
+        terminal41::view::scroll_viewport_up(term.active(), term.viewport(), &mut caller_offset, 1),
+        0
+    );
+    assert_eq!(caller_offset, 1);
+
+    let mut stale_offset = 3;
+    assert_eq!(
+        terminal41::view::scroll_viewport_down(
+            term.active(),
+            term.viewport(),
+            &mut stale_offset,
+            1
+        ),
+        1
+    );
+    assert_eq!(stale_offset, 0);
+}
+
+#[test]
+fn snapshot_timing_does_not_change_reading_position_after_deccolm_or_decrsps() {
+    for (cols, allow_resize, sequence) in [
+        (132, true, b"\x1b[?40;3h".as_slice()),
+        (8, false, b"\x1b[?3;6h".as_slice()),
+        (
+            8,
+            false,
+            b"\x1bP1$t1;1;1;@;@;@;0;2;@;BB%5%5\x1b\\".as_slice(),
+        ),
+    ] {
+        let mut results = Vec::new();
+        for intermediate_snapshot in [false, true] {
+            let mut term = TestTerm::new(cols, 4, 100, 16, 8);
+            if allow_resize {
+                term.allow_host_resize();
+            }
+            term.process(b"one\r\ntwo\x1b]133;A\x07a\r\n\r\n\r\n");
+            assert_eq!(term.scroll_viewport_up(2), 2);
+
+            term.process(sequence);
+            if intermediate_snapshot {
+                let _ = terminal_snapshot_buffer(&mut term);
+            }
+
+            term.process(b"1\r\n2\r\n3\r\n4\r\n5");
+            let (_, mut output) = terminal_snapshot_buffer(&mut term);
+            output.update();
+            let snap = output.read();
+            results.push((
+                snap.viewport_offset,
+                snap.rows[0].cells.concat().trim_end().to_owned(),
+            ));
+        }
+        assert_eq!(
+            results[0], results[1],
+            "snapshot timing changed scrollback for cols={cols} seq={sequence:?}"
+        );
+        assert_eq!(results[0], (4, "one".to_owned()));
+    }
+}
+
+#[test]
+fn alternate_screen_status_toggle_and_cell_size_preserve_primary_offset() {
+    const PNG: &str = concat!(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+        "iZk9HQAAAABJRU5ErkJggg==",
+    );
+    for (image_kind, action) in [(0u8, 0u8), (0, 1), (1, 1), (2, 1)] {
+        let mut term = TestTerm::new(8, 4, 100, 16, 8);
+        if image_kind == 1 {
+            term.process(b"\x1b_Ga=T,f=24,s=1,v=1,c=1,r=1,C=1;AAAA\x1b\\");
+        }
+        term.process(b"one\r\ntwo\x1b]133;A\x07a");
+        if image_kind == 2 {
+            term.process(
+                format!(
+                    "\x1b]1337;File=inline=1;doNotMoveCursor=1;width=8px;height=16px;\
+                     preserveAspectRatio=0:{PNG}\x07"
+                )
+                .as_bytes(),
+            );
+        }
+        term.process(b"\r\n\r\n\r\n");
+        assert_eq!(term.scroll_viewport_up(2), 2);
+
+        term.process(b"\x1b[?6;47h");
+        assert_eq!(term.viewport_offset(), 0);
+        if action == 0 {
+            term.process(b"\x1b[1$~\x1b[0$~");
+        } else {
+            term.set_cell_dimensions(8, 8);
+        }
+        term.process(b"\x1b[4;1H\x1b[?47l");
+        assert_eq!(
+            term.viewport_offset(),
+            2,
+            "image_kind={image_kind} action={action}"
+        );
+    }
+}
+
+#[test]
+fn resize_evicting_command_blocks_clamps_primary_viewport_offset() {
+    for on_alt_screen in [false, true] {
+        let mut term = TestTerm::new(8, 5, 0, 16, 8);
+        term.process(b"old\r\nblk\x1b]133;A\x07r1\r\nr2\r\nr3");
+        assert_eq!(term.scroll_viewport_up(1), 1);
+        assert_eq!(term.viewport_offset(), 1);
+
+        if on_alt_screen {
+            term.process(b"\x1b[?1049halt");
+        }
+        term.resize(8, 3);
+        if on_alt_screen {
+            term.process(b"\x1b[?1049l");
+        }
+
+        assert_eq!(term.viewport_offset(), 0, "on_alt_screen={on_alt_screen}");
+        let snap = terminal41::snapshot_terminal(&mut term);
+        assert_eq!(snap.viewport_offset, 0);
+        assert!(snap.cursor.is_some());
+    }
+}
+
+#[test]
+fn scroll_up_and_down_after_temporary_deccolm_shorten() {
+    // Scrolling up when the temporary max is 0 must keep the saved reading
+    // position intact for subsequent output.
+    let mut keep_term = TestTerm::new(8, 4, 100, 16, 8);
+    keep_term.process(b"one\r\ntwo\x1b]133;A\x07a\r\n\r\n\r\n");
+    assert_eq!(keep_term.scroll_viewport_up(2), 2);
+    keep_term.process(b"\x1b[?3;6h");
+    assert_eq!(keep_term.scroll_viewport_up(1), 0);
+    assert_eq!(keep_term.viewport_offset(), 2);
+    keep_term.process(b"1\r\n2\r\n3\r\n4\r\n5");
+    let snap = terminal41::snapshot_terminal(&mut keep_term);
+    assert_eq!(snap.viewport_offset, 4);
+    assert_eq!(snap.rows[0].cells.concat().trim_end(), "one");
+
+    // Scrolling back down to live view must report movement and invalidate the
+    // snapshot so the cursor becomes visible immediately.
+    let mut live_term = TestTerm::new(8, 4, 100, 16, 8);
+    live_term.process(b"one\r\ntwo\x1b]133;A\x07a\r\n\r\n\r\n");
+    assert_eq!(live_term.scroll_viewport_up(2), 2);
+    live_term.process(b"\x1b[?3;6h");
+    let before = terminal41::snapshot_terminal(&mut live_term);
+    assert!(before.input_caret.is_none());
+    assert_eq!(live_term.scroll_viewport_down(u32::MAX), 2);
+    assert_eq!(live_term.viewport_offset(), 0);
+    let after = terminal41::snapshot_terminal(&mut live_term);
+    assert!(after.generation > before.generation);
+    assert_eq!(after.viewport_offset, 0);
+    assert!(after.input_caret.is_some());
+}
+
+#[test]
+fn archiving_command_block_that_evicts_history_clamps_viewport_offset() {
+    let mut term = TestTerm::new(8, 3, 2, 16, 8);
+    term.process(b"b1a\r\nb1b\x1b]133;A\x07b2a\r\nb2b");
+    let scrolled = term.scroll_viewport_up(10);
+    assert!(scrolled > 0);
+
+    // Starting a new command block with a longer active block forces archive
+    // eviction inside start_command_block.
+    term.process(b"\r\nb2c\x1b]133;A\x07");
+    let max_offset = terminal41::view::rendered_rows_len(term.active(), term.viewport())
+        .saturating_sub(3) as u32;
+    assert!(term.viewport_offset() <= max_offset);
+}
+
+#[test]
+fn alternate_screen_search_and_scroll_to_preserve_primary_offset_after_mode_47() {
+    for navigate_on_alt in [false, true] {
+        let mut term = TestTerm::new(16, 4, 100, 16, 8);
+        for id in 0..4 {
+            term.process(
+                format!(
+                    "\x1b]133;A\x07$ \
+                     cmd{id}\x1b]133;B\x07\r\n\x1b]133;C\x07out{id}\r\n\x1b]133;D;0\x07"
+                )
+                .as_bytes(),
+            );
+        }
+        term.process(b"\x1b]133;A\x07$ live\r\n\r\n\r\n");
+        assert_eq!(term.scroll_viewport_up(7), 7);
+        assert_eq!(term.viewport_offset(), 7);
+
+        // Mode 6 homes the cursor on primary before mode 47 switches screens,
+        // temporarily shortening primary's cursor-based active block height.
+        term.process(b"\x1b[?6;47h");
+        assert_eq!(term.viewport_offset(), 0);
+        if navigate_on_alt {
+            term.update_search(SearchAction::Open);
+            term.update_search(SearchAction::Close);
+            term.scroll_to(terminal41::view::ScrollTarget::PreviousPrompt);
+        }
+        term.process(b"\x1b[4;1H\x1b[?47l");
+        assert_eq!(
+            term.viewport_offset(),
+            7,
+            "navigate_on_alt={navigate_on_alt}"
+        );
     }
 }

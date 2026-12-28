@@ -133,6 +133,9 @@ pub struct Terminal {
     pub(crate) stash: Screen,
     /// Window-sized viewport shared by the active and stashed screens.
     pub(crate) viewport: Viewport,
+    /// Per-viewer primary-screen scrollback offset (`0` = live bottom).
+    pub(crate) viewport_offset: u32,
+    seen_scrollback_reset_epoch: u64,
 
     pub(crate) metrics: DisplayMetrics,
 
@@ -229,6 +232,49 @@ impl Terminal {
 
     pub fn viewport(&self) -> &Viewport {
         &self.viewport
+    }
+
+    /// Current effective scrollback offset (`0` = live bottom). Alternate
+    /// screens and active VT420 page memory always view offset `0`.
+    pub fn viewport_offset(&self) -> u32 {
+        if self.viewport_offset == 0
+            || self.active.is_alternate
+            || screen::page_memory_active(&self.active)
+            || self.active.scrollback_reset_epoch != self.seen_scrollback_reset_epoch
+        {
+            return 0;
+        }
+        self.viewport_offset
+    }
+
+    /// Apply any pending scrollback reset from the primary screen in O(1)
+    /// without recomputing rendered layout.
+    pub(crate) fn sync_scrollback_reset_epoch(&mut self) -> bool {
+        let primary_epoch = self.primary_screen().scrollback_reset_epoch;
+        if primary_epoch != self.seen_scrollback_reset_epoch {
+            self.viewport_offset = 0;
+            self.seen_scrollback_reset_epoch = primary_epoch;
+            return true;
+        }
+        false
+    }
+
+    /// Sync the viewer's scrollback offset after scrollback resets or trims.
+    pub(crate) fn reconcile_viewport_offset(&mut self) {
+        if self.sync_scrollback_reset_epoch() {
+            return;
+        }
+        if self.viewport_offset != 0 {
+            let (primary, viewport) = screen::primary_screen_and_viewport_mut(
+                &mut self.active,
+                &mut self.stash,
+                &self.viewport,
+            );
+            if !screen::page_memory_active(primary) {
+                let max = screen::rendered_scrollback_len(primary, &viewport);
+                self.viewport_offset = self.viewport_offset.min(max);
+            }
+        }
     }
 
     pub fn on_alt_screen(&self) -> bool {
@@ -370,6 +416,8 @@ impl Terminal {
                 palette.status_line_bg(),
             ),
             viewport: Viewport { rows, cols, top: 0 },
+            viewport_offset: 0,
+            seen_scrollback_reset_epoch: 0,
             metrics: DisplayMetrics {
                 cell_height,
                 cell_width,
@@ -441,6 +489,7 @@ impl Terminal {
             palette,
             current_default_status_display,
             default_status_display,
+            None,
         );
         terminal
     }
@@ -796,6 +845,7 @@ impl Terminal {
         {
             return;
         }
+        self.sync_scrollback_reset_epoch();
         let cols_changed = self.viewport.cols != cols;
         crate::metadata::resize_buffers(
             &mut self.active,
@@ -804,6 +854,7 @@ impl Terminal {
             cols,
             rows,
             &mut self.metadata,
+            Some(&mut self.viewport_offset),
         );
         self.on_geometry_changed(cols_changed);
     }
@@ -812,6 +863,7 @@ impl Terminal {
         &mut self,
         cols_changed: bool,
     ) {
+        self.sync_scrollback_reset_epoch();
         self.modes.clear_locator_position();
         self.snapshot.invalidate_grid();
         self.invalidate_grid_metrics();
@@ -884,7 +936,7 @@ impl Terminal {
         self.snapshot.generation() == snapshot.generation
             && self.viewport.cols == snapshot.viewport_cols
             && self.viewport.rows == snapshot.viewport_rows
-            && self.active.offset == snapshot.viewport_offset
+            && self.viewport_offset() == snapshot.viewport_offset
             && self.active.is_alternate == snapshot.on_alt_screen
     }
 
@@ -901,7 +953,7 @@ impl Terminal {
             &mut self.stash,
             &self.viewport,
         );
-        screen::trim_scrollback_blocks(primary, &viewport);
+        let trimmed_blocks = screen::trim_scrollback_blocks(primary, &viewport);
         if primary
             .grid
             .edits
@@ -910,6 +962,11 @@ impl Terminal {
             .is_some_and(|(prompt, _)| *prompt < min_abs)
         {
             primary.grid.edits.command_cells = None;
+        }
+        if trimmed_blocks {
+            self.reconcile_viewport_offset();
+        } else {
+            self.sync_scrollback_reset_epoch();
         }
         self.validate_retained_selection();
     }

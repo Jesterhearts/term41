@@ -30,6 +30,7 @@ use crate::screen;
 pub(crate) fn visible_images(
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     cell_size: (u32, u32),
     row_pitch: f32,
     kitty_images: &KittyImageStore,
@@ -47,7 +48,13 @@ pub(crate) fn visible_images(
                 Some(&virtual_anchors)
             })
         };
-        screen::RenderedLayout::from_active_rows(screen, viewport, viewport.rows, active_rows)
+        screen::RenderedLayout::from_active_rows(
+            screen,
+            viewport,
+            viewport.rows,
+            active_rows,
+            offset,
+        )
     });
     // Page memory draws active images in page coordinates without archive rows.
     let top = layout.view_top - (layout.archive_rows - image_active_rendered_base(screen));
@@ -1386,6 +1393,7 @@ mod tests {
         crate::view::visible_images(
             &term.inner.active,
             &term.inner.viewport,
+            term.inner.viewport_offset(),
             term.inner.cell_height(),
             term.inner.cell_width(),
             &term.inner.images.kitty_images,
@@ -1488,7 +1496,12 @@ mod tests {
         );
 
         let viewport = term.inner.viewport;
-        crate::view::scroll_viewport_up(&mut term.inner.active, &viewport, 2);
+        crate::view::scroll_viewport_up(
+            &term.inner.active,
+            &viewport,
+            &mut term.inner.viewport_offset,
+            2,
+        );
         let images = term_visible_images(&term);
         let image = images
             .iter()
@@ -1511,7 +1524,10 @@ mod tests {
             });
         term.process(b"\x1b]133;A\x07new\r\n1\r\n2\r\n3");
         assert_eq!(term.active.archive.rendered_rows(), 2);
-        assert_eq!(rendered_view_top(&term.active, &term.viewport, 4), 2);
+        assert_eq!(
+            rendered_view_top(&term.active, &term.viewport, term.viewport_offset(), 4),
+            2
+        );
         assert_eq!(
             term.active
                 .archive
@@ -1523,6 +1539,7 @@ mod tests {
         let images = crate::view::visible_image_sources_at_pitch(
             term.active(),
             term.viewport(),
+            term.viewport_offset(),
             term.cell_height(),
             term.cell_width(),
             6.0,
@@ -1554,6 +1571,7 @@ mod tests {
             crate::view::visible_image_sources_at_pitch(
                 term.active(),
                 term.viewport(),
+                term.viewport_offset(),
                 term.cell_height(),
                 term.cell_width(),
                 pitch,
@@ -1613,11 +1631,15 @@ mod tests {
                 .images
                 .contains_key(&animated)
         );
-        assert_eq!(rendered_view_top(&term.active, &term.viewport, 4), 4);
+        assert_eq!(
+            rendered_view_top(&term.active, &term.viewport, term.viewport_offset(), 4),
+            4
+        );
         let images = |term: &TestTerm, pitch, sampled_at| {
             crate::view::visible_image_sources_at_pitch(
                 term.active(),
                 term.viewport(),
+                term.viewport_offset(),
                 term.cell_height(),
                 term.cell_width(),
                 pitch,
@@ -1818,6 +1840,7 @@ mod tests {
             visible_images(
                 term.active(),
                 term.viewport(),
+                term.viewport_offset(),
                 (8, 16),
                 16.0,
                 term.kitty_images(),

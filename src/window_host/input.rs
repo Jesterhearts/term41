@@ -1363,7 +1363,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     use pty_pipe41::test_support::read_output_until;
     use terminal41::test_support::TestTerm;
-    use terminal41::view;
     use winit::event::WindowEvent;
 
     #[cfg(unix)]
@@ -1433,7 +1432,7 @@ mod tests {
         output.update();
         let snap = output.read().clone();
 
-        assert_eq!(view::viewport_offset(terminal.active()), 0);
+        assert_eq!(terminal.viewport_offset(), 0);
         assert_eq!(snap.reset_generation, first.reset_generation);
         assert!(
             snap.rows

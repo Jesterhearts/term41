@@ -982,6 +982,7 @@ pub(super) fn start_terminal_selection(
         start_rendered_selection(
             terminal.active(),
             terminal.viewport(),
+            terminal.viewport_offset(),
             col,
             viewport_row,
             mode,
@@ -1173,6 +1174,7 @@ pub(super) fn sticky_prompt_at_pointer<'a>(
     view::sticky_prompt_above_view(
         terminal.active(),
         terminal.viewport(),
+        terminal.viewport_offset(),
         snapshot.viewport_rows,
     )
 }
@@ -1199,7 +1201,14 @@ fn extend_mouse_selection(
     if let Some(prompt) = sticky_prompt_at_pointer(target, terminal, row) {
         extend_document_selection(selection, terminal.active(), prompt.rendered_row, col)
     } else {
-        extend_rendered_selection(selection, terminal.active(), terminal.viewport(), col, row)
+        extend_rendered_selection(
+            selection,
+            terminal.active(),
+            terminal.viewport(),
+            terminal.viewport_offset(),
+            col,
+            row,
+        )
     }
 }
 

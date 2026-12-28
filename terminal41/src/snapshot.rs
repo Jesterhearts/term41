@@ -282,6 +282,7 @@ fn capture_visuals(
     snapshot.visuals.images = crate::image::screen_images::visible_images(
         screen,
         terminal.viewport(),
+        terminal.viewport_offset(),
         (terminal.cell_width(), nominal_height),
         row_pitch,
         terminal.kitty_images(),
@@ -298,8 +299,12 @@ pub fn sticky_prompt_for_snapshot(
     if terminal.on_alt_screen() || snap.on_alt_screen {
         return None;
     }
-    let prompt =
-        view::sticky_prompt_above_view(terminal.active(), terminal.viewport(), snap.viewport_rows)?;
+    let prompt = view::sticky_prompt_above_view(
+        terminal.active(),
+        terminal.viewport(),
+        terminal.viewport_offset(),
+        snap.viewport_rows,
+    )?;
     let generation = snap
         .generation
         .wrapping_mul(1_099_511_628_211)
@@ -462,12 +467,17 @@ pub fn snapshot_at(
     terminal: &mut Terminal,
     now: Instant,
 ) -> TermSnapshot {
+    terminal.sync_scrollback_reset_epoch();
     let vp_rows = terminal.viewport.rows;
     let vp_cols = terminal.viewport.cols;
     let search_active = search_active(&terminal.search);
     let status_line_row = crate::screen::status_line_row(&terminal.active).map(|_| vp_rows);
-    let layout =
-        crate::screen::RenderedLayout::compute(&terminal.active, &terminal.viewport, vp_rows);
+    let layout = crate::screen::RenderedLayout::compute(
+        &terminal.active,
+        &terminal.viewport,
+        vp_rows,
+        terminal.viewport_offset(),
+    );
     let layout =
         terminal.refresh_search_matches(layout, Some(crate::selection::search::scan_deadline()));
     let rendered_terminal_rows = layout.visible_rows as u32;
@@ -528,7 +538,8 @@ pub fn snapshot_at(
         results: s.results(),
     });
 
-    let input_caret = if terminal.active.offset == 0 {
+    let viewport_offset = terminal.viewport_offset();
+    let input_caret = if viewport_offset == 0 {
         if terminal.active.active_display == ActiveDisplay::Status {
             crate::screen::status_line_input_caret_col(&terminal.active)
                 .map(|col| (terminal_rows, col.min(vp_cols.saturating_sub(1))))
@@ -575,7 +586,7 @@ pub fn snapshot_at(
         total_rows,
         viewport_rows: terminal_rows,
         viewport_cols: vp_cols,
-        viewport_offset: terminal.active.offset,
+        viewport_offset,
         status_line_row,
         status_display: view::status_display_kind(&terminal.active),
         drcs_glyphs: terminal.drcs_render_glyphs(),
@@ -1371,7 +1382,7 @@ mod tests {
         assert!(term.inner.matches_render_snapshot(&published));
         term.process(b"\x1b[3;1H\n");
         assert_eq!(term.viewport.rows, published.viewport_rows);
-        assert_eq!(term.active.offset, published.viewport_offset);
+        assert_eq!(term.viewport_offset(), published.viewport_offset);
         assert!(!term.inner.matches_render_snapshot(&published));
     }
 
@@ -1912,6 +1923,7 @@ mod tests {
                 let selected = crate::selection::start_rendered_selection(
                     &term.active,
                     &term.viewport,
+                    term.viewport_offset(),
                     0,
                     0,
                     crate::selection::SelectionMode::Exact,
@@ -1938,6 +1950,7 @@ mod tests {
             &term.search,
             &term.active,
             &term.viewport,
+            term.viewport_offset(),
             0,
             0,
         ));
@@ -1945,6 +1958,7 @@ mod tests {
             &term.search,
             &term.active,
             &term.viewport,
+            term.viewport_offset(),
             0,
             5,
         ));
@@ -2165,6 +2179,7 @@ mod tests {
                             &term.search,
                             term.active(),
                             term.viewport(),
+                            term.viewport_offset(),
                             row.screen_row,
                             col as u32,
                         ),
@@ -2212,10 +2227,7 @@ mod tests {
         assert_eq!(prompt_row, 0);
         assert_eq!(snap.cursor, Some((0, 2)));
         assert_eq!(snap.rows.len(), 3);
-        assert_eq!(
-            crate::view::scroll_viewport_up(&mut terminal.active, &terminal.viewport, 1),
-            1
-        );
+        assert_eq!(terminal.scroll_viewport_up(1), 1);
         let scrolled = snapshot_terminal(&mut terminal);
         assert_eq!(snapshot_row_text(&scrolled.rows[0]).trim_end(), "one");
     }
@@ -2382,6 +2394,7 @@ mod tests {
         terminal.selection = start_selection(
             &terminal.active,
             &terminal.viewport,
+            terminal.viewport_offset(),
             0,
             0,
             SelectionMode::Char,
@@ -2390,6 +2403,7 @@ mod tests {
             &terminal.selection.clone().unwrap(),
             &terminal.active,
             &terminal.viewport,
+            terminal.viewport_offset(),
             2,
             0,
         );
@@ -2446,6 +2460,7 @@ mod tests {
         terminal.selection = start_selection(
             &terminal.active,
             &terminal.viewport,
+            terminal.viewport_offset(),
             0,
             0,
             SelectionMode::Char,
@@ -2454,6 +2469,7 @@ mod tests {
             &terminal.selection.clone().unwrap(),
             &terminal.active,
             &terminal.viewport,
+            terminal.viewport_offset(),
             4,
             0,
         );
@@ -2487,6 +2503,7 @@ mod tests {
         terminal.selection = start_rendered_selection(
             &terminal.active,
             &terminal.viewport,
+            terminal.viewport_offset(),
             0,
             0,
             SelectionMode::Char,
@@ -2495,6 +2512,7 @@ mod tests {
             &terminal.selection.clone().unwrap(),
             &terminal.active,
             &terminal.viewport,
+            terminal.viewport_offset(),
             2,
             2,
         );
@@ -2527,6 +2545,7 @@ mod tests {
             &terminal.colors.palette,
             &mut terminal.default_status_display,
             StatusDisplayKind::Indicator,
+            Some(&mut terminal.viewport_offset),
         );
         let snap = snapshot_terminal(&mut terminal);
 

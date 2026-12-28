@@ -291,7 +291,11 @@ fn dispatch_kitty_command(
         KittyAction::ControlAnimation(_)
         | KittyAction::ComposeFrame(_)
         | KittyAction::TransmitFrame(_) => None,
-        _ => screen::reading_position(&terminal.active, &terminal.viewport),
+        _ => screen::reading_position(
+            &terminal.active,
+            &terminal.viewport,
+            terminal.viewport_offset(),
+        ),
     };
     match action {
         KittyAction::ControlAnimation(params) => {
@@ -387,7 +391,12 @@ fn dispatch_kitty_command(
         }
         KittyAction::FeatureQuery(_) | KittyAction::Unsupported => {}
     }
-    screen::restore_reading_position(&mut terminal.active, &terminal.viewport, reading_position);
+    screen::restore_reading_position(
+        &terminal.active,
+        &terminal.viewport,
+        &mut terminal.viewport_offset,
+        reading_position,
+    );
     apply_auto_approved(access, auto_approved, pending_output);
 }
 
@@ -1422,6 +1431,7 @@ mod tests {
         crate::view::visible_images(
             &term.inner.active,
             &term.inner.viewport,
+            term.inner.viewport_offset(),
             term.inner.cell_height(),
             term.inner.cell_width(),
             &term.inner.images.kitty_images,
@@ -2095,6 +2105,7 @@ mod tests {
             crate::view::visible_image_sources_at_pitch(
                 term.active(),
                 term.viewport(),
+                term.viewport_offset(),
                 term.cell_height(),
                 term.cell_width(),
                 8.0,

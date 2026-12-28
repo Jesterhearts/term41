@@ -195,10 +195,13 @@ fn flatten_status_command_text(command: &str) -> Option<String> {
 fn find_prompt_for_screen_row(
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     screen_row: u32,
 ) -> Option<u64> {
-    let screen_row = selection::active_screen_row_at_viewport_row(screen, viewport, screen_row)?;
-    let base = selection::active_viewport(screen, viewport).top_index(screen.grid.rows.len());
+    let screen_row =
+        selection::active_screen_row_at_viewport_row(screen, viewport, offset, screen_row)?;
+    let base =
+        selection::active_viewport(screen, viewport, offset).top_index(screen.grid.rows.len());
     let last = screen.grid.rows.len().checked_sub(1)?;
     let start = base.saturating_add(screen_row as usize).min(last);
     let popped = screen.grid.total_popped as u64;
@@ -264,9 +267,11 @@ impl<'a> RenderedRowInfo<'a> {
 pub fn find_prompt_ref_for_screen_row(
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     screen_row: u32,
 ) -> Option<PromptRef> {
-    let start = selection::rendered_document_row_at_viewport_row(screen, viewport, screen_row)?;
+    let start =
+        selection::rendered_document_row_at_viewport_row(screen, viewport, offset, screen_row)?;
     find_prompt_ref_at_document_row(screen, start)
 }
 
@@ -1535,7 +1540,8 @@ mod tests {
         let mut term = TestTerm::new(10, 4, 100, 16, 8);
         emit_prompt(&mut term, "$ a", 1, 0);
         term.process(b"\x1b]133;A\x07$ b");
-        term.active.offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
+        let offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
+        term.set_viewport_offset(offset);
 
         assert!(
             term.active.archive.blocks()[0].grid.rows[1]
@@ -1543,7 +1549,12 @@ mod tests {
                 .output_start
         );
         assert_eq!(
-            find_prompt_for_screen_row(&term.active, &term.inner.viewport, 1),
+            find_prompt_for_screen_row(
+                &term.active,
+                &term.inner.viewport,
+                term.viewport_offset(),
+                1
+            ),
             None
         );
     }
@@ -1555,7 +1566,12 @@ mod tests {
 
         assert!(term.active.grid.rows[1].marks.output_start);
         assert_eq!(
-            find_prompt_for_screen_row(&term.active, &term.inner.viewport, 3),
+            find_prompt_for_screen_row(
+                &term.active,
+                &term.inner.viewport,
+                term.viewport_offset(),
+                3
+            ),
             Some(0)
         );
     }
@@ -1565,10 +1581,16 @@ mod tests {
         let mut term = TestTerm::new(10, 4, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07ab\n\x1b]133;C\x07out0\n\x1b]133;D;0\x07");
         term.process(b"\x1b]133;A\x07$ b");
-        term.active.offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
+        let offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
+        term.set_viewport_offset(offset);
 
-        let prompt = find_prompt_ref_for_screen_row(&term.active, &term.inner.viewport, 1)
-            .expect("completed block prompt");
+        let prompt = find_prompt_ref_for_screen_row(
+            &term.active,
+            &term.inner.viewport,
+            term.viewport_offset(),
+            1,
+        )
+        .expect("completed block prompt");
 
         assert_eq!(prompt.rendered_row, 0);
         assert_eq!(prompt.active_abs_row, None);
@@ -1630,9 +1652,15 @@ mod tests {
         let mut term = TestTerm::new(10, 4, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07ab\n\x1b]133;C\x07out0\n\x1b]133;D;0\x07");
         term.process(b"\x1b]133;A\x07$ b");
-        term.active.offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
-        let prompt = find_prompt_ref_for_screen_row(&term.active, &term.inner.viewport, 1)
-            .expect("completed block prompt");
+        let offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
+        term.set_viewport_offset(offset);
+        let prompt = find_prompt_ref_for_screen_row(
+            &term.active,
+            &term.inner.viewport,
+            term.viewport_offset(),
+            1,
+        )
+        .expect("completed block prompt");
 
         let mut selected = None;
         select_command_for_prompt(
@@ -1654,9 +1682,15 @@ mod tests {
         let mut term = TestTerm::new(10, 4, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ ab\n\x1b]133;C\x07out0\n\x1b]133;D;0\x07");
         term.process(b"\x1b]133;A\x07$ next");
-        term.active.offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
-        let prompt = find_prompt_ref_for_screen_row(&term.active, &term.inner.viewport, 1)
-            .expect("completed block prompt");
+        let offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
+        term.set_viewport_offset(offset);
+        let prompt = find_prompt_ref_for_screen_row(
+            &term.active,
+            &term.inner.viewport,
+            term.viewport_offset(),
+            1,
+        )
+        .expect("completed block prompt");
 
         assert_eq!(
             command_text_for_prompt(prompt, &term.metadata.command_metas, &term.active),
@@ -1669,9 +1703,15 @@ mod tests {
         let mut term = TestTerm::new(10, 4, 100, 16, 8);
         term.process(b"\x1b]133;A\x07\x1b]133;B\x07$ ab\n\x1b]133;C\x07out0\n\x1b]133;D;0\x07");
         term.process(b"\x1b]133;A\x07$ next");
-        term.active.offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
-        let prompt = find_prompt_ref_for_screen_row(&term.active, &term.inner.viewport, 1)
-            .expect("completed block prompt");
+        let offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
+        term.set_viewport_offset(offset);
+        let prompt = find_prompt_ref_for_screen_row(
+            &term.active,
+            &term.inner.viewport,
+            term.viewport_offset(),
+            1,
+        )
+        .expect("completed block prompt");
 
         assert_eq!(
             command_text_for_prompt(prompt, &term.metadata.command_metas, &term.active),
@@ -1857,22 +1897,32 @@ mod tests {
         emit_prompt(&mut term, "$ a", 3, 0);
         emit_prompt(&mut term, "$ b", 3, 0);
         emit_prompt(&mut term, "$ c", 3, 0);
-        let before = term.active.offset;
+        let before = term.viewport_offset();
         let viewport = term.inner.viewport;
         let document = command_block_document(&term.inner.active, &term.metadata.command_metas);
-        view::scroll_to_prev_prompt(&mut term.inner.active, &viewport, &document);
-        assert!(term.active.offset > before);
+        view::scroll_to_prev_prompt(
+            &term.inner.active,
+            &viewport,
+            &mut term.inner.viewport_offset,
+            &document,
+        );
+        assert!(term.viewport_offset() > before);
     }
 
     #[test]
     fn scroll_to_prev_prompt_silent_with_no_marks() {
         let mut term = TestTerm::new(10, 4, 100, 16, 8);
         term.process(b"plain\noutput\nwithout\nshell integration\n");
-        let before = term.active.offset;
+        let before = term.viewport_offset();
         let viewport = term.inner.viewport;
         let document = command_block_document(&term.inner.active, &term.metadata.command_metas);
-        view::scroll_to_prev_prompt(&mut term.inner.active, &viewport, &document);
-        assert_eq!(term.active.offset, before);
+        view::scroll_to_prev_prompt(
+            &term.inner.active,
+            &viewport,
+            &mut term.inner.viewport_offset,
+            &document,
+        );
+        assert_eq!(term.viewport_offset(), before);
     }
 
     #[test]
@@ -1881,22 +1931,33 @@ mod tests {
         emit_prompt(&mut term, "$ a", 3, 0);
         emit_prompt(&mut term, "$ b", 3, 0);
         emit_prompt(&mut term, "$ c", 3, 0);
-        term.active.offset = screen::rendered_scrollback_len(&term.active, &term.viewport);
-        let start = term.active.offset;
+        let offset = screen::rendered_scrollback_len(&term.active, &term.viewport);
+        term.set_viewport_offset(offset);
+        let start = term.viewport_offset();
         let viewport = term.inner.viewport;
         let document = command_block_document(&term.inner.active, &term.metadata.command_metas);
-        view::scroll_to_next_prompt(&mut term.inner.active, &viewport, &document);
-        assert!(term.active.offset < start);
+        view::scroll_to_next_prompt(
+            &term.inner.active,
+            &viewport,
+            &mut term.inner.viewport_offset,
+            &document,
+        );
+        assert!(term.viewport_offset() < start);
     }
 
     #[test]
     fn scroll_to_next_prompt_silent_at_last_prompt() {
         let mut term = TestTerm::new(10, 4, 200, 16, 8);
         emit_prompt(&mut term, "$ only", 3, 0);
-        let before = term.active.offset;
+        let before = term.viewport_offset();
         let viewport = term.inner.viewport;
         let document = command_block_document(&term.inner.active, &term.metadata.command_metas);
-        view::scroll_to_next_prompt(&mut term.inner.active, &viewport, &document);
-        assert_eq!(term.active.offset, before);
+        view::scroll_to_next_prompt(
+            &term.inner.active,
+            &viewport,
+            &mut term.inner.viewport_offset,
+            &document,
+        );
+        assert_eq!(term.viewport_offset(), before);
     }
 }

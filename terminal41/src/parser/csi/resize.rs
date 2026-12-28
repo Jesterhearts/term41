@@ -77,7 +77,10 @@ pub(super) fn apply(
                 _ => return None,
             };
             let ScreenBuffers {
-                active, viewport, ..
+                active,
+                viewport,
+                primary_scroll_offset,
+                ..
             } = screens;
             let alternate = active.is_alternate;
             let total_rows = crate::screen::total_rows(active, viewport);
@@ -88,6 +91,11 @@ pub(super) fn apply(
                 status_display,
                 palette,
                 (!alternate).then_some(metadata),
+                if alternate {
+                    None
+                } else {
+                    primary_scroll_offset
+                },
             );
             None
         }
@@ -181,12 +189,21 @@ fn resize_host_columns(
         active,
         stash,
         viewport,
+        primary_scroll_offset,
         ..
     } = screens;
     let old_cols = viewport.cols;
     let alternate = active.is_alternate;
     let host_rows = crate::screen::total_rows(active, viewport);
-    for (screen, primary) in [(&mut **active, !alternate), (&mut **stash, alternate)] {
+    let (active_offset, stash_offset) = if alternate {
+        (None, primary_scroll_offset.as_deref_mut())
+    } else {
+        (primary_scroll_offset.as_deref_mut(), None)
+    };
+    for (screen, primary, scroll_offset) in [
+        (&mut **active, !alternate, active_offset),
+        (&mut **stash, alternate, stash_offset),
+    ] {
         let rows = host_rows.saturating_sub(screen::status_line_rows(screen));
         crate::metadata::resize_screen(
             screen,
@@ -195,6 +212,7 @@ fn resize_host_columns(
             cols,
             rows,
             primary.then_some(&mut *metadata),
+            scroll_offset,
         );
         if matches!(page_memory, PageMemoryResize::Fit)
             && let Some(page_rows) = screen::page_rows(screen)
@@ -248,7 +266,7 @@ fn resize_screen_lines(
             page_rows.max(new_rows),
             primary.then_some(&mut *metadata),
         );
-        crate::metadata::resize_screen(screen, cols, old_rows, cols, new_rows, None);
+        crate::metadata::resize_screen(screen, cols, old_rows, cols, new_rows, None, None);
     }
     viewport.rows = rows;
     (cols, new_total_rows)
@@ -263,6 +281,7 @@ fn resize_window_lines(
         active,
         stash,
         viewport,
+        primary_scroll_offset,
         ..
     } = screens;
     // A page can be taller than the window without changing the host size.
@@ -289,7 +308,15 @@ fn resize_window_lines(
 
     let cols = viewport.cols;
     let total_rows = rows + screen::configured_status_line_rows(active);
-    crate::metadata::resize_buffers(active, stash, viewport, cols, total_rows, metadata);
+    crate::metadata::resize_buffers(
+        active,
+        stash,
+        viewport,
+        cols,
+        total_rows,
+        metadata,
+        primary_scroll_offset,
+    );
     Some((cols, total_rows))
 }
 

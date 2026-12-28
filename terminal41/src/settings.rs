@@ -105,6 +105,7 @@ impl crate::Terminal {
             set_emoji_compatibility_mode(&mut self.emoji_compatibility_mode, settings.emoji);
         }
         if self.default_status_display != settings.status_display {
+            self.sync_scrollback_reset_epoch();
             let grid_before = self.grid_shape();
             crate::metadata::set_default_status_display(
                 &mut self.active,
@@ -114,6 +115,7 @@ impl crate::Terminal {
                 &mut self.default_status_display,
                 settings.status_display,
                 Some(&mut self.metadata),
+                Some(&mut self.viewport_offset),
             );
             if self.grid_shape() != grid_before {
                 self.on_geometry_changed(false);
@@ -125,6 +127,7 @@ impl crate::Terminal {
             &self.viewport,
             settings.scrollback_lines,
         );
+        self.reconcile_viewport_offset();
         self.settle_scrollback();
         self.search.invalidate();
         set_feature_permissions(&mut self.protocol, settings.permissions.clone());
@@ -160,7 +163,9 @@ impl crate::Terminal {
     ) {
         let cell_size = (width.max(1), height.max(1));
         if (self.metrics.cell_width, self.metrics.cell_height) != cell_size {
-            let reading_position = screen::reading_position(&self.active, &self.viewport);
+            self.sync_scrollback_reset_epoch();
+            let reading_position =
+                screen::reading_position(&self.active, &self.viewport, self.viewport_offset());
             for screen in [&mut self.active, &mut self.stash] {
                 screen.image_cell_size = cell_size;
                 for placement in screen.images.values_mut().chain(
@@ -172,7 +177,14 @@ impl crate::Terminal {
                     placement.update_cell_size(cell_size);
                 }
             }
-            screen::restore_reading_position(&mut self.active, &self.viewport, reading_position);
+            if !self.active.is_alternate() {
+                screen::restore_reading_position(
+                    &self.active,
+                    &self.viewport,
+                    &mut self.viewport_offset,
+                    reading_position,
+                );
+            }
             (self.metrics.cell_width, self.metrics.cell_height) = cell_size;
             self.on_geometry_changed(false);
         }
@@ -288,6 +300,7 @@ pub(crate) fn set_default_status_display(
     palette: &ColorPalette,
     default_status_display: &mut StatusDisplayKind,
     status_display: StatusDisplayKind,
+    primary_scroll_offset: Option<&mut u32>,
 ) {
     crate::metadata::set_default_status_display(
         active,
@@ -297,6 +310,7 @@ pub(crate) fn set_default_status_display(
         default_status_display,
         status_display,
         None,
+        primary_scroll_offset,
     );
 }
 
@@ -449,10 +463,28 @@ mod tests {
     fn trimming_plain_scrollback_returns_a_scrolled_view_to_the_cursor() {
         let mut term = TestTerm::new(8, 4, 100, 16, 8);
         term.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven");
-        term.active.offset = 3;
+        term.set_viewport_offset(3);
         term.set_scrollback_policy(0);
-        assert_eq!(term.active.offset, 0);
+        assert_eq!(term.viewport_offset(), 0);
         assert!(term.active.cursor_visible);
+
+        // Restoring a larger scrollback limit and printing new output must keep
+        // the view at the live bottom rather than resurrecting the cleared
+        // offset.
+        term.set_scrollback_policy(100);
+        term.process(b"\r\neight");
+        assert_eq!(term.viewport_offset(), 0);
+    }
+
+    #[test]
+    fn test_term_status_display_change_preserves_reading_position() {
+        let mut term = TestTerm::new(8, 4, 100, 16, 8);
+        term.process(b"row0\r\nrow1\r\nrow2\r\nrow3\r\nrow4\r\nrow5\r\nrow6");
+        assert_eq!(term.scroll_viewport_up(2), 2);
+        assert_eq!(term.row_text(0).trim_end(), "row1");
+
+        term.set_default_status_display(StatusDisplayKind::Indicator);
+        assert_eq!(term.row_text(0).trim_end(), "row1");
     }
 
     #[test]

@@ -217,10 +217,10 @@ pub struct Screen {
     /// Right column of the horizontal margin region (0-indexed, inclusive).
     /// Only active when DECLRMM (mode 69) is set.
     pub(crate) right_margin: u32,
-    /// Viewport scroll-back offset. 0 = viewing the live terminal,
-    /// positive = scrolled into history. Alt screens keep this at 0 since
-    /// their grid has no scrollback.
-    pub(crate) offset: u32,
+    /// Monotonic counter incremented whenever scrollback is cleared or reset
+    /// (RIS, ED 3, command-block reset, or page-memory transitions) so
+    /// attached views can reset their scrollback offset.
+    pub(crate) scrollback_reset_epoch: u64,
     /// Images placed on this screen, keyed by terminal-local image id.
     pub(crate) images: crate::screen::placement::ScreenImages,
     pub(crate) image_cell_size: (u32, u32),
@@ -389,7 +389,7 @@ impl Screen {
             scroll_bottom: rows.saturating_sub(1),
             left_margin: 0,
             right_margin: cols.saturating_sub(1),
-            offset: 0,
+            scrollback_reset_epoch: 0,
             images: crate::screen::placement::ScreenImages::default(),
             image_cell_size: (1, 1),
             inline_image_budget: crate::screen::placement::InlineImageBudget::default(),
@@ -572,7 +572,7 @@ pub(super) fn cursor_viewport_row(
     screen: &Screen,
     viewport: &Viewport,
 ) -> u32 {
-    let layout = RenderedLayout::compute(screen, viewport, viewport.rows);
+    let layout = RenderedLayout::compute(screen, viewport, viewport.rows, 0);
     let live_top = if screen.is_alternate() || page_memory_active(screen) {
         layout.view_top
     } else {
@@ -600,7 +600,7 @@ pub(super) fn rendered_scrollback_len(
     screen: &Screen,
     viewport: &Viewport,
 ) -> u32 {
-    RenderedLayout::compute(screen, viewport, viewport.rows).max_offset()
+    RenderedLayout::compute(screen, viewport, viewport.rows, 0).max_offset()
 }
 
 #[derive(PartialEq, Eq)]
@@ -640,33 +640,48 @@ pub(crate) fn reading_shape(
     }
 }
 
+impl Screen {
+    pub(crate) fn note_scrollback_reset(&mut self) {
+        self.scrollback_reset_epoch = self.scrollback_reset_epoch.wrapping_add(1);
+    }
+}
+
 pub(crate) struct ReadingPosition {
     top: u32,
     archived_rows: u64,
     active_rows_popped: usize,
+    reset_epoch: u64,
 }
 
 pub(crate) fn reading_position(
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
 ) -> Option<ReadingPosition> {
-    if screen.offset == 0 || screen.is_alternate() || page_memory_active(screen) {
+    if offset == 0 || screen.is_alternate() || page_memory_active(screen) {
         return None;
     }
     let max_offset = rendered_scrollback_len(screen, viewport);
     Some(ReadingPosition {
-        top: max_offset.saturating_sub(screen.offset),
+        top: max_offset.saturating_sub(offset),
         archived_rows: screen.archive.row_base(),
         active_rows_popped: screen.grid.total_popped,
+        reset_epoch: screen.scrollback_reset_epoch,
     })
 }
 
 pub(crate) fn restore_reading_position(
-    screen: &mut Screen,
+    screen: &Screen,
     viewport: &Viewport,
+    offset: &mut u32,
     position: Option<ReadingPosition>,
 ) -> bool {
-    let Some(position) = position.filter(|_| screen.offset != 0) else {
+    let Some(position) = position.filter(|pos| {
+        *offset != 0
+            && !screen.is_alternate()
+            && !page_memory_active(screen)
+            && screen.scrollback_reset_epoch == pos.reset_epoch
+    }) else {
         return false;
     };
     let archived_evictions = screen
@@ -682,9 +697,9 @@ pub(crate) fn restore_reading_position(
             .saturating_sub(position.active_rows_popped);
         top = active_start + (top - active_start).saturating_sub(active_evictions as u32);
     }
-    let offset = rendered_scrollback_len(screen, viewport).saturating_sub(top);
-    let changed = screen.offset != offset;
-    screen.offset = offset;
+    let next_offset = rendered_scrollback_len(screen, viewport).saturating_sub(top);
+    let changed = *offset != next_offset;
+    *offset = next_offset;
     changed
 }
 
@@ -1232,7 +1247,8 @@ mod integration_tests {
         let mut s = String::new();
         let rows = term.viewport.rows.min(term.active.grid.rows.len() as u32);
         for r in 0..rows {
-            let row = view::visible_row(&term.active, &term.viewport, r).unwrap();
+            let row =
+                view::visible_row(&term.active, &term.viewport, term.viewport_offset(), r).unwrap();
             for cell in &row.cells {
                 s.push_str(cell);
             }
@@ -1366,7 +1382,7 @@ mod integration_tests {
             assert!(top_line(&mut term).starts_with("02abcdefgh"));
             term.set_viewport_offset(0);
             term.resize(6, 3);
-            assert_eq!(term.active.offset, 0);
+            assert_eq!(term.viewport_offset(), 0);
         }
     }
 
@@ -1465,9 +1481,23 @@ mod integration_tests {
             assert_eq!(&first.cells[..2], &["界", ""]);
             term.inner.refresh_search_for_test(None);
             assert_eq!(term.search.matches().len(), 1);
-            let start =
-                start_selection(&term.active, &term.viewport, 0, 0, SelectionMode::Char).unwrap();
-            let selection = extend_selection(&start, &term.active, &term.viewport, 2, last_row);
+            let start = start_selection(
+                &term.active,
+                &term.viewport,
+                term.viewport_offset(),
+                0,
+                0,
+                SelectionMode::Char,
+            )
+            .unwrap();
+            let selection = extend_selection(
+                &start,
+                &term.active,
+                &term.viewport,
+                term.viewport_offset(),
+                2,
+                last_row,
+            );
             assert_eq!(
                 crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
                 Some(text),
@@ -1506,8 +1536,14 @@ mod integration_tests {
     fn reading_position_survives_output_and_command_archival() {
         let mut term = TestTerm::new(8, 3, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ cmd\x1b]133;B\x07\r\n\x1b]133;C\x07one\r\ntwo\r\nthree\r\nfour\r\nfive");
-        let viewport_top =
-            |term: &TestTerm| crate::navigation::rendered_view_top(&term.active, &term.viewport, 3);
+        let viewport_top = |term: &TestTerm| {
+            crate::navigation::rendered_view_top(
+                &term.active,
+                &term.viewport,
+                term.viewport_offset(),
+                3,
+            )
+        };
         term.set_viewport_offset(1);
         let reading_top = viewport_top(&term);
         term.process(b"\r\nsix");
@@ -1520,7 +1556,7 @@ mod integration_tests {
         let live_top = viewport_top(&term);
         term.process(b"\r\nnew line");
         assert!(viewport_top(&term) > live_top);
-        assert_eq!(term.active.offset, 0);
+        assert_eq!(term.viewport_offset(), 0);
     }
 
     #[test]
@@ -1569,9 +1605,23 @@ mod integration_tests {
         let mut term = TestTerm::new(8, 4, 10, 16, 8);
         term.process(b"\x1b#6ABC DEF");
         assert_eq!(term.visible_row(0).wrap_end, Some(4));
-        let selection =
-            start_selection(&term.active, &term.viewport, 0, 0, SelectionMode::Char).unwrap();
-        let selection = extend_selection(&selection, &term.active, &term.viewport, 2, 1);
+        let selection = start_selection(
+            &term.active,
+            &term.viewport,
+            term.viewport_offset(),
+            0,
+            0,
+            SelectionMode::Char,
+        )
+        .unwrap();
+        let selection = extend_selection(
+            &selection,
+            &term.active,
+            &term.viewport,
+            term.viewport_offset(),
+            2,
+            1,
+        );
         assert_eq!(
             crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
             Some("ABC DEF")
@@ -1790,9 +1840,23 @@ mod integration_tests {
         term.resize(8, 4);
 
         assert_eq!(visible_row_text(&term, 1), "  bc  Z ");
-        let start =
-            start_selection(&term.active, &term.viewport, 2, 1, SelectionMode::Char).unwrap();
-        let selection = extend_selection(&start, &term.active, &term.viewport, 6, 1);
+        let start = start_selection(
+            &term.active,
+            &term.viewport,
+            term.viewport_offset(),
+            2,
+            1,
+            SelectionMode::Char,
+        )
+        .unwrap();
+        let selection = extend_selection(
+            &start,
+            &term.active,
+            &term.viewport,
+            term.viewport_offset(),
+            6,
+            1,
+        );
         assert_eq!(
             crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
             Some("bc  Z"),
@@ -1889,11 +1953,19 @@ mod integration_tests {
     fn screen_switch_clears_selection() {
         let mut term = TestTerm::new(8, 4, 100, 16, 8);
         term.process(b"primary");
-        term.selection = start_selection(&term.active, &term.viewport, 0, 0, SelectionMode::Char);
+        term.selection = start_selection(
+            &term.active,
+            &term.viewport,
+            term.viewport_offset(),
+            0,
+            0,
+            SelectionMode::Char,
+        );
         term.selection = extend_selection(
             term.selection.as_ref().unwrap(),
             &term.active,
             &term.viewport,
+            term.viewport_offset(),
             6,
             0,
         );
@@ -1904,11 +1976,19 @@ mod integration_tests {
         assert!(term.selection.is_none());
 
         term.process(b"alt");
-        term.selection = start_selection(&term.active, &term.viewport, 0, 0, SelectionMode::Char);
+        term.selection = start_selection(
+            &term.active,
+            &term.viewport,
+            term.viewport_offset(),
+            0,
+            0,
+            SelectionMode::Char,
+        );
         term.selection = extend_selection(
             term.selection.as_ref().unwrap(),
             &term.active,
             &term.viewport,
+            term.viewport_offset(),
             2,
             0,
         );
@@ -2204,8 +2284,7 @@ mod integration_tests {
         assert_eq!(image.display_height, 320);
         assert_eq!(image.clip_bottom_row, Some(2));
 
-        let viewport = term.viewport;
-        assert_eq!(view::scroll_viewport_up(&mut term.active, &viewport, 2), 2);
+        assert_eq!(term.scroll_viewport_up(2), 2);
         let image = compact_block_images(&term).pop().unwrap();
         assert_eq!(image.screen_row, 0);
         assert_eq!(image.clip_bottom_row, Some(4));
@@ -2216,20 +2295,35 @@ mod integration_tests {
         let mut term = TestTerm::new(10, 4, 100, 16, 8);
         term.process(b"zero\r\none\r\ntwo\r\nthree\x1b]133;A\x07next");
         let viewport = term.viewport;
-        assert_eq!(view::scroll_viewport_up(&mut term.active, &viewport, 1), 1);
-        let top = crate::navigation::rendered_view_top(&term.active, &viewport, 4);
+        assert_eq!(term.scroll_viewport_up(1), 1);
+        let top = crate::navigation::rendered_view_top(
+            &term.active,
+            &viewport,
+            term.viewport_offset(),
+            4,
+        );
 
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=99,r=4,C=1,q=2;/wAA/w==\x1b\\");
-        assert_eq!(term.active.offset, 4);
+        assert_eq!(term.viewport_offset(), 4);
         assert_eq!(
-            crate::navigation::rendered_view_top(&term.active, &viewport, 4),
+            crate::navigation::rendered_view_top(
+                &term.active,
+                &viewport,
+                term.viewport_offset(),
+                4
+            ),
             top
         );
 
         term.process(b"\x1b_Ga=d,d=i,i=99,q=2\x1b\\");
-        assert_eq!(term.active.offset, 1);
+        assert_eq!(term.viewport_offset(), 1);
         assert_eq!(
-            crate::navigation::rendered_view_top(&term.active, &viewport, 4),
+            crate::navigation::rendered_view_top(
+                &term.active,
+                &viewport,
+                term.viewport_offset(),
+                4
+            ),
             top
         );
     }
@@ -2238,6 +2332,7 @@ mod integration_tests {
         view::visible_images(
             &term.active,
             &term.viewport,
+            term.viewport_offset(),
             term.cell_height(),
             term.cell_width(),
             term.kitty_images(),
@@ -2274,7 +2369,7 @@ mod integration_tests {
 
         assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
         let viewport = term.viewport;
-        let scrolled = view::scroll_viewport_up(&mut term.active, &viewport, viewport.rows);
+        let scrolled = term.scroll_viewport_up(viewport.rows);
         assert_eq!(scrolled, 0);
     }
 
@@ -2305,9 +2400,9 @@ mod integration_tests {
 
         assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
         let viewport = term.viewport;
-        let scrolled = view::scroll_viewport_up(&mut term.active, &viewport, viewport.rows);
+        let scrolled = term.scroll_viewport_up(viewport.rows);
         assert_eq!(scrolled, 0);
-        view::reset_viewport(&mut term.active);
+        term.set_viewport_offset(0);
         assert_eq!(visible_row_text(&term, 0), "PS>                     ");
         assert_eq!(visible_row_text(&term, 3), "                        ");
         assert_eq!(term.active.cursor.row, 0);
@@ -2477,9 +2572,23 @@ mod integration_tests {
             term.process(text.as_bytes());
             term.process(edit);
 
-            let start =
-                start_selection(&term.active, &term.viewport, 0, 0, SelectionMode::Char).unwrap();
-            let selection = extend_selection(&start, &term.active, &term.viewport, 0, 1);
+            let start = start_selection(
+                &term.active,
+                &term.viewport,
+                term.viewport_offset(),
+                0,
+                0,
+                SelectionMode::Char,
+            )
+            .unwrap();
+            let selection = extend_selection(
+                &start,
+                &term.active,
+                &term.viewport,
+                term.viewport_offset(),
+                0,
+                1,
+            );
             assert_eq!(
                 crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
                 Some(expected),
@@ -2639,6 +2748,7 @@ mod integration_tests {
                 crate::view::rendered_hyperlink_at(
                     &term.active,
                     &term.viewport,
+                    term.viewport_offset(),
                     &term.hyperlinks,
                     row,
                     0
@@ -2655,9 +2765,13 @@ mod integration_tests {
         term.resize(5, 5);
 
         assert_eq!(term.hyperlink_at(0, 0), Some("https://example.com"));
-        let blank_row =
-            crate::selection::active_screen_row_at_viewport_row(&term.active, &term.viewport, 4)
-                .unwrap();
+        let blank_row = crate::selection::active_screen_row_at_viewport_row(
+            &term.active,
+            &term.viewport,
+            term.viewport_offset(),
+            4,
+        )
+        .unwrap();
         assert_eq!(term.hyperlink_at(blank_row, 0), None);
     }
 
@@ -2679,9 +2793,23 @@ mod integration_tests {
     fn primary_top_origin_partial_scroll_region_preserves_ejected_line_in_scrollback() {
         let mut term = TestTerm::new(5, 4, 100, 16, 8);
         term.process(b"\x1b[1;1HAAAAA\x1b[2;1HBBBBB\x1b[3;1HCCCCC\x1b[4;1HDDDDD");
-        let start =
-            start_selection(&term.active, &term.viewport, 0, 3, SelectionMode::Char).unwrap();
-        let selection = extend_selection(&start, &term.active, &term.viewport, 4, 3);
+        let start = start_selection(
+            &term.active,
+            &term.viewport,
+            term.viewport_offset(),
+            0,
+            3,
+            SelectionMode::Char,
+        )
+        .unwrap();
+        let selection = extend_selection(
+            &start,
+            &term.active,
+            &term.viewport,
+            term.viewport_offset(),
+            4,
+            3,
+        );
         assert_eq!(
             crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
             Some("DDDDD"),
@@ -3056,7 +3184,15 @@ mod integration_tests {
             term.inner.viewport.rows
         );
         for row in 0..term.inner.viewport.rows {
-            assert!(view::visible_row(&term.inner.active, &term.inner.viewport, row).is_some());
+            assert!(
+                view::visible_row(
+                    &term.inner.active,
+                    &term.inner.viewport,
+                    term.inner.viewport_offset(),
+                    row
+                )
+                .is_some()
+            );
         }
     }
 
@@ -3097,7 +3233,7 @@ mod integration_tests {
         }
         term.process(b"\x1b]133;A\x07$ next\x1b]133;B\x07");
         term.process(b"\x1bc");
-        crate::view::scroll_viewport_up(&mut term.inner.active, &term.inner.viewport, 100);
+        term.scroll_viewport_up(100);
         let snapshot = crate::snapshot::snapshot_terminal(&mut term.inner);
         assert!(
             snapshot

@@ -795,7 +795,7 @@ fn tab_menu_presses_do_not_reach_the_terminal_below_it() {
         super::mouse::handle_cursor_moved(&mut host, 41.0, 29.0, false);
         super::mouse::handle_mouse_wheel(&mut host, 0.0, -1.0, false);
         assert_eq!(
-            terminal41::view::viewport_offset(host.input.endpoints[&id].terminal.lock().active()),
+            host.input.endpoints[&id].terminal.lock().viewport_offset(),
             0
         );
         for button in [MouseButton::Middle, MouseButton::Right, MouseButton::Left] {
@@ -1317,7 +1317,7 @@ fn focus_reports_follow_the_active_tab_without_resetting_its_viewport() {
             capture_pty_input(&mut endpoint.writer, reader, Duration::from_secs(5)),
             expected
         );
-        assert_eq!(view::viewport_offset(endpoint.terminal.lock().active()), 6);
+        assert_eq!(endpoint.terminal.lock().viewport_offset(), 6);
     };
 
     activate_input_tab(&mut host, Some(a));

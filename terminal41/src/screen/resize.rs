@@ -32,6 +32,7 @@ pub(crate) fn resize_screen(
     new_cols: u32,
     new_rows: u32,
     positions: &mut Vec<ReflowPosition>,
+    scroll_offset: Option<&mut u32>,
 ) -> Option<super::page_memory::PageRowMap> {
     screen.grapheme_continuation = false;
     resize_status_line(screen, new_cols);
@@ -51,7 +52,11 @@ pub(crate) fn resize_screen(
         top: 0,
     };
     prepare_margin_reset(screen, &old_viewport);
-    let top = reading_position(screen, &old_viewport).map(|position| position.top as usize);
+    let top = scroll_offset
+        .as_deref()
+        .copied()
+        .and_then(|offset| reading_position(screen, &old_viewport, offset))
+        .map(|position| position.top as usize);
     let completed_rows = screen.archive.rendered_rows();
     let mut active_top = top.and_then(|row| row.checked_sub(completed_rows));
     let page_map = if let Some(page_rows) = page_rows(screen) {
@@ -72,11 +77,12 @@ pub(crate) fn resize_screen(
     } else {
         archived_top
     };
-    if top.is_some() {
+    if top.is_some()
+        && let Some(offset) = scroll_offset
+    {
         let mapped_top =
             archived_top.unwrap_or(screen.archive.rendered_rows() + active_top.unwrap_or(0));
-        screen.offset =
-            rendered_scrollback_len(screen, &new_viewport).saturating_sub(mapped_top as u32);
+        *offset = rendered_scrollback_len(screen, &new_viewport).saturating_sub(mapped_top as u32);
     }
 
     reset_margins(screen, new_cols, new_rows);
@@ -378,9 +384,6 @@ impl Screen {
         let popped = self.grid.trim_to_row_budget(max_rows);
         rebase_images_after_front_trim(&mut self.images, popped);
         super::trim_scrollback_blocks(self, viewport);
-        if self.offset != 0 {
-            self.offset = self.offset.min(rendered_scrollback_len(self, viewport));
-        }
     }
 }
 
@@ -734,7 +737,9 @@ mod tests {
         let archive = &term.active.archive;
         assert_eq!(archive.blocks().len(), 2);
         assert_eq!(
-            reading_position(&term.active, &term.viewport).unwrap().top,
+            reading_position(&term.active, &term.viewport, term.viewport_offset())
+                .unwrap()
+                .top,
             0
         );
         let tail = &archive.blocks()[0];
@@ -800,7 +805,9 @@ mod tests {
 
         term.resize(5, 3);
 
-        let reading_top = reading_position(&term.active, &term.viewport).unwrap().top;
+        let reading_top = reading_position(&term.active, &term.viewport, term.viewport_offset())
+            .unwrap()
+            .top;
         assert_eq!(reading_top, separator + 1);
         let image = &term.active.archive.blocks()[0].images[&image_id];
         assert_eq!((image.row, image.col), (1, 2));

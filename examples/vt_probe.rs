@@ -193,7 +193,7 @@ fn probe(case: &Value) -> Value {
         );
         term.set_viewport_offset(u32::MAX);
         let mut history = Vec::new();
-        while view::viewport_offset(term.active()) > 0 {
+        while term.viewport_offset() > 0 {
             history.push(cells(&term.visible_row(0)));
             assert_eq!(term.scroll_viewport_down(1), 1, "history traversal stalled");
         }
@@ -218,6 +218,7 @@ fn probe(case: &Value) -> Value {
         let placements = view::visible_images(
             term.active(),
             term.viewport(),
+            term.viewport_offset(),
             13,
             6,
             term.kitty_images(),

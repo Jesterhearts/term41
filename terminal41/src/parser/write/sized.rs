@@ -367,10 +367,23 @@ mod tests {
             term.process(input);
             term.process(b"\x1b[1;4H\x1b]66;w=4;X\x07");
 
-            let start =
-                start_rendered_selection(term.active(), term.viewport(), 0, 0, SelectionMode::Line)
-                    .unwrap();
-            let selection = extend_rendered_selection(&start, term.active(), term.viewport(), 0, 1);
+            let start = start_rendered_selection(
+                term.active(),
+                term.viewport(),
+                term.viewport_offset(),
+                0,
+                0,
+                SelectionMode::Line,
+            )
+            .unwrap();
+            let selection = extend_rendered_selection(
+                &start,
+                term.active(),
+                term.viewport(),
+                term.viewport_offset(),
+                0,
+                1,
+            );
             assert_eq!(
                 selection_text(selection.as_ref(), term.active()).as_deref(),
                 Some(expected)
@@ -934,6 +947,7 @@ mod tests {
         let selection = start_rendered_selection(
             term.inner.active(),
             term.inner.viewport(),
+            term.inner.viewport_offset(),
             3,
             1,
             SelectionMode::Word,

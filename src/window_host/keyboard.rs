@@ -598,7 +598,6 @@ mod tests {
     use config41::keybindings::Action;
     use terminal41::KeyboardModes;
     use terminal41::test_support::TestTerm;
-    use terminal41::view;
     use winit::keyboard::KeyCode;
 
     #[cfg(unix)]
@@ -720,7 +719,7 @@ mod tests {
         assert_eq!(return_to_live_view(tab, &mut term.inner), None);
         assert_eq!(term.inner.scroll_viewport_up(12), 12);
         assert_eq!(return_to_live_view(tab, &mut term.inner), Some(tab));
-        assert_eq!(view::viewport_offset(term.inner.active()), 0);
+        assert_eq!(term.inner.viewport_offset(), 0);
         assert_eq!(return_to_live_view(tab, &mut term.inner), None);
     }
 
@@ -1272,9 +1271,8 @@ mod tests {
         );
         handle_key_release(&mut host, page_up);
         handle_modifiers_changed(&mut host, ModifiersState::empty());
-        let viewport_offset = |host: &WindowHost| {
-            view::viewport_offset(host.input.endpoints[&tab].terminal.lock().active())
-        };
+        let viewport_offset =
+            |host: &WindowHost| host.input.endpoints[&tab].terminal.lock().viewport_offset();
         assert_eq!(viewport_offset(&host), 24);
 
         handle_key_release(&mut host, held);

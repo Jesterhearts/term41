@@ -427,6 +427,7 @@ impl App {
         let term = &mut self.terminal;
         let screen = term.active();
         let viewport = term.viewport();
+        let offset = term.viewport_offset();
         let next = if clicks == 0 || (extend && term.selection().is_some()) {
             let Some(current) = term.selection() else {
                 return false;
@@ -435,7 +436,7 @@ impl App {
                 extend.then(|| selection::restart_document_selection(current, screen, rectangular));
             let current = anchor.as_ref().unwrap_or(current);
             let Some(next) =
-                selection::extend_rendered_selection(current, screen, viewport, col, row)
+                selection::extend_rendered_selection(current, screen, viewport, offset, col, row)
             else {
                 return false;
             };
@@ -450,7 +451,7 @@ impl App {
                     _ => SelectionMode::Line,
                 }
             };
-            selection::start_rendered_selection(screen, viewport, col, row, mode)
+            selection::start_rendered_selection(screen, viewport, offset, col, row, mode)
         };
         if next.as_ref() == term.selection() {
             return false;

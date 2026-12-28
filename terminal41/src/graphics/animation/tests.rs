@@ -21,6 +21,7 @@ fn visible(
     crate::view::visible_images(
         term.active(),
         term.viewport(),
+        term.viewport_offset(),
         term.cell_height(),
         term.cell_width(),
         term.kitty_images(),
@@ -257,6 +258,7 @@ fn virtual_animation_ignores_cells_with_only_letterboxing_at_the_render_pitch() 
         crate::view::visible_image_sources_at_pitch(
             term.active(),
             term.viewport(),
+            term.viewport_offset(),
             term.cell_height(),
             term.cell_width(),
             pitch,

@@ -1159,13 +1159,14 @@ fn search_append(
     search: &mut SearchState,
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     s: &str,
 ) -> u32 {
     if !search.active {
-        return screen.offset;
+        return offset;
     }
     search.query.push_str(s);
-    refresh_search(search, screen, viewport)
+    refresh_search(search, screen, viewport, offset)
 }
 
 pub(crate) fn step_search(
@@ -1225,10 +1226,11 @@ pub fn is_cell_match(
     search: &SearchState,
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     screen_row: u32,
     screen_col: u32,
 ) -> bool {
-    searchable_position(screen, viewport, screen_row, screen_col)
+    searchable_position(screen, viewport, offset, screen_row, screen_col)
         .is_some_and(|point| is_document_cell_match(search, point.row, point.col))
 }
 
@@ -1256,10 +1258,11 @@ pub fn is_cell_active_match(
     search: &SearchState,
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     screen_row: u32,
     screen_col: u32,
 ) -> bool {
-    searchable_position(screen, viewport, screen_row, screen_col)
+    searchable_position(screen, viewport, offset, screen_row, screen_col)
         .is_some_and(|point| is_document_cell_active_match(search, point.row, point.col))
 }
 
@@ -1267,10 +1270,11 @@ pub fn is_cell_active_match(
 fn searchable_position(
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     screen_row: u32,
     col: u32,
 ) -> Option<SelectionPoint> {
-    let layout = RenderedLayout::compute(screen, viewport, viewport.rows);
+    let layout = RenderedLayout::compute(screen, viewport, viewport.rows, offset);
     let id = search_row(layout, screen_row)?;
     let row = super::document::rendered_row_ref(screen, id)?;
     if col >= row.line_attr.display_cols(viewport.cols) {
@@ -1316,11 +1320,12 @@ fn refresh_search(
     search: &mut SearchState,
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
 ) -> u32 {
     recompute_matches(search, screen, viewport);
-    let layout = RenderedLayout::compute(screen, viewport, viewport.rows);
+    let layout = RenderedLayout::compute(screen, viewport, viewport.rows, offset);
     search.active_idx = first_match_at_viewport(search, layout);
-    scroll_to_active_match(search, layout, screen.offset)
+    scroll_to_active_match(search, layout, offset)
 }
 
 fn first_match_at_viewport(
@@ -1381,7 +1386,7 @@ fn recompute_matches(
     }
     let layout = SearchLayout::from_layout(
         screen,
-        RenderedLayout::compute(screen, viewport, viewport.rows),
+        RenderedLayout::compute(screen, viewport, viewport.rows, 0),
     );
     search.first_row = layout.first;
     search.active_base = layout.active_base;
@@ -1900,7 +1905,14 @@ mod tests {
         assert_eq!((matched.start_col, matched.end_col), (4, 6));
         for col in 0..term.viewport().cols {
             assert_eq!(
-                is_cell_match(&term.search, term.active(), term.viewport(), 0, col),
+                is_cell_match(
+                    &term.search,
+                    term.active(),
+                    term.viewport(),
+                    term.viewport_offset(),
+                    0,
+                    col
+                ),
                 (4..=6).contains(&col),
                 "column {col}"
             );
@@ -1994,7 +2006,13 @@ mod tests {
         assert_eq!(term.search.matches.len(), MATCH_LIMIT);
         let mut reference = SearchState::new();
         open_search(&mut reference);
-        let _ = search_append(&mut reference, term.active(), term.viewport(), "x");
+        let _ = search_append(
+            &mut reference,
+            term.active(),
+            term.viewport(),
+            term.viewport_offset(),
+            "x",
+        );
         assert_eq!(term.search.matches, reference.matches);
 
         // Scrolling past the history limit can evict the archived hits too.
@@ -2047,7 +2065,13 @@ mod tests {
             term.refresh_search_for_test(None);
             let mut reference = SearchState::new();
             open_search(&mut reference);
-            let _ = search_append(&mut reference, term.active(), term.viewport(), "x");
+            let _ = search_append(
+                &mut reference,
+                term.active(),
+                term.viewport(),
+                term.viewport_offset(),
+                "x",
+            );
             assert_eq!(term.search.matches, reference.matches);
             assert_eq!(term.search.truncated(), reference.truncated());
             assert!(term.search.matches.capacity() <= MATCH_LIMIT);
@@ -2063,7 +2087,13 @@ mod tests {
         let mut search = SearchState::new();
         open_search(&mut search);
         assert_eq!(
-            search_append(&mut search, term.active(), term.viewport(), "needle"),
+            search_append(
+                &mut search,
+                term.active(),
+                term.viewport(),
+                term.viewport_offset(),
+                "needle"
+            ),
             0
         );
 
@@ -2186,7 +2216,14 @@ mod tests {
         );
         for col in 0..4 {
             assert_eq!(
-                is_cell_match(&term.search, term.active(), term.viewport(), 1, col),
+                is_cell_match(
+                    &term.search,
+                    term.active(),
+                    term.viewport(),
+                    term.viewport_offset(),
+                    1,
+                    col
+                ),
                 col >= 2,
             );
         }
@@ -2206,6 +2243,7 @@ mod tests {
                         &term.search,
                         term.active(),
                         term.viewport(),
+                        term.viewport_offset(),
                         row as u32,
                         col
                     ),
@@ -2216,6 +2254,7 @@ mod tests {
                         &term.search,
                         term.active(),
                         term.viewport(),
+                        term.viewport_offset(),
                         row as u32,
                         col
                     ),
@@ -2688,15 +2727,15 @@ mod tests {
         assert!(term.search.results_pending());
         assert!(!is_document_cell_match(&term.search, 0, 0));
         assert!(!is_document_cell_active_match(&term.search, 0, 0));
-        let offset = term.active.offset;
+        let offset = term.viewport_offset();
         term.update_search_with_deadline(SearchAction::Next, Instant::now());
         assert!(term.search.results_pending());
-        assert_eq!(term.active.offset, offset);
+        assert_eq!(term.viewport_offset(), offset);
         term.inner.refresh_search_for_test(None);
         assert!(!term.search.results_pending());
         assert_eq!(term.search.matches.len(), 6);
         assert_eq!(term.search.matches[term.search.active_idx].row, 5);
-        assert!(term.active.offset < offset);
+        assert!(term.viewport_offset() < offset);
     }
 
     #[test]

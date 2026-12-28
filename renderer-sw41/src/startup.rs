@@ -666,6 +666,7 @@ mod tests {
         let mut images: Vec<_> = terminal41::view::visible_images(
             term.active(),
             term.viewport(),
+            term.viewport_offset(),
             term.cell_height(),
             term.cell_width(),
             term.kitty_images(),
@@ -711,6 +712,7 @@ mod tests {
             let images: Vec<_> = terminal41::view::visible_images(
                 term.active(),
                 term.viewport(),
+                term.viewport_offset(),
                 term.cell_height(),
                 term.cell_width(),
                 term.kitty_images(),
@@ -753,6 +755,7 @@ mod tests {
         let images: Vec<_> = terminal41::view::visible_images(
             term.active(),
             term.viewport(),
+            term.viewport_offset(),
             term.cell_height(),
             term.cell_width(),
             term.kitty_images(),
@@ -946,6 +949,7 @@ mod tests {
             let images: Vec<_> = terminal41::view::visible_images(
                 term.active(),
                 term.viewport(),
+                term.viewport_offset(),
                 term.cell_height(),
                 term.cell_width(),
                 term.kitty_images(),
@@ -988,6 +992,7 @@ mod tests {
         let images: Vec<_> = terminal41::view::visible_images(
             term.active(),
             term.viewport(),
+            term.viewport_offset(),
             term.cell_height(),
             term.cell_width(),
             term.kitty_images(),
@@ -1018,6 +1023,7 @@ mod tests {
         let image = terminal41::view::visible_images(
             term.active(),
             term.viewport(),
+            term.viewport_offset(),
             term.cell_height(),
             term.cell_width(),
             term.kitty_images(),

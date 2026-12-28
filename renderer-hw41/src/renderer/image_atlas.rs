@@ -821,6 +821,7 @@ mod tests {
         let images: Vec<_> = terminal41::view::visible_image_sources(
             terminal.active(),
             terminal.viewport(),
+            terminal.viewport_offset(),
             terminal.cell_height(),
             terminal.cell_width(),
             terminal.kitty_images(),
@@ -937,6 +938,7 @@ mod tests {
             terminal41::view::visible_image_sources(
                 terminal.active(),
                 terminal.viewport(),
+                terminal.viewport_offset(),
                 terminal.cell_height(),
                 terminal.cell_width(),
                 terminal.kitty_images(),
@@ -1028,6 +1030,7 @@ mod tests {
         terminal41::view::visible_images(
             terminal.active(),
             terminal.viewport(),
+            terminal.viewport_offset(),
             terminal.cell_height(),
             terminal.cell_width(),
             terminal.kitty_images(),

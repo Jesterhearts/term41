@@ -105,6 +105,7 @@ pub(super) fn open_gutter_popup(
     let Some(block) = command_block_view_for_screen_row(
         terminal.active(),
         terminal.viewport(),
+        terminal.viewport_offset(),
         screen_row,
         &terminal.metadata.command_metas,
     ) else {

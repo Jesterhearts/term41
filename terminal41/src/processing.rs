@@ -1913,7 +1913,13 @@ mod tests {
             processor.process(TerminalAccess::Shared(&mut terminal), input, None);
             assert_eq!(terminal.active.grid.rows[live_top].meta[0].fg, original);
             let current = terminal.colors.palette.indexed_color(196);
-            let row = crate::view::visible_row(&terminal.active, &terminal.viewport, 0).unwrap();
+            let row = crate::view::visible_row(
+                &terminal.active,
+                &terminal.viewport,
+                terminal.viewport_offset(),
+                0,
+            )
+            .unwrap();
             assert_eq!(row.meta[0].fg, current);
             assert_eq!(snapshot_terminal(&mut terminal).rows[0].fg[0], current);
         }
@@ -2227,6 +2233,7 @@ mod tests {
             &mut terminal.default_status_display,
             crate::StatusDisplayKind::Indicator,
             None,
+            Some(&mut terminal.viewport_offset),
         );
         processor.process_bytes(terminal, b"");
         assert!(!processor.has_pending_work());

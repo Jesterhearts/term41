@@ -10,6 +10,7 @@ use super::active_row_index;
 use super::archive::ArchivedObservedCommand;
 use super::grid;
 use super::page_memory_active;
+#[cfg(test)]
 use super::rendered_scrollback_len;
 use crate::screen::grid::Grid;
 use crate::screen::grid::ReflowPosition;
@@ -22,7 +23,7 @@ pub(crate) enum CommandBlockTransition {
     Unchanged,
     ClearedMarks,
     Reset,
-    Archived(usize),
+    Archived { rows: usize, trimmed_blocks: bool },
 }
 
 /// Absolute coordinates and captured text supplied when completing a block.
@@ -116,11 +117,14 @@ pub(crate) fn start_command_block(
     screen
         .archive
         .append(completed, images, duration, finished, observed_command);
-    trim_scrollback_blocks(screen, viewport);
+    let trimmed_blocks = trim_scrollback_blocks(screen, viewport);
     screen.active_command_block_started = true;
     screen.cursor.row = 0;
     screen.cursor.col = 0;
-    CommandBlockTransition::Archived(completed_rows)
+    CommandBlockTransition::Archived {
+        rows: completed_rows,
+        trimmed_blocks,
+    }
 }
 
 fn cursor_is_on_prompt_row(
@@ -139,12 +143,10 @@ fn cursor_is_on_prompt_row(
 pub(crate) fn trim_scrollback_blocks(
     screen: &mut Screen,
     viewport: &Viewport,
-) {
+) -> bool {
     let max_rows = viewport.rows as usize + screen.grid.scrollback_limit as usize;
     let active_rows = active_budget_rows(screen, viewport);
-    if screen.archive.trim(active_rows, max_rows) && screen.offset != 0 {
-        screen.offset = screen.offset.min(rendered_scrollback_len(screen, viewport));
-    }
+    screen.archive.trim(active_rows, max_rows)
 }
 
 // Use stored rows so trimming stays O(blocks) on the PTY path.
@@ -182,7 +184,7 @@ fn reset_active_command_block(
     screen.active_command_block_started = true;
     screen.cursor.row = 0;
     screen.cursor.col = 0;
-    screen.offset = 0;
+    screen.note_scrollback_reset();
 }
 
 pub(crate) fn clear_command_history_blocks(
@@ -193,7 +195,7 @@ pub(crate) fn clear_command_history_blocks(
         return;
     }
     screen.archive.clear();
-    screen.offset = 0;
+    screen.note_scrollback_reset();
     screen.cursor.row = screen.cursor.row.min(viewport.rows.saturating_sub(1));
 }
 

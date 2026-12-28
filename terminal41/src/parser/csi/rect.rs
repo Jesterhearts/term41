@@ -359,7 +359,7 @@ mod tests {
         for command in [b"\x1b[1;1;1;1;7;1;1;1$v", b"\x1b[1;1;1;1;1;1;1;7$v"] {
             term.process(command);
             assert!(term.active.page_memory.is_none());
-            assert_eq!(term.active.offset, 1);
+            assert_eq!(term.viewport_offset(), 1);
         }
     }
 
@@ -503,9 +503,23 @@ mod tests {
             term.process("abcde\u{754c}\r\nX".as_bytes());
             term.process(edit);
 
-            let start =
-                start_selection(&term.active, &term.viewport, 0, 0, SelectionMode::Char).unwrap();
-            let selection = extend_selection(&start, &term.active, &term.viewport, 0, 1);
+            let start = start_selection(
+                &term.active,
+                &term.viewport,
+                term.viewport_offset(),
+                0,
+                0,
+                SelectionMode::Char,
+            )
+            .unwrap();
+            let selection = extend_selection(
+                &start,
+                &term.active,
+                &term.viewport,
+                term.viewport_offset(),
+                0,
+                1,
+            );
             assert_eq!(
                 crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
                 Some("abcdeX\u{754c}"),

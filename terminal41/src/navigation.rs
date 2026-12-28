@@ -13,15 +13,16 @@ pub(crate) enum PromptTarget {
 }
 
 pub(crate) fn scroll_to_prompt(
-    screen: &mut Screen,
+    screen: &Screen,
     viewport: &Viewport,
+    offset: &mut u32,
     target: PromptTarget,
     document: Option<&prompt::CommandBlockDocument>,
 ) {
-    if screen::page_memory_active(screen) {
+    if screen.is_alternate() || screen::page_memory_active(screen) {
         return;
     }
-    let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows);
+    let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows, *offset);
     let top = document_viewport_top(layout);
     let forward = matches!(target, PromptTarget::Next);
     let keep = |succeeded| match target {
@@ -46,8 +47,8 @@ pub(crate) fn scroll_to_prompt(
         let rows = prompt::navigation_prompt_rows(screen, |exit| keep(exit.map(|code| code == 0)));
         navigation_row(rows, top, forward)
     };
-    if let Some(offset) = row.and_then(|row| layout.offset_for_document_row(row)) {
-        screen.offset = offset;
+    if let Some(next_offset) = row.and_then(|row| layout.offset_for_document_row(row)) {
+        *offset = next_offset;
     }
 }
 
@@ -77,16 +78,17 @@ pub(crate) fn document_viewport_top(layout: screen::RenderedLayout) -> u64 {
 
 #[cfg(test)]
 fn scroll_document_row_to_viewport_top(
-    screen: &mut Screen,
+    screen: &Screen,
     viewport: &Viewport,
+    offset: &mut u32,
     target: u64,
 ) {
-    if screen::page_memory_active(screen) {
+    if screen.is_alternate() || screen::page_memory_active(screen) {
         return;
     }
-    let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows);
-    if let Some(offset) = layout.offset_for_document_row(target) {
-        screen.offset = offset;
+    let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows, *offset);
+    if let Some(next_offset) = layout.offset_for_document_row(target) {
+        *offset = next_offset;
     }
 }
 
@@ -107,9 +109,10 @@ pub(crate) struct StickyPrompt<'a> {
 pub(crate) fn rendered_view_top(
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     viewport_rows: u32,
 ) -> u32 {
-    screen::RenderedLayout::compute(screen, viewport, viewport_rows).view_top as u32
+    screen::RenderedLayout::compute(screen, viewport, viewport_rows, offset).view_top as u32
 }
 
 /// Find the closest prompt row at or above the top of the view.
@@ -118,9 +121,10 @@ pub(crate) fn rendered_view_top(
 pub(crate) fn sticky_prompt_above_view<'a>(
     screen: &'a Screen,
     viewport: &Viewport,
+    offset: u32,
     viewport_rows: u32,
 ) -> Option<StickyPrompt<'a>> {
-    let layout = screen::RenderedLayout::compute(screen, viewport, viewport_rows);
+    let layout = screen::RenderedLayout::compute(screen, viewport, viewport_rows, offset);
     sticky_prompt_in_layout(screen, layout)
 }
 
@@ -171,11 +175,13 @@ mod tests {
     fn viewport_top(
         screen: &Screen,
         viewport: &Viewport,
+        offset: u32,
     ) -> u64 {
         document_viewport_top(screen::RenderedLayout::compute(
             screen,
             viewport,
             viewport.rows,
+            offset,
         ))
     }
 
@@ -183,7 +189,11 @@ mod tests {
         term: &TestTerm,
         keep: impl Fn(&prompt::CommandBlockView) -> bool,
     ) -> u64 {
-        let top = viewport_top(&term.inner.active, &term.inner.viewport);
+        let top = viewport_top(
+            &term.inner.active,
+            &term.inner.viewport,
+            term.viewport_offset(),
+        );
         let document =
             prompt::command_block_document(&term.inner.active, &term.metadata.command_metas);
         prompt::previous_command_block_matching(&document, top, keep)
@@ -195,7 +205,14 @@ mod tests {
         term: &TestTerm,
         row: u64,
     ) {
-        assert_eq!(viewport_top(&term.inner.active, &term.inner.viewport), row);
+        assert_eq!(
+            viewport_top(
+                &term.inner.active,
+                &term.inner.viewport,
+                term.viewport_offset()
+            ),
+            row
+        );
     }
 
     #[test]
@@ -204,8 +221,9 @@ mod tests {
         for command in 0..20 {
             emit_prompt(&mut term, &format!("$ cmd{command}"), 3, 0);
         }
-        let screen = &mut term.inner.active;
+        let screen = &term.inner.active;
         let viewport = &term.inner.viewport;
+        let mut offset = term.viewport_offset();
         let base = screen.archive.row_base();
         assert!(base > 0);
         let first = screen.archive.blocks().front().unwrap();
@@ -217,9 +235,9 @@ mod tests {
             (separator, Some(last_prompt)),
             (separator + 1, None),
         ] {
-            scroll_document_row_to_viewport_top(screen, viewport, top);
-            assert_eq!(viewport_top(screen, viewport), top);
-            let sticky = sticky_prompt_above_view(screen, viewport, viewport.rows);
+            scroll_document_row_to_viewport_top(screen, viewport, &mut offset, top);
+            assert_eq!(viewport_top(screen, viewport, offset), top);
+            let sticky = sticky_prompt_above_view(screen, viewport, offset, viewport.rows);
             assert_eq!(
                 sticky.map(|found| (found.rendered_row, found.active_absolute_row)),
                 expected.map(|row| (row, None))
@@ -240,7 +258,12 @@ mod tests {
 
         let document =
             prompt::command_block_document(&term.inner.active, &term.metadata.command_metas);
-        scroll_to_prev_failed_command(&mut term.inner.active, &term.inner.viewport, &document);
+        scroll_to_prev_failed_command(
+            &term.inner.active,
+            &term.inner.viewport,
+            &mut term.inner.viewport_offset,
+            &document,
+        );
         assert_top_is(&term, target);
         term.set_viewport_offset(0);
         term.scroll_to(ScrollTarget::PreviousFailedCommand);
@@ -260,7 +283,12 @@ mod tests {
 
         let document =
             prompt::command_block_document(&term.inner.active, &term.metadata.command_metas);
-        scroll_to_prev_successful_command(&mut term.inner.active, &term.inner.viewport, &document);
+        scroll_to_prev_successful_command(
+            &term.inner.active,
+            &term.inner.viewport,
+            &mut term.inner.viewport_offset,
+            &document,
+        );
         assert_top_is(&term, target);
         term.set_viewport_offset(0);
         term.scroll_to(ScrollTarget::PreviousSuccessfulCommand);
@@ -288,7 +316,7 @@ mod tests {
             let target = previous_prompt_row(&term, |_| true);
             term.scroll_to(ScrollTarget::PreviousPrompt);
             assert_top_is(&term, target);
-            offsets.push(term.active.offset);
+            offsets.push(term.viewport_offset());
         }
         assert!(
             offsets.windows(2).all(|pair| pair[1] > pair[0]),
@@ -296,7 +324,7 @@ mod tests {
         );
 
         term.scroll_to(ScrollTarget::NextPrompt);
-        assert_eq!(term.active.offset, offsets[1]);
+        assert_eq!(term.viewport_offset(), offsets[1]);
     }
 
     #[test]
@@ -311,8 +339,9 @@ mod tests {
         let previous_prompts = [document.blocks[2].prompt, document.blocks[1].prompt];
         for previous_prompt in previous_prompts {
             crate::view::scroll_to_prev_command(
-                &mut term.inner.active,
+                &term.inner.active,
                 &term.inner.viewport,
+                &mut term.inner.viewport_offset,
                 &document,
             );
             assert_top_is(&term, previous_prompt.rendered_row);

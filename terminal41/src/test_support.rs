@@ -197,8 +197,13 @@ impl TestTerm {
         &self,
         row: u32,
     ) -> std::borrow::Cow<'_, Row> {
-        view::visible_row(&self.inner.active, &self.inner.viewport, row)
-            .expect("test requires a stored visible row")
+        view::visible_row(
+            &self.inner.active,
+            &self.inner.viewport,
+            self.inner.viewport_offset(),
+            row,
+        )
+        .expect("test requires a stored visible row")
     }
 
     pub fn row_text(
@@ -270,6 +275,7 @@ impl TestTerm {
         view::hyperlink_at(
             &self.inner.active,
             &self.inner.viewport,
+            self.inner.viewport_offset(),
             &self.inner.hyperlinks,
             row,
             col,
@@ -399,17 +405,20 @@ impl TestTerm {
             viewport,
             ..
         } = &mut self.inner;
-        settings::set_scrollback_policy(active, stash, viewport, limit)
+        settings::set_scrollback_policy(active, stash, viewport, limit);
+        self.inner.reconcile_viewport_offset();
     }
 
     pub fn set_default_status_display(
         &mut self,
         status_display: StatusDisplayKind,
     ) {
+        self.inner.sync_scrollback_reset_epoch();
         let Terminal {
             active,
             stash,
             viewport,
+            viewport_offset,
             colors: crate::state::PaletteState { palette, .. },
             default_status_display,
             ..
@@ -421,7 +430,8 @@ impl TestTerm {
             palette,
             default_status_display,
             status_display,
-        )
+            Some(viewport_offset),
+        );
     }
 }
 

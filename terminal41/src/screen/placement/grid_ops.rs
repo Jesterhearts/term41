@@ -44,7 +44,6 @@ pub(crate) fn advance_cursor_after_inline_image(
     }
 
     let rows = rows.min(MAX_PLACEMENT_CELLS);
-    let reading_position = screen::reading_position(screen, viewport);
     let bottom = viewport.rows - 1;
     let row_limit = if screen.cursor.row <= screen.scroll_bottom {
         screen.scroll_bottom
@@ -74,7 +73,6 @@ pub(crate) fn advance_cursor_after_inline_image(
         scroll::scroll_up(screen, &view, region, count, !screen.is_alternate);
     }
     screen.cursor.col = 0;
-    screen::restore_reading_position(screen, viewport, reading_position);
     scrolled
 }
 

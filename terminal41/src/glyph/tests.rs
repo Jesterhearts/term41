@@ -76,7 +76,14 @@ fn registration_changes_pixels_and_preserves_cell_text_and_old_snapshots() {
     use crate::selection::SelectionMode;
     use crate::selection::selection_text;
     use crate::selection::start_rendered_selection;
-    let selection = start_rendered_selection(t.active(), t.viewport(), 0, 0, SelectionMode::Line);
+    let selection = start_rendered_selection(
+        t.active(),
+        t.viewport(),
+        t.viewport_offset(),
+        0,
+        0,
+        SelectionMode::Line,
+    );
     assert_eq!(
         selection_text(selection.as_ref(), t.active()).as_deref(),
         Some("\u{100000} X")

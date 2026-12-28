@@ -56,7 +56,11 @@ pub(crate) struct ReadingAnchor {
 impl ReadingAnchor {
     pub(crate) fn capture(terminal: &Terminal) -> Option<Self> {
         Some(Self {
-            position: screen::reading_position(&terminal.active, &terminal.viewport)?,
+            position: screen::reading_position(
+                &terminal.active,
+                &terminal.viewport,
+                terminal.viewport_offset(),
+            )?,
             shape: screen::reading_shape(&terminal.active, &terminal.viewport),
         })
     }
@@ -65,13 +69,17 @@ impl ReadingAnchor {
         self,
         terminal: &mut Terminal,
     ) {
+        if terminal.sync_scrollback_reset_epoch() {
+            return;
+        }
         if !terminal.active.is_alternate()
             && self
                 .shape
                 .may_have_changed(&terminal.active, &terminal.viewport)
             && screen::restore_reading_position(
-                &mut terminal.active,
+                &terminal.active,
                 &terminal.viewport,
+                &mut terminal.viewport_offset,
                 Some(self.position),
             )
         {
@@ -189,7 +197,7 @@ pub(crate) fn snapshot_dirty_baseline(terminal: &Terminal) -> SnapshotDirtyBasel
         page_memory: screen::page_memory_active(&terminal.active),
         viewport_rows: terminal.viewport.rows,
         viewport_cols: terminal.viewport.cols,
-        offset: terminal.active.offset,
+        offset: terminal.viewport_offset(),
         total_rows: terminal.viewport.rows + u32::from(status_line_row.is_some()),
         status_line_row,
     }
@@ -224,6 +232,7 @@ pub(crate) fn reconcile_after_action(
     scope: SnapshotDirtyScope,
     search_scope: SearchDirtyScope,
 ) {
+    terminal.sync_scrollback_reset_epoch();
     reconcile_command_metadata(terminal);
     terminal.invalidate_scrolled_selection();
     terminal.invalidate_edited_selection();

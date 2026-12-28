@@ -192,12 +192,21 @@ mod integration_tests {
         for width in [8, 11, 6, 4, 24] {
             term.inner.resize(width, 9);
             let screen = &term.inner.active;
-            let mut selection =
-                start_selection(screen, &term.inner.viewport, 0, 0, SelectionMode::Char).unwrap();
+            let offset = term.inner.viewport_offset();
+            let mut selection = start_selection(
+                screen,
+                &term.inner.viewport,
+                offset,
+                0,
+                0,
+                SelectionMode::Char,
+            )
+            .unwrap();
             selection = extend_selection(
                 &selection,
                 screen,
                 &term.inner.viewport,
+                offset,
                 20 % width,
                 20 / width,
             )
@@ -220,8 +229,10 @@ mod integration_tests {
             term.resize(width, 4);
             let screen = &term.inner.active;
             let viewport = &term.inner.viewport;
-            let start = start_selection(screen, viewport, 0, 0, SelectionMode::Char).unwrap();
-            let selection = extend_selection(&start, screen, viewport, 2, 1);
+            let offset = term.inner.viewport_offset();
+            let start =
+                start_selection(screen, viewport, offset, 0, 0, SelectionMode::Char).unwrap();
+            let selection = extend_selection(&start, screen, viewport, offset, 2, 1);
             term.set_selection(selection);
             term.copy_selection(ClipboardKind::Clipboard);
             assert_eq!(
@@ -363,9 +374,11 @@ mod integration_tests {
 
             for (width, end_col, end_row) in [(4, 2, 1), (8, prefix.len() as u32 + 2, 0)] {
                 term.inner.resize(width, 4);
+                let offset = term.inner.viewport_offset();
                 let selection = start_selection(
                     &term.inner.active,
                     &term.inner.viewport,
+                    offset,
                     0,
                     0,
                     SelectionMode::Char,
@@ -375,6 +388,7 @@ mod integration_tests {
                     &selection,
                     &term.inner.active,
                     &term.inner.viewport,
+                    offset,
                     end_col,
                     end_row,
                 );
@@ -394,6 +408,7 @@ mod integration_tests {
         term.inner.selection = start_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             2,
             1,
             SelectionMode::Char,
@@ -408,27 +423,44 @@ mod integration_tests {
         write_row(&mut term, 0, "hello");
 
         assert_eq!(
-            rendered_screen_row_at_viewport_row(&term.inner.active, &term.inner.viewport, 0,),
+            rendered_screen_row_at_viewport_row(
+                &term.inner.active,
+                &term.inner.viewport,
+                term.viewport_offset(),
+                0,
+            ),
             None
         );
         assert_eq!(
-            rendered_screen_row_at_viewport_row(&term.inner.active, &term.inner.viewport, 2,),
+            rendered_screen_row_at_viewport_row(
+                &term.inner.active,
+                &term.inner.viewport,
+                term.viewport_offset(),
+                2,
+            ),
             Some(0)
         );
-        let row =
-            active_screen_row_at_viewport_row(&term.inner.active, &term.inner.viewport, 2).unwrap();
+        let row = active_screen_row_at_viewport_row(
+            &term.inner.active,
+            &term.inner.viewport,
+            term.viewport_offset(),
+            2,
+        )
+        .unwrap();
         assert_eq!(row, 0);
         term.inner.selection = start_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             0,
             row,
             SelectionMode::Char,
         );
         term.inner.selection = extend_selection(
-            &term.inner.selection.unwrap(),
+            term.inner.selection.as_ref().unwrap(),
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             4,
             row,
         );
@@ -446,15 +478,30 @@ mod integration_tests {
         term.process(b"\x1b]133;A\x07new");
 
         assert_eq!(
-            rendered_screen_row_at_viewport_row(&term.inner.active, &term.inner.viewport, 1,),
+            rendered_screen_row_at_viewport_row(
+                &term.inner.active,
+                &term.inner.viewport,
+                term.viewport_offset(),
+                1,
+            ),
             Some(0)
         );
         assert_eq!(
-            active_screen_row_at_viewport_row(&term.inner.active, &term.inner.viewport, 1,),
+            active_screen_row_at_viewport_row(
+                &term.inner.active,
+                &term.inner.viewport,
+                term.viewport_offset(),
+                1,
+            ),
             None
         );
         assert_eq!(
-            active_screen_row_at_viewport_row(&term.inner.active, &term.inner.viewport, 3,),
+            active_screen_row_at_viewport_row(
+                &term.inner.active,
+                &term.inner.viewport,
+                term.viewport_offset(),
+                3,
+            ),
             Some(0)
         );
     }
@@ -467,7 +514,12 @@ mod integration_tests {
         term.process(b"\x1b]133;A\x07three");
 
         assert_eq!(
-            active_screen_row_at_viewport_row(&term.inner.active, &term.inner.viewport, 4,),
+            active_screen_row_at_viewport_row(
+                &term.inner.active,
+                &term.inner.viewport,
+                term.viewport_offset(),
+                4,
+            ),
             Some(0)
         );
     }
@@ -484,15 +536,27 @@ mod integration_tests {
             (1, [Some("one"), Some("two"), Some("three")]),
             (3, [None, Some("zero"), Some("one")]),
         ] {
-            term.active.offset = offset;
+            term.set_viewport_offset(offset);
             let screen = &term.active;
             let viewport = &term.viewport;
+            let current_offset = term.viewport_offset();
             for (viewport_row, expected) in expected.into_iter().enumerate() {
-                let selection =
-                    active_screen_row_at_viewport_row(screen, viewport, viewport_row as u32)
-                        .and_then(|row| {
-                            start_selection(screen, viewport, 0, row, SelectionMode::Line)
-                        });
+                let selection = active_screen_row_at_viewport_row(
+                    screen,
+                    viewport,
+                    current_offset,
+                    viewport_row as u32,
+                )
+                .and_then(|row| {
+                    start_selection(
+                        screen,
+                        viewport,
+                        current_offset,
+                        0,
+                        row,
+                        SelectionMode::Line,
+                    )
+                });
                 assert_eq!(
                     selection_text(selection.as_ref(), screen).as_deref(),
                     expected,
@@ -512,14 +576,16 @@ mod integration_tests {
         term.inner.selection = start_rendered_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             0,
             0,
             SelectionMode::Char,
         );
         term.inner.selection = extend_rendered_selection(
-            &term.inner.selection.unwrap(),
+            term.inner.selection.as_ref().unwrap(),
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             2,
             2,
         );
@@ -558,14 +624,16 @@ mod integration_tests {
         term.inner.selection = start_rendered_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             0,
             3,
             SelectionMode::Char,
         );
         term.inner.selection = extend_rendered_selection(
-            &term.inner.selection.unwrap(),
+            term.inner.selection.as_ref().unwrap(),
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             2,
             5,
         );
@@ -588,14 +656,16 @@ mod integration_tests {
         term.inner.selection = start_rendered_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             0,
             0,
             SelectionMode::Char,
         );
         term.inner.selection = extend_rendered_selection(
-            &term.inner.selection.unwrap(),
+            term.inner.selection.as_ref().unwrap(),
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             3,
             1,
         );
@@ -615,13 +685,20 @@ mod integration_tests {
         let selection = start_rendered_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             0,
             23,
             SelectionMode::Char,
         )
         .unwrap();
-        let selection =
-            extend_rendered_selection(&selection, &term.inner.active, &term.inner.viewport, 1, 23);
+        let selection = extend_rendered_selection(
+            &selection,
+            &term.inner.active,
+            &term.inner.viewport,
+            term.viewport_offset(),
+            1,
+            23,
+        );
         term.set_selection(selection);
         assert_eq!(
             selection_text(term.inner.selection.as_ref(), &term.inner.active).as_deref(),
@@ -652,14 +729,16 @@ mod integration_tests {
         term.inner.selection = start_rendered_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             0,
             bottom_row,
             SelectionMode::Char,
         );
         term.inner.selection = extend_rendered_selection(
-            &term.inner.selection.unwrap(),
+            term.inner.selection.as_ref().unwrap(),
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             3,
             bottom_row,
         );
@@ -680,6 +759,7 @@ mod integration_tests {
         term.inner.selection = start_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             2,
             0,
             SelectionMode::Word,
@@ -697,6 +777,7 @@ mod integration_tests {
         term.inner.selection = start_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             5,
             0,
             SelectionMode::Line,
@@ -714,14 +795,16 @@ mod integration_tests {
         term.inner.selection = start_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             0,
             0,
             SelectionMode::Char,
         );
         term.inner.selection = extend_selection(
-            &term.inner.selection.unwrap(),
+            term.inner.selection.as_ref().unwrap(),
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             2,
             1,
         );
@@ -744,18 +827,19 @@ mod integration_tests {
         term.inner.selection = start_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             3,
             live_bottom,
             SelectionMode::Char,
         );
         let origin = term.inner.selection.as_ref().unwrap().origin;
 
-        let viewport = term.inner.viewport;
-        crate::view::scroll_viewport_up(&mut term.inner.active, &viewport, 1);
+        term.scroll_viewport_up(1);
         term.inner.selection = extend_selection(
-            &term.inner.selection.unwrap(),
+            term.inner.selection.as_ref().unwrap(),
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             0,
             0,
         );
@@ -783,25 +867,27 @@ mod integration_tests {
         term.inner.selection = start_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             0,
             live_bottom,
             SelectionMode::Char,
         );
         term.inner.selection = extend_selection(
-            &term.inner.selection.unwrap(),
+            term.inner.selection.as_ref().unwrap(),
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             3,
             live_bottom,
         );
         let original_start = term.inner.selection.as_ref().unwrap().ordered().0;
 
-        let viewport = term.inner.viewport;
-        crate::view::scroll_viewport_up(&mut term.inner.active, &viewport, 1);
+        term.scroll_viewport_up(1);
         term.inner.selection = extend_selection_from_start(
-            &term.inner.selection.unwrap(),
+            term.inner.selection.as_ref().unwrap(),
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             4,
             0,
         );
@@ -812,7 +898,12 @@ mod integration_tests {
         assert_eq!(
             selection.head,
             SelectionPoint {
-                row: coords::screen_row_to_absolute(&term.inner.active, &term.inner.viewport, 0),
+                row: coords::screen_row_to_absolute(
+                    &term.inner.active,
+                    &term.inner.viewport,
+                    term.viewport_offset(),
+                    0
+                ),
                 col: 4,
             }
         );
@@ -825,14 +916,16 @@ mod integration_tests {
         term.inner.selection = start_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             8,
             0,
             SelectionMode::Word,
         );
         term.inner.selection = extend_selection(
-            &term.inner.selection.unwrap(),
+            term.inner.selection.as_ref().unwrap(),
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             2,
             0,
         );
@@ -849,14 +942,16 @@ mod integration_tests {
         term.inner.selection = start_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             2,
             0,
             SelectionMode::Char,
         );
         term.inner.selection = extend_selection(
-            &term.inner.selection.unwrap(),
+            term.inner.selection.as_ref().unwrap(),
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             5,
             0,
         );
@@ -864,6 +959,7 @@ mod integration_tests {
             term.inner.selection.as_ref(),
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             0,
             1,
         ));
@@ -871,6 +967,7 @@ mod integration_tests {
             term.inner.selection.as_ref(),
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             0,
             2,
         ));
@@ -878,6 +975,7 @@ mod integration_tests {
             term.inner.selection.as_ref(),
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             0,
             5,
         ));
@@ -885,6 +983,7 @@ mod integration_tests {
             term.inner.selection.as_ref(),
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             0,
             6
         ));
@@ -892,6 +991,7 @@ mod integration_tests {
             term.inner.selection.as_ref(),
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             1,
             3,
         ));
@@ -921,14 +1021,16 @@ mod integration_tests {
         term.inner.selection = start_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             0,
             0,
             SelectionMode::Char,
         );
         term.inner.selection = extend_selection(
-            &term.inner.selection.unwrap(),
+            term.inner.selection.as_ref().unwrap(),
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             4,
             0,
         );
@@ -941,6 +1043,7 @@ mod integration_tests {
             term.selection.as_ref(),
             &term.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             0,
             0
         ));
@@ -948,6 +1051,7 @@ mod integration_tests {
             term.selection.as_ref(),
             &term.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             0,
             4
         ));
@@ -961,21 +1065,24 @@ mod integration_tests {
         term.inner.selection = start_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             0,
             0,
             SelectionMode::Char,
         );
         term.inner.selection = extend_selection(
-            &term.inner.selection.unwrap(),
+            term.inner.selection.as_ref().unwrap(),
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             6,
             0,
         );
         term.inner.selection = extend_selection(
-            &term.inner.selection.unwrap(),
+            term.inner.selection.as_ref().unwrap(),
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             6,
             0,
         );
@@ -1006,14 +1113,22 @@ mod integration_tests {
             let start = start_selection(
                 &term.inner.active,
                 &term.inner.viewport,
+                term.viewport_offset(),
                 c0,
                 r0,
                 SelectionMode::Block,
             )
             .unwrap();
             assert!(start.is_empty());
-            let sel =
-                extend_selection(&start, &term.inner.active, &term.inner.viewport, c1, r1).unwrap();
+            let sel = extend_selection(
+                &start,
+                &term.inner.active,
+                &term.inner.viewport,
+                term.viewport_offset(),
+                c1,
+                r1,
+            )
+            .unwrap();
             assert_eq!(
                 selection_text(Some(&sel), &term.inner.active).as_deref(),
                 Some("bcd\n234\nBCD")
@@ -1036,12 +1151,21 @@ mod integration_tests {
         let start = start_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             1,
             0,
             SelectionMode::Block,
         )
         .unwrap();
-        let sel = extend_selection(&start, &term.inner.active, &term.inner.viewport, 2, 2).unwrap();
+        let sel = extend_selection(
+            &start,
+            &term.inner.active,
+            &term.inner.viewport,
+            term.viewport_offset(),
+            2,
+            2,
+        )
+        .unwrap();
         assert_eq!(
             selection_text(Some(&sel), &term.inner.active).as_deref(),
             Some("bc\nfg\njk")
@@ -1057,12 +1181,21 @@ mod integration_tests {
         let start = start_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             1,
             0,
             SelectionMode::Block,
         )
         .unwrap();
-        let sel = extend_selection(&start, &term.inner.active, &term.inner.viewport, 5, 2).unwrap();
+        let sel = extend_selection(
+            &start,
+            &term.inner.active,
+            &term.inner.viewport,
+            term.viewport_offset(),
+            5,
+            2,
+        )
+        .unwrap();
         assert_eq!(
             selection_text(Some(&sel), &term.inner.active).as_deref(),
             Some("b  \n\n123")
@@ -1079,12 +1212,21 @@ mod integration_tests {
         let start = start_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             2,
             0,
             SelectionMode::Block,
         )
         .unwrap();
-        let sel = extend_selection(&start, &term.inner.active, &term.inner.viewport, 3, 1).unwrap();
+        let sel = extend_selection(
+            &start,
+            &term.inner.active,
+            &term.inner.viewport,
+            term.viewport_offset(),
+            3,
+            1,
+        )
+        .unwrap();
         assert_eq!(
             selection_text(Some(&sel), &term.inner.active).as_deref(),
             Some("b\n23")
@@ -1099,12 +1241,21 @@ mod integration_tests {
         let start = start_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             0,
             0,
             SelectionMode::Block,
         )
         .unwrap();
-        let sel = extend_selection(&start, &term.inner.active, &term.inner.viewport, 1, 1).unwrap();
+        let sel = extend_selection(
+            &start,
+            &term.inner.active,
+            &term.inner.viewport,
+            term.viewport_offset(),
+            1,
+            1,
+        )
+        .unwrap();
         assert_eq!(
             selection_text(Some(&sel), &term.inner.active).as_deref(),
             Some("a\u{754c}\n01")
@@ -1125,12 +1276,21 @@ mod integration_tests {
         let start = start_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             2,
             0,
             SelectionMode::Block,
         )
         .unwrap();
-        let sel = extend_selection(&start, &term.inner.active, &term.inner.viewport, 5, 2).unwrap();
+        let sel = extend_selection(
+            &start,
+            &term.inner.active,
+            &term.inner.viewport,
+            term.viewport_offset(),
+            5,
+            2,
+        )
+        .unwrap();
         assert_eq!(
             selection_text(Some(&sel), &term.inner.active).as_deref(),
             Some("2345\nBC\ncdef")
@@ -1149,8 +1309,15 @@ mod integration_tests {
 
         // Extending to physical column 8 still excludes the inaccessible cell
         // 'X'.
-        let full =
-            extend_selection(&start, &term.inner.active, &term.inner.viewport, 8, 2).unwrap();
+        let full = extend_selection(
+            &start,
+            &term.inner.active,
+            &term.inner.viewport,
+            term.viewport_offset(),
+            8,
+            2,
+        )
+        .unwrap();
         assert_eq!(
             selection_text(Some(&full), &term.inner.active).as_deref(),
             Some("234567\nBCD\ncdefgh")
@@ -1164,12 +1331,21 @@ mod integration_tests {
         let start = start_selection(
             &term.inner.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             2,
             0,
             SelectionMode::Block,
         )
         .unwrap();
-        let sel = extend_selection(&start, &term.inner.active, &term.inner.viewport, 5, 2).unwrap();
+        let sel = extend_selection(
+            &start,
+            &term.inner.active,
+            &term.inner.viewport,
+            term.viewport_offset(),
+            5,
+            2,
+        )
+        .unwrap();
         term.set_selection(Some(sel));
         let revision = term.selection_revision();
 

@@ -527,7 +527,7 @@ fn begin_action(
         plan.scrollback == ScrollbackPreparation::Archive && terminal.selection.is_some();
     // Resize and image placement preserve the reading position themselves.
     let reading_position = if !was_on_alt_screen
-        && terminal.active.offset != 0
+        && terminal.viewport_offset() != 0
         && dirty_scope != SnapshotDirtyScope::None
         && matches!(
             plan.scrollback,
@@ -1034,7 +1034,12 @@ fn transfer_and_clipboard_actions_preserve_user_scrolling_with_an_image() {
         // action.
         term.set_viewport_offset(5);
         finish_action(&mut term.inner, baseline, &mut term.effects);
-        assert_eq!(term.active.offset, 5, "{}", String::from_utf8_lossy(data));
+        assert_eq!(
+            term.viewport_offset(),
+            5,
+            "{}",
+            String::from_utf8_lossy(data)
+        );
     }
 }
 

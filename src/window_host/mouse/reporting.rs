@@ -374,7 +374,7 @@ fn mouse_report_scene_at(
         && snapshot.mouse_tracking == terminal.modes.mouse_tracking
         && snapshot.viewport_cols == viewport.cols
         && snapshot.viewport_rows == viewport.rows
-        && snapshot.viewport_offset == view::viewport_offset(terminal.active())
+        && snapshot.viewport_offset == terminal.viewport_offset()
         && snapshot.total_rows == view::total_rows(terminal.active(), viewport)
         && snapshot.search_active == terminal.search().is_active()
     {

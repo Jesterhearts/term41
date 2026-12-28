@@ -808,6 +808,7 @@ mod image_tests {
         terminal41::view::visible_image_sources(
             term.active(),
             term.viewport(),
+            term.viewport_offset(),
             term.cell_height(),
             term.cell_width(),
             term.kitty_images(),
@@ -849,6 +850,7 @@ mod image_tests {
             let mut images: Vec<_> = terminal41::view::visible_image_sources(
                 term.active(),
                 term.viewport(),
+                term.viewport_offset(),
                 term.cell_height(),
                 term.cell_width(),
                 term.kitty_images(),
@@ -1089,6 +1091,7 @@ mod image_tests {
             terminal41::view::visible_image_sources_at_pitch(
                 term.active(),
                 term.viewport(),
+                term.viewport_offset(),
                 term.cell_height(),
                 term.cell_width(),
                 pitch,
@@ -1129,6 +1132,7 @@ mod image_tests {
             let images: Vec<_> = terminal41::view::visible_image_sources_at_pitch(
                 term.active(),
                 term.viewport(),
+                term.viewport_offset(),
                 term.cell_height(),
                 term.cell_width(),
                 pitch,

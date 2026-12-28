@@ -24,13 +24,14 @@ impl RenderedLayout {
         screen: &Screen,
         viewport: &Viewport,
         viewport_rows: u32,
+        offset: u32,
     ) -> Self {
         let active_rows = if screen.is_alternate() || super::page_memory_active(screen) {
             screen.grid.rows.len()
         } else {
             active_block_rendered_rows_len_for_viewport(screen, viewport)
         };
-        Self::from_active_rows(screen, viewport, viewport_rows, active_rows)
+        Self::from_active_rows(screen, viewport, viewport_rows, active_rows, offset)
     }
 
     pub(crate) fn from_active_rows(
@@ -38,6 +39,7 @@ impl RenderedLayout {
         viewport: &Viewport,
         viewport_rows: u32,
         active_rows: usize,
+        offset: u32,
     ) -> Self {
         let fixed_view = screen.is_alternate() || super::page_memory_active(screen);
         let (archive_base, archive_rows) = if screen.is_alternate() {
@@ -67,7 +69,7 @@ impl RenderedLayout {
         } else {
             total_rows
                 .saturating_sub(viewport_rows)
-                .saturating_sub(screen.offset as usize)
+                .saturating_sub(offset as usize)
         };
         Self {
             archive_base,
@@ -243,7 +245,7 @@ pub(crate) fn document_row_for_local_row(
     viewport: &Viewport,
     local_row: usize,
 ) -> Option<u64> {
-    RenderedLayout::compute(screen, viewport, viewport.rows).local_to_document_row(local_row)
+    RenderedLayout::compute(screen, viewport, viewport.rows, 0).local_to_document_row(local_row)
 }
 
 /// Convert a document row ID to its current index. Evicted rows, recycled
@@ -254,7 +256,7 @@ fn local_row_for_document_row(
     viewport: &Viewport,
     document_row: u64,
 ) -> Option<usize> {
-    RenderedLayout::compute(screen, viewport, viewport.rows).document_row_to_local(document_row)
+    RenderedLayout::compute(screen, viewport, viewport.rows, 0).document_row_to_local(document_row)
 }
 
 #[cfg(test)]
@@ -335,9 +337,12 @@ mod tests {
                 expected
             );
         }
-        assert_eq!(active_screen_row_at_viewport_row(screen, viewport, 1), None);
         assert_eq!(
-            active_screen_row_at_viewport_row(screen, viewport, 2),
+            active_screen_row_at_viewport_row(screen, viewport, 0, 1),
+            None
+        );
+        assert_eq!(
+            active_screen_row_at_viewport_row(screen, viewport, 0, 2),
             Some(0)
         );
     }
@@ -374,7 +379,12 @@ mod tests {
         term.process(b"\x1b[43;1H\x1b[1;40r\x1b[40;1H\x1b[3S\x1b[;r\x1b[43;1H");
 
         let assert_live_alignment = |term: &mut TestTerm| {
-            let layout = RenderedLayout::compute(&term.active, &term.viewport, term.viewport.rows);
+            let layout = RenderedLayout::compute(
+                &term.active,
+                &term.viewport,
+                term.viewport.rows,
+                term.viewport_offset(),
+            );
             assert_eq!(layout.active_view_top, 3);
             assert_eq!(
                 layout.view_top,
@@ -408,21 +418,35 @@ mod tests {
         };
 
         assert_live_alignment(&mut term);
-        let initial_view_top =
-            crate::navigation::rendered_view_top(&term.active, &term.viewport, 45);
+        let initial_view_top = crate::navigation::rendered_view_top(
+            &term.active,
+            &term.viewport,
+            term.viewport_offset(),
+            45,
+        );
 
         // Moving the cursor onto the blank bottom row and back must not shift
         // rendered_view_top or any rendered row index.
         term.process(b"\x1b[45;1H");
         assert_eq!(
-            crate::navigation::rendered_view_top(&term.active, &term.viewport, 45),
+            crate::navigation::rendered_view_top(
+                &term.active,
+                &term.viewport,
+                term.viewport_offset(),
+                45
+            ),
             initial_view_top
         );
         assert_live_alignment(&mut term);
 
         term.process(b"\x1b[43;1H");
         assert_eq!(
-            crate::navigation::rendered_view_top(&term.active, &term.viewport, 45),
+            crate::navigation::rendered_view_top(
+                &term.active,
+                &term.viewport,
+                term.viewport_offset(),
+                45
+            ),
             initial_view_top
         );
         assert_live_alignment(&mut term);

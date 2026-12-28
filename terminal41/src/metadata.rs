@@ -465,16 +465,27 @@ pub(crate) fn resize_buffers(
     cols: u32,
     rows: u32,
     metadata: &mut TerminalMetadata,
+    mut primary_scroll_offset: Option<&mut u32>,
 ) {
     let old_cols = viewport.cols;
     let old_total_rows = screen::total_rows(active, viewport);
     let (old_active_rows, new_active_rows) = screen::fit_resize_rows(active, old_total_rows, rows);
     let (old_stash_rows, new_stash_rows) = screen::fit_resize_rows(stash, old_total_rows, rows);
 
-    let (active_metadata, stash_metadata) = if active.is_alternate {
-        (None, Some(metadata))
+    let (active_metadata, stash_metadata, active_offset, stash_offset) = if active.is_alternate {
+        (
+            None,
+            Some(metadata),
+            None,
+            primary_scroll_offset.as_deref_mut(),
+        )
     } else {
-        (Some(metadata), None)
+        (
+            Some(metadata),
+            None,
+            primary_scroll_offset.as_deref_mut(),
+            None,
+        )
     };
     resize_screen(
         active,
@@ -483,6 +494,7 @@ pub(crate) fn resize_buffers(
         cols,
         new_active_rows,
         active_metadata,
+        active_offset,
     );
     resize_screen(
         stash,
@@ -491,21 +503,29 @@ pub(crate) fn resize_buffers(
         cols,
         new_stash_rows,
         stash_metadata,
+        stash_offset,
     );
     viewport.cols = cols;
     viewport.rows = new_active_rows;
 
     // Reflowing to a narrower window turns one stored row into several, so the
     // retained blocks can land over budget even though no new output arrived.
-    screen::trim_scrollback_blocks(active, viewport);
-    screen::trim_scrollback_blocks(
-        stash,
-        &Viewport {
-            rows: new_stash_rows,
-            cols,
-            top: 0,
-        },
-    );
+    let stash_viewport = Viewport {
+        rows: new_stash_rows,
+        cols,
+        top: 0,
+    };
+    let active_trimmed = screen::trim_scrollback_blocks(active, viewport);
+    let stash_trimmed = screen::trim_scrollback_blocks(stash, &stash_viewport);
+    if let Some(offset) = primary_scroll_offset
+        && *offset != 0
+    {
+        if !active.is_alternate && active_trimmed {
+            *offset = (*offset).min(screen::rendered_scrollback_len(active, viewport));
+        } else if active.is_alternate && stash_trimmed {
+            *offset = (*offset).min(screen::rendered_scrollback_len(stash, &stash_viewport));
+        }
+    }
 }
 
 pub(crate) fn set_default_status_display(
@@ -516,14 +536,15 @@ pub(crate) fn set_default_status_display(
     default_status_display: &mut StatusDisplayKind,
     status_display: StatusDisplayKind,
     metadata: Option<&mut TerminalMetadata>,
+    primary_scroll_offset: Option<&mut u32>,
 ) {
     *default_status_display = status_display;
     let total_rows = screen::total_rows(active, viewport);
     let cols = viewport.cols;
-    let (active_metadata, stash_metadata) = if active.is_alternate {
-        (None, metadata)
+    let (active_metadata, stash_metadata, active_offset, stash_offset) = if active.is_alternate {
+        (None, metadata, None, primary_scroll_offset)
     } else {
-        (metadata, None)
+        (metadata, None, primary_scroll_offset, None)
     };
     viewport.rows = apply_status_display_mode(
         active,
@@ -532,6 +553,7 @@ pub(crate) fn set_default_status_display(
         status_display,
         palette,
         active_metadata,
+        active_offset,
     );
     apply_status_display_mode(
         stash,
@@ -540,6 +562,7 @@ pub(crate) fn set_default_status_display(
         status_display,
         palette,
         stash_metadata,
+        stash_offset,
     );
 }
 
@@ -550,6 +573,7 @@ pub(crate) fn apply_status_display_mode(
     status_display: StatusDisplayKind,
     palette: &ColorPalette,
     metadata: Option<&mut TerminalMetadata>,
+    scroll_offset: Option<&mut u32>,
 ) -> u32 {
     let old_rows = total_rows.saturating_sub(screen::status_line_rows(screen));
     let new_rows = screen::set_status_display(
@@ -561,7 +585,15 @@ pub(crate) fn apply_status_display_mode(
         palette.status_line_bg(),
     );
     if new_rows != old_rows {
-        resize_screen(screen, cols, old_rows, cols, new_rows, metadata);
+        resize_screen(
+            screen,
+            cols,
+            old_rows,
+            cols,
+            new_rows,
+            metadata,
+            scroll_offset,
+        );
     }
     new_rows
 }
@@ -573,6 +605,7 @@ pub(crate) fn resize_screen(
     new_cols: u32,
     new_rows: u32,
     metadata: Option<&mut TerminalMetadata>,
+    scroll_offset: Option<&mut u32>,
 ) {
     let popped_before = screen.grid.total_popped;
     let scrolling = !screen::page_memory_active(screen);
@@ -596,6 +629,7 @@ pub(crate) fn resize_screen(
         new_cols,
         new_rows,
         &mut positions,
+        scroll_offset,
     );
     if let Some(metadata) = metadata {
         if let Some(tracked) = tracked {

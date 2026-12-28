@@ -64,7 +64,11 @@ pub(crate) fn handle_iterm_graphics(
         if terminal.images.iterm_upload.revision != revision {
             return;
         }
-        let reading_position = screen::reading_position(&terminal.active, &terminal.viewport);
+        let reading_position = screen::reading_position(
+            &terminal.active,
+            &terminal.viewport,
+            terminal.viewport_offset(),
+        );
         place_iterm_image(
             cmd,
             image,
@@ -76,8 +80,9 @@ pub(crate) fn handle_iterm_graphics(
             terminal.protocol.limits.inline_graphics_decoded_bytes,
         );
         screen::restore_reading_position(
-            &mut terminal.active,
+            &terminal.active,
             &terminal.viewport,
+            &mut terminal.viewport_offset,
             reading_position,
         );
     }
@@ -357,6 +362,7 @@ mod tests {
             crate::view::visible_image_sources_at_pitch(
                 term.active(),
                 term.viewport(),
+                term.viewport_offset(),
                 term.cell_height(),
                 term.cell_width(),
                 8.0,

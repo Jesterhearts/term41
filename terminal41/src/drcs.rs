@@ -719,8 +719,14 @@ mod integration_tests {
 
         let mut term = TestTerm::new_80x24();
         term.process("\x1b[?1049h\x1bP1;1{ @~\x1b\\\x1b( @!\u{301}\x1b(BX".as_bytes());
-        let selected =
-            start_rendered_selection(term.active(), term.viewport(), 0, 0, SelectionMode::Line);
+        let selected = start_rendered_selection(
+            term.active(),
+            term.viewport(),
+            term.viewport_offset(),
+            0,
+            0,
+            SelectionMode::Line,
+        );
         assert_eq!(
             selection_text(selected.as_ref(), term.active()).as_deref(),
             Some("\u{f0000}X")

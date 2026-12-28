@@ -588,6 +588,7 @@ pub(super) fn terminal_link_at<'a>(
         view::rendered_link_at(
             terminal.active(),
             terminal.viewport(),
+            terminal.viewport_offset(),
             &terminal.hyperlinks,
             detect_urls,
             viewport_row,
@@ -2066,7 +2067,7 @@ mod tests {
         );
         click(&mut host);
         handle_mouse_wheel(&mut host, 0.0, 1.0, false);
-        assert_eq!(view::viewport_offset(terminal.lock().active()), 0);
+        assert_eq!(terminal.lock().viewport_offset(), 0);
         assert!(terminal.lock().selection().is_none());
         assert!(!host.mouse.left_drag_active);
 
@@ -2354,7 +2355,7 @@ mod tests {
 
         host.mouse.pos = (12.0, f64::from(tab_bar + 8));
         handle_mouse_wheel(&mut host, 0.0, 1.0, false);
-        assert_eq!(view::viewport_offset(terminal.lock().active()), 1);
+        assert_eq!(terminal.lock().viewport_offset(), 1);
         process(b"\x1b[?1049h\x1b[?1007l");
         handle_mouse_wheel(&mut host, 0.0, 1.0, false);
         process(b"\x1b[?1007;1006h");
@@ -2494,9 +2495,8 @@ mod tests {
         handle_mouse_input(&mut host, true, MouseButton::Left, false);
         handle_cursor_moved(&mut host, 12.0, f64::from(tab_bar + 40), false);
         handle_mouse_input(&mut host, false, MouseButton::Left, false);
-        let offset = |host: &WindowHost| {
-            view::viewport_offset(host.input.endpoints[&tab].terminal.lock().active())
-        };
+        let offset =
+            |host: &WindowHost| host.input.endpoints[&tab].terminal.lock().viewport_offset();
         assert_eq!(offset(&host), 1);
 
         host.keyboard.modifiers = ModifiersState::SHIFT;
@@ -3087,14 +3087,14 @@ mod displayed_selection_tests {
         let endpoint = &host.input.endpoints[&tab];
         assert!(host.mouse.selection_drag_moved);
         assert!(endpoint.route.captured_selection().is_some());
-        assert_eq!(view::viewport_offset(endpoint.terminal.lock().active()), 0);
+        assert_eq!(endpoint.terminal.lock().viewport_offset(), 0);
         assert!(host.mouse.selection_autoscroll_next.is_some());
         endpoint.route.commit_presentation(current_scene);
 
         host.mouse.selection_autoscroll_next = Some(Instant::now());
         host.tick();
         let endpoint = &host.input.endpoints[&tab];
-        assert_eq!(view::viewport_offset(endpoint.terminal.lock().active()), 1);
+        assert_eq!(endpoint.terminal.lock().viewport_offset(), 1);
         assert!(endpoint.route.captured_selection().is_none());
         handle_mouse_input(&mut host, false, MouseButton::Left, false);
         assert_eq!(
@@ -3143,7 +3143,7 @@ mod displayed_selection_tests {
         let endpoint = &host.input.endpoints[&tab];
         let snapshot = {
             let mut terminal = endpoint.terminal.lock();
-            assert_eq!(view::viewport_offset(terminal.active()), 4);
+            assert_eq!(terminal.viewport_offset(), 4);
             let (_, snapshots) = terminal41::terminal_snapshot_buffer(&mut terminal);
             snapshots.output_buffer().clone()
         };
@@ -3153,7 +3153,7 @@ mod displayed_selection_tests {
         host.mouse.selection_autoscroll_next = Some(Instant::now());
         host.tick();
         assert_eq!(
-            view::viewport_offset(host.input.endpoints[&tab].terminal.lock().active()),
+            host.input.endpoints[&tab].terminal.lock().viewport_offset(),
             5
         );
 
@@ -3367,7 +3367,10 @@ mod displayed_selection_tests {
         super::handle_mouse_wheel(&mut host, 0.0, 2.0, false);
         assert_eq!(host.input.active_tab, Some(right));
         assert!(
-            terminal41::view::viewport_offset(host.input.endpoints[&left].terminal.lock().active())
+            host.input.endpoints[&left]
+                .terminal
+                .lock()
+                .viewport_offset()
                 > 0
         );
         let deadline = Instant::now() + timeout;

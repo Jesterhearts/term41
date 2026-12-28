@@ -179,9 +179,10 @@ fn command_block_for_screen_row<'a>(
     document: &'a CommandBlockDocument,
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     screen_row: u32,
 ) -> Option<&'a CommandBlockView> {
-    let prompt = find_prompt_ref_for_screen_row(screen, viewport, screen_row)?;
+    let prompt = find_prompt_ref_for_screen_row(screen, viewport, offset, screen_row)?;
     command_block_for_prompt(document, prompt)
 }
 
@@ -236,10 +237,11 @@ fn command_block_prompts(screen: &Screen) -> Vec<PromptRef> {
 pub fn command_block_view_for_screen_row(
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     screen_row: u32,
     command_metas: &HashMap<u64, CommandMeta>,
 ) -> Option<CommandBlockView> {
-    let prompt = find_prompt_ref_for_screen_row(screen, viewport, screen_row)?;
+    let prompt = find_prompt_ref_for_screen_row(screen, viewport, offset, screen_row)?;
     Some(command_block_view_for_prompt(prompt, command_metas, screen))
 }
 
@@ -571,10 +573,12 @@ mod tests {
         let mut term = TestTerm::new(10, 4, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07ab\n\x1b]133;C\x07out0\n\x1b]133;D;1\x07");
         term.process(b"\x1b]133;A\x07$ next");
-        term.active.offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
+        let offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
+        term.set_viewport_offset(offset);
         let view = command_block_view_for_screen_row(
             &term.active,
             &term.inner.viewport,
+            term.viewport_offset(),
             1,
             &term.metadata.command_metas,
         )
@@ -808,7 +812,8 @@ mod tests {
         let mut term = TestTerm::new(12, 4, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07one\n\x1b]133;C\x07out\n\x1b]133;D;0\x07");
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07two");
-        term.active.offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
+        let offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
+        term.set_viewport_offset(offset);
 
         let document = command_block_document(&term.active, &term.metadata.command_metas);
         let first = &document.blocks[0];
@@ -819,8 +824,14 @@ mod tests {
             Some(first.prompt)
         );
         assert_eq!(
-            command_block_for_screen_row(&document, &term.active, &term.inner.viewport, 0)
-                .map(|block| block.prompt),
+            command_block_for_screen_row(
+                &document,
+                &term.active,
+                &term.inner.viewport,
+                term.viewport_offset(),
+                0
+            )
+            .map(|block| block.prompt),
             Some(first.prompt)
         );
         assert_eq!(

@@ -276,6 +276,7 @@ mod tests {
         terminal41::view::visible_images(
             term.active(),
             term.viewport(),
+            term.viewport_offset(),
             term.cell_height(),
             term.cell_width(),
             term.kitty_images(),

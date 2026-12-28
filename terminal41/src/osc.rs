@@ -2266,7 +2266,8 @@ mod tests {
         assert_eq!(term.active.grid.rows[0].meta[0].underline_color, Some(red));
         term.inner.set_viewport_offset(u32::MAX);
         let current = palette::Srgb::new(0xab, 0xcd, 0xef);
-        let row = crate::view::visible_row(&term.active, &term.viewport, 0).unwrap();
+        let row = crate::view::visible_row(&term.active, &term.viewport, term.viewport_offset(), 0)
+            .unwrap();
         assert_eq!([row.meta[0].fg, row.meta[1].fg], [current, red]);
         assert_eq!(
             row.meta[0].underline_index(),
@@ -2500,7 +2501,7 @@ mod tests {
         term.inner.set_viewport_offset(0);
         term.process(&b"\r\nx".repeat(30));
         term.inner.scroll_to(ScrollTarget::PreviousMark);
-        assert_eq!(term.active.offset, 0);
+        assert_eq!(term.viewport_offset(), 0);
     }
 
     #[test]
@@ -3126,6 +3127,7 @@ mod process_tests {
                 crate::view::rendered_hyperlink_at(
                     &term.active,
                     &term.viewport,
+                    term.viewport_offset(),
                     &term.hyperlinks,
                     row,
                     0,
@@ -3139,6 +3141,7 @@ mod process_tests {
             crate::view::rendered_hyperlink_at(
                 &term.active,
                 &term.viewport,
+                term.viewport_offset(),
                 &term.hyperlinks,
                 link_row + 1,
                 0,

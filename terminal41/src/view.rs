@@ -48,7 +48,13 @@ impl crate::Terminal {
         &mut self,
         lines: u32,
     ) -> u32 {
-        let delta = scroll_viewport_up(&mut self.active, &self.viewport, lines);
+        self.sync_scrollback_reset_epoch();
+        if self.active.is_alternate() || screen::page_memory_active(&self.active) {
+            return 0;
+        }
+        let max = screen::rendered_scrollback_len(&self.active, &self.viewport);
+        let delta = lines.min(max.saturating_sub(self.viewport_offset));
+        self.viewport_offset += delta;
         if delta != 0 {
             self.invalidate_snapshot_rows();
         }
@@ -60,7 +66,15 @@ impl crate::Terminal {
         &mut self,
         lines: u32,
     ) -> u32 {
-        let delta = scroll_viewport_down(&mut self.active, lines);
+        self.sync_scrollback_reset_epoch();
+        if self.viewport_offset == 0
+            || self.active.is_alternate()
+            || screen::page_memory_active(&self.active)
+        {
+            return 0;
+        }
+        let delta = lines.min(self.viewport_offset);
+        self.viewport_offset -= delta;
         if delta != 0 {
             self.invalidate_snapshot_rows();
         }
@@ -72,13 +86,14 @@ impl crate::Terminal {
         &mut self,
         offset: u32,
     ) {
-        if screen::page_memory_active(&self.active) {
+        self.sync_scrollback_reset_epoch();
+        if self.active.is_alternate() || screen::page_memory_active(&self.active) {
             return;
         }
         let max = screen::rendered_scrollback_len(&self.active, &self.viewport);
         let offset = offset.min(max);
-        if self.active.offset != offset {
-            self.active.offset = offset;
+        if self.viewport_offset != offset {
+            self.viewport_offset = offset;
             self.invalidate_snapshot_rows();
         }
     }
@@ -87,6 +102,10 @@ impl crate::Terminal {
         &mut self,
         target: ScrollTarget,
     ) {
+        if self.active.is_alternate() || screen::page_memory_active(&self.active) {
+            return;
+        }
+        self.sync_scrollback_reset_epoch();
         let prompt_target = match target {
             ScrollTarget::PreviousMark | ScrollTarget::NextMark => None,
             ScrollTarget::PreviousPrompt | ScrollTarget::PreviousCommand => {
@@ -97,10 +116,16 @@ impl crate::Terminal {
             ScrollTarget::PreviousSuccessfulCommand => Some(PromptTarget::PreviousSuccessful),
         };
         if let Some(target) = prompt_target {
-            crate::navigation::scroll_to_prompt(&mut self.active, &self.viewport, target, None);
+            crate::navigation::scroll_to_prompt(
+                &self.active,
+                &self.viewport,
+                &mut self.viewport_offset,
+                target,
+                None,
+            );
         } else if let Some(offset) = self.bookmark_offset(matches!(target, ScrollTarget::NextMark))
         {
-            self.active.offset = offset;
+            self.viewport_offset = offset;
         }
         self.invalidate_snapshot_rows();
     }
@@ -110,10 +135,15 @@ impl crate::Terminal {
         forward: bool,
     ) -> Option<u32> {
         let screen = &self.active;
-        if screen::page_memory_active(screen) {
+        if screen.is_alternate() || screen::page_memory_active(screen) {
             return None;
         }
-        let layout = screen::RenderedLayout::compute(screen, &self.viewport, self.viewport.rows);
+        let layout = screen::RenderedLayout::compute(
+            screen,
+            &self.viewport,
+            self.viewport.rows,
+            self.viewport_offset(),
+        );
         let top = crate::navigation::document_viewport_top(layout);
         let marks =
             screen::document_row_blocks(screen, layout.archive_base).flat_map(|(base, rows)| {
@@ -138,14 +168,20 @@ impl crate::Terminal {
         action: SearchAction<'_>,
         deadline: Instant,
     ) {
-        let mut layout =
-            screen::RenderedLayout::compute(&self.active, &self.viewport, self.viewport.rows);
+        self.sync_scrollback_reset_epoch();
+        let mut layout = screen::RenderedLayout::compute(
+            &self.active,
+            &self.viewport,
+            self.viewport.rows,
+            self.viewport_offset(),
+        );
         if !matches!(
             action,
             SearchAction::Append(_) | SearchAction::Backspace | SearchAction::ToggleRegex
         ) {
             layout = self.refresh_search_matches(layout, Some(deadline));
         }
+        let current_offset = self.viewport_offset();
         let offset = match action {
             SearchAction::Open | SearchAction::OpenRegex => {
                 if self.search_selection_cells.is_some() {
@@ -157,12 +193,12 @@ impl crate::Terminal {
                     selection::SearchMode::Literal
                 };
                 selection::open_search_with_mode(&mut self.search, mode);
-                self.active.offset
+                current_offset
             }
             SearchAction::ToggleRegex => {
                 selection::search::toggle_regex(&mut self.search);
                 self.refresh_search_matches(layout, Some(deadline));
-                self.active.offset
+                self.viewport_offset()
             }
             SearchAction::Close => {
                 let mut selection = None;
@@ -178,28 +214,30 @@ impl crate::Terminal {
                         self.search_selection_cells = Some(cells);
                     }
                 }
-                self.active.offset
+                current_offset
             }
             SearchAction::Append(text) => {
                 selection::search::edit_query(&mut self.search, |query| query.push_str(text));
                 self.refresh_search_matches(layout, Some(deadline));
-                self.active.offset
+                self.viewport_offset()
             }
             SearchAction::Backspace => {
                 selection::search::edit_query(&mut self.search, |query| {
                     query.pop();
                 });
                 self.refresh_search_matches(layout, Some(deadline));
-                self.active.offset
+                self.viewport_offset()
             }
             SearchAction::Previous => {
-                selection::search::step_search(&mut self.search, layout, self.active.offset, -1)
+                selection::search::step_search(&mut self.search, layout, current_offset, -1)
             }
             SearchAction::Next => {
-                selection::search::step_search(&mut self.search, layout, self.active.offset, 1)
+                selection::search::step_search(&mut self.search, layout, current_offset, 1)
             }
         };
-        self.active.offset = offset.min(layout.max_offset());
+        if !self.active.is_alternate() && !screen::page_memory_active(&self.active) {
+            self.viewport_offset = offset.min(layout.max_offset());
+        }
         self.invalidate_snapshot_rows();
     }
 
@@ -208,8 +246,13 @@ impl crate::Terminal {
         &mut self,
         deadline: Option<Instant>,
     ) {
-        let layout =
-            screen::RenderedLayout::compute(&self.active, &self.viewport, self.viewport.rows);
+        self.sync_scrollback_reset_epoch();
+        let layout = screen::RenderedLayout::compute(
+            &self.active,
+            &self.viewport,
+            self.viewport.rows,
+            self.viewport_offset(),
+        );
         self.refresh_search_matches(layout, deadline);
     }
 
@@ -221,14 +264,16 @@ impl crate::Terminal {
         let changed = self
             .search
             .refresh_if_dirty(&self.active, &self.viewport, layout, deadline);
-        if let Some(offset) = selection::search::apply_pending_navigation(
-            &mut self.search,
-            layout,
-            self.active.offset,
-        ) {
-            self.active.offset = offset.min(layout.max_offset());
+        let current_offset = self.viewport_offset();
+        if let Some(offset) =
+            selection::search::apply_pending_navigation(&mut self.search, layout, current_offset)
+        {
+            let clamped = offset.min(layout.max_offset());
+            if !self.active.is_alternate() && !screen::page_memory_active(&self.active) {
+                self.viewport_offset = clamped;
+            }
             self.invalidate_snapshot_rows();
-            layout.with_offset(self.active.offset)
+            layout.with_offset(self.viewport_offset())
         } else {
             if changed {
                 self.invalidate_snapshot_rows();
@@ -332,8 +377,12 @@ impl crate::Terminal {
         self.invalidate_scrolled_selection();
         self.invalidate_edited_selection();
         if self.selection.as_ref().is_some_and(|selection| {
-            let layout =
-                screen::RenderedLayout::compute(&self.active, &self.viewport, self.viewport.rows);
+            let layout = screen::RenderedLayout::compute(
+                &self.active,
+                &self.viewport,
+                self.viewport.rows,
+                self.viewport_offset(),
+            );
             // Images can extend the rendered layout past the stored text rows.
             [selection.anchor, selection.head, selection.origin]
                 .into_iter()
@@ -437,21 +486,24 @@ pub fn cursor_viewport_row(
 pub fn visible_row<'a>(
     screen: &'a Screen,
     viewport: &Viewport,
+    offset: u32,
     screen_row: u32,
 ) -> Option<std::borrow::Cow<'a, Row>> {
-    let row = stored_visible_row(screen, viewport, screen_row)?;
+    let row = stored_visible_row(screen, viewport, offset, screen_row)?;
     Some(screen::palette_sync::resolved_row(screen, row, false))
 }
 
 fn stored_visible_row<'a>(
     screen: &'a Screen,
     viewport: &Viewport,
+    offset: u32,
     screen_row: u32,
 ) -> Option<&'a Row> {
     if screen_row >= viewport.rows {
         return None;
     }
-    let base = selection::active_viewport(screen, viewport).top_index(screen.grid.rows.len());
+    let base =
+        selection::active_viewport(screen, viewport, offset).top_index(screen.grid.rows.len());
     screen.grid.rows.get(base + screen_row as usize)
 }
 
@@ -459,6 +511,7 @@ fn stored_visible_row<'a>(
 pub fn hyperlink_at<'a>(
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     hyperlinks: &'a HyperlinkRegistry,
     screen_row: u32,
     screen_col: u32,
@@ -466,7 +519,7 @@ pub fn hyperlink_at<'a>(
     if screen_col >= viewport.cols {
         return None;
     }
-    let row = stored_visible_row(screen, viewport, screen_row)?;
+    let row = stored_visible_row(screen, viewport, offset, screen_row)?;
     hyperlink_in_row(row, hyperlinks, screen_col)
 }
 
@@ -474,6 +527,7 @@ pub fn hyperlink_at<'a>(
 pub fn rendered_hyperlink_at<'a>(
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     hyperlinks: &'a HyperlinkRegistry,
     viewport_row: u32,
     col: u32,
@@ -481,7 +535,8 @@ pub fn rendered_hyperlink_at<'a>(
     if col >= viewport.cols {
         return None;
     }
-    let row = selection::rendered_document_row_at_viewport_row(screen, viewport, viewport_row)?;
+    let row =
+        selection::rendered_document_row_at_viewport_row(screen, viewport, offset, viewport_row)?;
     let (point, row) = selection::rendered_selection_point(screen, row, col)?;
     hyperlinks.get(row.meta.get(point.col as usize)?.link?)
 }
@@ -502,6 +557,7 @@ pub fn hyperlink_in_row<'a>(
 pub fn rendered_link_at<'a>(
     screen: &'a Screen,
     viewport: &Viewport,
+    offset: u32,
     hyperlinks: &'a HyperlinkRegistry,
     detect_urls: bool,
     viewport_row: u32,
@@ -510,7 +566,8 @@ pub fn rendered_link_at<'a>(
     if col >= viewport.cols {
         return None;
     }
-    let row = selection::rendered_document_row_at_viewport_row(screen, viewport, viewport_row)?;
+    let row =
+        selection::rendered_document_row_at_viewport_row(screen, viewport, offset, viewport_row)?;
     link_at_document_row(screen, hyperlinks, detect_urls, row, col)
 }
 
@@ -562,50 +619,68 @@ fn link_at_document_row<'a>(
 
 /// Scroll the viewport upward into scrollback. Returns the actual delta.
 pub fn scroll_viewport_up(
-    screen: &mut Screen,
+    screen: &Screen,
     viewport: &Viewport,
+    offset: &mut u32,
     lines: u32,
 ) -> u32 {
-    if screen::page_memory_active(screen) {
+    if screen.is_alternate() || screen::page_memory_active(screen) {
         return 0;
     }
     let max = screen::rendered_scrollback_len(screen, viewport);
-    let delta = lines.min(max.saturating_sub(screen.offset));
-    screen.offset += delta;
+    let clamped = (*offset).min(max);
+    let delta = lines.min(max.saturating_sub(clamped));
+    *offset = clamped + delta;
     delta
 }
 
 /// Move the viewport to the previous prompt above the current viewport top.
 #[cfg(test)]
 pub(crate) fn scroll_to_prev_prompt(
-    screen: &mut Screen,
+    screen: &Screen,
     viewport: &Viewport,
+    offset: &mut u32,
     document: &prompt::CommandBlockDocument,
 ) {
-    crate::navigation::scroll_to_prompt(screen, viewport, PromptTarget::Previous, Some(document))
+    crate::navigation::scroll_to_prompt(
+        screen,
+        viewport,
+        offset,
+        PromptTarget::Previous,
+        Some(document),
+    )
 }
 
 /// Move the viewport to the next prompt below the current viewport top.
 #[cfg(test)]
 pub(crate) fn scroll_to_next_prompt(
-    screen: &mut Screen,
+    screen: &Screen,
     viewport: &Viewport,
+    offset: &mut u32,
     document: &prompt::CommandBlockDocument,
 ) {
-    crate::navigation::scroll_to_prompt(screen, viewport, PromptTarget::Next, Some(document))
+    crate::navigation::scroll_to_prompt(
+        screen,
+        viewport,
+        offset,
+        PromptTarget::Next,
+        Some(document),
+    )
 }
 
 /// Move the viewport to the previous failed command above the current
 /// viewport top.
 #[cfg(test)]
 pub(crate) fn scroll_to_prev_failed_command(
-    screen: &mut Screen,
+    screen: &Screen,
     viewport: &Viewport,
+    offset: &mut u32,
     document: &prompt::CommandBlockDocument,
 ) {
     crate::navigation::scroll_to_prompt(
         screen,
         viewport,
+        offset,
         PromptTarget::PreviousFailed,
         Some(document),
     )
@@ -614,24 +689,27 @@ pub(crate) fn scroll_to_prev_failed_command(
 /// Move the viewport to the previous command above the current viewport top.
 #[cfg(test)]
 pub(crate) fn scroll_to_prev_command(
-    screen: &mut Screen,
+    screen: &Screen,
     viewport: &Viewport,
+    offset: &mut u32,
     document: &prompt::CommandBlockDocument,
 ) {
-    scroll_to_prev_prompt(screen, viewport, document)
+    scroll_to_prev_prompt(screen, viewport, offset, document)
 }
 
 /// Move the viewport to the previous successful command above the current
 /// viewport top.
 #[cfg(test)]
 pub(crate) fn scroll_to_prev_successful_command(
-    screen: &mut Screen,
+    screen: &Screen,
     viewport: &Viewport,
+    offset: &mut u32,
     document: &prompt::CommandBlockDocument,
 ) {
     crate::navigation::scroll_to_prompt(
         screen,
         viewport,
+        offset,
         PromptTarget::PreviousSuccessful,
         Some(document),
     )
@@ -640,28 +718,30 @@ pub(crate) fn scroll_to_prev_successful_command(
 /// Scroll the viewport downward toward the live bottom. Returns the actual
 /// delta.
 pub fn scroll_viewport_down(
-    screen: &mut Screen,
+    screen: &Screen,
+    viewport: &Viewport,
+    offset: &mut u32,
     lines: u32,
 ) -> u32 {
-    if screen::page_memory_active(screen) {
+    if *offset == 0 || screen.is_alternate() || screen::page_memory_active(screen) {
         return 0;
     }
-    let delta = lines.min(screen.offset);
-    screen.offset -= delta;
+    let max = screen::rendered_scrollback_len(screen, viewport);
+    let clamped = (*offset).min(max);
+    let delta = lines.min(clamped);
+    *offset = clamped - delta;
     delta
 }
 
 /// Reset the viewport to the live bottom.
-pub fn reset_viewport(screen: &mut Screen) {
-    if screen::page_memory_active(screen) {
+pub fn reset_viewport(
+    screen: &Screen,
+    offset: &mut u32,
+) {
+    if screen.is_alternate() || screen::page_memory_active(screen) {
         return;
     }
-    screen.offset = 0;
-}
-
-/// Current scrollback offset. `0` means the live bottom is showing.
-pub fn viewport_offset(screen: &Screen) -> u32 {
-    screen.offset
+    *offset = 0;
 }
 
 /// Total rows in the rendered document: every completed command block plus
@@ -670,7 +750,7 @@ pub fn rendered_rows_len(
     screen: &Screen,
     viewport: &Viewport,
 ) -> usize {
-    screen::RenderedLayout::compute(screen, viewport, viewport.rows).total_rows()
+    screen::RenderedLayout::compute(screen, viewport, viewport.rows, 0).total_rows()
 }
 
 /// Whether DECCKM application cursor-key mode is active.
@@ -703,9 +783,11 @@ pub struct StickyPrompt<'a> {
 pub fn sticky_prompt_above_view<'a>(
     screen: &'a Screen,
     viewport: &Viewport,
+    offset: u32,
     viewport_rows: u32,
 ) -> Option<StickyPrompt<'a>> {
-    let found = crate::navigation::sticky_prompt_above_view(screen, viewport, viewport_rows)?;
+    let found =
+        crate::navigation::sticky_prompt_above_view(screen, viewport, offset, viewport_rows)?;
     Some(StickyPrompt {
         row: screen::palette_sync::resolved_row(screen, found.row, false),
         rendered_row: found.rendered_row,
@@ -717,6 +799,7 @@ pub fn sticky_prompt_above_view<'a>(
 pub fn visible_images(
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     cell_height: u32,
     cell_width: u32,
     kitty_images: &image41::kitty::KittyImageStore,
@@ -726,6 +809,7 @@ pub fn visible_images(
     crop_visible_images(visible_image_sources(
         screen,
         viewport,
+        offset,
         cell_height,
         cell_width,
         kitty_images,
@@ -760,6 +844,7 @@ pub fn crop_visible_images(
 pub fn visible_image_sources(
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     cell_height: u32,
     cell_width: u32,
     kitty_images: &image41::kitty::KittyImageStore,
@@ -769,6 +854,7 @@ pub fn visible_image_sources(
     visible_image_sources_at_pitch(
         screen,
         viewport,
+        offset,
         cell_height,
         cell_width,
         cell_height as f32,
@@ -781,6 +867,7 @@ pub fn visible_image_sources(
 pub fn visible_image_sources_at_pitch(
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     cell_height: u32,
     cell_width: u32,
     row_pitch: f32,
@@ -791,6 +878,7 @@ pub fn visible_image_sources_at_pitch(
     crate::image::screen_images::visible_images(
         screen,
         viewport,
+        offset,
         (cell_width, cell_height),
         row_pitch,
         kitty_images,

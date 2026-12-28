@@ -365,6 +365,7 @@ fn apply_lifecycle(
         selected_text_baseline,
         search_selection_cells,
         viewport,
+        viewport_offset,
         shell_prompt_trust: trust,
         metadata,
         modes,
@@ -404,12 +405,23 @@ fn apply_lifecycle(
             let active_base = crate::screen::active_block_document_base(screen);
             let popped = screen.grid.total_popped as u64;
             let transition = crate::screen::start_command_block(screen, viewport, previous);
+            if matches!(
+                transition,
+                crate::screen::CommandBlockTransition::Archived {
+                    trimmed_blocks: true,
+                    ..
+                }
+            ) && *viewport_offset != 0
+            {
+                *viewport_offset = (*viewport_offset)
+                    .min(crate::screen::rendered_scrollback_len(screen, viewport));
+            }
             if selection
                 .as_ref()
                 .is_some_and(|current| current.ordered().1.row >= active_base)
                 && matches!(
                     transition,
-                    crate::screen::CommandBlockTransition::Archived(_)
+                    crate::screen::CommandBlockTransition::Archived { .. }
                 )
             {
                 selected_text_baseline.rebase_rows(active_base, popped);
@@ -539,10 +551,10 @@ fn update_selection_after_prompt(
     use crate::screen::CommandBlockTransition;
     match transition {
         CommandBlockTransition::Reset if end >= active_base => *selection = None,
-        CommandBlockTransition::Archived(rows) if end >= active_base + rows as u64 => {
+        CommandBlockTransition::Archived { rows, .. } if end >= active_base + rows as u64 => {
             *selection = None;
         }
-        CommandBlockTransition::Archived(_) => {
+        CommandBlockTransition::Archived { .. } => {
             for point in [&mut current.anchor, &mut current.head, &mut current.origin] {
                 if point.row >= active_base {
                     point.row -= popped;

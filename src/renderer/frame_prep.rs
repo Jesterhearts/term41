@@ -952,6 +952,7 @@ pub(crate) fn prepare_terminal_frame(
             terminal41::view::visible_image_sources_at_pitch(
                 terminal.active(),
                 terminal.viewport(),
+                terminal.viewport_offset(),
                 terminal.cell_height(),
                 terminal.cell_width(),
                 *pitch,
@@ -1057,6 +1058,7 @@ fn live_sticky_prompt_covers_row(
     terminal41::view::sticky_prompt_above_view(
         terminal.active(),
         terminal.viewport(),
+        terminal.viewport_offset(),
         output_snap.viewport_rows,
     )
     .is_some()
@@ -1079,7 +1081,7 @@ fn hover_blocked_by_mouse_tracking(
         && snapshot.mouse_tracking == terminal.modes.mouse_tracking
         && snapshot.viewport_cols == viewport.cols
         && snapshot.viewport_rows == viewport.rows
-        && snapshot.viewport_offset == terminal41::view::viewport_offset(terminal.active())
+        && snapshot.viewport_offset == terminal.viewport_offset()
         && snapshot.total_rows == terminal41::view::total_rows(terminal.active(), viewport)
         && snapshot.search_active == terminal.search().is_active();
     if !scene_matches {

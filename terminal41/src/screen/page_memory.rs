@@ -69,7 +69,7 @@ fn initialize_page_memory(
         active_page: 0,
         display_top: 0,
     });
-    screen.offset = 0;
+    screen.note_scrollback_reset();
 }
 
 /// Drop page memory and return the grid to ordinary scrollback storage.
@@ -95,7 +95,7 @@ pub(crate) fn deactivate_page_memory(
         .grid
         .ensure_row_count(viewport.rows as usize, viewport.cols);
     screen.cursor.row = screen.cursor.row.min(viewport.rows.saturating_sub(1));
-    screen.offset = 0;
+    screen.note_scrollback_reset();
     screen.trim_scrollback(viewport);
 }
 
@@ -297,7 +297,7 @@ pub(super) fn resize_page_grid(
         saved
     });
     screen.cursor = cursor;
-    screen.offset = 0;
+    screen.note_scrollback_reset();
     row_map
 }
 
@@ -367,13 +367,28 @@ mod tests {
             term.process(format!("line{i}\r\n").as_bytes());
         }
         let viewport = term.inner.viewport;
-        assert!(scroll_viewport_up(&mut term.inner.active, &viewport, 5) > 0);
-        reset_viewport(&mut term.inner.active);
+        assert!(
+            scroll_viewport_up(
+                &term.inner.active,
+                &viewport,
+                &mut term.inner.viewport_offset,
+                5
+            ) > 0
+        );
+        reset_viewport(&term.inner.active, &mut term.inner.viewport_offset);
 
         // Explicit page selection activates VT420 page memory.
         term.process(b"\x1b[1U");
         let viewport = term.inner.viewport;
-        assert_eq!(scroll_viewport_up(&mut term.inner.active, &viewport, 5), 0);
+        assert_eq!(
+            scroll_viewport_up(
+                &term.inner.active,
+                &viewport,
+                &mut term.inner.viewport_offset,
+                5
+            ),
+            0
+        );
 
         term.process(b"\x1bc");
         assert!(term.inner.active.page_memory.is_none());
@@ -386,7 +401,14 @@ mod tests {
             term.process(format!("after{i}\r\n").as_bytes());
         }
         let viewport = term.inner.viewport;
-        assert!(scroll_viewport_up(&mut term.inner.active, &viewport, 5) > 0);
+        assert!(
+            scroll_viewport_up(
+                &term.inner.active,
+                &viewport,
+                &mut term.inner.viewport_offset,
+                5
+            ) > 0
+        );
     }
 
     #[test]

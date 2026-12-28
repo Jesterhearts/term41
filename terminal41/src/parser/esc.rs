@@ -594,9 +594,23 @@ mod tests {
 
         for width in [4, 8] {
             term.resize(width, 4);
-            let start =
-                start_selection(&term.active, &term.viewport, 0, 1, SelectionMode::Char).unwrap();
-            let selection = extend_selection(&start, &term.active, &term.viewport, 0, 3);
+            let start = start_selection(
+                &term.active,
+                &term.viewport,
+                term.viewport_offset(),
+                0,
+                1,
+                SelectionMode::Char,
+            )
+            .unwrap();
+            let selection = extend_selection(
+                &start,
+                &term.active,
+                &term.viewport,
+                term.viewport_offset(),
+                0,
+                3,
+            );
             assert_eq!(
                 selection_text(selection.as_ref(), &term.active).as_deref(),
                 Some("ABCD\nXYZ\nE"),

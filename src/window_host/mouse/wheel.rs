@@ -548,7 +548,7 @@ mod destination_tests {
         host: &WindowHost,
         tab: ViewId,
     ) -> u32 {
-        view::viewport_offset(host.input.endpoints[&tab].terminal.lock().active())
+        host.input.endpoints[&tab].terminal.lock().viewport_offset()
     }
 
     #[test]

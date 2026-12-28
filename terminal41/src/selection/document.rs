@@ -11,9 +11,10 @@ use crate::screen;
 pub fn rendered_document_row_at_viewport_row(
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     viewport_row: u32,
 ) -> Option<u64> {
-    let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows);
+    let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows, offset);
     let local = layout.viewport_row_to_local(viewport_row)?;
     layout.local_to_document_row(local)
 }
@@ -77,11 +78,12 @@ pub(crate) fn rendered_selection_point_for_mode(
 pub fn start_rendered_selection(
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     col: u32,
     viewport_row: u32,
     mode: SelectionMode,
 ) -> Option<Selection> {
-    let row = rendered_document_row_at_viewport_row(screen, viewport, viewport_row)?;
+    let row = rendered_document_row_at_viewport_row(screen, viewport, offset, viewport_row)?;
     start_document_selection(screen, row, col, mode)
 }
 
@@ -115,10 +117,11 @@ pub fn extend_rendered_selection(
     selection: &Selection,
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     col: u32,
     viewport_row: u32,
 ) -> Option<Selection> {
-    let row = rendered_document_row_at_viewport_row(screen, viewport, viewport_row)?;
+    let row = rendered_document_row_at_viewport_row(screen, viewport, offset, viewport_row)?;
     extend_document_selection(selection, screen, row, col)
 }
 
@@ -177,11 +180,12 @@ use super::coords::screen_row_to_absolute;
 fn selection_hit<'a>(
     screen: &'a Screen,
     viewport: &Viewport,
+    offset: u32,
     screen_row: u32,
     col: u32,
     mode: SelectionMode,
 ) -> Option<(SelectionPoint, &'a Row)> {
-    let abs_row = screen_row_to_absolute(screen, viewport, screen_row);
+    let abs_row = screen_row_to_absolute(screen, viewport, offset, screen_row);
     let local = absolute_row_to_local(screen, abs_row)?;
     if mode == SelectionMode::Block {
         return Some((
@@ -209,11 +213,12 @@ fn selection_hit<'a>(
 pub fn start_selection(
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     col: u32,
     screen_row: u32,
     mode: SelectionMode,
 ) -> Option<Selection> {
-    let (point, row) = selection_hit(screen, viewport, screen_row, col, mode)?;
+    let (point, row) = selection_hit(screen, viewport, offset, screen_row, col, mode)?;
     Some(start_at_hit((point, row.text()), mode))
 }
 
@@ -224,10 +229,12 @@ pub fn extend_selection(
     selection: &Selection,
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     col: u32,
     screen_row: u32,
 ) -> Option<Selection> {
-    let (point, head_row) = selection_hit(screen, viewport, screen_row, col, selection.mode)?;
+    let (point, head_row) =
+        selection_hit(screen, viewport, offset, screen_row, col, selection.mode)?;
     let origin_local = absolute_row_to_local(
         screen,
         selection
@@ -252,6 +259,7 @@ pub fn extend_selection_from_start(
     selection: &Selection,
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     col: u32,
     screen_row: u32,
 ) -> Option<Selection> {
@@ -259,6 +267,7 @@ pub fn extend_selection_from_start(
         &restart_document_selection(selection, screen, false),
         screen,
         viewport,
+        offset,
         col,
         screen_row,
     )
@@ -270,12 +279,14 @@ pub fn is_cell_selected(
     selection: Option<&Selection>,
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     screen_row: u32,
     screen_col: u32,
 ) -> bool {
     selection_hit(
         screen,
         viewport,
+        offset,
         screen_row,
         screen_col,
         SelectionMode::Char,

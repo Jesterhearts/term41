@@ -6,12 +6,13 @@ use crate::screen;
 pub(crate) fn active_viewport(
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
 ) -> Viewport {
     let mut view = screen::screen_viewport(screen, viewport);
-    if screen.offset > 0 {
+    if offset > 0 && !screen.is_alternate() && !screen::page_memory_active(screen) {
         view.top = view
             .top_index(screen.grid.rows.len())
-            .saturating_sub(screen.offset as usize);
+            .saturating_sub(offset as usize);
     }
     view
 }
@@ -20,9 +21,10 @@ pub(crate) fn active_viewport(
 pub(crate) fn screen_row_to_absolute(
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     screen_row: u32,
 ) -> u64 {
-    let base = active_viewport(screen, viewport).top_index(screen.grid.rows.len());
+    let base = active_viewport(screen, viewport, offset).top_index(screen.grid.rows.len());
     (screen.grid.total_popped + base + screen_row as usize) as u64
 }
 
@@ -32,9 +34,10 @@ pub(crate) fn screen_row_to_absolute(
 pub fn rendered_screen_row_at_viewport_row(
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     viewport_row: u32,
 ) -> Option<u32> {
-    let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows);
+    let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows, offset);
     let local = layout.viewport_row_to_local(viewport_row)?;
     Some((local - layout.view_top) as u32)
 }
@@ -44,15 +47,16 @@ pub fn rendered_screen_row_at_viewport_row(
 pub(crate) fn active_screen_row_at_viewport_row(
     screen: &Screen,
     viewport: &Viewport,
+    offset: u32,
     viewport_row: u32,
 ) -> Option<u32> {
-    let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows);
+    let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows, offset);
     let local = layout.viewport_row_to_local(viewport_row)?;
     if screen.is_alternate() || screen::page_memory_active(screen) {
         return Some(viewport_row);
     }
     let grid_row = local.checked_sub(layout.archive_rows)?;
-    let top = active_viewport(screen, viewport).top_index(screen.grid.rows.len());
+    let top = active_viewport(screen, viewport, offset).top_index(screen.grid.rows.len());
     grid_row.checked_sub(top).map(|row| row as u32)
 }
 
@@ -63,7 +67,12 @@ impl Terminal {
     ) -> Option<u32> {
         let screen = &self.active;
         let viewport = &self.viewport;
-        let layout = screen::RenderedLayout::compute(screen, viewport, viewport.rows);
+        let layout = screen::RenderedLayout::compute(
+            screen,
+            viewport,
+            viewport.rows,
+            self.viewport_offset(),
+        );
         let local = layout.viewport_row_to_local(viewport_row)?;
         if self.on_alt_screen() || screen::page_memory_active(screen) {
             return Some(viewport_row);
