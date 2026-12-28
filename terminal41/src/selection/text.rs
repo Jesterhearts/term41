@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::ops::Range;
+use std::ops::RangeInclusive;
 
 use clip41::Clipboard;
 use clip41::ClipboardKind;
@@ -10,8 +11,59 @@ use super::model::SelectionMode;
 use super::model::SelectionPoint;
 use crate::Row;
 use crate::Screen;
+use crate::Viewport;
 use crate::screen;
 use crate::screen::row::RowText;
+
+/// Upper bound on retained per-row baseline bytes for edit invalidation.
+/// Rows outside the live editable viewport or beyond this cap are treated as
+/// changed if damaged, keeping close-search and selection capture bounded.
+pub(crate) const MAX_SELECTION_BASELINE_BYTES: usize = 64 * 1024;
+
+/// Document rows in `selection` that live in mutable screen storage (the live
+/// viewport plus one wrap predecessor row, or all active pages in page memory).
+/// Archived command blocks and deeper scrollback rows are immutable.
+pub(crate) fn editable_selection_rows(
+    screen: &Screen,
+    viewport: &Viewport,
+    selection: &Selection,
+) -> Option<RangeInclusive<u64>> {
+    let len = screen.grid.rows.len();
+    if len == 0 {
+        return None;
+    }
+    let active_base = screen::active_block_document_base(screen);
+    let active_end = active_base + (len as u64 - 1);
+    let first_local = if screen::page_memory_active(screen) {
+        0
+    } else {
+        screen::screen_viewport(screen, viewport)
+            .top_index(len)
+            .saturating_sub(1)
+    };
+    let editable_start = active_base + first_local as u64;
+    let (start, end) = selection.ordered();
+    let from = start.row.max(editable_start);
+    let to = end.row.min(active_end);
+    (from <= to).then_some(from..=to)
+}
+
+/// Grow a baseline buffer in powers of two without exceeding `max_bytes`,
+/// preventing `Vec`/`String` doubling from retaining more than the cap.
+pub(crate) fn reserve_bounded(
+    buf_len: usize,
+    buf_cap: usize,
+    additional: usize,
+    max_bytes: usize,
+    reserve_exact: impl FnOnce(usize),
+) {
+    let needed = buf_len.saturating_add(additional);
+    if needed <= buf_cap {
+        return;
+    }
+    let target = needed.next_power_of_two().min(max_bytes);
+    reserve_exact(target - buf_len);
+}
 
 /// Copy text by document row so a write only needs to compare affected rows.
 #[derive(Debug, Default)]
@@ -24,28 +76,36 @@ impl SelectionTextBaseline {
     pub(crate) fn capture(
         selection: Option<&Selection>,
         screen: &Screen,
+        viewport: &Viewport,
     ) -> Self {
         let mut baseline = Self::default();
         let Some(selection) = selection.filter(|selection| !selection.is_empty()) else {
             return baseline;
         };
+        let Some(editable) = editable_selection_rows(screen, viewport, selection) else {
+            return baseline;
+        };
         let (start, end) = selection.ordered();
-        for (base, rows) in screen::document_row_blocks(screen, start.row) {
-            if base > end.row {
+        let active_base = screen::active_block_document_base(screen);
+        let first = (*editable.start() - active_base) as usize;
+        let last = (*editable.end() - active_base) as usize;
+        for local in (first..=last).rev() {
+            let id = active_base + local as u64;
+            let row = &screen.grid.rows[local];
+            let row_bytes = selected_row_byte_len(row, selection.mode, id, start, end);
+            if baseline.text.len().saturating_add(row_bytes) > MAX_SELECTION_BASELINE_BYTES {
                 break;
             }
-            let first = start.row.saturating_sub(base).min(rows.len() as u64) as usize;
-            let stop = end
-                .row
-                .saturating_sub(base)
-                .saturating_add(1)
-                .min(rows.len() as u64) as usize;
-            for (index, row) in rows.range(first..stop).enumerate() {
-                let id = base + (first + index) as u64;
-                let offset = baseline.text.len();
-                append_selected_row(&mut baseline.text, row, selection.mode, id, start, end);
-                baseline.rows.insert(id, offset..baseline.text.len());
-            }
+            reserve_bounded(
+                baseline.text.len(),
+                baseline.text.capacity(),
+                row_bytes,
+                MAX_SELECTION_BASELINE_BYTES,
+                |additional| baseline.text.reserve_exact(additional),
+            );
+            let offset = baseline.text.len();
+            append_selected_row(&mut baseline.text, row, selection.mode, id, start, end);
+            baseline.rows.insert(id, offset..baseline.text.len());
         }
         baseline
     }
@@ -81,10 +141,18 @@ impl SelectionTextBaseline {
         let Some(row) = rendered_row_ref(screen, id) else {
             return baseline.is_none();
         };
+        let Some(range) = baseline else {
+            return false;
+        };
         let (start, end) = selection.ordered();
         text.clear();
         append_selected_row(text, row, selection.mode, id, start, end);
-        baseline.is_some_and(|range| self.text[range.clone()] == *text)
+        self.text[range.clone()] == *text
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_capacity(&self) -> usize {
+        self.text.capacity()
     }
 }
 
@@ -148,6 +216,64 @@ pub(crate) fn append_selected_row(
     append_selected_text(out, row.text(), mode, abs_row, start, end);
 }
 
+fn selected_row_byte_len(
+    row: &Row,
+    mode: SelectionMode,
+    abs_row: u64,
+    start: SelectionPoint,
+    end: SelectionPoint,
+) -> usize {
+    let row = row.text();
+    let (columns, trim, newline) = selected_row_span(row, mode, abs_row, start, end);
+    let text_len = columns.map_or(0, |range| row.text_byte_len(range, trim));
+    text_len.saturating_add(usize::from(newline))
+}
+
+fn selected_row_span(
+    row: RowText<'_>,
+    mode: SelectionMode,
+    abs_row: u64,
+    start: SelectionPoint,
+    end: SelectionPoint,
+) -> (Option<Range<usize>>, bool, bool) {
+    let continues = abs_row < end.row;
+    let newline = match mode {
+        // Rectangular selections keep each visual row on its own line, even
+        // across soft-wrapped text.
+        SelectionMode::Block => continues,
+        _ => continues && !row.wrapped,
+    };
+    if row.cells.is_empty() {
+        return (None, false, newline);
+    }
+    let last_col = row.cells.len() as u32 - 1;
+    let (first, last, trim) = match mode {
+        SelectionMode::Line => (0, last_col, !continues || newline),
+        SelectionMode::Block => {
+            let scale = u32::from(row.line_attr.text_layout().0.columns_per_cell());
+            let (left, right) = if start.col <= end.col {
+                (start.col, end.col)
+            } else {
+                (end.col, start.col)
+            };
+            (left / scale, right / scale, true)
+        }
+        SelectionMode::Char | SelectionMode::Exact | SelectionMode::Word => {
+            let first = if abs_row == start.row { start.col } else { 0 };
+            let last = if continues { last_col } else { end.col };
+            (first, last, newline)
+        }
+    };
+    let width = if continues {
+        row.wrapped_text_limit()
+    } else {
+        row.cells.len()
+    };
+    let end = (last as usize + 1).min(width);
+    let columns = ((first as usize) < end).then_some(first as usize..end);
+    (columns, trim, newline)
+}
+
 pub(super) fn append_selected_text(
     out: &mut String,
     row: RowText<'_>,
@@ -156,41 +282,9 @@ pub(super) fn append_selected_text(
     start: SelectionPoint,
     end: SelectionPoint,
 ) {
-    let continues = abs_row < end.row;
-    let newline = match mode {
-        // Rectangular selections keep each visual row on its own line, even
-        // across soft-wrapped text.
-        SelectionMode::Block => continues,
-        _ => continues && !row.wrapped,
-    };
-    if !row.cells.is_empty() {
-        let last_col = row.cells.len() as u32 - 1;
-        let (first, last, trim) = match mode {
-            SelectionMode::Line => (0, last_col, !continues || newline),
-            SelectionMode::Block => {
-                let scale = u32::from(row.line_attr.text_layout().0.columns_per_cell());
-                let (left, right) = if start.col <= end.col {
-                    (start.col, end.col)
-                } else {
-                    (end.col, start.col)
-                };
-                (left / scale, right / scale, true)
-            }
-            SelectionMode::Char | SelectionMode::Exact | SelectionMode::Word => {
-                let first = if abs_row == start.row { start.col } else { 0 };
-                let last = if continues { last_col } else { end.col };
-                (first, last, newline)
-            }
-        };
-        let width = if continues {
-            row.wrapped_text_limit()
-        } else {
-            row.cells.len()
-        };
-        let end = (last as usize + 1).min(width);
-        if (first as usize) < end {
-            row.append_text(out, first as usize..end, trim);
-        }
+    let (columns, trim, newline) = selected_row_span(row, mode, abs_row, start, end);
+    if let Some(columns) = columns {
+        row.append_text(out, columns, trim);
     }
     if newline {
         out.push('\n');

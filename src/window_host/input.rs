@@ -294,10 +294,24 @@ fn text_query_edit(
     }
 }
 
+fn is_toggle_regex_key(
+    key: &Key,
+    modifiers: ModifiersState,
+) -> bool {
+    if modifiers.shift_key() || modifiers.super_key() {
+        return false;
+    }
+    let single_modifier = modifiers.control_key() ^ modifiers.alt_key();
+    single_modifier && matches!(key, Key::Character(actual) if actual.eq_ignore_ascii_case("r"))
+}
+
 fn search_query_key(
     key: &Key,
     modifiers: ModifiersState,
 ) -> Option<SearchAction<'_>> {
+    if is_toggle_regex_key(key, modifiers) {
+        return Some(SearchAction::ToggleRegex);
+    }
     match text_query_edit(key, modifiers, false) {
         Some(QueryEdit::Append(text)) => return Some(SearchAction::Append(text)),
         Some(QueryEdit::Backspace) => return Some(SearchAction::Backspace),
@@ -417,6 +431,18 @@ fn lookup_binding(
     })
 }
 
+fn normalized_local_key<'a>(
+    key: &'a Key,
+    latin_key: Option<&'a Key>,
+    modifiers: ModifiersState,
+) -> &'a Key {
+    if modifiers.control_key() && !modifiers.alt_key() {
+        latin_key.unwrap_or(key)
+    } else {
+        key
+    }
+}
+
 pub(super) fn is_dedicated_new_tab_shortcut(
     host: &WindowHost,
     key: &Key,
@@ -424,13 +450,14 @@ pub(super) fn is_dedicated_new_tab_shortcut(
     physical: PhysicalKey,
     modifiers: ModifiersState,
 ) -> bool {
-    // These keys might edit Find when replayed. Keep the original input
-    // instead of committing to a tab open before its destination is known.
-    if search_query_key(key, modifiers).is_some() {
-        return false;
-    }
     let latin_key = latin_shortcut_letter(key.into(), physical.into())
         .map(|ch| Key::Character(ch.to_string().into()));
+    let local_key = normalized_local_key(key, latin_key.as_ref(), modifiers);
+    // These keys might edit Find when replayed. Keep the original input
+    // instead of committing to a tab open before its destination is known.
+    if search_query_key(local_key, modifiers).is_some() {
+        return false;
+    }
     lookup_binding(
         &host.render.input_state.lock().keybindings,
         key,
@@ -542,11 +569,7 @@ fn handle_key_press_with_preedit(
     let control_key = latin_key.as_ref().unwrap_or(&key);
     let interrupt_key =
         plain_control_character_key(control_key, modifiers, "c").then_some(control_key);
-    let local_key = if modifiers.control_key() && !modifiers.alt_key() {
-        control_key
-    } else {
-        &key
-    };
+    let local_key = normalized_local_key(&key, latin_key.as_ref(), modifiers);
     let binding = routing.binding;
     let Some(reject_paste_submit) = prepare_key_paste_guard(
         host,
@@ -571,6 +594,11 @@ fn handle_key_press_with_preedit(
     if repeat {
         let suppress_command_repeat =
             interrupt_key.is_some() || plain_control_character_key(local_key, modifiers, "m");
+        let suppress_find_repeat = native_text.is_none()
+            && matches!(
+                search_query_key(local_key, modifiers),
+                Some(SearchAction::ToggleRegex)
+            );
         if !handle_key_repeat(
             host,
             owner,
@@ -578,12 +606,23 @@ fn handle_key_press_with_preedit(
             physical,
             &key,
             suppress_command_repeat,
+            suppress_find_repeat,
             text_with_all_modifiers.as_deref(),
         ) {
             return;
         }
     } else if let Some(owner) = owner {
-        host.keyboard.local_keys.insert(physical, owner);
+        let non_repeating_find_toggle = matches!(owner, LocalKeyOwner::Find(_))
+            && native_text.is_none()
+            && matches!(
+                search_query_key(local_key, modifiers),
+                Some(SearchAction::ToggleRegex)
+            );
+        if non_repeating_find_toggle {
+            host.keyboard.local_keys.remove(&physical);
+        } else {
+            host.keyboard.local_keys.insert(physical, owner);
+        }
     } else {
         host.keyboard.local_keys.remove(&physical);
     }
@@ -740,6 +779,7 @@ fn handle_key_repeat(
     physical: PhysicalKey,
     key: &Key,
     suppress_command_repeat: bool,
+    suppress_find_repeat: bool,
     text: Option<&str>,
 ) -> bool {
     if let Some(forwarded) = host.keyboard.forwarded_keys.get(&physical) {
@@ -768,6 +808,7 @@ fn handle_key_repeat(
             !matches!(key, Key::Named(NamedKey::Enter | NamedKey::Escape))
                 && !suppress_command_repeat
         }
+        LocalKeyOwner::Find(_) => !suppress_find_repeat,
         _ => true,
     }
 }
@@ -1849,9 +1890,165 @@ mod tests {
         handle_key_release(&mut host, PhysicalKey::Code(KeyCode::PageDown));
         press(&mut host, false);
         assert_eq!(host.input.active_tab, Some(second));
-        assert!(matches!(
-            actions.try_recv(),
-            Ok(RenderEvent::SetActiveTab(id, _)) if id == second_tab
+        assert_eq!(
+            actions.try_recv().ok().map(|event| matches!(
+                event,
+                RenderEvent::SetActiveTab(id, _) if id == second_tab
+            )),
+            Some(true)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_r_and_alt_r_toggle_regex_in_find_without_repeat_flicker() {
+        let (mut host, _) = headless_host();
+        let tab_id = crate::window_host::TabId(10);
+        let view_id = ViewId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"a.b axb");
+        let (endpoint, _pty, _reader) = test_pty(view_id, term.inner, "exec cat");
+        host.input.endpoints.insert(view_id, endpoint);
+        host.input.active_tab = Some(view_id);
+        {
+            let mut state = host.render.input_state.lock();
+            state.splits.add_single_tab(tab_id, view_id, None);
+            state.tab_order = state.splits.tab_ids();
+            state.keybindings = config41::keybindings::Keybindings::defaults();
+        }
+
+        let finish_search = |host: &WindowHost| {
+            let endpoint = host.input.endpoints.get(&view_id).unwrap();
+            let mut terminal = endpoint.terminal.lock();
+            while terminal.search().results() == terminal41::SearchResults::Pending {
+                let _ = terminal41::snapshot_terminal(&mut terminal);
+            }
+        };
+
+        // OpenRegexSearch action starts directly in regex mode.
+        assert!(crate::window_host::actions::run_local_action(
+            &mut host,
+            Action::OpenRegexSearch,
+            view_id,
+        ));
+        {
+            let endpoint = host.input.endpoints.get(&view_id).unwrap();
+            let terminal = endpoint.terminal.lock();
+            assert!(terminal.search().is_active());
+            assert_eq!(terminal.search().mode(), terminal41::SearchMode::Regex);
+        }
+
+        // OpenSearch resets to literal mode; typing "a.b" finds only literal
+        // "a.b".
+        assert!(crate::window_host::actions::run_local_action(
+            &mut host,
+            Action::OpenSearch,
+            view_id,
+        ));
+        for (ch, code) in [
+            ("a", KeyCode::KeyA),
+            (".", KeyCode::Period),
+            ("b", KeyCode::KeyB),
+        ] {
+            press_test_key(&mut host, Key::Character(ch.into()), code, false);
+            handle_key_release(&mut host, PhysicalKey::Code(code));
+        }
+        finish_search(&host);
+        {
+            let endpoint = host.input.endpoints.get(&view_id).unwrap();
+            let terminal = endpoint.terminal.lock();
+            assert_eq!(terminal.search().mode(), terminal41::SearchMode::Literal);
+            assert_eq!(terminal.search().matches().len(), 1);
+        }
+
+        // Ctrl+R toggles to regex mode (keeping query); repeat does not toggle
+        // back, and releasing Ctrl while still holding R must not append "r".
+        handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+        press_test_key(&mut host, Key::Character("r".into()), KeyCode::KeyR, false);
+        press_test_key(&mut host, Key::Character("r".into()), KeyCode::KeyR, true);
+        handle_modifiers_changed(&mut host, ModifiersState::empty());
+        press_test_key(&mut host, Key::Character("r".into()), KeyCode::KeyR, true);
+        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyR));
+        finish_search(&host);
+        {
+            let endpoint = host.input.endpoints.get(&view_id).unwrap();
+            let terminal = endpoint.terminal.lock();
+            assert_eq!(terminal.search().mode(), terminal41::SearchMode::Regex);
+            assert_eq!(terminal.search().query(), "a.b");
+            assert_eq!(terminal.search().matches().len(), 2);
+        }
+
+        // Alt+R toggles back to literal mode; repeat and modifier release stay
+        // suppressed until KeyR is released.
+        handle_modifiers_changed(&mut host, ModifiersState::ALT);
+        press_test_key(&mut host, Key::Character("r".into()), KeyCode::KeyR, false);
+        press_test_key(&mut host, Key::Character("r".into()), KeyCode::KeyR, true);
+        handle_modifiers_changed(&mut host, ModifiersState::empty());
+        press_test_key(&mut host, Key::Character("r".into()), KeyCode::KeyR, true);
+        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyR));
+        finish_search(&host);
+        {
+            let endpoint = host.input.endpoints.get(&view_id).unwrap();
+            let terminal = endpoint.terminal.lock();
+            assert_eq!(terminal.search().mode(), terminal41::SearchMode::Literal);
+            assert_eq!(terminal.search().query(), "a.b");
+            assert_eq!(terminal.search().matches().len(), 1);
+        }
+
+        // Non-Latin layout Ctrl+R (Cyrillic letter Ka on physical KeyR) still
+        // toggles regex.
+        handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+        press_test_key(&mut host, Key::Character("к".into()), KeyCode::KeyR, false);
+        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyR));
+        handle_modifiers_changed(&mut host, ModifiersState::empty());
+        finish_search(&host);
+        {
+            let endpoint = host.input.endpoints.get(&view_id).unwrap();
+            let terminal = endpoint.terminal.lock();
+            assert_eq!(terminal.search().mode(), terminal41::SearchMode::Regex);
+            assert_eq!(terminal.search().matches().len(), 2);
+        }
+    }
+
+    #[test]
+    fn non_latin_ctrl_r_bound_to_new_tab_is_not_classified_as_dedicated_shortcut() {
+        let (host, _) = headless_host();
+        host.render.input_state.lock().keybindings = Keybindings::from_config(vec![
+            config41::keybindings::Keybinding {
+                key: config41::keybindings::KeySpec::Char('r'),
+                mods: ModifiersState::CONTROL.into(),
+                action: Action::NewTab,
+            },
+            config41::keybindings::Keybinding {
+                key: config41::keybindings::KeySpec::Char('t'),
+                mods: ModifiersState::CONTROL.into(),
+                action: Action::NewTab,
+            },
+        ]);
+
+        let latin_r = Key::Character("r".into());
+        let cyrillic_ka = Key::Character("\u{043a}".into());
+        let cyrillic_ie = Key::Character("\u{0435}".into());
+        assert!(!is_dedicated_new_tab_shortcut(
+            &host,
+            &latin_r,
+            &latin_r,
+            PhysicalKey::Code(KeyCode::KeyR),
+            ModifiersState::CONTROL,
+        ));
+        assert!(!is_dedicated_new_tab_shortcut(
+            &host,
+            &cyrillic_ka,
+            &cyrillic_ka,
+            PhysicalKey::Code(KeyCode::KeyR),
+            ModifiersState::CONTROL,
+        ));
+        assert!(is_dedicated_new_tab_shortcut(
+            &host,
+            &cyrillic_ie,
+            &cyrillic_ie,
+            PhysicalKey::Code(KeyCode::KeyT),
+            ModifiersState::CONTROL,
         ));
     }
 

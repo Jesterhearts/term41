@@ -92,6 +92,40 @@ struct ActionPlan {
     check_directory: bool,
 }
 
+fn private_modes_preserve_search(params: &crate::parser::BorrowedParams<'_>) -> bool {
+    params.iter().all(|group| {
+        group
+            .first()
+            .and_then(|&value| PrivateMode::try_from(value).ok())
+            .is_none_or(|mode| {
+                matches!(
+                    mode,
+                    PrivateMode::Dectcem
+                        | PrivateMode::Att610Blink
+                        | PrivateMode::SaveCursor
+                        | PrivateMode::SynchronizedUpdate
+                        | PrivateMode::Decawm
+                        | PrivateMode::Decckm
+                        | PrivateMode::Decom
+                        | PrivateMode::Decnkm
+                        | PrivateMode::Decarm
+                        | PrivateMode::Decscnm
+                        | PrivateMode::Decsclm
+                        | PrivateMode::BracketedPaste
+                        | PrivateMode::FocusReporting
+                        | PrivateMode::X10Mouse
+                        | PrivateMode::NormalMouse
+                        | PrivateMode::ButtonEventMouse
+                        | PrivateMode::AnyEventMouse
+                        | PrivateMode::Utf8Mouse
+                        | PrivateMode::SgrMouse
+                        | PrivateMode::UrxvtMouse
+                        | PrivateMode::SgrPixelsMouse
+                )
+            })
+    })
+}
+
 fn action_plan(
     action: &dispatch::TerminalAction<'_>,
     screen: &crate::Screen,
@@ -197,16 +231,59 @@ fn action_plan(
                 ParsedCsiAction::Screen(ScreenEdit::RepeatLastChar { .. }) => {
                     plan.search = search_rows
                 }
+                ParsedCsiAction::Screen(
+                    ScreenEdit::EraseInLine { .. }
+                    | ScreenEdit::SelectiveEraseLine { .. }
+                    | ScreenEdit::EraseChars { .. }
+                    | ScreenEdit::DeleteChars { .. }
+                    | ScreenEdit::InsertChars { .. },
+                ) => {
+                    plan.search = SearchDirtyScope::CursorRows;
+                }
+                ParsedCsiAction::Cursor(
+                    crate::parser::CursorAction::MoveCursor(_)
+                    | crate::parser::CursorAction::SaveCursor
+                    | crate::parser::CursorAction::RestoreCursor
+                    | crate::parser::CursorAction::TabClear { .. }
+                    | crate::parser::CursorAction::SetCursorStyle { .. },
+                ) => {
+                    plan.search = SearchDirtyScope::None;
+                }
+                ParsedCsiAction::Mode(
+                    crate::parser::ModeAction::SetPrivateModes { modes, .. }
+                    | crate::parser::ModeAction::SavePrivateModes { modes }
+                    | crate::parser::ModeAction::RestorePrivateModes { modes },
+                ) if private_modes_preserve_search(modes) => {
+                    plan.search = SearchDirtyScope::None;
+                }
                 _ => {}
             }
         }
         TerminalAction::Esc(dispatch::EscAction::Parsed(action)) => {
             plan.check_geometry = true;
-            if matches!(
-                action,
-                crate::parser::ParsedEscAction::Index | crate::parser::ParsedEscAction::NextLine
-            ) {
-                plan.search = search_rows;
+            match action {
+                crate::parser::ParsedEscAction::Index
+                | crate::parser::ParsedEscAction::NextLine => {
+                    plan.search = search_rows;
+                }
+                crate::parser::ParsedEscAction::SaveCursor
+                | crate::parser::ParsedEscAction::RestoreCursor
+                | crate::parser::ParsedEscAction::SetTabStop
+                | crate::parser::ParsedEscAction::EnableApplicationKeypad
+                | crate::parser::ParsedEscAction::DisableApplicationKeypad
+                | crate::parser::ParsedEscAction::DesignateCharset { .. }
+                | crate::parser::ParsedEscAction::UseSevenBitC1Controls
+                | crate::parser::ParsedEscAction::UseEightBitC1Controls
+                | crate::parser::ParsedEscAction::SingleShiftG2
+                | crate::parser::ParsedEscAction::SingleShiftG3
+                | crate::parser::ParsedEscAction::LockingShiftG2ToGl
+                | crate::parser::ParsedEscAction::LockingShiftG3ToGl
+                | crate::parser::ParsedEscAction::LockingShiftG1ToGr
+                | crate::parser::ParsedEscAction::LockingShiftG2ToGr
+                | crate::parser::ParsedEscAction::LockingShiftG3ToGr => {
+                    plan.search = SearchDirtyScope::None;
+                }
+                _ => {}
             }
         }
         TerminalAction::Osc(action) => {
@@ -1073,4 +1150,7 @@ fn rebase_selection_before_clearing_blocks(terminal: &mut Terminal) {
     terminal
         .selected_text_baseline
         .rebase_rows(first_active_row, completed_rows);
+    if let Some(cells) = &mut terminal.search_selection_cells {
+        cells.rebase_rows(first_active_row, completed_rows);
+    }
 }

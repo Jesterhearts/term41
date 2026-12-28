@@ -430,24 +430,44 @@ impl RowText<'_> {
         }
     }
 
-    pub(crate) fn append_text(
+    fn text_slice(
         &self,
-        output: &mut String,
         mut columns: std::ops::Range<usize>,
         trim: bool,
-    ) {
+    ) -> &[SmolStr] {
         let len = self.cells.len() as u32;
         let cols = self.line_attr.display_cols(len).min(len) as usize;
         columns.end = columns.end.min(cols);
         if columns.start >= columns.end {
-            return;
+            return &[];
         }
         let end = if trim {
             self.printed_text_end(columns.clone())
         } else {
             columns.end
         };
-        for cell in &self.cells[columns.start..end] {
+        &self.cells[columns.start..end]
+    }
+
+    pub(crate) fn text_byte_len(
+        &self,
+        columns: std::ops::Range<usize>,
+        trim: bool,
+    ) -> usize {
+        self.text_slice(columns, trim)
+            .iter()
+            .fold(0usize, |acc, cell| {
+                acc.saturating_add(font41::drcs_cell_text(cell).len())
+            })
+    }
+
+    pub(crate) fn append_text(
+        &self,
+        output: &mut String,
+        columns: std::ops::Range<usize>,
+        trim: bool,
+    ) {
+        for cell in self.text_slice(columns, trim) {
             output.push_str(font41::drcs_cell_text(cell));
         }
     }

@@ -106,7 +106,14 @@ fn cursor_information_restore_refreshes_find_on_the_displayed_page() {
     term.update_search(SearchAction::Append("hit"));
     let (mut publisher, mut output) = terminal_snapshot_buffer(&mut term);
     output.update();
-    assert_eq!(output.read().search.as_ref().unwrap().match_count, 2);
+    assert_eq!(
+        output.read().search.as_ref().unwrap().results,
+        terminal41::SearchResults::Matches {
+            active_idx: 0,
+            count: 2,
+            truncated: false,
+        }
+    );
 
     for (page, line, count, first_match) in
         [(1, "hit page one", 1, 0), (2, "page two hit hit", 2, 9)]
@@ -116,7 +123,14 @@ fn cursor_information_restore_refreshes_find_on_the_displayed_page() {
         output.update();
         let snapshot = output.read();
         assert_eq!(snapshot.rows[0].cells.concat().trim_end(), line);
-        assert_eq!(snapshot.search.as_ref().unwrap().match_count, count);
+        assert_eq!(
+            snapshot.search.as_ref().unwrap().results,
+            terminal41::SearchResults::Matches {
+                active_idx: 0,
+                count,
+                truncated: false,
+            }
+        );
         assert_eq!(
             snapshot.rows[0].matched.iter().position(|&matched| matched),
             Some(first_match)
@@ -579,7 +593,14 @@ fn search_highlights_and_selects_completed_command_output() {
     publish_terminal_snapshot(&mut term, &mut publisher);
     output.update();
     let snap = output.read();
-    assert_eq!(snap.search.as_ref().unwrap().match_count, 2);
+    assert_eq!(
+        snap.search.as_ref().unwrap().results,
+        terminal41::SearchResults::Matches {
+            active_idx: 0,
+            count: 2,
+            truncated: false,
+        }
+    );
     assert!(snap.viewport_offset > 0);
     assert!(snap.rows.iter().any(|row| {
         row.cells.concat().starts_with("old hit")
@@ -635,7 +656,7 @@ fn clearing_scrollback_keeps_only_search_selections_in_live_rows() {
         // A scan slice can expire before reaching this fixture's match.
         let (mut publisher, mut output) = terminal_snapshot_buffer(&mut term);
         output.update();
-        while output.read().search.as_ref().unwrap().pending {
+        while output.read().search.as_ref().unwrap().results == terminal41::SearchResults::Pending {
             publish_terminal_snapshot(&mut term, &mut publisher);
             output.update();
         }
@@ -672,7 +693,10 @@ fn search_refreshes_after_overwrite_even_without_an_intervening_snapshot() {
             publish_terminal_snapshot(&mut term, &mut publisher);
             output.update();
             let snap = output.read();
-            assert_eq!(snap.search.as_ref().unwrap().match_count, 0);
+            assert_eq!(
+                snap.search.as_ref().unwrap().results,
+                terminal41::SearchResults::NoMatch
+            );
             assert!(snap.rows.iter().all(|row| !row.matched.iter().any(|m| *m)));
         }
 
@@ -770,7 +794,14 @@ fn wrapped_find_highlights_both_rows_and_copies_without_wrap_padding() {
     publish_terminal_snapshot(&mut term, &mut publisher);
     output.update();
     let snap = output.read();
-    assert_eq!(snap.search.as_ref().unwrap().match_count, 2);
+    assert_eq!(
+        snap.search.as_ref().unwrap().results,
+        terminal41::SearchResults::Matches {
+            active_idx: 0,
+            count: 2,
+            truncated: false,
+        }
+    );
     assert_eq!(snap.rows[0].active_match[..4], [false, false, true, false]);
     assert_eq!(snap.rows[1].active_match[..4], [true, true, false, false]);
     assert_eq!(snap.rows[2].matched[..4], [false, false, true, false]);
@@ -808,7 +839,14 @@ fn search_rebuilds_matches_when_reflow_changes_row_boundaries() {
         term.resize(cols, 3);
         publish_terminal_snapshot(&mut term, &mut publisher);
         output.update();
-        assert_eq!(output.read().search.as_ref().unwrap().match_count, 1);
+        assert_eq!(
+            output.read().search.as_ref().unwrap().results,
+            terminal41::SearchResults::Matches {
+                active_idx: 0,
+                count: 1,
+                truncated: false,
+            }
+        );
     }
 }
 

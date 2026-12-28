@@ -27,8 +27,12 @@ pub enum Action {
     Paste,
     /// Open the search-in-scrollback bar. Subsequent keystrokes type into
     /// the search query until Escape closes it; Enter / Shift+Enter step
-    /// through the match list.
+    /// through the match list. Ctrl+R toggles regex mode (Alt+R also toggles
+    /// it on layouts where Alt+R does not produce text).
     OpenSearch,
+    /// Open the search-in-scrollback bar in regular expression mode. Unbound
+    /// by default.
+    OpenRegexSearch,
     /// Scroll the viewport to the previous OSC 133 shell-integration prompt
     /// (the one above the current viewport top). Silent no-op when no
     /// earlier prompt exists, so the binding doesn't flash on sessions
@@ -185,6 +189,7 @@ impl Action {
             Action::Copy => "Copy",
             Action::Paste => "Paste",
             Action::OpenSearch => "Open search",
+            Action::OpenRegexSearch => "Open regex search",
             Action::ScrollPrevPrompt => "Scroll to previous prompt",
             Action::ScrollNextPrompt => "Scroll to next prompt",
             Action::ScrollPrevMark => "Scroll to previous mark",
@@ -807,6 +812,16 @@ mod tests {
         assert_eq!(b.mods, KeyModifiers::CONTROL | KeyModifiers::ALT);
         assert!(matches!(b.key, KeySpec::Char('F')));
         assert_eq!(b.action, Action::JumpToPreviousFailed);
+    }
+
+    #[test]
+    fn open_regex_search_is_in_command_palette_and_configurable() {
+        assert!(Action::command_palette_actions().contains(&Action::OpenRegexSearch));
+        assert_eq!(Action::OpenRegexSearch.palette_label(), "Open regex search");
+        let binding = cfg("Ctrl+Shift+R", Action::OpenRegexSearch);
+        assert_eq!(binding.mods, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        assert!(matches!(binding.key, KeySpec::Char('R')));
+        assert_eq!(binding.action, Action::OpenRegexSearch);
     }
 
     #[test]

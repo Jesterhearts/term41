@@ -26,6 +26,8 @@ pub use permission_modal::permission_modal;
 pub use recording_popup::recording_popup;
 pub(crate) use recording_popup::recording_popup_fits;
 use smol_str::SmolStr;
+use terminal41::SearchMode;
+use terminal41::SearchResults;
 use terminal41::TermSnapshot;
 pub use toast::toast;
 use unicode_segmentation::UnicodeSegmentation;
@@ -355,11 +357,20 @@ impl QueryText<'_> {
 
 fn find_query<'a>(
     query: &'a str,
+    mode: SearchMode,
     preedit: Option<&crate::PreeditState>,
     cols: usize,
     fonts: &mut FontSystem,
 ) -> Option<(&'static str, QueryText<'a>)> {
     let available = cols.checked_sub(1)?;
+    let full_prefix = match mode {
+        SearchMode::Literal => "Find: ",
+        SearchMode::Regex => "Regex: ",
+    };
+    let compact_prefix = match mode {
+        SearchMode::Literal => "",
+        SearchMode::Regex => "/",
+    };
     let composition = preedit.map_or("", |state| state.text.as_str());
     let trailing_width = if composition.is_empty() {
         query.graphemes(true).next_back().map(|g| columns(fonts, g))
@@ -374,9 +385,10 @@ fn find_query<'a>(
         )
     };
     let prefix = match trailing_width {
-        Some(width) if cols <= 6 + width => "",
-        Some(_) => "Find: ",
-        None => &"Find: "[..6.min(available)],
+        Some(width) if cols > full_prefix.len() + width => full_prefix,
+        Some(width) if cols > compact_prefix.len() + width => compact_prefix,
+        Some(_) => "",
+        None => &full_prefix[..full_prefix.len().min(available)],
     };
     Some((
         prefix,
@@ -467,35 +479,82 @@ pub fn search_bar(
     // A frozen snapshot can still have its original columns after the window
     // narrows.
     let cols = ((width / layout.cell_w).floor() as usize).min(snap.viewport_cols as usize);
-    let Some((prefix, field)) = find_query(&search.query, preedit, cols, fonts) else {
+    let Some((prefix, field)) = find_query(&search.query, search.mode, preedit, cols, fonts) else {
         return overlay;
     };
-    let counter = match search.match_count {
-        _ if search.pending => "  (searching...)".to_owned(),
-        0 if search.query.is_empty() => String::new(),
-        0 => "  (no match)".to_owned(),
-        count if search.truncated => format!("  ({}/{count}+)", search.active_idx + 1),
-        count => format!("  ({}/{count})", search.active_idx + 1),
+    let color = Srgb::new(220, 220, 220);
+    let regex_color = Srgb::new(150, 210, 255);
+    let error_color = Srgb::new(240, 128, 128);
+    let warning_color = Srgb::new(240, 196, 108);
+    let (counter, counter_color) = match search.results {
+        SearchResults::Empty => (String::new(), color),
+        SearchResults::Pending => ("  (searching...)".to_owned(), color),
+        SearchResults::InvalidRegex => ("  (invalid regex)".to_owned(), error_color),
+        SearchResults::Incomplete => ("  (search incomplete)".to_owned(), warning_color),
+        SearchResults::NoMatch => ("  (no match)".to_owned(), color),
+        SearchResults::Matches {
+            active_idx,
+            count,
+            truncated: true,
+        } => (format!("  ({}/{count}+)", active_idx + 1), color),
+        SearchResults::Matches {
+            active_idx,
+            count,
+            truncated: false,
+        } => (format!("  ({}/{count})", active_idx + 1), color),
     };
     let caret_x = (prefix.len() + field.caret_col) as f32 * layout.cell_w;
     let y = search_bar_y(snap.total_rows, layout.cell_h, layout.tab_bar_h).start;
     overlay.ime_anchor = Some((caret_x, y, layout.cell_w, layout.cell_h));
     overlay.text_band = Some((y, y + layout.cell_h));
-    let color = Srgb::new(220, 220, 220);
     overlay.rect((0.0, y, width, layout.cell_h), Srgb::new(24, 24, 32));
     let counter_col = prefix.len() + field.query_width + field.composition.len();
     let show_counter = field.query == search.query && counter_col + counter.len() <= cols;
-    let mut text = format!("{prefix}{}", field.query);
-    if show_counter && field.composition.is_empty() {
-        text.push_str(&counter);
+    // When an error or warning status label is clipped in a narrow pane, tint
+    // the query bar and caret with that status color so it stays
+    // distinguishable from zero-match searches. When even the compact regex
+    // prefix does not fit, tint the bar with the regex accent color.
+    let bar_color = if !show_counter && counter_color != color {
+        counter_color
+    } else if search.mode == SearchMode::Regex && prefix.is_empty() {
+        regex_color
+    } else {
+        color
+    };
+    let compact_regex_prefix =
+        search.mode == SearchMode::Regex && prefix == "/" && bar_color == color;
+    if compact_regex_prefix {
+        // Tint the compact `/` prefix so regex mode stays distinct from a
+        // literal query starting with `/`.
+        overlay.label(cells(fonts, prefix, usize::MAX), 0.0, y, regex_color);
+        let mut rest = field.query.to_owned();
+        if show_counter && field.composition.is_empty() && counter_color == bar_color {
+            rest.push_str(&counter);
+        }
+        if !rest.is_empty() {
+            overlay.label(
+                cells(fonts, &rest, usize::MAX),
+                prefix.len() as f32 * layout.cell_w,
+                y,
+                bar_color,
+            );
+        }
+    } else {
+        let mut text = format!("{prefix}{}", field.query);
+        if show_counter && field.composition.is_empty() && counter_color == bar_color {
+            text.push_str(&counter);
+        }
+        overlay.label(cells(fonts, &text, usize::MAX), 0.0, y, bar_color);
     }
-    overlay.label(cells(fonts, &text, usize::MAX), 0.0, y, color);
-    if show_counter && !field.composition.is_empty() && !counter.is_empty() {
+    if show_counter
+        && !counter.is_empty()
+        && (!field.composition.is_empty() || counter_color != bar_color)
+    {
         overlay.label(
             cells(fonts, &counter, usize::MAX),
             counter_col as f32 * layout.cell_w,
             y,
-            color,
+            counter_color,
         );
     }
     if !field.composition.is_empty() {
@@ -514,7 +573,7 @@ pub fn search_bar(
                 (layout.cell_w * 0.1).max(1.0),
                 layout.cell_h * 0.8,
             ),
-            color,
+            bar_color,
         );
     }
     overlay
@@ -839,6 +898,145 @@ mod tests {
             assert!(anchor.0 + anchor.2 <= width);
             assert!(caret.0 + caret.2 <= width);
         }
+    }
+
+    #[test]
+    fn find_regex_mode_shows_prefix_invalid_status_and_narrow_widths() {
+        let mut fonts = test_fonts();
+        let mut term = terminal41::test_support::TestTerm::new(40, 3, 10, 16, 8);
+        term.process(b"err 404\r\nerr 500");
+        term.update_search(SearchAction::OpenRegex);
+        term.update_search(SearchAction::Append(r"err \d+"));
+        let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = snapshots.read();
+        let layout = FrameLayout::for_snapshot(&fonts, 0, false, 64, snap);
+        let overlay = terminal_overlay(snap, &layout, 40.0 * layout.cell_w, None, &mut fonts);
+        assert_eq!(overlay.labels.len(), 1);
+        assert_eq!(overlay.labels[0].cells.concat(), r"Regex: err \d+  (1/2)");
+
+        term.update_search(SearchAction::Append("["));
+        let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = snapshots.read();
+        let overlay = terminal_overlay(snap, &layout, 40.0 * layout.cell_w, None, &mut fonts);
+        assert_eq!(overlay.labels.len(), 2);
+        assert_eq!(overlay.labels[0].cells.concat(), r"Regex: err \d+[");
+        assert_eq!(overlay.labels[1].cells.concat(), "  (invalid regex)");
+        assert_eq!(overlay.labels[1].color, Srgb::new(240, 128, 128));
+
+        for cols in [5usize, 8, 9, 20] {
+            let width = cols as f32 * layout.cell_w;
+            let narrow = terminal_overlay(snap, &layout, width, None, &mut fonts);
+            for label in &narrow.labels {
+                assert!(label.x + label.cells.len() as f32 * layout.cell_w <= width);
+            }
+            // When `(invalid regex)` cannot fit, the query bar itself uses the
+            // error color so invalid patterns remain visible.
+            assert_eq!(narrow.labels.len(), 1);
+            assert_eq!(narrow.labels[0].color, Srgb::new(240, 128, 128));
+            let caret = narrow.rects.last().unwrap().rect;
+            assert!(caret.0 + caret.2 <= width);
+            assert_eq!(narrow.rects.last().unwrap().color, Srgb::new(240, 128, 128));
+        }
+
+        // A zero-match regex in a narrow pane keeps the normal text color.
+        term.update_search(SearchAction::OpenRegex);
+        term.update_search(SearchAction::Append("missing"));
+        let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = snapshots.read();
+        let narrow_nomatch =
+            terminal_overlay(snap, &layout, 20.0 * layout.cell_w, None, &mut fonts);
+        assert_eq!(narrow_nomatch.labels[0].color, Srgb::new(220, 220, 220));
+
+        // An incomplete regex search shows the warning status in wide panes
+        // and falls back to the warning color in narrow panes.
+        let mut incomplete_snap = snap.as_ref().clone();
+        incomplete_snap.search = Some(terminal41::SearchSnapshot {
+            query: ".*Z|".into(),
+            mode: SearchMode::Regex,
+            results: SearchResults::Incomplete,
+        });
+        let wide_incomplete = terminal_overlay(
+            &incomplete_snap,
+            &layout,
+            40.0 * layout.cell_w,
+            None,
+            &mut fonts,
+        );
+        assert_eq!(wide_incomplete.labels.len(), 2);
+        assert_eq!(
+            wide_incomplete.labels[1].cells.concat(),
+            "  (search incomplete)"
+        );
+        assert_eq!(wide_incomplete.labels[1].color, Srgb::new(240, 196, 108));
+        let narrow_incomplete = terminal_overlay(
+            &incomplete_snap,
+            &layout,
+            20.0 * layout.cell_w,
+            None,
+            &mut fonts,
+        );
+        assert_eq!(narrow_incomplete.labels.len(), 1);
+        assert_eq!(narrow_incomplete.labels[0].color, Srgb::new(240, 196, 108));
+
+        // Narrow panes still distinguish regex mode from literal mode: 3-7
+        // columns show the compact `/` prefix, and 2 columns use the regex
+        // accent color when not even `/` fits.
+        let mut literal_snap = snap.as_ref().clone();
+        literal_snap.search = Some(terminal41::SearchSnapshot {
+            query: "a".into(),
+            mode: SearchMode::Literal,
+            results: SearchResults::NoMatch,
+        });
+        let mut regex_snap = snap.as_ref().clone();
+        regex_snap.search = Some(terminal41::SearchSnapshot {
+            query: "a".into(),
+            mode: SearchMode::Regex,
+            results: SearchResults::NoMatch,
+        });
+        for cols in [7usize, 3] {
+            let width = cols as f32 * layout.cell_w;
+            let lit = terminal_overlay(&literal_snap, &layout, width, None, &mut fonts);
+            let reg = terminal_overlay(&regex_snap, &layout, width, None, &mut fonts);
+            assert_eq!(lit.labels[0].cells.concat(), "a");
+            assert_eq!(reg.labels[0].cells.concat(), "/");
+            assert_eq!(reg.labels[0].color, Srgb::new(150, 210, 255));
+            assert_eq!(reg.labels[1].cells.concat(), "a");
+            assert_eq!(reg.labels[1].color, Srgb::new(220, 220, 220));
+        }
+        // In a 5-column pane, a literal `/a.b` query and a regex `/a.b` query
+        // display the same visible characters (`/a.b`), so the compact `/`
+        // prefix must use the regex accent color to keep the modes distinct.
+        let mut slash_lit_snap = snap.as_ref().clone();
+        slash_lit_snap.search = Some(terminal41::SearchSnapshot {
+            query: "/a.b".into(),
+            mode: SearchMode::Literal,
+            results: SearchResults::NoMatch,
+        });
+        let mut slash_reg_snap = snap.as_ref().clone();
+        slash_reg_snap.search = Some(terminal41::SearchSnapshot {
+            query: "/a.b".into(),
+            mode: SearchMode::Regex,
+            results: SearchResults::NoMatch,
+        });
+        let five_cols = 5.0 * layout.cell_w;
+        let slash_lit = terminal_overlay(&slash_lit_snap, &layout, five_cols, None, &mut fonts);
+        let slash_reg = terminal_overlay(&slash_reg_snap, &layout, five_cols, None, &mut fonts);
+        assert_eq!(slash_lit.labels.len(), 1);
+        assert_eq!(slash_lit.labels[0].cells.concat(), "/a.b");
+        assert_eq!(slash_lit.labels[0].color, Srgb::new(220, 220, 220));
+        assert_eq!(slash_reg.labels.len(), 2);
+        assert_eq!(slash_reg.labels[0].cells.concat(), "/");
+        assert_eq!(slash_reg.labels[0].color, Srgb::new(150, 210, 255));
+        assert_eq!(slash_reg.labels[1].cells.concat(), "a.b");
+        assert_eq!(slash_reg.labels[1].color, Srgb::new(220, 220, 220));
+        let tiny_width = 2.0 * layout.cell_w;
+        let tiny_lit = terminal_overlay(&literal_snap, &layout, tiny_width, None, &mut fonts);
+        let tiny_reg = terminal_overlay(&regex_snap, &layout, tiny_width, None, &mut fonts);
+        assert_ne!(tiny_lit.labels[0].color, tiny_reg.labels[0].color);
+        assert_ne!(
+            tiny_lit.rects.last().unwrap().color,
+            tiny_reg.rects.last().unwrap().color
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@ mod coords;
 mod document;
 mod endpoints;
 mod model;
+mod regex_scan;
 pub mod search;
 mod text;
 mod word;
@@ -42,6 +43,8 @@ pub use model::Selection;
 pub use model::SelectionExtend;
 pub use model::SelectionMode;
 pub use model::SelectionPoint;
+pub use search::SearchMode;
+pub use search::SearchResults;
 pub use search::close_search;
 #[cfg(test)]
 pub(crate) use search::is_cell_active_match;
@@ -50,12 +53,16 @@ pub(crate) use search::is_cell_match;
 pub(crate) use search::is_document_cell_active_match;
 pub(crate) use search::is_document_cell_match;
 pub use search::open_search;
+pub use search::open_search_with_mode;
 pub use search::search_active;
 pub use search::search_state;
+pub(crate) use text::MAX_SELECTION_BASELINE_BYTES;
 #[cfg(test)]
 pub(crate) use text::ROWS_COMPARED;
 pub(crate) use text::SelectionTextBaseline;
 pub use text::copy_selection;
+pub(crate) use text::editable_selection_rows;
+pub(crate) use text::reserve_bounded;
 pub use text::selection_text;
 
 #[cfg(test)]

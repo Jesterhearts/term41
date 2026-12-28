@@ -244,10 +244,16 @@ Use `keybindings = []` to clear the list. Remove the whole setting to restore th
 shortcuts below assume you use the defaults.
 
 Unbound actions can still be added to `keybindings` and are available from the command palette.
-Examples include `FocusNextPane`, `FocusPrevPane`, `EqualizePanes`, `BreakPaneToTab`,
-`JumpToPreviousFailed`, `JumpToPreviousCommand`, `JumpToPreviousSuccessful`, `QuitApplication`, and
-`ApplyHistoryLimits`. Existing configs using `OpenNewWindow` continue to work as an alias for
-`OpenWindow`.
+Examples include `OpenRegexSearch`, `FocusNextPane`, `FocusPrevPane`, `EqualizePanes`,
+`BreakPaneToTab`, `JumpToPreviousFailed`, `JumpToPreviousCommand`, `JumpToPreviousSuccessful`,
+`QuitApplication`, and `ApplyHistoryLimits`. Existing configs using `OpenNewWindow` continue to work
+as an alias for `OpenWindow`.
+
+Inside the scrollback search bar, press `Enter` for the next match, `Shift+Enter` for the previous
+match, `Ctrl+R` to toggle regular expression mode while keeping your query, and `Escape` to close
+search and select the active match. `Alt+R` also toggles regular expression mode on layouts where
+`Alt+R` does not produce text (on macOS layouts such as US where `Option+R` types a character, use
+`Ctrl+R`).
 
 ### Default shortcuts
 

@@ -119,6 +119,7 @@ pub(crate) struct SnapshotDirtyBaseline {
     active_display: screen::ActiveDisplay,
     cursor_row: u32,
     cursor_col: u32,
+    cursor_row_wrapped: bool,
     cursor_snapshot_row: Option<u32>,
     scroll_bottom: u32,
     full_scroll_region: bool,
@@ -160,10 +161,20 @@ fn mark_snapshot_cursor_rows(
 pub(crate) fn snapshot_dirty_baseline(terminal: &Terminal) -> SnapshotDirtyBaseline {
     let status_line_row =
         crate::screen::status_line_row(&terminal.active).map(|_| terminal.viewport.rows);
+    let viewport_top = screen::screen_viewport(&terminal.active, &terminal.viewport)
+        .top_index(terminal.active.grid.rows.len());
+    let cursor_row_wrapped = terminal.active.active_display == screen::ActiveDisplay::Main
+        && terminal
+            .active
+            .grid
+            .rows
+            .get(viewport_top + terminal.active.cursor.row as usize)
+            .is_some_and(|row| row.wrapped);
     SnapshotDirtyBaseline {
         active_display: terminal.active.active_display,
         cursor_row: terminal.active.cursor.row,
         cursor_col: terminal.active.cursor.col,
+        cursor_row_wrapped,
         cursor_snapshot_row: None,
         scroll_bottom: terminal.active.scroll_bottom,
         full_scroll_region: terminal.active.scroll_top == 0
@@ -174,8 +185,7 @@ pub(crate) fn snapshot_dirty_baseline(terminal: &Terminal) -> SnapshotDirtyBasel
         grid_rows_len: terminal.active.grid.rows.len(),
         total_popped: terminal.active.grid.total_popped,
         document_origin: screen::active_document_offset(&terminal.active),
-        viewport_top: screen::screen_viewport(&terminal.active, &terminal.viewport)
-            .top_index(terminal.active.grid.rows.len()),
+        viewport_top,
         page_memory: screen::page_memory_active(&terminal.active),
         viewport_rows: terminal.viewport.rows,
         viewport_cols: terminal.viewport.cols,
@@ -353,12 +363,15 @@ fn mark_search_dirty(
         terminal.search.invalidate();
         return;
     }
+    let before_end = before.document_origin + (before.total_popped + before.grid_rows_len) as u64;
+    let after_end = after.document_origin + (after.total_popped + after.grid_rows_len) as u64;
     if before.document_origin < after.document_origin {
         // Appending a command keeps the older archived row IDs. The former
         // active block can lose padding and its recycling offset, so repair
-        // that part of the document through the new active grid.
-        let end = after.document_origin + (after.total_popped + after.grid_rows_len) as u64;
-        terminal.search.invalidate_rows(before.document_origin..end);
+        // that part of the document through both the old and new active grids.
+        terminal
+            .search
+            .invalidate_rows(before.document_origin..before_end.max(after_end));
         return;
     }
     if before.total_popped > after.total_popped {
@@ -368,6 +381,11 @@ fn mark_search_dirty(
     let before_top = before.document_origin + (before.total_popped + before.viewport_top) as u64;
     let after_top = after.document_origin + (after.total_popped + after.viewport_top) as u64;
     if matches!(search_scope, SearchDirtyScope::None) {
+        if after_end > before_end {
+            // Cursor-driven grid growth can re-expose row IDs that belonged to
+            // a recycled active block before the next snapshot runs.
+            terminal.search.invalidate_rows(before_end..after_end);
+        }
         return;
     }
     if matches!(search_scope, SearchDirtyScope::Snapshot) && scope == SnapshotDirtyScope::All {
@@ -379,8 +397,19 @@ fn mark_search_dirty(
     } else if before.active_display == screen::ActiveDisplay::Main {
         let before_row = before_top + u64::from(before.cursor_row);
         let after_row = after_top + u64::from(after.cursor_row);
-        terminal
-            .search
-            .invalidate_rows(before_row.min(after_row)..before_row.max(after_row) + 1);
+        let start = before_row.min(after_row);
+        let end = before_row.max(after_row) + 1;
+        // When an edit stays on one unwrapped row without wrapping or breaking
+        // a wrap, the hard-line successor cannot change.
+        let single_unwrapped_row = before_top == after_top
+            && before.grid_rows_len == after.grid_rows_len
+            && before_row == after_row
+            && !before.cursor_row_wrapped
+            && !after.cursor_row_wrapped;
+        if single_unwrapped_row {
+            terminal.search.invalidate_unwrapped_rows(start..end);
+        } else {
+            terminal.search.invalidate_rows(start..end);
+        }
     }
 }

@@ -363,6 +363,7 @@ fn apply_lifecycle(
         active: screen,
         selection,
         selected_text_baseline,
+        search_selection_cells,
         viewport,
         shell_prompt_trust: trust,
         metadata,
@@ -412,6 +413,9 @@ fn apply_lifecycle(
                 )
             {
                 selected_text_baseline.rebase_rows(active_base, popped);
+                if let Some(cells) = search_selection_cells {
+                    cells.rebase_rows(active_base, popped);
+                }
             }
             update_selection_after_prompt(selection, transition, active_base, popped);
             if !matches!(transition, crate::screen::CommandBlockTransition::Unchanged) {

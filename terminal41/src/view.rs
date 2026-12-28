@@ -26,8 +26,14 @@ pub enum ScrollTarget {
 
 /// An edit or navigation step in the terminal's search interface.
 pub enum SearchAction<'a> {
-    /// Start a new search and clear any selection left by the previous one.
+    /// Start a new literal search and clear any selection left by the previous
+    /// one.
     Open,
+    /// Start a new regex search and clear any selection left by the previous
+    /// one.
+    OpenRegex,
+    /// Toggle between literal and regex search while keeping the current query.
+    ToggleRegex,
     /// Close search and select the focused match for copying, if there is one.
     Close,
     Append(&'a str),
@@ -134,15 +140,28 @@ impl crate::Terminal {
     ) {
         let mut layout =
             screen::RenderedLayout::compute(&self.active, &self.viewport, self.viewport.rows);
-        if !matches!(action, SearchAction::Append(_) | SearchAction::Backspace) {
+        if !matches!(
+            action,
+            SearchAction::Append(_) | SearchAction::Backspace | SearchAction::ToggleRegex
+        ) {
             layout = self.refresh_search_matches(layout, Some(deadline));
         }
         let offset = match action {
-            SearchAction::Open => {
+            SearchAction::Open | SearchAction::OpenRegex => {
                 if self.search_selection_cells.is_some() {
                     self.clear_selection();
                 }
-                selection::open_search(&mut self.search);
+                let mode = if matches!(action, SearchAction::OpenRegex) {
+                    selection::SearchMode::Regex
+                } else {
+                    selection::SearchMode::Literal
+                };
+                selection::open_search_with_mode(&mut self.search, mode);
+                self.active.offset
+            }
+            SearchAction::ToggleRegex => {
+                selection::search::toggle_regex(&mut self.search);
+                self.refresh_search_matches(layout, Some(deadline));
                 self.active.offset
             }
             SearchAction::Close => {
@@ -152,7 +171,7 @@ impl crate::Terminal {
                     let cells = selection::search::SearchSelectionCells::capture(
                         &selection,
                         &self.active,
-                        self.viewport.cols,
+                        &self.viewport,
                     );
                     if let Some(cells) = cells {
                         self.set_selection(Some(selection));
@@ -263,6 +282,7 @@ impl crate::Terminal {
         damaged.dedup_by_key(|damage| damage.row);
         let damaged = &self.active.grid.edits.damaged_rows;
         let mut text = String::new();
+        let mut cell_scratch = Vec::new();
         let changed = self.selection.as_ref().is_some_and(|selection| {
             damaged.iter().any(|damage| {
                 !self.selected_text_baseline.matches_row(
@@ -271,7 +291,13 @@ impl crate::Terminal {
                     damage.row,
                     &mut text,
                 ) || self.search_selection_cells.as_ref().is_some_and(|cells| {
-                    !cells.matches_row(selection, &self.active, self.viewport.cols, damage.row)
+                    !cells.matches_row(
+                        selection,
+                        &self.active,
+                        self.viewport.cols,
+                        damage.row,
+                        &mut cell_scratch,
+                    )
                 })
             })
         });

@@ -174,13 +174,18 @@ fn run_action(
             );
         }
         Action::Paste => paste_into_active_field(host, tab_id),
-        Action::OpenSearch => {
+        Action::OpenSearch | Action::OpenRegexSearch => {
             if let Some(endpoint) = host.input.endpoints.get_mut(&tab_id) {
                 host.keyboard
                     .local_keys
                     .retain(|_, owner| *owner != super::LocalKeyOwner::Find(tab_id));
                 discard_search_paste(endpoint);
-                endpoint.terminal.lock().update_search(SearchAction::Open);
+                let search_action = if action == Action::OpenRegexSearch {
+                    SearchAction::OpenRegex
+                } else {
+                    SearchAction::Open
+                };
+                endpoint.terminal.lock().update_search(search_action);
             }
         }
         Action::ScrollPageUp => scroll_page(host, tab_id, true),

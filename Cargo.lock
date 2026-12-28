@@ -5186,6 +5186,7 @@ dependencies = [
  "percent-encoding",
  "png",
  "pty-pipe41",
+ "regex-automata",
  "serde",
  "sized-text41",
  "smol_str 0.3.7",

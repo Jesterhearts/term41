@@ -253,8 +253,11 @@ impl Terminal {
 
     fn selection_changed(&mut self) {
         self.selection_revision = self.selection_revision.wrapping_add(1);
-        self.selected_text_baseline =
-            crate::selection::SelectionTextBaseline::capture(self.selection.as_ref(), &self.active);
+        self.selected_text_baseline = crate::selection::SelectionTextBaseline::capture(
+            self.selection.as_ref(),
+            &self.active,
+            &self.viewport,
+        );
         self.active.grid.edits.damaged_rows.clear();
         self.watch_selected_rows();
         self.snapshot.mark_all();
@@ -764,6 +767,21 @@ impl Terminal {
         }
         self.search.invalidate();
         self.validate_retained_selection();
+        if !cols_changed && let Some(selection) = self.selection.as_ref() {
+            self.selected_text_baseline = crate::selection::SelectionTextBaseline::capture(
+                Some(selection),
+                &self.active,
+                &self.viewport,
+            );
+            if self.search_selection_cells.is_some() {
+                self.search_selection_cells =
+                    crate::selection::search::SearchSelectionCells::capture(
+                        selection,
+                        &self.active,
+                        &self.viewport,
+                    );
+            }
+        }
         crate::snapshot_dirty::reconcile_command_metadata(self);
         self.snapshot.mark_all();
     }

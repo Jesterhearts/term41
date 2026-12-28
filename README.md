@@ -33,8 +33,8 @@ Yes, it is my primary shell. I use it for quite a large portion of the day every
 The desktop app supports:
 
 - GPU and software rendering, Unicode shaping, fallback fonts, and color emoji
-- Tabs and split panes that you can move between windows in the same process, scrollback search,
-  bookmarks, hyperlinks, and output recording
+- Tabs and split panes that you can move between windows in the same process, literal and regex
+  scrollback search, bookmarks, hyperlinks, and output recording
 - Shell integration with prompt navigation, command status, and completion notifications
 - An optional command editor with history, completions, and Vim bindings
 - Sixel, Kitty graphics, and iTerm2 inline images, plus image and video wallpapers

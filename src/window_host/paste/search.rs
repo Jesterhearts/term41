@@ -9,7 +9,7 @@ use super::PendingPasteInput;
 use crate::window_host::InputEndpoint;
 use crate::window_host::input::handle_search_key;
 
-// The Find matcher builds a prefix table for the entire query on each edit.
+// The Find matcher compiles the query (prefix table or regex) on each edit.
 pub(super) const MAX_FIND_PASTE_QUERY_BYTES: usize = 16 * 1024;
 
 pub(in crate::window_host) fn queue_search_key_during_paste(

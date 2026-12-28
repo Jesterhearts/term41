@@ -67,7 +67,7 @@ limits, and security defaults.
 | Built-in multiplexer / remote sessions | No      | No      | Partial | Partial | Yes     | No        | No      | No      |
 | Command palette                        | Yes     | Yes     | Yes     | Yes     | Yes     | No        | No      | Yes     |
 | Scrollback search                      | Yes     | Yes     | Yes     | Yes     | Yes     | Yes       | Yes     | Yes     |
-| Regex scrollback search                | No      | No      | Yes     | Yes     | Yes     | Yes       | Yes     | Yes     |
+| Regex scrollback search                | Yes     | No      | Yes     | Yes     | Yes     | Yes       | Yes     | Yes     |
 | Rectangular / block selection          | Yes     | Yes     | Yes     | Yes     | Yes     | Yes       | Yes     | Yes     |
 | Clickable `OSC 8` hyperlinks           | Yes     | Yes     | Yes     | Yes     | Yes     | Yes       | Partial | Yes     |
 | Plain-text URL auto-detection          | Yes     | Yes     | Yes     | Yes     | Yes     | Yes       | Yes     | Yes     |
@@ -88,8 +88,11 @@ limits, and security defaults.
   Unix domains. iTerm2 integrates with `tmux -CC` control mode. Kitty provides remote control and
   `kitten ssh`. Foot provides a local server/client daemon (`foot --server`) for fast window
   startup, not detached session multiplexing.
-- **Scrollback search:** term41 performs live, incremental literal substring search across wrapped
-  lines and completed command blocks without blocking output.
+- **Scrollback search:** term41 performs live, incremental literal substring and regular expression
+  search across wrapped lines and completed command blocks without blocking output. Press `Ctrl+R`
+  (or `Alt+R` on layouts where it does not type a character) inside the search bar to switch between
+  literal and regex mode, or invoke `OpenRegexSearch` from the command palette or a custom
+  keybinding.
 - **Hyperlinks (`OSC 8`):** Foot supports `OSC 8` hyperlinks through its keyboard-driven URL mode
   rather than mouse clicks.
 - **Command editor:** term41 includes an optional prompt-integrated command editor with SQLite
@@ -307,7 +310,6 @@ chrome.
   Unix domains, Kitty provides remote control and `kitten ssh`, and iTerm2 integrates with
   `tmux -CC`. term41 provides local windows, tabs, and split panes and leaves detached or remote
   session multiplexing to tools such as `tmux` or `zellij`.
-- **Selection and search extras:** term41 does not yet support regex scrollback search.
 - **Full-lifecycle scripting and remote control:** Kitty, iTerm2, and WezTerm expose broader
   scripting and remote-control APIs for driving windows, panes, and sessions, whereas term41
   intentionally limits Lua scripting to isolated title and status-line customization.

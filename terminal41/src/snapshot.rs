@@ -130,14 +130,11 @@ impl RowSnapshot {
 }
 
 /// Snapshot of the search bar state for rendering.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchSnapshot {
     pub query: String,
-    pub pending: bool,
-    /// More matches exist beyond the navigable prefix.
-    pub truncated: bool,
-    pub match_count: usize,
-    pub active_idx: usize,
+    pub mode: crate::selection::SearchMode,
+    pub results: crate::selection::SearchResults,
 }
 
 /// All terminal state needed for one render frame, captured under the lock.
@@ -527,18 +524,8 @@ pub fn snapshot_at(
 
     let search = search_state(&terminal.search).map(|s| SearchSnapshot {
         query: s.query().to_owned(),
-        pending: s.results_pending(),
-        truncated: s.truncated(),
-        match_count: if s.results_pending() {
-            0
-        } else {
-            s.matches().len()
-        },
-        active_idx: if s.results_pending() {
-            0
-        } else {
-            s.active_index()
-        },
+        mode: s.mode(),
+        results: s.results(),
     });
 
     let input_caret = if terminal.active.offset == 0 {
@@ -1542,7 +1529,14 @@ mod tests {
         term.update_search(SearchAction::Append("ab"));
         term.inner.refresh_search_for_test(None);
         let snap = snapshot_terminal(&mut term.inner);
-        assert_eq!(snap.search.unwrap().match_count, 6);
+        assert_eq!(
+            snap.search.unwrap().results,
+            crate::SearchResults::Matches {
+                active_idx: 0,
+                count: 6,
+                truncated: false,
+            }
+        );
         for row in &snap.rows {
             for (col, &matched) in row.matched.iter().enumerate() {
                 assert_eq!(
@@ -1582,10 +1576,17 @@ mod tests {
         term.update_search(SearchAction::Append("beta"));
         let snap = snapshot_terminal(&mut term.inner);
         assert_eq!(&snap.rows[0].matched[..5], &[true, true, true, true, false]);
-        assert_eq!(snap.search.unwrap().match_count, 1);
+        assert_eq!(
+            snap.search.unwrap().results,
+            crate::SearchResults::Matches {
+                active_idx: 0,
+                count: 1,
+                truncated: false,
+            }
+        );
         term.process(b"\x1b[1 P");
         let snap = snapshot_terminal(&mut term.inner);
-        assert_eq!(snap.search.unwrap().match_count, 0);
+        assert_eq!(snap.search.unwrap().results, crate::SearchResults::NoMatch);
     }
 
     #[test]

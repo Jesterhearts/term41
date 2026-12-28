@@ -153,6 +153,8 @@ pub use crate::url::is_openable_url;
 mod text_size;
 pub use crate::screen::row::CellMeta;
 pub use crate::screen::row::Row;
+pub use crate::selection::SearchMode;
+pub use crate::selection::SearchResults;
 pub use crate::snapshot::RowSnapshot;
 pub use crate::snapshot::SearchSnapshot;
 pub use crate::snapshot::TermSnapshot;

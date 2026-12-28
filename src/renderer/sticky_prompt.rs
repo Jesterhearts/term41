@@ -29,7 +29,9 @@ mod tests {
         let rendered_rows = view::rendered_rows_len(terminal.active(), terminal.viewport());
         for _ in 0..=rendered_rows {
             let snap = terminal_snapshot(terminal);
-            if !snap.search.as_ref().expect("open search").pending {
+            if snap.search.as_ref().expect("open search").results
+                != terminal41::SearchResults::Pending
+            {
                 return;
             }
         }

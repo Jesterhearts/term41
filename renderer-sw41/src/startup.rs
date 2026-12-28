@@ -899,10 +899,12 @@ mod tests {
             let mut snap = test_snapshot(cols, 2, &[0, 1]);
             snap.search = Some(terminal41::SearchSnapshot {
                 query: query.to_owned(),
-                pending: false,
-                truncated: false,
-                match_count: 1,
-                active_idx: 0,
+                mode: terminal41::SearchMode::Literal,
+                results: terminal41::SearchResults::Matches {
+                    active_idx: 0,
+                    count: 1,
+                    truncated: false,
+                },
             });
             let overlay = renderer41::overlay::search_bar(
                 &snap,
@@ -1588,10 +1590,12 @@ mod tests {
         snap.search_active = true;
         snap.search = Some(terminal41::SearchSnapshot {
             query: "z".into(),
-            pending: false,
-            truncated: false,
-            active_idx: 0,
-            match_count: 1,
+            mode: terminal41::SearchMode::Literal,
+            results: terminal41::SearchResults::Matches {
+                active_idx: 0,
+                count: 1,
+                truncated: false,
+            },
         });
         snap.cursor = None;
         let last_row = Arc::make_mut(&mut snap.rows[1]);
