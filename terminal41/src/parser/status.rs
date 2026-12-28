@@ -397,7 +397,7 @@ mod tests {
                     .as_bytes(),
                 );
                 assert_eq!(term.take_pending_output(), b"\x1bP1$r1\"q\x1b\\");
-                let status = term.active.status_line.as_ref().unwrap();
+                let status = term.pane.active.status_line.as_ref().unwrap();
                 assert_eq!(status.row.cells().concat(), expected);
                 assert_eq!(term.row_text(0), "MAIN!");
 
@@ -439,7 +439,7 @@ mod tests {
                 let data = format!("{setup}\x1b[{count}{command}");
                 main.process(data.as_bytes());
                 status.process(data.as_bytes());
-                let line = status.active.status_line.as_ref().unwrap();
+                let line = status.pane.active.status_line.as_ref().unwrap();
                 assert_eq!(line.cursor.col, main.cursor_col(), "{data:?}");
                 assert_eq!(line.row.cells(), main.visible_row(0).cells(), "{data:?}");
             }
@@ -454,7 +454,7 @@ mod tests {
         ] {
             let mut term = TestTerm::new_80x24();
             term.process(format!("\x1b[20h\x1b[2$~\x1b[1$}}AB{movement}\x1b[b").as_bytes());
-            let line = term.active.status_line.as_ref().unwrap();
+            let line = term.pane.active.status_line.as_ref().unwrap();
             assert_eq!(&line.row.cells()[..3], ["A", "B", " "], "{movement:?}");
             assert!(
                 line.row.cells()[3..].iter().all(|cell| cell == " "),
@@ -472,7 +472,7 @@ mod tests {
             term.process(b"ABCD\x1b[0K");
         }
         assert_eq!(main.row_text(0), "ABC ");
-        let line = status.active.status_line.as_ref().unwrap();
+        let line = status.pane.active.status_line.as_ref().unwrap();
         assert_eq!(line.row.cells(), main.visible_row(0).cells());
         assert_eq!(line.cursor.col, main.cursor_col());
     }
@@ -482,10 +482,16 @@ mod tests {
         let mut term = TestTerm::new(20, 8, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07echo archived\r\n\x1b]133;C\x07archived\r\n\x1b]133;D;0\x07");
         term.process(b"\x1b]133;A\x07MAIN\x1b[2$~\x1b[1$}status\x1b[2J\x1b[3J");
-        assert_eq!(term.active.archive.blocks().len(), 1);
+        assert_eq!(term.pane.active.archive.blocks().len(), 1);
         assert!(term.row_text(0).starts_with("MAIN"));
         assert_eq!(
-            term.active.status_line.as_ref().unwrap().row.content_len(),
+            term.pane
+                .active
+                .status_line
+                .as_ref()
+                .unwrap()
+                .row
+                .content_len(),
             0
         );
     }
@@ -500,12 +506,15 @@ mod tests {
         ] {
             let mut term = TestTerm::new(4, 4, 0, 16, 8);
             term.process(b"\x1b[2$~\x1b[1$}ABCD");
-            assert_eq!(term.active.status_line.as_ref().unwrap().cursor.col, 4);
+            assert_eq!(term.pane.active.status_line.as_ref().unwrap().cursor.col, 4);
 
             term.process(movement);
-            assert_eq!(term.active.status_line.as_ref().unwrap().cursor.col, col);
+            assert_eq!(
+                term.pane.active.status_line.as_ref().unwrap().cursor.col,
+                col
+            );
             term.process(b"x");
-            let line = term.active.status_line.as_ref().unwrap();
+            let line = term.pane.active.status_line.as_ref().unwrap();
             assert_eq!(line.row.cells().concat(), expected);
         }
     }

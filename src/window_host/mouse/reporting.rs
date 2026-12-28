@@ -74,10 +74,12 @@ pub(super) fn report_mouse_press_to_app(
     };
     let shared_terminal = std::sync::Arc::clone(&target.terminal);
     let mut terminal = shared_terminal.lock();
-    if host.keyboard.effective_modifiers().shift_key() && !terminal.modes.reports_shift_mouse() {
+    if host.keyboard.effective_modifiers().shift_key()
+        && !terminal.pane().modes.reports_shift_mouse()
+    {
         return MouseHandling::Unhandled;
     }
-    let tracking = host::mouse_tracking_enabled(terminal.modes.mouse_tracking);
+    let tracking = host::mouse_tracking_enabled(terminal.pane().modes.mouse_tracking);
     if mouse_report_scene(target, &terminal).blocks_local_input(tracking) {
         // A click intended for the application must not turn into a local
         // paste.
@@ -185,7 +187,7 @@ pub(super) fn send_reported_mouse_button(
     reservation: Option<pty_pipe41::WriteReservation>,
 ) -> MouseReportOutcome {
     let locator = matches!(
-        terminal.modes.mouse_tracking,
+        terminal.pane().modes.mouse_tracking,
         terminal41::MouseTracking::Locator { .. }
     );
     // A silent locator press cannot turn into an xterm drag or release.
@@ -197,9 +199,9 @@ pub(super) fn send_reported_mouse_button(
         };
     }
     let kind = input.kind;
-    let before = terminal.modes.pointer;
+    let before = terminal.pane().modes.pointer;
     let bytes = apply_host_input(terminal, HostInput::Mouse(input)).host_bytes;
-    let pointer_changed = before != terminal.modes.pointer;
+    let pointer_changed = before != terminal.pane().modes.pointer;
     if bytes.is_empty() {
         // DECSLE can select releases without presses.
         let delivery = (locator && kind == MouseEventKind::Press).then_some(MouseDelivery {
@@ -371,7 +373,7 @@ fn mouse_report_scene_at(
     let snapshot = &scene.snapshot;
     let viewport = terminal.viewport();
     if snapshot.on_alt_screen == terminal.on_alt_screen()
-        && snapshot.mouse_tracking == terminal.modes.mouse_tracking
+        && snapshot.mouse_tracking == terminal.pane().modes.mouse_tracking
         && snapshot.viewport_cols == viewport.cols
         && snapshot.viewport_rows == viewport.rows
         && snapshot.viewport_offset == terminal.viewport_offset()
@@ -419,9 +421,9 @@ pub(super) fn app_mouse_motion_at(
     is_shift: bool,
 ) -> Option<(MouseReportPosition, (u32, u32))> {
     let reports_mouse = if is_shift {
-        terminal.modes.reports_shift_mouse()
+        terminal.pane().modes.reports_shift_mouse()
     } else {
-        host::mouse_tracking_enabled(terminal.modes.mouse_tracking)
+        host::mouse_tracking_enabled(terminal.pane().modes.mouse_tracking)
     };
     if !reports_mouse {
         return None;
@@ -439,9 +441,9 @@ pub(super) fn app_mouse_motion_at(
         pointer.rect,
         pointer.mouse.pos,
     )?;
-    let pixel_reporting = match terminal.modes.mouse_tracking {
+    let pixel_reporting = match terminal.pane().modes.mouse_tracking {
         terminal41::MouseTracking::Locator { pixels, .. } => pixels,
-        _ => terminal.modes.mouse_encoding == terminal41::MouseEncoding::SgrPixels,
+        _ => terminal.pane().modes.mouse_encoding == terminal41::MouseEncoding::SgrPixels,
     };
     let key = if pixel_reporting {
         (pos.pixel_x, pos.pixel_y)

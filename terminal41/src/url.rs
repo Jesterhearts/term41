@@ -1976,7 +1976,7 @@ mod tests {
     fn wrapped_url_scans_stop_at_vt420_page_boundaries() {
         let mut term = crate::test_support::TestTerm::new(20, 4, 100, 16, 8);
         term.process(b"\x1b[?1049h\x1b[1U\x1b[1V\x1b[4;1Hhttps://page1.exampl");
-        term.inner.active.grid.rows[3].wrapped = true;
+        term.inner.pane.active.grid.rows[3].wrapped = true;
         term.process(b"\x1b[1U/page2");
         term.process(b"\x1b[1V");
         let snap = crate::snapshot_terminal(&mut term.inner);

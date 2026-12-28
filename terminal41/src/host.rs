@@ -145,23 +145,23 @@ mod tests {
     fn shift_escape_requires_modifier_tracking_and_accepts_only_zero_or_one() {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[>1s");
-        assert!(!term.modes.reports_shift_mouse());
+        assert!(!term.pane.modes.reports_shift_mouse());
         term.process(b"\x1b[?9h");
-        assert!(!term.modes.reports_shift_mouse());
+        assert!(!term.pane.modes.reports_shift_mouse());
         term.process(b"\x1b[?1000h");
-        assert!(term.modes.reports_shift_mouse());
+        assert!(term.pane.modes.reports_shift_mouse());
         term.process(b"\x1b[>2s\x1b[>3s\x1b[>0;1s\x1b[>0:1s");
-        assert!(term.modes.reports_shift_mouse());
+        assert!(term.pane.modes.reports_shift_mouse());
         term.process(b"\x1b[>0s");
-        assert!(!term.modes.reports_shift_mouse());
+        assert!(!term.pane.modes.reports_shift_mouse());
         term.process(b"\x1b[>1s\x1b[>s");
-        assert!(!term.modes.reports_shift_mouse());
+        assert!(!term.pane.modes.reports_shift_mouse());
         for reset in [b"\x1b[!p".as_slice(), b"\x1bc"] {
             term.process(b"\x1b[>1s");
-            assert!(term.modes.reports_shift_mouse());
+            assert!(term.pane.modes.reports_shift_mouse());
             term.process(reset);
             term.process(b"\x1b[?1003h");
-            assert!(!term.modes.reports_shift_mouse());
+            assert!(!term.pane.modes.reports_shift_mouse());
         }
     }
 
@@ -174,22 +174,22 @@ mod tests {
             ..Default::default()
         };
         term.apply_settings((&config).into());
-        assert!(!term.modes.reports_shift_mouse());
+        assert!(!term.pane.modes.reports_shift_mouse());
         term.process(b"\x1bc\x1b[?1000h\x1b[>1s");
-        assert!(!term.modes.reports_shift_mouse());
+        assert!(!term.pane.modes.reports_shift_mouse());
         term.apply_settings((&config41::Config::default()).into());
-        assert!(!term.modes.reports_shift_mouse());
+        assert!(!term.pane.modes.reports_shift_mouse());
         term.process(b"\x1b[>1s");
-        assert!(term.modes.reports_shift_mouse());
+        assert!(term.pane.modes.reports_shift_mouse());
     }
 
     #[test]
     fn decset_1006_switches_to_sgr_encoding() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1b[?1006h");
-        assert_eq!(term.modes.mouse_encoding, MouseEncoding::Sgr);
+        assert_eq!(term.pane.modes.mouse_encoding, MouseEncoding::Sgr);
         term.process(b"\x1b[?1006l");
-        assert_eq!(term.modes.mouse_encoding, MouseEncoding::Default);
+        assert_eq!(term.pane.modes.mouse_encoding, MouseEncoding::Default);
     }
 
     #[test]
@@ -199,8 +199,8 @@ mod tests {
         assert_eq!(term.take_pending_output(), b"\x1b[?1007;1$y\x1b[?1007;1$y");
         term.process(b"\x1b[?1007l\x1b[?1007$p\x1b[?1007r\x1b[?1049h\x1b[?1007$p");
         assert_eq!(term.take_pending_output(), b"\x1b[?1007;2$y\x1b[?1007;1$y");
-        assert_eq!(term.modes.mouse_tracking, MouseTracking::Normal);
-        assert_eq!(term.modes.mouse_encoding, MouseEncoding::Sgr);
+        assert_eq!(term.pane.modes.mouse_tracking, MouseTracking::Normal);
+        assert_eq!(term.pane.modes.mouse_encoding, MouseEncoding::Sgr);
         term.process(b"\x1b[!p\x1b[?1007$p\x1bc\x1b[?1007$p");
         assert_eq!(term.take_pending_output(), b"\x1b[?1007;1$y\x1b[?1007;1$y");
         assert!(!term.on_alt_screen());
@@ -210,18 +210,18 @@ mod tests {
     fn decset_1016_switches_to_sgr_pixels_encoding() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1b[?1016h");
-        assert_eq!(term.modes.mouse_encoding, MouseEncoding::SgrPixels);
+        assert_eq!(term.pane.modes.mouse_encoding, MouseEncoding::SgrPixels);
         term.process(b"\x1b[?1016l");
-        assert_eq!(term.modes.mouse_encoding, MouseEncoding::Default);
+        assert_eq!(term.pane.modes.mouse_encoding, MouseEncoding::Default);
     }
 
     #[test]
     fn decset_1002_enables_button_event_tracking() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1b[?1002h");
-        assert_eq!(term.modes.mouse_tracking, MouseTracking::ButtonEvent);
+        assert_eq!(term.pane.modes.mouse_tracking, MouseTracking::ButtonEvent);
         term.process(b"\x1b[?1002l");
-        assert_eq!(term.modes.mouse_tracking, MouseTracking::Off);
+        assert_eq!(term.pane.modes.mouse_tracking, MouseTracking::Off);
     }
 
     #[test]
@@ -229,7 +229,7 @@ mod tests {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1b[?1000h");
         term.process(b"\x1b[?1003h");
-        assert_eq!(term.modes.mouse_tracking, MouseTracking::AnyEvent);
+        assert_eq!(term.pane.modes.mouse_tracking, MouseTracking::AnyEvent);
     }
 
     #[test]
@@ -436,9 +436,9 @@ mod tests {
     #[test]
     fn bsu_sets_synchronized_update_flag() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        assert!(term.modes.synchronized_update_since.is_none());
+        assert!(term.pane.modes.synchronized_update_since.is_none());
         term.process(b"\x1b[?2026h");
-        assert!(term.modes.synchronized_update_since.is_some());
+        assert!(term.pane.modes.synchronized_update_since.is_some());
     }
 
     #[test]
@@ -446,7 +446,7 @@ mod tests {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1b[?2026h");
         term.process(b"\x1b[?2026l");
-        assert!(term.modes.synchronized_update_since.is_none());
+        assert!(term.pane.modes.synchronized_update_since.is_none());
     }
 
     #[test]
@@ -454,11 +454,11 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?2026h\x1b[?2026s");
         let start = Some(Instant::now() - Duration::from_millis(50));
-        term.modes.synchronized_update_since = start;
+        term.pane.modes.synchronized_update_since = start;
         term.process(b"A\x1b[?2026hB");
-        assert_eq!(term.modes.synchronized_update_since, start);
+        assert_eq!(term.pane.modes.synchronized_update_since, start);
         term.process(b"\x1b[?2026rC");
-        assert_eq!(term.modes.synchronized_update_since, start);
+        assert_eq!(term.pane.modes.synchronized_update_since, start);
     }
 
     #[test]
@@ -482,7 +482,8 @@ mod tests {
         term.process(b"\x1b[?2026h\x1b[?2026$p");
         assert_eq!(term.take_pending_output(), b"\x1b[?2026;1$y");
 
-        term.modes.synchronized_update_since = Some(Instant::now() - SYNCHRONIZED_UPDATE_TIMEOUT);
+        term.pane.modes.synchronized_update_since =
+            Some(Instant::now() - SYNCHRONIZED_UPDATE_TIMEOUT);
         term.process(b"\x1b[?2026$p\x1b[?2026s\x1b[?2026l\x1b[?2026r\x1b[?2026$p");
         assert_eq!(term.take_pending_output(), b"\x1b[?2026;2$y\x1b[?2026;2$y");
     }

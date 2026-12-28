@@ -316,7 +316,7 @@ pub(crate) fn echo_editor_pty(
     let mut term = terminal41::test_support::TestTerm::new_80x24();
     term.set_shell_prompt_token(Some("keyboard-test"));
     term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
-    term.clipboard = clip41::Clipboard::in_memory();
+    term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
     let (mut host, events) = headless_host();
     let (pty, reader) = attach_echo_pty(&mut host, id, term.inner);
     std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config).enabled =

@@ -734,14 +734,14 @@ mod integration_tests {
         term.open_search();
         term.update_search(SearchAction::Append("\u{f0000}X"));
         term.refresh_search_for_test(None);
-        assert_eq!(term.search.matches().len(), 1);
-        let matched = term.search.matches()[0];
+        assert_eq!(term.view.search.matches().len(), 1);
+        let matched = term.view.search.matches()[0];
         assert_eq!((matched.start_col, matched.end_col), (0, 1));
 
         term.open_search();
         term.update_search(SearchAction::Append("\0"));
         term.refresh_search_for_test(None);
-        assert!(term.search.matches().is_empty());
+        assert!(term.view.search.matches().is_empty());
     }
 
     #[test]
@@ -886,13 +886,13 @@ mod integration_tests {
                 .any(|&pixel| pixel != 0)
         );
 
-        term.inner.protocol.limits.drcs_payload_bytes = 4;
+        term.inner.pane.protocol.limits.drcs_payload_bytes = 4;
         term.process(b"\x1bP1;0;1;6;0;2;16;0{ @??????\x1b\\");
         let rejected = crate::snapshot::snapshot_terminal(&mut term.inner);
         assert_eq!(rejected.drcs_generation, before.drcs_generation);
         assert!(Arc::ptr_eq(&rejected.drcs_glyphs, &before.drcs_glyphs));
 
-        term.inner.protocol.limits.drcs_payload_bytes = 128;
+        term.inner.pane.protocol.limits.drcs_payload_bytes = 128;
         term.process(b"\x1bP1;0;1;6;0;2;16;0{ @??????\x1b\\");
         let after = crate::snapshot::snapshot_terminal(&mut term.inner);
         assert_eq!(after.rows[0].cells, before.rows[0].cells);
@@ -906,7 +906,7 @@ mod integration_tests {
     #[test]
     fn tiny_glyphs_pay_for_each_variant_and_release_space_on_erase() {
         let mut term = TestTerm::new_80x24();
-        term.inner.protocol.limits.drcs_storage_bytes = 256 + 2 * (128 + 1);
+        term.inner.pane.protocol.limits.drcs_storage_bytes = 256 + 2 * (128 + 1);
         term.process(b"\x1bP1;1;1;1;0;2;1;0{ @~\x1b\\");
         term.process(b"\x1bP1;1;1;1;2;2;1;0{ @~;~\x1b\\");
         let before = term.drcs_render_glyphs();
@@ -944,7 +944,7 @@ mod integration_tests {
     #[test]
     fn decdld_over_budget_replacement_preserves_existing_glyph() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        term.inner.protocol.limits.drcs_storage_bytes =
+        term.inner.pane.protocol.limits.drcs_storage_bytes =
             super::BUFFER_OVERHEAD + super::GLYPH_OVERHEAD + 6 * 16;
         let geometry = DrcsGeometryClass::Col80Line24;
         let key = (geometry, 0);
@@ -964,7 +964,7 @@ mod integration_tests {
     #[test]
     fn decdld_rejected_download_does_not_shadow_working_font() {
         let mut term = TestTerm::new_80x24();
-        term.inner.protocol.limits.drcs_storage_bytes =
+        term.inner.pane.protocol.limits.drcs_storage_bytes =
             super::BUFFER_OVERHEAD + super::GLYPH_OVERHEAD + 6 * 16;
         term.process(b"\x1bP1;1;1;6;0;2;16;0{ @~\x1b\\");
         let before = crate::snapshot::snapshot_terminal(&mut term.inner);
@@ -1113,18 +1113,20 @@ mod integration_tests {
         term.process(b"\x1b[?64l");
         term.process(b"\x1b[2 P\x1b( @");
         term.process(b"\x1b[10;30Hw\x08\x1bMW");
-        let page2 = crate::screen::page_viewport(&term.active, &term.viewport, 2).unwrap();
+        let page2 =
+            crate::screen::page_viewport(&term.pane.active, &term.pane.viewport, 2).unwrap();
         assert_eq!(
-            term.active.grid.rows[page2.top + 9].cells[29]
+            term.pane.active.grid.rows[page2.top + 9].cells[29]
                 .chars()
                 .next()
                 .unwrap(),
             font41::encode_drcs_char((b'w' - b'!') as u16).unwrap()
         );
         term.process(b"\x1b[1;1;10;30;2;1;1;3$v");
-        let page3 = crate::screen::page_viewport(&term.active, &term.viewport, 3).unwrap();
+        let page3 =
+            crate::screen::page_viewport(&term.pane.active, &term.pane.viewport, 3).unwrap();
         assert_eq!(
-            term.active.grid.rows[page3.top + 9].cells[29]
+            term.pane.active.grid.rows[page3.top + 9].cells[29]
                 .chars()
                 .next()
                 .unwrap(),
@@ -1132,7 +1134,7 @@ mod integration_tests {
         );
         term.process(b"\x1b[3 P\x1b[7;8H:<\x08\x08\x0b/`");
         assert_eq!(
-            term.active.grid.rows[page3.top + 6].cells[7]
+            term.pane.active.grid.rows[page3.top + 6].cells[7]
                 .chars()
                 .next()
                 .unwrap(),

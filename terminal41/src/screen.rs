@@ -42,6 +42,7 @@ pub(super) use self::page_memory::page_rows;
 pub(super) use self::page_memory::page_viewport;
 pub(crate) use self::page_memory::resize_page_memory;
 pub(super) use self::page_memory::select_page;
+pub(super) use self::resize::ResizeScrollTarget;
 pub(super) use self::resize::resize_screen;
 use crate::ColorPalette;
 use crate::charset::CharsetState;
@@ -646,11 +647,37 @@ impl Screen {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ReadingPosition {
     top: u32,
     archived_rows: u64,
     active_rows_popped: usize,
     reset_epoch: u64,
+}
+
+impl ReadingPosition {
+    pub(crate) fn resolved_top(
+        self,
+        screen: &Screen,
+    ) -> Option<u32> {
+        if screen.is_alternate()
+            || page_memory_active(screen)
+            || screen.scrollback_reset_epoch != self.reset_epoch
+        {
+            return None;
+        }
+        let archived_evictions = screen.archive.row_base().saturating_sub(self.archived_rows);
+        let mut top = self.top.saturating_sub(archived_evictions as u32);
+        let active_start = screen.archive.rendered_rows() as u32;
+        if top >= active_start {
+            let active_evictions = screen
+                .grid
+                .total_popped
+                .saturating_sub(self.active_rows_popped);
+            top = active_start + (top - active_start).saturating_sub(active_evictions as u32);
+        }
+        Some(top)
+    }
 }
 
 pub(crate) fn reading_position(
@@ -676,27 +703,13 @@ pub(crate) fn restore_reading_position(
     offset: &mut u32,
     position: Option<ReadingPosition>,
 ) -> bool {
-    let Some(position) = position.filter(|pos| {
-        *offset != 0
-            && !screen.is_alternate()
-            && !page_memory_active(screen)
-            && screen.scrollback_reset_epoch == pos.reset_epoch
-    }) else {
+    let Some(top) = (*offset != 0)
+        .then_some(position)
+        .flatten()
+        .and_then(|pos| pos.resolved_top(screen))
+    else {
         return false;
     };
-    let archived_evictions = screen
-        .archive
-        .row_base()
-        .saturating_sub(position.archived_rows);
-    let mut top = position.top.saturating_sub(archived_evictions as u32);
-    let active_start = screen.archive.rendered_rows() as u32;
-    if top >= active_start {
-        let active_evictions = screen
-            .grid
-            .total_popped
-            .saturating_sub(position.active_rows_popped);
-        top = active_start + (top - active_start).saturating_sub(active_evictions as u32);
-    }
     let next_offset = rendered_scrollback_len(screen, viewport).saturating_sub(top);
     let changed = *offset != next_offset;
     *offset = next_offset;
@@ -1245,10 +1258,19 @@ mod integration_tests {
 
     fn visible_text(term: &Terminal) -> String {
         let mut s = String::new();
-        let rows = term.viewport.rows.min(term.active.grid.rows.len() as u32);
+        let rows = term
+            .pane
+            .viewport
+            .rows
+            .min(term.pane.active.grid.rows.len() as u32);
         for r in 0..rows {
-            let row =
-                view::visible_row(&term.active, &term.viewport, term.viewport_offset(), r).unwrap();
+            let row = view::visible_row(
+                &term.pane.active,
+                &term.pane.viewport,
+                term.viewport_offset(),
+                r,
+            )
+            .unwrap();
             for cell in &row.cells {
                 s.push_str(cell);
             }
@@ -1326,17 +1348,20 @@ mod integration_tests {
     fn hard_reset_breaks_the_soft_wrap_from_retained_scrollback() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"abcde\r\n");
-        assert!(term.active.grid.rows[0].wrapped);
+        assert!(term.pane.active.grid.rows[0].wrapped);
 
         term.process(b"\x1bcX");
-        let history_row = &term.active.grid.rows[0];
+        let history_row = &term.pane.active.grid.rows[0];
         assert_eq!(history_row.cells.concat(), "abcd");
         assert!(!history_row.wrapped);
         assert_eq!(history_row.wrap_end, None);
 
         term.resize(8, 2);
-        assert_eq!(term.active.grid.rows[0].cells.concat().trim_end(), "abcd");
-        assert_eq!(term.active.grid.rows[1].cells.concat().trim_end(), "X");
+        assert_eq!(
+            term.pane.active.grid.rows[0].cells.concat().trim_end(),
+            "abcd"
+        );
+        assert_eq!(term.pane.active.grid.rows[1].cells.concat().trim_end(), "X");
     }
 
     #[test]
@@ -1370,10 +1395,11 @@ mod integration_tests {
             }
             if archived {
                 term.process(b"\x1b]133;D;0\x07\x1b]133;A\x07$ ");
-                assert_eq!(term.active.archive.blocks().len(), 1);
+                assert_eq!(term.pane.active.archive.blocks().len(), 1);
             }
             let top = if archived { 3 } else { 2 };
-            let offset = super::rendered_scrollback_len(&term.active, &term.viewport) - top;
+            let offset =
+                super::rendered_scrollback_len(&term.pane.active, &term.pane.viewport) - top;
             term.set_viewport_offset(offset);
             assert!(top_line(&mut term).starts_with("02abcd"));
             term.resize(6, 3);
@@ -1470,9 +1496,9 @@ mod integration_tests {
             term.inner.update_search(SearchAction::Open);
             term.inner
                 .update_search_with_deadline(SearchAction::Append(text), utils41::Instant::now());
-            assert!(term.search.results_pending());
+            assert!(term.view.search.results_pending());
             term.inner.refresh_search_for_test(None);
-            assert_eq!(term.search.matches().len(), 1);
+            assert_eq!(term.view.search.matches().len(), 1);
 
             term.resize(3, 4);
             let first = term.visible_row(0);
@@ -1480,10 +1506,10 @@ mod integration_tests {
             assert_eq!(first.wrap_end, Some(2));
             assert_eq!(&first.cells[..2], &["界", ""]);
             term.inner.refresh_search_for_test(None);
-            assert_eq!(term.search.matches().len(), 1);
+            assert_eq!(term.view.search.matches().len(), 1);
             let start = start_selection(
-                &term.active,
-                &term.viewport,
+                &term.pane.active,
+                &term.pane.viewport,
                 term.viewport_offset(),
                 0,
                 0,
@@ -1492,14 +1518,14 @@ mod integration_tests {
             .unwrap();
             let selection = extend_selection(
                 &start,
-                &term.active,
-                &term.viewport,
+                &term.pane.active,
+                &term.pane.viewport,
                 term.viewport_offset(),
                 2,
                 last_row,
             );
             assert_eq!(
-                crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
+                crate::selection::selection_text(selection.as_ref(), &term.pane.active).as_deref(),
                 Some(text),
             );
             if last_row == 2 {
@@ -1514,7 +1540,7 @@ mod integration_tests {
             term.resize(16, 4);
             assert!(visible_row_text(&term, 0).starts_with(text));
             term.inner.refresh_search_for_test(None);
-            assert_eq!(term.search.matches().len(), 1);
+            assert_eq!(term.view.search.matches().len(), 1);
         }
     }
 
@@ -1538,8 +1564,8 @@ mod integration_tests {
         term.process(b"\x1b]133;A\x07$ cmd\x1b]133;B\x07\r\n\x1b]133;C\x07one\r\ntwo\r\nthree\r\nfour\r\nfive");
         let viewport_top = |term: &TestTerm| {
             crate::navigation::rendered_view_top(
-                &term.active,
-                &term.viewport,
+                &term.pane.active,
+                &term.pane.viewport,
                 term.viewport_offset(),
                 3,
             )
@@ -1550,7 +1576,7 @@ mod integration_tests {
         assert_eq!(viewport_top(&term), reading_top);
         term.process(b"\x1b]133;D;0\x07\r\n\x1b]133;A\x07$ ");
         assert_eq!(viewport_top(&term), reading_top);
-        assert_eq!(term.active.archive.blocks().len(), 1);
+        assert_eq!(term.pane.active.archive.blocks().len(), 1);
 
         term.set_viewport_offset(0);
         let live_top = viewport_top(&term);
@@ -1606,8 +1632,8 @@ mod integration_tests {
         term.process(b"\x1b#6ABC DEF");
         assert_eq!(term.visible_row(0).wrap_end, Some(4));
         let selection = start_selection(
-            &term.active,
-            &term.viewport,
+            &term.pane.active,
+            &term.pane.viewport,
             term.viewport_offset(),
             0,
             0,
@@ -1616,14 +1642,14 @@ mod integration_tests {
         .unwrap();
         let selection = extend_selection(
             &selection,
-            &term.active,
-            &term.viewport,
+            &term.pane.active,
+            &term.pane.viewport,
             term.viewport_offset(),
             2,
             1,
         );
         assert_eq!(
-            crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
+            crate::selection::selection_text(selection.as_ref(), &term.pane.active).as_deref(),
             Some("ABC DEF")
         );
         term.resize(10, 4);
@@ -1692,10 +1718,10 @@ mod integration_tests {
         assert_eq!(term.cell_char(0, 1), '\u{2500}');
         assert_eq!(term.cursor(), (0, 1));
         term.process(b"\x1b[2;4r\x1b[?6h\x1b[1;41m\x1b8q");
-        assert!(!term.active.origin_mode);
+        assert!(!term.pane.active.origin_mode);
         assert_eq!(term.cell_char(0, 0), 'q');
         assert!(term.visible_row(0).meta[0].attrs.is_empty());
-        assert_eq!(term.visible_row(0).meta[0].bg, term.colors.palette.bg);
+        assert_eq!(term.visible_row(0).meta[0].bg, term.pane.colors.palette.bg);
     }
 
     #[test]
@@ -1809,7 +1835,7 @@ mod integration_tests {
             assert_eq!(visible_row_text(&term, 0), "old ");
             assert_eq!(visible_row_text(&term, 1), "now ");
             if scrollback != 0 {
-                assert_eq!(term.active.grid.rows[0].cells(), &["l", "o", "g", " "]);
+                assert_eq!(term.pane.active.grid.rows[0].cells(), &["l", "o", "g", " "]);
             }
         }
     }
@@ -1841,8 +1867,8 @@ mod integration_tests {
 
         assert_eq!(visible_row_text(&term, 1), "  bc  Z ");
         let start = start_selection(
-            &term.active,
-            &term.viewport,
+            &term.pane.active,
+            &term.pane.viewport,
             term.viewport_offset(),
             2,
             1,
@@ -1851,21 +1877,21 @@ mod integration_tests {
         .unwrap();
         let selection = extend_selection(
             &start,
-            &term.active,
-            &term.viewport,
+            &term.pane.active,
+            &term.pane.viewport,
             term.viewport_offset(),
             6,
             1,
         );
         assert_eq!(
-            crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
+            crate::selection::selection_text(selection.as_ref(), &term.pane.active).as_deref(),
             Some("bc  Z"),
         );
         term.inner.update_search(crate::view::SearchAction::Open);
         term.inner
             .update_search(crate::view::SearchAction::Append("bc  Z"));
         term.inner.refresh_search_for_test(None);
-        assert_eq!(term.search.matches().len(), 1);
+        assert_eq!(term.view.search.matches().len(), 1);
     }
 
     #[test]
@@ -1880,7 +1906,7 @@ mod integration_tests {
     }
 
     fn status_line_text(term: &Terminal) -> Option<String> {
-        view::status_line_row(&term.active).map(|row| row.cells.concat())
+        view::status_line_row(&term.pane.active).map(|row| row.cells.concat())
     }
 
     fn visible_row_text(
@@ -1894,7 +1920,7 @@ mod integration_tests {
         term: &TestTerm,
         row: usize,
     ) -> String {
-        term.active.grid.rows[row]
+        term.pane.active.grid.rows[row]
             .cells
             .iter()
             .map(|cell| cell.as_str())
@@ -1922,8 +1948,8 @@ mod integration_tests {
         term.process(b"\x1b[?1049h");
 
         assert!(term.on_alt_screen());
-        assert_eq!(term.active.cursor.row, 0);
-        assert_eq!(term.active.cursor.col, 5);
+        assert_eq!(term.pane.active.cursor.row, 0);
+        assert_eq!(term.pane.active.cursor.col, 5);
         assert!(
             !visible_text(&term).contains("hello"),
             "alt screen should be blank, got {:?}",
@@ -1937,8 +1963,8 @@ mod integration_tests {
 
         assert!(!term.on_alt_screen());
         assert!(visible_text(&term).contains("hello"));
-        assert_eq!(term.active.cursor.col, 5);
-        assert_eq!(term.active.cursor.row, 0);
+        assert_eq!(term.pane.active.cursor.col, 5);
+        assert_eq!(term.pane.active.cursor.row, 0);
     }
 
     #[test]
@@ -1953,18 +1979,18 @@ mod integration_tests {
     fn screen_switch_clears_selection() {
         let mut term = TestTerm::new(8, 4, 100, 16, 8);
         term.process(b"primary");
-        term.selection = start_selection(
-            &term.active,
-            &term.viewport,
+        term.view.selection = start_selection(
+            &term.pane.active,
+            &term.pane.viewport,
             term.viewport_offset(),
             0,
             0,
             SelectionMode::Char,
         );
-        term.selection = extend_selection(
-            term.selection.as_ref().unwrap(),
-            &term.active,
-            &term.viewport,
+        term.view.selection = extend_selection(
+            term.view.selection.as_ref().unwrap(),
+            &term.pane.active,
+            &term.pane.viewport,
             term.viewport_offset(),
             6,
             0,
@@ -1973,21 +1999,21 @@ mod integration_tests {
         term.process(b"\x1b[?1049h");
 
         assert!(term.on_alt_screen());
-        assert!(term.selection.is_none());
+        assert!(term.view.selection.is_none());
 
         term.process(b"alt");
-        term.selection = start_selection(
-            &term.active,
-            &term.viewport,
+        term.view.selection = start_selection(
+            &term.pane.active,
+            &term.pane.viewport,
             term.viewport_offset(),
             0,
             0,
             SelectionMode::Char,
         );
-        term.selection = extend_selection(
-            term.selection.as_ref().unwrap(),
-            &term.active,
-            &term.viewport,
+        term.view.selection = extend_selection(
+            term.view.selection.as_ref().unwrap(),
+            &term.pane.active,
+            &term.pane.viewport,
             term.viewport_offset(),
             2,
             0,
@@ -1997,26 +2023,26 @@ mod integration_tests {
         term.process(b"\x1b[?1049l");
 
         assert!(!term.on_alt_screen());
-        assert!(term.selection.is_none());
+        assert!(term.view.selection.is_none());
     }
 
     #[test]
     fn decssdt_uses_one_physical_row_for_status_line() {
         let mut term = TestTerm::new(8, 4, 100, 16, 8);
 
-        assert_eq!(term.viewport.rows, 4);
+        assert_eq!(term.pane.viewport.rows, 4);
         assert_eq!(term.total_rows(), 4);
 
         term.process(b"\x1b[2$~");
 
         assert!(term.status_line_visible());
-        assert_eq!(term.viewport.rows, 3);
+        assert_eq!(term.pane.viewport.rows, 3);
         assert_eq!(term.total_rows(), 4);
 
         term.process(b"\x1b[0$~");
 
         assert!(!term.status_line_visible());
-        assert_eq!(term.viewport.rows, 4);
+        assert_eq!(term.pane.viewport.rows, 4);
         assert_eq!(term.total_rows(), 4);
     }
 
@@ -2028,14 +2054,14 @@ mod integration_tests {
 
         assert!(!term.status_line_visible());
         assert_eq!(term.total_rows(), 1);
-        assert_eq!(term.viewport.rows, 1);
+        assert_eq!(term.pane.viewport.rows, 1);
         assert!(visible_text(&term).contains("main"));
 
         term.allow_host_resize();
         term.process(b"\x1b[24*|");
 
         assert!(term.status_line_visible());
-        assert_eq!(term.viewport.rows, 24);
+        assert_eq!(term.pane.viewport.rows, 24);
         assert_eq!(term.total_rows(), 25);
         assert_eq!(status_line_text(&term).unwrap().trim_end(), "status");
     }
@@ -2060,7 +2086,7 @@ mod integration_tests {
         term.process(b"\x1b[?47l");
         assert!(!term.status_line_visible());
         assert_eq!(term.total_rows(), 1);
-        assert_eq!(term.viewport.rows, 1);
+        assert_eq!(term.pane.viewport.rows, 1);
 
         term.resize(9, 2);
         assert_eq!(status_line_text(&term).unwrap().trim_end(), "primary");
@@ -2083,14 +2109,14 @@ mod integration_tests {
             Default::default(),
         );
 
-        assert_eq!(term.viewport.rows, 1);
-        assert!(!view::status_line_visible(&term.active));
+        assert_eq!(term.pane.viewport.rows, 1);
+        assert!(!view::status_line_visible(&term.pane.active));
         term.resize(8, 2);
-        assert_eq!(term.viewport.rows, 1);
-        assert!(view::status_line_visible(&term.active));
+        assert_eq!(term.pane.viewport.rows, 1);
+        assert!(view::status_line_visible(&term.pane.active));
         term.resize(8, 0);
-        assert_eq!(term.viewport.rows, 1);
-        assert!(!view::status_line_visible(&term.active));
+        assert_eq!(term.pane.viewport.rows, 1);
+        assert!(!view::status_line_visible(&term.pane.active));
     }
 
     #[test]
@@ -2130,11 +2156,11 @@ mod integration_tests {
 
         term.resize(5, 5);
 
-        assert_eq!(term.active.grid.rows.len(), 2);
-        assert_eq!(term.active.grid.rows[0].cells.concat(), "abc  ");
-        assert_eq!(term.active.grid.rows[1].cells.concat(), "def  ");
-        assert_eq!(term.active.cursor.row, 1);
-        assert_eq!(term.active.cursor.col, 3);
+        assert_eq!(term.pane.active.grid.rows.len(), 2);
+        assert_eq!(term.pane.active.grid.rows[0].cells.concat(), "abc  ");
+        assert_eq!(term.pane.active.grid.rows[1].cells.concat(), "def  ");
+        assert_eq!(term.pane.active.cursor.row, 1);
+        assert_eq!(term.pane.active.cursor.col, 3);
     }
 
     #[test]
@@ -2149,11 +2175,11 @@ mod integration_tests {
         ] {
             let mut term = TestTerm::new(10, 8, 100, 16, 8);
             term.process(b"old\x1b]133;A\x07>");
-            assert_eq!(term.active.grid.rows.len(), 1);
+            assert_eq!(term.pane.active.grid.rows.len(), 1);
             let cursor = term.cursor();
             term.process(image.as_bytes());
             assert_eq!(term.cursor(), cursor);
-            assert_eq!(term.active.grid.rows.len(), 1);
+            assert_eq!(term.pane.active.grid.rows.len(), 1);
 
             let snap = crate::snapshot::snapshot_terminal(&mut term);
             assert_eq!(snap.cursor, Some((2, 1)));
@@ -2164,13 +2190,16 @@ mod integration_tests {
                     .iter()
                     .all(|row| row.cells.iter().all(|cell| cell == " "))
             );
-            assert_eq!(view::cursor_viewport_row(&term.active, &term.viewport), 5);
+            assert_eq!(
+                view::cursor_viewport_row(&term.pane.active, &term.pane.viewport),
+                5
+            );
             let image = compact_block_images(&term).pop().unwrap();
             assert_eq!((image.screen_row, image.display_height), (2, 48));
             assert_eq!(image.clip_bottom_row, None);
 
             term.process(b"\r\x1b]133;A\x07next");
-            let block = term.active.archive.blocks().back().unwrap();
+            let block = term.pane.active.archive.blocks().back().unwrap();
             assert_eq!(block.grid.rows.len(), 3);
             assert_eq!(block.images.len(), 1);
             assert_eq!(term.cursor(), (0, 4));
@@ -2191,7 +2220,7 @@ mod integration_tests {
 
         term.process("\x1b[38;5;42;58;5;11m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
         let snap = crate::snapshot::snapshot_terminal(&mut term);
-        assert_eq!(term.active.grid.rows.len(), 1);
+        assert_eq!(term.pane.active.grid.rows.len(), 1);
         assert_eq!(term.cursor(), (0, 2));
         assert_eq!(snap.cursor, Some((2, 2)));
         assert_eq!(snap.rows.len(), 7);
@@ -2207,7 +2236,7 @@ mod integration_tests {
         term.process(b"\x1b[1;2H\x1b[X");
         assert_eq!(crate::snapshot::snapshot_terminal(&mut term).rows.len(), 3);
         assert!(compact_block_images(&term).is_empty());
-        assert_eq!(term.active.grid.rows.len(), 1);
+        assert_eq!(term.pane.active.grid.rows.len(), 1);
     }
 
     #[test]
@@ -2245,19 +2274,25 @@ mod integration_tests {
         let snap = crate::snapshot::snapshot_terminal(&mut term);
         assert_eq!(snap.rows.len(), 5);
         assert_eq!(snap.cursor, Some((0, 4)));
-        assert_eq!(term.active.archive.rendered_rows(), 2);
-        assert_eq!(term.active.grid.rows.len(), 1);
-        assert_eq!(view::rendered_rows_len(&term.active, &term.viewport), 7);
+        assert_eq!(term.pane.active.archive.rendered_rows(), 2);
+        assert_eq!(term.pane.active.grid.rows.len(), 1);
+        assert_eq!(
+            view::rendered_rows_len(&term.pane.active, &term.pane.viewport),
+            7
+        );
         assert!(compact_block_images(&term).iter().any(|image| {
             image.kitty_image_id == Some(8) && image.screen_row == 1 && image.screen_col == 1
         }));
 
         term.process(b"\x1b]133;A\x07new");
-        assert_eq!(term.active.archive.blocks()[0].grid.rows.len(), 1);
-        assert_eq!(term.active.archive.blocks()[1].grid.rows.len(), 1);
-        assert_eq!(term.active.grid.rows.len(), 1);
+        assert_eq!(term.pane.active.archive.blocks()[0].grid.rows.len(), 1);
+        assert_eq!(term.pane.active.archive.blocks()[1].grid.rows.len(), 1);
+        assert_eq!(term.pane.active.grid.rows.len(), 1);
         term.process(b"\x1b_Ga=d,d=i,i=42,p=11,q=2\x1b\\");
-        assert_eq!(view::rendered_rows_len(&term.active, &term.viewport), 5);
+        assert_eq!(
+            view::rendered_rows_len(&term.pane.active, &term.pane.viewport),
+            5
+        );
         assert!(compact_block_images(&term).is_empty());
     }
 
@@ -2267,16 +2302,19 @@ mod integration_tests {
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,r=20,C=1,q=2;/wAA/w==\x1b\\");
         assert_eq!(term.cursor(), (0, 0));
         assert_eq!(
-            super::active_block_rendered_rows_len_for_viewport(&term.active, &term.viewport),
+            super::active_block_rendered_rows_len_for_viewport(
+                &term.pane.active,
+                &term.pane.viewport
+            ),
             4
         );
 
         term.process(b"\x1b]133;A\x07next");
-        let block = term.active.archive.blocks().back().unwrap();
+        let block = term.pane.active.archive.blocks().back().unwrap();
         assert_eq!(block.grid.rows.len(), 4);
         assert_eq!(block.images.len(), 1);
-        assert_eq!(term.active.archive.rendered_rows(), 5);
-        assert_eq!(term.active.grid.rows.len(), 1);
+        assert_eq!(term.pane.active.archive.rendered_rows(), 5);
+        assert_eq!(term.pane.active.grid.rows.len(), 1);
         assert_eq!(term.cursor(), (0, 4));
 
         let image = compact_block_images(&term).pop().unwrap();
@@ -2294,10 +2332,10 @@ mod integration_tests {
     fn stationary_images_preserve_the_reading_position_while_growing_and_shrinking() {
         let mut term = TestTerm::new(10, 4, 100, 16, 8);
         term.process(b"zero\r\none\r\ntwo\r\nthree\x1b]133;A\x07next");
-        let viewport = term.viewport;
+        let viewport = term.pane.viewport;
         assert_eq!(term.scroll_viewport_up(1), 1);
         let top = crate::navigation::rendered_view_top(
-            &term.active,
+            &term.pane.active,
             &viewport,
             term.viewport_offset(),
             4,
@@ -2307,7 +2345,7 @@ mod integration_tests {
         assert_eq!(term.viewport_offset(), 4);
         assert_eq!(
             crate::navigation::rendered_view_top(
-                &term.active,
+                &term.pane.active,
                 &viewport,
                 term.viewport_offset(),
                 4
@@ -2319,7 +2357,7 @@ mod integration_tests {
         assert_eq!(term.viewport_offset(), 1);
         assert_eq!(
             crate::navigation::rendered_view_top(
-                &term.active,
+                &term.pane.active,
                 &viewport,
                 term.viewport_offset(),
                 4
@@ -2330,13 +2368,13 @@ mod integration_tests {
 
     fn compact_block_images(term: &TestTerm) -> Vec<crate::VisibleImage> {
         view::visible_images(
-            &term.active,
-            &term.viewport,
+            &term.pane.active,
+            &term.pane.viewport,
             term.viewport_offset(),
             term.cell_height(),
             term.cell_width(),
             term.kitty_images(),
-            &term.colors.palette,
+            &term.pane.colors.palette,
             utils41::Instant::now(),
         )
         .collect()
@@ -2345,17 +2383,22 @@ mod integration_tests {
     #[test]
     fn processing_bottom_aligns_short_history_after_trim_without_padding_state() {
         let mut term = TestTerm::new(5, 4, 100, 16, 8);
-        term.active.grid.rows.as_deque_mut_reset_index().truncate(2);
-        term.active.grid.rows[0].cells[0] = smol_str::SmolStr::new_inline("A");
-        term.active.grid.rows[1].cells[0] = smol_str::SmolStr::new_inline("B");
-        term.active.cursor.row = 1;
+        term.pane
+            .active
+            .grid
+            .rows
+            .as_deque_mut_reset_index()
+            .truncate(2);
+        term.pane.active.grid.rows[0].cells[0] = smol_str::SmolStr::new_inline("A");
+        term.pane.active.grid.rows[1].cells[0] = smol_str::SmolStr::new_inline("B");
+        term.pane.active.cursor.row = 1;
 
         term.process(b"\x1b[3J");
 
-        assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
+        assert_eq!(term.pane.active.grid.scrollback_len(&term.pane.viewport), 0);
         assert_eq!(visible_row_text(&term, 0), "A    ");
         assert_eq!(visible_row_text(&term, 1), "B    ");
-        assert_eq!(term.active.cursor.row, 1);
+        assert_eq!(term.pane.active.cursor.row, 1);
     }
 
     #[test]
@@ -2363,12 +2406,12 @@ mod integration_tests {
         let mut term = TestTerm::new(5, 4, 100, 16, 8);
         term.process(b"\x1b[1;1HAAAAA\x1b[2;1HBBBBB\x1b[3;1HCCCCC\x1b[4;1HDDDDD");
         term.process(b"\n");
-        assert_eq!(term.active.grid.scrollback_len(&term.viewport), 1);
+        assert_eq!(term.pane.active.grid.scrollback_len(&term.pane.viewport), 1);
 
         term.process(b"\x1b[3J");
 
-        assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
-        let viewport = term.viewport;
+        assert_eq!(term.pane.active.grid.scrollback_len(&term.pane.viewport), 0);
+        let viewport = term.pane.viewport;
         let scrolled = term.scroll_viewport_up(viewport.rows);
         assert_eq!(scrolled, 0);
     }
@@ -2381,8 +2424,8 @@ mod integration_tests {
 
         term.process(b"\x1b[H\x1b[2J\x1b[3J");
 
-        assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
-        assert_eq!(term.active.cursor.row, 0);
+        assert_eq!(term.pane.active.grid.scrollback_len(&term.pane.viewport), 0);
+        assert_eq!(term.pane.active.cursor.row, 0);
     }
 
     #[test]
@@ -2391,21 +2434,21 @@ mod integration_tests {
         term.process(
             b"old one\nold two\nold three\nold four\nold five\nold six\nold seven\nold eight\n",
         );
-        assert!(term.active.grid.scrollback_len(&term.viewport) > 0);
+        assert!(term.pane.active.grid.scrollback_len(&term.pane.viewport) > 0);
 
         term.process(
             b"\x1b]133;C\x07\x1b[?1l\x1b[H\x1b[2J\x1b[3J\x1b[?1h\x1b=\
               \x1b]0;\x07\x1b[6n\x1b]133;A\x07PS> \x1b]133;B\x07\x1b[?1h\x1b[6n",
         );
 
-        assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
-        let viewport = term.viewport;
+        assert_eq!(term.pane.active.grid.scrollback_len(&term.pane.viewport), 0);
+        let viewport = term.pane.viewport;
         let scrolled = term.scroll_viewport_up(viewport.rows);
         assert_eq!(scrolled, 0);
         term.set_viewport_offset(0);
         assert_eq!(visible_row_text(&term, 0), "PS>                     ");
         assert_eq!(visible_row_text(&term, 3), "                        ");
-        assert_eq!(term.active.cursor.row, 0);
+        assert_eq!(term.pane.active.cursor.row, 0);
     }
 
     #[test]
@@ -2415,12 +2458,12 @@ mod integration_tests {
 
         term.process(b"\x1b[H\x1b[2J\x1b[3J\x1b[4;1HBOT");
 
-        assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
+        assert_eq!(term.pane.active.grid.scrollback_len(&term.pane.viewport), 0);
         assert_eq!(visible_row_text(&term, 0), "     ");
         assert_eq!(visible_row_text(&term, 1), "     ");
         assert_eq!(visible_row_text(&term, 2), "     ");
         assert_eq!(visible_row_text(&term, 3), "BOT  ");
-        assert_eq!(term.active.cursor.row, 3);
+        assert_eq!(term.pane.active.cursor.row, 3);
     }
 
     #[test]
@@ -2430,7 +2473,9 @@ mod integration_tests {
 
         term.process(b"\x1b[?1h\x1b=\x1b[?25l\x1b[H\x1b[2Jtop\r\nTasks");
 
-        assert!(term.active.grid.scrollback_len(&term.viewport) < term.viewport.rows);
+        assert!(
+            term.pane.active.grid.scrollback_len(&term.pane.viewport) < term.pane.viewport.rows
+        );
         assert_eq!(visible_row_text(&term, 0), "top       ");
         assert_eq!(visible_row_text(&term, 1), "Tasks     ");
         assert_eq!(visible_row_text(&term, 2), "          ");
@@ -2443,25 +2488,30 @@ mod integration_tests {
 
         term.process(b"\x1b[H\x1b[2J");
 
-        assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
-        assert_eq!(term.active.cursor.row, 0);
+        assert_eq!(term.pane.active.grid.scrollback_len(&term.pane.viewport), 0);
+        assert_eq!(term.pane.active.cursor.row, 0);
     }
 
     #[test]
     fn processing_does_not_pad_short_alt_screen_history() {
         let mut term = TestTerm::new(5, 4, 100, 16, 8);
         term.process(b"\x1b[?1049h");
-        term.active.grid.rows.as_deque_mut_reset_index().truncate(2);
-        term.active.grid.rows[0].cells[0] = smol_str::SmolStr::new_inline("A");
-        term.active.grid.rows[1].cells[0] = smol_str::SmolStr::new_inline("B");
-        term.active.cursor.row = 1;
+        term.pane
+            .active
+            .grid
+            .rows
+            .as_deque_mut_reset_index()
+            .truncate(2);
+        term.pane.active.grid.rows[0].cells[0] = smol_str::SmolStr::new_inline("A");
+        term.pane.active.grid.rows[1].cells[0] = smol_str::SmolStr::new_inline("B");
+        term.pane.active.cursor.row = 1;
 
         term.process(b"\x1b[3J");
 
-        assert_eq!(term.active.grid.rows.len(), 2);
+        assert_eq!(term.pane.active.grid.rows.len(), 2);
         assert_eq!(grid_row_text(&term, 0), "A    ");
         assert_eq!(grid_row_text(&term, 1), "B    ");
-        assert_eq!(term.active.cursor.row, 1);
+        assert_eq!(term.pane.active.cursor.row, 1);
     }
 
     #[test]
@@ -2482,7 +2532,7 @@ mod integration_tests {
             assert_eq!(visible_row_text(&term, 0), first, "{command:?}");
             assert_eq!(visible_row_text(&term, 1), second, "{command:?}");
             assert_eq!(visible_row_text(&term, 4), "     ", "{command:?}");
-            assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
+            assert_eq!(term.pane.active.grid.scrollback_len(&term.pane.viewport), 0);
         }
     }
 
@@ -2503,7 +2553,7 @@ mod integration_tests {
             for (row, expected) in expected_rows.into_iter().enumerate() {
                 assert_eq!(visible_row_text(&term, row as u32), expected, "{command:?}");
             }
-            assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
+            assert_eq!(term.pane.active.grid.scrollback_len(&term.pane.viewport), 0);
         }
     }
 
@@ -2573,8 +2623,8 @@ mod integration_tests {
             term.process(edit);
 
             let start = start_selection(
-                &term.active,
-                &term.viewport,
+                &term.pane.active,
+                &term.pane.viewport,
                 term.viewport_offset(),
                 0,
                 0,
@@ -2583,21 +2633,21 @@ mod integration_tests {
             .unwrap();
             let selection = extend_selection(
                 &start,
-                &term.active,
-                &term.viewport,
+                &term.pane.active,
+                &term.pane.viewport,
                 term.viewport_offset(),
                 0,
                 1,
             );
             assert_eq!(
-                crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
+                crate::selection::selection_text(selection.as_ref(), &term.pane.active).as_deref(),
                 Some(expected),
             );
             term.inner.update_search(crate::view::SearchAction::Open);
             term.inner
                 .update_search(crate::view::SearchAction::Append(expected));
             term.inner.refresh_search_for_test(None);
-            assert_eq!(term.search.matches().len(), 1);
+            assert_eq!(term.view.search.matches().len(), 1);
             term.resize(10, 4);
             assert_eq!(visible_row_text(&term, 0).trim_end(), expected);
         }
@@ -2697,7 +2747,7 @@ mod integration_tests {
 
             term.process(command);
 
-            assert_eq!(term.active.grid.scrollback_len(&term.viewport), 1);
+            assert_eq!(term.pane.active.grid.scrollback_len(&term.pane.viewport), 1);
             assert_eq!(grid_row_text(&term, 0), "AAAAA");
             assert_eq!(visible_row_text(&term, 0), "BBBBB");
             assert_eq!(visible_row_text(&term, 1), "     ");
@@ -2713,7 +2763,7 @@ mod integration_tests {
 
         term.process(b"\x1b[S");
 
-        assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
+        assert_eq!(term.pane.active.grid.scrollback_len(&term.pane.viewport), 0);
         assert_eq!(visible_row_text(&term, 0), "BBBBB");
         assert_eq!(visible_row_text(&term, 4), "     ");
     }
@@ -2732,8 +2782,8 @@ mod integration_tests {
         direct.process(b"\r\n");
         requested.process(b"\r\n\x1b[24t\r\n");
 
-        let direct_row = direct.active.images.values().next().unwrap().row;
-        let requested_row = requested.active.images.values().next().unwrap().row;
+        let direct_row = direct.pane.active.images.values().next().unwrap().row;
+        let requested_row = requested.pane.active.images.values().next().unwrap().row;
         assert_eq!(direct_row, 21);
         assert_eq!(requested_row, direct_row);
         assert_eq!(visible_row_text(&requested, requested_row as u32), "image");
@@ -2746,10 +2796,10 @@ mod integration_tests {
         for (row, url) in [(0, "https://one.example"), (1, "https://two.example")] {
             assert_eq!(
                 crate::view::rendered_hyperlink_at(
-                    &term.active,
-                    &term.viewport,
+                    &term.pane.active,
+                    &term.pane.viewport,
                     term.viewport_offset(),
-                    &term.hyperlinks,
+                    &term.pane.hyperlinks,
                     row,
                     0
                 ),
@@ -2766,8 +2816,8 @@ mod integration_tests {
 
         assert_eq!(term.hyperlink_at(0, 0), Some("https://example.com"));
         let blank_row = crate::selection::active_screen_row_at_viewport_row(
-            &term.active,
-            &term.viewport,
+            &term.pane.active,
+            &term.pane.viewport,
             term.viewport_offset(),
             4,
         )
@@ -2783,7 +2833,7 @@ mod integration_tests {
 
         term.process(b"\x1b[H\x1b[M");
 
-        assert_eq!(term.active.grid.scrollback_len(&term.viewport), 1);
+        assert_eq!(term.pane.active.grid.scrollback_len(&term.pane.viewport), 1);
         assert_eq!(grid_row_text(&term, 0), "AAAAA");
         assert_eq!(visible_row_text(&term, 0), "BBBBB");
         assert_eq!(visible_row_text(&term, 4), "     ");
@@ -2794,8 +2844,8 @@ mod integration_tests {
         let mut term = TestTerm::new(5, 4, 100, 16, 8);
         term.process(b"\x1b[1;1HAAAAA\x1b[2;1HBBBBB\x1b[3;1HCCCCC\x1b[4;1HDDDDD");
         let start = start_selection(
-            &term.active,
-            &term.viewport,
+            &term.pane.active,
+            &term.pane.viewport,
             term.viewport_offset(),
             0,
             3,
@@ -2804,14 +2854,14 @@ mod integration_tests {
         .unwrap();
         let selection = extend_selection(
             &start,
-            &term.active,
-            &term.viewport,
+            &term.pane.active,
+            &term.pane.viewport,
             term.viewport_offset(),
             4,
             3,
         );
         assert_eq!(
-            crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
+            crate::selection::selection_text(selection.as_ref(), &term.pane.active).as_deref(),
             Some("DDDDD"),
         );
         term.set_selection(selection);
@@ -2819,7 +2869,7 @@ mod integration_tests {
         term.process(b"\x1b[1;3r\x1b[3;1H\n");
 
         assert!(term.selection().is_none());
-        assert_eq!(term.active.grid.scrollback_len(&term.viewport), 1);
+        assert_eq!(term.pane.active.grid.scrollback_len(&term.pane.viewport), 1);
         assert_eq!(grid_row_text(&term, 0), "AAAAA");
         assert_eq!(visible_row_text(&term, 0), "BBBBB");
         assert_eq!(visible_row_text(&term, 1), "CCCCC");
@@ -2835,7 +2885,7 @@ mod integration_tests {
 
         term.process(b"\x1b[1;3r\x1b[3;1H\n");
 
-        assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
+        assert_eq!(term.pane.active.grid.scrollback_len(&term.pane.viewport), 0);
         assert_eq!(visible_row_text(&term, 0), "BBBBB");
         assert_eq!(visible_row_text(&term, 1), "CCCCC");
         assert_eq!(visible_row_text(&term, 2), "     ");
@@ -2858,8 +2908,8 @@ mod integration_tests {
             "primary content lost through resize: {:?}",
             flat
         );
-        assert_eq!(term.viewport.cols, 12);
-        assert_eq!(term.viewport.rows, 5);
+        assert_eq!(term.pane.viewport.cols, 12);
+        assert_eq!(term.pane.viewport.rows, 5);
 
         let mut term = TestTerm::new(8, 3, 100, 16, 8);
         term.process(b"abcdef\x1b[?1049hALT");
@@ -2917,7 +2967,7 @@ mod integration_tests {
         for _ in 0..10 {
             term.process(b"line\n");
         }
-        assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
+        assert_eq!(term.pane.active.grid.scrollback_len(&term.pane.viewport), 0);
     }
 
     #[test]
@@ -2926,13 +2976,13 @@ mod integration_tests {
         term.process(b"\x1b[3;5H");
         term.process(b"\x1b[31m");
         term.process(b"\x1b7");
-        let saved_fg = term.active.pen.fg;
+        let saved_fg = term.pane.active.pen.fg;
         term.process(b"\x1b[1;1H\x1b[32m");
         term.process(b"\x1b8");
 
-        assert_eq!(term.active.cursor.row, 2);
-        assert_eq!(term.active.cursor.col, 4);
-        assert_eq!(term.active.pen.fg, saved_fg);
+        assert_eq!(term.pane.active.cursor.row, 2);
+        assert_eq!(term.pane.active.cursor.col, 4);
+        assert_eq!(term.pane.active.pen.fg, saved_fg);
     }
 
     #[test]
@@ -2943,9 +2993,9 @@ mod integration_tests {
         term.process(b"\x1b[1;1H");
         term.process(b"\x1b[?47l");
 
-        assert_eq!(term.active.cursor.row, 0);
-        assert_eq!(term.active.cursor.col, 0);
-        assert!(term.active.saved_cursor.is_none());
+        assert_eq!(term.pane.active.cursor.row, 0);
+        assert_eq!(term.pane.active.cursor.col, 0);
+        assert!(term.pane.active.saved_cursor.is_none());
     }
 
     #[test]
@@ -2959,7 +3009,7 @@ mod integration_tests {
         assert!(!term.on_alt_screen());
         term.process(b"\x1b[?1049h");
 
-        assert!(!term.active.images.contains_key(&id));
+        assert!(!term.pane.active.images.contains_key(&id));
     }
 
     #[test]
@@ -2971,15 +3021,18 @@ mod integration_tests {
         term.process(b"\x1b[?1049l");
         term.process(b"\x1b[?1049h");
 
-        assert_eq!(term.active.cursor.row, 0);
-        assert_eq!(term.active.cursor.col, 0);
-        assert_eq!(term.active.pen.fg, term.colors.palette.fg);
-        assert_eq!(term.active.pen.fg_index, ColorSource::Default);
-        assert_eq!(term.active.pen.bg, term.colors.palette.bg);
-        assert_eq!(term.active.pen.bg_index, ColorSource::Default);
-        assert_eq!(term.active.pen.attrs, font41::attrs::CellAttrs::default());
-        assert_eq!(term.active.pen.underline_color, None);
-        assert!(term.active.cursor_visible);
+        assert_eq!(term.pane.active.cursor.row, 0);
+        assert_eq!(term.pane.active.cursor.col, 0);
+        assert_eq!(term.pane.active.pen.fg, term.pane.colors.palette.fg);
+        assert_eq!(term.pane.active.pen.fg_index, ColorSource::Default);
+        assert_eq!(term.pane.active.pen.bg, term.pane.colors.palette.bg);
+        assert_eq!(term.pane.active.pen.bg_index, ColorSource::Default);
+        assert_eq!(
+            term.pane.active.pen.attrs,
+            font41::attrs::CellAttrs::default()
+        );
+        assert_eq!(term.pane.active.pen.underline_color, None);
+        assert!(term.pane.active.cursor_visible);
     }
 
     #[test]
@@ -2994,7 +3047,7 @@ mod integration_tests {
         assert_eq!(term.row_text(0), "MAIN    ");
         assert_eq!(status_line_text(&term).unwrap().trim_end(), "");
 
-        let status = term.active.status_line.as_ref().unwrap();
+        let status = term.pane.active.status_line.as_ref().unwrap();
         assert_eq!(
             status
                 .row
@@ -3002,15 +3055,21 @@ mod integration_tests {
                 .iter()
                 .map(|cell| cell.bg)
                 .collect::<Vec<_>>(),
-            [term.colors.palette.status_line_bg(); 8]
+            [term.pane.colors.palette.status_line_bg(); 8]
         );
         assert_eq!(status.saved_cursor, None);
 
         term.process(b"\x1b[1$}\x1b[b\x1b8NEW");
         assert_eq!(status_line_text(&term).unwrap().trim_end(), "NEW");
-        let status = term.active.status_line.as_ref().unwrap();
-        assert_eq!(status.row.meta[0].fg, term.colors.palette.status_line_fg());
-        assert_eq!(status.row.meta[0].bg, term.colors.palette.status_line_bg());
+        let status = term.pane.active.status_line.as_ref().unwrap();
+        assert_eq!(
+            status.row.meta[0].fg,
+            term.pane.colors.palette.status_line_fg()
+        );
+        assert_eq!(
+            status.row.meta[0].bg,
+            term.pane.colors.palette.status_line_bg()
+        );
         assert_eq!(status.row.meta[0].attrs, CellAttrs::empty());
         assert_eq!(status.row.meta[0].underline_color, None);
         assert_eq!(status.row.meta[0].link, None);
@@ -3059,9 +3118,9 @@ mod integration_tests {
             term.process(b"\x1b[?1049lQ");
             assert_eq!(term.cursor(), (0, 2));
             assert_eq!(term.row_text(0), "PQ  ");
-            assert_eq!(term.active.pen.fg_index, ColorSource::Indexed(1));
-            assert_eq!(term.active.pen.bg_index, ColorSource::Indexed(196));
-            assert!(term.active.pen.attrs.contains(CellAttrs::BOLD));
+            assert_eq!(term.pane.active.pen.fg_index, ColorSource::Indexed(1));
+            assert_eq!(term.pane.active.pen.bg_index, ColorSource::Indexed(196));
+            assert!(term.pane.active.pen.attrs.contains(CellAttrs::BOLD));
 
             term.process(b"\x1b[2K");
             assert_eq!(
@@ -3096,7 +3155,7 @@ mod integration_tests {
     fn alt_screen_47_and_1047_keep_their_buffer_switch_semantics() {
         let mut term = TestTerm::new(4, 3, 0, 16, 8);
         term.process(b"\x1b[?47h\x1b[46m\x1b[2KA\x1b[?47l\x1b[?47h");
-        let bg = term.colors.palette.indexed_color(6);
+        let bg = term.pane.colors.palette.indexed_color(6);
         assert_eq!(term.row_text(0), "A   ");
         assert_eq!(
             term.visible_row(0)
@@ -3122,11 +3181,11 @@ mod integration_tests {
     #[test]
     fn dectcem_hides_and_shows_cursor() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
-        assert!(term.active.cursor_visible, "default must be visible");
+        assert!(term.pane.active.cursor_visible, "default must be visible");
         term.process(b"\x1b[?25l");
-        assert!(!term.active.cursor_visible);
+        assert!(!term.pane.active.cursor_visible);
         term.process(b"\x1b[?25h");
-        assert!(term.active.cursor_visible);
+        assert!(term.pane.active.cursor_visible);
     }
 
     #[test]
@@ -3134,9 +3193,9 @@ mod integration_tests {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b[?25l");
         term.process(b"\x1b[?1049h");
-        assert!(term.active.cursor_visible);
+        assert!(term.pane.active.cursor_visible);
         term.process(b"\x1b[?1049l");
-        assert!(!term.active.cursor_visible);
+        assert!(!term.pane.active.cursor_visible);
     }
 
     #[test]
@@ -3145,9 +3204,9 @@ mod integration_tests {
         term.process(b"hello\x1b[5;5H");
         term.process(b"\x1bc");
 
-        assert_eq!(term.active.cursor.row, 0);
-        assert_eq!(term.active.cursor.col, 0);
-        for r in term.active.grid.rows.iter().rev().take(3) {
+        assert_eq!(term.pane.active.cursor.row, 0);
+        assert_eq!(term.pane.active.cursor.col, 0);
+        for r in term.pane.active.grid.rows.iter().rev().take(3) {
             assert_eq!(r.content_len(), 0);
         }
     }
@@ -3178,16 +3237,16 @@ mod integration_tests {
         term.process(b"\x1b[2J\x1b[H");
 
         assert!(
-            term.inner.active.grid.rows.len() >= term.inner.viewport.rows as usize,
+            term.inner.pane.active.grid.rows.len() >= term.inner.pane.viewport.rows as usize,
             "active grid shorter than viewport: len={} rows={}",
-            term.inner.active.grid.rows.len(),
-            term.inner.viewport.rows
+            term.inner.pane.active.grid.rows.len(),
+            term.inner.pane.viewport.rows
         );
-        for row in 0..term.inner.viewport.rows {
+        for row in 0..term.inner.pane.viewport.rows {
             assert!(
                 view::visible_row(
-                    &term.inner.active,
-                    &term.inner.viewport,
+                    &term.inner.pane.active,
+                    &term.inner.pane.viewport,
                     term.inner.viewport_offset(),
                     row
                 )
@@ -3205,10 +3264,10 @@ mod integration_tests {
         term.process(b"\x1b[?25l");
         term.process(b"\x1bc");
 
-        assert!(!term.modes.bracketed_paste);
-        assert!(!term.modes.focus_reporting);
-        assert_eq!(term.modes.mouse_tracking, MouseTracking::Off);
-        assert!(term.active.cursor_visible);
+        assert!(!term.pane.modes.bracketed_paste);
+        assert!(!term.pane.modes.focus_reporting);
+        assert_eq!(term.pane.modes.mouse_tracking, MouseTracking::Off);
+        assert!(term.pane.active.cursor_visible);
     }
 
     #[test]
@@ -3217,12 +3276,12 @@ mod integration_tests {
         for _ in 0..5 {
             term.process(b"x\r\n");
         }
-        let rows_before = term.active.grid.rows.len();
+        let rows_before = term.pane.active.grid.rows.len();
         assert!(rows_before > 2, "setup should have produced scrollback");
 
         term.process(b"\x1bc");
 
-        assert_eq!(term.active.grid.rows.len(), rows_before);
+        assert_eq!(term.pane.active.grid.rows.len(), rows_before);
     }
 
     #[test]
@@ -3243,7 +3302,7 @@ mod integration_tests {
         );
 
         term.process(b"\x1b[3J");
-        assert!(term.active.archive.blocks().is_empty());
+        assert!(term.pane.active.archive.blocks().is_empty());
     }
 
     #[test]
@@ -3252,9 +3311,9 @@ mod integration_tests {
             let mut term = TestTerm::new_80x24();
             term.process(b"\x1b]9;4;1;50\x07");
             term.process(b"\x1b[!p");
-            assert_eq!(term.activity.for_tab().unwrap().progress, Some(50));
+            assert_eq!(term.pane.activity.for_tab().unwrap().progress, Some(50));
             term.process(reset);
-            assert!(term.activity.for_tab().is_none());
+            assert!(term.pane.activity.for_tab().is_none());
         }
     }
 

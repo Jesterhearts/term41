@@ -188,10 +188,10 @@ mod tests {
     fn top_origin_partial_scroll_does_not_move_page_backing_rows() {
         let mut term = TestTerm::new(8, 4, 10, 16, 8);
         term.process(b"\x1b[1U\x1b[HNEXT\x1b[1VA\r\nB\r\nC\r\nD\x1b[1;3r");
-        let rows_before = term.active.grid.rows.len();
+        let rows_before = term.pane.active.grid.rows.len();
 
         term.process(b"\x1b[2S");
-        assert_eq!(term.active.grid.rows.len(), rows_before);
+        assert_eq!(term.pane.active.grid.rows.len(), rows_before);
         assert_eq!(term.row_text(0).trim_end(), "C");
         assert_eq!(term.row_text(3).trim_end(), "D");
 
@@ -215,6 +215,6 @@ mod tests {
             rows(&term),
             ["0aaa0 ", "1   1 ", "2   2 ", "3ddd3 ", "4eee4 "]
         );
-        assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
+        assert_eq!(term.pane.active.grid.scrollback_len(&term.pane.viewport), 0);
     }
 }

@@ -321,13 +321,13 @@ fn shell_input_adoption(
 ) -> ShellInputAdoption {
     if terminal.on_alt_screen()
         || matches!(
-            terminal.metadata.shell_integration_phase,
+            terminal.pane().metadata.shell_integration_phase,
             ShellIntegrationPhase::Output | ShellIntegrationPhase::Finished
         )
     {
         return ShellInputAdoption::Suspend;
     }
-    if terminal.metadata.shell_integration_phase != ShellIntegrationPhase::Command {
+    if terminal.pane().metadata.shell_integration_phase != ShellIntegrationPhase::Command {
         return ShellInputAdoption::Keep;
     }
     let Some(prompt) = terminal.shell_prompt_id() else {
@@ -590,7 +590,7 @@ fn capture_shell_sync_mode(
     }
     Ok(ShellSyncMode {
         prompt,
-        bracketed_paste: terminal.modes.bracketed_paste,
+        bracketed_paste: terminal.pane().modes.bracketed_paste,
         bash_multiline_replay: terminal.bash_multiline_replay(),
         app_cursor: terminal41::view::app_cursor_keys(terminal.active()),
     })
@@ -720,7 +720,7 @@ fn commit_shell_edit(
         return Err(ShellSyncAbort::Write(PASTE_TARGET_CHANGED));
     }
     if terminal.shell_prompt_id() != mode.prompt
-        || terminal.modes.bracketed_paste != mode.bracketed_paste
+        || terminal.pane().modes.bracketed_paste != mode.bracketed_paste
         || (replace && !terminal.bash_multiline_replay())
         || terminal41::view::app_cursor_keys(terminal.active()) != mode.app_cursor
     {
@@ -833,7 +833,7 @@ pub(super) fn editor_paste_uses_terminal_brackets(
     target: &InputEndpoint,
     terminal: &Terminal,
 ) -> bool {
-    target.shell_editor.shell == Some(hooks41::Shell::Fish) && terminal.modes.bracketed_paste
+    target.shell_editor.shell == Some(hooks41::Shell::Fish) && terminal.pane().modes.bracketed_paste
 }
 
 fn confirm_shell_edit(target: &mut InputEndpoint) {
@@ -1090,7 +1090,7 @@ pub(super) mod tests {
             {
                 let terminal = endpoint.terminal.lock();
                 assert!(terminal.trusted_shell_prompt(), "{output:?}");
-                assert!(terminal.modes.bracketed_paste, "{output:?}");
+                assert!(terminal.pane().modes.bracketed_paste, "{output:?}");
                 assert!(!terminal.bash_multiline_replay(), "{ble_env}: {output:?}");
             }
             endpoint.shell_editor.shell = Some(hooks41::Shell::Bash);

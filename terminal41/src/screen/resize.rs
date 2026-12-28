@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use super::ReadingPosition;
 use super::Screen;
 use super::active_budget_rows;
 use super::cancel_saved_interior_margin_wrap;
@@ -20,11 +21,18 @@ use crate::screen::placement::PlacedImage;
 use crate::screen::placement::prune_missing_parents;
 use crate::screen::placement::rebase_images_after_front_trim;
 
+#[derive(Clone, Copy)]
+pub(crate) struct ResizeScrollTarget {
+    pub(crate) offset: u32,
+    pub(crate) saved_reading: Option<ReadingPosition>,
+}
+
 /// Resize a single screen to new dimensions.
 ///
 /// Reflows history and wrapped screens on width changes. Page-memory rows
 /// and live rows with autowrap disabled keep their positions and clip at the
 /// new width. The cursor stays in the viewport and the scroll region is reset.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resize_screen(
     screen: &mut Screen,
     old_cols: u32,
@@ -32,14 +40,42 @@ pub(crate) fn resize_screen(
     new_cols: u32,
     new_rows: u32,
     positions: &mut Vec<ReflowPosition>,
-    scroll_offset: Option<&mut u32>,
+    scroll_targets: &mut [ResizeScrollTarget],
+    track_erased_sized: bool,
 ) -> Option<super::page_memory::PageRowMap> {
+    let prev_mutated_rows = std::mem::take(&mut screen.grid.edits.mutated_rows);
     screen.grapheme_continuation = false;
     resize_status_line(screen, new_cols);
-    grid::sized::erase_outside_size(&mut screen.grid, 0, usize::MAX, new_rows);
-    screen
-        .archive
-        .erase_unfit_sized_text(new_rows, &mut screen.grid.edits);
+    if track_erased_sized {
+        let active_doc_origin = super::active_document_offset(screen);
+        let popped = screen.grid.total_popped;
+        let mut erased = std::mem::take(&mut screen.grid.edits.erased_sized_cells);
+        grid::sized::erase_outside_size_with(
+            &mut screen.grid,
+            0,
+            usize::MAX,
+            new_rows,
+            |local, cols| {
+                let doc_row = active_doc_origin + (popped + local) as u64;
+                erased.push((doc_row, cols));
+            },
+        );
+        screen.grid.edits.erased_sized_cells = erased;
+    } else {
+        grid::sized::erase_outside_size(&mut screen.grid, 0, usize::MAX, new_rows);
+    }
+    let track_archive_watch =
+        old_cols == new_cols && new_rows < old_rows && screen.grid.edits.cell_watch.is_some();
+    screen.archive.erase_unfit_sized_text(
+        new_rows,
+        &mut screen.grid.edits,
+        track_erased_sized,
+        track_archive_watch,
+    );
+    // Restore any pre-resize mutated_rows now that erase_outside_size (tracked
+    // separately via erased_sized_cells) has finished, so subsequent scrollback
+    // trims during resize keep their split sized-glyph damage.
+    screen.grid.edits.mutated_rows = prev_mutated_rows;
 
     let old_viewport = Viewport {
         rows: old_rows,
@@ -52,37 +88,69 @@ pub(crate) fn resize_screen(
         top: 0,
     };
     prepare_margin_reset(screen, &old_viewport);
-    let top = scroll_offset
-        .as_deref()
-        .copied()
-        .and_then(|offset| reading_position(screen, &old_viewport, offset))
-        .map(|position| position.top as usize);
     let completed_rows = screen.archive.rendered_rows();
-    let mut active_top = top.and_then(|row| row.checked_sub(completed_rows));
+    let has_scrolled = scroll_targets.iter().any(|target| target.offset != 0);
+    let tops: Vec<Option<usize>> = if has_scrolled {
+        scroll_targets
+            .iter()
+            .map(|target| {
+                if target.offset == 0 {
+                    return None;
+                }
+                if let Some(saved) = target.saved_reading {
+                    saved.resolved_top(screen).map(|top| top as usize)
+                } else {
+                    reading_position(screen, &old_viewport, target.offset)
+                        .map(|pos| pos.top as usize)
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut active_tops: Vec<Option<usize>> = tops
+        .iter()
+        .map(|top| top.and_then(|row| row.checked_sub(completed_rows)))
+        .collect();
     let page_map = if let Some(page_rows) = page_rows(screen) {
         resize_page_grid(screen, &old_viewport, &new_viewport, page_rows)
     } else {
-        active_top = resize_scrolling_grid(
-            screen, old_cols, old_rows, new_cols, new_rows, positions, active_top,
+        resize_scrolling_grid(
+            screen,
+            old_cols,
+            old_rows,
+            new_cols,
+            new_rows,
+            positions,
+            &mut active_tops,
         );
         None
     };
-    let archived_top = top.filter(|&row| row < completed_rows);
-    let archived_top = if new_cols != old_cols {
+    let mut archived_tops: Vec<Option<usize>> = tops
+        .iter()
+        .map(|top| top.filter(|&row| row < completed_rows))
+        .collect();
+    if new_cols != old_cols {
         let active_rows = active_budget_rows(screen, &new_viewport);
         let max_rows = new_rows as usize + screen.grid.scrollback_limit as usize;
         screen
             .archive
-            .reflow(new_cols, active_rows, max_rows, archived_top)
-    } else {
-        archived_top
-    };
-    if top.is_some()
-        && let Some(offset) = scroll_offset
-    {
-        let mapped_top =
-            archived_top.unwrap_or(screen.archive.rendered_rows() + active_top.unwrap_or(0));
-        *offset = rendered_scrollback_len(screen, &new_viewport).saturating_sub(mapped_top as u32);
+            .reflow(new_cols, active_rows, max_rows, &mut archived_tops);
+    }
+    if has_scrolled {
+        let new_max = rendered_scrollback_len(screen, &new_viewport);
+        let new_archive_rows = screen.archive.rendered_rows();
+        for (((target, top), archived_top), active_top) in scroll_targets
+            .iter_mut()
+            .zip(tops)
+            .zip(archived_tops)
+            .zip(active_tops)
+        {
+            if top.is_some() {
+                let mapped_top = archived_top.unwrap_or(new_archive_rows + active_top.unwrap_or(0));
+                target.offset = new_max.saturating_sub(mapped_top as u32);
+            }
+        }
     }
 
     reset_margins(screen, new_cols, new_rows);
@@ -128,8 +196,8 @@ fn resize_scrolling_grid(
     new_cols: u32,
     new_rows: u32,
     positions: &mut Vec<ReflowPosition>,
-    reading_row: Option<usize>,
-) -> Option<usize> {
+    reading_rows: &mut [Option<usize>],
+) {
     let grid = &mut screen.grid;
     let images = &mut screen.images;
     let width_changed = new_cols != old_cols;
@@ -149,7 +217,10 @@ fn resize_scrolling_grid(
         .saved_cursor
         .as_ref()
         .map(|saved| track_cursor(&saved.cursor));
-    let reading_index = reading_row.map(|row| track_position(positions, row, 0));
+    let reading_indices: Vec<Option<usize>> = reading_rows
+        .iter()
+        .map(|row| row.map(|row| track_position(positions, row, 0)))
+        .collect();
 
     // Keep the tail through any tracked position or physical image anchor.
     let last_used_row = positions
@@ -202,9 +273,10 @@ fn resize_scrolling_grid(
     if let (Some(saved), Some(index)) = (&mut screen.saved_cursor, saved_cursor_index) {
         restore_cursor(&mut saved.cursor, index, saved.autowrap);
     }
-    let reading_row = reading_index.map(|index| positions[index].row.saturating_sub(popped));
+    for (slot, index) in reading_rows.iter_mut().zip(reading_indices) {
+        *slot = index.map(|index| positions[index].row.saturating_sub(popped));
+    }
     positions.truncate(tracked_len);
-    reading_row
 }
 
 /// Reflow a completed block without trimming its blank padding. If the block
@@ -214,12 +286,15 @@ pub(super) fn reflow_archived_grid(
     images: &mut BTreeMap<u64, PlacedImage>,
     new_cols: u32,
     max_rows: usize,
-    reading_row: Option<usize>,
+    reading_rows: &mut [Option<usize>],
     finished: &mut Option<ReflowPosition>,
     observed: &mut Option<super::archive::ArchivedObservedCommand>,
-) -> Option<usize> {
+) {
     let mut positions = Vec::new();
-    let reading_index = reading_row.map(|row| track_position(&mut positions, row, 0));
+    let reading_indices: Vec<Option<usize>> = reading_rows
+        .iter()
+        .map(|row| row.map(|row| track_position(&mut positions, row, 0)))
+        .collect();
     let finished_index = finished.map(|point| track_position(&mut positions, point.row, point.col));
     let observed_index = observed
         .as_ref()
@@ -248,7 +323,9 @@ pub(super) fn reflow_archived_grid(
                 command
             });
     }
-    reading_index.map(|index| positions[index].row.saturating_sub(popped))
+    for (slot, index) in reading_rows.iter_mut().zip(reading_indices) {
+        *slot = index.map(|index| positions[index].row.saturating_sub(popped));
+    }
 }
 
 fn track_position(
@@ -434,17 +511,21 @@ mod tests {
         for alternate in [false, true] {
             let mut term = TestTerm::new(10, 4, 0, 16, 8);
             term.process(b"\x1b]133;A\x07$ cmd\x1b]133;B\x07\r\n\x1b]133;C\x07one\r\ntwo\r\nthree");
-            let prompt = term.metadata.current_prompt_row.unwrap();
-            assert!(term.metadata.command_metas.contains_key(&prompt));
+            let prompt = term.pane.metadata.current_prompt_row.unwrap();
+            assert!(term.pane.metadata.command_metas.contains_key(&prompt));
             if alternate {
                 term.process(b"\x1b[?1049h");
             }
 
             term.resize(10, 2);
 
-            let primary = if alternate { &term.stash } else { &term.active };
+            let primary = if alternate {
+                &term.pane.stash
+            } else {
+                &term.pane.active
+            };
             assert!(primary.grid.total_popped as u64 > prompt);
-            assert!(!term.metadata.command_metas.contains_key(&prompt));
+            assert!(!term.pane.metadata.command_metas.contains_key(&prompt));
         }
     }
 
@@ -455,8 +536,8 @@ mod tests {
         term.resize(4, 3);
         assert_eq!(term.row_text(0), "abcd");
         assert_eq!(term.row_text(1), "xyz ");
-        assert_eq!(term.active.grid.rows.len(), 5);
-        assert_eq!(term.active.grid.rows[1].cells.concat(), "ory!");
+        assert_eq!(term.pane.active.grid.rows.len(), 5);
+        assert_eq!(term.pane.active.grid.rows[1].cells.concat(), "ory!");
         term.process(b"\x1b8XY");
         assert_eq!(term.row_text(0), "abcY");
         term.resize(8, 3);
@@ -468,7 +549,7 @@ mod tests {
     fn clipping_sized_text_does_not_mark_selected_history_as_edited() {
         let mut term = TestTerm::new(8, 3, 20, 16, 8);
         term.process(b"keep\r\nlive\r\nxyz\r\n\x1b[?7l\x1b[1;4H\x1b]66;w=4;X\x07");
-        let grid = &mut term.active.grid;
+        let grid = &mut term.pane.active.grid;
         assert!(!grid.rows[1].sized_text.is_empty());
         grid.edits.cell_watch = Some(super::grid::CellWatch {
             rows: 0..=0,
@@ -488,9 +569,9 @@ mod tests {
         term.process(b"history!\r\n\x1b[?7labcdefgh\r\nxyz\r\n");
         let id = place_test_image(&mut term, 2, 2, 1);
         term.resize(4, 3);
-        assert_eq!(term.active.grid.rows[0].cells.concat(), "ory!");
+        assert_eq!(term.pane.active.grid.rows[0].cells.concat(), "ory!");
         assert_eq!(term.cursor(), (2, 0));
-        let image = &term.active.images[&id];
+        let image = &term.pane.active.images[&id];
         assert_eq!((image.row, image.col), (2, 2));
     }
 
@@ -526,7 +607,7 @@ mod tests {
         for cols in [8, 10] {
             let mut term = TestTerm::new(9, 6, 100, 16, 8);
             term.resize(8, 6);
-            assert_eq!(term.active.grid.rows.len(), 1);
+            assert_eq!(term.pane.active.grid.rows.len(), 1);
             term.process(b"\x1b[3;6r\x1b[?6h");
             assert_eq!(term.cursor(), (2, 0));
 
@@ -589,14 +670,14 @@ mod tests {
         term.process(b"\x1b[8;7H\x1b7\x1b[8;11H");
         let discarded_image = place_test_image(&mut term, 2, 199, 16);
         let retained_image = place_test_image(&mut term, 7, 8, 16);
-        let tail = &mut term.active.grid.rows[7];
+        let tail = &mut term.pane.active.grid.rows[7];
         tail.marks.command_start_col = Some(5);
         tail.marks.output_start = true;
         tail.marks.output_start_col = Some(9);
 
         term.resize(4, 6);
 
-        let grid = &term.active.grid;
+        let grid = &term.pane.active.grid;
         assert_eq!(grid.total_popped, 193);
         assert_eq!(grid.rows.len(), 6);
         assert!(grid.rows.capacity() <= 12);
@@ -605,8 +686,8 @@ mod tests {
         assert_eq!(grid.rows[4].marks.command_start_col, Some(1));
         assert!(grid.rows[5].marks.output_start);
         assert_eq!(grid.rows[5].marks.output_start_col, Some(1));
-        assert!(!term.active.images.contains_key(&discarded_image));
-        let image = &term.active.images[&retained_image];
+        assert!(!term.pane.active.images.contains_key(&discarded_image));
+        let image = &term.pane.active.images[&retained_image];
         assert_eq!((image.row, image.col), (5, 0));
         assert_eq!(term.cursor(), (5, 2));
         term.process(b"\x1b8");
@@ -656,17 +737,17 @@ mod tests {
 
             term.resize(8, 96);
             assert_eq!(term.cursor(), (first_line as u32 + 29, 2));
-            assert_eq!(term.active.images.len(), anchors.len());
+            assert_eq!(term.pane.active.images.len(), anchors.len());
             for &(id, _, narrow) in &anchors {
-                let image = &term.active.images[&id];
+                let image = &term.pane.active.images[&id];
                 assert_eq!((image.row, image.col), narrow);
             }
 
             term.resize(24, 96);
             assert_eq!(term.cursor(), (first_line as u32 + 9, 18));
-            assert_eq!(term.active.images.len(), anchors.len());
+            assert_eq!(term.pane.active.images.len(), anchors.len());
             for (id, wide, _) in anchors {
-                let image = &term.active.images[&id];
+                let image = &term.pane.active.images[&id];
                 assert_eq!((image.row, image.col), wide);
             }
             term.process(b"\x1b8");
@@ -700,7 +781,7 @@ mod tests {
 
         term.resize(2, 4);
 
-        let rows = &term.active.archive.blocks()[0].grid.rows;
+        let rows = &term.pane.active.archive.blocks()[0].grid.rows;
         let text_rows = source_rows * 100;
         assert_eq!(rows.len(), text_rows + 1);
         assert!(
@@ -724,22 +805,26 @@ mod tests {
             term.process(b"\r\n");
         }
         term.process(b"TAIL\x1b]133;D;23\x07");
-        let tail_row = super::super::active_row_index(&term.active, &term.viewport);
+        let tail_row = super::super::active_row_index(&term.pane.active, &term.pane.viewport);
         let retained_image = place_test_image(&mut term, tail_row, 2, 16);
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07go\x1b]133;C\x07ok\x1b]133;D;7\x07");
         term.process(b"\x1b]133;A\x07live");
-        assert_eq!(term.active.archive.blocks().len(), 3);
-        let offset = rendered_scrollback_len(&term.active, &term.viewport);
+        assert_eq!(term.pane.active.archive.blocks().len(), 3);
+        let offset = rendered_scrollback_len(&term.pane.active, &term.pane.viewport);
         term.set_viewport_offset(offset);
 
         term.resize(1, 4);
 
-        let archive = &term.active.archive;
+        let archive = &term.pane.active.archive;
         assert_eq!(archive.blocks().len(), 2);
         assert_eq!(
-            reading_position(&term.active, &term.viewport, term.viewport_offset())
-                .unwrap()
-                .top,
+            reading_position(
+                &term.pane.active,
+                &term.pane.viewport,
+                term.viewport_offset()
+            )
+            .unwrap()
+            .top,
             0
         );
         let tail = &archive.blocks()[0];
@@ -784,7 +869,7 @@ mod tests {
 
         assert_eq!(term.cursor(), (0, 2));
         let anchor = |id| {
-            let image = &term.active.images[&id];
+            let image = &term.pane.active.images[&id];
             (image.row, image.col)
         };
         assert_eq!(anchor(text_image), (1, 2));
@@ -799,17 +884,21 @@ mod tests {
         term.process(b"abcdefghij");
         let image_id = place_test_image(&mut term, 0, 7, 16);
         term.process(b"\x1b]133;A\x07start\r\none\r\ntwo\r\nthree");
-        let separator = term.active.archive.rendered_rows() as u32 - 1;
-        let offset = rendered_scrollback_len(&term.active, &term.viewport) - separator;
+        let separator = term.pane.active.archive.rendered_rows() as u32 - 1;
+        let offset = rendered_scrollback_len(&term.pane.active, &term.pane.viewport) - separator;
         term.set_viewport_offset(offset);
 
         term.resize(5, 3);
 
-        let reading_top = reading_position(&term.active, &term.viewport, term.viewport_offset())
-            .unwrap()
-            .top;
+        let reading_top = reading_position(
+            &term.pane.active,
+            &term.pane.viewport,
+            term.viewport_offset(),
+        )
+        .unwrap()
+        .top;
         assert_eq!(reading_top, separator + 1);
-        let image = &term.active.archive.blocks()[0].images[&image_id];
+        let image = &term.pane.active.archive.blocks()[0].images[&image_id];
         assert_eq!((image.row, image.col), (1, 2));
     }
 }

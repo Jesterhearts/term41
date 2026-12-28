@@ -285,7 +285,7 @@ fn redrawing_selected_text_clears_highlights_without_changing_the_clipboard() {
     ] {
         for alternate in [false, true] {
             let mut term = TestTerm::new(16, 4, 100, 16, 8);
-            term.clipboard = Clipboard::in_memory();
+            term.with_pane_mut(|pane| *pane.clipboard = Clipboard::in_memory());
             if alternate {
                 term.process(b"\x1b[?1049h");
             }
@@ -306,7 +306,10 @@ fn redrawing_selected_text_clears_highlights_without_changing_the_clipboard() {
             );
             assert_eq!(term.selection_revision(), revision + 1);
             term.copy_selection(ClipboardKind::Clipboard);
-            assert_eq!(term.clipboard.get(ClipboardKind::Clipboard), Some(original));
+            assert_eq!(
+                term.pane().clipboard.get(ClipboardKind::Clipboard),
+                Some(original)
+            );
             publish_terminal_snapshot(&mut term, &mut publisher);
             output.update();
             assert!(
@@ -501,7 +504,7 @@ fn growing_scrollback_preserves_mouse_selection_on_retained_rows() {
 fn closing_search_makes_one_cell_copyable_but_a_click_does_not() {
     for alternate in [false, true] {
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
-        term.clipboard = Clipboard::in_memory();
+        term.with_pane_mut(|pane| *pane.clipboard = Clipboard::in_memory());
         if alternate {
             term.process(b"\x1b[?1049h");
         }
@@ -512,7 +515,10 @@ fn closing_search_makes_one_cell_copyable_but_a_click_does_not() {
         assert!(term.has_selection());
         term.copy_selection(ClipboardKind::Clipboard);
         assert_eq!(
-            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.pane()
+                .clipboard
+                .get(ClipboardKind::Clipboard)
+                .as_deref(),
             Some("b")
         );
 
@@ -528,10 +534,15 @@ fn closing_search_makes_one_cell_copyable_but_a_click_does_not() {
         assert!(click.is_some());
         term.set_selection(click);
         assert!(!term.has_selection());
-        term.clipboard.set(ClipboardKind::Clipboard, "unchanged");
+        term.pane()
+            .clipboard
+            .set(ClipboardKind::Clipboard, "unchanged");
         term.copy_selection(ClipboardKind::Clipboard);
         assert_eq!(
-            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.pane()
+                .clipboard
+                .get(ClipboardKind::Clipboard)
+                .as_deref(),
             Some("unchanged")
         );
     }

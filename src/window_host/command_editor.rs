@@ -43,7 +43,7 @@ impl CommandEditorContext {
 pub(super) fn command_editor_view_allowed(terminal: &Terminal) -> bool {
     !terminal.on_alt_screen()
         && matches!(
-            terminal.metadata.shell_integration_phase,
+            terminal.pane().metadata.shell_integration_phase,
             terminal41::ShellIntegrationPhase::Command | terminal41::ShellIntegrationPhase::Prompt
         )
 }
@@ -69,7 +69,7 @@ pub(crate) fn command_editor_view_context(terminal: &Terminal) -> Option<Command
         current_dir,
         physical_dir,
         shell_history_file: terminal.shell_prompt_history_file().cloned(),
-        bracketed_paste: terminal.modes.bracketed_paste,
+        bracketed_paste: terminal.pane().modes.bracketed_paste,
         bash_multiline_replay: terminal.bash_multiline_replay(),
     })
 }
@@ -591,7 +591,7 @@ mod command_editor_context_tests {
         term.process(b"\x1b]133;C\x07");
 
         assert_eq!(
-            term.metadata.shell_integration_phase,
+            term.pane().metadata.shell_integration_phase,
             ShellIntegrationPhase::Output
         );
         assert_eq!(command_editor_view_context(&term), None);
@@ -603,14 +603,16 @@ mod command_editor_context_tests {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1000h");
 
-        assert!(host::mouse_tracking_enabled(term.modes.mouse_tracking));
+        assert!(host::mouse_tracking_enabled(
+            term.pane().modes.mouse_tracking
+        ));
         assert_eq!(command_editor_view_context(&term), None);
         assert_eq!(command_editor_input_context(&term), None);
 
         term.process(b"\x1b[?1000l\x1b]133;C\x07");
 
         assert_eq!(
-            term.metadata.shell_integration_phase,
+            term.pane().metadata.shell_integration_phase,
             ShellIntegrationPhase::Output
         );
         assert_eq!(command_editor_view_context(&term), None);
@@ -618,7 +620,7 @@ mod command_editor_context_tests {
         term.process(b"\x1b]133;B\x07");
 
         assert_eq!(
-            term.metadata.shell_integration_phase,
+            term.pane().metadata.shell_integration_phase,
             ShellIntegrationPhase::Command
         );
         assert_eq!(
@@ -634,7 +636,7 @@ mod command_editor_context_tests {
         term.process(b"\x1b]133;A\x07\x1b]133;B;term41=test-token\x07");
 
         assert_eq!(
-            term.metadata.shell_integration_phase,
+            term.pane().metadata.shell_integration_phase,
             ShellIntegrationPhase::Command
         );
         assert_eq!(
@@ -663,7 +665,7 @@ mod command_editor_context_tests {
         term.process(b"\x1b[?1049h");
 
         assert_eq!(
-            term.metadata.shell_integration_phase,
+            term.pane().metadata.shell_integration_phase,
             ShellIntegrationPhase::Command
         );
         assert!(term.on_alt_screen());

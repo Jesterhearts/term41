@@ -106,7 +106,7 @@ mod integration_tests {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b[2 q");
         assert_eq!(
-            term.cursor_style,
+            term.pane.cursor_style,
             CursorStyle {
                 shape: CursorShape::Block,
                 blink: false,
@@ -119,7 +119,7 @@ mod integration_tests {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b[5 q");
         assert_eq!(
-            term.cursor_style,
+            term.pane.cursor_style,
             CursorStyle {
                 shape: CursorShape::Beam,
                 blink: true,
@@ -137,10 +137,10 @@ mod integration_tests {
         term.set_default_cursor_style(configured);
 
         term.process(b"\x1b[5 q");
-        assert_ne!(term.cursor_style, configured);
+        assert_ne!(term.pane.cursor_style, configured);
         term.process(b"\x1b[ q");
 
-        assert_eq!(term.cursor_style, configured);
+        assert_eq!(term.pane.cursor_style, configured);
     }
 
     #[test]
@@ -153,22 +153,22 @@ mod integration_tests {
         term.set_default_cursor_style(configured);
 
         term.process(b"\x1b[5 q");
-        assert_ne!(term.cursor_style, configured);
+        assert_ne!(term.pane.cursor_style, configured);
         term.process(b"\x1b[!p");
 
-        assert_eq!(term.cursor_style, configured);
+        assert_eq!(term.pane.cursor_style, configured);
     }
 
     #[test]
     fn alt_screen_1049_restores_cursor_style() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
-        let original = term.cursor_style;
+        let original = term.pane.cursor_style;
 
         term.process(b"\x1b[?1049h\x1b[?12l");
-        assert!(!term.cursor_style.blink);
+        assert!(!term.pane.cursor_style.blink);
         term.process(b"\x1b[?1049l");
 
-        assert_eq!(term.cursor_style, original);
+        assert_eq!(term.pane.cursor_style, original);
     }
 }
 

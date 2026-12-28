@@ -32,7 +32,7 @@ use wire::KittyReply;
 use wire::append_osc52_response;
 pub use wire::paste_event;
 
-impl crate::Terminal {
+impl crate::PaneCore {
     pub fn paste_scope(&self) -> clip41::mime::PasteScope {
         if clipboard_permitted(self.protocol.feature_permissions.clipboard.read, false) {
             clip41::mime::PasteScope::All

@@ -320,9 +320,9 @@ mod tests {
     #[test]
     fn locator_pixel_reports_use_the_negotiated_control_width_once() {
         let mut term = TestTerm::new_80x24();
-        term.modes.grabbed_pointer = cursor_icon::CursorIcon::Crosshair;
+        term.pane.modes.grabbed_pointer = cursor_icon::CursorIcon::Crosshair;
         term.process(b"\x1b G\x9b?55n\x9b2;1'z\x9b1'{");
-        assert_eq!(term.modes.pointer, cursor_icon::CursorIcon::Crosshair);
+        assert_eq!(term.pane.modes.pointer, cursor_icon::CursorIcon::Crosshair);
         assert_eq!(term.take_pending_output(), b"\x9b?50n");
         let input = HostInput::Mouse(HostMouse {
             kind: MouseEventKind::Press,
@@ -338,8 +338,8 @@ mod tests {
             b"\x9b4;2;26;19;1&w"
         );
         assert!(apply_host_input(&mut term.inner, input).is_empty());
-        assert_eq!(term.modes.mouse_tracking, MouseTracking::Off);
-        assert_eq!(term.modes.pointer, cursor_icon::CursorIcon::Default);
+        assert_eq!(term.pane.modes.mouse_tracking, MouseTracking::Off);
+        assert_eq!(term.pane.modes.pointer, cursor_icon::CursorIcon::Default);
     }
 
     #[test]
@@ -439,21 +439,21 @@ mod tests {
             Default::default(),
         );
         assert_eq!(term.take_pending_output(), b"\x1b[6;1;6;5;1&w");
-        assert_eq!(term.modes.mouse_tracking, MouseTracking::Off);
+        assert_eq!(term.pane.modes.mouse_tracking, MouseTracking::Off);
     }
 
     #[test]
     fn locator_rejects_malformed_commands_and_resets_without_enabling_xterm_tracking() {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?55;1n\x1b[1;3'z\x1b[1;2;3'z\x1b[1:1'z\x1b['|");
-        assert_eq!(term.modes.mouse_tracking, MouseTracking::Off);
+        assert_eq!(term.pane.modes.mouse_tracking, MouseTracking::Off);
         assert_eq!(term.take_pending_output(), b"\x1b[0&w");
         for reset in [b"\x1b['z".as_slice(), b"\x1b[!p", b"\x1bc"] {
             term.process(b"\x1b[?1000h\x1b[1'z\x1b[?1000$p");
             term.process(reset);
             term.process(b"\x1b['|");
             assert_eq!(term.take_pending_output(), b"\x1b[?1000;2$y\x1b[0&w");
-            assert_eq!(term.modes.mouse_tracking, MouseTracking::Off);
+            assert_eq!(term.pane.modes.mouse_tracking, MouseTracking::Off);
         }
     }
 }

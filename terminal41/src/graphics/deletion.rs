@@ -476,10 +476,11 @@ mod tests {
         term.process(b"\x1b[3;1H\n\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1,q=2;/wAA/w==\x1b\\");
         term.process(b"\x1b[2J");
         assert!(visible_images(&term).is_empty());
-        assert!(term.inner.images.kitty_images.get(7).is_some());
-        assert!(term.inner.images.kitty_images.get(8).is_some());
+        assert!(term.inner.pane.images.kitty_images.get(7).is_some());
+        assert!(term.inner.pane.images.kitty_images.get(8).is_some());
         assert!(
-            term.active
+            term.pane
+                .active
                 .images
                 .values()
                 .any(|image| image.shared_kitty_image_id() == Some(7))
@@ -492,7 +493,7 @@ mod tests {
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,C=1,q=2;/wAA/w==\x1b\\");
         term.process(b"\x1b[3;1H\n\n");
         assert!(visible_images(&term).is_empty());
-        assert_eq!(term.active.grid.rows.len(), 5);
+        assert_eq!(term.pane.active.grid.rows.len(), 5);
 
         let max = u32::MAX;
         for selector in [
@@ -506,7 +507,8 @@ mod tests {
             assert!(term.take_pending_output().is_empty(), "{selector}");
             assert!(term.kitty_images().get(7).is_some(), "{selector}");
             assert!(
-                term.active
+                term.pane
+                    .active
                     .images
                     .values()
                     .any(|image| image.shared_kitty_image_id() == Some(7)),
@@ -593,7 +595,7 @@ mod tests {
 
         term.process(b"\x1b_Ga=d,d=A\x1b\\");
         assert!(visible_images(&term).is_empty());
-        assert!(term.inner.images.kitty_images.get(7).is_some());
+        assert!(term.inner.pane.images.kitty_images.get(7).is_some());
         term.scroll_viewport_up(1);
         let images = visible_images(&term);
         assert_eq!(images.len(), 1);
@@ -625,11 +627,11 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,p=11,U=1,c=1,r=1,q=2;/wAA/w==\x1b\\");
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,P=42,Q=11,H=2,q=2;AP8A/w==\x1b\\");
-        assert_eq!(term.active.images.len(), 1);
+        assert_eq!(term.pane.active.images.len(), 1);
 
         term.process(b"\x1b_Ga=d,d=i,i=42,p=11,q=2\x1b\\");
         term.process(b"\x1b_Ga=p,i=42,p=11,U=1,c=1,r=1,q=2\x1b\\");
-        assert!(term.active.images.is_empty());
+        assert!(term.pane.active.images.is_empty());
     }
 
     #[test]
@@ -642,9 +644,10 @@ mod tests {
 
         term.process(b"\x1b_Ga=d,d=y,y=1,q=2\x1b\\");
         assert!(visible_images(&term).is_empty());
-        assert_eq!(term.active.images.len(), 1);
+        assert_eq!(term.pane.active.images.len(), 1);
         assert_eq!(
-            term.active
+            term.pane
+                .active
                 .images
                 .values()
                 .next()

@@ -458,7 +458,7 @@ mod tests {
     #[test]
     fn kitty_placement_moves_right_and_down_unless_cursor_is_preserved() {
         let mut term = TestTerm::new_80x24();
-        term.kitty_cursor_movement = config41::KittyCursorMovement::Spec;
+        term.pane.kitty_cursor_movement = config41::KittyCursorMovement::Spec;
         term.process(b"\x1b_Ga=t,i=1,f=32,s=1,v=1;/wAA/w==\x1b\\");
         term.take_pending_output();
         for (columns, cursor_policy, reply) in [
@@ -481,11 +481,11 @@ mod tests {
         let mut term = TestTerm::new(10, 8, 100, 16, 8);
         term.process(b"old\x1b]133;A\x07>");
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,p=11,r=3,C=1,q=2;/wAA/w==\x1b\\");
-        assert_eq!(term.active.grid.rows.len(), 1);
+        assert_eq!(term.pane.active.grid.rows.len(), 1);
 
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,p=12,P=7,Q=11,V=1;AP8A/w==\x1b\\");
         assert_eq!(term.take_pending_output(), b"\x1b_Gi=8,p=12;OK\x1b\\");
-        assert_eq!(term.active.grid.rows.len(), 1);
+        assert_eq!(term.pane.active.grid.rows.len(), 1);
         assert_eq!(term.cursor(), (0, 1));
         let child = visible_images(&term)
             .into_iter()
@@ -514,7 +514,7 @@ mod tests {
             for placement in 1..=limit - 3 {
                 term.process(format!("\x1b_Ga=p,i=10,p={placement},P=7,q=2\x1b\\").as_bytes());
             }
-            assert_eq!(term.active.images.len(), limit);
+            assert_eq!(term.pane.active.images.len(), limit);
             term.take_pending_output();
 
             term.process(b"\x1b_Ga=T,i=12,P=7,f=32,s=1,v=1;AP8A/w==\x1b\\");
@@ -523,8 +523,9 @@ mod tests {
             let response =
                 submit_kitty_transmission(&mut term, "a=T,i=8,p=2,P=7,f=32,s=1,v=1", &pixels, file);
             assert_eq!(response, b"\x1b_Gi=8,p=2;OK\x1b\\");
-            assert_eq!(term.active.images.len(), limit - 2);
+            assert_eq!(term.pane.active.images.len(), limit - 2);
             let replacement = term
+                .pane
                 .active
                 .images
                 .values()
@@ -532,7 +533,8 @@ mod tests {
                 .unwrap();
             assert_eq!(replacement.shared_kitty_placement(), Some((8, Some(2))));
             assert!(
-                term.active
+                term.pane
+                    .active
                     .images
                     .values()
                     .all(|image| { matches!(image.shared_kitty_image_id(), Some(8 | 10)) })

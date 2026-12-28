@@ -25,9 +25,9 @@ impl PasteTerminalState {
     ) -> Self {
         Self {
             alternate: terminal.on_alt_screen(),
-            bracketed: terminal.modes.bracketed_paste,
+            bracketed: terminal.pane().modes.bracketed_paste,
             paste_events: terminal.paste_events_enabled(),
-            phase: terminal.metadata.shell_integration_phase,
+            phase: terminal.pane().metadata.shell_integration_phase,
             prompt: terminal.shell_prompt_id(),
             foreground,
         }

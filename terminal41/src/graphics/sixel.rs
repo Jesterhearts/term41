@@ -1,7 +1,7 @@
 use utils41::Instant;
 
+use crate::PaneCore;
 use crate::PlacedImage;
-use crate::Terminal;
 use crate::image::SixelPlan;
 use crate::processing::TerminalAccess;
 use crate::screen;
@@ -9,7 +9,7 @@ use crate::snapshot_dirty::DirtyHint;
 use crate::snapshot_dirty::ProtocolBaseline;
 
 fn sixel_placement(
-    terminal: &Terminal,
+    terminal: &PaneCore,
     size: (u32, u32),
 ) -> Option<((usize, u32), u32)> {
     let layout = crate::image::image_layout(
@@ -25,7 +25,7 @@ fn sixel_placement(
 }
 
 pub(super) fn sixel_plan(
-    terminal: &Terminal,
+    terminal: &PaneCore,
     raster: &image41::sixel::SixelRaster<'_>,
 ) -> Option<SixelPlan> {
     let (anchor, rows) = sixel_placement(terminal, raster.size())?;
@@ -43,18 +43,18 @@ pub(crate) fn render_and_place_sixel(
     access: &mut TerminalAccess<'_, '_>,
     raster: image41::sixel::SixelRaster<'_>,
 ) -> Option<(ProtocolBaseline, DirtyHint)> {
-    let mut plan = sixel_plan(access.terminal(), &raster)?;
+    let mut plan = sixel_plan(access.pane(), &raster)?;
     // Allow one retry for a resize so repeated changes cannot stall the parser.
     for _ in 0..2 {
-        let terminal = access.terminal();
-        let _charge = terminal.images.render_budget.reserve(
+        let pane = access.pane();
+        let _charge = pane.images.render_budget.reserve(
             plan.output_bytes(&raster),
-            terminal.protocol.limits.inline_graphics_decoded_bytes,
+            pane.protocol.limits.inline_graphics_decoded_bytes,
         )?;
         let image = access.without_lock(|| crate::image::render_sixel(raster.clone(), &plan))?;
-        let terminal = access.terminal();
-        let baseline = ProtocolBaseline::capture(terminal, true);
-        match try_place_sixel(terminal, &raster, image, plan) {
+        let (pane, views) = access.parts();
+        let baseline = ProtocolBaseline::capture(pane, views, true);
+        match try_place_sixel(pane, &raster, image, plan) {
             Ok(hint) => return Some((baseline, hint)),
             Err(retry) => plan = retry,
         }
@@ -64,7 +64,7 @@ pub(crate) fn render_and_place_sixel(
 
 /// Return a new plan when the pixels need to be rendered again.
 pub(super) fn try_place_sixel(
-    terminal: &mut Terminal,
+    terminal: &mut PaneCore,
     raster: &image41::sixel::SixelRaster<'_>,
     image: image41::DecodedImage,
     plan: SixelPlan,
@@ -82,7 +82,7 @@ pub(super) fn try_place_sixel(
 }
 
 pub(crate) fn place_sixel_image(
-    terminal: &mut Terminal,
+    terminal: &mut PaneCore,
     image: image41::DecodedImage,
     patch_size: (u32, u32),
     plan: SixelPlan,

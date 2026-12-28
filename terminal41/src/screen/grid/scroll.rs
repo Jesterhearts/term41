@@ -502,7 +502,7 @@ mod tests {
                 mode: SelectionMode::Exact,
                 origin: anchor,
             };
-            let copied = selection_text(Some(&selection), &term.active).unwrap();
+            let copied = selection_text(Some(&selection), &term.pane.active).unwrap();
             assert!(copied.starts_with("abXY"), "{copied:?}");
         }
     }

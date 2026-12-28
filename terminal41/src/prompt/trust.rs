@@ -890,7 +890,8 @@ mod tests {
                 assert!(term.effects.input_context_changed);
                 assert_eq!(term.last_executed_shell_prompt(), Some(prompt));
                 assert!(
-                    term.active
+                    term.pane
+                        .active
                         .grid
                         .rows
                         .iter()

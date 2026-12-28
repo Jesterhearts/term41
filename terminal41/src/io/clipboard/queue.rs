@@ -501,8 +501,8 @@ mod tests {
 
     fn clipboard_test_term(write: PermissionPolicy) -> TestTerm {
         let mut term = TestTerm::new_80x24();
-        term.clipboard = Clipboard::in_memory();
-        term.protocol.feature_permissions.clipboard = ClipboardPermissions {
+        term.pane.clipboard = Clipboard::in_memory();
+        term.pane.protocol.feature_permissions.clipboard = ClipboardPermissions {
             read: PermissionPolicy::Allow,
             write,
         };
@@ -512,16 +512,17 @@ mod tests {
     #[test]
     fn oversized_osc52_read_returns_empty_and_preserves_following_replies() {
         let mut term = crate::test_support::TestTerm::new_80x24();
-        term.clipboard = Clipboard::in_memory();
-        term.protocol.feature_permissions.clipboard.read = PermissionPolicy::Allow;
-        term.clipboard.set(
+        term.pane.clipboard = Clipboard::in_memory();
+        term.pane.protocol.feature_permissions.clipboard.read = PermissionPolicy::Allow;
+        term.pane.clipboard.set(
             ClipboardKind::Clipboard,
             &"x".repeat(MAX_REPLY_TEXT_BYTES + 1),
         );
         term.process(b"\x1b]52;c;?\x07\x1b[5n");
         assert!(term.effects.bell);
         assert_eq!(term.take_pending_output(), b"\x1b]52;c;\x1b\\\x1b[0n");
-        term.clipboard
+        term.pane
+            .clipboard
             .set(ClipboardKind::Clipboard, &"x".repeat(MAX_REPLY_TEXT_BYTES));
         term.process(b"\x1b]52;c;?\x07");
         assert_eq!(
@@ -534,7 +535,7 @@ mod tests {
     fn shared_parser_stages_large_osc52_text_before_encoding() {
         let term = clipboard_test_term(PermissionPolicy::Allow);
         let text = "snapshot".repeat(INLINE_REPLY_TEXT_BYTES) + "!";
-        term.clipboard.set(ClipboardKind::Clipboard, &text);
+        term.pane.clipboard.set(ClipboardKind::Clipboard, &text);
         let terminal = Mutex::new(term.inner);
         let query = b"\x1b G\x9d52;c;?\x9c";
         let input = [query.as_slice(), b"\x1b[5n"].concat();
@@ -550,6 +551,7 @@ mod tests {
 
         terminal
             .lock()
+            .pane
             .clipboard
             .set(ClipboardKind::Clipboard, "new");
         effects.encode_clipboard_replies();
@@ -567,7 +569,7 @@ mod tests {
     fn standalone_parser_finishes_a_slice_with_a_large_osc52_reply() {
         let mut term = clipboard_test_term(PermissionPolicy::Allow);
         let text = "x".repeat(INLINE_REPLY_TEXT_BYTES + 1);
-        term.clipboard.set(ClipboardKind::Clipboard, &text);
+        term.pane.clipboard.set(ClipboardKind::Clipboard, &text);
         term.process(b"\x1b]52;c;?\x07\x1b[6n");
         let replies = term.take_pending_output();
         let encoded = replies
@@ -611,20 +613,21 @@ mod tests {
     #[test]
     fn queued_osc52_read_write_read_observe_old_then_new_contents() {
         let mut term = clipboard_test_term(PermissionPolicy::Allow);
-        term.clipboard.set(ClipboardKind::Clipboard, "old");
+        term.pane.clipboard.set(ClipboardKind::Clipboard, "old");
 
         // The platform worker finished the earlier read, but the next read
         // has not reached it yet. Hold the retry during the next PTY batch.
-        term.pending_clipboard_read
+        term.pane
+            .pending_clipboard_read
             .waiting
             .push_back(queued_read(ClipboardKind::Clipboard, b"c"));
-        term.pending_clipboard_read.retry_at = Some(Instant::now() + Duration::from_secs(60));
+        term.pane.pending_clipboard_read.retry_at = Some(Instant::now() + Duration::from_secs(60));
 
         term.process(b"\x1b]52;c;bmV3\x07\x1b]52;c;?\x07");
         assert!(!term.effects.bell);
         assert!(term.take_pending_output().is_empty());
 
-        term.pending_clipboard_read.retry_at = None;
+        term.pane.pending_clipboard_read.retry_at = None;
         term.process(b"");
         assert_eq!(
             term.take_pending_output(),
@@ -632,7 +635,7 @@ mod tests {
         );
         assert!(!term.effects.bell);
         assert_eq!(
-            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.pane.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("new")
         );
     }
@@ -702,12 +705,13 @@ printf '\004\000\000\000\000end'
         clip41::configure_platform_worker(script);
 
         let mut term = clipboard_test_term(PermissionPolicy::Allow);
-        term.clipboard = Clipboard::new();
+        term.pane.clipboard = Clipboard::new();
         term.process(b"\x1b]52;c;?\x07");
-        assert!(term.pending_clipboard_read.active.is_some());
+        assert!(term.pane.pending_clipboard_read.active.is_some());
         term.process(b"\x1b]52;c;b25l\x07\x1b]52;c;dHdv\x07\x1b]52;c;ZW5k\x07\x1b]52;c;?\x07");
-        assert_eq!(term.pending_clipboard_read.waiting.len(), 4);
-        let Some(QueuedClipboardRequest::Write(third)) = term.pending_clipboard_read.waiting.get(2)
+        assert_eq!(term.pane.pending_clipboard_read.waiting.len(), 4);
+        let Some(QueuedClipboardRequest::Write(third)) =
+            term.pane.pending_clipboard_read.waiting.get(2)
         else {
             panic!("expected the third write");
         };
@@ -719,7 +723,7 @@ printf '\004\000\000\000\000end'
         loop {
             term.process(b"");
             assert!(!term.effects.bell);
-            let pending = &term.pending_clipboard_read;
+            let pending = &term.pane.pending_clipboard_read;
             if pending.retry_at.is_some() {
                 assert!(matches!(
                     pending.waiting.front(),
@@ -734,7 +738,7 @@ printf '\004\000\000\000\000end'
         assert_eq!(term.take_pending_output(), b"\x1b]52;c;b2xk\x1b\\");
         fs::write(release_write, []).unwrap();
 
-        while term.pending_clipboard_read.is_busy() {
+        while term.pane.pending_clipboard_read.is_busy() {
             assert!(Instant::now() < timeout, "clipboard requests never drained");
             term.process(b"");
             assert!(!term.effects.bell);
@@ -747,17 +751,18 @@ printf '\004\000\000\000\000end'
     fn pending_osc52_reads_hold_later_replies_across_parser_batches() {
         for split in [false, true] {
             let mut term = clipboard_test_term(PermissionPolicy::Allow);
-            term.clipboard.set(ClipboardKind::Clipboard, "first");
-            term.clipboard.set(ClipboardKind::Primary, "next");
+            term.pane.clipboard.set(ClipboardKind::Clipboard, "first");
+            term.pane.clipboard.set(ClipboardKind::Primary, "next");
             term.process(b"\x1b[5n");
             assert_eq!(term.take_pending_output(), b"\x1b[0n");
 
             // Model the platform backend being busy when the first read
             // starts. The read stays at the front during a later PTY batch.
-            term.pending_clipboard_read
+            term.pane
+                .pending_clipboard_read
                 .waiting
                 .push_back(queued_read(ClipboardKind::Clipboard, b"c"));
-            term.pending_clipboard_read.retry_at = Some(Instant::now() + REQUEST_TIMEOUT);
+            term.pane.pending_clipboard_read.retry_at = Some(Instant::now() + REQUEST_TIMEOUT);
             let queries = b"\x1b[5n\x1b]52;p;?\x07\x1b[6n";
             if split {
                 for byte in queries {
@@ -770,7 +775,7 @@ printf '\004\000\000\000\000end'
             }
             assert!(!term.effects.bell);
 
-            term.pending_clipboard_read.retry_at = None;
+            term.pane.pending_clipboard_read.retry_at = None;
             term.process(b"\x1b[5n");
             assert_eq!(
                 term.take_pending_output(),
@@ -782,21 +787,24 @@ printf '\004\000\000\000\000end'
     #[test]
     fn expired_osc52_read_releases_later_replies_after_an_empty_response() {
         let mut term = clipboard_test_term(PermissionPolicy::Allow);
-        term.clipboard.set(ClipboardKind::Clipboard, "too late");
-        term.pending_clipboard_read
+        term.pane
+            .clipboard
+            .set(ClipboardKind::Clipboard, "too late");
+        term.pane
+            .pending_clipboard_read
             .waiting
             .push_back(queued_read(ClipboardKind::Clipboard, b"c"));
-        term.pending_clipboard_read.retry_at = Some(Instant::now() + REQUEST_TIMEOUT);
+        term.pane.pending_clipboard_read.retry_at = Some(Instant::now() + REQUEST_TIMEOUT);
         term.process(b"\x1b[5n");
         assert!(term.take_pending_output().is_empty());
 
         let Some(QueuedClipboardRequest::Read(read)) =
-            term.pending_clipboard_read.waiting.front_mut()
+            term.pane.pending_clipboard_read.waiting.front_mut()
         else {
             panic!("expected a pending clipboard read");
         };
         read.deadline = Some(Instant::now());
-        term.pending_clipboard_read.retry_at = None;
+        term.pane.pending_clipboard_read.retry_at = None;
         term.process(b"");
         assert_eq!(term.take_pending_output(), b"\x1b]52;c;\x1b\\\x1b[0n");
         term.process(b"");
@@ -806,7 +814,7 @@ printf '\004\000\000\000\000end'
     #[test]
     fn clipboard_read_approval_bounds_pending_reports_without_stopping_the_parser() {
         let mut term = clipboard_test_term(PermissionPolicy::Ask);
-        term.protocol.feature_permissions.clipboard.read = PermissionPolicy::Ask;
+        term.pane.protocol.feature_permissions.clipboard.read = PermissionPolicy::Ask;
         term.process(b"\x1b[5n\x1b]52;c;?\x07\x1b]52;c;bmV3\x07");
         assert_eq!(term.take_pending_output(), b"\x1b[0n");
         let [read, _write] = std::mem::take(&mut term.effects.clipboard_requests)
@@ -855,15 +863,15 @@ printf '\004\000\000\000\000end'
         let foreground = pty.foreground();
         let group = foreground.process_group().unwrap();
         let mut term = clipboard_test_term(PermissionPolicy::Allow);
-        term.protocol.feature_permissions.clipboard.read = PermissionPolicy::Ask;
-        term.clipboard.set(ClipboardKind::Clipboard, "old");
+        term.pane.protocol.feature_permissions.clipboard.read = PermissionPolicy::Ask;
+        term.pane.clipboard.set(ClipboardKind::Clipboard, "old");
 
         term.process(b"\x1b]52;c;?\x07\x1b]52;c;bmV3\x07\x1b]52;c;?\x07\x1b[5n");
         let [first, second] = std::mem::take(&mut term.effects.clipboard_requests)
             .try_into()
             .expect("both reads need approval");
         assert_eq!(
-            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.pane.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("old")
         );
         assert!(term.effects.clipboard_replies.is_empty());
@@ -877,11 +885,11 @@ printf '\004\000\000\000\000end'
             b"\x1b]52;c;b2xk\x1b\\"
         );
         assert_eq!(
-            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.pane.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("new")
         );
 
-        term.protocol.feature_permissions.clipboard.read = PermissionPolicy::Allow;
+        term.pane.protocol.feature_permissions.clipboard.read = PermissionPolicy::Allow;
         term.process(b"\x1b]52;p;?\x07");
         assert_eq!(term.effects.clipboard_replies.len(), 1);
         assert!(term.effects.host_bytes.is_empty());
@@ -926,18 +934,18 @@ printf '\004\000\000\000\000end'
     #[test]
     fn denying_a_clipboard_read_releases_the_allowed_write_behind_it() {
         let mut term = clipboard_test_term(PermissionPolicy::Allow);
-        term.protocol.feature_permissions.clipboard.read = PermissionPolicy::Ask;
-        term.clipboard.set(ClipboardKind::Clipboard, "old");
+        term.pane.protocol.feature_permissions.clipboard.read = PermissionPolicy::Ask;
+        term.pane.clipboard.set(ClipboardKind::Clipboard, "old");
         term.process(b"\x1b]52;c;?\x07\x1b]52;c;bmV3\x07");
         assert_eq!(
-            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.pane.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("old")
         );
 
         drop(term.effects.clipboard_requests.pop().unwrap());
         term.process(b"");
         assert_eq!(
-            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.pane.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("new")
         );
         assert!(term.effects.clipboard_replies.is_empty());
@@ -947,17 +955,17 @@ printf '\004\000\000\000\000end'
     #[cfg(feature = "native-session")]
     fn revoking_write_permission_releases_later_clipboard_and_pty_replies() {
         let mut term = clipboard_test_term(PermissionPolicy::Ask);
-        term.clipboard.set(ClipboardKind::Clipboard, "old");
+        term.pane.clipboard.set(ClipboardKind::Clipboard, "old");
         term.process(b"\x1b]52;c;bmV3\x07\x1b]52;c;?\x07\x1b[5n");
         let approval = term.effects.clipboard_requests.pop().unwrap();
         assert!(term.take_pending_output().is_empty());
 
-        term.protocol.feature_permissions.clipboard.write = PermissionPolicy::Deny;
+        term.pane.protocol.feature_permissions.clipboard.write = PermissionPolicy::Deny;
         term.process(b"");
         assert_eq!(term.take_pending_output(), b"\x1b]52;c;b2xk\x1b\\\x1b[0n");
         assert!(approval.approve(None, |_| {}).is_err());
         assert_eq!(
-            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.pane.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("old")
         );
     }
@@ -1000,8 +1008,9 @@ printf '\004\000\000\000\000end'
     #[test]
     fn automatic_osc52_write_rings_bell_when_the_queue_is_full() {
         let mut term = clipboard_test_term(PermissionPolicy::Allow);
-        term.pending_clipboard_read.retry_at = Some(Instant::now() + Duration::from_secs(60));
-        term.pending_clipboard_read
+        term.pane.pending_clipboard_read.retry_at = Some(Instant::now() + Duration::from_secs(60));
+        term.pane
+            .pending_clipboard_read
             .waiting
             .resize_with(crate::effects::MAX_PERMISSION_REQUESTS, || {
                 queued_read(ClipboardKind::Clipboard, b"c")
@@ -1010,11 +1019,11 @@ printf '\004\000\000\000\000end'
         term.process(b"\x1b]52;c;bmV3\x07");
         assert!(term.effects.bell);
         assert_eq!(
-            term.pending_clipboard_read.waiting.len(),
+            term.pane.pending_clipboard_read.waiting.len(),
             crate::effects::MAX_PERMISSION_REQUESTS
         );
         assert_eq!(
-            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.pane.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("")
         );
     }
@@ -1023,9 +1032,11 @@ printf '\004\000\000\000\000end'
     fn automatic_and_approval_osc52_reads_report_a_full_queue() {
         for read in [PermissionPolicy::Allow, PermissionPolicy::Ask] {
             let mut term = clipboard_test_term(PermissionPolicy::Allow);
-            term.protocol.feature_permissions.clipboard.read = read;
-            term.pending_clipboard_read.retry_at = Some(Instant::now() + Duration::from_secs(60));
-            term.pending_clipboard_read
+            term.pane.protocol.feature_permissions.clipboard.read = read;
+            term.pane.pending_clipboard_read.retry_at =
+                Some(Instant::now() + Duration::from_secs(60));
+            term.pane
+                .pending_clipboard_read
                 .waiting
                 .resize_with(crate::effects::MAX_PERMISSION_REQUESTS, || {
                     queued_read(ClipboardKind::Clipboard, b"c")
@@ -1036,7 +1047,7 @@ printf '\004\000\000\000\000end'
             assert!(term.effects.clipboard_requests.is_empty());
             assert!(term.take_pending_output().is_empty());
             assert_eq!(
-                term.pending_clipboard_read.waiting.len(),
+                term.pane.pending_clipboard_read.waiting.len(),
                 crate::effects::MAX_PERMISSION_REQUESTS
             );
         }
@@ -1046,11 +1057,12 @@ printf '\004\000\000\000\000end'
     #[cfg(feature = "native-session")]
     fn approved_osc52_write_can_wait_behind_an_earlier_read() {
         let mut term = clipboard_test_term(PermissionPolicy::Ask);
-        term.clipboard.set(ClipboardKind::Clipboard, "old");
-        term.pending_clipboard_read
+        term.pane.clipboard.set(ClipboardKind::Clipboard, "old");
+        term.pane
+            .pending_clipboard_read
             .waiting
             .push_back(queued_read(ClipboardKind::Clipboard, b"c"));
-        term.pending_clipboard_read.retry_at = Some(Instant::now() + Duration::from_secs(60));
+        term.pane.pending_clipboard_read.retry_at = Some(Instant::now() + Duration::from_secs(60));
         term.process(b"\x1b]52;c;bmV3\x07");
         let (complete, outcome) = std::sync::mpsc::channel();
         term.effects
@@ -1064,12 +1076,12 @@ printf '\004\000\000\000\000end'
             Err(std::sync::mpsc::TryRecvError::Empty)
         );
 
-        term.pending_clipboard_read.retry_at = None;
+        term.pane.pending_clipboard_read.retry_at = None;
         term.process(b"");
         assert_eq!(term.take_pending_output(), b"\x1b]52;c;b2xk\x1b\\");
         assert_eq!(outcome.try_recv(), Ok(WriteOutcome::LocalOnly));
         assert_eq!(
-            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.pane.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("new")
         );
     }
@@ -1086,7 +1098,7 @@ printf '\004\000\000\000\000end'
     fn paste_wraps_when_mode_2004_enabled() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1b[?2004h");
-        assert!(term.modes.bracketed_paste);
+        assert!(term.pane.modes.bracketed_paste);
         term.paste_text("hello\n");
         assert_eq!(term.take_pending_output(), b"\x1b[200~hello\n\x1b[201~");
     }
@@ -1094,7 +1106,7 @@ printf '\004\000\000\000\000end'
     #[test]
     fn forced_bracketed_paste_wraps_without_mode_2004() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        assert!(!term.modes.bracketed_paste);
+        assert!(!term.pane.modes.bracketed_paste);
         term.paste_text_bracketed("hello\n");
         assert_eq!(term.take_pending_output(), b"\x1b[200~hello\n\x1b[201~");
     }
@@ -1122,7 +1134,7 @@ printf '\004\000\000\000\000end'
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1b[?2004h");
         term.process(b"\x1b[?2004l");
-        assert!(!term.modes.bracketed_paste);
+        assert!(!term.pane.modes.bracketed_paste);
         term.paste_text("hi");
         assert_eq!(term.take_pending_output(), b"hi");
     }

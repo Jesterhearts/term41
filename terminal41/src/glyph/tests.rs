@@ -91,7 +91,7 @@ fn registration_changes_pixels_and_preserves_cell_text_and_old_snapshots() {
     t.open_search();
     t.update_search(crate::view::SearchAction::Append(text));
     t.refresh_search_for_test(None);
-    assert_eq!(t.search.matches().len(), 1);
+    assert_eq!(t.view.search.matches().len(), 1);
     assert!(
         send(
             &mut t,
@@ -137,7 +137,7 @@ fn registration_changes_pixels_and_preserves_cell_text_and_old_snapshots() {
 #[test]
 fn rejected_replacements_are_atomic_and_storage_is_reclaimed() {
     let mut t = TestTerm::new_80x24();
-    t.inner.protocol.limits.glyph_storage_bytes = 256 + 4 * 12;
+    t.inner.pane.protocol.limits.glyph_storage_bytes = 256 + 4 * 12;
     assert!(send(&mut t, &format!("r;cp=1003ff;reply=0;{SQUARE}")).is_empty());
     let before = t.drcs_render_glyphs();
     for (fields, reason) in [

@@ -361,31 +361,34 @@ impl CommandArchive {
         &mut self,
         new_rows: u32,
         edits: &mut grid::GridEditJournal,
+        track_erased_sized: bool,
+        track_cell_watch: bool,
     ) {
         *self.kitty_anchors.get_mut() = None;
         let mut base = self.row_base;
+        let track_damage = track_erased_sized || track_cell_watch;
         for block in &mut self.blocks {
             *block.placeholders.get_mut() = None;
-            if let Some(watch) = &edits.cell_watch {
-                let first = watch.rows.start().saturating_sub(base);
-                let end = watch
-                    .rows
-                    .end()
-                    .saturating_add(1)
-                    .saturating_sub(base)
-                    .min(block.grid.rows.len() as u64);
-                for row in first..end {
-                    for slice in block.grid.rows[row as usize]
-                        .sized_text
-                        .iter()
-                        .filter(|slice| u32::from(slice.size.rows()) > new_rows)
-                    {
-                        edits.record_damage(base + row, slice.columns(), 1);
-                    }
-                }
-            }
             let mut grid = block.grid.take_grid();
-            grid::sized::erase_outside_size(&mut grid, 0, usize::MAX, new_rows);
+            if track_damage {
+                grid::sized::erase_outside_size_with(
+                    &mut grid,
+                    0,
+                    usize::MAX,
+                    new_rows,
+                    |local, cols| {
+                        let doc_row = base + local as u64;
+                        if track_erased_sized {
+                            edits.erased_sized_cells.push((doc_row, cols.clone()));
+                        }
+                        if track_cell_watch {
+                            edits.record_damage(doc_row, cols, 1);
+                        }
+                    },
+                );
+            } else {
+                grid::sized::erase_outside_size(&mut grid, 0, usize::MAX, new_rows);
+            }
             block.grid = grid.into();
             base += command_block_rendered_rows_len(block) as u64 + 1;
         }
@@ -396,16 +399,20 @@ impl CommandArchive {
         new_cols: u32,
         active_rows: usize,
         max_rows: usize,
-        old_top: Option<usize>,
-    ) -> Option<usize> {
+        old_tops: &mut [Option<usize>],
+    ) {
         *self.kitty_anchors.get_mut() = None;
         self.has_images.take();
-        let old_top = old_top.map(|row| self.row_base + row as u64);
+        let old_doc_tops: Vec<Option<u64>> = old_tops
+            .iter()
+            .map(|top| top.map(|row| self.row_base + row as u64))
+            .collect();
         let remaining_budget = max_rows.saturating_sub(active_rows);
         let mut completed_rows = 0;
         let mut first = self.blocks.len();
         let mut new_base = self.row_base + self.rendered_rows as u64;
-        let mut top_from_end = None;
+        let mut tops_from_end: Vec<Option<usize>> = vec![None; old_tops.len()];
+        let mut block_reading_rows: Vec<(usize, usize)> = Vec::new();
         // Once the newer blocks fill the budget, the ordinary whole-block
         // eviction rule would discard every older block. Skip reflowing them.
         // The block that crosses the budget can contribute at most one more
@@ -415,19 +422,28 @@ impl CommandArchive {
                 break;
             }
             let old_rows = command_block_rendered_rows_len(block);
-            let row_here = old_top
-                .and_then(|row| row.checked_sub(block.base))
-                .filter(|&row| row <= old_rows as u64)
-                .map(|row| row as usize);
-            let reading_row = row_here.filter(|&row| row < old_rows);
+            block_reading_rows.clear();
+            for (view_idx, old_top) in old_doc_tops.iter().enumerate() {
+                if let Some(row) = old_top
+                    .and_then(|row| row.checked_sub(block.base))
+                    .filter(|&row| row <= old_rows as u64)
+                    .map(|row| row as usize)
+                {
+                    block_reading_rows.push((view_idx, row));
+                }
+            }
+            let mut reading_rows: Vec<Option<usize>> = block_reading_rows
+                .iter()
+                .map(|&(_, row)| (row < old_rows).then_some(row))
+                .collect();
             let popped_before = block.grid.total_popped;
             let mut grid = block.grid.take_grid();
-            let mapped_row = reflow_archived_grid(
+            reflow_archived_grid(
                 &mut grid,
                 &mut block.images,
                 new_cols,
                 max_rows,
-                reading_row,
+                &mut reading_rows,
                 &mut block.finished,
                 &mut block.observed_command,
             );
@@ -437,9 +453,11 @@ impl CommandArchive {
             block.prompt_markers = command_block_prompt_markers(&block.grid);
             let new_rows = command_block_rendered_rows_len(block);
             completed_rows += new_rows + 1;
-            if row_here.is_some() {
+            for ((view_idx, _), mapped_row) in block_reading_rows.iter().copied().zip(reading_rows)
+            {
                 // The separator follows the block's last row at either width.
-                top_from_end = Some(completed_rows - mapped_row.unwrap_or(new_rows).min(new_rows));
+                tops_from_end[view_idx] =
+                    Some(completed_rows - mapped_row.unwrap_or(new_rows).min(new_rows));
             }
             first -= 1;
             new_base = block.base + popped as u64;
@@ -466,7 +484,11 @@ impl CommandArchive {
         }
         self.rendered_rows = completed_rows;
         // A view into an evicted block moves to the oldest retained row.
-        old_top.map(|_| top_from_end.map_or(0, |distance| completed_rows - distance))
+        for (slot, from_end) in old_tops.iter_mut().zip(tops_from_end) {
+            if slot.is_some() {
+                *slot = Some(from_end.map_or(0, |distance| completed_rows - distance));
+            }
+        }
     }
 
     pub(super) fn invalidate_kitty_anchors(&mut self) {
@@ -607,7 +629,7 @@ mod tests {
             term.process(b"plain\x1b]133;A\x07");
         }
 
-        let archive = &term.active.archive;
+        let archive = &term.pane.active.archive;
         assert!(archive.row_base() > 0);
         assert_eq!(archive.blocks_with_images().count(), 1);
         assert_eq!(archive.blocks_with_placeholders().count(), 1);
@@ -622,14 +644,14 @@ mod tests {
         );
         check_sparse_blocks(archive);
         term.resize(5, 4);
-        check_sparse_blocks(&term.active.archive);
+        check_sparse_blocks(&term.pane.active.archive);
 
-        for images in term.active.archive.images_mut() {
+        for images in term.pane.active.archive.images_mut() {
             images.clear();
         }
-        assert!(!term.active.archive.has_images());
-        check_sparse_blocks(&term.active.archive);
+        assert!(!term.pane.active.archive.has_images());
+        check_sparse_blocks(&term.pane.active.archive);
         term.process(b"\x1b[3J");
-        check_sparse_blocks(&term.active.archive);
+        check_sparse_blocks(&term.pane.active.archive);
     }
 }

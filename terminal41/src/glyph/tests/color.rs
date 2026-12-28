@@ -336,7 +336,7 @@ fn layer_lists_allow_sharing_but_reject_cycles_and_excessive_expansion() {
 #[test]
 fn color_storage_is_charged_before_replacing_a_monochrome_slot() {
     let mut t = TestTerm::new_80x24();
-    t.inner.protocol.limits.glyph_storage_bytes = 256 + 4 * 12;
+    t.inner.pane.protocol.limits.glyph_storage_bytes = 256 + 4 * 12;
     assert!(send(&mut t, &format!("r;cp=100000;{SQUARE}")).contains("status=0"));
     let old = t.drcs_render_glyphs();
     assert!(register(&mut t, "colrv1", &v1(&masked(RED), PALETTE)).contains("no_space"));

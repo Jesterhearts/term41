@@ -310,12 +310,9 @@ mod tests {
         let tab = ViewId(1);
         let (mut host, events, _pty, mut reader) = echo_editor_pty(tab);
         let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
-        endpoint
-            .terminal
-            .lock()
-            .protocol
-            .feature_permissions
-            .notifications = true;
+        endpoint.terminal.lock().with_pane_mut(|pane| {
+            pane.protocol.feature_permissions.notifications = true;
+        });
         runtime41::io_runtime().unwrap().block_on(async {
             let mut bus = notify41::Service::default();
             let mut ids = std::collections::VecDeque::new();

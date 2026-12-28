@@ -1,6 +1,9 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+
+static NEXT_SYNC_SCENE_RESET_GEN: AtomicU64 = AtomicU64::new(1 << 63);
 
 use font41::attrs::CellAttrs;
 use palette::Srgb;
@@ -10,8 +13,10 @@ use unicode_width::UnicodeWidthStr;
 use utils41::Instant;
 use utils41::blend_colors;
 
+use crate::ClientView;
 use crate::ColorPalette;
 use crate::LineAttr;
+use crate::PaneCore;
 use crate::StatusDisplayKind;
 use crate::Terminal;
 use crate::host;
@@ -189,6 +194,9 @@ pub struct TermSnapshot {
 #[derive(Clone, Default)]
 pub struct SnapshotVisuals {
     resized: Arc<AtomicBool>,
+    pane_resized: Arc<AtomicBool>,
+    owner_pane_id: u64,
+    owner_view_id: u64,
     /// Set at publication when tracing frame age, before the buffer swap.
     pub published_at: Option<Instant>,
     pub sticky_prompt: Option<Arc<RowSnapshot>>,
@@ -212,7 +220,21 @@ impl std::fmt::Debug for SnapshotVisuals {
 
 impl SnapshotVisuals {
     pub fn resized(&self) -> bool {
-        self.resized.load(Ordering::Acquire)
+        self.resized.load(Ordering::Acquire) || self.pane_resized.load(Ordering::Acquire)
+    }
+
+    /// Stable identity `(pane_id, view_id)` of the snapshot source so row
+    /// caches reset whenever a renderer switches views or panes.
+    pub fn source_id(&self) -> (u64, u64) {
+        (self.owner_pane_id, self.owner_view_id)
+    }
+
+    pub(crate) fn matches_owner(
+        &self,
+        pane_id: u64,
+        view_id: u64,
+    ) -> bool {
+        self.owner_pane_id == pane_id && self.owner_view_id == view_id
     }
 
     /// The captured placements are sufficient unless animation or the
@@ -248,30 +270,89 @@ impl std::fmt::Debug for SynchronizedScene {
             .finish()
     }
 }
-pub(crate) fn capture_synchronized_scene(terminal: &mut Terminal) {
-    let snapshot = Arc::new(snapshot_terminal(terminal));
-    terminal.synchronized_scene = Some(Arc::new(SynchronizedScene {
-        images: snapshot.visuals.images.clone(),
-        snapshot,
-        sampled_at: Instant::now(),
-    }));
+pub(crate) fn bind_synchronized_scene_to_view(
+    scene: &SynchronizedScene,
+    view_id: u64,
+    resized: Arc<AtomicBool>,
+) -> Arc<SynchronizedScene> {
+    let mut snapshot = (*scene.snapshot).clone();
+    snapshot.visuals.owner_view_id = view_id;
+    snapshot.visuals.resized = resized;
+    Arc::new(SynchronizedScene {
+        images: scene.images.clone(),
+        snapshot: Arc::new(snapshot),
+        sampled_at: scene.sampled_at,
+    })
+}
+
+pub(crate) fn capture_synchronized_scene(
+    pane: &mut PaneCore,
+    views: &mut [ClientView],
+) {
+    let now = Instant::now();
+    pane.expire_synchronized_update_with_views(views, now);
+    pane.synchronized_update_epoch = pane.synchronized_update_epoch.wrapping_add(1).max(1);
+    let epoch = pane.synchronized_update_epoch;
+    let mut neutral_scene: Option<Arc<SynchronizedScene>> = None;
+
+    for view in views.iter_mut() {
+        let captured = snapshot_view_at(pane, view, now);
+        let images = captured.visuals.images.clone();
+        if neutral_scene.is_none()
+            && view.viewport_offset(pane) == 0
+            && !view.has_selection()
+            && !view.search.is_active()
+        {
+            let mut shared = captured.clone();
+            // Decouple the neutral fallback scene from this view's
+            // client-specific resize invalidation flag while keeping
+            // pane-level resize invalidation via `pane_resized`.
+            shared.visuals.resized = Arc::default();
+            shared.reset_generation = NEXT_SYNC_SCENE_RESET_GEN.fetch_add(1, Ordering::Relaxed);
+            neutral_scene = Some(Arc::new(SynchronizedScene {
+                images: images.clone(),
+                snapshot: Arc::new(shared),
+                sampled_at: now,
+            }));
+        }
+        let view_scene = Arc::new(SynchronizedScene {
+            images,
+            snapshot: Arc::new(captured),
+            sampled_at: now,
+        });
+        view.synchronized_scene = Some((epoch, view_scene));
+    }
+
+    let pane_scene = neutral_scene.unwrap_or_else(|| {
+        let mut ephemeral = ClientView::new_ephemeral(pane);
+        let mut neutral = snapshot_view_at(pane, &mut ephemeral, now);
+        neutral.reset_generation = NEXT_SYNC_SCENE_RESET_GEN.fetch_add(1, Ordering::Relaxed);
+        let neutral = Arc::new(neutral);
+        Arc::new(SynchronizedScene {
+            images: neutral.visuals.images.clone(),
+            snapshot: neutral,
+            sampled_at: now,
+        })
+    });
+    pane.synchronized_scene = Some(pane_scene);
 }
 
 fn capture_visuals(
     now: Instant,
-    terminal: &mut Terminal,
+    pane: &PaneCore,
+    view: &mut ClientView,
     snapshot: &mut TermSnapshot,
     layout: crate::screen::RenderedLayout,
 ) {
-    snapshot.visuals.sticky_prompt = cached_sticky_prompt(terminal, layout);
-    let screen = terminal.active();
+    snapshot.visuals.sticky_prompt = cached_sticky_prompt(pane, view, layout);
+    let screen = pane.active();
     if screen.images.is_empty()
-        && !terminal.kitty_images().has_virtual_placements()
+        && !pane.kitty_images().has_virtual_placements()
         && !screen.archive.has_images()
     {
         return;
     }
-    let nominal_height = terminal.cell_height();
+    let nominal_height = pane.cell_height();
     let row_pitch = if snapshot.search_active {
         nominal_height.saturating_mul(snapshot.total_rows).max(1) as f32
             / snapshot.total_rows.saturating_add(1) as f32
@@ -281,11 +362,11 @@ fn capture_visuals(
     snapshot.visuals.image_pitch = Some(row_pitch);
     snapshot.visuals.images = crate::image::screen_images::visible_images(
         screen,
-        terminal.viewport(),
-        terminal.viewport_offset(),
-        (terminal.cell_width(), nominal_height),
+        pane.viewport(),
+        view.viewport_offset(pane),
+        (pane.cell_width(), nominal_height),
         row_pitch,
-        terminal.kitty_images(),
+        pane.kitty_images(),
         now,
         Some(layout),
     )
@@ -296,13 +377,28 @@ pub fn sticky_prompt_for_snapshot(
     terminal: &Terminal,
     snap: &TermSnapshot,
 ) -> Option<RowSnapshot> {
-    if terminal.on_alt_screen() || snap.on_alt_screen {
+    sticky_prompt_for_view_snapshot(terminal.pane(), terminal.view(), snap)
+}
+
+pub fn sticky_prompt_for_view_snapshot(
+    pane: &PaneCore,
+    view: &ClientView,
+    snap: &TermSnapshot,
+) -> Option<RowSnapshot> {
+    if !view.belongs_to_pane(pane) || !snap.visuals.matches_owner(pane.pane_id, view.view_id_raw())
+    {
+        return None;
+    }
+    if !view.matches_render_snapshot(pane, snap) {
+        return snap.visuals.sticky_prompt.as_deref().cloned();
+    }
+    if pane.on_alt_screen() || snap.on_alt_screen {
         return None;
     }
     let prompt = view::sticky_prompt_above_view(
-        terminal.active(),
-        terminal.viewport(),
-        terminal.viewport_offset(),
+        pane.active(),
+        pane.viewport(),
+        view.viewport_offset(pane),
         snap.viewport_rows,
     )?;
     let generation = snap
@@ -310,7 +406,9 @@ pub fn sticky_prompt_for_snapshot(
         .wrapping_mul(1_099_511_628_211)
         .wrapping_add(prompt.rendered_row)
         .wrapping_add(1);
-    Some(snapshot_sticky_prompt(terminal, prompt, generation))
+    Some(snapshot_sticky_prompt_for_view(
+        pane, view, prompt, generation,
+    ))
 }
 
 pub type TermSnapshotInput = triple_buffer::Input<Arc<TermSnapshot>>;
@@ -346,8 +444,44 @@ impl SnapshotState {
         self.resized = Arc::default();
     }
 
+    pub(crate) fn resized_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.resized)
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn reset_generation(&self) -> u64 {
+        self.reset_generation
+    }
+
+    pub(crate) fn advance_generation_past(
+        &mut self,
+        min_generation: u64,
+    ) {
+        if self.generation < min_generation {
+            self.generation = min_generation;
+        }
+    }
+
+    pub(crate) fn max_scene_generation(scene: &SynchronizedScene) -> u64 {
+        scene
+            .snapshot
+            .rows
+            .iter()
+            .map(|row| row.generation)
+            .chain(
+                scene
+                    .snapshot
+                    .visuals
+                    .sticky_prompt
+                    .as_ref()
+                    .map(|row| row.generation),
+            )
+            .chain(std::iter::once(scene.snapshot.generation))
+            .max()
+            .unwrap_or(0)
     }
 
     fn next_generation(&mut self) -> u64 {
@@ -403,6 +537,24 @@ impl SnapshotState {
         (row < layout.visible_rows).then_some(row as u32)
     }
 
+    pub(crate) fn has_published_layout(&self) -> bool {
+        self.published_layout.is_some()
+    }
+
+    pub(crate) fn published_document_row(
+        &self,
+        doc_row: u64,
+    ) -> Option<u32> {
+        let layout = self.published_layout?;
+        let local = layout.document_row_to_local(doc_row)?;
+        let row = local.checked_sub(layout.view_top)?;
+        (row < layout.visible_rows).then_some(row as u32)
+    }
+
+    pub(crate) fn published_status_line_row(&self) -> Option<u32> {
+        self.shape.and_then(|shape| shape.status_line_row)
+    }
+
     pub(crate) fn mark_sticky_prompt_if_touched(
         &mut self,
         first: u64,
@@ -413,6 +565,20 @@ impl SnapshotState {
                 .active_absolute_row
                 .is_some_and(|row| (first..=last).contains(&row))
         }) {
+            self.sticky_generation = self.next_generation();
+        }
+    }
+
+    pub(crate) fn mark_sticky_prompt_if_document_row_touched(
+        &mut self,
+        first: u64,
+        last: u64,
+    ) {
+        if self
+            .cached_sticky_prompt
+            .as_ref()
+            .is_some_and(|cached| (first..=last).contains(&cached.key.rendered_row))
+        {
             self.sticky_generation = self.next_generation();
         }
     }
@@ -467,25 +633,40 @@ pub fn snapshot_at(
     terminal: &mut Terminal,
     now: Instant,
 ) -> TermSnapshot {
-    terminal.sync_scrollback_reset_epoch();
-    let vp_rows = terminal.viewport.rows;
-    let vp_cols = terminal.viewport.cols;
-    let search_active = search_active(&terminal.search);
-    let status_line_row = crate::screen::status_line_row(&terminal.active).map(|_| vp_rows);
+    terminal
+        .pane
+        .expire_synchronized_update_with_views(std::slice::from_mut(&mut terminal.view), now);
+    snapshot_view_at(&terminal.pane, &mut terminal.view, now)
+}
+
+/// Sample the viewport for one attached [`ClientView`] without mutating
+/// [`PaneCore`].
+pub(crate) fn snapshot_view_at(
+    pane: &PaneCore,
+    view: &mut ClientView,
+    now: Instant,
+) -> TermSnapshot {
+    let vp_rows = pane.viewport.rows;
+    let vp_cols = pane.viewport.cols;
+    let search_active = search_active(&view.search);
+    let status_line_row = crate::screen::status_line_row(&pane.active).map(|_| vp_rows);
     let layout = crate::screen::RenderedLayout::compute(
-        &terminal.active,
-        &terminal.viewport,
+        &pane.active,
+        &pane.viewport,
         vp_rows,
-        terminal.viewport_offset(),
+        view.viewport_offset(pane),
     );
-    let layout =
-        terminal.refresh_search_matches(layout, Some(crate::selection::search::scan_deadline()));
+    let layout = view.refresh_search_matches(
+        pane,
+        layout,
+        Some(crate::selection::search::scan_deadline()),
+    );
     let rendered_terminal_rows = layout.visible_rows as u32;
     let rendered_view_top = layout.view_top as u32;
     let terminal_rows = vp_rows;
     let total_rows = terminal_rows + u32::from(status_line_row.is_some());
     let shape = SnapshotShape {
-        on_alt_screen: terminal.on_alt_screen(),
+        on_alt_screen: pane.on_alt_screen(),
         total_rows,
         viewport_rows: terminal_rows,
         rendered_terminal_rows,
@@ -493,30 +674,29 @@ pub fn snapshot_at(
         viewport_cols: vp_cols,
         status_line_row,
     };
-    if terminal.snapshot.shape != Some(shape) {
-        terminal.snapshot.mark_all();
-        terminal.snapshot.cached_rows.clear();
-        terminal.snapshot.shape = Some(shape);
-        terminal.snapshot.reset_generation =
-            terminal.snapshot.reset_generation.wrapping_add(1).max(1);
+    if view.snapshot.shape != Some(shape) {
+        view.snapshot.mark_all();
+        view.snapshot.cached_rows.clear();
+        view.snapshot.shape = Some(shape);
+        view.snapshot.reset_generation = view.snapshot.reset_generation.wrapping_add(1).max(1);
     }
-    terminal.snapshot.published_layout = Some(layout);
-    ensure_snapshot_len(&mut terminal.snapshot, total_rows as usize);
+    view.snapshot.published_layout = Some(layout);
+    ensure_snapshot_len(&mut view.snapshot, total_rows as usize);
 
     let mut rows = Vec::with_capacity(total_rows as usize);
     debug_span!("copying visible rows").in_scope(|| {
         for row in 0..rendered_terminal_rows {
-            let generation = row_generation(&terminal.snapshot, row);
-            if let Some(cached) = terminal.snapshot.cached_rows.get(row as usize)
+            let generation = row_generation(&view.snapshot, row);
+            if let Some(cached) = view.snapshot.cached_rows.get(row as usize)
                 && cached.generation == generation
             {
                 rows.push(Arc::clone(cached));
                 continue;
             }
             let document_row = layout.local_to_document_row(layout.view_top + row as usize);
-            let snapshot = snapshot_rendered_row(terminal, row, generation, document_row);
+            let snapshot = snapshot_rendered_row(pane, view, row, generation, document_row);
             let snapshot = Arc::new(snapshot);
-            let cache = &mut terminal.snapshot.cached_rows;
+            let cache = &mut view.snapshot.cached_rows;
             if let Some(slot) = cache.get_mut(row as usize) {
                 *slot = Arc::clone(&snapshot);
             } else {
@@ -527,46 +707,57 @@ pub fn snapshot_at(
     });
 
     if status_line_row.is_some()
-        && let Some(status_row) = cached_status_line_row(terminal, vp_cols)
+        && let Some(status_row) = cached_status_line_row(pane, view, vp_cols)
     {
         rows.push(status_row);
     }
 
-    let search = search_state(&terminal.search).map(|s| SearchSnapshot {
+    let search = search_state(&view.search).map(|s| SearchSnapshot {
         query: s.query().to_owned(),
         mode: s.mode(),
         results: s.results(),
     });
 
-    let viewport_offset = terminal.viewport_offset();
+    let viewport_offset = view.viewport_offset(pane);
     let input_caret = if viewport_offset == 0 {
-        if terminal.active.active_display == ActiveDisplay::Status {
-            crate::screen::status_line_input_caret_col(&terminal.active)
+        if pane.active.active_display == ActiveDisplay::Status {
+            crate::screen::status_line_input_caret_col(&pane.active)
                 .map(|col| (terminal_rows, col.min(vp_cols.saturating_sub(1))))
         } else {
             Some((
                 layout
-                    .cursor_viewport_row(terminal.active.cursor.row, layout.view_top)
+                    .cursor_viewport_row(pane.active.cursor.row, layout.view_top)
                     .saturating_sub(layout.row_offset as u32),
-                crate::screen::visible_cursor_column(&terminal.active, &terminal.viewport),
+                crate::screen::visible_cursor_column(&pane.active, &pane.viewport),
             ))
         }
     } else {
         None
     };
 
-    let synchronized_update_active = terminal
-        .modes
-        .synchronized_update_since
-        .is_some_and(|start| host::synchronized_update_active_at(start, now));
-    if !synchronized_update_active {
-        terminal.modes.synchronized_update_since = None;
-        terminal.synchronized_scene = None;
-    }
+    let synchronized_update_active = pane.synchronized_update_active_at(now);
+    let synchronized_scene = if synchronized_update_active {
+        let epoch = pane.synchronized_update_epoch;
+        view.synchronized_scene
+            .as_ref()
+            .and_then(|(scene_epoch, scene)| (*scene_epoch == epoch).then(|| Arc::clone(scene)))
+            .or_else(|| {
+                pane.synchronized_scene.as_ref().map(|scene| {
+                    bind_synchronized_scene_to_view(
+                        scene,
+                        view.view_id_raw(),
+                        view.snapshot.resized_flag(),
+                    )
+                })
+            })
+    } else {
+        view.synchronized_scene = None;
+        None
+    };
     // Scripts see the original spelling, including trailing separators that
     // Path equality ignores. Share the directory until that spelling changes.
-    let directory = terminal.metadata.current_directory.as_deref();
-    let cached = &mut terminal.snapshot.current_directory;
+    let directory = pane.metadata.current_directory.as_deref();
+    let cached = &mut view.snapshot.current_directory;
     if cached.as_deref().map(std::path::Path::as_os_str)
         != directory.map(std::path::Path::as_os_str)
     {
@@ -575,55 +766,58 @@ pub fn snapshot_at(
     let current_directory = cached.clone();
     let mut snapshot = TermSnapshot {
         visuals: SnapshotVisuals {
-            resized: terminal.snapshot.resized.clone(),
+            resized: view.snapshot.resized.clone(),
+            pane_resized: Arc::clone(&pane.geometry_invalidated),
+            owner_pane_id: pane.pane_id,
+            owner_view_id: view.view_id_raw(),
             published_at: None,
             sticky_prompt: None,
             images: Arc::default(),
             image_pitch: None,
         },
-        generation: terminal.snapshot.generation,
+        generation: view.snapshot.generation,
         rows,
         total_rows,
         viewport_rows: terminal_rows,
         viewport_cols: vp_cols,
         viewport_offset,
         status_line_row,
-        status_display: view::status_display_kind(&terminal.active),
-        drcs_glyphs: terminal.drcs_render_glyphs(),
-        drcs_generation: terminal.protocol.drcs.render_generation(),
-        dec_color: Arc::clone(&terminal.colors.dec_color),
-        palette: Arc::clone(&terminal.colors.palette),
-        runtime_colors: Arc::clone(&terminal.colors.runtime_colors),
+        status_display: view::status_display_kind(&pane.active),
+        drcs_glyphs: pane.drcs_render_glyphs(),
+        drcs_generation: pane.protocol.drcs.render_generation(),
+        dec_color: Arc::clone(&pane.colors.dec_color),
+        palette: Arc::clone(&pane.colors.palette),
+        runtime_colors: Arc::clone(&pane.colors.runtime_colors),
         search_active,
         search,
-        cursor: input_caret.filter(|_| terminal.active.cursor_visible),
+        cursor: input_caret.filter(|_| pane.active.cursor_visible),
         input_caret,
-        cursor_style: terminal.cursor_style,
-        screen_reverse: terminal.modes.screen_reverse,
-        on_alt_screen: terminal.on_alt_screen(),
-        command_editor_hidden: command_editor_hidden(terminal),
-        mouse_tracking: terminal.modes.mouse_tracking,
+        cursor_style: pane.cursor_style,
+        screen_reverse: pane.modes.screen_reverse,
+        on_alt_screen: pane.on_alt_screen(),
+        command_editor_hidden: command_editor_hidden(pane),
+        mouse_tracking: pane.modes.mouse_tracking,
         synchronized_update_active,
-        synchronized_scene: terminal.synchronized_scene.clone(),
-        current_title: terminal.metadata.current_title.clone(),
+        synchronized_scene,
+        current_title: pane.metadata.current_title.clone(),
         current_directory,
-        activity: terminal.activity.for_tab(),
-        reset_generation: terminal.snapshot.reset_generation,
+        activity: pane.activity.for_tab(),
+        reset_generation: view.snapshot.reset_generation,
     };
     if !synchronized_update_active {
-        capture_visuals(now, terminal, &mut snapshot, layout);
+        capture_visuals(now, pane, view, &mut snapshot, layout);
     }
     snapshot
 }
 
-fn command_editor_hidden(terminal: &Terminal) -> bool {
-    if terminal.metadata.shell_integration_phase == crate::ShellIntegrationPhase::Output {
+fn command_editor_hidden(pane: &PaneCore) -> bool {
+    if pane.metadata.shell_integration_phase == crate::ShellIntegrationPhase::Output {
         return true;
     }
-    terminal.metadata.shell_integration_phase != crate::ShellIntegrationPhase::Command
-        && (host::mouse_tracking_enabled(terminal.modes.mouse_tracking)
-            || terminal.active.app_cursor_keys
-            || terminal.active.app_keypad)
+    pane.metadata.shell_integration_phase != crate::ShellIntegrationPhase::Command
+        && (host::mouse_tracking_enabled(pane.modes.mouse_tracking)
+            || pane.active.app_cursor_keys
+            || pane.active.app_keypad)
 }
 
 fn ensure_snapshot_len(
@@ -644,21 +838,15 @@ fn row_generation(
 }
 
 fn snapshot_rendered_row(
-    terminal: &Terminal,
+    pane: &PaneCore,
+    view: &ClientView,
     row: u32,
     generation: u64,
     document_row: Option<u64>,
 ) -> RowSnapshot {
     use crate::screen::DocumentRowRef;
-    let blank = || {
-        blank_terminal_row(
-            row,
-            terminal.viewport.cols,
-            &terminal.colors.palette,
-            generation,
-        )
-    };
-    let screen = &terminal.active;
+    let blank = || blank_terminal_row(row, pane.viewport.cols, &pane.colors.palette, generation);
+    let screen = &pane.active;
     let Some(id) = document_row else {
         return blank();
     };
@@ -674,30 +862,37 @@ fn snapshot_rendered_row(
             row
         }
         Some(DocumentRowRef::Active { local, .. }) => snapshot_grid_row(
-            terminal,
+            pane,
+            view,
             row,
             &screen.grid.rows[local],
             generation,
             Some(id),
         ),
-        Some(DocumentRowRef::Archived { block, local, .. }) => {
-            snapshot_grid_row(terminal, row, &block.grid.rows[local], generation, Some(id))
-        }
+        Some(DocumentRowRef::Archived { block, local, .. }) => snapshot_grid_row(
+            pane,
+            view,
+            row,
+            &block.grid.rows[local],
+            generation,
+            Some(id),
+        ),
     }
 }
 
 fn snapshot_grid_row(
-    terminal: &Terminal,
+    pane: &PaneCore,
+    view: &ClientView,
     row: u32,
     grid_row: &crate::Row,
     generation: u64,
     document_row: Option<u64>,
 ) -> RowSnapshot {
-    let cols = grid_row.line_attr.display_cols(terminal.viewport.cols);
+    let cols = grid_row.line_attr.display_cols(pane.viewport.cols);
 
     let (selected, matched, active_match) = document_row.map_or_else(
         || (Vec::new(), Vec::new(), Vec::new()),
-        |id| snapshot_highlights(terminal, grid_row, cols, id),
+        |id| snapshot_highlights(pane, view, grid_row, cols, id),
     );
     let mut snapshot = RowSnapshot {
         screen_row: row,
@@ -729,34 +924,31 @@ fn snapshot_grid_row(
         block_separator: false,
         sticky_prompt: false,
         wrapped_from_prev: document_row
-            .is_some_and(|id| crate::url::row_wrapped_from_prev(&terminal.active, id)),
+            .is_some_and(|id| crate::url::row_wrapped_from_prev(&pane.active, id)),
         selection_row: document_row.map(|id| crate::selection::CapturedRow::new(grid_row, id)),
     };
     crate::screen::palette_sync::resolve_snapshot(
-        &terminal.active,
+        &pane.active,
         grid_row,
         document_row.is_none(),
         &mut snapshot.fg,
         &mut snapshot.bg,
         &mut snapshot.underline_color,
     );
-    normalize_snapshot_row(
-        &mut snapshot,
-        terminal.viewport.cols,
-        &terminal.colors.palette,
-    );
+    normalize_snapshot_row(&mut snapshot, pane.viewport.cols, &pane.colors.palette);
     snapshot
 }
 
 fn snapshot_highlights(
-    terminal: &Terminal,
+    pane: &PaneCore,
+    view: &ClientView,
     grid_row: &crate::Row,
     cols: u32,
     absolute: u64,
 ) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
-    let search = &terminal.search;
+    let search = &view.search;
     let highlight = search.is_active() && !search.results_pending() && !search.matches().is_empty();
-    let mut selected = terminal
+    let mut selected = view
         .selection
         .as_ref()
         .map_or_else(Vec::new, |_| vec![false; cols as usize]);
@@ -766,10 +958,9 @@ fn snapshot_highlights(
         Vec::new()
     };
     let mut active_match = matched.clone();
-    if terminal.selection.is_some() || highlight {
-        let limit = if highlight || terminal.search_selection_cells.is_some() {
-            crate::selection::search::searchable_cells(grid_row, terminal.viewport.cols).len()
-                as u32
+    if view.selection.is_some() || highlight {
+        let limit = if highlight || view.search_selection_cells.is_some() {
+            crate::selection::search::searchable_cells(grid_row, pane.viewport.cols).len() as u32
         } else {
             cols
         };
@@ -791,8 +982,8 @@ fn snapshot_highlights(
             let offset = u64::from(offset);
             let index = index as usize;
             let searchable = offset != 0 || col < limit;
-            if let Some(selection) = &terminal.selection
-                && (terminal.search_selection_cells.is_none() || searchable)
+            if let Some(selection) = &view.selection
+                && (view.search_selection_cells.is_none() || searchable)
             {
                 let scale = if offset == 0 { columns_per_cell } else { 1 };
                 selected[index] = is_rendered_row_cell_selected(
@@ -827,8 +1018,20 @@ pub fn snapshot_sticky_prompt(
     prompt: crate::view::StickyPrompt<'_>,
     generation: u64,
 ) -> RowSnapshot {
+    snapshot_sticky_prompt_for_view(terminal.pane(), terminal.view(), prompt, generation)
+}
+
+/// Snapshot a pinned document row for a specific [`ClientView`].
+pub(crate) fn snapshot_sticky_prompt_for_view(
+    pane: &PaneCore,
+    view: &ClientView,
+    prompt: crate::view::StickyPrompt<'_>,
+    generation: u64,
+) -> RowSnapshot {
+    debug_assert!(view.belongs_to_pane(pane));
     let mut snapshot = snapshot_grid_row(
-        terminal,
+        pane,
+        view,
         0,
         &prompt.row,
         generation,
@@ -855,23 +1058,24 @@ struct CachedStickyPrompt {
 }
 
 fn cached_sticky_prompt(
-    terminal: &mut Terminal,
+    pane: &PaneCore,
+    view: &mut ClientView,
     layout: crate::screen::RenderedLayout,
 ) -> Option<Arc<RowSnapshot>> {
-    let prompt = crate::navigation::sticky_prompt_in_layout(&terminal.active, layout)?;
+    let prompt = crate::navigation::sticky_prompt_in_layout(&pane.active, layout)?;
     let key = StickyPromptKey {
         rendered_row: prompt.rendered_row,
-        row_version: terminal.snapshot.sticky_generation,
-        palette_generation: terminal.active.palette_generation,
-        selection_revision: terminal.selection_revision(),
-        search_active: search_active(&terminal.search),
+        row_version: view.snapshot.sticky_generation,
+        palette_generation: pane.active.palette_generation,
+        selection_revision: view.selection_revision(),
+        search_active: search_active(&view.search),
     };
-    if let Some(cached) = &terminal.snapshot.cached_sticky_prompt
+    if let Some(cached) = &view.snapshot.cached_sticky_prompt
         && cached.key == key
     {
         return Some(Arc::clone(&cached.row));
     }
-    let generation = terminal
+    let generation = view
         .snapshot
         .generation()
         .wrapping_mul(1_099_511_628_211)
@@ -883,8 +1087,10 @@ fn cached_sticky_prompt(
         active_absolute_row: prompt.active_absolute_row,
     };
     let active_absolute_row = prompt.active_absolute_row;
-    let row = Arc::new(snapshot_sticky_prompt(terminal, prompt, generation));
-    terminal.snapshot.cached_sticky_prompt = Some(CachedStickyPrompt {
+    let row = Arc::new(snapshot_sticky_prompt_for_view(
+        pane, view, prompt, generation,
+    ));
+    view.snapshot.cached_sticky_prompt = Some(CachedStickyPrompt {
         key,
         active_absolute_row,
         row: Arc::clone(&row),
@@ -913,59 +1119,61 @@ struct CachedStatusRow {
 }
 
 fn cached_status_line_row(
-    terminal: &mut Terminal,
+    pane: &PaneCore,
+    view: &mut ClientView,
     cols: u32,
 ) -> Option<Arc<RowSnapshot>> {
-    let row = terminal.viewport.rows;
-    let key = if terminal.active.status_display == StatusDisplayKind::Indicator {
+    let row = pane.viewport.rows;
+    let key = if pane.active.status_display == StatusDisplayKind::Indicator {
         StatusRowKey::Indicator {
             text: prompt::format_indicator_status(
-                terminal.metadata.current_directory.as_deref(),
-                terminal.metadata.current_prompt_row,
-                &terminal.metadata.command_metas,
-                terminal.primary_screen(),
+                pane.metadata.current_directory.as_deref(),
+                pane.metadata.current_prompt_row,
+                &pane.metadata.command_metas,
+                pane.primary_screen(),
             ),
             udks: UdkIndicator {
-                enabled: terminal.udk_feature_enabled(),
-                locked: terminal.udks_locked(),
-                keys: terminal.programmed_udk_selectors(),
+                enabled: pane.udk_feature_enabled(),
+                locked: pane.udks_locked(),
+                keys: pane.programmed_udk_selectors(),
             },
             cols,
             row,
-            palette_generation: terminal.active.palette_generation,
+            palette_generation: pane.active.palette_generation,
         }
     } else {
         StatusRowKey::HostWritable {
-            generation: row_generation(&terminal.snapshot, row),
+            generation: row_generation(&view.snapshot, row),
         }
     };
-    if let Some(cached) = &terminal.snapshot.cached_status_row
+    if let Some(cached) = &view.snapshot.cached_status_row
         && cached.key == key
     {
         return Some(Arc::clone(&cached.row));
     }
     let snapshot = match &key {
         StatusRowKey::HostWritable { generation } => snapshot_grid_row(
-            terminal,
+            pane,
+            view,
             row,
-            crate::screen::status_line_row(&terminal.active)?,
+            crate::screen::status_line_row(&pane.active)?,
             *generation,
             None,
         ),
         StatusRowKey::Indicator { text, udks, .. } => {
-            terminal.snapshot.mark_row(row);
+            view.snapshot.mark_row(row);
             status_line_indicator_row(
                 text,
                 udks,
                 cols,
-                &terminal.colors.palette,
+                &pane.colors.palette,
                 row,
-                row_generation(&terminal.snapshot, row),
+                row_generation(&view.snapshot, row),
             )
         }
     };
     let row = Arc::new(snapshot);
-    terminal.snapshot.cached_status_row = Some(CachedStatusRow {
+    view.snapshot.cached_status_row = Some(CachedStatusRow {
         key,
         row: Arc::clone(&row),
     });
@@ -1150,7 +1358,7 @@ mod tests {
     #[test]
     fn snapshots_share_unchanged_directories_and_preserve_exact_spelling() {
         let mut term = crate::test_support::TestTerm::new_80x24();
-        term.metadata.current_directory = Some("project".into());
+        term.pane.metadata.current_directory = Some("project".into());
         let first = snapshot_terminal(&mut term.inner)
             .current_directory
             .unwrap();
@@ -1158,12 +1366,12 @@ mod tests {
             .current_directory
             .unwrap();
         assert!(Arc::ptr_eq(&first, &second));
-        term.metadata.current_directory = Some("project/".into());
+        term.pane.metadata.current_directory = Some("project/".into());
         let changed = snapshot_terminal(&mut term.inner)
             .current_directory
             .unwrap();
         assert_eq!(changed.as_os_str(), "project/");
-        term.metadata.current_directory = None;
+        term.pane.metadata.current_directory = None;
         assert!(
             snapshot_terminal(&mut term.inner)
                 .current_directory
@@ -1177,7 +1385,8 @@ mod tests {
 
         let mut term = crate::test_support::TestTerm::new_80x24();
         term.process(b"old\r\x1b[?2026hN");
-        term.modes.synchronized_update_since = Some(Instant::now() - Duration::from_millis(50));
+        term.pane.modes.synchronized_update_since =
+            Some(Instant::now() - Duration::from_millis(50));
 
         let pending = snapshot_terminal(&mut term.inner);
         assert!(pending.synchronized_update_active);
@@ -1196,19 +1405,19 @@ mod tests {
         let mut term = crate::test_support::TestTerm::new_80x24();
         term.process(b"\x1b[?2026hA");
         let expired = Instant::now() - crate::SYNCHRONIZED_UPDATE_TIMEOUT;
-        term.modes.synchronized_update_since = Some(expired);
+        term.pane.modes.synchronized_update_since = Some(expired);
 
         let recovered = snapshot_terminal(&mut term.inner);
         assert!(!recovered.synchronized_update_active);
         assert!(recovered.synchronized_scene.is_none());
-        assert!(term.modes.synchronized_update_since.is_none());
+        assert!(term.pane.modes.synchronized_update_since.is_none());
         assert_eq!(&recovered.rows[0].cells[..2], ["A", " "]);
 
         term.process(b"B\x1b[?2026l\x1b[?2026l");
         let ended = snapshot_terminal(&mut term.inner);
         assert!(!ended.synchronized_update_active);
         assert_eq!(&ended.rows[0].cells[..2], ["A", "B"]);
-        assert!(term.modes.synchronized_update_since.is_none());
+        assert!(term.pane.modes.synchronized_update_since.is_none());
     }
 
     #[test]
@@ -1216,12 +1425,12 @@ mod tests {
         let mut term = crate::test_support::TestTerm::new_80x24();
         term.process(b"\x1b[?2026hA");
         let expired = Instant::now() - crate::SYNCHRONIZED_UPDATE_TIMEOUT;
-        term.modes.synchronized_update_since = Some(expired);
+        term.pane.modes.synchronized_update_since = Some(expired);
 
         term.process(b"B\x1b[?2026hC");
         let pending = snapshot_terminal(&mut term.inner);
         assert!(pending.synchronized_update_active);
-        assert!(term.modes.synchronized_update_since.unwrap() > expired);
+        assert!(term.pane.modes.synchronized_update_since.unwrap() > expired);
         let committed = pending.synchronized_scene.unwrap();
         assert_eq!(&committed.snapshot.rows[0].cells[..3], ["A", "B", " "]);
     }
@@ -1258,7 +1467,7 @@ mod tests {
     #[test]
     fn indicator_labels_every_programmable_function_key() {
         let mut term = TestTerm::new(132, 24, 100, 16, 8);
-        term.protocol.feature_permissions.udks = config41::ProgramAllowlist::AllowAll;
+        term.pane.protocol.feature_permissions.udks = config41::ProgramAllowlist::AllowAll;
         term.process(b"\x1b[1$~");
         let definitions = (16..=35)
             .map(|selector| format!("{selector}/41"))
@@ -1381,7 +1590,7 @@ mod tests {
         let published = output.read().clone();
         assert!(term.inner.matches_render_snapshot(&published));
         term.process(b"\x1b[3;1H\n");
-        assert_eq!(term.viewport.rows, published.viewport_rows);
+        assert_eq!(term.pane.viewport.rows, published.viewport_rows);
         assert_eq!(term.viewport_offset(), published.viewport_offset);
         assert!(!term.inner.matches_render_snapshot(&published));
     }
@@ -1450,13 +1659,13 @@ mod tests {
             for (row, rendered) in snap.rows.iter().enumerate() {
                 assert_eq!(rendered.screen_row, row as u32);
                 assert_eq!(rendered.bg_source, [crate::ColorSource::Indexed(4); 7]);
-                assert_eq!(rendered.bg, [term.colors.palette.ansi[4]; 7]);
+                assert_eq!(rendered.bg, [term.pane.colors.palette.ansi[4]; 7]);
                 if row != 0 {
                     assert_eq!(snapshot_row_text(rendered), "       ");
                 }
             }
-            assert_eq!(term.active.grid.rows.len(), 4);
-            assert!(term.active.grid.rows.iter().all(|row| !row.wrapped));
+            assert_eq!(term.pane.active.grid.rows.len(), 4);
+            assert!(term.pane.active.grid.rows.iter().all(|row| !row.wrapped));
         }
     }
 
@@ -1552,7 +1761,11 @@ mod tests {
             for (col, &matched) in row.matched.iter().enumerate() {
                 assert_eq!(
                     matched,
-                    is_document_cell_match(&term.search, u64::from(row.screen_row), col as u32)
+                    is_document_cell_match(
+                        &term.view.search,
+                        u64::from(row.screen_row),
+                        col as u32
+                    )
                 );
             }
         }
@@ -1805,7 +2018,7 @@ mod tests {
             assert!(!term.inner.matches_render_snapshot(&first));
         }
         term.process(b"!");
-        assert!(term.inner.snapshot.row_generations.is_empty());
+        assert!(term.inner.view.snapshot.row_generations.is_empty());
         let updated = snapshot_terminal(&mut term.inner);
         assert_eq!(updated.reset_generation, first.reset_generation);
         assert_eq!(snapshot_row_text(&updated.rows[2]), "three!  ");
@@ -1846,18 +2059,21 @@ mod tests {
 
         let mut term = TestTerm::new(5, 2, 2, 16, 8);
         term.process(b"alpha\r\nbeta");
-        let selection = start_document_selection(&term.active, 0, 0, SelectionMode::Char)
-            .and_then(|selection| extend_document_selection(&selection, &term.active, 1, 3))
+        let selection = start_document_selection(&term.pane.active, 0, 0, SelectionMode::Char)
+            .and_then(|selection| extend_document_selection(&selection, &term.pane.active, 1, 3))
             .unwrap();
         assert_eq!(
-            selection_text(Some(&selection), &term.active).as_deref(),
+            selection_text(Some(&selection), &term.pane.active).as_deref(),
             Some("alpha\nbeta")
         );
         term.set_selection(Some(selection));
         term.process(b"\r\n1\r\n2\r\n3");
-        assert!(term.selection.is_none());
+        assert!(term.view.selection.is_none());
         term.process(b"\r\n4\x1b]133;A\x07");
-        assert_eq!(selection_text(term.selection.as_ref(), &term.active), None);
+        assert_eq!(
+            selection_text(term.view.selection.as_ref(), &term.pane.active),
+            None
+        );
     }
 
     #[test]
@@ -1865,7 +2081,7 @@ mod tests {
         let mut term = crate::test_support::TestTerm::new(5, 2, 2, 16, 8);
         term.process(b"alpha!");
         term.process(b"\x1b[2K\x1b[H");
-        assert!(term.active.grid.rows[0].wrapped);
+        assert!(term.pane.active.grid.rows[0].wrapped);
         term.resize(10, 2);
 
         let snapshot = snapshot_terminal(&mut term.inner);
@@ -1914,15 +2130,15 @@ mod tests {
                 (b"\x1b[1 P", "A"),
             ] {
                 term.process(command);
-                assert_eq!(term.viewport.rows, 24);
-                assert_eq!(crate::screen::page_rows(&term.active), Some(48));
+                assert_eq!(term.pane.viewport.rows, 24);
+                assert_eq!(crate::screen::page_rows(&term.pane.active), Some(48));
                 assert_eq!(term.row_text(0).trim_end(), text);
                 let snap = snapshot_terminal(&mut term.inner);
                 assert_eq!(snapshot_row_text(&snap.rows[0]).trim_end(), text);
                 assert_eq!(snap.cursor, Some((0, 1)));
                 let selected = crate::selection::start_rendered_selection(
-                    &term.active,
-                    &term.viewport,
+                    &term.pane.active,
+                    &term.pane.viewport,
                     term.viewport_offset(),
                     0,
                     0,
@@ -1930,7 +2146,7 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(
-                    crate::selection::selection_text(Some(&selected), &term.active).as_deref(),
+                    crate::selection::selection_text(Some(&selected), &term.pane.active).as_deref(),
                     Some(text)
                 );
             }
@@ -1943,21 +2159,21 @@ mod tests {
         term.process(b"\x1b[1 P\x1b[1;1Hneedle first\x1b[2 P\x1b[1;1Hneedle second");
         term.update_search(SearchAction::Open);
         term.update_search(SearchAction::Append("needle"));
-        assert_eq!(term.search.matches().len(), 1);
-        let second = term.search.matches()[0].row;
+        assert_eq!(term.view.search.matches().len(), 1);
+        let second = term.view.search.matches()[0].row;
         assert!(snapshot_terminal(&mut term.inner).rows[0].matched[0]);
         assert!(crate::selection::is_cell_match(
-            &term.search,
-            &term.active,
-            &term.viewport,
+            &term.view.search,
+            &term.pane.active,
+            &term.pane.viewport,
             term.viewport_offset(),
             0,
             0,
         ));
         assert!(crate::selection::is_cell_active_match(
-            &term.search,
-            &term.active,
-            &term.viewport,
+            &term.view.search,
+            &term.pane.active,
+            &term.pane.viewport,
             term.viewport_offset(),
             0,
             5,
@@ -1965,8 +2181,8 @@ mod tests {
         term.process(b"\x1b[1 P");
         let snapshot = snapshot_terminal(&mut term.inner);
         assert!(snapshot.rows[0].matched[0]);
-        assert_eq!(term.search.matches().len(), 1);
-        assert_ne!(term.search.matches()[0].row, second);
+        assert_eq!(term.view.search.matches().len(), 1);
+        assert_ne!(term.view.search.matches()[0].row, second);
     }
 
     #[test]
@@ -2015,12 +2231,14 @@ mod tests {
         let mut term = TestTerm::new(4, 5, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07abc\x1b[2C\x1b]133;C\x07\nX\x1b]133;D;0\x07");
         term.process(b"\r\n\x1b]133;A\x07$ ");
-        assert_eq!(term.active.archive.blocks().len(), 1);
+        assert_eq!(term.pane.active.archive.blocks().len(), 1);
 
         for width in [4, 10] {
             term.resize(width, 5);
-            let document =
-                crate::prompt::command_block_document(&term.active, &term.metadata.command_metas);
+            let document = crate::prompt::command_block_document(
+                &term.pane.active,
+                &term.pane.metadata.command_metas,
+            );
             assert_eq!(
                 document.blocks[0]
                     .command
@@ -2044,7 +2262,7 @@ mod tests {
         for col in 7..10 {
             assert_eq!(row.cells[col], " ");
             assert!(row.attrs[col].contains(CellAttrs::SINGLE_UNDERLINE));
-            assert_eq!(row.bg[col], term.colors.palette.ansi[1]);
+            assert_eq!(row.bg[col], term.pane.colors.palette.ansi[1]);
         }
         assert!(row.attrs[10..].iter().all(|attrs| attrs.is_empty()));
     }
@@ -2066,7 +2284,7 @@ mod tests {
         );
         let row = &snap.rows[end - 1];
         assert!(snapshot_row_text(row).trim_end().is_empty());
-        assert_eq!(row.bg[..8], [term.colors.palette.ansi[4]; 8]);
+        assert_eq!(row.bg[..8], [term.pane.colors.palette.ansi[4]; 8]);
     }
 
     #[test]
@@ -2106,7 +2324,7 @@ mod tests {
                     ["CCCC", "DDDD", "FOOT"],
                     "scrollback limit {limit}, chunk size {chunk_size}"
                 );
-                let grid = &term.inner.active.grid;
+                let grid = &term.inner.pane.active.grid;
                 let history = grid.rows.len() - 3;
                 assert_eq!(
                     grid.rows
@@ -2176,7 +2394,7 @@ mod tests {
                     );
                     assert_eq!(
                         crate::selection::is_cell_match(
-                            &term.search,
+                            &term.view.search,
                             term.active(),
                             term.viewport(),
                             term.viewport_offset(),
@@ -2247,7 +2465,7 @@ mod tests {
             .screen_row;
 
         assert_eq!(snap.cursor, Some((prompt_row, 2)));
-        assert!(prompt_row > terminal.active.cursor.row);
+        assert!(prompt_row > terminal.pane.active.cursor.row);
     }
 
     #[test]
@@ -2286,7 +2504,7 @@ mod tests {
     #[test]
     fn snapshot_rows_are_normalized_to_viewport_width() {
         let mut terminal = terminal();
-        terminal.active.grid.rows[0].truncate(4);
+        terminal.pane.active.grid.rows[0].truncate(4);
 
         let snap = snapshot_terminal(&mut terminal);
         let row = &snap.rows[0];
@@ -2309,7 +2527,7 @@ mod tests {
         terminal.resize(5, 5);
 
         assert!(terminal.on_alt_screen());
-        assert!(terminal.active.grid.rows.len() < terminal.viewport.rows as usize);
+        assert!(terminal.pane.active.grid.rows.len() < terminal.pane.viewport.rows as usize);
         let snap = snapshot_terminal(&mut terminal);
 
         assert_eq!(snap.viewport_rows, 5);
@@ -2391,18 +2609,18 @@ mod tests {
 
         processor.process_bytes(&mut terminal, b"old");
         processor.process_bytes(&mut terminal, b"\x1b]133;A\x07new");
-        terminal.selection = start_selection(
-            &terminal.active,
-            &terminal.viewport,
+        terminal.view.selection = start_selection(
+            &terminal.pane.active,
+            &terminal.pane.viewport,
             terminal.viewport_offset(),
             0,
             0,
             SelectionMode::Char,
         );
-        terminal.selection = extend_selection(
-            &terminal.selection.clone().unwrap(),
-            &terminal.active,
-            &terminal.viewport,
+        terminal.view.selection = extend_selection(
+            &terminal.view.selection.clone().unwrap(),
+            &terminal.pane.active,
+            &terminal.pane.viewport,
             terminal.viewport_offset(),
             2,
             0,
@@ -2457,18 +2675,18 @@ mod tests {
         processor.process_bytes(&mut terminal, b"one");
         processor.process_bytes(&mut terminal, b"\x1b]133;A\x07two");
         processor.process_bytes(&mut terminal, b"\x1b]133;A\x07three");
-        terminal.selection = start_selection(
-            &terminal.active,
-            &terminal.viewport,
+        terminal.view.selection = start_selection(
+            &terminal.pane.active,
+            &terminal.pane.viewport,
             terminal.viewport_offset(),
             0,
             0,
             SelectionMode::Char,
         );
-        terminal.selection = extend_selection(
-            &terminal.selection.clone().unwrap(),
-            &terminal.active,
-            &terminal.viewport,
+        terminal.view.selection = extend_selection(
+            &terminal.view.selection.clone().unwrap(),
+            &terminal.pane.active,
+            &terminal.pane.viewport,
             terminal.viewport_offset(),
             4,
             0,
@@ -2500,18 +2718,18 @@ mod tests {
         processor.process_bytes(&mut terminal, b"one");
         processor.process_bytes(&mut terminal, b"\x1b]133;A\x07two");
         processor.process_bytes(&mut terminal, b"\x1b]133;A\x07three");
-        terminal.selection = start_rendered_selection(
-            &terminal.active,
-            &terminal.viewport,
+        terminal.view.selection = start_rendered_selection(
+            &terminal.pane.active,
+            &terminal.pane.viewport,
             terminal.viewport_offset(),
             0,
             0,
             SelectionMode::Char,
         );
-        terminal.selection = extend_rendered_selection(
-            &terminal.selection.clone().unwrap(),
-            &terminal.active,
-            &terminal.viewport,
+        terminal.view.selection = extend_rendered_selection(
+            &terminal.view.selection.clone().unwrap(),
+            &terminal.pane.active,
+            &terminal.pane.viewport,
             terminal.viewport_offset(),
             2,
             2,
@@ -2539,22 +2757,28 @@ mod tests {
             ColorPalette::default(),
         );
         crate::settings::set_default_status_display(
-            &mut terminal.active,
-            &mut terminal.stash,
-            &mut terminal.viewport,
-            &terminal.colors.palette,
-            &mut terminal.default_status_display,
+            &mut terminal.pane.active,
+            &mut terminal.pane.stash,
+            &mut terminal.pane.viewport,
+            &terminal.pane.colors.palette,
+            &mut terminal.pane.default_status_display,
             StatusDisplayKind::Indicator,
-            Some(&mut terminal.viewport_offset),
+            std::slice::from_mut(&mut terminal.view),
         );
         let snap = snapshot_terminal(&mut terminal);
 
-        assert_eq!(snap.total_rows, terminal.viewport.rows + 1);
+        assert_eq!(snap.total_rows, terminal.pane.viewport.rows + 1);
         let row = snap.rows.last().unwrap();
-        assert_eq!(row.screen_row, terminal.viewport.rows);
+        assert_eq!(row.screen_row, terminal.pane.viewport.rows);
         let cols = row.cells.len();
-        assert_eq!(row.fg, vec![terminal.colors.palette.status_line_fg(); cols]);
-        assert_eq!(row.bg, vec![terminal.colors.palette.status_line_bg(); cols]);
+        assert_eq!(
+            row.fg,
+            vec![terminal.pane.colors.palette.status_line_fg(); cols]
+        );
+        assert_eq!(
+            row.bg,
+            vec![terminal.pane.colors.palette.status_line_bg(); cols]
+        );
         assert_eq!(row.fg_source, vec![crate::ColorSource::Default; cols]);
         assert_eq!(row.bg_source, vec![crate::ColorSource::Default; cols]);
     }
@@ -2577,20 +2801,20 @@ mod tests {
             &mut terminal,
             b"\x1b]133;A\x07$ \x1b]133;B\x07vim\x1b]133;C\x07",
         );
-        let prompt_row = terminal.metadata.current_prompt_row;
+        let prompt_row = terminal.pane.metadata.current_prompt_row;
         processor.process_bytes(&mut terminal, b"\x1b[?1049hfirst\r\nsecond\r\nthird\r\n");
 
         let snap = snapshot_terminal(&mut terminal);
         let status_row = snap.rows.last().expect("status row");
 
         assert!(terminal.on_alt_screen());
-        assert_eq!(snap.status_line_row, Some(terminal.viewport.rows));
+        assert_eq!(snap.status_line_row, Some(terminal.pane.viewport.rows));
         assert_eq!(snapshot_row_text(status_row).trim_end(), "vim");
 
         processor.process_bytes(&mut terminal, b"\x1b[?1049l");
         let snap = snapshot_terminal(&mut terminal);
         assert!(!terminal.on_alt_screen());
-        assert_eq!(terminal.metadata.current_prompt_row, prompt_row);
+        assert_eq!(terminal.pane.metadata.current_prompt_row, prompt_row);
         assert_eq!(
             snapshot_row_text(snap.rows.last().unwrap()).trim_end(),
             "vim"
@@ -2615,11 +2839,11 @@ mod tests {
             &mut terminal,
             b"first\r\nsecond\r\nthird\r\nfourth\r\n\x1b]133;A\x07$ \x1b]133;B\x07cargo\x1b]133;C\x07",
         );
-        let prompt_row = terminal.metadata.current_prompt_row;
+        let prompt_row = terminal.pane.metadata.current_prompt_row;
 
         processor.process_bytes(&mut terminal, b"\x1b[3J");
 
-        assert_eq!(terminal.metadata.current_prompt_row, prompt_row);
+        assert_eq!(terminal.pane.metadata.current_prompt_row, prompt_row);
         let snap = snapshot_terminal(&mut terminal);
         assert_eq!(
             snapshot_row_text(snap.rows.last().unwrap()).trim_end(),
@@ -2652,7 +2876,7 @@ mod tests {
         let snap = snapshot_terminal(&mut terminal);
         let status_row = snap.rows.last().expect("status row");
 
-        assert_eq!(snap.status_line_row, Some(terminal.viewport.rows));
+        assert_eq!(snap.status_line_row, Some(terminal.pane.viewport.rows));
         assert_eq!(snapshot_row_text(status_row).trim_end(), "cargo");
         assert!(Arc::ptr_eq(status_row, first_status));
     }

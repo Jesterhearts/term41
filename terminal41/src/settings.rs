@@ -61,24 +61,10 @@ impl<'a> From<&'a config41::Config> for RuntimeSettings<'a> {
     }
 }
 
-impl crate::Terminal {
-    /// Apply live settings from a source that cannot confirm a completed save.
-    /// A lower scrollback limit would discard rows even if the next reload
-    /// restores it.
-    pub fn apply_settings_preserving_scrollback(
+impl crate::PaneCore {
+    pub(crate) fn apply_settings_with_views(
         &mut self,
-        mut settings: RuntimeSettings<'_>,
-    ) {
-        let primary = self.primary_screen();
-        settings.scrollback_lines = settings.scrollback_lines.max(primary.grid.scrollback_limit);
-        self.apply_settings(settings);
-    }
-
-    /// Apply terminal settings atomically with respect to snapshot
-    /// invalidation. Queue any subscribed palette update for the terminal
-    /// thread.
-    pub fn apply_settings(
-        &mut self,
+        views: &mut [crate::ClientView],
         settings: RuntimeSettings<'_>,
     ) {
         if self.default_cursor_style != settings.cursor_style {
@@ -105,8 +91,11 @@ impl crate::Terminal {
             set_emoji_compatibility_mode(&mut self.emoji_compatibility_mode, settings.emoji);
         }
         if self.default_status_display != settings.status_display {
-            self.sync_scrollback_reset_epoch();
             let grid_before = self.grid_shape();
+            let primary_grid_before = {
+                let (_, vp) = self.primary_screen_and_viewport();
+                (vp.cols, vp.rows)
+            };
             crate::metadata::set_default_status_display(
                 &mut self.active,
                 &mut self.stash,
@@ -115,10 +104,15 @@ impl crate::Terminal {
                 &mut self.default_status_display,
                 settings.status_display,
                 Some(&mut self.metadata),
-                Some(&mut self.viewport_offset),
+                views,
             );
-            if self.grid_shape() != grid_before {
-                self.on_geometry_changed(false);
+            let grid_changed = self.grid_shape() != grid_before;
+            let primary_changed = {
+                let (_, vp) = self.primary_screen_and_viewport();
+                (vp.cols, vp.rows) != primary_grid_before
+            };
+            if grid_changed || primary_changed {
+                self.on_geometry_changed_with_views(views, false);
             }
         }
         set_scrollback_policy(
@@ -127,9 +121,10 @@ impl crate::Terminal {
             &self.viewport,
             settings.scrollback_lines,
         );
-        self.reconcile_viewport_offset();
-        self.settle_scrollback();
-        self.search.invalidate();
+        for view in views.iter_mut() {
+            view.clamp_viewport_offset(self);
+        }
+        self.settle_scrollback_with_views(views);
         set_feature_permissions(&mut self.protocol, settings.permissions.clone());
         set_terminal_limits(&mut self.protocol, settings.limits);
         let report_palette_change =
@@ -151,21 +146,20 @@ impl crate::Terminal {
                 self.colors.base_palette.bg,
             );
         }
-        self.invalidate_snapshot_rows();
+        for view in views.iter_mut() {
+            view.on_presentation_changed();
+        }
     }
 
-    /// Update the pixel dimensions used by image protocols. Zero is clamped to
-    /// one pixel, matching the minimum rendered cell size.
-    pub fn set_cell_dimensions(
+    pub(crate) fn set_cell_dimensions_with_views(
         &mut self,
+        views: &mut [crate::ClientView],
         width: u32,
         height: u32,
     ) {
         let cell_size = (width.max(1), height.max(1));
         if (self.metrics.cell_width, self.metrics.cell_height) != cell_size {
-            self.sync_scrollback_reset_epoch();
-            let reading_position =
-                screen::reading_position(&self.active, &self.viewport, self.viewport_offset());
+            let mut reading_positions = crate::snapshot_dirty::ReadingAnchors::capture(self, views);
             for screen in [&mut self.active, &mut self.stash] {
                 screen.image_cell_size = cell_size;
                 for placement in screen.images.values_mut().chain(
@@ -177,17 +171,49 @@ impl crate::Terminal {
                     placement.update_cell_size(cell_size);
                 }
             }
-            if !self.active.is_alternate() {
-                screen::restore_reading_position(
-                    &self.active,
-                    &self.viewport,
-                    &mut self.viewport_offset,
-                    reading_position,
-                );
-            }
+            reading_positions.restore(self, views);
             (self.metrics.cell_width, self.metrics.cell_height) = cell_size;
-            self.on_geometry_changed(false);
+            self.on_geometry_changed_with_views(views, false);
         }
+    }
+}
+
+impl crate::Terminal {
+    /// Apply live settings from a source that cannot confirm a completed save.
+    /// A lower scrollback limit would discard rows even if the next reload
+    /// restores it.
+    pub fn apply_settings_preserving_scrollback(
+        &mut self,
+        mut settings: RuntimeSettings<'_>,
+    ) {
+        let primary = self.pane.primary_screen();
+        settings.scrollback_lines = settings.scrollback_lines.max(primary.grid.scrollback_limit);
+        self.apply_settings(settings);
+    }
+
+    /// Apply terminal settings atomically with respect to snapshot
+    /// invalidation. Queue any subscribed palette update for the terminal
+    /// thread.
+    pub fn apply_settings(
+        &mut self,
+        settings: RuntimeSettings<'_>,
+    ) {
+        self.pane
+            .apply_settings_with_views(std::slice::from_mut(&mut self.view), settings);
+    }
+
+    /// Update the pixel dimensions used by image protocols. Zero is clamped to
+    /// one pixel, matching the minimum rendered cell size.
+    pub fn set_cell_dimensions(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) {
+        self.pane.set_cell_dimensions_with_views(
+            std::slice::from_mut(&mut self.view),
+            width,
+            height,
+        );
     }
 }
 
@@ -300,7 +326,7 @@ pub(crate) fn set_default_status_display(
     palette: &ColorPalette,
     default_status_display: &mut StatusDisplayKind,
     status_display: StatusDisplayKind,
-    primary_scroll_offset: Option<&mut u32>,
+    views: &mut [crate::ClientView],
 ) {
     crate::metadata::set_default_status_display(
         active,
@@ -310,7 +336,7 @@ pub(crate) fn set_default_status_display(
         default_status_display,
         status_display,
         None,
-        primary_scroll_offset,
+        views,
     );
 }
 
@@ -349,10 +375,10 @@ mod tests {
             shape: CursorShape::Underline,
             blink: false,
         });
-        assert_eq!(term.default_cursor_style.shape, CursorShape::Underline);
-        assert!(!term.default_cursor_style.blink);
-        assert_eq!(term.cursor_style.shape, CursorShape::Underline);
-        assert!(!term.cursor_style.blink);
+        assert_eq!(term.pane.default_cursor_style.shape, CursorShape::Underline);
+        assert!(!term.pane.default_cursor_style.blink);
+        assert_eq!(term.pane.cursor_style.shape, CursorShape::Underline);
+        assert!(!term.pane.cursor_style.blink);
     }
 
     #[test]
@@ -361,7 +387,7 @@ mod tests {
         for i in 0..50 {
             term.process(format!("line {i}\r\n").as_bytes());
         }
-        let baseline = term.active.grid.rows.len();
+        let baseline = term.pane.active.grid.rows.len();
         let partial_save = config41::Config {
             scrollback_lines: 5,
             ..Default::default()
@@ -369,9 +395,9 @@ mod tests {
         term.process(b"\x1b[?1049h");
         term.apply_settings_preserving_scrollback((&partial_save).into());
         term.process(b"\x1b[?1049l");
-        assert_eq!(term.active.grid.rows.len(), baseline);
+        assert_eq!(term.pane.active.grid.rows.len(), baseline);
         term.process(b"more output\r\n");
-        assert_eq!(term.active.grid.rows.len(), baseline + 1);
+        assert_eq!(term.pane.active.grid.rows.len(), baseline + 1);
     }
 
     #[test]
@@ -379,8 +405,8 @@ mod tests {
         for alternate in [false, true] {
             let mut term = TestTerm::new(10, 2, 100, 16, 8);
             term.process(b"\x1b]133;A\x07$ cmd\x1b]133;B\x07\r\n\x1b]133;C\x07one\r\ntwo\r\nthree");
-            let prompt = term.metadata.current_prompt_row.unwrap();
-            assert!(term.metadata.command_metas.contains_key(&prompt));
+            let prompt = term.pane.metadata.current_prompt_row.unwrap();
+            assert!(term.pane.metadata.command_metas.contains_key(&prompt));
             if alternate {
                 term.process(b"\x1b[?1049h");
             }
@@ -391,9 +417,13 @@ mod tests {
 
             term.apply_settings((&config).into());
 
-            let primary = if alternate { &term.stash } else { &term.active };
+            let primary = if alternate {
+                &term.pane.stash
+            } else {
+                &term.pane.active
+            };
             assert!(primary.grid.total_popped as u64 > prompt);
-            assert!(!term.metadata.command_metas.contains_key(&prompt));
+            assert!(!term.pane.metadata.command_metas.contains_key(&prompt));
         }
     }
 
@@ -407,11 +437,11 @@ mod tests {
         for i in 0..20u32 {
             term.process(format!("after{i}\n").as_bytes());
         }
-        let max_expected = term.viewport.rows as usize + 5;
+        let max_expected = term.pane.viewport.rows as usize + 5;
         assert!(
-            term.active.grid.rows.len() <= max_expected,
+            term.pane.active.grid.rows.len() <= max_expected,
             "grid kept {} rows after lowering limit to 5 (max {})",
-            term.active.grid.rows.len(),
+            term.pane.active.grid.rows.len(),
             max_expected,
         );
     }
@@ -432,16 +462,16 @@ mod tests {
         term.set_scrollback_policy(7);
 
         assert_eq!(
-            term.active.grid.scrollback_limit, 0,
+            term.pane.active.grid.scrollback_limit, 0,
             "the alternate screen must keep its zero budget"
         );
         assert_eq!(
-            term.stash.grid.scrollback_limit, 7,
+            term.pane.stash.grid.scrollback_limit, 7,
             "the primary screen behind the app should have taken the new budget"
         );
 
         term.process(b"\x1b[?1049l");
-        assert_eq!(term.active.grid.scrollback_limit, 7);
+        assert_eq!(term.pane.active.grid.scrollback_limit, 7);
     }
 
     #[test]
@@ -466,7 +496,7 @@ mod tests {
         term.set_viewport_offset(3);
         term.set_scrollback_policy(0);
         assert_eq!(term.viewport_offset(), 0);
-        assert!(term.active.cursor_visible);
+        assert!(term.pane.active.cursor_visible);
 
         // Restoring a larger scrollback limit and printing new output must keep
         // the view at the live bottom rather than resurrecting the cleared
@@ -498,28 +528,28 @@ mod tests {
 
         term.set_palette(new.clone());
 
-        assert_eq!(term.colors.palette.fg, new.fg);
-        assert_eq!(term.colors.palette.bg, new.bg);
-        assert_eq!(term.active.grid.default_fg, new.fg);
-        assert_eq!(term.active.grid.default_bg, new.bg);
-        assert_eq!(term.active.grid.rows[0].meta[0].fg, new.fg);
-        assert_eq!(term.active.grid.rows[0].meta[0].bg, new.bg);
-        assert_eq!(term.active.pen.fg, new.fg);
-        assert_eq!(term.active.pen.bg, new.bg);
+        assert_eq!(term.pane.colors.palette.fg, new.fg);
+        assert_eq!(term.pane.colors.palette.bg, new.bg);
+        assert_eq!(term.pane.active.grid.default_fg, new.fg);
+        assert_eq!(term.pane.active.grid.default_bg, new.bg);
+        assert_eq!(term.pane.active.grid.rows[0].meta[0].fg, new.fg);
+        assert_eq!(term.pane.active.grid.rows[0].meta[0].bg, new.bg);
+        assert_eq!(term.pane.active.pen.fg, new.fg);
+        assert_eq!(term.pane.active.pen.bg, new.bg);
     }
 
     #[test]
     fn set_palette_preserves_non_default_foreground_colors() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"\x1b[31mx");
-        let old_fg = term.active.grid.rows[0].meta[0].fg;
+        let old_fg = term.pane.active.grid.rows[0].meta[0].fg;
         let mut new = term.palette().clone();
         new.fg = Srgb::new(10, 20, 30);
         new.bg = Srgb::new(40, 50, 60);
 
         term.set_palette(new);
 
-        assert_eq!(term.active.grid.rows[0].meta[0].fg, old_fg);
+        assert_eq!(term.pane.active.grid.rows[0].meta[0].fg, old_fg);
     }
 
     #[test]
@@ -532,13 +562,13 @@ mod tests {
 
         term.set_palette(new);
 
-        let row = &term.active.grid.rows[0];
+        let row = &term.pane.active.grid.rows[0];
         assert_eq!(row.meta[0].fg, new_red);
         assert_eq!(row.meta[0].bg, new_red);
         assert_eq!(row.meta[0].underline_color, Some(new_red));
-        assert_eq!(term.active.pen.fg, new_red);
-        assert_eq!(term.active.pen.bg, new_red);
-        assert_eq!(term.active.pen.underline_color, Some(new_red));
+        assert_eq!(term.pane.active.pen.fg, new_red);
+        assert_eq!(term.pane.active.pen.bg, new_red);
+        assert_eq!(term.pane.active.pen.underline_color, Some(new_red));
     }
 
     #[test]
@@ -553,7 +583,7 @@ mod tests {
 
         term.set_palette(new);
 
-        let row = &term.active.grid.rows[0];
+        let row = &term.pane.active.grid.rows[0];
         assert_eq!(row.meta[0].fg, explicit);
         assert_eq!(row.meta[0].bg, Srgb::new(4, 5, 6));
         assert_eq!(row.meta[0].underline_color, Some(Srgb::new(7, 8, 9)));
@@ -569,7 +599,7 @@ mod tests {
 
         term.set_palette(new);
 
-        let row = &term.active.grid.rows[0];
+        let row = &term.pane.active.grid.rows[0];
         assert_eq!(row.meta[0].fg, new_red);
         assert_eq!(row.meta[1].fg, Srgb::new(205, 0, 0));
     }

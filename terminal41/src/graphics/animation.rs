@@ -35,7 +35,7 @@ pub(super) fn handle_frame(
     file_requests: &mut KittyFileRequests<'_>,
     file_policy: KittyFilePolicy,
 ) {
-    let store = &access.terminal().images.kitty_images;
+    let store = &access.pane().images.kitty_images;
     let id = match existing_image_id(reply.image, store) {
         Ok(id) => id,
         Err(message) => {
@@ -133,7 +133,7 @@ pub(super) fn finish_frame(
             return;
         }
     };
-    let terminal = access.terminal();
+    let terminal = access.pane();
     let limit = terminal.protocol.limits.kitty_graphics_storage_bytes;
     let edit = terminal
         .images
@@ -157,7 +157,7 @@ fn render_and_commit(
     file_generation: Option<u64>,
 ) -> Result<u32, &'static str> {
     let edit = edit.map_err(|error| error.code())?;
-    let terminal = access.terminal();
+    let terminal = access.pane();
     let _charge = terminal
         .images
         .render_budget
@@ -167,7 +167,7 @@ fn render_and_commit(
         )
         .ok_or("ENOSPC")?;
     let rendered = access.without_lock(|| edit.render());
-    let terminal = access.terminal();
+    let terminal = access.pane();
     if file_generation
         .is_some_and(|generation| generation != terminal.protocol.kitty_file_policy_generation)
     {
@@ -188,7 +188,7 @@ pub(super) fn handle_control(
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
 ) {
-    let store = &mut access.terminal().images.kitty_images;
+    let store = &mut access.pane().images.kitty_images;
     let id = match existing_image_id(reply.image, store) {
         Ok(id) => id,
         Err(message) => {
@@ -215,7 +215,7 @@ pub(super) fn handle_composition(
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
 ) {
-    let store = &access.terminal().images.kitty_images;
+    let store = &access.pane().images.kitty_images;
     let id = match existing_image_id(reply.image, store) {
         Ok(id) => id,
         Err(message) => {

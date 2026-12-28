@@ -172,9 +172,9 @@ pub(crate) fn request_local_paste(
     let (started, input) = match destination {
         LocalPasteDestination::Terminal => {
             let state = endpoint.paste_target(&terminal);
-            let c1 = terminal.modes.c1_mode;
+            let c1 = terminal.pane().modes.c1_mode;
             let started = if state.paste_events() {
-                terminal.clipboard.paste_formats(
+                terminal.pane().clipboard.paste_formats(
                     kind,
                     terminal.paste_scope(),
                     requested_at + LOCAL_PASTE_TIMEOUT,
@@ -192,13 +192,16 @@ pub(crate) fn request_local_paste(
                     },
                 )
             } else {
-                terminal.clipboard.read_text_async(kind, move |text| {
-                    // Frame large pastes on the clipboard worker before waking
-                    // the window.
-                    let paste = prepare_terminal_paste(state.bracketed(), c1, text)
-                        .map(ClipboardPaste::Terminal);
-                    proxy.send_tab_event(tab_id, TabMessage::LocalPasteReady { id, paste });
-                })
+                terminal
+                    .pane()
+                    .clipboard
+                    .read_text_async(kind, move |text| {
+                        // Frame large pastes on the clipboard worker before
+                        // waking the window.
+                        let paste = prepare_terminal_paste(state.bracketed(), c1, text)
+                            .map(ClipboardPaste::Terminal);
+                        proxy.send_tab_event(tab_id, TabMessage::LocalPasteReady { id, paste });
+                    })
             };
             (
                 started,
@@ -214,10 +217,13 @@ pub(crate) fn request_local_paste(
             } else {
                 PendingPasteInput::Search(Vec::new())
             };
-            let started = terminal.clipboard.read_text_async(kind, move |text| {
-                let paste = clipboard_text(text).map(ClipboardPaste::Text);
-                proxy.send_tab_event(tab_id, TabMessage::LocalPasteReady { id, paste });
-            });
+            let started = terminal
+                .pane()
+                .clipboard
+                .read_text_async(kind, move |text| {
+                    let paste = clipboard_text(text).map(ClipboardPaste::Text);
+                    proxy.send_tab_event(tab_id, TabMessage::LocalPasteReady { id, paste });
+                });
             (started, input)
         }
     };

@@ -33,6 +33,7 @@ use super::placement::relative_placement;
 use super::send_kitty_response;
 use super::spatial::SpatialDeleteHit;
 use super::spatial::resolve_spatial_hit;
+use crate::PaneCore;
 use crate::Screen;
 use crate::Terminal;
 use crate::TerminalEffects;
@@ -65,7 +66,8 @@ pub(crate) fn apply_kitty_file_with_access(
         file.image,
         &mut effects.host_bytes,
     );
-    access.terminal().settle_scrollback();
+    let (pane, views) = access.parts();
+    pane.settle_scrollback_with_views(views);
     effects
 }
 
@@ -124,8 +126,16 @@ impl KittyFileRequest {
         &self,
         terminal: &Terminal,
     ) -> bool {
-        self.policy_generation == terminal.protocol.kitty_file_policy_generation
-            && self.permitted_by(&terminal.protocol.feature_permissions)
+        self.allowed_by_pane(terminal.pane())
+    }
+
+    /// Pane-level version of [`Self::allowed_by`].
+    pub fn allowed_by_pane(
+        &self,
+        pane: &PaneCore,
+    ) -> bool {
+        self.policy_generation == pane.protocol.kitty_file_policy_generation
+            && self.permitted_by(&pane.protocol.feature_permissions)
     }
 
     /// Recheck the live configuration just before starting a worker job.
@@ -621,9 +631,13 @@ pub(super) fn apply_decoded_kitty_file(
     pending_output: &mut Vec<u8>,
 ) {
     let preserve_reading = matches!(request.action, KittyFileAction::Transmit { .. });
-    let baseline = ProtocolBaseline::capture(access.terminal(), preserve_reading);
+    let baseline = {
+        let (pane, views) = access.parts();
+        ProtocolBaseline::capture(pane, views, preserve_reading)
+    };
     let hint = apply_decoded_kitty_file_request(access, request, decoded, pending_output);
-    baseline.reconcile(access.terminal(), hint);
+    let (pane, views) = access.parts();
+    baseline.reconcile(pane, views, hint);
 }
 
 fn apply_decoded_kitty_file_request(
@@ -632,8 +646,8 @@ fn apply_decoded_kitty_file_request(
     decoded: KittyDecode,
     pending_output: &mut Vec<u8>,
 ) -> DirtyHint {
-    let terminal = access.terminal();
-    if !request.allowed_by(terminal) {
+    let terminal = access.pane();
+    if !request.allowed_by_pane(terminal) {
         deny_kitty_file_request(request, pending_output);
         return DirtyHint::NONE;
     }
@@ -914,7 +928,7 @@ pub(super) mod tests {
         let path = write_temp_payload("failed-admission", &pixels);
         for file in [None, Some(path.as_path())] {
             let mut term = TestTerm::new_80x24();
-            term.inner.protocol.limits.kitty_graphics_storage_bytes = 8;
+            term.inner.pane.protocol.limits.kitty_graphics_storage_bytes = 8;
             term.process(b"\x1b_Ga=T,i=47,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
             term.process(b"\x1b_Ga=t,I=9,f=32,s=1,v=1;/wAA/w==\x1b\\");
             term.take_pending_output();
@@ -940,7 +954,7 @@ pub(super) mod tests {
         term.process(format!("\x1b_Ga=t,t=f,f=32,s=1,v=1,i=47;{encoded}\x1b\\").as_bytes());
         let request = term.effects.kitty_file_requests.pop().unwrap();
         let file = request.prepare();
-        term.inner.protocol.limits.kitty_graphics_storage_bytes = 1;
+        term.inner.pane.protocol.limits.kitty_graphics_storage_bytes = 1;
         let effects = term.inner.apply_prepared_kitty_file(file);
         assert!(effects.host_bytes.ends_with(b";ENOSPC\x1b\\"));
         assert!(term.kitty_images().get(47).is_none());
@@ -961,12 +975,12 @@ pub(super) mod tests {
             term.process(format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i=47;{encoded}\x1b\\").as_bytes());
             let file = term.effects.kitty_file_requests.pop().unwrap().prepare();
             term.process(update);
-            let before = term.active.cursor;
+            let before = term.pane.active.cursor;
             let effects = term.inner.apply_prepared_kitty_file(file);
             assert!(effects.host_bytes.ends_with(b";ENOENT\x1b\\"));
-            assert!(term.active.images.is_empty());
+            assert!(term.pane.active.images.is_empty());
             assert_eq!(
-                (term.active.cursor.row, term.active.cursor.col),
+                (term.pane.active.cursor.row, term.pane.active.cursor.col),
                 (before.row, before.col)
             );
         }
@@ -1666,19 +1680,19 @@ pub(super) mod tests {
             let encoded = BASE64.encode(input);
             let query = format!("\x1b_Ga=q,t={medium},f=32,s=1,v=1,O=1,S=4,i=7;{encoded}\x1b\\");
             let mut term = TestTerm::new_80x24();
-            let mut permissions = term.inner.protocol.feature_permissions.clone();
+            let mut permissions = term.inner.pane.protocol.feature_permissions.clone();
             permissions.kitty_graphics_temporary_media = true;
-            settings::set_feature_permissions(&mut term.inner.protocol, permissions.clone());
+            settings::set_feature_permissions(&mut term.inner.pane.protocol, permissions.clone());
             term.process(query.as_bytes());
             let request = term.effects.kitty_file_requests.pop().unwrap();
             assert!(request.permission_feature().contains(&name));
             permissions.kitty_graphics_temporary_media = false;
-            settings::set_feature_permissions(&mut term.inner.protocol, permissions.clone());
+            settings::set_feature_permissions(&mut term.inner.pane.protocol, permissions.clone());
             assert!(!request.allowed_by(&term.inner));
             assert!(path.exists());
             permissions.kitty_graphics_temporary_media = true;
             permissions.kitty_graphics_files = PermissionPolicy::Allow;
-            settings::set_feature_permissions(&mut term.inner.protocol, permissions);
+            settings::set_feature_permissions(&mut term.inner.pane.protocol, permissions);
             term.process(query.as_bytes());
             assert_eq!(term.take_pending_output(), b"\x1b_Gi=7;OK\x1b\\");
             assert!(!path.exists());
@@ -1745,9 +1759,9 @@ pub(super) mod tests {
         let mut term = TestTerm::new_80x24();
         term.process(&query);
         for policy in [PermissionPolicy::Deny, PermissionPolicy::Ask] {
-            let mut permissions = term.inner.protocol.feature_permissions.clone();
+            let mut permissions = term.inner.pane.protocol.feature_permissions.clone();
             permissions.kitty_graphics_files = policy;
-            settings::set_feature_permissions(&mut term.inner.protocol, permissions);
+            settings::set_feature_permissions(&mut term.inner.pane.protocol, permissions);
         }
 
         term.process(&query.repeat(crate::effects::MAX_PERMISSION_REQUESTS + 1));
@@ -1763,9 +1777,9 @@ pub(super) mod tests {
     fn kitty_file_payload_allow_reads_without_prompt() {
         let path = write_temp_payload("allow.rgba", &[1, 2, 3, 4]);
         let mut term = TestTerm::new_80x24();
-        let mut permissions = term.inner.protocol.feature_permissions.clone();
+        let mut permissions = term.inner.pane.protocol.feature_permissions.clone();
         permissions.kitty_graphics_files = PermissionPolicy::Allow;
-        settings::set_feature_permissions(&mut term.inner.protocol, permissions);
+        settings::set_feature_permissions(&mut term.inner.pane.protocol, permissions);
 
         term.process(&kitty_file_query(&path));
 
@@ -1779,9 +1793,9 @@ pub(super) mod tests {
     fn kitty_file_payload_deny_replies_permission_error() {
         let path = write_temp_payload("deny.rgba", &[1, 2, 3, 4]);
         let mut term = TestTerm::new_80x24();
-        let mut permissions = term.inner.protocol.feature_permissions.clone();
+        let mut permissions = term.inner.pane.protocol.feature_permissions.clone();
         permissions.kitty_graphics_files = PermissionPolicy::Deny;
-        settings::set_feature_permissions(&mut term.inner.protocol, permissions);
+        settings::set_feature_permissions(&mut term.inner.pane.protocol, permissions);
 
         term.process(&kitty_file_query(&path));
 
@@ -1811,7 +1825,7 @@ pub(super) mod tests {
         let path = write_temp_payload("limit.rgba", &[1, 2, 3, 4]);
         let mut term = TestTerm::new_80x24();
         settings::set_terminal_limits(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             TerminalLimits {
                 kitty_graphics_storage_bytes: 3,
                 ..TerminalLimits::default()

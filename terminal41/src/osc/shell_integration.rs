@@ -3,11 +3,12 @@ use osc41::directory::DirectoryAction;
 use utils41::Instant;
 
 use super::split_osc;
+use crate::ClientView;
 use crate::CommandMeta;
 use crate::CommandMetas;
+use crate::PaneCore;
 use crate::Row;
 use crate::ShellIntegrationPhase;
-use crate::Terminal;
 use crate::TerminalEffects;
 use crate::hex;
 use crate::prompt::trust::MarkerObservation;
@@ -75,8 +76,8 @@ pub(crate) struct VscodeMetadataRevision {
 }
 
 impl VscodeMetadataRevision {
-    pub(crate) fn capture(terminal: &Terminal) -> Self {
-        let metadata = &terminal.metadata;
+    pub(crate) fn capture(pane: &PaneCore) -> Self {
+        let metadata = &pane.metadata;
         Self {
             instance_id: metadata.instance_id,
             shell: metadata.shell_revision,
@@ -91,39 +92,38 @@ impl VscodeMetadataRevision {
 
     pub(crate) fn accepts_marker(
         &self,
-        terminal: &Terminal,
+        pane: &PaneCore,
         marker: &ShellMarker<'_>,
     ) -> bool {
         match marker {
-            ShellMarker::SetDirectory(_) => self.accepts_directory(terminal),
-            ShellMarker::SetCommandLine(_) => self.accepts_command_line(terminal),
+            ShellMarker::SetDirectory(_) => self.accepts_directory(pane),
+            ShellMarker::SetCommandLine(_) => self.accepts_command_line(pane),
             _ => true,
         }
     }
 
     fn same_shell(
         &self,
-        terminal: &Terminal,
+        pane: &PaneCore,
     ) -> bool {
-        self.instance_id == terminal.metadata.instance_id
-            && self.shell == terminal.metadata.shell_revision
+        self.instance_id == pane.metadata.instance_id && self.shell == pane.metadata.shell_revision
     }
 
     fn accepts_directory(
         &self,
-        terminal: &Terminal,
+        pane: &PaneCore,
     ) -> bool {
-        self.same_shell(terminal)
-            && self.directory == terminal.metadata.directory_revision
-            && self.current_directory == terminal.metadata.current_directory
+        self.same_shell(pane)
+            && self.directory == pane.metadata.directory_revision
+            && self.current_directory == pane.metadata.current_directory
     }
 
     fn accepts_command_line(
         &self,
-        terminal: &Terminal,
+        pane: &PaneCore,
     ) -> bool {
-        let metadata = &terminal.metadata;
-        self.same_shell(terminal)
+        let metadata = &pane.metadata;
+        self.same_shell(pane)
             && self.prompt_row == metadata.current_prompt_row
             && self.command_meta.as_ref()
                 == self
@@ -135,12 +135,12 @@ impl VscodeMetadataRevision {
 impl VscodeMetadata<'_> {
     pub(crate) fn is_current(
         &self,
-        terminal: &Terminal,
+        pane: &PaneCore,
         revision: &VscodeMetadataRevision,
     ) -> bool {
         match self {
-            Self::Directory(_) => revision.accepts_directory(terminal),
-            Self::CommandLine(_) => revision.accepts_command_line(terminal),
+            Self::Directory(_) => revision.accepts_directory(pane),
+            Self::CommandLine(_) => revision.accepts_command_line(pane),
         }
     }
 
@@ -257,27 +257,23 @@ pub(crate) fn parse_shell_marker(bytes: &[u8]) -> Option<ShellMarker<'_>> {
 }
 
 pub(crate) fn advance(
-    terminal: &mut Terminal,
+    pane: &mut PaneCore,
     marker: &ShellMarker<'_>,
 ) -> ShellTransition {
-    let cursor = (matches!(marker, ShellMarker::RightPrompt { .. })
-        && terminal.trusted_shell_prompt())
-    .then(|| {
-        (
-            current_absolute_row(&terminal.active, &terminal.viewport),
-            terminal.active.cursor.col,
-        )
-    });
-    terminal.shell_prompt_trust.advance(
-        marker,
-        &terminal.metadata,
-        terminal.active.is_alternate,
-        cursor,
-    )
+    let cursor = (matches!(marker, ShellMarker::RightPrompt { .. }) && pane.trusted_shell_prompt())
+        .then(|| {
+            (
+                current_absolute_row(&pane.active, &pane.viewport),
+                pane.active.cursor.col,
+            )
+        });
+    pane.shell_prompt_trust
+        .advance(marker, &pane.metadata, pane.active.is_alternate, cursor)
 }
 
 pub(crate) fn apply_transition(
-    terminal: &mut Terminal,
+    pane: &mut PaneCore,
+    views: &mut [ClientView],
     marker: ShellMarker<'_>,
     transition: ShellTransition,
     effects: &mut TerminalEffects,
@@ -285,44 +281,39 @@ pub(crate) fn apply_transition(
     effects.input_context_changed |= transition.executed_prompt_changed;
     if let Some(right_prompt) = transition.right_prompt {
         effects.input_context_changed |= matches!(marker, ShellMarker::RightPrompt { .. })
-            && terminal.metadata.right_prompt.bounds() != right_prompt.bounds();
-        terminal.metadata.right_prompt = right_prompt;
+            && pane.metadata.right_prompt.bounds() != right_prompt.bounds();
+        pane.metadata.right_prompt = right_prompt;
     }
     if !matches!(transition.observation, MarkerObservation::Ignore)
         && matches!(marker, ShellMarker::Lifecycle { .. })
     {
-        terminal.metadata.shell_revision += 1;
+        pane.metadata.shell_revision += 1;
     }
     match transition.observation {
         MarkerObservation::Ignore => return DirtyHint::NONE,
         MarkerObservation::Apply => {}
         MarkerObservation::ArchivedFinish { id, exit, started } => {
             effects.command_finished = Some(exit);
-            terminal
-                .active
+            pane.active
                 .archive
                 .finish_last_prompt(id, exit, started.elapsed());
             return DirtyHint::MARKS;
         }
-        MarkerObservation::UnpromptedOutputStart => terminal.metadata.current_prompt_row = None,
+        MarkerObservation::UnpromptedOutputStart => pane.metadata.current_prompt_row = None,
         MarkerObservation::AuthenticatedFinish(exit) => {
             effects.command_finished = Some(exit);
-            record_authenticated_finish(
-                &mut terminal.active,
-                terminal.metadata.current_prompt_row,
-                exit,
-            );
+            record_authenticated_finish(&mut pane.active, pane.metadata.current_prompt_row, exit);
         }
     }
     match marker {
-        ShellMarker::Lifecycle { action, .. } => apply_lifecycle(terminal, action),
-        ShellMarker::SetDirectory(action) => super::apply_directory(&mut terminal.metadata, action),
-        ShellMarker::SetCommandLine(command) if !terminal.active.is_alternate => {
-            terminal.metadata.shell_revision += 1;
+        ShellMarker::Lifecycle { action, .. } => apply_lifecycle(pane, views, action),
+        ShellMarker::SetDirectory(action) => super::apply_directory(&mut pane.metadata, action),
+        ShellMarker::SetCommandLine(command) if !pane.active.is_alternate => {
+            pane.metadata.shell_revision += 1;
             apply_command_line_metadata(
                 command,
-                terminal.metadata.current_prompt_row,
-                &mut terminal.metadata.command_metas,
+                pane.metadata.current_prompt_row,
+                &mut pane.metadata.command_metas,
             );
         }
         _ => {}
@@ -347,221 +338,236 @@ fn record_authenticated_finish(
 }
 
 fn apply_lifecycle(
-    terminal: &mut Terminal,
+    pane: &mut PaneCore,
+    views: &mut [ClientView],
     action: ShellIntegrationAction,
 ) {
-    if terminal.active.is_alternate {
+    if pane.active.is_alternate {
         return;
     }
     if matches!(
         action,
         ShellIntegrationAction::PromptStart | ShellIntegrationAction::CommandFinished { .. }
     ) {
-        super::pointer::reset_main(&mut terminal.modes);
+        super::pointer::reset_main(&mut pane.modes);
     }
-    let Terminal {
-        active: screen,
-        selection,
-        selected_text_baseline,
-        search_selection_cells,
-        viewport,
-        viewport_offset,
-        shell_prompt_trust: trust,
-        metadata,
-        modes,
-        kitty_keyboard,
-        activity,
-        ..
-    } = terminal;
-    let crate::TerminalMetadata {
-        current_prompt_row,
-        shell_integration_phase,
-        command_metas,
-        ..
-    } = metadata;
-    match action {
-        ShellIntegrationAction::PromptStart => {
-            if trust.new_hook_prompt() {
-                modes.keyboard_locked = false;
-                kitty_keyboard.clear_main_stack();
-                activity.clear_transient_activity();
-            } else if !trust.config.uses_hook_prompt_starts {
-                activity.clear_transient_activity();
-            }
-            let previous = crate::prompt::prompt_row_for_archive(screen, *current_prompt_row)
-                .and_then(|row| {
-                    let meta = command_metas.get_mut(&row)?;
-                    Some(crate::screen::CommandBlockCompletion {
-                        finished: meta
-                            .finished_row
-                            .map(|row| (row, meta.finished_col.unwrap_or(0))),
-                        duration: meta
-                            .finished_at
-                            .zip(meta.started_at)
-                            .map(|(end, start)| end.duration_since(start)),
-                        observed: Some((row, &mut meta.observed_command)),
-                    })
-                });
-            let active_base = crate::screen::active_block_document_base(screen);
-            let popped = screen.grid.total_popped as u64;
-            let transition = crate::screen::start_command_block(screen, viewport, previous);
-            if matches!(
-                transition,
-                crate::screen::CommandBlockTransition::Archived {
-                    trimmed_blocks: true,
-                    ..
+    let mut grid_replaced = false;
+    let mut selection_changed = false;
+    {
+        let PaneCore {
+            active: screen,
+            viewport,
+            shell_prompt_trust: trust,
+            metadata,
+            modes,
+            kitty_keyboard,
+            activity,
+            ..
+        } = pane;
+        let crate::TerminalMetadata {
+            current_prompt_row,
+            shell_integration_phase,
+            command_metas,
+            ..
+        } = metadata;
+        match action {
+            ShellIntegrationAction::PromptStart => {
+                if trust.new_hook_prompt() {
+                    modes.keyboard_locked = false;
+                    kitty_keyboard.clear_main_stack();
+                    activity.clear_transient_activity();
+                } else if !trust.config.uses_hook_prompt_starts {
+                    activity.clear_transient_activity();
                 }
-            ) && *viewport_offset != 0
-            {
-                *viewport_offset = (*viewport_offset)
-                    .min(crate::screen::rendered_scrollback_len(screen, viewport));
-            }
-            if selection
-                .as_ref()
-                .is_some_and(|current| current.ordered().1.row >= active_base)
-                && matches!(
+                let previous = crate::prompt::prompt_row_for_archive(screen, *current_prompt_row)
+                    .and_then(|row| {
+                        let meta = command_metas.get_mut(&row)?;
+                        Some(crate::screen::CommandBlockCompletion {
+                            finished: meta
+                                .finished_row
+                                .map(|row| (row, meta.finished_col.unwrap_or(0))),
+                            duration: meta
+                                .finished_at
+                                .zip(meta.started_at)
+                                .map(|(end, start)| end.duration_since(start)),
+                            observed: Some((row, &mut meta.observed_command)),
+                        })
+                    });
+                let active_base = crate::screen::active_block_document_base(screen);
+                let popped = screen.grid.total_popped as u64;
+                let transition = crate::screen::start_command_block(screen, viewport, previous);
+                if !matches!(transition, crate::screen::CommandBlockTransition::Unchanged) {
+                    grid_replaced = true;
+                    for view in views.iter_mut() {
+                        selection_changed |=
+                            view.apply_command_block_transition(transition, active_base, popped);
+                    }
+                    command_metas.clear();
+                }
+                if matches!(
                     transition,
-                    crate::screen::CommandBlockTransition::Archived { .. }
-                )
-            {
-                selected_text_baseline.rebase_rows(active_base, popped);
-                if let Some(cells) = search_selection_cells {
-                    cells.rebase_rows(active_base, popped);
+                    crate::screen::CommandBlockTransition::Archived {
+                        trimmed_blocks: true,
+                        ..
+                    }
+                ) {
+                    let max_offset = crate::screen::rendered_scrollback_len(screen, viewport);
+                    for view in views.iter_mut() {
+                        if view.viewport_offset != 0 {
+                            view.viewport_offset = view.viewport_offset.min(max_offset);
+                        }
+                    }
+                }
+                let abs = mark_current_row(screen, viewport, |row| {
+                    row.clear_shell_marks();
+                    row.marks.prompt_start = true;
+                });
+                *current_prompt_row = Some(abs);
+                *shell_integration_phase = ShellIntegrationPhase::Prompt;
+                command_metas.insert(abs, CommandMeta::new());
+            }
+            ShellIntegrationAction::CommandStart => {
+                if current_prompt_row
+                    .and_then(|row| command_metas.get(&row))
+                    .is_some_and(|meta| meta.observed_command.is_some())
+                {
+                    // A later B cannot reclassify application output as input.
+                    return;
+                }
+                *shell_integration_phase = ShellIntegrationPhase::Command;
+                // Prompt end / command start. Record the cursor column so
+                // "select command" can skip the prompt decoration.
+                if let Some(prompt_abs) = *current_prompt_row {
+                    if let Some(local) = absolute_to_local(screen, prompt_abs) {
+                        screen.grid.rows.edit_shell_marks(local, |row| {
+                            row.marks.authenticated_prompt = trust.draft.authenticated.then_some(
+                                crate::screen::row::AuthenticatedPrompt {
+                                    id: trust.config.prompt_id,
+                                    exit_status: None,
+                                },
+                            );
+                        });
+                    }
+                    let command_col = screen.cursor.col;
+                    let abs = mark_current_row(screen, viewport, |row| {
+                        row.marks.command_start_col = Some(command_col);
+                    });
+                    if let Some(meta) = command_metas.get_mut(&prompt_abs) {
+                        meta.command_col = Some(command_col);
+                        meta.command_row = Some(abs);
+                    }
                 }
             }
-            update_selection_after_prompt(selection, transition, active_base, popped);
-            if !matches!(transition, crate::screen::CommandBlockTransition::Unchanged) {
-                command_metas.clear();
-            }
-            let abs = mark_current_row(screen, viewport, |row| {
-                row.clear_shell_marks();
-                row.marks.prompt_start = true;
-            });
-            *current_prompt_row = Some(abs);
-            *shell_integration_phase = ShellIntegrationPhase::Prompt;
-            command_metas.insert(abs, CommandMeta::new());
-        }
-        ShellIntegrationAction::CommandStart => {
-            if current_prompt_row
-                .and_then(|row| command_metas.get(&row))
-                .is_some_and(|meta| meta.observed_command.is_some())
-            {
-                // A later B cannot reclassify application output as input.
-                return;
-            }
-            *shell_integration_phase = ShellIntegrationPhase::Command;
-            // Prompt end / command start. Record the cursor column so
-            // "select command" can skip the prompt decoration.
-            if let Some(prompt_abs) = *current_prompt_row {
-                if let Some(local) = absolute_to_local(screen, prompt_abs) {
+            ShellIntegrationAction::OutputStart => {
+                let output = crate::prompt::TextPoint {
+                    row: current_absolute_row(screen, viewport),
+                    col: screen.cursor.col,
+                };
+                if let Some(prompt_abs) = *current_prompt_row
+                    && let Some(meta) = command_metas.get_mut(&prompt_abs)
+                    && meta.observed_command.is_none()
+                {
+                    meta.observed_command = Some(crate::prompt::capture_observed_command(
+                        screen, prompt_abs, output,
+                    ));
+                }
+                *shell_integration_phase = ShellIntegrationPhase::Output;
+                // An ordinary C can precede the hook. Archived text extraction
+                // finds the first marked row, so retire the superseded mark.
+                if trust.replaces_output_start()
+                    && let Some(previous) =
+                        current_prompt_row.and_then(|abs| command_metas.get(&abs))
+                    && let Some(local) = previous
+                        .output_row
+                        .and_then(|abs| absolute_to_local(screen, abs))
+                {
                     screen.grid.rows.edit_shell_marks(local, |row| {
-                        row.marks.authenticated_prompt = trust.draft.authenticated.then_some(
-                            crate::screen::row::AuthenticatedPrompt {
-                                id: trust.config.prompt_id,
-                                exit_status: None,
-                            },
-                        );
+                        row.marks.output_start = false;
+                        row.marks.output_start_col = None;
                     });
                 }
-                let command_col = screen.cursor.col;
+                let output_col = screen.cursor.col;
                 let abs = mark_current_row(screen, viewport, |row| {
-                    row.marks.command_start_col = Some(command_col);
+                    row.marks.output_start = true;
+                    row.marks.output_start_col = Some(output_col);
                 });
-                if let Some(meta) = command_metas.get_mut(&prompt_abs) {
-                    meta.command_col = Some(command_col);
-                    meta.command_row = Some(abs);
+                if let Some(prompt_abs) = *current_prompt_row
+                    && let Some(meta) = command_metas.get_mut(&prompt_abs)
+                {
+                    meta.output_row = Some(abs);
+                    meta.output_col = Some(output_col);
+                    meta.started_at = Some(Instant::now());
+                }
+            }
+            ShellIntegrationAction::CommandFinished { exit } => {
+                if let Some(abs) = *current_prompt_row
+                    && let Some(local) = absolute_to_local(screen, abs)
+                {
+                    screen.grid.rows.edit_shell_marks(local, |row| {
+                        row.marks.exit_status = Some(exit.unwrap_or(0))
+                    });
+                }
+                if trust.awaiting_hook_finish() {
+                    return;
+                }
+                *shell_integration_phase = ShellIntegrationPhase::Finished;
+                if let Some(prompt_abs) = *current_prompt_row
+                    && let Some(meta) = command_metas.get_mut(&prompt_abs)
+                {
+                    meta.finished_row = Some(current_absolute_row(screen, viewport));
+                    meta.finished_col = Some(screen.cursor.col);
+                    meta.finished_at = Some(Instant::now());
                 }
             }
         }
-        ShellIntegrationAction::OutputStart => {
-            let output = crate::prompt::TextPoint {
-                row: current_absolute_row(screen, viewport),
-                col: screen.cursor.col,
-            };
-            if let Some(prompt_abs) = *current_prompt_row
-                && let Some(meta) = command_metas.get_mut(&prompt_abs)
-                && meta.observed_command.is_none()
-            {
-                meta.observed_command = Some(crate::prompt::capture_observed_command(
-                    screen, prompt_abs, output,
-                ));
-            }
-            *shell_integration_phase = ShellIntegrationPhase::Output;
-            // An ordinary C can precede the hook. Archived text extraction
-            // finds the first marked row, so retire the superseded mark.
-            if trust.replaces_output_start()
-                && let Some(previous) = current_prompt_row.and_then(|abs| command_metas.get(&abs))
-                && let Some(local) = previous
-                    .output_row
-                    .and_then(|abs| absolute_to_local(screen, abs))
-            {
-                screen.grid.rows.edit_shell_marks(local, |row| {
-                    row.marks.output_start = false;
-                    row.marks.output_start_col = None;
-                });
-            }
-            let output_col = screen.cursor.col;
-            let abs = mark_current_row(screen, viewport, |row| {
-                row.marks.output_start = true;
-                row.marks.output_start_col = Some(output_col);
-            });
-            if let Some(prompt_abs) = *current_prompt_row
-                && let Some(meta) = command_metas.get_mut(&prompt_abs)
-            {
-                meta.output_row = Some(abs);
-                meta.output_col = Some(output_col);
-                meta.started_at = Some(Instant::now());
-            }
-        }
-        ShellIntegrationAction::CommandFinished { exit } => {
-            if let Some(abs) = *current_prompt_row
-                && let Some(local) = absolute_to_local(screen, abs)
-            {
-                screen
-                    .grid
-                    .rows
-                    .edit_shell_marks(local, |row| row.marks.exit_status = Some(exit.unwrap_or(0)));
-            }
-            if trust.awaiting_hook_finish() {
-                return;
-            }
-            *shell_integration_phase = ShellIntegrationPhase::Finished;
-            if let Some(prompt_abs) = *current_prompt_row
-                && let Some(meta) = command_metas.get_mut(&prompt_abs)
-            {
-                meta.finished_row = Some(current_absolute_row(screen, viewport));
-                meta.finished_col = Some(screen.cursor.col);
-                meta.finished_at = Some(Instant::now());
-            }
-        }
     }
-    crate::prompt::refresh_command_cell_watch(&mut terminal.active, &terminal.metadata);
+    if grid_replaced || selection_changed {
+        pane.sync_view_tracking(views);
+    }
+    crate::prompt::refresh_command_cell_watch(&mut pane.active, &pane.metadata);
 }
 
-fn update_selection_after_prompt(
+pub(crate) fn update_selection_after_prompt(
     selection: &mut Option<crate::selection::Selection>,
     transition: crate::screen::CommandBlockTransition,
     active_base: u64,
     popped: u64,
-) {
+) -> bool {
     let Some(current) = selection.as_mut() else {
-        return;
+        return false;
     };
+    let active_origin = active_base - popped;
     let end = current.ordered().1.row.max(current.origin.row);
+    let touches_evicted_active = [current.anchor.row, current.head.row, current.origin.row]
+        .into_iter()
+        .any(|row| (active_origin..active_base).contains(&row));
     use crate::screen::CommandBlockTransition;
     match transition {
-        CommandBlockTransition::Reset if end >= active_base => *selection = None,
+        CommandBlockTransition::Reset if end >= active_origin => {
+            *selection = None;
+            true
+        }
+        CommandBlockTransition::Archived { .. } if touches_evicted_active => {
+            *selection = None;
+            true
+        }
         CommandBlockTransition::Archived { rows, .. } if end >= active_base + rows as u64 => {
             *selection = None;
+            true
         }
         CommandBlockTransition::Archived { .. } => {
-            for point in [&mut current.anchor, &mut current.head, &mut current.origin] {
-                if point.row >= active_base {
-                    point.row -= popped;
+            let mut rebased = false;
+            if popped != 0 {
+                for point in [&mut current.anchor, &mut current.head, &mut current.origin] {
+                    if point.row >= active_base {
+                        point.row -= popped;
+                        rebased = true;
+                    }
                 }
             }
+            rebased
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -711,11 +717,11 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.process(format!("\x1b]633;A\x07\x1b]{cwd}\x07\x1b]{command}\x07").as_bytes());
         assert_eq!(
-            term.metadata.current_directory.as_deref(),
+            term.pane.metadata.current_directory.as_deref(),
             Some(Path::new(&format!("{root}{decoded}")))
         );
         assert_eq!(
-            term.metadata.command_metas[&0]
+            term.pane.metadata.command_metas[&0]
                 .untrusted_command_line
                 .as_deref(),
             Some(format!("echo {decoded}").as_str())
@@ -740,12 +746,12 @@ mod tests {
         ] {
             term.process(report);
             assert_eq!(
-                term.metadata.current_directory.as_deref(),
+                term.pane.metadata.current_directory.as_deref(),
                 Some(Path::new(expected))
             );
             term.process(b"\x1b]633;P;Cwd=/tmp/bad\\x00path\x07");
             assert_eq!(
-                term.metadata.current_directory.as_deref(),
+                term.pane.metadata.current_directory.as_deref(),
                 Some(Path::new(expected))
             );
         }
@@ -756,8 +762,8 @@ mod tests {
         let mut term = crate::test_support::TestTerm::new(20, 6, 10, 16, 8);
         term.process(b"\x1b[2;1H\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07output");
         term.process(b"\x1b[1;1H\x1b[2L");
-        assert_eq!(term.metadata.current_prompt_row, Some(3));
-        let meta = &term.metadata.command_metas[&3];
+        assert_eq!(term.pane.metadata.current_prompt_row, Some(3));
+        let meta = &term.pane.metadata.command_metas[&3];
         assert_eq!((meta.command_row, meta.command_col), (Some(3), Some(2)));
         assert_eq!((meta.output_row, meta.output_col), (Some(4), Some(0)));
         term.process(b"\x1b[2;1H\x1b]133;D;1\x07");
@@ -767,15 +773,15 @@ mod tests {
         assert_eq!(term.visible_row(3).marks.exit_status, Some(1));
 
         term.process(b"\x1b[M");
-        assert_eq!(term.metadata.current_prompt_row, Some(2));
-        let meta = &term.metadata.command_metas[&2];
+        assert_eq!(term.pane.metadata.current_prompt_row, Some(2));
+        let meta = &term.pane.metadata.command_metas[&2];
         assert_eq!(meta.command_row, Some(2));
         assert_eq!(meta.output_row, Some(3));
         assert_eq!(meta.finished_row, None);
         assert_eq!(term.visible_row(2).marks.exit_status, Some(1));
 
         term.process(b"\x1b[3;1H\x1b[4L\x1b]133;D;2\x07");
-        assert_eq!(term.metadata.current_prompt_row, None);
+        assert_eq!(term.pane.metadata.current_prompt_row, None);
         assert_eq!(term.visible_row(2).marks.exit_status, None);
     }
 }

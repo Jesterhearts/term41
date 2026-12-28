@@ -58,7 +58,7 @@ fn png_decode_budget_is_reported_for_queries_transmissions_and_frames() {
     let png = png_wider_than_root();
     let mut term = TestTerm::new_80x24();
     seed(&mut term);
-    term.protocol.limits.kitty_graphics_storage_bytes = 8;
+    term.pane.protocol.limits.kitty_graphics_storage_bytes = 8;
 
     for action in ["q", "t", "T", "f"] {
         let options = format!("a={action},i=7,f=100");
@@ -87,7 +87,7 @@ fn png_decode_budget_survives_file_approval() {
     let path = write_temp_payload("animation-png-budget", &png_wider_than_root());
     let mut term = TestTerm::new_80x24();
     seed(&mut term);
-    term.protocol.limits.kitty_graphics_storage_bytes = 8;
+    term.pane.protocol.limits.kitty_graphics_storage_bytes = 8;
 
     for action in ["q", "t", "T", "f"] {
         let options = format!("a={action},i=7,f=100");
@@ -135,7 +135,7 @@ fn animation_updates_every_placement_and_preserves_crop_and_cursor() {
     term.process(b"\x1b[2;1H\x1b_Ga=p,i=7,x=1,w=1,C=1\x1b\\");
     let before = visible(&term, Instant::now());
     assert_eq!(before.len(), 2);
-    let cursor = (term.active.cursor.row, term.active.cursor.col);
+    let cursor = (term.pane.active.cursor.row, term.pane.active.cursor.col);
     send(&mut term, "a=f,i=7,r=1,s=1,v=1,x=1,X=1", &[0, 255, 0, 128]);
     let edited = visible(&term, Instant::now());
     assert_eq!(
@@ -163,7 +163,10 @@ fn animation_updates_every_placement_and_preserves_crop_and_cursor() {
     );
     assert_eq!(selected[1].image.frames[0].pixels, [0, 0, 255, 255]);
     assert!(selected.iter().all(|image| image.next_frame_in.is_none()));
-    assert_eq!((term.active.cursor.row, term.active.cursor.col), cursor);
+    assert_eq!(
+        (term.pane.active.cursor.row, term.pane.active.cursor.col),
+        cursor
+    );
     assert_eq!(
         term.take_pending_output(),
         b"\x1b_Gi=7;OK\x1b\\\x1b_Gi=7,r=1;OK\x1b\\\x1b_Gi=7,r=2;OK\x1b\\"
@@ -478,8 +481,8 @@ fn frame_delete_with_conflicting_ids_replies_without_deleting_the_image() {
 fn frame_edits_reserve_the_full_destination_even_when_storage_is_full() {
     let mut term = TestTerm::new_80x24();
     seed(&mut term);
-    term.protocol.limits.kitty_graphics_storage_bytes = 8;
-    let busy = term.inner.images.render_budget.reserve(4, 8).unwrap();
+    term.pane.protocol.limits.kitty_graphics_storage_bytes = 8;
+    let busy = term.inner.pane.images.render_budget.reserve(4, 8).unwrap();
     let patch = "a=f,i=7,r=1,s=1,v=1";
     let compose = b"\x1b_Ga=c,i=7,r=1,c=1,w=1,x=1,C=1\x1b\\";
     send(&mut term, patch, &[0, 255, 0, 255]);
@@ -511,7 +514,7 @@ fn frame_quota_failure_preserves_the_image_and_deletion_returns_capacity() {
     let mut term = TestTerm::new_80x24();
     seed(&mut term);
     crate::settings::set_terminal_limits(
-        &mut term.inner.protocol,
+        &mut term.inner.pane.protocol,
         config41::TerminalLimits {
             kitty_graphics_storage_bytes: 16,
             ..Default::default()
@@ -536,7 +539,7 @@ fn frame_edits_reach_completed_blocks_and_stale_placements_do_not_bind_reused_id
     term.process(b"\x1b]133;A\x07prompt\x1b]133;B\x07cmd\x1b]133;C\x07\r\n");
     seed(&mut term);
     term.process(b"\r\n\x1b]133;D;0\x07\x1b]133;A\x07next");
-    assert!(!term.active.archive.blocks().is_empty());
+    assert!(!term.pane.active.archive.blocks().is_empty());
     send(
         &mut term,
         "a=f,i=7,r=1,s=2,v=1,X=1",
@@ -576,7 +579,7 @@ fn shared_terminal_composes_an_approved_file_frame() {
         &mut effects,
     );
     assert_eq!(effects.host_bytes, b"\x1b_Gi=7;OK\x1b\\");
-    let root = guard.images.kitty_images.get(7).unwrap();
+    let root = guard.pane.images.kitty_images.get(7).unwrap();
     assert_eq!(root.frames[0].pixels, [0, 255, 0, 255, 255, 0, 0, 255]);
 }
 

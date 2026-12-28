@@ -36,29 +36,34 @@ mod integration_tests {
     fn dec_restores_leave_live_state_unchanged_until_a_valid_terminator() {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b(0\x1b[3;4H");
-        let charset = term.active.charset;
+        let charset = term.pane.active.charset;
         let cursor = term.cursor();
-        let stops = term.active.tab_stops.clone();
+        let stops = term.pane.active.tab_stops.clone();
 
         term.process(b"\x1bP1$p\x1b");
         term.process(b"(B");
-        assert_eq!(term.active.charset, charset);
+        assert_eq!(term.pane.active.charset, charset);
         term.process(b"\x18");
-        assert_eq!(term.active.charset, charset);
+        assert_eq!(term.pane.active.charset, charset);
         term.process(b"\x1bP1$p\x1b(Bbad\x1b\\");
-        assert_eq!(term.active.charset, charset);
+        assert_eq!(term.pane.active.charset, charset);
         term.process(b"\x1bP1$t1;1;1;A;@;@;0;1;@;BBB!\x1b\\");
-        assert_eq!(term.active.charset, charset);
+        assert_eq!(term.pane.active.charset, charset);
         assert_eq!(term.cursor(), cursor);
         term.process(b"\x1bP2$t1/bad\x1b\\");
-        assert_eq!(term.active.tab_stops, stops);
+        assert_eq!(term.pane.active.tab_stops, stops);
 
         term.process(b"\x1bP1$p\x1b(B\x1b\\");
-        assert_ne!(term.active.charset, charset);
+        assert_ne!(term.pane.active.charset, charset);
         term.process(b"\x1bP2$t1/5\x1b\\");
-        assert!(term.active.tab_stops[0] && term.active.tab_stops[4]);
+        assert!(term.pane.active.tab_stops[0] && term.pane.active.tab_stops[4]);
         assert_eq!(
-            term.active.tab_stops.iter().filter(|&&stop| stop).count(),
+            term.pane
+                .active
+                .tab_stops
+                .iter()
+                .filter(|&&stop| stop)
+                .count(),
             2
         );
     }
@@ -200,7 +205,7 @@ mod integration_tests {
         );
 
         settings::set_feature_permissions(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             FeaturePermissions {
                 clipboard: ClipboardPermissions {
                     write: PermissionPolicy::Deny,
@@ -222,7 +227,7 @@ mod integration_tests {
     fn xtgettcap_payload_limit_drops_oversized_queries() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         settings::set_terminal_limits(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             TerminalLimits {
                 xtgettcap_payload_bytes: 3,
                 ..TerminalLimits::default()
@@ -238,7 +243,7 @@ mod integration_tests {
         term.process(b"\x1bP+q436F");
         assert!(term.take_pending_output().is_empty());
         settings::set_terminal_limits(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             TerminalLimits {
                 xtgettcap_payload_bytes: 3,
                 ..TerminalLimits::default()
@@ -248,7 +253,7 @@ mod integration_tests {
         assert!(term.take_pending_output().is_empty());
 
         settings::set_terminal_limits(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             TerminalLimits {
                 xtgettcap_payload_bytes: 4,
                 ..TerminalLimits::default()
@@ -263,11 +268,11 @@ mod integration_tests {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.allow_host_resize();
         term.process(b"\x1b[36*|\x1b[72t\x1b[132$|");
-        super::handle_decrqss(b"t", &term.inner, &mut term.effects.host_bytes);
+        super::handle_decrqss(b"t", &term.inner.pane, &mut term.effects.host_bytes);
         assert_eq!(term.take_pending_output(), b"\x1bP1$r72t\x1b\\");
-        super::handle_decrqss(b"*|", &term.inner, &mut term.effects.host_bytes);
+        super::handle_decrqss(b"*|", &term.inner.pane, &mut term.effects.host_bytes);
         assert_eq!(term.take_pending_output(), b"\x1bP1$r36*|\x1b\\");
-        super::handle_decrqss(b"$|", &term.inner, &mut term.effects.host_bytes);
+        super::handle_decrqss(b"$|", &term.inner.pane, &mut term.effects.host_bytes);
         assert_eq!(term.take_pending_output(), b"\x1bP1$r132$|\x1b\\");
     }
 
@@ -275,18 +280,18 @@ mod integration_tests {
     fn decrqss_reports_status_and_attr_change_state() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1b[2$~\x1b[1$}\x1b[2*x");
-        super::handle_decrqss(b"$~", &term.inner, &mut term.effects.host_bytes);
+        super::handle_decrqss(b"$~", &term.inner.pane, &mut term.effects.host_bytes);
         assert_eq!(term.take_pending_output(), b"\x1bP1$r2$~\x1b\\");
-        super::handle_decrqss(b"$}", &term.inner, &mut term.effects.host_bytes);
+        super::handle_decrqss(b"$}", &term.inner.pane, &mut term.effects.host_bytes);
         assert_eq!(term.take_pending_output(), b"\x1bP1$r1$}\x1b\\");
-        super::handle_decrqss(b"*x", &term.inner, &mut term.effects.host_bytes);
+        super::handle_decrqss(b"*x", &term.inner.pane, &mut term.effects.host_bytes);
         assert_eq!(term.take_pending_output(), b"\x1bP1$r2*x\x1b\\");
     }
 
     #[test]
     fn decrqss_reports_normal_text_color_assignment() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        super::handle_decrqss(b"1,|", &term.inner, &mut term.effects.host_bytes);
+        super::handle_decrqss(b"1,|", &term.inner.pane, &mut term.effects.host_bytes);
         assert_eq!(term.take_pending_output(), b"\x1bP1$r1;7;0,|\x1b\\");
     }
 
@@ -294,7 +299,7 @@ mod integration_tests {
     fn decrqss_reports_window_frame_color_assignment() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1b[2;4;5,|");
-        super::handle_decrqss(b"2,|", &term.inner, &mut term.effects.host_bytes);
+        super::handle_decrqss(b"2,|", &term.inner.pane, &mut term.effects.host_bytes);
         assert_eq!(term.take_pending_output(), b"\x1bP1$r2;4;5,|\x1b\\");
     }
 
@@ -302,7 +307,7 @@ mod integration_tests {
     fn decrqss_reports_alternate_text_color_assignment() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1b[13;4;5,}");
-        super::handle_decrqss(b"13,}", &term.inner, &mut term.effects.host_bytes);
+        super::handle_decrqss(b"13,}", &term.inner.pane, &mut term.effects.host_bytes);
         assert_eq!(term.take_pending_output(), b"\x1bP1$r13;4;5,}\x1b\\");
     }
 
@@ -312,7 +317,7 @@ mod integration_tests {
         term.process(b"\x1b[2;2$u");
         let expected = format!(
             "\x1bP2$s{}\x1b\\",
-            report_color_table(&term.colors.dec_color, DecColorSpace::Rgb)
+            report_color_table(&term.pane.colors.dec_color, DecColorSpace::Rgb)
         );
         assert_eq!(term.take_pending_output(), expected.as_bytes());
     }
@@ -353,7 +358,7 @@ mod integration_tests {
 
         term.process(b"\x1bP2$p16;2;0;0;0\x1b\\");
         term.process(&[b"\x1bP2$p", payload].concat());
-        assert_eq!(term.colors.dec_color.table[16], Srgb::new(255, 128, 0));
+        assert_eq!(term.pane.colors.dec_color.table[16], Srgb::new(255, 128, 0));
 
         term.process(b"\x1b[2;2$u");
         assert_eq!(term.take_pending_output(), report);
@@ -364,20 +369,32 @@ mod integration_tests {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"\x1b[1;4;7,|x");
 
-        assert_eq!(term.colors.palette.fg, term.colors.dec_color.table[4]);
-        assert_eq!(term.colors.palette.bg, term.colors.dec_color.table[7]);
-        assert_eq!(term.active.grid.default_fg, term.colors.dec_color.table[4]);
-        assert_eq!(term.active.grid.default_bg, term.colors.dec_color.table[7]);
         assert_eq!(
-            term.active.grid.rows[0].meta[0].fg,
-            term.colors.dec_color.table[4]
+            term.pane.colors.palette.fg,
+            term.pane.colors.dec_color.table[4]
         );
         assert_eq!(
-            term.active.grid.rows[0].meta[0].bg,
-            term.colors.dec_color.table[7]
+            term.pane.colors.palette.bg,
+            term.pane.colors.dec_color.table[7]
+        );
+        assert_eq!(
+            term.pane.active.grid.default_fg,
+            term.pane.colors.dec_color.table[4]
+        );
+        assert_eq!(
+            term.pane.active.grid.default_bg,
+            term.pane.colors.dec_color.table[7]
+        );
+        assert_eq!(
+            term.pane.active.grid.rows[0].meta[0].fg,
+            term.pane.colors.dec_color.table[4]
+        );
+        assert_eq!(
+            term.pane.active.grid.rows[0].meta[0].bg,
+            term.pane.colors.dec_color.table[7]
         );
 
-        super::handle_decrqss(b"1,|", &term.inner, &mut term.effects.host_bytes);
+        super::handle_decrqss(b"1,|", &term.inner.pane, &mut term.effects.host_bytes);
         assert_eq!(term.take_pending_output(), b"\x1bP1$r1;4;7,|\x1b\\");
     }
 
@@ -390,12 +407,12 @@ mod integration_tests {
         let expected_bg = Srgb::new(3, 5, 8);
         let expected_fg = Srgb::new(26, 51, 77);
 
-        assert_eq!(term.colors.palette.bg, expected_bg);
-        assert_eq!(term.colors.palette.fg, expected_fg);
-        assert_eq!(term.active.grid.rows[0].meta[0].fg, expected_fg);
-        assert_eq!(term.active.grid.rows[0].meta[0].bg, expected_bg);
-        assert_eq!(term.active.grid.rows[0].meta[1].fg, expected_fg);
-        assert_eq!(term.active.grid.rows[0].meta[1].bg, expected_bg);
+        assert_eq!(term.pane.colors.palette.bg, expected_bg);
+        assert_eq!(term.pane.colors.palette.fg, expected_fg);
+        assert_eq!(term.pane.active.grid.rows[0].meta[0].fg, expected_fg);
+        assert_eq!(term.pane.active.grid.rows[0].meta[0].bg, expected_bg);
+        assert_eq!(term.pane.active.grid.rows[0].meta[1].fg, expected_fg);
+        assert_eq!(term.pane.active.grid.rows[0].meta[1].bg, expected_bg);
     }
 
     #[test]
@@ -416,11 +433,11 @@ mod integration_tests {
     fn decctr_restore_preserves_explicit_sgr_colors() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"\x1b[31mx");
-        let explicit_fg = term.active.grid.rows[0].meta[0].fg;
+        let explicit_fg = term.pane.active.grid.rows[0].meta[0].fg;
 
         term.process(b"\x1bP2$p0;2;1;2;3/7;2;10;20;30/1;2;200;10;10\x1b\\");
 
-        assert_eq!(term.active.grid.rows[0].meta[0].fg, explicit_fg);
+        assert_eq!(term.pane.active.grid.rows[0].meta[0].fg, explicit_fg);
     }
 
     #[test]
@@ -428,7 +445,7 @@ mod integration_tests {
         for style in ["4", "4:2", "4:3", "4:4", "4:5", "5", "6", "4:3;5;6"] {
             let mut term = TestTerm::new_80x24();
             term.process(format!("\x1b[{style}m\x1bP$qm\x1b\\").as_bytes());
-            let attrs = term.active.pen.attrs;
+            let attrs = term.pane.active.pen.attrs;
             let reply = term.take_pending_output();
             let sgr = reply
                 .strip_prefix(b"\x1bP1$r")
@@ -437,10 +454,16 @@ mod integration_tests {
                 .unwrap();
             term.process(b"\x1b[1;3;4;7;31;44;58;5;12m");
             term.process(&[b"\x1b[", sgr].concat());
-            assert_eq!(term.active.pen.attrs, attrs, "SGR {style}");
-            assert_eq!(term.active.pen.fg_index, crate::color::ColorSource::Default);
-            assert_eq!(term.active.pen.bg_index, crate::color::ColorSource::Default);
-            assert_eq!(term.active.pen.underline_color, None);
+            assert_eq!(term.pane.active.pen.attrs, attrs, "SGR {style}");
+            assert_eq!(
+                term.pane.active.pen.fg_index,
+                crate::color::ColorSource::Default
+            );
+            assert_eq!(
+                term.pane.active.pen.bg_index,
+                crate::color::ColorSource::Default
+            );
+            assert_eq!(term.pane.active.pen.underline_color, None);
         }
     }
 
@@ -449,7 +472,7 @@ mod integration_tests {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"\x1bP2$p16;1;0;50;100/17;1;120;50;100/18;1;240;50;100/19;1;360;50;100/20;1;240;40;0\x1b\\");
         assert_eq!(
-            term.colors.dec_color.table[16..=20],
+            term.pane.colors.dec_color.table[16..=20],
             [
                 Srgb::new(0, 0, 255),
                 Srgb::new(255, 0, 0),
@@ -465,12 +488,12 @@ mod integration_tests {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"\x1b[1){");
         assert_eq!(
-            term.colors.dec_color.lookup_table,
+            term.pane.colors.dec_color.lookup_table,
             crate::DecColorLookupTable::AlternateWithAttrs
         );
         term.process(b"\x1b[3){");
         assert_eq!(
-            term.colors.dec_color.lookup_table,
+            term.pane.colors.dec_color.lookup_table,
             crate::DecColorLookupTable::AnsiSgr
         );
     }
@@ -480,9 +503,9 @@ mod integration_tests {
         let mut term = TestTerm::new(16, 4, 10, 16, 8);
         term.process(b"\x1b[3g");
         term.process(b"\x1bP2$t4/9\x1b\\");
-        assert!(term.active.tab_stops[3]);
-        assert!(term.active.tab_stops[8]);
-        assert!(!term.active.tab_stops[7]);
+        assert!(term.pane.active.tab_stops[3]);
+        assert!(term.pane.active.tab_stops[8]);
+        assert!(!term.pane.active.tab_stops[7]);
     }
 
     #[test]
@@ -502,49 +525,55 @@ mod integration_tests {
         let mut term = TestTerm::new(16, 4, 10, 16, 8);
         term.process(b"\x1bP1$t2;3;1;C;A;A;1;2;@;0B%5%5\x1b\\");
 
-        assert_eq!(term.active.cursor.row, 1);
-        assert_eq!(term.active.cursor.col, 2);
+        assert_eq!(term.pane.active.cursor.row, 1);
+        assert_eq!(term.pane.active.cursor.col, 2);
         assert!(
-            term.active
+            term.pane
+                .active
                 .pen
                 .attrs
                 .contains(font41::attrs::CellAttrs::BOLD)
         );
         assert!(
-            term.active
+            term.pane
+                .active
                 .pen
                 .attrs
                 .contains(font41::attrs::CellAttrs::SINGLE_UNDERLINE)
         );
         assert!(
-            term.active
+            term.pane
+                .active
                 .pen
                 .attrs
                 .contains(font41::attrs::CellAttrs::PROTECTED)
         );
-        assert!(term.active.origin_mode);
+        assert!(term.pane.active.origin_mode);
         assert_eq!(
-            term.active.charset.gl_slot(),
+            term.pane.active.charset.gl_slot(),
             crate::charset::GraphicSetSlot::G1
         );
         assert_eq!(
-            term.active.charset.gr_slot(),
+            term.pane.active.charset.gr_slot(),
             crate::charset::GraphicSetSlot::G2
         );
         assert_eq!(
-            term.active
+            term.pane
+                .active
                 .charset
                 .designated(crate::charset::GraphicSetSlot::G0),
             crate::charset::CharacterSet::DecSpecialGraphics
         );
         assert_eq!(
-            term.active
+            term.pane
+                .active
                 .charset
                 .designated(crate::charset::GraphicSetSlot::G1),
             crate::charset::CharacterSet::Ascii
         );
         assert_eq!(
-            term.active
+            term.pane
+                .active
                 .charset
                 .designated(crate::charset::GraphicSetSlot::G2),
             crate::charset::CharacterSet::DecSupplemental
@@ -603,14 +632,17 @@ mod integration_tests {
         term.process(b"\x1bP1;1{ ;~\x1b\\\x1b+ ;\x1b[2;3H\x1b[1$w");
         let report = term.take_pending_output();
         assert_eq!(report, b"\x1bP1$u2;3;1;@;@;@;0;2;@;BB%5 ;\x1b\\");
-        let charset = term.active.charset;
+        let charset = term.pane.active.charset;
         let mut restore = b"\x1bP1$t".to_vec();
         restore.extend_from_slice(report.strip_prefix(b"\x1bP1$u").unwrap());
 
         term.process(b"\x1b+B\x1b[H");
         term.process(&restore);
-        assert_eq!(term.active.charset, charset);
-        assert_eq!((term.active.cursor.row, term.active.cursor.col), (1, 2));
+        assert_eq!(term.pane.active.charset, charset);
+        assert_eq!(
+            (term.pane.active.cursor.row, term.pane.active.cursor.col),
+            (1, 2)
+        );
     }
 
     #[test]
@@ -628,13 +660,13 @@ mod integration_tests {
             term.process(b"\x1b[2;3H\x1b[1$w");
             let report = term.take_pending_output();
             assert_eq!(report, b"\x1bP1$u2;3;1;@;@;@;0;2;A; XB%5%5\x1b\\");
-            let charset = term.active.charset;
+            let charset = term.pane.active.charset;
             let mut restore = b"\x1bP1$t".to_vec();
             restore.extend_from_slice(report.strip_prefix(b"\x1bP1$u").unwrap());
 
             term.process(b"\x1b(B\x1b[H");
             term.process(&restore);
-            assert_eq!(term.active.charset, charset);
+            assert_eq!(term.pane.active.charset, charset);
             term.process(b"!");
             assert_eq!(
                 term.visible_row(1).cells()[2].chars().next(),
@@ -660,12 +692,12 @@ mod integration_tests {
             let mut term = TestTerm::new_80x24();
             term.process(b"\x1b[3;4:3m");
             assert_eq!(
-                term.active.pen.attrs,
+                term.pane.active.pen.attrs,
                 CellAttrs::ITALIC | CellAttrs::CURLY_UNDERLINE
             );
 
             term.process(restore);
-            assert_eq!(term.active.pen.attrs, CellAttrs::ITALIC | expected);
+            assert_eq!(term.pane.active.pen.attrs, CellAttrs::ITALIC | expected);
         }
     }
 
@@ -681,13 +713,15 @@ mod integration_tests {
         let mut term = TestTerm::new(16, 4, 10, 16, 8);
         term.process(b"\x1b(0\x1b)>");
         assert_eq!(
-            term.active
+            term.pane
+                .active
                 .charset
                 .designated(crate::charset::GraphicSetSlot::G0),
             crate::charset::CharacterSet::DecSpecialGraphics
         );
         assert_eq!(
-            term.active
+            term.pane
+                .active
                 .charset
                 .designated(crate::charset::GraphicSetSlot::G1),
             crate::charset::CharacterSet::DecTechnical
@@ -696,13 +730,15 @@ mod integration_tests {
         term.process(b"\x1bP1$p\x1b)B\x1b(B\x1b\\");
 
         assert_eq!(
-            term.active
+            term.pane
+                .active
                 .charset
                 .designated(crate::charset::GraphicSetSlot::G0),
             crate::charset::CharacterSet::Ascii
         );
         assert_eq!(
-            term.active
+            term.pane
+                .active
                 .charset
                 .designated(crate::charset::GraphicSetSlot::G1),
             crate::charset::CharacterSet::Ascii
@@ -715,13 +751,15 @@ mod integration_tests {
         term.process(b"\x1bP1$p\x1b)1\x1b)B\x1b(B\x1b\\");
 
         assert_eq!(
-            term.active
+            term.pane
+                .active
                 .charset
                 .designated(crate::charset::GraphicSetSlot::G0),
             crate::charset::CharacterSet::Ascii
         );
         assert_eq!(
-            term.active
+            term.pane
+                .active
                 .charset
                 .designated(crate::charset::GraphicSetSlot::G1),
             crate::charset::CharacterSet::Ascii
@@ -738,11 +776,11 @@ mod integration_tests {
         term.process(b"\x1b[1;4;7,|\x1bP2$p4;2;8;9;10\x1b\\");
         term.process(b"\x1bc");
 
-        super::handle_decrqss(b"1,|", &term.inner, &mut term.effects.host_bytes);
+        super::handle_decrqss(b"1,|", &term.inner.pane, &mut term.effects.host_bytes);
         assert_eq!(term.take_pending_output(), b"\x1bP1$r1;7;0,|\x1b\\");
-        assert_eq!(term.colors.palette.fg, custom.fg);
-        assert_eq!(term.colors.palette.bg, custom.bg);
-        assert_eq!(term.active.grid.default_bg, custom.bg);
+        assert_eq!(term.pane.colors.palette.fg, custom.fg);
+        assert_eq!(term.pane.colors.palette.bg, custom.bg);
+        assert_eq!(term.pane.active.grid.default_bg, custom.bg);
         assert_eq!(term.visible_row(0).meta[0].bg, custom.bg);
     }
 }

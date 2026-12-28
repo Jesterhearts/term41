@@ -151,6 +151,7 @@ impl WindowHost {
                 if !endpoint
                     .terminal
                     .lock()
+                    .pane()
                     .protocol
                     .feature_permissions
                     .notifications

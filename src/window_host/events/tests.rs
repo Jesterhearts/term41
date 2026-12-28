@@ -437,8 +437,10 @@ mod ime_tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("paste-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07");
-        term.clipboard = clip41::Clipboard::in_memory();
-        term.clipboard.set(ClipboardKind::Clipboard, "paste ");
+        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
+        term.pane()
+            .clipboard
+            .set(ClipboardKind::Clipboard, "paste ");
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
 
         std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)

@@ -180,7 +180,9 @@ impl WindowHost {
         }
         self.metrics.monitor_pixels = pixels.or(self.metrics.monitor_pixels);
         for endpoint in self.input.endpoints.values() {
-            endpoint.terminal.lock().protocol.monitor_pixels = self.metrics.monitor_pixels;
+            endpoint.terminal.lock().with_pane_mut(|pane| {
+                pane.protocol.monitor_pixels = self.metrics.monitor_pixels;
+            });
         }
     }
 

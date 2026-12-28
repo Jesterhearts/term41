@@ -14,7 +14,7 @@ use clip41::mime::{
 };
 use utils41::Instant;
 
-use crate::Terminal;
+use crate::PaneCore;
 use crate::TerminalEffects;
 #[cfg(feature = "native-session")]
 use crate::io::clipboard::ForegroundGuard;
@@ -50,7 +50,7 @@ impl std::fmt::Debug for PasteGrant {
 }
 
 #[cfg(feature = "native-session")]
-impl Terminal {
+impl PaneCore {
     /// Announce a user paste. A fresh random nonce authorizes one read of
     /// the captured formats, even if the system clipboard changes.
     pub fn kitty_paste_event(
@@ -403,7 +403,7 @@ struct ReadRevision {
 }
 
 impl ReadRevision {
-    fn capture(term: &Terminal) -> Self {
+    fn capture(term: &PaneCore) -> Self {
         Self {
             instance: term.protocol.kitty_clipboard.instance,
             permissions: term.protocol.feature_permissions.clipboard.clone(),
@@ -412,7 +412,7 @@ impl ReadRevision {
 
     fn is_current(
         &self,
-        term: &Terminal,
+        term: &PaneCore,
     ) -> bool {
         self.instance == term.protocol.kitty_clipboard.instance
             && self.permissions == term.protocol.feature_permissions.clipboard
@@ -557,7 +557,7 @@ fn apply_write_part(
     effects: &mut TerminalEffects,
     owner: Option<u64>,
 ) {
-    let state = &mut access.terminal().protocol.kitty_clipboard;
+    let state = &mut access.pane().protocol.kitty_clipboard;
     let now = Instant::now();
     let Some(mut transfer) = state.begin_part(&packet, owner, now, effects) else {
         return;
@@ -567,11 +567,11 @@ fn apply_write_part(
     if result.is_ok() && transfer.aliases.len() > aliases_before {
         transfer.deadline = transfer.deadline.max(now + PAYLOAD_IDLE_TIMEOUT);
     }
-    complete_write_part(access.terminal(), transfer, result, effects);
+    complete_write_part(access.pane(), transfer, result, effects);
 }
 
 fn complete_write_part(
-    term: &mut crate::Terminal,
+    term: &mut crate::PaneCore,
     transfer: Transfer,
     result: Result<Option<Operation>, &'static str>,
     effects: &mut TerminalEffects,
@@ -606,11 +606,11 @@ fn pending_clipboard_decode_refreshes_the_idle_deadline() {
     use crate::test_support::TestTerm;
 
     let mut term = TestTerm::new_80x24();
-    term.clipboard = clip41::Clipboard::in_memory();
-    term.protocol.feature_permissions.clipboard.write = config41::PermissionPolicy::Allow;
+    term.pane.clipboard = clip41::Clipboard::in_memory();
+    term.pane.protocol.feature_permissions.clipboard.write = config41::PermissionPolicy::Allow;
     term.process(b"\x1b]5522;type=write:id=clip\x07");
     let packet = parse_clipboard(b"type=wdata:mime=dGV4dC9wbGFpbg==;YWJj").unwrap();
-    let state = &mut term.inner.protocol.kitty_clipboard;
+    let state = &mut term.inner.pane.protocol.kitty_clipboard;
     let original = state.deadline().unwrap();
     let activity = original - std::time::Duration::from_secs(1);
     let mut transfer = state
@@ -622,7 +622,7 @@ fn pending_clipboard_decode_refreshes_the_idle_deadline() {
     assert_eq!(processor.payload_deadline(&term.inner), Some(refreshed));
 
     let result = transfer.decode_part(packet);
-    complete_write_part(&mut term.inner, transfer, result, &mut term.effects);
+    complete_write_part(&mut term.inner.pane, transfer, result, &mut term.effects);
     assert_eq!(processor.payload_deadline(&term.inner), Some(refreshed));
     term.process(b"\x1b]5522;type=wdata\x07");
     assert_eq!(
@@ -630,7 +630,7 @@ fn pending_clipboard_decode_refreshes_the_idle_deadline() {
         b"\x1b]5522;type=write:status=DONE:id=clip\x1b\\"
     );
     assert_eq!(
-        term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+        term.pane.clipboard.get(ClipboardKind::Clipboard).as_deref(),
         Some("abc")
     );
 }
@@ -642,14 +642,17 @@ fn interleaved_write_parts_fail_without_replacing_clipboard_data() {
     use crate::test_support::TestTerm;
 
     let mut term = TestTerm::new_80x24();
-    term.clipboard = clip41::Clipboard::in_memory();
-    term.clipboard.set(ClipboardKind::Clipboard, "original");
-    term.protocol.feature_permissions.clipboard.write = PermissionPolicy::Allow;
+    term.pane.clipboard = clip41::Clipboard::in_memory();
+    term.pane
+        .clipboard
+        .set(ClipboardKind::Clipboard, "original");
+    term.pane.protocol.feature_permissions.clipboard.write = PermissionPolicy::Allow;
     term.process(b"\x1b]5522;type=write:id=clip\x07");
 
     let first = parse_clipboard(b"type=wdata:mime=dGV4dC9wbGFpbg==;YWJj").unwrap();
     let mut transfer = term
         .inner
+        .pane
         .protocol
         .kitty_clipboard
         .begin_part(&first, None, Instant::now(), &mut term.effects)
@@ -658,7 +661,7 @@ fn interleaved_write_parts_fail_without_replacing_clipboard_data() {
     term.process(b"\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;ZA==\x07");
     let result = transfer.decode_part(first);
     assert!(matches!(result, Ok(None)));
-    complete_write_part(&mut term.inner, transfer, result, &mut term.effects);
+    complete_write_part(&mut term.inner.pane, transfer, result, &mut term.effects);
     term.process(b"\x1b]5522;type=wdata\x07");
 
     assert_eq!(
@@ -666,7 +669,7 @@ fn interleaved_write_parts_fail_without_replacing_clipboard_data() {
         b"\x1b]5522;type=write:status=EINVAL:id=clip\x1b\\"
     );
     assert_eq!(
-        term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+        term.pane.clipboard.get(ClipboardKind::Clipboard).as_deref(),
         Some("original")
     );
 }
@@ -680,7 +683,7 @@ pub(super) fn apply(
     if packet.is_write_part() {
         return apply_write_part(packet, access, effects, owner);
     }
-    let term = access.terminal();
+    let term = access.pane();
     let permissions = &term.protocol.feature_permissions.clipboard;
     let mode = term.modes.c1_mode;
     let out = &mut effects.host_bytes;
@@ -730,19 +733,11 @@ pub(super) fn apply(
         (packet.decode_read(), None)
     };
     let Some(read) = read else { return };
-    apply_decoded_read(
-        access.terminal(),
-        read,
-        revision,
-        packet,
-        kind,
-        reply,
-        effects,
-    );
+    apply_decoded_read(access.pane(), read, revision, packet, kind, reply, effects);
 }
 
 fn apply_decoded_read(
-    term: &mut Terminal,
+    term: &mut PaneCore,
     read: ReadRequest,
     revision: Option<ReadRevision>,
     packet: Packet<'_>,
@@ -827,32 +822,34 @@ fn off_lock_clipboard_read_checks_the_instance_after_decoding() {
 
     for replace in [false, true] {
         let mut term = TestTerm::new_80x24();
-        term.clipboard = clip41::Clipboard::in_memory();
-        term.clipboard.set(ClipboardKind::Clipboard, "replacement");
-        term.protocol.feature_permissions.clipboard.read = PermissionPolicy::Allow;
-        term.protocol.feature_permissions.clipboard.write = PermissionPolicy::Allow;
+        term.pane.clipboard = clip41::Clipboard::in_memory();
+        term.pane
+            .clipboard
+            .set(ClipboardKind::Clipboard, "replacement");
+        term.pane.protocol.feature_permissions.clipboard.read = PermissionPolicy::Allow;
+        term.pane.protocol.feature_permissions.clipboard.write = PermissionPolicy::Allow;
         let payload = STANDARD.encode(format!("text/plain{}", " ".repeat(3300)));
         let bytes = format!("type=read;{payload}");
         let packet = parse_clipboard(bytes.as_bytes()).unwrap();
         assert!(packet.read_len() > super::OFF_LOCK_THRESHOLD);
-        let revision = ReadRevision::capture(&term);
+        let revision = ReadRevision::capture(&term.pane);
 
         let read = packet.decode_read().unwrap();
         if replace {
-            let permissions = term.protocol.feature_permissions.clipboard.clone();
-            term.protocol = Default::default();
-            term.protocol.feature_permissions.clipboard = permissions;
+            let permissions = term.pane.protocol.feature_permissions.clipboard.clone();
+            term.pane.protocol = Default::default();
+            term.pane.protocol.feature_permissions.clipboard = permissions;
         } else {
             term.process(b"\x1b]5522;type=write\x07");
         }
         let reply = KittyReply {
-            mode: term.modes.c1_mode,
+            mode: term.pane.modes.c1_mode,
             operation: "read",
             primary: false,
             id: String::new(),
         };
         apply_decoded_read(
-            &mut term.inner,
+            &mut term.inner.pane,
             read,
             Some(revision),
             packet,
@@ -883,13 +880,16 @@ fn a_partial_write_invalidates_an_off_lock_final_write() {
     use crate::test_support::TestTerm;
 
     let mut term = TestTerm::new_80x24();
-    term.clipboard = clip41::Clipboard::in_memory();
-    term.clipboard.set(ClipboardKind::Clipboard, "original");
-    term.protocol.feature_permissions.clipboard.write = PermissionPolicy::Allow;
+    term.pane.clipboard = clip41::Clipboard::in_memory();
+    term.pane
+        .clipboard
+        .set(ClipboardKind::Clipboard, "original");
+    term.pane.protocol.feature_permissions.clipboard.write = PermissionPolicy::Allow;
     term.process(b"\x1b]5522;type=write\x07\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;QUFB\x07");
     let final_packet = parse_clipboard(b"type=wdata").unwrap();
     let mut transfer = term
         .inner
+        .pane
         .protocol
         .kitty_clipboard
         .begin_part(&final_packet, None, Instant::now(), &mut term.effects)
@@ -901,12 +901,12 @@ fn a_partial_write_invalidates_an_off_lock_final_write() {
     );
     let result = transfer.decode_part(final_packet);
     assert!(matches!(result, Ok(Some(_))));
-    complete_write_part(&mut term.inner, transfer, result, &mut term.effects);
+    complete_write_part(&mut term.inner.pane, transfer, result, &mut term.effects);
     let late = other.process_bytes(&mut term.inner, b"JC\x07\x1b]5522;type=wdata\x07");
     assert!(late.host_bytes.is_empty());
     assert!(term.take_pending_output().is_empty());
     assert_eq!(
-        term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+        term.pane.clipboard.get(ClipboardKind::Clipboard).as_deref(),
         Some("original")
     );
 }

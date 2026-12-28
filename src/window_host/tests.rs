@@ -72,14 +72,18 @@ fn osc52_trace_omits_allowed_and_denied_clipboard_contents() {
         (config41::PermissionPolicy::Deny, "previous value"),
     ] {
         let mut term = TestTerm::new_80x24();
-        term.inner.clipboard = clip41::Clipboard::in_memory();
+        term.inner
+            .with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
         let kind = clip41::ClipboardKind::Clipboard;
-        term.inner.clipboard.set(kind, "previous value");
+        term.inner.pane().clipboard.set(kind, "previous value");
         let mut config = config41::Config::default();
         config.feature_permissions.clipboard.write = policy;
         term.inner.apply_settings((&config).into());
         term.process(request.as_bytes());
-        assert_eq!(term.inner.clipboard.get(kind).as_deref(), Some(expected));
+        assert_eq!(
+            term.inner.pane().clipboard.get(kind).as_deref(),
+            Some(expected)
+        );
     }
     drop(subscriber_guard);
 
@@ -686,8 +690,8 @@ fn canceled_paste_keeps_only_mouse_releases_the_child_is_owed() {
     let (mut host, events) = headless_host();
     let tab = ViewId(1);
     let mut term = TestTerm::new_80x24();
-    term.clipboard = clip41::Clipboard::in_memory();
-    term.clipboard.set(ClipboardKind::Clipboard, "paste");
+    term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
+    term.pane().clipboard.set(ClipboardKind::Clipboard, "paste");
     term.process(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h");
     let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
     let timeout = Duration::from_secs(5);
@@ -768,9 +772,11 @@ fn tab_menu_presses_do_not_reach_the_terminal_below_it() {
         let (mut host, _) = headless_host();
         let id = ViewId(1);
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        term.clipboard = clip41::Clipboard::in_memory();
-        term.clipboard.set(ClipboardKind::Clipboard, "clipboard");
-        term.clipboard.set(ClipboardKind::Primary, "primary");
+        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
+        term.pane()
+            .clipboard
+            .set(ClipboardKind::Clipboard, "clipboard");
+        term.pane().clipboard.set(ClipboardKind::Primary, "primary");
         for _ in 0..30 {
             term.process(b"line\r\n");
         }
@@ -818,7 +824,7 @@ fn tab_and_gutter_menus_replace_each_other_and_route_the_visible_action() {
     let tab = ViewId(1);
     let tab_bar_id = TabId(10);
     let mut term = TestTerm::new(10, 4, 100, 16, 8);
-    term.clipboard = clip41::Clipboard::in_memory();
+    term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
     term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07ab\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
     term.process(b"\x1b]133;A\x07$ next");
     term.set_viewport_offset(u32::MAX);
@@ -855,6 +861,7 @@ fn tab_and_gutter_menus_replace_each_other_and_route_the_visible_action() {
     assert_eq!(
         terminal
             .lock()
+            .pane()
             .clipboard
             .get(ClipboardKind::Clipboard)
             .as_deref(),
@@ -992,8 +999,10 @@ fn outside_middle_press_dismisses_menus_without_pasting_primary_selection() {
     let (mut host, _) = headless_host();
     let tab = ViewId(1);
     let mut term = TestTerm::new_80x24();
-    term.clipboard = clip41::Clipboard::in_memory();
-    term.clipboard.set(ClipboardKind::Primary, "primary text");
+    term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
+    term.pane()
+        .clipboard
+        .set(ClipboardKind::Primary, "primary text");
     let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
@@ -1215,7 +1224,7 @@ fn selection_copy_waits_for_success_and_keeps_a_new_selection() {
     let (mut host, replies) = headless_host();
     let tab = ViewId(1);
     let mut term = TestTerm::new_80x24();
-    term.clipboard = clip41::Clipboard::in_memory();
+    term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
     let (mut endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
     commands41::apply_input(
         &mut endpoint.shell_editor.editor,

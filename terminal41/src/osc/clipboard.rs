@@ -191,10 +191,10 @@ mod tests {
     #[test]
     fn maximum_write_survives_parser_slices_and_overflow_preserves_clipboard() {
         let mut term = TestTerm::new_80x24();
-        term.clipboard = Clipboard::in_memory();
-        term.protocol.feature_permissions.clipboard.write = PermissionPolicy::Allow;
+        term.pane.clipboard = Clipboard::in_memory();
+        term.pane.protocol.feature_permissions.clipboard.write = PermissionPolicy::Allow;
         for extra in [false, true] {
-            term.clipboard.set(ClipboardKind::Clipboard, "old");
+            term.pane.clipboard.set(ClipboardKind::Clipboard, "old");
             term.process(b"\x1b]52;cccccccccccccccc;");
             let chunk = b"YWJj".repeat(1024);
             for _ in 0..MAX_ENCODED_WRITE_BYTES / chunk.len() {
@@ -204,7 +204,7 @@ mod tests {
                 term.process(b" ");
             }
             term.process(b"\x07");
-            let text = term.clipboard.get(ClipboardKind::Clipboard).unwrap();
+            let text = term.pane.clipboard.get(ClipboardKind::Clipboard).unwrap();
             if extra {
                 assert_eq!(text, "old");
             } else {
@@ -216,10 +216,10 @@ mod tests {
     #[test]
     fn osc_52_read_uses_the_first_requested_selection() {
         let mut term = TestTerm::new_80x24();
-        term.clipboard = Clipboard::in_memory();
-        term.clipboard.set(ClipboardKind::Clipboard, "C");
-        term.clipboard.set(ClipboardKind::Primary, "P");
-        term.protocol.feature_permissions.clipboard.read = PermissionPolicy::Allow;
+        term.pane.clipboard = Clipboard::in_memory();
+        term.pane.clipboard.set(ClipboardKind::Clipboard, "C");
+        term.pane.clipboard.set(ClipboardKind::Primary, "P");
+        term.pane.protocol.feature_permissions.clipboard.read = PermissionPolicy::Allow;
 
         term.process(b"\x1b]52;pc;?\x07\x1b]52;cp;?\x07");
         assert_eq!(
@@ -234,7 +234,7 @@ mod tests {
         let overflow = b"\x1b]52;c;RQ==\x07";
         for split in [false, true] {
             let mut term = TestTerm::new_80x24();
-            term.protocol.feature_permissions.clipboard.write = PermissionPolicy::Ask;
+            term.pane.protocol.feature_permissions.clipboard.write = PermissionPolicy::Ask;
             if split {
                 term.process(accepted);
                 assert!(!term.effects.bell);
@@ -253,19 +253,19 @@ mod tests {
     #[test]
     fn osc_52_requires_a_separator_before_an_empty_payload() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
-        term.clipboard = Clipboard::in_memory();
-        term.protocol.feature_permissions.clipboard.write = PermissionPolicy::Allow;
+        term.pane.clipboard = Clipboard::in_memory();
+        term.pane.protocol.feature_permissions.clipboard.write = PermissionPolicy::Allow;
         term.process(b"\x1b]52;c;aGVsbG8=\x07");
 
         term.process(b"\x1b]52;c\x07");
         assert_eq!(
-            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.pane.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("hello")
         );
 
         term.process(b"\x1b]52;c;\x07");
         assert_eq!(
-            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.pane.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("")
         );
     }

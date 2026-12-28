@@ -5,9 +5,12 @@ use std::time::Duration;
 use parking_lot::MutexGuard;
 use utils41::Instant;
 
+use crate::ClientView;
 use crate::MouseButton;
 use crate::MouseEventKind;
 use crate::MouseModifiers;
+use crate::PaneCore;
+use crate::PaneSession;
 use crate::Terminal;
 use crate::TerminalEffects;
 use crate::apply;
@@ -15,82 +18,32 @@ use crate::dcs;
 use crate::dispatch;
 use crate::host;
 use crate::io;
-use crate::report::write_visibility_report;
 
 pub(crate) fn drain_host_reports(
-    terminal: &mut Terminal,
+    pane: &mut PaneCore,
     effects: &mut TerminalEffects,
 ) {
     let reply_start = effects.host_bytes.len();
     effects
         .host_bytes
-        .append(&mut terminal.host_reports.pending_host_replies);
+        .append(&mut pane.host_reports.pending_host_replies);
     effects
         .host_bytes
-        .append(&mut terminal.host_reports.pending_resize_report);
+        .append(&mut pane.host_reports.pending_resize_report);
     effects
         .host_bytes
-        .append(&mut terminal.host_reports.pending_color_scheme_reports);
+        .append(&mut pane.host_reports.pending_color_scheme_reports);
     effects
         .host_bytes
-        .append(&mut terminal.host_reports.pending_visibility_reports);
-    terminal
-        .pending_clipboard_read
+        .append(&mut pane.host_reports.pending_visibility_reports);
+    pane.pending_clipboard_read
         .defer_host_replies(effects, reply_start);
     crate::io::clipboard::drain_clipboard_read(
-        &terminal.clipboard,
-        &mut terminal.pending_clipboard_read,
-        &terminal.protocol.feature_permissions.clipboard,
+        &pane.clipboard,
+        &mut pane.pending_clipboard_read,
+        &pane.protocol.feature_permissions.clipboard,
         effects,
     );
-}
-
-impl Terminal {
-    // Both buffers travel across a screen switch. Their sum advances only
-    // when one actually scrolls.
-    pub(crate) fn scroll_generation(&self) -> u64 {
-        self.active
-            .scroll_generation
-            .wrapping_add(self.stash.scroll_generation)
-    }
-
-    pub(crate) fn pace_scroll_since(
-        &self,
-        before: u64,
-    ) -> bool {
-        self.smooth_scroll_pacing() && self.scroll_generation() != before
-    }
-
-    fn smooth_scroll_pacing(&self) -> bool {
-        self.modes.smooth_scroll && self.modes.synchronized_update_since.is_none()
-    }
-
-    /// Return whether the session view is currently marked hidden.
-    pub fn is_view_hidden(&self) -> bool {
-        self.view_hidden
-    }
-
-    /// Update the session view's visibility. Use `false` when it may be visible
-    /// or when the host cannot determine visibility. Returns whether a new
-    /// report is pending so the host can wake the terminal thread.
-    pub fn set_view_hidden(
-        &mut self,
-        hidden: bool,
-    ) -> bool {
-        if self.view_hidden == hidden {
-            return false;
-        }
-        self.view_hidden = hidden;
-        if !self.modes.visibility_reporting {
-            return false;
-        }
-        write_visibility_report(
-            &mut self.host_reports.pending_visibility_reports,
-            self.modes.c1_mode,
-            hidden,
-        );
-        true
-    }
 }
 
 /// Effects produced by host-originated input routed back toward the PTY.
@@ -172,61 +125,77 @@ pub fn apply_host_input(
     terminal: &mut Terminal,
     input: HostInput<'_>,
 ) -> HostInputEffects {
+    apply_host_input_to_pane(terminal.pane_mut(), input)
+}
+
+/// Apply one host-originated input event to a [`PaneSession`] and collect bytes
+/// that should be written to the PTY.
+pub fn apply_host_input_to_session(
+    session: &mut PaneSession,
+    input: HostInput<'_>,
+) -> HostInputEffects {
+    apply_host_input_to_pane(&mut session.pane, input)
+}
+
+/// Apply one host-originated input event directly to canonical [`PaneCore`]
+/// state and collect bytes that should be written to the PTY.
+pub fn apply_host_input_to_pane(
+    pane: &mut PaneCore,
+    input: HostInput<'_>,
+) -> HostInputEffects {
     let mut effects = HostInputEffects::default();
-    let tracking = terminal.modes.mouse_tracking;
+    let tracking = pane.modes.mouse_tracking;
 
     match input {
-        HostInput::PointerLeft => {
-            crate::locator::leave(&mut terminal.modes, &mut effects.host_bytes)
-        }
+        HostInput::PointerLeft => crate::locator::leave(&mut pane.modes, &mut effects.host_bytes),
         HostInput::FocusChanged { focused } => {
             if !focused {
-                crate::locator::leave(&mut terminal.modes, &mut effects.host_bytes);
+                crate::locator::leave(&mut pane.modes, &mut effects.host_bytes);
             }
             host::report_focus_change(
                 &mut effects.host_bytes,
-                terminal.modes.c1_mode,
-                terminal.modes.focus_reporting,
+                pane.modes.c1_mode,
+                pane.modes.focus_reporting,
                 focused,
             );
         }
         HostInput::Mouse(mouse)
             if matches!(
-                terminal.modes.mouse_tracking,
+                pane.modes.mouse_tracking,
                 crate::MouseTracking::Locator { .. }
             ) =>
         {
             crate::locator::mouse(
-                &mut terminal.modes,
+                &mut pane.modes,
                 mouse,
-                crate::report::current_page_number(&terminal.active),
+                crate::report::current_page_number(&pane.active),
                 &mut effects.host_bytes,
             );
         }
         HostInput::Mouse(mouse) => {
             host::mouse_report_with_origin(
                 &mut effects.host_bytes,
-                terminal.modes.c1_mode,
-                terminal.modes.mouse_tracking,
-                terminal.modes.mouse_encoding,
-                terminal.sgr_pixel_origin,
+                pane.modes.c1_mode,
+                pane.modes.mouse_tracking,
+                pane.modes.mouse_encoding,
+                pane.sgr_pixel_origin,
                 mouse,
             );
         }
         HostInput::PasteText { text, mode } => {
             if let PasteMode::Clipboard(kind) = mode
-                && terminal.paste_events_enabled()
+                && pane.paste_events_enabled()
             {
-                effects.host_bytes = io::clipboard::paste_event(terminal.modes.c1_mode, kind);
+                effects.host_bytes = io::clipboard::paste_event(pane.modes.c1_mode, kind);
                 return effects;
             }
             let bracketed_paste = match mode {
-                PasteMode::Terminal | PasteMode::Clipboard(_) => terminal.modes.bracketed_paste,
+                PasteMode::Terminal | PasteMode::Clipboard(_) => pane.modes.bracketed_paste,
                 PasteMode::Bracketed => true,
             };
             io::clipboard::paste(
                 &mut effects.host_bytes,
-                terminal.modes.c1_mode,
+                pane.modes.c1_mode,
                 bracketed_paste,
                 text,
             );
@@ -234,8 +203,8 @@ pub fn apply_host_input(
     }
 
     // A single-shot DEC locator can stop tracking in response to host input.
-    if tracking != terminal.modes.mouse_tracking {
-        crate::osc::pointer::select(&mut terminal.modes, terminal.active.is_alternate);
+    if tracking != pane.modes.mouse_tracking {
+        crate::osc::pointer::select(&mut pane.modes, pane.active.is_alternate);
     }
     effects
 }
@@ -259,7 +228,7 @@ struct ParserFrame {
 impl ParserFrame {
     fn expire_payload(
         &mut self,
-        terminal: &mut Terminal,
+        pane: &mut PaneCore,
     ) {
         if let Some((vtepp::StringKind::Osc, payload)) = self.parser.pending_string()
             && let Some(split) = &mut self.split_osc
@@ -267,21 +236,21 @@ impl ParserFrame {
             split.cancel_discarded_payload(
                 payload,
                 self.parser.osc_payload_complete(),
-                &mut terminal.protocol,
+                &mut pane.protocol,
             );
         }
-        self.discard_payload(terminal);
+        self.discard_payload(pane);
     }
 
     fn discard_payload(
         &mut self,
-        terminal: &mut Terminal,
+        pane: &mut PaneCore,
     ) {
         self.parser.discard_string();
         self.dcs.discard_payload();
         self.string_deadline = None;
         if let Some(split) = &mut self.split_osc {
-            split.abort_partial(&mut terminal.protocol);
+            split.abort_partial(&mut pane.protocol);
         }
     }
 
@@ -407,13 +376,23 @@ impl BatchBudget {
 pub(crate) enum TerminalAccess<'a, 'lock> {
     Exclusive(&'a mut Terminal),
     Shared(&'a mut MutexGuard<'lock, Terminal>),
+    Session(&'a mut PaneSession),
 }
 
 impl TerminalAccess<'_, '_> {
-    pub(crate) fn terminal(&mut self) -> &mut Terminal {
+    pub(crate) fn pane(&mut self) -> &mut PaneCore {
         match self {
-            Self::Exclusive(terminal) => terminal,
-            Self::Shared(guard) => guard,
+            Self::Exclusive(terminal) => &mut terminal.pane,
+            Self::Shared(guard) => &mut guard.pane,
+            Self::Session(session) => &mut session.pane,
+        }
+    }
+
+    pub(crate) fn parts(&mut self) -> (&mut PaneCore, &mut [ClientView]) {
+        match self {
+            Self::Exclusive(terminal) => terminal.split_mut(),
+            Self::Shared(guard) => (**guard).split_mut(),
+            Self::Session(session) => session.split_mut(),
         }
     }
 
@@ -422,7 +401,7 @@ impl TerminalAccess<'_, '_> {
         work: impl FnOnce() -> T,
     ) -> T {
         match self {
-            Self::Exclusive(_) => work(),
+            Self::Exclusive(_) | Self::Session(_) => work(),
             Self::Shared(guard) => MutexGuard::unlocked(guard, || {
                 #[cfg(not(feature = "native-session"))]
                 {
@@ -445,18 +424,18 @@ impl TerminalAccess<'_, '_> {
 }
 
 fn paced_ascii_len(
-    terminal: &Terminal,
+    pane: &PaneCore,
     len: usize,
 ) -> usize {
-    if terminal.vt52_cursor_addr != crate::Vt52CursorAddr::Idle {
+    if pane.vt52_cursor_addr != crate::Vt52CursorAddr::Idle {
         // Let the cursor address finish before using the new position.
         return 1;
     }
-    crate::parser::write::paced_ascii_chunk_len(&terminal.active, &terminal.viewport, len)
+    crate::parser::write::paced_ascii_chunk_len(&pane.active, &pane.viewport, len)
 }
 
 fn paced_text_len(
-    terminal: &Terminal,
+    pane: &PaneCore,
     run: &str,
 ) -> usize {
     let scalar = run.chars().next().expect("nonempty print run");
@@ -465,7 +444,7 @@ fn paced_text_len(
         // its predecessor. Check for a scroll before applying another.
         return scalar.len_utf8();
     }
-    run.as_bytes()[..paced_ascii_len(terminal, run.len())]
+    run.as_bytes()[..paced_ascii_len(pane, run.len())]
         .iter()
         .take_while(|byte| byte.is_ascii())
         .count()
@@ -481,10 +460,10 @@ fn apply_paced_print(
     use vtepp::Action;
 
     loop {
-        let terminal = access.terminal();
+        let pane = access.pane();
         let (chunk, rest, rest_len) = match action {
             Action::PrintAscii(run) => {
-                let (chunk, rest) = run.split_at(paced_ascii_len(terminal, run.len()));
+                let (chunk, rest) = run.split_at(paced_ascii_len(pane, run.len()));
                 (
                     Action::PrintAscii(chunk),
                     Action::PrintAscii(rest),
@@ -492,7 +471,7 @@ fn apply_paced_print(
                 )
             }
             Action::PrintText(run) => {
-                let (chunk, rest) = run.split_at(paced_text_len(terminal, run));
+                let (chunk, rest) = run.split_at(paced_text_len(pane, run));
                 (
                     Action::PrintText(chunk),
                     Action::PrintText(rest),
@@ -503,7 +482,7 @@ fn apply_paced_print(
         };
         let _ = apply::apply(access, chunk, effects, None);
         if rest_len == 0
-            || access.terminal().pace_scroll_since(scroll_before)
+            || access.pane().pace_scroll_since(scroll_before)
             || budget.deadline_reached()
         {
             return rest_len;
@@ -512,13 +491,16 @@ fn apply_paced_print(
     }
 }
 
-pub(super) fn prepare_synchronized_update(terminal: &mut Terminal) {
-    if host::synchronized_update_active(terminal.modes.synchronized_update_since) {
+pub(super) fn prepare_synchronized_update(
+    pane: &mut PaneCore,
+    views: &mut [ClientView],
+) {
+    if host::synchronized_update_active(pane.modes.synchronized_update_since) {
         return;
     }
 
-    terminal.settle_scrollback();
-    crate::snapshot::capture_synchronized_scene(terminal);
+    pane.settle_scrollback_with_views(views);
+    crate::snapshot::capture_synchronized_scene(pane, views);
 }
 
 impl Default for TerminalProcessor {
@@ -548,29 +530,65 @@ impl TerminalProcessor {
         terminal: &mut Terminal,
         now: Instant,
     ) -> (TerminalEffects, Option<Instant>) {
-        self.expire_payloads(terminal, now);
+        self.tick_pane(terminal.pane_mut(), now)
+    }
+
+    /// Session-level version of [`Self::tick`].
+    ///
+    /// When no views are attached, no view can take a snapshot to release an
+    /// overdue `DECSET 2026` synchronized update, so the watchdog expires here
+    /// rather than retaining its frozen scene indefinitely.
+    pub fn tick_session(
+        &mut self,
+        session: &mut PaneSession,
+        now: Instant,
+    ) -> (TerminalEffects, Option<Instant>) {
+        if session.views.is_empty() {
+            session
+                .pane
+                .expire_synchronized_update_with_views(&mut [], now);
+        }
+        self.tick_pane(&mut session.pane, now)
+    }
+
+    /// Pane-level version of [`Self::tick`].
+    pub fn tick_pane(
+        &mut self,
+        pane: &mut PaneCore,
+        now: Instant,
+    ) -> (TerminalEffects, Option<Instant>) {
+        self.expire_payloads_pane(pane, now);
         let mut effects = TerminalEffects::default();
-        drain_host_reports(terminal, &mut effects);
-        let next = self.protocol_deadline(terminal, Some(now));
+        drain_host_reports(pane, &mut effects);
+        let next = self.protocol_deadline_pane(pane, Some(now));
         (effects, next)
     }
 
     /// When the caller will sample a snapshot at `snapshot_at`, that snapshot
     /// handles any watchdog already due then. A worker that already published
     /// must keep a still-pending watchdog even if its deadline has just passed.
+    #[cfg(any(test, feature = "native-session"))]
     pub(crate) fn protocol_deadline(
         &self,
         terminal: &Terminal,
         snapshot_at: Option<Instant>,
     ) -> Option<Instant> {
-        let watchdog = terminal
+        self.protocol_deadline_pane(terminal.pane(), snapshot_at)
+    }
+
+    pub(crate) fn protocol_deadline_pane(
+        &self,
+        pane: &PaneCore,
+        snapshot_at: Option<Instant>,
+    ) -> Option<Instant> {
+        let watchdog = pane
             .modes
             .synchronized_update_since
             .map(|start| start + crate::SYNCHRONIZED_UPDATE_TIMEOUT)
             .filter(|end| snapshot_at.is_none_or(|now| *end > now));
-        self.payload_deadline(terminal)
+        self.payload_deadline_pane(pane)
             .into_iter()
-            .chain(terminal.pending_clipboard_read.deadline())
+            .chain(pane.pending_clipboard_read.deadline())
             .chain(watchdog)
             .min()
     }
@@ -580,27 +598,41 @@ impl TerminalProcessor {
         &self,
         terminal: &Terminal,
     ) -> Option<Instant> {
+        self.payload_deadline_pane(terminal.pane())
+    }
+
+    /// Session-level version of [`Self::payload_deadline`].
+    pub fn payload_deadline_session(
+        &self,
+        session: &PaneSession,
+    ) -> Option<Instant> {
+        self.payload_deadline_pane(session.pane())
+    }
+
+    /// Pane-level version of [`Self::payload_deadline`].
+    pub fn payload_deadline_pane(
+        &self,
+        pane: &PaneCore,
+    ) -> Option<Instant> {
         self.frames
             .iter()
             .filter_map(|frame| frame.string_deadline)
-            .chain(terminal.images.kitty_upload.deadline)
-            .chain(terminal.images.iterm_upload.deadline)
-            .chain(terminal.protocol.kitty_transfers.deadline())
+            .chain(pane.images.kitty_upload.deadline)
+            .chain(pane.images.iterm_upload.deadline)
+            .chain(pane.protocol.kitty_transfers.deadline())
             .chain(
-                terminal
-                    .protocol
+                pane.protocol
                     .notifications
                     .values()
                     .map(|(deadline, _)| *deadline),
             )
             .chain(
-                terminal
-                    .protocol
+                pane.protocol
                     .paste_grant
                     .as_ref()
                     .map(|grant| grant.deadline),
             )
-            .chain(terminal.protocol.kitty_clipboard.deadline())
+            .chain(pane.protocol.kitty_clipboard.deadline())
             .min()
     }
 
@@ -610,31 +642,47 @@ impl TerminalProcessor {
         terminal: &mut Terminal,
         now: Instant,
     ) {
+        self.expire_payloads_pane(terminal.pane_mut(), now);
+    }
+
+    /// Session-level version of [`Self::expire_payloads`].
+    pub fn expire_payloads_session(
+        &mut self,
+        session: &mut PaneSession,
+        now: Instant,
+    ) {
+        self.expire_payloads_pane(&mut session.pane, now);
+    }
+
+    /// Pane-level version of [`Self::expire_payloads`].
+    pub fn expire_payloads_pane(
+        &mut self,
+        pane: &mut PaneCore,
+        now: Instant,
+    ) {
         for frame in &mut self.frames {
             if frame
                 .string_deadline
                 .is_some_and(|deadline| deadline <= now)
             {
-                frame.expire_payload(terminal);
+                frame.expire_payload(pane);
             }
         }
-        terminal.images.expire_uploads(now);
-        terminal.protocol.kitty_transfers.expire(now);
-        terminal
-            .protocol
+        pane.images.expire_uploads(now);
+        pane.protocol.kitty_transfers.expire(now);
+        pane.protocol
             .notifications
             .retain(|_, (deadline, _)| *deadline > now);
-        terminal
-            .protocol
+        pane.protocol
             .paste_grant
             .take_if(|grant| grant.deadline <= now);
-        if terminal
+        if pane
             .protocol
             .kitty_clipboard
             .deadline()
             .is_some_and(|deadline| deadline <= now)
         {
-            terminal.protocol.kitty_clipboard.cancel();
+            pane.protocol.kitty_clipboard.cancel();
         }
     }
 
@@ -648,6 +696,16 @@ impl TerminalProcessor {
             .1
     }
 
+    /// Process a byte slice from the PTY into a multi-view [`PaneSession`] and
+    /// push updates synchronously to all attached views.
+    pub fn process_bytes_into_session(
+        &mut self,
+        session: &mut PaneSession,
+        data: &[u8],
+    ) -> TerminalEffects {
+        self.process(TerminalAccess::Session(session), data, None).1
+    }
+
     /// Finish the PTY output stream and apply any trailing legacy graphic
     /// bytes. Call this at EOF, after passing all available bytes to
     /// [`Self::process_bytes`].
@@ -656,6 +714,14 @@ impl TerminalProcessor {
         terminal: &mut Terminal,
     ) -> TerminalEffects {
         self.finish_input_with_access(TerminalAccess::Exclusive(terminal))
+    }
+
+    /// Session-level version of [`Self::finish_input`].
+    pub fn finish_input_into_session(
+        &mut self,
+        session: &mut PaneSession,
+    ) -> TerminalEffects {
+        self.finish_input_with_access(TerminalAccess::Session(session))
     }
 
     pub(crate) fn process(
@@ -676,16 +742,19 @@ impl TerminalProcessor {
         mut budget: Option<&mut BatchBudget>,
         effects: &mut TerminalEffects,
     ) -> usize {
-        let standalone = matches!(access, TerminalAccess::Exclusive(_));
-        let terminal = access.terminal();
-        if self.payload_deadline(terminal).is_some() {
-            self.expire_payloads(terminal, Instant::now());
+        let standalone = matches!(
+            access,
+            TerminalAccess::Exclusive(_) | TerminalAccess::Session(_)
+        );
+        let pane = access.pane();
+        if self.payload_deadline_pane(pane).is_some() {
+            self.expire_payloads_pane(pane, Instant::now());
         }
         let baseline = BatchBaseline {
             standalone,
-            viewport: (terminal.viewport.cols, terminal.viewport.rows),
-            pointer: terminal.modes.pointer,
-            scroll: terminal.scroll_generation(),
+            viewport: (pane.viewport.cols, pane.viewport.rows),
+            pointer: pane.modes.pointer,
+            scroll: pane.scroll_generation(),
             pace_scroll: budget.as_ref().is_some_and(|budget| budget.pace_scroll),
         };
         // Keep committed host replies and earlier slices ahead of this slice.
@@ -693,24 +762,26 @@ impl TerminalProcessor {
         // guarded reply or pending encoding must not affect their dispatch.
         let mut earlier_replies = take_pty_replies(effects);
         let mut host_effects = TerminalEffects::default();
-        drain_host_reports(terminal, &mut host_effects);
+        drain_host_reports(pane, &mut host_effects);
         if standalone {
             host_effects.encode_clipboard_replies();
         }
         earlier_replies.extend(take_pty_replies(&mut host_effects));
-        effects.extend_in_pty_order(host_effects, &mut terminal.pending_clipboard_read);
+        effects.extend_in_pty_order(host_effects, &mut pane.pending_clipboard_read);
         let earlier_resize = std::mem::take(&mut effects.text_area_changed);
         let mut root_offset = 0;
 
         while !budget.as_ref().is_some_and(|budget| budget.exhausted()) {
             if self.repeat.is_some() {
+                let (pane, views) = access.parts();
                 self.run_repeat_slice(
-                    access.terminal(),
+                    pane,
+                    views,
                     budget.as_deref_mut(),
                     effects,
                     baseline.pace_scroll,
                 );
-                if baseline.pace_scroll && access.terminal().pace_scroll_since(baseline.scroll) {
+                if baseline.pace_scroll && access.pane().pace_scroll_since(baseline.scroll) {
                     break;
                 }
                 continue;
@@ -737,16 +808,13 @@ impl TerminalProcessor {
             *offset += outcome.consumed;
             let input_finished = *offset == bytes.len();
             if outcome.yielded
-                || !self.apply_pending_application(
-                    access.terminal(),
-                    outcome.pending,
-                    input_finished,
-                )
+                || !self.apply_pending_application(access.pane(), outcome.pending, input_finished)
             {
                 break;
             }
         }
-        finalize_batch(access.terminal(), effects, baseline);
+        let (pane, views) = access.parts();
+        finalize_batch(pane, views, effects, baseline);
         effects.text_area_changed |= earlier_resize;
         earlier_replies.extend(take_pty_replies(effects));
         effects.host_bytes = earlier_replies.host_bytes;
@@ -756,14 +824,15 @@ impl TerminalProcessor {
 
     fn run_repeat_slice(
         &mut self,
-        terminal: &mut Terminal,
+        pane: &mut PaneCore,
+        views: &mut [ClientView],
         budget: Option<&mut BatchBudget>,
         effects: &mut TerminalEffects,
         pace_scroll: bool,
     ) {
         let (status_line, remaining) = self.repeat.take().expect("pending repeat");
-        let limit = if pace_scroll && terminal.modes.smooth_scroll && !status_line {
-            terminal.viewport.cols.clamp(1, 256) as u16
+        let limit = if pace_scroll && pane.modes.smooth_scroll && !status_line {
+            pane.viewport.cols.clamp(1, 256) as u16
         } else {
             256
         };
@@ -773,14 +842,14 @@ impl TerminalProcessor {
             count
         });
         if count > 0 {
-            apply::apply_repeat_slice(terminal, status_line, count, effects);
+            apply::apply_repeat_slice(pane, views, status_line, count, effects);
         }
         self.repeat = (count < remaining).then_some((status_line, remaining - count));
     }
 
     fn apply_pending_application(
         &mut self,
-        terminal: &mut Terminal,
+        pane: &mut PaneCore,
         pending: dispatch::PendingApplication,
         input_finished: bool,
     ) -> bool {
@@ -799,7 +868,7 @@ impl TerminalProcessor {
                     self.remaining_macro_bytes = 1024 * 1024;
                     self.remaining_macro_invocations = 256;
                 }
-                let protocol = &terminal.protocol;
+                let protocol = &pane.protocol;
                 if self.remaining_macro_invocations > 0
                     && protocol.can_use_macros()
                     && stack_depth <= protocol.limits.macro_invocation_depth.min(32)
@@ -824,7 +893,7 @@ impl TerminalProcessor {
             dispatch::PendingApplication::None if frame.parser.finish_input() => {}
             dispatch::PendingApplication::None => {
                 let mut finished = self.frames.pop().unwrap();
-                finished.discard_payload(terminal);
+                finished.discard_payload(pane);
                 let reset = finished.reset_caller_encoding;
                 if reset {
                     let caller = self.frames.last_mut().unwrap();
@@ -848,14 +917,14 @@ impl TerminalProcessor {
         mut access: TerminalAccess<'_, '_>,
     ) -> TerminalEffects {
         debug_assert!(!self.has_pending_work());
-        let terminal = access.terminal();
-        self.frames[0].discard_payload(terminal);
-        terminal.images.cancel_kitty_upload();
-        terminal.images.cancel_iterm_upload();
-        terminal.protocol.kitty_transfers.clear();
-        terminal.protocol.notifications.clear();
-        terminal.protocol.kitty_clipboard.cancel();
-        terminal.protocol.paste_grant = None;
+        let pane = access.pane();
+        self.frames[0].discard_payload(pane);
+        pane.images.cancel_kitty_upload();
+        pane.images.cancel_iterm_upload();
+        pane.protocol.kitty_transfers.clear();
+        pane.protocol.notifications.clear();
+        pane.protocol.kitty_clipboard.cancel();
+        pane.protocol.paste_grant = None;
         if !self.frames[0].parser.finish_input() {
             return TerminalEffects::default();
         }
@@ -894,7 +963,7 @@ fn parse_frame_slice(
     effects: &mut TerminalEffects,
     baseline: BatchBaseline,
 ) -> SliceOutcome {
-    let protocol = &access.terminal().protocol;
+    let protocol = &access.pane().protocol;
     let mut hook_limits = protocol.limits;
     if !protocol.macro_feature_enabled() {
         hook_limits.macro_storage_bytes = 0;
@@ -924,17 +993,17 @@ fn parse_frame_slice(
                 break;
             }
         }
-        parser.set_accept_c1(access.terminal().modes.c1_mode == vte_mode41::C1Mode::EightBit);
+        parser.set_accept_c1(access.pane().modes.c1_mode == vte_mode41::C1Mode::EightBit);
         let Some(action) = parser.next() else {
             break;
         };
         actions += 1;
-        let terminal = access.terminal();
-        if terminal.protocol.feature_permissions.host_resize
-            && let Some(cols) = crate::parser::requested_columns(&action, &terminal.modes)
+        let pane = access.pane();
+        if pane.protocol.feature_permissions.host_resize
+            && let Some(cols) = crate::parser::requested_columns(&action, &pane.modes)
         {
             let (initial_cols, prior_request) =
-                *column_run_start.get_or_insert((terminal.viewport.cols, effects.resize_request));
+                *column_run_start.get_or_insert((pane.viewport.cols, effects.resize_request));
             check_deadline = apply::apply_columns(access, cols, effects);
             // Each width affects the screen. Only drop the host
             // request when adjacent commands return to their initial
@@ -950,7 +1019,8 @@ fn parse_frame_slice(
             dcs::HookAccumulation::Pending => {}
             dcs::HookAccumulation::Complete(hook) => {
                 check_deadline = true;
-                access.terminal().settle_scrollback();
+                let (pane, views) = access.parts();
+                pane.settle_scrollback_with_views(views);
                 dcs::dispatch_hook(hook, access, effects);
             }
             dcs::HookAccumulation::NotDcs(action) => {
@@ -966,7 +1036,8 @@ fn parse_frame_slice(
                     _ => false,
                 };
                 if matches!(&action, Action::ApcDispatch(data) if data.starts_with(b"G")) {
-                    access.terminal().settle_scrollback();
+                    let (pane, views) = access.parts();
+                    pane.settle_scrollback_with_views(views);
                 }
                 let can_resize = matches!(
                     &action,
@@ -983,7 +1054,7 @@ fn parse_frame_slice(
                 if matches!(action, Action::OscDispatch(..))
                     && let Some(split) = &mut split_osc
                 {
-                    split.release_transfer_claim(&mut access.terminal().protocol);
+                    split.release_transfer_claim(&mut access.pane().protocol);
                 }
                 if let Action::CancelOsc {
                     prefix,
@@ -992,24 +1063,24 @@ fn parse_frame_slice(
                 } = action
                 {
                     crate::osc::cancel(
-                        access.terminal(),
+                        access.pane(),
                         &prefix,
                         interrupted,
                         payload_complete,
                         split_osc.as_mut(),
                     );
                     if let Some(split) = &mut split_osc {
-                        split.abort_partial(&mut access.terminal().protocol);
+                        split.abort_partial(&mut access.pane().protocol);
                     }
                 } else if let (Some(revisions), Action::OscDispatch(data, _)) =
                     (&mut split_osc, &action)
-                    && !revisions.accepts_protocol_packet(data, &access.terminal().protocol)
+                    && !revisions.accepts_protocol_packet(data, &access.pane().protocol)
                 {
-                    revisions.abort_partial(&mut access.terminal().protocol);
+                    revisions.abort_partial(&mut access.pane().protocol);
                     continue;
                 } else if baseline.pace_scroll
                     && matches!(action, Action::PrintAscii(_) | Action::PrintText(_))
-                    && access.terminal().smooth_scroll_pacing()
+                    && access.pane().smooth_scroll_pacing()
                     && let Some(budget) = budget
                 {
                     unapplied_print_bytes =
@@ -1022,7 +1093,7 @@ fn parse_frame_slice(
                     pending = apply::apply(access, action, effects, split_osc.as_ref());
                 }
                 if can_resize && !effects.text_area_changed {
-                    let viewport = &access.terminal().viewport;
+                    let viewport = &access.pane().viewport;
                     effects.text_area_changed = baseline.viewport != (viewport.cols, viewport.rows);
                 }
                 if matches!(pending, dispatch::PendingApplication::ResetTextEncoding) {
@@ -1036,7 +1107,7 @@ fn parse_frame_slice(
         // delivery when the current action starts a clipboard read.
         if effects.host_bytes.len() != reply_start {
             access
-                .terminal()
+                .pane()
                 .pending_clipboard_read
                 .defer_host_replies(effects, reply_start);
         }
@@ -1057,8 +1128,8 @@ fn parse_frame_slice(
         if !matches!(pending, dispatch::PendingApplication::None) {
             break;
         }
-        let terminal = access.terminal();
-        if baseline.pace_scroll && terminal.pace_scroll_since(baseline.scroll) {
+        let pane = access.pane();
+        if baseline.pace_scroll && pane.pace_scroll_since(baseline.scroll) {
             yielded = true;
             break;
         }
@@ -1074,7 +1145,7 @@ fn parse_frame_slice(
         let payload = pending_string.map(|(_, bytes)| bytes);
         let owner = payload.map(|_| NEXT_PARTIAL_OSC_OWNER.fetch_add(1, Relaxed));
         frame.split_osc = Some(crate::osc::SplitOscRevisions::capture(
-            access.terminal(),
+            access.pane(),
             payload,
             owner,
         ));
@@ -1083,7 +1154,7 @@ fn parse_frame_slice(
         frame.string_deadline = None;
         // Overflow can discard the buffer before the parser emits CancelOsc.
         if let Some(split) = &mut frame.split_osc {
-            let protocol = &mut access.terminal().protocol;
+            let protocol = &mut access.pane().protocol;
             if !osc_was_discarded && let Some(prefix) = frame.parser.discarded_osc_prefix() {
                 split.cancel_discarded_payload(prefix, false, protocol);
             }
@@ -1093,8 +1164,8 @@ fn parse_frame_slice(
         let deadline = Instant::now() + PAYLOAD_IDLE_TIMEOUT;
         frame.string_deadline = Some(deadline);
         if let Some((kind, bytes)) = pending_string {
-            let terminal = access.terminal();
-            refresh_upload_deadline(&mut terminal.images, kind, bytes, deadline);
+            let pane = access.pane();
+            refresh_upload_deadline(&mut pane.images, kind, bytes, deadline);
             if kind == vtepp::StringKind::Osc
                 && let Some(revisions) = &mut frame.split_osc
             {
@@ -1105,7 +1176,7 @@ fn parse_frame_slice(
                     revisions.refresh_deadline(
                         bytes,
                         payload_complete,
-                        &mut terminal.protocol,
+                        &mut pane.protocol,
                         deadline,
                     );
                 }
@@ -1120,38 +1191,48 @@ fn parse_frame_slice(
 }
 
 fn finalize_batch(
-    terminal: &mut Terminal,
+    pane: &mut PaneCore,
+    views: &mut [ClientView],
     effects: &mut TerminalEffects,
     baseline: BatchBaseline,
 ) {
-    terminal.settle_scrollback();
+    pane.settle_scrollback_with_views(views);
     if baseline.standalone {
-        terminal.flush_palette_rows();
+        pane.flush_palette_rows();
     }
-    let resized = baseline.viewport != (terminal.viewport.cols, terminal.viewport.rows);
-    crate::osc::pointer::select(&mut terminal.modes, terminal.active.is_alternate);
-    effects.pointer_changed |= baseline.pointer != terminal.modes.pointer;
+    let resized = baseline.viewport != (pane.viewport.cols, pane.viewport.rows);
+    crate::osc::pointer::select(&mut pane.modes, pane.active.is_alternate);
+    effects.pointer_changed |= baseline.pointer != pane.modes.pointer;
     // Resizing back to the original dimensions can still change the
     // placement of content captured by an older snapshot.
     if resized || effects.text_area_changed {
-        terminal.snapshot.invalidate_grid();
+        pane.invalidate_geometry_stamp();
+        let scrolled_rows = std::mem::take(&mut pane.active.grid.edits.scrolled_rows);
+        pane.active.grid.edits.damaged_rows.clear();
+        let mut any_selection_cleared = false;
+        for view in views.iter_mut() {
+            any_selection_cleared |= view.invalidate_scrolled_selection(pane, &scrolled_rows);
+            view.snapshot.invalidate_grid();
+        }
+        if any_selection_cleared {
+            pane.sync_view_tracking(views);
+        }
     }
     // A VT command can change the text area even if the host cannot
     // honor the accompanying window-size request.
     // Mode 2048 may also have reported an intermediate size even if the
     // final viewport matches the one at the start of the batch.
     effects.text_area_changed =
-        resized || (effects.text_area_changed && terminal.unreported_text_area_size().is_some());
+        resized || (effects.text_area_changed && pane.unreported_text_area_size().is_some());
     // A live session publishes mode 2048 only after the PTY confirms
     // the new size. Standalone parser users have no PTY to synchronize.
     if effects.text_area_changed
         && baseline.standalone
-        && let Some(size) = terminal.record_text_area_resize()
+        && let Some(size) = pane.record_text_area_resize()
     {
         let reply_start = effects.host_bytes.len();
-        size.write_resize_report(terminal.modes.c1_mode, &mut effects.host_bytes);
-        terminal
-            .pending_clipboard_read
+        size.write_resize_report(pane.modes.c1_mode, &mut effects.host_bytes);
+        pane.pending_clipboard_read
             .defer_host_replies(effects, reply_start);
     }
 }
@@ -1273,9 +1354,9 @@ mod tests {
         );
         process_shared_slice(&mut processor, &terminal, tail);
         let terminal = terminal.lock();
-        let prompt = terminal.metadata.current_prompt_row.unwrap();
+        let prompt = terminal.pane.metadata.current_prompt_row.unwrap();
         assert_eq!(
-            terminal.metadata.command_metas[&prompt]
+            terminal.pane.metadata.command_metas[&prompt]
                 .untrusted_command_line
                 .as_deref(),
             Some("new command")
@@ -1299,10 +1380,10 @@ mod tests {
         process_shared_slice(&mut processor, &terminal, tail);
         let terminal = terminal.lock();
         assert_eq!(
-            terminal.metadata.current_directory.as_deref(),
+            terminal.pane.metadata.current_directory.as_deref(),
             Some(std::path::Path::new(&format!("{root}new")))
         );
-        assert!(terminal.metadata.current_directory_is_local_uri);
+        assert!(terminal.pane.metadata.current_directory_is_local_uri);
     }
 
     #[test]
@@ -1320,13 +1401,13 @@ mod tests {
             let (first, tail) = packet.split_at(PARSE_SLICE);
             process_shared_slice(&mut processor, &terminal, first);
 
-            terminal.lock().protocol = Default::default();
+            terminal.lock().pane.protocol = Default::default();
             process_shared_slice(&mut other, &terminal, BEGIN);
-            let deadline = terminal.lock().protocol.kitty_transfers.deadline();
+            let deadline = terminal.lock().pane.protocol.kitty_transfers.deadline();
             let (more, tail) = tail.split_at(4);
             process_shared_slice(&mut processor, &terminal, more);
             assert_eq!(
-                terminal.lock().protocol.kitty_transfers.deadline(),
+                terminal.lock().pane.protocol.kitty_transfers.deadline(),
                 deadline
             );
             let stale = process_shared_slice(&mut processor, &terminal, tail);
@@ -1345,8 +1426,9 @@ mod tests {
     fn split_kitty_clipboard_packet_cannot_append_to_or_cancel_a_replacement() {
         for terminator in *b"\x07\x18" {
             let mut term = TestTerm::new_80x24();
-            term.clipboard = clip41::Clipboard::in_memory();
-            term.protocol.feature_permissions.clipboard.write = config41::PermissionPolicy::Allow;
+            term.pane.clipboard = clip41::Clipboard::in_memory();
+            term.pane.protocol.feature_permissions.clipboard.write =
+                config41::PermissionPolicy::Allow;
             let terminal = Mutex::new(term.inner);
             let mut processor = TerminalProcessor::new();
             let mut replacement = TerminalProcessor::new();
@@ -1376,6 +1458,7 @@ mod tests {
             assert_eq!(
                 terminal
                     .lock()
+                    .pane
                     .clipboard
                     .get(clip41::ClipboardKind::Clipboard)
                     .as_deref(),
@@ -1388,8 +1471,8 @@ mod tests {
     fn replacing_protocol_state_rejects_an_old_split_clipboard_packet() {
         const BEGIN: &[u8] = b"\x1b]5522;type=write:id=w\x07";
         let mut term = TestTerm::new_80x24();
-        term.clipboard = clip41::Clipboard::in_memory();
-        term.protocol.feature_permissions.clipboard.write = config41::PermissionPolicy::Allow;
+        term.pane.clipboard = clip41::Clipboard::in_memory();
+        term.pane.protocol.feature_permissions.clipboard.write = config41::PermissionPolicy::Allow;
         let terminal = Mutex::new(term.inner);
         let mut processor = TerminalProcessor::new();
         let mut other = TerminalProcessor::new();
@@ -1402,16 +1485,16 @@ mod tests {
         process_shared_slice(&mut processor, &terminal, first);
         {
             let mut terminal = terminal.lock();
-            terminal.protocol = Default::default();
-            terminal.protocol.feature_permissions.clipboard.write =
+            terminal.pane.protocol = Default::default();
+            terminal.pane.protocol.feature_permissions.clipboard.write =
                 config41::PermissionPolicy::Allow;
         }
         process_shared_slice(&mut other, &terminal, BEGIN);
-        let deadline = terminal.lock().protocol.kitty_clipboard.deadline();
+        let deadline = terminal.lock().pane.protocol.kitty_clipboard.deadline();
         let (more, tail) = tail.split_at(4);
         process_shared_slice(&mut processor, &terminal, more);
         assert_eq!(
-            terminal.lock().protocol.kitty_clipboard.deadline(),
+            terminal.lock().pane.protocol.kitty_clipboard.deadline(),
             deadline
         );
         process_shared_slice(&mut processor, &terminal, tail);
@@ -1423,6 +1506,7 @@ mod tests {
         assert_eq!(
             terminal
                 .lock()
+                .pane
                 .clipboard
                 .get(clip41::ClipboardKind::Clipboard)
                 .as_deref(),
@@ -1440,7 +1524,13 @@ mod tests {
                 &terminal,
                 b"\x1b]5113;id=t;ac=send;q=2\x07\x1b]5113;id=t;ac=file;fid=f;n=YQ==\x07",
             );
-            let original = terminal.lock().protocol.kitty_transfers.deadline().unwrap();
+            let original = terminal
+                .lock()
+                .pane
+                .protocol
+                .kitty_transfers
+                .deadline()
+                .unwrap();
             let packet = format!(
                 "\x1b]5113;id=t;ac=end_data;fid=f;d={}\x07",
                 "QUFB".repeat(1200)
@@ -1465,14 +1555,22 @@ mod tests {
     fn split_kitty_clipboard_activity_prevents_idle_expiration() {
         for active in [false, true] {
             let mut term = TestTerm::new_80x24();
-            term.clipboard = clip41::Clipboard::in_memory();
-            term.clipboard
+            term.pane.clipboard = clip41::Clipboard::in_memory();
+            term.pane
+                .clipboard
                 .set(clip41::ClipboardKind::Clipboard, "original");
-            term.protocol.feature_permissions.clipboard.write = config41::PermissionPolicy::Allow;
+            term.pane.protocol.feature_permissions.clipboard.write =
+                config41::PermissionPolicy::Allow;
             let terminal = Mutex::new(term.inner);
             let mut processor = TerminalProcessor::new();
             process_shared_slice(&mut processor, &terminal, b"\x1b]5522;type=write:id=w\x07");
-            let original = terminal.lock().protocol.kitty_clipboard.deadline().unwrap();
+            let original = terminal
+                .lock()
+                .pane
+                .protocol
+                .kitty_clipboard
+                .deadline()
+                .unwrap();
             let packet = format!(
                 "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;{}\x07\x1b]5522;type=wdata\x07",
                 "QUFB".repeat(1200),
@@ -1489,6 +1587,7 @@ mod tests {
             assert_eq!(
                 terminal
                     .lock()
+                    .pane
                     .clipboard
                     .get(clip41::ClipboardKind::Clipboard),
                 Some(if active {
@@ -1527,7 +1626,7 @@ mod tests {
     #[test]
     fn unfinished_notifications_expire_before_another_client_can_complete_them() {
         let mut term = TestTerm::new_80x24();
-        term.protocol.feature_permissions.notifications = true;
+        term.pane.protocol.feature_permissions.notifications = true;
         let mut processor = TerminalProcessor::new();
         processor.process_bytes(&mut term.inner, b"\x1b]99;i=1:d=0;old\x07");
         let deadline = processor.payload_deadline(&term.inner).unwrap();
@@ -1570,16 +1669,16 @@ mod tests {
         );
 
         let early = Instant::now() + Duration::from_secs(1);
-        term.inner.images.kitty_upload.deadline = Some(early);
-        term.inner.images.iterm_upload.deadline = Some(early);
+        term.inner.pane.images.kitty_upload.deadline = Some(early);
+        term.inner.pane.images.iterm_upload.deadline = Some(early);
         processor.process_bytes(&mut term.inner, b"\x1b]1337;FilePart=Q==\x07");
         assert_eq!(processor.payload_deadline(&term.inner), Some(early));
         let (_, next) = processor.tick(&mut term.inner, early);
         assert!(next.is_some_and(|deadline| deadline > early));
-        assert!(term.inner.images.kitty_chunked.cmd.is_none());
-        assert!(term.inner.images.kitty_chunked.payload.is_empty());
+        assert!(term.inner.pane.images.kitty_chunked.cmd.is_none());
+        assert!(term.inner.pane.images.kitty_chunked.payload.is_empty());
         assert_eq!(
-            term.inner.images.iterm_chunked.pending_payload_len(),
+            term.inner.pane.images.iterm_chunked.pending_payload_len(),
             Some(4)
         );
 
@@ -1622,14 +1721,14 @@ mod tests {
                       \x1b]1337;MultipartFile=\x07\x1b]1337;FilePart=Y\x07",
                 );
                 let original_deadline = Instant::now() + Duration::from_secs(1);
-                term.inner.images.kitty_upload.deadline = Some(original_deadline);
-                term.inner.images.iterm_upload.deadline = Some(original_deadline);
+                term.inner.pane.images.kitty_upload.deadline = Some(original_deadline);
+                term.inner.pane.images.iterm_upload.deadline = Some(original_deadline);
                 processor.process_bytes(&mut term.inner, prefix);
 
                 let (_, next) = processor.tick(&mut term.inner, original_deadline);
                 let continued = next.unwrap();
                 assert!(continued > original_deadline);
-                let images = &term.inner.images;
+                let images = &term.inner.pane.images;
                 assert_eq!(images.kitty_chunked.cmd.is_some(), kitty);
                 assert_ne!(images.iterm_chunked.pending_payload_len().is_some(), kitty);
 
@@ -1670,8 +1769,8 @@ mod tests {
                   \x1b]1337;MultipartFile=\x07\x1b]1337;FilePart=YQ==\x07",
             );
             let original_deadline = Instant::now() + Duration::from_secs(1);
-            term.inner.images.kitty_upload.deadline = Some(original_deadline);
-            term.inner.images.iterm_upload.deadline = Some(original_deadline);
+            term.inner.pane.images.kitty_upload.deadline = Some(original_deadline);
+            term.inner.pane.images.iterm_upload.deadline = Some(original_deadline);
             processor.process_bytes(&mut term.inner, unrelated);
             assert!(
                 processor
@@ -1679,8 +1778,11 @@ mod tests {
                     .1
                     .is_some()
             );
-            assert!(term.inner.images.kitty_chunked.cmd.is_none());
-            assert_eq!(term.inner.images.iterm_chunked.pending_payload_len(), None);
+            assert!(term.inner.pane.images.kitty_chunked.cmd.is_none());
+            assert_eq!(
+                term.inner.pane.images.iterm_chunked.pending_payload_len(),
+                None
+            );
         }
     }
 
@@ -1731,7 +1833,7 @@ mod tests {
             assert_eq!(processor.payload_deadline(&term.inner), None);
             let effects = processor.process_bytes(&mut term.inner, tail);
             assert!(effects.host_bytes.is_empty());
-            assert!(term.metadata.current_title.is_none());
+            assert!(term.pane.metadata.current_title.is_none());
             assert_eq!(term.row_text(0).trim_end(), "X");
         }
     }
@@ -1739,7 +1841,7 @@ mod tests {
     #[test]
     fn expired_dcs_cannot_replace_a_key_or_consume_the_next_query() {
         let mut term = TestTerm::new_80x24();
-        term.protocol.feature_permissions.udks = ProgramAllowlist::AllowAll;
+        term.pane.protocol.feature_permissions.udks = ProgramAllowlist::AllowAll;
         let mut processor = TerminalProcessor::new();
         processor.process_bytes(&mut term.inner, b"\x1bP0;1|17/41\x1b\\\x1bP0;1|17/42");
         let deadline = processor.payload_deadline(&term.inner).unwrap();
@@ -1788,7 +1890,7 @@ mod tests {
             term.process(format!("\x1b]{code};;").as_bytes());
             term.process(&vec![b'x'; vtepp::STRING_PREFIX_LEN]);
             term.process(b"\x07");
-            assert_eq!(term.active.current_hyperlink.is_some(), code == "2");
+            assert_eq!(term.pane.active.current_hyperlink.is_some(), code == "2");
         }
         term.process(b"\x1b]1337;FileEnd\x07\x1b]5113;id=test;ac=end_data;fid=1;d=Yg==\x07");
         assert_eq!(term.effects.iterm_downloads.len(), 2);
@@ -1903,19 +2005,22 @@ mod tests {
         let shared = Mutex::new(term.inner);
         let mut terminal = shared.lock();
         let mut processor = TerminalProcessor::new();
-        let original = terminal.active.grid.rows[0].meta[0].fg;
-        let live_top = terminal.active.grid.rows.len() - 2;
+        let original = terminal.pane.active.grid.rows[0].meta[0].fg;
+        let live_top = terminal.pane.active.grid.rows.len() - 2;
         assert_eq!(live_top, 1024);
         for input in [
             b"\x1b]4;196;#123456\x07\x1bPq\x1b\\",
             b"\x1b]4;196;#abcdef\x07\x1bPq\x1b\\",
         ] {
             processor.process(TerminalAccess::Shared(&mut terminal), input, None);
-            assert_eq!(terminal.active.grid.rows[live_top].meta[0].fg, original);
-            let current = terminal.colors.palette.indexed_color(196);
+            assert_eq!(
+                terminal.pane.active.grid.rows[live_top].meta[0].fg,
+                original
+            );
+            let current = terminal.pane.colors.palette.indexed_color(196);
             let row = crate::view::visible_row(
-                &terminal.active,
-                &terminal.viewport,
+                &terminal.pane.active,
+                &terminal.pane.viewport,
                 terminal.viewport_offset(),
                 0,
             )
@@ -1923,13 +2028,14 @@ mod tests {
             assert_eq!(row.meta[0].fg, current);
             assert_eq!(snapshot_terminal(&mut terminal).rows[0].fg[0], current);
         }
-        terminal.flush_palette_rows();
+        terminal.pane.flush_palette_rows();
         assert_eq!(
-            terminal.active.grid.rows[live_top].meta[0].fg,
+            terminal.pane.active.grid.rows[live_top].meta[0].fg,
             palette::Srgb::new(0xab, 0xcd, 0xef)
         );
         assert!(
             terminal
+                .pane
                 .active
                 .grid
                 .rows
@@ -1942,16 +2048,16 @@ mod tests {
     fn identical_dec_colors_keep_the_row_palette_generation() {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1bP2$p1;2;10;20;30/2;2;10;20;30\x1b\\\x1b[1;1;0,|");
-        let generation = term.active.palette_generation;
+        let generation = term.pane.active.palette_generation;
         let before = snapshot_terminal(&mut term.inner);
         term.process(b"\x1b[1;1;0,|\x1bP2$p1;2;10;20;30\x1b\\");
         let after = snapshot_terminal(&mut term.inner);
         assert!(std::sync::Arc::ptr_eq(&before.rows[0], &after.rows[0]));
         term.process(b"\x1b[1;2;0,|");
-        assert_eq!(term.colors.dec_color.text.fg, 2);
-        assert_eq!(term.active.palette_generation, generation);
+        assert_eq!(term.pane.colors.dec_color.text.fg, 2);
+        assert_eq!(term.pane.active.palette_generation, generation);
         term.process(b"\x1bP2$p1;2;30;20;10\x1b\\");
-        assert_ne!(term.active.palette_generation, generation);
+        assert_ne!(term.pane.active.palette_generation, generation);
     }
 
     #[test]
@@ -1961,13 +2067,13 @@ mod tests {
         term.update_search(crate::view::SearchAction::Open);
         term.update_search(crate::view::SearchAction::Append("needle"));
         term.refresh_search_for_test(None);
-        assert!(!term.search.scan_pending());
+        assert!(!term.view.search.scan_pending());
         let before = snapshot_terminal(&mut term.inner);
 
         term.process(b"\x1b[6n");
 
         assert_eq!(term.effects.host_bytes, b"\x1b[1;7R");
-        assert!(!term.search.scan_pending());
+        assert!(!term.view.search.scan_pending());
         let after = snapshot_terminal(&mut term.inner);
         assert_eq!(before.rows.len(), after.rows.len());
         for (old, new) in before.rows.iter().zip(&after.rows) {
@@ -2057,7 +2163,7 @@ mod tests {
         term.process(b"\x1b[132$|\x1b[80$|");
         assert!(snapshot.visuals.resized());
         assert_eq!(term.take_pending_host_resize(), None);
-        assert_eq!(term.viewport.cols, 80);
+        assert_eq!(term.pane.viewport.cols, 80);
 
         term.process(b"\x1b[8;30;100t\x1b[132$|\x1b[80$|");
         assert_eq!(term.take_pending_host_resize(), Some((100, 30)));
@@ -2074,8 +2180,8 @@ mod tests {
             // tab stop at column 120, where the text and cursor are.
             term.process(b"\x1b[?7l\x1b[3g\x1b[1;120HX\x1b[1;120H\x1bH");
             assert_eq!(term.cell_char(0, 119), 'X');
-            assert_eq!(term.active.cursor.col, 119);
-            assert!(term.active.tab_stops[119]);
+            assert_eq!(term.pane.active.cursor.col, 119);
+            assert!(term.pane.active.tab_stops[119]);
             term
         };
 
@@ -2083,26 +2189,26 @@ mod tests {
         separate.process(shrink);
         separate.process(&resize[shrink.len()..]);
         assert_eq!(separate.cell_char(0, 119), ' ');
-        assert_eq!(separate.active.cursor.col, 79);
-        assert!(!separate.active.tab_stops[119]);
-        assert!(separate.active.tab_stops[120]);
+        assert_eq!(separate.pane.active.cursor.col, 79);
+        assert!(!separate.pane.active.tab_stops[119]);
+        assert!(separate.pane.active.tab_stops[120]);
 
         for split in 0..=resize.len() {
             let mut term = setup();
             term.process(&resize[..split]);
             term.process(&resize[split..]);
-            assert_eq!(term.viewport.cols, 132, "split {split}");
+            assert_eq!(term.pane.viewport.cols, 132, "split {split}");
             assert_eq!(term.row_text(0), separate.row_text(0), "split {split}");
             assert_eq!(
-                term.active.cursor.col, separate.active.cursor.col,
+                term.pane.active.cursor.col, separate.pane.active.cursor.col,
                 "split {split}"
             );
             assert_eq!(
-                term.active.cursor.row, separate.active.cursor.row,
+                term.pane.active.cursor.row, separate.pane.active.cursor.row,
                 "split {split}"
             );
             assert_eq!(
-                term.active.tab_stops, separate.active.tab_stops,
+                term.pane.active.tab_stops, separate.pane.active.tab_stops,
                 "split {split}"
             );
             let expected_resize = if (shrink.len()..resize.len()).contains(&split) {
@@ -2128,8 +2234,14 @@ mod tests {
                 let mut term = TestTerm::new(start_cols, 24, 100, 16, 8);
                 term.allow_host_resize();
                 term.process(b"\x1b[?40h\x1b[5;20r\x1b[?69h\x1b[5;60s");
-                assert_eq!((term.active.scroll_top, term.active.scroll_bottom), (4, 19));
-                assert_eq!((term.active.left_margin, term.active.right_margin), (4, 59));
+                assert_eq!(
+                    (term.pane.active.scroll_top, term.pane.active.scroll_bottom),
+                    (4, 19)
+                );
+                assert_eq!(
+                    (term.pane.active.left_margin, term.pane.active.right_margin),
+                    (4, 59)
+                );
                 if split {
                     term.process(first);
                     term.process(second);
@@ -2137,13 +2249,16 @@ mod tests {
                     term.process(&[first, second].concat());
                     assert_eq!(term.take_pending_host_resize(), None);
                 }
-                assert_eq!(term.viewport.cols, start_cols);
-                assert_eq!((term.active.scroll_top, term.active.scroll_bottom), (0, 23));
+                assert_eq!(term.pane.viewport.cols, start_cols);
                 assert_eq!(
-                    (term.active.left_margin, term.active.right_margin),
+                    (term.pane.active.scroll_top, term.pane.active.scroll_bottom),
+                    (0, 23)
+                );
+                assert_eq!(
+                    (term.pane.active.left_margin, term.pane.active.right_margin),
                     (0, start_cols - 1)
                 );
-                assert_eq!(term.modes.deccolm_saved_cols, wide.then_some(80));
+                assert_eq!(term.pane.modes.deccolm_saved_cols, wide.then_some(80));
             }
         }
     }
@@ -2152,7 +2267,7 @@ mod tests {
     fn macro_column_change_reports_the_return_to_the_original_width() {
         let mut term = TestTerm::new_80x24();
         term.allow_host_resize();
-        term.protocol.feature_permissions.macros = config41::ProgramAllowlist::AllowAll;
+        term.pane.protocol.feature_permissions.macros = config41::ProgramAllowlist::AllowAll;
         // Macro 1 ends with CSI 132 $ |.
         term.process(b"\x1bP1;1;1!z1B5B313332247C\x1b\\");
         term.process(b"\x1b[1*z\x1b[?2048h\x1b[80$|");
@@ -2168,7 +2283,7 @@ mod tests {
         term.allow_host_resize();
         term.process(b"\x1b[?40h\x1b[132$|\x1b[80$|\x1b[132$|\x1b[1;120H\x1b[6n\x1b[?3l");
         assert_eq!(term.take_pending_output(), b"\x1b[1;120R");
-        assert_eq!(term.viewport.cols, 80);
+        assert_eq!(term.pane.viewport.cols, 80);
         assert_eq!(term.take_pending_host_resize(), Some((80, 24)));
     }
 
@@ -2222,18 +2337,18 @@ mod tests {
         );
         assert_eq!(consumed, bytes.len());
         assert!(processor.has_pending_work());
-        assert_eq!(term.active.status_line.as_ref().unwrap().cursor.col, 3);
+        assert_eq!(term.pane.active.status_line.as_ref().unwrap().cursor.col, 3);
 
         let terminal = &mut term.inner;
         crate::metadata::set_default_status_display(
-            &mut terminal.active,
-            &mut terminal.stash,
-            &mut terminal.viewport,
-            &terminal.colors.palette,
-            &mut terminal.default_status_display,
+            &mut terminal.pane.active,
+            &mut terminal.pane.stash,
+            &mut terminal.pane.viewport,
+            &terminal.pane.colors.palette,
+            &mut terminal.pane.default_status_display,
             crate::StatusDisplayKind::Indicator,
             None,
-            Some(&mut terminal.viewport_offset),
+            std::slice::from_mut(&mut terminal.view),
         );
         processor.process_bytes(terminal, b"");
         assert!(!processor.has_pending_work());
@@ -2256,7 +2371,7 @@ mod tests {
             Some(&mut budget),
         );
         assert_eq!(consumed, 8 * right.len());
-        assert_eq!(terminal.active.cursor.col, 8);
+        assert_eq!(terminal.pane.active.cursor.col, 8);
 
         budget.expire_after_checks(1);
         let (resumed, _) = processor.process(
@@ -2265,7 +2380,7 @@ mod tests {
             Some(&mut budget),
         );
         assert_eq!(consumed + resumed, data.len());
-        assert_eq!(terminal.active.cursor.col, 9);
+        assert_eq!(terminal.pane.active.cursor.col, 9);
     }
 
     #[test]
@@ -2296,7 +2411,7 @@ mod tests {
 
         terminal.queue_resize_report();
         let mut effects = TerminalEffects::default();
-        drain_host_reports(&mut terminal, &mut effects);
+        drain_host_reports(&mut terminal.pane, &mut effects);
         assert_eq!(effects.host_bytes, b"\x1b[48;24;80;384;640t");
     }
 
@@ -2311,7 +2426,7 @@ mod tests {
             term.process(input);
 
             assert!(!term.on_alt_screen());
-            assert_eq!(term.viewport.rows, 23);
+            assert_eq!(term.pane.viewport.rows, 23);
             assert_eq!(
                 term.take_pending_output(),
                 b"\x1b[48;24;80;384;640t\x1b[48;23;80;368;640t"
@@ -2335,12 +2450,12 @@ mod tests {
             assert_eq!(consumed, input.len());
             assert!(effects.text_area_changed);
             assert_eq!(effects.host_bytes, b"\x1b[48;24;80;384;640t");
-            assert!(!terminal.active.is_alternate);
-            assert_eq!(terminal.viewport.rows, 23);
+            assert!(!terminal.pane.active.is_alternate);
+            assert_eq!(terminal.pane.viewport.rows, 23);
 
             terminal.queue_resize_report();
             let mut effects = TerminalEffects::default();
-            drain_host_reports(&mut terminal, &mut effects);
+            drain_host_reports(&mut terminal.pane, &mut effects);
             assert_eq!(effects.host_bytes, b"\x1b[48;23;80;368;640t");
         }
     }
@@ -2359,7 +2474,7 @@ mod tests {
         assert_eq!(direct.cell_char(0, 2), 'A');
 
         let mut replay = TestTerm::new_80x24();
-        replay.protocol.feature_permissions.macros = ProgramAllowlist::AllowAll;
+        replay.pane.protocol.feature_permissions.macros = ProgramAllowlist::AllowAll;
         replay.process(b"\x1bP1;0;1!zE1A0\x1b\\");
         replay.process(b"\x1b[1*zA");
         assert_eq!(replay.row_text(0), direct.row_text(0));
@@ -2382,7 +2497,7 @@ mod tests {
         direct.process(&body);
         direct.process(b"Z");
         let mut replay = TestTerm::new(80, 65, 0, 16, 8);
-        replay.protocol.feature_permissions.macros = ProgramAllowlist::AllowAll;
+        replay.pane.protocol.feature_permissions.macros = ProgramAllowlist::AllowAll;
         replay.process(definition.as_bytes());
 
         let mut processor = TerminalProcessor::new();
@@ -2440,9 +2555,9 @@ mod tests {
             Some(&mut budget),
         );
         assert_eq!(consumed, malformed.len());
-        assert!(term.metadata.current_title.is_none());
+        assert!(term.pane.metadata.current_title.is_none());
         processor.process_bytes(&mut term.inner, &input[consumed..]);
-        assert_eq!(term.metadata.current_title.as_deref(), Some("resumed"));
+        assert_eq!(term.pane.metadata.current_title.as_deref(), Some("resumed"));
         assert_eq!(term.cell_char(0, 0), ' ');
     }
 

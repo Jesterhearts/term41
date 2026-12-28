@@ -134,6 +134,7 @@ pub(crate) async fn run_terminal_task(
     io.pty_reader.begin_exit_drain_window(started);
     io.terminal
         .lock()
+        .pane
         .pending_clipboard_read
         .set_task_wake(control.wake.clone());
     let mut state = TaskLoopState::new(started);
@@ -230,14 +231,14 @@ fn process_batch(
                     || !control.output_prefix.lock().is_empty(),
             );
         let mut terminal = io.terminal.lock();
-        let before = terminal.scroll_generation();
+        let before = terminal.pane.scroll_generation();
         state.offset += state.processor.process_into(
             TerminalAccess::Shared(&mut terminal),
             &state.buf[state.offset..state.read.min(state.offset + PARSE_SLICE)],
             Some(&mut budget),
             &mut batch.effects,
         );
-        batch.pace_scroll = budget.pace_scroll && terminal.pace_scroll_since(before);
+        batch.pace_scroll = budget.pace_scroll && terminal.pane.pace_scroll_since(before);
         parking_lot::MutexGuard::unlock_fair(terminal);
         // Encoding can take most of a batch. Deliver these replies before
         // collecting more clipboard text.
@@ -332,18 +333,18 @@ fn publish_and_drain_host(
             .finish_input_with_access(TerminalAccess::Shared(&mut terminal));
         batch
             .effects
-            .extend_in_pty_order(effects, &mut terminal.pending_clipboard_read);
+            .extend_in_pty_order(effects, &mut terminal.pane.pending_clipboard_read);
     }
     deliver_batch(io, std::mem::take(&mut batch.effects));
     let mut host_effects = TerminalEffects::default();
     let deadline_and_search = {
         let mut terminal = io.terminal.lock();
-        terminal.flush_palette_rows();
+        terminal.pane.flush_palette_rows();
         publish_terminal_snapshot_at(&mut terminal, &mut io.snapshot_publisher, Instant::now());
         // Host changes can wake the task without any new PTY output.
-        drain_host_reports(&mut terminal, &mut host_effects);
+        drain_host_reports(&mut terminal.pane, &mut host_effects);
         let deadline = next_wake_deadline(&mut state.processor, &mut terminal, Instant::now());
-        (deadline, terminal.search.scan_pending())
+        (deadline, terminal.search().scan_pending())
     };
     deliver_batch(io, host_effects);
     deadline_and_search
@@ -479,7 +480,7 @@ mod tests {
         }
 
         let mut terminal = TestTerm::new_80x24().inner;
-        terminal.protocol.feature_permissions.clipboard.read = config41::PermissionPolicy::Ask;
+        terminal.pane.protocol.feature_permissions.clipboard.read = config41::PermissionPolicy::Ask;
         let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
         let stop = Arc::new(AtomicBool::new(false));
         let replies = Arc::new(Mutex::new(Vec::new()));
@@ -528,10 +529,11 @@ mod tests {
         let foreground = pty.foreground();
         let group = foreground.process_group().unwrap();
         let mut term = TestTerm::new_80x24();
-        term.clipboard = clip41::Clipboard::in_memory();
-        term.clipboard
+        term.pane.clipboard = clip41::Clipboard::in_memory();
+        term.pane
+            .clipboard
             .set(clip41::ClipboardKind::Clipboard, &"x".repeat(64 * 1024));
-        term.protocol.feature_permissions.clipboard.read = config41::PermissionPolicy::Ask;
+        term.pane.protocol.feature_permissions.clipboard.read = config41::PermissionPolicy::Ask;
         term.process(b"A\x1b]52;c;?\x07");
         term.effects
             .clipboard_requests
@@ -674,12 +676,12 @@ mod tests {
             &mut terminal,
             b"\x1b]5113;id=test;ac=send;q=2\x07\x1b]5113;id=test;ac=file;fid=1;n=YQ==\x07",
         );
-        let file_deadline = terminal.protocol.kitty_transfers.deadline().unwrap();
+        let file_deadline = terminal.pane.protocol.kitty_transfers.deadline().unwrap();
         processor.process_bytes(&mut terminal, b"\x1b]2;unfinished");
         let first = super::next_wake_deadline(&mut processor, &mut terminal, start);
         assert_eq!(first, Some(file_deadline));
         let next = super::next_wake_deadline(&mut processor, &mut terminal, file_deadline);
-        assert_eq!(terminal.protocol.kitty_transfers.deadline(), None);
+        assert_eq!(terminal.pane.protocol.kitty_transfers.deadline(), None);
         if let Some(next) = next {
             assert!(next > file_deadline);
             assert_eq!(
@@ -688,19 +690,22 @@ mod tests {
             );
         }
         processor.process_bytes(&mut terminal, b"hidden\x07");
-        assert!(terminal.metadata.current_title.is_none());
+        assert!(terminal.pane.metadata.current_title.is_none());
     }
 
     #[test]
     fn worker_delivers_a_large_osc52_reply_in_pty_order() {
         let mut terminal = TestTerm::new_80x24().inner;
-        terminal.clipboard = clip41::Clipboard::in_memory();
+        terminal.pane.clipboard = clip41::Clipboard::in_memory();
         let text = "\u{e9}a".repeat(256 * 1024) + "b";
         terminal
+            .pane
             .clipboard
             .set(clip41::ClipboardKind::Clipboard, &text);
-        terminal.protocol.feature_permissions.clipboard.read = config41::PermissionPolicy::Allow;
-        terminal.protocol.feature_permissions.clipboard.write = config41::PermissionPolicy::Allow;
+        terminal.pane.protocol.feature_permissions.clipboard.read =
+            config41::PermissionPolicy::Allow;
+        terminal.pane.protocol.feature_permissions.clipboard.write =
+            config41::PermissionPolicy::Allow;
         let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
         let reader = reader_with_ended_output(
             b"\x1b[5n\x1b]52;c;?\x07\x1b[6n\x1b]52;c;bmV3\x07\x1b]52;c;?\x07",
@@ -767,11 +772,13 @@ mod tests {
         let text = "approved".repeat(64 * 1024);
         for approved_group in [Some(group), None, Some(group.wrapping_add(1))] {
             let mut terminal = TestTerm::new_80x24().inner;
-            terminal.clipboard = clip41::Clipboard::in_memory();
+            terminal.pane.clipboard = clip41::Clipboard::in_memory();
             terminal
+                .pane
                 .clipboard
                 .set(clip41::ClipboardKind::Clipboard, &text);
-            terminal.protocol.feature_permissions.clipboard.read = config41::PermissionPolicy::Ask;
+            terminal.pane.protocol.feature_permissions.clipboard.read =
+                config41::PermissionPolicy::Ask;
             let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
             let reader = reader_with_ended_output(
                 b"\x1b[5n\x1b]52;c;?\x07\x1b[6n",
@@ -875,20 +882,21 @@ mod tests {
         assert!(batches > 1);
         term.inner = terminal.into_inner();
         assert_eq!(
-            term.inner.active.cursor.row,
-            reference.inner.active.cursor.row
+            term.inner.pane.active.cursor.row,
+            reference.inner.pane.active.cursor.row
         );
         assert_eq!(
-            term.inner.active.cursor.col,
-            reference.inner.active.cursor.col
+            term.inner.pane.active.cursor.col,
+            reference.inner.pane.active.cursor.col
         );
         assert!(
             term.inner
+                .pane
                 .active
                 .grid
                 .rows
                 .iter()
-                .zip(reference.inner.active.grid.rows.iter())
+                .zip(reference.inner.pane.active.grid.rows.iter())
                 .all(|(row, expected)| row.cells() == expected.cells())
         );
     }
@@ -897,12 +905,12 @@ mod tests {
     fn buffer_switch_and_synchronized_output_do_not_pause_for_scroll_pacing() {
         let mut term = TestTerm::new(10, 2, 0, 16, 8);
         term.process(b"A\r\nB\r\nC\x1b[?4h");
-        let before = term.inner.scroll_generation();
+        let before = term.inner.pane.scroll_generation();
         term.process(b"\x1b[?1049h");
-        assert!(!term.inner.pace_scroll_since(before));
+        assert!(!term.inner.pane.pace_scroll_since(before));
         term.process(b"\x1b[?2026hA\r\nB\r\nC");
-        assert_ne!(before, term.inner.scroll_generation());
-        assert!(!term.inner.pace_scroll_since(before));
+        assert_ne!(before, term.inner.pane.scroll_generation());
+        assert!(!term.inner.pane.pace_scroll_since(before));
     }
 
     #[test]
@@ -936,7 +944,7 @@ mod tests {
         assert_eq!(first, mode.len() + 9);
         assert_eq!(term.row_text(0), "efgh");
         assert_eq!(term.row_text(1), "i   ");
-        assert_eq!(term.scroll_generation(), 1);
+        assert_eq!(term.pane.scroll_generation(), 1);
 
         let (second, _) = processor.process(
             TerminalAccess::Exclusive(&mut term.inner),
@@ -946,7 +954,7 @@ mod tests {
         assert_eq!(second, 4);
         assert_eq!(term.row_text(0), "ijkl");
         assert_eq!(term.row_text(1), "m   ");
-        assert_eq!(term.scroll_generation(), 2);
+        assert_eq!(term.pane.scroll_generation(), 2);
 
         budget.pace_scroll = false;
         let (rest, _) = processor.process(
@@ -957,7 +965,7 @@ mod tests {
         assert_eq!(first + second + rest, input.len());
         assert_eq!(term.row_text(0), "mnop");
         assert_eq!(term.row_text(1), "qrst");
-        assert_eq!(term.scroll_generation(), 3);
+        assert_eq!(term.pane.scroll_generation(), 3);
     }
 
     #[test]
@@ -974,14 +982,14 @@ mod tests {
             ("jkl", 1),
             ("mn", 0),
         ] {
-            let before = term.scroll_generation();
+            let before = term.pane.scroll_generation();
             let (used, _) = processor.process(
                 TerminalAccess::Exclusive(&mut term.inner),
                 remaining,
                 Some(&mut budget),
             );
             assert_eq!(&remaining[..used], expected.as_bytes());
-            assert_eq!(term.scroll_generation() - before, scrolls);
+            assert_eq!(term.pane.scroll_generation() - before, scrolls);
             remaining = &remaining[used..];
         }
         assert!(remaining.is_empty());
@@ -1154,14 +1162,14 @@ mod tests {
         assert!(batch.hit_budget);
         assert!(state.processor.has_pending_work());
         assert_eq!(
-            io.terminal.lock().active.grid.rows[0].cells[..4],
+            io.terminal.lock().pane.active.grid.rows[0].cells[..4],
             ["x", " ", " ", " "]
         );
 
         super::process_batch(&mut state, &mut io, &mut control, Instant::now());
         assert!(!state.processor.has_pending_work());
         assert_eq!(
-            io.terminal.lock().active.grid.rows[0].cells[..4],
+            io.terminal.lock().pane.active.grid.rows[0].cells[..4],
             ["x", "x", "x", "Z"]
         );
     }

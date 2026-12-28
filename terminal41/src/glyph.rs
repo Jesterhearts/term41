@@ -6,7 +6,7 @@ use font41::glyph::Glyph;
 use font41::glyph::Placement;
 use font41::glyph::Slot;
 
-use crate::Terminal;
+use crate::PaneCore;
 use crate::conformance::write_apc;
 
 const MALFORMED: &str = "malformed_payload";
@@ -16,7 +16,7 @@ mod tests;
 
 pub(crate) fn handle(
     data: &[u8],
-    terminal: &mut Terminal,
+    terminal: &mut PaneCore,
     out: &mut Vec<u8>,
 ) {
     let mode = terminal.modes.c1_mode;
@@ -99,7 +99,7 @@ fn scalar(value: &str) -> Option<char> {
 
 fn query(
     fields: &[u8],
-    terminal: &Terminal,
+    terminal: &PaneCore,
 ) -> Option<String> {
     let mut target = None;
     for field in fields.split(|b| *b == b';').filter(|f| !f.is_empty()) {
@@ -116,7 +116,7 @@ fn query(
 
 fn coverage(
     field: &str,
-    terminal: &Terminal,
+    terminal: &PaneCore,
 ) -> String {
     if let Some(cp) = field.strip_prefix("cp=").and_then(scalar) {
         let registered =
@@ -191,7 +191,7 @@ impl<'a> Params<'a> {
         &self,
         verb: u8,
         payload: &[u8],
-        terminal: &mut Terminal,
+        terminal: &mut PaneCore,
     ) -> Result<(), &'static str> {
         let slot = || {
             self.cp

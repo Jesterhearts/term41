@@ -414,9 +414,9 @@ mod tests {
             for (width, right_anchor) in [(4, (1, 1)), (8, (0, 5))] {
                 term.resize(width, 6);
                 let images = if archive {
-                    &term.active.archive.blocks()[0].images
+                    &term.pane.active.archive.blocks()[0].images
                 } else {
-                    &term.active.images
+                    &term.pane.active.images
                 };
                 let anchor = |id| (images[&id].row, images[&id].col);
                 assert_eq!(anchor(left), (0, 1));
@@ -428,34 +428,42 @@ mod tests {
     #[test]
     fn sixel_can_replace_an_image_at_the_inline_budget_limit() {
         let mut term = TestTerm::new_80x24();
-        term.inner.protocol.limits.inline_graphics_decoded_bytes = PlacementCharge::BYTES + 4;
+        term.inner
+            .pane
+            .protocol
+            .limits
+            .inline_graphics_decoded_bytes = PlacementCharge::BYTES + 4;
         term.inner
             .place_sixel_image(DecodedImage::single_frame(1, 1, vec![0; 4]));
-        let old = *term.active.images.keys().next().unwrap();
+        let old = *term.pane.active.images.keys().next().unwrap();
         term.process(b"\x1b[H");
         term.inner
             .place_sixel_image(DecodedImage::single_frame(2, 1, vec![0; 8]));
-        assert!(term.active.images.contains_key(&old));
+        assert!(term.pane.active.images.contains_key(&old));
         term.inner
             .place_sixel_image(DecodedImage::single_frame(1, 1, vec![255; 4]));
-        assert_eq!(term.active.images.len(), 1);
-        assert!(!term.active.images.contains_key(&old));
+        assert_eq!(term.pane.active.images.len(), 1);
+        assert!(!term.pane.active.images.contains_key(&old));
     }
 
     #[test]
     fn inline_pixels_share_a_budget_between_screens() {
         let mut term = TestTerm::new_80x24();
-        term.inner.protocol.limits.inline_graphics_decoded_bytes = 2 * (PlacementCharge::BYTES + 4);
+        term.inner
+            .pane
+            .protocol
+            .limits
+            .inline_graphics_decoded_bytes = 2 * (PlacementCharge::BYTES + 4);
         let make_image = || DecodedImage::single_frame(1, 1, vec![255; 4]);
         term.inner.place_sixel_image(make_image());
         term.process(b"\x1b[?1049h");
         term.inner.place_sixel_image(make_image());
         term.process(b"\x1b[1;2H");
         term.inner.place_sixel_image(make_image());
-        assert_eq!(term.active.images.len(), 1);
+        assert_eq!(term.pane.active.images.len(), 1);
         term.process(b"\x1b[?1049l\x1b[1;2H");
         term.inner.place_sixel_image(make_image());
-        assert_eq!(term.active.images.len(), 2);
+        assert_eq!(term.pane.active.images.len(), 2);
     }
 
     #[test]
@@ -463,9 +471,9 @@ mod tests {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         let id_a = place_test_image(&mut term, 5, 0, 32);
 
-        remove_overlapping(&mut term.active.images, 5, 2, 0, 16);
+        remove_overlapping(&mut term.pane.active.images, 5, 2, 0, 16);
 
-        assert!(!term.active.images.contains_key(&id_a));
+        assert!(!term.pane.active.images.contains_key(&id_a));
     }
 
     #[test]
@@ -474,10 +482,10 @@ mod tests {
         let id_a = place_test_image(&mut term, 5, 0, 32);
         let id_b = place_test_image(&mut term, 5, 10, 32);
 
-        remove_overlapping(&mut term.active.images, 5, 2, 0, 16);
+        remove_overlapping(&mut term.pane.active.images, 5, 2, 0, 16);
 
-        assert!(!term.active.images.contains_key(&id_a));
-        assert!(term.active.images.contains_key(&id_b));
+        assert!(!term.pane.active.images.contains_key(&id_a));
+        assert!(term.pane.active.images.contains_key(&id_b));
     }
 
     #[test]
@@ -497,8 +505,8 @@ mod tests {
         for width in [4, 8] {
             term.resize(width, 4);
             let start = start_selection(
-                &term.active,
-                &term.viewport,
+                &term.pane.active,
+                &term.pane.viewport,
                 term.viewport_offset(),
                 0,
                 1,
@@ -507,14 +515,14 @@ mod tests {
             .unwrap();
             let selection = extend_selection(
                 &start,
-                &term.active,
-                &term.viewport,
+                &term.pane.active,
+                &term.pane.viewport,
                 term.viewport_offset(),
                 0,
                 3,
             );
             assert_eq!(
-                selection_text(selection.as_ref(), &term.active).as_deref(),
+                selection_text(selection.as_ref(), &term.pane.active).as_deref(),
                 Some("ABCD\nXYZ\nE"),
                 "width {width}"
             );
@@ -529,7 +537,7 @@ mod tests {
         term.process(b"\x1b[H");
         term.process(b"\x1b[2M");
 
-        let img = term.active.images.get(&id).expect("image retained");
+        let img = term.pane.active.images.get(&id).expect("image retained");
         assert_eq!(img.row, 3, "image should shift up by 2 rows");
     }
 
@@ -542,7 +550,7 @@ mod tests {
         term.process(b"\x1b[5M");
 
         assert!(
-            !term.active.images.contains_key(&id),
+            !term.pane.active.images.contains_key(&id),
             "image scrolled past region top should be dropped"
         );
     }
@@ -555,7 +563,7 @@ mod tests {
         term.process(b"\x1b[2H");
         term.process(b"\x1b[2M");
 
-        let img = term.active.images.get(&id).expect("image retained");
+        let img = term.pane.active.images.get(&id).expect("image retained");
         assert_eq!(img.row, 8, "image outside region is unaffected");
     }
 
@@ -566,7 +574,7 @@ mod tests {
         term.process(b"\x1b[2J");
 
         assert!(
-            !term.active.images.contains_key(&id),
+            !term.pane.active.images.contains_key(&id),
             "ED 2 should drop images on the visible area"
         );
     }
@@ -579,7 +587,7 @@ mod tests {
         term.process(b"\x1b[6;4H\x1b[K");
 
         assert!(
-            !term.active.images.contains_key(&id),
+            !term.pane.active.images.contains_key(&id),
             "EL should drop an image whose anchor cell is erased"
         );
     }
@@ -592,7 +600,7 @@ mod tests {
         term.process(b"\x1b[6;4Ha");
 
         assert!(
-            !term.active.images.contains_key(&id),
+            !term.pane.active.images.contains_key(&id),
             "printing over an image anchor cell should drop the image"
         );
     }
@@ -604,7 +612,7 @@ mod tests {
 
         term.process(b"\x1b[6;4H\x1b[2@");
 
-        let img = term.active.images.get(&id).expect("image retained");
+        let img = term.pane.active.images.get(&id).expect("image retained");
         assert_eq!(img.col, 5);
     }
 
@@ -615,7 +623,7 @@ mod tests {
 
         term.process(b"\x1b[6;4H\x1b[2P");
 
-        let img = term.active.images.get(&id).expect("image retained");
+        let img = term.pane.active.images.get(&id).expect("image retained");
         assert_eq!(img.col, 3);
     }
 
@@ -627,7 +635,7 @@ mod tests {
         term.process(b"\x1b[6;9H\x1b[2@");
 
         assert!(
-            !term.active.images.contains_key(&id),
+            !term.pane.active.images.contains_key(&id),
             "ICH should drop anchors shifted past the row edge"
         );
     }
@@ -639,7 +647,7 @@ mod tests {
 
         term.process(b"\x1b[6;4H\x1b[2'}");
 
-        let img = term.active.images.get(&id).expect("image retained");
+        let img = term.pane.active.images.get(&id).expect("image retained");
         assert_eq!(img.col, 5);
     }
 
@@ -650,7 +658,7 @@ mod tests {
 
         term.process(b"\x1b[6;4H\x1b[2'~");
 
-        let img = term.active.images.get(&id).expect("image retained");
+        let img = term.pane.active.images.get(&id).expect("image retained");
         assert_eq!(img.col, 3);
     }
 
@@ -670,16 +678,16 @@ mod tests {
             term.process(&[0x1b, b'[', b'\'', edit]);
 
             assert_eq!(term.row_text(1), expected);
-            assert_eq!(term.active.images[&moved].col, moved_col);
-            assert!(!term.active.images.contains_key(&clipped));
+            assert_eq!(term.pane.active.images[&moved].col, moved_col);
+            assert!(!term.pane.active.images.contains_key(&clipped));
 
             term.process(&[0x1b, b'[', b'9', b'\'', edit]);
 
             assert_eq!(term.row_text(1), "AB   F");
             assert_eq!(term.row_text(2), "ab   f");
-            assert_eq!(term.active.images.len(), outside.len());
+            assert_eq!(term.pane.active.images.len(), outside.len());
             for (id, anchor) in outside {
-                let image = &term.active.images[&id];
+                let image = &term.pane.active.images[&id];
                 assert_eq!((image.row, image.col), anchor);
             }
         }
@@ -698,10 +706,10 @@ mod tests {
             term.process(edit);
 
             assert_eq!(term.row_text(0).trim_end(), "A");
-            assert!(!term.active.images.contains_key(&clipped));
-            assert_eq!(term.active.images[&kept].col, 0);
-            assert_eq!(term.active.images[&hidden].col, 4);
-            assert_eq!(term.active.images[&next_row].col, 3);
+            assert!(!term.pane.active.images.contains_key(&clipped));
+            assert_eq!(term.pane.active.images[&kept].col, 0);
+            assert_eq!(term.pane.active.images[&hidden].col, 4);
+            assert_eq!(term.pane.active.images[&next_row].col, 3);
         }
     }
 
@@ -713,7 +721,7 @@ mod tests {
         term.process(b"\x1b[7;1H\x1b[2K");
 
         assert!(
-            term.active.images.contains_key(&id),
+            term.pane.active.images.contains_key(&id),
             "clearing cells covered by image pixels should not drop the anchor"
         );
     }

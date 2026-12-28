@@ -358,7 +358,7 @@ mod tests {
 
         for command in [b"\x1b[1;1;1;1;7;1;1;1$v", b"\x1b[1;1;1;1;1;1;1;7$v"] {
             term.process(command);
-            assert!(term.active.page_memory.is_none());
+            assert!(term.pane.active.page_memory.is_none());
             assert_eq!(term.viewport_offset(), 1);
         }
     }
@@ -490,7 +490,7 @@ mod tests {
 
             assert_eq!(term.row_text(0), first, "{command:?}");
             assert_eq!(term.row_text(4), last, "{command:?}");
-            assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
+            assert_eq!(term.pane.active.grid.scrollback_len(&term.pane.viewport), 0);
         }
     }
 
@@ -504,8 +504,8 @@ mod tests {
             term.process(edit);
 
             let start = start_selection(
-                &term.active,
-                &term.viewport,
+                &term.pane.active,
+                &term.pane.viewport,
                 term.viewport_offset(),
                 0,
                 0,
@@ -514,20 +514,20 @@ mod tests {
             .unwrap();
             let selection = extend_selection(
                 &start,
-                &term.active,
-                &term.viewport,
+                &term.pane.active,
+                &term.pane.viewport,
                 term.viewport_offset(),
                 0,
                 1,
             );
             assert_eq!(
-                crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
+                crate::selection::selection_text(selection.as_ref(), &term.pane.active).as_deref(),
                 Some("abcdeX\u{754c}"),
             );
             term.inner.update_search(crate::view::SearchAction::Open);
             term.inner
                 .update_search(crate::view::SearchAction::Append("abcdeX"));
-            assert_eq!(term.search.matches().len(), 1);
+            assert_eq!(term.view.search.matches().len(), 1);
             term.resize(10, 4);
             assert!(term.row_text(0).starts_with("abcdeX\u{754c}"));
         }
@@ -556,7 +556,7 @@ mod tests {
                 term.visible_row(4).meta[0].attrs.contains(CellAttrs::BOLD),
                 extent == 2
             );
-            assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
+            assert_eq!(term.pane.active.grid.scrollback_len(&term.pane.viewport), 0);
         }
     }
 

@@ -85,16 +85,16 @@ fn set_colors_updates_the_same_targets_as_kitty_color() {
 fn iterm_commands_reuse_runtime_colors_and_notification_policy() {
     use crate::test_support::TestTerm;
     let mut t = TestTerm::new_80x24();
-    let blink = t.cursor_style.blink;
+    let blink = t.pane.cursor_style.blink;
     t.process(b"\x1b]1337;CursorShape=1\x07\x1b]1337;CursorShape=3\x07");
-    assert_eq!(t.cursor_style.shape, config41::CursorShape::Beam);
-    assert_eq!(t.cursor_style.blink, blink);
+    assert_eq!(t.pane.cursor_style.shape, config41::CursorShape::Beam);
+    assert_eq!(t.pane.cursor_style.blink, blink);
     t.process(b"\x1b]1337;SetColors=br_red=srgb:abc\x07\x1b]1337;SetColors=fg=111;9=000\x07\x1b]21;9=?\x07");
     assert_eq!(t.take_pending_output(), b"\x1b]21;9=rgb:aa/bb/cc\x07");
     let packet = b"\x1b]1337;Notification=message=RG9uZQo=;image=L3RtcA==;title=QnVpbGQ=\x07";
     t.process(packet);
     assert!(t.effects.notification.is_none());
-    t.protocol.feature_permissions.notifications = true;
+    t.pane.protocol.feature_permissions.notifications = true;
     t.process(packet);
     assert_eq!(t.effects.notification.as_deref(), Some("Build: Done"));
 }

@@ -1,6 +1,6 @@
 use vte_mode41::ConformanceLevel;
 
-use crate::Terminal;
+use crate::PaneCore;
 use crate::conformance;
 use crate::cursor::DecCusr;
 use crate::dec::color::report_alternate_text_color;
@@ -10,7 +10,7 @@ use crate::screen::grid::AttrChangeExtent;
 
 pub(crate) fn handle_decrqss(
     selector: &[u8],
-    terminal: &Terminal,
+    terminal: &PaneCore,
     output: &mut Vec<u8>,
 ) {
     let out = output;

@@ -1022,7 +1022,7 @@ fn apply_data_chunk(
     effects: &mut TerminalEffects,
     chunk: Chunk<'_>,
 ) {
-    let terminal = access.terminal();
+    let terminal = access.pane();
     let limit = terminal.protocol.limits.inline_graphics_payload_bytes;
     let mode = terminal.modes.c1_mode;
     let transfers = &mut terminal.protocol.kitty_transfers;
@@ -1034,7 +1034,7 @@ fn apply_data_chunk(
         ChunkApplication::Applied(result) => result,
         ChunkApplication::Decode(mut job) => {
             let result = access.without_lock(|| job.decode());
-            let protocol = &mut access.terminal().protocol;
+            let protocol = &mut access.pane().protocol;
             let limit = protocol.limits.inline_graphics_payload_bytes;
             let Some(result) =
                 restore_chunk(&mut protocol.kitty_transfers, job, result, limit, effects)
@@ -1111,7 +1111,7 @@ pub(super) fn apply(
     if let Some(chunk) = Chunk::from_packet(&parsed) {
         return apply_data_chunk(access, effects, chunk);
     }
-    let terminal = access.terminal();
+    let terminal = access.pane();
     let limit = terminal.protocol.limits.inline_graphics_payload_bytes;
     let mode = terminal.modes.c1_mode;
     let Some(ArchiveJob {
@@ -1129,7 +1129,7 @@ pub(super) fn apply(
     };
 
     let download = access.without_lock(move || archive::build(members, limit));
-    let terminal = access.terminal();
+    let terminal = access.pane();
     let Some(error) = offer_archive(&terminal.protocol, reset_token, effects, download) else {
         return;
     };
@@ -1370,9 +1370,9 @@ mod tests {
     ) -> ChunkApplication<'a> {
         let packet = super::parse_transfer(payload.as_bytes());
         let chunk = Chunk::from_packet(&packet).unwrap();
-        let limit = term.protocol.limits.inline_graphics_payload_bytes;
+        let limit = term.pane.protocol.limits.inline_graphics_payload_bytes;
         let (_, application) = super::stage_chunk(
-            &mut term.inner.protocol.kitty_transfers,
+            &mut term.inner.pane.protocol.kitty_transfers,
             chunk,
             limit,
             now,
@@ -1428,15 +1428,15 @@ mod tests {
             let mut term = TestTerm::new_80x24();
             send(&mut term, "send;q=2");
             send(&mut term, "file;fid=f;n=YQ==");
-            let deadline = term.protocol.kitty_transfers.deadline().unwrap();
+            let deadline = term.pane.protocol.kitty_transfers.deadline().unwrap();
             for index in 0..100 {
                 let mut processor = crate::TerminalProcessor::new();
                 processor.process_bytes(&mut term.inner, prefixes[index % prefixes.len()]);
             }
-            assert_eq!(term.protocol.kitty_transfers.partial_chunks.len(), 100);
+            assert_eq!(term.pane.protocol.kitty_transfers.partial_chunks.len(), 100);
 
             match removal {
-                Removal::Expire => term.protocol.kitty_transfers.expire(deadline),
+                Removal::Expire => term.pane.protocol.kitty_transfers.expire(deadline),
                 Removal::CancelSession => send(&mut term, "cancel"),
                 Removal::CancelFile => {
                     send(&mut term, "file;fid=new;n=Yg==");
@@ -1444,7 +1444,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                term.protocol.kitty_transfers.partial_chunks.len(),
+                term.pane.protocol.kitty_transfers.partial_chunks.len(),
                 0,
                 "{removal:?}"
             );
@@ -1461,9 +1461,9 @@ mod tests {
     ) -> Option<super::TransferResult> {
         let result = job.decode();
         assert_eq!(result, Ok(()));
-        let limit = term.protocol.limits.inline_graphics_payload_bytes;
+        let limit = term.pane.protocol.limits.inline_graphics_payload_bytes;
         super::restore_chunk(
-            &mut term.inner.protocol.kitty_transfers,
+            &mut term.inner.pane.protocol.kitty_transfers,
             job,
             result,
             limit,
@@ -1479,7 +1479,7 @@ mod tests {
         for replacement in ["keep", "cancel", "reset"] {
             let cancel = replacement != "keep";
             let mut term = TestTerm::new_80x24();
-            term.protocol.limits.inline_graphics_payload_bytes = LIMIT;
+            term.pane.protocol.limits.inline_graphics_payload_bytes = LIMIT;
             send(&mut term, "send;q=2");
             send(&mut term, "file;fid=1;n=YQ==;zip=zlib;sz=15");
             let ChunkApplication::Decode(mut first) = stage_packet(&mut term, FIFTEEN_BYTES) else {
@@ -1502,7 +1502,7 @@ mod tests {
             let result = second.decode();
             assert_eq!(result, Err("EFBIG"));
             assert!(first.data.bytes.capacity() + second.data.bytes.capacity() <= LIMIT);
-            let transfers = &mut term.inner.protocol.kitty_transfers;
+            let transfers = &mut term.inner.pane.protocol.kitty_transfers;
             assert_eq!(
                 super::restore_chunk(transfers, second, result, LIMIT, &mut term.effects),
                 Some(Err("EFBIG"))
@@ -1537,7 +1537,7 @@ mod tests {
             panic!("expected the file to decode off-lock");
         };
 
-        term.protocol = Default::default();
+        term.pane.protocol = Default::default();
         send(&mut term, "send;q=2");
         send(&mut term, "file;fid=1;n=YQ==");
         assert_eq!(finish_decode(&mut term, job), None);
@@ -1553,21 +1553,27 @@ mod tests {
         send(&mut term, "send;q=2");
         send(&mut term, "file;fid=1;n=YQ==;zip=zlib;sz=15");
         send(&mut term, "data;fid=1;d=eJxzdEQBAB6HA9A=");
-        let original = term.protocol.kitty_transfers.deadline().unwrap();
+        let original = term.pane.protocol.kitty_transfers.deadline().unwrap();
         for seconds_left in [3, 2, 1] {
             let now = original - std::time::Duration::from_secs(seconds_left);
             let ChunkApplication::Decode(job) = stage_packet_at(&mut term, EMPTY, now) else {
                 panic!("expected the compressed chunk to decode off-lock");
             };
-            assert_eq!(term.protocol.kitty_transfers.deadline(), Some(original));
+            assert_eq!(
+                term.pane.protocol.kitty_transfers.deadline(),
+                Some(original)
+            );
             assert_eq!(
                 finish_decode(&mut term, job),
                 Some(Ok(("PROGRESS", Some(15))))
             );
-            assert_eq!(term.protocol.kitty_transfers.deadline(), Some(original));
+            assert_eq!(
+                term.pane.protocol.kitty_transfers.deadline(),
+                Some(original)
+            );
         }
-        term.protocol.kitty_transfers.expire(original);
-        assert_eq!(term.protocol.kitty_transfers.deadline(), None);
+        term.pane.protocol.kitty_transfers.expire(original);
+        assert_eq!(term.pane.protocol.kitty_transfers.deadline(), None);
         send(&mut term, "end_data;fid=1");
         assert!(term.effects.iterm_downloads.is_empty());
     }
@@ -1575,7 +1581,7 @@ mod tests {
     #[test]
     fn continuing_a_file_returns_unused_decode_capacity_to_the_shared_budget() {
         let mut term = TestTerm::new_80x24();
-        term.protocol.limits.inline_graphics_payload_bytes = 24;
+        term.pane.protocol.limits.inline_graphics_payload_bytes = 24;
         send(&mut term, "send;q=2");
         send(&mut term, "file;fid=1;n=YQ==;zip=zlib");
         let ChunkApplication::Decode(job) =
@@ -1603,7 +1609,7 @@ mod tests {
         send(&mut term, "send;q=2");
         send(&mut term, "file;fid=1;n=YQ==;zip=zlib;sz=5");
         send(&mut term, "file;fid=2;n=Yg==;zip=zlib;sz=5");
-        let original = term.protocol.kitty_transfers.deadline().unwrap();
+        let original = term.pane.protocol.kitty_transfers.deadline().unwrap();
         let first_seen = original - std::time::Duration::from_secs(2);
         let second_seen = original - std::time::Duration::from_secs(1);
         let ChunkApplication::Decode(first) = stage_packet_at(
@@ -1621,13 +1627,13 @@ mod tests {
             panic!("expected the second file to decode off-lock");
         };
 
-        term.protocol.kitty_transfers.expire(original);
+        term.pane.protocol.kitty_transfers.expire(original);
         assert_eq!(finish_decode(&mut term, second), Some(Ok(("OK", Some(5)))));
         assert_eq!(
             finish_decode(&mut term, first),
             Some(Ok(("PROGRESS", Some(5))))
         );
-        let session = &term.protocol.kitty_transfers.sessions["test"];
+        let session = &term.pane.protocol.kitty_transfers.sessions["test"];
         assert_eq!(session.deadline, second_seen + PAYLOAD_IDLE_TIMEOUT);
         assert_eq!(
             session.files["1"].deadline,
@@ -1721,7 +1727,7 @@ mod tests {
         // Two headers, one padded data block and two tar end blocks.
         for limit in [2559, 2560] {
             let mut t = TestTerm::new_80x24();
-            t.protocol.limits.inline_graphics_payload_bytes = limit;
+            t.pane.protocol.limits.inline_graphics_payload_bytes = limit;
             for command in [
                 "send;q=1",
                 "file;fid=r;ft=directory;n=ZA==",
@@ -1745,10 +1751,11 @@ mod tests {
             let mut t = TestTerm::new_80x24();
             send(&mut t, "send;q=1");
             directory(&mut t, 0, "d");
-            let limit = t.protocol.limits.inline_graphics_payload_bytes;
-            let mode = t.modes.c1_mode;
+            let limit = t.pane.protocol.limits.inline_graphics_payload_bytes;
+            let mode = t.pane.modes.c1_mode;
             let mut effects = crate::TerminalEffects::default();
             let job = t
+                .pane
                 .protocol
                 .kitty_transfers
                 .apply(
@@ -1764,7 +1771,7 @@ mod tests {
                 t.process(b"\x1bc");
             } else {
                 crate::settings::set_terminal_limits(
-                    &mut t.protocol,
+                    &mut t.pane.protocol,
                     crate::TerminalLimits {
                         inline_graphics_payload_bytes: download.bytes.len() - 1,
                         ..crate::TerminalLimits::default()
@@ -1772,7 +1779,12 @@ mod tests {
                 );
             }
             assert_eq!(
-                super::offer_archive(&t.protocol, job.reset_token, &mut effects, Ok(download)),
+                super::offer_archive(
+                    &t.pane.protocol,
+                    job.reset_token,
+                    &mut effects,
+                    Ok(download)
+                ),
                 (!reset).then_some("EFBIG")
             );
             assert!(effects.iterm_downloads.is_empty());
@@ -1784,14 +1796,15 @@ mod tests {
         const LIMIT: usize = 4096;
         for build in [false, true] {
             let mut term = TestTerm::new_80x24();
-            term.protocol.limits.inline_graphics_payload_bytes = LIMIT;
+            term.pane.protocol.limits.inline_graphics_payload_bytes = LIMIT;
             send(&mut term, "send;q=2");
             directory(&mut term, 0, "d");
             send(&mut term, "file;fid=1;n=ZC9h;sz=2000");
             let member = super::STANDARD.encode(vec![b'A'; 2000]);
             send(&mut term, &format!("end_data;fid=1;d={member}"));
-            let mode = term.modes.c1_mode;
+            let mode = term.pane.modes.c1_mode;
             let job = term
+                .pane
                 .protocol
                 .kitty_transfers
                 .apply(
@@ -1874,7 +1887,7 @@ mod tests {
     #[test]
     fn completed_archive_members_hold_budget_until_cancel() {
         let mut t = TestTerm::new_80x24();
-        t.protocol.limits.inline_graphics_payload_bytes = 8;
+        t.pane.protocol.limits.inline_graphics_payload_bytes = 8;
         send(&mut t, "send;q=2");
         directory(&mut t, 0, "d");
         send(&mut t, "file;fid=x;n=ZC94");
@@ -2054,7 +2067,7 @@ mod tests {
         send(&mut term, "file;fid=1;n=YQ==");
         send(&mut term, "data;fid=1;d=YQ==");
         send(&mut term, "file;fid=2;n=Yg==");
-        let transfers = &mut term.inner.protocol.kitty_transfers;
+        let transfers = &mut term.inner.pane.protocol.kitty_transfers;
         let now = utils41::Instant::now();
         transfers
             .sessions
@@ -2071,7 +2084,7 @@ mod tests {
         send(&mut term, "end_data;fid=2;d=Yg==");
         assert_eq!(term.effects.iterm_downloads.len(), 1);
         assert_eq!(term.effects.iterm_downloads[0].bytes, b"b");
-        let transfers = &mut term.inner.protocol.kitty_transfers;
+        let transfers = &mut term.inner.pane.protocol.kitty_transfers;
         transfers.expire(transfers.deadline().unwrap());
         assert_eq!(transfers.deadline(), None);
     }
@@ -2079,7 +2092,11 @@ mod tests {
     #[test]
     fn compressed_output_counts_against_space_reserved_by_other_files() {
         let mut term = TestTerm::new_80x24();
-        term.inner.protocol.limits.inline_graphics_payload_bytes = 20;
+        term.inner
+            .pane
+            .protocol
+            .limits
+            .inline_graphics_payload_bytes = 20;
         send(&mut term, "send;q=2");
         send(&mut term, "file;fid=1;n=YQ==");
         send(&mut term, "data;fid=1;d=YWJjZGVmZ2g=");
@@ -2098,7 +2115,11 @@ mod tests {
     #[test]
     fn concurrent_sessions_share_the_decoded_payload_limit() {
         let mut term = TestTerm::new_80x24();
-        term.inner.protocol.limits.inline_graphics_payload_bytes = 8;
+        term.inner
+            .pane
+            .protocol
+            .limits
+            .inline_graphics_payload_bytes = 8;
         send(&mut term, "send;q=2");
         send(&mut term, "file;fid=1;n=YQ==");
         send(&mut term, "data;fid=1;d=YWJjZGVm");
@@ -2148,7 +2169,11 @@ mod tests {
     #[test]
     fn kitty_download_shares_iterm_limits_and_queue() {
         let mut term = TestTerm::new_80x24();
-        term.inner.protocol.limits.inline_graphics_payload_bytes = 4;
+        term.inner
+            .pane
+            .protocol
+            .limits
+            .inline_graphics_payload_bytes = 4;
         send(&mut term, "send;q=2");
         send(&mut term, "file;fid=1;n=YQ==");
         send(&mut term, "data;fid=1;d=YQ==");

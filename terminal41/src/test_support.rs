@@ -91,10 +91,11 @@ pub(crate) fn place_test_image(
     col: u32,
     height_px: u32,
 ) -> u64 {
-    let id = term.images.next_image_id;
-    term.images.next_image_id += 1;
+    let id = term.pane.images.next_image_id;
+    term.pane.images.next_image_id += 1;
     let pixels = [0, 0, 0, 255].repeat(height_px as usize);
     let (image, placement_charge) = term
+        .pane
         .active
         .inline_image_budget
         .retain(
@@ -102,7 +103,7 @@ pub(crate) fn place_test_image(
             usize::MAX,
         )
         .unwrap();
-    term.active.images.insert(
+    term.pane.active.images.insert(
         id,
         crate::PlacedImage {
             placement_charge,
@@ -170,7 +171,7 @@ impl TestTerm {
     }
 
     pub fn allow_host_resize(&mut self) {
-        self.inner.protocol.feature_permissions.host_resize = true;
+        self.inner.pane.protocol.feature_permissions.host_resize = true;
     }
 
     pub fn process(
@@ -182,15 +183,15 @@ impl TestTerm {
     }
 
     pub fn total_rows(&self) -> u32 {
-        view::total_rows(&self.inner.active, &self.inner.viewport)
+        view::total_rows(&self.inner.pane.active, &self.inner.pane.viewport)
     }
 
     pub fn status_line_visible(&self) -> bool {
-        view::status_line_visible(&self.inner.active)
+        view::status_line_visible(&self.inner.pane.active)
     }
 
     pub fn indicator_status_text(&self) -> Option<String> {
-        view::indicator_status_text(&self.inner.metadata, &self.inner.active)
+        view::indicator_status_text(&self.inner.pane.metadata, &self.inner.pane.active)
     }
 
     pub fn visible_row(
@@ -198,8 +199,8 @@ impl TestTerm {
         row: u32,
     ) -> std::borrow::Cow<'_, Row> {
         view::visible_row(
-            &self.inner.active,
-            &self.inner.viewport,
+            &self.inner.pane.active,
+            &self.inner.pane.viewport,
             self.inner.viewport_offset(),
             row,
         )
@@ -225,31 +226,34 @@ impl TestTerm {
     }
 
     pub fn cursor(&self) -> (u32, u32) {
-        (self.inner.active.cursor.row, self.inner.active.cursor.col)
+        (
+            self.inner.pane.active.cursor.row,
+            self.inner.pane.active.cursor.col,
+        )
     }
 
     pub fn cursor_row(&self) -> u32 {
-        self.inner.active.cursor.row
+        self.inner.pane.active.cursor.row
     }
 
     pub fn cursor_col(&self) -> u32 {
-        self.inner.active.cursor.col
+        self.inner.pane.active.cursor.col
     }
 
     /// Current scroll region as `(top, bottom)`, both inclusive and 0-based.
     pub fn scroll_region(&self) -> (u32, u32) {
         (
-            self.inner.active.scroll_top,
-            self.inner.active.scroll_bottom,
+            self.inner.pane.active.scroll_top,
+            self.inner.pane.active.scroll_bottom,
         )
     }
 
     pub fn app_cursor_keys(&self) -> bool {
-        self.inner.active.app_cursor_keys
+        self.inner.pane.active.app_cursor_keys
     }
 
     pub fn autowrap(&self) -> bool {
-        self.inner.active.autowrap
+        self.inner.pane.active.autowrap
     }
 
     /// Row at an absolute grid index, counting from the top of scrollback.
@@ -257,14 +261,14 @@ impl TestTerm {
         &self,
         index: usize,
     ) -> &Row {
-        &self.inner.active.grid.rows[index]
+        &self.inner.pane.active.grid.rows[index]
     }
 
     pub fn grid_row_mut(
         &mut self,
         index: usize,
     ) -> &mut Row {
-        &mut self.inner.active.grid.rows[index]
+        &mut self.inner.pane.active.grid.rows[index]
     }
 
     pub fn hyperlink_at(
@@ -273,10 +277,10 @@ impl TestTerm {
         col: u32,
     ) -> Option<&str> {
         view::hyperlink_at(
-            &self.inner.active,
-            &self.inner.viewport,
+            &self.inner.pane.active,
+            &self.inner.pane.viewport,
             self.inner.viewport_offset(),
-            &self.inner.hyperlinks,
+            &self.inner.pane.hyperlinks,
             row,
             col,
         )
@@ -295,7 +299,7 @@ impl TestTerm {
     }
 
     pub fn search_active(&self) -> bool {
-        selection::search_active(&self.inner.search)
+        selection::search_active(&self.inner.view.search)
     }
 
     pub fn mouse_report(
@@ -360,8 +364,8 @@ impl TestTerm {
         style: CursorStyle,
     ) {
         settings::set_default_cursor_style(
-            &mut self.inner.default_cursor_style,
-            &mut self.inner.cursor_style,
+            &mut self.inner.pane.default_cursor_style,
+            &mut self.inner.pane.cursor_style,
             style,
         )
     }
@@ -370,11 +374,11 @@ impl TestTerm {
         &mut self,
         palette: ColorPalette,
     ) {
-        let Terminal {
+        let crate::PaneCore {
             active,
             stash,
             colors:
-                crate::state::PaletteState {
+                crate::pane::PaletteState {
                     palette: current_palette,
                     base_palette,
                     dec_color,
@@ -382,7 +386,7 @@ impl TestTerm {
                     ..
                 },
             ..
-        } = &mut self.inner;
+        } = &mut self.inner.pane;
         settings::set_palette(
             active,
             stash,
@@ -392,37 +396,37 @@ impl TestTerm {
             runtime_colors,
             palette,
         );
-        self.inner.flush_palette_rows();
+        self.inner.pane.flush_palette_rows();
+        self.inner.view.on_presentation_changed();
     }
 
     pub fn set_scrollback_policy(
         &mut self,
         limit: u32,
     ) {
-        let Terminal {
+        let crate::PaneCore {
             active,
             stash,
             viewport,
             ..
-        } = &mut self.inner;
+        } = &mut self.inner.pane;
         settings::set_scrollback_policy(active, stash, viewport, limit);
-        self.inner.reconcile_viewport_offset();
+        self.inner.view.clamp_viewport_offset(&self.inner.pane);
     }
 
     pub fn set_default_status_display(
         &mut self,
         status_display: StatusDisplayKind,
     ) {
-        self.inner.sync_scrollback_reset_epoch();
-        let Terminal {
+        let (pane, views) = self.inner.split_mut();
+        let crate::PaneCore {
             active,
             stash,
             viewport,
-            viewport_offset,
-            colors: crate::state::PaletteState { palette, .. },
+            colors: crate::pane::PaletteState { palette, .. },
             default_status_display,
             ..
-        } = &mut self.inner;
+        } = pane;
         settings::set_default_status_display(
             active,
             stash,
@@ -430,8 +434,9 @@ impl TestTerm {
             palette,
             default_status_display,
             status_display,
-            Some(viewport_offset),
+            views,
         );
+        pane.on_geometry_changed_with_views(views, false);
     }
 }
 

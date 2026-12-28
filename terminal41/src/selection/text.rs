@@ -66,10 +66,12 @@ pub(crate) fn reserve_bounded(
 }
 
 /// Copy text by document row so a write only needs to compare affected rows.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct SelectionTextBaseline {
     text: String,
     rows: HashMap<u64, Range<usize>>,
+    /// Editable rows of the selection that did not fit within the byte budget.
+    uncaptured_rows: Option<std::ops::RangeInclusive<u64>>,
 }
 
 impl SelectionTextBaseline {
@@ -94,6 +96,7 @@ impl SelectionTextBaseline {
             let row = &screen.grid.rows[local];
             let row_bytes = selected_row_byte_len(row, selection.mode, id, start, end);
             if baseline.text.len().saturating_add(row_bytes) > MAX_SELECTION_BASELINE_BYTES {
+                baseline.uncaptured_rows = Some(*editable.start()..=id);
                 break;
             }
             reserve_bounded(
@@ -124,7 +127,39 @@ impl SelectionTextBaseline {
                     (row, text)
                 })
                 .collect();
+            if let Some(uncaptured) = self.uncaptured_rows.take() {
+                let start = if *uncaptured.start() >= from {
+                    *uncaptured.start() - subtract
+                } else {
+                    *uncaptured.start()
+                };
+                let end = if *uncaptured.end() >= from {
+                    *uncaptured.end() - subtract
+                } else {
+                    *uncaptured.end()
+                };
+                self.uncaptured_rows = Some(start..=end);
+            }
         }
+    }
+
+    pub(crate) fn uncaptured_rows(&self) -> Option<&std::ops::RangeInclusive<u64>> {
+        self.uncaptured_rows.as_ref()
+    }
+
+    pub(crate) fn contains_row(
+        &self,
+        row: u64,
+    ) -> bool {
+        self.rows.contains_key(&row)
+    }
+
+    pub(crate) fn captured_row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(crate) fn row_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.rows.keys().copied()
     }
 
     pub(crate) fn matches_row(

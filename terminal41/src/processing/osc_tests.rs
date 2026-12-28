@@ -27,10 +27,13 @@ const WRITE_DONE: &[u8] = b"\x1b]5522;type=write:status=DONE:id=w\x1b\\";
 
 fn clipboard_terminal() -> Terminal {
     let mut terminal = TestTerm::new_80x24().inner;
-    terminal.clipboard = Clipboard::in_memory();
-    terminal.clipboard.set(ClipboardKind::Clipboard, "original");
-    terminal.protocol.feature_permissions.clipboard.read = PermissionPolicy::Allow;
-    terminal.protocol.feature_permissions.clipboard.write = PermissionPolicy::Allow;
+    terminal.pane.clipboard = Clipboard::in_memory();
+    terminal
+        .pane
+        .clipboard
+        .set(ClipboardKind::Clipboard, "original");
+    terminal.pane.protocol.feature_permissions.clipboard.read = PermissionPolicy::Allow;
+    terminal.pane.protocol.feature_permissions.clipboard.write = PermissionPolicy::Allow;
     terminal
 }
 
@@ -98,9 +101,9 @@ fn check_reordered_file_chunk(packet: &[u8]) {
             // Feed ESC on its own so the payload length cannot trigger a
             // refresh.
             first.process_bytes(&mut terminal, &packet[..st]);
-            let before_escape = terminal.protocol.kitty_transfers.deadline().unwrap();
+            let before_escape = terminal.pane.protocol.kitty_transfers.deadline().unwrap();
             first.process_bytes(&mut terminal, &packet[st..split]);
-            let after_escape = terminal.protocol.kitty_transfers.deadline().unwrap();
+            let after_escape = terminal.pane.protocol.kitty_transfers.deadline().unwrap();
             assert!(after_escape > before_escape, "packet {packet:?}");
             first.expire_payloads(&mut terminal, before_escape);
         } else {
@@ -161,7 +164,11 @@ fn an_interleaved_clipboard_chunk_cannot_commit_at_any_identifiable_boundary() {
                 );
             }
             assert_eq!(
-                terminal.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+                terminal
+                    .pane
+                    .clipboard
+                    .get(ClipboardKind::Clipboard)
+                    .as_deref(),
                 Some("original"),
                 "split {split}"
             );
@@ -175,7 +182,11 @@ fn an_interleaved_clipboard_chunk_cannot_commit_at_any_identifiable_boundary() {
                 WRITE_DONE
             );
             assert_eq!(
-                terminal.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+                terminal
+                    .pane
+                    .clipboard
+                    .get(ClipboardKind::Clipboard)
+                    .as_deref(),
                 Some("AAABBB")
             );
         }
@@ -193,22 +204,31 @@ fn empty_clipboard_representation_without_separator_claims_ownership_at_split_st
         let mut other = TerminalProcessor::new();
         first.process_bytes(&mut terminal, WRITE_BEGIN);
         first.process_bytes(&mut terminal, WRITE_FIRST);
-        let original = terminal.protocol.kitty_clipboard.deadline().unwrap();
+        let original = terminal.pane.protocol.kitty_clipboard.deadline().unwrap();
         if split == st + 1 {
             first.process_bytes(&mut terminal, &HTML[..st]);
-            assert_eq!(terminal.protocol.kitty_clipboard.deadline(), Some(original));
+            assert_eq!(
+                terminal.pane.protocol.kitty_clipboard.deadline(),
+                Some(original)
+            );
             first.process_bytes(&mut terminal, &HTML[st..split]);
-            assert!(terminal.protocol.kitty_clipboard.deadline().unwrap() > original);
+            assert!(terminal.pane.protocol.kitty_clipboard.deadline().unwrap() > original);
             first.expire_payloads(&mut terminal, original);
         } else {
             first.process_bytes(&mut terminal, &HTML[..split]);
         }
         first.process_bytes(&mut terminal, &HTML[split..]);
-        let created = terminal.protocol.kitty_clipboard.deadline().unwrap();
+        let created = terminal.pane.protocol.kitty_clipboard.deadline().unwrap();
         first.process_bytes(&mut terminal, &HTML[..split]);
-        assert_eq!(terminal.protocol.kitty_clipboard.deadline(), Some(created));
+        assert_eq!(
+            terminal.pane.protocol.kitty_clipboard.deadline(),
+            Some(created)
+        );
         first.process_bytes(&mut terminal, &HTML[split..]);
-        assert_eq!(terminal.protocol.kitty_clipboard.deadline(), Some(created));
+        assert_eq!(
+            terminal.pane.protocol.kitty_clipboard.deadline(),
+            Some(created)
+        );
         assert_eq!(
             other.process_bytes(&mut terminal, WRITE_FINAL).host_bytes,
             WRITE_DONE,
@@ -225,7 +245,11 @@ fn empty_clipboard_representation_without_separator_claims_ownership_at_split_st
             "split {split}"
         );
         assert_eq!(
-            terminal.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            terminal
+                .pane
+                .clipboard
+                .get(ClipboardKind::Clipboard)
+                .as_deref(),
             Some("AAA"),
             "split {split}"
         );
@@ -254,7 +278,11 @@ fn empty_clipboard_representation_without_separator_claims_ownership_at_split_st
             .is_empty()
     );
     assert_eq!(
-        terminal.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+        terminal
+            .pane
+            .clipboard
+            .get(ClipboardKind::Clipboard)
+            .as_deref(),
         Some("original")
     );
 }
@@ -388,7 +416,11 @@ fn an_expired_osc_without_a_claim_leaves_replacement_transfers_usable() {
         let write = other.process_bytes(&mut terminal, WRITE_FINAL);
         assert_eq!(write.host_bytes, WRITE_DONE, "packet {packet:?}");
         assert_eq!(
-            terminal.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            terminal
+                .pane
+                .clipboard
+                .get(ClipboardKind::Clipboard)
+                .as_deref(),
             Some("AAA"),
             "packet {packet:?}"
         );
@@ -648,11 +680,11 @@ fn duplicate_file_chunk_ids_claim_siblings_only_when_the_values_conflict() {
         first.process_bytes(&mut terminal, FILE_BEGIN);
         first.process_bytes(&mut terminal, FILE_FIRST);
         first.process_bytes(&mut terminal, SIBLING_BEGIN);
-        let deadline = terminal.protocol.kitty_transfers.deadline();
+        let deadline = terminal.pane.protocol.kitty_transfers.deadline();
         let packet = format!("\x1b]5113;id=t;ac=data;fid=f;d=Qg==;{duplicate}\x1b");
         first.process_bytes(&mut terminal, packet.as_bytes());
         assert_eq!(
-            terminal.protocol.kitty_transfers.deadline(),
+            terminal.pane.protocol.kitty_transfers.deadline(),
             deadline,
             "{duplicate}"
         );
@@ -693,11 +725,11 @@ fn malformed_partial_chunks_block_other_processors_without_refreshing_deadlines(
         let mut other = TerminalProcessor::new();
         first.process_bytes(&mut terminal, begin);
         first.process_bytes(&mut terminal, FILE_FIRST);
-        let original_deadline = terminal.protocol.kitty_transfers.deadline();
+        let original_deadline = terminal.pane.protocol.kitty_transfers.deadline();
         let partial = first.process_bytes(&mut terminal, prefix);
         assert!(partial.host_bytes.is_empty(), "prefix {prefix:?}");
         assert_eq!(
-            terminal.protocol.kitty_transfers.deadline(),
+            terminal.pane.protocol.kitty_transfers.deadline(),
             original_deadline,
             "prefix {prefix:?}"
         );
@@ -920,11 +952,11 @@ fn overflowing_file_chunk_aborts_without_partial_ownership() {
         let mut other = TerminalProcessor::new();
         first.process_bytes(&mut terminal, FILE_BEGIN);
         first.process_bytes(&mut terminal, FILE_FIRST);
-        let deadline = terminal.protocol.kitty_transfers.deadline();
+        let deadline = terminal.pane.protocol.kitty_transfers.deadline();
         for bytes in prefix.chunks(PARSE_SLICE) {
             first.process_bytes(&mut terminal, bytes);
         }
-        assert_eq!(terminal.protocol.kitty_transfers.deadline(), deadline);
+        assert_eq!(terminal.pane.protocol.kitty_transfers.deadline(), deadline);
         if !replace_before_overflow {
             first.process_bytes(&mut terminal, overflow);
             let stale = other.process_bytes(&mut terminal, FILE_FINAL);
@@ -957,17 +989,21 @@ fn overflowing_clipboard_chunk_aborts_without_partial_ownership() {
         let mut other = TerminalProcessor::new();
         first.process_bytes(&mut terminal, WRITE_BEGIN);
         first.process_bytes(&mut terminal, WRITE_FIRST);
-        let deadline = terminal.protocol.kitty_clipboard.deadline();
+        let deadline = terminal.pane.protocol.kitty_clipboard.deadline();
         for bytes in prefix.chunks(PARSE_SLICE) {
             first.process_bytes(&mut terminal, bytes);
         }
-        assert_eq!(terminal.protocol.kitty_clipboard.deadline(), deadline);
+        assert_eq!(terminal.pane.protocol.kitty_clipboard.deadline(), deadline);
         if !replace_before_overflow {
             first.process_bytes(&mut terminal, overflow);
             let stale = other.process_bytes(&mut terminal, WRITE_FINAL);
             assert!(stale.host_bytes.is_empty());
             assert_eq!(
-                terminal.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+                terminal
+                    .pane
+                    .clipboard
+                    .get(ClipboardKind::Clipboard)
+                    .as_deref(),
                 Some("original")
             );
         }
@@ -981,7 +1017,11 @@ fn overflowing_clipboard_chunk_aborts_without_partial_ownership() {
         let completed = other.process_bytes(&mut terminal, WRITE_FINAL);
         assert_eq!(completed.host_bytes, WRITE_DONE);
         assert_eq!(
-            terminal.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            terminal
+                .pane
+                .clipboard
+                .get(ClipboardKind::Clipboard)
+                .as_deref(),
             Some("BBB")
         );
     }
@@ -997,9 +1037,12 @@ fn empty_final_file_chunks_refresh_the_deadline_at_split_st() {
         let mut processor = TerminalProcessor::new();
         processor.process_bytes(&mut terminal, FILE_BEGIN);
         processor.process_bytes(&mut terminal, FILE_FIRST);
-        let original = terminal.protocol.kitty_transfers.deadline().unwrap();
+        let original = terminal.pane.protocol.kitty_transfers.deadline().unwrap();
         processor.process_bytes(&mut terminal, end);
-        assert_eq!(terminal.protocol.kitty_transfers.deadline(), Some(original));
+        assert_eq!(
+            terminal.pane.protocol.kitty_transfers.deadline(),
+            Some(original)
+        );
         processor.process_bytes(&mut terminal, b"\x1b");
         processor.expire_payloads(&mut terminal, original);
         let completed = processor.process_bytes(&mut terminal, b"\\");
@@ -1013,15 +1056,22 @@ fn empty_final_clipboard_chunk_refreshes_the_deadline_at_split_st() {
     let mut processor = TerminalProcessor::new();
     processor.process_bytes(&mut terminal, WRITE_BEGIN);
     processor.process_bytes(&mut terminal, WRITE_FIRST);
-    let original = terminal.protocol.kitty_clipboard.deadline().unwrap();
+    let original = terminal.pane.protocol.kitty_clipboard.deadline().unwrap();
     processor.process_bytes(&mut terminal, b"\x1b]5522;type=wdata");
-    assert_eq!(terminal.protocol.kitty_clipboard.deadline(), Some(original));
+    assert_eq!(
+        terminal.pane.protocol.kitty_clipboard.deadline(),
+        Some(original)
+    );
     processor.process_bytes(&mut terminal, b"\x1b");
     processor.expire_payloads(&mut terminal, original);
     let completed = processor.process_bytes(&mut terminal, b"\\");
     assert_eq!(completed.host_bytes, WRITE_DONE);
     assert_eq!(
-        terminal.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+        terminal
+            .pane
+            .clipboard
+            .get(ClipboardKind::Clipboard)
+            .as_deref(),
         Some("AAA")
     );
 }
@@ -1115,16 +1165,16 @@ fn split_vscode_directories_respect_metadata_replacement_and_direct_edits() {
                 // Use the same directory on both sides of replacement so
                 // only the instance distinguishes the two states.
                 if replace {
-                    terminal.metadata.current_directory = Some(new_directory.clone());
+                    terminal.pane.metadata.current_directory = Some(new_directory.clone());
                 }
                 processor.process_bytes(&mut terminal, &packet.as_bytes()[..split]);
                 if replace {
-                    terminal.metadata = Default::default();
+                    terminal.pane.metadata = Default::default();
                 }
-                terminal.metadata.current_directory = Some(new_directory.clone());
+                terminal.pane.metadata.current_directory = Some(new_directory.clone());
                 processor.process_bytes(&mut terminal, &packet.as_bytes()[split..]);
                 assert_eq!(
-                    terminal.metadata.current_directory.as_ref(),
+                    terminal.pane.metadata.current_directory.as_ref(),
                     Some(&new_directory),
                     "split {split}, replace {replace}"
                 );
@@ -1141,27 +1191,31 @@ fn split_vscode_commands_respect_metadata_replacement_and_direct_prompt_edits() 
             for update in ["replace metadata", "edit command", "move prompt"] {
                 let mut terminal = TestTerm::new_80x24().inner;
                 let mut processor = TerminalProcessor::new();
-                terminal.metadata.current_prompt_row = Some(0);
+                terminal.pane.metadata.current_prompt_row = Some(0);
                 let mut command = CommandMeta::new();
                 command.untrusted_command_line = Some("new command".into());
                 if update != "edit command" {
-                    terminal.metadata.command_metas.insert(0, command.clone());
+                    terminal
+                        .pane
+                        .metadata
+                        .command_metas
+                        .insert(0, command.clone());
                 }
                 processor.process_bytes(&mut terminal, &packet.as_bytes()[..split]);
                 let prompt = match update {
                     "replace metadata" => {
-                        terminal.metadata = Default::default();
+                        terminal.pane.metadata = Default::default();
                         0
                     }
                     "edit command" => 0,
                     "move prompt" => 1,
                     _ => unreachable!(),
                 };
-                terminal.metadata.current_prompt_row = Some(prompt);
-                terminal.metadata.command_metas.insert(prompt, command);
+                terminal.pane.metadata.current_prompt_row = Some(prompt);
+                terminal.pane.metadata.command_metas.insert(prompt, command);
                 processor.process_bytes(&mut terminal, &packet.as_bytes()[split..]);
                 assert_eq!(
-                    terminal.metadata.command_metas[&prompt]
+                    terminal.pane.metadata.command_metas[&prompt]
                         .untrusted_command_line
                         .as_deref(),
                     Some("new command"),
@@ -1181,10 +1235,11 @@ fn split_clipboard_reads_are_bound_to_the_protocol_instance() {
             let mut terminal = clipboard_terminal();
             let mut processor = TerminalProcessor::new();
             processor.process_bytes(&mut terminal, &packet.as_bytes()[..split]);
-            let permissions = terminal.protocol.feature_permissions.clipboard.clone();
-            terminal.protocol = Default::default();
-            terminal.protocol.feature_permissions.clipboard = permissions;
+            let permissions = terminal.pane.protocol.feature_permissions.clipboard.clone();
+            terminal.pane.protocol = Default::default();
+            terminal.pane.protocol.feature_permissions.clipboard = permissions;
             terminal
+                .pane
                 .clipboard
                 .set(ClipboardKind::Clipboard, "replacement");
             let stale = processor.process_bytes(&mut terminal, &packet.as_bytes()[split..]);
@@ -1210,6 +1265,7 @@ fn hard_reset_rejects_clipboard_reads_open_at_every_split_boundary() {
         let before = reader.process_bytes(&mut terminal, &packet[..split]);
         resetter.process_bytes(&mut terminal, b"\x1bc");
         terminal
+            .pane
             .clipboard
             .set(ClipboardKind::Clipboard, "replacement");
         let after = reader.process_bytes(&mut terminal, &packet[split..]);
@@ -1264,7 +1320,11 @@ fn split_clipboard_reads_and_writes_use_independent_revisions() {
         WRITE_DONE
     );
     assert_eq!(
-        terminal.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+        terminal
+            .pane
+            .clipboard
+            .get(ClipboardKind::Clipboard)
+            .as_deref(),
         Some("AAA")
     );
 }
@@ -1297,7 +1357,11 @@ fn empty_clipboard_chunks_only_refresh_the_deadline_for_a_new_mime_type() {
             WRITE_DONE
         );
         assert_eq!(
-            terminal.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            terminal
+                .pane
+                .clipboard
+                .get(ClipboardKind::Clipboard)
+                .as_deref(),
             Some("")
         );
 
@@ -1316,7 +1380,11 @@ fn empty_clipboard_chunks_only_refresh_the_deadline_for_a_new_mime_type() {
                 .is_empty()
         );
         assert_eq!(
-            terminal.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            terminal
+                .pane
+                .clipboard
+                .get(ClipboardKind::Clipboard)
+                .as_deref(),
             Some("")
         );
     }
@@ -1335,17 +1403,17 @@ fn aliases_only_refresh_the_clipboard_deadline_when_added() {
             let mut processor = TerminalProcessor::new();
             processor.process_bytes(&mut terminal, WRITE_BEGIN);
             processor.process_bytes(&mut terminal, WRITE_FIRST);
-            let original = terminal.protocol.kitty_clipboard.deadline().unwrap();
+            let original = terminal.pane.protocol.kitty_clipboard.deadline().unwrap();
             processor.process_bytes(&mut terminal, &packet[..split]);
             if split < packet.len() {
                 assert_eq!(
-                    terminal.protocol.kitty_clipboard.deadline(),
+                    terminal.pane.protocol.kitty_clipboard.deadline(),
                     Some(original),
                     "aliases {aliases:?}, split {split}"
                 );
             }
             processor.process_bytes(&mut terminal, &packet[split..]);
-            let deadline = terminal.protocol.kitty_clipboard.deadline().unwrap();
+            let deadline = terminal.pane.protocol.kitty_clipboard.deadline().unwrap();
             if adds_alias {
                 assert!(deadline > original, "split {split}");
                 processor.expire_payloads(&mut terminal, original);

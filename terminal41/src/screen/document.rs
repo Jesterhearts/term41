@@ -287,19 +287,19 @@ mod tests {
         let mut term = TestTerm::new(10, 3, 20, 16, 8);
         for _ in 0..40 {
             term.process(b"abcdefghi\x1b]133;A\x07");
-            check_block_index(&term.active);
+            check_block_index(&term.pane.active);
         }
-        assert!(term.active.archive.row_base() > 0);
+        assert!(term.pane.active.archive.row_base() > 0);
         for cols in [4, 12] {
             term.resize(cols, 3);
-            assert!(term.active.archive.blocks().len() > 1);
-            check_block_index(&term.active);
+            assert!(term.pane.active.archive.blocks().len() > 1);
+            check_block_index(&term.pane.active);
         }
         term.process(b"\x1b[3J");
-        assert!(term.active.archive.blocks().is_empty());
-        check_block_index(&term.active);
+        assert!(term.pane.active.archive.blocks().is_empty());
+        check_block_index(&term.pane.active);
         term.process(b"more\x1b]133;A\x07");
-        check_block_index(&term.active);
+        check_block_index(&term.pane.active);
     }
 
     #[test]
@@ -307,8 +307,8 @@ mod tests {
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         term.process(b"old\x1b]133;A\x07kept\x1b]133;A\x07live");
         term.set_scrollback_policy(0);
-        let screen = &mut term.inner.active;
-        let viewport = &term.inner.viewport;
+        let screen = &mut term.inner.pane.active;
+        let viewport = &term.inner.pane.viewport;
         assert_eq!(screen.archive.row_base(), 2);
         assert_eq!(screen.archive.rendered_rows(), 2);
 
@@ -351,19 +351,19 @@ mod tests {
     fn document_rows_follow_completed_block_reflow_and_clear() {
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         term.process(b"abcdefghij\x1b]133;A\x07live");
-        assert_eq!(term.active.archive.rendered_rows(), 2);
+        assert_eq!(term.pane.active.archive.rendered_rows(), 2);
         term.resize(5, 3);
-        assert_eq!(term.active.archive.rendered_rows(), 3);
+        assert_eq!(term.pane.active.archive.rendered_rows(), 3);
         assert_eq!(
-            document_row_for_local_row(&term.active, &term.viewport, 2),
+            document_row_for_local_row(&term.pane.active, &term.pane.viewport, 2),
             Some(2)
         );
-        assert_eq!(active_row_for_local_row(&term.active, 2), None);
-        assert_eq!(active_row_for_local_row(&term.active, 3), Some(0));
+        assert_eq!(active_row_for_local_row(&term.pane.active, 2), None);
+        assert_eq!(active_row_for_local_row(&term.pane.active, 3), Some(0));
 
         term.process(b"\x1b[3J");
-        assert_eq!(term.active.archive.rendered_rows(), 0);
-        assert_eq!(active_row_for_local_row(&term.active, 0), Some(0));
+        assert_eq!(term.pane.active.archive.rendered_rows(), 0);
+        assert_eq!(active_row_for_local_row(&term.pane.active, 0), Some(0));
     }
 
     #[test]
@@ -380,9 +380,9 @@ mod tests {
 
         let assert_live_alignment = |term: &mut TestTerm| {
             let layout = RenderedLayout::compute(
-                &term.active,
-                &term.viewport,
-                term.viewport.rows,
+                &term.pane.active,
+                &term.pane.viewport,
+                term.pane.viewport.rows,
                 term.viewport_offset(),
             );
             assert_eq!(layout.active_view_top, 3);
@@ -419,8 +419,8 @@ mod tests {
 
         assert_live_alignment(&mut term);
         let initial_view_top = crate::navigation::rendered_view_top(
-            &term.active,
-            &term.viewport,
+            &term.pane.active,
+            &term.pane.viewport,
             term.viewport_offset(),
             45,
         );
@@ -430,8 +430,8 @@ mod tests {
         term.process(b"\x1b[45;1H");
         assert_eq!(
             crate::navigation::rendered_view_top(
-                &term.active,
-                &term.viewport,
+                &term.pane.active,
+                &term.pane.viewport,
                 term.viewport_offset(),
                 45
             ),
@@ -442,8 +442,8 @@ mod tests {
         term.process(b"\x1b[43;1H");
         assert_eq!(
             crate::navigation::rendered_view_top(
-                &term.active,
-                &term.viewport,
+                &term.pane.active,
+                &term.pane.viewport,
                 term.viewport_offset(),
                 45
             ),

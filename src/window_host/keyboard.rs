@@ -133,7 +133,7 @@ impl TerminalKeySnapshot {
             && super::input::editor::editor_owns_input(target, &terminal, editor_enabled);
         Self {
             search_active,
-            keyboard_locked: terminal.modes.keyboard_locked,
+            keyboard_locked: terminal.pane().modes.keyboard_locked,
             editor_owns_input,
             editor_prompt: editor_owns_input
                 .then(|| terminal.shell_prompt_id())
@@ -406,7 +406,7 @@ pub(super) fn forward_recorded_repeat(
         return;
     };
     let terminal = target.terminal.lock();
-    if !terminal.modes.decarm || terminal.modes.keyboard_locked {
+    if !terminal.pane().modes.decarm || terminal.pane().modes.keyboard_locked {
         return;
     }
     let modes = terminal.keyboard_modes();

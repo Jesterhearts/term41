@@ -19,7 +19,7 @@ fn window_requests_include_status_rows_and_bound_allocations() {
     assert_eq!(t.take_pending_host_resize(), Some((2048, 256)));
     t.process(b"\x1b[8;257;2048t\x1b[8;1025;512t\x1b[8;1;2049t");
     assert!(t.take_pending_host_resize().is_none());
-    t.protocol.monitor_pixels = Some((t.cell_width() * 120, t.cell_height() * 50));
+    t.pane.protocol.monitor_pixels = Some((t.cell_width() * 120, t.cell_height() * 50));
     t.process(b"\x1b[2$~\x1b[8;24;80t");
     assert_eq!(t.take_pending_host_resize(), Some((80, 25)));
     t.process(b"\x1b[8;;100t");
@@ -34,7 +34,7 @@ fn window_operations_distinguish_monitor_and_current_grid() {
     t.process(b"\x1b[19t\x1b[8;30;100t");
     assert!(t.effects.host_bytes.is_empty());
     assert!(t.take_pending_host_resize().is_none());
-    t.protocol.monitor_pixels = Some((1920, 1080));
+    t.pane.protocol.monitor_pixels = Some((1920, 1080));
     t.process(b"\x1b[19t");
     assert_eq!(t.take_pending_output(), b"\x1b[9;67;240t");
     t.allow_host_resize();
@@ -52,7 +52,7 @@ fn checksum_reports_require_permission_and_use_the_requested_cells() {
     let mut t = TestTerm::new(10, 2, 0, 16, 8);
     t.process(b"ABC\x1b[1#y\x1b[1;1;1;1;1;3*y");
     assert!(t.effects.host_bytes.is_empty());
-    t.protocol.feature_permissions.screen_checksums = true;
+    t.pane.protocol.feature_permissions.screen_checksums = true;
     t.process(b"\x1b[1;1;1;1;1;3*y\x1b[7;1*y\r\x1b[1mA\x1b[2;1;1;1;1;10*y");
     t.process(b"\x1b[3#y\x1b[3;1;1;2;1;3*y");
     assert_eq!(
@@ -131,7 +131,7 @@ fn invalid_parameters_and_encoded_c1_do_not_move_the_cursor() {
 fn keyboard_resets_preserve_modifier_preferences_and_restore_inherited_alt() {
     let mut t = TestTerm::new_80x24();
     t.process(b"\x1b[?1039s\x1b[?1039l\x1b[?1039r");
-    assert_eq!(t.modes.legacy_keys.alt_escape, None);
+    assert_eq!(t.pane.modes.legacy_keys.alt_escape, None);
     t.process(b"\x1b[?67;1039h\x1b[?1035;1036l\x1b[>4;2;1m\x1b[?4m\x1b[!p");
     t.process(b"\x1b[?67$p\x1b[?1036$p\x1b[?1039$p\x1b[?4m");
     assert_eq!(
@@ -168,8 +168,8 @@ fn column_edits_stay_inside_the_active_margins() {
         assert_eq!(term.row_text(1), "ABCDEFGHIJ");
         term.process(b"\x1b[2;4H");
         let selection = start_rendered_selection(
-            &term.active,
-            &term.viewport,
+            &term.pane.active,
+            &term.pane.viewport,
             term.viewport_offset(),
             0,
             1,
@@ -195,8 +195,8 @@ fn horizontal_scroll_shifts_and_tracks_only_rows_inside_the_scroll_region() {
         let mut term = TestTerm::new(5, 4, 0, 16, 8);
         term.process(b"01234\r\nAFAGA\r\nJKLMN\r\n56789\x1b[2;3r");
         let selection = start_rendered_selection(
-            &term.active,
-            &term.viewport,
+            &term.pane.active,
+            &term.pane.viewport,
             term.viewport_offset(),
             2,
             1,
@@ -509,7 +509,7 @@ fn csi_u_does_not_trip_kitty_keyboard_path() {
 #[test]
 fn csi_g_sets_column_only() {
     let mut term = setup_term();
-    term.active.cursor.row = 2;
+    term.pane.active.cursor.row = 2;
     term.process(b"\x1b[5G");
     assert_eq!(term.cursor_row(), 2);
     assert_eq!(term.cursor_col(), 4);
@@ -518,7 +518,7 @@ fn csi_g_sets_column_only() {
 #[test]
 fn csi_d_lowercase_sets_row_only() {
     let mut term = setup_term();
-    term.active.cursor.col = 5;
+    term.pane.active.cursor.col = 5;
     term.process(b"\x1b[3d");
     assert_eq!(term.cursor_row(), 2);
     assert_eq!(term.cursor_col(), 5);
@@ -549,17 +549,17 @@ fn csi_m_applies_sgr_colors() {
     let mut term = setup_term();
     term.process(b"\x1b[31m");
     // SGR 31 = ANSI red fg, which is (205, 0, 0) in the standard palette.
-    assert_eq!(term.active.pen.fg, Srgb::new(205, 0, 0));
+    assert_eq!(term.pane.active.pen.fg, Srgb::new(205, 0, 0));
 }
 
 #[test]
 fn csi_r_sets_scroll_region_and_homes_cursor() {
     let mut term = setup_term();
-    term.active.cursor.row = 3;
-    term.active.cursor.col = 5;
+    term.pane.active.cursor.row = 3;
+    term.pane.active.cursor.col = 5;
     term.process(b"\x1b[2;3r");
-    assert_eq!(term.active.scroll_top, 1);
-    assert_eq!(term.active.scroll_bottom, 2);
+    assert_eq!(term.pane.active.scroll_top, 1);
+    assert_eq!(term.pane.active.scroll_bottom, 2);
     assert_eq!(term.cursor_row(), 0);
     assert_eq!(term.cursor_col(), 0);
 }
@@ -568,8 +568,8 @@ fn csi_r_sets_scroll_region_and_homes_cursor() {
 fn csi_r_clamps_bounds_to_viewport() {
     let mut term = setup_term();
     term.process(b"\x1b[1;99r");
-    assert_eq!(term.active.scroll_top, 0);
-    assert_eq!(term.active.scroll_bottom, TEST_ROWS - 1);
+    assert_eq!(term.pane.active.scroll_top, 0);
+    assert_eq!(term.pane.active.scroll_bottom, TEST_ROWS - 1);
 }
 
 #[test]
@@ -595,8 +595,8 @@ fn horizontal_scroll_stays_within_both_sets_of_margins() {
 #[test]
 fn csi_with_intermediate_is_ignored() {
     let mut term = setup_term();
-    term.active.cursor.row = 2;
-    term.active.cursor.col = 3;
+    term.pane.active.cursor.row = 2;
+    term.pane.active.cursor.col = 3;
     // Intermediate ` ` before action `q` is a valid CSI shape but not one
     // we handle - we must leave state untouched.
     term.process(b"\x1b[1 q");
@@ -607,8 +607,8 @@ fn csi_with_intermediate_is_ignored() {
 #[test]
 fn csi_unknown_action_is_ignored() {
     let mut term = setup_term();
-    term.active.cursor.row = 1;
-    term.active.cursor.col = 1;
+    term.pane.active.cursor.row = 1;
+    term.pane.active.cursor.col = 1;
     // Use a genuinely unrecognized CSI action (not Z, which is now CBT).
     term.process(b"\x1b[1~");
     assert_eq!(term.cursor_row(), 1);
@@ -654,14 +654,14 @@ fn decstr_resets_attrs_and_colors() {
     let mut term = setup_term();
     // Set bold + reverse + custom colors.
     term.process(b"\x1b[1;7;31;42m");
-    assert!(term.active.pen.attrs.contains(CellAttrs::BOLD));
-    assert!(term.active.pen.attrs.contains(CellAttrs::REVERSE));
-    assert_ne!(term.active.pen.fg, default_fg());
+    assert!(term.pane.active.pen.attrs.contains(CellAttrs::BOLD));
+    assert!(term.pane.active.pen.attrs.contains(CellAttrs::REVERSE));
+    assert_ne!(term.pane.active.pen.fg, default_fg());
     // Soft reset.
     term.process(b"\x1b[!p");
-    assert_eq!(term.active.pen.attrs, CellAttrs::default());
-    assert_eq!(term.active.pen.fg, default_fg());
-    assert_eq!(term.active.pen.bg, default_bg());
+    assert_eq!(term.pane.active.pen.attrs, CellAttrs::default());
+    assert_eq!(term.pane.active.pen.fg, default_fg());
+    assert_eq!(term.pane.active.pen.bg, default_bg());
 }
 
 #[test]
@@ -669,12 +669,12 @@ fn decstr_resets_scroll_region() {
     let mut term = setup_term();
     // Set a restrictive scroll region.
     term.process(b"\x1b[2;3r");
-    assert_eq!(term.active.scroll_top, 1);
-    assert_eq!(term.active.scroll_bottom, 2);
+    assert_eq!(term.pane.active.scroll_top, 1);
+    assert_eq!(term.pane.active.scroll_bottom, 2);
     // Soft reset should restore full region.
     term.process(b"\x1b[!p");
-    assert_eq!(term.active.scroll_top, 0);
-    assert_eq!(term.active.scroll_bottom, term.viewport.rows - 1);
+    assert_eq!(term.pane.active.scroll_top, 0);
+    assert_eq!(term.pane.active.scroll_bottom, term.pane.viewport.rows - 1);
 }
 
 #[test]
@@ -692,12 +692,13 @@ fn decstr_preserves_screen_contents() {
 fn decsr_resets_screen_and_reports_confirmation() {
     let mut term = setup_term();
     term.process(b"Hello\x1b[?7l");
-    assert!(!term.active.autowrap);
+    assert!(!term.pane.active.autowrap);
     term.process(b"\x1b[123+p");
     let out = term.take_pending_output();
     assert_eq!(out, b"\x1b[123*q");
-    assert!(term.active.autowrap);
-    let row = &term.active.grid.rows[screen::active_row_index(&term.active, &term.viewport)];
+    assert!(term.pane.active.autowrap);
+    let row = &term.pane.active.grid.rows
+        [screen::active_row_index(&term.pane.active, &term.pane.viewport)];
     assert_eq!(row.cells[0].as_str(), " ");
     assert_eq!(term.cursor_row(), 0);
     assert_eq!(term.cursor_col(), 0);
@@ -733,7 +734,7 @@ fn decrqm_reports_cursor_visible_set() {
 #[test]
 fn decrqm_reports_cursor_visible_reset() {
     let mut term = setup_term();
-    term.active.cursor_visible = false;
+    term.pane.active.cursor_visible = false;
     term.process(b"\x1b[?25$p");
     let out = term.take_pending_output();
     assert_eq!(out, b"\x1b[?25;2$y");
@@ -751,7 +752,7 @@ fn decrqm_reports_sgr_pixels_mouse_encoding_set() {
 #[test]
 fn decrqpsr_reports_tab_stops() {
     let mut term = setup_term();
-    term.active.cursor.col = 3;
+    term.pane.active.cursor.col = 3;
     term.process(b"\x1bH");
     term.process(b"\x1b[2$w");
     let out = term.take_pending_output();
@@ -761,10 +762,10 @@ fn decrqpsr_reports_tab_stops() {
 #[test]
 fn np_switches_page_and_homes_cursor() {
     let mut term = setup_term();
-    term.active.cursor.row = 5;
-    term.active.cursor.col = 7;
+    term.pane.active.cursor.row = 5;
+    term.pane.active.cursor.col = 7;
     term.process(b"\x1b[2U");
-    let page = term.active.page_memory.as_ref().unwrap();
+    let page = term.pane.active.page_memory.as_ref().unwrap();
     assert_eq!(page.active_page, 2);
     assert_eq!(term.cursor_row(), 0);
     assert_eq!(term.cursor_col(), 0);
@@ -892,7 +893,7 @@ fn cbt_moves_backward_n_tab_stops() {
     let screen_cols = 24;
     let mut term = TestTerm::new(screen_cols, TEST_ROWS, 100, 16, 8);
     // Park at col 20, then CSI 2 Z (back 2 stops) should land at 8.
-    term.active.cursor.col = 20;
+    term.pane.active.cursor.col = 20;
     term.process(b"\x1b[2Z");
     assert_eq!(term.cursor_col(), 8);
 }

@@ -65,7 +65,7 @@ pub(super) fn finish_kitty_paste(
         .foreground()
         .map(|group| (endpoint.foreground.clone(), group));
     let mut terminal = endpoint.terminal.lock();
-    if !endpoint.paste_target_matches(target, &terminal) || terminal.modes.c1_mode != c1 {
+    if !endpoint.paste_target_matches(target, &terminal) || terminal.pane().modes.c1_mode != c1 {
         return Err(PASTE_TARGET_CHANGED);
     }
     let bytes = terminal.kitty_paste_event(kind, formats, recipient, random);
@@ -211,7 +211,7 @@ pub(super) fn finish_terminal_paste(
 ) -> Result<(), &'static str> {
     let mut terminal = endpoint.terminal.lock();
     if !endpoint.paste_target_matches(target, &terminal)
-        || (target.bracketed() || target.paste_events()).then_some(terminal.modes.c1_mode)
+        || (target.bracketed() || target.paste_events()).then_some(terminal.pane().modes.c1_mode)
             != framing
     {
         return Err(PASTE_TARGET_CHANGED);

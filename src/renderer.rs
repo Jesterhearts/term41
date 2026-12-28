@@ -1674,8 +1674,10 @@ impl SessionState {
         for tab in &self.tabs {
             let allow = configured && !self.splits.is_pane_split(tab.id);
             let mut terminal = tab.terminal.lock();
-            if terminal.protocol.feature_permissions.host_resize != allow {
-                terminal.protocol.feature_permissions.host_resize = allow;
+            if terminal.pane().protocol.feature_permissions.host_resize != allow {
+                terminal.with_pane_mut(|pane| {
+                    pane.protocol.feature_permissions.host_resize = allow;
+                });
             }
         }
     }
@@ -3097,9 +3099,13 @@ fn synchronized_output_publishes_script_metadata_before_the_grid_changes() {
     let mut terminal = endpoint.terminal.lock();
     let mut parser = terminal41::TerminalProcessor::new();
     let _ = parser.process_bytes(&mut terminal, b"\x1b[?2026h\x1b]2;Compiling\x07");
-    terminal.metadata.current_directory = Some("project".into());
+    terminal.with_pane_mut(|pane| {
+        pane.metadata.current_directory = Some("project".into());
+    });
     terminal41::publish_terminal_snapshot(&mut terminal, &mut publisher);
-    terminal.metadata.current_title = Some("Unpublished".into());
+    terminal.with_pane_mut(|pane| {
+        pane.metadata.current_title = Some("Unpublished".into());
+    });
     drop(terminal);
 
     let snapshot = renderer.session.tabs[0]
@@ -3501,7 +3507,10 @@ fn config_reload_updates_allow_shift_escape() {
         );
         let mut terminal = endpoint.terminal.lock();
         processor.process_bytes(&mut terminal, b"\x1b[?1000h\x1b[>1s");
-        assert_eq!(terminal.modes.reports_shift_mouse(), allow_shift_escape);
+        assert_eq!(
+            terminal.pane().modes.reports_shift_mouse(),
+            allow_shift_escape
+        );
     }
 }
 
@@ -4662,6 +4671,7 @@ fn host_resize_is_suppressed_and_restored_for_split_panes() {
         renderer.session.tabs[0]
             .terminal
             .lock()
+            .pane()
             .protocol
             .feature_permissions
             .host_resize
@@ -4691,7 +4701,14 @@ fn host_resize_is_suppressed_and_restored_for_split_panes() {
         .viewport()
         .cols;
     for tab in &renderer.session.tabs {
-        assert!(!tab.terminal.lock().protocol.feature_permissions.host_resize);
+        assert!(
+            !tab.terminal
+                .lock()
+                .pane()
+                .protocol
+                .feature_permissions
+                .host_resize
+        );
     }
 
     // DECSCPP (132-column mode) must not widen a split pane.
@@ -4734,6 +4751,7 @@ fn host_resize_is_suppressed_and_restored_for_split_panes() {
         renderer.session.tabs[0]
             .terminal
             .lock()
+            .pane()
             .protocol
             .feature_permissions
             .host_resize

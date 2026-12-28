@@ -366,46 +366,49 @@ mod tests {
         for i in 0..20 {
             term.process(format!("line{i}\r\n").as_bytes());
         }
-        let viewport = term.inner.viewport;
+        let viewport = term.inner.pane.viewport;
         assert!(
             scroll_viewport_up(
-                &term.inner.active,
+                &term.inner.pane.active,
                 &viewport,
-                &mut term.inner.viewport_offset,
+                &mut term.inner.view.viewport_offset,
                 5
             ) > 0
         );
-        reset_viewport(&term.inner.active, &mut term.inner.viewport_offset);
+        reset_viewport(
+            &term.inner.pane.active,
+            &mut term.inner.view.viewport_offset,
+        );
 
         // Explicit page selection activates VT420 page memory.
         term.process(b"\x1b[1U");
-        let viewport = term.inner.viewport;
+        let viewport = term.inner.pane.viewport;
         assert_eq!(
             scroll_viewport_up(
-                &term.inner.active,
+                &term.inner.pane.active,
                 &viewport,
-                &mut term.inner.viewport_offset,
+                &mut term.inner.view.viewport_offset,
                 5
             ),
             0
         );
 
         term.process(b"\x1bc");
-        assert!(term.inner.active.page_memory.is_none());
+        assert!(term.inner.pane.active.page_memory.is_none());
         assert!(
-            term.inner.active.grid.rows.len() < 144,
+            term.inner.pane.active.grid.rows.len() < 144,
             "hard reset should drop the page-memory padding rather than leave it as scrollback"
         );
 
         for i in 0..20 {
             term.process(format!("after{i}\r\n").as_bytes());
         }
-        let viewport = term.inner.viewport;
+        let viewport = term.inner.pane.viewport;
         assert!(
             scroll_viewport_up(
-                &term.inner.active,
+                &term.inner.pane.active,
                 &viewport,
-                &mut term.inner.viewport_offset,
+                &mut term.inner.view.viewport_offset,
                 5
             ) > 0
         );
@@ -417,14 +420,17 @@ mod tests {
         term.process(b"old\r\nnewer\r\nkeep\r\nstill\r\nlast");
         term.process(b"\x1b[1Uother page");
         term.set_scrollback_policy(1);
-        assert!(term.active.grid.rows.len() > 4);
+        assert!(term.pane.active.grid.rows.len() > 4);
 
         term.process(b"\x1b[!p");
 
-        assert!(term.active.page_memory.is_none());
-        assert_eq!(term.active.grid.total_popped, 1);
-        assert_eq!(term.active.grid.rows.len(), 4);
-        assert_eq!(term.active.grid.rows[0].cells.concat().trim_end(), "newer");
+        assert!(term.pane.active.page_memory.is_none());
+        assert_eq!(term.pane.active.grid.total_popped, 1);
+        assert_eq!(term.pane.active.grid.rows.len(), 4);
+        assert_eq!(
+            term.pane.active.grid.rows[0].cells.concat().trim_end(),
+            "newer"
+        );
         assert_eq!(term.row_text(2).trim_end(), "last");
     }
 
@@ -439,6 +445,7 @@ mod tests {
         term.process(b"\x1b[1U");
         assert_eq!(term.row_text(0).trim_end(), "B");
         let anchors: Vec<_> = term
+            .pane
             .active
             .images
             .values()
@@ -453,7 +460,7 @@ mod tests {
             let mut term = TestTerm::new(12, 6, 100, 16, 8);
             term.process(b"\x1b]133;A\x07first\x1b]133;D;3\x07");
             term.process(b"\x1b[1U\x1b[H\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07out");
-            assert_eq!(term.metadata.current_prompt_row, Some(6));
+            assert_eq!(term.pane.metadata.current_prompt_row, Some(6));
             if resize_while_in_alternate {
                 term.process(b"\x1b[?47h");
             }
@@ -464,9 +471,9 @@ mod tests {
             }
             term.process(b"\x1b]133;D;7\x07");
 
-            assert_eq!(term.metadata.current_prompt_row, Some(8));
-            assert!(!term.metadata.command_metas.contains_key(&6));
-            let meta = &term.metadata.command_metas[&8];
+            assert_eq!(term.pane.metadata.current_prompt_row, Some(8));
+            assert!(!term.pane.metadata.command_metas.contains_key(&6));
+            let meta = &term.pane.metadata.command_metas[&8];
             assert_eq!((meta.command_row, meta.command_col), (Some(8), Some(2)));
             assert_eq!((meta.output_row, meta.output_col), (Some(9), Some(0)));
             assert_eq!((meta.finished_row, meta.finished_col), (Some(9), Some(3)));

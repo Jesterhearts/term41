@@ -105,6 +105,116 @@ pub struct Grid {
     pub(crate) default_bg_source: ColorSource,
 }
 
+/// Exact rectangular span of mutated cells in absolute grid rows or document
+/// rows, with a uniform cell column scale (`1` normal, `2` double-width).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MutatedCellSpan<R> {
+    pub(crate) rows: Range<R>,
+    pub(crate) cols: Range<usize>,
+    pub(crate) scale: u8,
+}
+
+/// Cell/row mutation region tracked during an action when multiple views exist.
+///
+/// Spans are run-length merged only when exact (adjacent/overlapping columns
+/// on the same row with the same scale, or adjacent rows with identical column
+/// range and scale), so multi-row edits with differing column spans never
+/// falsely mark untouched cells as damaged.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct MutatedRegion {
+    pub(crate) cell_spans: Vec<MutatedCellSpan<usize>>,
+    /// Wrap-padding tail spans `(wrap_end..row_len)` exposed when a write lands
+    /// past `wrap_end` on a wrapped row. These only affect selections that
+    /// continue past the row onto a subsequent row.
+    pub(crate) wrap_padding_spans: Vec<MutatedCellSpan<usize>>,
+    pub(crate) full_rows: Vec<Range<usize>>,
+}
+
+impl MutatedRegion {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cell_spans.is_empty()
+            && self.wrap_padding_spans.is_empty()
+            && self.full_rows.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.cell_spans.clear();
+        self.wrap_padding_spans.clear();
+        self.full_rows.clear();
+    }
+}
+
+fn push_merged_span(
+    spans: &mut Vec<MutatedCellSpan<usize>>,
+    absolute_row: usize,
+    cols: Range<usize>,
+    scale: u8,
+) {
+    if let Some(last) = spans.last_mut()
+        && last.scale == scale
+    {
+        if last.rows.start == absolute_row
+            && last.rows.end == absolute_row + 1
+            && cols.start <= last.cols.end
+            && last.cols.start <= cols.end
+        {
+            last.cols.start = last.cols.start.min(cols.start);
+            last.cols.end = last.cols.end.max(cols.end);
+            return;
+        }
+        if last.cols == cols {
+            if last.rows.contains(&absolute_row) {
+                return;
+            }
+            if last.rows.end == absolute_row {
+                last.rows.end = absolute_row + 1;
+                return;
+            }
+            if absolute_row + 1 == last.rows.start {
+                last.rows.start = absolute_row;
+                return;
+            }
+        }
+    }
+    // Fold a completed trailing span into its predecessor when both cover
+    // the exact same column range and scale on adjacent rows (for example,
+    // per-cell writes advancing row by row).
+    if spans.len() >= 2 {
+        let last_idx = spans.len() - 1;
+        let prev_idx = last_idx - 1;
+        let can_fold = spans[prev_idx].scale == spans[last_idx].scale
+            && spans[prev_idx].cols == spans[last_idx].cols
+            && (spans[prev_idx].rows.end == spans[last_idx].rows.start
+                || spans[last_idx].rows.end == spans[prev_idx].rows.start);
+        if can_fold {
+            let tail = spans.pop().unwrap();
+            let prev = &mut spans[prev_idx];
+            prev.rows.start = prev.rows.start.min(tail.rows.start);
+            prev.rows.end = prev.rows.end.max(tail.rows.end);
+            if prev.scale == scale && prev.cols == cols {
+                if prev.rows.contains(&absolute_row) {
+                    return;
+                }
+                if prev.rows.end == absolute_row {
+                    prev.rows.end = absolute_row + 1;
+                    return;
+                }
+                if absolute_row + 1 == prev.rows.start {
+                    prev.rows.start = absolute_row;
+                    return;
+                }
+            }
+        }
+    }
+    spans.push(MutatedCellSpan {
+        rows: absolute_row..absolute_row + 1,
+        cols,
+        scale,
+    });
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct GridEditJournal {
     /// A write can touch sized text outside the cursor row.
@@ -119,6 +229,15 @@ pub(crate) struct GridEditJournal {
     pub(crate) cell_watch: Option<CellWatch>,
     pub(crate) document_offset: u64,
     pub(crate) damaged_rows: Vec<RowDamage>,
+    /// Whether detached views require tracking exact mutated absolute rows.
+    pub(crate) track_mutated_rows: bool,
+    /// Bounding region of absolute grid rows (or narrow columns on a single
+    /// row) whose cells were written or erased during the current action.
+    pub(crate) mutated_rows: MutatedRegion,
+    /// Sized-text cell ranges `(document_row, columns)` erased by a
+    /// height-shrinking resize on this screen (active grid and archive),
+    /// propagated to attached views.
+    pub(crate) erased_sized_cells: Vec<(u64, Range<usize>)>,
     /// Prompt row and half-open command cell range in absolute grid
     /// coordinates.
     pub(crate) command_cells: Option<(u64, Range<(u64, u32)>)>,
@@ -144,6 +263,75 @@ pub(crate) struct RowDamage {
 }
 
 impl GridEditJournal {
+    #[inline]
+    pub(crate) fn record_mutated_row(
+        &mut self,
+        absolute_row: usize,
+    ) {
+        if !self.track_mutated_rows {
+            return;
+        }
+        let region = &mut self.mutated_rows;
+        if let Some(last) = region.full_rows.last_mut() {
+            if last.contains(&absolute_row) {
+                return;
+            }
+            if absolute_row == last.end {
+                last.end = absolute_row + 1;
+                return;
+            }
+            if absolute_row + 1 == last.start {
+                last.start = absolute_row;
+                return;
+            }
+        }
+        region.full_rows.push(absolute_row..absolute_row + 1);
+    }
+
+    #[inline]
+    pub(crate) fn record_mutated_cells(
+        &mut self,
+        absolute_row: usize,
+        cols: Range<usize>,
+        columns_per_cell: u8,
+    ) {
+        if !self.track_mutated_rows || cols.is_empty() {
+            return;
+        }
+        let scale = columns_per_cell.max(1);
+        let region = &mut self.mutated_rows;
+        if region
+            .full_rows
+            .last()
+            .is_some_and(|range| range.contains(&absolute_row))
+        {
+            return;
+        }
+        push_merged_span(&mut region.cell_spans, absolute_row, cols, scale);
+    }
+
+    #[inline]
+    pub(crate) fn record_wrap_padding_cells(
+        &mut self,
+        absolute_row: usize,
+        cols: Range<usize>,
+        columns_per_cell: u8,
+    ) {
+        if !self.track_mutated_rows || cols.is_empty() {
+            return;
+        }
+        let scale = columns_per_cell.max(1);
+        let region = &mut self.mutated_rows;
+        if region
+            .full_rows
+            .last()
+            .is_some_and(|range| range.contains(&absolute_row))
+        {
+            return;
+        }
+        push_merged_span(&mut region.wrap_padding_spans, absolute_row, cols, scale);
+    }
+
     pub(crate) fn record_damage(
         &mut self,
         row: u64,
@@ -285,7 +473,9 @@ impl Grid {
         &mut self,
         local: usize,
     ) {
-        let document = self.edits.document_offset + (self.total_popped + local) as u64;
+        let absolute = self.total_popped + local;
+        self.edits.record_mutated_row(absolute);
+        let document = self.edits.document_offset + absolute as u64;
         self.edits.record_damage(document, 0..usize::MAX, 1);
     }
 
@@ -295,11 +485,41 @@ impl Grid {
         local: usize,
         mut columns: Range<usize>,
     ) {
+        if columns.is_empty() {
+            return;
+        }
+        if self.edits.track_mutated_rows {
+            let absolute = self.total_popped + local;
+            let mut mutated_cols = columns.clone();
+            let mut columns_per_cell = 1u8;
+            let mut wrap_padding_cols = None;
+            if let Some(row) = self.rows.get(local) {
+                columns_per_cell = row.line_attr.text_layout().0.columns_per_cell().max(1);
+                if row.has_wide_cells {
+                    mutated_cols = row.expand_grapheme_erase_range(mutated_cols);
+                }
+                if row.wrapped
+                    && let Some(end) = row.wrap_end
+                    && mutated_cols.end > end
+                {
+                    // Keep wrap-padding damage separate from the actual cell
+                    // edit range so selections ending on this row are not
+                    // cleared when an untouched padding tail is exposed.
+                    wrap_padding_cols = Some(mutated_cols.start.min(end)..row.cells.len());
+                }
+            }
+            self.edits
+                .record_mutated_cells(absolute, mutated_cols, columns_per_cell);
+            if let Some(wrap_cols) = wrap_padding_cols {
+                self.edits
+                    .record_wrap_padding_cells(absolute, wrap_cols, columns_per_cell);
+            }
+        }
         let Some(watch) = &self.edits.cell_watch else {
             return;
         };
         let document = self.edits.document_offset + (self.total_popped + local) as u64;
-        if !watch.rows.contains(&document) || columns.is_empty() {
+        if !watch.rows.contains(&document) {
             return;
         }
         let mut columns_per_cell = 1;

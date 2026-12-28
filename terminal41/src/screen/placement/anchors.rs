@@ -165,12 +165,12 @@ mod tests {
         term.process(b"\x1b[6;1H");
         let id = place_test_image(&mut term, 4, 0, 16);
         term.process(b"\r\nabc\r\ndef");
-        assert!(term.active.images.current.get().is_none());
-        assert_eq!(term.active.images[&id].row, 2);
+        assert!(term.pane.active.images.current.get().is_none());
+        assert_eq!(term.pane.active.images[&id].row, 2);
         term.process(b"\r\nmore");
-        assert_eq!(term.active.images[&id].row, 1);
+        assert_eq!(term.pane.active.images[&id].row, 1);
         term.process(b"\r\n\x1b[HX");
-        assert!(!term.active.images.contains_key(&id));
+        assert!(!term.pane.active.images.contains_key(&id));
     }
 
     #[test]
@@ -181,12 +181,12 @@ mod tests {
         for placement in 2..=PLACEMENTS {
             term.process(format!("\x1b_Ga=p,i=7,p={placement},C=1,q=2\x1b\\").as_bytes());
         }
-        assert_eq!(term.active.images.len(), PLACEMENTS);
+        assert_eq!(term.pane.active.images.len(), PLACEMENTS);
 
         term.process(b"\x1b[6;1H\n\x1b[4;1Htext");
-        assert!(term.active.images.current.get().is_none());
-        assert_eq!(term.active.images.len(), PLACEMENTS);
-        assert!(term.active.images.values().all(|image| image.row == 3));
+        assert!(term.pane.active.images.current.get().is_none());
+        assert_eq!(term.pane.active.images.len(), PLACEMENTS);
+        assert!(term.pane.active.images.values().all(|image| image.row == 3));
     }
 
     #[test]
@@ -195,19 +195,19 @@ mod tests {
         let inside = place_test_image(&mut term, 5, 0, 16);
         let footer = place_test_image(&mut term, 7, 0, 16);
         term.process(b"\x1b[2S\x1b[2;5r\x1b[S");
-        assert_eq!(term.active.images[&inside].row, 2);
-        assert_eq!(term.active.images[&footer].row, 5);
+        assert_eq!(term.pane.active.images[&inside].row, 2);
+        assert_eq!(term.pane.active.images[&footer].row, 5);
     }
 
     #[test]
     fn insertion_after_scroll_changes_the_next_cut() {
         let mut term = TestTerm::new(8, 6, 0, 16, 8);
         let old = place_test_image(&mut term, 5, 0, 16);
-        term.active.images.trim_front(2);
+        term.pane.active.images.trim_front(2);
         let new = place_test_image(&mut term, 0, 0, 16);
-        term.active.images.trim_front(1);
-        assert!(!term.active.images.contains_key(&new));
-        assert_eq!(term.active.images[&old].row, 2);
+        term.pane.active.images.trim_front(1);
+        assert!(!term.pane.active.images.contains_key(&new));
+        assert_eq!(term.pane.active.images[&old].row, 2);
     }
 
     #[test]
@@ -215,7 +215,7 @@ mod tests {
         let mut term = TestTerm::new(8, 6, 0, 16, 8);
         let root = place_test_image(&mut term, 3, 0, 32);
         let child = place_test_image(&mut term, 0, 0, 16);
-        let images = &mut term.active.images;
+        let images = &mut term.pane.active.images;
         let image = images.get_mut(&root).unwrap();
         let pixels = image.kind.inline_pixels().unwrap().clone();
         image.kind = PlacementKind::Sixel(
@@ -273,7 +273,7 @@ mod tests {
                 for i in 0..count {
                     place_test_image(&mut term, 9000 + i, 0, 16);
                 }
-                let images = &mut term.active.images;
+                let images = &mut term.pane.active.images;
                 let start = Instant::now();
                 if deferred {
                     for _ in 0..8000 {

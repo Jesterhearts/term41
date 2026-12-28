@@ -624,13 +624,13 @@ mod page_tests {
             let mut term = TestTerm::new(10, 6, 100, 16, 8);
             term.allow_host_resize();
             term.process(b"\x1b[1 P\x1b[36t\x1b[3 P\x1b[6;4H\n");
-            let page = term.active.page_memory.as_ref().unwrap();
+            let page = term.pane.active.page_memory.as_ref().unwrap();
             assert_eq!((page.active_page, page.display_top), (2, 1));
             assert_eq!(term.cursor(), (5, 3));
 
             term.process(sequence);
 
-            let page = term.active.page_memory.as_ref().unwrap();
+            let page = term.pane.active.page_memory.as_ref().unwrap();
             assert_eq!(page.active_page, expected_page, "{sequence:?}");
             assert_eq!(page.display_top, u32::from(!home), "{sequence:?}");
             assert_eq!(

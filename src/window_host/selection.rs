@@ -177,7 +177,7 @@ pub(crate) fn copy_active_selection_to_clipboard(
     };
     let clear = clear_after_copy.then(|| (selection, text.clone()));
     let started = start_clipboard_copy(
-        &terminal.clipboard,
+        &terminal.pane().clipboard,
         &host.render.event_proxy,
         tab_id,
         kind,
@@ -655,7 +655,7 @@ pub(super) fn finish_mouse_selection(
                 captured_or_live_text(target, &terminal, presented)
             };
             if let Some(text) = text {
-                terminal.clipboard.set_primary_selection(text);
+                terminal.pane().clipboard.set_primary_selection(text);
             } else {
                 terminal.clear_selection();
             }
@@ -1036,7 +1036,7 @@ pub(super) fn terminal_output_is_synchronized(
     target: &InputEndpoint,
     terminal: &terminal41::Terminal,
 ) -> bool {
-    terminal41::host::synchronized_update_active(terminal.modes.synchronized_update_since)
+    terminal41::host::synchronized_update_active(terminal.pane().modes.synchronized_update_since())
         || target
             .snapshot_output
             .lock()

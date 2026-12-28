@@ -275,12 +275,13 @@ mod tests {
             term.resize(5, 8);
             term.process(b"\x1b]133;D;1;term41=local\x07\x1b]133;A;term41=local;zsh=2\x07$ \x1b]133;B;term41=local\x07");
             assert_eq!(term.effects.command_finished, Some(1));
-            let doc = command_block_document(&term.active, &term.metadata.command_metas);
+            let doc = command_block_document(&term.pane.active, &term.pane.metadata.command_metas);
             assert_eq!(doc.blocks.len(), 2);
             assert_eq!(doc.blocks[0].state, CommandBlockState::Failed);
             assert_eq!(doc.blocks[0].exit_status, Some(1));
             assert_eq!(
-                crate::prompt::navigation_prompt_rows(&term.active, |exit| exit == Some(1)).next(),
+                crate::prompt::navigation_prompt_rows(&term.pane.active, |exit| exit == Some(1))
+                    .next(),
                 Some(doc.blocks[0].prompt.rendered_row)
             );
             assert!(doc.blocks[0].duration.is_some());
@@ -297,7 +298,7 @@ mod tests {
               \x1b]133;C;term41=local\x07welcome\r\n\
               \x1b]633;A\x07> \x1b]633;B\x07false\r\n\x1b]633;C\x07\x1b]633;D;1\x07",
         );
-        let doc = command_block_document(&term.active, &term.metadata.command_metas);
+        let doc = command_block_document(&term.pane.active, &term.pane.metadata.command_metas);
         assert_eq!(doc.blocks.len(), 2);
         assert_eq!(doc.blocks[0].exit_status, None);
         assert_eq!(doc.blocks[0].duration, None);
@@ -313,18 +314,25 @@ mod tests {
             b"\x1b]133;A;term41=local;bash=1\x07$ \x1b]133;B;term41=local\x07echo one\
                        \x1b]633;C\x07\r\n\x1b]133;C;term41=local\x07one",
         );
-        let prompt = term.metadata.current_prompt_row.unwrap();
-        let start = term.metadata.command_metas[&prompt].started_at.unwrap();
+        let prompt = term.pane.metadata.current_prompt_row.unwrap();
+        let start = term.pane.metadata.command_metas[&prompt]
+            .started_at
+            .unwrap();
         term.process(
             b"\x1b[?1049h\x1b[?1049l\x1b]633;B\x07\x1b]133;C\x07\x1b]633;D;1\x07\
                        \x1b]133;D;9;term41=wrong\x07\x1b]133;D;bad;term41=local\x07 two",
         );
-        let running = command_block_document(&term.active, &term.metadata.command_metas);
+        let running = command_block_document(&term.pane.active, &term.pane.metadata.command_metas);
         assert_eq!(running.blocks[0].state, CommandBlockState::Running);
-        assert_eq!(term.metadata.command_metas[&prompt].started_at, Some(start));
+        assert_eq!(
+            term.pane.metadata.command_metas[&prompt].started_at,
+            Some(start)
+        );
         assert_eq!(term.effects.command_finished, None);
         term.process(b"\x1b]133;D;0;term41=local\x07");
-        let end = term.metadata.command_metas[&prompt].finished_at.unwrap();
+        let end = term.pane.metadata.command_metas[&prompt]
+            .finished_at
+            .unwrap();
         assert_eq!(term.effects.command_finished.take(), Some(0));
         term.process(b"tail\x1b]633;C\x07\x1b]133;D;7\x07\x1b]133;B\x07");
         for archived in [false, true] {
@@ -333,7 +341,7 @@ mod tests {
                     b"\r\n\x1b]633;A\x07$ \x1b]633;B\x07next\r\n\x1b]633;C\x07out\x1b]633;D;1\x07",
                 );
             }
-            let doc = command_block_document(&term.active, &term.metadata.command_metas);
+            let doc = command_block_document(&term.pane.active, &term.pane.metadata.command_metas);
             let block = &doc.blocks[0];
             assert_eq!(block.duration, Some(end.duration_since(start)));
             assert_eq!(block.state, CommandBlockState::Succeeded);
@@ -366,13 +374,15 @@ mod tests {
                     term.process(b"\x1b]133;A\x07$ next");
                     term.resize(8, 8);
                 }
-                let doc = command_block_document(&term.active, &term.metadata.command_metas);
+                let doc =
+                    command_block_document(&term.pane.active, &term.pane.metadata.command_metas);
                 let block = &doc.blocks[0];
                 assert_eq!(block.prompt.active_abs_row.is_none(), archived);
                 assert_eq!(block.exit_status, expected);
-                let mut matches = crate::prompt::navigation_prompt_rows(&term.active, |status| {
-                    status == expected
-                });
+                let mut matches =
+                    crate::prompt::navigation_prompt_rows(&term.pane.active, |status| {
+                        status == expected
+                    });
                 assert_eq!(matches.next(), Some(block.prompt.rendered_row));
             }
         }
@@ -394,18 +404,18 @@ mod tests {
             term.process(
                 format!("\x1b]133;A\x07$ \x1b]{marker}\x07{cells}\x1b]633;E;other\x07").as_bytes(),
             );
-            let metas = &term.metadata.command_metas;
-            let prompt = command_block_document(&term.active, metas).blocks[0].prompt;
+            let metas = &term.pane.metadata.command_metas;
+            let prompt = command_block_document(&term.pane.active, metas).blocks[0].prompt;
             assert_eq!(
-                rerun_text_for_prompt(prompt, metas, &term.active).as_deref(),
+                rerun_text_for_prompt(prompt, metas, &term.pane.active).as_deref(),
                 expected,
                 "{marker}: {cells:?}"
             );
             term.process(b"\r\n\x1b]133;C\x07\x1b[H$ injected");
-            let metas = &term.metadata.command_metas;
-            let prompt = command_block_document(&term.active, metas).blocks[0].prompt;
+            let metas = &term.pane.metadata.command_metas;
+            let prompt = command_block_document(&term.pane.active, metas).blocks[0].prompt;
             assert_eq!(
-                rerun_text_for_prompt(prompt, metas, &term.active).as_deref(),
+                rerun_text_for_prompt(prompt, metas, &term.pane.active).as_deref(),
                 expected,
                 "{marker}: {cells:?} after overwrite",
             );
@@ -434,10 +444,10 @@ mod tests {
                 if archived {
                     term.process(b"\x1b]133;A\x07$ next");
                 }
-                let metas = &term.metadata.command_metas;
-                let prompt = command_block_document(&term.active, metas).blocks[0].prompt;
+                let metas = &term.pane.metadata.command_metas;
+                let prompt = command_block_document(&term.pane.active, metas).blocks[0].prompt;
                 assert_eq!(prompt.active_abs_row.is_none(), archived);
-                let view = command_block_view_for_prompt(prompt, metas, &term.active);
+                let view = command_block_view_for_prompt(prompt, metas, &term.pane.active);
                 assert_eq!(
                     view.command,
                     Some(super::CommandBlockCommand {
@@ -446,18 +456,22 @@ mod tests {
                     })
                 );
                 assert_eq!(
-                    super::command_text_for_prompt(prompt, metas, &term.active).as_deref(),
+                    super::command_text_for_prompt(prompt, metas, &term.pane.active).as_deref(),
                     Some(command)
                 );
                 assert_eq!(
-                    rerun_text_for_prompt(prompt, metas, &term.active).as_deref(),
+                    rerun_text_for_prompt(prompt, metas, &term.pane.active).as_deref(),
                     authenticated.then_some(command)
                 );
                 let combined = view.command_and_output.as_deref().unwrap();
                 assert!(combined.starts_with(command), "{combined:?}");
                 assert_eq!(
-                    super::super::command_and_output_text_for_prompt(prompt, metas, &term.active)
-                        .as_deref(),
+                    super::super::command_and_output_text_for_prompt(
+                        prompt,
+                        metas,
+                        &term.pane.active
+                    )
+                    .as_deref(),
                     Some(combined),
                 );
                 let mut selection = None;
@@ -465,7 +479,7 @@ mod tests {
                     &mut selection,
                     prompt,
                     metas,
-                    &term.active,
+                    &term.pane.active,
                 );
                 assert!(selection.is_none());
             }
@@ -476,12 +490,12 @@ mod tests {
     fn rewriting_prompt_decoration_keeps_command_cells_selectable() {
         let mut term = TestTerm::new(20, 6, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07echo original\x1b]133;C\x07\x1b[H#");
-        let metas = &term.metadata.command_metas;
-        let prompt = command_block_document(&term.active, metas).blocks[0].prompt;
+        let metas = &term.pane.metadata.command_metas;
+        let prompt = command_block_document(&term.pane.active, metas).blocks[0].prompt;
         let mut selection = None;
-        super::super::select_command_for_prompt(&mut selection, prompt, metas, &term.active);
+        super::super::select_command_for_prompt(&mut selection, prompt, metas, &term.pane.active);
         assert_eq!(
-            crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
+            crate::selection::selection_text(selection.as_ref(), &term.pane.active).as_deref(),
             Some("echo original"),
         );
     }
@@ -492,14 +506,14 @@ mod tests {
         term.set_shell_prompt_token(Some("local"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=local\x07echo original\r\n\x1b]133;C;term41=local\x07output\r\n\x1b]133;D;0;term41=local\x07");
         term.process(b"\x1b]133;C;term41=local\x07unprompted\r\n");
-        assert!(term.metadata.current_prompt_row.is_none());
+        assert!(term.pane.metadata.current_prompt_row.is_none());
         term.process(b"\x1b]133;A\x07$ next");
-        let metas = &term.metadata.command_metas;
-        let view = &command_block_document(&term.active, metas).blocks[0];
+        let metas = &term.pane.metadata.command_metas;
+        let view = &command_block_document(&term.pane.active, metas).blocks[0];
         assert!(view.prompt.active_abs_row.is_none());
         assert!(view.duration.is_some());
         assert_eq!(
-            rerun_text_for_prompt(view.prompt, metas, &term.active).as_deref(),
+            rerun_text_for_prompt(view.prompt, metas, &term.pane.active).as_deref(),
             Some("echo original"),
         );
     }
@@ -511,15 +525,15 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=local\x07echo hello\r\n\x1b]133;C\x07\x1b[8mhidden output\x1b[0m\r\n\x1b]133;D;0\x07");
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07other");
         term.resize(8, 8);
-        let metas = &term.metadata.command_metas;
-        let doc = command_block_document(&term.active, metas);
+        let metas = &term.pane.metadata.command_metas;
+        let doc = command_block_document(&term.pane.active, metas);
         assert_eq!(doc.blocks[0].prompt.active_abs_row, None);
         assert_eq!(
-            rerun_text_for_prompt(doc.blocks[0].prompt, metas, &term.active).as_deref(),
+            rerun_text_for_prompt(doc.blocks[0].prompt, metas, &term.pane.active).as_deref(),
             Some("echo hello")
         );
         assert_eq!(
-            rerun_text_for_prompt(doc.blocks[1].prompt, metas, &term.active),
+            rerun_text_for_prompt(doc.blocks[1].prompt, metas, &term.pane.active),
             None
         );
     }
@@ -538,8 +552,8 @@ mod tests {
                 rendered_row: 0,
                 active_abs_row: Some(0),
             },
-            &term.metadata.command_metas,
-            &term.active,
+            &term.pane.metadata.command_metas,
+            &term.pane.active,
         );
 
         let command = view.command.expect("command text");
@@ -559,8 +573,8 @@ mod tests {
                 rendered_row: 0,
                 active_abs_row: Some(0),
             },
-            &term.metadata.command_metas,
-            &term.active,
+            &term.pane.metadata.command_metas,
+            &term.pane.active,
         );
 
         let command = view.command.expect("command text");
@@ -573,14 +587,14 @@ mod tests {
         let mut term = TestTerm::new(10, 4, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07ab\n\x1b]133;C\x07out0\n\x1b]133;D;1\x07");
         term.process(b"\x1b]133;A\x07$ next");
-        let offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
+        let offset = screen::rendered_scrollback_len(&term.pane.active, &term.inner.pane.viewport);
         term.set_viewport_offset(offset);
         let view = command_block_view_for_screen_row(
-            &term.active,
-            &term.inner.viewport,
+            &term.pane.active,
+            &term.inner.pane.viewport,
             term.viewport_offset(),
             1,
-            &term.metadata.command_metas,
+            &term.pane.metadata.command_metas,
         )
         .expect("completed block prompt");
 
@@ -607,7 +621,8 @@ mod tests {
 
         for width in [20, 8] {
             term.resize(width, 8);
-            let document = command_block_document(&term.active, &term.metadata.command_metas);
+            let document =
+                command_block_document(&term.pane.active, &term.pane.metadata.command_metas);
             let archived = &document.blocks[0];
             assert_eq!(archived.prompt.active_abs_row, None);
             assert_eq!(archived.command.as_ref().unwrap().text, "abcdef");
@@ -623,10 +638,11 @@ mod tests {
     fn stale_live_prompt_ref_does_not_use_archived_status_or_new_metadata() {
         let mut term = TestTerm::new(12, 4, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07one\r\n\x1b]133;C\x07out");
-        let stale =
-            command_block_document(&term.active, &term.metadata.command_metas).blocks[0].prompt;
+        let stale = command_block_document(&term.pane.active, &term.pane.metadata.command_metas)
+            .blocks[0]
+            .prompt;
         term.process(b"\r\n\x1b]133;D;9\x07\x1b]133;A\x07$ \x1b]133;B\x07two\r\n\x1b]133;C\x07");
-        let document = command_block_document(&term.active, &term.metadata.command_metas);
+        let document = command_block_document(&term.pane.active, &term.pane.metadata.command_metas);
         assert_eq!(document.blocks[0].exit_status, Some(9));
         assert_eq!(document.blocks[1].state, CommandBlockState::Running);
         assert_eq!(
@@ -634,7 +650,11 @@ mod tests {
             stale.active_abs_row
         );
 
-        let view = command_block_view_for_prompt(stale, &term.metadata.command_metas, &term.active);
+        let view = command_block_view_for_prompt(
+            stale,
+            &term.pane.metadata.command_metas,
+            &term.pane.active,
+        );
 
         assert_eq!(view.exit_status, None);
         assert_eq!(view.duration, None);
@@ -649,13 +669,14 @@ mod tests {
         let mut term = TestTerm::new(12, 4, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07one\r\n\x1b]133;C\x07out");
         assert_eq!(
-            command_block_document(&term.active, &term.metadata.command_metas).blocks[0].state,
+            command_block_document(&term.pane.active, &term.pane.metadata.command_metas).blocks[0]
+                .state,
             CommandBlockState::Running
         );
 
         term.process(b"\r\n\x1b]133;A\x07$ ");
 
-        let document = command_block_document(&term.active, &term.metadata.command_metas);
+        let document = command_block_document(&term.pane.active, &term.pane.metadata.command_metas);
         let archived = &document.blocks[0];
         assert_eq!(archived.prompt.active_abs_row, None);
         assert_eq!(archived.output.as_deref(), Some("out"));
@@ -671,7 +692,7 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07one\n\x1b]133;C\x07out\n\x1b]133;D;0\x07");
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07two");
 
-        let document = command_block_document(&term.active, &term.metadata.command_metas);
+        let document = command_block_document(&term.pane.active, &term.pane.metadata.command_metas);
 
         assert_eq!(document.blocks.len(), 2);
         assert_eq!(
@@ -705,7 +726,7 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07abcdefghijk");
         term.process(b"\r\n\x1b]133;C\x07");
 
-        let document = command_block_document(&term.active, &term.metadata.command_metas);
+        let document = command_block_document(&term.pane.active, &term.pane.metadata.command_metas);
 
         assert_eq!(document.blocks.len(), 2);
         assert_eq!(
@@ -732,7 +753,7 @@ mod tests {
         let mut term = TestTerm::new(20, 6, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n-l\x1b]133;C\x07");
         let command = |term: &TestTerm| {
-            command_block_document(&term.active, &term.metadata.command_metas).blocks[0]
+            command_block_document(&term.pane.active, &term.pane.metadata.command_metas).blocks[0]
                 .command
                 .as_ref()
                 .unwrap()
@@ -752,7 +773,7 @@ mod tests {
         term.process(b"\r\n\x1b]133;C\x07running");
 
         term.resize(8, 6);
-        let document = command_block_document(&term.active, &term.metadata.command_metas);
+        let document = command_block_document(&term.pane.active, &term.pane.metadata.command_metas);
 
         assert_eq!(document.blocks.len(), 2);
         assert_eq!(
@@ -772,7 +793,7 @@ mod tests {
         term.process(b"\x1b]133;A\x07prompt: \x1b]133;B\x07abcdef");
 
         term.resize(7, 6);
-        let document = command_block_document(&term.active, &term.metadata.command_metas);
+        let document = command_block_document(&term.pane.active, &term.pane.metadata.command_metas);
 
         assert_eq!(document.blocks.len(), 1);
         assert_eq!(
@@ -790,7 +811,7 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07abcdef\x1b]133;C\x07output");
 
         term.resize(8, 6);
-        let document = command_block_document(&term.active, &term.metadata.command_metas);
+        let document = command_block_document(&term.pane.active, &term.pane.metadata.command_metas);
 
         assert_eq!(document.blocks.len(), 1);
         assert_eq!(
@@ -812,10 +833,10 @@ mod tests {
         let mut term = TestTerm::new(12, 4, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07one\n\x1b]133;C\x07out\n\x1b]133;D;0\x07");
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07two");
-        let offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
+        let offset = screen::rendered_scrollback_len(&term.pane.active, &term.inner.pane.viewport);
         term.set_viewport_offset(offset);
 
-        let document = command_block_document(&term.active, &term.metadata.command_metas);
+        let document = command_block_document(&term.pane.active, &term.pane.metadata.command_metas);
         let first = &document.blocks[0];
         let second = &document.blocks[1];
 
@@ -826,8 +847,8 @@ mod tests {
         assert_eq!(
             command_block_for_screen_row(
                 &document,
-                &term.active,
-                &term.inner.viewport,
+                &term.pane.active,
+                &term.inner.pane.viewport,
                 term.viewport_offset(),
                 0
             )

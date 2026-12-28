@@ -151,7 +151,9 @@ fn probe(case: &Value) -> Value {
         term.apply_settings((&config).into());
     }
     if let Some(storage) = case.get("storage") {
-        term.protocol.limits.kitty_graphics_storage_bytes = dimension(storage) as usize;
+        term.with_pane_mut(|pane| {
+            pane.protocol.limits.kitty_graphics_storage_bytes = dimension(storage) as usize;
+        });
     }
     let mut events = Vec::new();
     for step in case["steps"].as_array().expect("steps") {
@@ -203,10 +205,10 @@ fn probe(case: &Value) -> Value {
         for field in observations.as_array().expect("observation list") {
             let field = field.as_str().expect("observation name");
             result[field] = match field {
-                "title" => json!(term.metadata.current_title.as_deref().unwrap_or("")),
-                "pointer" => json!(term.modes.pointer.to_string()),
+                "title" => json!(term.pane().metadata.current_title.as_deref().unwrap_or("")),
+                "pointer" => json!(term.pane().modes.pointer.to_string()),
                 "atPrompt" => json!(matches!(
-                    term.metadata.shell_integration_phase,
+                    term.pane().metadata.shell_integration_phase,
                     terminal41::ShellIntegrationPhase::Prompt
                         | terminal41::ShellIntegrationPhase::Command
                 )),

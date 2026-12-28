@@ -567,7 +567,7 @@ mod tests {
         let mut term = crate::test_support::TestTerm::new(5, 3, 100, 16, 8);
         term.process(b"\x1b[3gABCDE\x1bHX");
 
-        assert!(term.active.tab_stops[4]);
+        assert!(term.pane.active.tab_stops[4]);
         assert_eq!(term.row_text(0), "ABCDE");
         assert_eq!(term.cell_char(1, 0), 'X');
     }
@@ -595,8 +595,8 @@ mod tests {
         for width in [4, 8] {
             term.resize(width, 4);
             let start = start_selection(
-                &term.active,
-                &term.viewport,
+                &term.pane.active,
+                &term.pane.viewport,
                 term.viewport_offset(),
                 0,
                 1,
@@ -605,14 +605,14 @@ mod tests {
             .unwrap();
             let selection = extend_selection(
                 &start,
-                &term.active,
-                &term.viewport,
+                &term.pane.active,
+                &term.pane.viewport,
                 term.viewport_offset(),
                 0,
                 3,
             );
             assert_eq!(
-                selection_text(selection.as_ref(), &term.active).as_deref(),
+                selection_text(selection.as_ref(), &term.pane.active).as_deref(),
                 Some("ABCD\nXYZ\nE"),
             );
         }
@@ -640,7 +640,7 @@ mod tests {
     #[test]
     fn esc_m_above_scroll_top_moves_cursor_up() {
         let mut term = setup_term();
-        term.active.cursor.row = 2;
+        term.pane.active.cursor.row = 2;
         term.process(b"\x1bM");
         assert_eq!(term.cursor_row(), 1);
     }
@@ -652,7 +652,7 @@ mod tests {
         // branch at exactly row 0 of the viewport.
         let mut term = setup_term();
         term.process(b"\x1b[2;4r"); // scroll_top = 1
-        term.active.cursor.row = 0;
+        term.pane.active.cursor.row = 0;
         term.process(b"\x1bM");
         assert_eq!(term.cursor_row(), 0);
     }
@@ -660,8 +660,8 @@ mod tests {
     #[test]
     fn esc_scs_designator_is_ignored() {
         let mut term = setup_term();
-        term.active.cursor.row = 2;
-        term.active.cursor.col = 3;
+        term.pane.active.cursor.row = 2;
+        term.pane.active.cursor.col = 3;
         // ESC ( B designates US-ASCII as G0. Parser should no-op without
         // dropping state or panicking on the `B` byte (which would otherwise
         // land in the unknown-byte arm).
@@ -673,11 +673,11 @@ mod tests {
     #[test]
     fn esc_keypad_modes_set_app_keypad() {
         let mut term = setup_term();
-        assert!(!term.active.app_keypad);
+        assert!(!term.pane.active.app_keypad);
         term.process(b"\x1b=");
-        assert!(term.active.app_keypad);
+        assert!(term.pane.active.app_keypad);
         term.process(b"\x1b>");
-        assert!(!term.active.app_keypad);
+        assert!(!term.pane.active.app_keypad);
         // Cursor must not be affected.
         assert_eq!(term.cursor_row(), 0);
         assert_eq!(term.cursor_col(), 0);
@@ -707,9 +707,12 @@ mod tests {
         assert!(term.row_text(1).trim_end().is_empty());
         assert_eq!(term.row_text(2).trim_end(), "B");
         assert_eq!(term.row_text(3).trim_end(), "D");
-        assert_eq!(row_display_cols(&term.active, &term.viewport, 1), TEST_COLS);
         assert_eq!(
-            row_display_cols(&term.active, &term.viewport, 2),
+            row_display_cols(&term.pane.active, &term.pane.viewport, 1),
+            TEST_COLS
+        );
+        assert_eq!(
+            row_display_cols(&term.pane.active, &term.pane.viewport, 2),
             TEST_COLS / 2
         );
     }
@@ -863,20 +866,20 @@ mod tests {
         let mut term = setup_term();
         term.process(b"\x1b(0");
         assert_eq!(
-            term.active.charset.designated(GraphicSetSlot::G0),
+            term.pane.active.charset.designated(GraphicSetSlot::G0),
             CharacterSet::DecSpecialGraphics
         );
         // DECSTR should reset charset state.
         term.process(b"\x1b[!p");
         assert_eq!(
-            term.active.charset.designated(GraphicSetSlot::G0),
+            term.pane.active.charset.designated(GraphicSetSlot::G0),
             CharacterSet::Ascii
         );
         assert_eq!(
-            term.active.charset.designated(GraphicSetSlot::G1),
+            term.pane.active.charset.designated(GraphicSetSlot::G1),
             CharacterSet::Ascii
         );
-        assert_eq!(term.active.charset.gl_slot(), GraphicSetSlot::G0);
+        assert_eq!(term.pane.active.charset.gl_slot(), GraphicSetSlot::G0);
     }
 
     #[test]
@@ -884,25 +887,25 @@ mod tests {
         let mut term = setup_term();
         term.process(b"\x1b(0\x1b)0\x0E");
         assert_eq!(
-            term.active.charset.designated(GraphicSetSlot::G0),
+            term.pane.active.charset.designated(GraphicSetSlot::G0),
             CharacterSet::DecSpecialGraphics
         );
         assert_eq!(
-            term.active.charset.designated(GraphicSetSlot::G1),
+            term.pane.active.charset.designated(GraphicSetSlot::G1),
             CharacterSet::DecSpecialGraphics
         );
-        assert_eq!(term.active.charset.gl_slot(), GraphicSetSlot::G1);
+        assert_eq!(term.pane.active.charset.gl_slot(), GraphicSetSlot::G1);
         // RIS should reset everything.
         term.process(b"\x1bc");
         assert_eq!(
-            term.active.charset.designated(GraphicSetSlot::G0),
+            term.pane.active.charset.designated(GraphicSetSlot::G0),
             CharacterSet::Ascii
         );
         assert_eq!(
-            term.active.charset.designated(GraphicSetSlot::G1),
+            term.pane.active.charset.designated(GraphicSetSlot::G1),
             CharacterSet::Ascii
         );
-        assert_eq!(term.active.charset.gl_slot(), GraphicSetSlot::G0);
+        assert_eq!(term.pane.active.charset.gl_slot(), GraphicSetSlot::G0);
     }
 
     #[test]
@@ -913,13 +916,13 @@ mod tests {
         // Switch back to ASCII.
         term.process(b"\x1b(B");
         assert_eq!(
-            term.active.charset.designated(GraphicSetSlot::G0),
+            term.pane.active.charset.designated(GraphicSetSlot::G0),
             CharacterSet::Ascii
         );
         // Restore cursor - should bring back DEC drawing.
         term.process(b"\x1b8");
         assert_eq!(
-            term.active.charset.designated(GraphicSetSlot::G0),
+            term.pane.active.charset.designated(GraphicSetSlot::G0),
             CharacterSet::DecSpecialGraphics
         );
     }
@@ -943,7 +946,7 @@ mod tests {
         let row = term.visible_row(term.cursor_row());
         assert_eq!(row.cells[0].as_str(), "\u{00A1}");
         assert_eq!(row.cells[1].as_str(), "\u{00A1}");
-        assert_eq!(term.active.charset.gl_slot(), GraphicSetSlot::G2);
+        assert_eq!(term.pane.active.charset.gl_slot(), GraphicSetSlot::G2);
     }
 
     #[test]
@@ -962,7 +965,7 @@ mod tests {
         term.process("á".as_bytes());
         let row = term.visible_row(term.cursor_row());
         assert_eq!(row.cells[0].as_str(), "\u{00E1}");
-        assert_eq!(term.active.charset.gr_slot(), GraphicSetSlot::G1);
+        assert_eq!(term.pane.active.charset.gr_slot(), GraphicSetSlot::G1);
     }
 
     #[test]
@@ -970,16 +973,16 @@ mod tests {
         let mut term = setup_term();
         term.process(b"\x1b%@\x1b.A\x1b-A\x1b~"); // G2 and GR (G1) use Latin-1.
         assert_eq!(
-            term.active.charset.designated(GraphicSetSlot::G2),
+            term.pane.active.charset.designated(GraphicSetSlot::G2),
             CharacterSet::IsoLatin1Supplemental
         );
-        assert_eq!(term.active.charset.gr_slot(), GraphicSetSlot::G1);
+        assert_eq!(term.pane.active.charset.gr_slot(), GraphicSetSlot::G1);
         term.process(b"\xa8\x1b*%5\xa8\x1b}\xa8");
         let row = term.visible_row(term.cursor_row());
         assert_eq!(row.cells[0].as_str(), "\u{00A8}");
         assert_eq!(row.cells[1].as_str(), "\u{00A8}");
         assert_eq!(row.cells[2].as_str(), "\u{00A4}");
-        assert_eq!(term.active.charset.gr_slot(), GraphicSetSlot::G2);
+        assert_eq!(term.pane.active.charset.gr_slot(), GraphicSetSlot::G2);
     }
 
     #[test]
@@ -1057,7 +1060,7 @@ mod tests {
     #[test]
     fn ind_moves_cursor_down() {
         let mut term = setup_term();
-        term.active.cursor.col = 5;
+        term.pane.active.cursor.col = 5;
         term.process(b"\x1bD");
         assert_eq!(term.cursor_row(), 1);
         assert_eq!(term.cursor_col(), 5); // col preserved
@@ -1066,17 +1069,17 @@ mod tests {
     #[test]
     fn ind_at_scroll_bottom_scrolls_up() {
         let mut term = setup_term();
-        term.active.cursor.row = term.active.scroll_bottom;
-        let rows_before = term.active.grid.rows.len();
+        term.pane.active.cursor.row = term.pane.active.scroll_bottom;
+        let rows_before = term.pane.active.grid.rows.len();
         term.process(b"\x1bD");
-        assert_eq!(term.cursor_row(), term.active.scroll_bottom);
-        assert!(term.active.grid.rows.len() > rows_before);
+        assert_eq!(term.cursor_row(), term.pane.active.scroll_bottom);
+        assert!(term.pane.active.grid.rows.len() > rows_before);
     }
 
     #[test]
     fn nel_moves_to_col_0_of_next_line() {
         let mut term = setup_term();
-        term.active.cursor.col = 5;
+        term.pane.active.cursor.col = 5;
         term.process(b"\x1bE");
         assert_eq!(term.cursor_row(), 1);
         assert_eq!(term.cursor_col(), 0);
@@ -1206,7 +1209,7 @@ mod tests {
         term.process(b"MAIN\x1b[2$~\x1b[1$}STATUS\x1b[?2l\x1bHx\x1b<\x1b[0$}");
         assert_eq!(term.cursor(), (0, 4));
         assert_eq!(term.row_text(0), "MAIN    ");
-        let status = term.active.status_line.as_ref().unwrap();
+        let status = term.pane.active.status_line.as_ref().unwrap();
         assert_eq!(status.row.cells().concat(), "xTATUS  ");
     }
 
@@ -1217,7 +1220,7 @@ mod tests {
         term.process(b"x\x1bA\x1bB\x1bI\x1bCy\x1b<\x1b[0$}");
         assert_eq!(term.cursor(), (0, 2));
         assert_eq!(term.row_text(0), "MAIN");
-        let status = term.active.status_line.as_ref().unwrap();
+        let status = term.pane.active.status_line.as_ref().unwrap();
         assert_eq!(status.row.cells().concat(), "ABxy");
     }
 
@@ -1303,7 +1306,7 @@ mod tests {
             assert_eq!(term.cursor(), (1, 4));
             assert_eq!(term.row_text(0), "MAIN    ");
             assert_eq!(term.row_text(1), "NEXT    ");
-            let status = term.active.status_line.as_ref().unwrap();
+            let status = term.pane.active.status_line.as_ref().unwrap();
             assert_eq!(status.row.cells().concat(), "ST      ");
         }
     }
@@ -1314,7 +1317,7 @@ mod tests {
         let mut term = setup_term();
         term.process(b"\x1b[?2l\x1bF");
         assert_eq!(
-            term.active.charset.designated(GraphicSetSlot::G0),
+            term.pane.active.charset.designated(GraphicSetSlot::G0),
             CharacterSet::DecSpecialGraphics
         );
     }
@@ -1325,7 +1328,7 @@ mod tests {
         term.process(b"\x1b[?2l\x1bF");
         term.process(b"\x1bG");
         assert_eq!(
-            term.active.charset.designated(GraphicSetSlot::G0),
+            term.pane.active.charset.designated(GraphicSetSlot::G0),
             CharacterSet::Ascii
         );
     }

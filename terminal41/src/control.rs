@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::Terminal;
+use crate::PaneCore;
 use crate::TerminalEffects;
 use crate::TerminalModes;
 use crate::TerminalProtocolState;
@@ -15,7 +15,7 @@ pub(crate) struct ScreenBuffers<'a> {
     pub active: &'a mut crate::Screen,
     pub stash: &'a mut crate::Screen,
     pub viewport: &'a mut crate::Viewport,
-    pub primary_scroll_offset: Option<&'a mut u32>,
+    pub views: &'a mut [crate::ClientView],
     pub default_status_display: &'a mut crate::StatusDisplayKind,
     pub cell_width: u32,
     pub cell_height: u32,
@@ -53,42 +53,44 @@ pub(crate) struct ControlState<'a> {
 }
 
 impl<'a> ControlState<'a> {
-    pub fn new(terminal: &'a mut Terminal) -> Self {
-        terminal.sync_scrollback_reset_epoch();
-        let legacy_emoji_compatibility = crate::apply::emoji_policy(terminal);
+    pub fn new(
+        pane: &'a mut PaneCore,
+        views: &'a mut [crate::ClientView],
+    ) -> Self {
+        let legacy_emoji_compatibility = crate::apply::emoji_policy(pane);
         Self {
             screens: ScreenBuffers {
-                active: &mut terminal.active,
-                stash: &mut terminal.stash,
-                viewport: &mut terminal.viewport,
-                primary_scroll_offset: Some(&mut terminal.viewport_offset),
-                default_status_display: &mut terminal.default_status_display,
-                cell_width: terminal.metrics.cell_width,
-                cell_height: terminal.metrics.cell_height,
+                active: &mut pane.active,
+                stash: &mut pane.stash,
+                viewport: &mut pane.viewport,
+                views,
+                default_status_display: &mut pane.default_status_display,
+                cell_width: pane.metrics.cell_width,
+                cell_height: pane.metrics.cell_height,
             },
             cursor: CursorStyles {
-                default: terminal.default_cursor_style,
-                current: &mut terminal.cursor_style,
-                saved_alt: &mut terminal.saved_alt_cursor_style,
+                default: pane.default_cursor_style,
+                current: &mut pane.cursor_style,
+                saved_alt: &mut pane.saved_alt_cursor_style,
             },
             colors: TerminalColors {
-                stack: &mut terminal.colors.color_stack,
-                palette: &mut terminal.colors.palette,
-                base: &terminal.colors.base_palette,
-                dec: &mut terminal.colors.dec_color,
-                overrides: &mut terminal.colors.runtime_colors,
+                stack: &mut pane.colors.color_stack,
+                palette: &mut pane.colors.palette,
+                base: &pane.colors.base_palette,
+                dec: &mut pane.colors.dec_color,
+                overrides: &mut pane.colors.runtime_colors,
             },
-            modes: &mut terminal.modes,
+            modes: &mut pane.modes,
             legacy_emoji_compatibility,
-            view_hidden: terminal.view_hidden,
-            keyboard: &mut terminal.kitty_keyboard,
-            metadata: &mut terminal.metadata,
-            protocol: &mut terminal.protocol,
-            shell_prompt_trust: &mut terminal.shell_prompt_trust,
-            activity: &mut terminal.activity,
-            images: &mut terminal.images,
-            saved_modes: &mut terminal.saved_private_modes,
-            vt52_cursor_addr: &mut terminal.vt52_cursor_addr,
+            view_hidden: pane.view_hidden,
+            keyboard: &mut pane.kitty_keyboard,
+            metadata: &mut pane.metadata,
+            protocol: &mut pane.protocol,
+            shell_prompt_trust: &mut pane.shell_prompt_trust,
+            activity: &mut pane.activity,
+            images: &mut pane.images,
+            saved_modes: &mut pane.saved_private_modes,
+            vt52_cursor_addr: &mut pane.vt52_cursor_addr,
         }
     }
 
@@ -144,7 +146,7 @@ impl<'a> ControlState<'a> {
                 *default_status_display,
                 palette,
                 None,
-                None,
+                &mut [],
             );
             let rows = total_rows
                 .saturating_sub(screen::status_line_rows(screen))
@@ -264,25 +266,26 @@ pub(crate) fn apply_reset(
 }
 
 pub(crate) fn apply_esc(
-    terminal: &mut Terminal,
+    pane: &mut PaneCore,
+    views: &mut [crate::ClientView],
     action: crate::parser::ParsedEscAction,
     effects: &mut TerminalEffects,
 ) -> crate::dispatch::PendingApplication {
     if matches!(action, crate::parser::ParsedEscAction::HardReset) {
-        ControlState::new(terminal).hard_reset();
+        ControlState::new(pane, views).hard_reset();
         return crate::dispatch::PendingApplication::ResetTextEncoding;
     }
-    let on_alt_screen = terminal.on_alt_screen();
+    let on_alt_screen = pane.on_alt_screen();
     crate::parser::esc_apply(
         action,
-        &mut terminal.active,
-        &terminal.viewport,
+        &mut pane.active,
+        &pane.viewport,
         on_alt_screen,
-        &mut terminal.modes,
-        &terminal.colors.palette,
-        &terminal.colors.dec_color,
+        &mut pane.modes,
+        &pane.colors.palette,
+        &pane.colors.dec_color,
         &mut effects.host_bytes,
-        &mut terminal.vt52_cursor_addr,
+        &mut pane.vt52_cursor_addr,
     );
     crate::dispatch::PendingApplication::None
 }

@@ -12,6 +12,7 @@ extern crate log;
 mod activity;
 mod apply;
 mod charset;
+mod client_view;
 mod color;
 mod conformance;
 mod control;
@@ -36,6 +37,8 @@ mod metadata;
 mod mode;
 mod navigation;
 mod osc;
+mod pane;
+mod pane_session;
 mod parser;
 mod processing;
 /// Shell-integration prompt metadata helpers.
@@ -128,6 +131,8 @@ pub use crate::processing::HostMouse;
 pub use crate::processing::PasteMode;
 pub use crate::processing::TerminalProcessor;
 pub use crate::processing::apply_host_input;
+pub use crate::processing::apply_host_input_to_pane;
+pub use crate::processing::apply_host_input_to_session;
 pub use crate::prompt::trust::ShellHistoryFile;
 pub(crate) use crate::protocol_state::SYNCHRONIZED_UPDATE_TIMEOUT;
 pub use crate::protocol_state::TerminalImageState;
@@ -153,6 +158,13 @@ pub use crate::url::HoveredUrlRow;
 pub use crate::url::is_openable_url;
 
 mod text_size;
+pub use crate::client_view::ClientView;
+pub use crate::pane::GlyphCoverage;
+pub use crate::pane::GridMetricsStamp;
+pub use crate::pane::PaneCore;
+pub use crate::pane::PaneMut;
+pub use crate::pane_session::PaneSession;
+pub use crate::pane_session::ViewId;
 pub use crate::screen::row::CellMeta;
 pub use crate::screen::row::Row;
 pub use crate::selection::SearchMode;
@@ -168,9 +180,8 @@ pub use crate::snapshot::snapshot_at;
 pub use crate::snapshot::snapshot_sticky_prompt;
 pub use crate::snapshot::snapshot_terminal;
 pub use crate::snapshot::sticky_prompt_for_snapshot;
+pub use crate::snapshot::sticky_prompt_for_view_snapshot;
 pub use crate::snapshot::terminal_snapshot_buffer;
-pub use crate::state::GlyphCoverage;
-pub use crate::state::GridMetricsStamp;
 pub use crate::state::Terminal;
 #[cfg(feature = "native-session")]
 pub use crate::thread::TerminalOutputEnd;
@@ -190,7 +201,7 @@ mod terminal_effects_tests {
 
         term.process(b"\x1b[?1h");
 
-        assert!(term.active.app_cursor_keys);
+        assert!(term.pane.active.app_cursor_keys);
         assert!(term.effects.input_context_changed);
     }
 
@@ -211,7 +222,7 @@ mod terminal_effects_tests {
         term.process(b"\x1b]133;B\x07");
 
         assert_eq!(
-            term.metadata.shell_integration_phase,
+            term.pane.metadata.shell_integration_phase,
             ShellIntegrationPhase::Command
         );
         assert!(term.effects.input_context_changed);
@@ -227,7 +238,7 @@ mod terminal_effects_tests {
 
         term.process(report);
         assert!(term.effects.input_context_changed);
-        assert!(term.metadata.current_directory.is_some());
+        assert!(term.pane.metadata.current_directory.is_some());
         term.effects.input_context_changed = false;
         term.process(report);
         assert!(!term.effects.input_context_changed);
@@ -282,13 +293,13 @@ mod terminal_effects_tests {
             term.process(start);
             term.process(b"header\r\n\x1b]133;A\x07p> \x1b]133;B;aid=example\x1b\\");
             assert_eq!(
-                term.metadata.shell_integration_phase,
+                term.pane.metadata.shell_integration_phase,
                 ShellIntegrationPhase::Prompt
             );
             assert!(!term.trusted_shell_prompt());
-            assert_eq!(term.active.archive.blocks().len(), 1);
+            assert_eq!(term.pane.active.archive.blocks().len(), 1);
             assert!(
-                term.active.grid.rows[0]
+                term.pane.active.grid.rows[0]
                     .cells
                     .concat()
                     .starts_with("header")
@@ -301,11 +312,14 @@ mod terminal_effects_tests {
                 term.shell_prompt_history_file(),
                 Some(&crate::ShellHistoryFile::Disabled)
             );
-            assert_eq!(term.active.grid.rows[1].marks.command_start_col, Some(3));
+            assert_eq!(
+                term.pane.active.grid.rows[1].marks.command_start_col,
+                Some(3)
+            );
 
             term.process(b"\x1b]133;C\x07\x1b]133;D;7\x07");
             assert!(!term.trusted_shell_prompt());
-            assert_eq!(term.active.grid.rows[0].marks.exit_status, Some(7));
+            assert_eq!(term.pane.active.grid.rows[0].marks.exit_status, Some(7));
         }
     }
 
@@ -315,10 +329,13 @@ mod terminal_effects_tests {
         term.set_shell_prompt_token(Some("local"));
         term.process(b"\x1b]133;A;term41=wrong;zsh=1\x07p> \x1b]133;B\x07");
         assert_eq!(
-            term.metadata.shell_integration_phase,
+            term.pane.metadata.shell_integration_phase,
             ShellIntegrationPhase::Command
         );
-        assert_eq!(term.active.grid.rows[0].marks.command_start_col, Some(3));
+        assert_eq!(
+            term.pane.active.grid.rows[0].marks.command_start_col,
+            Some(3)
+        );
         assert!(!term.trusted_shell_prompt());
         assert!(!term.has_seen_authenticated_shell_prompt());
     }
@@ -370,7 +387,8 @@ mod terminal_effects_tests {
         assert_eq!(term.last_executed_shell_prompt(), Some(id));
         assert!(!term.shell_prompt_allows_history(id));
         assert!(
-            term.active
+            term.pane
+                .active
                 .grid
                 .rows
                 .iter()
@@ -402,7 +420,7 @@ mod terminal_effects_tests {
         term.process(b"\x1b]133;R;start;term41=local\x07\r\n\x1b]133;R;end;term41=local\x07");
         assert!(term.effects.input_context_changed);
         assert!(term.trusted_shell_prompt());
-        assert!(term.metadata.right_prompt.bounds().is_none());
+        assert!(term.pane.metadata.right_prompt.bounds().is_none());
     }
 }
 
@@ -421,9 +439,9 @@ mod command_block_tests {
         term.process(b"old");
         term.process(b"\x1b]133;A\x07$ ");
 
-        assert_eq!(term.active.archive.blocks().len(), 1);
-        assert!(row_text(&term.active.archive.blocks()[0].grid.rows[0]).starts_with("old"));
-        assert!(row_text(&term.active.grid.rows[0]).starts_with("$ "));
+        assert_eq!(term.pane.active.archive.blocks().len(), 1);
+        assert!(row_text(&term.pane.active.archive.blocks()[0].grid.rows[0]).starts_with("old"));
+        assert!(row_text(&term.pane.active.grid.rows[0]).starts_with("$ "));
     }
 
     #[test]
@@ -434,13 +452,13 @@ mod command_block_tests {
         term.process(b"\x1b]133;A\x07$ prompt");
         term.process(b"\x1b[2J");
 
-        assert_eq!(term.active.archive.blocks().len(), 1);
-        assert!(row_text(&term.active.archive.blocks()[0].grid.rows[0]).starts_with("old"));
-        assert!(row_text(&term.active.grid.rows[0]).trim().is_empty());
+        assert_eq!(term.pane.active.archive.blocks().len(), 1);
+        assert!(row_text(&term.pane.active.archive.blocks()[0].grid.rows[0]).starts_with("old"));
+        assert!(row_text(&term.pane.active.grid.rows[0]).trim().is_empty());
 
         term.process(b"\x1b[3J");
 
-        assert!(term.active.archive.blocks().is_empty());
+        assert!(term.pane.active.archive.blocks().is_empty());
     }
 
     #[test]
@@ -451,8 +469,8 @@ mod command_block_tests {
         term.process(b"alt");
         term.process(b"\x1b]133;A\x07");
 
-        assert!(term.active.archive.blocks().is_empty());
-        assert!(row_text(&term.active.grid.rows[0]).starts_with("alt"));
+        assert!(term.pane.active.archive.blocks().is_empty());
+        assert!(row_text(&term.pane.active.grid.rows[0]).starts_with("alt"));
     }
 
     #[test]
@@ -462,9 +480,9 @@ mod command_block_tests {
         term.process(b"\x1b]133;A\x07");
         term.process(b"\x1b]133;A\x07$ ");
 
-        assert!(term.active.archive.blocks().is_empty());
-        assert!(term.active.grid.rows[0].marks.prompt_start);
-        assert!(row_text(&term.active.grid.rows[0]).starts_with("$ "));
+        assert!(term.pane.active.archive.blocks().is_empty());
+        assert!(term.pane.active.grid.rows[0].marks.prompt_start);
+        assert!(row_text(&term.pane.active.grid.rows[0]).starts_with("$ "));
     }
 
     #[test]
@@ -475,10 +493,10 @@ mod command_block_tests {
         term.process(b"\x1b]133;A\x07$ ");
         term.process(b"\x1b]133;A\x07");
 
-        assert_eq!(term.active.archive.blocks().len(), 2);
-        assert!(row_text(&term.active.archive.blocks()[0].grid.rows[0]).starts_with("old"));
-        assert!(row_text(&term.active.archive.blocks()[1].grid.rows[0]).starts_with("$ "));
-        assert!(term.active.grid.rows[0].marks.prompt_start);
+        assert_eq!(term.pane.active.archive.blocks().len(), 2);
+        assert!(row_text(&term.pane.active.archive.blocks()[0].grid.rows[0]).starts_with("old"));
+        assert!(row_text(&term.pane.active.archive.blocks()[1].grid.rows[0]).starts_with("$ "));
+        assert!(term.pane.active.grid.rows[0].marks.prompt_start);
     }
 
     #[test]
@@ -492,17 +510,17 @@ mod command_block_tests {
         term.process(b"\r\x1b]133;A\x07$ \x1b]133;B\x07abcdefghijk");
         term.process(b"\r\n\x1b]133;C\x07running");
 
-        assert_eq!(term.active.archive.blocks().len(), 1);
-        assert!(row_text(&term.active.archive.blocks()[0].grid.rows[0]).starts_with("$ old"));
+        assert_eq!(term.pane.active.archive.blocks().len(), 1);
+        assert!(row_text(&term.pane.active.archive.blocks()[0].grid.rows[0]).starts_with("$ old"));
         assert!(
-            row_text(&term.active.grid.rows[0]).starts_with("$ abc"),
+            row_text(&term.pane.active.grid.rows[0]).starts_with("$ abc"),
             "{}",
-            row_text(&term.active.grid.rows[0])
+            row_text(&term.pane.active.grid.rows[0])
         );
         assert!(
-            row_text(&term.active.grid.rows[1]).starts_with("ghijk"),
+            row_text(&term.pane.active.grid.rows[1]).starts_with("ghijk"),
             "{}",
-            row_text(&term.active.grid.rows[1])
+            row_text(&term.pane.active.grid.rows[1])
         );
     }
 
@@ -516,10 +534,10 @@ mod command_block_tests {
         term.process(b"\r\x1b]133;A\x07$ \x1b]133;B\x07abcdefghijk");
         term.process(b"\r\n\x1b]133;C\x07running");
 
-        assert_eq!(term.active.archive.blocks().len(), 1);
-        assert!(row_text(&term.active.archive.blocks()[0].grid.rows[0]).starts_with("$ old"));
-        assert!(row_text(&term.active.grid.rows[0]).starts_with("$ abc"));
-        assert!(row_text(&term.active.grid.rows[1]).starts_with("ghijk"));
+        assert_eq!(term.pane.active.archive.blocks().len(), 1);
+        assert!(row_text(&term.pane.active.archive.blocks()[0].grid.rows[0]).starts_with("$ old"));
+        assert!(row_text(&term.pane.active.grid.rows[0]).starts_with("$ abc"));
+        assert!(row_text(&term.pane.active.grid.rows[1]).starts_with("ghijk"));
     }
 
     #[test]
@@ -528,12 +546,12 @@ mod command_block_tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07cd Documents/Projects");
         // Readline reprints PS1, then skips command cells it already painted.
         term.process(b"\r\x1b]133;A\x07$ \x1b]133;B\x07\x1b[21C");
-        assert!(row_text(&term.active.grid.rows[0]).starts_with("$ cd Documents/Projects"));
-        assert!(term.active.archive.blocks().is_empty());
+        assert!(row_text(&term.pane.active.grid.rows[0]).starts_with("$ cd Documents/Projects"));
+        assert!(term.pane.active.archive.blocks().is_empty());
 
         term.process(b"\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
         assert!(
-            row_text(&term.active.archive.blocks()[0].grid.rows[0])
+            row_text(&term.pane.active.archive.blocks()[0].grid.rows[0])
                 .starts_with("$ cd Documents/Projects")
         );
     }
@@ -543,10 +561,10 @@ mod command_block_tests {
         let mut term = TestTerm::new(8, 6, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07abcdefghijk");
         term.process(b"\r\x1b[A\x1b]133;A\x07$ \x1b]133;B\x07\x1b[B\r\x1b[5C");
-        assert!(row_text(&term.active.grid.rows[0]).starts_with("$ abcdef"));
-        assert!(row_text(&term.active.grid.rows[1]).starts_with("ghijk"));
+        assert!(row_text(&term.pane.active.grid.rows[0]).starts_with("$ abcdef"));
+        assert!(row_text(&term.pane.active.grid.rows[1]).starts_with("ghijk"));
         assert_eq!(term.cursor(), (1, 5));
-        assert!(term.active.archive.blocks().is_empty());
+        assert!(term.pane.active.archive.blocks().is_empty());
     }
 
     #[test]
@@ -554,10 +572,10 @@ mod command_block_tests {
         let mut term = TestTerm::new(40, 6, 100, 16, 8);
         term.process(b"\x1b]133;A\x07header\r\n$ \x1b]133;B\x07cd /tmp");
         term.process(b"\r\x1b[A\x1b]133;A\x07header\r\n$ \x1b]133;B\x07\x1b[7C");
-        assert!(row_text(&term.active.grid.rows[0]).starts_with("header"));
-        assert!(row_text(&term.active.grid.rows[1]).starts_with("$ cd /tmp"));
+        assert!(row_text(&term.pane.active.grid.rows[0]).starts_with("header"));
+        assert!(row_text(&term.pane.active.grid.rows[1]).starts_with("$ cd /tmp"));
         assert_eq!(term.cursor(), (1, 9));
-        assert!(term.active.archive.blocks().is_empty());
+        assert!(term.pane.active.archive.blocks().is_empty());
     }
 
     #[test]
@@ -570,14 +588,14 @@ mod command_block_tests {
         term.process(b"\x1b]133;D;130\x07");
         term.process(b"\x1b]133;A\x07$ ");
 
-        assert_eq!(term.active.archive.blocks().len(), 1);
+        assert_eq!(term.pane.active.archive.blocks().len(), 1);
         assert_eq!(
-            term.active.archive.blocks()[0].grid.rows[0]
+            term.pane.active.archive.blocks()[0].grid.rows[0]
                 .marks
                 .exit_status,
             Some(130)
         );
-        assert!(row_text(&term.active.grid.rows[0]).starts_with("$ "));
+        assert!(row_text(&term.pane.active.grid.rows[0]).starts_with("$ "));
     }
 
     #[test]
@@ -587,8 +605,8 @@ mod command_block_tests {
         term.process(b"\x1b]133;A\x07");
         term.process(b"\x1b[4;1H\x1b[Kx");
 
-        assert!(term.active.grid.rows.len() >= 4);
-        assert!(row_text(&term.active.grid.rows[3]).starts_with("x"));
+        assert!(term.pane.active.grid.rows.len() >= 4);
+        assert!(row_text(&term.pane.active.grid.rows[3]).starts_with("x"));
     }
 
     #[test]
@@ -605,7 +623,7 @@ mod command_block_tests {
         term.process(b"\x1b[4;1H");
         term.process(&reported);
         term.process(b"X");
-        assert!(row_text(&term.active.grid.rows[0]).starts_with("$ X"));
+        assert!(row_text(&term.pane.active.grid.rows[0]).starts_with("$ X"));
     }
 
     #[test]
@@ -648,11 +666,11 @@ mod command_block_tests {
         term.process(b"\x1b]133;D;0\x07");
         term.process(b"\x1b]133;A\x07$ two\x1b]133;B\x07");
 
-        assert_eq!(term.active.archive.blocks().len(), 1);
+        assert_eq!(term.pane.active.archive.blocks().len(), 1);
         term.resize(6, 6);
 
-        assert_eq!(term.active.archive.blocks().len(), 1);
-        assert!(row_text(&term.active.archive.blocks()[0].grid.rows[0]).starts_with("$ one"));
+        assert_eq!(term.pane.active.archive.blocks().len(), 1);
+        assert!(row_text(&term.pane.active.archive.blocks()[0].grid.rows[0]).starts_with("$ one"));
     }
 
     #[test]
@@ -691,7 +709,7 @@ mod command_block_tests {
         term.process(b"\x1b]133;A\x07$ y\x1b]133;B\x07");
         term.resize(12, 4);
 
-        let block = &term.active.archive.blocks()[0];
+        let block = &term.pane.active.archive.blocks()[0];
         assert!(block.grid.rows.iter().all(|row| row.len() == 12));
         assert!(
             block
@@ -712,7 +730,7 @@ mod command_block_tests {
         term.process(b"\x1b]133;A\x07$ y\x1b]133;B\x07");
         term.resize(6, 4);
 
-        let block_text = term.active.archive.blocks()[0]
+        let block_text = term.pane.active.archive.blocks()[0]
             .grid
             .rows
             .iter()
@@ -734,7 +752,7 @@ mod emoji_compatibility_tests {
     #[test]
     fn grapheme_negotiation_overrides_legacy_emoji_until_reset() {
         let mut term = TestTerm::new_80x24();
-        term.emoji_compatibility_mode = EmojiCompatibilityMode::On;
+        term.pane.emoji_compatibility_mode = EmojiCompatibilityMode::On;
         term.process(b"\x1b[?2027$p\x1b[?2027h\x1b[?2027$p");
         assert_eq!(term.take_pending_output(), b"\x1b[?2027;2$y\x1b[?2027;1$y");
 
@@ -856,7 +874,7 @@ mod emoji_compatibility_tests {
             ),
         ] {
             let mut term = TestTerm::new_80x24();
-            term.emoji_compatibility_mode = mode;
+            term.pane.emoji_compatibility_mode = mode;
             term.process(prefix);
             term.process("❤\u{FE0F}1\u{FE0F}\u{20E3}X".as_bytes());
 
@@ -924,7 +942,7 @@ mod emoji_compatibility_tests {
         assert_eq!(row.cells[2], " ");
         assert_eq!(row.cells[3], "B");
         assert_eq!(row.meta[0].fg, row.meta[1].fg);
-        assert_ne!(row.meta[0].fg, term.active.pen.fg);
+        assert_ne!(row.meta[0].fg, term.pane.active.pen.fg);
         assert_eq!(term.cursor_col(), 2);
 
         term.process(b"\x1b[2GQ");
@@ -947,7 +965,7 @@ mod emoji_compatibility_tests {
     fn default_emoji_presentation_keeps_the_status_line_continuation() {
         let mut term = TestTerm::new_80x24();
         term.process("\x1b[2$~\x1b[1$}1\u{FE0F}\u{20E3}X".as_bytes());
-        let status = term.active.status_line.as_ref().unwrap();
+        let status = term.pane.active.status_line.as_ref().unwrap();
         assert_eq!(status.row.cells[0], "1\u{FE0F}\u{20E3}");
         assert!(status.row.cells[1].is_empty());
         assert_eq!(status.row.cells[2], "X");
@@ -961,7 +979,7 @@ mod emoji_compatibility_tests {
         config.compatibility.emoji = EmojiCompatibilityMode::Legacy;
         term.apply_settings((&config).into());
         term.process("\x1b[2$~\x1b[1$}\u{2764}\u{FE0F}\x1b[b\u{1F1FA}\x1b[b".as_bytes());
-        let status = term.active.status_line.as_ref().unwrap();
+        let status = term.pane.active.status_line.as_ref().unwrap();
         assert_eq!(status.cursor.col, 6);
         assert_eq!(status.row.cells[1], "\u{2764}\u{FE0F}");
         assert_eq!(status.row.cells[4], "\u{1F1FA}");
@@ -980,7 +998,7 @@ mod emoji_compatibility_tests {
             ("\u{2764}\u{fe0f}", 4),
         ] {
             let mut term = TestTerm::new_80x24();
-            term.emoji_compatibility_mode = EmojiCompatibilityMode::Legacy;
+            term.pane.emoji_compatibility_mode = EmojiCompatibilityMode::Legacy;
             for byte in format!("a{emoji}z\x1b[6n\r\n\x1b[?2027ha{emoji}z\x1b[6n").bytes() {
                 term.process(&[byte]);
             }
@@ -995,7 +1013,7 @@ mod emoji_compatibility_tests {
     #[test]
     fn legacy_emoji_compatibility_keeps_regional_indicators_separate() {
         let mut term = TestTerm::new_80x24();
-        term.emoji_compatibility_mode = EmojiCompatibilityMode::On;
+        term.pane.emoji_compatibility_mode = EmojiCompatibilityMode::On;
         term.process("🇺🇸X".as_bytes());
 
         let cells = &term.visible_row(0).cells;
@@ -1047,7 +1065,7 @@ mod emoji_compatibility_tests {
         let mut term = TestTerm::new_80x24();
         term.process("\x1b[2$~\x1b[1$}\x1b[?2027hＭ\x1b[b".as_bytes());
 
-        let status = term.active.status_line.as_ref().unwrap();
+        let status = term.pane.active.status_line.as_ref().unwrap();
         assert_eq!(status.cursor.col, 4);
         assert_eq!(status.row.cells[0], "Ｍ");
         assert!(status.row.cells[1].is_empty());
@@ -1275,7 +1293,7 @@ mod emoji_compatibility_tests {
     #[test]
     fn off_keeps_normal_cluster_width_even_inside_command_phase() {
         let mut term = TestTerm::new(40, 3, 100, 16, 8);
-        term.emoji_compatibility_mode = EmojiCompatibilityMode::Off;
+        term.pane.emoji_compatibility_mode = EmojiCompatibilityMode::Off;
 
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07");
         term.process(BASH_ZWJ_EMOJI.as_bytes());
@@ -1286,7 +1304,7 @@ mod emoji_compatibility_tests {
     #[test]
     fn on_uses_legacy_width_without_shell_integration() {
         let mut term = TestTerm::new(40, 3, 100, 16, 8);
-        term.emoji_compatibility_mode = EmojiCompatibilityMode::On;
+        term.pane.emoji_compatibility_mode = EmojiCompatibilityMode::On;
 
         term.process(BASH_ZWJ_EMOJI.as_bytes());
 
@@ -1297,7 +1315,10 @@ mod emoji_compatibility_tests {
     fn mode_cycles_in_requested_order() {
         let mut term = TestTerm::new(40, 3, 100, 16, 8);
 
-        assert_eq!(term.emoji_compatibility_mode, EmojiCompatibilityMode::Auto);
+        assert_eq!(
+            term.pane.emoji_compatibility_mode,
+            EmojiCompatibilityMode::Auto
+        );
         assert_eq!(
             term.cycle_emoji_compatibility_mode(),
             EmojiCompatibilityMode::Off

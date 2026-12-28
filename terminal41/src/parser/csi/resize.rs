@@ -79,7 +79,7 @@ pub(super) fn apply(
             let ScreenBuffers {
                 active,
                 viewport,
-                primary_scroll_offset,
+                views,
                 ..
             } = screens;
             let alternate = active.is_alternate;
@@ -91,11 +91,7 @@ pub(super) fn apply(
                 status_display,
                 palette,
                 (!alternate).then_some(metadata),
-                if alternate {
-                    None
-                } else {
-                    primary_scroll_offset
-                },
+                if alternate { &mut [] } else { views },
             );
             None
         }
@@ -189,41 +185,41 @@ fn resize_host_columns(
         active,
         stash,
         viewport,
-        primary_scroll_offset,
+        views,
         ..
     } = screens;
     let old_cols = viewport.cols;
     let alternate = active.is_alternate;
     let host_rows = crate::screen::total_rows(active, viewport);
-    let (active_offset, stash_offset) = if alternate {
-        (None, primary_scroll_offset.as_deref_mut())
-    } else {
-        (primary_scroll_offset.as_deref_mut(), None)
-    };
-    for (screen, primary, scroll_offset) in [
-        (&mut **active, !alternate, active_offset),
-        (&mut **stash, alternate, stash_offset),
-    ] {
-        let rows = host_rows.saturating_sub(screen::status_line_rows(screen));
-        crate::metadata::resize_screen(
-            screen,
-            old_cols,
-            rows,
-            cols,
-            rows,
-            primary.then_some(&mut *metadata),
-            scroll_offset,
-        );
-        if matches!(page_memory, PageMemoryResize::Fit)
-            && let Some(page_rows) = screen::page_rows(screen)
-        {
-            crate::metadata::resize_page_memory(
+    let mut resize_one =
+        |screen: &mut crate::Screen, primary: bool, target_views: &mut [crate::ClientView]| {
+            let rows = host_rows.saturating_sub(screen::status_line_rows(screen));
+            crate::metadata::resize_screen(
                 screen,
-                &Viewport { rows, cols, top: 0 },
-                page_rows,
+                old_cols,
+                rows,
+                cols,
+                rows,
                 primary.then_some(&mut *metadata),
+                target_views,
             );
-        }
+            if matches!(page_memory, PageMemoryResize::Fit)
+                && let Some(page_rows) = screen::page_rows(screen)
+            {
+                crate::metadata::resize_page_memory(
+                    screen,
+                    &Viewport { rows, cols, top: 0 },
+                    page_rows,
+                    primary.then_some(&mut *metadata),
+                );
+            }
+        };
+    if alternate {
+        resize_one(active, false, &mut []);
+        resize_one(stash, true, views);
+    } else {
+        resize_one(active, true, views);
+        resize_one(stash, false, &mut []);
     }
     viewport.cols = cols;
     (cols, host_rows)
@@ -266,7 +262,7 @@ fn resize_screen_lines(
             page_rows.max(new_rows),
             primary.then_some(&mut *metadata),
         );
-        crate::metadata::resize_screen(screen, cols, old_rows, cols, new_rows, None, None);
+        crate::metadata::resize_screen(screen, cols, old_rows, cols, new_rows, None, &mut []);
     }
     viewport.rows = rows;
     (cols, new_total_rows)
@@ -281,7 +277,7 @@ fn resize_window_lines(
         active,
         stash,
         viewport,
-        primary_scroll_offset,
+        views,
         ..
     } = screens;
     // A page can be taller than the window without changing the host size.
@@ -308,15 +304,7 @@ fn resize_window_lines(
 
     let cols = viewport.cols;
     let total_rows = rows + screen::configured_status_line_rows(active);
-    crate::metadata::resize_buffers(
-        active,
-        stash,
-        viewport,
-        cols,
-        total_rows,
-        metadata,
-        primary_scroll_offset,
-    );
+    crate::metadata::resize_buffers(active, stash, viewport, cols, total_rows, metadata, views);
     Some((cols, total_rows))
 }
 
@@ -375,7 +363,7 @@ mod tests {
         term.process(b"\x1b[36*|\x1b[132$|");
         assert!(!initial.visuals.resized());
         assert_eq!(term.take_pending_host_resize(), None);
-        assert_eq!((term.viewport.cols, term.viewport.rows), (80, 24));
+        assert_eq!((term.pane.viewport.cols, term.pane.viewport.rows), (80, 24));
         term.allow_host_resize();
         term.process(b"\x1b[36*|");
         assert!(initial.visuals.resized());
@@ -390,14 +378,14 @@ mod tests {
     fn window_line_request_needs_host_resize_permission() {
         let mut term = TestTerm::new(80, 30, 100, 16, 8);
         term.process(b"\x1b[25t");
-        assert_eq!(term.viewport.rows, 30);
-        assert!(term.active.page_memory.is_none());
+        assert_eq!(term.pane.viewport.rows, 30);
+        assert!(term.pane.active.page_memory.is_none());
         assert_eq!(term.take_pending_host_resize(), None);
 
         term.allow_host_resize();
         term.process(b"\x1b[25t\x1b[r\x1b[999;1H");
-        assert_eq!(term.viewport.rows, 25);
-        assert_eq!(term.active.cursor.row, 24);
+        assert_eq!(term.pane.viewport.rows, 25);
+        assert_eq!(term.pane.active.cursor.row, 24);
         assert_eq!(term.take_pending_host_resize(), Some((80, 25)));
         assert_eq!(term.take_pending_host_resize(), None);
     }
@@ -407,7 +395,7 @@ mod tests {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.allow_host_resize();
         term.process(b"\x1b[?3h");
-        assert_eq!(term.viewport.cols, 80);
+        assert_eq!(term.pane.viewport.cols, 80);
     }
 
     #[test]
@@ -415,15 +403,21 @@ mod tests {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.allow_host_resize();
         term.process(b"A\x1b[5UF\x1b[5V");
-        assert_eq!(term.viewport.cols, 80);
+        assert_eq!(term.pane.viewport.cols, 80);
         term.process(b"\x1b[?40h\x1b[?3h");
-        assert_eq!(term.viewport.cols, 132);
-        assert_eq!(term.active.cursor.row, 0);
-        assert_eq!(term.active.cursor.col, 0);
-        assert_eq!(term.active.scroll_top, 0);
-        let pages = term.active.page_memory.as_ref().unwrap();
-        assert_eq!(term.active.grid.rows[pages.page_starts[0]].cells[0], " ");
-        assert_eq!(term.active.grid.rows[pages.page_starts[5]].cells[0], "F");
+        assert_eq!(term.pane.viewport.cols, 132);
+        assert_eq!(term.pane.active.cursor.row, 0);
+        assert_eq!(term.pane.active.cursor.col, 0);
+        assert_eq!(term.pane.active.scroll_top, 0);
+        let pages = term.pane.active.page_memory.as_ref().unwrap();
+        assert_eq!(
+            term.pane.active.grid.rows[pages.page_starts[0]].cells[0],
+            " "
+        );
+        assert_eq!(
+            term.pane.active.grid.rows[pages.page_starts[5]].cells[0],
+            "F"
+        );
     }
 
     #[test]
@@ -437,7 +431,7 @@ mod tests {
 
                 term.process(enable);
                 term.process(b"\x1b[?3$p");
-                assert_eq!(term.viewport.cols, 132);
+                assert_eq!(term.pane.viewport.cols, 132);
                 assert_eq!(term.take_pending_output(), b"\x1b[?3;1$y");
                 assert_eq!(
                     term.take_pending_host_resize(),
@@ -451,7 +445,7 @@ mod tests {
                 assert_eq!(term.row_text(0).trim_end(), "text");
 
                 term.process(b"\x1b[?3l\x1b[?3$p");
-                assert_eq!(term.viewport.cols, reset_cols);
+                assert_eq!(term.pane.viewport.cols, reset_cols);
                 assert_eq!(term.take_pending_host_resize(), Some((reset_cols, 24)));
                 assert_eq!(term.take_pending_output(), b"\x1b[?3;2$y");
                 assert_eq!(term.cursor(), (0, 0));
@@ -471,7 +465,7 @@ mod tests {
         for line in 0..8 {
             term.process(format!("{line:02}{}\r\n", "x".repeat(98)).as_bytes());
         }
-        let scrollback = rendered_scrollback_len(&term.active, &term.viewport);
+        let scrollback = rendered_scrollback_len(&term.pane.active, &term.pane.viewport);
         term.set_viewport_offset(scrollback - 2);
         assert_eq!(
             top_line(&mut term),
@@ -499,11 +493,17 @@ mod tests {
 
         term.process(b"\x1b[9$~!");
 
-        assert_eq!(term.active.status_display, StatusDisplayKind::HostWritable);
-        assert_eq!(term.active.active_display, screen::ActiveDisplay::Status);
-        assert_eq!((term.viewport.cols, term.viewport.rows), (80, 23));
+        assert_eq!(
+            term.pane.active.status_display,
+            StatusDisplayKind::HostWritable
+        );
+        assert_eq!(
+            term.pane.active.active_display,
+            screen::ActiveDisplay::Status
+        );
+        assert_eq!((term.pane.viewport.cols, term.pane.viewport.rows), (80, 23));
         assert_eq!(term.take_pending_host_resize(), None);
-        let status = crate::view::status_line_row(&term.active).unwrap();
+        let status = crate::view::status_line_row(&term.pane.active).unwrap();
         assert_eq!(status.cells.concat().trim_end(), "status!");
     }
 
@@ -512,9 +512,10 @@ mod tests {
         let mut term = setup_term();
         term.allow_host_resize();
         term.process(b"\x1b[36*|");
-        assert_eq!(term.viewport.rows, 36);
+        assert_eq!(term.pane.viewport.rows, 36);
         assert_eq!(
-            term.active
+            term.pane
+                .active
                 .page_memory
                 .as_ref()
                 .map(|page| page.lines_per_page),
@@ -529,11 +530,11 @@ mod tests {
         term.process(b"history\x1b[48;1H\r\n\x1b[1;1Hfirst\x1b[25;1Hlater");
 
         term.process(b"\x1b[24*|");
-        assert_eq!(term.viewport.rows, 24);
+        assert_eq!(term.pane.viewport.rows, 24);
         assert_eq!(term.row_text(0).trim_end(), "first");
 
         term.process(b"\x1b[48*|");
-        assert_eq!(term.viewport.rows, 48);
+        assert_eq!(term.pane.viewport.rows, 48);
         assert_eq!(term.row_text(0).trim_end(), "first");
         assert_eq!(term.row_text(24).trim_end(), "later");
     }
@@ -543,13 +544,13 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.allow_host_resize();
         term.process(b"\x1b[2$~\x1b[1$}status\x1b[0$}\x1b[36*|");
-        assert_eq!(term.viewport.rows, 36);
+        assert_eq!(term.pane.viewport.rows, 36);
         assert_eq!(term.take_pending_host_resize(), Some((80, 37)));
-        let status = crate::view::status_line_row(&term.active).unwrap();
+        let status = crate::view::status_line_row(&term.pane.active).unwrap();
         assert_eq!(status.cells.concat().trim_end(), "status");
 
         term.process(b"\x1b[?47h");
-        assert_eq!(term.viewport.rows, 37);
+        assert_eq!(term.pane.viewport.rows, 37);
 
         // Write on both sides of the boundary between alternate pages 1 and 2.
         term.process(b"\x1b[1UB\x1b[1V\x1b[37;1HA");
@@ -560,8 +561,8 @@ mod tests {
         assert_eq!(term.row_text(36).trim_end(), "A");
 
         term.process(b"\x1b[?47l");
-        assert_eq!(term.viewport.rows, 36);
-        let status = crate::view::status_line_row(&term.active).unwrap();
+        assert_eq!(term.pane.viewport.rows, 36);
+        let status = crate::view::status_line_row(&term.pane.active).unwrap();
         assert_eq!(status.cells.concat().trim_end(), "status");
     }
 
@@ -573,11 +574,11 @@ mod tests {
         assert_eq!(term.take_pending_host_resize(), Some((80, 37)));
 
         term.process(b"\x1b[36t");
-        assert_eq!(term.viewport.rows, 36);
+        assert_eq!(term.pane.viewport.rows, 36);
         assert_eq!(term.take_pending_host_resize(), None);
 
         term.process(b"\x1b[?47h");
-        assert_eq!(term.viewport.rows, 37);
+        assert_eq!(term.pane.viewport.rows, 37);
         term.process(b"\x1b[1UB\x1b[1V\x1b[37;1HA");
         assert_eq!(term.row_text(36).trim_end(), "A");
         term.process(b"\x1b[1U");
@@ -591,8 +592,8 @@ mod tests {
         let mut term = setup_term();
         term.allow_host_resize();
         term.process(b"\x1b[72t");
-        assert_eq!(term.viewport.rows, 72);
-        assert!(term.active.page_memory.is_none());
+        assert_eq!(term.pane.viewport.rows, 72);
+        assert!(term.pane.active.page_memory.is_none());
     }
 
     #[test]
@@ -600,8 +601,8 @@ mod tests {
         let mut term = setup_term();
         term.allow_host_resize();
         term.process(b"\x1b[132$|");
-        assert_eq!(term.viewport.cols, 132);
-        assert_eq!(term.active.right_margin, 131);
+        assert_eq!(term.pane.viewport.cols, 132);
+        assert_eq!(term.pane.active.right_margin, 131);
     }
 
     #[test]
@@ -614,14 +615,14 @@ mod tests {
 
         term.process(b"\x1b[?3h");
         assert_eq!(term.take_pending_host_resize(), Some((132, 24)));
-        assert_eq!(term.viewport.cols, 132);
+        assert_eq!(term.pane.viewport.cols, 132);
 
         term.process(b"\x1b[?3ltext\x1b[132$|\x1b[?3$p");
         assert_eq!(term.take_pending_output(), b"\x1b[?3;1$y");
         assert_eq!(term.row_text(0).trim_end(), "text");
 
         term.process(b"\x1b[?3l");
-        assert_eq!(term.viewport.cols, 80);
+        assert_eq!(term.pane.viewport.cols, 80);
     }
 
     #[test]
@@ -636,7 +637,7 @@ mod tests {
         assert_eq!(term.take_pending_host_resize(), Some((80, 24)));
 
         term.process(b"\x1b[?3l");
-        assert_eq!(term.viewport.cols, 80);
+        assert_eq!(term.pane.viewport.cols, 80);
         assert_eq!(term.take_pending_host_resize(), None);
         assert_eq!(term.row_text(0).trim_end(), "text");
     }
@@ -649,7 +650,7 @@ mod tests {
         assert_eq!(term.take_pending_output(), b"\x1b[?3;1$y");
         assert_eq!(term.viewport().cols, 132);
         term.process(b"\x1b[?3l");
-        term.protocol.feature_permissions.host_resize = false;
+        term.pane.protocol.feature_permissions.host_resize = false;
         term.process(b"\x1b[?3r\x1b[?3$p");
         assert_eq!(term.take_pending_output(), b"\x1b[?3;2$y");
         assert_eq!(term.viewport().cols, 80);
@@ -666,11 +667,11 @@ mod tests {
         assert_eq!(t.effects.resize_request.take(), Some((80, 24)));
 
         t.process(b"\x1b[?3;40r");
-        assert_eq!(t.viewport.cols, 80);
+        assert_eq!(t.pane.viewport.cols, 80);
         assert_eq!(t.effects.resize_request, None);
 
         t.process(b"\x1b[?3r");
-        assert_eq!(t.viewport.cols, 132);
+        assert_eq!(t.pane.viewport.cols, 132);
         assert_eq!(t.effects.resize_request, Some((132, 24)));
     }
 }

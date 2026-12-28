@@ -27,11 +27,11 @@ pub(super) fn append_kitty_chunk_unlocked(
     limit: usize,
     revision: u64,
 ) -> UploadAppendOutcome {
-    let mut chunks = std::mem::take(&mut access.terminal().images.kitty_chunked);
+    let mut chunks = std::mem::take(&mut access.pane().images.kitty_chunked);
     let Ok(completed) = access.without_lock(|| chunks.feed(packet, limit)) else {
         return UploadAppendOutcome::Discarded;
     };
-    let terminal = access.terminal();
+    let terminal = access.pane();
     let images = &mut terminal.images;
     if images.kitty_upload.revision != revision {
         return UploadAppendOutcome::Discarded;
@@ -55,9 +55,9 @@ pub(super) fn append_iterm_chunk_unlocked(
     limit: usize,
     revision: u64,
 ) {
-    let mut chunks = std::mem::take(&mut access.terminal().images.iterm_chunked);
+    let mut chunks = std::mem::take(&mut access.pane().images.iterm_chunked);
     access.without_lock(|| chunks.push(chunk, limit));
-    let terminal = access.terminal();
+    let terminal = access.pane();
     let images = &mut terminal.images;
     if images.iterm_upload.revision != revision {
         return;

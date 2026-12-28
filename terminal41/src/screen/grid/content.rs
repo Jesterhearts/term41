@@ -504,10 +504,13 @@ mod tests {
                 term.process(input);
                 snapshot_terminal(&mut term.inner);
                 snapshot_terminal(&mut term.inner);
-                assert_eq!(term.active.grid.rows.content_len(), end);
-                assert!(!term.active.grid.rows.has_pty_content());
-                assert!(term.active.archive.blocks().is_empty());
-                assert_eq!(term.active.grid.rows.index_content().classifications, 0);
+                assert_eq!(term.pane.active.grid.rows.content_len(), end);
+                assert!(!term.pane.active.grid.rows.has_pty_content());
+                assert!(term.pane.active.archive.blocks().is_empty());
+                assert_eq!(
+                    term.pane.active.grid.rows.index_content().classifications,
+                    0
+                );
             }
         }
     }
@@ -516,7 +519,7 @@ mod tests {
     fn clearing_marks_preserves_cells_and_removes_exit_status_content() {
         let mut term = TestTerm::new_80x24();
         term.process(b"x\x1b[9H\x1b]133;C\x07");
-        let rows = &mut term.inner.active.grid.rows;
+        let rows = &mut term.inner.pane.active.grid.rows;
         rows.edit_shell_marks(3, |row| row.marks.command_start_col = Some(2));
         rows.edit_shell_marks(12, |row| row.marks.exit_status = Some(0));
         check(rows);
@@ -539,29 +542,29 @@ mod tests {
     fn region_scroll_only_classifies_edits_and_new_blanks() {
         let mut term = TestTerm::new(80, 24, 10, 16, 8);
         term.process(b"\x1b[2;22r\x1b[8H\x1b]133;A\x07text");
-        check(&term.active.grid.rows);
-        let before = term.active.grid.rows.index_content().classifications;
+        check(&term.pane.active.grid.rows);
+        let before = term.pane.active.grid.rows.index_content().classifications;
         term.process(b"\x1b[S");
-        check(&term.active.grid.rows);
-        assert_eq!(term.active.grid.rows.content_len(), 7);
+        check(&term.pane.active.grid.rows);
+        assert_eq!(term.pane.active.grid.rows.content_len(), 7);
         assert_eq!(
-            term.active.grid.rows.index_content().classifications,
+            term.pane.active.grid.rows.index_content().classifications,
             before + 1
         );
         term.process(b"\x1b[15Hpending\x1b[T");
-        check(&term.active.grid.rows);
-        assert_eq!(term.active.grid.rows.content_len(), 16);
+        check(&term.pane.active.grid.rows);
+        assert_eq!(term.pane.active.grid.rows.content_len(), 16);
     }
 
     #[test]
     fn height_only_resize_keeps_classifications_for_retained_rows() {
         let mut term = TestTerm::new(80, 24, 10, 16, 8);
         term.process(b"text");
-        let before = term.active.grid.rows.index_content().classifications;
+        let before = term.pane.active.grid.rows.index_content().classifications;
         term.resize(80, 12);
-        check(&term.active.grid.rows);
+        check(&term.pane.active.grid.rows);
         assert_eq!(
-            term.active.grid.rows.index_content().classifications,
+            term.pane.active.grid.rows.index_content().classifications,
             before
         );
     }
@@ -588,11 +591,11 @@ mod tests {
             "\x1b[Hlong wrapped text",
         ] {
             term.process(input.as_bytes());
-            check(&term.active.grid.rows);
+            check(&term.pane.active.grid.rows);
         }
         for width in [4, 16] {
             term.resize(width, 5);
-            check(&term.active.grid.rows);
+            check(&term.pane.active.grid.rows);
         }
     }
 }

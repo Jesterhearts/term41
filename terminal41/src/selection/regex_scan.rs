@@ -2526,9 +2526,9 @@ mod tests {
     fn streaming_dfa_and_pikevm_agree_across_wrapped_lines_and_anchors() {
         let mut term = TestTerm::new(4, 6, 100, 16, 8);
         term.process("ababaXYY界e\u{0301}foo".as_bytes());
-        let block_end = term.active.grid.rows.len() as u64;
+        let block_end = term.pane.active.grid.rows.len() as u64;
         let view = BlockLineView::new(
-            &term.active.grid.rows,
+            &term.pane.active.grid.rows,
             0,
             0,
             block_end,
@@ -2569,7 +2569,7 @@ mod tests {
             loop {
                 match scanner.step(
                     &compiled,
-                    &term.active.grid.rows,
+                    &term.pane.active.grid.rows,
                     0,
                     0,
                     block_end,
@@ -2600,7 +2600,7 @@ mod tests {
         // boundary discovery must yield across multiple slices.
         let mut term = TestTerm::new(4, 30, 0, 16, 8);
         term.process(&[b'a'; 80]);
-        let block_end = term.active.grid.rows.len() as u64;
+        let block_end = term.pane.active.grid.rows.len() as u64;
         let compiled = CompiledRegex::compile("^Z").expect("valid pattern");
         assert!(compiled.has_dfa());
         let mut scanner = RegexLineScanner::default();
@@ -2609,7 +2609,7 @@ mod tests {
         loop {
             match scanner.step_with_limits(
                 &compiled,
-                &term.active.grid.rows,
+                &term.pane.active.grid.rows,
                 0,
                 0,
                 block_end,
@@ -2644,7 +2644,7 @@ mod tests {
     fn empty_match_suffix_work_limit_stops_quadratic_regex_as_incomplete() {
         let mut term = TestTerm::new(50, 30, 0, 16, 8);
         term.process(&[b'a'; 1000]);
-        let block_end = term.active.grid.rows.len() as u64;
+        let block_end = term.pane.active.grid.rows.len() as u64;
         let compiled = CompiledRegex::compile(".*Z|").expect("valid pattern");
         assert!(compiled.has_dfa());
         let mut scanner = RegexLineScanner::default();
@@ -2652,7 +2652,7 @@ mod tests {
         let stop = loop {
             match scanner.step_with_limits(
                 &compiled,
-                &term.active.grid.rows,
+                &term.pane.active.grid.rows,
                 0,
                 0,
                 block_end,
@@ -2682,9 +2682,9 @@ mod tests {
     fn ascii_non_word_boundary_inside_utf8_matches_pikevm_without_panic() {
         let mut term = TestTerm::new(16, 4, 100, 16, 8);
         term.process("a界foo a\u{0301}bar".as_bytes());
-        let block_end = term.active.grid.rows.len() as u64;
+        let block_end = term.pane.active.grid.rows.len() as u64;
         let view = BlockLineView::new(
-            &term.active.grid.rows,
+            &term.pane.active.grid.rows,
             0,
             0,
             block_end,
@@ -2708,7 +2708,7 @@ mod tests {
             loop {
                 match scanner.step(
                     &compiled,
-                    &term.active.grid.rows,
+                    &term.pane.active.grid.rows,
                     0,
                     0,
                     block_end,
@@ -2735,7 +2735,7 @@ mod tests {
     fn expensive_lazy_dfa_state_construction_yields_immediately_on_expired_deadline() {
         let mut term = TestTerm::new(80, 120, 0, 16, 8);
         term.process(&[b'a'; 8192]);
-        let block_end = term.active.grid.rows.len() as u64;
+        let block_end = term.pane.active.grid.rows.len() as u64;
         let compiled = CompiledRegex::compile("(?:a?){4000}Z").expect("valid pattern");
         assert!(compiled.has_dfa());
         let mut scanner = RegexLineScanner::default();
@@ -2743,7 +2743,7 @@ mod tests {
 
         let first_step = scanner.step(
             &compiled,
-            &term.active.grid.rows,
+            &term.pane.active.grid.rows,
             0,
             0,
             block_end,
@@ -2770,9 +2770,9 @@ mod tests {
         let mut term = TestTerm::new(40, 20, 0, 16, 8);
         let line = "界".repeat(200);
         term.process(line.as_bytes());
-        let block_end = term.active.grid.rows.len() as u64;
+        let block_end = term.pane.active.grid.rows.len() as u64;
         let view = BlockLineView::new(
-            &term.active.grid.rows,
+            &term.pane.active.grid.rows,
             0,
             0,
             block_end,
@@ -2826,7 +2826,7 @@ mod tests {
         let mut template = TestTerm::new(8, 3, 0, 16, 8);
         template.process(b"aaaa\x1b]66;s=2;X\x07");
         template.process(b"\x1b[2;1Haaaa");
-        let barrier_row = template.active.grid.rows[1].clone();
+        let barrier_row = template.pane.active.grid.rows[1].clone();
         assert!(is_reserved_cell(&barrier_row, 4));
 
         let row_count = 1_000usize;
@@ -2909,7 +2909,7 @@ mod tests {
         // byte or cell.
         let mut fwd_term = TestTerm::new(80, 1_300, 0, 16, 8);
         fwd_term.process(&[b'a'; 100_000]);
-        let fwd_end = fwd_term.active.grid.rows.len() as u64;
+        let fwd_end = fwd_term.pane.active.grid.rows.len() as u64;
         let compiled_fwd = CompiledRegex::compile("Z").expect("valid pattern");
         let checks = Cell::new(0usize);
         let expired = || {
@@ -2920,7 +2920,7 @@ mod tests {
         let mut matches = Vec::new();
         let step = scanner.step(
             &compiled_fwd,
-            &fwd_term.active.grid.rows,
+            &fwd_term.pane.active.grid.rows,
             0,
             0,
             fwd_end,
@@ -2944,14 +2944,14 @@ mod tests {
         let mut rev_term = TestTerm::new(80, 700, 0, 16, 8);
         rev_term.process(&[b'a'; 50_000]);
         rev_term.process(b"Z");
-        let rev_end = rev_term.active.grid.rows.len() as u64;
+        let rev_end = rev_term.pane.active.grid.rows.len() as u64;
         let compiled_rev = CompiledRegex::compile("a+Z").expect("valid pattern");
         checks.set(0);
         let mut scanner = RegexLineScanner::default();
         let mut matches = Vec::new();
         let step = scanner.step(
             &compiled_rev,
-            &rev_term.active.grid.rows,
+            &rev_term.pane.active.grid.rows,
             0,
             0,
             rev_end,
@@ -2975,14 +2975,14 @@ mod tests {
         let mut pike_term = TestTerm::new(80, 200, 0, 16, 8);
         let non_ascii = "界".repeat(5_000);
         pike_term.process(non_ascii.as_bytes());
-        let pike_end = pike_term.active.grid.rows.len() as u64;
+        let pike_end = pike_term.pane.active.grid.rows.len() as u64;
         let compiled_pike = CompiledRegex::compile(r"\bZ").expect("valid pattern");
         checks.set(0);
         let mut scanner = RegexLineScanner::default();
         let mut matches = Vec::new();
         let step = scanner.step(
             &compiled_pike,
-            &pike_term.active.grid.rows,
+            &pike_term.pane.active.grid.rows,
             0,
             0,
             pike_end,
@@ -3011,7 +3011,7 @@ mod tests {
         let mut template = TestTerm::new(240, 2, 0, 16, 8);
         template.process(b"a\x1b]66;s=1:w=1;X\x07");
         template.process(&[b'a'; 238]);
-        let sized_row = template.active.grid.rows[0].clone();
+        let sized_row = template.pane.active.grid.rows[0].clone();
         assert!(!sized_row.sized_text.is_empty());
         assert_eq!(sized_row.sized_text[0].row_offset, 0);
 
@@ -3155,13 +3155,13 @@ mod tests {
             term.process(&[b'a'; 20]);
             term.process("b\u{00e9}c\u{00f1}d\u{00fc}e".as_bytes());
         }
-        let block_end = term.active.grid.rows.len() as u64;
+        let block_end = term.pane.active.grid.rows.len() as u64;
         let mut scanner = RegexLineScanner::default();
         let mut matches = Vec::new();
         // Warm row 0 (`a` states) without deadline.
         let warm = scanner.step(
             &compiled,
-            &term.active.grid.rows,
+            &term.pane.active.grid.rows,
             0,
             0,
             block_end,
@@ -3181,7 +3181,7 @@ mod tests {
         };
         let step = scanner.step(
             &compiled,
-            &term.active.grid.rows,
+            &term.pane.active.grid.rows,
             0,
             0,
             block_end,

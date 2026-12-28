@@ -45,7 +45,6 @@ use crate::image::screen_images;
 use crate::processing::PARSE_SLICE;
 use crate::processing::TerminalAccess;
 use crate::protocol_state::TerminalImageState;
-use crate::screen;
 
 mod animation;
 mod deletion;
@@ -76,10 +75,10 @@ struct CellDimensions {
 }
 
 impl CellDimensions {
-    fn from_terminal(terminal: &crate::Terminal) -> Self {
+    fn from_pane(pane: &crate::PaneCore) -> Self {
         Self {
-            width: terminal.metrics.cell_width,
-            height: terminal.metrics.cell_height,
+            width: pane.metrics.cell_width,
+            height: pane.metrics.cell_height,
         }
     }
 }
@@ -103,17 +102,17 @@ struct KittyTransmissionState<'a> {
 }
 
 impl<'a> KittyTransmissionState<'a> {
-    fn borrow(terminal: &'a mut crate::Terminal) -> Self {
-        let cell_size = CellDimensions::from_terminal(terminal);
+    fn borrow(pane: &'a mut crate::PaneCore) -> Self {
+        let cell_size = CellDimensions::from_pane(pane);
         Self {
-            store: &mut terminal.images.kitty_images,
-            cursor_movement: terminal.kitty_cursor_movement,
-            screen: &mut terminal.active,
-            stash: &mut terminal.stash,
-            viewport: &terminal.viewport,
-            next_image_id: &mut terminal.images.next_image_id,
+            store: &mut pane.images.kitty_images,
+            cursor_movement: pane.kitty_cursor_movement,
+            screen: &mut pane.active,
+            stash: &mut pane.stash,
+            viewport: &pane.viewport,
+            next_image_id: &mut pane.images.next_image_id,
             cell_size,
-            limits: terminal.protocol.limits,
+            limits: pane.protocol.limits,
         }
     }
 }
@@ -126,7 +125,7 @@ pub(crate) fn handle_kitty_graphics(
     let Some(parsed) = parse_apc_frame(data, access) else {
         return;
     };
-    let terminal = access.terminal();
+    let terminal = access.pane();
     let c1_mode = terminal.modes.c1_mode;
     let pending_output = &mut effects.host_bytes;
     if let Ok(KittyAction::FeatureQuery(query)) = parsed.action {
@@ -185,7 +184,7 @@ fn parse_apc_frame(
     // Limit work on a missing separator. A rejected chunk cannot be
     // skipped without invalidating the rest of its upload.
     let Some((control, separator)) = kitty_control(control) else {
-        access.terminal().images.cancel_kitty_upload();
+        access.pane().images.cancel_kitty_upload();
         return None;
     };
     let mut parsed = image41::kitty::parse_command(control);
@@ -194,9 +193,9 @@ fn parse_apc_frame(
         // Reuse the APC buffer. Large single-part uploads can take longer
         // than a parser slice just to move the payload to its start.
         if data.len() - start > PARSE_SLICE {
-            let revision = access.terminal().images.kitty_upload.revision;
+            let revision = access.pane().images.kitty_upload.revision;
             access.without_lock(|| drop(data.drain(..start)));
-            if access.terminal().images.kitty_upload.revision != revision {
+            if access.pane().images.kitty_upload.revision != revision {
                 return None;
             }
         } else {
@@ -219,7 +218,7 @@ fn decode_direct_payload(
     else {
         return Some(Err(image41::DecodeError::InvalidData));
     };
-    let terminal = access.terminal();
+    let terminal = access.pane();
     let limits = terminal.protocol.limits;
     let revision = terminal.images.kitty_upload.revision;
     let placement = match action {
@@ -252,7 +251,7 @@ fn decode_direct_payload(
     } else {
         Err(image41::DecodeError::InvalidData)
     };
-    (access.terminal().images.kitty_upload.revision == revision).then_some(decoded)
+    (access.pane().images.kitty_upload.revision == revision).then_some(decoded)
 }
 
 fn dispatch_kitty_command(
@@ -264,7 +263,7 @@ fn dispatch_kitty_command(
     c1_mode: C1Mode,
     effects: &mut crate::TerminalEffects,
 ) {
-    let terminal = access.terminal();
+    let (terminal, views) = access.parts();
     let pending_output = &mut effects.host_bytes;
     let limits = terminal.protocol.limits;
     let file_policy = KittyFilePolicy {
@@ -287,15 +286,16 @@ fn dispatch_kitty_command(
             .defer_kitty_file_denials
             .then(|| effects.kitty_file_denials.get_or_insert_default()),
     };
-    let reading_position = match action {
+    let preserve_reading = !matches!(
+        action,
         KittyAction::ControlAnimation(_)
-        | KittyAction::ComposeFrame(_)
-        | KittyAction::TransmitFrame(_) => None,
-        _ => screen::reading_position(
-            &terminal.active,
-            &terminal.viewport,
-            terminal.viewport_offset(),
-        ),
+            | KittyAction::ComposeFrame(_)
+            | KittyAction::TransmitFrame(_)
+    );
+    let mut reading_positions = if preserve_reading {
+        crate::snapshot_dirty::ReadingAnchors::capture(terminal, views)
+    } else {
+        crate::snapshot_dirty::ReadingAnchors::None
     };
     match action {
         KittyAction::ControlAnimation(params) => {
@@ -334,7 +334,7 @@ fn dispatch_kitty_command(
             file_policy,
         ),
         KittyAction::Transmit(params) => {
-            let cell_size = CellDimensions::from_terminal(terminal);
+            let cell_size = CellDimensions::from_pane(terminal);
             let screen_epoch = terminal.images.screen_epoch;
             let request_start = file_requests.pending.len();
             let previous_identity =
@@ -387,16 +387,11 @@ fn dispatch_kitty_command(
             }
         }
         KittyAction::Delete(target) => {
-            delete_kitty_command(terminal, target, CellDimensions::from_terminal(terminal));
+            delete_kitty_command(terminal, target, CellDimensions::from_pane(terminal));
         }
         KittyAction::FeatureQuery(_) | KittyAction::Unsupported => {}
     }
-    screen::restore_reading_position(
-        &terminal.active,
-        &terminal.viewport,
-        &mut terminal.viewport_offset,
-        reading_position,
-    );
+    reading_positions.restore(terminal, views);
     apply_auto_approved(access, auto_approved, pending_output);
 }
 
@@ -431,7 +426,7 @@ fn prepare_spatial_delete(
 }
 
 fn delete_kitty_command(
-    terminal: &mut crate::Terminal,
+    terminal: &mut crate::PaneCore,
     target: KittyDeleteTarget,
     cell_size: CellDimensions,
 ) {
@@ -516,7 +511,7 @@ fn assemble_kitty_command(
     c1_mode: C1Mode,
     output: &mut Vec<u8>,
 ) -> Option<KittyPacket> {
-    let terminal = access.terminal();
+    let terminal = access.pane();
     let limit = terminal.protocol.limits.kitty_graphics_payload_bytes;
     let images = &mut terminal.images;
     if parsed.action.is_err() {
@@ -1112,10 +1107,10 @@ mod tests {
     fn text_after_apc_bell_stays_in_the_string_until_st() {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b_unknown\x07hidden");
-        assert_eq!(term.active.cursor.col, 0);
+        assert_eq!(term.pane.active.cursor.col, 0);
         term.process(b"\x1b");
         term.process(b"\\X");
-        assert_eq!(term.active.cursor.col, 1);
+        assert_eq!(term.pane.active.cursor.col, 1);
     }
 
     #[test]
@@ -1135,7 +1130,7 @@ mod tests {
     #[test]
     fn a_new_upload_replaces_an_unfinished_transmission_before_checking_size() {
         let mut term = TestTerm::new_80x24();
-        term.protocol.limits.kitty_graphics_payload_bytes = 8;
+        term.pane.protocol.limits.kitty_graphics_payload_bytes = 8;
         term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=7,m=1;/wAA\x1b\\");
         term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=8;AP8A/w==\x1b\\");
         assert_eq!(term.take_pending_output(), b"\x1b_Gi=8;OK\x1b\\");
@@ -1167,7 +1162,7 @@ mod tests {
     fn replacing_an_image_can_reuse_its_placement_budget() {
         for switch_screens in [false, true] {
             let mut term = TestTerm::new_80x24();
-            term.protocol.limits.inline_graphics_decoded_bytes =
+            term.pane.protocol.limits.inline_graphics_decoded_bytes =
                 crate::image::PlacementCharge::BYTES;
             if switch_screens {
                 term.process(b"\x1b[?47h");
@@ -1176,12 +1171,12 @@ mod tests {
             assert!(term.take_pending_output().ends_with(b";OK\x1b\\"));
             if switch_screens {
                 term.process(b"\x1b[?47l");
-                assert_eq!(term.stash.images.len(), 1);
+                assert_eq!(term.pane.stash.images.len(), 1);
             }
             term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=47,C=1;AP8A/w==\x1b\\");
             assert!(term.take_pending_output().ends_with(b";OK\x1b\\"));
             assert_eq!(visible_images(&term).len(), 1);
-            assert!(term.stash.images.is_empty());
+            assert!(term.pane.stash.images.is_empty());
             assert_eq!(
                 term.kitty_images().get(47).unwrap().frames[0].pixels,
                 [0, 255, 0, 255]
@@ -1193,7 +1188,7 @@ mod tests {
     fn kitty_distinguishes_pixel_budget_from_invalid_data_and_missing_images() {
         let mut term = TestTerm::new_80x24();
         for limit in [0, 3] {
-            term.protocol.limits.kitty_graphics_storage_bytes = limit;
+            term.pane.protocol.limits.kitty_graphics_storage_bytes = limit;
             term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=7;/wAA/w==\x1b\\");
             term.process(b"\x1b_Ga=q,f=24,s=1,v=1,i=7;/wAA\x1b\\");
             term.process(b"\x1b_Ga=p,i=7\x1b\\");
@@ -1202,7 +1197,7 @@ mod tests {
                 b"\x1b_Gi=7;ENOMEM: out of memory\x1b\\\x1b_Gi=7;ENOMEM: out of memory\x1b\\\x1b_Gi=7;ENOENT: image not found\x1b\\"
             );
         }
-        term.protocol.limits.kitty_graphics_storage_bytes = 4;
+        term.pane.protocol.limits.kitty_graphics_storage_bytes = 4;
         term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=7;/wAA\x1b\\");
         term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=7;/wAA/w==\x1b\\");
         assert_eq!(
@@ -1214,7 +1209,7 @@ mod tests {
     #[test]
     fn anonymous_kitty_display_does_not_use_the_reusable_storage_budget() {
         let mut term = TestTerm::new_80x24();
-        term.protocol.limits.kitty_graphics_storage_bytes = 0;
+        term.pane.protocol.limits.kitty_graphics_storage_bytes = 0;
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
         assert_eq!(visible_images(&term).len(), 1);
         term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=47;/wAA/w==\x1b\\");
@@ -1429,13 +1424,13 @@ mod tests {
 
     pub(super) fn visible_images(term: &TestTerm) -> Vec<crate::VisibleImage> {
         crate::view::visible_images(
-            &term.inner.active,
-            &term.inner.viewport,
+            &term.inner.pane.active,
+            &term.inner.pane.viewport,
             term.inner.viewport_offset(),
             term.inner.cell_height(),
             term.inner.cell_width(),
-            &term.inner.images.kitty_images,
-            &term.inner.colors.palette,
+            &term.inner.pane.images.kitty_images,
+            &term.inner.pane.colors.palette,
             Instant::now(),
         )
         .collect()
@@ -1460,7 +1455,7 @@ mod tests {
                 (true, config41::PermissionPolicy::Deny),
                 (true, config41::PermissionPolicy::Ask),
             ] {
-                let permissions = &mut term.protocol.feature_permissions;
+                let permissions = &mut term.pane.protocol.feature_permissions;
                 permissions.kitty_graphics_temporary_media = enabled;
                 permissions.kitty_graphics_files = policy;
                 term.process(query.as_bytes());
@@ -1506,7 +1501,8 @@ mod tests {
     #[test]
     fn malformed_temporary_transfers_never_reach_the_host() {
         let mut term = TestTerm::new_80x24();
-        term.protocol
+        term.pane
+            .protocol
             .feature_permissions
             .kitty_graphics_temporary_media = true;
         for params in [
@@ -1539,7 +1535,7 @@ mod tests {
     fn kitty_payload_limit_reports_no_space() {
         let mut term = TestTerm::new_80x24();
         settings::set_terminal_limits(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             TerminalLimits {
                 kitty_graphics_payload_bytes: 3,
                 ..TerminalLimits::default()
@@ -1555,7 +1551,7 @@ mod tests {
     fn kitty_oversized_continuation_respects_quiet_mode() {
         let mut term = TestTerm::new_80x24();
         settings::set_terminal_limits(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             TerminalLimits {
                 kitty_graphics_payload_bytes: 7,
                 ..TerminalLimits::default()
@@ -1585,28 +1581,28 @@ mod tests {
     #[test]
     fn inline_protocols_share_placement_slots_and_reuse_them_on_redraw() {
         let mut term = TestTerm::new_80x24();
-        let budget = &term.active.inline_image_budget;
+        let budget = &term.pane.active.inline_image_budget;
         let slots: Vec<_> = (0..4095)
             .map(|_| budget.reserve_placement(usize::MAX).unwrap())
             .collect();
         term.process(ITERM_PIXEL);
-        assert_eq!(term.active.images.len(), 1);
+        assert_eq!(term.pane.active.images.len(), 1);
         term.process(b"\x1b[2G\x1bP7q@\x1b\\");
         term.process(ITERM_PIXEL);
         assert_eq!(term.cursor(), (0, 1));
-        assert_eq!(term.active.images.len(), 1);
+        assert_eq!(term.pane.active.images.len(), 1);
         term.process(b"\x1b[H\x1bP7q@\x1b\\\x1b[H");
-        let placement = term.active.images.values().next().unwrap();
+        let placement = term.pane.active.images.values().next().unwrap();
         assert!(matches!(
             placement.kind,
             crate::image::PlacementKind::Sixel(..)
         ));
         term.process(b"\x1b[2G");
         term.process(ITERM_PIXEL);
-        assert_eq!(term.active.images.len(), 1);
+        assert_eq!(term.pane.active.images.len(), 1);
         drop(slots);
         term.process(ITERM_PIXEL);
-        assert_eq!(term.active.images.len(), 2);
+        assert_eq!(term.pane.active.images.len(), 2);
     }
 
     #[test]
@@ -1617,14 +1613,15 @@ mod tests {
         for _ in 0..16 {
             term.process(kitty);
         }
-        assert_eq!(term.active.images.len(), 16);
+        assert_eq!(term.pane.active.images.len(), 16);
         term.process(b"\x1bP7;1q@\x1b\\");
-        assert_eq!(term.active.images.len(), 16);
+        assert_eq!(term.pane.active.images.len(), 16);
         assert_eq!(term.cursor(), (0, 0));
         term.process(b"\x1bP7q@\x1b\\");
-        assert_eq!(term.active.images.len(), 16);
+        assert_eq!(term.pane.active.images.len(), 16);
         assert!(
-            term.active
+            term.pane
+                .active
                 .images
                 .values()
                 .any(|p| matches!(p.kind, crate::image::PlacementKind::Sixel(..)))
@@ -1661,22 +1658,22 @@ mod tests {
     fn iterm_redraw_needs_room_for_metadata_and_pixels() {
         let mut term = TestTerm::new_80x24();
         let limit = crate::image::PlacementCharge::BYTES + 4;
-        term.protocol.limits.inline_graphics_decoded_bytes = limit;
+        term.pane.protocol.limits.inline_graphics_decoded_bytes = limit;
         term.process(ITERM_PIXEL);
-        let old = *term.active.images.keys().next().unwrap();
-        term.protocol.limits.inline_graphics_decoded_bytes = limit - 1;
+        let old = *term.pane.active.images.keys().next().unwrap();
+        term.pane.protocol.limits.inline_graphics_decoded_bytes = limit - 1;
         term.process(ITERM_PIXEL);
-        assert!(term.active.images.contains_key(&old));
-        term.protocol.limits.inline_graphics_decoded_bytes = limit;
+        assert!(term.pane.active.images.contains_key(&old));
+        term.pane.protocol.limits.inline_graphics_decoded_bytes = limit;
         term.process(ITERM_PIXEL);
-        assert_eq!(term.active.images.len(), 1);
-        assert!(!term.active.images.contains_key(&old));
+        assert_eq!(term.pane.active.images.len(), 1);
+        assert!(!term.pane.active.images.contains_key(&old));
     }
 
     #[test]
     fn sixel_budget_before_render_only_credits_replaceable_pixels() {
         let mut term = TestTerm::new(10, 8, 0, 1, 1);
-        term.protocol.limits.inline_graphics_decoded_bytes =
+        term.pane.protocol.limits.inline_graphics_decoded_bytes =
             crate::image::PlacementCharge::BYTES + 16;
         term.process(b"\x1bP7q\"1;1;2;2@\x1b\\");
         for header in [b"\x1bP7q".as_slice(), b"\x1bP7;1q"] {
@@ -1684,15 +1681,22 @@ mod tests {
             let Some(vtepp::Action::Hook { params, .. }) = parser.parse(header).next() else {
                 panic!("expected a sixel hook");
             };
-            let raster =
-                image41::sixel::measure_sixel(params, b"\"2;1;2;1@", 16, term.colors.palette.bg)
-                    .unwrap();
+            let raster = image41::sixel::measure_sixel(
+                params,
+                b"\"2;1;2;1@",
+                16,
+                term.pane.colors.palette.bg,
+            )
+            .unwrap();
             term.process(b"\x1b[1;2H");
-            assert!(super::sixel::sixel_plan(&term.inner, &raster).is_none());
+            assert!(super::sixel::sixel_plan(&term.inner.pane, &raster).is_none());
             term.process(b"\x1b[H");
-            let plan = super::sixel::sixel_plan(&term.inner, &raster).unwrap();
-            assert!(plan.same_source(&super::sixel::sixel_plan(&term.inner, &raster).unwrap()));
+            let plan = super::sixel::sixel_plan(&term.inner.pane, &raster).unwrap();
+            assert!(
+                plan.same_source(&super::sixel::sixel_plan(&term.inner.pane, &raster).unwrap())
+            );
             let held = term
+                .pane
                 .active
                 .images
                 .values()
@@ -1702,7 +1706,7 @@ mod tests {
                 .inline_pixels()
                 .unwrap()
                 .clone();
-            assert!(super::sixel::sixel_plan(&term.inner, &raster).is_none());
+            assert!(super::sixel::sixel_plan(&term.inner.pane, &raster).is_none());
             drop(held);
         }
     }
@@ -1711,11 +1715,12 @@ mod tests {
     fn transparent_sixel_reserves_the_composite_before_replacing_the_base() {
         let mut term = TestTerm::new(10, 8, 0, 1, 1);
         let limit = crate::image::PlacementCharge::BYTES + 16;
-        term.protocol.limits.inline_graphics_decoded_bytes = limit;
+        term.pane.protocol.limits.inline_graphics_decoded_bytes = limit;
         term.process(b"\x1bP7;1q\"1;1;2;2#1;2;100;0;0@A\x1b\\\x1b[H");
         let original = visible_images(&term).pop().unwrap();
         let busy = term
             .inner
+            .pane
             .images
             .render_budget
             .reserve(limit - 12, limit)
@@ -1733,6 +1738,7 @@ mod tests {
         assert_eq!(updated.image.frames[0].pixels[12..], [255, 0, 0, 255]);
         assert!(
             term.inner
+                .pane
                 .images
                 .render_budget
                 .reserve(limit, limit)
@@ -1748,24 +1754,27 @@ mod tests {
             panic!("expected a sixel hook");
         };
         let raster =
-            image41::sixel::measure_sixel(params, b"?@", 16, term.colors.palette.bg).unwrap();
-        let plan = |term: &TestTerm| super::sixel::sixel_plan(&term.inner, &raster).unwrap();
+            image41::sixel::measure_sixel(params, b"?@", 16, term.pane.colors.palette.bg).unwrap();
+        let plan = |term: &TestTerm| super::sixel::sixel_plan(&term.inner.pane, &raster).unwrap();
         let empty = plan(&term);
         term.process(b"\x1bP7;1q@A\x1b\\\x1b[H");
         let original = plan(&term);
         assert!(!empty.same_source(&original));
         let rendered = crate::image::render_sixel(raster.clone(), &original).unwrap();
         term.process(b"\x1bP7;1qA@\x1b\\\x1b[H");
-        let retry = super::sixel::try_place_sixel(&mut term.inner, &raster, rendered, original)
-            .err()
-            .unwrap();
+        let retry =
+            super::sixel::try_place_sixel(&mut term.inner.pane, &raster, rendered, original)
+                .err()
+                .unwrap();
         assert!(retry.same_source(&plan(&term)));
         let rendered = crate::image::render_sixel(raster.clone(), &retry).unwrap();
-        term.protocol.limits.inline_graphics_decoded_bytes =
+        term.pane.protocol.limits.inline_graphics_decoded_bytes =
             crate::image::PlacementCharge::BYTES + 16;
-        let base = term.active.images.values().next().unwrap().clone();
-        assert!(super::sixel::try_place_sixel(&mut term.inner, &raster, rendered, retry).is_ok());
-        assert!(term.active.images.contains_key(&base.id));
+        let base = term.pane.active.images.values().next().unwrap().clone();
+        assert!(
+            super::sixel::try_place_sixel(&mut term.inner.pane, &raster, rendered, retry).is_ok()
+        );
+        assert!(term.pane.active.images.contains_key(&base.id));
         assert_eq!(term.cursor(), (0, 0));
     }
 
@@ -1784,7 +1793,7 @@ mod tests {
     fn sixel_checks_wire_bytes_and_decoded_size_independently() {
         let mut term = TestTerm::new_80x24();
         settings::set_terminal_limits(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             TerminalLimits {
                 inline_graphics_payload_bytes: 4,
                 inline_graphics_decoded_bytes: crate::image::PlacementCharge::BYTES + 48,
@@ -1795,7 +1804,7 @@ mod tests {
         term.process(b"\x1bP7q~~~~~\x1b\\");
         term.process(b"\x1bP7q!3~\x1b\\");
         assert!(visible_images(&term).is_empty());
-        assert_eq!(term.active.cursor.row, 0);
+        assert_eq!(term.pane.active.cursor.row, 0);
 
         term.process(b"\x1bP7q!2~\x1b\\");
         let images = visible_images(&term);
@@ -1818,7 +1827,10 @@ mod tests {
                 (0, screen_col),
                 "DEC #{line_size}"
             );
-            assert_eq!((term.active.cursor.row, term.active.cursor.col), cursor);
+            assert_eq!(
+                (term.pane.active.cursor.row, term.pane.active.cursor.col),
+                cursor
+            );
         }
     }
 
@@ -1882,7 +1894,7 @@ mod tests {
         term.process(b"\x1b[4;3H\x1b_Ga=p,i=42,p=9,c=2,r=2,C=1,q=2\x1b\\");
         term.process(b"\x1b_Ga=p,i=42,p=9,c=4294967295,r=2\x1b\\");
         assert_eq!(term.take_pending_output(), b"\x1b_Gi=42,p=9;EINVAL\x1b\\");
-        assert_eq!(term.active.cursor.row, 3);
+        assert_eq!(term.pane.active.cursor.row, 3);
 
         let images = visible_images(&term);
         assert_eq!(images.len(), 2);
@@ -1901,7 +1913,7 @@ mod tests {
         for _ in 0..32 {
             term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,C=1;/wAA/w==\x1b\\");
             assert_eq!(term.take_pending_output(), b"\x1b_Gi=42;OK\x1b\\");
-            assert_eq!(term.active.images.len(), 1);
+            assert_eq!(term.pane.active.images.len(), 1);
             assert_eq!(visible_images(&term).len(), 1);
         }
     }
@@ -1918,7 +1930,7 @@ mod tests {
     #[test]
     fn transparent_sixel_redraw_reuses_the_budget_and_preserves_unpainted_pixels() {
         let mut term = TestTerm::new(10, 8, 0, 1, 1);
-        term.protocol.limits.inline_graphics_decoded_bytes =
+        term.pane.protocol.limits.inline_graphics_decoded_bytes =
             crate::image::PlacementCharge::BYTES + 16;
         term.process(b"\x1bP7;1q\"1;1;2;2#1;2;100;0;0@A\x1b\\");
         let original = visible_images(&term).pop().unwrap();
@@ -1946,7 +1958,7 @@ mod tests {
             assert_eq!(pixels[4..8], color);
             assert_eq!(pixels[8..12], [0, 0, 0, 0]);
             assert_eq!(pixels[12..16], [255, 0, 0, 255]);
-            assert_eq!(term.active.images.len(), 1);
+            assert_eq!(term.pane.active.images.len(), 1);
             assert_eq!(term.cursor(), (if color[1] == 255 { 2 } else { 1 }, 0));
         }
         assert_eq!(original.image.frames[0].pixels[4..8], [0, 0, 0, 0]);
@@ -2130,14 +2142,14 @@ mod tests {
 
         term.process(b"\x1b[3J");
         assert!(visible_images(&term).is_empty());
-        assert!(term.active.images.is_empty());
+        assert!(term.pane.active.images.is_empty());
 
         for erase in [b"\x1b[H\x1b[2J\x1b[3J", b"\x1b[H\x1b[0J\x1b[3J"] {
             let mut term = TestTerm::new(10, 3, 1, 16, 8);
             term.process(sixel);
             term.process(erase);
             assert!(visible_images(&term).is_empty());
-            assert!(term.active.images.is_empty());
+            assert!(term.pane.active.images.is_empty());
         }
     }
 
@@ -2150,7 +2162,7 @@ mod tests {
 
         term.process(b"\x1bc");
         assert!(visible_images(&term).is_empty());
-        assert!(!term.active.images.contains_key(&original.id));
+        assert!(!term.pane.active.images.contains_key(&original.id));
     }
 
     #[test]
@@ -2182,8 +2194,11 @@ mod tests {
     #[test]
     fn anonymous_kitty_placements_keep_redrawing_at_the_inline_limit() {
         let mut term = TestTerm::new(10, 3, 20, 16, 8);
-        term.inner.protocol.limits.inline_graphics_decoded_bytes =
-            crate::image::PlacementCharge::BYTES + 4;
+        term.inner
+            .pane
+            .protocol
+            .limits
+            .inline_graphics_decoded_bytes = crate::image::PlacementCharge::BYTES + 4;
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,C=1,q=2;/wAA/w==\x1b\\");
         let first = visible_images(&term).pop().unwrap();
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,C=1,q=2;AP8A/w==\x1b\\");
@@ -2203,7 +2218,7 @@ mod tests {
         assert_eq!(visible_images(&term).len(), 2);
         term.process(b"\x1b_Ga=d,d=i,i=7,p=11\x1b\\");
         assert!(visible_images(&term).is_empty());
-        assert!(term.active.images.is_empty());
+        assert!(term.pane.active.images.is_empty());
     }
 
     #[test]
@@ -2220,7 +2235,7 @@ mod tests {
             }
             if archived {
                 term.process(b"\x1b]133;D;0\x07\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
-                assert_eq!(term.active.archive.blocks()[0].images.len(), 17);
+                assert_eq!(term.pane.active.archive.blocks()[0].images.len(), 17);
             }
             term.process(b"\x1b[3;5H\x1b_Ga=p,i=7,p=18,C=1,q=2\x1b\\");
             assert_eq!(visible_images(&term).len(), 18);
@@ -2229,7 +2244,7 @@ mod tests {
             assert_eq!(term.take_pending_output(), b"\x1b_Gi=7,p=1;ETOODEEP\x1b\\");
             assert_eq!(visible_images(&term).len(), 18);
             if archived {
-                assert_eq!(term.active.archive.blocks()[0].images.len(), 17);
+                assert_eq!(term.pane.active.archive.blocks()[0].images.len(), 17);
             }
 
             term.process(b"\x1b_Ga=d,d=i,i=7,p=17,q=2\x1b\\");
@@ -2270,7 +2285,8 @@ mod tests {
         term.process(b"\x1b[3;5H\x1b_Ga=T,f=32,s=1,v=1,i=7,C=1,q=2;AAD//w==\x1b\\");
         assert_eq!(visible_images(&term).len(), 1);
         assert!(
-            term.active
+            term.pane
+                .active
                 .images
                 .values()
                 .all(|image| image.shared_kitty_image_id() != Some(8))
@@ -2304,7 +2320,8 @@ mod tests {
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,P=7,H=2,q=2;AP8A/w==\x1b\\");
         term.process(b"\x1b[?1049h");
         assert!(
-            term.stash
+            term.pane
+                .stash
                 .images
                 .values()
                 .any(|image| image.shared_kitty_image_id() == Some(8))
@@ -2312,7 +2329,8 @@ mod tests {
 
         term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=7,q=2;AAD//w==\x1b\\");
         assert!(
-            term.stash
+            term.pane
+                .stash
                 .images
                 .values()
                 .all(|image| image.shared_kitty_image_id() != Some(8))
@@ -2328,14 +2346,14 @@ mod tests {
         for placement in 1..=limit {
             term.process(format!("\x1b_Ga=p,i=8,p={placement},P=7,q=2\x1b\\").as_bytes());
         }
-        assert_eq!(term.active.images.len(), limit);
+        assert_eq!(term.pane.active.images.len(), limit);
         assert!(visible_images(&term).is_empty());
         term.take_pending_output();
         term.process(b"\x1b_Ga=p,i=8,p=1,P=7\x1b\\");
         assert_eq!(term.take_pending_output(), b"\x1b_Gi=8,p=1;OK\x1b\\");
         term.process(b"\x1b_Ga=p,i=8,p=999,P=7\x1b\\");
         assert_eq!(term.take_pending_output(), b"\x1b_Gi=8,p=999;ENOSPC\x1b\\");
-        assert_eq!(term.active.images.len(), limit);
+        assert_eq!(term.pane.active.images.len(), limit);
     }
 
     #[test]
@@ -2343,10 +2361,10 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,p=11,C=1,q=2;/wAA/w==\x1b\\");
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,P=7,Q=11,H=2,q=2;AP8A/w==\x1b\\");
-        assert_eq!(term.active.images.len(), 2);
+        assert_eq!(term.pane.active.images.len(), 2);
 
         term.process(b"\x1b_Ga=p,i=7,p=11,U=1,c=1,r=1,q=2\x1b\\");
-        assert!(term.active.images.is_empty());
+        assert!(term.pane.active.images.is_empty());
     }
 
     #[test]
@@ -2357,7 +2375,10 @@ mod tests {
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=9,p=13,P=8,Q=12,H=1,q=2;AP8A/w==\x1b\\");
         assert_eq!(term.take_pending_output(), b"\x1b_Gi=8,p=12;OK\x1b\\");
         assert!(visible_images(&term).is_empty());
-        assert_eq!((term.active.cursor.row, term.active.cursor.col), (0, 0));
+        assert_eq!(
+            (term.pane.active.cursor.row, term.pane.active.cursor.col),
+            (0, 0)
+        );
 
         let placeholder = "\x1b[38;5;42;58;5;11m\u{10EEEE}\u{0305}\u{0305}\x1b[0m";
         term.process(format!("\x1b[2;8H{placeholder}\x1b[4;3H{placeholder}").as_bytes());
@@ -2380,7 +2401,7 @@ mod tests {
         term.process(b"\x1b_Ga=d,d=p,x=5,y=5,q=2\x1b\\");
         assert_eq!(position(&term, 8), None);
         assert_eq!(position(&term, 9), None);
-        assert!(term.active.images.is_empty());
+        assert!(term.pane.active.images.is_empty());
     }
 
     #[test]
@@ -2390,8 +2411,8 @@ mod tests {
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,p=12,P=42,H=2,q=2;AP8A/w==\x1b\\");
         term.process("\x1b[2;1H\x1b[38;5;42m\u{10EEEE}\u{030D}\u{0305}\x1b[0m".as_bytes());
         term.process(b"\x1b]133;A\x07new");
-        assert_eq!(term.active.archive.blocks().len(), 1);
-        assert_eq!(term.active.images.len(), 1);
+        assert_eq!(term.pane.active.archive.blocks().len(), 1);
+        assert_eq!(term.pane.active.images.len(), 1);
 
         let child = visible_images(&term)
             .into_iter()
@@ -2480,8 +2501,8 @@ mod tests {
             term.process(b"\x1b[?69h\x1b[2;10s");
             term.process(format!("\x1b[{row};4H").as_bytes());
             term.process("\x1b[38;5;42m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
-            assert_eq!(term.active.left_margin, 1);
-            assert_eq!(term.active.right_margin, 9);
+            assert_eq!(term.pane.active.left_margin, 1);
+            assert_eq!(term.pane.active.right_margin, 9);
             assert!(
                 visible_images(&term)
                     .iter()
@@ -2520,10 +2541,10 @@ mod tests {
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,p=11,C=1,q=2;/wAA/w==\x1b\\");
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,P=7,Q=11,H=2,q=2;AP8A/w==\x1b\\");
         term.process(b"\x1b]133;D;0\x07\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
-        assert_eq!(term.active.archive.blocks()[0].images.len(), 2);
+        assert_eq!(term.pane.active.archive.blocks()[0].images.len(), 2);
 
         term.process(b"\x1b[3;5H\x1b_Ga=p,i=7,p=11,C=1,q=2\x1b\\");
-        assert!(term.active.archive.blocks()[0].images.is_empty());
+        assert!(term.pane.active.archive.blocks()[0].images.is_empty());
         let images = visible_images(&term);
         assert_eq!(images.len(), 2);
         assert_eq!(images[0].screen_row, images[1].screen_row);
@@ -2534,12 +2555,15 @@ mod tests {
     fn kitty_cursor_advance_moves_the_view_then_scrolls_at_the_end_of_a_dec_page() {
         let with_page = || {
             let mut term = TestTerm::new(5, 3, 100, 16, 8);
-            let viewport = term.inner.viewport;
-            crate::screen::resize_page_memory(&mut term.inner.active, &viewport, 72);
+            let viewport = term.inner.pane.viewport;
+            crate::screen::resize_page_memory(&mut term.inner.pane.active, &viewport, 72);
             term.process(b"AAA");
             term.process("\x1bE".repeat(66).as_bytes());
             term.process(b"BBB\r\nCCC\r\nDDD\r\nEEE\r\nFFF\x1b[3;1H");
-            assert_eq!(term.active.page_memory.as_ref().unwrap().display_top, 68);
+            assert_eq!(
+                term.pane.active.page_memory.as_ref().unwrap().display_top,
+                68
+            );
             term
         };
         let mut kitty = with_page();
@@ -2547,12 +2571,24 @@ mod tests {
         let mut rows = with_page();
         rows.process(b"\x1bE\x1bE\x1bE\x1bE");
 
-        assert_eq!(kitty.active.cursor.row, 2);
-        assert_eq!(kitty.active.cursor.col, 1);
-        assert_eq!(kitty.active.page_memory.as_ref().unwrap().display_top, 69);
-        assert!(kitty.active.grid.rows.iter().any(|row| row.cells[0] == "A"));
+        assert_eq!(kitty.pane.active.cursor.row, 2);
+        assert_eq!(kitty.pane.active.cursor.col, 1);
+        assert_eq!(
+            kitty.pane.active.page_memory.as_ref().unwrap().display_top,
+            69
+        );
+        assert!(
+            kitty
+                .pane
+                .active
+                .grid
+                .rows
+                .iter()
+                .any(|row| row.cells[0] == "A")
+        );
         let cell_rows = |term: &TestTerm| {
-            term.active
+            term.pane
+                .active
                 .grid
                 .rows
                 .iter()
@@ -2763,7 +2799,7 @@ mod tests {
     fn kitty_storage_prunes_unreferenced_placeholder_images_before_rejecting_new_image() {
         let mut term = TestTerm::new_80x24();
         settings::set_terminal_limits(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             TerminalLimits {
                 kitty_graphics_storage_bytes: 8,
                 ..TerminalLimits::default()
@@ -2798,7 +2834,7 @@ mod tests {
     fn kitty_storage_evicts_old_placeholder_images_when_repaint_transmits_before_clearing() {
         let mut term = TestTerm::new_80x24();
         settings::set_terminal_limits(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             TerminalLimits {
                 kitty_graphics_storage_bytes: 8,
                 ..TerminalLimits::default()

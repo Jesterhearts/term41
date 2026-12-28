@@ -13,6 +13,7 @@ use crate::paint::row_paintable_cols;
 #[derive(Clone, Copy)]
 struct LastSnapshot {
     view: ViewId,
+    source: (u64, u64),
     reset_generation: u64,
     viewport_cols: u32,
 }
@@ -90,14 +91,17 @@ impl SnapshotRows {
             .rows
             .last()
             .map_or(0, |row| row.screen_row as usize + 1);
+        let source = snap.visuals.source_id();
         let reset = self.rows.len() != count
             || self.last_snapshot.is_none_or(|last| {
                 last.view != view
+                    || last.source != source
                     || last.viewport_cols != snap.viewport_cols
                     || last.reset_generation != snap.reset_generation
             });
         self.last_snapshot = Some(LastSnapshot {
             view,
+            source,
             reset_generation: snap.reset_generation,
             viewport_cols: snap.viewport_cols,
         });

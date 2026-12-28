@@ -174,7 +174,7 @@ pub struct TerminalModes {
     /// Mode 2026 - Synchronized Output (BSU/ESU). `Some(t)` from the moment
     /// `CSI ? 2026 h` arrives until either `CSI ? 2026 l` clears it or the
     /// internal synchronized-update safety deadline passes; otherwise `None`.
-    pub synchronized_update_since: Option<Instant>,
+    pub(crate) synchronized_update_since: Option<Instant>,
     /// Mode 2027 - use negotiated Unicode grapheme handling for UTF-8 text.
     pub(crate) grapheme_mode: bool,
     /// Mode 2031 - report configured palette changes to the foreground app.
@@ -227,6 +227,11 @@ pub struct TerminalModes {
 }
 
 impl TerminalModes {
+    /// Timestamp when `DECSET 2026` synchronized output began, if active.
+    pub fn synchronized_update_since(&self) -> Option<Instant> {
+        self.synchronized_update_since
+    }
+
     /// Only tracking modes that encode modifiers can report Shift to the
     /// application.
     pub fn reports_shift_mouse(&self) -> bool {

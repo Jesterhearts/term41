@@ -190,12 +190,14 @@ mod tests {
         keep: impl Fn(&prompt::CommandBlockView) -> bool,
     ) -> u64 {
         let top = viewport_top(
-            &term.inner.active,
-            &term.inner.viewport,
+            &term.inner.pane.active,
+            &term.inner.pane.viewport,
             term.viewport_offset(),
         );
-        let document =
-            prompt::command_block_document(&term.inner.active, &term.metadata.command_metas);
+        let document = prompt::command_block_document(
+            &term.inner.pane.active,
+            &term.pane.metadata.command_metas,
+        );
         prompt::previous_command_block_matching(&document, top, keep)
             .map(|block| block.prompt.rendered_row)
             .expect("matching previous prompt")
@@ -207,8 +209,8 @@ mod tests {
     ) {
         assert_eq!(
             viewport_top(
-                &term.inner.active,
-                &term.inner.viewport,
+                &term.inner.pane.active,
+                &term.inner.pane.viewport,
                 term.viewport_offset()
             ),
             row
@@ -221,8 +223,8 @@ mod tests {
         for command in 0..20 {
             emit_prompt(&mut term, &format!("$ cmd{command}"), 3, 0);
         }
-        let screen = &term.inner.active;
-        let viewport = &term.inner.viewport;
+        let screen = &term.inner.pane.active;
+        let viewport = &term.inner.pane.viewport;
         let mut offset = term.viewport_offset();
         let base = screen.archive.row_base();
         assert!(base > 0);
@@ -256,12 +258,14 @@ mod tests {
             block.state == prompt::CommandBlockState::Failed
         });
 
-        let document =
-            prompt::command_block_document(&term.inner.active, &term.metadata.command_metas);
+        let document = prompt::command_block_document(
+            &term.inner.pane.active,
+            &term.pane.metadata.command_metas,
+        );
         scroll_to_prev_failed_command(
-            &term.inner.active,
-            &term.inner.viewport,
-            &mut term.inner.viewport_offset,
+            &term.inner.pane.active,
+            &term.inner.pane.viewport,
+            &mut term.inner.view.viewport_offset,
             &document,
         );
         assert_top_is(&term, target);
@@ -281,12 +285,14 @@ mod tests {
             block.state == prompt::CommandBlockState::Succeeded
         });
 
-        let document =
-            prompt::command_block_document(&term.inner.active, &term.metadata.command_metas);
+        let document = prompt::command_block_document(
+            &term.inner.pane.active,
+            &term.pane.metadata.command_metas,
+        );
         scroll_to_prev_successful_command(
-            &term.inner.active,
-            &term.inner.viewport,
-            &mut term.inner.viewport_offset,
+            &term.inner.pane.active,
+            &term.inner.pane.viewport,
+            &mut term.inner.view.viewport_offset,
             &document,
         );
         assert_top_is(&term, target);
@@ -307,7 +313,7 @@ mod tests {
             emit_prompt(&mut term, &format!("$ cmd{command}"), 3, 0);
         }
         assert!(
-            term.active.archive.row_base() > 0,
+            term.pane.active.archive.row_base() > 0,
             "test needs blocks to have been evicted"
         );
 
@@ -333,15 +339,17 @@ mod tests {
         emit_prompt(&mut term, "$ one", 3, 0);
         emit_prompt(&mut term, "$ two", 3, 4);
         emit_prompt(&mut term, "$ three", 3, 0);
-        let document =
-            prompt::command_block_document(&term.inner.active, &term.metadata.command_metas);
+        let document = prompt::command_block_document(
+            &term.inner.pane.active,
+            &term.pane.metadata.command_metas,
+        );
 
         let previous_prompts = [document.blocks[2].prompt, document.blocks[1].prompt];
         for previous_prompt in previous_prompts {
             crate::view::scroll_to_prev_command(
-                &term.inner.active,
-                &term.inner.viewport,
-                &mut term.inner.viewport_offset,
+                &term.inner.pane.active,
+                &term.inner.pane.viewport,
+                &mut term.inner.view.viewport_offset,
                 &document,
             );
             assert_top_is(&term, previous_prompt.rendered_row);

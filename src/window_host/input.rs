@@ -892,7 +892,7 @@ fn send_dec_modifier_press(
 ) -> std::io::Result<Option<super::ModifierPress>> {
     let (bytes, release_bytes) = {
         let terminal = target.terminal.lock();
-        if terminal.modes.keyboard_locked {
+        if terminal.pane().modes.keyboard_locked {
             return Ok(None);
         }
         (
@@ -1326,8 +1326,9 @@ pub(super) fn handle_ime_commit_for_target(
         let flags = terminal41::KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
             | terminal41::KittyFlags::REPORT_ASSOCIATED_TEXT;
         (
-            !terminal.modes.vt52_mode && terminal.kitty_keyboard.current().contains(flags),
-            terminal.modes.c1_mode,
+            !terminal.pane().modes.vt52_mode
+                && terminal.pane().kitty_keyboard.current().contains(flags),
+            terminal.pane().modes.c1_mode,
         )
     };
     let encoded = reports_ime_text.then(|| kitty_encode_ime_commit(text, c1_mode));
@@ -1510,8 +1511,8 @@ mod tests {
             let (mut host, _replies) = headless_host();
             let tab = ViewId(1);
             let mut term = TestTerm::new_80x24();
-            term.clipboard = clip41::Clipboard::in_memory();
-            term.clipboard.set(ClipboardKind::Clipboard, "stale");
+            term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
+            term.pane().clipboard.set(ClipboardKind::Clipboard, "stale");
             term.process(mode);
             let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
             request_local_paste(
@@ -2406,8 +2407,9 @@ mod tests {
         let mut config = config41::Config::default();
         config.feature_permissions.clipboard.read = config41::PermissionPolicy::Ask;
         term.apply_settings((&config).into());
-        term.clipboard = clip41::Clipboard::in_memory();
-        term.clipboard
+        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
+        term.pane()
+            .clipboard
             .set(ClipboardKind::Clipboard, &"x".repeat(30));
         term.process(b"\x1b[5n\x1b]52;p;?\x07\x1b]52;c;?\x07");
 
@@ -3207,6 +3209,7 @@ mod tests {
             endpoint
                 .terminal
                 .lock()
+                .pane()
                 .clipboard
                 .set(ClipboardKind::Clipboard, draft);
 
@@ -3668,6 +3671,7 @@ mod tests {
             host.input.endpoints[&tab]
                 .terminal
                 .lock()
+                .pane()
                 .clipboard
                 .set(ClipboardKind::Clipboard, draft);
             let press = |host: &mut WindowHost, key: NamedKey, code| {

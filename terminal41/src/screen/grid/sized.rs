@@ -31,6 +31,16 @@ fn erase_block(
     col: usize,
     row_offset: u8,
 ) -> Option<()> {
+    erase_block_with(grid, row, col, row_offset, |_, _| {})
+}
+
+fn erase_block_with(
+    grid: &mut Grid,
+    row: usize,
+    col: usize,
+    row_offset: u8,
+    mut on_erased: impl FnMut(usize, Range<usize>),
+) -> Option<()> {
     let slice = grid.rows.get(row)?.sized_text_at(col)?;
     let top = row.saturating_sub(usize::from(row_offset));
     let end =
@@ -44,6 +54,7 @@ fn erase_block(
             continue;
         };
         row.sized_text.remove(index);
+        on_erased(local, columns.clone());
         row.clear_expanded_range(
             columns.clone(),
             grid.default_fg,
@@ -76,13 +87,23 @@ pub(crate) fn erase_outside_size(
     cols: usize,
     rows: u32,
 ) {
+    erase_outside_size_with(grid, first_row, cols, rows, |_, _| {});
+}
+
+pub(crate) fn erase_outside_size_with(
+    grid: &mut Grid,
+    first_row: usize,
+    cols: usize,
+    rows: u32,
+    mut on_erased: impl FnMut(usize, Range<usize>),
+) {
     for row in first_row..grid.rows.len() {
         while let Some(slice) = grid.rows[row]
             .sized_text
             .iter()
             .find(|slice| slice.columns().end > cols || u32::from(slice.size.rows()) > rows)
         {
-            erase_block(grid, row, slice.col, slice.row_offset);
+            erase_block_with(grid, row, slice.col, slice.row_offset, &mut on_erased);
         }
     }
 }

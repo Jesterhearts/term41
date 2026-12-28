@@ -18,10 +18,10 @@ pub(crate) fn handle_iterm_graphics(
     let Some(command) = classify_file_command(rest) else {
         return;
     };
-    let terminal = access.terminal();
-    let limits = terminal.protocol.limits;
+    let pane = access.pane();
+    let limits = pane.protocol.limits;
     let payload_limit = limits.inline_graphics_payload_bytes;
-    let images = &mut terminal.images;
+    let images = &mut pane.images;
     let mut revision = images.iterm_upload.revision;
     let cmd = match command {
         FileCommand::Part(chunk) => {
@@ -47,7 +47,7 @@ pub(crate) fn handle_iterm_graphics(
     let Some(cmd) = cmd else {
         return;
     };
-    if access.terminal().images.iterm_upload.revision != revision {
+    if access.pane().images.iterm_upload.revision != revision {
         return;
     }
     if !cmd.inline {
@@ -60,31 +60,22 @@ pub(crate) fn handle_iterm_graphics(
     if let Some(image) = access.without_lock(|| {
         image41::decode_image_bounded(&cmd.payload, limits.inline_graphics_decoded_bytes)
     }) {
-        let terminal = access.terminal();
-        if terminal.images.iterm_upload.revision != revision {
+        let (pane, views) = access.parts();
+        if pane.images.iterm_upload.revision != revision {
             return;
         }
-        let reading_position = screen::reading_position(
-            &terminal.active,
-            &terminal.viewport,
-            terminal.viewport_offset(),
-        );
+        let mut reading_positions = crate::snapshot_dirty::ReadingAnchors::capture(pane, views);
         place_iterm_image(
             cmd,
             image,
-            &mut terminal.active,
-            &terminal.viewport,
-            &mut terminal.images.next_image_id,
-            terminal.metrics.cell_height,
-            terminal.metrics.cell_width,
-            terminal.protocol.limits.inline_graphics_decoded_bytes,
+            &mut pane.active,
+            &pane.viewport,
+            &mut pane.images.next_image_id,
+            pane.metrics.cell_height,
+            pane.metrics.cell_width,
+            pane.protocol.limits.inline_graphics_decoded_bytes,
         );
-        screen::restore_reading_position(
-            &terminal.active,
-            &terminal.viewport,
-            &mut terminal.viewport_offset,
-            reading_position,
-        );
+        reading_positions.restore(pane, views);
     }
 }
 
@@ -92,7 +83,7 @@ fn append_iterm_part(
     access: &mut TerminalAccess<'_, '_>,
     chunk: &[u8],
 ) {
-    let terminal = access.terminal();
+    let terminal = access.pane();
     let limit = terminal.protocol.limits.inline_graphics_payload_bytes;
     let images = &mut terminal.images;
     let Some(buffered) = images.iterm_chunked.pending_payload_len() else {
@@ -254,7 +245,7 @@ mod tests {
     fn iterm_does_not_offer_invalid_or_partial_downloads() {
         let mut term = TestTerm::new_80x24();
         settings::set_terminal_limits(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             TerminalLimits {
                 inline_graphics_payload_bytes: 4,
                 ..TerminalLimits::default()
@@ -288,7 +279,7 @@ mod tests {
         );
         let mut term = TestTerm::new_80x24();
         settings::set_terminal_limits(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             TerminalLimits {
                 inline_graphics_payload_bytes: PNG.len(),
                 inline_graphics_decoded_bytes: crate::image::PlacementCharge::BYTES + 4,
@@ -308,7 +299,7 @@ mod tests {
 
         term.process(format!("\x1b]1337;File=inline=1;height=50000px:{PNG}\x07").as_bytes());
         assert!(visible_images(&term).is_empty());
-        assert_eq!(term.active.cursor.row, 0);
+        assert_eq!(term.pane.active.cursor.row, 0);
 
         term.process(start);
         term.process(parts.as_bytes());
@@ -350,12 +341,12 @@ mod tests {
         super::place_iterm_image(
             cmd,
             image,
-            &mut terminal.active,
-            &terminal.viewport,
-            &mut terminal.images.next_image_id,
-            terminal.metrics.cell_height,
-            terminal.metrics.cell_width,
-            terminal.protocol.limits.inline_graphics_decoded_bytes,
+            &mut terminal.pane.active,
+            &terminal.pane.viewport,
+            &mut terminal.pane.images.next_image_id,
+            terminal.pane.metrics.cell_height,
+            terminal.pane.metrics.cell_width,
+            terminal.pane.protocol.limits.inline_graphics_decoded_bytes,
         );
         assert!(visible_images(&term).is_empty());
         assert!(
@@ -549,7 +540,7 @@ mod tests {
                 }
             }
             term.process(b"\n");
-            assert!(term.active.images.is_empty());
+            assert!(term.pane.active.images.is_empty());
         }
     }
 
@@ -583,14 +574,14 @@ mod tests {
 
             term.process(b"\x1b[3J");
             assert!(visible_images(&term).is_empty());
-            assert!(term.active.images.is_empty());
+            assert!(term.pane.active.images.is_empty());
 
             for erase in [b"\x1b[H\x1b[2J\x1b[3J", b"\x1b[H\x1b[0J\x1b[3J"] {
                 let mut term = TestTerm::new(10, 4, 1, 16, 8);
                 term.process(input.as_bytes());
                 term.process(erase);
                 assert!(visible_images(&term).is_empty());
-                assert!(term.active.images.is_empty());
+                assert!(term.pane.active.images.is_empty());
             }
         }
     }

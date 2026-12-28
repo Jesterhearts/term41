@@ -7,6 +7,7 @@ use crate::StatusDisplayKind;
 use crate::TerminalMetadata;
 use crate::Viewport;
 use crate::VisibleImage;
+#[cfg(test)]
 use crate::navigation::PromptTarget;
 use crate::prompt;
 use crate::screen;
@@ -48,17 +49,7 @@ impl crate::Terminal {
         &mut self,
         lines: u32,
     ) -> u32 {
-        self.sync_scrollback_reset_epoch();
-        if self.active.is_alternate() || screen::page_memory_active(&self.active) {
-            return 0;
-        }
-        let max = screen::rendered_scrollback_len(&self.active, &self.viewport);
-        let delta = lines.min(max.saturating_sub(self.viewport_offset));
-        self.viewport_offset += delta;
-        if delta != 0 {
-            self.invalidate_snapshot_rows();
-        }
-        delta
+        self.view.scroll_viewport_up(&self.pane, lines)
     }
 
     /// Scroll toward the live bottom and invalidate changed rows.
@@ -66,19 +57,7 @@ impl crate::Terminal {
         &mut self,
         lines: u32,
     ) -> u32 {
-        self.sync_scrollback_reset_epoch();
-        if self.viewport_offset == 0
-            || self.active.is_alternate()
-            || screen::page_memory_active(&self.active)
-        {
-            return 0;
-        }
-        let delta = lines.min(self.viewport_offset);
-        self.viewport_offset -= delta;
-        if delta != 0 {
-            self.invalidate_snapshot_rows();
-        }
-        delta
+        self.view.scroll_viewport_down(&self.pane, lines)
     }
 
     /// Move to a bounded scrollback offset and invalidate changed rows.
@@ -86,73 +65,14 @@ impl crate::Terminal {
         &mut self,
         offset: u32,
     ) {
-        self.sync_scrollback_reset_epoch();
-        if self.active.is_alternate() || screen::page_memory_active(&self.active) {
-            return;
-        }
-        let max = screen::rendered_scrollback_len(&self.active, &self.viewport);
-        let offset = offset.min(max);
-        if self.viewport_offset != offset {
-            self.viewport_offset = offset;
-            self.invalidate_snapshot_rows();
-        }
+        self.view.set_viewport_offset(&self.pane, offset);
     }
 
     pub fn scroll_to(
         &mut self,
         target: ScrollTarget,
     ) {
-        if self.active.is_alternate() || screen::page_memory_active(&self.active) {
-            return;
-        }
-        self.sync_scrollback_reset_epoch();
-        let prompt_target = match target {
-            ScrollTarget::PreviousMark | ScrollTarget::NextMark => None,
-            ScrollTarget::PreviousPrompt | ScrollTarget::PreviousCommand => {
-                Some(PromptTarget::Previous)
-            }
-            ScrollTarget::NextPrompt => Some(PromptTarget::Next),
-            ScrollTarget::PreviousFailedCommand => Some(PromptTarget::PreviousFailed),
-            ScrollTarget::PreviousSuccessfulCommand => Some(PromptTarget::PreviousSuccessful),
-        };
-        if let Some(target) = prompt_target {
-            crate::navigation::scroll_to_prompt(
-                &self.active,
-                &self.viewport,
-                &mut self.viewport_offset,
-                target,
-                None,
-            );
-        } else if let Some(offset) = self.bookmark_offset(matches!(target, ScrollTarget::NextMark))
-        {
-            self.viewport_offset = offset;
-        }
-        self.invalidate_snapshot_rows();
-    }
-
-    fn bookmark_offset(
-        &self,
-        forward: bool,
-    ) -> Option<u32> {
-        let screen = &self.active;
-        if screen.is_alternate() || screen::page_memory_active(screen) {
-            return None;
-        }
-        let layout = screen::RenderedLayout::compute(
-            screen,
-            &self.viewport,
-            self.viewport.rows,
-            self.viewport_offset(),
-        );
-        let top = crate::navigation::document_viewport_top(layout);
-        let marks =
-            screen::document_row_blocks(screen, layout.archive_base).flat_map(|(base, rows)| {
-                rows.iter()
-                    .enumerate()
-                    .filter(|(_, row)| row.marks.bookmark)
-                    .map(move |(i, _)| base + i as u64)
-            });
-        layout.offset_for_document_row(crate::navigation::navigation_row(marks, top, forward)?)
+        self.view.scroll_to(&self.pane, target);
     }
 
     /// Update search, selection, and viewport as one presentation change.
@@ -168,77 +88,13 @@ impl crate::Terminal {
         action: SearchAction<'_>,
         deadline: Instant,
     ) {
-        self.sync_scrollback_reset_epoch();
-        let mut layout = screen::RenderedLayout::compute(
-            &self.active,
-            &self.viewport,
-            self.viewport.rows,
-            self.viewport_offset(),
-        );
-        if !matches!(
-            action,
-            SearchAction::Append(_) | SearchAction::Backspace | SearchAction::ToggleRegex
-        ) {
-            layout = self.refresh_search_matches(layout, Some(deadline));
+        if self
+            .view
+            .update_search_with_deadline(&self.pane, action, deadline)
+        {
+            self.pane
+                .sync_view_tracking(std::slice::from_ref(&self.view));
         }
-        let current_offset = self.viewport_offset();
-        let offset = match action {
-            SearchAction::Open | SearchAction::OpenRegex => {
-                if self.search_selection_cells.is_some() {
-                    self.clear_selection();
-                }
-                let mode = if matches!(action, SearchAction::OpenRegex) {
-                    selection::SearchMode::Regex
-                } else {
-                    selection::SearchMode::Literal
-                };
-                selection::open_search_with_mode(&mut self.search, mode);
-                current_offset
-            }
-            SearchAction::ToggleRegex => {
-                selection::search::toggle_regex(&mut self.search);
-                self.refresh_search_matches(layout, Some(deadline));
-                self.viewport_offset()
-            }
-            SearchAction::Close => {
-                let mut selection = None;
-                selection::close_search(&mut self.search, &mut selection);
-                if let Some(selection) = selection {
-                    let cells = selection::search::SearchSelectionCells::capture(
-                        &selection,
-                        &self.active,
-                        &self.viewport,
-                    );
-                    if let Some(cells) = cells {
-                        self.set_selection(Some(selection));
-                        self.search_selection_cells = Some(cells);
-                    }
-                }
-                current_offset
-            }
-            SearchAction::Append(text) => {
-                selection::search::edit_query(&mut self.search, |query| query.push_str(text));
-                self.refresh_search_matches(layout, Some(deadline));
-                self.viewport_offset()
-            }
-            SearchAction::Backspace => {
-                selection::search::edit_query(&mut self.search, |query| {
-                    query.pop();
-                });
-                self.refresh_search_matches(layout, Some(deadline));
-                self.viewport_offset()
-            }
-            SearchAction::Previous => {
-                selection::search::step_search(&mut self.search, layout, current_offset, -1)
-            }
-            SearchAction::Next => {
-                selection::search::step_search(&mut self.search, layout, current_offset, 1)
-            }
-        };
-        if !self.active.is_alternate() && !screen::page_memory_active(&self.active) {
-            self.viewport_offset = offset.min(layout.max_offset());
-        }
-        self.invalidate_snapshot_rows();
     }
 
     #[cfg(test)]
@@ -246,153 +102,14 @@ impl crate::Terminal {
         &mut self,
         deadline: Option<Instant>,
     ) {
-        self.sync_scrollback_reset_epoch();
         let layout = screen::RenderedLayout::compute(
-            &self.active,
-            &self.viewport,
-            self.viewport.rows,
+            &self.pane.active,
+            &self.pane.viewport,
+            self.pane.viewport.rows,
             self.viewport_offset(),
         );
-        self.refresh_search_matches(layout, deadline);
-    }
-
-    pub(crate) fn refresh_search_matches(
-        &mut self,
-        layout: screen::RenderedLayout,
-        deadline: Option<Instant>,
-    ) -> screen::RenderedLayout {
-        let changed = self
-            .search
-            .refresh_if_dirty(&self.active, &self.viewport, layout, deadline);
-        let current_offset = self.viewport_offset();
-        if let Some(offset) =
-            selection::search::apply_pending_navigation(&mut self.search, layout, current_offset)
-        {
-            let clamped = offset.min(layout.max_offset());
-            if !self.active.is_alternate() && !screen::page_memory_active(&self.active) {
-                self.viewport_offset = clamped;
-            }
-            self.invalidate_snapshot_rows();
-            layout.with_offset(self.viewport_offset())
-        } else {
-            if changed {
-                self.invalidate_snapshot_rows();
-            }
-            layout
-        }
-    }
-
-    pub(crate) fn watch_selected_rows(&mut self) {
-        let offset = screen::active_document_offset(&self.active);
-        let edits = &mut self.active.grid.edits;
-        edits.document_offset = offset;
-        edits.cell_watch = self
-            .selection
-            .as_ref()
-            .filter(|selection| !selection.is_empty())
-            .map(|selection| {
-                let (start, end) = selection.ordered();
-                let columns = match selection.mode {
-                    selection::SelectionMode::Line => screen::grid::CellWatchColumns::Linear {
-                        first_col: 0,
-                        last_col: usize::MAX,
-                    },
-                    selection::SelectionMode::Block => {
-                        let (left, right) = selection.column_bounds();
-                        screen::grid::CellWatchColumns::Rectangular {
-                            left_col: left as usize,
-                            right_col: right as usize,
-                        }
-                    }
-                    selection::SelectionMode::Char
-                    | selection::SelectionMode::Exact
-                    | selection::SelectionMode::Word => screen::grid::CellWatchColumns::Linear {
-                        first_col: start.col as usize,
-                        last_col: end.col as usize,
-                    },
-                };
-                screen::grid::CellWatch {
-                    rows: start.row..=end.row,
-                    columns,
-                }
-            });
-    }
-
-    pub(crate) fn invalidate_edited_selection(&mut self) {
-        let damaged = &mut self.active.grid.edits.damaged_rows;
-        if damaged.is_empty() {
-            return;
-        }
-        damaged.sort_unstable_by_key(|damage| damage.row);
-        damaged.dedup_by_key(|damage| damage.row);
-        let damaged = &self.active.grid.edits.damaged_rows;
-        let mut text = String::new();
-        let mut cell_scratch = Vec::new();
-        let changed = self.selection.as_ref().is_some_and(|selection| {
-            damaged.iter().any(|damage| {
-                !self.selected_text_baseline.matches_row(
-                    selection,
-                    &self.active,
-                    damage.row,
-                    &mut text,
-                ) || self.search_selection_cells.as_ref().is_some_and(|cells| {
-                    !cells.matches_row(
-                        selection,
-                        &self.active,
-                        self.viewport.cols,
-                        damage.row,
-                        &mut cell_scratch,
-                    )
-                })
-            })
-        });
-        self.active.grid.edits.damaged_rows.clear();
-        if changed {
-            self.clear_selection();
-        }
-    }
-
-    pub(crate) fn invalidate_scrolled_selection(&mut self) {
-        let rows = &self.active.grid.edits.scrolled_rows;
-        if rows.is_empty() {
-            return;
-        }
-        let intersects = self.selection.as_ref().is_some_and(|selection| {
-            let offset = screen::active_document_offset(&self.active);
-            let (start, end) = selection.ordered();
-            rows.iter().any(|rows| {
-                let first = offset + rows.start as u64;
-                let end_exclusive = offset + rows.end as u64;
-                (first <= end.row && start.row < end_exclusive)
-                    || (first..end_exclusive).contains(&selection.origin.row)
-            })
-        });
-        self.active.grid.edits.scrolled_rows.clear();
-        if intersects {
-            self.clear_selection();
-        }
-    }
-
-    pub(crate) fn validate_retained_selection(&mut self) {
-        self.invalidate_scrolled_selection();
-        self.invalidate_edited_selection();
-        if self.selection.as_ref().is_some_and(|selection| {
-            let layout = screen::RenderedLayout::compute(
-                &self.active,
-                &self.viewport,
-                self.viewport.rows,
-                self.viewport_offset(),
-            );
-            // Images can extend the rendered layout past the stored text rows.
-            [selection.anchor, selection.head, selection.origin]
-                .into_iter()
-                .any(|point| {
-                    layout.document_row_to_local(point.row).is_none()
-                        || selection::rendered_row_ref(&self.active, point.row).is_none()
-                })
-        }) {
-            self.clear_selection();
-        }
+        self.view
+            .refresh_search_matches(&self.pane, layout, deadline);
     }
 
     /// Copy the current selection without exposing mutable screen state.
@@ -400,7 +117,7 @@ impl crate::Terminal {
         &mut self,
         kind: clip41::ClipboardKind,
     ) {
-        selection::copy_selection(&self.clipboard, self.selection.as_ref(), &self.active, kind);
+        self.view.copy_selection(&self.pane, kind);
     }
 
     pub fn select_command_for_prompt(
@@ -411,8 +128,8 @@ impl crate::Terminal {
         prompt::select_command_for_prompt(
             &mut selection,
             prompt,
-            &self.metadata.command_metas,
-            &self.active,
+            &self.pane.metadata.command_metas,
+            &self.pane.active,
         );
         if selection.is_some() {
             self.set_selection(selection);
@@ -890,24 +607,29 @@ pub fn visible_image_sources_at_pitch(
 /// A conservative acquisition point for terminal-owned shell editing. A
 /// displayed command is not a reliable copy of the shell's actual buffer.
 pub fn shell_prompt_is_empty(terminal: &crate::Terminal) -> bool {
-    let Some(prompt) = terminal.metadata.current_prompt_row else {
+    shell_prompt_is_empty_pane(terminal.pane())
+}
+
+/// Pane-level version of [`shell_prompt_is_empty`].
+pub fn shell_prompt_is_empty_pane(pane: &crate::PaneCore) -> bool {
+    let Some(prompt) = pane.metadata.current_prompt_row else {
         return false;
     };
-    let Some(meta) = terminal.metadata.command_metas.get(&prompt) else {
+    let Some(meta) = pane.metadata.command_metas.get(&prompt) else {
         return false;
     };
     let Some(col) = meta.command_col else {
         return false;
     };
-    let local = crate::screen::active_row_index(&terminal.active, &terminal.viewport);
-    let absolute = (terminal.active.grid.total_popped + local) as u64;
+    let local = crate::screen::active_row_index(&pane.active, &pane.viewport);
+    let absolute = (pane.active.grid.total_popped + local) as u64;
     meta.command_row == Some(absolute)
-        && terminal.active.cursor.col == col
-        && terminal.active.grid.rows.get(local).is_some_and(|row| {
+        && pane.active.cursor.col == col
+        && pane.active.grid.rows.get(local).is_some_and(|row| {
             if row.printed_len() <= col as usize {
                 return true;
             }
-            let Some((right_row, right)) = terminal.metadata.right_prompt.bounds() else {
+            let Some((right_row, right)) = pane.metadata.right_prompt.bounds() else {
                 return false;
             };
             right_row == absolute
@@ -929,9 +651,14 @@ pub fn shell_prompt_is_empty(terminal: &crate::Terminal) -> bool {
 /// Identify the prompt across archived command blocks, whose active grids
 /// can reuse the same local row numbers.
 pub fn shell_prompt_document_row(terminal: &crate::Terminal) -> Option<u64> {
-    let prompt = terminal.metadata.current_prompt_row?;
-    let local = prompt.checked_sub(terminal.active.grid.total_popped as u64)?;
-    Some(crate::screen::active_block_document_base(&terminal.active) + local)
+    shell_prompt_document_row_pane(terminal.pane())
+}
+
+/// Pane-level version of [`shell_prompt_document_row`].
+pub fn shell_prompt_document_row_pane(pane: &crate::PaneCore) -> Option<u64> {
+    let prompt = pane.metadata.current_prompt_row?;
+    let local = prompt.checked_sub(pane.active.grid.total_popped as u64)?;
+    Some(crate::screen::active_block_document_base(&pane.active) + local)
 }
 
 #[cfg(test)]
@@ -1011,7 +738,10 @@ mod tests {
         term.set_shell_prompt_token(Some("local"));
         term.process(b"\x1b[U\x1b[H\x1b]133;A\x07p> \x1b]133;B;term41=local\x07");
         term.process(b"\x1b[1;71H\x1b]133;R;start;term41=local\x07 clock \x1b]133;R;end;term41=local\x07\x1b[1;4H");
-        assert_eq!(term.active.page_memory.as_ref().unwrap().active_page, 1);
+        assert_eq!(
+            term.pane.active.page_memory.as_ref().unwrap().active_page,
+            1
+        );
         assert!(shell_prompt_is_empty(&term.inner));
 
         term.resize(80, 25);
@@ -1020,8 +750,16 @@ mod tests {
 
         term.allow_host_resize();
         term.process(b"\x1b[36t");
-        assert_eq!(term.viewport.rows, 25);
-        assert_eq!(term.active.page_memory.as_ref().unwrap().lines_per_page, 36);
+        assert_eq!(term.pane.viewport.rows, 25);
+        assert_eq!(
+            term.pane
+                .active
+                .page_memory
+                .as_ref()
+                .unwrap()
+                .lines_per_page,
+            36
+        );
         assert!(shell_prompt_is_empty(&term.inner));
     }
 
@@ -1041,7 +779,7 @@ mod tests {
         term.process(b"\x1b[H");
         assert!(term.has_selection());
 
-        term.active.images.remove(&image);
+        term.pane.active.images.remove(&image);
         term.process(b"\x1b[H");
         assert!(term.selection().is_none());
     }

@@ -387,13 +387,13 @@ mod tests {
     #[test]
     fn queries_report_the_hosts_notification_support() {
         let mut term = TestTerm::new_80x24();
-        term.protocol.feature_permissions.notifications = true;
+        term.pane.protocol.feature_permissions.notifications = true;
         for (support, images, actions) in [
             (NotificationSupport::Text, false, false),
             (NotificationSupport::ImagesAndClose, true, false),
             (NotificationSupport::Interactive, true, true),
         ] {
-            term.protocol.notification_support = support;
+            term.pane.protocol.notification_support = support;
             term.process(b"\x1b]99;i=q:p=?;\x07");
             let reply = String::from_utf8(term.take_pending_output()).unwrap();
             assert_eq!(reply.contains(",icon"), images);
@@ -409,7 +409,7 @@ mod tests {
         t.process(b"\x1b]99;i=q:p=?;\x07\x1b]99;;hidden\x07");
         assert!(t.take_pending_output().is_empty());
         assert!(t.effects.kitty_notifications.is_empty());
-        t.protocol.feature_permissions.notifications = true;
+        t.pane.protocol.feature_permissions.notifications = true;
         t.process(b"\x1b]99;i=q:p=?;\x07");
         assert!(
             t.take_pending_output()
@@ -441,7 +441,7 @@ mod tests {
     #[test]
     fn multipart_icon_and_action_metadata_survive_until_delivery() {
         let mut t = TestTerm::new_80x24();
-        t.protocol.feature_permissions.notifications = true;
+        t.pane.protocol.feature_permissions.notifications = true;
         t.process(b"\x1b]99;i=x:d=0:p=icon:e=1;aA==\x07");
         t.process(b"\x1b]99;i=x:d=0:p=icon:e=1;aQ==\x07");
         t.process(b"\x1b]99;i=x:d=0:a=report:w=1200:n=ZGlhbG9nLWluZm9ybWF0aW9u;Title\x07");
@@ -459,7 +459,7 @@ mod tests {
     #[test]
     fn reports_use_original_button_numbers_and_validated_ids() {
         let mut t = TestTerm::new_80x24();
-        t.protocol.feature_permissions.notifications = true;
+        t.pane.protocol.feature_permissions.notifications = true;
         t.process(b"\x1b]99;i=x:d=0:a=report:c=1:n=L3RtcA==;Build\x07");
         t.process("\x1b]99;i=x:p=buttons;Yes\u{2028}No\x07".as_bytes());
         let batch = std::mem::take(&mut t.effects.kitty_notifications);
@@ -483,7 +483,7 @@ mod tests {
     #[test]
     fn encoded_body_keeps_words_separate() {
         let mut t = TestTerm::new_80x24();
-        t.protocol.feature_permissions.notifications = true;
+        t.pane.protocol.feature_permissions.notifications = true;
         use base64::Engine;
         let encoded = base64::engine::general_purpose::STANDARD.encode("first\nsecond\tthird");
         t.process(format!("\x1b]99;p=body:e=1;{encoded}\x07").as_bytes());
@@ -495,7 +495,7 @@ mod tests {
     #[test]
     fn reset_discards_partial_messages() {
         let mut t = TestTerm::new_80x24();
-        t.protocol.feature_permissions.notifications = true;
+        t.pane.protocol.feature_permissions.notifications = true;
         t.process(b"\x1b]99;i=job:d=0;old\x07\x1bc\x1b]99;i=job;e\x07");
         assert!(
             matches!(std::mem::take(&mut t.effects.kitty_notifications).into_messages().next(), Some(DesktopNotification::Show { title, .. }) if title == "e")

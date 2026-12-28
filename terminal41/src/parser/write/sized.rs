@@ -391,7 +391,7 @@ mod tests {
             term.open_search();
             term.update_search(SearchAction::Append(expected));
             term.refresh_search_for_test(None);
-            assert_eq!(term.search.matches().len(), 1);
+            assert_eq!(term.view.search.matches().len(), 1);
         }
     }
 
@@ -566,7 +566,7 @@ mod tests {
     #[test]
     fn legacy_repeat_after_a_sized_regional_indicator_writes_new_cells() {
         let mut term = TestTerm::new_80x24();
-        term.emoji_compatibility_mode = config41::EmojiCompatibilityMode::On;
+        term.pane.emoji_compatibility_mode = config41::EmojiCompatibilityMode::On;
         term.process("\x1b]66;s=2;\u{1f1fa}\x07\x1b[2bX".as_bytes());
 
         let row = term.visible_row(0);
@@ -1092,8 +1092,8 @@ mod tests {
     #[test]
     fn rejected_sized_text_does_not_advance_the_view_into_a_double_width_page_row() {
         let mut term = TestTerm::new(8, 3, 10, 16, 8);
-        let viewport = term.inner.viewport;
-        crate::screen::resize_page_memory(&mut term.inner.active, &viewport, 4);
+        let viewport = term.inner.pane.viewport;
+        crate::screen::resize_page_memory(&mut term.inner.pane.active, &viewport, 4);
         term.process(b"first\r\nsecond\r\nthird\x1b[3;2H");
         term.grid_row_mut(3).line_attr = crate::LineAttr::DoubleWidth;
 
@@ -1108,8 +1108,8 @@ mod tests {
     #[test]
     fn rejected_sized_text_does_not_wrap_into_a_double_width_page_row() {
         let mut term = TestTerm::new(8, 3, 10, 16, 8);
-        let viewport = term.inner.viewport;
-        crate::screen::resize_page_memory(&mut term.inner.active, &viewport, 4);
+        let viewport = term.inner.pane.viewport;
+        crate::screen::resize_page_memory(&mut term.inner.pane.active, &viewport, 4);
         term.process(b"first\r\nsecond\r\nthird\x1b[3;8H");
         term.grid_row_mut(3).line_attr = crate::LineAttr::DoubleWidth;
 
@@ -1219,8 +1219,10 @@ mod tests {
             let mut live_prompts = screen.grid.rows.iter().filter(|row| row.marks.prompt_start);
             assert_eq!(live_prompts.next().unwrap().cells()[0], "$");
             assert!(live_prompts.next().is_none());
-            let document =
-                crate::prompt::command_block_document(screen, &term.inner.metadata.command_metas);
+            let document = crate::prompt::command_block_document(
+                screen,
+                &term.inner.pane.metadata.command_metas,
+            );
             assert_eq!(document.blocks.len(), 3);
             for block in &document.blocks[..2] {
                 assert_eq!(

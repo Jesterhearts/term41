@@ -310,7 +310,7 @@ mod tests {
             let mut term = TestTerm::new(256, 3, 0, 16, 8);
             term.process("x".repeat(250).as_bytes());
             term.process(b"\x1b]66;s=3;A\x07xyz\r\nabcdefgh\r\nij");
-            let grid = &mut term.active.grid;
+            let grid = &mut term.pane.active.grid;
             assert_eq!(grid.rows[0].sized_text()[0].size.rows(), 3);
             grid.rows[1].marks.prompt_start = true;
             grid.rows[2].marks.command_start_col = Some(1);
@@ -323,12 +323,12 @@ mod tests {
             (term, positions.map(|p| (p.row, p.col)))
         };
         let (full, full_positions) = lay_out(usize::MAX);
-        let full_rows = &full.active.grid.rows;
+        let full_rows = &full.pane.active.grid.rows;
         assert!(full_rows.len() > 60);
 
         for budget in [1, 2, 4] {
             let (bounded, bounded_positions) = lay_out(budget);
-            let grid = &bounded.active.grid;
+            let grid = &bounded.pane.active.grid;
             assert_eq!(grid.rows.len(), budget);
             assert_eq!(grid.total_popped, full_rows.len() - budget);
             assert_eq!(

@@ -18,7 +18,7 @@ use crate::screen::grid::Viewport;
 use crate::screen::placement::PlacedImage;
 use crate::screen::row::Row;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum CommandBlockTransition {
     Unchanged,
     ClearedMarks,
@@ -68,7 +68,10 @@ pub(crate) fn start_command_block(
         scrollback_limit: screen.grid.scrollback_limit,
         total_popped: 0,
         last_popped_wrapped: false,
-        edits: Default::default(),
+        edits: grid::GridEditJournal {
+            track_mutated_rows: screen.grid.edits.track_mutated_rows,
+            ..Default::default()
+        },
         default_fg: screen.grid.default_fg,
         default_fg_source: screen.grid.default_fg_source,
         default_bg: screen.grid.default_bg,
@@ -218,17 +221,22 @@ mod tests {
     use crate::test_support::TestTerm;
 
     fn retained_rows(term: &TestTerm) -> usize {
-        term.active.archive.rendered_rows()
-            + super::active_budget_rows(&term.active, &term.viewport)
+        term.pane.active.archive.rendered_rows()
+            + super::active_budget_rows(&term.pane.active, &term.pane.viewport)
     }
 
     /// Rows the oldest retained block would take with it, which is how far
     /// retention is allowed to run past the budget: the block is only evicted
     /// once the rows behind it fill the budget on their own.
     fn oldest_block_rows(term: &TestTerm) -> usize {
-        term.active.archive.blocks().front().map_or(0, |block| {
-            crate::screen::command_block_rendered_rows_len(block) + 1
-        })
+        term.pane
+            .active
+            .archive
+            .blocks()
+            .front()
+            .map_or(0, |block| {
+                crate::screen::command_block_rendered_rows_len(block) + 1
+            })
     }
 
     #[test]
@@ -249,17 +257,17 @@ mod tests {
         let revision = term.selection_revision();
         for _ in 0..100 {
             term.process(b"\r\n\x1b]133;A\x07");
-            assert_eq!(term.metadata.command_metas.len(), 1);
+            assert_eq!(term.pane.metadata.command_metas.len(), 1);
             assert_eq!(term.selection_revision(), revision);
         }
-        assert_eq!(term.active.cursor.row, 100);
-        assert!(term.active.archive.blocks().is_empty());
+        assert_eq!(term.pane.active.cursor.row, 100);
+        assert!(term.pane.active.archive.blocks().is_empty());
     }
 
     #[test]
     fn completed_command_blocks_are_evicted_to_respect_the_scrollback_limit() {
         let mut term = TestTerm::new(20, 4, 12, 16, 8);
-        let budget = term.viewport.rows as usize + 12;
+        let budget = term.pane.viewport.rows as usize + 12;
 
         for command in 0..40 {
             run_command_block(&mut term, &format!("$cmd{command}"), 3);
@@ -271,8 +279,8 @@ mod tests {
             );
         }
 
-        assert!(!term.active.archive.blocks().is_empty());
-        assert!(term.active.archive.row_base() > 0);
+        assert!(!term.pane.active.archive.blocks().is_empty());
+        assert!(term.pane.active.archive.row_base() > 0);
     }
 
     #[test]
@@ -287,7 +295,7 @@ mod tests {
         // Blocks go whole, so retention lands somewhere in [budget, budget +
         // oldest block] -- what it must not do is keep evicting past the
         // budget and hand back a document shorter than the user asked for.
-        let budget = term.viewport.rows as usize + 12;
+        let budget = term.pane.viewport.rows as usize + 12;
         term.set_scrollback_policy(12);
 
         assert!(history > budget, "test needs more history than the budget");
@@ -314,9 +322,9 @@ mod tests {
         // The shell draws its next prompt, closing the long command's block.
         term.process(b"\x1b]133;A\x07$next\x1b]133;B\x07");
 
-        let viewport = term.inner.viewport;
+        let viewport = term.inner.pane.viewport;
         assert!(
-            super::rendered_scrollback_len(&term.inner.active, &viewport) > 0,
+            super::rendered_scrollback_len(&term.inner.pane.active, &viewport) > 0,
             "the long command's output should still be reachable by scrolling"
         );
     }
@@ -331,37 +339,37 @@ mod tests {
         term.process(
             b"\x1b]133;A\x07$next\x1b]133;B\x07\r\n\x1b]133;C\x07next\r\nmore\r\nlast\r\n",
         );
-        let history = term.active.archive.blocks().len();
-        let base = term.active.archive.row_base();
+        let history = term.pane.active.archive.blocks().len();
+        let base = term.pane.active.archive.row_base();
         let rows = retained_rows(&term);
-        let live_rows = term.active.grid.rows.len();
-        let budget = term.viewport.rows as usize + 12;
+        let live_rows = term.pane.active.grid.rows.len();
+        let budget = term.pane.viewport.rows as usize + 12;
         assert!(history > 0);
-        assert!(live_rows > term.viewport.rows as usize);
+        assert!(live_rows > term.pane.viewport.rows as usize);
 
         for sequence in [b"\x1b[1U".as_slice(), b"\x1b[25t", b"\x1b[1V", b"\x1b[1U"] {
             term.process(sequence);
-            assert!(term.active.grid.rows.len() > budget);
-            assert_eq!(term.active.archive.blocks().len(), history);
-            assert_eq!(term.active.archive.row_base(), base);
+            assert!(term.pane.active.grid.rows.len() > budget);
+            assert_eq!(term.pane.active.archive.blocks().len(), history);
+            assert_eq!(term.pane.active.archive.row_base(), base);
             assert_eq!(retained_rows(&term), rows);
         }
 
         term.process(b"\x1b[!p");
-        assert!(term.active.page_memory.is_none());
-        assert_eq!(term.active.grid.rows.len(), live_rows);
-        assert_eq!(term.active.archive.blocks().len(), history);
+        assert!(term.pane.active.page_memory.is_none());
+        assert_eq!(term.pane.active.grid.rows.len(), live_rows);
+        assert_eq!(term.pane.active.archive.blocks().len(), history);
         assert_eq!(retained_rows(&term), rows);
     }
 
     #[test]
     fn a_single_long_command_evicts_older_blocks_as_it_grows() {
         let mut term = TestTerm::new(20, 4, 12, 16, 8);
-        let budget = term.viewport.rows as usize + 12;
+        let budget = term.pane.viewport.rows as usize + 12;
         for command in 0..5 {
             run_command_block(&mut term, &format!("$cmd{command}"), 3);
         }
-        assert!(!term.active.archive.blocks().is_empty());
+        assert!(!term.pane.active.archive.blocks().is_empty());
 
         term.process(b"\x1b]133;A\x07$long\x1b]133;B\x07\r\n\x1b]133;C\x07");
         for line in 0..200 {
@@ -369,7 +377,7 @@ mod tests {
         }
 
         assert!(
-            term.active.archive.blocks().is_empty(),
+            term.pane.active.archive.blocks().is_empty(),
             "a command that fills the whole budget should push every older block out"
         );
         assert!(retained_rows(&term) <= budget);
@@ -383,16 +391,19 @@ mod tests {
         }
 
         let commands_by_rendered_row = |term: &TestTerm| {
-            crate::prompt::command_block_document(&term.active, &term.metadata.command_metas)
-                .blocks
-                .into_iter()
-                .map(|block| {
-                    (
-                        block.prompt.rendered_row,
-                        block.command.map(|command| command.text),
-                    )
-                })
-                .collect::<Vec<_>>()
+            crate::prompt::command_block_document(
+                &term.pane.active,
+                &term.pane.metadata.command_metas,
+            )
+            .blocks
+            .into_iter()
+            .map(|block| {
+                (
+                    block.prompt.rendered_row,
+                    block.command.map(|command| command.text),
+                )
+            })
+            .collect::<Vec<_>>()
         };
         let before = commands_by_rendered_row(&term);
         assert!(before.len() > 3);
@@ -403,7 +414,7 @@ mod tests {
         // selections and search spans are holding those numbers.
         term.set_scrollback_policy(6);
 
-        assert!(term.active.archive.row_base() > 0);
+        assert!(term.pane.active.archive.row_base() > 0);
         let after = commands_by_rendered_row(&term);
         assert!(
             after.len() < before.len(),

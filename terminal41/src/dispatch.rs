@@ -298,7 +298,7 @@ pub(super) fn apply_osc_action(
 ) {
     match action {
         OscAction::TextSizing(data) => {
-            let terminal = access.terminal();
+            let terminal = access.pane();
             let active = &mut terminal.active;
             let view = screen::screen_viewport(active, &terminal.viewport);
             let preserve_scrollback = !active.is_alternate;
@@ -550,7 +550,7 @@ mod tests {
                 } else {
                     "X"
                 };
-                let status = term.active.status_line.as_ref().unwrap();
+                let status = term.pane.active.status_line.as_ref().unwrap();
                 assert_eq!(status.row.cells[0].as_str(), expected);
                 assert_eq!(status.row.cells[1].as_str(), "B");
                 assert_eq!(term.cursor(), (2, 5));

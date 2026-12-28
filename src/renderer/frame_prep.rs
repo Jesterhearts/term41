@@ -1071,14 +1071,15 @@ fn hover_blocked_by_mouse_tracking(
     modifiers: crate::window_host::UrlHoverModifiers,
     viewport_row: u32,
 ) -> bool {
-    if modifiers.shift && !terminal.modes.reports_shift_mouse() {
+    if modifiers.shift && !terminal.pane().modes.reports_shift_mouse() {
         return false;
     }
-    let live_tracking = terminal41::host::mouse_tracking_enabled(terminal.modes.mouse_tracking);
+    let live_tracking =
+        terminal41::host::mouse_tracking_enabled(terminal.pane().modes.mouse_tracking);
     let displayed_tracking = terminal41::host::mouse_tracking_enabled(snapshot.mouse_tracking);
     let viewport = terminal.viewport();
     let scene_matches = snapshot.on_alt_screen == terminal.on_alt_screen()
-        && snapshot.mouse_tracking == terminal.modes.mouse_tracking
+        && snapshot.mouse_tracking == terminal.pane().modes.mouse_tracking
         && snapshot.viewport_cols == viewport.cols
         && snapshot.viewport_rows == viewport.rows
         && snapshot.viewport_offset == terminal.viewport_offset()

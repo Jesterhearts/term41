@@ -107,7 +107,7 @@ pub(super) fn open_gutter_popup(
         terminal.viewport(),
         terminal.viewport_offset(),
         screen_row,
-        &terminal.metadata.command_metas,
+        &terminal.pane().metadata.command_metas,
     ) else {
         return false;
     };
@@ -120,7 +120,7 @@ pub(super) fn open_gutter_popup(
     let duration_text = block.duration.map(format_duration);
     let rerun = rerun_text_for_prompt(
         block.prompt,
-        &terminal.metadata.command_metas,
+        &terminal.pane().metadata.command_metas,
         terminal.active(),
     );
     drop(guard);
@@ -275,7 +275,7 @@ pub(super) fn execute_popup_action(
                 });
                 text.is_some_and(|text| {
                     crate::window_host::selection::start_clipboard_copy(
-                        &terminal.clipboard,
+                        &terminal.pane().clipboard,
                         &host.render.event_proxy,
                         tab_id,
                         ClipboardKind::Clipboard,

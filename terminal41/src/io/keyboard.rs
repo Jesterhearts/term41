@@ -14,7 +14,7 @@ use vtepp::Params;
 use crate::C1Mode;
 use crate::KeyboardModes;
 use crate::KittyFlags;
-use crate::Terminal;
+use crate::PaneCore;
 use crate::conformance;
 use crate::parser::BorrowedParams;
 use crate::view;
@@ -25,7 +25,7 @@ use crate::view;
 /// realistic nesting and matches kitty's own cap.
 const MAX_STACK: usize = 16;
 
-impl Terminal {
+impl PaneCore {
     /// Capture the keyboard encoding modes for the active screen.
     pub fn keyboard_modes(&self) -> KeyboardModes {
         KeyboardModes {
@@ -206,7 +206,7 @@ mod integration_tests {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b[>1u");
         assert_eq!(
-            term.kitty_keyboard.current(),
+            term.pane.kitty_keyboard.current(),
             KittyFlags::DISAMBIGUATE_ESCAPE_CODES
         );
     }
@@ -215,7 +215,7 @@ mod integration_tests {
     fn kitty_pop_default_unwinds_one_frame_through_process() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b[>1u\x1b[<u");
-        assert!(term.kitty_keyboard.current().is_empty());
+        assert!(term.pane.kitty_keyboard.current().is_empty());
     }
 
     #[test]
@@ -233,7 +233,7 @@ mod integration_tests {
         term.process(&reply);
         term.process(b"\x1b[?0u");
         assert!(term.take_pending_output().is_empty());
-        assert_eq!(term.kitty_keyboard.current().bits(), 3);
+        assert_eq!(term.pane.kitty_keyboard.current().bits(), 3);
     }
 
     #[test]
@@ -256,32 +256,32 @@ mod integration_tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("local"));
         term.process(b"\x1b[>3u\x1b]133;A\x07\x1b]133;A;term41=wrong;bash=1\x07");
-        assert_eq!(term.kitty_keyboard.current().bits(), 3);
+        assert_eq!(term.pane.kitty_keyboard.current().bits(), 3);
 
         let start = b"\x1b]133;A;term41=local;bash=1\x07";
         term.process(start);
         term.process(b"\x1b[>2u\x1b]133;B;term41=local\x07");
         term.process(start);
-        assert_eq!(term.kitty_keyboard.current().bits(), 2);
+        assert_eq!(term.pane.kitty_keyboard.current().bits(), 2);
         term.process(b"\x1b]133;A;term41=local;bash=2\x07");
-        assert!(term.kitty_keyboard.current().is_empty());
+        assert!(term.pane.kitty_keyboard.current().is_empty());
     }
 
     #[test]
     fn main_and_alternate_screen_stacks_survive_screen_switches() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b[>1u\x1b[?1049h");
-        assert!(term.kitty_keyboard.current().is_empty());
+        assert!(term.pane.kitty_keyboard.current().is_empty());
 
         term.process(b"\x1b[>2u\x1b[?1049l");
         assert_eq!(
-            term.kitty_keyboard.current(),
+            term.pane.kitty_keyboard.current(),
             KittyFlags::DISAMBIGUATE_ESCAPE_CODES
         );
 
         term.process(b"\x1b[?1049h");
         assert_eq!(
-            term.kitty_keyboard.current(),
+            term.pane.kitty_keyboard.current(),
             KittyFlags::REPORT_EVENT_TYPES
         );
     }

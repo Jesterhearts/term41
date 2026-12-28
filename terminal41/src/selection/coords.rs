@@ -60,27 +60,47 @@ pub(crate) fn active_screen_row_at_viewport_row(
     grid_row.checked_sub(top).map(|row| row as u32)
 }
 
-impl Terminal {
+impl crate::ClientView {
+    /// Map a canonical snapshot viewport row to a live host mouse row.
+    ///
+    /// `TermSnapshot`, scrolling, search, selection, and mouse row mapping all
+    /// project against the canonical pane viewport (`pane.viewport`) so frame
+    /// updates always carry canonical PTY dimensions and mismatched frontends
+    /// can pad, clip, or scale on the client side before leader promotion.
     pub fn host_mouse_row_at_viewport_row(
         &self,
+        pane: &crate::PaneCore,
         viewport_row: u32,
     ) -> Option<u32> {
-        let screen = &self.active;
-        let viewport = &self.viewport;
+        if !self.belongs_to_pane(pane) {
+            return None;
+        }
+        let screen = &pane.active;
+        let viewport = &pane.viewport;
         let layout = screen::RenderedLayout::compute(
             screen,
             viewport,
             viewport.rows,
-            self.viewport_offset(),
+            self.viewport_offset(pane),
         );
         let local = layout.viewport_row_to_local(viewport_row)?;
-        if self.on_alt_screen() || screen::page_memory_active(screen) {
-            return Some(viewport_row);
+        if pane.on_alt_screen() || screen::page_memory_active(screen) {
+            return (viewport_row < viewport.rows).then_some(viewport_row);
         }
         let grid_row = local.checked_sub(layout.archive_rows)?;
         let live_row = grid_row.checked_sub(layout.active_view_top)?;
         (grid_row < screen.grid.rows.len() && live_row < layout.viewport_rows)
             .then_some(live_row as u32)
+    }
+}
+
+impl Terminal {
+    pub fn host_mouse_row_at_viewport_row(
+        &self,
+        viewport_row: u32,
+    ) -> Option<u32> {
+        self.view
+            .host_mouse_row_at_viewport_row(&self.pane, viewport_row)
     }
 }
 

@@ -83,13 +83,13 @@ mod tests {
         config.compatibility.default_pointer = CursorIcon::Text;
         config.compatibility.grabbed_pointer = CursorIcon::Crosshair;
         t.apply_settings((&config).into());
-        assert_eq!(t.modes.pointer, CursorIcon::Text);
+        assert_eq!(t.pane.modes.pointer, CursorIcon::Text);
         t.process(b"\x1b[?1000h");
-        assert_eq!(t.modes.pointer, CursorIcon::Crosshair);
+        assert_eq!(t.pane.modes.pointer, CursorIcon::Crosshair);
         t.process(b"\x1b]22;wait\x07\x1b[?1000l");
-        assert_eq!(t.modes.pointer, CursorIcon::Wait);
+        assert_eq!(t.pane.modes.pointer, CursorIcon::Wait);
         t.process(b"\x1bc\x1b]22;?__default__,__grabbed__\x07");
-        assert_eq!(t.modes.pointer, CursorIcon::Text);
+        assert_eq!(t.pane.modes.pointer, CursorIcon::Text);
         assert_eq!(t.take_pending_output(), b"\x1b]22;text,crosshair\x1b\\");
     }
 
@@ -102,7 +102,7 @@ mod tests {
             b"\x1b]22;wait,1,0,default,default\x1b\\"
         );
         t.process(b"\x1b[?1049h\x1b]22;?__current__\x07\x1b]22;text\x07\x1b[?1049l");
-        assert_eq!(t.modes.pointer, cursor_icon::CursorIcon::Wait);
+        assert_eq!(t.pane.modes.pointer, cursor_icon::CursorIcon::Wait);
         t.process(b"\x1b]22;<\x07\x1b]22;?__current__\x07\x1b[?1049h\x1b]22;?__current__\x07");
         assert_eq!(
             t.take_pending_output(),

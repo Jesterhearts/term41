@@ -335,9 +335,9 @@ fn retiring_commands_handles_evictions_and_reused_row_numbers() {
 fn shell_markers_preserve_the_eviction_boundary_until_the_grid_restarts() {
     let mut term = crate::test_support::TestTerm::new(20, 3, 1, 16, 8);
     term.process(b"\r\n\r\n\r\n\r\n\x1b]133;A\x07$ \x1b]133;B\x07\r");
-    let first = term.active.grid.total_popped as u64;
+    let first = term.pane.active.grid.total_popped as u64;
     assert!(first > 0);
-    let prompt = term.metadata.current_prompt_row.unwrap();
+    let prompt = term.pane.metadata.current_prompt_row.unwrap();
     // Dispatch before settlement so a redundant rescan cannot hide a reset.
     for marker in [
         b"133;A".as_slice(),
@@ -350,21 +350,22 @@ fn shell_markers_preserve_the_eviction_boundary_until_the_grid_restarts() {
         use crate::osc::shell_integration::apply_transition;
         use crate::osc::shell_integration::parse_shell_marker;
         let marker = parse_shell_marker(marker).unwrap();
-        let transition = advance(&mut term.inner, &marker);
-        apply_transition(&mut term.inner, marker, transition, &mut term.effects);
-        assert_eq!(term.metadata.command_metas.retained_from, first);
+        let (pane, views) = term.inner.split_mut();
+        let transition = advance(pane, &marker);
+        apply_transition(pane, views, marker, transition, &mut term.effects);
+        assert_eq!(term.pane.metadata.command_metas.retained_from, first);
     }
-    let meta = &term.metadata.command_metas[&prompt];
+    let meta = &term.pane.metadata.command_metas[&prompt];
     assert_eq!(meta.untrusted_command_line.as_deref(), Some("echo"));
     assert!(meta.started_at.is_some() && meta.finished_at.is_some());
 
     // The next prompt needs live output to archive before it resets the grid.
     term.process(b"\r\n\r\n\r\n\r\noutput");
-    assert!(!term.metadata.command_metas.contains_key(&prompt));
+    assert!(!term.pane.metadata.command_metas.contains_key(&prompt));
     term.process(b"\x1b]133;A\x07");
-    assert_eq!(term.metadata.current_prompt_row, Some(0));
-    assert!(term.metadata.command_metas.contains_key(&0));
-    assert_eq!(term.metadata.command_metas.retained_from, 0);
+    assert_eq!(term.pane.metadata.current_prompt_row, Some(0));
+    assert!(term.pane.metadata.command_metas.contains_key(&0));
+    assert_eq!(term.pane.metadata.command_metas.retained_from, 0);
 }
 
 struct CommandMetaPositions {
@@ -465,46 +466,52 @@ pub(crate) fn resize_buffers(
     cols: u32,
     rows: u32,
     metadata: &mut TerminalMetadata,
-    mut primary_scroll_offset: Option<&mut u32>,
+    views: &mut [crate::ClientView],
 ) {
     let old_cols = viewport.cols;
     let old_total_rows = screen::total_rows(active, viewport);
     let (old_active_rows, new_active_rows) = screen::fit_resize_rows(active, old_total_rows, rows);
     let (old_stash_rows, new_stash_rows) = screen::fit_resize_rows(stash, old_total_rows, rows);
 
-    let (active_metadata, stash_metadata, active_offset, stash_offset) = if active.is_alternate {
-        (
+    if active.is_alternate {
+        resize_screen(
+            active,
+            old_cols,
+            old_active_rows,
+            cols,
+            new_active_rows,
             None,
+            &mut [],
+        );
+        resize_screen(
+            stash,
+            old_cols,
+            old_stash_rows,
+            cols,
+            new_stash_rows,
             Some(metadata),
-            None,
-            primary_scroll_offset.as_deref_mut(),
-        )
+            views,
+        );
     } else {
-        (
+        resize_screen(
+            active,
+            old_cols,
+            old_active_rows,
+            cols,
+            new_active_rows,
             Some(metadata),
+            views,
+        );
+        resize_screen(
+            stash,
+            old_cols,
+            old_stash_rows,
+            cols,
+            new_stash_rows,
             None,
-            primary_scroll_offset.as_deref_mut(),
-            None,
-        )
-    };
-    resize_screen(
-        active,
-        old_cols,
-        old_active_rows,
-        cols,
-        new_active_rows,
-        active_metadata,
-        active_offset,
-    );
-    resize_screen(
-        stash,
-        old_cols,
-        old_stash_rows,
-        cols,
-        new_stash_rows,
-        stash_metadata,
-        stash_offset,
-    );
+            &mut [],
+        );
+    }
     viewport.cols = cols;
     viewport.rows = new_active_rows;
 
@@ -517,13 +524,19 @@ pub(crate) fn resize_buffers(
     };
     let active_trimmed = screen::trim_scrollback_blocks(active, viewport);
     let stash_trimmed = screen::trim_scrollback_blocks(stash, &stash_viewport);
-    if let Some(offset) = primary_scroll_offset
-        && *offset != 0
-    {
-        if !active.is_alternate && active_trimmed {
-            *offset = (*offset).min(screen::rendered_scrollback_len(active, viewport));
-        } else if active.is_alternate && stash_trimmed {
-            *offset = (*offset).min(screen::rendered_scrollback_len(stash, &stash_viewport));
+    if !active.is_alternate && active_trimmed {
+        let max = screen::rendered_scrollback_len(active, viewport);
+        for view in views.iter_mut() {
+            if view.viewport_offset != 0 {
+                view.viewport_offset = view.viewport_offset.min(max);
+            }
+        }
+    } else if active.is_alternate && stash_trimmed {
+        let max = screen::rendered_scrollback_len(stash, &stash_viewport);
+        for view in views.iter_mut() {
+            if view.viewport_offset != 0 {
+                view.viewport_offset = view.viewport_offset.min(max);
+            }
         }
     }
 }
@@ -536,34 +549,50 @@ pub(crate) fn set_default_status_display(
     default_status_display: &mut StatusDisplayKind,
     status_display: StatusDisplayKind,
     metadata: Option<&mut TerminalMetadata>,
-    primary_scroll_offset: Option<&mut u32>,
+    views: &mut [crate::ClientView],
 ) {
     *default_status_display = status_display;
     let total_rows = screen::total_rows(active, viewport);
     let cols = viewport.cols;
-    let (active_metadata, stash_metadata, active_offset, stash_offset) = if active.is_alternate {
-        (None, metadata, None, primary_scroll_offset)
+    if active.is_alternate {
+        viewport.rows = apply_status_display_mode(
+            active,
+            total_rows,
+            cols,
+            status_display,
+            palette,
+            None,
+            &mut [],
+        );
+        apply_status_display_mode(
+            stash,
+            total_rows,
+            cols,
+            status_display,
+            palette,
+            metadata,
+            views,
+        );
     } else {
-        (metadata, None, primary_scroll_offset, None)
-    };
-    viewport.rows = apply_status_display_mode(
-        active,
-        total_rows,
-        cols,
-        status_display,
-        palette,
-        active_metadata,
-        active_offset,
-    );
-    apply_status_display_mode(
-        stash,
-        total_rows,
-        cols,
-        status_display,
-        palette,
-        stash_metadata,
-        stash_offset,
-    );
+        viewport.rows = apply_status_display_mode(
+            active,
+            total_rows,
+            cols,
+            status_display,
+            palette,
+            metadata,
+            views,
+        );
+        apply_status_display_mode(
+            stash,
+            total_rows,
+            cols,
+            status_display,
+            palette,
+            None,
+            &mut [],
+        );
+    }
 }
 
 pub(crate) fn apply_status_display_mode(
@@ -573,7 +602,7 @@ pub(crate) fn apply_status_display_mode(
     status_display: StatusDisplayKind,
     palette: &ColorPalette,
     metadata: Option<&mut TerminalMetadata>,
-    scroll_offset: Option<&mut u32>,
+    views: &mut [crate::ClientView],
 ) -> u32 {
     let old_rows = total_rows.saturating_sub(screen::status_line_rows(screen));
     let new_rows = screen::set_status_display(
@@ -585,15 +614,7 @@ pub(crate) fn apply_status_display_mode(
         palette.status_line_bg(),
     );
     if new_rows != old_rows {
-        resize_screen(
-            screen,
-            cols,
-            old_rows,
-            cols,
-            new_rows,
-            metadata,
-            scroll_offset,
-        );
+        resize_screen(screen, cols, old_rows, cols, new_rows, metadata, views);
     }
     new_rows
 }
@@ -605,8 +626,10 @@ pub(crate) fn resize_screen(
     new_cols: u32,
     new_rows: u32,
     metadata: Option<&mut TerminalMetadata>,
-    scroll_offset: Option<&mut u32>,
+    views: &mut [crate::ClientView],
 ) {
+    let track_erased_sized =
+        old_cols == new_cols && new_rows < old_rows && screen.grid.edits.track_mutated_rows;
     let popped_before = screen.grid.total_popped;
     let scrolling = !screen::page_memory_active(screen);
     let mut positions = Vec::new();
@@ -622,15 +645,73 @@ pub(crate) fn resize_screen(
         // metadata has been mapped to the new rows.
         screen.grid.edits.command_cells = None;
     }
-    let page_map = screen::resize_screen(
-        screen,
-        old_cols,
-        old_rows,
-        new_cols,
-        new_rows,
-        &mut positions,
-        scroll_offset,
-    );
+    let page_map = match &mut *views {
+        [] => screen::resize_screen(
+            screen,
+            old_cols,
+            old_rows,
+            new_cols,
+            new_rows,
+            &mut positions,
+            &mut [],
+            track_erased_sized,
+        ),
+        [single] => {
+            let mut target = screen::ResizeScrollTarget {
+                offset: single.viewport_offset,
+                saved_reading: single.saved_primary_reading,
+            };
+            let page_map = screen::resize_screen(
+                screen,
+                old_cols,
+                old_rows,
+                new_cols,
+                new_rows,
+                &mut positions,
+                std::slice::from_mut(&mut target),
+                track_erased_sized,
+            );
+            single.viewport_offset = target.offset;
+            page_map
+        }
+        many => {
+            let mut targets: Vec<screen::ResizeScrollTarget> = many
+                .iter()
+                .map(|view| screen::ResizeScrollTarget {
+                    offset: view.viewport_offset,
+                    saved_reading: view.saved_primary_reading,
+                })
+                .collect();
+            let page_map = screen::resize_screen(
+                screen,
+                old_cols,
+                old_rows,
+                new_cols,
+                new_rows,
+                &mut positions,
+                &mut targets,
+                track_erased_sized,
+            );
+            for (view, target) in many.iter_mut().zip(targets) {
+                view.viewport_offset = target.offset;
+            }
+            page_map
+        }
+    };
+    if !screen.is_alternate {
+        let new_vp = Viewport {
+            rows: new_rows,
+            cols: new_cols,
+            top: 0,
+        };
+        for view in views.iter_mut() {
+            if view.saved_primary_reading.is_some() {
+                view.saved_primary_reading = (view.viewport_offset != 0)
+                    .then(|| screen::reading_position(screen, &new_vp, view.viewport_offset))
+                    .flatten();
+            }
+        }
+    }
     if let Some(metadata) = metadata {
         if let Some(tracked) = tracked {
             restore_command_meta_positions(

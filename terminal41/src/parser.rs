@@ -674,7 +674,7 @@ mod integration_tests {
 
     fn visible_text(term: &TestTerm) -> String {
         let mut s = String::new();
-        for row in 0..term.viewport.rows {
+        for row in 0..term.pane.viewport.rows {
             let row = term.visible_row(row);
             for cell in &row.cells {
                 s.push_str(cell);
@@ -704,8 +704,8 @@ mod integration_tests {
     fn bel_does_not_advance_cursor() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x07");
-        assert_eq!(term.active.cursor.col, 0);
-        assert_eq!(term.active.cursor.row, 0);
+        assert_eq!(term.pane.active.cursor.col, 0);
+        assert_eq!(term.pane.active.cursor.row, 0);
     }
 
     #[test]
@@ -759,10 +759,13 @@ mod integration_tests {
     fn decscl_level1_changes_da1_prefix_without_resetting_screen() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"hello\x1b[1m\x1b[2;3r\x1b[61\"p");
-        assert_eq!(term.modes.conformance_level, ConformanceLevel::Level1);
-        assert_eq!(term.modes.c1_mode, crate::C1Mode::SevenBit);
-        assert!(term.active.pen.attrs.is_empty());
-        assert_eq!((term.active.scroll_top, term.active.scroll_bottom), (0, 2));
+        assert_eq!(term.pane.modes.conformance_level, ConformanceLevel::Level1);
+        assert_eq!(term.pane.modes.c1_mode, crate::C1Mode::SevenBit);
+        assert!(term.pane.active.pen.attrs.is_empty());
+        assert_eq!(
+            (term.pane.active.scroll_top, term.pane.active.scroll_bottom),
+            (0, 2)
+        );
         term.process(b"\x1b[c");
         assert_eq!(term.take_pending_output(), b"\x1b[?61;4;6;7;9;15;21;22;28c");
         let row_text: String = term
@@ -778,8 +781,8 @@ mod integration_tests {
     fn decscl_with_8bit_controls_switches_reply_encoding() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b[64;2\"p\x1b[>c");
-        assert_eq!(term.modes.conformance_level, ConformanceLevel::Level4);
-        assert_eq!(term.modes.c1_mode, crate::C1Mode::EightBit);
+        assert_eq!(term.pane.modes.conformance_level, ConformanceLevel::Level4);
+        assert_eq!(term.pane.modes.c1_mode, crate::C1Mode::EightBit);
         assert_eq!(term.take_pending_output(), b"\x9b>41;0;0c");
     }
 
@@ -787,10 +790,10 @@ mod integration_tests {
     fn raw_c1_input_requires_eight_bit_control_mode() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x84");
-        assert_eq!(term.active.cursor.row, 0);
+        assert_eq!(term.pane.active.cursor.row, 0);
 
         term.process(b"\x1b[64;2\"p\x84");
-        assert_eq!(term.active.cursor.row, 1);
+        assert_eq!(term.pane.active.cursor.row, 1);
     }
 
     #[test]
@@ -819,8 +822,8 @@ mod integration_tests {
     fn s8c1t_is_ignored_in_level1_mode() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b[61\"p\x1b G\x1b[>c");
-        assert_eq!(term.modes.conformance_level, ConformanceLevel::Level1);
-        assert_eq!(term.modes.c1_mode, crate::C1Mode::SevenBit);
+        assert_eq!(term.pane.modes.conformance_level, ConformanceLevel::Level1);
+        assert_eq!(term.pane.modes.c1_mode, crate::C1Mode::SevenBit);
         assert_eq!(term.take_pending_output(), b"\x1b[>41;0;0c");
     }
 
@@ -828,7 +831,7 @@ mod integration_tests {
     fn da1_advertises_udks_only_when_allowlisted() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         settings::set_feature_permissions(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             FeaturePermissions {
                 udks: ProgramAllowlist::AllowAll,
                 ..FeaturePermissions::default()
@@ -844,7 +847,7 @@ mod integration_tests {
     #[test]
     fn da1_tracks_permissions_and_zero_resource_limits() {
         let mut term = TestTerm::new_80x24();
-        term.protocol.feature_permissions = FeaturePermissions {
+        term.pane.protocol.feature_permissions = FeaturePermissions {
             host_resize: true,
             macros: ProgramAllowlist::AllowAll,
             udks: ProgramAllowlist::AllowAll,
@@ -856,7 +859,7 @@ mod integration_tests {
             b"\x9b?64;1;4;6;7;8;9;15;21;22;28;32c"
         );
         settings::set_terminal_limits(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             TerminalLimits {
                 inline_graphics_decoded_bytes: 0,
                 drcs_payload_bytes: 0,
@@ -883,7 +886,7 @@ mod integration_tests {
     fn decudk_loads_when_allowlisted() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         settings::set_feature_permissions(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             FeaturePermissions {
                 udks: ProgramAllowlist::AllowAll,
                 ..FeaturePermissions::default()
@@ -897,14 +900,14 @@ mod integration_tests {
     fn decudk_payload_limit_rejects_oversized_loads() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         settings::set_feature_permissions(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             FeaturePermissions {
                 udks: ProgramAllowlist::AllowAll,
                 ..FeaturePermissions::default()
             },
         );
         settings::set_terminal_limits(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             TerminalLimits {
                 decudk_payload_bytes: 4,
                 ..TerminalLimits::default()
@@ -918,7 +921,7 @@ mod integration_tests {
     fn private_dsr_reports_udk_lock_state_when_allowlisted() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         settings::set_feature_permissions(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             FeaturePermissions {
                 udks: ProgramAllowlist::AllowAll,
                 ..FeaturePermissions::default()
@@ -948,9 +951,9 @@ mod integration_tests {
     #[test]
     fn macro_reports_follow_decoded_storage_replacement_deletion_and_reset() {
         let mut term = TestTerm::new_80x24();
-        term.protocol.feature_permissions.macros = ProgramAllowlist::AllowAll;
+        term.pane.protocol.feature_permissions.macros = ProgramAllowlist::AllowAll;
         settings::set_terminal_limits(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             TerminalLimits {
                 macro_storage_bytes: 32,
                 ..TerminalLimits::default()
@@ -969,18 +972,18 @@ mod integration_tests {
     #[test]
     fn zero_macro_storage_disables_macros_and_clears_definitions() {
         let mut term = TestTerm::new_80x24();
-        term.protocol.feature_permissions.macros = ProgramAllowlist::AllowAll;
+        term.pane.protocol.feature_permissions.macros = ProgramAllowlist::AllowAll;
         let limits = TerminalLimits {
             macro_storage_bytes: 32,
             ..TerminalLimits::default()
         };
-        settings::set_terminal_limits(&mut term.inner.protocol, limits);
+        settings::set_terminal_limits(&mut term.inner.pane.protocol, limits);
         term.process(b"\x1bP1;0;0!zA\x1b\\\x1b[1*z\x1b[c");
         assert_eq!(visible_text(&term).trim(), "A");
         assert!(term.take_pending_output().ends_with(b";32c"));
 
         settings::set_terminal_limits(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             TerminalLimits {
                 macro_storage_bytes: 0,
                 ..limits
@@ -992,7 +995,7 @@ mod integration_tests {
         assert_eq!(term.take_pending_output(), b"\x1b[0*{\x1bP0!~0000\x1b\\");
         assert_eq!(visible_text(&term).trim(), "A");
 
-        settings::set_terminal_limits(&mut term.inner.protocol, limits);
+        settings::set_terminal_limits(&mut term.inner.pane.protocol, limits);
         term.process(b"\x1b[?62n\x1b[?63n\x1b[1*z\x1b[2*z");
         assert_eq!(term.take_pending_output(), b"\x1b[2*{\x1bP0!~0000\x1b\\");
         assert_eq!(visible_text(&term).trim(), "A");
@@ -1013,7 +1016,7 @@ mod integration_tests {
     fn dec_keyboard_controls_apply_when_allowlisted() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         settings::set_feature_permissions(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             FeaturePermissions {
                 udks: ProgramAllowlist::AllowAll,
                 ..FeaturePermissions::default()
@@ -1035,7 +1038,7 @@ mod integration_tests {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         let macros = ProgramAllowlist::AllowAll;
         settings::set_feature_permissions(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             FeaturePermissions {
                 macros,
                 ..FeaturePermissions::default()
@@ -1052,7 +1055,7 @@ mod integration_tests {
         for mode in *b"@G" {
             let mut term = TestTerm::new(20, 3, 100, 16, 8);
             settings::set_feature_permissions(
-                &mut term.inner.protocol,
+                &mut term.inner.pane.protocol,
                 FeaturePermissions {
                     macros: ProgramAllowlist::AllowAll,
                     ..FeaturePermissions::default()
@@ -1070,13 +1073,16 @@ mod integration_tests {
     #[test]
     fn reset_in_a_nested_macro_restores_the_callers_utf8_decoder() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
-        term.protocol.feature_permissions.macros = ProgramAllowlist::AllowAll;
+        term.pane.protocol.feature_permissions.macros = ProgramAllowlist::AllowAll;
         term.process(b"\x1bP1;1;1!z1B63\x1b\\\x1bP2;0;1!z1B5B312A7A\x1b\\");
-        assert_eq!(term.protocol.macros.get(1), Some(b"\x1bc".as_slice()));
-        assert_eq!(term.protocol.macros.get(2), Some(b"\x1b[1*z".as_slice()));
+        assert_eq!(term.pane.protocol.macros.get(1), Some(b"\x1bc".as_slice()));
+        assert_eq!(
+            term.pane.protocol.macros.get(2),
+            Some(b"\x1b[1*z".as_slice())
+        );
         term.process(b"\x1b%@\x1b[2*z\xc3\xa9");
         assert!(
-            term.protocol.macros.get(1).is_none(),
+            term.pane.protocol.macros.get(1).is_none(),
             "the hard reset clears macros"
         );
         assert_eq!(term.cell_char(0, 0), '\u{e9}');
@@ -1087,14 +1093,14 @@ mod integration_tests {
     fn macro_storage_limit_rejects_oversized_definitions() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         settings::set_feature_permissions(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             FeaturePermissions {
                 macros: ProgramAllowlist::AllowAll,
                 ..FeaturePermissions::default()
             },
         );
         settings::set_terminal_limits(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             TerminalLimits {
                 macro_storage_bytes: 2,
                 ..TerminalLimits::default()
@@ -1109,14 +1115,14 @@ mod integration_tests {
     fn macro_invocation_depth_limit_blocks_expansion() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         settings::set_feature_permissions(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             FeaturePermissions {
                 macros: ProgramAllowlist::AllowAll,
                 ..FeaturePermissions::default()
             },
         );
         settings::set_terminal_limits(
-            &mut term.inner.protocol,
+            &mut term.inner.pane.protocol,
             TerminalLimits {
                 macro_invocation_depth: 0,
                 ..TerminalLimits::default()
@@ -1132,7 +1138,7 @@ mod integration_tests {
         let run = |chunked| {
             let mut term = TestTerm::new(300, 3, 100, 16, 8);
             settings::set_feature_permissions(
-                &mut term.inner.protocol,
+                &mut term.inner.pane.protocol,
                 FeaturePermissions {
                     macros: ProgramAllowlist::AllowAll,
                     ..FeaturePermissions::default()
@@ -1232,7 +1238,7 @@ mod integration_tests {
             term.take_pending_output(),
             b"\x1b[?999;2n\x1b[?2033;1$y\x1b[?999;2n"
         );
-        assert!(term.modes.bracketed_paste);
+        assert!(term.pane.modes.bracketed_paste);
     }
 
     #[test]
@@ -1279,7 +1285,7 @@ mod integration_tests {
             term.take_pending_output(),
             b"\x1b[?2048;2$y\x1b[48;24;80;384;640t\x1b[?2048;1$y\x1b[48;24;80;384;640t"
         );
-        assert!(term.modes.bracketed_paste);
+        assert!(term.pane.modes.bracketed_paste);
 
         term.process(b"\x1b[?2048l\x1b[?2048$p\x1b[?2048h\x1bc\x1b[?2048$p");
         assert_eq!(
@@ -1382,10 +1388,16 @@ mod integration_tests {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[4;12H\x1b7\x1b[?69h\x1b[3;8s\x1b[5;5H\x1b[s\x1b[6n");
         assert_eq!(term.take_pending_output(), b"\x1b[1;1R");
-        assert_eq!((term.active.left_margin, term.active.right_margin), (0, 79));
+        assert_eq!(
+            (term.pane.active.left_margin, term.pane.active.right_margin),
+            (0, 79)
+        );
         term.process(b"\x1b[3;8s\x1b[0;0s\x1b8\x1b[6n");
         assert_eq!(term.take_pending_output(), b"\x1b[4;12R");
-        assert_eq!((term.active.left_margin, term.active.right_margin), (0, 79));
+        assert_eq!(
+            (term.pane.active.left_margin, term.pane.active.right_margin),
+            (0, 79)
+        );
     }
 
     #[test]
@@ -1394,7 +1406,10 @@ mod integration_tests {
         term.process(b"\x1b[U");
         term.resize(80, 150);
         term.process(b"\x1b[Vx");
-        assert_eq!(term.active.page_memory.as_ref().unwrap().page_count(), 1);
+        assert_eq!(
+            term.pane.active.page_memory.as_ref().unwrap().page_count(),
+            1
+        );
         assert_eq!(term.cell_char(0, 0), 'x');
     }
 
@@ -1414,16 +1429,17 @@ mod integration_tests {
         term.process(b"\x1b[?1004h\x1b(0hello");
         term.process(b"\x1b[4;1y");
 
-        assert!(!term.modes.focus_reporting);
+        assert!(!term.pane.modes.focus_reporting);
         assert_eq!(
-            term.active
+            term.pane
+                .active
                 .charset
                 .designated(crate::charset::GraphicSetSlot::G0),
             crate::charset::CharacterSet::Ascii
         );
-        assert_eq!(term.active.cursor.row, 0);
-        assert_eq!(term.active.cursor.col, 0);
-        for r in term.active.grid.rows.iter().rev().take(3) {
+        assert_eq!(term.pane.active.cursor.row, 0);
+        assert_eq!(term.pane.active.cursor.col, 0);
+        for r in term.pane.active.grid.rows.iter().rev().take(3) {
             assert_eq!(r.content_len(), 0);
         }
     }
@@ -1453,7 +1469,7 @@ mod integration_tests {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1049h\x1b[2$~");
         assert!(term.status_line_visible());
-        assert_eq!(term.viewport.rows, 23);
+        assert_eq!(term.pane.viewport.rows, 23);
         term.process(b"\x1bc");
         assert!(!term.on_alt_screen());
         assert!(!term.status_line_visible());

@@ -705,7 +705,7 @@ mod tests {
             for _ in 0..24 {
                 term.process(&input);
             }
-            assert!(term.active.grid.total_popped > 0);
+            assert!(term.pane.active.grid.total_popped > 0);
             let mut samples = [0.0; 7];
             for sample in &mut samples {
                 let start = Instant::now();
@@ -730,7 +730,7 @@ mod tests {
         term.process(b"\x1b[1;31;44;58;5;12m\x1b]8;;https://example.com\x07");
         term.process(b" a bcZ");
 
-        assert_eq!(term.active.grid.total_popped, 1);
+        assert_eq!(term.pane.active.grid.total_popped, 1);
         assert_eq!(term.cursor(), (1, 6));
         assert!(term.visible_row(0).wrapped);
         assert_eq!(term.row_text(1), " a bcZ");
@@ -740,7 +740,7 @@ mod tests {
         assert!(!row.has_wide_cells);
         assert_eq!(row.meta[0].space(), CellSpace::Printed);
         assert_eq!(row.meta[1].space(), CellSpace::Ordinary);
-        let style = screen_style(&term.active);
+        let style = screen_style(&term.pane.active);
         assert!(style.link.is_some());
         assert_eq!(
             row.meta.iter().map(|cell| cell.link).collect::<Vec<_>>(),
@@ -783,7 +783,7 @@ mod tests {
         term.process(b"\x1b]66;s=2;A\x07\x1b[3;1Hlast");
         let image = crate::test_support::place_test_image(&mut term, 2, 0, 16);
         term.process(b"next");
-        assert_eq!(term.active.images[&image].row, 1);
+        assert_eq!(term.pane.active.images[&image].row, 1);
         assert!(term.visible_row(0).sized_text().is_empty());
         assert_eq!(term.row_text(0), "    ");
         assert_eq!(term.row_text(1), "last");
@@ -797,8 +797,8 @@ mod tests {
             for bytes in b"abcdefghijklmn".chunks(chunk) {
                 term.process(bytes);
             }
-            assert_eq!(term.active.grid.total_popped, 3);
-            assert!(term.active.grid.last_popped_wrapped);
+            assert_eq!(term.pane.active.grid.total_popped, 3);
+            assert!(term.pane.active.grid.last_popped_wrapped);
             assert_eq!(term.row_text(0), "mn  ");
             assert_eq!(term.cursor(), (0, 2));
             assert!(!term.visible_row(0).wrapped);
@@ -1067,7 +1067,7 @@ mod tests {
     #[test]
     fn repeat_keeps_legacy_regional_indicators_in_separate_cells() {
         let mut term = setup_term();
-        term.emoji_compatibility_mode = config41::EmojiCompatibilityMode::On;
+        term.pane.emoji_compatibility_mode = config41::EmojiCompatibilityMode::On;
         term.process("\u{1f1fa}\x1b[2bX".as_bytes());
 
         assert_eq!(

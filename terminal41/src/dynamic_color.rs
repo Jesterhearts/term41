@@ -6,8 +6,8 @@ use palette::Srgb;
 use palette::Srgba;
 
 use crate::DecColorState;
+use crate::PaneCore;
 use crate::Screen;
-use crate::Terminal;
 use crate::control::TerminalColors;
 use crate::dec::color::effective_palette;
 use crate::dec::color::rebase_all_indexed_entries;
@@ -17,7 +17,7 @@ use crate::dec::color::restore_color_table;
 use crate::screen::palette_sync::apply_palette_to_screens;
 
 pub(crate) fn restore_dec_color_table(
-    terminal: &mut Terminal,
+    terminal: &mut PaneCore,
     payload: &[u8],
 ) -> crate::snapshot_dirty::DirtyHint {
     let old_table = terminal.colors.dec_color.table;

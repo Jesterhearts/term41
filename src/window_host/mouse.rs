@@ -347,7 +347,7 @@ fn move_terminal_pointer(
     } else {
         host.mouse.last_motion_position = None;
     }
-    motion.icon = terminal.modes.pointer;
+    motion.icon = terminal.pane().modes.pointer;
     drop(terminal);
     if selection == SelectionExtension::Live {
         super::selection::clear_command_editor_selection_for_tab(host, tab);
@@ -580,7 +580,7 @@ pub(super) fn terminal_link_at<'a>(
         view::sticky_prompt_link_at(
             terminal.active(),
             prompt,
-            &terminal.hyperlinks,
+            &terminal.pane().hyperlinks,
             detect_urls,
             col,
         )
@@ -589,7 +589,7 @@ pub(super) fn terminal_link_at<'a>(
             terminal.active(),
             terminal.viewport(),
             terminal.viewport_offset(),
-            &terminal.hyperlinks,
+            &terminal.pane().hyperlinks,
             detect_urls,
             viewport_row,
             col,
@@ -955,7 +955,7 @@ fn pointer_hit_for_pane(
     let snapshot = PointerTerminalSnapshot::capture(target, &terminal, scene.as_ref(), pointer);
     (
         terminal_pointer_hit(tab, chrome.layout, pane_rect, host.mouse.pos, snapshot),
-        terminal.modes.pointer,
+        terminal.pane().modes.pointer,
     )
 }
 
@@ -1692,7 +1692,7 @@ mod tests {
             let tab = ViewId(1);
             let mut term = TestTerm::new(6, 8, 100, 16, 8);
             term.set_shell_prompt_token(Some("local"));
-            term.clipboard = clip41::Clipboard::in_memory();
+            term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
             term.process(
                 b"\x1b]133;A\x07$ \x1b]133;B\x07a\x1b]133;C\x070123456789abcd\x1b]133;D;0\x07",
             );
@@ -1721,8 +1721,10 @@ mod tests {
             {
                 let mut terminal = terminal.lock();
                 terminal.resize(20, 8);
-                let document =
-                    command_block_document(terminal.active(), &terminal.metadata.command_metas);
+                let document = command_block_document(
+                    terminal.active(),
+                    &terminal.pane().metadata.command_metas,
+                );
                 assert_eq!(document.blocks[2].prompt.rendered_row, 4);
                 assert_eq!(document.blocks[2].output.as_deref(), Some("no"));
             }
@@ -1731,6 +1733,7 @@ mod tests {
             assert_eq!(
                 terminal
                     .lock()
+                    .pane()
                     .clipboard
                     .get(ClipboardKind::Clipboard)
                     .as_deref(),
@@ -1803,10 +1806,13 @@ mod tests {
         let (mut host, _) = headless_host();
         let tab = ViewId(1);
         let mut term = TestTerm::new(20, 4, 100, 16, 8);
-        term.clipboard = clip41::Clipboard::in_memory();
-        term.clipboard
+        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
+        term.pane()
+            .clipboard
             .set(ClipboardKind::Clipboard, "find clipboard");
-        term.clipboard.set(ClipboardKind::Primary, "find primary");
+        term.pane()
+            .clipboard
+            .set(ClipboardKind::Primary, "find primary");
         term.process(
             b"\x1b]133;A\x07$ \x1b]133;B\x07ab\r\n\x1b]133;C\x07one\r\ntwo\r\nthree\r\n\x1b]133;D;0\x07",
         );
@@ -1895,8 +1901,10 @@ mod tests {
         let (mut host, _) = headless_host();
         let tab = ViewId(1);
         let mut term = TestTerm::new(20, 4, 100, 16, 8);
-        term.clipboard = clip41::Clipboard::in_memory();
-        term.clipboard.set(ClipboardKind::Primary, "primary text");
+        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
+        term.pane()
+            .clipboard
+            .set(ClipboardKind::Primary, "primary text");
         term.update_search(view::SearchAction::Open);
         let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
         let displayed = crate::session::PresentedTerminalScene {
@@ -1944,7 +1952,7 @@ mod tests {
         let (mut host, _) = headless_host();
         let tab = ViewId(1);
         let mut term = TestTerm::new(16, 2, 100, 16, 8);
-        term.clipboard = clip41::Clipboard::in_memory();
+        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
         term.process(b"\x1b[1$~\x1b]133;A\x07$ prompt\r\noutput");
         assert_eq!(term.viewport().rows, 1);
         let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
@@ -1964,6 +1972,7 @@ mod tests {
         assert_eq!(
             terminal
                 .lock()
+                .pane()
                 .clipboard
                 .get(ClipboardKind::Primary)
                 .as_deref(),
@@ -1977,7 +1986,7 @@ mod tests {
         let (mut host, _) = headless_host();
         let tab = ViewId(1);
         let mut term = TestTerm::new(8, 3, 100, 16, 8);
-        term.clipboard = clip41::Clipboard::in_memory();
+        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
         term.process(
             b"\x1b]133;A\x07$ long\x1b]133;B\x07\r\n\x1b]133;C\x07out1\r\nout2\r\nout3\r\nout4\x1b[H",
         );
@@ -2007,6 +2016,7 @@ mod tests {
         assert_eq!(
             terminal
                 .lock()
+                .pane()
                 .clipboard
                 .get(ClipboardKind::Primary)
                 .as_deref(),
@@ -2020,7 +2030,7 @@ mod tests {
         let (mut host, _) = headless_host();
         let tab = ViewId(1);
         let mut term = TestTerm::new(20, 4, 100, 16, 8);
-        term.clipboard = clip41::Clipboard::in_memory();
+        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
         term.process(b"\x1b[1$~one\r\ntwo\r\nthree\r\n\x1b]8;;https://example.com\x07last row\x1b]8;;\x07\x1b[?1000;1006h");
         assert_eq!(term.viewport().rows, 3);
         let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
@@ -2465,7 +2475,7 @@ mod tests {
         let (mut host, _) = headless_host();
         let tab = ViewId(1);
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
-        term.clipboard = clip41::Clipboard::in_memory();
+        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
         term.process(b"\x1b]133;A\x07one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1002h\x1b[?1006h");
         assert_eq!(term.scroll_viewport_up(1), 1);
         let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
@@ -2511,6 +2521,7 @@ mod tests {
             host.input.endpoints[&tab]
                 .terminal
                 .lock()
+                .pane()
                 .clipboard
                 .get(ClipboardKind::Primary)
                 .as_deref(),
@@ -2549,8 +2560,10 @@ mod displayed_selection_tests {
         let (mut host, _) = headless_host();
         let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
-        term.clipboard = clip41::Clipboard::in_memory();
-        term.clipboard.set(ClipboardKind::Clipboard, "clipboard");
+        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
+        term.pane()
+            .clipboard
+            .set(ClipboardKind::Clipboard, "clipboard");
         let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
         install_active_tab(&mut host, tab, endpoint, 0);
         host.render.input_state.lock().last_presented_tab = Some(tab);
@@ -2584,9 +2597,13 @@ mod displayed_selection_tests {
             term.process(b"\x1b[?1049h");
         }
         term.process(b"\x1b[?1003;1006hvisible");
-        term.clipboard = clip41::Clipboard::in_memory();
-        term.clipboard.set(ClipboardKind::Clipboard, "clipboard");
-        term.clipboard.set_primary_selection("primary".into());
+        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
+        term.pane()
+            .clipboard
+            .set(ClipboardKind::Clipboard, "clipboard");
+        term.pane()
+            .clipboard
+            .set_primary_selection("primary".into());
         let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let scene = crate::session::PresentedTerminalScene {
             snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
@@ -2685,9 +2702,13 @@ mod displayed_selection_tests {
         let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1003;1006hvisible");
-        term.clipboard = clip41::Clipboard::in_memory();
-        term.clipboard.set(ClipboardKind::Clipboard, "clipboard");
-        term.clipboard.set_primary_selection("primary".into());
+        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
+        term.pane()
+            .clipboard
+            .set(ClipboardKind::Clipboard, "clipboard");
+        term.pane()
+            .clipboard
+            .set_primary_selection("primary".into());
         let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let presented = crate::session::PresentedTerminalScene {
             snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
@@ -2742,8 +2763,10 @@ mod displayed_selection_tests {
         let tab = ViewId(2);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1049;1003;1006h");
-        term.clipboard = clip41::Clipboard::in_memory();
-        term.clipboard.set(ClipboardKind::Clipboard, "clipboard");
+        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
+        term.pane()
+            .clipboard
+            .set(ClipboardKind::Clipboard, "clipboard");
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
 
         set_mouse_grid(&host, 2, Some(first));
@@ -2777,7 +2800,7 @@ mod displayed_selection_tests {
         let (mut host, _) = headless_host();
         let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
-        term.clipboard = clip41::Clipboard::in_memory();
+        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
         term.process(b"visible text\x1b[?2026h\rprivate text");
         let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
         let (scene, _) = crate::session::scene_for_synchronized_update(
@@ -2822,6 +2845,7 @@ mod displayed_selection_tests {
             endpoint
                 .terminal
                 .lock()
+                .pane()
                 .clipboard
                 .get(ClipboardKind::Primary)
                 .as_deref(),
@@ -2857,6 +2881,7 @@ mod displayed_selection_tests {
             endpoint
                 .terminal
                 .lock()
+                .pane()
                 .clipboard
                 .get(ClipboardKind::Primary)
                 .as_deref(),
@@ -2890,8 +2915,10 @@ mod displayed_selection_tests {
         let (mut host, _) = headless_host();
         let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
-        term.clipboard = clip41::Clipboard::in_memory();
-        term.clipboard.set(ClipboardKind::Clipboard, "do not paste");
+        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
+        term.pane()
+            .clipboard
+            .set(ClipboardKind::Clipboard, "do not paste");
         term.process(b"visible text");
         let selection = start_document_selection(term.active(), 0, 0, SelectionMode::Word);
         term.set_selection(selection);
@@ -2927,6 +2954,7 @@ mod displayed_selection_tests {
             endpoint
                 .terminal
                 .lock()
+                .pane()
                 .clipboard
                 .get(ClipboardKind::Clipboard)
                 .as_deref(),
@@ -2944,7 +2972,7 @@ mod displayed_selection_tests {
             let (mut host, _) = headless_host();
             let tab = ViewId(1);
             let mut term = TestTerm::new_80x24();
-            term.clipboard = clip41::Clipboard::in_memory();
+            term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
             term.process(b"visible text\r\nsecond row");
             let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
             let scene = crate::session::PresentedTerminalScene {
@@ -3002,7 +3030,13 @@ mod displayed_selection_tests {
             assert!(endpoint.terminal.lock().selection().is_none());
             for kind in [ClipboardKind::Primary, ClipboardKind::Clipboard] {
                 assert_eq!(
-                    endpoint.terminal.lock().clipboard.get(kind).as_deref(),
+                    endpoint
+                        .terminal
+                        .lock()
+                        .pane()
+                        .clipboard
+                        .get(kind)
+                        .as_deref(),
                     Some("visible")
                 );
             }
@@ -3037,6 +3071,7 @@ mod displayed_selection_tests {
                     host.input.endpoints[&tab]
                         .terminal
                         .lock()
+                        .pane()
                         .clipboard
                         .get(ClipboardKind::Primary)
                         .as_deref(),
@@ -3051,7 +3086,7 @@ mod displayed_selection_tests {
         let (mut host, _) = headless_host();
         let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
-        term.clipboard = clip41::Clipboard::in_memory();
+        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
         let lines = (0..25)
             .map(|line| format!("line {line}"))
             .collect::<Vec<_>>()
@@ -3101,6 +3136,7 @@ mod displayed_selection_tests {
             host.input.endpoints[&tab]
                 .terminal
                 .lock()
+                .pane()
                 .clipboard
                 .get(ClipboardKind::Primary)
                 .as_deref(),
@@ -3114,7 +3150,7 @@ mod displayed_selection_tests {
         let (mut host, _) = headless_host();
         let tab = ViewId(1);
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
-        term.clipboard = clip41::Clipboard::in_memory();
+        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
         let lines = (0..10)
             .map(|line| format!("line {line}"))
             .collect::<Vec<_>>()
@@ -3165,6 +3201,7 @@ mod displayed_selection_tests {
             host.input.endpoints[&tab]
                 .terminal
                 .lock()
+                .pane()
                 .clipboard
                 .get(ClipboardKind::Primary)
                 .as_deref(),
@@ -3187,7 +3224,7 @@ mod displayed_selection_tests {
             let (mut host, _) = headless_host();
             let tab = ViewId(1);
             let mut term = TestTerm::new_80x24();
-            term.clipboard = clip41::Clipboard::in_memory();
+            term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
             term.process(b"visible text\r\nsecond row");
             let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
             let scene = crate::session::PresentedTerminalScene {
@@ -3242,6 +3279,7 @@ mod displayed_selection_tests {
                 host.input.endpoints[&tab]
                     .terminal
                     .lock()
+                    .pane()
                     .clipboard
                     .get(ClipboardKind::Primary)
                     .as_deref(),
@@ -3401,9 +3439,15 @@ mod displayed_selection_tests {
         let tab_id = TabId(10);
 
         let mut left_term = TestTerm::new(40, 20, 100, 16, 8);
-        left_term.clipboard = clip41::Clipboard::in_memory();
-        left_term.clipboard.set(ClipboardKind::Clipboard, "CLIP");
-        left_term.clipboard.set(ClipboardKind::Primary, "PRIM");
+        left_term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
+        left_term
+            .pane()
+            .clipboard
+            .set(ClipboardKind::Clipboard, "CLIP");
+        left_term
+            .pane()
+            .clipboard
+            .set(ClipboardKind::Primary, "PRIM");
         left_term.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
         let mut right_term = TestTerm::new(40, 20, 100, 16, 8);
         right_term.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
@@ -3520,8 +3564,9 @@ mod displayed_selection_tests {
         host.input.endpoints[&left]
             .terminal
             .lock()
-            .modes
-            .mouse_tracking = terminal41::MouseTracking::Off;
+            .with_pane_mut(|pane| {
+                pane.modes.mouse_tracking = terminal41::MouseTracking::Off;
+            });
         handle_cursor_moved(&mut host, divider_x, f64::from(bar_h + 40), false);
         for button in [MouseButton::Right, MouseButton::Middle] {
             handle_mouse_input(&mut host, true, button, false);
@@ -3797,7 +3842,7 @@ mod displayed_selection_tests {
         let (mut host, _) = headless_host();
         let tab = ViewId(1);
         let mut term = TestTerm::new(12, 4, 100, 16, 8);
-        term.clipboard = clip41::Clipboard::in_memory();
+        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
         // Put an OSC 8 hyperlink on row 0 so we also verify Ctrl+Alt+drag
         // starts rectangular selection instead of opening the link.
         term.process(
@@ -3822,6 +3867,7 @@ mod displayed_selection_tests {
             host.input.endpoints[&tab]
                 .terminal
                 .lock()
+                .pane()
                 .clipboard
                 .get(ClipboardKind::Primary)
                 .as_deref(),
@@ -3838,6 +3884,7 @@ mod displayed_selection_tests {
             host.input.endpoints[&tab]
                 .terminal
                 .lock()
+                .pane()
                 .clipboard
                 .get(ClipboardKind::Primary)
                 .as_deref(),
@@ -3856,6 +3903,7 @@ mod displayed_selection_tests {
             host.input.endpoints[&tab]
                 .terminal
                 .lock()
+                .pane()
                 .clipboard
                 .get(ClipboardKind::Primary)
                 .as_deref(),
@@ -3873,6 +3921,7 @@ mod displayed_selection_tests {
             host.input.endpoints[&tab]
                 .terminal
                 .lock()
+                .pane()
                 .clipboard
                 .get(ClipboardKind::Primary)
                 .as_deref(),
@@ -3886,6 +3935,7 @@ mod displayed_selection_tests {
             host.input.endpoints[&tab]
                 .terminal
                 .lock()
+                .pane()
                 .clipboard
                 .get(ClipboardKind::Primary)
                 .as_deref(),
@@ -3899,7 +3949,7 @@ mod displayed_selection_tests {
         let (mut host, _) = headless_host();
         let tab = ViewId(1);
         let mut term = TestTerm::new(12, 4, 100, 16, 8);
-        term.clipboard = clip41::Clipboard::in_memory();
+        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
         term.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006habcdef\r\n123456\r\nABCDEF");
         let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
         install_active_tab(&mut host, tab, endpoint, 0);
@@ -3932,6 +3982,7 @@ mod displayed_selection_tests {
             host.input.endpoints[&tab]
                 .terminal
                 .lock()
+                .pane()
                 .clipboard
                 .get(ClipboardKind::Primary)
                 .as_deref(),

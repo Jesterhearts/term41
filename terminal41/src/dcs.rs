@@ -185,23 +185,24 @@ pub(crate) fn dispatch_hook(
     effects: &mut TerminalEffects,
 ) {
     use crate::snapshot_dirty::ProtocolBaseline;
-    let action = parse_dcs_hook(hook, access.terminal().protocol.limits);
+    let action = parse_dcs_hook(hook, access.pane().protocol.limits);
     if let ParsedDcsAction::Sixel { params, payload } = action {
-        let terminal = access.terminal();
-        let limit = terminal.protocol.limits.inline_graphics_decoded_bytes;
-        let background = terminal.colors.palette.bg;
+        let pane = access.pane();
+        let limit = pane.protocol.limits.inline_graphics_decoded_bytes;
+        let background = pane.colors.palette.bg;
         if let Some(raster) = access
             .without_lock(|| image41::sixel::measure_sixel(params, &payload, limit, background))
             && let Some((baseline, hint)) = crate::graphics::render_and_place_sixel(access, raster)
         {
-            baseline.reconcile(access.terminal(), hint);
+            let (pane, views) = access.parts();
+            baseline.reconcile(pane, views, hint);
         }
         return;
     }
-    let terminal = access.terminal();
-    let baseline = ProtocolBaseline::capture(terminal, false);
-    let hint = apply_dcs_action(action, terminal, effects);
-    baseline.reconcile(terminal, hint);
+    let (pane, views) = access.parts();
+    let baseline = ProtocolBaseline::capture(pane, views, false);
+    let hint = apply_dcs_action(action, pane, effects);
+    baseline.reconcile(pane, views, hint);
 }
 
 fn parse_dcs_hook(
@@ -264,7 +265,7 @@ fn flat_params(params: &vtepp::Params) -> Vec<u16> {
 
 fn apply_dcs_action(
     action: ParsedDcsAction,
-    terminal: &mut crate::Terminal,
+    terminal: &mut crate::PaneCore,
     effects: &mut TerminalEffects,
 ) -> crate::snapshot_dirty::DirtyHint {
     use crate::snapshot_dirty::DirtyHint;
@@ -362,8 +363,8 @@ mod tests {
 
         for abort in [b"\x18".as_slice(), b"\x1a", b"\x1b[0m"] {
             let mut term = TestTerm::new_80x24();
-            term.protocol.feature_permissions.udks = ProgramAllowlist::AllowAll;
-            term.protocol.feature_permissions.macros = ProgramAllowlist::AllowAll;
+            term.pane.protocol.feature_permissions.udks = ProgramAllowlist::AllowAll;
+            term.pane.protocol.feature_permissions.macros = ProgramAllowlist::AllowAll;
             term.process(b"\x1bP0;1|17/41\x1b\\\x1bP1;0;0!zA\x1b\\");
             for request in [
                 b"\x1bP$qm".as_slice(),

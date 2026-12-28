@@ -1391,13 +1391,13 @@ mod tests {
 
     fn term_visible_images(term: &TestTerm) -> Vec<VisibleImage> {
         crate::view::visible_images(
-            &term.inner.active,
-            &term.inner.viewport,
+            &term.inner.pane.active,
+            &term.inner.pane.viewport,
             term.inner.viewport_offset(),
             term.inner.cell_height(),
             term.inner.cell_width(),
-            &term.inner.images.kitty_images,
-            &term.inner.colors.palette,
+            &term.inner.pane.images.kitty_images,
+            &term.inner.pane.colors.palette,
             Instant::now(),
         )
         .collect()
@@ -1438,7 +1438,8 @@ mod tests {
             assert_eq!(image.display_height, height);
             let image_bottom = image.screen_row * 16 + image.display_height as i32;
             let prompt_top =
-                crate::view::cursor_viewport_row(&term.active, &term.viewport) as i32 * 16;
+                crate::view::cursor_viewport_row(&term.pane.active, &term.pane.viewport) as i32
+                    * 16;
             assert!(
                 image_bottom <= prompt_top,
                 "height {height}: image ends at pixel {image_bottom}, prompt starts at \
@@ -1480,9 +1481,9 @@ mod tests {
         let image_id = place_test_image(&mut term, 0, 0, 16);
         term.process(b"\x1b]133;A\x07new");
 
-        assert!(!term.active.images.contains_key(&image_id));
+        assert!(!term.pane.active.images.contains_key(&image_id));
         assert!(
-            term.active.archive.blocks()[0]
+            term.pane.active.archive.blocks()[0]
                 .images
                 .contains_key(&image_id)
         );
@@ -1495,11 +1496,11 @@ mod tests {
             "completed block image should scroll out with its block"
         );
 
-        let viewport = term.inner.viewport;
+        let viewport = term.inner.pane.viewport;
         crate::view::scroll_viewport_up(
-            &term.inner.active,
+            &term.inner.pane.active,
             &viewport,
-            &mut term.inner.viewport_offset,
+            &mut term.inner.view.viewport_offset,
             2,
         );
         let images = term_visible_images(&term);
@@ -1516,20 +1517,26 @@ mod tests {
         term.process(b"old");
         let parent = place_test_image(&mut term, 0, 0, 16);
         let child = place_test_image(&mut term, 0, 0, 16);
-        term.active.images.get_mut(&child).unwrap().relative_to =
+        term.pane.active.images.get_mut(&child).unwrap().relative_to =
             Some(crate::screen::placement::RelativePlacement {
                 parent: PlacementParent::Physical(parent),
                 row_offset: 0,
                 col_offset: 1,
             });
         term.process(b"\x1b]133;A\x07new\r\n1\r\n2\r\n3");
-        assert_eq!(term.active.archive.rendered_rows(), 2);
+        assert_eq!(term.pane.active.archive.rendered_rows(), 2);
         assert_eq!(
-            rendered_view_top(&term.active, &term.viewport, term.viewport_offset(), 4),
+            rendered_view_top(
+                &term.pane.active,
+                &term.pane.viewport,
+                term.viewport_offset(),
+                4
+            ),
             2
         );
         assert_eq!(
-            term.active
+            term.pane
+                .active
                 .archive
                 .image_candidates((2, 6))
                 .map(|(_, _, image)| image.id)
@@ -1553,7 +1560,8 @@ mod tests {
         assert_eq!((images[0].screen_row, images[0].screen_col), (-2, 1));
         assert_eq!(images[0].clip_bottom_row, None);
         assert_eq!(
-            term.active
+            term.pane
+                .active
                 .archive
                 .image_candidates((0, 4))
                 .map(|(_, _, image)| image.id)
@@ -1593,12 +1601,12 @@ mod tests {
     fn reduced_pitch_preserves_archive_clips_and_animation() {
         let mut term = TestTerm::new(10, 4, 100, 16, 8);
         term.process(b"old\r\nrow\r\nlast");
-        assert!(!term.active.archive.has_images());
+        assert!(!term.pane.active.archive.has_images());
         let animated = place_test_image(&mut term, 0, 0, 16);
         place_test_image(&mut term, 0, 0, 16);
         let frame_delay = Duration::from_millis(100);
         let now = Instant::now();
-        let animated_placement = term.active.images.get_mut(&animated).unwrap();
+        let animated_placement = term.pane.active.images.get_mut(&animated).unwrap();
         animated_placement.placed_at = now;
         animated_placement.cell_y_offset = 10;
         let image = image41::DecodedImage {
@@ -1617,22 +1625,28 @@ mod tests {
             play_count: None,
         };
         let (replacement, _) = term
+            .pane
             .active
             .inline_image_budget
             .retain(image, usize::MAX)
             .unwrap();
-        term.active.images.get_mut(&animated).unwrap().kind =
+        term.pane.active.images.get_mut(&animated).unwrap().kind =
             PlacementKind::TestInline(replacement);
         term.process(b"\x1b]133;A\x07new\r\n1\r\n2\r\n3");
-        assert!(term.active.archive.has_images());
-        assert_eq!(term.active.archive.blocks()[0].grid.rows.len(), 3);
+        assert!(term.pane.active.archive.has_images());
+        assert_eq!(term.pane.active.archive.blocks()[0].grid.rows.len(), 3);
         assert!(
-            term.active.archive.blocks()[0]
+            term.pane.active.archive.blocks()[0]
                 .images
                 .contains_key(&animated)
         );
         assert_eq!(
-            rendered_view_top(&term.active, &term.viewport, term.viewport_offset(), 4),
+            rendered_view_top(
+                &term.pane.active,
+                &term.pane.viewport,
+                term.viewport_offset(),
+                4
+            ),
             4
         );
         let images = |term: &TestTerm, pitch, sampled_at| {
@@ -1660,10 +1674,10 @@ mod tests {
         assert_eq!(image.clip_bottom_row, Some(1));
         assert_eq!(image.frame_index, 1);
         assert_eq!(image.next_frame_in, Some(frame_delay));
-        for images in term.active.archive.images_mut() {
+        for images in term.pane.active.archive.images_mut() {
             images.clear();
         }
-        assert!(!term.active.archive.has_images());
+        assert!(!term.pane.active.archive.has_images());
     }
 
     #[test]
@@ -1810,7 +1824,7 @@ mod tests {
         term.process(b"\x1b_Ga=p,i=42,p=4,U=1,c=1,r=1,q=2\x1b\\");
         term.process("\x1b[4G\x1b[38;5;42;58;5;4m\u{10EEEE}\x1b[0m".as_bytes());
         let now = Instant::now();
-        let store = &mut term.inner.images.kitty_images;
+        let store = &mut term.inner.pane.images.kitty_images;
         store
             .transmit_frame(
                 42,
@@ -1901,7 +1915,7 @@ mod tests {
         };
         assert_eq!(child_col(&term), 4);
         term.process(b"\x1b]133;A\x07new");
-        assert_eq!(term.active.archive.blocks().len(), 1);
+        assert_eq!(term.pane.active.archive.blocks().len(), 1);
         assert_eq!(child_col(&term), 4);
 
         term.process(b"\x1b_Ga=d,d=x,x=5,q=2\x1b\\");
@@ -1923,9 +1937,10 @@ mod tests {
             referenced_kitty_image_ids(term.active(), term.kitty_images()).contains(&42)
         };
         let anchor = |term: &TestTerm, cols| {
-            let index = term.active.kitty_placements.read();
-            let mut scan = PlaceholderScan::new(&index, &term.active);
-            term.active
+            let index = term.pane.active.kitty_placements.read();
+            let mut scan = PlaceholderScan::new(&index, &term.pane.active);
+            term.pane
+                .active
                 .archive
                 .kitty_anchors(cols, &mut scan, &wanted)
                 .get(&parent)
@@ -1933,7 +1948,7 @@ mod tests {
         };
 
         term.process(b"old\x1b]133;A\x07");
-        assert_eq!(term.active.archive.rendered_rows(), 2);
+        assert_eq!(term.pane.active.archive.rendered_rows(), 2);
         assert_eq!(anchor(&term, 10), None);
 
         // Use the default foreground so a palette change changes the image ID
@@ -1941,7 +1956,7 @@ mod tests {
         term.process(b"\x1b]10;#00002a\x07");
         term.process("0123456789\r\n\x1b[58;5;11m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
         term.process(b"\x1b]133;A\x07live");
-        assert_eq!(term.active.archive.rendered_rows(), 5);
+        assert_eq!(term.pane.active.archive.rendered_rows(), 5);
         assert_eq!(anchor(&term, 10), Some((3, 0)));
         assert!(referenced(&term));
 
@@ -1956,18 +1971,18 @@ mod tests {
         // force a refresh after reflow.
         assert_eq!(anchor(&term, 5), Some((3, 0)));
         term.resize(5, 3);
-        assert_eq!(term.active.archive.rendered_rows(), 6);
+        assert_eq!(term.pane.active.archive.rendered_rows(), 6);
         assert_eq!(anchor(&term, 5), Some((4, 0)));
         assert!(referenced(&term));
 
         term.set_scrollback_policy(0);
-        assert_eq!(term.active.archive.row_base(), 2);
-        assert_eq!(term.active.archive.rendered_rows(), 4);
+        assert_eq!(term.pane.active.archive.row_base(), 2);
+        assert_eq!(term.pane.active.archive.rendered_rows(), 4);
         assert_eq!(anchor(&term, 5), Some((2, 0)));
         assert!(referenced(&term));
 
         term.process(b"\x1b[3J");
-        assert_eq!(term.active.archive.rendered_rows(), 0);
+        assert_eq!(term.pane.active.archive.rendered_rows(), 0);
         assert_eq!(anchor(&term, 5), None);
         assert!(!referenced(&term));
     }
