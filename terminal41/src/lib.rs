@@ -141,11 +141,13 @@ pub use crate::screen::StatusDisplayKind;
 pub use crate::screen::grid::Viewport;
 pub use crate::screen::hyperlink::HyperlinkRegistry;
 pub use crate::screen::row::LineAttr;
+pub use crate::text_size::AmbiguousWidth;
 pub use crate::text_size::TextSize;
 pub use crate::text_size::TextSlice;
 pub use crate::text_size::chrome_grapheme_columns;
 pub use crate::text_size::sized_grapheme_width;
 pub use crate::text_size::terminal_grapheme_columns;
+pub use crate::text_size::terminal_grapheme_columns_with_policy;
 pub use crate::url::HoveredUrl;
 pub use crate::url::HoveredUrlRow;
 pub use crate::url::is_openable_url;
@@ -167,6 +169,7 @@ pub use crate::snapshot::snapshot_sticky_prompt;
 pub use crate::snapshot::snapshot_terminal;
 pub use crate::snapshot::sticky_prompt_for_snapshot;
 pub use crate::snapshot::terminal_snapshot_buffer;
+pub use crate::state::GlyphCoverage;
 pub use crate::state::GridMetricsStamp;
 pub use crate::state::Terminal;
 #[cfg(feature = "native-session")]
@@ -1119,7 +1122,7 @@ mod emoji_compatibility_tests {
         }
 
         let mut term = TestTerm::new_80x24();
-        term.set_grapheme_fonts(&fonts);
+        term.set_glyph_coverage(Some(std::sync::Arc::new(fonts.glyph_coverage())));
         term.process(b"\x1b[?2027h");
         for sym in ambiguous {
             term.process(sym.as_bytes());
@@ -1172,7 +1175,7 @@ mod emoji_compatibility_tests {
             .set_cell_dimensions(4, fonts.cell_height())
             .expect("narrow test cell width");
         let mut term = TestTerm::new(173, 45, 100, 16, 4);
-        term.set_grapheme_fonts(&fonts);
+        term.set_glyph_coverage(Some(std::sync::Arc::new(fonts.glyph_coverage())));
         term.process(b"\x1b[?2027h");
 
         // Populate row 42 (1-indexed) with a prompt border to verify it stays
@@ -1200,6 +1203,42 @@ mod emoji_compatibility_tests {
         assert_eq!(term.cursor(), (40, 7));
         assert!(term.row_text(40).starts_with("SPINNER"));
         assert_eq!(term.row_text(41), border);
+    }
+
+    #[test]
+    fn grapheme_mode_respects_wide_ambiguous_width_policy_without_widening_box_drawing() {
+        let mut term = TestTerm::new_80x24();
+        term.set_ambiguous_width(AmbiguousWidth::Wide);
+        term.process("\x1b[?2027h─\u{2193}\u{0301}▀\u{00B7}X\x1b[6n".as_bytes());
+
+        let cells = &term.visible_row(0).cells;
+        assert_eq!(cells[0], "─");
+        assert_eq!(cells[1], "\u{2193}\u{0301}");
+        assert!(cells[2].is_empty());
+        assert_eq!(cells[3], "▀");
+        assert_eq!(cells[4], "\u{00B7}");
+        assert!(cells[5].is_empty());
+        assert_eq!(cells[6], "X");
+        assert_eq!(term.take_pending_output(), b"\x1b[1;8R");
+
+        // DEC Special Graphics, East Asian Neutral characters, and tiled
+        // symbols preceded by multiple prepend marks stay 1 column under the
+        // Wide policy.
+        term.process(
+            concat!(
+                "\r\n\x1b(0~\u{0301}\x1b(B",
+                "\u{2155}\u{24EA}\u{0605}\u{2500}\u{0600}\u{0600}\u{2500}Y\x1b[6n"
+            )
+            .as_bytes(),
+        );
+        let row1 = &term.visible_row(1).cells;
+        assert_eq!(row1[0], "\u{00B7}\u{0301}");
+        assert_eq!(row1[1], "\u{2155}");
+        assert_eq!(row1[2], "\u{24EA}");
+        assert_eq!(row1[3], "\u{0605}\u{2500}");
+        assert_eq!(row1[4], "\u{0600}\u{0600}\u{2500}");
+        assert_eq!(row1[5], "Y");
+        assert_eq!(term.take_pending_output(), b"\x1b[2;7R");
     }
 
     #[test]

@@ -156,6 +156,59 @@ pub struct GraphemeWidths {
     fallback_revision: usize,
 }
 
+/// Lightweight resident font-coverage handle without shaping caches or glyph
+/// advance measurement.
+pub struct FontCoverage {
+    snapshot: FontSnapshot,
+    font_size: f32,
+    cell_width: u32,
+    fallback_revision: usize,
+}
+
+impl std::fmt::Debug for FontCoverage {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        f.debug_struct("FontCoverage")
+            .field("fallback_revision", &self.fallback_revision)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FontCoverage {
+    /// Check resident fonts without starting a font load on the PTY thread.
+    pub fn covers(
+        &self,
+        ch: char,
+    ) -> Option<bool> {
+        self.snapshot.fonts.covers(&self.snapshot.final_font, ch)
+    }
+
+    /// Stable identity for this font snapshot and display configuration.
+    pub fn identity(&self) -> [usize; 5] {
+        [
+            Arc::as_ptr(&self.snapshot.fonts) as usize,
+            Arc::as_ptr(&self.snapshot.final_font) as usize,
+            self.fallback_revision,
+            self.font_size.to_bits() as usize,
+            self.cell_width as usize,
+        ]
+    }
+
+    /// Whether this coverage handle still matches the given rendering context.
+    pub fn matches(
+        &self,
+        fonts: &FontSystem,
+    ) -> bool {
+        Arc::ptr_eq(&self.snapshot.fonts, &fonts.snapshot.fonts)
+            && Arc::ptr_eq(&self.snapshot.final_font, &fonts.snapshot.final_font)
+            && self.fallback_revision == fonts.discovery.fallback_revision
+            && self.font_size == fonts.display.font_size
+            && self.cell_width == fonts.display.cell_width
+    }
+}
+
 impl std::fmt::Debug for GraphemeWidths {
     fn fmt(
         &self,
@@ -525,6 +578,17 @@ impl FontSystem {
         GraphemeWidths {
             snapshot: self.snapshot.clone(),
             shape_cache: ShapeCache::default(),
+            font_size: self.display.font_size,
+            cell_width: self.display.cell_width,
+            fallback_revision: self.discovery.fallback_revision,
+        }
+    }
+
+    /// Create a lightweight resident font-coverage handle without shaping
+    /// caches or advance measurement.
+    pub fn glyph_coverage(&self) -> FontCoverage {
+        FontCoverage {
+            snapshot: self.snapshot.clone(),
             font_size: self.display.font_size,
             cell_width: self.display.cell_width,
             fallback_revision: self.discovery.fallback_revision,

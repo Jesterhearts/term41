@@ -49,6 +49,37 @@ impl GridMetricsStamp {
     }
 }
 
+/// Resident glyph-coverage probe for APC `25a1;q;cp=...` queries.
+///
+/// Implementations must never block on font discovery or measure glyph
+/// advances; terminal cell widths are always deterministic.
+pub trait GlyphCoverage: std::fmt::Debug + Send + Sync {
+    /// Return whether resident system fonts cover `ch`, or `None` when unknown.
+    fn covers(
+        &self,
+        ch: char,
+    ) -> Option<bool>;
+
+    /// Optional identity for deduplicating unchanged coverage updates and
+    /// preserving [`GridMetricsStamp`] validity.
+    fn identity(&self) -> Option<[usize; 5]> {
+        None
+    }
+}
+
+impl GlyphCoverage for font41::FontCoverage {
+    fn covers(
+        &self,
+        ch: char,
+    ) -> Option<bool> {
+        Self::covers(self, ch)
+    }
+
+    fn identity(&self) -> Option<[usize; 5]> {
+        Some(Self::identity(self))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct DisplayMetrics {
     /// Cell height in pixels, used to convert sixel image pixel height to rows.
@@ -56,7 +87,8 @@ pub(crate) struct DisplayMetrics {
     /// Cell width in pixels. Stored for kitty display-sizing (`c=`/`r=` keys)
     /// once that path is wired up.
     pub(crate) cell_width: u32,
-    pub(crate) grapheme_widths: Option<font41::GraphemeWidths>,
+    pub(crate) glyph_coverage: Option<Arc<dyn GlyphCoverage>>,
+    glyph_coverage_identity: Option<[usize; 5]>,
     grid_metrics_stamp: Option<GridMetricsStamp>,
 }
 
@@ -174,6 +206,9 @@ pub struct Terminal {
     pub default_status_display: StatusDisplayKind,
     /// User-selected legacy emoji compatibility mode.
     pub emoji_compatibility_mode: EmojiCompatibilityMode,
+    /// Deterministic width policy for East Asian Ambiguous graphemes under Mode
+    /// 2027.
+    pub ambiguous_width: crate::AmbiguousWidth,
     /// Vertical motion for Kitty graphics that move the cursor.
     pub kitty_cursor_movement: config41::KittyCursorMovement,
     /// Pixel coordinate convention for SGR mouse reports.
@@ -338,7 +373,8 @@ impl Terminal {
             metrics: DisplayMetrics {
                 cell_height,
                 cell_width,
-                grapheme_widths: None,
+                glyph_coverage: None,
+                glyph_coverage_identity: None,
                 grid_metrics_stamp: None,
             },
             clipboard,
@@ -371,6 +407,7 @@ impl Terminal {
             vt52_cursor_addr: Vt52CursorAddr::Idle,
             default_status_display,
             emoji_compatibility_mode: EmojiCompatibilityMode::Auto,
+            ambiguous_width: crate::AmbiguousWidth::Narrow,
             kitty_cursor_movement: Default::default(),
             sgr_pixel_origin: Default::default(),
             emoji_mode_overridden: false,
@@ -609,27 +646,44 @@ impl Terminal {
         self.metrics.cell_height
     }
 
-    /// Keep resident font coverage in sync with the renderer for glyph queries
-    /// and grid-metrics invalidation. Mode 2027 grid cell widths do not depend
-    /// on font glyph advances.
-    pub fn set_grapheme_fonts(
+    /// Keep resident glyph coverage in sync with the renderer for APC `25a1`
+    /// queries and grid-metrics invalidation. Mode 2027 grid cell widths do not
+    /// depend on font glyph advances.
+    pub fn set_glyph_coverage(
         &mut self,
-        fonts: &font41::FontSystem,
+        coverage: Option<Arc<dyn GlyphCoverage>>,
     ) {
-        if self
-            .metrics
-            .grapheme_widths
-            .as_ref()
-            .is_some_and(|widths| widths.matches(fonts))
-        {
-            return;
+        let next_identity = coverage.as_deref().and_then(GlyphCoverage::identity);
+        let unchanged = match (&self.metrics.glyph_coverage, &coverage) {
+            (None, None) => true,
+            (Some(current), Some(_)) => {
+                match (self.metrics.glyph_coverage_identity, next_identity) {
+                    (Some(prev_id), Some(next_id)) => {
+                        prev_id == next_id && current.identity() == Some(prev_id)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if !unchanged {
+            self.invalidate_grid_metrics();
         }
-        self.invalidate_grid_metrics();
-        if let Some(widths) = &mut self.metrics.grapheme_widths {
-            widths.refresh(fonts);
-        } else {
-            self.metrics.grapheme_widths = Some(fonts.grapheme_widths());
-        }
+        self.metrics.glyph_coverage = coverage;
+        self.metrics.glyph_coverage_identity = next_identity;
+    }
+
+    /// Current deterministic width policy for East Asian Ambiguous graphemes.
+    pub fn ambiguous_width(&self) -> crate::AmbiguousWidth {
+        self.ambiguous_width
+    }
+
+    /// Set the deterministic width policy for East Asian Ambiguous graphemes.
+    pub fn set_ambiguous_width(
+        &mut self,
+        policy: crate::AmbiguousWidth,
+    ) {
+        self.ambiguous_width = policy;
     }
 
     /// Capture a stamp after applying grid and font metrics under the terminal

@@ -39,9 +39,12 @@ use crate::parser::status::status_line_mut;
 use crate::screen;
 
 pub(super) enum ExtensionMode {
-    Unicode,
+    Unicode(crate::AmbiguousWidth),
     Terminal(EmojiPolicy),
-    Sized { grapheme_mode: bool },
+    Sized {
+        grapheme_mode: bool,
+        ambiguous_width: crate::AmbiguousWidth,
+    },
 }
 
 #[derive(PartialEq, Eq)]
@@ -56,10 +59,11 @@ fn classify_grapheme_extension(
     mode: &ExtensionMode,
 ) -> Option<GraphemeExtension> {
     match mode {
-        ExtensionMode::Unicode => Some(GraphemeExtension::Unicode),
+        ExtensionMode::Unicode(ambiguous) => Some(GraphemeExtension::Unicode(*ambiguous)),
         ExtensionMode::Sized {
             grapheme_mode: true,
-        } => Some(GraphemeExtension::Unicode),
+            ambiguous_width,
+        } => Some(GraphemeExtension::Unicode(*ambiguous_width)),
         ExtensionMode::Terminal(EmojiPolicy::Combine) if is_single_regional_indicator(text) => {
             Some(GraphemeExtension::Flag)
         }
@@ -88,7 +92,7 @@ pub(super) fn extend_previous_cell(
     mode: ExtensionMode,
 ) -> ExtensionResult {
     use ExtensionResult::*;
-    let preserve_addressed_cursor = !matches!(mode, ExtensionMode::Unicode);
+    let preserve_addressed_cursor = !matches!(mode, ExtensionMode::Unicode(_));
     if extend_sized_and_record(
         screen,
         viewport,
@@ -120,7 +124,7 @@ pub(super) fn extend_previous_cell(
         return Extended;
     }
     let legacy = match mode {
-        ExtensionMode::Unicode => return Unchanged,
+        ExtensionMode::Unicode(_) => return Unchanged,
         ExtensionMode::Sized { .. } => false,
         ExtensionMode::Terminal(policy) if should_try_extend_prev_cell(text) => {
             policy != EmojiPolicy::Combine
@@ -136,7 +140,7 @@ pub(super) fn extend_previous_cell(
 }
 
 enum GraphemeExtension {
-    Unicode,
+    Unicode(crate::AmbiguousWidth),
     Flag,
     EmojiPresentation,
     EmojiModifier,
@@ -193,7 +197,18 @@ fn extend_grapheme(
         old_width
     } else {
         match extension {
-            GraphemeExtension::Unicode => grapheme_width(&combined).max(old_width),
+            GraphemeExtension::Unicode(ambiguous) => {
+                // Keep cells that were intentionally written as 1 column (for
+                // example DEC graphics, 8-bit Latin-1, or narrow policy) from
+                // widening solely due to the ambiguous-width policy when a
+                // combining mark is attached.
+                let effective = if grapheme_width(&row.cells[col], ambiguous) > old_width {
+                    crate::AmbiguousWidth::Narrow
+                } else {
+                    ambiguous
+                };
+                grapheme_width(&combined, effective).max(old_width)
+            }
             GraphemeExtension::Flag => 2,
             GraphemeExtension::EmojiPresentation | GraphemeExtension::EmojiModifier => {
                 let width = combined.width().min(2);

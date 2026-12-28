@@ -610,6 +610,7 @@ fn put_grapheme_text(
         viewport,
         target,
         insert_mode,
+        ambiguous_width,
         ..
     } = context;
     let viewport = &viewport;
@@ -654,12 +655,12 @@ fn put_grapheme_text(
                 target,
                 scalar,
                 insert_mode,
-                ExtensionMode::Unicode,
+                ExtensionMode::Unicode(ambiguous_width),
             ) == ExtensionResult::Extended
         {
             screen.grapheme_continuation = true;
         } else {
-            let mut width = grapheme_width(scalar);
+            let mut width = grapheme_width(scalar, ambiguous_width);
             if width == 0
                 && CodePointMapData::<GraphemeClusterBreak>::new().get(ch)
                     == GraphemeClusterBreak::Prepend

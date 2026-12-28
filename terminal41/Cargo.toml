@@ -42,7 +42,7 @@ pty-pipe41 = { workspace = true, features = ["test-support"] }
 [features]
 default        = ["file-media", "native-session"]
 file-media     = ["image41/file-media"]
-native-session = ["clip41/system-clipboard", "dep:futures-util", "dep:pty-pipe41", "dep:tokio", "font41/system-fonts"]
+native-session = ["clip41/system-clipboard", "dep:futures-util", "dep:pty-pipe41", "dep:tokio"]
 
 [lints]
 workspace = true

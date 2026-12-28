@@ -123,7 +123,7 @@ fn coverage(
             Slot::new(cp).is_some_and(|slot| terminal.protocol.drcs.has_registration(slot));
         let system = terminal
             .metrics
-            .grapheme_widths
+            .glyph_coverage
             .as_ref()
             .and_then(|fonts| fonts.covers(cp));
         let status = match (system, registered) {

@@ -39,6 +39,7 @@ pub(crate) fn put_sized_text(
     insert_mode: bool,
     preserve_scrollback: bool,
     grapheme_mode: bool,
+    ambiguous_width: crate::AmbiguousWidth,
 ) {
     if screen.active_display != screen::ActiveDisplay::Main {
         return;
@@ -101,7 +102,10 @@ pub(crate) fn put_sized_text(
                     },
                     cluster,
                     insert_mode,
-                    ExtensionMode::Sized { grapheme_mode },
+                    ExtensionMode::Sized {
+                        grapheme_mode,
+                        ambiguous_width,
+                    },
                 ) == ExtensionResult::Extended
             {
                 screen.grapheme_continuation = true;

@@ -56,17 +56,73 @@ impl TextSlice {
     }
 }
 
+/// Deterministic column-width policy for East Asian Ambiguous characters under
+/// Mode 2027. Box-drawing (`U+2500..=U+259F`), block elements, and Kitty
+/// Unicode placeholders always occupy one column regardless of this policy.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum AmbiguousWidth {
+    /// Treat East Asian Ambiguous graphemes as 1 column wide.
+    #[default]
+    Narrow,
+    /// Treat East Asian Ambiguous graphemes as 2 columns wide.
+    Wide,
+}
+
+fn visible_base_after_prepend(text: &str) -> &str {
+    let break_map = CodePointMapData::<GraphemeClusterBreak>::new();
+    let offset = text
+        .char_indices()
+        .find(|&(_, ch)| break_map.get(ch) != GraphemeClusterBreak::Prepend)
+        .map_or(text.len(), |(idx, _)| idx);
+    &text[offset..]
+}
+
+fn is_single_column_tiled_symbol(text: &str) -> bool {
+    let base = visible_base_after_prepend(text);
+    // Image tiles, box drawing, and block elements must tile in adjacent cells.
+    crate::image::is_kitty_unicode_placeholder_cell(base)
+        || matches!(base.chars().next(), Some('\u{2500}'..='\u{259F}'))
+}
+
+fn has_east_asian_ambiguous(text: &str) -> bool {
+    !text.is_ascii()
+        && text.chars().any(|ch| {
+            CodePointMapData::<EastAsianWidth>::new().get(ch) == EastAsianWidth::Ambiguous
+                && ch.width() == Some(1)
+        })
+}
+
+fn is_chrome_ambiguous(text: &str) -> bool {
+    !text.is_ascii() && (text.width_cjk() > 1 || has_east_asian_ambiguous(text))
+}
+
 /// Deterministic terminal grid columns for one grapheme under Mode 2027.
 /// East Asian Ambiguous characters always occupy one column, independent of
 /// font glyph advances.
 pub fn terminal_grapheme_columns(text: &str) -> usize {
-    // Image tiles, box drawing, and block elements must tile in adjacent cells.
-    if crate::image::is_kitty_unicode_placeholder_cell(text)
-        || matches!(text.chars().next(), Some('\u{2500}'..='\u{259F}'))
-    {
+    terminal_grapheme_columns_with_policy(text, AmbiguousWidth::Narrow)
+}
+
+/// Deterministic terminal grid columns for one grapheme under Mode 2027 using
+/// an explicit East Asian Ambiguous width policy.
+pub fn terminal_grapheme_columns_with_policy(
+    text: &str,
+    ambiguous: AmbiguousWidth,
+) -> usize {
+    if is_single_column_tiled_symbol(text) {
         return 1;
     }
-    text.width().min(2)
+    if !text.is_empty() && visible_base_after_prepend(text).is_empty() {
+        // Reserve a single provisional column for prepend-only graphemes until
+        // a visible base arrives, matching terminal placement and keeping
+        // tiled symbols after multiple prepend marks 1 column wide.
+        return 1;
+    }
+    let width = text.width().min(2);
+    if width == 1 && ambiguous == AmbiguousWidth::Wide && has_east_asian_ambiguous(text) {
+        return 2;
+    }
+    width
 }
 
 /// UI chrome columns for one grapheme where the caller owns both layout and
@@ -76,22 +132,12 @@ pub fn chrome_grapheme_columns(
     text: &str,
     ambiguous: impl FnOnce() -> usize,
 ) -> usize {
-    // Image tiles, box drawing and block elements must tile in adjacent cells.
-    if crate::image::is_kitty_unicode_placeholder_cell(text)
-        || matches!(text.chars().next(), Some('\u{2500}'..='\u{259F}'))
-    {
+    if is_single_column_tiled_symbol(text) {
         return 1;
     }
     let width = text.width().min(2);
     // The CJK width rules still treat some ambiguous letters as narrow.
-    if width == 1
-        && !text.is_ascii()
-        && (text.width_cjk() > 1
-            || text.chars().any(|ch| {
-                CodePointMapData::<EastAsianWidth>::new().get(ch) == EastAsianWidth::Ambiguous
-                    && ch.width() == Some(1)
-            }))
-    {
+    if width == 1 && is_chrome_ambiguous(text) {
         return ambiguous();
     }
     width
@@ -159,4 +205,89 @@ fn scalar_width(
         return 2;
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ambiguous_width_policy_is_deterministic_and_keeps_tiled_symbols_narrow() {
+        for sym in ["\u{2193}", "\u{25CF}", "\u{00B7}", "\u{2026}", "\u{00D7}"] {
+            assert_eq!(
+                terminal_grapheme_columns_with_policy(sym, AmbiguousWidth::Narrow),
+                1,
+                "narrow policy for {sym:?}"
+            );
+            assert_eq!(
+                terminal_grapheme_columns_with_policy(sym, AmbiguousWidth::Wide),
+                2,
+                "wide policy for {sym:?}"
+            );
+        }
+
+        // Box-drawing, block elements, and Kitty placeholders stay width 1
+        // under both policies (even after a Unicode prepend mark) so tiled
+        // borders and images remain aligned.
+        for tiled in [
+            "─",
+            "│",
+            "╭",
+            "▀",
+            "█",
+            "░",
+            "\u{10EEEE}\u{0305}",
+            "\u{0605}\u{2500}",
+            "\u{0600}\u{0600}\u{2500}",
+            "\u{0605}\u{10EEEE}",
+        ] {
+            assert_eq!(
+                terminal_grapheme_columns_with_policy(tiled, AmbiguousWidth::Narrow),
+                1
+            );
+            assert_eq!(
+                terminal_grapheme_columns_with_policy(tiled, AmbiguousWidth::Wide),
+                1
+            );
+        }
+        for prepend_only in ["\u{0605}", "\u{0600}", "\u{0600}\u{0600}"] {
+            assert_eq!(
+                terminal_grapheme_columns_with_policy(prepend_only, AmbiguousWidth::Narrow),
+                1
+            );
+            assert_eq!(
+                terminal_grapheme_columns_with_policy(prepend_only, AmbiguousWidth::Wide),
+                1
+            );
+        }
+
+        // East Asian Neutral symbols stay width 1 under the Wide policy even if
+        // legacy CJK heuristics treat them as wide.
+        for neutral in ["\u{2155}", "\u{24EA}"] {
+            assert_eq!(
+                terminal_grapheme_columns_with_policy(neutral, AmbiguousWidth::Narrow),
+                1,
+                "narrow policy for neutral {neutral:?}"
+            );
+            assert_eq!(
+                terminal_grapheme_columns_with_policy(neutral, AmbiguousWidth::Wide),
+                1,
+                "wide policy for neutral {neutral:?}"
+            );
+        }
+
+        // ASCII stays narrow and East Asian Wide stays wide under both.
+        assert_eq!(
+            terminal_grapheme_columns_with_policy("a", AmbiguousWidth::Wide),
+            1
+        );
+        assert_eq!(
+            terminal_grapheme_columns_with_policy("好", AmbiguousWidth::Narrow),
+            2
+        );
+        assert_eq!(
+            terminal_grapheme_columns_with_policy("好", AmbiguousWidth::Wide),
+            2
+        );
+    }
 }

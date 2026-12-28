@@ -267,7 +267,7 @@ mod tests {
         assert!(!before.is_current());
         assert_eq!(pty_geometry(&tab.terminal.lock()), applied);
 
-        tab.terminal.lock().set_grapheme_fonts(&fonts);
+        view41::sync::sync_font_coverage(&mut tab.terminal.lock(), &fonts);
         let before = tab.terminal.lock().grid_metrics_stamp();
         fit_startup_grid(&mut tab, grid, &new_fonts, &new_font_state);
         assert!(!before.is_current());

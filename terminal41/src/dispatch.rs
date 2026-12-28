@@ -212,6 +212,7 @@ pub(super) fn apply_basic_action(
     preserve_top_origin_scrollback: bool,
     legacy_emoji_compatibility: crate::apply::EmojiPolicy,
     grapheme_mode: bool,
+    ambiguous_width: crate::AmbiguousWidth,
 ) {
     let context = WriteContext::new(
         active,
@@ -219,6 +220,7 @@ pub(super) fn apply_basic_action(
         insert_mode,
         preserve_top_origin_scrollback,
         grapheme_mode,
+        ambiguous_width,
         legacy_emoji_compatibility,
     );
     match action {
@@ -282,6 +284,7 @@ pub(super) fn apply_vt52_action(
         insert_mode,
         preserve_top_origin_scrollback,
         grapheme_mode,
+        crate::AmbiguousWidth::Narrow,
         crate::apply::EmojiPolicy::Combine,
     );
     put_ascii_run(active, trailing_ascii, context);
@@ -306,6 +309,7 @@ pub(super) fn apply_osc_action(
                 terminal.modes.insert_mode,
                 preserve_scrollback,
                 terminal.modes.grapheme_mode,
+                terminal.ambiguous_width,
             );
         }
         OscAction::Standard(data, terminator) => {

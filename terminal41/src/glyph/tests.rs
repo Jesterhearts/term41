@@ -24,7 +24,9 @@ fn send(
 #[test]
 fn probe_and_queries_preserve_order_and_validate_echoed_fields() {
     let mut t = TestTerm::new_80x24();
-    t.inner.set_grapheme_fonts(&FontSystem::embedded(16., 1));
+    t.inner.set_glyph_coverage(Some(std::sync::Arc::new(
+        FontSystem::embedded(16., 1).glyph_coverage(),
+    )));
     for byte in b"\x1b_025a1;s\x1b\\\x1b_25a1;s\x1b\\\x1b_25a1;q;cp=41\x1b\\\x1b[c" {
         t.process(&[*byte]);
     }
@@ -53,7 +55,8 @@ fn probe_and_queries_preserve_order_and_validate_echoed_fields() {
 fn registration_changes_pixels_and_preserves_cell_text_and_old_snapshots() {
     let mut t = TestTerm::new_80x24();
     let mut fonts = FontSystem::embedded(16., 1);
-    t.inner.set_grapheme_fonts(&fonts);
+    t.inner
+        .set_glyph_coverage(Some(std::sync::Arc::new(fonts.glyph_coverage())));
     let text = "\u{100000}";
     t.process(format!("\x1b[?1049h{text} X").as_bytes());
     assert_eq!(
@@ -196,7 +199,9 @@ fn echoed_registration_replies_do_not_change_the_glyph_store_or_reply() {
 #[test]
 fn every_slot_can_be_registered_and_cleared_independently() {
     let mut t = TestTerm::new_80x24();
-    t.inner.set_grapheme_fonts(&FontSystem::embedded(16., 1));
+    t.inner.set_glyph_coverage(Some(std::sync::Arc::new(
+        FontSystem::embedded(16., 1).glyph_coverage(),
+    )));
     for cp in 0x100000..=0x1003ff {
         assert!(send(&mut t, &format!("r;cp={cp:x};reply=2;{SQUARE}")).is_empty());
     }
@@ -264,4 +269,144 @@ fn parser_limits_and_cancellation_recover_at_the_terminator() {
     assert!(t.drcs_render_glyphs().is_empty());
     assert_eq!(t.visible_row(0).cells()[0], "Z");
     assert!(send(&mut t, "s").contains("fmt=glyf"));
+}
+
+#[test]
+fn custom_glyph_coverage_answers_queries_and_tracks_stamp_identity() {
+    #[derive(Debug)]
+    struct StaticCoverage {
+        id: usize,
+        present: char,
+    }
+
+    impl crate::GlyphCoverage for StaticCoverage {
+        fn covers(
+            &self,
+            ch: char,
+        ) -> Option<bool> {
+            Some(ch == self.present)
+        }
+
+        fn identity(&self) -> Option<[usize; 5]> {
+            Some([self.id, 0, 0, 0, 0])
+        }
+    }
+
+    let mut t = TestTerm::new_80x24();
+    assert_eq!(
+        send(&mut t, "q;cp=41"),
+        "\x1b_25a1;q;cp=41;reason=unknown\x1b\\"
+    );
+
+    let first = std::sync::Arc::new(StaticCoverage {
+        id: 1,
+        present: 'A',
+    });
+    t.inner.set_glyph_coverage(Some(first));
+    let stamp = t.inner.grid_metrics_stamp();
+    assert_eq!(
+        send(&mut t, "q;cp=41"),
+        "\x1b_25a1;q;cp=41;status=system\x1b\\"
+    );
+    assert_eq!(send(&mut t, "q;cp=42"), "\x1b_25a1;q;cp=42;status=\x1b\\");
+
+    // Re-applying the same identity preserves the grid metrics stamp.
+    t.inner
+        .set_glyph_coverage(Some(std::sync::Arc::new(StaticCoverage {
+            id: 1,
+            present: 'A',
+        })));
+    assert!(stamp.is_current());
+
+    // Changing the identity invalidates the stamp.
+    t.inner
+        .set_glyph_coverage(Some(std::sync::Arc::new(StaticCoverage {
+            id: 2,
+            present: 'B',
+        })));
+    assert!(!stamp.is_current());
+    assert_eq!(
+        send(&mut t, "q;cp=42"),
+        "\x1b_25a1;q;cp=42;status=system\x1b\\"
+    );
+
+    // Mutating a shared provider's identity in place still invalidates the
+    // stamp when the same Arc is reapplied.
+    #[derive(Debug)]
+    struct MutableCoverage {
+        rev: std::sync::atomic::AtomicUsize,
+    }
+    impl crate::GlyphCoverage for MutableCoverage {
+        fn covers(
+            &self,
+            ch: char,
+        ) -> Option<bool> {
+            Some(ch == 'A' && self.rev.load(std::sync::atomic::Ordering::Acquire) == 1)
+        }
+
+        fn identity(&self) -> Option<[usize; 5]> {
+            Some([
+                self.rev.load(std::sync::atomic::Ordering::Acquire),
+                0,
+                0,
+                0,
+                0,
+            ])
+        }
+    }
+    let shared = std::sync::Arc::new(MutableCoverage {
+        rev: std::sync::atomic::AtomicUsize::new(1),
+    });
+    t.inner.set_glyph_coverage(Some(shared.clone()));
+    let mutable_stamp = t.inner.grid_metrics_stamp();
+    assert_eq!(
+        send(&mut t, "q;cp=41"),
+        "\x1b_25a1;q;cp=41;status=system\x1b\\"
+    );
+    shared.rev.store(2, std::sync::atomic::Ordering::Release);
+    t.inner.set_glyph_coverage(Some(shared));
+    assert!(!mutable_stamp.is_current());
+    assert_eq!(send(&mut t, "q;cp=41"), "\x1b_25a1;q;cp=41;status=\x1b\\");
+
+    // Replacing a drifted provider with a different provider whose identity
+    // matches the old cached identity still installs the replacement and
+    // invalidates the stamp.
+    let drifted = std::sync::Arc::new(MutableCoverage {
+        rev: std::sync::atomic::AtomicUsize::new(1),
+    });
+    t.inner.set_glyph_coverage(Some(drifted.clone()));
+    let drift_stamp = t.inner.grid_metrics_stamp();
+    drifted.rev.store(2, std::sync::atomic::Ordering::Release);
+    t.inner
+        .set_glyph_coverage(Some(std::sync::Arc::new(StaticCoverage {
+            id: 1,
+            present: 'A',
+        })));
+    assert!(!drift_stamp.is_current());
+    assert_eq!(
+        send(&mut t, "q;cp=41"),
+        "\x1b_25a1;q;cp=41;status=system\x1b\\"
+    );
+
+    // A provider that does not report an identity conservatively invalidates
+    // the stamp even when the same Arc is reapplied.
+    #[derive(Debug)]
+    struct UnidentifiedCoverage(std::sync::atomic::AtomicBool);
+    impl crate::GlyphCoverage for UnidentifiedCoverage {
+        fn covers(
+            &self,
+            ch: char,
+        ) -> Option<bool> {
+            Some(ch == 'A' && self.0.load(std::sync::atomic::Ordering::Acquire))
+        }
+    }
+    let anon = std::sync::Arc::new(UnidentifiedCoverage(std::sync::atomic::AtomicBool::new(
+        true,
+    )));
+    t.inner.set_glyph_coverage(Some(anon.clone()));
+    let anon_stamp = t.inner.grid_metrics_stamp();
+    anon.0.store(false, std::sync::atomic::Ordering::Release);
+    t.inner.set_glyph_coverage(Some(anon));
+    assert!(!anon_stamp.is_current());
+    assert_eq!(send(&mut t, "q;cp=41"), "\x1b_25a1;q;cp=41;status=\x1b\\");
 }

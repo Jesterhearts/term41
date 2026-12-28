@@ -303,6 +303,7 @@ pub(crate) struct WriteContext {
     pub(super) target: WriteTarget,
     pub(super) insert_mode: bool,
     pub(super) grapheme_mode: bool,
+    pub(super) ambiguous_width: crate::AmbiguousWidth,
     pub(super) emoji: EmojiPolicy,
 }
 
@@ -314,6 +315,7 @@ impl WriteContext {
         insert_mode: bool,
         preserve_top_origin_scrollback: bool,
         grapheme_mode: bool,
+        ambiguous_width: crate::AmbiguousWidth,
         emoji: EmojiPolicy,
     ) -> Self {
         let (target, emoji) = if screen::status_line_selected(screen) {
@@ -331,6 +333,7 @@ impl WriteContext {
             target,
             insert_mode,
             grapheme_mode,
+            ambiguous_width,
             emoji,
         }
     }

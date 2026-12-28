@@ -58,6 +58,7 @@ window  = [
   "dep:windows-sys",
   "dep:winit",
   "dep:x11rb",
+  "font41/system-fonts",
   "image41/wallpaper",
   "terminal41/native-session",
 ]

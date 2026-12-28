@@ -1284,7 +1284,7 @@ impl SessionState {
             // Fallback only changes text choices. The software presenter
             // installs the shared results on its next redraw.
             for tab in &self.tabs {
-                tab.terminal.lock().set_grapheme_fonts(&self.font_system);
+                view41::sync::sync_font_coverage(&mut tab.terminal.lock(), &self.font_system);
             }
             return true;
         }
@@ -3588,7 +3588,7 @@ fn attaching_opening_and_closing_tabs_preserve_the_window_grid_epoch() {
     // current grid but an older grapheme resolver.
     let launch_metrics = {
         let mut terminal = opened_terminal.lock();
-        terminal.set_grapheme_fonts(&FontSystem::embedded(8.0, 1));
+        view41::sync::sync_font_coverage(&mut terminal, &FontSystem::embedded(8.0, 1));
         terminal.grid_metrics_stamp()
     };
     enable_reports(&mut processor, &opened_terminal);

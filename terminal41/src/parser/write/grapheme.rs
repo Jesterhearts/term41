@@ -15,8 +15,11 @@ use crate::screen::row::CellSpace;
 
 pub(super) const MAX_CELL_TEXT_BYTES: usize = 128;
 
-pub(super) fn grapheme_width(text: &str) -> usize {
-    crate::terminal_grapheme_columns(text)
+pub(super) fn grapheme_width(
+    text: &str,
+    ambiguous: crate::AmbiguousWidth,
+) -> usize {
+    crate::terminal_grapheme_columns_with_policy(text, ambiguous)
 }
 
 pub(super) fn try_combine_cell_text(

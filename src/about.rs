@@ -1121,7 +1121,10 @@ mod tests {
                     );
                     let mut proc = TerminalProcessor::new();
                     if grapheme_mode {
-                        term.set_grapheme_fonts(&font41::FontSystem::embedded(18.0, 1));
+                        view41::sync::sync_font_coverage(
+                            &mut term,
+                            &font41::FontSystem::embedded(18.0, 1),
+                        );
                         let _ = proc.process_bytes(&mut term, b"\x1b[?2027h");
                     }
                     for line in 0..prefill_lines {

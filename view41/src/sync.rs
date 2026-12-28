@@ -1,7 +1,6 @@
 //! Synchronization between a view's pixel size, font metrics, terminal grid,
 //! and PTY.
 
-#[cfg(feature = "pty")]
 use std::sync::Arc;
 
 use font41::FontSystem;
@@ -24,6 +23,15 @@ pub fn matches_grid(
     viewport.cols == cols && terminal41::view::total_rows(terminal.active(), viewport) == rows
 }
 
+/// Synchronize resident font coverage without passing font shaping metrics into
+/// the terminal engine.
+pub fn sync_font_coverage(
+    terminal: &mut Terminal,
+    fonts: &FontSystem,
+) {
+    terminal.set_glyph_coverage(Some(Arc::new(fonts.glyph_coverage())));
+}
+
 /// Apply font metrics and target grid size to a terminal.
 ///
 /// Returns true if cell dimensions or grid dimensions changed.
@@ -35,7 +43,7 @@ pub fn apply_grid(
     rows: u32,
     fonts: &FontSystem,
 ) -> bool {
-    terminal.set_grapheme_fonts(fonts);
+    sync_font_coverage(terminal, fonts);
     let (cell_width, cell_height) = (fonts.cell_width(), fonts.cell_height());
     let cell_size_changed =
         (terminal.cell_width(), terminal.cell_height()) != (cell_width, cell_height);
@@ -56,7 +64,7 @@ pub fn update_cell_dimensions(
     terminal: &mut Terminal,
     fonts: &FontSystem,
 ) -> bool {
-    terminal.set_grapheme_fonts(fonts);
+    sync_font_coverage(terminal, fonts);
     let (cell_width, cell_height) = (fonts.cell_width(), fonts.cell_height());
     if (terminal.cell_width(), terminal.cell_height()) == (cell_width, cell_height) {
         return false;
@@ -160,7 +168,7 @@ pub fn retry_view_pty_size(
 ) -> ViewSyncOutcome {
     // A fallback font can load while a view launches without changing grid
     // epochs.
-    terminal.set_grapheme_fonts(fonts);
+    sync_font_coverage(terminal, fonts);
     let geometry = pty_geometry(terminal);
     if pty.is_current_geometry(geometry) {
         return ViewSyncOutcome::Unchanged;

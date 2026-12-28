@@ -630,7 +630,7 @@ fn spawn_session_inner(
 
     terminal.apply_settings(settings::RuntimeSettings::from(config));
     terminal.set_shell_prompt_token(pty.shell_prompt_token());
-    terminal.set_grapheme_fonts(fonts);
+    view41::sync::sync_font_coverage(&mut terminal, fonts);
 
     // Seed the first snapshot before the worker can consume any child output.
     if let Some(line) = launch_line {
