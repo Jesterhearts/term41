@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -259,7 +260,7 @@ pub struct TerminalMetadata {
     pub(crate) instance_id: u64,
     /// Last directory reported by the shell via OSC 7, OSC 633, or OSC 1337.
     /// This is untrusted metadata.
-    pub current_directory: Option<PathBuf>,
+    pub current_directory: Option<Arc<Path>>,
     pub(crate) current_directory_is_local_uri: bool,
     pub(crate) directory_revision: u64,
     /// Untrusted session variables reported via OSC 1337 `SetUserVar`.

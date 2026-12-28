@@ -127,24 +127,25 @@ impl TerminalKeySnapshot {
         editor_enabled: bool,
         key: Option<(&Key, ModifiersState)>,
     ) -> Self {
-        let terminal = target.terminal.lock();
-        let search_active = terminal.search().is_active();
+        let mirror = target.input_mirror();
+        let search_active = mirror.search_active;
         let editor_owns_input = !search_active
-            && super::input::editor::editor_owns_input(target, &terminal, editor_enabled);
+            && super::input::editor::editor_owns_input_for_mirror(target, &mirror, editor_enabled);
         Self {
             search_active,
-            keyboard_locked: terminal.pane().modes.keyboard_locked,
+            keyboard_locked: mirror.keyboard_locked,
             editor_owns_input,
             editor_prompt: editor_owns_input
-                .then(|| terminal.shell_prompt_id())
+                .then_some(mirror.prompt.prompt_id)
                 .flatten(),
-            keyboard_modes: terminal.keyboard_modes(),
+            keyboard_modes: mirror.keyboard_modes,
             udk_bytes: key.and_then(|(key, modifiers)| {
-                terminal.user_defined_key(dec_udk_selector(key, modifiers)?)
+                mirror
+                    .user_defined_key(dec_udk_selector(key, modifiers)?)
+                    .map(ToOwned::to_owned)
             }),
             local_fn_control: key.and_then(|(key, modifiers)| {
-                terminal
-                    .local_function_key_control(dec_local_function_key_selector(key, modifiers)?)
+                mirror.local_function_key_control(dec_local_function_key_selector(key, modifiers)?)
             }),
         }
     }
@@ -370,7 +371,7 @@ pub(crate) fn handle_key_release(
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return;
     };
-    let modes = target.terminal.lock().keyboard_modes();
+    let modes = target.input_mirror().keyboard_modes;
     let mut modifiers = kitty_event_modifiers(&key, &host.keyboard);
     if native_option {
         modifiers.remove(ModifiersState::ALT);
@@ -405,12 +406,11 @@ pub(super) fn forward_recorded_repeat(
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return;
     };
-    let terminal = target.terminal.lock();
-    if !terminal.pane().modes.decarm || terminal.pane().modes.keyboard_locked {
+    let mirror = target.input_mirror();
+    if !mirror.decarm || mirror.keyboard_locked {
         return;
     }
-    let modes = terminal.keyboard_modes();
-    drop(terminal);
+    let modes = mirror.keyboard_modes;
     let bytes = match &forwarded.encoding {
         ForwardedKeyEncoding::Sequence(bytes) => Some(bytes.clone()),
         ForwardedKeyEncoding::Terminal {

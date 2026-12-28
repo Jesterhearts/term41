@@ -258,6 +258,8 @@ pub(crate) struct SnapshotDirtyBaseline {
     status_line_row: Option<u32>,
 }
 
+/// Lightweight per-action input-context summary checked inside
+/// `apply::begin_action` / `finish_action` without row scans or hash lookups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct InputContextState {
     on_alt_screen: bool,
@@ -266,6 +268,74 @@ pub(crate) struct InputContextState {
     bracketed_paste: bool,
     mouse_tracking: MouseTracking,
     shell_integration_phase: ShellIntegrationPhase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ViewInputContext {
+    search_active: bool,
+    has_selection: bool,
+    viewport_offset: u32,
+}
+
+impl ViewInputContext {
+    fn capture(
+        pane: &PaneCore,
+        view: &ClientView,
+    ) -> Self {
+        Self {
+            search_active: view.search().is_active(),
+            has_selection: view.has_selection(),
+            viewport_offset: view.viewport_offset(pane),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ViewLocalBaseline {
+    None,
+    One(ViewInputContext),
+    Many(Vec<ViewInputContext>),
+}
+
+/// Zero-allocation baseline for view-local [`crate::InputMirror`] fields across
+/// zero or one attached views (spilling to a `Vec` only when multiple views
+/// are attached).
+#[derive(Debug)]
+pub(crate) struct ViewInputContextBaseline(ViewLocalBaseline);
+
+impl ViewInputContextBaseline {
+    pub(crate) fn capture(
+        pane: &PaneCore,
+        views: &[ClientView],
+    ) -> Self {
+        Self(match views {
+            [] => ViewLocalBaseline::None,
+            [single] => ViewLocalBaseline::One(ViewInputContext::capture(pane, single)),
+            many => ViewLocalBaseline::Many(
+                many.iter()
+                    .map(|view| ViewInputContext::capture(pane, view))
+                    .collect(),
+            ),
+        })
+    }
+
+    pub(crate) fn changed(
+        &self,
+        pane: &PaneCore,
+        views: &[ClientView],
+    ) -> bool {
+        match (&self.0, views) {
+            (ViewLocalBaseline::None, []) => false,
+            (ViewLocalBaseline::One(before), [single]) => {
+                *before != ViewInputContext::capture(pane, single)
+            }
+            (ViewLocalBaseline::Many(before), many) if before.len() == many.len() => before
+                .iter()
+                .zip(many.iter())
+                .any(|(prev, view)| *prev != ViewInputContext::capture(pane, view)),
+            _ => true,
+        }
+    }
 }
 
 fn mark_snapshot_cursor_rows(

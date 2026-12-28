@@ -1087,8 +1087,6 @@ fn selection_head(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::CommandBlockState;
     use super::TextPoint;
     use super::TextRange;
@@ -1127,7 +1125,7 @@ mod tests {
     #[test]
     fn indicator_status_formats_path_and_running_command() {
         let mut term = TestTerm::new(16, 4, 100, 16, 8);
-        term.pane.metadata.current_directory = Some(PathBuf::from("/tmp/project"));
+        term.pane.metadata.current_directory = Some(std::path::Path::new("/tmp/project").into());
         term.process(b"\x1b[1$~");
         term.process(b"\x1b]133;A\x07");
         term.process(b"$ ");
@@ -1144,7 +1142,7 @@ mod tests {
     #[test]
     fn indicator_status_omits_command_when_not_running() {
         let mut term = TestTerm::new(16, 4, 100, 16, 8);
-        term.pane.metadata.current_directory = Some(PathBuf::from("/tmp/project"));
+        term.pane.metadata.current_directory = Some(std::path::Path::new("/tmp/project").into());
         term.process(b"\x1b[1$~");
         term.process(b"\x1b]133;A\x07");
         term.process(b"$ ");
@@ -1170,7 +1168,7 @@ mod tests {
     #[test]
     fn indicator_status_prefers_observed_command_text() {
         let mut term = TestTerm::new(24, 4, 100, 16, 8);
-        term.pane.metadata.current_directory = Some(PathBuf::from("/tmp/project"));
+        term.pane.metadata.current_directory = Some(std::path::Path::new("/tmp/project").into());
         term.process(b"\x1b[1$~");
         term.process(b"\x1b]633;A\x07");
         term.process(b"$ ");
@@ -1188,7 +1186,7 @@ mod tests {
     #[test]
     fn indicator_status_tracks_running_command_after_resize_wrap() {
         let mut term = TestTerm::new(20, 4, 100, 16, 8);
-        term.pane.metadata.current_directory = Some(PathBuf::from("/tmp/project"));
+        term.pane.metadata.current_directory = Some(std::path::Path::new("/tmp/project").into());
         term.process(b"\x1b[1$~");
         term.process(b"\x1b]133;A\x07");
         term.process(b"$ ");

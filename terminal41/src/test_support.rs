@@ -41,6 +41,11 @@ pub fn empty_snapshot(
         viewport_rows: rows,
         viewport_cols: cols,
         viewport_offset: 0,
+        host_mouse_rows: crate::HostMouseRowMap {
+            viewport_start: 0,
+            host_start: 0,
+            len: rows,
+        },
         status_line_row: None,
         status_display: StatusDisplayKind::None,
         drcs_glyphs: Default::default(),

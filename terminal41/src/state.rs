@@ -118,7 +118,7 @@ impl Terminal {
         &mut self,
         mutate: impl FnOnce(PaneMut<'_>) -> R,
     ) -> R {
-        mutate(self.pane.pane_mut_handle())
+        self.pane.with_pane_mut(mutate)
     }
 
     pub(crate) fn pane_mut(&mut self) -> &mut PaneCore {
@@ -429,6 +429,11 @@ impl Terminal {
         request: crate::KittyFileRequest,
     ) -> crate::TerminalEffects {
         self.pane.deny_kitty_file_request(request)
+    }
+
+    /// Capture a read-only [`crate::InputMirror`] for zero-RTT input routing.
+    pub fn input_mirror(&self) -> crate::InputMirror {
+        crate::InputMirror::capture_unchecked(&self.pane, &self.view)
     }
 
     /// Whether a non-empty selection is active.

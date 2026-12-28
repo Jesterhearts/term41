@@ -5,7 +5,6 @@ use terminal41::MouseEventKind;
 use terminal41::MouseModifiers;
 use terminal41::apply_host_input;
 use terminal41::host;
-use terminal41::view;
 use winit::event::MouseButton;
 
 use super::MouseHandling;
@@ -74,13 +73,15 @@ pub(super) fn report_mouse_press_to_app(
     };
     let shared_terminal = std::sync::Arc::clone(&target.terminal);
     let mut terminal = shared_terminal.lock();
-    if host.keyboard.effective_modifiers().shift_key()
-        && !terminal.pane().modes.reports_shift_mouse()
-    {
+    let mirror = terminal.input_mirror();
+    if host.keyboard.effective_modifiers().shift_key() && !mirror.reports_shift_mouse {
         return MouseHandling::Unhandled;
     }
-    let tracking = host::mouse_tracking_enabled(terminal.pane().modes.mouse_tracking);
-    if mouse_report_scene(target, &terminal).blocks_local_input(tracking) {
+    let tracking = host::mouse_tracking_enabled(mirror.mouse_tracking);
+    let presented = target.route.presented_scene();
+    if mouse_report_scene_at(target, &terminal, &mirror, presented.as_ref())
+        .blocks_local_input(tracking)
+    {
         // A click intended for the application must not turn into a local
         // paste.
         return MouseHandling::Handled;
@@ -88,9 +89,14 @@ pub(super) fn report_mouse_press_to_app(
     if !tracking {
         return MouseHandling::Unhandled;
     }
-    let Some(pos) =
-        mouse_report_position_on_live_scene(target, &terminal, layout, pane_rect, host.mouse.pos)
-    else {
+    let Some(pos) = mouse_report_position_on_live_scene(
+        target,
+        &terminal,
+        presented.as_ref(),
+        layout,
+        pane_rect,
+        host.mouse.pos,
+    ) else {
         return MouseHandling::Unhandled;
     };
     // A release can also cross a DEC locator filter. Reserve space for
@@ -301,21 +307,30 @@ pub(super) fn app_mouse_report_position_in_rect(
 ) -> Option<MouseReportPosition> {
     let target = host.input.active_endpoint()?;
     let terminal = target.terminal.lock();
+    let mirror = terminal.input_mirror();
     let scene = target.route.presented_scene();
     if pointer_over_status(&terminal, scene.as_ref(), layout, pane_rect, y)
         || matches!(
-            mouse_report_scene_at(target, &terminal, scene.as_ref()),
+            mouse_report_scene_at(target, &terminal, &mirror, scene.as_ref()),
             MouseReportScene::Stale { .. }
         )
     {
         return None;
     }
-    mouse_report_position_on_live_scene(target, &terminal, layout, pane_rect, (x, y))
+    mouse_report_position_on_live_scene(
+        target,
+        &terminal,
+        scene.as_ref(),
+        layout,
+        pane_rect,
+        (x, y),
+    )
 }
 
 pub(super) fn mouse_report_position_on_live_scene(
     target: &InputEndpoint,
     terminal: &terminal41::Terminal,
+    scene: Option<&PresentedTerminalScene>,
     layout: LayoutMetrics,
     pane_rect: view41::ViewRect,
     position: (f64, f64),
@@ -325,11 +340,19 @@ pub(super) fn mouse_report_position_on_live_scene(
         return None;
     }
     let pos = geometry.mouse_position(position);
-    let report_pos = app_mouse_report_position_for_terminal(terminal, pos, layout.cell_height)?;
-    if sticky_prompt_at_pointer(target, terminal, pos.row).is_some() {
-        return None;
+    match scene {
+        Some(scene) => {
+            app_mouse_report_position_for_snapshot(&scene.snapshot, pos, layout.cell_height)
+        }
+        None => {
+            let report_pos =
+                app_mouse_report_position_for_terminal(terminal, pos, layout.cell_height)?;
+            if sticky_prompt_at_pointer(target, terminal, pos.row).is_some() {
+                return None;
+            }
+            Some(report_pos)
+        }
     }
-    Some(report_pos)
 }
 
 pub(super) enum MouseReportScene {
@@ -346,19 +369,10 @@ impl MouseReportScene {
     }
 }
 
-pub(super) fn mouse_report_scene(
+pub(super) fn mouse_report_scene_at(
     target: &InputEndpoint,
     terminal: &terminal41::Terminal,
-) -> MouseReportScene {
-    // Tracking can change before a new frame is presented, even outside
-    // synchronized output.
-    let presented = target.route.presented_scene();
-    mouse_report_scene_at(target, terminal, presented.as_ref())
-}
-
-fn mouse_report_scene_at(
-    target: &InputEndpoint,
-    terminal: &terminal41::Terminal,
+    mirror: &terminal41::InputMirror,
     scene: Option<&PresentedTerminalScene>,
 ) -> MouseReportScene {
     let Some(scene) = scene else {
@@ -371,14 +385,13 @@ fn mouse_report_scene_at(
         };
     };
     let snapshot = &scene.snapshot;
-    let viewport = terminal.viewport();
-    if snapshot.on_alt_screen == terminal.on_alt_screen()
-        && snapshot.mouse_tracking == terminal.pane().modes.mouse_tracking
-        && snapshot.viewport_cols == viewport.cols
-        && snapshot.viewport_rows == viewport.rows
-        && snapshot.viewport_offset == terminal.viewport_offset()
-        && snapshot.total_rows == view::total_rows(terminal.active(), viewport)
-        && snapshot.search_active == terminal.search().is_active()
+    if snapshot.on_alt_screen == mirror.on_alt_screen
+        && snapshot.mouse_tracking == mirror.mouse_tracking
+        && snapshot.viewport_cols == mirror.viewport_cols
+        && snapshot.viewport_rows == mirror.viewport_rows
+        && snapshot.viewport_offset == mirror.viewport_offset
+        && snapshot.total_rows == mirror.total_rows
+        && snapshot.search_active == mirror.search_active
     {
         MouseReportScene::Current
     } else {
@@ -386,6 +399,33 @@ fn mouse_report_scene_at(
             displayed_tracking: host::mouse_tracking_enabled(snapshot.mouse_tracking),
         }
     }
+}
+
+pub(crate) fn app_mouse_report_position_for_snapshot(
+    snapshot: &terminal41::TermSnapshot,
+    pos: MouseReportPosition,
+    cell_h: u32,
+) -> Option<MouseReportPosition> {
+    if renderer41::frame_state::sticky_prompt_covers_row(snapshot, pos.row) {
+        return None;
+    }
+    let row = snapshot.host_mouse_row_at_viewport_row(pos.row)?;
+    let cell_h = cell_h.max(1);
+    let pixel_y = row
+        .saturating_mul(cell_h)
+        .saturating_add(pos.pixel_y % cell_h)
+        .min(
+            snapshot
+                .viewport_rows
+                .max(1)
+                .saturating_mul(cell_h)
+                .saturating_sub(1),
+        );
+    Some(MouseReportPosition {
+        row,
+        pixel_y,
+        ..pos
+    })
 }
 
 pub(crate) fn app_mouse_report_position_for_terminal(
@@ -420,16 +460,17 @@ pub(super) fn app_mouse_motion_at(
     pointer: crate::window_host::selection::SelectionPointer<'_>,
     is_shift: bool,
 ) -> Option<(MouseReportPosition, (u32, u32))> {
+    let mirror = terminal.input_mirror();
     let reports_mouse = if is_shift {
-        terminal.pane().modes.reports_shift_mouse()
+        mirror.reports_shift_mouse
     } else {
-        host::mouse_tracking_enabled(terminal.pane().modes.mouse_tracking)
+        host::mouse_tracking_enabled(mirror.mouse_tracking)
     };
     if !reports_mouse {
         return None;
     }
     if matches!(
-        mouse_report_scene_at(target, terminal, scene),
+        mouse_report_scene_at(target, terminal, &mirror, scene),
         MouseReportScene::Stale { .. }
     ) {
         return None;
@@ -437,13 +478,14 @@ pub(super) fn app_mouse_motion_at(
     let pos = mouse_report_position_on_live_scene(
         target,
         terminal,
+        scene,
         pointer.layout,
         pointer.rect,
         pointer.mouse.pos,
     )?;
-    let pixel_reporting = match terminal.pane().modes.mouse_tracking {
+    let pixel_reporting = match mirror.mouse_tracking {
         terminal41::MouseTracking::Locator { pixels, .. } => pixels,
-        _ => terminal.pane().modes.mouse_encoding == terminal41::MouseEncoding::SgrPixels,
+        _ => mirror.mouse_encoding == terminal41::MouseEncoding::SgrPixels,
     };
     let key = if pixel_reporting {
         (pos.pixel_x, pos.pixel_y)

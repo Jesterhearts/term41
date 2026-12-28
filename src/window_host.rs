@@ -46,7 +46,6 @@ pub(crate) use backdrop::BackdropHost;
 pub(crate) use backdrop::WindowBackdrop;
 use command_editor::CommandEditorContext;
 use command_editor::command_editor_input;
-use command_editor::command_editor_input_allowed;
 use command_editor::command_editor_view;
 pub(crate) use command_editor::command_editor_view_for_input_tab;
 use command_editor::command_editor_view_open_for_input_tab;

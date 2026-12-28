@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
+use std::sync::OnceLock;
 
 use crate::C1Mode;
 use crate::conformance;
@@ -90,7 +92,7 @@ pub enum DecModifierKey {
 }
 
 impl DecModifierKey {
-    fn selector(self) -> u16 {
+    pub(crate) fn selector(self) -> u16 {
         match self {
             Self::LeftShift => 1,
             Self::Ctrl => 4,
@@ -99,9 +101,14 @@ impl DecModifierKey {
     }
 }
 
+pub(crate) fn empty_definitions() -> Arc<BTreeMap<u16, Vec<u8>>> {
+    static EMPTY: OnceLock<Arc<BTreeMap<u16, Vec<u8>>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(BTreeMap::new())))
+}
+
 #[derive(Debug)]
 pub struct UdkState {
-    definitions: BTreeMap<u16, Vec<u8>>,
+    definitions: Arc<BTreeMap<u16, Vec<u8>>>,
     used_bytes: usize,
     locked: bool,
     local_functions: [LocalFunctionControl; 3],
@@ -112,7 +119,7 @@ pub struct UdkState {
 impl Default for UdkState {
     fn default() -> Self {
         Self {
-            definitions: BTreeMap::new(),
+            definitions: empty_definitions(),
             used_bytes: 0,
             locked: false,
             local_functions: [LocalFunctionControl::Enabled; 3],
@@ -144,7 +151,8 @@ impl UdkState {
             return;
         }
         if clear == 0 {
-            self.clear_definitions();
+            self.definitions = empty_definitions();
+            self.used_bytes = 0;
         }
 
         for part in payload.split(|byte| *byte == b';') {
@@ -167,6 +175,18 @@ impl UdkState {
         selector: u16,
     ) -> Option<&[u8]> {
         self.definitions.get(&selector).map(Vec::as_slice)
+    }
+
+    pub(crate) fn definitions(&self) -> &Arc<BTreeMap<u16, Vec<u8>>> {
+        &self.definitions
+    }
+
+    pub(crate) fn local_function_keys(&self) -> [LocalFunctionKeyControl; 4] {
+        self.local_function_keys
+    }
+
+    pub(crate) fn modifier_keys(&self) -> [ModifierKeyControl; 8] {
+        self.modifier_keys
     }
 
     pub fn locked(&self) -> bool {
@@ -246,11 +266,6 @@ impl UdkState {
         format_control_table(&self.modifier_keys, ModifierKeyControl::report_param)
     }
 
-    fn clear_definitions(&mut self) {
-        self.definitions.clear();
-        self.used_bytes = 0;
-    }
-
     fn set_definition(
         &mut self,
         selector: u16,
@@ -260,7 +275,8 @@ impl UdkState {
         if vte_mode41::udk_selector_label(selector).is_none() {
             return true;
         }
-        let previous_len = self.definitions.get(&selector).map_or(0, Vec::len);
+        let previous = self.definitions.get(&selector);
+        let previous_len = previous.map_or(0, Vec::len);
         let projected = self
             .used_bytes
             .saturating_sub(previous_len)
@@ -268,11 +284,18 @@ impl UdkState {
         if projected > max_storage_bytes {
             return false;
         }
-        self.used_bytes = projected;
         if definition.is_empty() {
-            self.definitions.remove(&selector);
+            if previous.is_none() {
+                return true;
+            }
+            self.used_bytes = projected;
+            Arc::make_mut(&mut self.definitions).remove(&selector);
         } else {
-            self.definitions.insert(selector, definition);
+            if previous.map(Vec::as_slice) == Some(definition.as_slice()) {
+                return true;
+            }
+            self.used_bytes = projected;
+            Arc::make_mut(&mut self.definitions).insert(selector, definition);
         }
         true
     }
@@ -289,8 +312,8 @@ pub fn write_modifier_report(
     conformance::write_apc(out, c1_mode, format_args!(":{selector:03}{state}"));
 }
 
-fn apply_control_table<T: Copy>(
-    table: &mut [T],
+fn apply_control_table<T: Copy, const N: usize>(
+    table: &mut [T; N],
     params: BorrowedParams<'_>,
     from_param: fn(u16) -> Option<T>,
 ) {

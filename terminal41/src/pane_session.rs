@@ -136,6 +136,15 @@ impl PaneSession {
         &self.views
     }
 
+    /// Capture a read-only [`crate::InputMirror`] for one attached view.
+    pub fn input_mirror(
+        &self,
+        id: ViewId,
+    ) -> Option<crate::InputMirror> {
+        let view = self.view(id)?;
+        Some(crate::InputMirror::capture_unchecked(&self.pane, view))
+    }
+
     /// Borrow the canonical per-pane VTE state.
     pub fn pane(&self) -> &PaneCore {
         &self.pane
@@ -149,7 +158,7 @@ impl PaneSession {
         &mut self,
         mutate: impl FnOnce(PaneMut<'_>) -> R,
     ) -> R {
-        mutate(self.pane.pane_mut_handle())
+        self.pane.with_pane_mut(mutate)
     }
 
     pub(crate) fn split_mut(&mut self) -> (&mut PaneCore, &mut [ClientView]) {

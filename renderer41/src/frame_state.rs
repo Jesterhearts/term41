@@ -219,6 +219,7 @@ pub fn initial_synchronized_snapshot(incoming: &TermSnapshot) -> TermSnapshot {
         .retain(|row| Some(row.screen_row) == snap.status_line_row);
     snap.cursor = None;
     snap.input_caret = None;
+    snap.host_mouse_rows = terminal41::HostMouseRowMap::default();
     snap.command_editor_hidden = true;
     // Sentinel 0 never matches live snapshots (which start at 1), so replacing
     // this placeholder with a live snapshot always resets cached rows.
@@ -236,6 +237,18 @@ pub fn sticky_prompt_can_cover_top_row(snap: &TermSnapshot) -> bool {
             .rows
             .iter()
             .any(|row| row.screen_row == 0 && row.matched.iter().any(|matched| *matched))
+}
+
+/// Return whether `snap` displays a pinned prompt covering `viewport_row`.
+pub fn sticky_prompt_covers_row(
+    snap: &TermSnapshot,
+    viewport_row: u32,
+) -> bool {
+    viewport_row == 0
+        && snap
+            .rows
+            .iter()
+            .any(|row| row.screen_row == 0 && row.sticky_prompt)
 }
 
 /// Apply the pinned prompt after deciding whether to reuse the terminal area.

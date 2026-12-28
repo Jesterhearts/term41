@@ -59,6 +59,13 @@ pub(crate) fn apply_kitty_file_with_access(
     if file.denied {
         return reject_kitty_file(file.request);
     }
+    let (pane_before, view_before) = {
+        let (pane, views) = access.parts();
+        (
+            crate::InputMirror::capture_pane(pane),
+            crate::snapshot_dirty::ViewInputContextBaseline::capture(pane, views),
+        )
+    };
     let mut effects = TerminalEffects::default();
     apply_decoded_kitty_file(
         &mut access,
@@ -68,6 +75,10 @@ pub(crate) fn apply_kitty_file_with_access(
     );
     let (pane, views) = access.parts();
     pane.settle_scrollback_with_views(views);
+    let pane_mirror_changed = pane_before != crate::InputMirror::capture_pane(pane);
+    effects.pane_input_mirror_changed |= pane_mirror_changed;
+    effects.input_context_changed |= pane_mirror_changed;
+    effects.view_input_mirror_changed |= view_before.changed(pane, views);
     effects
 }
 
@@ -1841,6 +1852,32 @@ pub(super) mod tests {
             term.take_pending_output(),
             b"\x1b_Gi=7;ENOMEM: out of memory\x1b\\"
         );
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn deferred_kitty_file_placement_signals_input_mirror_changes() {
+        let path = write_temp_payload("mirror-scroll.rgba", &[255, 0, 0, 255]);
+        let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+        let mut term = TestTerm::new_80x24();
+        for i in 0..30 {
+            term.process(format!("line-{i}\r\n").as_bytes());
+        }
+        assert_eq!(term.inner.scroll_viewport_up(1), 1);
+        assert_eq!(term.inner.input_mirror().viewport_offset, 1);
+
+        // Quiet 3-row placement at the bottom row scrolls the viewport and
+        // increases viewport_offset to keep the user's reading position pinned.
+        term.process(format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,r=3,q=2,i=48;{encoded}\x1b\\").as_bytes());
+        let file = term.effects.kitty_file_requests.pop().unwrap().prepare();
+        let effects = term.inner.apply_prepared_kitty_file(file);
+        assert!(effects.host_bytes.is_empty());
+        assert_eq!(term.inner.input_mirror().viewport_offset, 3);
+        assert!(!effects.input_context_changed);
+        assert!(!effects.pane_input_mirror_changed);
+        assert!(effects.view_input_mirror_changed);
+        assert!(effects.input_mirror_changed());
 
         let _ = std::fs::remove_file(path);
     }

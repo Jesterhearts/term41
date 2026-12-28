@@ -25,7 +25,7 @@ use super::pointer_hit_for_pane;
 use super::reporting::MouseReportScene;
 use super::reporting::mouse_modifiers;
 use super::reporting::mouse_report_position_on_live_scene;
-use super::reporting::mouse_report_scene;
+use super::reporting::mouse_report_scene_at;
 use crate::window_host::ModalInput;
 use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
@@ -229,18 +229,19 @@ fn scroll_terminal(
     };
     let bytes = {
         let mut terminal = target.terminal.lock();
+        let mirror = terminal.input_mirror();
         // DEC locator buttons do not include the scroll wheel.
-        let tracking = host::mouse_tracking_enabled(terminal.pane().modes.mouse_tracking)
+        let tracking = host::mouse_tracking_enabled(mirror.mouse_tracking)
             && !matches!(
-                terminal.pane().modes.mouse_tracking,
+                mirror.mouse_tracking,
                 terminal41::MouseTracking::Locator { .. }
             );
-        let alternate_scroll =
-            !tracking && terminal.pane().modes.alternate_scroll && terminal.on_alt_screen();
-        let pos = if mods.shift && !terminal.pane().modes.reports_shift_mouse() {
+        let alternate_scroll = !tracking && mirror.alternate_scroll && mirror.on_alt_screen;
+        let pos = if mods.shift && !mirror.reports_shift_mouse {
             None
         } else {
-            let scene = mouse_report_scene(target, &terminal);
+            let presented = target.route.presented_scene();
+            let scene = mouse_report_scene_at(target, &terminal, &mirror, presented.as_ref());
             if scene.blocks_local_input(tracking) {
                 host.mouse.wheel.reset();
                 return;
@@ -249,6 +250,7 @@ fn scroll_terminal(
                 mouse_report_position_on_live_scene(
                     target,
                     &terminal,
+                    presented.as_ref(),
                     layout,
                     pane_rect,
                     host.mouse.pos,
@@ -720,6 +722,79 @@ mod destination_tests {
             };
             assert_eq!(capture_pty_input(writer, &mut reader, timeout), expected);
         }
+    }
+
+    #[test]
+    fn synchronized_displayed_sticky_prompt_blocks_mouse_clicks_and_wheel_reports() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use std::time::Instant;
+
+        use winit::event::MouseButton;
+
+        use crate::session::PresentedTerminalScene;
+        use crate::window_host::mouse::handle_mouse_input;
+        use crate::window_host::test_support::capture_pty_input;
+        use crate::window_host::test_support::ready_echo_pty;
+
+        let mut host = wheel_host();
+        let tab = ViewId(1);
+        let mut term = TestTerm::new(20, 4, 20, 16, 8);
+        term.process(b"\x1b]133;A\x07$ echo hi\x1b]133;C\x07\r\n");
+        for line in 0..8 {
+            term.process(format!("out-{line}\r\n").as_bytes());
+        }
+        term.process(b"\x1b[?1000;1006h");
+
+        let mut presented_snap = terminal41::snapshot_terminal(&mut term.inner);
+        let sticky = terminal41::sticky_prompt_for_snapshot(&term.inner, &presented_snap)
+            .expect("sticky prompt above scrolling output");
+        renderer41::frame_state::apply_sticky_prompt(&mut presented_snap, Some(sticky.into()));
+        assert!(presented_snap.rows[0].sticky_prompt);
+        assert!(presented_snap.host_mouse_row_at_viewport_row(0).is_some());
+
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        endpoint.route.commit_presentation(PresentedTerminalScene {
+            snapshot: Arc::new(presented_snap),
+            images: Default::default(),
+            blink_sampled_at: Instant::now(),
+        });
+
+        // Start synchronized output, clear scrollback and screen, and home the
+        // live cursor so the live terminal has neither a sticky prompt nor a
+        // host row at viewport row 0 while the frozen frame still displays the
+        // pinned prompt on row 0.
+        let mut processor = terminal41::TerminalProcessor::new();
+        {
+            let mut terminal = endpoint.terminal.lock();
+            processor.process_bytes(&mut terminal, b"\x1b[?2026h\x1b[3J\x1b[2J\x1b[H");
+            assert!(terminal.host_mouse_row_at_viewport_row(0).is_none());
+        }
+
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        let tab_bar = renderer41::layout::tab_bar_height(16);
+        host.metrics.window_size = (160, tab_bar + 4 * 16);
+
+        // Clicking and wheeling on the displayed sticky prompt at row 0 must
+        // stay local instead of sending reports to the application.
+        host.mouse.pos = (12.0, f64::from(tab_bar + 8));
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+
+        // Clicking and wheeling on row 1 (below the displayed sticky prompt)
+        // must still reach the application using the presented frame mapping.
+        host.mouse.pos = (12.0, f64::from(tab_bar + 16 + 8));
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
+            b"\x1b[<0;2;2M\x1b[<0;2;2m\x1b[<64;2;2M|"
+        );
     }
 
     #[test]

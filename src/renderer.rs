@@ -3100,7 +3100,7 @@ fn synchronized_output_publishes_script_metadata_before_the_grid_changes() {
     let mut parser = terminal41::TerminalProcessor::new();
     let _ = parser.process_bytes(&mut terminal, b"\x1b[?2026h\x1b]2;Compiling\x07");
     terminal.with_pane_mut(|pane| {
-        pane.metadata.current_directory = Some("project".into());
+        pane.metadata.current_directory = Some(std::path::Path::new("project").into());
     });
     terminal41::publish_terminal_snapshot(&mut terminal, &mut publisher);
     terminal.with_pane_mut(|pane| {

@@ -506,7 +506,7 @@ struct ActionBaseline {
     search_scope: SearchDirtyScope,
     input_context: snapshot_dirty::InputContextState,
     trusted_prompt_before: bool,
-    directory: Option<(Option<std::path::PathBuf>, bool)>,
+    directory: Option<(Option<std::sync::Arc<std::path::Path>>, bool)>,
     reading_positions: snapshot_dirty::ReadingAnchors,
     primary_reset_epoch_before: u64,
     was_on_alt_screen: bool,
@@ -850,7 +850,12 @@ fn finish_action(
     if snapshot_dirty::input_context_state(pane) != baseline.input_context
         || pane.trusted_shell_prompt() != baseline.trusted_prompt_before
         || baseline.directory.is_some_and(|(path, local_uri)| {
-            path != pane.metadata.current_directory
+            path.as_deref().map(std::path::Path::as_os_str)
+                != pane
+                    .metadata
+                    .current_directory
+                    .as_deref()
+                    .map(std::path::Path::as_os_str)
                 || local_uri != pane.metadata.current_directory_is_local_uri
         })
     {
@@ -943,7 +948,8 @@ fn stale_vscode_directory_cannot_overwrite_a_directory_after_reset_or_update() {
 #[test]
 fn off_lock_vscode_directory_checks_the_metadata_instance_and_path() {
     let root = if cfg!(windows) { "C:/" } else { "/" };
-    let new_directory = std::path::PathBuf::from(format!("{root}new"));
+    let new_directory: std::sync::Arc<std::path::Path> =
+        std::path::PathBuf::from(format!("{root}new")).into();
     let packet = format!("633;P;Cwd={root}{}", "\\x61".repeat(1200));
     for replace in [false, true] {
         let mut term = TestTerm::new_80x24();

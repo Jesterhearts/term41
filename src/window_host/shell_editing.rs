@@ -12,7 +12,9 @@ use terminal41::Terminal;
 use super::CommandEditorContext;
 use super::InputEndpoint;
 use super::command_editor::clear_view_completions;
-use super::command_editor_input_allowed;
+use super::command_editor::command_editor_input_allowed_for_mirror;
+use super::command_editor::command_editor_input_context_from_mirror;
+use super::command_editor::command_editor_view_context_from_mirror;
 use super::input::reset_viewport_and_invalidate;
 use super::shell_edit::InsertionMode;
 use super::shell_edit::ShellEdit;
@@ -21,7 +23,6 @@ use super::shell_edit::can_replay_bash_multiline;
 use super::shell_edit::has_multiline_or_tab;
 use super::terminal_state::PASTE_TARGET_CHANGED;
 use super::terminal_state::PasteTerminalState;
-use crate::window_host::command_editor::command_editor_input_context;
 
 #[derive(Default)]
 pub(crate) struct ShellEditing {
@@ -77,12 +78,14 @@ pub(super) fn submit_shell_input(
     expected: Option<PasteTerminalState>,
 ) -> Result<(), &'static str> {
     let mut terminal = target.terminal.lock();
-    if paste_target_changed(expected, &terminal, target) {
+    let mirror = terminal.input_mirror();
+    if paste_target_changed_for_mirror(expected, &mirror, target) {
         return Err(PASTE_TARGET_CHANGED);
     }
+    let prompt_mirror = &mirror.prompt;
     let Some(prompt) = prompt.filter(|prompt| {
         Some(*prompt) == target.shell_editor.editing.prompt
-            && Some(*prompt) == terminal.shell_prompt_id()
+            && Some(*prompt) == prompt_mirror.prompt_id
     }) else {
         return Err("The shell prompt changed before the command could be submitted");
     };
@@ -91,12 +94,12 @@ pub(super) fn submit_shell_input(
     }
     // Fish can expand an abbreviation during Enter itself. Its native history
     // records the expanded command, while the editor only knows the draft.
-    target.shell_editor.editing.submission = if !terminal.fish_abbreviation_may_match(&command)
+    target.shell_editor.editing.submission = if !prompt_mirror.fish_abbreviation_may_match(&command)
         && !command.starts_with(char::is_whitespace)
         && !command.is_empty()
-        && terminal.shell_prompt_history_file() != Some(&ShellHistoryFile::Disabled)
+        && prompt_mirror.shell_prompt_history_file() != Some(&ShellHistoryFile::Disabled)
     {
-        let persistent = terminal
+        let persistent = prompt_mirror
             .shell_prompt_directory()
             .map(|(logical, physical)| {
                 let request =
@@ -135,13 +138,15 @@ pub(super) fn confirm_shell_submission(
         target.shell_editor.editing.submission = None;
         return None;
     }
-    let terminal = target.terminal.lock();
-    if terminal.last_executed_shell_prompt() == Some(submitted.prompt) {
+    let mirror = target.input_mirror();
+    if mirror.prompt.last_executed_prompt == Some(submitted.prompt) {
         let submitted = target.shell_editor.editing.submission.take().unwrap();
-        if !terminal.shell_prompt_history_matches(submitted.prompt, &submitted.command) {
+        if !mirror
+            .prompt
+            .shell_prompt_history_matches(submitted.prompt, &submitted.command)
+        {
             return None;
         }
-        drop(terminal);
         target
             .shell_editor
             .editor
@@ -151,24 +156,34 @@ pub(super) fn confirm_shell_submission(
         }
         return submitted.persistent;
     }
-    if terminal.shell_prompt_awaiting_execution() != Some(submitted.prompt) {
+    if mirror.prompt.prompt_awaiting_execution != Some(submitted.prompt) {
         target.shell_editor.editing.submission = None;
     }
     None
+}
+
+pub(super) fn invalidate_shell_submission_for_prompt(
+    editing: &mut ShellEditing,
+    prompt: &terminal41::PromptInputMirror,
+) {
+    let Some(submitted) = &editing.submission else {
+        return;
+    };
+    if prompt.last_executed_prompt != Some(submitted.prompt)
+        && prompt.fish_prompt_awaiting_history != Some(submitted.prompt)
+    {
+        editing.submission = None;
+    }
 }
 
 pub(super) fn invalidate_shell_submission(
     editing: &mut ShellEditing,
     terminal: &Terminal,
 ) {
-    let Some(submitted) = &editing.submission else {
+    if editing.submission.is_none() {
         return;
-    };
-    if terminal.last_executed_shell_prompt() != Some(submitted.prompt)
-        && terminal.fish_prompt_awaiting_history() != Some(submitted.prompt)
-    {
-        editing.submission = None;
     }
+    invalidate_shell_submission_for_prompt(editing, &terminal.input_mirror().prompt);
 }
 
 pub(crate) enum ShellEditPolicy {
@@ -181,19 +196,31 @@ pub(crate) enum ShellEditPolicy {
     KeepVimMode,
 }
 
+fn paste_target_changed_for_mirror(
+    expected: Option<PasteTerminalState>,
+    mirror: &terminal41::InputMirror,
+    endpoint: &InputEndpoint,
+) -> bool {
+    expected.is_some_and(|expected| !endpoint.paste_target_matches_mirror(expected, mirror))
+}
+
 fn paste_target_changed(
     expected: Option<PasteTerminalState>,
     terminal: &Terminal,
     endpoint: &InputEndpoint,
 ) -> bool {
-    expected.is_some_and(|expected| !endpoint.paste_target_matches(expected, terminal))
+    let Some(expected) = expected else {
+        return false;
+    };
+    !endpoint.paste_target_matches_mirror(expected, &terminal.input_mirror())
 }
 
 pub(crate) fn adopt_shell_input(target: &mut InputEndpoint) {
     if target.terminal_paste_pending() {
         return;
     }
-    let adoption = shell_input_adoption(&target.terminal.lock(), &target.shell_editor.editing);
+    let mirror = target.input_mirror();
+    let adoption = shell_input_adoption(&mirror, &target.shell_editor.editing);
     apply_shell_input_adoption(
         adoption,
         &mut target.shell_editor.editor,
@@ -215,9 +242,9 @@ pub(super) fn prompt_editor_snapshot(
     endpoint: &mut InputEndpoint,
     access: PromptEditorAccess,
 ) -> PromptEditorSnapshot {
-    let terminal = endpoint.terminal.lock();
+    let mirror = endpoint.input_mirror();
     if !endpoint.terminal_paste_pending() {
-        let adoption = shell_input_adoption(&terminal, &endpoint.shell_editor.editing);
+        let adoption = shell_input_adoption(&mirror, &endpoint.shell_editor.editing);
         apply_shell_input_adoption(
             adoption,
             &mut endpoint.shell_editor.editor,
@@ -226,17 +253,15 @@ pub(super) fn prompt_editor_snapshot(
     }
     let context = if shell_editing_active(endpoint) {
         match access {
-            PromptEditorAccess::Input => command_editor_input_context(&terminal),
-            PromptEditorAccess::View => {
-                super::command_editor::command_editor_view_context(&terminal)
-            }
+            PromptEditorAccess::Input => command_editor_input_context_from_mirror(&mirror),
+            PromptEditorAccess::View => command_editor_view_context_from_mirror(&mirror),
         }
     } else {
         None
     };
     PromptEditorSnapshot {
         context,
-        prompt: terminal.shell_prompt_id(),
+        prompt: mirror.prompt.prompt_id,
     }
 }
 
@@ -247,27 +272,27 @@ pub(super) fn command_editor_ready(
     if !config.enabled {
         return false;
     }
-    let terminal = endpoint.terminal.lock();
-    command_editor_input_allowed(&terminal) && shell_editing_available(endpoint, &terminal)
+    let mirror = endpoint.input_mirror();
+    command_editor_input_allowed_for_mirror(&mirror)
+        && shell_editing_available_for_mirror(endpoint, &mirror)
 }
 
 pub(super) fn prepare_editor_paste(
     endpoint: &mut InputEndpoint,
     expected: Option<PasteTerminalState>,
 ) -> Result<Option<(PasteTerminalState, CommandEditorContext)>, &'static str> {
-    let terminal = endpoint.terminal.lock();
-    if paste_target_changed(expected, &terminal, endpoint) {
+    let mirror = endpoint.input_mirror();
+    if paste_target_changed_for_mirror(expected, &mirror, endpoint) {
         return Err(PASTE_TARGET_CHANGED);
     }
-    let target = expected.unwrap_or_else(|| endpoint.paste_target(&terminal));
-    let Some(context) = command_editor_input_context(&terminal) else {
+    let target = expected.unwrap_or_else(|| endpoint.paste_target_from_mirror(&mirror));
+    let Some(context) = command_editor_input_context_from_mirror(&mirror) else {
         return Ok(None);
     };
     if endpoint.terminal_paste_pending() {
         return Ok(None);
     }
-    let adoption = shell_input_adoption(&terminal, &endpoint.shell_editor.editing);
-    drop(terminal);
+    let adoption = shell_input_adoption(&mirror, &endpoint.shell_editor.editing);
     apply_shell_input_adoption(
         adoption,
         &mut endpoint.shell_editor.editor,
@@ -316,40 +341,41 @@ enum ShellInputAdoption {
 }
 
 fn shell_input_adoption(
-    terminal: &Terminal,
+    mirror: &terminal41::InputMirror,
     editing: &ShellEditing,
 ) -> ShellInputAdoption {
-    if terminal.on_alt_screen()
+    let prompt = &mirror.prompt;
+    if mirror.on_alt_screen
         || matches!(
-            terminal.pane().metadata.shell_integration_phase,
+            prompt.phase,
             ShellIntegrationPhase::Output | ShellIntegrationPhase::Finished
         )
     {
         return ShellInputAdoption::Suspend;
     }
-    if terminal.pane().metadata.shell_integration_phase != ShellIntegrationPhase::Command {
+    if prompt.phase != ShellIntegrationPhase::Command {
         return ShellInputAdoption::Keep;
     }
-    let Some(prompt) = terminal.shell_prompt_id() else {
+    let Some(prompt_id) = prompt.prompt_id else {
         return ShellInputAdoption::Suspend;
     };
-    if editing.prompt == Some(prompt) && (editing.sent.is_some() || editing.is_suspended()) {
+    if editing.prompt == Some(prompt_id) && (editing.sent.is_some() || editing.is_suspended()) {
         return ShellInputAdoption::Keep;
     }
     ShellInputAdoption::Authenticated {
-        prompt,
-        empty: terminal41::view::shell_prompt_is_empty(terminal),
+        prompt: prompt_id,
+        empty: prompt.prompt_is_empty,
     }
 }
 
-pub(super) fn shell_editing_available(
+pub(super) fn shell_editing_available_for_mirror(
     target: &InputEndpoint,
-    terminal: &Terminal,
+    mirror: &terminal41::InputMirror,
 ) -> bool {
     if target.terminal_paste_pending() {
         return false;
     }
-    match shell_input_adoption(terminal, &target.shell_editor.editing) {
+    match shell_input_adoption(mirror, &target.shell_editor.editing) {
         ShellInputAdoption::Keep => shell_editing_active(target),
         ShellInputAdoption::Authenticated { empty, .. } => empty,
         ShellInputAdoption::Suspend => false,
@@ -365,7 +391,7 @@ pub(crate) fn shell_editing_active(target: &InputEndpoint) -> bool {
 pub(super) fn shell_editing_suspended_at_current_prompt(target: &InputEndpoint) -> bool {
     target.shell_editor.editing.is_suspended()
         && target.shell_editor.editing.prompt.is_some()
-        && target.terminal.lock().shell_prompt_id() == target.shell_editor.editing.prompt
+        && target.input_mirror().prompt.prompt_id == target.shell_editor.editing.prompt
 }
 
 pub(super) fn has_multiline_draft(target: &InputEndpoint) -> bool {
@@ -394,7 +420,7 @@ pub(super) fn owns_empty_fish_prompt(
 }
 
 pub(crate) fn suspend_shell_editing(target: &mut InputEndpoint) {
-    let prompt = target.terminal.lock().shell_prompt_id();
+    let prompt = target.input_mirror().prompt.prompt_id;
     suspend_shell_editing_at(&mut target.shell_editor.editing, prompt);
 }
 
@@ -578,21 +604,22 @@ fn capture_shell_sync_mode(
     terminal: &Terminal,
     expected: Option<PasteTerminalState>,
 ) -> Result<ShellSyncMode, ShellSyncAbort> {
-    if paste_target_changed(expected, terminal, target) {
+    let mirror = terminal.input_mirror();
+    if paste_target_changed_for_mirror(expected, &mirror, target) {
         return Err(ShellSyncAbort::Write(PASTE_TARGET_CHANGED));
     }
-    let prompt = terminal.shell_prompt_id();
+    let prompt = mirror.prompt.prompt_id;
     if prompt != target.shell_editor.editing.prompt {
         return Err(ShellSyncAbort::PromptChanged);
     }
-    if !command_editor_input_allowed(terminal) {
+    if !command_editor_input_allowed_for_mirror(&mirror) {
         return Err(ShellSyncAbort::NotEditable);
     }
     Ok(ShellSyncMode {
         prompt,
-        bracketed_paste: terminal.pane().modes.bracketed_paste,
-        bash_multiline_replay: terminal.bash_multiline_replay(),
-        app_cursor: terminal41::view::app_cursor_keys(terminal.active()),
+        bracketed_paste: mirror.bracketed_paste,
+        bash_multiline_replay: mirror.prompt.bash_multiline_replay,
+        app_cursor: mirror.keyboard_modes.app_cursor_keys,
     })
 }
 
@@ -943,7 +970,8 @@ pub(super) mod tests {
         editor: &mut CommandEditor,
         editing: &mut ShellEditing,
     ) {
-        let adoption = shell_input_adoption(terminal, editing);
+        let mirror = terminal.input_mirror();
+        let adoption = shell_input_adoption(&mirror, editing);
         apply_shell_input_adoption(adoption, editor, editing);
     }
 
@@ -2252,6 +2280,6 @@ pub(super) mod tests {
         let mut editing = ShellEditing::default();
         prepare_shell_input(&term, &mut CommandEditor::new(), &mut editing);
         assert!(editing.sent.is_none());
-        assert!(command_editor_input_context(&term).is_none());
+        assert!(command_editor_input_context_from_mirror(&term.input_mirror()).is_none());
     }
 }

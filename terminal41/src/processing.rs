@@ -51,12 +51,16 @@ pub(crate) fn drain_host_reports(
 pub struct HostInputEffects {
     /// Bytes to write to the foreground PTY.
     pub host_bytes: Vec<u8>,
+    /// True when handling host input mutated state reflected in
+    /// [`crate::InputMirror`] (for example, consuming one-shot DEC locator
+    /// tracking or clearing a locator filter rectangle).
+    pub input_mirror_changed: bool,
 }
 
 impl HostInputEffects {
-    /// Return whether no host bytes were produced.
+    /// Return whether no host bytes or mirror changes were produced.
     pub fn is_empty(&self) -> bool {
-        self.host_bytes.is_empty()
+        self.host_bytes.is_empty() && !self.input_mirror_changed
     }
 
     /// Append another effect batch.
@@ -65,6 +69,7 @@ impl HostInputEffects {
         other: Self,
     ) {
         self.host_bytes.extend(other.host_bytes);
+        self.input_mirror_changed |= other.input_mirror_changed;
     }
 }
 
@@ -145,6 +150,8 @@ pub fn apply_host_input_to_pane(
 ) -> HostInputEffects {
     let mut effects = HostInputEffects::default();
     let tracking = pane.modes.mouse_tracking;
+    let pointer = pane.modes.pointer;
+    let locator = pane.modes.locator.mirror();
 
     match input {
         HostInput::PointerLeft => crate::locator::leave(&mut pane.modes, &mut effects.host_bytes),
@@ -206,6 +213,9 @@ pub fn apply_host_input_to_pane(
     if tracking != pane.modes.mouse_tracking {
         crate::osc::pointer::select(&mut pane.modes, pane.active.is_alternate);
     }
+    effects.input_mirror_changed = tracking != pane.modes.mouse_tracking
+        || pointer != pane.modes.pointer
+        || locator != pane.modes.locator.mirror();
     effects
 }
 
@@ -746,7 +756,7 @@ impl TerminalProcessor {
             access,
             TerminalAccess::Exclusive(_) | TerminalAccess::Session(_)
         );
-        let pane = access.pane();
+        let (pane, views) = access.parts();
         if self.payload_deadline_pane(pane).is_some() {
             self.expire_payloads_pane(pane, Instant::now());
         }
@@ -754,6 +764,8 @@ impl TerminalProcessor {
             standalone,
             viewport: (pane.viewport.cols, pane.viewport.rows),
             pointer: pane.modes.pointer,
+            input_context: crate::InputMirror::capture_pane(pane),
+            view_input: crate::snapshot_dirty::ViewInputContextBaseline::capture(pane, views),
             scroll: pane.scroll_generation(),
             pace_scroll: budget.as_ref().is_some_and(|budget| budget.pace_scroll),
         };
@@ -803,7 +815,7 @@ impl TerminalProcessor {
                 slice,
                 budget.as_deref(),
                 effects,
-                baseline,
+                &baseline,
             );
             *offset += outcome.consumed;
             let input_finished = *offset == bytes.len();
@@ -932,11 +944,12 @@ impl TerminalProcessor {
     }
 }
 
-#[derive(Clone, Copy)]
 struct BatchBaseline {
     standalone: bool,
     viewport: (u32, u32),
     pointer: cursor_icon::CursorIcon,
+    input_context: crate::InputMirror,
+    view_input: crate::snapshot_dirty::ViewInputContextBaseline,
     scroll: u64,
     pace_scroll: bool,
 }
@@ -961,7 +974,7 @@ fn parse_frame_slice(
     slice: &[u8],
     budget: Option<&BatchBudget>,
     effects: &mut TerminalEffects,
-    baseline: BatchBaseline,
+    baseline: &BatchBaseline,
 ) -> SliceOutcome {
     let protocol = &access.pane().protocol;
     let mut hook_limits = protocol.limits;
@@ -1218,6 +1231,10 @@ fn finalize_batch(
             pane.sync_view_tracking(views);
         }
     }
+    let pane_mirror_changed = baseline.input_context != crate::InputMirror::capture_pane(pane);
+    effects.pane_input_mirror_changed |= pane_mirror_changed;
+    effects.input_context_changed |= pane_mirror_changed;
+    effects.view_input_mirror_changed |= baseline.view_input.changed(pane, views);
     // A VT command can change the text area even if the host cannot
     // honor the accompanying window-size request.
     // Mode 2048 may also have reported an intermediate size even if the

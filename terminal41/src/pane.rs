@@ -407,13 +407,16 @@ impl PaneCore {
         pane
     }
 
-    pub(crate) fn pane_mut_handle(&mut self) -> PaneMut<'_> {
-        PaneMut {
+    pub(crate) fn with_pane_mut<R>(
+        &mut self,
+        mutate: impl FnOnce(PaneMut<'_>) -> R,
+    ) -> R {
+        mutate(PaneMut {
             clipboard: &mut self.clipboard,
             modes: &mut self.modes,
             metadata: &mut self.metadata,
             protocol: &mut self.protocol,
-        }
+        })
     }
 
     pub fn active(&self) -> &Screen {
@@ -571,6 +574,15 @@ impl PaneCore {
             .then_some(self.shell_prompt_trust.config.prompt_id)
     }
 
+    /// Whether live output has overwritten cells inside the current prompt's
+    /// command range.
+    pub fn command_cells_overwritten(&self) -> bool {
+        self.metadata
+            .current_prompt_row
+            .and_then(|row| self.metadata.command_metas.get(&row))
+            .is_some_and(|meta| meta.command_cells_overwritten)
+    }
+
     pub fn bash_multiline_replay(&self) -> bool {
         self.trusted_shell_prompt() && self.shell_prompt_trust.draft.bash_multiline_replay
     }
@@ -622,7 +634,7 @@ impl PaneCore {
         self.shell_prompt_trust
             .pending
             .execution_prompt
-            .map(|(prompt, _)| prompt)
+            .map(|pending| pending.prompt_id)
     }
 
     /// The local file URI reported at an authenticated shell prompt.
@@ -632,10 +644,16 @@ impl PaneCore {
             .flatten()
     }
 
+    pub(crate) fn local_reported_directory_shared(&self) -> Option<Arc<std::path::Path>> {
+        (self.trusted_shell_prompt() && self.metadata.current_directory_is_local_uri)
+            .then(|| self.metadata.current_directory.as_ref().map(Arc::clone))
+            .flatten()
+    }
+
     /// Return the logical name and the physical path captured by this prompt.
     pub fn shell_prompt_directory(&self) -> Option<(&std::path::Path, &std::path::Path)> {
         self.trusted_shell_prompt()
-            .then_some(self.shell_prompt_trust.draft.directory.as_ref())
+            .then_some(self.shell_prompt_trust.draft.directory.as_deref())
             .flatten()
             .map(|(logical, physical)| (logical.as_path(), physical.as_path()))
     }
@@ -656,7 +674,7 @@ impl PaneCore {
     /// The history file or disabled state reported by the local shell.
     pub fn shell_prompt_history_file(&self) -> Option<&crate::ShellHistoryFile> {
         self.trusted_shell_prompt()
-            .then_some(self.shell_prompt_trust.draft.history.as_ref())
+            .then_some(self.shell_prompt_trust.draft.history.as_deref())
             .flatten()
     }
 

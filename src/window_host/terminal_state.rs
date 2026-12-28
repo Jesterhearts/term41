@@ -1,8 +1,6 @@
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use terminal41::Terminal;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PasteTerminalState {
     alternate: bool,
@@ -19,16 +17,16 @@ impl PasteTerminalState {
         self.prompt
     }
 
-    pub(super) fn capture(
-        terminal: &Terminal,
+    pub(super) fn capture_from_mirror(
+        mirror: &terminal41::InputMirror,
         foreground: Option<u32>,
     ) -> Self {
         Self {
-            alternate: terminal.on_alt_screen(),
-            bracketed: terminal.pane().modes.bracketed_paste,
-            paste_events: terminal.paste_events_enabled(),
-            phase: terminal.pane().metadata.shell_integration_phase,
-            prompt: terminal.shell_prompt_id(),
+            alternate: mirror.on_alt_screen,
+            bracketed: mirror.bracketed_paste,
+            paste_events: mirror.paste_events,
+            phase: mirror.prompt.phase,
+            prompt: mirror.prompt.prompt_id,
             foreground,
         }
     }

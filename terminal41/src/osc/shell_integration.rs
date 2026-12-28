@@ -70,7 +70,7 @@ pub(crate) struct VscodeMetadataRevision {
     instance_id: u64,
     shell: u64,
     directory: u64,
-    current_directory: Option<std::path::PathBuf>,
+    current_directory: Option<std::sync::Arc<std::path::Path>>,
     prompt_row: Option<u64>,
     command_meta: Option<crate::CommandMeta>,
 }

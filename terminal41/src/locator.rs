@@ -17,7 +17,7 @@ pub(crate) struct Locator {
     filter: Option<Filter>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Filter {
     OnEntry,
     Bounds {
@@ -26,6 +26,29 @@ enum Filter {
         bottom: u32,
         right: u32,
     },
+}
+
+impl Locator {
+    pub(crate) fn mirror(&self) -> crate::LocatorMirror {
+        crate::LocatorMirror {
+            report_press: self.down,
+            report_release: self.up,
+            filter: self.filter.map(|filter| match filter {
+                Filter::OnEntry => crate::LocatorFilterMirror::OnEntry,
+                Filter::Bounds {
+                    top,
+                    left,
+                    bottom,
+                    right,
+                } => crate::LocatorFilterMirror::Bounds {
+                    top,
+                    left,
+                    bottom,
+                    right,
+                },
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

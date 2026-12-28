@@ -153,6 +153,8 @@ impl App {
             kitty_file_denials: _,
             bell,
             input_context_changed: _,
+            pane_input_mirror_changed: _,
+            view_input_mirror_changed: _,
             text_area_changed: _,
             resize_request: _,
             notification: _,

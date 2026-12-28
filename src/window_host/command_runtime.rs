@@ -350,7 +350,7 @@ pub(crate) fn toggle_command_editor(host: &mut WindowHost) {
             .shell_editor
             .shell
             .is_none_or(|shell| shell == hooks41::Shell::Nushell)
-            && !target.terminal.lock().has_seen_authenticated_shell_prompt()
+            && !target.input_mirror().prompt.has_seen_authenticated_prompt
     }) {
         "Command editor needs a new tab with shell hooks"
     } else if active_target

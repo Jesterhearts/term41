@@ -262,7 +262,6 @@ pub(crate) fn prepare_window_frame(
             pane_rect,
             &terminal,
             source.terminal,
-            active_output,
             completion_popup.map(|(_, rect)| rect),
         );
     }
@@ -401,7 +400,6 @@ pub(crate) fn prepare_split_window_frame(
             pane.rect,
             &pane.terminal,
             pane_source.source.terminal,
-            pane_source.output,
             popup_rect,
         );
     }
@@ -1040,34 +1038,9 @@ fn single_pane_rect(
     }
 }
 
-fn live_sticky_prompt_covers_row(
-    terminal: &terminal41::Terminal,
-    output: &Mutex<terminal41::TermSnapshotOutput>,
-    viewport_row: u32,
-) -> bool {
-    if viewport_row != 0 || terminal.on_alt_screen() || terminal.viewport().rows <= 1 {
-        return false;
-    }
-    let Some(output_guard) = output.try_lock() else {
-        return false;
-    };
-    let output_snap = output_guard.output_buffer();
-    if !sticky_prompt_can_cover_top_row(output_snap) {
-        return false;
-    }
-    terminal41::view::sticky_prompt_above_view(
-        terminal.active(),
-        terminal.viewport(),
-        terminal.viewport_offset(),
-        output_snap.viewport_rows,
-    )
-    .is_some()
-}
-
 fn hover_blocked_by_mouse_tracking(
     snapshot: &terminal41::TermSnapshot,
     terminal: &terminal41::Terminal,
-    output: &Mutex<terminal41::TermSnapshotOutput>,
     modifiers: crate::window_host::UrlHoverModifiers,
     viewport_row: u32,
 ) -> bool {
@@ -1091,13 +1064,13 @@ fn hover_blocked_by_mouse_tracking(
     if !live_tracking {
         return false;
     }
-    // Match `mouse_report_position_on_live_scene`: clicks on pinned prompts
-    // (evaluated against the live output buffer) and scrollback rows have no
-    // application report position, so they fall through to the terminal.
-    if live_sticky_prompt_covers_row(terminal, output, viewport_row) {
+    // Match `mouse_report_position_on_live_scene`: clicks on displayed pinned
+    // prompts and scrollback rows have no application report position, so they
+    // fall through to the terminal.
+    if renderer41::frame_state::sticky_prompt_covers_row(snapshot, viewport_row) {
         return false;
     }
-    terminal
+    snapshot
         .host_mouse_row_at_viewport_row(viewport_row)
         .is_some()
 }
@@ -1185,7 +1158,6 @@ fn resolve_hovered_link_for_pane(
     pane_rect: ViewRect,
     terminal_frame: &PreparedTerminalFrame,
     terminal: &Mutex<terminal41::Terminal>,
-    output: &Mutex<terminal41::TermSnapshotOutput>,
     completion_popup: Option<(f32, f32, f32, f32)>,
 ) -> Option<Vec<terminal41::HoveredUrlRow>> {
     if terminal_frame.is_suspended_interaction() {
@@ -1219,7 +1191,7 @@ fn resolve_hovered_link_for_pane(
     })?;
 
     let hovered = if let Some(guard) = terminal.try_lock() {
-        if hover_blocked_by_mouse_tracking(snapshot, &guard, output, ctx.modifiers, hit.row) {
+        if hover_blocked_by_mouse_tracking(snapshot, &guard, ctx.modifiers, hit.row) {
             return None;
         }
         let live_terminal = (!terminal_frame.mode().is_frozen()).then_some(&*guard);
@@ -1407,6 +1379,7 @@ pub(super) fn empty_window_snapshot(config: &Config) -> terminal41::TermSnapshot
         viewport_rows: 0,
         viewport_cols: 0,
         viewport_offset: 0,
+        host_mouse_rows: terminal41::HostMouseRowMap::default(),
         status_line_row: None,
         status_display: terminal41::StatusDisplayKind::None,
         drcs_glyphs: Default::default(),
@@ -1712,17 +1685,17 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
         }])
     );
 
-    // Commit that sticky-prompt scene, start a synchronized update, and home
-    // the live cursor to row 0. Even though the frozen scene still shows the
-    // pinned prompt, the live output buffer no longer pins row 0, so mouse
-    // tracking intercepts row 0 clicks and Ctrl-hover must suppress the
-    // underline to match.
+    // Commit that sticky-prompt scene, start a synchronized update, and clear
+    // scrollback/screen while homing the live cursor to row 0. Because the
+    // frozen presented frame still displays the pinned prompt at row 0, mouse
+    // tracking excludes row 0 (clicks and wheel stay local on the displayed
+    // prompt) and Ctrl-hover keeps the displayed prompt URL underlined.
     sticky_tab
         .route
         .commit_presentation(sticky_frame.terminal.scene.clone());
     let home_snapshot = {
         let mut terminal = sticky_endpoint.terminal.lock();
-        processor.process_bytes(&mut terminal, b"\x1b[?2026h\x1b[H");
+        processor.process_bytes(&mut terminal, b"\x1b[?2026h\x1b[3J\x1b[2J\x1b[H");
         Arc::new(terminal41::snapshot_terminal(&mut terminal))
     };
     let (_, home_output) =
@@ -1753,7 +1726,14 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
         None,
     );
     assert!(frozen_frame.terminal.scene.snapshot.rows[0].sticky_prompt);
-    assert_eq!(frozen_frame.terminal.hovered_link, None);
+    assert_eq!(
+        frozen_frame.terminal.hovered_link,
+        Some(vec![terminal41::HoveredUrlRow {
+            screen_row: 0,
+            start_col: 0,
+            end_col: 22,
+        }])
+    );
 }
 
 #[cfg(all(test, unix))]
@@ -1953,4 +1933,84 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
     );
     assert_eq!(unfocused_frame.completion_popup, None);
     assert!(unfocused_frame.panes[0].terminal.hovered_link.is_some());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn ctrl_hover_uses_presented_snapshot_mouse_row_map_during_synchronized_output() {
+    let (tab, endpoint, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
+    let mut processor = TerminalProcessor::new();
+    let frozen_snapshot = {
+        let mut terminal = endpoint.terminal.lock();
+        processor.process_bytes(
+            &mut terminal,
+            b"\x1b[?1000hhttps://sync.example\r\nline2\r\nline3",
+        );
+        // Freeze the presented frame with synchronized output, then clear the
+        // live screen and home the cursor so the live buffer shrinks to 1 row
+        // while the displayed synchronized frame still shows 3 rows.
+        processor.process_bytes(&mut terminal, b"\x1b[?2026h\x1b[2J\x1b[H");
+        Arc::new(terminal41::snapshot_terminal(&mut terminal))
+    };
+    let (_, output) = terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
+    let output = Mutex::new(output);
+    let frozen_scene = frozen_snapshot
+        .synchronized_scene
+        .as_ref()
+        .expect("synchronized scene");
+    // Row 21 of a 24-row bottom-aligned 3-row scene holds the URL, which is a
+    // valid host mouse row in the presented frame even though the live screen
+    // now has only 1 row (row 23).
+    let url_viewport_row = 21_u32;
+    assert!(
+        frozen_scene
+            .snapshot
+            .host_mouse_row_at_viewport_row(url_viewport_row)
+            .is_some()
+    );
+    assert!(
+        endpoint
+            .terminal
+            .lock()
+            .host_mouse_row_at_viewport_row(url_viewport_row)
+            .is_none()
+    );
+
+    let input = Mutex::new(InputState {
+        cell_width: 10,
+        cell_height: 20,
+        gutter_width: 0,
+        tab_count: 0,
+        image_hover_pointer: Some((20.0, (url_viewport_row * 20 + 10) as f32)),
+        url_hover_modifiers: crate::window_host::UrlHoverModifiers {
+            ctrl_no_alt: true,
+            shift: false,
+        },
+        ..Default::default()
+    });
+    let source = WindowFrameSource {
+        id: tab.id,
+        route: &tab.route,
+        terminal: &tab.terminal,
+        worker_failed: false,
+        startup_grid: None,
+    };
+    let snapshots = WindowSnapshots {
+        tabs: vec![(tab.id, frozen_snapshot.clone())],
+        active: frozen_snapshot,
+    };
+    let frame = prepare_window_frame(
+        source,
+        snapshots,
+        &output,
+        FrameRowPitch::Fit {
+            cell_height: 20,
+            surface_height: 24 * 20,
+        },
+        None,
+        None,
+        &input,
+        None,
+    );
+    assert_eq!(frame.terminal.hovered_link, None);
 }

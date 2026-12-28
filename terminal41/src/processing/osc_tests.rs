@@ -1155,7 +1155,7 @@ fn osc_split_boundaries(length: usize) -> impl Iterator<Item = usize> {
 #[test]
 fn split_vscode_directories_respect_metadata_replacement_and_direct_edits() {
     let root = if cfg!(windows) { "C:/" } else { "/" };
-    let new_directory = PathBuf::from(format!("{root}new"));
+    let new_directory: std::sync::Arc<std::path::Path> = PathBuf::from(format!("{root}new")).into();
     for value in ["old".into(), "\\x61".repeat(1200)] {
         let packet = format!("\x1b]633;P;Cwd={root}{value}\x1b\\");
         for split in osc_split_boundaries(packet.len()) {

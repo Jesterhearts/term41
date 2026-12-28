@@ -1,7 +1,5 @@
 #[cfg(test)]
 use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -578,7 +576,18 @@ fn apply_directory(
         DirectoryAction::Clear => (None, false),
         DirectoryAction::Set { path, local_uri } => (Some(path), local_uri),
     };
-    metadata.current_directory = path;
+    match path.as_deref() {
+        None => metadata.current_directory = None,
+        Some(path) => {
+            if metadata
+                .current_directory
+                .as_deref()
+                .is_none_or(|existing| existing.as_os_str() != path.as_os_str())
+            {
+                metadata.current_directory = Some(std::sync::Arc::from(path));
+            }
+        }
+    }
     metadata.current_directory_is_local_uri = local_uri;
     metadata.directory_revision += 1;
 }
@@ -1691,8 +1700,8 @@ mod tests {
         let mut term = osc_terminal_with_clipboard();
         dispatch_osc(&mut term, b"7;file://localhost/home/jessica");
         assert_eq!(
-            term.pane.metadata.current_directory,
-            Some(PathBuf::from("/home/jessica"))
+            term.pane.metadata.current_directory.as_deref(),
+            Some(Path::new("/home/jessica"))
         );
     }
 
@@ -1701,8 +1710,8 @@ mod tests {
         let mut term = osc_terminal_with_clipboard();
         dispatch_osc(&mut term, b"7;file:///home/has%20space/proj");
         assert_eq!(
-            term.pane.metadata.current_directory,
-            Some(PathBuf::from("/home/has space/proj"))
+            term.pane.metadata.current_directory.as_deref(),
+            Some(Path::new("/home/has space/proj"))
         );
     }
 
@@ -1712,15 +1721,15 @@ mod tests {
         let mut term = osc_terminal_with_clipboard();
         dispatch_osc(&mut term, b"7;file://workstation//home/has%20space/proj");
         assert_eq!(
-            term.pane.metadata.current_directory,
-            Some(PathBuf::from("/home/has space/proj"))
+            term.pane.metadata.current_directory.as_deref(),
+            Some(Path::new("/home/has space/proj"))
         );
     }
 
     #[test]
     fn osc_7_empty_clears() {
         let mut term = osc_terminal_with_clipboard();
-        term.pane.metadata.current_directory = Some(PathBuf::from("/old"));
+        term.pane.metadata.current_directory = Some(Path::new("/old").into());
         dispatch_osc(&mut term, b"7;");
         assert_eq!(term.pane.metadata.current_directory, None);
     }

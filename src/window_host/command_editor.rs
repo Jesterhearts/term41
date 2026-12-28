@@ -6,6 +6,7 @@ use commands41::CommandLineView;
 use commands41::EditorInput;
 use commands41::EditorSettings;
 use commands41::VimKey;
+#[cfg(test)]
 use terminal41::Terminal;
 use winit::keyboard::Key;
 use winit::keyboard::ModifiersState;
@@ -40,26 +41,29 @@ impl CommandEditorContext {
     }
 }
 
-pub(super) fn command_editor_view_allowed(terminal: &Terminal) -> bool {
-    !terminal.on_alt_screen()
+fn command_editor_view_allowed_for_mirror(mirror: &terminal41::InputMirror) -> bool {
+    !mirror.on_alt_screen
         && matches!(
-            terminal.pane().metadata.shell_integration_phase,
+            mirror.prompt.phase,
             terminal41::ShellIntegrationPhase::Command | terminal41::ShellIntegrationPhase::Prompt
         )
 }
 
-pub(super) fn command_editor_input_allowed(terminal: &Terminal) -> bool {
-    terminal.trusted_shell_prompt() && command_editor_view_allowed(terminal)
+pub(super) fn command_editor_input_allowed_for_mirror(mirror: &terminal41::InputMirror) -> bool {
+    mirror.prompt.trusted && command_editor_view_allowed_for_mirror(mirror)
 }
 
-pub(crate) fn command_editor_view_context(terminal: &Terminal) -> Option<CommandEditorContext> {
-    if !command_editor_view_allowed(terminal) {
+pub(crate) fn command_editor_view_context_from_mirror(
+    mirror: &terminal41::InputMirror
+) -> Option<CommandEditorContext> {
+    if !command_editor_view_allowed_for_mirror(mirror) {
         return None;
     }
-    let (current_dir, physical_dir) = match terminal.shell_prompt_directory() {
+    let prompt = &mirror.prompt;
+    let (current_dir, physical_dir) = match prompt.shell_prompt_directory() {
         Some((logical, physical)) => (Some(logical.to_owned()), Some(physical.to_owned())),
         None => (
-            terminal
+            prompt
                 .local_reported_directory()
                 .map(std::path::Path::to_owned),
             None,
@@ -68,10 +72,23 @@ pub(crate) fn command_editor_view_context(terminal: &Terminal) -> Option<Command
     Some(CommandEditorContext {
         current_dir,
         physical_dir,
-        shell_history_file: terminal.shell_prompt_history_file().cloned(),
-        bracketed_paste: terminal.pane().modes.bracketed_paste,
-        bash_multiline_replay: terminal.bash_multiline_replay(),
+        shell_history_file: prompt.shell_prompt_history_file().cloned(),
+        bracketed_paste: mirror.bracketed_paste,
+        bash_multiline_replay: prompt.bash_multiline_replay,
     })
+}
+
+pub(crate) fn command_editor_input_context_from_mirror(
+    mirror: &terminal41::InputMirror
+) -> Option<CommandEditorContext> {
+    command_editor_input_allowed_for_mirror(mirror)
+        .then(|| command_editor_view_context_from_mirror(mirror))
+        .flatten()
+}
+
+#[cfg(test)]
+pub(crate) fn command_editor_view_context(terminal: &Terminal) -> Option<CommandEditorContext> {
+    command_editor_view_context_from_mirror(&terminal.input_mirror())
 }
 
 pub(crate) fn command_editor_view_for_input_tab(
@@ -93,10 +110,9 @@ pub(crate) fn command_editor_view_open_for_input_tab(
         .is_some()
 }
 
+#[cfg(test)]
 pub(crate) fn command_editor_input_context(terminal: &Terminal) -> Option<CommandEditorContext> {
-    command_editor_input_allowed(terminal)
-        .then(|| command_editor_view_context(terminal))
-        .flatten()
+    command_editor_input_context_from_mirror(&terminal.input_mirror())
 }
 
 pub(super) fn clear_view_completions(view: &mut CommandLineView) {

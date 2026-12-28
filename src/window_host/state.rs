@@ -231,11 +231,31 @@ pub(crate) struct TabShellEditor {
 }
 
 impl InputEndpoint {
+    pub(crate) fn input_mirror(&self) -> terminal41::InputMirror {
+        self.terminal.lock().input_mirror()
+    }
+
+    pub(super) fn paste_target_from_mirror(
+        &self,
+        mirror: &terminal41::InputMirror,
+    ) -> PasteTerminalState {
+        PasteTerminalState::capture_from_mirror(mirror, self.foreground.process_group())
+    }
+
+    pub(super) fn paste_target_matches_mirror(
+        &self,
+        target: PasteTerminalState,
+        mirror: &terminal41::InputMirror,
+    ) -> bool {
+        !self.route.exited.load(Ordering::Acquire)
+            && self.paste_target_from_mirror(mirror) == target
+    }
+
     pub(super) fn paste_target(
         &self,
         terminal: &Terminal,
     ) -> PasteTerminalState {
-        PasteTerminalState::capture(terminal, self.foreground.process_group())
+        self.paste_target_from_mirror(&terminal.input_mirror())
     }
 
     pub(super) fn paste_target_matches(
@@ -243,7 +263,7 @@ impl InputEndpoint {
         target: PasteTerminalState,
         terminal: &Terminal,
     ) -> bool {
-        !self.route.exited.load(Ordering::Acquire) && self.paste_target(terminal) == target
+        self.paste_target_matches_mirror(target, &terminal.input_mirror())
     }
 
     pub(super) fn terminal_paste_pending(&self) -> bool {

@@ -43,7 +43,6 @@ use super::PermissionRequest;
 use super::TabMessage;
 use super::ViewId;
 use super::WindowHost;
-use super::command_editor_input_allowed;
 use super::command_runtime::apply_command_editor_paste;
 use super::command_runtime::command_editor_config;
 use super::interaction::show_toast;
@@ -119,7 +118,9 @@ pub(crate) fn request_editor_paste(
     };
     crate::window_host::shell_editing::adopt_shell_input(target);
     if !crate::window_host::shell_editing::shell_editing_active(target)
-        || !command_editor_input_allowed(&target.terminal.lock())
+        || !crate::window_host::command_editor::command_editor_input_allowed_for_mirror(
+            &target.input_mirror(),
+        )
     {
         return false;
     }
@@ -171,12 +172,13 @@ pub(crate) fn request_local_paste(
     let requested_at = Instant::now();
     let (started, input) = match destination {
         LocalPasteDestination::Terminal => {
-            let state = endpoint.paste_target(&terminal);
-            let c1 = terminal.pane().modes.c1_mode;
+            let mirror = terminal.input_mirror();
+            let state = endpoint.paste_target_from_mirror(&mirror);
+            let c1 = mirror.keyboard_modes.c1;
             let started = if state.paste_events() {
                 terminal.pane().clipboard.paste_formats(
                     kind,
-                    terminal.paste_scope(),
+                    mirror.paste_scope,
                     requested_at + LOCAL_PASTE_TIMEOUT,
                     move |formats| {
                         let paste = formats

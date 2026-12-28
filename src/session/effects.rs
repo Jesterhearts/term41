@@ -97,6 +97,10 @@ impl PendingEffects {
                     .into_iter()
                     .try_for_each(|reply| reply.enqueue_reply(writer))
             });
+        // View-only mirror changes (such as scrollback offset shifts while the
+        // user reads history) do not affect the command editor or require a
+        // window-loop wake because the in-process host reads fresh view state.
+        effects.view_input_mirror_changed = false;
         if effects.is_empty() && result.is_ok() {
             return None;
         }
@@ -111,7 +115,8 @@ impl PendingEffects {
         let mut slot = self.0.lock();
         let notify = slot.is_none();
         let pending = slot.get_or_insert_default();
-        pending.input_context_changed |= effects.input_context_changed;
+        pending.input_context_changed |=
+            effects.input_context_changed || effects.pane_input_mirror_changed;
         pending.bell |= effects.bell;
         pending.pointer_changed |= effects.pointer_changed;
         pending

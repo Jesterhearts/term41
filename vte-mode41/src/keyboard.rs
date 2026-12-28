@@ -33,7 +33,7 @@ pub fn udk_selector_label(selector: u16) -> Option<&'static str> {
 }
 
 /// Active terminal modes that affect keyboard event encoding.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyboardModes {
     pub legacy: LegacyKeys,
     pub kitty: KittyFlags,
@@ -44,7 +44,7 @@ pub struct KeyboardModes {
     pub vt52: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LegacyKeys {
     pub backspace_sends_bs: bool,
     pub num_lock: bool,

@@ -6,7 +6,6 @@ use commands41::VimKey;
 use commands41::apply_input;
 use config41::CommandEditorConfig;
 use smol_str::SmolStr;
-use terminal41::Terminal;
 use winit::keyboard::Key;
 use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
@@ -16,7 +15,6 @@ use crate::window_host::InputEndpoint;
 use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
 use crate::window_host::command_editor_input;
-use crate::window_host::command_editor_input_allowed;
 use crate::window_host::command_editor_view;
 use crate::window_host::command_runtime::command_editor_config;
 use crate::window_host::command_runtime::prepare_command_editor_settings;
@@ -41,9 +39,9 @@ pub(in crate::window_host) enum EditorInputOrigin {
     ReplayedIme,
 }
 
-pub(in crate::window_host) fn editor_owns_input(
+pub(in crate::window_host) fn editor_owns_input_for_mirror(
     target: &InputEndpoint,
-    terminal: &Terminal,
+    mirror: &terminal41::InputMirror,
     enabled: bool,
 ) -> bool {
     // An in-flight editor paste keeps later input in order even if editing was
@@ -53,8 +51,8 @@ pub(in crate::window_host) fn editor_owns_input(
         .as_ref()
         .is_some_and(|paste| paste.destination() == LocalPasteDestination::Editor)
         || (enabled
-            && command_editor_input_allowed(terminal)
-            && shell_editing::shell_editing_available(target, terminal))
+            && crate::window_host::command_editor::command_editor_input_allowed_for_mirror(mirror)
+            && shell_editing::shell_editing_available_for_mirror(target, mirror))
 }
 
 impl EditorInputOrigin {
@@ -259,7 +257,7 @@ enum AppliedEditorKey {
 }
 
 fn editor_has_copy_selection(target: &InputEndpoint) -> bool {
-    target.terminal.lock().has_selection()
+    target.input_mirror().has_selection
         || target
             .route
             .captured_selection()
@@ -381,7 +379,7 @@ fn editor_input_falls_through(
         && event.modifiers.is_empty()
         && matches!(event.key, Key::Named(NamedKey::ArrowUp))
         && (target.shell_editor.shell == Some(hooks41::Shell::PowerShell)
-            || target.terminal.lock().shell_prompt_history_file()
+            || target.input_mirror().prompt.shell_prompt_history_file()
                 == Some(&terminal41::ShellHistoryFile::Disabled)))
 }
 

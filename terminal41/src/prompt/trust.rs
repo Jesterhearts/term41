@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use osc41::directory;
 use osc41::directory::DirectoryAction;
@@ -62,21 +63,50 @@ pub(crate) enum PromptShell {
     PowerShell,
 }
 
-enum FishAbbreviations {
+/// Fish abbreviation capability hint reported by an authenticated prompt hook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FishAbbreviationHint {
+    /// Any token may expand as a Fish abbreviation.
     Any,
+    /// Comma-separated literal abbreviation names.
     LiteralNames(Box<str>),
 }
 
-fn parse_fish_abbreviations(capabilities: &[u8]) -> Option<FishAbbreviations> {
+impl FishAbbreviationHint {
+    /// Whether this hint indicates a Fish abbreviation may match `draft`.
+    pub fn may_match(
+        &self,
+        draft: &str,
+    ) -> bool {
+        match self {
+            Self::Any => true,
+            Self::LiteralNames(names) => {
+                // Fish matches the raw token. Contiguous ASCII word characters
+                // cannot straddle a token boundary; treat punctuation as a
+                // possible boundary without duplicating Fish's tokenizer.
+                let is_word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+                names.split(',').any(|name| {
+                    if name.chars().all(is_word) {
+                        draft.split(|ch| !is_word(ch)).any(|part| part == name)
+                    } else {
+                        draft.contains(name)
+                    }
+                })
+            }
+        }
+    }
+}
+
+fn parse_fish_abbreviations(capabilities: &[u8]) -> Option<FishAbbreviationHint> {
     let value = capabilities.strip_prefix(b"abbreviations=")?;
     let Some(names) = value.strip_prefix(b"list:") else {
-        return Some(FishAbbreviations::Any);
+        return Some(FishAbbreviationHint::Any);
     };
     if names.len() > 512 {
-        return Some(FishAbbreviations::Any);
+        return Some(FishAbbreviationHint::Any);
     }
     let Ok(names) = std::str::from_utf8(names) else {
-        return Some(FishAbbreviations::Any);
+        return Some(FishAbbreviationHint::Any);
     };
     let valid = names.split(',').all(|name| {
         !name.is_empty()
@@ -85,9 +115,9 @@ fn parse_fish_abbreviations(capabilities: &[u8]) -> Option<FishAbbreviations> {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'+'))
     });
     Some(if valid {
-        FishAbbreviations::LiteralNames(names.into())
+        FishAbbreviationHint::LiteralNames(names.into())
     } else {
-        FishAbbreviations::Any
+        FishAbbreviationHint::Any
     })
 }
 
@@ -122,13 +152,20 @@ pub(crate) struct PromptAuthConfig {
 pub(crate) struct ExecutionHistoryState {
     pub(crate) executed_prompt: Option<(u64, bool)>,
     /// History text reported by Bash or Zsh for `executed_prompt`.
-    pub(crate) accepted_history_text: Option<String>,
+    pub(crate) accepted_history_text: Option<Arc<str>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PendingExecutionPrompt {
+    pub(crate) prompt_id: u64,
+    pub(crate) shell: Option<PromptShell>,
+    pub(crate) allows_history: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct PendingExecution {
     output: HookOutput,
-    pub(crate) execution_prompt: Option<(u64, Option<PromptShell>)>,
+    pub(crate) execution_prompt: Option<PendingExecutionPrompt>,
     fish_execution_allows_history: Option<bool>,
 }
 
@@ -138,12 +175,12 @@ pub(crate) struct ActivePromptDraft {
     drawing_hooked_prompt: bool,
     prompt_serial: Option<(PromptShell, u64)>,
     pub(crate) bash_multiline_replay: bool,
-    fish_abbreviations: Option<FishAbbreviations>,
+    pub(crate) fish_abbreviations: Option<Arc<FishAbbreviationHint>>,
     redrawing_prompt: bool,
     pending_directory: Option<(PathBuf, PathBuf)>,
-    pub(crate) directory: Option<(PathBuf, PathBuf)>,
+    pub(crate) directory: Option<Arc<(PathBuf, PathBuf)>>,
     pending_history: Option<ShellHistoryFile>,
-    pub(crate) history: Option<ShellHistoryFile>,
+    pub(crate) history: Option<Arc<ShellHistoryFile>>,
 }
 
 impl std::fmt::Debug for ShellPromptTrust {
@@ -174,23 +211,10 @@ impl ShellPromptTrust {
         &self,
         draft: &str,
     ) -> bool {
-        match &self.draft.fish_abbreviations {
-            Some(FishAbbreviations::Any) => true,
-            Some(FishAbbreviations::LiteralNames(names)) => {
-                // Fish matches the raw token. Contiguous ASCII word characters
-                // cannot straddle a token boundary; treat punctuation as a
-                // possible boundary without duplicating Fish's tokenizer.
-                let is_word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
-                names.split(',').any(|name| {
-                    if name.chars().all(is_word) {
-                        draft.split(|ch| !is_word(ch)).any(|part| part == name)
-                    } else {
-                        draft.contains(name)
-                    }
-                })
-            }
-            None => false,
-        }
+        self.draft
+            .fish_abbreviations
+            .as_ref()
+            .is_some_and(|hint| hint.may_match(draft))
     }
 
     pub(crate) fn reset_prompt(&mut self) {
@@ -219,7 +243,7 @@ impl ShellPromptTrust {
         self.pending
             .fish_execution_allows_history
             .zip(self.pending.execution_prompt)
-            .map(|(_, (prompt, _))| prompt)
+            .map(|(_, pending)| pending.prompt_id)
     }
 
     pub(crate) fn advance(
@@ -382,21 +406,37 @@ impl ShellPromptTrust {
             self.config.prompt_id = self.config.prompt_id.wrapping_add(1);
         }
         draft.redrawing_prompt = false;
-        if let Some(directory) = draft.pending_directory.take() {
-            draft.directory = Some(directory);
+        if let Some(directory) = draft.pending_directory.take()
+            && !draft
+                .directory
+                .as_deref()
+                .is_some_and(|current| same_directory_pair(current, &directory))
+        {
+            draft.directory = Some(Arc::new(directory));
         }
-        if let Some(history) = draft.pending_history.take() {
-            draft.history = Some(history);
+        if let Some(history) = draft.pending_history.take()
+            && !draft
+                .history
+                .as_deref()
+                .is_some_and(|current| same_history_file(current, &history))
+        {
+            draft.history = Some(Arc::new(history));
         }
-        let shell = draft
-            .prompt_serial
-            .map(|(shell, _)| shell)
-            .or(match draft.history {
-                Some(ShellHistoryFile::Zsh(_)) => Some(PromptShell::Zsh),
-                Some(ShellHistoryFile::PowerShell(_)) => Some(PromptShell::PowerShell),
-                _ => None,
-            });
-        self.pending.execution_prompt = Some((self.config.prompt_id, shell));
+        let shell =
+            draft
+                .prompt_serial
+                .map(|(shell, _)| shell)
+                .or(match draft.history.as_deref() {
+                    Some(ShellHistoryFile::Zsh(_)) => Some(PromptShell::Zsh),
+                    Some(ShellHistoryFile::PowerShell(_)) => Some(PromptShell::PowerShell),
+                    _ => None,
+                });
+        let allows_history = draft.history.as_deref() != Some(&ShellHistoryFile::Disabled);
+        self.pending.execution_prompt = Some(PendingExecutionPrompt {
+            prompt_id: self.config.prompt_id,
+            shell,
+            allows_history,
+        });
         MarkerObservation::Apply
     }
 
@@ -436,9 +476,12 @@ impl ShellPromptTrust {
         draft.prompt_serial = serial;
         draft.bash_multiline_replay =
             matches!(serial, Some((PromptShell::Bash, _))) && capabilities == b"multiline-replay=1";
-        draft.fish_abbreviations = matches!(serial, Some((PromptShell::Fish, _)))
+        let next_abbrevs = matches!(serial, Some((PromptShell::Fish, _)))
             .then(|| parse_fish_abbreviations(capabilities))
             .flatten();
+        if draft.fish_abbreviations.as_deref() != next_abbrevs.as_ref() {
+            draft.fish_abbreviations = next_abbrevs.map(Arc::new);
+        }
         draft.authenticated = false;
         if draft.redrawing_prompt {
             return MarkerObservation::Apply;
@@ -459,41 +502,50 @@ impl ShellPromptTrust {
         token: &[u8],
         history: &[u8],
     ) -> MarkerObservation {
-        let history_enabled = self.draft.history != Some(ShellHistoryFile::Disabled);
+        let draft_allows_history =
+            self.draft.history.as_deref() != Some(&ShellHistoryFile::Disabled);
         self.draft = ActivePromptDraft::default();
         self.pending.output = HookOutput::Unverified;
         if !hook_protocol || !self.matches_token(token) {
             return MarkerObservation::Apply;
         }
-        let Some((prompt, shell)) = self.pending.execution_prompt else {
+        let Some(pending) = self.pending.execution_prompt else {
             self.pending = PendingExecution::default();
             return MarkerObservation::Apply;
         };
+        let history_enabled = pending.allows_history && draft_allows_history;
         self.pending.output = HookOutput::Running;
-        if shell == Some(PromptShell::Fish) && history == b"fish-history-pending" {
+        if pending.shell == Some(PromptShell::Fish) && history == b"fish-history-pending" {
             self.pending.fish_execution_allows_history =
                 Some(self.pending.fish_execution_allows_history.unwrap_or(true) && history_enabled);
             return MarkerObservation::Apply;
         }
         self.pending.execution_prompt = None;
         self.pending.fish_execution_allows_history = None;
-        self.history.accepted_history_text = match shell {
-            Some(PromptShell::Bash) => history.strip_prefix(b"bash-history="),
-            Some(PromptShell::Zsh) => history
-                .strip_prefix(b"zsh-history=")
-                .filter(|command| !command.is_empty()),
-            _ => None,
+        let next_history_text = history_enabled
+            .then(|| {
+                match pending.shell {
+                    Some(PromptShell::Bash) => history.strip_prefix(b"bash-history="),
+                    Some(PromptShell::Zsh) => history
+                        .strip_prefix(b"zsh-history=")
+                        .filter(|command| !command.is_empty()),
+                    _ => None,
+                }
+                .and_then(|command| percent_encoding::percent_decode(command).decode_utf8().ok())
+            })
+            .flatten();
+        if self.history.accepted_history_text.as_deref() != next_history_text.as_deref() {
+            self.history.accepted_history_text =
+                next_history_text.map(|text| Arc::from(text.as_ref()));
         }
-        .and_then(|command| percent_encoding::percent_decode(command).decode_utf8().ok())
-        .map(|command| command.into_owned());
-        let record_history = match shell {
+        let record_history = match pending.shell {
             Some(PromptShell::Bash | PromptShell::Zsh) => {
                 self.history.accepted_history_text.is_some()
             }
             Some(PromptShell::Fish | PromptShell::PowerShell) => false,
             None => history.is_empty(),
         };
-        self.history.executed_prompt = Some((prompt, history_enabled && record_history));
+        self.history.executed_prompt = Some((pending.prompt_id, history_enabled && record_history));
         MarkerObservation::Apply
     }
 
@@ -511,7 +563,11 @@ impl ShellPromptTrust {
             && let Some(exit) = exit
         {
             if let Some(history_enabled) = self.pending.fish_execution_allows_history
-                && let Some((prompt, Some(PromptShell::Fish))) = self.pending.execution_prompt
+                && let Some(PendingExecutionPrompt {
+                    prompt_id: prompt,
+                    shell: Some(PromptShell::Fish),
+                    ..
+                }) = self.pending.execution_prompt
             {
                 self.history.accepted_history_text = None;
                 self.history.executed_prompt =
@@ -594,6 +650,53 @@ fn local_file_path(uri: &[u8]) -> Option<PathBuf> {
             local_uri: true,
         } => Some(path),
         _ => None,
+    }
+}
+
+pub(crate) fn same_directory_pair(
+    left: &(PathBuf, PathBuf),
+    right: &(PathBuf, PathBuf),
+) -> bool {
+    left.0.as_os_str() == right.0.as_os_str() && left.1.as_os_str() == right.1.as_os_str()
+}
+
+pub(crate) fn same_history_file(
+    left: &ShellHistoryFile,
+    right: &ShellHistoryFile,
+) -> bool {
+    match (left, right) {
+        (ShellHistoryFile::Bash(a), ShellHistoryFile::Bash(b))
+        | (ShellHistoryFile::BashLines(a), ShellHistoryFile::BashLines(b))
+        | (ShellHistoryFile::Zsh(a), ShellHistoryFile::Zsh(b))
+        | (ShellHistoryFile::Fish(a), ShellHistoryFile::Fish(b))
+        | (ShellHistoryFile::Atuin(a), ShellHistoryFile::Atuin(b))
+        | (ShellHistoryFile::PowerShell(a), ShellHistoryFile::PowerShell(b)) => {
+            a.as_os_str() == b.as_os_str()
+        }
+        (
+            ShellHistoryFile::BashUnframed {
+                path: a,
+                timestamp_marker: ma,
+            },
+            ShellHistoryFile::BashUnframed {
+                path: b,
+                timestamp_marker: mb,
+            },
+        ) => a.as_os_str() == b.as_os_str() && ma == mb,
+        (
+            ShellHistoryFile::BashCustom {
+                path: a,
+                timestamp_marker: ma,
+                history_lines: la,
+            },
+            ShellHistoryFile::BashCustom {
+                path: b,
+                timestamp_marker: mb,
+                history_lines: lb,
+            },
+        ) => a.as_os_str() == b.as_os_str() && ma == mb && la == lb,
+        (ShellHistoryFile::Disabled, ShellHistoryFile::Disabled) => true,
+        _ => false,
     }
 }
 

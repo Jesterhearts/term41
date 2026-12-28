@@ -59,9 +59,16 @@ pub struct TerminalEffects {
     /// Ordered PTY replies after `host_bytes`, including guarded clipboard
     /// replies and any unguarded replies generated after them.
     pub clipboard_replies: Vec<ClipboardReply>,
-    /// True when terminal state changed in a way that can affect host-side
-    /// input routing or cached editor UI.
+    /// True when pane-side terminal state changed in a way that can affect
+    /// host-side input routing or cached editor UI.
     pub input_context_changed: bool,
+    /// True when pane-side fields reflected in [`crate::InputMirror`] changed
+    /// while applying terminal input.
+    pub pane_input_mirror_changed: bool,
+    /// True when attached view state reflected in [`crate::InputMirror`]
+    /// (`search_active`, `has_selection`, or `viewport_offset`) changed while
+    /// applying terminal input.
+    pub view_input_mirror_changed: bool,
     /// Latest host-driven geometry request emitted by VT controls such as
     /// DECSNLS / DECSCPP.
     pub resize_request: Option<(u32, u32)>,
@@ -133,11 +140,19 @@ impl TerminalEffects {
         true
     }
 
+    /// Return whether any pane-side or view-side field reflected in
+    /// [`crate::InputMirror`] changed during this batch.
+    pub fn input_mirror_changed(&self) -> bool {
+        self.pane_input_mirror_changed || self.view_input_mirror_changed
+    }
+
     /// Return whether this batch produced no host-visible side effects.
     pub fn is_empty(&self) -> bool {
         self.host_bytes.is_empty()
             && self.clipboard_replies.is_empty()
             && !self.input_context_changed
+            && !self.pane_input_mirror_changed
+            && !self.view_input_mirror_changed
             && self.resize_request.is_none()
             && !self.text_area_changed
             && !self.bell
@@ -210,6 +225,8 @@ impl TerminalEffects {
         self.append_host_bytes(other.host_bytes);
         self.clipboard_replies.extend(other.clipboard_replies);
         self.input_context_changed |= other.input_context_changed;
+        self.pane_input_mirror_changed |= other.pane_input_mirror_changed;
+        self.view_input_mirror_changed |= other.view_input_mirror_changed;
         self.text_area_changed |= other.text_area_changed;
         if other.resize_request.is_some() {
             self.resize_request = other.resize_request;

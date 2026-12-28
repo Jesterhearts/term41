@@ -891,13 +891,13 @@ fn send_dec_modifier_press(
     key: terminal41::DecModifierKey,
 ) -> std::io::Result<Option<super::ModifierPress>> {
     let (bytes, release_bytes) = {
-        let terminal = target.terminal.lock();
-        if terminal.pane().modes.keyboard_locked {
+        let mirror = target.input_mirror();
+        if mirror.keyboard_locked {
             return Ok(None);
         }
         (
-            terminal.dec_modifier_key_report(key, true),
-            terminal.dec_modifier_key_report(key, false),
+            mirror.dec_modifier_key_report(key, true),
+            mirror.dec_modifier_key_report(key, false),
         )
     };
     let (Some(bytes), Some(release_bytes)) = (bytes, release_bytes) else {
@@ -2359,6 +2359,30 @@ mod tests {
             pending.take().reply_error.unwrap().kind(),
             io::ErrorKind::BrokenPipe
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_scrollback_offset_shifts_do_not_publish_window_effects() {
+        let (endpoint, _pty, _reader) = ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
+        let writer = endpoint.writer.reply_writer();
+        let pending = crate::session::PendingEffects::default();
+        let mut term = TestTerm::new_80x24();
+        let mut processor = terminal41::TerminalProcessor::new();
+        for i in 0..40 {
+            let line = format!("line-{i}\r\n");
+            processor.process_bytes(&mut term.inner, line.as_bytes());
+        }
+        assert_eq!(term.inner.scroll_viewport_up(5), 5);
+        for i in 0..50 {
+            let line = format!("stream-{i}\r\n");
+            let effects = processor.process_bytes(&mut term.inner, line.as_bytes());
+            assert!(!effects.input_context_changed);
+            assert!(!effects.pane_input_mirror_changed);
+            assert!(effects.view_input_mirror_changed);
+            assert!(effects.input_mirror_changed());
+            assert!(pending.publish(&writer, effects).is_none());
+        }
     }
 
     #[cfg(unix)]

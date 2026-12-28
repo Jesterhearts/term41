@@ -612,6 +612,9 @@ pub fn shell_prompt_is_empty(terminal: &crate::Terminal) -> bool {
 
 /// Pane-level version of [`shell_prompt_is_empty`].
 pub fn shell_prompt_is_empty_pane(pane: &crate::PaneCore) -> bool {
+    if pane.on_alt_screen() {
+        return false;
+    }
     let Some(prompt) = pane.metadata.current_prompt_row else {
         return false;
     };

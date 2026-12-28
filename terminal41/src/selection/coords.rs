@@ -83,14 +83,7 @@ impl crate::ClientView {
             viewport.rows,
             self.viewport_offset(pane),
         );
-        let local = layout.viewport_row_to_local(viewport_row)?;
-        if pane.on_alt_screen() || screen::page_memory_active(screen) {
-            return (viewport_row < viewport.rows).then_some(viewport_row);
-        }
-        let grid_row = local.checked_sub(layout.archive_rows)?;
-        let live_row = grid_row.checked_sub(layout.active_view_top)?;
-        (grid_row < screen.grid.rows.len() && live_row < layout.viewport_rows)
-            .then_some(live_row as u32)
+        crate::HostMouseRowMap::from_layout(screen, viewport, layout).host_row(viewport_row)
     }
 }
 

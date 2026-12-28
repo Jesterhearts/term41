@@ -142,6 +142,69 @@ pub struct SearchSnapshot {
     pub results: crate::selection::SearchResults,
 }
 
+/// Affine mapping from displayed viewport rows in a rendered [`TermSnapshot`]
+/// to live host mouse rows.
+///
+/// Viewport rows in `viewport_start .. viewport_start + len` map linearly to
+/// host rows `host_start .. host_start + len`. Empty mappings are normalized to
+/// `viewport_start = 0, host_start = 0, len = 0`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HostMouseRowMap {
+    pub viewport_start: u32,
+    pub host_start: u32,
+    pub len: u32,
+}
+
+impl HostMouseRowMap {
+    pub(crate) fn from_layout(
+        screen: &crate::Screen,
+        viewport: &crate::Viewport,
+        layout: crate::screen::RenderedLayout,
+    ) -> Self {
+        if screen.is_alternate || crate::screen::page_memory_active(screen) {
+            return Self {
+                viewport_start: 0,
+                host_start: 0,
+                len: viewport.rows,
+            };
+        }
+        let live_local_start = layout.archive_rows + layout.active_view_top;
+        let live_local_len = layout.viewport_rows.min(
+            screen
+                .grid
+                .rows
+                .len()
+                .saturating_sub(layout.active_view_top),
+        );
+        let live_local_end = live_local_start + live_local_len;
+        let visible_start = layout.view_top;
+        let visible_end = layout.view_top + layout.visible_rows;
+        let overlap_start = visible_start.max(live_local_start);
+        let overlap_end = visible_end.min(live_local_end);
+        if overlap_start >= overlap_end {
+            return Self::default();
+        }
+        Self {
+            viewport_start: (layout.row_offset + (overlap_start - visible_start)) as u32,
+            host_start: (overlap_start - live_local_start) as u32,
+            len: (overlap_end - overlap_start) as u32,
+        }
+    }
+
+    /// Map a zero-based displayed viewport row to a zero-based live host mouse
+    /// row, or `None` if `viewport_row` is padding or scrolled history.
+    pub fn host_row(
+        self,
+        viewport_row: u32,
+    ) -> Option<u32> {
+        let delta = viewport_row.checked_sub(self.viewport_start)?;
+        if delta >= self.len {
+            return None;
+        }
+        self.host_start.checked_add(delta)
+    }
+}
+
 /// All terminal state needed for one render frame, captured under the lock.
 #[derive(Debug, Clone)]
 pub struct TermSnapshot {
@@ -156,6 +219,9 @@ pub struct TermSnapshot {
     pub viewport_cols: u32,
     /// Non-zero when the viewport is scrolled back from the live bottom.
     pub viewport_offset: u32,
+    /// Affine projection from displayed viewport rows in this frame to live
+    /// host mouse rows, derived from the frame's `RenderedLayout`.
+    pub host_mouse_rows: HostMouseRowMap,
     pub status_line_row: Option<u32>,
     pub status_display: StatusDisplayKind,
     pub drcs_glyphs: font41::DrcsGlyphMap,
@@ -186,6 +252,17 @@ pub struct TermSnapshot {
     /// Monotonic counter incremented whenever the snapshot shape changes and
     /// consumers must discard cached rows before applying this snapshot.
     pub reset_generation: u64,
+}
+
+impl TermSnapshot {
+    /// Map a zero-based displayed viewport row in this frame to a zero-based
+    /// live host mouse row, or `None` over padding or scrolled history.
+    pub fn host_mouse_row_at_viewport_row(
+        &self,
+        viewport_row: u32,
+    ) -> Option<u32> {
+        self.host_mouse_rows.host_row(viewport_row)
+    }
 }
 
 /// Content that must be sampled from the same grid as the published rows.
@@ -428,7 +505,6 @@ pub(crate) struct SnapshotState {
     // Only the current viewport's grid rows. Status and pinned prompts are
     // synthesized separately and can depend on state outside the grid.
     cached_rows: Vec<Arc<RowSnapshot>>,
-    current_directory: Option<Arc<std::path::Path>>,
     cached_status_row: Option<CachedStatusRow>,
     cached_sticky_prompt: Option<CachedStickyPrompt>,
     sticky_generation: u64,
@@ -754,16 +830,7 @@ pub(crate) fn snapshot_view_at(
         view.synchronized_scene = None;
         None
     };
-    // Scripts see the original spelling, including trailing separators that
-    // Path equality ignores. Share the directory until that spelling changes.
-    let directory = pane.metadata.current_directory.as_deref();
-    let cached = &mut view.snapshot.current_directory;
-    if cached.as_deref().map(std::path::Path::as_os_str)
-        != directory.map(std::path::Path::as_os_str)
-    {
-        *cached = directory.map(Arc::from);
-    }
-    let current_directory = cached.clone();
+    let current_directory = pane.metadata.current_directory.clone();
     let mut snapshot = TermSnapshot {
         visuals: SnapshotVisuals {
             resized: view.snapshot.resized.clone(),
@@ -781,6 +848,7 @@ pub(crate) fn snapshot_view_at(
         viewport_rows: terminal_rows,
         viewport_cols: vp_cols,
         viewport_offset,
+        host_mouse_rows: HostMouseRowMap::from_layout(&pane.active, &pane.viewport, layout),
         status_line_row,
         status_display: view::status_display_kind(&pane.active),
         drcs_glyphs: pane.drcs_render_glyphs(),
@@ -1358,7 +1426,7 @@ mod tests {
     #[test]
     fn snapshots_share_unchanged_directories_and_preserve_exact_spelling() {
         let mut term = crate::test_support::TestTerm::new_80x24();
-        term.pane.metadata.current_directory = Some("project".into());
+        term.pane.metadata.current_directory = Some(std::path::Path::new("project").into());
         let first = snapshot_terminal(&mut term.inner)
             .current_directory
             .unwrap();
@@ -1366,7 +1434,7 @@ mod tests {
             .current_directory
             .unwrap();
         assert!(Arc::ptr_eq(&first, &second));
-        term.pane.metadata.current_directory = Some("project/".into());
+        term.pane.metadata.current_directory = Some(std::path::Path::new("project/").into());
         let changed = snapshot_terminal(&mut term.inner)
             .current_directory
             .unwrap();

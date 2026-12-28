@@ -29,6 +29,7 @@ mod hex;
 /// Host-bound reports and event encoders.
 pub mod host;
 mod image;
+mod input_mirror;
 /// Host clipboard helpers plus keyboard/mouse protocol state reexports.
 pub mod io;
 pub mod iterm_features;
@@ -159,16 +160,23 @@ pub use crate::url::is_openable_url;
 
 mod text_size;
 pub use crate::client_view::ClientView;
+pub use crate::input_mirror::InputMirror;
+pub use crate::input_mirror::LocatorFilterMirror;
+pub use crate::input_mirror::LocatorMirror;
+pub use crate::input_mirror::PromptInputMirror;
+pub use crate::input_mirror::UdkMirror;
 pub use crate::pane::GlyphCoverage;
 pub use crate::pane::GridMetricsStamp;
 pub use crate::pane::PaneCore;
 pub use crate::pane::PaneMut;
 pub use crate::pane_session::PaneSession;
 pub use crate::pane_session::ViewId;
+pub use crate::prompt::trust::FishAbbreviationHint;
 pub use crate::screen::row::CellMeta;
 pub use crate::screen::row::Row;
 pub use crate::selection::SearchMode;
 pub use crate::selection::SearchResults;
+pub use crate::snapshot::HostMouseRowMap;
 pub use crate::snapshot::RowSnapshot;
 pub use crate::snapshot::SearchSnapshot;
 pub use crate::snapshot::TermSnapshot;
