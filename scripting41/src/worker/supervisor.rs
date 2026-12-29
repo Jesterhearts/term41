@@ -6,7 +6,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,8 +23,6 @@ use super::protocol::WORKER_ARG;
 use super::protocol::permission_bits;
 use super::protocol::validate_frame;
 use super::protocol::validate_source_length;
-#[cfg(windows)]
-use super::windows_job;
 use crate::ScriptInput;
 use crate::ScriptOutput;
 use crate::WorkerInput;
@@ -130,27 +127,11 @@ fn start_worker(
     permissions: ScriptPermissions,
 ) -> io::Result<ScriptChild> {
     let mut command = Command::new(executable);
-    utils41::scrub_allocator_env(&mut command);
     command
         .arg(WORKER_ARG)
         .arg(script_path)
-        .arg(permission_bits(permissions).to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+        .arg(permission_bits(permissions).to_string());
+    utils41::worker_process::configure_command(&mut command, true);
     let child = ScriptChild {
         child: command.spawn()?,
         #[cfg(windows)]
@@ -160,7 +141,13 @@ fn start_worker(
     let mut child = child;
     #[cfg(windows)]
     {
-        child.job = Some(windows_job::kill_on_close_job(&child.child)?);
+        child.job = Some(utils41::worker_process::assign_child_to_job(
+            &child.child,
+            utils41::worker_process::WindowsJobLimits {
+                kill_on_close: true,
+                process_memory_limit: None,
+            },
+        )?);
         // The worker waits before running Lua, so no shell command can start
         // before the worker joins the job.
         child
@@ -383,14 +370,9 @@ impl Drop for ScriptChild {
     fn drop(&mut self) {
         // Stop shell commands launched by a permitted script as well as the
         // evaluator. The group belongs to this unreaped child.
-        #[cfg(unix)]
-        let _ = rustix::process::kill_process_group(
-            rustix::process::Pid::from_child(&self.child),
-            rustix::process::Signal::KILL,
-        );
         #[cfg(windows)]
         drop(self.job.take());
-        let _ = self.child.kill();
+        utils41::worker_process::kill_process_tree(&mut self.child, true);
         let _ = self.child.wait();
     }
 }

@@ -5,7 +5,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -23,7 +22,6 @@ use crate::subprocess::ChildScope;
 use crate::subprocess::WorkerChildren;
 use crate::subprocess::close_clipboard_helpers;
 use crate::subprocess::kill_and_reap;
-use crate::subprocess::prepare_platform_worker;
 use crate::subprocess::stop_children;
 mod formats;
 mod native;
@@ -39,8 +37,6 @@ pub(super) use native::open_native;
 pub use native::run_platform_worker;
 use wire::*;
 
-#[cfg(windows)]
-mod windows;
 use crate::WORKER_ARG;
 static WORKER: OnceLock<PathBuf> = OnceLock::new();
 static CHILDREN: WorkerChildren<WorkerChild> = WorkerChildren::new();
@@ -272,20 +268,10 @@ fn start_child(
     deadline: Instant,
 ) -> Result<Child, ClipboardError> {
     ClipboardError::check_deadline(deadline)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    // On Linux, isolate the platform worker in its own process group so a
+    // timed-out native call also stops any xclip helper it launched.
+    utils41::worker_process::configure_command(command, cfg!(target_os = "linux"));
     prepare_platform_worker_environment(command);
-    prepare_platform_worker(command);
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
     command.spawn().map_err(ClipboardError::backend)
 }
 
@@ -358,6 +344,8 @@ fn open_test_worker(script: &str) -> ProcessClipboard {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use std::process::Stdio;
+
     use super::native::OwnerRequest;
     use super::native::OwnerRequests;
     use super::*;

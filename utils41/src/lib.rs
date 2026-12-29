@@ -11,6 +11,8 @@ pub mod lua_scripts;
 mod paths;
 #[cfg(feature = "regular-file")]
 pub mod regular_file;
+#[cfg(feature = "worker-process")]
+pub mod worker_process;
 
 use std::ffi::OsStr;
 use std::path::PathBuf;

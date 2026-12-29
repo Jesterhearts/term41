@@ -16,18 +16,20 @@ tempfile.workspace = true
 linux-raw-sys = { version = "0.12", optional = true }
 
 [target."cfg(unix)".dependencies]
-libc = { workspace = true, optional = true }
+libc   = { workspace = true, optional = true }
+rustix = { workspace = true, features = ["process"], optional = true }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [features]
-default      = ["palette", "web-time"]
-base64       = ["dep:base64"]
-palette      = ["dep:palette"]
-png          = ["dep:png"]
-regular-file = ["dep:libc", "dep:linux-raw-sys"]
-web-time     = ["dep:web-time"]
+default        = ["palette", "web-time"]
+base64         = ["dep:base64"]
+palette        = ["dep:palette"]
+png            = ["dep:png"]
+regular-file   = ["dep:libc", "dep:linux-raw-sys"]
+web-time       = ["dep:web-time"]
+worker-process = ["dep:rustix"]
 
 [lints]
 workspace = true

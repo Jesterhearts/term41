@@ -1,7 +1,6 @@
 //! Child process ownership, bounded output, and cleanup.
 
 use std::process::Child;
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
@@ -10,16 +9,6 @@ use std::time::Instant;
 
 #[cfg(target_os = "linux")]
 pub(super) const RAW_CLIPBOARD_HELPER_TIMEOUT: Duration = Duration::from_secs(1);
-
-pub(super) fn prepare_platform_worker(_command: &mut Command) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-
-        // When a native call times out, stop any xclip helper it started too.
-        _command.process_group(0);
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(super) enum ChildScope {
@@ -119,16 +108,11 @@ fn child_still_running(child: &mut Child) -> bool {
 
 fn kill_child(
     child: &mut Child,
-    _scope: ChildScope,
+    scope: ChildScope,
 ) {
-    #[cfg(target_os = "linux")]
-    if matches!(_scope, ChildScope::PlatformWorker) {
-        let group = rustix::process::Pid::from_child(child);
-        if rustix::process::kill_process_group(group, rustix::process::Signal::KILL).is_ok() {
-            return;
-        }
-    }
-    let _ = child.kill();
+    let own_process_group =
+        cfg!(target_os = "linux") && matches!(scope, ChildScope::PlatformWorker);
+    utils41::worker_process::kill_process_tree(child, own_process_group);
 }
 
 pub(super) fn kill_and_reap(

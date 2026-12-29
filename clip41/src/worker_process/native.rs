@@ -154,7 +154,12 @@ impl OwnerRequests {
 
 fn run_worker() -> ExitCode {
     #[cfg(windows)]
-    let memory_job = super::windows::limit_worker_memory(NATIVE_WORKER_MEMORY_LIMIT);
+    let memory_job = utils41::worker_process::assign_current_process_to_job(
+        utils41::worker_process::WindowsJobLimits {
+            kill_on_close: false,
+            process_memory_limit: Some(NATIVE_WORKER_MEMORY_LIMIT),
+        },
+    );
     let Ok(owner) = OwnerRequests::start() else {
         return ExitCode::FAILURE;
     };

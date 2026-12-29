@@ -626,7 +626,6 @@ dependencies = [
  "png",
  "rustix 1.1.6",
  "utils41",
- "windows-sys 0.101.0",
  "wl-clipboard-rs",
  "x11rb 0.13.2",
 ]
@@ -4581,7 +4580,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "utils41",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -5766,6 +5764,7 @@ dependencies = [
  "linux-raw-sys 0.12.1",
  "palette",
  "png",
+ "rustix 1.1.6",
  "tempfile",
  "web-time",
  "windows-sys 0.101.0",
