@@ -1601,6 +1601,54 @@ fn ctrl_click_routes_plain_text_url_and_wrapped_url_to_permission_review() {
 
 #[cfg(unix)]
 #[test]
+fn ctrl_click_isolates_pinned_prompt_from_viewport_wrapping() {
+    let (mut host, _) = headless_host();
+    let tab = ViewId(1);
+    let mut terminal = TestTerm::new(20, 3, 100, 16, 8);
+    terminal.process(
+        b"\x1b]133;A\x07https://prompt.test/long/path\x1b]133;B\x07\r\n\x1b]133;C\x07out1\r\nout2",
+    );
+    let (endpoint, _pty, _reader) = test_pty(tab, terminal.inner, "exec cat");
+    host.input.active_tab = Some(tab);
+    host.input.endpoints.insert(tab, endpoint);
+    {
+        let mut state = host.render.input_state.lock();
+        state.cell_width = 8;
+        state.cell_height = 16;
+        state.tab_count = 1;
+        state.tab_order = vec![TabId(1)];
+        state.splits.add_single_tab(TabId(1), tab, None);
+    }
+    let tab_bar = renderer41::layout::tab_bar_height(16);
+    host.metrics.window_size = (20 * 8, tab_bar + 3 * 16);
+    host.keyboard.modifiers = ModifiersState::CONTROL;
+
+    // Row 1 does not wrap backward into the pinned prompt on row 0.
+    let x = 2.0 * 8.0 + 4.0;
+    let row1_y = f64::from(tab_bar + 16 + 8);
+    handle_cursor_moved(&mut host, x, row1_y, false);
+    handle_mouse_input(&mut host, true, MouseButton::Left, false);
+    handle_mouse_input(&mut host, false, MouseButton::Left, false);
+    assert!(host.modals.permissions.active().is_none());
+
+    // Clicking the pinned prompt on row 0 opens only the visible portion in
+    // that prompt row, without wrapping into row 1.
+    let row0_y = f64::from(tab_bar + 8);
+    handle_cursor_moved(&mut host, x, row0_y, false);
+    handle_mouse_input(&mut host, true, MouseButton::Left, false);
+    handle_mouse_input(&mut host, false, MouseButton::Left, false);
+    assert!(matches!(
+        host.modals
+            .permissions
+            .active()
+            .as_ref()
+            .map(|modal| &modal.request),
+        Some(PermissionRequest::OpenLink(link)) if link == "https://prompt.test/"
+    ));
+}
+
+#[cfg(unix)]
+#[test]
 fn ctrl_click_on_synchronized_scene_opens_displayed_plain_text_url() {
     let (mut host, _) = headless_host();
     let tab = ViewId(1);

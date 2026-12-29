@@ -66,8 +66,6 @@ pub struct RowSnapshot {
     pub block_separator: bool,
     /// Renderer-only prompt row pinned over the viewport top.
     pub sticky_prompt: bool,
-    /// Whether this row continues a soft-wrapped predecessor row.
-    pub wrapped_from_prev: bool,
     pub selection_row: Option<crate::selection::CapturedRow>,
 }
 
@@ -101,7 +99,6 @@ impl RowSnapshot {
             exit_status: None,
             block_separator: false,
             sticky_prompt: false,
-            wrapped_from_prev: false,
             selection_row: None,
         }
     }
@@ -991,8 +988,6 @@ fn snapshot_grid_row(
         exit_status: document_row.and_then(|_| grid_row.marks.authenticated_prompt?.exit_status),
         block_separator: false,
         sticky_prompt: false,
-        wrapped_from_prev: document_row
-            .is_some_and(|id| crate::url::row_wrapped_from_prev(&pane.active, id)),
         selection_row: document_row.map(|id| crate::selection::CapturedRow::new(grid_row, id)),
     };
     crate::screen::palette_sync::resolve_snapshot(

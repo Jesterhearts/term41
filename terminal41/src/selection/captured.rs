@@ -577,7 +577,12 @@ mod tests {
         let mut term = TestTerm::new(10, 4, 100, 16, 8);
         term.process(b"0123456789word");
         let before = Arc::new(snapshot_terminal(&mut term.inner));
-        assert!(before.rows[1].wrapped_from_prev);
+        assert!(
+            before.rows[0]
+                .selection_row
+                .as_ref()
+                .is_some_and(CapturedRow::is_wrapped)
+        );
 
         let captured = CapturedSelection::start(before.clone(), 1, 0, SelectionMode::Char)
             .unwrap()

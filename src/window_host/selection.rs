@@ -846,7 +846,6 @@ pub(super) fn start_terminal_selection(
                 // let Ctrl+Shift clicks over openable links (including OSC 8
                 // links when Shift bypasses mouse tracking) open the link
                 // instead of extending the captured selection.
-                let prompt = sticky_prompt_at_pointer(target, &terminal, viewport_row);
                 if modifiers.control_key()
                     && !alt
                     && !composing
@@ -856,16 +855,29 @@ pub(super) fn start_terminal_selection(
                     })
                     && TerminalViewportGeometry::live_in_rect(layout, rect, &terminal)
                         .contains(host.mouse.pos)
-                    && let Some(url) = super::mouse::terminal_link_at(
+                {
+                    let headless_snapshot = presented
+                        .is_none()
+                        .then(|| snapshot_with_sticky_prompt(&mut terminal));
+                    let click_snapshot = presented
+                        .map(|scene| scene.snapshot.as_ref())
+                        .or(headless_snapshot.as_ref())
+                        .expect("snapshot available");
+                    if let Some(url) = resolve_live_click_link(
                         &terminal,
-                        prompt.as_ref(),
+                        click_snapshot,
+                        SelectionPointer {
+                            mouse: &host.mouse,
+                            layout,
+                            rect,
+                        },
                         detect_urls,
                         col,
                         viewport_row,
-                    )
-                    && terminal41::is_openable_url(&url)
-                {
-                    return SelectionPress::Link(url.into_owned());
+                    ) && terminal41::is_openable_url(&url)
+                    {
+                        return SelectionPress::Link(url);
+                    }
                 }
                 let gesture = presented.and_then(|scene| {
                     capture_mouse_press(
@@ -918,38 +930,46 @@ pub(super) fn start_terminal_selection(
         SelectionPress::Live(scene) => scene,
     };
     let snapshot = live_scene.as_ref().map(|(snap, _, _)| snap.clone());
-    let overlay_blocks_live = if modifiers.control_key() && !alt && !composing {
-        match live_scene.as_ref() {
+    // Ctrl+Alt+drag selects a rectangle on desktops that reserve Alt+drag for
+    // window movement, so only open hyperlinks when Alt is not held.
+    if modifiers.control_key() && !alt && !composing {
+        let headless_snapshot = live_scene
+            .is_none()
+            .then(|| snapshot_with_sticky_prompt(&mut terminal));
+        let click_snapshot = live_scene
+            .as_ref()
+            .map(|(snap, _, _)| snap.as_ref())
+            .or(headless_snapshot.as_ref())
+            .expect("snapshot available");
+        let overlay_blocks_live = match live_scene.as_ref() {
             Some((snap, images, popup)) => {
                 covered_by_completion(snap, None, *popup) || covered_by_image(snap, images)
             }
             None => {
-                let snap = terminal41::snapshot_terminal(&mut terminal);
-                covered_by_completion(&snap, None, None)
-                    || covered_by_image(&snap, &snap.visuals.images)
+                covered_by_completion(click_snapshot, None, None)
+                    || covered_by_image(click_snapshot, &click_snapshot.visuals.images)
             }
+        };
+        if !overlay_blocks_live
+            && TerminalViewportGeometry::live_in_rect(layout, rect, &terminal)
+                .contains(host.mouse.pos)
+            && let Some(url) = resolve_live_click_link(
+                &terminal,
+                click_snapshot,
+                SelectionPointer {
+                    mouse: &host.mouse,
+                    layout,
+                    rect,
+                },
+                detect_urls,
+                col,
+                viewport_row,
+            )
+        {
+            return Some((tab_id, url));
         }
-    } else {
-        false
-    };
-    let prompt = sticky_prompt_at_pointer(target, &terminal, viewport_row);
-    // Ctrl+Alt+drag selects a rectangle on desktops that reserve Alt+drag for
-    // window movement, so only open hyperlinks when Alt is not held.
-    if modifiers.control_key()
-        && !alt
-        && !composing
-        && !overlay_blocks_live
-        && TerminalViewportGeometry::live_in_rect(layout, rect, &terminal).contains(host.mouse.pos)
-        && let Some(url) = super::mouse::terminal_link_at(
-            &terminal,
-            prompt.as_ref(),
-            detect_urls,
-            col,
-            viewport_row,
-        )
-    {
-        return Some((tab_id, url.into_owned()));
     }
+    let prompt = sticky_prompt_at_pointer(target, &terminal, viewport_row);
     let shift_extend = if alt {
         SelectionExtend::FromStartBlock
     } else {
@@ -1120,6 +1140,56 @@ fn captured_selection_cell_in_rect(
         },
         snapshot,
     )
+}
+
+fn snapshot_with_sticky_prompt(terminal: &mut terminal41::Terminal) -> terminal41::TermSnapshot {
+    let mut snap = terminal41::snapshot_terminal(terminal);
+    let prompt = snap.visuals.sticky_prompt.clone();
+    renderer41::frame_state::apply_sticky_prompt(&mut snap, prompt);
+    snap
+}
+
+fn resolve_live_click_link(
+    terminal: &terminal41::Terminal,
+    snapshot: &terminal41::TermSnapshot,
+    pointer: SelectionPointer<'_>,
+    detect_urls: bool,
+    col: u32,
+    viewport_row: u32,
+) -> Option<String> {
+    let osc8 = if renderer41::frame_state::sticky_prompt_covers_row(snapshot, viewport_row) {
+        view::sticky_prompt_above_view(
+            terminal.active(),
+            terminal.viewport(),
+            terminal.viewport_offset(),
+            snapshot.viewport_rows,
+        )
+        .and_then(|prompt| {
+            view::sticky_prompt_hyperlink_at(
+                terminal.active(),
+                terminal.viewport(),
+                &prompt,
+                &terminal.pane().hyperlinks,
+                col,
+            )
+        })
+    } else {
+        view::rendered_hyperlink_at(
+            terminal.active(),
+            terminal.viewport(),
+            terminal.viewport_offset(),
+            &terminal.pane().hyperlinks,
+            viewport_row,
+            col,
+        )
+    };
+    if let Some(url) = osc8 {
+        return Some(url.to_owned());
+    }
+    if !detect_urls {
+        return None;
+    }
+    captured_plain_text_url(pointer, snapshot)
 }
 
 fn captured_plain_text_url(

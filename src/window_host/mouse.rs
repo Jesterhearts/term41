@@ -569,34 +569,6 @@ pub(crate) fn handle_mouse_input(
     }
 }
 
-pub(super) fn terminal_link_at<'a>(
-    terminal: &'a Terminal,
-    prompt: Option<&'a view::StickyPrompt<'a>>,
-    detect_urls: bool,
-    col: u32,
-    viewport_row: u32,
-) -> Option<std::borrow::Cow<'a, str>> {
-    if let Some(prompt) = prompt {
-        view::sticky_prompt_link_at(
-            terminal.active(),
-            prompt,
-            &terminal.pane().hyperlinks,
-            detect_urls,
-            col,
-        )
-    } else {
-        view::rendered_link_at(
-            terminal.active(),
-            terminal.viewport(),
-            terminal.viewport_offset(),
-            &terminal.pane().hyperlinks,
-            detect_urls,
-            viewport_row,
-            col,
-        )
-    }
-}
-
 fn paste_or_copy_at_pointer(
     host: &mut WindowHost,
     button: MouseButton,

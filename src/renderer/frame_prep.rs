@@ -1190,27 +1190,19 @@ fn resolve_hovered_link_for_pane(
             && renderer41::layout::snapshot_display_row(row.screen_row, snapshot, offset) == hit.row
     })?;
 
-    let hovered = if let Some(guard) = terminal.try_lock() {
+    if let Some(guard) = terminal.try_lock() {
         if hover_blocked_by_mouse_tracking(snapshot, &guard, ctx.modifiers, hit.row) {
             return None;
         }
-        let live_terminal = (!terminal_frame.mode().is_frozen()).then_some(&*guard);
-        terminal41::url::plain_text_url_at_snapshot_with_terminal(
-            snapshot,
-            live_terminal,
-            row.screen_row,
-            hit.col,
-        )
-    } else {
+    } else if terminal41::host::mouse_tracking_enabled(snapshot.mouse_tracking) {
         // Without locking the terminal we cannot verify whether XTSHIFTESCAPE
         // claimed Shift, so suppress hover underlines while mouse tracking is
         // active until the next frame can inspect the terminal modes.
-        if terminal41::host::mouse_tracking_enabled(snapshot.mouse_tracking) {
-            return None;
-        }
-        terminal41::url::plain_text_url_at_snapshot(snapshot, row.screen_row, hit.col)
-    };
-    hovered.filter(|h| !h.rows.is_empty()).map(|h| h.rows)
+        return None;
+    }
+    terminal41::url::plain_text_url_at_snapshot(snapshot, row.screen_row, hit.col)
+        .filter(|h| !h.rows.is_empty())
+        .map(|h| h.rows)
 }
 
 #[cfg(all(test, unix))]
