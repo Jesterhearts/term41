@@ -3,21 +3,22 @@ use std::sync::Arc;
 use font41::FontSystem;
 use font41::GlyphRasterRequest;
 use palette::Srgb;
-use renderer41::card::CardPaint;
 use renderer41::layout::FrameLayout;
 use renderer41::layout::row_hidden_by_sticky_prompt;
 use renderer41::layout::snapshot_row_y;
-use renderer41::layout::snapshot_row_y_edges;
+use renderer41::paint::CachedGlyph;
+use renderer41::paint::ChromePaintSink;
+use renderer41::paint::ChromeRectMode;
+use renderer41::paint::GlyphLookup;
 use renderer41::paint::gutter_marker_rect;
 use renderer41::paint::gutter_marker_rgb;
-use renderer41::paint::status_line_border_rects;
-use renderer41::paint::status_line_chrome_color;
-use renderer41::paint::status_line_marker_glyph;
-use renderer41::paint::status_line_marker_rect;
+use renderer41::text::GlyphPlacement;
+use renderer41::text::GlyphRaster;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 
 use super::alpha::SurfaceAlpha;
+use super::glyph_cache::CachedGlyph as CachedRaster;
 use super::glyph_cache::GlyphCache;
 use super::raster::GlyphBlit;
 use super::raster::blit_glyph_region_with_alpha;
@@ -25,6 +26,109 @@ use super::raster::fill_rect;
 use super::raster::fill_rect_rgba;
 use super::raster::pixel_span;
 use super::raster::rect_i32;
+
+pub(super) struct SwChromeSink<'a> {
+    pub(super) glyph_cache: &'a mut GlyphCache,
+    pub(super) pixels: &'a mut [u32],
+    pub(super) width: usize,
+    pub(super) height: usize,
+    pub(super) surface_alpha: SurfaceAlpha,
+}
+
+impl ChromePaintSink for SwChromeSink<'_> {
+    type Glyph = Arc<CachedRaster>;
+
+    fn push_rect(
+        &mut self,
+        (x, y, w, h): (f32, f32, f32, f32),
+        color: Srgb<u8>,
+        alpha: u8,
+        mode: ChromeRectMode,
+    ) {
+        match mode {
+            ChromeRectMode::Alpha => {
+                fill_rect_rgba(
+                    self.pixels,
+                    self.width,
+                    self.height,
+                    rect_i32(x, y, w, h),
+                    color,
+                    alpha,
+                    self.surface_alpha,
+                );
+            }
+            ChromeRectMode::Replace => {
+                fill_rect(
+                    self.pixels,
+                    self.width,
+                    self.height,
+                    x as i32,
+                    y as i32,
+                    w as i32,
+                    h as i32,
+                    self.surface_alpha.pack_opaque(color),
+                );
+            }
+            ChromeRectMode::ReplacePixelSpan => {
+                let (left, span_w) = pixel_span(x, x + w);
+                let (top, span_h) = pixel_span(y, y + h);
+                fill_rect(
+                    self.pixels,
+                    self.width,
+                    self.height,
+                    left,
+                    top,
+                    span_w,
+                    span_h,
+                    self.surface_alpha.pack_opaque(color),
+                );
+            }
+        }
+    }
+
+    fn lookup_glyph(
+        &mut self,
+        fonts: &mut FontSystem,
+        request: GlyphRasterRequest<'_>,
+    ) -> GlyphLookup<Self::Glyph> {
+        let raster = self.glyph_cache.get_or_rasterize(fonts, request);
+        if raster.width == 0 || raster.height == 0 {
+            return GlyphLookup::Empty;
+        }
+        GlyphLookup::Ready(CachedGlyph {
+            raster: GlyphRaster {
+                size: [raster.width, raster.height],
+                bearing: [raster.bearing_x, raster.bearing_y],
+                ink_rows: raster.ink_rows,
+                is_color: raster.is_color,
+            },
+            glyph: raster,
+        })
+    }
+
+    fn push_glyph(
+        &mut self,
+        raster: &Self::Glyph,
+        placement: GlyphPlacement,
+        color: Srgb<u8>,
+    ) {
+        blit_glyph_region_with_alpha(
+            self.pixels,
+            self.width,
+            self.height,
+            GlyphBlit {
+                x: (placement.x, placement.sample_x),
+                y: (placement.y, placement.sample_y),
+                sample_bounds: placement.sample_bounds,
+                sampling: placement.sampling,
+                shear: (0.0, 0.0),
+            },
+            raster,
+            color,
+            self.surface_alpha,
+        );
+    }
+}
 
 pub(super) fn paint_status_line_chrome(
     font_system: &mut FontSystem,
@@ -36,54 +140,14 @@ pub(super) fn paint_status_line_chrome(
     layout: &FrameLayout,
     surface_alpha: SurfaceAlpha,
 ) {
-    let Some(row) = snap.status_line_row else {
-        return;
-    };
-    let (top, bottom) = snapshot_row_y_edges(row, snap, layout);
-    let color = status_line_chrome_color(snap);
-    for (x, y, w, h) in status_line_border_rects(top, bottom, width as f32, layout.cell_h) {
-        let (left, w) = pixel_span(x, x + w);
-        let (top, h) = pixel_span(y, y + h);
-        fill_rect(
-            buffer,
-            width,
-            height,
-            left,
-            top,
-            w,
-            h,
-            surface_alpha.pack_opaque(color),
-        );
-    }
-
-    if layout.gutter_px <= 0.0 {
-        return;
-    }
-    let Some(glyph) = status_line_marker_glyph(font_system) else {
-        return;
-    };
-    let raster = glyph_cache.get_or_rasterize(
-        font_system,
-        GlyphRasterRequest::unscaled(&glyph, [color.red, color.green, color.blue]),
-    );
-    let Some(rect) = status_line_marker_rect(layout, top, raster.width, raster.height) else {
-        return;
-    };
-    blit_glyph_region_with_alpha(
-        buffer,
+    let mut sink = SwChromeSink {
+        glyph_cache,
+        pixels: buffer,
         width,
         height,
-        GlyphBlit {
-            x: (rect.left..rect.right, 0.0..raster.width as f32),
-            y: (rect.top..rect.bottom, 0.0..raster.height as f32),
-            sample_bounds: [0.0, 0.0, raster.width as f32, raster.height as f32],
-            sampling: renderer41::text::glyph_sampling(glyph.font_id, glyph.glyph_id),
-            shear: (0.0, 0.0),
-        },
-        &raster,
-        color,
         surface_alpha,
-    );
+    };
+    renderer41::paint::paint_status_line_chrome(&mut sink, font_system, snap, width as f32, layout);
 }
 
 pub(super) fn paint_gutter_markers(
@@ -112,31 +176,6 @@ pub(super) fn paint_gutter_markers(
             rect_i32(x, y, w, h),
             Srgb::new(r, g, b),
             255,
-            surface_alpha,
-        );
-    }
-}
-
-pub(super) fn paint_card_spans(
-    buffer: &mut [u32],
-    width: usize,
-    height: usize,
-    paint: Vec<CardPaint>,
-    surface_alpha: SurfaceAlpha,
-) {
-    for CardPaint {
-        rect: (x, y, w, h),
-        color,
-        alpha,
-    } in paint
-    {
-        fill_rect_rgba(
-            buffer,
-            width,
-            height,
-            rect_i32(x, y, w, h),
-            color,
-            alpha,
             surface_alpha,
         );
     }

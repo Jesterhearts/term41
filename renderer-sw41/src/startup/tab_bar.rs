@@ -6,21 +6,11 @@ use font41::FontSystem;
 use font41::attrs::CellAttrs;
 use palette::Srgb;
 use renderer41::card::CardStyle;
-use renderer41::card::card_paint;
-use renderer41::paint::ChromeGlyphInk;
 use renderer41::paint::ChromeLabelSpec;
 use renderer41::paint::TabBarPlan;
 use renderer41::paint::TabTooltip;
-use renderer41::paint::chrome_label_raster_request;
-use renderer41::paint::dragged_tab_rects;
-use renderer41::paint::layout_chrome_label;
-use renderer41::paint::shape_chrome_label;
-use renderer41::paint::tab_bar_rects;
-use renderer41::paint::tab_tooltip_layout;
 
 use super::overlays::OverlayPainter;
-use super::raster::GlyphBlit;
-use super::raster::blit_glyph_region_with_alpha;
 
 pub(super) fn paint_tab_bar_layer(
     painter: &mut OverlayPainter<'_>,
@@ -29,49 +19,11 @@ pub(super) fn paint_tab_bar_layer(
     elapsed: Duration,
     dragged: bool,
 ) {
-    let width = painter.surface.width;
-    let cell_w = painter.font_system.cell_width() as f32;
-    let (rects, tabs) = if dragged {
-        (
-            dragged_tab_rects(plan, cell_w, bar_h, elapsed),
-            plan.dragged_tab.as_slice(),
-        )
-    } else {
-        (
-            tab_bar_rects(plan, width as f32, cell_w, bar_h, elapsed),
-            plan.tabs.as_slice(),
-        )
-    };
-    for rect in rects {
-        super::raster::fill_rect(
-            painter.surface.pixels,
-            width,
-            painter.surface.height,
-            rect.x as i32,
-            rect.y as i32,
-            rect.width as i32,
-            rect.height as i32,
-            painter.surface.surface_alpha.pack_opaque(rect.color),
-        );
-    }
-    for tab in tabs {
-        if let Some(indicator) = &tab.indicator {
-            paint_chrome_label(
-                painter,
-                indicator.label,
-                indicator.label_spec,
-                indicator.color,
-            );
-        }
-        paint_chrome_label(painter, &tab.label, tab.label_spec, plan.label_fg);
-    }
-    if !dragged {
-        let button = &plan.new_tab_button;
-        paint_chrome_label(painter, &button.label, button.label_spec, plan.label_fg);
-        for button in &plan.buttons {
-            paint_chrome_label(painter, button.label, button.label_spec, plan.label_fg);
-        }
-    }
+    let surface_w = painter.surface.width as f32;
+    let (mut sink, fonts) = painter.sink_and_fonts();
+    renderer41::paint::paint_tab_bar_layer(
+        &mut sink, fonts, plan, surface_w, bar_h, elapsed, dragged,
+    );
 }
 
 pub(super) fn paint_chrome_label(
@@ -80,51 +32,8 @@ pub(super) fn paint_chrome_label(
     spec: ChromeLabelSpec,
     color: Srgb<u8>,
 ) {
-    let fonts = &mut *painter.font_system;
-    let shaped = shape_chrome_label(fonts, text, spec.attrs);
-    let cell = (fonts.cell_width() as f32, fonts.baseline_offset());
-    let mut glyphs = Vec::with_capacity(shaped.len());
-    for glyph in shaped {
-        let request = chrome_label_raster_request(
-            fonts,
-            &glyph,
-            spec.attrs,
-            [color.red, color.green, color.blue],
-        );
-        let raster = painter.glyph_cache.get_or_rasterize(fonts, request);
-        if raster.width != 0 && raster.height != 0 {
-            let ink = ChromeGlyphInk::new(
-                &glyph,
-                (raster.bearing_x as i32, raster.bearing_y as i32),
-                (raster.width, raster.height),
-                cell,
-            );
-            glyphs.push((ink, raster));
-        }
-    }
-    let Some(layout) = layout_chrome_label(spec, glyphs.iter().map(|(ink, _)| ink)) else {
-        return;
-    };
-    for (ink, raster) in glyphs {
-        let Some(placed) = layout.place(&ink) else {
-            continue;
-        };
-        blit_glyph_region_with_alpha(
-            painter.surface.pixels,
-            painter.surface.width,
-            painter.surface.height,
-            GlyphBlit {
-                x: (placed.x, placed.sample_x),
-                y: (placed.y, placed.sample_y),
-                sample_bounds: placed.sample_bounds,
-                sampling: placed.sampling,
-                shear: (0.0, 0.0),
-            },
-            &raster,
-            color,
-            painter.surface.surface_alpha,
-        );
-    }
+    let (mut sink, fonts) = painter.sink_and_fonts();
+    renderer41::paint::paint_chrome_label(&mut sink, fonts, text, spec, color);
 }
 
 pub(super) fn paint_planned_tab_tooltip(
@@ -133,12 +42,9 @@ pub(super) fn paint_planned_tab_tooltip(
     tab_bar_h: f32,
     style: &CardStyle,
 ) {
-    let cell_h = painter.font_system.cell_height() as f32;
-    let panel = tab_tooltip_layout(tooltip, tab_bar_h, painter.surface.height as f32, cell_h);
-    painter.surface.paint_spans(card_paint(panel, style));
-    for (line, spec) in tooltip.labels(panel.1) {
-        paint_chrome_label(painter, line, spec, style.text);
-    }
+    let surface_h = painter.surface.height as f32;
+    let (mut sink, fonts) = painter.sink_and_fonts();
+    renderer41::paint::paint_tab_tooltip(&mut sink, fonts, tooltip, tab_bar_h, surface_h, style);
 }
 
 #[cfg(test)]

@@ -1,34 +1,18 @@
 use font41::FontSystem;
 use renderer41::layout::FrameLayout;
 use renderer41::overlay;
+use renderer41::overlay::CompletionPaint;
 use renderer41::overlay::Overlay;
 
 use super::alpha::SurfaceAlpha;
-use super::chrome::paint_card_spans;
+use super::chrome::SwChromeSink;
 use super::glyph_cache::GlyphCache;
-use super::raster::GlyphBlit;
-use super::raster::blit_glyph_region_with_alpha;
 
 pub(super) struct PixelSurface<'a> {
     pub pixels: &'a mut [u32],
     pub(super) width: usize,
     pub(super) height: usize,
     pub(super) surface_alpha: SurfaceAlpha,
-}
-
-impl PixelSurface<'_> {
-    pub(super) fn paint_spans(
-        &mut self,
-        spans: Vec<renderer41::card::CardPaint>,
-    ) {
-        paint_card_spans(
-            self.pixels,
-            self.width,
-            self.height,
-            spans,
-            self.surface_alpha,
-        );
-    }
 }
 
 pub(super) struct OverlayPainter<'a> {
@@ -66,15 +50,26 @@ impl<'a> OverlayPainter<'a> {
         }
     }
 
+    pub(super) fn sink_and_fonts(&mut self) -> (SwChromeSink<'_>, &mut FontSystem) {
+        (
+            SwChromeSink {
+                glyph_cache: self.glyph_cache,
+                pixels: self.surface.pixels,
+                width: self.surface.width,
+                height: self.surface.height,
+                surface_alpha: self.surface.surface_alpha,
+            },
+            self.font_system,
+        )
+    }
+
     pub(super) fn paint(
         &mut self,
         overlay: Overlay,
         layout: &FrameLayout,
     ) {
-        self.surface.paint_spans(overlay.rects);
-        for label in overlay.labels {
-            self.paint_label(label, layout, overlay.text_band);
-        }
+        let (mut sink, fonts) = self.sink_and_fonts();
+        renderer41::paint::paint_overlay(&mut sink, fonts, overlay, layout);
     }
 
     pub(super) fn paint_label(
@@ -83,46 +78,17 @@ impl<'a> OverlayPainter<'a> {
         layout: &FrameLayout,
         text_band: Option<(f32, f32)>,
     ) {
-        let glyphs = self.font_system.shape_plain_row(&label.cells);
-        for glyph in glyphs {
-            let raster = self.glyph_cache.get_or_rasterize(
-                self.font_system,
-                font41::GlyphRasterRequest::unscaled(
-                    &glyph,
-                    [label.color.red, label.color.green, label.color.blue],
-                ),
-            );
-            let Some(placed) = renderer41::text::place_overlay_glyph(
-                &label,
-                &glyph,
-                renderer41::text::GlyphRaster {
-                    size: [raster.width, raster.height],
-                    bearing: [raster.bearing_x, raster.bearing_y],
-                    ink_rows: raster.ink_rows,
-                    is_color: raster.is_color,
-                },
-                layout,
-                text_band,
-                self.font_system.cell_height() as f32,
-            ) else {
-                continue;
-            };
-            blit_glyph_region_with_alpha(
-                self.surface.pixels,
-                self.surface.width,
-                self.surface.height,
-                GlyphBlit {
-                    x: (placed.x, placed.sample_x),
-                    y: (placed.y, placed.sample_y),
-                    sample_bounds: placed.sample_bounds,
-                    sampling: placed.sampling,
-                    shear: (0.0, 0.0),
-                },
-                &raster,
-                label.color,
-                self.surface.surface_alpha,
-            );
-        }
+        let (mut sink, fonts) = self.sink_and_fonts();
+        renderer41::paint::paint_overlay_label(&mut sink, fonts, &label, layout, text_band);
+    }
+
+    pub(super) fn paint_command_editor(
+        &mut self,
+        completion: Vec<CompletionPaint>,
+        layout: &FrameLayout,
+    ) {
+        let (mut sink, fonts) = self.sink_and_fonts();
+        renderer41::paint::paint_command_editor(&mut sink, fonts, completion, layout);
     }
 }
 

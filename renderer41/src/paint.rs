@@ -24,9 +24,23 @@ use crate::layout::text_cursor;
 use crate::text::blend;
 use crate::text::resolve_cell_colors;
 
+mod chrome;
 mod image_coverage;
 mod tab_bar;
 
+pub use chrome::CachedGlyph;
+pub use chrome::ChromePaintSink;
+pub use chrome::ChromeRectMode;
+pub use chrome::GlyphLookup;
+pub use chrome::paint_card_spans;
+pub use chrome::paint_chrome_label;
+pub use chrome::paint_command_editor;
+pub use chrome::paint_overlay;
+pub use chrome::paint_overlay_label;
+pub use chrome::paint_overlay_label_unchecked;
+pub use chrome::paint_status_line_chrome;
+pub use chrome::paint_tab_bar_layer;
+pub use chrome::paint_tab_tooltip;
 pub use image_coverage::ImageCoverage;
 pub use image_coverage::ImageCoverageBand;
 pub use tab_bar::ChromeRect;

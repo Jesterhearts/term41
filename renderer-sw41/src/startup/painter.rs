@@ -26,7 +26,6 @@ use renderer41::frame_state::terminal_cursor_blinks;
 use renderer41::layout::FrameLayout;
 use renderer41::layout::order_image_layers;
 use renderer41::layout::terminal_block_y_offset_rows;
-use renderer41::overlay::CompletionPaint;
 use renderer41::paint::blink_animation_enabled;
 use renderer41::paint::row_blink_attrs;
 use renderer41::row_cache::RowChanges;
@@ -625,14 +624,7 @@ pub(super) fn paint_overlay_passes(
                 }
             }
             OverlayPass::Layer(OverlayLayer::Overlay) => {
-                for paint in scene.overlay.completion.drain(..) {
-                    match paint {
-                        CompletionPaint::Rects(rects) => painter.surface.paint_spans(rects),
-                        CompletionPaint::Label { label, .. } => {
-                            painter.paint_label(label, layout, None)
-                        }
-                    }
-                }
+                painter.paint_command_editor(std::mem::take(&mut scene.overlay.completion), layout);
                 if let Some(menu) = scene.overlay.tab_menu.take() {
                     painter.paint(menu, &scene.chrome_layout);
                 }

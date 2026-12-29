@@ -727,14 +727,7 @@ fn paint_single_pane(
         for label in terminal_ghost {
             local_overlay.paint_label(label, &layout, None);
         }
-        for paint in completion {
-            match paint {
-                CompletionPaint::Rects(rects) => local_overlay.surface.paint_spans(rects),
-                CompletionPaint::Label { label, .. } => {
-                    local_overlay.paint_label(label, &layout, None)
-                }
-            }
-        }
+        local_overlay.paint_command_editor(completion, &layout);
     }
 
     let image_tooltip = image_tooltip_pointer.and_then(|(px, py)| {
