@@ -20,13 +20,23 @@ use super::Placement;
 use super::decode_outline;
 use super::word;
 use crate::colr_math::Gradient;
+use crate::colr_math::clip_box_i16;
 use crate::colr_math::palette_records;
 use crate::colr_math::record_rgba;
+use crate::colr_walk::DEFAULT_MAX_DEPTH;
+use crate::colr_walk::DEFAULT_MAX_PAINTS;
+use crate::colr_walk::WalkLimits;
+use crate::colr_walk::walk_colr_v1_base;
 
-const MAX_PAINTS: usize = 1024;
 const MAX_LAYERS: usize = 256;
 const MAX_STOPS: usize = 1024;
-const MAX_DEPTH: usize = 32;
+const CUSTOM_GLYPH_WALK_LIMITS: WalkLimits = WalkLimits {
+    max_depth: DEFAULT_MAX_DEPTH,
+    max_paints: DEFAULT_MAX_PAINTS,
+    allow_variations: false,
+    allow_empty_layers: false,
+    abort_on_invalid: true,
+};
 
 #[derive(Debug, PartialEq)]
 pub(super) struct ColorGlyph {
@@ -181,24 +191,31 @@ pub(super) fn decode(
         palette(cpal).ok_or(INVALID)?
     };
     let mut builder = Builder {
-        table,
         palette,
         layers: Vec::new(),
         clips: Vec::new(),
-        visiting: Vec::new(),
+        transform: Transform::identity(),
         uses_foreground: false,
-        paints_left: MAX_PAINTS,
         stops_left: MAX_STOPS,
         points_left: 65536,
         outlines: &outlines,
     };
     let bounds = if version == 0 {
-        builder.v0().ok_or(INVALID)?;
+        builder.v0(&table).ok_or(INVALID)?;
         None
     } else {
-        builder.validate_lists().ok_or(INVALID)?;
-        builder.base(0, Transform::identity()).ok_or(INVALID)?;
-        builder.bounds(0).and_then(rect)
+        paint::validate_lists(&table, &outlines).ok_or(INVALID)?;
+        if walk_colr_v1_base(
+            &table,
+            GlyphId::new(0),
+            CUSTOM_GLYPH_WALK_LIMITS,
+            &mut builder,
+        )
+        .is_break()
+        {
+            return Err(INVALID);
+        }
+        clip_box_i16(&table, GlyphId::new(0)).and_then(rect)
     };
     if builder.layers.is_empty() {
         return Err(INVALID);
@@ -227,14 +244,12 @@ pub(super) fn decode(
 }
 
 struct Builder<'a> {
-    table: Colr<'a>,
     outlines: &'a [Box<[super::Point]>],
     palette: Vec<[u8; 4]>,
     clips: Vec<Clip>,
     layers: Vec<Layer>,
-    visiting: Vec<usize>,
+    transform: Transform,
     uses_foreground: bool,
-    paints_left: usize,
     stops_left: usize,
     points_left: usize,
 }
@@ -280,11 +295,14 @@ impl Builder<'_> {
         Some(())
     }
 
-    fn v0(&mut self) -> Option<()> {
-        let bases = self.table.base_glyph_records()?.ok()?;
-        let records = self.table.layer_records()?.ok()?;
-        let base_start = self.table.base_glyph_records_offset().offset().to_u32() as usize;
-        let layer_start = self.table.layer_records_offset().offset().to_u32() as usize;
+    fn v0(
+        &mut self,
+        table: &Colr<'_>,
+    ) -> Option<()> {
+        let bases = table.base_glyph_records()?.ok()?;
+        let records = table.layer_records()?.ok()?;
+        let base_start = table.base_glyph_records_offset().offset().to_u32() as usize;
+        let layer_start = table.layer_records_offset().offset().to_u32() as usize;
         if base_start < 14
             || layer_start < 14
             || (base_start < layer_start + size_of_val(records)
@@ -305,12 +323,12 @@ impl Builder<'_> {
         {
             return None;
         }
-        let layers = self.table.v0_base_glyph(GlyphId::new(0))?;
+        let layers = table.v0_base_glyph(GlyphId::new(0))?;
         if layers.len() > MAX_LAYERS {
             return None;
         }
         for index in layers {
-            let (id, entry) = self.table.v0_layer(index)?;
+            let (id, entry) = table.v0_layer(index)?;
             let color = self.color(entry, 1.)?;
             let transform = Transform::identity();
             self.clips.push(Clip {

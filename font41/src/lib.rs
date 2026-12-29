@@ -25,6 +25,7 @@ mod color_raster;
 mod color_tables;
 mod colr;
 mod colr_math;
+mod colr_walk;
 mod drcs;
 mod families;
 pub mod glyph;

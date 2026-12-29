@@ -9,17 +9,13 @@
 
 #![allow(clippy::too_many_arguments)]
 
-use std::collections::HashSet;
+use std::ops::ControlFlow;
 
 use read_fonts::FontRef;
 use read_fonts::TableProvider;
-use read_fonts::tables::colr::ColorLine;
-use read_fonts::tables::colr::ColorStop;
-use read_fonts::tables::colr::Colr;
 use read_fonts::tables::colr::CompositeMode;
 use read_fonts::tables::colr::Extend;
 use read_fonts::tables::colr::Paint;
-use read_fonts::tables::colr::VarColorLine;
 use read_fonts::tables::cpal::ColorRecord;
 use read_fonts::tables::loca::Loca;
 use read_fonts::types::GlyphId;
@@ -40,10 +36,15 @@ use crate::color_math::ColrStop;
 use crate::color_math::apply_alpha;
 use crate::color_raster::composite_gradient;
 use crate::colr_math::Gradient;
-use crate::colr_math::match_paint;
-use crate::colr_math::paint_affine;
 use crate::colr_math::palette_records;
 use crate::colr_math::record_rgba;
+use crate::colr_walk::ColorLineKind;
+use crate::colr_walk::ColrPaintSink;
+use crate::colr_walk::ColrWalker;
+use crate::colr_walk::DEFAULT_MAX_DEPTH;
+use crate::colr_walk::DEFAULT_MAX_PAINTS;
+use crate::colr_walk::WalkLimits;
+use crate::colr_walk::walk_colr_v1_base;
 use crate::outline::collect_outline;
 use crate::outline::map_point;
 use crate::outline::outline_path;
@@ -52,6 +53,13 @@ use crate::rasterize::centered_color_origin;
 use crate::rasterize::hhea_vertical_metrics;
 
 const MAX_COLR_PIXELS: u32 = 1024 * 1024;
+const FONT_WALK_LIMITS: WalkLimits = WalkLimits {
+    max_depth: DEFAULT_MAX_DEPTH,
+    max_paints: DEFAULT_MAX_PAINTS,
+    allow_variations: true,
+    allow_empty_layers: true,
+    abort_on_invalid: false,
+};
 
 pub(crate) fn has_color_glyph(
     font: &FontRef<'_>,
@@ -87,8 +95,8 @@ pub fn rasterize_colr(
 ) -> Option<RasterizedGlyph> {
     let colr = font.colr().ok()?;
     let glyph = GlyphId::new(glyph_id.into());
-    let root = colr.v1_base_glyph(glyph);
-    let layers = if root.is_none() {
+    let has_v1 = colr.v1_base_glyph(glyph).is_some();
+    let layers = if !has_v1 {
         Some(colr.v0_base_glyph(glyph)?)
     } else {
         None
@@ -109,7 +117,6 @@ pub fn rasterize_colr(
         ascent,
     )?;
     let mut painter = Painter {
-        colr,
         palette,
         loca,
         glyf,
@@ -121,17 +128,12 @@ pub fn rasterize_colr(
         layout_scale,
         current_path: None,
         outer_paths: Vec::new(),
-        visited: HashSet::new(),
-        paint_depth: 0,
-        paints_left: 1024,
     };
-    if let Some((root, id)) = root {
-        painter.current_path = clip_box_path(&painter.colr, glyph, layout.base_transform);
-        painter.visited.insert(id);
-        painter.paint(&root);
+    if has_v1 {
+        let _ = walk_colr_v1_base(&colr, glyph, FONT_WALK_LIMITS, &mut painter);
     } else if let Some(layers) = layers {
         for index in layers {
-            if let Some((layer, palette_index)) = painter.colr.v0_layer(index) {
+            if let Some((layer, palette_index)) = colr.v0_layer(index) {
                 painter.paint_colr_v0_layer(layer.to_u16(), palette_index);
             }
         }
@@ -192,20 +194,19 @@ fn colr_layout(
 }
 
 fn clip_box_path(
-    colr: &Colr<'_>,
-    glyph: GlyphId,
+    [left, bottom, right, top]: [i16; 4],
     transform: Transform,
 ) -> Option<Path> {
-    let bounds = colr.v1_clip_box(glyph)?;
-    let left = bounds.x_min().to_i16() as f32;
-    let right = bounds.x_max().to_i16() as f32;
-    let bottom = bounds.y_min().to_i16() as f32;
-    let top = bounds.y_max().to_i16() as f32;
-    PathBuilder::from_rect(Rect::from_ltrb(left, bottom, right, top)?).transform(transform)
+    PathBuilder::from_rect(Rect::from_ltrb(
+        left as f32,
+        bottom as f32,
+        right as f32,
+        top as f32,
+    )?)
+    .transform(transform)
 }
 
 struct Painter<'a> {
-    colr: Colr<'a>,
     palette: ColrPalette<'a>,
     loca: Loca<'a>,
     glyf: read_fonts::tables::glyf::Glyf<'a>,
@@ -215,175 +216,129 @@ struct Painter<'a> {
     /// Base clip box or the current `PaintGlyph` outline.
     current_path: Option<Path>,
     outer_paths: Vec<Path>,
-    /// Paint ids we've already walked - cycle guard for `PaintColrGlyph`.
-    visited: HashSet<usize>,
-    paint_depth: usize,
-    paints_left: usize,
 }
 
-impl Painter<'_> {
-    fn paint(
+impl<'a> ColrPaintSink<'a> for Painter<'_> {
+    fn solid(
         &mut self,
-        paint: &Paint<'_>,
-    ) {
-        if self.paint_depth >= 32 || self.paints_left == 0 {
-            return;
+        palette_index: u16,
+        alpha: f32,
+    ) -> ControlFlow<()> {
+        let rgba = apply_alpha(palette_color(&self.palette, palette_index), alpha);
+        self.fill_current_solid(rgba);
+        ControlFlow::Continue(())
+    }
+
+    fn linear_gradient(
+        &mut self,
+        points: [[f32; 2]; 3],
+        line: ColorLineKind<'a>,
+    ) -> ControlFlow<()> {
+        if let Some(path) = self.current_path.clone() {
+            let stops = convert_color_stops(&line, &self.palette);
+            self.fill_linear_gradient(&path, stops, line.extend(), points);
         }
-        self.paint_depth += 1;
-        self.paints_left -= 1;
-        self.paint_inner(paint);
-        self.paint_depth -= 1;
+        ControlFlow::Continue(())
     }
 
-    fn paint_inner(
+    fn radial_gradient(
         &mut self,
-        paint: &Paint<'_>,
-    ) {
-        match_paint! {
-            paint, self.paint_transformed(paint);
-            ColrLayers => |p| {
-                let first = p.first_layer_index() as usize;
-                let count = p.num_layers() as usize;
-                for i in 0..count {
-                    let Some((sub, id)) = self.colr.v1_layer(first + i) else {
-                        continue;
-                    };
-                    if !self.visited.insert(id) {
-                        continue;
-                    }
-                    self.paint(&sub);
-                    self.visited.remove(&id);
-                }
-            }
-            Solid | VarSolid => |p| {
-                let rgba = apply_alpha(
-                    palette_color(&self.palette, p.palette_index()),
-                    p.alpha().to_f32(),
-                );
-                self.fill_current_solid(rgba);
-            }
-            LinearGradient | VarLinearGradient => |p| {
-                let path = match &self.current_path {
-                    Some(p) => p.clone(),
-                    None => return,
-                };
-                let Ok(line) = p.color_line() else { return };
-                self.fill_linear_gradient(
-                    &path,
-                    line.stops(&self.palette),
-                    line.extend(),
-                    [
-                        [p.x0().to_i16() as f32, p.y0().to_i16() as f32],
-                        [p.x1().to_i16() as f32, p.y1().to_i16() as f32],
-                        [p.x2().to_i16() as f32, p.y2().to_i16() as f32],
-                    ],
-                );
-            }
-            RadialGradient | VarRadialGradient => |p| {
-                let path = match &self.current_path {
-                    Some(p) => p.clone(),
-                    None => return,
-                };
-                let Ok(line) = p.color_line() else { return };
-                if let Some(inverse) = self.transform.invert() {
-                    let gradient = Gradient::Radial {
-                        start: [p.x0().to_i16().into(), p.y0().to_i16().into(), p.radius0().to_u16().into()],
-                        end: [p.x1().to_i16().into(), p.y1().to_i16().into(), p.radius1().to_u16().into()],
-                    };
-                    self.fill_gradient(&path, &line.stops(&self.palette), line.extend(), &gradient, inverse);
-                }
-            }
-            SweepGradient | VarSweepGradient => |p| {
-                let path = match &self.current_path {
-                    Some(p) => p.clone(),
-                    None => return,
-                };
-                let Ok(line) = p.color_line() else { return };
-                if let Some(inverse) = self.transform.invert() {
-                    let gradient = Gradient::sweep(
-                        [p.center_x().to_i16().into(), p.center_y().to_i16().into()],
-                        p.start_angle().to_f32(), p.end_angle().to_f32(),
-                    );
-                    self.fill_gradient(&path, &line.stops(&self.palette), line.extend(), &gradient, inverse);
-                }
-            }
-            Glyph => |p| {
-                if let Ok(sub) = p.paint() {
-                    self.paint_glyph(p.glyph_id().to_u16() as u32, &sub);
-                }
-            }
-            Glyph2 => |p| {
-                if let Ok(sub) = p.paint() {
-                    self.paint_glyph(p.glyph_id().to_u32(), &sub);
-                }
-            }
-            ColrGlyph => |p| {
-                let gid = GlyphId::new(p.glyph_id().to_u16() as u32);
-                let Some((sub, id)) = self.colr.v1_base_glyph(gid) else {
-                    return;
-                };
-                if !self.visited.insert(id) {
-                    return;
-                }
-                if let Some(path) = clip_box_path(&self.colr, gid, self.transform) {
-                    self.paint_in_path(path, &sub);
-                } else {
-                    self.paint(&sub);
-                }
-                self.visited.remove(&id);
-            }
-            Composite => |p| {
-                let Ok(backdrop) = p.backdrop_paint() else {
-                    return;
-                };
-                let Ok(source) = p.source_paint() else {
-                    return;
-                };
-                self.paint_composite(&backdrop, &source, p.composite_mode());
-            }
+        start: [f32; 3],
+        end: [f32; 3],
+        line: ColorLineKind<'a>,
+    ) -> ControlFlow<()> {
+        if let Some(path) = self.current_path.clone()
+            && let Some(inverse) = self.transform.invert()
+        {
+            let stops = convert_color_stops(&line, &self.palette);
+            let gradient = Gradient::Radial { start, end };
+            self.fill_gradient(&path, &stops, line.extend(), &gradient, inverse);
         }
+        ControlFlow::Continue(())
     }
 
-    fn paint_transformed(
+    fn sweep_gradient(
         &mut self,
-        paint: &Paint<'_>,
-    ) {
-        let Some(([xx, yx, xy, yy, dx, dy], child)) = paint_affine(paint) else {
-            return;
-        };
-        let parent = self.transform;
-        self.transform = parent.pre_concat(Transform::from_row(xx, yx, xy, yy, dx, dy));
-        self.paint(&child);
-        self.transform = parent;
+        gradient: Gradient,
+        line: ColorLineKind<'a>,
+    ) -> ControlFlow<()> {
+        if let Some(path) = self.current_path.clone()
+            && let Some(inverse) = self.transform.invert()
+        {
+            let stops = convert_color_stops(&line, &self.palette);
+            self.fill_gradient(&path, &stops, line.extend(), &gradient, inverse);
+        }
+        ControlFlow::Continue(())
     }
 
-    fn paint_glyph(
+    fn glyph(
         &mut self,
         glyph_id: u32,
-        paint: &Paint<'_>,
-    ) {
+        child: Paint<'a>,
+        walker: &mut ColrWalker<'_, 'a>,
+    ) -> ControlFlow<()> {
         // The outline renderer uses 16-bit glyph IDs. Skip larger IDs rather
         // than truncating them and drawing an unrelated glyph.
         let Ok(glyph_id) = u16::try_from(glyph_id) else {
-            return;
+            return ControlFlow::Continue(());
         };
         let Some(path) = self.extract_outline(glyph_id) else {
-            return;
+            return ControlFlow::Continue(());
         };
-        self.paint_in_path(path, paint);
+        self.paint_in_path(path, |painter| walker.walk_paint(child, painter))
     }
 
+    fn colr_glyph(
+        &mut self,
+        clip_box: Option<[i16; 4]>,
+        child: Paint<'a>,
+        walker: &mut ColrWalker<'_, 'a>,
+    ) -> ControlFlow<()> {
+        if let Some(path) = clip_box.and_then(|bounds| clip_box_path(bounds, self.transform)) {
+            self.paint_in_path(path, |painter| walker.walk_paint(child, painter))
+        } else {
+            walker.walk_paint(child, self)
+        }
+    }
+
+    fn transform(
+        &mut self,
+        local: Transform,
+        child: Paint<'a>,
+        walker: &mut ColrWalker<'_, 'a>,
+    ) -> ControlFlow<()> {
+        let parent = self.transform;
+        self.transform = parent.pre_concat(local);
+        let result = walker.walk_paint(child, self);
+        self.transform = parent;
+        result
+    }
+
+    fn composite(
+        &mut self,
+        backdrop: Paint<'a>,
+        source: Paint<'a>,
+        mode: CompositeMode,
+        walker: &mut ColrWalker<'_, 'a>,
+    ) -> ControlFlow<()> {
+        self.paint_composite(backdrop, source, mode, walker);
+        ControlFlow::Continue(())
+    }
+}
+
+impl Painter<'_> {
     fn paint_in_path(
         &mut self,
         path: Path,
-        paint: &Paint<'_>,
-    ) {
+        draw: impl FnOnce(&mut Self) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         let nested = self.current_path.is_some();
         if let Some(parent) = self.current_path.replace(path) {
             self.outer_paths.push(parent);
         }
-        self.paint(paint);
+        let result = draw(self);
         self.current_path = if nested { self.outer_paths.pop() } else { None };
+        result
     }
 
     fn paint_colr_v0_layer(
@@ -489,16 +444,17 @@ impl Painter<'_> {
         );
     }
 
-    fn paint_composite(
+    fn paint_composite<'a>(
         &mut self,
-        backdrop: &Paint<'_>,
-        source: &Paint<'_>,
+        backdrop: Paint<'a>,
+        source: Paint<'a>,
         mode: CompositeMode,
+        walker: &mut ColrWalker<'_, 'a>,
     ) {
-        let Some(mut composed) = self.paint_to_layer(backdrop) else {
+        let Some(mut composed) = self.paint_to_layer(backdrop, walker) else {
             return;
         };
-        let Some(source) = self.paint_to_layer(source) else {
+        let Some(source) = self.paint_to_layer(source, walker) else {
             return;
         };
         composed.draw_pixmap(
@@ -527,13 +483,14 @@ impl Painter<'_> {
         );
     }
 
-    fn paint_to_layer(
+    fn paint_to_layer<'a>(
         &mut self,
-        paint: &Paint<'_>,
+        paint: Paint<'a>,
+        walker: &mut ColrWalker<'_, 'a>,
     ) -> Option<Pixmap> {
         let layer = Pixmap::new(self.pixmap.width(), self.pixmap.height())?;
         let parent = std::mem::replace(&mut self.pixmap, layer);
-        self.paint(paint);
+        let _ = walker.walk_paint(paint, self);
         Some(std::mem::replace(&mut self.pixmap, parent))
     }
 
@@ -582,49 +539,18 @@ fn palette_color(
         .map_or([0, 0, 0, 0xFF], record_rgba)
 }
 
-trait GradientStops {
-    fn stops(
-        &self,
-        palette: &ColrPalette<'_>,
-    ) -> Vec<ColrStop>;
-}
-
-impl GradientStops for ColorLine<'_> {
-    fn stops(
-        &self,
-        palette: &ColrPalette<'_>,
-    ) -> Vec<ColrStop> {
-        convert_color_stops(self.color_stops().iter().copied(), palette)
-    }
-}
-
-impl GradientStops for VarColorLine<'_> {
-    fn stops(
-        &self,
-        palette: &ColrPalette<'_>,
-    ) -> Vec<ColrStop> {
-        let default_stops = self.color_stops().iter().map(|stop| ColorStop {
-            stop_offset: stop.stop_offset,
-            palette_index: stop.palette_index,
-            alpha: stop.alpha,
-        });
-        convert_color_stops(default_stops, palette)
-    }
-}
-
 fn convert_color_stops(
-    stops: impl Iterator<Item = ColorStop>,
+    line: &ColorLineKind<'_>,
     palette: &ColrPalette<'_>,
 ) -> Vec<ColrStop> {
-    let mut stops: Vec<_> = stops
-        .map(|stop| ColrStop {
-            position: stop.stop_offset().to_f32(),
-            rgba: apply_alpha(
-                palette_color(palette, stop.palette_index()),
-                stop.alpha().to_f32(),
-            ),
-        })
-        .collect();
+    let mut stops = Vec::with_capacity(line.actual_stops());
+    let _ = line.try_for_each_stop(|stop| {
+        stops.push(ColrStop {
+            position: stop.offset,
+            rgba: apply_alpha(palette_color(palette, stop.palette_index), stop.alpha),
+        });
+        ControlFlow::Continue(())
+    });
     // Equal positions form sharp transitions, so preserve their table order.
     stops.sort_by(|left, right| left.position.total_cmp(&right.position));
     stops
@@ -668,8 +594,11 @@ fn composite_blend_mode(mode: CompositeMode) -> BlendMode {
 mod tests {
     use read_fonts::FontData;
     use read_fonts::FontRead;
+    use read_fonts::tables::colr::ColorLine;
+    use read_fonts::tables::colr::VarColorLine;
 
     use super::*;
+    use crate::colr_walk::walk_colr_v1;
 
     fn color_record([red, green, blue, alpha]: [u8; 4]) -> ColorRecord {
         ColorRecord {
@@ -696,8 +625,8 @@ mod tests {
     #[test]
     fn nested_transforms_restore_the_parent_before_painting_siblings() {
         let font = FontRef::new(include_bytes!("../resources/fonts/colr-clip-test.ttf")).unwrap();
+        let colr = font.colr().unwrap();
         let mut painter = Painter {
-            colr: font.colr().unwrap(),
             palette: ColrPalette {
                 entries: &[[255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]].map(color_record),
                 foreground: [0; 4],
@@ -709,9 +638,6 @@ mod tests {
             layout_scale: [1.0; 2],
             current_path: None,
             outer_paths: Vec::new(),
-            visited: HashSet::new(),
-            paint_depth: 0,
-            paints_left: 1024,
         };
         let layered = [
             14, 0, 0, 8, 0x03, 0x20, 0, 0, // Translate by (800, 0).
@@ -726,8 +652,18 @@ mod tests {
             10, 0, 0, 6, 0, 3, // Same outline, without either transform.
             2, 0, 2, 0x40, 0, // Opaque green.
         ];
-        painter.paint(&Paint::read(FontData::new(&layered)).unwrap());
-        painter.paint(&Paint::read(FontData::new(&untransformed)).unwrap());
+        let _ = walk_colr_v1(
+            &colr,
+            Paint::read(FontData::new(&layered)).unwrap(),
+            FONT_WALK_LIMITS,
+            &mut painter,
+        );
+        let _ = walk_colr_v1(
+            &colr,
+            Paint::read(FontData::new(&untransformed)).unwrap(),
+            FONT_WALK_LIMITS,
+            &mut painter,
+        );
 
         for (index, &pixel) in painter.pixmap.data().as_chunks::<4>().0.iter().enumerate() {
             let (x, y) = (index % 64, index / 64);
@@ -759,13 +695,16 @@ mod tests {
             variable.extend(record);
             variable.extend([0xff; 4]); // No variation for this stop.
         }
-        let fixed = ColorLine::read(FontData::new(&fixed)).unwrap();
-        let variable = VarColorLine::read(FontData::new(&variable)).unwrap();
+        let fixed = ColorLineKind::Fixed(ColorLine::read(FontData::new(&fixed)).unwrap());
+        let variable = ColorLineKind::Var(VarColorLine::read(FontData::new(&variable)).unwrap());
         let palette = ColrPalette {
             entries: &[[255, 0, 0, 255], [0, 0, 255, 255]].map(color_record),
             foreground: [0, 255, 0, 200],
         };
-        for stops in [fixed.stops(&palette), variable.stops(&palette)] {
+        for stops in [
+            convert_color_stops(&fixed, &palette),
+            convert_color_stops(&variable, &palette),
+        ] {
             let stops: Vec<_> = stops
                 .iter()
                 .map(|stop| (stop.position, stop.rgba))
@@ -790,7 +729,6 @@ mod tests {
         for extend in [Extend::Pad, Extend::Repeat, Extend::Reflect] {
             for (end_angle, end_stop) in [(0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
                 let mut painter = Painter {
-                    colr: font.colr().unwrap(),
                     palette: ColrPalette {
                         entries: &[],
                         foreground: [0; 4],
@@ -802,9 +740,6 @@ mod tests {
                     layout_scale: [1.0; 2],
                     current_path: None,
                     outer_paths: Vec::new(),
-                    visited: HashSet::new(),
-                    paint_depth: 0,
-                    paints_left: 1024,
                 };
                 let stops = vec![
                     ColrStop {
@@ -856,7 +791,6 @@ mod tests {
             let width = (4.0 * sx) as i32;
             let height = (4.0 * sy) as i32;
             let mut painter = Painter {
-                colr: font.colr().unwrap(),
                 palette: ColrPalette {
                     entries: &[],
                     foreground: [0; 4],
@@ -868,9 +802,6 @@ mod tests {
                 layout_scale,
                 current_path: None,
                 outer_paths: Vec::new(),
-                visited: HashSet::new(),
-                paint_depth: 0,
-                paints_left: 1024,
             };
             let mut path = PathBuilder::new();
             path.push_rect(Rect::from_xywh(0.0, 0.0, width as f32, height as f32).unwrap());

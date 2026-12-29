@@ -3,9 +3,24 @@
 use std::f32::consts::PI;
 use std::f32::consts::TAU;
 
+use read_fonts::tables::colr::Colr;
 use read_fonts::tables::colr::Paint;
 use read_fonts::tables::cpal::ColorRecord;
 use read_fonts::tables::cpal::Cpal;
+use read_fonts::types::GlyphId;
+
+pub(crate) fn clip_box_i16(
+    colr: &Colr<'_>,
+    glyph: GlyphId,
+) -> Option<[i16; 4]> {
+    let bounds = colr.v1_clip_box(glyph)?;
+    Some([
+        bounds.x_min().to_i16(),
+        bounds.y_min().to_i16(),
+        bounds.x_max().to_i16(),
+        bounds.y_max().to_i16(),
+    ])
+}
 
 /// The terminal uses palette zero. A truncated palette leaves missing entries
 /// to the standalone renderer's fallback; glossary decoding validates its
