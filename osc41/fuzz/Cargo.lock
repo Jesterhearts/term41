@@ -416,7 +416,6 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "osc41",
- "sized-text41",
  "vte-mode41",
  "vtepp",
 ]
@@ -637,10 +636,6 @@ name = "siphasher"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
-
-[[package]]
-name = "sized-text41"
-version = "0.3.1"
 
 [[package]]
 name = "smol_str"

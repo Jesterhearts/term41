@@ -1,4 +1,4 @@
-use sized_text41::parse;
+use osc41::sized_text::parse;
 use smol_str::SmolStr;
 use unicode_segmentation::UnicodeSegmentation;
 

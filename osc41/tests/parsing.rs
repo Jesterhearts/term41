@@ -140,14 +140,17 @@ fn oversized_fields_are_rejected_without_allocating() {
         assert_eq!(osc41::directory::parse_absolute_or_file(bytes), None);
         assert_eq!(osc41::hyperlink::parse(bytes), HyperlinkAction::Clear);
         assert_eq!(osc41::parse_title(bytes), None);
-        assert_eq!(sized_text41::parse(bytes), None);
+        assert_eq!(osc41::sized_text::parse(bytes), None);
     });
     assert_eq!(heap.count_total, 0);
 }
 
 #[test]
 fn oversized_strings_cancel_once_and_recover_with_bounded_heap() {
-    assert_eq!(sized_text41::MAX_PAYLOAD_BYTES, vtepp::STRING_PREFIX_LEN);
+    assert_eq!(
+        osc41::sized_text::MAX_PAYLOAD_BYTES,
+        vtepp::STRING_PREFIX_LEN
+    );
     let input = format!("\x1b]66;{}\x07\x1b]2;ok\x07", "a".repeat(1 << 20));
     for chunk in [1, 4096, input.len()] {
         let mut parser = Parser::with_command_limit(TextMode::Utf8, |kind, prefix| match kind {

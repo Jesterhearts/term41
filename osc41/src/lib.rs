@@ -12,6 +12,7 @@ pub mod color;
 pub mod directory;
 pub mod hyperlink;
 pub mod iterm;
+pub mod sized_text;
 
 /// Decode standard base64 with or without padding.
 pub fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {

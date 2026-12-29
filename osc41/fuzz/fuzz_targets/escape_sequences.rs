@@ -38,12 +38,12 @@ fn check_payload(data: &[u8]) {
         assert!(!uri.is_empty() && uri.len() <= osc41::hyperlink::MAX_URI_BYTES);
         assert!(uri.chars().all(osc41::is_metadata_character));
     }
-    if let Some(command) = sized_text41::parse(data) {
+    if let Some(command) = osc41::sized_text::parse(data) {
         assert!((1..=7).contains(&command.size.rows()));
         assert!(command.width <= 7);
         assert!(!command.text.chars().any(char::is_control));
         // A single invalid byte can become a three-byte replacement character.
-        assert!((1..=3 * sized_text41::MAX_TEXT_BYTES).contains(&command.text.len()));
+        assert!((1..=3 * osc41::sized_text::MAX_TEXT_BYTES).contains(&command.text.len()));
     }
 }
 

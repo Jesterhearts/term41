@@ -3354,7 +3354,6 @@ dependencies = [
  "icu_properties",
  "image41",
  "percent-encoding",
- "sized-text41",
  "vte-mode41",
  "vtepp",
 ]
@@ -4805,10 +4804,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
-name = "sized-text41"
-version = "0.3.1"
-
-[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5219,7 +5214,6 @@ dependencies = [
  "pty-pipe41",
  "regex-automata",
  "serde",
- "sized-text41",
  "smol_str 0.3.7",
  "tar",
  "tokio",

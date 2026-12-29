@@ -59,13 +59,13 @@ fn main() {
         },
     );
     measure("sized text", b"66;s=3:n=1:d=2;hello", |data| {
-        black_box(sized_text41::parse(data));
+        black_box(osc41::sized_text::parse(data));
     });
     measure(
         "invalid UTF-8",
         &[&b"66;;"[..], &[0xff; 4096]].concat(),
         |data| {
-            black_box(sized_text41::parse(data));
+            black_box(osc41::sized_text::parse(data));
         },
     );
     for len in [16384, 65536, 262144, 1048576] {

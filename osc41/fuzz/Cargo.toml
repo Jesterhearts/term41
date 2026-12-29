@@ -20,6 +20,5 @@ test  = false
 [dependencies]
 libfuzzer-sys = "0.4.12"
 osc41         = { path = "..", version = "0.3.1" }
-sized-text41  = { path = "../../sized-text41", version = "0.3.1" }
 vte-mode41    = { path = "../../vte-mode41", version = "0.3.1" }
 vtepp         = { path = "../../vtepp", version = "0.3.1" }

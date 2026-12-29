@@ -3,8 +3,8 @@
 `vtepp` assembles strings across reads. Use `osc41::command_limit(prefix)` for OSC strings in the
 callback passed to `Parser::with_command_limit`. Choose APC limits in the caller; `terminal41` sets
 its APC limits for graphics and glyphs. `osc41` parses the arguments of OSC 0, 1, 2, 7, 8 and the
-metadata and queries in 1337. `sized-text41` takes the complete OSC 66 payload, including `66;`.
-Neither parser changes terminal state.
+metadata and queries in 1337, while `osc41::sized_text` takes the complete OSC 66 payload, including
+`66;`. Neither parser changes terminal state.
 
 The terminal reads up to 4096 bytes per slice. Its worker checks the batch deadline after each
 completed OSC or APC and yields when the budget expires. This is cooperative: one action can run
@@ -15,7 +15,7 @@ past the deadline. Even a discarded string must be scanned for its terminator.
 From the workspace root:
 
 ```sh
-cargo test -p osc41 -p sized-text41 -p vtepp -p terminal41
+cargo test -p osc41 -p vtepp -p terminal41
 cargo bench -p osc41 --bench parsing
 ```
 

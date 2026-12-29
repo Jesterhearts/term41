@@ -16,9 +16,8 @@ percent-encoding         = "2.3.2"
 vtepp.workspace          = true
 
 [dev-dependencies]
-allocation-counter     = "0.8.1"
-sized-text41.workspace = true
-vte-mode41.workspace   = true
+allocation-counter   = "0.8.1"
+vte-mode41.workspace = true
 
 [lints]
 workspace = true
