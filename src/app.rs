@@ -37,6 +37,7 @@ use crate::session;
 use crate::tab_transfer::DetachedTab;
 use crate::window_host::BackdropHost;
 use crate::window_host::TabId;
+use crate::window_host::TabLifecycleMessage;
 use crate::window_host::TabMessage;
 use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
@@ -139,6 +140,8 @@ impl InitialLaunch {
     }
 }
 
+const ALLOCATOR_RECLAIM_DELAY: Duration = Duration::from_secs(1);
+
 struct AppHost {
     launch: LaunchState,
     window_table: WindowTable,
@@ -154,6 +157,7 @@ struct AppHost {
     quit: quit::Quit,
     recording_warnings: VecDeque<String>,
     shutdown_cleanup: quit::ShutdownCleanup,
+    allocator_reclaim_at: Option<Instant>,
     start_time: Instant,
     history_writer: SharedHistoryWriter,
     exit_status: ExitCode,
@@ -227,6 +231,7 @@ impl AppHost {
             quit: quit::Quit::default(),
             recording_warnings: VecDeque::new(),
             shutdown_cleanup: quit::ShutdownCleanup::default(),
+            allocator_reclaim_at: None,
             start_time,
             history_writer: SharedHistoryWriter::new(proxy),
             exit_status: ExitCode::SUCCESS,
@@ -336,6 +341,31 @@ impl AppHost {
             && self.launch.preparing_local_windows.is_empty()
     }
 
+    // Only coarse window and tab closes schedule this debounced background
+    // purge. Aborted launches and other `runtime41::spawn_blocking` jobs are
+    // reclaimed by `runtime41`'s worker retirement hook after the 10-second
+    // idle keep-alive so launch modules stay decoupled from allocator policy.
+    fn schedule_allocator_reclaim(
+        &mut self,
+        now: Instant,
+    ) {
+        self.allocator_reclaim_at = Some(now + ALLOCATOR_RECLAIM_DELAY);
+    }
+
+    fn poll_allocator_reclaim(
+        &mut self,
+        now: Instant,
+    ) -> Option<Instant> {
+        let deadline = self.allocator_reclaim_at?;
+        if now >= deadline {
+            self.allocator_reclaim_at = None;
+            crate::allocator::reclaim_memory_async();
+            None
+        } else {
+            Some(deadline)
+        }
+    }
+
     fn close_window(
         &mut self,
         id: WindowId,
@@ -363,6 +393,7 @@ impl AppHost {
             self.moves
                 .recover_transfers_to(&mut self.window_table, address);
             self.moves.cancel_moves_from(&self.window_table, address);
+            self.schedule_allocator_reclaim(Instant::now());
         }
         if self.window_table.last_focused == Some(id) {
             self.window_table.last_focused = None;
@@ -455,6 +486,7 @@ impl AppHost {
                 self.exit_status = ExitCode::FAILURE;
                 self.window_failure_diagnostic.get_or_insert(error);
             }
+            self.schedule_allocator_reclaim(Instant::now());
         }
     }
 
@@ -1204,10 +1236,16 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 self.handle_window_lifecycle(address, event);
             }
             AppEvent::Window(address, message) => {
+                let reclaim_after = matches!(
+                    message,
+                    WindowMessage::Tab(TabLifecycleMessage::Remove { .. })
+                );
                 if let Some(host) = self.window_table.get_mut(address)
                     && let Err(error) = host.handle_message(message)
                 {
                     self.close_window(address.id, Err(error));
+                } else if reclaim_after {
+                    self.schedule_allocator_reclaim(Instant::now());
                 }
             }
             AppEvent::Tab(id, TabMessage::RecordingFinished(result)) => {
@@ -1320,8 +1358,9 @@ impl ApplicationHandler<AppEvent> for AppHost {
         } else {
             quit::ShutdownWork::default()
         };
-        let cleanup_pending =
-            self.shutdown_cleanup.pending(finishing_windows, work, now) || clipboard_pending;
+        let cleanup_pending = self.shutdown_cleanup.pending(finishing_windows, work, now)
+            || clipboard_pending
+            || crate::allocator::reclaim_in_progress();
         if finishing_windows
             && !cleanup_pending
             && self.server.as_ref().is_none_or(Server::close_if_idle)
@@ -1350,11 +1389,15 @@ impl ApplicationHandler<AppEvent> for AppHost {
             .min();
         #[cfg(target_os = "linux")]
         let deadline = deadline.into_iter().chain(focus_deadline).min();
+        let allocator_reclaim_deadline = (!finishing_windows)
+            .then(|| self.poll_allocator_reclaim(now))
+            .flatten();
         let deadline = deadline
             .into_iter()
             .chain(self.show_pending_toast())
             .chain(self.launch.next_deadline())
             .chain(self.moves.next_move_preparation_deadline())
+            .chain(allocator_reclaim_deadline)
             .min();
         let deadline = deadline
             .into_iter()
@@ -1548,5 +1591,39 @@ mod tests {
             state.toast.as_ref().unwrap().text,
             "Partial recording: session.rec"
         );
+    }
+
+    #[test]
+    fn allocator_reclaim_debounces_and_clears_once_due() {
+        let (send, _) = mpsc::channel();
+        let start = Instant::now();
+        let mut app = AppHost::new(WindowEventSender::Headless(send), None, None, start);
+        assert_eq!(app.poll_allocator_reclaim(start), None);
+
+        app.schedule_allocator_reclaim(start);
+        let half = start + ALLOCATOR_RECLAIM_DELAY / 2;
+        assert_eq!(
+            app.poll_allocator_reclaim(half),
+            Some(start + ALLOCATOR_RECLAIM_DELAY)
+        );
+
+        app.schedule_allocator_reclaim(half);
+        assert_eq!(
+            app.poll_allocator_reclaim(start + ALLOCATOR_RECLAIM_DELAY),
+            Some(half + ALLOCATOR_RECLAIM_DELAY)
+        );
+
+        assert_eq!(
+            app.poll_allocator_reclaim(half + ALLOCATOR_RECLAIM_DELAY),
+            None
+        );
+        assert_eq!(app.allocator_reclaim_at, None);
+
+        let id = WindowId::dummy();
+        app.window_table
+            .windows
+            .insert(id, crate::window_host::headless_host().0);
+        app.close_window(id, Ok(()));
+        assert!(app.allocator_reclaim_at.is_some());
     }
 }

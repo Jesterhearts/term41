@@ -257,6 +257,16 @@ impl ProcessClipboard {
     }
 }
 
+/// Prepare a clipboard worker command's environment before spawning it.
+///
+/// Removes inherited `WAYLAND_SOCKET` descriptors and strips inherited
+/// `MIMALLOC_*` variables so host-level reservation overrides cannot exceed
+/// the clipboard worker's memory ceiling.
+pub fn prepare_platform_worker_environment(command: &mut Command) {
+    utils41::scrub_allocator_env(command);
+    command.env_remove("WAYLAND_SOCKET");
+}
+
 fn start_child(
     command: &mut Command,
     deadline: Instant,
@@ -270,9 +280,9 @@ fn start_child(
 
         command.creation_flags(CREATE_NO_WINDOW);
     }
+    prepare_platform_worker_environment(command);
     prepare_platform_worker(command);
     command
-        .env_remove("WAYLAND_SOCKET")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -703,5 +713,65 @@ printf '\003\000\000\000\000ok'
             "ok"
         );
         assert_child_reaped(pid);
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use std::ffi::OsStr;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn start_child_strips_inherited_mimalloc_overrides() {
+        const ROLE: &str = "TERM41_TEST_MIMALLOC_ENV_ROLE";
+        const TEST_ARGS: [&str; 2] = [
+            "--exact",
+            "worker_process::env_tests::start_child_strips_inherited_mimalloc_overrides",
+        ];
+        let executable = std::env::current_exe().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        match std::env::var(ROLE).as_deref() {
+            Ok("worker") => {
+                assert_eq!(std::env::var_os("MIMALLOC_ARENA_RESERVE"), None);
+                assert_eq!(std::env::var_os("mimalloc_reserve_os_memory"), None);
+                assert_eq!(
+                    std::env::var_os("TERM41_KEEP_ENV").as_deref(),
+                    Some(OsStr::new("yes"))
+                );
+            }
+            Ok("broker") => {
+                assert_eq!(
+                    std::env::var_os("MIMALLOC_ARENA_RESERVE").as_deref(),
+                    Some(OsStr::new("2G"))
+                );
+                assert_eq!(
+                    std::env::var_os("mimalloc_reserve_os_memory").as_deref(),
+                    Some(OsStr::new("1G"))
+                );
+                let worker = start_child(
+                    Command::new(&executable)
+                        .args(TEST_ARGS)
+                        .env(ROLE, "worker"),
+                    deadline,
+                )
+                .unwrap();
+                let output = worker.wait_with_output().unwrap();
+                assert!(output.status.success(), "{output:?}");
+            }
+            Err(_) => {
+                let output = Command::new(&executable)
+                    .args(TEST_ARGS)
+                    .env(ROLE, "broker")
+                    .env("MIMALLOC_ARENA_RESERVE", "2G")
+                    .env("mimalloc_reserve_os_memory", "1G")
+                    .env("TERM41_KEEP_ENV", "yes")
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+            }
+            Ok(role) => panic!("unexpected test role: {role}"),
+        }
     }
 }

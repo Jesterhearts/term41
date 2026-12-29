@@ -130,6 +130,7 @@ fn start_worker(
     permissions: ScriptPermissions,
 ) -> io::Result<ScriptChild> {
     let mut command = Command::new(executable);
+    utils41::scrub_allocator_env(&mut command);
     command
         .arg(WORKER_ARG)
         .arg(script_path)
@@ -785,5 +786,71 @@ mod pipe_tests {
         )
         .unwrap();
         assert_eq!(titles.into_inner(), ["last"]);
+    }
+
+    #[test]
+    fn start_worker_strips_inherited_mimalloc_overrides() {
+        use std::io::Read;
+
+        const ROLE: &str = "TERM41_TEST_LUA_MIMALLOC_ENV_ROLE";
+        const WORKER_ENV: &str = "TERM41_TEST_LUA_MIMALLOC_ENV_EXE";
+        const TEST_ARGS: [&str; 2] = [
+            "--exact",
+            "worker::supervisor::pipe_tests::start_worker_strips_inherited_mimalloc_overrides",
+        ];
+        match std::env::var(ROLE).as_deref() {
+            Ok("broker") => {
+                assert_eq!(
+                    std::env::var_os("MIMALLOC_ARENA_RESERVE").as_deref(),
+                    Some(std::ffi::OsStr::new("2G"))
+                );
+                assert_eq!(
+                    std::env::var_os("mimalloc_reserve_os_memory").as_deref(),
+                    Some(std::ffi::OsStr::new("1G"))
+                );
+                let worker_exe = PathBuf::from(std::env::var_os(WORKER_ENV).unwrap());
+                let mut child = start_worker(
+                    &worker_exe,
+                    Path::new("test.lua"),
+                    ScriptPermissions::default(),
+                )
+                .unwrap();
+                let mut stdout = String::new();
+                child
+                    .child
+                    .stdout
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut stdout)
+                    .unwrap();
+                let status = child.child.wait().unwrap();
+                assert!(status.success(), "{status}");
+                assert_eq!(stdout.trim(), "||yes");
+            }
+            Err(_) => {
+                let directory = tempfile::tempdir().unwrap();
+                let executable = test_worker(
+                    directory.path(),
+                    "printf '%s|%s|%s\\n' \"${MIMALLOC_ARENA_RESERVE-}\" \
+                     \"${mimalloc_reserve_os_memory-}\" \"${TERM41_KEEP_LUA_ENV-}\"",
+                );
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args(TEST_ARGS)
+                    .env(ROLE, "broker")
+                    .env(WORKER_ENV, &executable)
+                    .env("MIMALLOC_ARENA_RESERVE", "2G")
+                    .env("mimalloc_reserve_os_memory", "1G")
+                    .env("TERM41_KEEP_LUA_ENV", "yes")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{stdout}\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            Ok(role) => panic!("unexpected test role: {role}"),
+        }
     }
 }

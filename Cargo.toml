@@ -150,6 +150,7 @@ image41                        = { workspace = true, features = ["wallpaper"] }
 infer.workspace                = true
 input-encoding41               = { workspace = true, features = ["winit"] }
 log.workspace                  = true
+mimalloc                       = "3.7.3"
 notify41.workspace             = true
 nucleo-matcher.workspace       = true
 open                           = "5.4.5"
@@ -208,7 +209,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
 rustix = { workspace = true, features = ["fs", "process", "termios"] }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Environment", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
 default                  = ["hardware-accelerated", "oxideav", "vulkan", "wayland-data-control"]

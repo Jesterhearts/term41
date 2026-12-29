@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::LazyLock;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::PoisonError;
 use std::thread;
 use std::time::Duration;
@@ -13,8 +14,26 @@ use tokio::sync::oneshot;
 
 type Job = Box<dyn FnOnce() + Send>;
 
-static BLOCKING: LazyLock<Arc<Pool>> =
-    LazyLock::new(|| Arc::new(Pool::new(512, Duration::from_secs(10))));
+static BLOCKING: LazyLock<Arc<Pool>> = LazyLock::new(|| {
+    Arc::new(Pool::new(
+        512,
+        Duration::from_secs(10),
+        Some(invoke_retire_hook),
+    ))
+});
+static WORKER_RETIRE_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// Register a callback invoked on a blocking worker thread just before it
+/// retires after its idle timeout.
+pub fn set_worker_retire_hook(hook: fn()) {
+    let _ = WORKER_RETIRE_HOOK.set(hook);
+}
+
+fn invoke_retire_hook() {
+    if let Some(hook) = WORKER_RETIRE_HOOK.get() {
+        utils41::run_isolated(hook);
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -30,6 +49,7 @@ struct Pool {
     ready: Condvar,
     limit: usize,
     keep_alive: Duration,
+    on_retire: Option<fn()>,
 }
 
 /// Run a finite blocking operation on a shared worker with access to the I/O
@@ -68,12 +88,14 @@ impl Pool {
     fn new(
         limit: usize,
         keep_alive: Duration,
+        on_retire: Option<fn()>,
     ) -> Self {
         Self {
             state: Mutex::new(State::default()),
             ready: Condvar::new(),
             limit,
             keep_alive,
+            on_retire,
         }
     }
 
@@ -130,11 +152,15 @@ impl Pool {
             self.ready.notify_all();
         }
         // Keep the Tokio context available to jobs that start session I/O.
-        let _runtime = runtime.enter();
+        let runtime_guard = runtime.enter();
         while let Some(job) = self.next_job() {
             // The scheduling path does not unwind on a thread creation error.
             // Isolate job panics so this worker can keep draining the queue.
             utils41::run_isolated(job);
+        }
+        drop(runtime_guard);
+        if let Some(on_retire) = self.on_retire {
+            utils41::run_isolated(on_retire);
         }
     }
 
@@ -180,7 +206,7 @@ mod tests {
     #[test]
     fn queue_at_capacity_survives_a_job_panic() {
         let runtime = crate::io_runtime().unwrap();
-        let pool = Arc::new(Pool::new(1, Duration::ZERO));
+        let pool = Arc::new(Pool::new(1, Duration::ZERO, None));
         let (started, running) = mpsc::channel();
         let (release, waiting) = mpsc::channel();
         pool.submit(runtime, (), move |()| {
@@ -208,7 +234,7 @@ mod tests {
     #[test]
     fn a_submission_can_replace_a_retired_worker() {
         let runtime = crate::io_runtime().unwrap();
-        let pool = Arc::new(Pool::new(1, Duration::ZERO));
+        let pool = Arc::new(Pool::new(1, Duration::ZERO, None));
         let (finished, result) = mpsc::channel();
         let first = finished.clone();
         pool.submit(runtime, (), move |()| {
@@ -233,7 +259,7 @@ mod tests {
     #[test]
     fn concurrent_submissions_reach_a_single_worker_with_no_keep_alive() {
         let runtime = crate::io_runtime().unwrap();
-        let pool = Arc::new(Pool::new(1, Duration::ZERO));
+        let pool = Arc::new(Pool::new(1, Duration::ZERO, None));
         let ready = std::sync::Barrier::new(8);
         let (finished, results) = mpsc::channel();
         thread::scope(|scope| {
@@ -261,5 +287,32 @@ mod tests {
                 .flat_map(|lane| (0..32).map(move |job| (lane, job)))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn retiring_worker_runs_its_retire_hook() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        static RETIRED: AtomicUsize = AtomicUsize::new(0);
+
+        let runtime = crate::io_runtime().unwrap();
+        let pool = Arc::new(Pool::new(
+            1,
+            Duration::ZERO,
+            Some(|| {
+                RETIRED.fetch_add(1, Ordering::Release);
+            }),
+        ));
+        let (done_tx, done_rx) = mpsc::channel();
+        pool.submit(runtime, (), move |()| done_tx.send(()).unwrap())
+            .unwrap();
+        done_rx.recv_timeout(TIMEOUT).unwrap();
+
+        let deadline = Instant::now() + TIMEOUT;
+        while RETIRED.load(Ordering::Acquire) == 0 {
+            assert!(Instant::now() < deadline, "retire hook did not run");
+            thread::yield_now();
+        }
     }
 }

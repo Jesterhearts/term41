@@ -136,7 +136,9 @@ fn lua_worker_rejects_a_broken_input_frame() {
     use std::time::Instant;
 
     let dir = tempfile::tempdir().unwrap();
-    let mut worker = Command::new(TERM41)
+    let mut command = Command::new(TERM41);
+    utils41::scrub_allocator_env(&mut command);
+    let mut worker = command
         .args(["--internal-lua-worker", "inline.lua", "0"])
         .current_dir(dir.path())
         .stdin(Stdio::piped())
@@ -301,7 +303,9 @@ fn disconnected_lua_owner_stops_a_blocked_shell_command() {
         .unwrap();
     let pid_file = dir.path().join("command.pid");
     let source = blocked_linux_shell_script(&pid_file);
-    let mut worker = Command::new(TERM41)
+    let mut command = Command::new(TERM41);
+    utils41::scrub_allocator_env(&mut command);
+    let mut worker = command
         .arg("--internal-lua-worker")
         .arg(dir.path().join("inline.lua"))
         .arg("2")
@@ -523,11 +527,10 @@ fn clipboard_worker_answers_ping_and_exits_on_input_close() {
 }
 
 fn spawn_clipboard_worker() -> io::Result<std::process::Child> {
-    Command::new(TERM41)
-        .arg("--internal-clipboard-worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
+    let mut command = Command::new(TERM41);
+    command.arg("--internal-clipboard-worker");
+    clip41::prepare_platform_worker_environment(&mut command);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()
 }
 
 #[cfg(target_os = "linux")]
@@ -594,10 +597,11 @@ fn assert_x11_clipboard_shutdown(custom_bytes: Option<&[u8]>) {
     output
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let mut worker = Command::new(TERM41)
-        .arg("--internal-clipboard-worker")
+    let mut worker_command = Command::new(TERM41);
+    worker_command.arg("--internal-clipboard-worker");
+    clip41::prepare_platform_worker_environment(&mut worker_command);
+    let mut worker = worker_command
         .env_remove("WAYLAND_DISPLAY")
-        .env_remove("WAYLAND_SOCKET")
         .stdin(Stdio::piped())
         .stdout(OwnedFd::from(worker_output.try_clone().unwrap()))
         .spawn()
@@ -837,11 +841,12 @@ fn clipboard_exchange(
 #[cfg(target_os = "linux")]
 #[test]
 fn clipboard_worker_exits_when_the_system_clipboard_is_unavailable() {
-    let mut worker = Command::new(TERM41)
-        .arg("--internal-clipboard-worker")
+    let mut worker_command = Command::new(TERM41);
+    worker_command.arg("--internal-clipboard-worker");
+    clip41::prepare_platform_worker_environment(&mut worker_command);
+    let mut worker = worker_command
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
-        .env_remove("WAYLAND_SOCKET")
         .env_remove("XDG_RUNTIME_DIR")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -1,6 +1,7 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::type_complexity)]
 
+mod allocator;
 mod app;
 mod app_events;
 mod command_catalog;
@@ -385,6 +386,7 @@ fn run_launch(
     };
 
     let _log_guard = logging::start_logging();
+    runtime41::set_worker_retire_hook(allocator::reclaim_current_thread);
     if let Err(error) = runtime41::spawn_blocking(remove_legacy_startup_background) {
         tracing::warn!("Could not schedule old startup background cleanup: {error}");
     }

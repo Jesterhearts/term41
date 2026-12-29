@@ -16,6 +16,7 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 
 pub use environment::lookup_env;
+pub use environment::scrub_allocator_env;
 #[cfg(any(unix, windows))]
 pub use file_stamp::FileIdentity;
 pub use file_stamp::FileStamp;
