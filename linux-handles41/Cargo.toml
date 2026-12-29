@@ -1,0 +1,18 @@
+[package]
+name    = "linux-handles41"
+version = "0.3.1"
+edition = "2024"
+license = "Unlicense"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc              = { workspace = true, optional = true }
+raw-window-handle = { workspace = true, optional = true }
+wayland-client    = { workspace = true, features = ["dlopen", "system"], optional = true }
+x11rb             = { workspace = true, features = ["allow-unsafe-code", "dl-libxcb"], optional = true }
+
+[features]
+wayland = ["dep:raw-window-handle", "dep:wayland-client"]
+x11     = ["dep:libc", "dep:raw-window-handle", "dep:x11rb"]
+
+[lints]
+workspace = true

@@ -5,14 +5,14 @@ edition = "2024"
 license = "Unlicense"
 
 [dependencies]
-raw-window-handle = "0.6.2"
+raw-window-handle.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc.workspace           = true
-wayland-client           = { version = "0.31.15", features = ["dlopen", "system"] }
+linux-handles41          = { workspace = true, features = ["wayland", "x11"] }
+wayland-client           = { workspace = true, features = ["dlopen", "system"] }
 wayland-protocols        = { version = "0.32.13", features = ["client", "staging"] }
 wayland-protocols-plasma = { version = "0.3.12", features = ["client"] }
-x11rb                    = { version = "0.14.0", features = ["allow-unsafe-code", "dl-libxcb"] }
+x11rb                    = { workspace = true, features = ["allow-unsafe-code", "dl-libxcb"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true

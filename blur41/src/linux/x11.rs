@@ -1,71 +1,8 @@
-#[allow(unsafe_code)]
-mod ffi {
-    use std::ffi::CStr;
-    use std::ffi::c_void;
-    use std::sync::OnceLock;
-
-    use raw_window_handle::RawDisplayHandle;
-    use x11rb::xcb_ffi::XCBConnection;
-
-    type XGetXcbConnectionFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
-
-    fn xget_xcb_connection() -> Option<XGetXcbConnectionFn> {
-        static FN: OnceLock<Option<XGetXcbConnectionFn>> = OnceLock::new();
-        *FN.get_or_init(|| unsafe {
-            let open =
-                |name: &CStr| libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-            let lib = open(c"libX11-xcb.so.1");
-            let lib = if lib.is_null() {
-                open(c"libX11-xcb.so")
-            } else {
-                lib
-            };
-            if lib.is_null() {
-                return None;
-            }
-            let sym = libc::dlsym(lib, c"XGetXCBConnection".as_ptr());
-            if sym.is_null() {
-                libc::dlclose(lib);
-                return None;
-            }
-            Some(std::mem::transmute::<*mut c_void, XGetXcbConnectionFn>(sym))
-        })
-    }
-
-    pub(super) fn connection_from_display(handle: RawDisplayHandle) -> Option<XCBConnection> {
-        let raw_xcb = match handle {
-            RawDisplayHandle::Xcb(xcb) => xcb.connection.map(|ptr| ptr.as_ptr()),
-            RawDisplayHandle::Xlib(xlib) => match xlib.display {
-                Some(ptr) => {
-                    let get_xcb = xget_xcb_connection()?;
-                    // SAFETY: `RawDisplayHandle::Xlib` holds a valid `Display
-                    // *` while the owning `HasDisplayHandle` stays alive.
-                    let xcb = unsafe { get_xcb(ptr.as_ptr()) };
-                    if xcb.is_null() {
-                        return None;
-                    }
-                    Some(xcb)
-                }
-                None => None,
-            },
-            _ => return None,
-        };
-        match raw_xcb {
-            Some(ptr) => {
-                // SAFETY: The caller keeps `_display` alive until after this
-                // non-owning `XCBConnection` drops.
-                unsafe { XCBConnection::from_raw_xcb_connection(ptr, false).ok() }
-            }
-            None => XCBConnection::connect(None).ok().map(|(conn, _)| conn),
-        }
-    }
-}
-
 use std::rc::Rc;
 
+use linux_handles41::x11 as x11_handles;
 use raw_window_handle::HasDisplayHandle;
 use raw_window_handle::HasWindowHandle;
-use raw_window_handle::RawWindowHandle;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::Atom;
 use x11rb::protocol::xproto::AtomEnum;
@@ -93,7 +30,10 @@ struct X11Shared {
 impl X11Host {
     pub(super) fn new(display: Box<dyn HasDisplayHandle>) -> Option<Self> {
         let raw_display = display.display_handle().ok()?.as_raw();
-        let connection = ffi::connection_from_display(raw_display)?;
+        // SAFETY: `X11Shared` stores `_display` after `connection`, keeping the
+        // foreign display alive until after `connection` drops.
+        #[allow(unsafe_code)]
+        let connection = unsafe { x11_handles::connection_from_display(raw_display) }?;
         let blur_atom = connection
             .intern_atom(false, KDE_BLUR_ATOM_NAME)
             .ok()?
@@ -114,7 +54,7 @@ impl X11Host {
         window: &dyn HasWindowHandle,
         mode: BlurMode,
     ) -> Option<(X11WindowBlur, BlurUpdate)> {
-        let window_id = x11_window_id(window.window_handle().ok()?.as_raw())?;
+        let window_id = x11_handles::window_id(window.window_handle().ok()?.as_raw())?;
         let mut handle = X11WindowBlur {
             shared: Rc::clone(&self.shared),
             window_id,
@@ -181,13 +121,5 @@ impl Drop for X11WindowBlur {
             }
             let _ = self.shared.connection.flush();
         }
-    }
-}
-
-fn x11_window_id(handle: RawWindowHandle) -> Option<u32> {
-    match handle {
-        RawWindowHandle::Xlib(xlib) => u32::try_from(xlib.window).ok(),
-        RawWindowHandle::Xcb(xcb) => Some(xcb.window.get()),
-        _ => None,
     }
 }

@@ -6,42 +6,6 @@ mod ffi {
     use std::slice;
 
     use memmap2::MmapMut;
-    use raw_window_handle::RawDisplayHandle;
-    use raw_window_handle::RawWindowHandle;
-    use wayland_client::Connection;
-    use wayland_client::Proxy;
-    use wayland_client::backend::Backend;
-    use wayland_client::backend::ObjectId;
-    use wayland_client::protocol::wl_surface;
-
-    pub(super) fn connection_from_display(handle: RawDisplayHandle) -> Option<Connection> {
-        let RawDisplayHandle::Wayland(wayland) = handle else {
-            return None;
-        };
-        // SAFETY: The caller keeps the owning `Arc<Window>` (and its display
-        // connection) alive until after the returned `Connection` drops.
-        let backend = unsafe { Backend::from_foreign_display(wayland.display.as_ptr().cast()) };
-        Some(Connection::from_backend(backend))
-    }
-
-    pub(super) fn surface_from_window(
-        connection: &Connection,
-        handle: RawWindowHandle,
-    ) -> Option<wl_surface::WlSurface> {
-        let RawWindowHandle::Wayland(wayland) = handle else {
-            return None;
-        };
-        // SAFETY: The caller keeps the owning `Arc<Window>` alive until after
-        // the returned `WlSurface` proxy drops.
-        let id = unsafe {
-            ObjectId::from_ptr(
-                wl_surface::WlSurface::interface(),
-                wayland.surface.as_ptr().cast(),
-            )
-        }
-        .ok()?;
-        wl_surface::WlSurface::from_id(connection, id).ok()
-    }
 
     pub(super) fn map_memfile(file: &File) -> io::Result<MmapMut> {
         // SAFETY: `file` is a private `memfd_create` buffer whose size is
@@ -74,6 +38,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use linux_handles41::wayland as wayland_handles;
 use memmap2::MmapMut;
 use raw_window_handle::HasDisplayHandle;
 use raw_window_handle::HasWindowHandle;
@@ -127,11 +92,16 @@ impl WaylandAlphaSurface {
     pub(super) fn new(window: Arc<Window>) -> Option<Self> {
         let raw_display = window.display_handle().ok()?.as_raw();
         let raw_window = window.window_handle().ok()?.as_raw();
-        let connection = ffi::connection_from_display(raw_display)?;
+        // SAFETY: `WaylandAlphaSurface` stores `_window` last so it stays alive
+        // until after `connection` and every protocol proxy drop.
+        #[allow(unsafe_code)]
+        let connection = unsafe { wayland_handles::connection_from_display(raw_display) }?;
         let (globals, queue) = registry_queue_init::<ShmState>(&connection).ok()?;
         let qh = queue.handle();
         let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).ok()?;
-        let surface = ffi::surface_from_window(&connection, raw_window)?;
+        // SAFETY: `_window` stays alive until after `surface` drops.
+        #[allow(unsafe_code)]
+        let surface = unsafe { wayland_handles::surface_from_window(&connection, raw_window) }?;
         // Clear any opaque region so the compositor blends the ARGB8888 alpha.
         surface.set_opaque_region(None);
         Some(Self {

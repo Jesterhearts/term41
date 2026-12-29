@@ -1,8 +1,8 @@
+use linux_handles41::wayland as wayland_handles;
 use wayland_client::Connection;
 use wayland_client::Dispatch;
 use wayland_client::EventQueue;
 use wayland_client::QueueHandle;
-use wayland_client::backend::Backend;
 use wayland_client::globals::GlobalList;
 use wayland_client::globals::GlobalListContents;
 use wayland_client::globals::registry_queue_init;
@@ -10,7 +10,6 @@ use wayland_client::protocol::wl_registry;
 use winit::event_loop::ActiveEventLoop;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::raw_window_handle::HasDisplayHandle;
-use winit::raw_window_handle::RawDisplayHandle;
 
 use super::lock_keys::WaylandLockKeys;
 use super::wayland_tab_drag::WaylandTabDrag;
@@ -41,13 +40,10 @@ enum SeatChange {
 impl WaylandRegistry {
     fn new(event_loop: &ActiveEventLoop) -> Option<Self> {
         let display = event_loop.owned_display_handle();
-        let RawDisplayHandle::Wayland(handle) = display.display_handle().ok()?.as_raw() else {
-            return None;
-        };
-        // SAFETY: The owned handle keeps winit's display alive. Each feature
-        // dispatches its own queue and winit still reads the shared socket.
-        let backend = unsafe { Backend::from_foreign_display(handle.display.as_ptr().cast()) };
-        let connection = Connection::from_backend(backend);
+        let raw_display = display.display_handle().ok()?.as_raw();
+        // SAFETY: `WaylandRegistry` stores `_display` last so it keeps winit's
+        // display alive past `connection` and its queues.
+        let connection = unsafe { wayland_handles::connection_from_display(raw_display) }?;
         let (globals, queue) = registry_queue_init(&connection).ok()?;
         let pending = SeatChanges(globals.contents().with_list(|list| {
             list.iter()

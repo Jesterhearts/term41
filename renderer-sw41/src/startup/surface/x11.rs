@@ -1,69 +1,6 @@
-#[allow(unsafe_code)]
-mod ffi {
-    use std::ffi::CStr;
-    use std::ffi::c_void;
-    use std::sync::OnceLock;
-
-    use raw_window_handle::RawDisplayHandle;
-    use x11rb::xcb_ffi::XCBConnection;
-
-    type XGetXcbConnectionFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
-
-    fn xget_xcb_connection() -> Option<XGetXcbConnectionFn> {
-        static FN: OnceLock<Option<XGetXcbConnectionFn>> = OnceLock::new();
-        *FN.get_or_init(|| unsafe {
-            let open =
-                |name: &CStr| libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-            let lib = open(c"libX11-xcb.so.1");
-            let lib = if lib.is_null() {
-                open(c"libX11-xcb.so")
-            } else {
-                lib
-            };
-            if lib.is_null() {
-                return None;
-            }
-            let sym = libc::dlsym(lib, c"XGetXCBConnection".as_ptr());
-            if sym.is_null() {
-                libc::dlclose(lib);
-                return None;
-            }
-            Some(std::mem::transmute::<*mut c_void, XGetXcbConnectionFn>(sym))
-        })
-    }
-
-    pub(super) fn connection_from_display(handle: RawDisplayHandle) -> Option<XCBConnection> {
-        let raw_xcb = match handle {
-            RawDisplayHandle::Xcb(xcb) => xcb.connection.map(|ptr| ptr.as_ptr()),
-            RawDisplayHandle::Xlib(xlib) => match xlib.display {
-                Some(ptr) => {
-                    let get_xcb = xget_xcb_connection()?;
-                    // SAFETY: `RawDisplayHandle::Xlib` holds a valid `Display
-                    // *` for the duration of the synchronous query below.
-                    let xcb = unsafe { get_xcb(ptr.as_ptr()) };
-                    if xcb.is_null() {
-                        return None;
-                    }
-                    Some(xcb)
-                }
-                None => None,
-            },
-            _ => return None,
-        };
-        match raw_xcb {
-            Some(ptr) => {
-                // SAFETY: The caller keeps `window` (and its display handle)
-                // alive until after this non-owning `XCBConnection` drops.
-                unsafe { XCBConnection::from_raw_xcb_connection(ptr, false).ok() }
-            }
-            None => XCBConnection::connect(None).ok().map(|(conn, _)| conn),
-        }
-    }
-}
-
+use linux_handles41::x11 as x11_handles;
 use raw_window_handle::HasDisplayHandle;
 use raw_window_handle::HasWindowHandle;
-use raw_window_handle::RawWindowHandle;
 use winit::window::Window;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::ConnectionExt;
@@ -82,19 +19,15 @@ pub(super) fn window_supports_alpha(window: &Window) -> bool {
     let Ok(handle) = window.window_handle() else {
         return false;
     };
-    let (window_id, visual_hint) = match handle.as_raw() {
-        RawWindowHandle::Xlib(xlib) => {
-            let Ok(id) = u32::try_from(xlib.window) else {
-                return false;
-            };
-            let visual = u32::try_from(xlib.visual_id).ok().filter(|&v| v != 0);
-            (id, visual)
-        }
-        RawWindowHandle::Xcb(xcb) => (xcb.window.get(), xcb.visual_id.map(|v| v.get())),
-        _ => return false,
+    let Some((window_id, visual_hint)) = x11_handles::window_id_and_visual(handle.as_raw()) else {
+        return false;
     };
 
-    let Some(connection) = ffi::connection_from_display(display.as_raw()) else {
+    // SAFETY: `display` (and `window`) outlives `connection` within this
+    // function call.
+    #[allow(unsafe_code)]
+    let Some(connection) = (unsafe { x11_handles::connection_from_display(display.as_raw()) })
+    else {
         return false;
     };
     let Some(geometry) = connection

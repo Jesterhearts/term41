@@ -1,63 +1,10 @@
-#[allow(unsafe_code)]
-mod ffi {
-    use raw_window_handle::RawDisplayHandle;
-    use raw_window_handle::RawWindowHandle;
-    use wayland_client::Connection;
-    use wayland_client::Proxy;
-    use wayland_client::backend::Backend;
-    use wayland_client::backend::ObjectId;
-    use wayland_client::protocol::wl_surface;
-
-    pub(super) fn display_key(handle: RawDisplayHandle) -> Option<usize> {
-        let RawDisplayHandle::Wayland(wayland) = handle else {
-            return None;
-        };
-        Some(wayland.display.as_ptr() as usize)
-    }
-
-    pub(super) fn surface_key(handle: RawWindowHandle) -> Option<usize> {
-        let RawWindowHandle::Wayland(wayland) = handle else {
-            return None;
-        };
-        Some(wayland.surface.as_ptr() as usize)
-    }
-
-    pub(super) fn connection_from_display(handle: RawDisplayHandle) -> Option<Connection> {
-        let RawDisplayHandle::Wayland(wayland) = handle else {
-            return None;
-        };
-        // SAFETY: The caller keeps the owning `HasDisplayHandle` alive for at
-        // least as long as the returned `Connection`.
-        let backend = unsafe { Backend::from_foreign_display(wayland.display.as_ptr().cast()) };
-        Some(Connection::from_backend(backend))
-    }
-
-    pub(super) fn surface_from_window(
-        connection: &Connection,
-        handle: RawWindowHandle,
-    ) -> Option<wl_surface::WlSurface> {
-        let RawWindowHandle::Wayland(wayland) = handle else {
-            return None;
-        };
-        // SAFETY: The caller keeps the owning `HasWindowHandle` alive for at
-        // least as long as the returned `WlSurface` proxy is used.
-        let id = unsafe {
-            ObjectId::from_ptr(
-                wl_surface::WlSurface::interface(),
-                wayland.surface.as_ptr().cast(),
-            )
-        }
-        .ok()?;
-        wl_surface::WlSurface::from_id(connection, id).ok()
-    }
-}
-
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 
+use linux_handles41::wayland as wayland_handles;
 use raw_window_handle::HasDisplayHandle;
 use raw_window_handle::HasWindowHandle;
 use wayland_client::Connection;
@@ -124,8 +71,11 @@ struct WaylandState {
 impl WaylandHost {
     pub(super) fn new(display: Box<dyn HasDisplayHandle>) -> Option<Self> {
         let raw_display = display.display_handle().ok()?.as_raw();
-        let display_key = ffi::display_key(raw_display)?;
-        let connection = ffi::connection_from_display(raw_display)?;
+        let display_key = wayland_handles::display_key(raw_display)?;
+        // SAFETY: `WaylandShared` stores `_display` last so it stays alive
+        // until after `connection` and all protocol objects drop.
+        #[allow(unsafe_code)]
+        let connection = unsafe { wayland_handles::connection_from_display(raw_display) }?;
         let (globals, mut queue) = registry_queue_init::<WaylandState>(&connection).ok()?;
         let qh = queue.handle();
         let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ()).ok()?;
@@ -185,8 +135,15 @@ impl WaylandHost {
         logical_size: LogicalSize,
     ) -> Option<(WaylandWindowBlur, BlurUpdate)> {
         let raw_window = window.window_handle().ok()?.as_raw();
-        let surface_key = (self.shared.display_key, ffi::surface_key(raw_window)?);
-        let surface = ffi::surface_from_window(&self.shared.connection, raw_window)?;
+        let surface_key = (
+            self.shared.display_key,
+            wayland_handles::surface_key(raw_window)?,
+        );
+        // SAFETY: `BlurHandle` callers keep the owning window alive while the
+        // blur handle (and its `WlSurface` proxy) exists.
+        #[allow(unsafe_code)]
+        let surface =
+            unsafe { wayland_handles::surface_from_window(&self.shared.connection, raw_window) }?;
         // ext-background-effect raises a fatal protocol error if a second
         // effect object is created for the same wl_surface, even through a
         // separate BlurHost on the same display.
