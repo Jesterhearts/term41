@@ -14,7 +14,7 @@ pub(crate) use sizing::request_window_grid_size;
 #[cfg(test)]
 pub(crate) use tab_lifecycle::activate_input_tab;
 pub(crate) use tab_lifecycle::open_input_tab;
-pub(crate) use tab_lifecycle::open_input_tab_from;
+pub(crate) use tab_lifecycle::open_input_tab_after;
 pub(crate) use tab_lifecycle::queue_input_tab;
 pub(crate) use tab_lifecycle::request_close_other_tabs;
 pub(crate) use tab_lifecycle::request_close_pane;

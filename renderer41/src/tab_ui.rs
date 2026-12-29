@@ -25,7 +25,7 @@ pub struct TabMenuItem {
 
 #[derive(Clone, Copy)]
 pub enum TabMenuAction {
-    NewTab,
+    NewTabToRight,
     CloseTab,
     CloseOtherTabs,
     MoveTabToNewWindow,
@@ -33,8 +33,8 @@ pub enum TabMenuAction {
 
 pub const TAB_MENU_ITEMS: &[TabMenuItem] = &[
     TabMenuItem {
-        label: "New tab",
-        action: TabMenuAction::NewTab,
+        label: "New tab to the right",
+        action: TabMenuAction::NewTabToRight,
     },
     TabMenuItem {
         label: "Close tab",
@@ -217,7 +217,7 @@ mod tests {
         assert!(layout.item_at((21.0, 23.875)).is_none());
         assert!(matches!(
             layout.item_at((21.0, 39.875)),
-            Some((TabMenuAction::NewTab, 0))
+            Some((TabMenuAction::NewTabToRight, 0))
         ));
         assert!(matches!(
             layout.item_at((212.875, 40.0)),
@@ -261,7 +261,7 @@ mod tests {
         assert_eq!(
             rows,
             [
-                ("New tab", (21.0, 24.0, 192.0, 16.0), false),
+                ("New tab to the right", (21.0, 24.0, 192.0, 16.0), false),
                 ("Close tab", (21.0, 40.0, 192.0, 16.0), true),
                 ("Close others", (21.0, 56.0, 192.0, 16.0), false),
                 ("Move Tab to New Window", (21.0, 72.0, 192.0, 16.0), false),

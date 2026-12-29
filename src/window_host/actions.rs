@@ -438,7 +438,7 @@ fn run_command_palette_invocation(
                     .event_proxy
                     .send_lifecycle_event(WindowLifecycleEvent::OpenWindow(launch));
             } else {
-                super::events::queue_input_tab(host, launch);
+                super::events::queue_input_tab(host, launch, crate::renderer::NewTabPlacement::End);
             }
             None
         }
@@ -635,7 +635,10 @@ mod tests {
         else {
             panic!("expected a window launch")
         };
-        let RenderEvent::SpawnNewTab(tab_launch, _) = actions.recv_timeout(timeout).unwrap() else {
+        let RenderEvent::SpawnNewTab {
+            launch: tab_launch, ..
+        } = actions.recv_timeout(timeout).unwrap()
+        else {
             panic!("expected a tab launch")
         };
         let window_dir = window_dir.prepare().unwrap();
@@ -674,7 +677,10 @@ mod tests {
         else {
             panic!("expected a window launch in the session home");
         };
-        let RenderEvent::SpawnNewTab(tab_launch, _) = actions.recv_timeout(timeout).unwrap() else {
+        let RenderEvent::SpawnNewTab {
+            launch: tab_launch, ..
+        } = actions.recv_timeout(timeout).unwrap()
+        else {
             panic!("expected a tab launch in the session home");
         };
         let window_dir = window_dir.prepare().unwrap();
@@ -843,7 +849,7 @@ mod tests {
         );
         assert!(matches!(
             actions.try_recv(),
-            Ok(RenderEvent::SpawnNewTab(..))
+            Ok(RenderEvent::SpawnNewTab { .. })
         ));
         assert!(actions.try_recv().is_err());
         assert!(

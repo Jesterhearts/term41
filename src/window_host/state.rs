@@ -739,7 +739,10 @@ pub(crate) enum NewTabEvent {
         ime_preedit_active: bool,
     },
     ImeCommit(String),
-    Open(crate::session::SessionLaunch),
+    Open {
+        launch: crate::session::SessionLaunch,
+        placement: crate::renderer::NewTabPlacement,
+    },
     OpenFromActiveTab,
     OpenFromShortcut,
     Split(term41::split::SplitAxis),
@@ -749,7 +752,7 @@ impl NewTabEvent {
     pub(crate) fn opens_tab(&self) -> bool {
         matches!(
             self,
-            Self::Open(_) | Self::OpenFromActiveTab | Self::OpenFromShortcut | Self::Split(_)
+            Self::Open { .. } | Self::OpenFromActiveTab | Self::OpenFromShortcut | Self::Split(_)
         )
     }
 }

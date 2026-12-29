@@ -2688,7 +2688,7 @@ mod tests {
                 ),
             },
             0,
-            None,
+            crate::renderer::TabLaunchTarget::NewTab(crate::renderer::NewTabPlacement::End),
         );
         assert!(
             !transfer.app.window_table.windows[&transfer.destination.id]
@@ -2734,7 +2734,7 @@ mod tests {
                 ),
             },
             0,
-            Some((view_for(MOVED), SplitAxis::Horizontal)),
+            crate::renderer::TabLaunchTarget::SplitPane(view_for(MOVED), SplitAxis::Horizontal),
         );
         for event in transfer.target_events.try_iter() {
             if let AppEvent::Window(_, message) = event {

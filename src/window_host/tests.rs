@@ -1397,7 +1397,7 @@ fn a_new_transfer_window_delivers_queued_text_only_when_its_tab_attaches() {
     assert!(
         actions
             .try_iter()
-            .all(|action| !matches!(action, crate::renderer::RenderEvent::SpawnNewTab(..)))
+            .all(|action| !matches!(action, crate::renderer::RenderEvent::SpawnNewTab { .. }))
     );
     host.finish_input_transfer(TabId(20), ViewId(2));
     assert!(
@@ -1420,7 +1420,7 @@ fn a_new_transfer_window_delivers_queued_text_only_when_its_tab_attaches() {
     let launch = actions
         .try_iter()
         .find_map(|action| match action {
-            crate::renderer::RenderEvent::SpawnNewTab(launch, _) => Some(launch),
+            crate::renderer::RenderEvent::SpawnNewTab { launch, .. } => Some(launch),
             _ => None,
         })
         .unwrap();

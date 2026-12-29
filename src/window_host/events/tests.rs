@@ -264,7 +264,7 @@ mod ime_tests {
         host.handle_window_event(WindowEvent::CloseRequested, false);
         assert!(matches!(
             actions.try_recv(),
-            Ok(RenderEvent::SpawnNewTab(_, _))
+            Ok(RenderEvent::SpawnNewTab { .. })
         ));
         assert!(matches!(
             actions.try_recv(),
@@ -302,7 +302,7 @@ mod ime_tests {
         }))
         .unwrap();
         assert!(actions.try_iter().any(
-            |event| matches!(event, RenderEvent::SpawnNewTab(_, next) if next != focus_request)
+            |event| matches!(event, RenderEvent::SpawnNewTab { focus_request: next, .. } if next != focus_request)
         ));
         assert!(
             host.render
@@ -644,7 +644,7 @@ mod ime_tests {
         host.input.active_tab = Some(original);
         host.handle_window_event(WindowEvent::Ime(Ime::Preedit("old".into(), None)), false);
         open_input_tab(&mut host);
-        let RenderEvent::SpawnNewTab(_, focus_request) = actions.try_recv().unwrap() else {
+        let RenderEvent::SpawnNewTab { focus_request, .. } = actions.try_recv().unwrap() else {
             panic!("expected a tab launch");
         };
         host.handle_window_event(WindowEvent::Ime(Ime::Commit("late".into())), false);
@@ -895,7 +895,7 @@ mod ime_tests {
         let (endpoint, _pty, mut reader) = ready_echo_pty(failed, TestTerm::new_80x24().inner);
 
         open_input_tab(&mut host);
-        let RenderEvent::SpawnNewTab(_, focus_request) = actions.try_recv().unwrap() else {
+        let RenderEvent::SpawnNewTab { focus_request, .. } = actions.try_recv().unwrap() else {
             panic!("expected the initial launch");
         };
         host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
@@ -906,6 +906,7 @@ mod ime_tests {
                 umask: Some(0o077),
                 ..Default::default()
             },
+            crate::renderer::NewTabPlacement::End,
         );
 
         host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Open {
@@ -918,7 +919,12 @@ mod ime_tests {
         }))
         .unwrap();
 
-        let RenderEvent::SpawnNewTab(launch, next) = actions.try_recv().unwrap() else {
+        let RenderEvent::SpawnNewTab {
+            launch,
+            focus_request: next,
+            ..
+        } = actions.try_recv().unwrap()
+        else {
             panic!("expected the queued tab launch");
         };
         assert!(matches!(
@@ -1057,7 +1063,7 @@ fn a_queued_new_tab_shortcut_does_not_open_a_tab_over_the_palette() {
     host.replay_pending_tab_events(vec![NewTabEvent::OpenFromActiveTab], true);
     assert!(matches!(
         events.try_recv(),
-        Ok(RenderEvent::SpawnNewTab(..))
+        Ok(RenderEvent::SpawnNewTab { .. })
     ));
 }
 
@@ -1100,7 +1106,7 @@ fn a_queued_key_bound_to_new_tab_can_edit_find_after_launch() {
         },
     ]);
     open_input_tab(&mut host);
-    let RenderEvent::SpawnNewTab(_, focus_request) = events.try_recv().unwrap() else {
+    let RenderEvent::SpawnNewTab { focus_request, .. } = events.try_recv().unwrap() else {
         panic!("expected the initial tab launch");
     };
     let key = Key::Character("t".into());
@@ -1134,7 +1140,7 @@ fn a_queued_key_bound_to_new_tab_can_edit_find_after_launch() {
     let requested_tab = || {
         events
             .try_iter()
-            .any(|event| matches!(event, RenderEvent::SpawnNewTab(..)))
+            .any(|event| matches!(event, RenderEvent::SpawnNewTab { .. }))
     };
     assert!(!requested_tab());
 
@@ -1207,7 +1213,11 @@ fn recording_close_keys_bypass_pending_tab_input() {
     use crate::window_host::headless_host;
 
     let (mut host, _messages) = headless_host();
-    queue_input_tab(&mut host, Default::default());
+    queue_input_tab(
+        &mut host,
+        Default::default(),
+        crate::renderer::NewTabPlacement::End,
+    );
     assert!(host.input.pending_tab_focus.is_some());
 
     for code in [KeyCode::Enter, KeyCode::Escape] {
@@ -1295,8 +1305,13 @@ fn a_timed_out_tab_launch_retries_queued_opens_but_not_terminal_input() {
             umask: Some(0o027),
             ..Default::default()
         },
+        crate::renderer::NewTabPlacement::End,
     );
-    let RenderEvent::SpawnNewTab(_, stalled) = events.try_recv().unwrap() else {
+    let RenderEvent::SpawnNewTab {
+        focus_request: stalled,
+        ..
+    } = events.try_recv().unwrap()
+    else {
         panic!("expected the initial launch");
     };
     let input = host.input.new_tab_input.as_mut().unwrap();
@@ -1310,6 +1325,7 @@ fn a_timed_out_tab_launch_retries_queued_opens_but_not_terminal_input() {
             umask: Some(0o077),
             ..Default::default()
         },
+        crate::renderer::NewTabPlacement::End,
     );
     assert!(host.input.new_tab_input.as_ref().unwrap().overflowed);
     assert!(events.try_recv().is_err());
@@ -1323,7 +1339,12 @@ fn a_timed_out_tab_launch_retries_queued_opens_but_not_terminal_input() {
         .unwrap();
     };
     fail(&mut host, stalled);
-    let RenderEvent::SpawnNewTab(first, next) = events.try_recv().unwrap() else {
+    let RenderEvent::SpawnNewTab {
+        launch: first,
+        focus_request: next,
+        ..
+    } = events.try_recv().unwrap()
+    else {
         panic!("expected a follow-up launch");
     };
     assert_eq!(first.umask, None);
@@ -1333,9 +1354,10 @@ fn a_timed_out_tab_launch_retries_queued_opens_but_not_terminal_input() {
         Ok(RenderEvent::TabLaunchFailureHandled(id)) if id == stalled
     ));
     let buffered = &host.input.new_tab_input.as_ref().unwrap().events;
-    assert!(
-        matches!(buffered.as_slice(), [NewTabEvent::Open(launch)] if launch.umask == Some(0o077))
-    );
+    assert!(matches!(
+        buffered.as_slice(),
+        [NewTabEvent::Open { launch, .. }] if launch.umask == Some(0o077)
+    ));
     assert!(
         host.render
             .input_state
@@ -1353,7 +1375,12 @@ fn a_timed_out_tab_launch_retries_queued_opens_but_not_terminal_input() {
         Ok(RenderEvent::TabLaunchFailureHandled(id)) if id == stalled
     ));
     fail(&mut host, next);
-    let RenderEvent::SpawnNewTab(second, last) = events.try_recv().unwrap() else {
+    let RenderEvent::SpawnNewTab {
+        launch: second,
+        focus_request: last,
+        ..
+    } = events.try_recv().unwrap()
+    else {
         panic!("expected the second follow-up launch");
     };
     assert_eq!(second.umask, Some(0o077));

@@ -812,8 +812,8 @@ pub(crate) fn execute_tab_menu_action(
     tab_id: TabId,
 ) {
     match action {
-        TabMenuAction::NewTab => {
-            super::events::open_input_tab_from(host, tab_id);
+        TabMenuAction::NewTabToRight => {
+            super::events::open_input_tab_after(host, tab_id);
         }
         TabMenuAction::CloseTab => super::events::request_close_tab(host, tab_id),
         TabMenuAction::CloseOtherTabs => {
@@ -1031,7 +1031,7 @@ mod tab_drag_tests {
             super::super::events::open_input_tab(&mut host);
             assert!(matches!(
                 events.try_recv(),
-                Ok(RenderEvent::SpawnNewTab(..))
+                Ok(RenderEvent::SpawnNewTab { .. })
             ));
             assert!(host.input.active_tab.is_none());
 
@@ -1062,6 +1062,115 @@ mod tab_drag_tests {
                 matches!(events.try_recv(), Ok(RenderEvent::CloseTab(request)) if request.tab_id == tab)
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tab_menu_new_tab_to_right_anchors_on_the_right_clicked_tab() {
+        use terminal41::test_support::TestTerm;
+
+        use crate::renderer::NewTabPlacement;
+        use crate::window_host::TabLifecycleMessage;
+        use crate::window_host::WindowMessage;
+        use crate::window_host::test_support::ready_echo_pty;
+
+        let (mut host, _) = super::super::test_support::headless_host();
+        let (sender, events) = std::sync::mpsc::channel();
+        host.render.event_tx = sender;
+        host.metrics.window_size = (400, 120);
+
+        let [tab_a, tab_b, tab_c] = [TabId(10), TabId(20), TabId(30)];
+        let [view_a, view_b, view_c] = [ViewId(1), ViewId(2), ViewId(3)];
+        let (mut endpoint_a, _pty_a, _reader_a) =
+            ready_echo_pty(view_a, TestTerm::new_80x24().inner);
+        let (mut endpoint_b, _pty_b, _reader_b) =
+            ready_echo_pty(view_b, TestTerm::new_80x24().inner);
+        let (mut endpoint_c, _pty_c, _reader_c) =
+            ready_echo_pty(view_c, TestTerm::new_80x24().inner);
+        endpoint_a.launch.umask = Some(0o011);
+        endpoint_b.launch.umask = Some(0o022);
+        endpoint_c.launch.umask = Some(0o033);
+        host.input.endpoints.insert(view_a, endpoint_a);
+        host.input.endpoints.insert(view_b, endpoint_b);
+        host.input.endpoints.insert(view_c, endpoint_c);
+        // Keep tab_c active while right-clicking tab_a.
+        host.input.active_tab = Some(view_c);
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.splits.add_single_tab(tab_a, view_a, None);
+            state.splits.add_single_tab(tab_b, view_b, None);
+            state.splits.add_single_tab(tab_c, view_c, None);
+            state.tab_order = vec![tab_a, tab_b, tab_c];
+            state.tab_count = 3;
+            state.last_presented_tab = Some(view_c);
+        }
+
+        let layout = build_tab_bar_layout(3, 400.0, 8.0);
+        let click_menu_new_tab = |host: &mut WindowHost, tab_index: usize| {
+            let tab_region = layout.tabs[tab_index];
+            let anchor_x = tab_region.x + tab_region.width * 0.5;
+            handle_cursor_moved(host, f64::from(anchor_x), 10.0, false);
+            handle_mouse_input(host, true, MouseButton::Right, false);
+            assert!(host.render.input_state.lock().tab_context_menu.is_some());
+            let (x, y, _, row_h) = TabMenuLayout::new(
+                anchor_x,
+                (8.0, 16.0),
+                renderer41::layout::tab_bar_height(16) as f32,
+                (400.0, 120.0),
+            )
+            .item_rows()
+            .find_map(|(item, bounds)| {
+                matches!(item.action, TabMenuAction::NewTabToRight).then_some(bounds)
+            })
+            .unwrap();
+            handle_cursor_moved(host, f64::from(x + 4.0), f64::from(y + row_h / 2.0), false);
+            handle_mouse_input(host, true, MouseButton::Left, false);
+        };
+
+        // Right-clicking non-active tab_a opens after tab_a using tab_a's
+        // launch settings.
+        click_menu_new_tab(&mut host, 0);
+        let RenderEvent::SpawnNewTab {
+            launch: first_launch,
+            focus_request: first_request,
+            placement: first_placement,
+        } = events.try_recv().unwrap()
+        else {
+            panic!("expected a SpawnNewTab event for tab_a");
+        };
+        assert_eq!(first_placement, NewTabPlacement::After(tab_a));
+        assert_eq!(first_launch.umask, Some(0o011));
+
+        // While the first launch is still pending, right-clicking tab_b queues
+        // an open anchored after tab_b, and replays it with that placement when
+        // the first tab opens.
+        click_menu_new_tab(&mut host, 1);
+        assert!(events.try_recv().is_err());
+
+        let (opened_endpoint, _pty_opened, _reader_opened) =
+            ready_echo_pty(ViewId(4), TestTerm::new_80x24().inner);
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Open {
+            focus_request: first_request,
+            tab_id: ViewId(4),
+            endpoint: Box::new(opened_endpoint),
+            start_terminal: crate::session::PendingTerminalWorker::for_test(
+                crate::session::TestTerminalStart::Ready,
+            ),
+        }))
+        .unwrap();
+
+        let RenderEvent::SpawnNewTab {
+            launch: second_launch,
+            placement: second_placement,
+            ..
+        } = events.try_recv().unwrap()
+        else {
+            panic!("expected the queued SpawnNewTab event for tab_b");
+        };
+        assert_eq!(second_placement, NewTabPlacement::After(tab_b));
+        assert_eq!(second_launch.umask, Some(0o022));
     }
 
     #[test]

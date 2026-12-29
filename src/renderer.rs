@@ -62,6 +62,8 @@ use crate::renderer::pasted_background::WallpaperPasteWorker;
 use crate::renderer::pasted_background::clear_pasted_backgrounds;
 use crate::renderer::pasted_background::effective_background;
 use crate::renderer::script_status::ScriptPresentation;
+pub(crate) use crate::renderer::tab_launch::NewTabPlacement;
+pub(crate) use crate::renderer::tab_launch::TabLaunchTarget;
 pub(crate) use crate::renderer::tab_ui::move_tab;
 #[cfg(all(test, unix))]
 use crate::scripting::ScriptOutput;
@@ -141,7 +143,11 @@ pub(crate) enum RenderEvent {
     },
     ReconcileActiveGrid,
     Action(RenderAction),
-    SpawnNewTab(session::SessionLaunch, u64),
+    SpawnNewTab {
+        launch: session::SessionLaunch,
+        focus_request: u64,
+        placement: NewTabPlacement,
+    },
     SplitPane {
         target: ViewId,
         axis: term41::split::SplitAxis,
@@ -877,10 +883,9 @@ impl RenderHost {
         &mut self,
         session: session::Session,
         focus_request: u64,
-        split_target: Option<(ViewId, term41::split::SplitAxis)>,
+        target: TabLaunchTarget,
     ) {
-        self.session
-            .install_new_tab(session, focus_request, split_target);
+        self.session.install_new_tab(session, focus_request, target);
     }
 
     fn session_tick(&mut self) -> bool {
@@ -1322,8 +1327,16 @@ impl SessionState {
             RenderEvent::Action(action) => {
                 self.run_action(*action);
             }
-            RenderEvent::SpawnNewTab(launch, focus_request) => {
-                self.enqueue_tab_launch(launch, *focus_request, None);
+            RenderEvent::SpawnNewTab {
+                launch,
+                focus_request,
+                placement,
+            } => {
+                self.enqueue_tab_launch(
+                    launch,
+                    *focus_request,
+                    TabLaunchTarget::NewTab(*placement),
+                );
             }
             RenderEvent::SplitPane {
                 target,
@@ -1331,7 +1344,11 @@ impl SessionState {
                 launch,
                 focus_request,
             } => {
-                self.enqueue_tab_launch(launch, *focus_request, Some((*target, *axis)));
+                self.enqueue_tab_launch(
+                    launch,
+                    *focus_request,
+                    TabLaunchTarget::SplitPane(*target, *axis),
+                );
             }
             RenderEvent::SetActiveTab(tab_id, focus_request) => {
                 if let Some(pane_id) = self.splits.focused_pane_of_tab(*tab_id) {
@@ -3611,7 +3628,7 @@ fn attaching_opening_and_closing_tabs_preserve_the_window_grid_epoch() {
             ),
         },
         focus_request,
-        None,
+        TabLaunchTarget::NewTab(NewTabPlacement::End),
     );
     assert_eq!(renderer.session.active_tab_id, opened);
     assert_eq!(renderer.session.window_resize_epoch, epoch);
@@ -5526,7 +5543,7 @@ fn background_split_launch_preserves_target_tabs_focused_pane() {
     renderer.session.install_new_tab(
         session,
         stale_focus_request,
-        Some((a1, SplitAxis::Horizontal)),
+        TabLaunchTarget::SplitPane(a1, SplitAxis::Horizontal),
     );
     test_support::deliver_window_messages(&mut window, &messages);
 

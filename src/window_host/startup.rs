@@ -922,10 +922,14 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
     crate::window_host::events::activate_input_tab(&mut host, Some(recording));
     assert_eq!(displayed_tab(&host), Some(recording));
     host.render.input_state.lock().last_presented_tab = Some(recording);
-    super::events::queue_input_tab(&mut host, Default::default());
+    super::events::queue_input_tab(
+        &mut host,
+        Default::default(),
+        crate::renderer::NewTabPlacement::End,
+    );
     assert!(matches!(
         render_rx.try_recv(),
-        Ok(RenderEvent::SpawnNewTab(..))
+        Ok(RenderEvent::SpawnNewTab { .. })
     ));
     assert!(host.input.closing_tabs.is_empty());
     assert_eq!(displayed_tab(&host), Some(recording));

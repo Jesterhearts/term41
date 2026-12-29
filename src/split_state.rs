@@ -60,6 +60,14 @@ pub(crate) enum PaneRemoval {
     RemovedTab { tab_id: TabId, tab_index: usize },
 }
 
+/// Where to insert a tab in [`TabSplits`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TabInsertPosition {
+    End,
+    Before(TabId),
+    After(TabId),
+}
+
 /// Ordered collection of tab-bar tabs and their split trees inside one window.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct TabSplits {
@@ -151,13 +159,39 @@ impl TabSplits {
         view_id: ViewId,
         before: Option<TabId>,
     ) {
-        self.insert_split_tab(SplitTab::single(tab_id, view_id), before);
+        self.add_single_tab_at(
+            tab_id,
+            view_id,
+            before.map_or(TabInsertPosition::End, TabInsertPosition::Before),
+        );
+    }
+
+    /// Insert a new single-pane tab at `position`, falling back to the end if
+    /// an anchor tab is not present.
+    pub(crate) fn add_single_tab_at(
+        &mut self,
+        tab_id: TabId,
+        view_id: ViewId,
+        position: TabInsertPosition,
+    ) {
+        self.insert_split_tab_at(SplitTab::single(tab_id, view_id), position);
     }
 
     pub(crate) fn insert_split_tab(
         &mut self,
         split_tab: SplitTab,
         before: Option<TabId>,
+    ) -> bool {
+        self.insert_split_tab_at(
+            split_tab,
+            before.map_or(TabInsertPosition::End, TabInsertPosition::Before),
+        )
+    }
+
+    pub(crate) fn insert_split_tab_at(
+        &mut self,
+        split_tab: SplitTab,
+        position: TabInsertPosition,
     ) -> bool {
         if self.tab(split_tab.tab_id).is_some()
             || split_tab
@@ -167,12 +201,24 @@ impl TabSplits {
         {
             return false;
         }
-        if let Some(anchor) = before
-            && let Some(index) = self.tabs.iter().position(|tab| tab.tab_id == anchor)
-        {
-            self.tabs.insert(index, split_tab);
-        } else {
-            self.tabs.push(split_tab);
+        match position {
+            TabInsertPosition::Before(anchor) => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.tab_id == anchor) {
+                    self.tabs.insert(index, split_tab);
+                } else {
+                    self.tabs.push(split_tab);
+                }
+            }
+            TabInsertPosition::After(anchor) => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.tab_id == anchor) {
+                    self.tabs.insert(index + 1, split_tab);
+                } else {
+                    self.tabs.push(split_tab);
+                }
+            }
+            TabInsertPosition::End => {
+                self.tabs.push(split_tab);
+            }
         }
         true
     }
@@ -484,5 +530,67 @@ mod tests {
         assert_eq!(splits.tab_ids(), vec![TabId(10), TabId(20)]);
         assert_eq!(splits.panes_in_tab(TabId(10)), vec![ViewId(1), ViewId(2)]);
         assert_eq!(splits.panes_in_tab(TabId(20)), vec![ViewId(3)]);
+    }
+
+    #[test]
+    fn insert_after_places_tabs_to_the_right_of_their_anchor() {
+        let mut splits = TabSplits::default();
+        splits.add_single_tab(TabId(10), ViewId(1), None);
+        splits.add_single_tab(TabId(20), ViewId(2), None);
+        splits.add_single_tab(TabId(30), ViewId(3), None);
+
+        // Insert after the first tab.
+        splits.add_single_tab_at(TabId(11), ViewId(11), TabInsertPosition::After(TabId(10)));
+        assert_eq!(
+            splits.tab_ids(),
+            vec![TabId(10), TabId(11), TabId(20), TabId(30)]
+        );
+
+        // Insert after a middle tab.
+        splits.add_single_tab_at(TabId(21), ViewId(21), TabInsertPosition::After(TabId(20)));
+        assert_eq!(
+            splits.tab_ids(),
+            vec![TabId(10), TabId(11), TabId(20), TabId(21), TabId(30)]
+        );
+
+        // Insert after the last tab.
+        splits.add_single_tab_at(TabId(31), ViewId(31), TabInsertPosition::After(TabId(30)));
+        assert_eq!(
+            splits.tab_ids(),
+            vec![
+                TabId(10),
+                TabId(11),
+                TabId(20),
+                TabId(21),
+                TabId(30),
+                TabId(31),
+            ]
+        );
+
+        // Missing anchor falls back to the end.
+        splits.add_single_tab_at(TabId(40), ViewId(40), TabInsertPosition::After(TabId(999)));
+        assert_eq!(
+            splits.tab_ids(),
+            vec![
+                TabId(10),
+                TabId(11),
+                TabId(20),
+                TabId(21),
+                TabId(30),
+                TabId(31),
+                TabId(40),
+            ]
+        );
+
+        // Duplicate tab or pane IDs are rejected without mutating tab order.
+        assert!(!splits.insert_split_tab_at(
+            SplitTab::single(TabId(10), ViewId(50)),
+            TabInsertPosition::After(TabId(10)),
+        ));
+        assert!(!splits.insert_split_tab_at(
+            SplitTab::single(TabId(50), ViewId(1)),
+            TabInsertPosition::After(TabId(10)),
+        ));
+        assert_eq!(splits.tab_count(), 7);
     }
 }

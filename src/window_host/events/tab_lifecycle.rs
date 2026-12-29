@@ -5,6 +5,7 @@ use winit::event::WindowEvent;
 use winit::keyboard::PhysicalKey;
 
 use super::sizing::request_window_size_for_tab;
+use crate::renderer::NewTabPlacement;
 use crate::renderer::RenderEvent;
 use crate::renderer::TabCloseRequest;
 use crate::renderer::TabReorderDestination;
@@ -237,7 +238,7 @@ impl WindowHost {
                     }
                 }
                 NewTabEvent::ImeCommit(_) => {}
-                NewTabEvent::Open(launch) => queue_input_tab(self, launch),
+                NewTabEvent::Open { launch, placement } => queue_input_tab(self, launch, placement),
                 NewTabEvent::OpenFromActiveTab => open_input_tab(self),
                 NewTabEvent::OpenFromShortcut => {
                     if crate::window_host::input_overlay(self).is_none() {
@@ -668,10 +669,10 @@ fn open_or_queue_input_tab(
             umask: host.input.launch_umask,
             ..Default::default()
         });
-    queue_input_tab(host, launch);
+    queue_input_tab(host, launch, NewTabPlacement::End);
 }
 
-pub(crate) fn open_input_tab_from(
+pub(crate) fn open_input_tab_after(
     host: &mut WindowHost,
     tab: TabId,
 ) {
@@ -688,22 +689,27 @@ pub(crate) fn open_input_tab_from(
         return;
     };
     let launch = launch_from_endpoint(endpoint, None);
-    queue_input_tab(host, launch);
+    queue_input_tab(host, launch, NewTabPlacement::After(tab));
 }
 
 pub(crate) fn queue_input_tab(
     host: &mut WindowHost,
     launch: crate::session::SessionLaunch,
+    placement: NewTabPlacement,
 ) {
     if let Some(input) = &mut host.input.new_tab_input {
-        input.push(NewTabEvent::Open(launch));
+        input.push(NewTabEvent::Open { launch, placement });
     } else {
         host.input.new_tab_input = Some(Default::default());
         let focus_request = host.begin_tab_focus();
         activate_input_tab(host, None);
         send(
             &host.render,
-            RenderEvent::SpawnNewTab(launch, focus_request),
+            RenderEvent::SpawnNewTab {
+                launch,
+                focus_request,
+                placement,
+            },
         );
     }
 }
