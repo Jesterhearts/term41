@@ -169,7 +169,7 @@ pub(super) struct LayerRect {
     pub(super) h: f32,
 }
 
-impl RenderGeometry {
+impl PaneRenderGeometry {
     pub(super) fn begin_row(&mut self) -> RowGeometry<'_> {
         RowGeometry {
             bg_start: self.terminal.bg.vertices.len(),
@@ -223,37 +223,49 @@ impl PaintLayer {
 }
 
 #[derive(Default)]
-pub(super) struct RenderGeometry {
+pub(super) struct PaneRenderGeometry {
     pub(super) terminal_dirty_rects: Vec<LayerRect>,
     pub(super) terminal_decorations: BgGeometry,
     pub(super) terminal_cursor: BgGeometry,
-    pub(super) status_line: PaintLayer,
-    pub(super) chrome: PaintLayer,
     pub(super) terminal: PaintLayer,
-    pub(super) overlays: [PaintLayer; OverlayLayer::COUNT],
-    pub(super) bell: PaintLayer,
-    pub(super) dragged_tab: PaintLayer,
-    pub(super) tab_tooltip: PaintLayer,
 }
 
-impl RenderGeometry {
+impl PaneRenderGeometry {
     pub(super) fn clear(&mut self) {
         self.terminal_dirty_rects.clear();
         self.terminal_decorations.clear();
         self.terminal_cursor.clear();
+        self.terminal.clear();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct WindowGeometry {
+    pub(super) pane_bg_clears: BgGeometry,
+    pub(super) chrome: PaintLayer,
+    pub(super) bell: BgGeometry,
+    pub(super) pane_dims: BgGeometry,
+    pub(super) dragged_tab: PaintLayer,
+    pub(super) tab_tooltip: PaintLayer,
+    pub(super) dividers: BgGeometry,
+    pub(super) overlays: [PaintLayer; OverlayLayer::COUNT],
+}
+
+impl WindowGeometry {
+    pub(super) fn clear(&mut self) {
+        self.pane_bg_clears.clear();
+        self.bell.clear();
+        self.pane_dims.clear();
+        self.dividers.clear();
         for layer in [
-            &mut self.terminal,
-            &mut self.status_line,
             &mut self.chrome,
-            &mut self.bell,
             &mut self.dragged_tab,
             &mut self.tab_tooltip,
         ]
         .into_iter()
         .chain(self.overlays.iter_mut())
         {
-            layer.bg.clear();
-            layer.fg.clear();
+            layer.clear();
         }
     }
 }

@@ -394,7 +394,7 @@ mod tests {
     #[ignore = "requires a graphics adapter"]
     fn translucent_terminal_decorations_and_bar_cursors_blend_over_existing_color() {
         use super::super::frame::draw_terminal_ink;
-        use super::super::uploads::RendererUploads;
+        use super::super::uploads::PaneUploads;
 
         let (device, queue) = crate::graphics_device();
         let (screen_layout, screen) = test_screen(&device, 3);
@@ -412,7 +412,7 @@ mod tests {
             atlas.bind_group_layout(),
             ImageAtlas::new(&device).bind_group_layout(),
         );
-        let mut uploads = RendererUploads::default();
+        let mut uploads = PaneUploads::default();
         for (upload, x, color) in [
             (&mut uploads.terminal_decorations, 0.0, 0xff000080),
             (&mut uploads.terminal_cursor, 1.0, 0x00ff0080),
@@ -696,7 +696,8 @@ mod tests {
         use super::super::geometry::BgGeometry;
         use super::super::layers::TerminalLayer;
         use super::super::uploads::GeometryUpload;
-        use super::super::uploads::RendererUploads;
+        use super::super::uploads::PaintLayerUpload;
+        use super::super::uploads::PaneUploads;
         use super::super::uploads::upload_image_geometry;
         use crate::renderer::image_atlas::IMAGE_ATLAS_SIZE;
         use crate::renderer::image_atlas::ImagePixels;
@@ -893,7 +894,8 @@ mod tests {
         let middle = image_geometry(layers.between_background_and_text);
         let over = image_geometry(layers.above_text);
         assert_eq!(over.batches.len(), if stream_images { 8 } else { 1 });
-        let mut uploads = RendererUploads::default();
+        let mut uploads = PaneUploads::default();
+        let mut chrome_upload = PaintLayerUpload::default();
         upload_image_geometry(
             &device,
             &queue,
@@ -936,7 +938,7 @@ mod tests {
                     &mut chrome.vertices,
                     &mut chrome.indices,
                 );
-                upload_bg(&mut uploads.chrome.bg, &chrome);
+                upload_bg(&mut chrome_upload.bg, &chrome);
             } else if draw_ink {
                 if stream_images {
                     // The streaming rejection check below needs the old
@@ -957,7 +959,7 @@ mod tests {
                     &mut uploads.images[super::super::ImageLayer::Over as usize],
                     &empty,
                 );
-                upload_bg(&mut uploads.chrome.bg, &BgGeometry::default());
+                upload_bg(&mut chrome_upload.bg, &BgGeometry::default());
             }
             for opacity in [0, 128, 255] {
                 if kitty_alpha && opacity == 255 {
@@ -1035,7 +1037,18 @@ mod tests {
                             load,
                         );
                     }
-                    let scene = TerminalScene {
+                    {
+                        let mut pass = color_pass(
+                            &mut encoder,
+                            &view,
+                            "test_bg_pass",
+                            wgpu::LoadOp::Clear(layer.surface_clear_color),
+                        );
+                        if has_wallpaper {
+                            draw_wallpaper(&mut pass, &wall, &screen, &wallpaper, opacity);
+                        }
+                    }
+                    let scene = PaneScene {
                         device: &device,
                         queue: &queue,
                         screen: &screen,
@@ -1047,10 +1060,17 @@ mod tests {
                         image_atlas: &image_atlas,
                         layer: &layer,
                         uploads: &uploads,
-                        wallpaper: has_wallpaper.then_some((&wall, &wallpaper, opacity)),
                     };
-                    assert!(encode_terminal_scene(&mut encoder, &view, &scene));
-                    encode_chrome(&mut encoder, &view, &scene);
+                    assert!(encode_pane_layers(&mut encoder, &view, &scene, None));
+                    encode_chrome(
+                        &mut encoder,
+                        &view,
+                        &bg,
+                        &glyph,
+                        &screen,
+                        &glyph_atlas,
+                        &chrome_upload,
+                    );
                     let base = layer.surface_clear_color;
                     let base_pixel = if has_wallpaper {
                         [0, opacity, 0, opacity]
@@ -1085,7 +1105,7 @@ mod tests {
 
         if stream_images {
             assert_rejected_image_batch(
-                &TerminalScene {
+                &PaneScene {
                     device: &device,
                     queue: &queue,
                     screen: &screen,
@@ -1097,7 +1117,6 @@ mod tests {
                     image_atlas: &image_atlas,
                     layer: &layer,
                     uploads: &uploads,
-                    wallpaper: None,
                 },
                 &view,
             );
@@ -1105,7 +1124,7 @@ mod tests {
     }
 
     fn assert_rejected_image_batch(
-        scene: &super::super::frame::TerminalScene<'_>,
+        scene: &super::super::frame::PaneScene<'_>,
         view: &wgpu::TextureView,
     ) {
         let buffer = scene.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1120,10 +1139,11 @@ mod tests {
         // makes that submission fail while leaving the queue and target valid.
         buffer.destroy();
         let errors = scene.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        assert!(!super::super::frame::encode_terminal_scene(
+        assert!(!super::super::frame::encode_pane_layers(
             &mut encoder,
             view,
             scene,
+            None,
         ));
         assert!(pollster::block_on(errors.pop()).is_some());
     }

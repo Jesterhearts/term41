@@ -1,5 +1,6 @@
 use font41::attrs::CellAttrs;
 use renderer41::GutterPopup;
+use renderer41::TabBarEntry;
 use renderer41::frame_overlay::OverlayLayer;
 use terminal41::VisibleImage;
 #[cfg(target_os = "linux")]
@@ -259,6 +260,12 @@ fn crt_shader_warps_status_line_highlight_in_single_and_split_frames(
 }
 
 #[cfg(target_os = "linux")]
+fn primary_pane(renderer: &Renderer) -> &split::PaneGpuState {
+    assert_eq!(renderer.pane_caches.len(), 1);
+    renderer.pane_caches.values().next().unwrap()
+}
+
+#[cfg(target_os = "linux")]
 fn dragged_tab_paints_over_the_visual_bell(event_loop: &winit::event_loop::EventLoop<()>) {
     let started = Instant::now();
     let size = PhysicalSize::new(480, 160);
@@ -267,58 +274,31 @@ fn dragged_tab_paints_over_the_visual_bell(event_loop: &winit::event_loop::Event
     let mut fonts = FontSystem::embedded(16.0, 1);
     let bar_h = renderer41::layout::tab_bar_height(fonts.cell_height());
     let snap = snapshot(40, 4);
-    let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d {
-            width: size.width,
-            height: size.height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: renderer.presentation.surface_config.format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-    let view = target.create_view(&Default::default());
     let mut draw = |drag_left, flash: bool| {
-        renderer.timers.bell_started = flash.then_some(started);
-        let tabs = [TabBarEntry::Tab(renderer41::TabInfo {
+        renderer.timers.bell_started = flash.then_some(Instant::now());
+        let tabs = [renderer41::TabBarEntry::Tab(renderer41::TabInfo {
             label: "",
             active: true,
             activity: None,
             drag_left,
         })];
-        let layout = frame::frame_layout(&renderer, &fonts, &tabs, &snap);
-        row_cache::apply_terminal_snapshot_rows(
-            &mut renderer.terminal,
-            ViewId(1),
-            &snap,
-            0,
-            None,
-            None,
+        let frame = ready_frame(&mut renderer);
+        let source = frame.0.clone();
+        assert!(
+            renderer
+                .render_frame(
+                    frame,
+                    &mut fonts,
+                    test_frame(&snap, started),
+                    FrameChrome {
+                        tabs: &tabs,
+                        ..FrameChrome::default()
+                    },
+                    Overlays::default(),
+                )
+                .is_some()
         );
-        renderer.glyph_atlas.begin_frame(snap.drcs_generation);
-        frame::build_render_geometry(
-            &mut renderer,
-            &mut fonts,
-            &test_frame(&snap, started),
-            started,
-            FrameChrome {
-                tabs: &tabs,
-                ..FrameChrome::default()
-            },
-            &Overlays::default().resolve(),
-            &layout,
-            &Default::default(),
-            false,
-        );
-        assert!(frame::submit_render_passes(&mut renderer, &view));
-        renderer.glyph_atlas.end_frame();
-        let encoder = renderer.device.create_command_encoder(&Default::default());
-        read_terminal_pixels(&renderer, encoder, &target)
+        frame_pixels(&renderer, &source)
     };
     let dragged = draw(Some(24.0), false);
     let flashed_drag = draw(Some(24.0), true);
@@ -577,7 +557,10 @@ fn terminal_layer_reuse_tracks_submitted_frame(event_loop: &winit::event_loop::E
     ] {
         let frame = ready_frame(&mut renderer);
         assert!(render(&mut renderer, frame, &previous, tab, mode).is_some());
-        assert_eq!(renderer.uploads.terminal.fg.is_drawable(), repaints);
+        assert_eq!(
+            primary_pane(&renderer).uploads.terminal.fg.is_drawable(),
+            repaints
+        );
     }
 
     let old_frame = ready_frame(&mut renderer);
@@ -603,7 +586,7 @@ fn terminal_layer_reuse_tracks_submitted_frame(event_loop: &winit::event_loop::E
     let frame = ready_frame(&mut renderer);
     let source = frame.0.clone();
     assert!(render(&mut renderer, frame, &previous, second, frozen).is_some());
-    assert!(renderer.uploads.terminal.fg.is_drawable());
+    assert!(primary_pane(&renderer).uploads.terminal.fg.is_drawable());
     assert_eq!(frame_pixels(&renderer, &source), expected);
 }
 
@@ -645,7 +628,7 @@ fn unchanged_rows_repaint_with_a_replacement_raster_context(
     };
     let old = render(&mut renderer, &mut first);
     assert_eq!(render(&mut renderer, &mut first), old);
-    assert!(!renderer.uploads.terminal.fg.is_drawable());
+    assert!(!primary_pane(&renderer).uploads.terminal.fg.is_drawable());
 
     let replaced = render(&mut renderer, &mut replacement);
     assert_ne!(replaced, old);
@@ -691,7 +674,7 @@ fn unchanged_rows_repaint_when_color_inputs_change(event_loop: &winit::event_loo
                 )
                 .is_some()
         );
-        let repainted = renderer.uploads.terminal.fg.is_drawable();
+        let repainted = primary_pane(&renderer).uploads.terminal.fg.is_drawable();
         (frame_pixels(&renderer, &source), repainted)
     };
     let (mut previous, _) = render(&initial);
@@ -800,63 +783,46 @@ fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loo
     row.cells[1] = "\u{2585}".into(); // Lower 5/8.
     row.fg.fill(palette::Srgb::new(255, 255, 255));
     row.fg_source.fill(terminal41::ColorSource::Direct);
-    let layout = frame::frame_layout(&renderer, &fonts, &[], &snap);
+    let layout = FrameLayout::for_snapshot(
+        &fonts,
+        renderer.gutter_width_px(fonts.cell_width()),
+        false,
+        size.height,
+        &snap,
+    );
     assert_eq!(layout.cell_h, 16.5);
     assert_eq!(layout.gutter_px, 12.0);
 
-    let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d {
-            width: size.width,
-            height: size.height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: renderer.terminal.terminal_layer.format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-    // Only the test texture needs COPY_SRC for readback.
-    renderer.terminal.terminal_layer.background.view = target.create_view(&Default::default());
-
     let mut paint = |snap: &TermSnapshot| {
-        row_cache::apply_terminal_snapshot_rows(
-            &mut renderer.terminal,
-            ViewId(1),
-            snap,
-            0,
-            None,
-            None,
+        let frame = ready_frame(&mut renderer);
+        let source = frame.0.clone();
+        assert!(
+            renderer
+                .render_frame(
+                    frame,
+                    &mut fonts,
+                    TerminalFrame {
+                        view_id: ViewId(1),
+                        snapshot: snap,
+                        images: &[],
+                        mode: TerminalFrameMode::Live,
+                        blink_sampled_at: started,
+                        selection: None,
+                        hovered_link: None,
+                    },
+                    FrameChrome::default(),
+                    Overlays::default(),
+                )
+                .is_some()
         );
-        renderer.glyph_atlas.begin_frame(snap.drcs_generation);
-        frame::build_render_geometry(
-            &mut renderer,
-            &mut fonts,
-            &TerminalFrame {
-                view_id: ViewId(1),
-                snapshot: snap,
-                images: &[],
-                mode: TerminalFrameMode::Live,
-                blink_sampled_at: started,
-                selection: None,
-                hovered_link: None,
-            },
-            started,
-            FrameChrome::default(),
-            &Overlays::default().resolve(),
-            &layout,
-            &Default::default(),
-            false,
-        );
-        frame::upload_render_geometry(&mut renderer);
-        let mut encoder = renderer.device.create_command_encoder(&Default::default());
-        frame::update_terminal_layer(&mut renderer, &mut encoder);
-        let pixels = read_terminal_coverage(&renderer, encoder, &target);
-        renderer.glyph_atlas.end_frame();
-        pixels
+        frame_pixels(&renderer, &source)
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
     };
 
     let scanlines = paint(&snap);
@@ -911,7 +877,13 @@ fn italic_and_osc66_cell_graphics_tile_at_fractional_pitch(
     let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let mut snap = snapshots.read().as_ref().clone();
     std::sync::Arc::make_mut(&mut snap.palette).bg = palette::Srgb::new(0, 0, 0);
-    let layout = frame::frame_layout(&renderer, &fonts, &[], &snap);
+    let layout = FrameLayout::for_snapshot(
+        &fonts,
+        renderer.gutter_width_px(fonts.cell_width()),
+        false,
+        renderer.presentation.surface_config.height,
+        &snap,
+    );
     assert_eq!(layout.cell_h, 16.75);
     assert_eq!(layout.gutter_px, 12.0);
 
@@ -981,18 +953,6 @@ fn frame_pixels(
         .blitter
         .copy(&renderer.device, &mut encoder, source, &view);
     read_terminal_pixels(renderer, encoder, &target)
-}
-
-#[cfg(target_os = "linux")]
-fn read_terminal_coverage(
-    renderer: &Renderer,
-    encoder: wgpu::CommandEncoder,
-    target: &wgpu::Texture,
-) -> Vec<Vec<bool>> {
-    read_terminal_pixels(renderer, encoder, target)
-        .into_iter()
-        .map(|row| row.into_iter().map(|pixel| pixel[..3] != [0; 3]).collect())
-        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -1173,20 +1133,21 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
         assert!(presented.is_some());
     };
     render_frame(&mut renderer, output.read(), 0, &[]);
-    assert!(!renderer.uploads.images[ImageLayer::Under as usize].is_drawable());
+    assert!(!primary_pane(&renderer).uploads.images[ImageLayer::Under as usize].is_drawable());
 
     let mut check_frame = |r: &mut Renderer, snap: &TermSnapshot, ms, col: Option<u32>, repaint| {
         render_frame(r, snap, ms, std::slice::from_ref(&deep_image));
+        let pane = primary_pane(r);
         let expected = col.map(|col| (col as f32 * cell_w, cell_w));
-        let masks = r.terminal.terminal_layer.cutouts.row(0);
+        let masks = pane.cache.terminal_layer.cutouts.row(0);
         assert_eq!(masks.len(), usize::from(expected.is_some()), "at {ms} ms");
         if let Some((left, width)) = expected {
             assert!((masks[0].x - left).abs() < 1e-5);
             assert!((masks[0].w - width).abs() < 1e-5);
         }
-        assert!(r.uploads.images[ImageLayer::Under as usize].is_drawable());
-        assert_eq!(r.uploads.surface_clear.has_indices, col.is_some());
-        assert_eq!(r.uploads.terminal_clear.has_indices, repaint);
+        assert!(pane.uploads.images[ImageLayer::Under as usize].is_drawable());
+        assert_eq!(pane.uploads.surface_clear.has_indices, col.is_some());
+        assert_eq!(pane.uploads.terminal_clear.has_indices, repaint);
     };
 
     let snap = output.read();
@@ -1237,10 +1198,10 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     }
     renderer.resize(PhysicalSize::new(size.width + 1, size.height));
     render_frame(&mut renderer, snap, 1005, std::slice::from_ref(&deep_image));
-    assert!(renderer.uploads.images[ImageLayer::Under as usize].is_drawable());
+    assert!(primary_pane(&renderer).uploads.images[ImageLayer::Under as usize].is_drawable());
 
     render_frame(&mut renderer, snap, 1006, &[]);
-    assert!(!renderer.uploads.images[ImageLayer::Under as usize].is_drawable());
+    assert!(!primary_pane(&renderer).uploads.images[ImageLayer::Under as usize].is_drawable());
 
     term.process(
         b"\x1b[?25l\x1b]11;#ff0000\x07\
@@ -1277,12 +1238,30 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     for (ms, offset) in [(1007, cell_w), (1008, cell_w / 2), (1009, cell_w)] {
         green.cell_x_offset = offset;
         render_frame(&mut renderer, snap, ms, std::slice::from_ref(&green));
+        let pane = primary_pane(&renderer);
         let mut encoder = renderer.device.create_command_encoder(&Default::default());
-        assert!(frame::encode_terminal_scene(
-            &mut encoder,
-            &view,
-            &frame::TerminalScene::from_renderer(&renderer),
-        ));
+        {
+            let _pass = frame::color_pass(
+                &mut encoder,
+                &view,
+                "test_bg_pass",
+                wgpu::LoadOp::Clear(pane.cache.terminal_layer.surface_clear_color),
+            );
+        }
+        let scene = frame::PaneScene {
+            device: &renderer.device,
+            queue: &renderer.queue,
+            screen: &pane.screen_size_bind_group,
+            background_pipeline: &renderer.pipelines.bg_pipeline,
+            layer_pipeline: &renderer.pipelines.layer_pipeline,
+            glyph_pipeline: &renderer.pipelines.fg_pipeline,
+            image_pipeline: &renderer.pipelines.image_pipeline,
+            glyph_atlas: &renderer.glyph_atlas,
+            image_atlas: &renderer.image_atlas,
+            layer: &pane.cache.terminal_layer,
+            uploads: &pane.uploads,
+        };
+        assert!(frame::encode_pane_layers(&mut encoder, &view, &scene, None));
         let pixels = read_terminal_pixels(&renderer, encoder, &target);
         for (x, &pixel) in pixels[0].iter().enumerate().take((2 * cell_w) as usize) {
             let mut rgba = match (
@@ -1343,7 +1322,13 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
         activity: None,
         drag_left: None,
     })];
-    let layout = frame::frame_layout(&renderer, &fonts, &tabs, snap);
+    let layout = FrameLayout::for_snapshot(
+        &fonts,
+        renderer.gutter_width_px(fonts.cell_width()),
+        true,
+        renderer.presentation.surface_config.height,
+        snap,
+    );
     let editor = CommandLineView {
         text: "ec".into(),
         cursor: 2,
@@ -1362,38 +1347,6 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
         duration_text: None,
         hovered_item: Some(1),
     };
-    let mut build =
-        |tab_menu, gutter_popup: Option<&GutterPopup>, editor: Option<&CommandLineView>| {
-            renderer.glyph_atlas.begin_frame(snap.drcs_generation);
-            frame::build_render_geometry(
-                &mut renderer,
-                &mut fonts,
-                &TerminalFrame {
-                    view_id: ViewId(1),
-                    snapshot: snap,
-                    images: &[],
-                    mode: TerminalFrameMode::Live,
-                    blink_sampled_at: started,
-                    selection: None,
-                    hovered_link: None,
-                },
-                started,
-                FrameChrome {
-                    tabs: &tabs,
-                    new_tab_text: "+".into(),
-                    tab_menu,
-                    gutter_popup,
-                    command_editor: editor,
-                    ..FrameChrome::default()
-                },
-                &Overlays::default().resolve(),
-                &layout,
-                &Default::default(),
-                false,
-            );
-            renderer.glyph_atlas.end_frame();
-            std::mem::take(&mut renderer.geometry)
-        };
     let foreground = |geometry: &FgGeometry| -> Vec<_> {
         geometry
             .batches
@@ -1406,71 +1359,88 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
             })
             .collect()
     };
+    let mut build = |tab_menu,
+                     gutter_popup: Option<&GutterPopup>,
+                     editor: Option<&CommandLineView>| {
+        let frame = ready_frame(&mut renderer);
+        assert!(
+            renderer
+                .render_frame(
+                    frame,
+                    &mut fonts,
+                    TerminalFrame {
+                        view_id: ViewId(1),
+                        snapshot: snap,
+                        images: &[],
+                        mode: TerminalFrameMode::Live,
+                        blink_sampled_at: started,
+                        selection: None,
+                        hovered_link: None,
+                    },
+                    FrameChrome {
+                        tabs: &tabs,
+                        new_tab_text: "+".into(),
+                        tab_menu,
+                        gutter_popup,
+                        command_editor: editor,
+                        ..FrameChrome::default()
+                    },
+                    Overlays::default(),
+                )
+                .is_some()
+        );
+        let pane = primary_pane(&renderer);
+        let pane_y = pane.rect.y as f32;
+        let local_fg = foreground(&pane.local_overlay_geometry.fg);
+        let local_bg_verts =
+            bytemuck::cast_slice::<_, u8>(&pane.local_overlay_geometry.bg.vertices).to_vec();
+        let local_bg_indices = pane.local_overlay_geometry.bg.indices.clone();
+        let overlay_fg = foreground(&renderer.geometry.overlays[OverlayLayer::Overlay as usize].fg);
+        let top_fg = foreground(&renderer.geometry.overlays[OverlayLayer::Top as usize].fg);
+        let overlay_bg_verts = bytemuck::cast_slice::<_, u8>(
+            &renderer.geometry.overlays[OverlayLayer::Overlay as usize]
+                .bg
+                .vertices,
+        )
+        .to_vec();
+        (
+            pane_y,
+            local_fg,
+            local_bg_verts,
+            local_bg_indices,
+            overlay_fg,
+            top_fg,
+            overlay_bg_verts,
+        )
+    };
     let open = build(None, None, Some(&editor));
-    assert!(
-        !open.overlays[OverlayLayer::Overlay as usize]
-            .bg
-            .vertices
-            .is_empty()
-    );
-    for fg in [
-        &open.overlays[OverlayLayer::Overlay as usize].fg,
-        &open.overlays[OverlayLayer::Terminal as usize].fg,
-    ] {
-        assert!(foreground(fg).iter().any(|([x, y], _)| {
-            *x >= layout.gutter_px
-                && *x < POPUP_WIDTH_CELLS * layout.cell_w
-                && *y >= layout.tab_bar_h
-                && *y < layout.tab_bar_h + GUTTER_MENU_ITEMS.len() as f32 * layout.cell_h
-        }));
-    }
+    assert!(!open.2.is_empty());
+    assert!(open.1.iter().any(|([x, y], _)| {
+        let wy = *y + open.0;
+        *x >= layout.gutter_px
+            && *x < POPUP_WIDTH_CELLS * layout.cell_w
+            && wy >= layout.tab_bar_h
+            && wy < layout.tab_bar_h + GUTTER_MENU_ITEMS.len() as f32 * layout.cell_h
+    }));
     for (tab_menu, gutter_popup) in [(Some((0.0, Some(1))), None), (None, Some(&gutter))] {
         let menu = build(tab_menu, gutter_popup, None);
         let actual = build(tab_menu, gutter_popup, Some(&editor));
         let menu_fg = if tab_menu.is_some() {
-            &actual.overlays[OverlayLayer::Overlay as usize].fg
+            &actual.4
         } else {
-            &actual.overlays[OverlayLayer::Top as usize].fg
+            &actual.5
         };
-        assert!(!foreground(menu_fg).is_empty());
-        for (actual, expected) in [
-            (
-                &actual.overlays[OverlayLayer::Overlay as usize].fg,
-                &menu.overlays[OverlayLayer::Overlay as usize].fg,
-            ),
-            (
-                &actual.overlays[OverlayLayer::Terminal as usize].fg,
-                &menu.overlays[OverlayLayer::Terminal as usize].fg,
-            ),
-            (
-                &actual.overlays[OverlayLayer::Top as usize].fg,
-                &menu.overlays[OverlayLayer::Top as usize].fg,
-            ),
-        ] {
-            assert_eq!(foreground(actual), foreground(expected));
-        }
-        assert_eq!(
-            bytemuck::cast_slice::<_, u8>(
-                &actual.overlays[OverlayLayer::Overlay as usize].bg.vertices
-            ),
-            bytemuck::cast_slice::<_, u8>(
-                &menu.overlays[OverlayLayer::Overlay as usize].bg.vertices
-            )
-        );
+        assert!(!menu_fg.is_empty());
+        assert_eq!(actual.1, menu.1);
+        assert_eq!(actual.2, menu.2);
+        assert_eq!(actual.4, menu.4);
+        assert_eq!(actual.5, menu.5);
+        assert_eq!(actual.6, menu.6);
     }
     let closed = build(None, None, Some(&editor));
-    assert_eq!(
-        foreground(&closed.overlays[OverlayLayer::Overlay as usize].fg),
-        foreground(&open.overlays[OverlayLayer::Overlay as usize].fg)
-    );
-    assert_eq!(
-        foreground(&closed.overlays[OverlayLayer::Terminal as usize].fg),
-        foreground(&open.overlays[OverlayLayer::Terminal as usize].fg)
-    );
-    assert_eq!(
-        closed.overlays[OverlayLayer::Overlay as usize].bg.indices,
-        open.overlays[OverlayLayer::Overlay as usize].bg.indices
-    );
+    assert_eq!(closed.1, open.1);
+    assert_eq!(closed.3, open.3);
+    assert_eq!(closed.4, open.4);
 }
 
 #[cfg(target_os = "linux")]
@@ -1622,7 +1592,7 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
     let original = output.read().clone();
     render(&mut renderer, &original, false);
     assert!(renderer.timers.frame_retry_at.is_some());
-    assert!(!renderer.uploads.terminal.fg.is_drawable());
+    assert!(!primary_pane(&renderer).uploads.terminal.fg.is_drawable());
 
     term.process(b"\rY\x1b[6 q\x1b[?25h\x1b[1$}\x1b[44m \x1b[0$}");
     terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
@@ -1632,8 +1602,8 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
     assert_eq!(snap.status_line_row, Some(1));
     render(&mut renderer, &snap, true);
     assert!(renderer.timers.frame_retry_at.is_some());
-    assert!(!renderer.uploads.terminal.fg.is_drawable());
-    assert!(renderer.uploads.terminal_clear.has_indices);
+    assert!(!primary_pane(&renderer).uploads.terminal.fg.is_drawable());
+    assert!(primary_pane(&renderer).uploads.terminal_clear.has_indices);
 
     renderer.resize(PhysicalSize::new(
         renderer.presentation.surface_config.width,
@@ -1641,15 +1611,18 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
     ));
     competing_atlas.end_frame();
     let recovered = render(&mut renderer, &snap, true);
-    assert!(renderer.uploads.terminal.fg.is_drawable());
-    assert_eq!(renderer.terminal.terminal_rows.rows()[0].cells[0], "X");
+    assert!(primary_pane(&renderer).uploads.terminal.fg.is_drawable());
+    assert_eq!(
+        primary_pane(&renderer).cache.terminal_rows.rows()[0].cells[0],
+        "X"
+    );
     let recovered = frame_pixels(&renderer, &recovered);
-    assert!(!renderer.uploads.terminal_cursor.has_indices);
+    assert!(!primary_pane(&renderer).uploads.terminal_cursor.has_indices);
     assert!(renderer.timers.frame_retry_at.is_none());
 
     render(&mut renderer, &snap, true);
-    assert!(!renderer.uploads.terminal_clear.has_indices);
-    assert!(!renderer.uploads.terminal.fg.is_drawable());
+    assert!(!primary_pane(&renderer).uploads.terminal_clear.has_indices);
+    assert!(!primary_pane(&renderer).uploads.terminal.fg.is_drawable());
 
     // Only the terminal body freezes. The status line continues to update.
     let mut reference = original;
@@ -1693,8 +1666,14 @@ fn terminal_rows_reuse_pixels_after_an_oversized_glyph(
                 )
                 .is_some()
         );
-        assert_eq!(renderer.uploads.terminal_clear.has_indices, repaints_rows);
-        assert_eq!(renderer.uploads.terminal.fg.is_drawable(), repaints_rows);
+        assert_eq!(
+            primary_pane(&renderer).uploads.terminal_clear.has_indices,
+            repaints_rows
+        );
+        assert_eq!(
+            primary_pane(&renderer).uploads.terminal.fg.is_drawable(),
+            repaints_rows
+        );
         assert!(renderer.timers.frame_retry_at.is_none());
     }
 }
@@ -1780,7 +1759,7 @@ mod geometry_tests {
         use super::FontSystem;
         use super::Overlays;
         use super::PhysicalSize;
-        use super::frame;
+        use super::ready_frame;
         use super::wayland_renderer;
 
         let mut fonts = FontSystem::new(None, 16.0, 1);
@@ -1790,7 +1769,6 @@ mod geometry_tests {
             wayland_renderer(event_loop, size, started, super::PowerPreference::default());
         let mut snap = snapshot(4, 1);
         Arc::make_mut(&mut snap.rows[0]).line_attr = LineAttr::DoubleWidth;
-        let layout = frame::frame_layout(&renderer, &fonts, &[], &snap);
         let sampled_at = started + Duration::from_millis(240);
 
         // Only the first two cells fit on a double-width row.
@@ -1807,35 +1785,26 @@ mod geometry_tests {
             row.attrs[2] = rapid;
             row.generation += 1;
 
-            super::super::row_cache::apply_terminal_snapshot_rows(
-                &mut renderer.terminal,
-                view41::ViewId(1),
-                &snap,
-                0,
-                None,
-                None,
+            let frame = ready_frame(&mut renderer);
+            assert!(
+                renderer
+                    .render_frame(
+                        frame,
+                        &mut fonts,
+                        super::TerminalFrame {
+                            view_id: view41::ViewId(1),
+                            snapshot: &snap,
+                            images: &[],
+                            mode: super::TerminalFrameMode::Live,
+                            blink_sampled_at: sampled_at,
+                            selection: None,
+                            hovered_link: None,
+                        },
+                        super::FrameChrome::default(),
+                        Overlays::default(),
+                    )
+                    .is_some()
             );
-            renderer.glyph_atlas.begin_frame(snap.drcs_generation);
-            frame::build_render_geometry(
-                &mut renderer,
-                &mut fonts,
-                &super::TerminalFrame {
-                    view_id: view41::ViewId(1),
-                    snapshot: &snap,
-                    images: &[],
-                    mode: super::TerminalFrameMode::Live,
-                    blink_sampled_at: sampled_at,
-                    selection: None,
-                    hovered_link: None,
-                },
-                sampled_at,
-                super::FrameChrome::default(),
-                &Overlays::default().resolve(),
-                &layout,
-                &Default::default(),
-                false,
-            );
-            renderer.glyph_atlas.end_frame();
 
             assert_eq!(
                 renderer.timers.text_blink_deadline,
@@ -1903,7 +1872,7 @@ fn changing_snapshots_and_completed_rows_keep_glyph_retries_scheduled(
     // After output stops, each retry bakes one more row and releases its slot.
     for complete in 2..=5 {
         render(&mut renderer, output.read());
-        assert!(renderer.uploads.terminal.fg.is_drawable());
+        assert!(primary_pane(&renderer).uploads.terminal.fg.is_drawable());
         assert_eq!(renderer.frame_retry_wait().is_some(), complete < 5);
     }
 

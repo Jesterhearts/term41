@@ -10,8 +10,8 @@ use renderer41::card::CardStyle;
 use renderer41::consent::ConsentGeometry;
 use renderer41::frame_overlay::OverlayLayer;
 use renderer41::frame_state::FrameChrome;
+use renderer41::frame_state::PaneFrame;
 use renderer41::frame_state::SplitFrame;
-use renderer41::frame_state::TerminalFrame;
 use renderer41::frame_state::TerminalFrameMode;
 use renderer41::frame_state::bell_flash_alpha;
 use renderer41::frame_state::terminal_cursor_blinks;
@@ -19,7 +19,6 @@ use renderer41::layout::FrameLayout;
 use renderer41::layout::apply_terminal_layout_offsets;
 use renderer41::layout::command_cursor_shape;
 use renderer41::layout::order_image_layers;
-use renderer41::layout::tab_bar_height;
 use renderer41::overlay::CompletionPaint;
 use renderer41::overlay::ImeAnchor;
 use renderer41::paint::ImageCoverage;
@@ -34,13 +33,12 @@ use super::AcquiredFrame;
 use super::ComposedFrame;
 use super::ImageGeometry;
 use super::ImageLayer;
-use super::ImageVertex;
 use super::MAX_GLYPH_RETRIES;
-use super::PageGeometryUpload;
+use super::PaneRenderGeometry;
 use super::PresentedFrame;
 use super::PresentedScene;
-use super::RenderGeometry;
 use super::Renderer;
+use super::ReplayScene;
 use super::SnapshotRows;
 use super::TerminalCache;
 use super::TerminalLayer;
@@ -54,46 +52,27 @@ use super::chrome::render_tab_bar_layer;
 use super::chrome::render_tab_tooltip;
 use super::dirty_rect_clear_geometry;
 use super::frame;
-use super::geometry::BgGeometry;
 use super::geometry::PaintLayer;
 use super::pack_color;
 use super::push_rect;
 use super::row_cache;
-use super::uploads::GeometryUpload;
 use super::uploads::PaintLayerUpload;
+use super::uploads::PaneUploads;
+use super::uploads::WindowUploads;
 use super::uploads::upload_image_geometry;
 use crate::renderer::post_process::PostProcessFrameInput;
-
-#[derive(Default)]
-pub(super) struct PaneUploads {
-    pub(super) terminal_clear: GeometryUpload,
-    pub(super) surface_clear: GeometryUpload,
-    pub(super) terminal_decorations: GeometryUpload,
-    pub(super) terminal_cursor: GeometryUpload,
-    pub(super) terminal: PaintLayerUpload,
-    pub(super) images: [PageGeometryUpload<ImageVertex>; ImageLayer::COUNT],
-    pub(super) pane_bg_clear: GeometryUpload,
-    pub(super) status_line: PaintLayerUpload,
-    pub(super) bell: GeometryUpload,
-    pub(super) local_overlays: PaintLayerUpload,
-    pub(super) pane_dim: GeometryUpload,
-}
 
 pub(super) struct PaneGpuState {
     pub(super) cache: TerminalCache,
     pub(super) screen_size_buffer: wgpu::Buffer,
     pub(super) screen_size_bind_group: wgpu::BindGroup,
-    pub(super) geometry: RenderGeometry,
+    pub(super) geometry: PaneRenderGeometry,
     pub(super) image_geometry: [ImageGeometry; ImageLayer::COUNT],
-    pub(super) pane_bg_clear_geometry: BgGeometry,
     pub(super) status_line_geometry: PaintLayer,
-    pub(super) bell_geometry: BgGeometry,
     pub(super) local_overlay_geometry: PaintLayer,
-    pub(super) pane_dim_geometry: BgGeometry,
     pub(super) uploads: PaneUploads,
     pub(super) rect: ViewRect,
     pub(super) focused: bool,
-    pub(super) has_dim: bool,
 }
 
 impl PaneGpuState {
@@ -140,17 +119,13 @@ impl PaneGpuState {
             },
             screen_size_buffer,
             screen_size_bind_group,
-            geometry: RenderGeometry::default(),
+            geometry: PaneRenderGeometry::default(),
             image_geometry: Default::default(),
-            pane_bg_clear_geometry: BgGeometry::default(),
             status_line_geometry: PaintLayer::default(),
-            bell_geometry: BgGeometry::default(),
             local_overlay_geometry: PaintLayer::default(),
-            pane_dim_geometry: BgGeometry::default(),
             uploads: PaneUploads::default(),
             rect,
             focused: false,
-            has_dim: false,
         }
     }
 
@@ -187,6 +162,62 @@ impl PaneGpuState {
     pub(super) fn invalidate_layer(&mut self) {
         row_cache::invalidate_terminal_layer(&mut self.cache);
     }
+
+    pub(super) fn recycle(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        image_layout: &wgpu::BindGroupLayout,
+        rect: ViewRect,
+    ) {
+        self.ensure_size(device, queue, image_layout, rect);
+        self.invalidate_rows();
+        self.invalidate_layer();
+        self.focused = false;
+    }
+}
+
+/// Match incoming pane sizes to retired GPU allocations, reserving exact-size
+/// texture matches before falling back to resized buffers.
+fn assign_recycled_indices(
+    recycled_sizes: &[(u32, u32)],
+    incoming_sizes: &[(u32, u32)],
+) -> Vec<Option<usize>> {
+    let mut assigned = vec![None; incoming_sizes.len()];
+    let mut used = vec![false; recycled_sizes.len()];
+    for (incoming_idx, &target) in incoming_sizes.iter().enumerate() {
+        if let Some(recycled_idx) = recycled_sizes
+            .iter()
+            .enumerate()
+            .position(|(idx, &size)| !used[idx] && size == target)
+        {
+            assigned[incoming_idx] = Some(recycled_idx);
+            used[recycled_idx] = true;
+        }
+    }
+    for slot in &mut assigned {
+        if slot.is_some() {
+            continue;
+        }
+        let Some(recycled_idx) = used.iter().position(|&taken| !taken) else {
+            break;
+        };
+        *slot = Some(recycled_idx);
+        used[recycled_idx] = true;
+    }
+    assigned
+}
+
+fn clamp_pane_rect(
+    rect: ViewRect,
+    surface_w: u32,
+    surface_h: u32,
+) -> Option<ViewRect> {
+    let x = rect.x.min(surface_w);
+    let y = rect.y.min(surface_h);
+    let width = rect.width.min(surface_w.saturating_sub(x));
+    let height = rect.height.min(surface_h.saturating_sub(y));
+    (width > 0 && height > 0).then_some(ViewRect::new(x, y, width, height))
 }
 
 struct PreparedPaneMeta {
@@ -196,8 +227,8 @@ struct PreparedPaneMeta {
 }
 
 impl Renderer {
-    /// Submit a multi-pane split scene and present it when a surface image is
-    /// ready.
+    /// Submit a single-pane or multi-pane scene and present it when a surface
+    /// image is ready.
     pub fn render_split_frame(
         &mut self,
         acquired: AcquiredFrame,
@@ -206,42 +237,11 @@ impl Renderer {
         chrome: FrameChrome<'_>,
         overlays: Overlays,
     ) -> Option<PresentedScene> {
-        let surface_w = self.presentation.surface_config.width;
-        let surface_h = self.presentation.surface_config.height;
-
         if split.panes.is_empty() {
             return self.render_empty_split(acquired, font_system, chrome, overlays);
         }
 
-        let tab_bar_h = if chrome.tabs.is_empty() {
-            0
-        } else {
-            tab_bar_height(font_system.cell_height())
-        };
-        if split.panes.len() == 1 && split.dividers.is_empty() {
-            let pane = &split.panes[0];
-            let full_content =
-                ViewRect::new(0, tab_bar_h, surface_w, surface_h.saturating_sub(tab_bar_h));
-            if pane.rect == full_content {
-                self.pane_caches.clear();
-                let mut frame_chrome = chrome;
-                if pane.command_editor.is_some() {
-                    frame_chrome.command_editor = pane.command_editor;
-                }
-                return self.render_frame(
-                    acquired,
-                    font_system,
-                    TerminalFrame {
-                        view_id: pane.view_id,
-                        ..pane.terminal
-                    },
-                    frame_chrome,
-                    overlays,
-                );
-            }
-        }
-
-        self.render_multi_pane(acquired, font_system, split, chrome, overlays)
+        self.render_panes(acquired, font_system, split, chrome, overlays)
     }
 
     fn render_empty_split(
@@ -316,7 +316,80 @@ impl Renderer {
         self.present_pending_scene()
     }
 
-    fn render_multi_pane(
+    fn sync_pane_caches(
+        &mut self,
+        panes: &[PaneFrame<'_>],
+        surface_w: u32,
+        surface_h: u32,
+    ) {
+        // Hold outgoing pane allocations across tab switches so exact-size
+        // incoming panes reuse their terminal textures and GPU buffers first.
+        let active_views: HashSet<ViewId> = panes.iter().map(|pane| pane.view_id).collect();
+        let retired_views: Vec<ViewId> = self
+            .pane_caches
+            .keys()
+            .copied()
+            .filter(|view_id| !active_views.contains(view_id))
+            .collect();
+        let mut recycled: Vec<Option<PaneGpuState>> = retired_views
+            .into_iter()
+            .filter_map(|view_id| self.pane_caches.remove(&view_id))
+            .map(Some)
+            .collect();
+
+        let mut incoming_new = Vec::new();
+        for pane in panes {
+            let Some(clamped_rect) = clamp_pane_rect(pane.rect, surface_w, surface_h) else {
+                continue;
+            };
+            if let Some(existing) = self.pane_caches.get_mut(&pane.view_id) {
+                existing.ensure_size(
+                    &self.device,
+                    &self.queue,
+                    self.image_atlas.bind_group_layout(),
+                    clamped_rect,
+                );
+            } else {
+                incoming_new.push((pane.view_id, clamped_rect));
+            }
+        }
+
+        let recycled_sizes: Vec<(u32, u32)> = recycled
+            .iter()
+            .flatten()
+            .map(|pane| (pane.rect.width.max(1), pane.rect.height.max(1)))
+            .collect();
+        let incoming_sizes: Vec<(u32, u32)> = incoming_new
+            .iter()
+            .map(|(_, rect)| (rect.width.max(1), rect.height.max(1)))
+            .collect();
+        let matches = assign_recycled_indices(&recycled_sizes, &incoming_sizes);
+        for ((view_id, rect), recycled_idx) in incoming_new.into_iter().zip(matches) {
+            let state = match recycled_idx.and_then(|idx| recycled[idx].take()) {
+                Some(mut reused) => {
+                    reused.recycle(
+                        &self.device,
+                        &self.queue,
+                        self.image_atlas.bind_group_layout(),
+                        rect,
+                    );
+                    reused
+                }
+                None => PaneGpuState::new(
+                    &self.device,
+                    &self.queue,
+                    &self.gpu.screen_size_layout,
+                    self.image_atlas.bind_group_layout(),
+                    &self.gpu.nearest_sampler,
+                    self.presentation.surface_view_format,
+                    rect,
+                ),
+            };
+            self.pane_caches.insert(view_id, state);
+        }
+    }
+
+    fn render_panes(
         &mut self,
         acquired: AcquiredFrame,
         font_system: &mut FontSystem,
@@ -328,17 +401,9 @@ impl Renderer {
         self.presentation.reusable = None;
         let prepare = tracing::trace_span!(target: "term41_render", "prepare_geometry").entered();
 
-        // Discard single-pane cache state so returning to single-pane later is
-        // clean.
-        self.terminal.terminal_layer_frame = None;
-        self.terminal.terminal_rows.invalidate();
-
-        let active_views: HashSet<ViewId> = split.panes.iter().map(|pane| pane.view_id).collect();
-        self.pane_caches
-            .retain(|view_id, _| active_views.contains(view_id));
-
         let surface_w = self.presentation.surface_config.width;
         let surface_h = self.presentation.surface_config.height;
+        self.sync_pane_caches(split.panes, surface_w, surface_h);
         let surface_size = (surface_w as f32, surface_h as f32);
         let gutter = self.gutter_width_px(font_system.cell_width());
         let has_wallpaper = self.has_wallpaper();
@@ -351,6 +416,12 @@ impl Renderer {
             .unwrap_or(&split.panes[0]);
         let focused_snap = focused_pane.terminal.snapshot;
         let focused_clear_color = frame::surface_clear_color(focused_snap, bg_alpha);
+        let focused_base = renderer41::paint::background_paint(
+            renderer41::paint::terminal_base_paint(focused_snap),
+            bg_alpha,
+            false,
+        );
+        let focused_base_color = pack_color(&focused_base.color, focused_base.alpha);
 
         // Combine pane generations so an update in any visible pane resets the
         // glyph atlas retry counter.
@@ -470,40 +541,30 @@ impl Renderer {
         let mut focused_ime_anchor: Option<ImeAnchor> = None;
         let mut focused_shader_layout: Option<FrameLayout> = None;
         let mut focused_cursor_shape = None;
+        let mut focused_pane_drawn = false;
         let mut hovered_tooltip_rendered = false;
+        let mut panes_replayable = true;
 
         for pane in split.panes {
-            let pane_x = pane.rect.x.min(surface_w);
-            let pane_y = pane.rect.y.min(surface_h);
-            let pane_w = pane.rect.width.min(surface_w.saturating_sub(pane_x));
-            let pane_h = pane.rect.height.min(surface_h.saturating_sub(pane_y));
-            if pane_w == 0 || pane_h == 0 {
+            let Some(clamped_rect) = clamp_pane_rect(pane.rect, surface_w, surface_h) else {
                 continue;
+            };
+            let pane_x = clamped_rect.x;
+            let pane_y = clamped_rect.y;
+            let pane_w = clamped_rect.width;
+            let pane_h = clamped_rect.height;
+            if pane.focused {
+                focused_pane_drawn = true;
             }
-            let clamped_rect = ViewRect::new(pane_x, pane_y, pane_w, pane_h);
             let pane_view_id = pane.view_id;
             let snap = pane.terminal.snapshot;
 
-            let pane_state = self.pane_caches.entry(pane.view_id).or_insert_with(|| {
-                PaneGpuState::new(
-                    &self.device,
-                    &self.queue,
-                    &self.gpu.screen_size_layout,
-                    self.image_atlas.bind_group_layout(),
-                    &self.gpu.nearest_sampler,
-                    self.presentation.surface_view_format,
-                    clamped_rect,
-                )
-            });
-            pane_state.ensure_size(
-                &self.device,
-                &self.queue,
-                self.image_atlas.bind_group_layout(),
-                clamped_rect,
-            );
+            let pane_state = self
+                .pane_caches
+                .get_mut(&pane.view_id)
+                .expect("drawable pane synced in pane_caches");
             let focus_changed = pane_state.focused != pane.focused;
             pane_state.focused = pane.focused;
-            pane_state.has_dim = !pane.focused && dim_alpha > 0;
 
             let mut pane_layout =
                 FrameLayout::for_snapshot(font_system, gutter, false, pane_h, snap);
@@ -630,26 +691,26 @@ impl Renderer {
             }
 
             pane_state.geometry.clear();
-            pane_state.pane_bg_clear_geometry.clear();
             pane_state.status_line_geometry.clear();
-            pane_state.bell_geometry.clear();
             pane_state.local_overlay_geometry.clear();
-            pane_state.pane_dim_geometry.clear();
 
             let pane_base = renderer41::paint::background_paint(
                 renderer41::paint::terminal_base_paint(snap),
                 bg_alpha,
                 false,
             );
-            push_rect(
-                0.0,
-                0.0,
-                pane_w as f32,
-                pane_h as f32,
-                pack_color(&pane_base.color, pane_base.alpha),
-                &mut pane_state.pane_bg_clear_geometry.vertices,
-                &mut pane_state.pane_bg_clear_geometry.indices,
-            );
+            let pane_base_color = pack_color(&pane_base.color, pane_base.alpha);
+            if pane_base_color != focused_base_color {
+                push_rect(
+                    pane_x as f32,
+                    pane_y as f32,
+                    pane_w as f32,
+                    pane_h as f32,
+                    pane_base_color,
+                    &mut self.geometry.pane_bg_clears.vertices,
+                    &mut self.geometry.pane_bg_clears.indices,
+                );
+            }
 
             let mut uploader = GlyphUploader {
                 device: &self.device,
@@ -693,17 +754,18 @@ impl Renderer {
                     &mut pane_state.status_line_geometry,
                 );
             }
-            if pane.focused
+            if split.panes.len() > 1
+                && pane.focused
                 && let Some(bell) = bell
             {
                 push_rect(
-                    0.0,
-                    0.0,
+                    pane_x as f32,
+                    pane_y as f32,
                     pane_w as f32,
                     pane_h as f32,
                     pack_color(&bell.color, bell.alpha),
-                    &mut pane_state.bell_geometry.vertices,
-                    &mut pane_state.bell_geometry.indices,
+                    &mut self.geometry.bell.vertices,
+                    &mut self.geometry.bell.indices,
                 );
             }
 
@@ -798,24 +860,38 @@ impl Renderer {
                 hovered_tooltip_rendered = true;
             }
 
-            if pane_state.has_dim {
+            if !pane.focused && dim_alpha > 0 {
                 push_rect(
-                    0.0,
-                    0.0,
+                    pane_x as f32,
+                    pane_y as f32,
                     pane_w as f32,
                     pane_h as f32,
                     pack_color(&palette::Srgb::new(0, 0, 0), dim_alpha),
-                    &mut pane_state.pane_dim_geometry.vertices,
-                    &mut pane_state.pane_dim_geometry.indices,
+                    &mut self.geometry.pane_dims.vertices,
+                    &mut self.geometry.pane_dims.indices,
                 );
             }
 
             upload_pane_geometry(&self.device, &self.queue, pane_state, bg_alpha);
+            panes_replayable &= !pane_state.uploads.terminal.fg.is_drawable()
+                && pane.terminal.images.is_empty()
+                && !reuse_terminal_layer
+                && !pane.terminal.mode.is_frozen()
+                && pane.command_editor.is_none();
             prepared_panes.push(PreparedPaneMeta {
                 view_id: pane.view_id,
                 layer_key,
                 mode: pane.terminal.mode,
             });
+        }
+        if !focused_pane_drawn {
+            // Keep the blink timer moving forward when the focused pane has
+            // zero drawable area so the host does not spin on an expired
+            // deadline.
+            let blink_time = focused_pane.terminal.blink_sampled_at.max(now);
+            let elapsed = blink_time.duration_since(self.timers.app_started);
+            self.timers.cursor_blink_deadline =
+                renderer41::frame_state::cursor_blink_phase(blink_time, elapsed).1;
         }
         self.timers.text_blink_deadline = combined_text_blink;
 
@@ -893,8 +969,23 @@ impl Renderer {
             }
         }
 
+        // On a single-pane frame, flash the full window (tab bar and terminal)
+        // in one quad before pane-local overlays and dragged tabs paint over.
+        if split.panes.len() == 1
+            && let Some(bell) = bell
+        {
+            push_rect(
+                0.0,
+                0.0,
+                surface_size.0,
+                surface_size.1,
+                pack_color(&bell.color, bell.alpha),
+                &mut self.geometry.bell.vertices,
+                &mut self.geometry.bell.indices,
+            );
+        }
+
         // Build and upload divider geometry.
-        self.divider_geometry.clear();
         let div_rgb = divider_color(&focused_snap.palette);
         let div_color = pack_color(&div_rgb, bg_alpha);
         for divider in split.dividers {
@@ -904,20 +995,15 @@ impl Renderer {
                 divider.rect.width as f32,
                 divider.rect.height as f32,
                 div_color,
-                &mut self.divider_geometry.vertices,
-                &mut self.divider_geometry.indices,
+                &mut self.geometry.dividers.vertices,
+                &mut self.geometry.dividers.indices,
             );
         }
-        self.divider_upload.upload(
-            &self.device,
-            &self.queue,
-            "divider_verts",
-            "divider_idx",
-            &self.divider_geometry.vertices,
-            &self.divider_geometry.indices,
-        );
         upload_window_chrome_geometry(self);
 
+        let replay_chrome_free = chrome.gutter_popup.is_none()
+            && chrome.tab_menu.is_none()
+            && chrome.command_editor.is_none();
         self.post_process.prepare_frame(
             &self.device,
             &self.queue,
@@ -935,9 +1021,29 @@ impl Renderer {
         );
         drop(prepare);
 
+        let pane_ids: Vec<ViewId> = prepared_panes.iter().map(|meta| meta.view_id).collect();
         let submitted =
-            submit_split_passes(self, &acquired.0, &prepared_panes, focused_clear_color);
+            submit_split_passes(self, &acquired.0, &pane_ids, focused_clear_color, true);
         self.presentation.surface_failed |= !submitted;
+        // Image tiles may expire on submission. Dialogs and transient UI also
+        // have independent presentation and interaction lifetimes.
+        let has_live_animation =
+            (self.has_wallpaper() && self.has_animated_background()) || self.has_animated_shaders();
+        let replay = (has_live_animation
+            && panes_replayable
+            && !pane_ids.is_empty()
+            && overlays.dialog.is_none()
+            && overlays.toast.is_none()
+            && overlays.preedit.is_none()
+            && replay_chrome_free
+            && !tab_spark_animates
+            && !self.glyph_atlas.capacity_missed()
+            && !self.visual_bell_needs_frame())
+        .then(|| ReplayScene {
+            glyphs: self.glyph_atlas.scene_glyphs(),
+            panes: pane_ids,
+            clear_color: focused_clear_color,
+        });
         self.image_atlas.end_frame();
         self.glyph_atlas.end_frame();
         if !submitted {
@@ -952,7 +1058,7 @@ impl Renderer {
         }
         let ime_anchor = resolved.ime_anchor(dialog_ime_anchor, focused_ime_anchor);
         self.presentation.composed = Some(ComposedFrame {
-            replay: None,
+            replay,
             cursor_blinks: terminal_cursor_blinks(focused_snap),
             source: acquired.0,
             overlays,
@@ -1027,27 +1133,11 @@ fn upload_pane_geometry(
             &pane.image_geometry[layer as usize],
         );
     }
-    pane.uploads.pane_bg_clear.upload(
-        device,
-        queue,
-        "pane_bg_clear_verts",
-        "pane_bg_clear_idx",
-        &pane.pane_bg_clear_geometry.vertices,
-        &pane.pane_bg_clear_geometry.indices,
-    );
     pane.uploads.status_line.upload(
         device,
         queue,
         &pane.status_line_geometry,
         ("pane_status_line_bg", "pane_status_line_idx"),
-    );
-    pane.uploads.bell.upload(
-        device,
-        queue,
-        "pane_bell_bg",
-        "pane_bell_idx",
-        &pane.bell_geometry.vertices,
-        &pane.bell_geometry.indices,
     );
     pane.uploads.local_overlays.upload(
         device,
@@ -1055,24 +1145,48 @@ fn upload_pane_geometry(
         &pane.local_overlay_geometry,
         ("pane_overlay_bg", "pane_overlay_idx"),
     );
-    pane.uploads.pane_dim.upload(
-        device,
-        queue,
-        "pane_dim_verts",
-        "pane_dim_idx",
-        &pane.pane_dim_geometry.vertices,
-        &pane.pane_dim_geometry.indices,
-    );
 }
 
 fn upload_window_chrome_geometry(renderer: &mut Renderer) {
     let device = &renderer.device;
     let queue = &renderer.queue;
     let geometry = &renderer.geometry;
+    renderer.uploads.pane_bg_clears.upload(
+        device,
+        queue,
+        "pane_bg_clear_verts",
+        "pane_bg_clear_idx",
+        &geometry.pane_bg_clears.vertices,
+        &geometry.pane_bg_clears.indices,
+    );
     renderer
         .uploads
         .chrome
         .upload(device, queue, &geometry.chrome, ("bg_verts", "bg_idx"));
+    renderer.uploads.bell.upload(
+        device,
+        queue,
+        "bell_verts",
+        "bell_idx",
+        &geometry.bell.vertices,
+        &geometry.bell.indices,
+    );
+    renderer.uploads.pane_dims.upload(
+        device,
+        queue,
+        "pane_dim_verts",
+        "pane_dim_idx",
+        &geometry.pane_dims.vertices,
+        &geometry.pane_dims.indices,
+    );
+    renderer.uploads.dividers.upload(
+        device,
+        queue,
+        "divider_verts",
+        "divider_idx",
+        &geometry.dividers.vertices,
+        &geometry.dividers.indices,
+    );
     for layer in OverlayLayer::ORDER {
         renderer.uploads.overlays[layer as usize].upload(
             device,
@@ -1089,24 +1203,27 @@ fn upload_window_chrome_geometry(renderer: &mut Renderer) {
     }
 }
 
-fn submit_split_passes(
+pub(super) fn submit_split_passes(
     renderer: &mut Renderer,
     view: &wgpu::TextureView,
-    panes: &[PreparedPaneMeta],
+    panes: &[ViewId],
     focused_clear_color: wgpu::Color,
+    update_rows: bool,
 ) -> bool {
     let mut encoder = renderer
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
 
-    for meta in panes {
-        if let Some(pane) = renderer.pane_caches.get_mut(&meta.view_id) {
-            update_pane_terminal_layer(
-                &renderer.pipelines,
-                &renderer.glyph_atlas,
-                pane,
-                &mut encoder,
-            );
+    if update_rows {
+        for &view_id in panes {
+            if let Some(pane) = renderer.pane_caches.get_mut(&view_id) {
+                update_pane_terminal_layer(
+                    &renderer.pipelines,
+                    &renderer.glyph_atlas,
+                    pane,
+                    &mut encoder,
+                );
+            }
         }
     }
 
@@ -1128,25 +1245,18 @@ fn submit_split_passes(
     }
 
     // Encode base tab bar on `view`.
-    if renderer.uploads.chrome.bg.has_indices || renderer.uploads.chrome.fg.is_drawable() {
-        let mut pass = frame::surface_content_pass(&mut encoder, view);
-        frame::draw_bg_upload(
-            &mut pass,
-            &renderer.pipelines.bg_pipeline.replace,
-            &renderer.screen_size_bind_group,
-            &renderer.uploads.chrome.bg,
-        );
-        frame::draw_fg_upload(
-            &mut pass,
-            &renderer.pipelines.fg_pipeline,
-            &renderer.screen_size_bind_group,
-            &renderer.glyph_atlas,
-            &renderer.uploads.chrome.fg,
-        );
-    }
+    frame::encode_chrome(
+        &mut encoder,
+        view,
+        &renderer.pipelines.bg_pipeline,
+        &renderer.pipelines.fg_pipeline,
+        &renderer.screen_size_bind_group,
+        &renderer.glyph_atlas,
+        &renderer.uploads.chrome,
+    );
 
-    // Encode pane-local bell, find/preedit/completion overlays, and inactive
-    // pane dimming on `view` clipped to each pane rectangle.
+    // Encode visual bell, pane-local find/preedit/completion overlays, and
+    // inactive pane dimming on `view`.
     encode_pane_local_overlays(renderer, &mut encoder, view, panes);
 
     // Encode window-level overlays above all panes.
@@ -1203,24 +1313,13 @@ fn update_pane_terminal_layer(
             &pane.uploads.terminal_clear,
         );
     }
-    frame::draw_bg_upload(
+    frame::draw_terminal_ink(
         &mut pass,
-        &pipelines.bg_pipeline.overlay,
-        &pane.screen_size_bind_group,
-        &pane.uploads.terminal_decorations,
-    );
-    frame::draw_fg_upload(
-        &mut pass,
+        &pipelines.bg_pipeline,
         &pipelines.fg_pipeline,
         &pane.screen_size_bind_group,
         glyph_atlas,
-        &pane.uploads.terminal.fg,
-    );
-    frame::draw_bg_upload(
-        &mut pass,
-        &pipelines.bg_pipeline.overlay,
-        &pane.screen_size_bind_group,
-        &pane.uploads.terminal_cursor,
+        &pane.uploads,
     );
     drop(pass);
 
@@ -1231,14 +1330,14 @@ fn encode_split_terminal_scene(
     renderer: &Renderer,
     encoder: &mut wgpu::CommandEncoder,
     target: &wgpu::TextureView,
-    panes: &[PreparedPaneMeta],
+    panes: &[ViewId],
     focused_clear_color: wgpu::Color,
 ) -> bool {
     let surface_w = renderer.presentation.surface_config.width;
     let surface_h = renderer.presentation.surface_config.height;
 
-    // Clear the target and paint each pane's own base color plus the shared
-    // wallpaper clipped to that pane's rectangle.
+    // Clear the target, paint any non-focused pane base colors in one draw,
+    // and paint the shared wallpaper clipped to each pane rectangle.
     {
         let mut pass = frame::color_pass(
             encoder,
@@ -1246,30 +1345,21 @@ fn encode_split_terminal_scene(
             "split_bg_pass",
             wgpu::LoadOp::Clear(focused_clear_color),
         );
-        for meta in panes {
-            let Some(pane) = renderer.pane_caches.get(&meta.view_id) else {
-                continue;
-            };
-            let rect = pane.rect;
-            if rect.is_empty() {
-                continue;
-            }
-            pass.set_viewport(
-                rect.x as f32,
-                rect.y as f32,
-                rect.width as f32,
-                rect.height as f32,
-                0.0,
-                1.0,
-            );
-            pass.set_scissor_rect(rect.x, rect.y, rect.width, rect.height);
-            frame::draw_bg_upload(
-                &mut pass,
-                &renderer.pipelines.bg_pipeline.replace,
-                &pane.screen_size_bind_group,
-                &pane.uploads.pane_bg_clear,
-            );
-            if let Some(background) = renderer.wallpaper.background.as_ref() {
+        frame::draw_bg_upload(
+            &mut pass,
+            &renderer.pipelines.bg_pipeline.replace,
+            &renderer.screen_size_bind_group,
+            &renderer.uploads.pane_bg_clears,
+        );
+        if let Some(background) = renderer.wallpaper.background.as_ref() {
+            for &view_id in panes {
+                let Some(pane) = renderer.pane_caches.get(&view_id) else {
+                    continue;
+                };
+                let rect = pane.rect;
+                if rect.is_empty() {
+                    continue;
+                }
                 pass.set_viewport(0.0, 0.0, surface_w as f32, surface_h as f32, 0.0, 1.0);
                 pass.set_scissor_rect(rect.x, rect.y, rect.width, rect.height);
                 frame::draw_wallpaper(
@@ -1283,134 +1373,39 @@ fn encode_split_terminal_scene(
         }
     }
 
-    for meta in panes {
-        let Some(pane) = renderer.pane_caches.get(&meta.view_id) else {
+    for &view_id in panes {
+        let Some(pane) = renderer.pane_caches.get(&view_id) else {
             continue;
         };
         let rect = pane.rect;
         if rect.is_empty() {
             continue;
         }
-        let vp = Some((rect.x, rect.y, rect.width, rect.height));
-        let draw_middle_image = pane.cache.terminal_layer.ink.is_some()
-            && pane.uploads.images[ImageLayer::Middle as usize].is_drawable();
-
-        if !frame::submit_image_pass_in_rect(
-            &renderer.device,
-            &renderer.queue,
-            &renderer.pipelines.image_pipeline,
-            &pane.screen_size_bind_group,
-            &renderer.image_atlas,
-            encoder,
-            target,
-            &pane.uploads.images[ImageLayer::Under as usize],
-            vp,
-        ) {
+        let scene = frame::PaneScene {
+            device: &renderer.device,
+            queue: &renderer.queue,
+            screen: &pane.screen_size_bind_group,
+            background_pipeline: &renderer.pipelines.bg_pipeline,
+            layer_pipeline: &renderer.pipelines.layer_pipeline,
+            glyph_pipeline: &renderer.pipelines.fg_pipeline,
+            image_pipeline: &renderer.pipelines.image_pipeline,
+            glyph_atlas: &renderer.glyph_atlas,
+            image_atlas: &renderer.image_atlas,
+            layer: &pane.cache.terminal_layer,
+            uploads: &pane.uploads,
+        };
+        if !frame::encode_pane_layers(encoder, target, &scene, Some(rect)) {
             return false;
-        }
-
-        if draw_middle_image {
-            {
-                let mut pass = frame::surface_content_pass(encoder, target);
-                set_pane_viewport(&mut pass, rect);
-                frame::draw_bg_upload(
-                    &mut pass,
-                    &renderer.pipelines.bg_pipeline.replace,
-                    &pane.screen_size_bind_group,
-                    &pane.uploads.surface_clear,
-                );
-                frame::draw_terminal_layer_quad(
-                    &mut pass,
-                    &renderer.pipelines.layer_pipeline,
-                    &pane.screen_size_bind_group,
-                    &pane.cache.terminal_layer,
-                    &pane.cache.terminal_layer.background.bind_group,
-                );
-            }
-            if !frame::submit_image_pass_in_rect(
-                &renderer.device,
-                &renderer.queue,
-                &renderer.pipelines.image_pipeline,
-                &pane.screen_size_bind_group,
-                &renderer.image_atlas,
-                encoder,
-                target,
-                &pane.uploads.images[ImageLayer::Middle as usize],
-                vp,
-            ) {
-                return false;
-            }
-        }
-
-        {
-            let mut pass = frame::surface_content_pass(encoder, target);
-            set_pane_viewport(&mut pass, rect);
-            if !draw_middle_image {
-                frame::draw_bg_upload(
-                    &mut pass,
-                    &renderer.pipelines.bg_pipeline.replace,
-                    &pane.screen_size_bind_group,
-                    &pane.uploads.surface_clear,
-                );
-                frame::draw_terminal_layer_quad(
-                    &mut pass,
-                    &renderer.pipelines.layer_pipeline,
-                    &pane.screen_size_bind_group,
-                    &pane.cache.terminal_layer,
-                    &pane.cache.terminal_layer.background.bind_group,
-                );
-            }
-            if let Some(ink) = &pane.cache.terminal_layer.ink {
-                frame::draw_terminal_layer_quad(
-                    &mut pass,
-                    &renderer.pipelines.layer_pipeline,
-                    &pane.screen_size_bind_group,
-                    &pane.cache.terminal_layer,
-                    &ink.bind_group,
-                );
-            }
-        }
-
-        if !frame::submit_image_pass_in_rect(
-            &renderer.device,
-            &renderer.queue,
-            &renderer.pipelines.image_pipeline,
-            &pane.screen_size_bind_group,
-            &renderer.image_atlas,
-            encoder,
-            target,
-            &pane.uploads.images[ImageLayer::Over as usize],
-            vp,
-        ) {
-            return false;
-        }
-
-        if pane.uploads.status_line.bg.has_indices || pane.uploads.status_line.fg.is_drawable() {
-            let mut pass = frame::surface_content_pass(encoder, target);
-            set_pane_viewport(&mut pass, rect);
-            frame::draw_bg_upload(
-                &mut pass,
-                &renderer.pipelines.bg_pipeline.overlay,
-                &pane.screen_size_bind_group,
-                &pane.uploads.status_line.bg,
-            );
-            frame::draw_fg_upload(
-                &mut pass,
-                &renderer.pipelines.fg_pipeline,
-                &pane.screen_size_bind_group,
-                &renderer.glyph_atlas,
-                &pane.uploads.status_line.fg,
-            );
         }
     }
 
-    if renderer.divider_upload.has_indices {
+    if renderer.uploads.dividers.has_indices {
         let mut pass = frame::surface_content_pass(encoder, target);
         frame::draw_bg_upload(
             &mut pass,
             &renderer.pipelines.bg_pipeline.replace,
             &renderer.screen_size_bind_group,
-            &renderer.divider_upload,
+            &renderer.uploads.dividers,
         );
     }
 
@@ -1421,35 +1416,40 @@ fn encode_pane_local_overlays(
     renderer: &Renderer,
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
-    panes: &[PreparedPaneMeta],
+    panes: &[ViewId],
 ) {
-    let any_pane_overlay = panes.iter().any(|meta| {
-        renderer.pane_caches.get(&meta.view_id).is_some_and(|pane| {
-            pane.uploads.bell.has_indices
-                || pane.uploads.local_overlays.bg.has_indices
-                || pane.uploads.local_overlays.fg.is_drawable()
-                || (pane.has_dim && pane.uploads.pane_dim.has_indices)
-        })
-    });
+    let any_pane_overlay = renderer.uploads.bell.has_indices
+        || renderer.uploads.pane_dims.has_indices
+        || panes.iter().any(|&view_id| {
+            renderer.pane_caches.get(&view_id).is_some_and(|pane| {
+                pane.uploads.local_overlays.bg.has_indices
+                    || pane.uploads.local_overlays.fg.is_drawable()
+            })
+        });
     if !any_pane_overlay {
         return;
     }
 
     let mut pass = frame::color_pass(encoder, view, "pane_overlay_pass", wgpu::LoadOp::Load);
-    for meta in panes {
-        let Some(pane) = renderer.pane_caches.get(&meta.view_id) else {
+    frame::draw_bg_upload(
+        &mut pass,
+        &renderer.pipelines.bg_pipeline.overlay,
+        &renderer.screen_size_bind_group,
+        &renderer.uploads.bell,
+    );
+    let mut viewport_changed = false;
+    for &view_id in panes {
+        let Some(pane) = renderer.pane_caches.get(&view_id) else {
             continue;
         };
-        if pane.rect.is_empty() {
+        if pane.rect.is_empty()
+            || (!pane.uploads.local_overlays.bg.has_indices
+                && !pane.uploads.local_overlays.fg.is_drawable())
+        {
             continue;
         }
-        set_pane_viewport(&mut pass, pane.rect);
-        frame::draw_bg_upload(
-            &mut pass,
-            &renderer.pipelines.bg_pipeline.overlay,
-            &pane.screen_size_bind_group,
-            &pane.uploads.bell,
-        );
+        frame::set_viewport_rect(&mut pass, pane.rect);
+        viewport_changed = true;
         frame::draw_bg_upload(
             &mut pass,
             &renderer.pipelines.bg_pipeline.overlay,
@@ -1463,15 +1463,37 @@ fn encode_pane_local_overlays(
             &renderer.glyph_atlas,
             &pane.uploads.local_overlays.fg,
         );
-        if pane.has_dim {
-            frame::draw_bg_upload(
+    }
+    if renderer.uploads.pane_dims.has_indices {
+        if viewport_changed {
+            frame::set_viewport_rect(
                 &mut pass,
-                &renderer.pipelines.bg_pipeline.overlay,
-                &pane.screen_size_bind_group,
-                &pane.uploads.pane_dim,
+                ViewRect::new(
+                    0,
+                    0,
+                    renderer.presentation.surface_config.width,
+                    renderer.presentation.surface_config.height,
+                ),
             );
         }
+        frame::draw_bg_upload(
+            &mut pass,
+            &renderer.pipelines.bg_pipeline.overlay,
+            &renderer.screen_size_bind_group,
+            &renderer.uploads.pane_dims,
+        );
     }
+}
+
+fn window_overlay_uploads(uploads: &WindowUploads) -> [&PaintLayerUpload; 6] {
+    [
+        &uploads.dragged_tab,
+        &uploads.overlays[OverlayLayer::Overlay as usize],
+        &uploads.tab_tooltip,
+        &uploads.overlays[OverlayLayer::Top as usize],
+        &uploads.overlays[OverlayLayer::Toast as usize],
+        &uploads.overlays[OverlayLayer::Dialog as usize],
+    ]
 }
 
 fn encode_window_overlays(
@@ -1479,15 +1501,7 @@ fn encode_window_overlays(
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
 ) {
-    let uploads = &renderer.uploads;
-    let layers = [
-        &uploads.dragged_tab,
-        &uploads.overlays[OverlayLayer::Overlay as usize],
-        &uploads.tab_tooltip,
-        &uploads.overlays[OverlayLayer::Top as usize],
-        &uploads.overlays[OverlayLayer::Toast as usize],
-        &uploads.overlays[OverlayLayer::Dialog as usize],
-    ];
+    let layers = window_overlay_uploads(&renderer.uploads);
     if !layers
         .iter()
         .any(|layer| layer.bg.has_indices || layer.fg.is_drawable())
@@ -1513,24 +1527,39 @@ fn encode_window_overlays(
     }
 }
 
-fn set_pane_viewport(
-    pass: &mut wgpu::RenderPass<'_>,
-    rect: ViewRect,
-) {
-    pass.set_viewport(
-        rect.x as f32,
-        rect.y as f32,
-        rect.width as f32,
-        rect.height as f32,
-        0.0,
-        1.0,
-    );
-    pass.set_scissor_rect(rect.x, rect.y, rect.width, rect.height);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_size_pane_textures_are_reserved_before_mismatched_recycling() {
+        let recycled = [(400, 300), (600, 300)];
+        let incoming = [(200, 300), (200, 300), (600, 300)];
+        assert_eq!(
+            assign_recycled_indices(&recycled, &incoming),
+            vec![Some(0), None, Some(1)]
+        );
+    }
+
+    #[test]
+    fn window_overlays_order_back_to_front() {
+        let uploads = WindowUploads::default();
+        let layers = window_overlay_uploads(&uploads);
+        let expected = [
+            &uploads.dragged_tab,
+            &uploads.overlays[OverlayLayer::Overlay as usize],
+            &uploads.tab_tooltip,
+            &uploads.overlays[OverlayLayer::Top as usize],
+            &uploads.overlays[OverlayLayer::Toast as usize],
+            &uploads.overlays[OverlayLayer::Dialog as usize],
+        ];
+        assert!(
+            layers
+                .into_iter()
+                .zip(expected)
+                .all(|(actual, expected)| std::ptr::eq(actual, expected))
+        );
+    }
 
     #[test]
     #[ignore = "requires a graphics adapter"]

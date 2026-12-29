@@ -16,16 +16,16 @@ use config41::VSync;
 use font41::FontSystem;
 use renderer41::DialogPresentation;
 use renderer41::Overlays;
-use renderer41::TabBarEntry;
 use renderer41::compute_gutter_width;
 use renderer41::frame_state::FrameChrome;
+use renderer41::frame_state::PaneFrame;
+use renderer41::frame_state::SplitFrame;
 use renderer41::frame_state::TerminalFrame;
 use renderer41::frame_state::TerminalFrameMode;
 use renderer41::layout::ClipRect;
 use renderer41::layout::FrameLayout;
-use renderer41::layout::apply_terminal_layout_offsets;
-use renderer41::layout::order_image_layers;
 use renderer41::layout::row_hidden_by_sticky_prompt;
+use renderer41::layout::tab_bar_height;
 use renderer41::paint::gutter_fill_bg_for_col0;
 use renderer41::paint::visible_row_cols;
 use renderer41::row_cache::SnapshotRows;
@@ -33,6 +33,7 @@ use renderer41::text::collect_row_glyphs;
 #[cfg(test)]
 use terminal41::TermSnapshot;
 use view41::ViewId;
+use view41::ViewRect;
 #[cfg(feature = "vulkan")]
 use wgpu::TextureFormat;
 use winit::dpi::PhysicalSize;
@@ -48,7 +49,6 @@ use crate::renderer::glyph_atlas::SceneGlyphs;
 use crate::renderer::image_atlas::ImageAtlas;
 use crate::renderer::image_atlas::ImageAtlasResources;
 use crate::renderer::post_process::PostProcess;
-use crate::renderer::post_process::PostProcessFrameInput;
 
 mod acquisition;
 mod chrome;
@@ -70,8 +70,9 @@ mod tests;
 use cursor::CursorRenderState;
 #[cfg(test)]
 use geometry::FgGeometry;
-use geometry::RenderGeometry;
+use geometry::PaneRenderGeometry;
 use geometry::RowGeometry;
+use geometry::WindowGeometry;
 use geometry::dirty_rect_clear_geometry;
 use geometry::push_fg_quad;
 use images::ImageGeometry;
@@ -83,8 +84,7 @@ use pipelines::build_pipeline_for_format;
 use row_cache::CachedRowKey;
 use uploads::GeometryUpload;
 use uploads::PageGeometryUpload;
-use uploads::RendererUploads;
-use uploads::upload_image_geometry;
+use uploads::WindowUploads;
 use vertices::BgVertex;
 use vertices::FgQuad;
 use vertices::ImageVertex;
@@ -104,8 +104,14 @@ pub struct PresentedScene {
     pub tab_spark_animates: bool,
 }
 
+pub(super) struct ReplayScene {
+    pub(super) glyphs: SceneGlyphs,
+    pub(super) panes: Vec<ViewId>,
+    pub(super) clear_color: wgpu::Color,
+}
+
 struct ComposedFrame {
-    replay: Option<SceneGlyphs>,
+    replay: Option<ReplayScene>,
     cursor_blinks: bool,
     source: wgpu::TextureView,
     overlays: Overlays,
@@ -126,17 +132,13 @@ pub struct Renderer {
     image_atlas: ImageAtlas,
     gpu: Arc<SharedGpu>,
     gutter_enabled: bool,
-    uploads: RendererUploads,
+    uploads: WindowUploads,
     presentation: PresentationState,
     wallpaper: WallpaperState,
     timers: FrameTimers,
-    terminal: TerminalCache,
     post_process: PostProcess,
-    geometry: RenderGeometry,
-    image_geometry: [ImageGeometry; ImageLayer::COUNT],
+    geometry: WindowGeometry,
     pane_caches: HashMap<view41::ViewId, split::PaneGpuState>,
-    divider_geometry: geometry::BgGeometry,
-    divider_upload: GeometryUpload,
 }
 
 struct PresentationState {
@@ -737,14 +739,6 @@ impl Renderer {
             sampler: gpu.linear_sampler.clone(),
         });
         let pipelines = pipelines_for_format(&gpu, surface_view_format, &glyph_atlas);
-        let terminal_layer = TerminalLayer::new(
-            &device,
-            image_atlas.bind_group_layout(),
-            &gpu.nearest_sampler,
-            surface_view_format,
-            surface_config.width,
-            surface_config.height,
-        );
         let surface = Arc::new(surface);
         let acquisition = acquisition::Acquisition::new(surface.clone())
             .inspect_err(|err| error!("gpu: cannot start surface acquisition: {err}"))
@@ -768,7 +762,7 @@ impl Renderer {
             image_atlas,
             gpu,
             gutter_enabled,
-            uploads: RendererUploads::default(),
+            uploads: WindowUploads::default(),
             presentation: PresentationState {
                 surface_failed: false,
                 acquisition,
@@ -799,20 +793,9 @@ impl Renderer {
                 cursor_blink_deadline: app_started,
                 text_blink_deadline: None,
             },
-            terminal: TerminalCache {
-                terminal_rows: SnapshotRows::default(),
-                terminal_block_y_offset_rows: 0,
-                terminal_layer_frame: None,
-                row_geometry_cache: Vec::new(),
-                row_colors: None,
-                terminal_layer,
-            },
             post_process,
-            geometry: RenderGeometry::default(),
-            image_geometry: Default::default(),
+            geometry: WindowGeometry::default(),
             pane_caches: HashMap::new(),
-            divider_geometry: geometry::BgGeometry::default(),
-            divider_upload: GeometryUpload::default(),
         };
         renderer.update_screen_size();
 
@@ -849,16 +832,6 @@ impl Renderer {
                 .configure(&self.device, &self.presentation.surface_config);
         }
         self.update_screen_size();
-        if self.terminal.terminal_layer.resize(
-            &self.device,
-            self.image_atlas.bind_group_layout(),
-            size.width,
-            size.height,
-        ) {
-            // A fresh texture needs fresh row geometry. When the texture stays,
-            // frozen rows still need their cached glyph retries.
-            self.terminal.row_geometry_cache.clear();
-        }
         if let Some(background) = self.wallpaper.background.as_mut() {
             background.resize(&self.queue, (size.width, size.height));
         }
@@ -874,10 +847,6 @@ impl Renderer {
 
     pub fn has_animated_shaders(&self) -> bool {
         self.post_process.has_animated_shaders()
-    }
-
-    pub fn terminal_layer_needs_repaint(&self) -> bool {
-        self.terminal.terminal_layer.needs_full_repaint
     }
 
     /// Configure whether the shell-integration gutter is drawn. Returns
@@ -1065,7 +1034,6 @@ impl Renderer {
         had_wallpaper: bool,
     ) {
         if had_wallpaper != self.has_wallpaper() {
-            row_cache::invalidate_terminal_layer(&mut self.terminal);
             for pane in self.pane_caches.values_mut() {
                 pane.invalidate_layer();
             }
@@ -1356,7 +1324,7 @@ impl Renderer {
         self.presentation.surface_failed || self.device_lost.failed()
     }
 
-    /// Submit a scene and present it when a surface image is ready.
+    /// Submit a single-pane scene and present it when a surface image is ready.
     /// A frozen scene can still need a fresh layer after a resize or tab
     /// switch.
     pub fn render_frame(
@@ -1367,213 +1335,26 @@ impl Renderer {
         chrome: FrameChrome<'_>,
         overlays: Overlays,
     ) -> Option<PresentedScene> {
-        let now = Instant::now();
-        self.presentation.reusable = None;
-        self.pane_caches.clear();
-        let prepare = tracing::trace_span!(target: "term41_render", "prepare_geometry").entered();
-        let resolved = overlays.resolve();
-        let TerminalFrame {
-            view_id,
-            snapshot: snap,
-            images: visible_images,
-            selection,
-            hovered_link,
-            ..
-        } = terminal;
-        let mut layout = frame::frame_layout(self, font_system, chrome.tabs, snap);
-        let block_y_offset_rows = apply_terminal_layout_offsets(&mut layout, snap);
-        let layer_key = TerminalLayerKey {
-            view_id,
-            generation: snap.generation,
-            blink_sampled_at: terminal.blink_sampled_at,
-            layout: row_cache::RowLayoutKey::from(&layout),
-            raster: row_cache::RowRasterKey::from(&*font_system),
-        };
-        // Submission updates the layer before presentation. Compare against
-        // the rows it actually contains, even after discarding a composition.
-        let reuse_terminal_layer = terminal.mode
-            == (TerminalFrameMode::Frozen {
-                refresh_rows: false,
-            })
-            && !self.terminal.terminal_layer.needs_full_repaint
-            && self
-                .terminal
-                .terminal_layer_frame
-                .is_some_and(|(previous, _)| previous == layer_key)
-            && !self.terminal.terminal_rows.selection_changed(selection)
-            && !self
-                .terminal
-                .terminal_rows
-                .hovered_link_changed(hovered_link);
-        if reuse_terminal_layer {
-            row_cache::apply_terminal_snapshot_status_row(&mut self.terminal, snap);
+        let surface_w = self.presentation.surface_config.width;
+        let surface_h = self.presentation.surface_config.height;
+        let tab_bar_h = if chrome.tabs.is_empty() {
+            0
         } else {
-            if terminal.mode.is_frozen()
-                || self
-                    .terminal
-                    .terminal_layer_frame
-                    .is_some_and(|(previous, mode)| {
-                        mode.is_frozen() || previous.layout != layer_key.layout
-                    })
-            {
-                self.invalidate_terminal_rows();
-            }
-            row_cache::apply_terminal_snapshot_rows(
-                &mut self.terminal,
-                view_id,
-                snap,
-                block_y_offset_rows,
-                selection,
-                hovered_link,
-            );
-        }
-        let snapshot = (view_id, snap.generation);
-        if self.timers.glyph_retry_snapshot.replace(snapshot) != Some(snapshot) {
-            self.timers.glyph_retries = 0;
-        }
-        self.glyph_atlas.begin_frame(snap.drcs_generation);
-        if self.timers.glyph_retries >= MAX_GLYPH_RETRIES {
-            self.glyph_atlas.watch_capacity();
-        }
-        let image_clip = layout.terminal_image_clip(
-            snap,
-            self.presentation.surface_config.width as f32,
-            self.presentation.surface_config.height as f32,
-        );
-        let mut ordered_images: Vec<_> = visible_images.iter().collect();
-        let images = order_image_layers(&mut ordered_images, &layout);
-        let mut deep_image_rects = Vec::new();
-        let has_wallpaper = self.has_wallpaper();
-        frame::fill_image_geometry(
-            &self.device,
-            &self.queue,
-            &mut self.image_atlas,
-            view_id,
-            images.behind_background,
-            &layout,
-            image_clip,
-            (!has_wallpaper).then_some(&mut deep_image_rects),
-            &mut self.image_geometry[ImageLayer::Under as usize],
-        );
-        let deep_image_coverage = renderer41::paint::ImageCoverage::new(deep_image_rects);
-        frame::fill_image_geometry(
-            &self.device,
-            &self.queue,
-            &mut self.image_atlas,
-            view_id,
-            images.between_background_and_text,
-            &layout,
-            image_clip,
-            None,
-            &mut self.image_geometry[ImageLayer::Middle as usize],
-        );
-        if self.terminal.terminal_layer.update_ink(
-            &self.device,
-            self.image_atlas.bind_group_layout(),
-            !self.image_geometry[ImageLayer::Middle as usize]
-                .batches
-                .is_empty(),
-            reuse_terminal_layer,
-        ) {
-            self.terminal
-                .row_geometry_cache
-                .iter_mut()
-                .for_each(|row| *row = None);
-        }
-        frame::fill_image_geometry(
-            &self.device,
-            &self.queue,
-            &mut self.image_atlas,
-            view_id,
-            images.above_text,
-            &layout,
-            image_clip,
-            None,
-            &mut self.image_geometry[ImageLayer::Over as usize],
-        );
-        let replay_chrome_free = chrome.gutter_popup.is_none()
-            && chrome.tab_menu.is_none()
-            && chrome.command_editor.is_none();
-        let focused = chrome.focused;
-        let cursor_shape = chrome.command_editor.map(|editor| {
-            renderer41::layout::command_cursor_shape(snap.cursor_style.shape, Some(editor))
-        });
-        let frame::FrameGeometry {
-            ime_anchor,
-            dialog_text_complete,
-            tab_spark_animates,
-            consent_geometry,
-            gutter,
-        } = frame::build_render_geometry(
-            self,
-            font_system,
-            &terminal,
-            now,
-            chrome,
-            &resolved,
-            &layout,
-            &deep_image_coverage,
-            reuse_terminal_layer,
-        );
-        self.post_process.prepare_frame(
-            &self.device,
-            &self.queue,
-            PostProcessFrameInput {
-                surface_width: self.presentation.surface_config.width,
-                surface_height: self.presentation.surface_config.height,
-                tab_bar_height: layout.tab_bar_h,
-                opacity: f32::from(self.wallpaper.bg_alpha) / 255.0,
-                focused,
-                now,
-                snap,
-                layout: &layout,
-                cursor_shape,
-            },
-        );
-        drop(prepare);
-        let submitted = frame::submit_render_passes(self, &acquired.0);
-        self.presentation.surface_failed |= !submitted;
-        // Image tiles may expire on submission. Dialogs and transient UI
-        // also have independent presentation and interaction lifetimes.
-        let has_live_animation =
-            (self.has_wallpaper() && self.has_animated_background()) || self.has_animated_shaders();
-        let replay = (has_live_animation
-            && !self.uploads.terminal.fg.is_drawable()
-            && visible_images.is_empty()
-            && !reuse_terminal_layer
-            && !terminal.mode.is_frozen()
-            && overlays.dialog.is_none()
-            && overlays.toast.is_none()
-            && overlays.preedit.is_none()
-            && replay_chrome_free
-            && !tab_spark_animates
-            && !self.glyph_atlas.capacity_missed()
-            && !self.visual_bell_needs_frame())
-        .then(|| self.glyph_atlas.scene_glyphs());
-        self.image_atlas.end_frame();
-        self.glyph_atlas.end_frame();
-        if !submitted {
-            self.invalidate_terminal_rows();
-            return None;
-        }
-        self.terminal.terminal_layer_frame = Some((layer_key, terminal.mode));
-        self.presentation.composed = Some(ComposedFrame {
-            replay,
-            cursor_blinks: renderer41::frame_state::terminal_cursor_blinks(snap),
-            source: acquired.0,
-            overlays,
-            presentation: PresentedScene {
-                frame: PresentedFrame {
-                    ime_anchor,
-                    surface_width: self.presentation.surface_config.width,
-                },
-                tab_spark_animates,
-            },
-            geometry: consent_geometry,
-            gutter,
-            dialog_text_complete,
-        });
-        self.present_pending_scene()
+            tab_bar_height(font_system.cell_height())
+        };
+        let panes = [PaneFrame {
+            view_id: terminal.view_id,
+            rect: ViewRect::new(0, tab_bar_h, surface_w, surface_h.saturating_sub(tab_bar_h)),
+            focused: true,
+            terminal,
+            command_editor: chrome.command_editor,
+        }];
+        let split = SplitFrame {
+            panes: &panes,
+            dividers: &[],
+            inactive_dim: 0.0,
+        };
+        self.render_split_frame(acquired, font_system, split, chrome, overlays)
     }
 
     /// Recompose the last presented scene when the host has no new input
@@ -1581,21 +1362,27 @@ impl Renderer {
     /// A submitted frame can still await asynchronous surface acquisition.
     pub fn render_wallpaper(&mut self) -> Option<Duration> {
         let scene = self.presentation.reusable.as_ref()?;
+        let replay = scene.replay.as_ref()?;
         let background_due = self.background_frame_wait() == Some(Duration::ZERO);
         let shader_due = self.has_animated_shaders();
         if self.loading_background()
             || self.surface_occluded()
             || self.frame_retry_wait().is_some()
-            || self.terminal_layer_needs_repaint()
             || self.visual_bell_needs_frame()
             || (scene.cursor_blinks && self.cursor_blink_wait().is_zero())
             || self.text_blink_wait() == Some(Duration::ZERO)
             || (!background_due && !shader_due)
+            || !replay.panes.iter().all(|view_id| {
+                self.pane_caches
+                    .get(view_id)
+                    .is_some_and(|pane| !pane.cache.terminal_layer.needs_full_repaint)
+            })
         {
             return None;
         }
         let mut scene = self.presentation.reusable.take()?;
-        if !self.glyph_atlas.pin_scene(scene.replay.as_ref()?) {
+        let replay = scene.replay.as_ref()?;
+        if !self.glyph_atlas.pin_scene(&replay.glyphs) {
             return None;
         }
         let Some(acquired) = self.acquire_frame() else {
@@ -1612,7 +1399,13 @@ impl Renderer {
         }
         let elapsed = start.map_or(Duration::ZERO, |at| at.elapsed());
         scene.source = acquired.0;
-        let submitted = frame::submit_scene(self, &scene.source, false);
+        let submitted = split::submit_split_passes(
+            self,
+            &scene.source,
+            &replay.panes,
+            replay.clear_color,
+            false,
+        );
         self.glyph_atlas.end_frame();
         if submitted {
             self.presentation.composed = Some(scene);
@@ -1693,7 +1486,6 @@ impl Renderer {
     /// Rebuild this window's layer. Raster keys already include DPI-dependent
     /// metrics.
     pub fn reset_glyph_atlas(&mut self) {
-        row_cache::invalidate_terminal_layer(&mut self.terminal);
         for pane in self.pane_caches.values_mut() {
             pane.invalidate_layer();
         }
@@ -1701,8 +1493,6 @@ impl Renderer {
 
     pub fn invalidate_terminal_rows(&mut self) {
         self.presentation.reusable = None;
-        self.terminal.terminal_layer_frame = None;
-        self.terminal.terminal_rows.invalidate();
         for pane in self.pane_caches.values_mut() {
             pane.invalidate_rows();
         }

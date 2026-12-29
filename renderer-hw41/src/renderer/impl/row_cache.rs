@@ -35,7 +35,7 @@ use super::AtlasMiss;
 use super::CursorRenderState;
 use super::FrameLayout;
 use super::FrameTimers;
-use super::RenderGeometry;
+use super::PaneRenderGeometry;
 use super::RowGeometry;
 use super::TerminalCache;
 use super::chrome::GlyphUploader;
@@ -123,7 +123,7 @@ pub(super) fn render_terminal_rows(
     uploader: &mut GlyphUploader<'_>,
     font_system: &mut FontSystem,
     input: RowRenderInput<'_>,
-    geometry: &mut RenderGeometry,
+    geometry: &mut PaneRenderGeometry,
 ) -> Option<Instant> {
     let RowRenderInput {
         paint,
@@ -301,13 +301,11 @@ pub(super) fn render_terminal_rows(
             retry_glyphs: row_geometry.retry_glyphs,
         });
     }
-    let text_deadline = next_text_blink_deadline(frame_time, elapsed, visible_blink_attrs);
-    timers.text_blink_deadline = text_deadline;
-    text_deadline
+    next_text_blink_deadline(frame_time, elapsed, visible_blink_attrs)
 }
 
 fn push_terminal_dirty_rect(
-    geometry: &mut RenderGeometry,
+    geometry: &mut PaneRenderGeometry,
     snap: &TermSnapshot,
     row: u32,
     layout: &FrameLayout,
@@ -832,7 +830,7 @@ mod tests {
 
     #[test]
     fn touching_backgrounds_in_different_rows_keep_separate_quads() {
-        let mut frame = RenderGeometry::default();
+        let mut frame = PaneRenderGeometry::default();
         let fill = Srgba::new(32, 64, 96, 128);
         for left in [0.0, 8.0] {
             let rect = ClipRect {
@@ -858,7 +856,7 @@ mod tests {
             samples: [0.0; 4],
             bounds: [0.0; 4],
         };
-        let mut frame = RenderGeometry::default();
+        let mut frame = PaneRenderGeometry::default();
         let mut first = frame.begin_row();
         first.retry_glyphs = true;
         push_fg_quad(
@@ -897,7 +895,7 @@ mod tests {
 
     #[test]
     fn background_runs_preserve_cutouts_gaps_and_blending() {
-        let mut frame = RenderGeometry::default();
+        let mut frame = PaneRenderGeometry::default();
         let mut geometry = frame.begin_row();
         let mut cutouts = Vec::new();
         let fill = Srgba::new(32, 64, 96, 128);
@@ -1016,7 +1014,7 @@ mod tests {
             block_y_offset: 0.0,
             sticky_prompt_at_top: false,
         };
-        let mut geometry = RenderGeometry::default();
+        let mut geometry = PaneRenderGeometry::default();
         push_terminal_dirty_rect(&mut geometry, &snap, 1, &layout, 8, 4);
         let clear = &geometry.terminal_dirty_rects[0];
         let (top, bottom) = snapshot_row_y_edges(1, &snap, &layout);
@@ -1066,7 +1064,7 @@ mod tests {
             (true, true, [255, 255, 255, 72]),
         ] {
             snap.screen_reverse = reverse;
-            let mut frame = RenderGeometry::default();
+            let mut frame = PaneRenderGeometry::default();
             let mut geometry = frame.begin_row();
             append_block_separator_row(&snap, 0.0, &layout, has_image, &mut geometry);
             assert!(geometry.bg.vertices.is_empty());
@@ -1210,7 +1208,7 @@ mod tests {
             block_y_offset: 80.0,
             sticky_prompt_at_top: false,
         };
-        let mut geometry = RenderGeometry::default();
+        let mut geometry = PaneRenderGeometry::default();
 
         push_terminal_dirty_rect(&mut geometry, &snap, 24, &layout, 800, 1000);
 
@@ -1231,7 +1229,7 @@ mod tests {
             block_y_offset: 0.0,
             sticky_prompt_at_top: false,
         };
-        let mut geometry = RenderGeometry::default();
+        let mut geometry = PaneRenderGeometry::default();
         let (row_top, _) = snapshot_row_y_edges(1, &snap, &layout);
         push_terminal_dirty_rect(&mut geometry, &snap, 1, &layout, 800, 1000);
         let clear = &geometry.terminal_dirty_rects[0];

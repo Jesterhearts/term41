@@ -62,7 +62,6 @@ pub(super) struct HardwareDriver {
     pub(super) renderer: Option<Renderer>,
     pending_tab: Option<PendingWindowFrame>,
     pub(super) last_rendered_tab_id: Option<ViewId>,
-    last_rendered_is_split: bool,
     // Whether the last presented scene freezes focused terminal contents.
     pub(super) terminal_area_suspended: bool,
     all_panes_suspended: bool,
@@ -417,7 +416,6 @@ impl HardwareDriver {
                 .in_scope(|| {
                     if wallpaper_only
                         && self.last_rendered_tab_id == Some(session.active_tab_id)
-                        && !self.last_rendered_is_split
                         && !self.terminal_area_suspended
                         && !self.tab_spark_visible
                         && !session.render_thread_handle.redraw_requested()
@@ -652,7 +650,6 @@ impl HardwareDriver {
     ) {
         self.terminal_area_suspended = false;
         self.all_panes_suspended = false;
-        self.last_rendered_is_split = false;
         self.last_rendered_tab_id = None;
         self.last_visible_images = Arc::new([]);
         self.tab_spark_visible = false;
@@ -773,30 +770,25 @@ impl HardwareDriver {
             window.is_some_and(crate::window_host::window_is_expanded),
             window.is_none_or(Window::has_focus),
         );
-        let presented = if frame.panes.len() > 1 {
-            let pane_frames = frame.pane_frames();
-            let split = SplitFrame {
-                panes: &pane_frames,
-                dividers: &frame.dividers,
-                inactive_dim: session.config.panes.inactive_dim,
-            };
-            renderer.render_split_frame(acquired, &mut session.font_system, split, chrome, overlays)
-        } else {
-            renderer.render_frame(
-                acquired,
-                &mut session.font_system,
-                frame.panes[0].terminal.render_input(active_tab_id),
-                chrome,
-                overlays,
-            )
+        let pane_frames = frame.pane_frames();
+        let split = SplitFrame {
+            panes: &pane_frames,
+            dividers: &frame.dividers,
+            inactive_dim: session.config.panes.inactive_dim,
         };
+        let presented = renderer.render_split_frame(
+            acquired,
+            &mut session.font_system,
+            split,
+            chrome,
+            overlays,
+        );
         let presentation = frame.into_pending(tab_bar);
         if let Some(presented) = presented {
             self.record_tab_presentation(session, window, presentation, presented);
         } else {
             // The cached layer may now differ from the last presented scene.
             self.last_rendered_tab_id = None;
-            self.last_rendered_is_split = false;
             if renderer.has_pending_frame() {
                 self.pending_tab = Some(presentation);
             }
@@ -812,7 +804,6 @@ impl HardwareDriver {
         presented: PresentedScene,
     ) {
         self.tab_spark_visible = presented.tab_spark_animates;
-        self.last_rendered_is_split = tab.is_split();
         self.terminal_area_suspended = tab.focused_is_frozen();
         self.all_panes_suspended = tab.all_panes_frozen();
         self.last_rendered_tab_id = Some(tab.id);

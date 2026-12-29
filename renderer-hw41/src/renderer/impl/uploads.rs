@@ -294,19 +294,27 @@ impl PaintLayerUpload {
 }
 
 #[derive(Default)]
-pub(super) struct RendererUploads {
-    pub(super) surface_clear: GeometryUpload,
+pub(super) struct PaneUploads {
     pub(super) terminal_clear: GeometryUpload,
+    pub(super) surface_clear: GeometryUpload,
     pub(super) terminal_decorations: GeometryUpload,
     pub(super) terminal_cursor: GeometryUpload,
-    pub(super) status_line: PaintLayerUpload,
-    pub(super) chrome: PaintLayerUpload,
     pub(super) terminal: PaintLayerUpload,
-    pub(super) overlays: [PaintLayerUpload; OverlayLayer::COUNT],
-    pub(super) bell: PaintLayerUpload,
+    pub(super) images: [PageGeometryUpload<ImageVertex>; ImageLayer::COUNT],
+    pub(super) status_line: PaintLayerUpload,
+    pub(super) local_overlays: PaintLayerUpload,
+}
+
+#[derive(Default)]
+pub(super) struct WindowUploads {
+    pub(super) pane_bg_clears: GeometryUpload,
+    pub(super) chrome: PaintLayerUpload,
+    pub(super) bell: GeometryUpload,
+    pub(super) pane_dims: GeometryUpload,
     pub(super) dragged_tab: PaintLayerUpload,
     pub(super) tab_tooltip: PaintLayerUpload,
-    pub(super) images: [PageGeometryUpload<ImageVertex>; ImageLayer::COUNT],
+    pub(super) dividers: GeometryUpload,
+    pub(super) overlays: [PaintLayerUpload; OverlayLayer::COUNT],
 }
 
 #[cfg(test)]

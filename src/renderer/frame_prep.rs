@@ -70,11 +70,6 @@ pub(crate) struct PendingWindowFrame {
 
 impl PendingWindowFrame {
     #[cfg(feature = "hardware-accelerated")]
-    pub(crate) fn is_split(&self) -> bool {
-        self.panes.len() > 1
-    }
-
-    #[cfg(feature = "hardware-accelerated")]
     pub(crate) fn focused_is_frozen(&self) -> bool {
         self.panes
             .iter()
