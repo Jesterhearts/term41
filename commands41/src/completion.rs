@@ -14,12 +14,14 @@ use selection::DisplayedCompletion;
 pub(crate) use selection::accept_displayed_completion;
 pub(crate) use selection::accept_path_cycle;
 pub(crate) use selection::accept_selected_completion;
+pub(crate) use selection::advance_history_completion_selection;
 pub(crate) use selection::complete_current_prefix;
 pub(crate) use selection::completion_candidate_view;
 pub(crate) use selection::completion_offer;
 pub(crate) use selection::completion_preview;
 pub(crate) use selection::cycle_completion_selection;
 pub(crate) use selection::refresh_completion_display;
+pub(crate) use selection::retreat_history_completion_selection;
 pub(crate) use selection::sync_completion_sources;
 
 use crate::TextBuffer;
@@ -304,6 +306,33 @@ mod tests {
         assert_eq!(editor.displayed_view(&equivalent).candidate_index, 1);
         apply_input(&mut editor, EditorInput::Complete, &equivalent);
         assert_eq!(editor.view(&equivalent).text, r"\/tools\/bravo");
+    }
+
+    #[test]
+    fn an_executable_catalog_refresh_preserves_displayed_selection_until_redraw() {
+        let mut original = command_settings(&["zz-alpha", "zz-bravo", "zz-charlie"]);
+        original.history_entries = [HistoryEntry::external("git status")].into();
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert("zz".into()), &original);
+        apply_input(&mut editor, EditorInput::HistoryNext, &original);
+        assert_eq!(editor.displayed_view(&original).candidate_index, 1);
+
+        let updated = EditorSettings {
+            command_words: ["zz-delta", "zz-echo"].map(str::to_owned).into(),
+            ..original.clone()
+        };
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::HistoryPrevious, &updated),
+            crate::EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&original).text, "zz");
+        assert_eq!(editor.view(&original).candidate_index, 0);
+
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::HistoryNext, &updated),
+            crate::EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&original).candidate_index, 1);
     }
 
     #[test]

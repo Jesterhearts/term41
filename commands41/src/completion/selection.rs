@@ -10,7 +10,6 @@ use super::quoting::ClosingQuoteEdit;
 use crate::CommandEditor;
 use crate::EditOutcome;
 use crate::EditorSettings;
-use crate::history;
 use crate::shell_words::is_path_separator;
 
 #[derive(Debug, Clone)]
@@ -219,20 +218,33 @@ pub(crate) fn completion_offer(
     history.or(words).map(CompletionOffer::Ranked)
 }
 
+fn current_completion_offer(
+    editor: &CommandEditor,
+    settings: &EditorSettings,
+) -> Option<CompletionOffer> {
+    if let Some(displayed) = &editor.completion.displayed_completion
+        && displayed.cursor == editor.line.cursor
+        && displayed.buffer == editor.line.text
+    {
+        return displayed
+            .offer
+            .as_ref()
+            .filter(|offer| match offer {
+                CompletionOffer::Path(cycle) => cycle.is_displayed_offer_current(editor, settings),
+                CompletionOffer::Ranked(_) => true,
+            })
+            .cloned();
+    }
+    completion_offer(editor, settings)
+}
+
 fn take_completion_offer(
     editor: &mut CommandEditor,
     settings: &EditorSettings,
 ) -> Option<CompletionOffer> {
-    if let Some(displayed) = editor.completion.displayed_completion.take()
-        && displayed.cursor == editor.line.cursor
-        && displayed.buffer == editor.line.text
-    {
-        return displayed.offer.filter(|offer| match offer {
-            CompletionOffer::Path(cycle) => cycle.is_displayed_offer_current(editor, settings),
-            CompletionOffer::Ranked(_) => true,
-        });
-    }
-    completion_offer(editor, settings)
+    let offer = current_completion_offer(editor, settings);
+    editor.completion.displayed_completion = None;
+    offer
 }
 
 fn next_completion_step_end(text: &str) -> Option<usize> {
@@ -357,42 +369,36 @@ fn valid_completion_selection<'a>(
     }
 }
 
+fn current_completion_selection_mut(
+    editor: &mut CommandEditor
+) -> Option<&mut CompletionSelection> {
+    editor
+        .completion
+        .completion_selection
+        .as_mut()
+        .filter(|selection| {
+            selection.cursor == editor.line.cursor && selection.base == editor.line.text
+        })
+}
+
 pub(crate) fn cycle_completion_selection(
     editor: &mut CommandEditor,
     settings: &EditorSettings,
     direction: CompletionDirection,
 ) -> Option<EditOutcome> {
-    let browsing_history = history::is_navigating(&editor.history);
-    if !browsing_history
-        && let Some(cycle) = editor.completion.path_cycle.as_mut()
+    if let Some(cycle) = editor.completion.path_cycle.as_mut()
         && cycle.matches_line(&editor.line.text, editor.line.cursor)
     {
         return cycle.step(direction).then_some(EditOutcome::Updated);
     }
-    let selection = if let Some(selection) = editor.completion.completion_selection.as_mut()
-        && selection.cursor == editor.line.cursor
-        && selection.base == editor.line.text
-    {
-        if browsing_history {
-            // Keep both history directions reachable from a recalled line.
-            let next = match direction {
-                CompletionDirection::Previous => selection.index.checked_sub(1),
-                CompletionDirection::Next => Some(selection.index + 1),
-            };
-            if let Some(next) = next.filter(|next| *next < selection.candidates.len()) {
-                selection.index = next;
-                return Some(EditOutcome::Updated);
-            }
-            editor.completion.completion_selection = None;
-            return None;
-        }
+    let selection = if let Some(selection) = current_completion_selection_mut(editor) {
         selection
     } else {
-        let offer = take_completion_offer(editor, settings)?;
+        let offer = current_completion_offer(editor, settings)?;
         let matches = match offer {
-            CompletionOffer::Path(_) if browsing_history => return None,
             CompletionOffer::Path(mut cycle) => {
                 return cycle.step(direction).then(|| {
+                    editor.completion.displayed_completion = None;
                     editor.completion.path_cycle = Some(cycle);
                     EditOutcome::Updated
                 });
@@ -400,18 +406,10 @@ pub(crate) fn cycle_completion_selection(
             CompletionOffer::Ranked(matches) => matches,
         };
         let candidates = visible_completion_candidates(matches.clone());
-        // Keep history navigation over offers that can already be accepted
-        // without first selecting a candidate.
-        if candidates.is_empty()
-            || (browsing_history && !candidates.iter().any(CompletionCandidate::is_fuzzy))
-        {
+        if candidates.is_empty() {
             return None;
         }
-        let index = if browsing_history && matches!(direction, CompletionDirection::Previous) {
-            candidates.len() - 1
-        } else {
-            0
-        };
+        editor.completion.displayed_completion = None;
         editor.completion.path_cycle = None;
         editor.completion.completion_selection = Some(CompletionSelection {
             base: editor.line.text.clone(),
@@ -420,11 +418,8 @@ pub(crate) fn cycle_completion_selection(
             query: matches.query,
             history: matches.history,
             candidates,
-            index,
+            index: 0,
         });
-        if browsing_history {
-            return Some(EditOutcome::Updated);
-        }
         editor
             .completion
             .completion_selection
@@ -439,6 +434,63 @@ pub(crate) fn cycle_completion_selection(
         CompletionDirection::Next => (selection.index + 1) % selection.candidates.len(),
     };
     Some(EditOutcome::Updated)
+}
+
+/// Advance through prefix-then-fuzzy completion candidates once recent history
+/// navigation reaches the oldest entry.
+pub(crate) fn advance_history_completion_selection(
+    editor: &mut CommandEditor,
+    settings: &EditorSettings,
+) -> Option<EditOutcome> {
+    if let Some(selection) = current_completion_selection_mut(editor) {
+        let next = selection.index + 1;
+        return Some(if next < selection.candidates.len() {
+            selection.index = next;
+            EditOutcome::Updated
+        } else {
+            EditOutcome::Ignored
+        });
+    }
+    let CompletionOffer::Ranked(matches) = current_completion_offer(editor, settings)? else {
+        return None;
+    };
+    let candidates = visible_completion_candidates(matches.clone());
+    // Prefix candidate 0 is already highlighted and acceptable with Tab/Right,
+    // so advance directly to the next candidate when one exists.
+    let index = if candidates.first()?.is_fuzzy() {
+        0
+    } else if candidates.len() > 1 {
+        1
+    } else {
+        return None;
+    };
+    editor.completion.displayed_completion = None;
+    editor.completion.path_cycle = None;
+    editor.completion.completion_selection = Some(CompletionSelection {
+        base: editor.line.text.clone(),
+        cursor: editor.line.cursor,
+        replacement_start: matches.replacement_start,
+        query: matches.query,
+        history: matches.history,
+        candidates,
+        index,
+    });
+    Some(EditOutcome::Updated)
+}
+
+/// Step back through a history fallback completion selection before returning
+/// to newer history entries.
+pub(crate) fn retreat_history_completion_selection(
+    editor: &mut CommandEditor
+) -> Option<EditOutcome> {
+    let selection = current_completion_selection_mut(editor)?;
+    if let Some(prev) = selection.index.checked_sub(1) {
+        selection.index = prev;
+        Some(EditOutcome::Updated)
+    } else {
+        editor.completion.completion_selection = None;
+        None
+    }
 }
 
 pub(crate) fn accept_selected_completion(editor: &mut CommandEditor) -> Option<CompletionEdit> {

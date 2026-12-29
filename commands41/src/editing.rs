@@ -268,6 +268,9 @@ fn apply_editor_input(
         EditorInput::Undo => restore_text_edit(editor, settings.vim_mode, UndoDirection::Undo),
         EditorInput::Redo => restore_text_edit(editor, settings.vim_mode, UndoDirection::Redo),
         EditorInput::HistoryPrevious => {
+            if history::is_navigating(&editor.history) {
+                return navigate_history_previous(editor, settings);
+            }
             if let Some(outcome) = completion::cycle_completion_selection(
                 editor,
                 settings,
@@ -275,20 +278,17 @@ fn apply_editor_input(
             ) {
                 return outcome;
             }
-            if history::is_navigating(&editor.history) {
-                return history_previous(editor, settings);
-            }
             move_cursor_line(editor, LineDirection::Previous)
                 .unwrap_or_else(|| history_previous(editor, settings))
         }
         EditorInput::HistoryNext => {
+            if history::is_navigating(&editor.history) {
+                return navigate_history_next(editor, settings);
+            }
             if let Some(outcome) =
                 completion::cycle_completion_selection(editor, settings, CompletionDirection::Next)
             {
                 return outcome;
-            }
-            if history::is_navigating(&editor.history) {
-                return history_next(editor, settings);
             }
             move_cursor_line(editor, LineDirection::Next)
                 .unwrap_or_else(|| history_next(editor, settings))
@@ -515,6 +515,27 @@ fn replace_text(
     editor.line.text.replace_range(range, text);
     editor.line.cursor = cursor;
     editor.line.selection = None;
+}
+
+fn navigate_history_previous(
+    editor: &mut CommandEditor,
+    settings: &EditorSettings,
+) -> EditOutcome {
+    match history_previous(editor, settings) {
+        EditOutcome::Ignored => completion::advance_history_completion_selection(editor, settings)
+            .unwrap_or(EditOutcome::Ignored),
+        outcome => outcome,
+    }
+}
+
+fn navigate_history_next(
+    editor: &mut CommandEditor,
+    settings: &EditorSettings,
+) -> EditOutcome {
+    if let Some(outcome) = completion::retreat_history_completion_selection(editor) {
+        return outcome;
+    }
+    history_next(editor, settings)
 }
 
 fn history_previous(
@@ -824,8 +845,140 @@ mod tests {
     }
 
     #[test]
-    fn recalled_line_can_select_a_fuzzy_completion_or_continue_through_history() {
+    fn history_arrows_prioritize_recent_entries_over_prefix_and_fuzzy_matches() {
         let settings = EditorSettings {
+            history_entries: [
+                HistoryEntry::external("echo cargo"),
+                HistoryEntry::external("cargo clippy"),
+                HistoryEntry::external("git status"),
+                HistoryEntry::external("cargo"),
+            ]
+            .into(),
+            ..EditorSettings::default()
+        };
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::HistoryPrevious, &settings);
+        let first = editor.displayed_view(&settings);
+        assert_eq!(first.text, "cargo");
+        assert_eq!(first.completion.as_deref(), Some(" clippy"));
+        assert_eq!(first.candidates, ["cargo clippy", "echo cargo"]);
+
+        let mut down_from_first = editor.clone();
+        assert_eq!(
+            apply_input(&mut down_from_first, EditorInput::HistoryNext, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(down_from_first.displayed_view(&settings).text, "");
+
+        for (input, expected) in [
+            (EditorInput::HistoryPrevious, "git status"),
+            (EditorInput::HistoryPrevious, "cargo clippy"),
+            (EditorInput::HistoryPrevious, "echo cargo"),
+            (EditorInput::HistoryNext, "cargo clippy"),
+            (EditorInput::HistoryNext, "git status"),
+            (EditorInput::HistoryNext, "cargo"),
+            (EditorInput::HistoryNext, ""),
+        ] {
+            assert_eq!(
+                apply_input(&mut editor, input, &settings),
+                EditOutcome::Updated
+            );
+            assert_eq!(editor.displayed_view(&settings).text, expected);
+        }
+    }
+
+    #[test]
+    fn history_navigation_falls_back_to_prefix_then_fuzzy_at_oldest_entry() {
+        let settings = EditorSettings {
+            history_entries: [
+                HistoryEntry::external("echo cargo"),
+                HistoryEntry::external("cargo test"),
+                HistoryEntry::external("cargo clippy"),
+                HistoryEntry::external("cargo"),
+                HistoryEntry::external("git status"),
+                HistoryEntry::external("ls"),
+            ]
+            .into(),
+            max_history: 3,
+            ..EditorSettings::default()
+        };
+        let mut editor = CommandEditor::new();
+        for expected in ["ls", "git status"] {
+            assert_eq!(
+                apply_input(&mut editor, EditorInput::HistoryPrevious, &settings),
+                EditOutcome::Updated
+            );
+            assert_eq!(editor.displayed_view(&settings).text, expected);
+        }
+
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::HistoryPrevious, &settings),
+            EditOutcome::Updated
+        );
+        let oldest = editor.displayed_view(&settings);
+        assert_eq!(oldest.text, "cargo");
+        assert_eq!(oldest.completion.as_deref(), Some(" clippy"));
+        assert_eq!(
+            oldest.candidates,
+            ["cargo clippy", "cargo test", "echo cargo"]
+        );
+        assert_eq!(oldest.candidate_index, 0);
+
+        // Exhausting recent history falls back to prefix then fuzzy candidates.
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::HistoryPrevious, &settings),
+            EditOutcome::Updated
+        );
+        let second_prefix = editor.displayed_view(&settings);
+        assert_eq!(second_prefix.text, "cargo");
+        assert_eq!(second_prefix.completion.as_deref(), Some(" test"));
+        assert_eq!(second_prefix.candidate_index, 1);
+
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::HistoryPrevious, &settings),
+            EditOutcome::Updated
+        );
+        let fuzzy = editor.displayed_view(&settings);
+        assert_eq!(fuzzy.text, "cargo");
+        assert_eq!(fuzzy.completion, None);
+        assert_eq!(fuzzy.candidate_index, 2);
+
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::HistoryPrevious, &settings),
+            EditOutcome::Ignored
+        );
+        assert_eq!(editor.displayed_view(&settings).candidate_index, 2);
+
+        let mut accepted = editor.clone();
+        assert_eq!(
+            apply_input(&mut accepted, EditorInput::Complete, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(accepted.displayed_view(&settings).text, "echo cargo");
+
+        // Down steps back through the fallback selection before newer history.
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::HistoryNext, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.displayed_view(&settings).candidate_index, 1);
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::HistoryNext, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.displayed_view(&settings).candidate_index, 0);
+        for expected in ["git status", "ls", ""] {
+            assert_eq!(
+                apply_input(&mut editor, EditorInput::HistoryNext, &settings),
+                EditOutcome::Updated
+            );
+            assert_eq!(editor.displayed_view(&settings).text, expected);
+        }
+    }
+
+    #[test]
+    fn recalled_line_prioritizes_recent_history_and_falls_back_to_fuzzy_at_oldest() {
+        let recent_settings = EditorSettings {
             history_entries: [
                 HistoryEntry::external("cargo build"),
                 HistoryEntry::external("cgb"),
@@ -833,35 +986,132 @@ mod tests {
             .into(),
             ..EditorSettings::default()
         };
-        for (arrow, accept, next_history) in [
-            (
-                EditorInput::HistoryPrevious,
-                EditorInput::Complete,
-                "cargo build",
-            ),
-            (EditorInput::HistoryNext, EditorInput::MoveRight, ""),
+        for (arrow, expected) in [
+            (EditorInput::HistoryPrevious, "cargo build"),
+            (EditorInput::HistoryNext, ""),
         ] {
             let mut editor = CommandEditor::new();
-            apply_input(&mut editor, EditorInput::HistoryPrevious, &settings);
-            let recalled = editor.displayed_view(&settings);
+            apply_input(&mut editor, EditorInput::HistoryPrevious, &recent_settings);
+            let recalled = editor.displayed_view(&recent_settings);
             assert_eq!(recalled.text, "cgb");
             assert_eq!(recalled.candidates, ["cargo build"]);
             assert_eq!(recalled.completion, None);
             assert_eq!(
-                apply_input(&mut editor, EditorInput::Complete, &settings),
+                apply_input(&mut editor, arrow, &recent_settings),
+                EditOutcome::Updated
+            );
+            assert_eq!(editor.displayed_view(&recent_settings).text, expected);
+        }
+
+        let oldest_settings = EditorSettings {
+            max_history: 1,
+            ..recent_settings
+        };
+        for accept in [EditorInput::Complete, EditorInput::MoveRight] {
+            let mut editor = CommandEditor::new();
+            apply_input(&mut editor, EditorInput::HistoryPrevious, &oldest_settings);
+            let recalled = editor.displayed_view(&oldest_settings);
+            assert_eq!(recalled.text, "cgb");
+            assert_eq!(recalled.candidates, ["cargo build"]);
+            assert_eq!(recalled.completion, None);
+            assert_eq!(
+                apply_input(&mut editor, EditorInput::Complete, &oldest_settings),
                 EditOutcome::Ignored
             );
-            assert_eq!(editor.displayed_view(&settings).text, "cgb");
 
-            apply_input(&mut editor, arrow.clone(), &settings);
-            assert_eq!(editor.displayed_view(&settings).text, "cgb");
-            let mut continuing = editor.clone();
-            apply_input(&mut continuing, arrow, &settings);
-            assert_eq!(continuing.displayed_view(&settings).text, next_history);
+            assert_eq!(
+                apply_input(&mut editor, EditorInput::HistoryPrevious, &oldest_settings),
+                EditOutcome::Updated
+            );
+            assert_eq!(editor.displayed_view(&oldest_settings).text, "cgb");
 
-            apply_input(&mut editor, accept, &settings);
-            assert_eq!(editor.displayed_view(&settings).text, "cargo build");
+            let mut returning = editor.clone();
+            assert_eq!(
+                apply_input(&mut returning, EditorInput::HistoryNext, &oldest_settings),
+                EditOutcome::Updated
+            );
+            assert_eq!(returning.displayed_view(&oldest_settings).text, "");
+
+            assert_eq!(
+                apply_input(&mut editor, accept, &oldest_settings),
+                EditOutcome::Updated
+            );
+            assert_eq!(editor.displayed_view(&oldest_settings).text, "cargo build");
         }
+    }
+
+    #[test]
+    fn typed_prefix_still_prioritizes_prefix_then_fuzzy_over_recent_history() {
+        let settings = EditorSettings {
+            history_entries: [
+                HistoryEntry::external("cargo old"),
+                HistoryEntry::external("echo ca"),
+                HistoryEntry::external("git status"),
+            ]
+            .into(),
+            ..EditorSettings::default()
+        };
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert("ca".into()), &settings);
+        let view = editor.displayed_view(&settings);
+        assert_eq!(view.completion.as_deref(), Some("rgo old"));
+        assert_eq!(view.candidates, ["cargo old", "echo ca"]);
+        assert_eq!(view.candidate_index, 0);
+
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::HistoryNext, &settings),
+            EditOutcome::Updated
+        );
+        let fuzzy = editor.displayed_view(&settings);
+        assert_eq!(fuzzy.text, "ca");
+        assert_eq!(fuzzy.completion, None);
+        assert_eq!(fuzzy.candidate_index, 1);
+
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::HistoryPrevious, &settings),
+            EditOutcome::Updated
+        );
+        let prefix = editor.displayed_view(&settings);
+        assert_eq!(prefix.text, "ca");
+        assert_eq!(prefix.completion.as_deref(), Some("rgo old"));
+        assert_eq!(prefix.candidate_index, 0);
+    }
+
+    #[test]
+    fn ignored_up_at_oldest_entry_preserves_displayed_single_prefix_offer() {
+        let original = EditorSettings {
+            history_entries: [
+                HistoryEntry::external("cargo clippy"),
+                HistoryEntry::external("cargo"),
+            ]
+            .into(),
+            max_history: 1,
+            ..EditorSettings::default()
+        };
+        let updated = EditorSettings {
+            history_entries: [
+                HistoryEntry::external("cargo secret"),
+                HistoryEntry::external("cargo"),
+            ]
+            .into(),
+            max_history: 1,
+            ..EditorSettings::default()
+        };
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::HistoryPrevious, &original);
+        assert_eq!(
+            editor.displayed_view(&original).completion.as_deref(),
+            Some(" clippy")
+        );
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::HistoryPrevious, &updated),
+            EditOutcome::Ignored
+        );
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::MoveRight, &updated),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&updated).text, "cargo clippy");
     }
 
     #[test]
