@@ -5,28 +5,93 @@ use std::io::Cursor;
 use arboard::ImageData;
 use image::ImageDecoder;
 use image::codecs::tiff::TiffDecoder;
+use objc2::runtime::ProtocolObject;
 use objc2_app_kit::NSPasteboard;
+use objc2_app_kit::NSPasteboardItem;
+use objc2_foundation::NSArray;
+use objc2_foundation::NSData;
 use objc2_foundation::NSString;
 
+use super::HTML;
 use super::PNG;
 use super::decode_png;
+use super::extended::Representation;
 use crate::ClipboardError;
 use crate::MAX_CLIPBOARD_IMAGE_BYTES;
 
+const TEXT_TYPE: &str = "public.utf8-plain-text";
+const HTML_TYPE: &str = "public.html";
 const PNG_TYPE: &str = "public.png";
 const TIFF_TYPE: &str = "public.tiff";
 
-pub(super) fn read(name: &str) -> Option<Vec<u8>> {
+pub(super) fn offered() -> Vec<String> {
     objc2::rc::autoreleasepool(|_| {
-        let data = NSPasteboard::generalPasteboard().dataForType(&NSString::from_str(name))?;
-        (data.length() <= MAX_CLIPBOARD_IMAGE_BYTES).then(|| data.to_vec())
+        let Some(types) = NSPasteboard::generalPasteboard().types() else {
+            return Vec::new();
+        };
+        types.iter().map(|name| name.to_string()).collect()
+    })
+}
+
+pub(super) fn read(
+    name: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ClipboardError> {
+    objc2::rc::autoreleasepool(|_| {
+        let Some(data) = NSPasteboard::generalPasteboard().dataForType(&NSString::from_str(name))
+        else {
+            return Ok(None);
+        };
+        if data.length() > max_bytes {
+            return Err(ClipboardError::ConversionFailed);
+        }
+        Ok(Some(data.to_vec()))
+    })
+}
+
+pub(super) fn write_mixed(parts: &[Representation<'_>]) -> Result<(), ClipboardError> {
+    objc2::rc::autoreleasepool(|_| {
+        let item = NSPasteboardItem::new();
+        for part in parts {
+            let ok = match part {
+                Representation::Text(text) => item
+                    .setString_forType(&NSString::from_str(text), &NSString::from_str(TEXT_TYPE)),
+                Representation::Html(html) => item
+                    .setString_forType(&NSString::from_str(html), &NSString::from_str(HTML_TYPE)),
+                Representation::Other(name, bytes) => {
+                    let target = if *name == PNG {
+                        PNG_TYPE
+                    } else if *name == HTML {
+                        HTML_TYPE
+                    } else {
+                        name
+                    };
+                    item.setData_forType(&NSData::with_bytes(bytes), &NSString::from_str(target))
+                }
+            };
+            if !ok {
+                return Err(ClipboardError::backend(
+                    "Could not attach representation to macOS pasteboard item",
+                ));
+            }
+        }
+        let pasteboard = NSPasteboard::generalPasteboard();
+        pasteboard.clearContents();
+        let objects = NSArray::from_retained_slice(&[ProtocolObject::from_retained(item)]);
+        if !pasteboard.writeObjects(&objects) {
+            return Err(ClipboardError::backend("NSPasteboard::writeObjects failed"));
+        }
+        Ok(())
     })
 }
 
 pub(super) fn image() -> Result<ImageData<'static>, ClipboardError> {
-    let representations = [PNG_TYPE, PNG, TIFF_TYPE]
-        .into_iter()
-        .filter_map(|name| read(name).map(|bytes| (name, bytes)));
+    let representations = [PNG_TYPE, PNG, TIFF_TYPE].into_iter().filter_map(|name| {
+        read(name, MAX_CLIPBOARD_IMAGE_BYTES)
+            .ok()
+            .flatten()
+            .map(|bytes| (name, bytes))
+    });
     decode_image(representations)
 }
 

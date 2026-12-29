@@ -122,8 +122,8 @@ On X11, mixed writes with custom data or images use the display's `BIG-REQUESTS`
 representations above 240 KiB; writes that cannot fit in one request fall back to HTML with optional
 text, then PNG, then plain text, and a custom-only write above that limit fails. On Windows, mixed
 image writes include both the original PNG with transparency and a legacy bitmap (`CF_DIB`) without
-transparency. The primary selection uses `xclip` for additional X11 read targets and keeps the text,
-HTML, or PNG write fallback.
+transparency. The primary selection reads additional X11 targets directly over X11 and keeps the
+text, HTML, or PNG write fallback.
 
 ### iTerm2 / OSC 1337
 

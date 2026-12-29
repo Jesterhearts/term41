@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
@@ -13,6 +14,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::ClipboardError;
+use crate::ClipboardKind;
 
 #[cfg(test)]
 mod tests;
@@ -22,10 +24,13 @@ x11rb::atom_manager! {
         ATOM_PAIR,
         CLIPBOARD,
         CLIPBOARD_MANAGER,
+        INCR,
         INTEGER,
         MULTIPLE,
+        PRIMARY,
         SAVE_TARGETS,
         TARGETS,
+        TERM41_CLIPBOARD_READ,
         TERM41_CLIPBOARD_SAVE,
         TIMESTAMP,
     }
@@ -34,6 +39,11 @@ x11rb::atom_manager! {
 // Match arboard's handoff budget so an unresponsive manager cannot hold up
 // exit.
 const HANDOFF_TIMEOUT: Duration = Duration::from_millis(100);
+// Stay well within the 1s worker clipboard deadline (matching the previous
+// 500 ms per-target limit) so an unresponsive target can be skipped.
+const READ_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_TARGETS_BYTES: usize = 256 * 1024;
+const MAX_TARGET_ATOMS: usize = 1024;
 
 pub(super) struct SelectionOwner {
     connection: Arc<RustConnection>,
@@ -438,4 +448,279 @@ fn notify_requestor(
         )?
         .check()?;
     Ok(())
+}
+
+struct TempWindow<'a> {
+    connection: &'a RustConnection,
+    window: Window,
+}
+
+impl Drop for TempWindow<'_> {
+    fn drop(&mut self) {
+        let _ = self.connection.destroy_window(self.window);
+        let _ = self.connection.flush();
+    }
+}
+
+fn selection_atom(
+    atoms: &Atoms,
+    kind: ClipboardKind,
+) -> Atom {
+    match kind {
+        ClipboardKind::Clipboard => atoms.CLIPBOARD,
+        ClipboardKind::Primary => atoms.PRIMARY,
+    }
+}
+
+pub(super) fn read_targets(kind: ClipboardKind) -> Option<Vec<String>> {
+    let (connection, screen) = x11rb::connect(None).ok()?;
+    let atoms = Atoms::new(&connection).ok()?.reply().ok()?;
+    let selection = selection_atom(&atoms, kind);
+    let (bytes, format) = read_property(
+        &connection,
+        screen,
+        &atoms,
+        selection,
+        atoms.TARGETS,
+        MAX_TARGETS_BYTES,
+    )
+    .ok()??;
+    if format != 32 {
+        return None;
+    }
+    let mut unique = Vec::new();
+    for &chunk in bytes.as_chunks::<4>().0 {
+        let atom = u32::from_ne_bytes(chunk);
+        if atom != x11rb::NONE && !unique.contains(&atom) {
+            unique.push(atom);
+            if unique.len() == MAX_TARGET_ATOMS {
+                break;
+            }
+        }
+    }
+    let cookies: Vec<_> = unique
+        .into_iter()
+        .filter_map(|atom| connection.get_atom_name(atom).ok())
+        .collect();
+    let mut names = Vec::with_capacity(cookies.len());
+    for cookie in cookies {
+        if let Ok(reply) = cookie.reply()
+            && let Ok(name) = String::from_utf8(reply.name)
+        {
+            names.push(name);
+        }
+    }
+    Some(names)
+}
+
+pub(super) fn read_target(
+    kind: ClipboardKind,
+    name: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ClipboardError> {
+    let Ok((connection, screen)) = x11rb::connect(None) else {
+        return Ok(None);
+    };
+    let Some(atoms) = Atoms::new(&connection)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+    else {
+        return Ok(None);
+    };
+    let selection = selection_atom(&atoms, kind);
+    let Some(target) = connection
+        .intern_atom(true, name.as_bytes())
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|reply| reply.atom)
+    else {
+        return Ok(None);
+    };
+    if target == x11rb::NONE {
+        return Ok(None);
+    }
+    Ok(
+        read_property(&connection, screen, &atoms, selection, target, max_bytes)?
+            .map(|(bytes, _)| bytes),
+    )
+}
+
+fn read_property(
+    connection: &RustConnection,
+    screen: usize,
+    atoms: &Atoms,
+    selection: Atom,
+    target: Atom,
+    max_bytes: usize,
+) -> Result<Option<(Vec<u8>, u8)>, ClipboardError> {
+    let Ok(owner) = selection_owner(connection, selection) else {
+        return Ok(None);
+    };
+    if owner == x11rb::NONE {
+        return Ok(None);
+    }
+    let Ok(win) = create_window(connection, screen) else {
+        return Ok(None);
+    };
+    let window = TempWindow {
+        connection,
+        window: win,
+    };
+    let property = atoms.TERM41_CLIPBOARD_READ;
+    if connection
+        .convert_selection(
+            window.window,
+            selection,
+            target,
+            property,
+            x11rb::CURRENT_TIME,
+        )
+        .is_err()
+        || connection.flush().is_err()
+    {
+        return Ok(None);
+    }
+    let deadline = Instant::now() + READ_TIMEOUT;
+    let reply_property = loop {
+        let Ok(Some(event)) = wait_event_until(connection, deadline) else {
+            return Ok(None);
+        };
+        if let Event::SelectionNotify(event) = event
+            && event.requestor == window.window
+            && event.selection == selection
+            && event.target == target
+        {
+            if event.property == x11rb::NONE {
+                return Ok(None);
+            }
+            break event.property;
+        }
+    };
+    // Request at least one 32-bit word so a 4-byte INCR header is fully read
+    // and X11 honors `delete = true` even when `max_bytes == 0`.
+    let max_words = u32::try_from(max_bytes.div_ceil(4))
+        .unwrap_or(u32::MAX)
+        .max(1);
+    let Some(reply) = connection
+        .get_property(
+            true,
+            window.window,
+            reply_property,
+            AtomEnum::ANY,
+            0,
+            max_words,
+        )
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+    else {
+        return Ok(None);
+    };
+    if reply.type_ == x11rb::NONE {
+        return Ok(None);
+    }
+    if reply.type_ == atoms.INCR {
+        if reply.bytes_after > 0 {
+            let _ = connection.delete_property(window.window, reply_property);
+            let _ = connection.flush();
+        }
+        return read_incr_property(
+            connection,
+            window.window,
+            reply_property,
+            max_bytes,
+            deadline,
+        );
+    }
+    if reply.bytes_after > 0 || reply.value.len() > max_bytes {
+        return Err(ClipboardError::ConversionFailed);
+    }
+    Ok(Some((reply.value, reply.format)))
+}
+
+fn read_incr_property(
+    connection: &RustConnection,
+    window: Window,
+    property: Atom,
+    max_bytes: usize,
+    deadline: Instant,
+) -> Result<Option<(Vec<u8>, u8)>, ClipboardError> {
+    let mut data = Vec::new();
+    let mut format = 0;
+    loop {
+        let Ok(Some(event)) = wait_event_until(connection, deadline) else {
+            return Ok(None);
+        };
+        if let Event::PropertyNotify(event) = event
+            && event.window == window
+            && event.atom == property
+            && event.state == Property::NEW_VALUE
+        {
+            let remaining = max_bytes.saturating_sub(data.len());
+            let max_words = u32::try_from(remaining.div_ceil(4)).unwrap_or(u32::MAX);
+            let Some(reply) = connection
+                .get_property(true, window, property, AtomEnum::ANY, 0, max_words)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+            else {
+                return Ok(None);
+            };
+            if reply.type_ == x11rb::NONE {
+                return Ok(None);
+            }
+            if reply.value.is_empty() && reply.bytes_after == 0 {
+                return Ok(Some((data, format)));
+            }
+            if reply.bytes_after > 0 || reply.value.len() > remaining {
+                return Err(ClipboardError::ConversionFailed);
+            }
+            if format == 0 {
+                format = reply.format;
+            }
+            data.extend_from_slice(&reply.value);
+        }
+    }
+}
+
+fn wait_event_until(
+    connection: &RustConnection,
+    deadline: Instant,
+) -> X11Result<Option<Event>> {
+    use rustix::event::PollFd;
+    use rustix::event::PollFlags;
+    use rustix::event::Timespec;
+    use rustix::event::poll;
+
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(None);
+        };
+        if let Some(event) = connection.poll_for_event()? {
+            return Ok(Some(event));
+        }
+        let timeout = Timespec {
+            tv_sec: remaining.as_secs() as i64,
+            tv_nsec: remaining.subsec_nanos().into(),
+        };
+        let mut fds = [PollFd::new(connection.stream(), PollFlags::IN)];
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) => return Ok(None),
+            Ok(_) => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Ok(None);
+                };
+                if let Some(event) = connection.poll_for_event()? {
+                    return Ok(Some(event));
+                }
+                if fds[0]
+                    .revents()
+                    .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
+                {
+                    return Err("X11 connection closed while reading selection".into());
+                }
+                thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
 }

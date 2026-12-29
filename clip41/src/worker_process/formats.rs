@@ -13,15 +13,11 @@ use crate::ClipboardError;
 use crate::ClipboardKind;
 #[cfg(target_os = "linux")]
 use crate::linux::DisplayEnv;
-#[cfg(target_os = "linux")]
-use crate::linux::xclip_read;
 use crate::mime::Formats;
 use crate::mime::Operation;
 use crate::mime::{
     self,
 };
-#[cfg(target_os = "linux")]
-use crate::subprocess::RawClipboardRead;
 
 const PNG: &str = "image/png";
 const HTML: &str = "text/html";
@@ -51,13 +47,12 @@ pub(super) use extended::shutdown as shutdown_extended;
 
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) fn encoded_image() -> Result<Vec<u8>, ClipboardError> {
-    #[cfg(windows)]
-    use extended::read;
-    #[cfg(target_os = "macos")]
-    use pasteboard::read;
-
     image_targets(&extended::offered())
-        .filter_map(read)
+        .filter_map(|name| {
+            extended::read(name, crate::MAX_CLIPBOARD_IMAGE_BYTES)
+                .ok()
+                .flatten()
+        })
         .find(|bytes| is_encoded_image(bytes))
         .ok_or(ClipboardError::ContentNotAvailable)
 }
@@ -102,11 +97,11 @@ fn native_images_prefer_animation_and_skip_unavailable_targets() {
 // contents just to determine which formats are available.
 fn native_names(kind: ClipboardKind) -> Formats {
     #[cfg(target_os = "linux")]
-    if DisplayEnv::current().has_x11()
-        && let RawClipboardRead::Bytes(bytes) = xclip_read(kind, "TARGETS")
-        && let Ok(targets) = std::str::from_utf8(&bytes)
+    if kind == ClipboardKind::Primary
+        && DisplayEnv::current().has_x11()
+        && let Some(targets) = x11_selection::read_targets(kind)
     {
-        return x11_names(targets.split_ascii_whitespace());
+        return x11_names(targets.iter().map(String::as_str));
     }
     let _ = kind;
     mime::list(std::iter::once(mime::TEXT.into()))
@@ -296,17 +291,15 @@ pub(crate) fn native_formats(
                         if !offered.contains(&name) {
                             continue;
                         }
-                        let Some(bytes) = extended::read(&name) else {
+                        let Some(bytes) = extended::read(&name, remaining)? else {
                             continue;
                         };
-                        remaining = remaining
-                            .checked_sub(bytes.len())
-                            .ok_or(ClipboardError::ConversionFailed)?;
+                        remaining -= bytes.len();
                         parts.push((name, bytes.into()));
                         continue;
                     }
                     #[cfg(target_os = "linux")]
-                    if let RawClipboardRead::Bytes(bytes) = xclip_read(kind, &name) {
+                    if let Some(bytes) = x11_selection::read_target(kind, &name, remaining)? {
                         Ok(bytes)
                     } else {
                         continue;
@@ -432,7 +425,10 @@ fn mixed_x11_selection_round_trip() {
         native_formats(&mut cb, kind, Operation::Read(requested)).unwrap(),
         parts
     );
-    assert!(extended::read("application/unavailable").is_none());
+    assert_eq!(
+        extended::read("application/unavailable", mime::MAX_BYTES).unwrap(),
+        None
+    );
     let large = vec![
         (mime::TEXT.into(), b"fallback".as_slice().into()),
         ("application/test".into(), vec![42; 512 * 1024].into()),
@@ -441,7 +437,9 @@ fn mixed_x11_selection_round_trip() {
         native_formats(&mut cb, kind, Operation::Write(large.clone())).unwrap();
         assert_eq!(native_get(&mut cb, kind).unwrap(), "fallback");
         assert_eq!(
-            extended::read("application/test").unwrap(),
+            extended::read("application/test", mime::MAX_BYTES)
+                .unwrap()
+                .unwrap(),
             large[1].1.as_ref()
         );
     } else {

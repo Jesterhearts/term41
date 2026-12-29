@@ -45,7 +45,7 @@ impl DisplayEnv {
     }
 }
 
-pub(crate) fn xclip_read(
+fn xclip_read(
     kind: ClipboardKind,
     target: &str,
 ) -> RawClipboardRead {

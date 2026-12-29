@@ -79,6 +79,33 @@ fn prepare_write(parts: &Formats) -> Result<Vec<Part<'_>>, ClipboardError> {
 }
 
 #[cfg(windows)]
+pub(super) fn offered() -> Vec<String> {
+    let Ok(_clipboard) = clipboard_win::Clipboard::new_attempts(10) else {
+        return Vec::new();
+    };
+    clipboard_win::raw::EnumFormats::new()
+        .filter_map(clipboard_win::raw::format_name_big)
+        .collect()
+}
+
+#[cfg(windows)]
+pub(super) fn read(
+    name: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ClipboardError> {
+    let Ok(format) = register_format(name) else {
+        return Ok(None);
+    };
+    let Ok(bytes) = clipboard_win::get_clipboard(clipboard_win::formats::RawData(format)) else {
+        return Ok(None);
+    };
+    if bytes.len() > max_bytes {
+        return Err(ClipboardError::ConversionFailed);
+    }
+    Ok(Some(bytes))
+}
+
+#[cfg(windows)]
 pub(super) fn write_mixed(parts: &Formats) -> Result<(), ClipboardError> {
     use clipboard_win::Clipboard;
     use clipboard_win::formats;

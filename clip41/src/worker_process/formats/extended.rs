@@ -5,10 +5,6 @@ use std::cell::RefCell;
 #[cfg(not(windows))]
 use std::sync::Arc;
 
-use clipboard_rs::Clipboard;
-#[cfg(target_os = "macos")]
-use clipboard_rs::ClipboardContent;
-use clipboard_rs::ClipboardContext;
 #[cfg(target_os = "linux")]
 use x11rb::connection::RequestConnection;
 
@@ -21,14 +17,17 @@ use super::mime;
 #[cfg(not(windows))]
 use super::transferable;
 #[cfg(target_os = "linux")]
+use super::x11_selection;
+#[cfg(target_os = "linux")]
 use super::x11_selection::SelectionOwner;
 use crate::ClipboardError;
+#[cfg(target_os = "linux")]
+use crate::ClipboardKind;
 
+#[cfg(target_os = "linux")]
 thread_local! {
-    static CONTEXT: Option<ClipboardContext> = ClipboardContext::new().ok();
-    // clipboard-rs keeps its X11 owner alive in a detached thread. Use our
-    // own window for writes so shutdown can release it synchronously.
-    #[cfg(target_os = "linux")]
+    // Keep a dedicated X11 owner window for mixed writes so shutdown can
+    // hand off and release it synchronously.
     static OWNER: RefCell<Option<SelectionOwner>> = const { RefCell::new(None) };
 }
 
@@ -61,7 +60,7 @@ pub(super) fn fits_selection(parts: &Formats) -> bool {
 }
 
 #[cfg(not(windows))]
-enum Representation<'a> {
+pub(super) enum Representation<'a> {
     Text(&'a str),
     Html(&'a str),
     Other(&'a str, &'a Arc<[u8]>),
@@ -113,43 +112,42 @@ fn write_mixed(parts: &Formats) -> Option<Result<(), ClipboardError>> {
 
 #[cfg(target_os = "macos")]
 fn write_mixed(parts: &Formats) -> Option<Result<(), ClipboardError>> {
-    CONTEXT.with(|context| {
-        let clipboard = context.as_ref()?;
-        Some(representations(parts).and_then(|parts| {
-            let contents = parts
-                .into_iter()
-                .map(|part| match part {
-                    Representation::Text(text) => ClipboardContent::Text(text.into()),
-                    Representation::Html(html) => ClipboardContent::Html(html.into()),
-                    Representation::Other(name, bytes) => {
-                        let name = if name == PNG { "public.png" } else { name };
-                        ClipboardContent::Other(name.into(), bytes.to_vec())
-                    }
-                })
-                .collect();
-            clipboard.set(contents).map_err(ClipboardError::backend)
-        }))
-    })
+    Some(representations(parts).and_then(|parts| super::pasteboard::write_mixed(&parts)))
 }
 
 pub(super) fn offered() -> Vec<String> {
-    CONTEXT.with(|ctx| {
-        ctx.as_ref()
-            .and_then(|cb| cb.available_formats().ok())
-            .unwrap_or_default()
-    })
+    #[cfg(target_os = "linux")]
+    {
+        x11_selection::read_targets(ClipboardKind::Clipboard).unwrap_or_default()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        super::pasteboard::offered()
+    }
+    #[cfg(windows)]
+    {
+        super::dib::offered()
+    }
 }
 
-pub(super) fn read(name: &str) -> Option<Vec<u8>> {
+pub(super) fn read(
+    name: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ClipboardError> {
     // The owner can decline an advertised target or change between list
     // and read. Other representations and the worker are still usable.
     #[cfg(windows)]
     {
-        let format = super::dib::register_format(name).ok()?;
-        clipboard_win::get_clipboard(clipboard_win::formats::RawData(format)).ok()
+        super::dib::read(name, max_bytes)
     }
-    #[cfg(not(windows))]
-    CONTEXT.with(|ctx| ctx.as_ref()?.get_buffer(name).ok())
+    #[cfg(target_os = "macos")]
+    {
+        super::pasteboard::read(name, max_bytes)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        x11_selection::read_target(ClipboardKind::Clipboard, name, max_bytes)
+    }
 }
 
 pub(super) fn transfer(op: &Operation) -> Option<Result<Formats, ClipboardError>> {
