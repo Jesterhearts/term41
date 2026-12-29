@@ -10,7 +10,6 @@ use icu_properties::props::EnumeratedProperty;
 use icu_properties::props::GeneralCategory;
 use icu_properties::props::UnifiedIdeograph;
 use log::warn;
-use read_fonts::collections::IntSet;
 use smol_str::SmolStr;
 
 use super::PlanKey;
@@ -19,11 +18,8 @@ use super::apply::ApplyMode;
 use super::apply::ApplyShapedInputs;
 use super::apply::ApplyShapedState;
 use super::apply::apply_shaped_output;
-use super::coverage::cluster_covered;
 use super::runs::all_visible_cells_covered;
 use super::runs::script_runs;
-use super::runs::system_shaping_spans;
-use super::runs::system_visible;
 use crate::FontId;
 use crate::ShapeCache;
 use crate::ShapedGlyph;
@@ -58,8 +54,6 @@ pub(super) struct ShapeFallbackState<'a> {
 
 pub(super) fn shape_with_font_fallback(
     cache: &mut ShapeCache,
-    fallback_revision: usize,
-    fallback_misses: &mut u64,
     inputs: ShapeFallbackInputs<'_>,
     state: ShapeFallbackState<'_>,
 ) {
@@ -75,7 +69,6 @@ pub(super) fn shape_with_font_fallback(
         has_glyph: state.has_glyph,
         result: state.result,
         partial: &mut partial,
-        rejected_oversized: false,
     };
     let preferred_fonts = inputs.fonts.configured_font_ids().map(|id| (id, None));
     if shape_with_font_pass(
@@ -89,18 +82,6 @@ pub(super) fn shape_with_font_fallback(
     ) {
         return;
     }
-    shape_with_system_fonts(
-        cache,
-        fallback_revision,
-        fallback_misses,
-        &inputs,
-        &runs,
-        ApplyMode::SystemColor,
-        &mut apply_state,
-    );
-    if all_visible_cells_covered(inputs.cells, apply_state.has_glyph) {
-        return;
-    }
     let fallback_fonts = fallback_font_order(inputs.fonts);
     if shape_with_font_pass(
         &mut cache.plan_cache,
@@ -112,29 +93,6 @@ pub(super) fn shape_with_font_fallback(
         &mut apply_state,
     ) {
         return;
-    }
-    shape_with_system_fonts(
-        cache,
-        fallback_revision,
-        fallback_misses,
-        &inputs,
-        &runs,
-        ApplyMode::SystemText,
-        &mut apply_state,
-    );
-    if inputs.metrics.vertical.is_some()
-        && apply_state.rejected_oversized
-        && !all_visible_cells_covered(inputs.cells, apply_state.has_glyph)
-    {
-        shape_with_system_fonts(
-            cache,
-            fallback_revision,
-            fallback_misses,
-            &inputs,
-            &runs,
-            ApplyMode::SystemFit,
-            &mut apply_state,
-        );
     }
     for (col, cluster) in partial {
         let covered = &mut state.has_glyph[usize::from(col)..=usize::from(cluster.last_col)];
@@ -326,195 +284,6 @@ fn retry_uncovered_spans(
     }
 }
 
-struct SystemCluster<'a> {
-    text: &'a str,
-    may_supply: bool,
-    last_face: Option<(usize, bool)>,
-}
-
-impl SystemCluster<'_> {
-    fn covered_by(
-        &mut self,
-        index: usize,
-        coverage: &IntSet<u32>,
-    ) -> bool {
-        if let Some((last_index, covered)) = self.last_face
-            && last_index == index
-        {
-            return covered;
-        }
-        let covered = cluster_covered(coverage, self.text);
-        self.may_supply |= covered;
-        self.last_face = Some((index, covered));
-        covered
-    }
-}
-
-fn shape_with_system_fonts(
-    cache: &mut ShapeCache,
-    fallback_revision: usize,
-    fallback_misses: &mut u64,
-    inputs: &ShapeFallbackInputs<'_>,
-    runs: &[Range<usize>],
-    mode: ApplyMode,
-    state: &mut ApplyShapedState<'_>,
-) {
-    if inputs.fonts.system.faces.is_empty() {
-        return;
-    }
-    let metrics = inputs.metrics;
-    let color_only = mode == ApplyMode::SystemColor;
-    let coverage = if fallback_revision == 0 {
-        None
-    } else {
-        inputs.fonts.system.coverage.get()
-    };
-    let missing = &mut cache.missing_system_coverage;
-    missing.prepare(inputs.fonts.id, fallback_revision);
-    let mut cluster_indices = HashMap::new();
-    let mut clusters = Vec::new();
-    let mut remaining = Vec::new();
-    let mut eligible = Vec::new();
-    let mut eligible_columns = Vec::new();
-    for run in runs {
-        let col_map = &inputs.col_map[run.clone()];
-        let Some(&first) = col_map.first() else {
-            continue;
-        };
-        let Some(&last) = col_map.last() else {
-            continue;
-        };
-        cluster_indices.clear();
-        clusters.clear();
-        remaining.clear();
-        for col in usize::from(first)..=usize::from(last) {
-            // An unrelated font can assign a different meaning to the same
-            // private-use code. Only the selected faces may supply it.
-            if state.has_glyph[col]
-                || inputs.private_use[col]
-                || (color_only && !inputs.wants_color[col])
-            {
-                continue;
-            }
-            let cell = &inputs.cells[col];
-            let cluster = cluster_indices.entry(cell.as_str()).or_insert_with(|| {
-                // Composition can choose different pairs in different faces.
-                // Only reject single scalars using the combined coverage.
-                let candidate = system_visible(cell)
-                    && if cell.chars().nth(1).is_some() {
-                        !missing.contains(cell, color_only)
-                    } else {
-                        coverage.is_none_or(|set| cluster_covered(set, cell))
-                    };
-                candidate.then(|| {
-                    let index = clusters.len();
-                    clusters.push(SystemCluster {
-                        text: cell,
-                        may_supply: false,
-                        last_face: None,
-                    });
-                    index
-                })
-            });
-            if let Some(index) = *cluster {
-                remaining.push((col, index));
-            }
-        }
-        if remaining.is_empty() {
-            continue;
-        }
-        if fallback_revision == 0 {
-            *fallback_misses = fallback_misses.wrapping_add(1);
-            inputs.fonts.system.request_scan();
-            return;
-        }
-        let mut segment = Buffer::new();
-        segment.push_str(&inputs.row_text[run.clone()]);
-        segment.guess_segment_properties();
-        for (index, face) in inputs.fonts.system.faces.iter().enumerate() {
-            let Some(coverage) = face.coverage() else {
-                continue;
-            };
-            if color_only && !coverage.is_color {
-                continue;
-            }
-            eligible.clear();
-            for &(col, cluster) in &remaining {
-                if clusters[cluster].covered_by(index, &coverage.codepoints) {
-                    eligible.push(col);
-                }
-            }
-            if eligible.is_empty() {
-                continue;
-            }
-            if !face.published_at(fallback_revision) {
-                // Reserve only the cells this face could supply. Other cells
-                // in the run can still use or request later faces this frame.
-                *fallback_misses = fallback_misses.wrapping_add(1);
-                inputs.fonts.system.request_face(index);
-                remaining.retain(|(col, _)| eligible.binary_search(col).is_err());
-                if remaining.is_empty() {
-                    break;
-                }
-                continue;
-            }
-            let Some(loaded) = face.loaded() else {
-                continue;
-            };
-            let Ok(font_ref) = loaded_font_ref(loaded) else {
-                continue;
-            };
-            let shaper = ShaperFont::new(&loaded.shaping_font);
-            let font_id = FontId::System(u32::try_from(index).expect("too many system font faces"));
-            eligible_columns.resize(inputs.cells.len(), false);
-            for &col in &eligible {
-                eligible_columns[col] = true;
-            }
-            for span in system_shaping_spans(col_map, &eligible_columns) {
-                let Some(buffer) = shape_range(
-                    inputs.row_text,
-                    run.start + span.start..run.start + span.end,
-                    font_id,
-                    &shaper,
-                    &mut cache.plan_cache,
-                    Some(&segment),
-                ) else {
-                    continue;
-                };
-                apply_shaped_output(
-                    &ApplyShapedInputs {
-                        metrics,
-                        cells: inputs.cells,
-                        col_map: &col_map[span],
-                        font_id,
-                        loaded,
-                        font_ref: &font_ref,
-                        output: &buffer,
-                        preferred: inputs.preferred,
-                        private_use: inputs.private_use,
-                        mode,
-                    },
-                    state,
-                );
-            }
-            for &col in &eligible {
-                eligible_columns[col] = false;
-            }
-            remaining.retain(|&(col, _)| !state.has_glyph[col]);
-            if remaining.is_empty() {
-                break;
-            }
-        }
-        if coverage.is_some() {
-            for &(col, cluster) in &remaining {
-                if !clusters[cluster].may_supply {
-                    missing.record(&inputs.cells[col], color_only);
-                }
-            }
-        }
-    }
-}
-
 fn shape_range(
     row_text: &str,
     range: Range<usize>,
@@ -573,10 +342,16 @@ pub(super) fn fallback_font_order(fonts: &FontSet) -> Vec<(FontId, Option<Family
             }
         }
     }
+    // Exclude auto-detected color emoji from the text fallback pass so text
+    // presentation glyphs (like VS15) still reach configured text fonts and
+    // Fairfax HD; emoji presentation is already handled in `Preferred`.
     order.extend(
         fonts
             .configured_font_ids()
-            .filter(|id| !matches!(*id, FontId::Face(index) if in_family[index as usize]))
+            .filter(|id| {
+                Some(*id) != fonts.auto_color_emoji
+                    && !matches!(*id, FontId::Face(index) if in_family[index as usize])
+            })
             .map(|id| (id, None)),
     );
     order

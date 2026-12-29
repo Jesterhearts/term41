@@ -18,9 +18,10 @@ use log::warn;
 
 use super::SharedFontData;
 
-// Allow large multilingual collections while bounding each owned snapshot.
+// Allow large multilingual and color emoji collections (such as Apple Color
+// Emoji) while bounding each owned snapshot.
 #[cfg(feature = "system-fonts")]
-const MAX_FONT_BYTES: u64 = 128 * 1024 * 1024;
+pub(super) const MAX_FONT_BYTES: u64 = 256 * 1024 * 1024;
 
 #[cfg(feature = "system-fonts")]
 fn open_font_snapshot(
@@ -40,7 +41,7 @@ fn open_font_snapshot(
     if !metadata.is_file() || metadata.len() > MAX_FONT_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "expected a regular font file of at most 128 MiB",
+            "expected a regular font file of at most 256 MiB",
         ));
     }
     read_font_snapshot(file, metadata.len() as usize, previous.unwrap_or_default())
@@ -84,6 +85,15 @@ fn read_font_snapshot(
         None if length == previous.len() => previous,
         None => Arc::new(previous[..length].to_vec()),
     })
+}
+
+#[cfg(feature = "system-fonts")]
+pub(super) fn source_within_snapshot_limit(source: &fontdb::Source) -> bool {
+    match source {
+        fontdb::Source::Binary(_) => true,
+        fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => std::fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_FONT_BYTES),
+    }
 }
 
 #[cfg(feature = "system-fonts")]
@@ -210,14 +220,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("term41-invalid-font-{}.ttf", std::process::id()));
         std::fs::write(&path, []).unwrap();
-        let face = LazyFontFace::new(
-            fontdb::Source::File(path.clone()),
-            0,
-            false,
-            false,
-            false,
-            false,
-        );
+        let face = LazyFontFace::new(fontdb::Source::File(path.clone()), 0, false, false, false);
         assert!(face.load().is_none());
         std::fs::write(&path, crate::FAIRFAX_HD).unwrap();
         assert!(face.load().is_none());
@@ -229,14 +232,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("term41-owned-font-{}.ttf", std::process::id()));
         std::fs::write(&path, crate::FAIRFAX_HD).unwrap();
-        let face = LazyFontFace::new(
-            fontdb::Source::File(path.clone()),
-            0,
-            false,
-            false,
-            false,
-            false,
-        );
+        let face = LazyFontFace::new(fontdb::Source::File(path.clone()), 0, false, false, false);
         let loaded = face.load().unwrap();
         std::fs::write(&path, []).unwrap();
         assert_eq!(font_bytes(&loaded.data), crate::FAIRFAX_HD);

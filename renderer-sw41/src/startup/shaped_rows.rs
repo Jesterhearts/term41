@@ -1,4 +1,3 @@
-use font41::FallbackDependency;
 use font41::FontSystem;
 use font41::attrs::CellAttrs;
 use renderer41::paint::RowColorInputs;
@@ -25,7 +24,6 @@ struct ShapedRow {
     visible_cols: u32,
     blinks: CellAttrs,
     hidden: CellAttrs,
-    fallback: FallbackDependency,
 }
 
 // Foregrounds determine both glyph color and where ligatures may form.
@@ -117,7 +115,6 @@ impl ShapedRows {
             cached.visible_cols != visible_cols
                 || cached.block_cursor != block_cursor
                 || cached.hidden != hidden & cached.blinks
-                || !cached.fallback.is_current(fonts)
         }) {
             *entry = None;
         }
@@ -126,7 +123,6 @@ impl ShapedRows {
             {
                 self.misses += 1;
             }
-            let misses = fonts.fallback_misses();
             let glyphs = collect_row_glyphs(
                 fonts,
                 snap,
@@ -144,7 +140,6 @@ impl ShapedRows {
                 visible_cols,
                 blinks,
                 hidden: hidden & blinks,
-                fallback: fonts.fallback_since(misses),
             }
         });
         &cached.glyphs
@@ -244,45 +239,6 @@ mod tests {
         assert_eq!(draw(&snap, &mut fonts, 1, false, false), 3);
         Arc::make_mut(&mut snap.rows[0]).cells[0] = "C".into();
         assert_eq!(draw(&snap, &mut fonts, 2, false, false), 3);
-    }
-
-    #[test]
-    #[cfg(feature = "window")]
-    #[ignore = "requires installed system fallback fonts; run separately with --ignored"]
-    fn fallback_publication_only_retries_provisional_rows() {
-        let mut fonts = FontSystem::new(None, 16.0, 1);
-        fonts.wake_when_fonts_ready(std::thread::current());
-        let deadline = Instant::now() + std::time::Duration::from_secs(15);
-        let wait = |fonts: &mut FontSystem| {
-            while !fonts.sync_loaded_fonts() {
-                assert!(Instant::now() < deadline, "font worker did not publish");
-                std::thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
-            }
-        };
-        while fonts.font_discovery_pending() {
-            wait(&mut fonts);
-        }
-        let generation = fonts.font_generation();
-        let mut cache = ShapedRows::default();
-        let mut snap = test_snapshot(1, 2, &[0, 1]);
-        Arc::make_mut(&mut snap.rows[0]).cells[0] = "A".into();
-        Arc::make_mut(&mut snap.rows[1]).cells[0] = "\u{0378}".into();
-        let mut draw = |fonts: &mut FontSystem| {
-            cache.begin_frame(&snap, fonts);
-            let before = cache.misses;
-            for row in &snap.rows {
-                cache.glyphs(fonts, &snap, row, 1, None, false, false);
-            }
-            cache.misses - before
-        };
-        let misses = fonts.fallback_misses();
-        assert_eq!(draw(&mut fonts), 2);
-        assert_ne!(fonts.fallback_misses(), misses, "expected a coverage scan");
-        assert_eq!(draw(&mut fonts), 0);
-        wait(&mut fonts);
-        assert_eq!(fonts.font_generation(), generation);
-        assert_eq!(draw(&mut fonts), 1);
-        assert_eq!(draw(&mut fonts), 0);
     }
 
     #[test]

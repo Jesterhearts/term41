@@ -197,10 +197,9 @@ pub fn glyph_sampling(
                 GlyphSampling::Nearest
             }
         }
-        font41::FontId::Face(_)
-        | font41::FontId::EmbeddedFallback
-        | font41::FontId::System(_)
-        | font41::FontId::Glossary => GlyphSampling::Linear,
+        font41::FontId::Face(_) | font41::FontId::EmbeddedFallback | font41::FontId::Glossary => {
+            GlyphSampling::Linear
+        }
     }
 }
 
@@ -1765,10 +1764,6 @@ mod tests {
         );
         assert_eq!(
             glyph_sampling(font41::FontId::EmbeddedFallback, 42),
-            GlyphSampling::Linear
-        );
-        assert_eq!(
-            glyph_sampling(font41::FontId::System(0), 42),
             GlyphSampling::Linear
         );
         assert_eq!(

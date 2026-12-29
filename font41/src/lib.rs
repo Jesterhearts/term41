@@ -109,12 +109,11 @@ pub use self::legacy::has_diagonal_edges as cell_graphic_has_diagonals;
 /// Identifies the source of a glyph within the current font snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FontId {
-    /// A face in the configured chain, including the Nerd Font fallback.
+    /// A face in the configured chain, including default monospace, Nerd
+    /// Symbols, and auto-detected color emoji fallbacks.
     Face(u32),
-    /// The embedded Fairfax HD face.
+    /// The embedded Fairfax HD face (font of last resort).
     EmbeddedFallback,
-    /// A face in the system fallback list.
-    System(u32),
     /// A built-in cell graphic, such as a block element or braille.
     CellGraphic,
     /// A DEC downloaded bitmap glyph selected by terminal geometry.
@@ -153,7 +152,6 @@ pub struct GraphemeWidths {
     shape_cache: ShapeCache,
     font_size: f32,
     cell_width: u32,
-    fallback_revision: usize,
 }
 
 /// Lightweight resident font-coverage handle without shaping caches or glyph
@@ -162,7 +160,6 @@ pub struct FontCoverage {
     snapshot: FontSnapshot,
     font_size: f32,
     cell_width: u32,
-    fallback_revision: usize,
 }
 
 impl std::fmt::Debug for FontCoverage {
@@ -171,7 +168,7 @@ impl std::fmt::Debug for FontCoverage {
         f: &mut std::fmt::Formatter<'_>,
     ) -> std::fmt::Result {
         f.debug_struct("FontCoverage")
-            .field("fallback_revision", &self.fallback_revision)
+            .field("cell_width", &self.cell_width)
             .finish_non_exhaustive()
     }
 }
@@ -190,7 +187,7 @@ impl FontCoverage {
         [
             Arc::as_ptr(&self.snapshot.fonts) as usize,
             Arc::as_ptr(&self.snapshot.final_font) as usize,
-            self.fallback_revision,
+            0,
             self.font_size.to_bits() as usize,
             self.cell_width as usize,
         ]
@@ -203,7 +200,6 @@ impl FontCoverage {
     ) -> bool {
         Arc::ptr_eq(&self.snapshot.fonts, &fonts.snapshot.fonts)
             && Arc::ptr_eq(&self.snapshot.final_font, &fonts.snapshot.final_font)
-            && self.fallback_revision == fonts.discovery.fallback_revision
             && self.font_size == fonts.display.font_size
             && self.cell_width == fonts.display.cell_width
     }
@@ -235,13 +231,6 @@ impl GraphemeWidths {
         &self,
         fonts: &FontSystem,
     ) -> bool {
-        self.same_grid_fonts(fonts) && self.fallback_revision == fonts.discovery.fallback_revision
-    }
-
-    fn same_grid_fonts(
-        &self,
-        fonts: &FontSystem,
-    ) -> bool {
         Arc::ptr_eq(&self.snapshot.fonts, &fonts.snapshot.fonts)
             && Arc::ptr_eq(&self.snapshot.final_font, &fonts.snapshot.final_font)
             && self.font_size == fonts.display.font_size
@@ -253,13 +242,7 @@ impl GraphemeWidths {
         &mut self,
         fonts: &FontSystem,
     ) {
-        // A tab can move to a window that has not installed the same results
-        // yet.
-        if self.same_grid_fonts(fonts)
-            && self.fallback_revision <= fonts.discovery.fallback_revision
-        {
-            self.fallback_revision = fonts.discovery.fallback_revision;
-        } else {
+        if !self.matches(fonts) {
             *self = fonts.grapheme_widths();
         }
     }
@@ -271,43 +254,14 @@ impl GraphemeWidths {
         text: &str,
         attrs: CellAttrs,
     ) -> usize {
-        let mut fallback_misses = 0;
         measure_ambiguous_columns(
             &self.snapshot,
             &mut self.shape_cache,
             self.font_size,
             self.cell_width,
-            self.fallback_revision,
-            &mut fallback_misses,
             text,
             attrs,
         )
-    }
-}
-
-struct CachedWidth {
-    columns: usize,
-    fallback: FallbackDependency,
-}
-
-/// A cached text result may need another shaping pass after a fallback miss.
-/// Only compare within one context and raster generation.
-#[derive(Clone, Copy)]
-pub struct FallbackDependency(Option<usize>);
-
-impl FallbackDependency {
-    pub fn is_current(
-        self,
-        fonts: &FontSystem,
-    ) -> bool {
-        self.matches_revision(fonts.discovery.fallback_revision)
-    }
-
-    fn matches_revision(
-        self,
-        revision: usize,
-    ) -> bool {
-        self.0.is_none_or(|previous| previous == revision)
     }
 }
 
@@ -332,9 +286,6 @@ struct FontSnapshot {
 #[derive(Default)]
 struct DiscoveryState {
     pending_fonts: Option<loader::PendingFonts>,
-    fallback_revision: usize,
-    fallback_misses: u64,
-    fallback_waiter: arc_swap::ArcSwapOption<std::thread::Thread>,
     #[cfg(feature = "system-fonts")]
     fonts_config: Option<String>,
 }
@@ -344,8 +295,7 @@ struct ShapeCache {
     plan_cache: HashMap<shape::PlanKey, ShapePlan>,
     row_scratch: shape::RowScratch,
     uniform_attrs: Vec<CellAttrs>,
-    missing_system_coverage: shape::MissingSystemCoverage,
-    width_cache: HashMap<(SmolStr, CellAttrs, u32), CachedWidth>,
+    width_cache: HashMap<(SmolStr, CellAttrs, u32), usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -380,8 +330,6 @@ fn measure_ambiguous_columns(
     cache: &mut ShapeCache,
     font_size: f32,
     cell_width: u32,
-    fallback_revision: usize,
-    fallback_misses: &mut u64,
     text: &str,
     attrs: CellAttrs,
 ) -> usize {
@@ -392,14 +340,12 @@ fn measure_ambiguous_columns(
     }
     let style = attrs & (CellAttrs::BOLD | CellAttrs::ITALIC);
     let key = (SmolStr::new(text), style, font_size.to_bits());
-    if let Some(width) = cache.width_cache.get(&key) {
-        if width.fallback.matches_revision(fallback_revision) {
-            return width.columns;
-        }
-    } else if cache.width_cache.len() == MAX_CACHED_WIDTHS {
+    if let Some(&columns) = cache.width_cache.get(&key) {
+        return columns;
+    }
+    if cache.width_cache.len() == MAX_CACHED_WIDTHS {
         cache.width_cache.clear();
     }
-    let misses = *fallback_misses;
     let cells = [key.0.clone(), SmolStr::default()];
     let advance: f32 = shape::shape_row(
         snapshot,
@@ -409,8 +355,6 @@ fn measure_ambiguous_columns(
             cell_width,
             vertical: None,
         },
-        fallback_revision,
-        fallback_misses,
         &cells,
         &[style; 2],
         None,
@@ -424,10 +368,7 @@ fn measure_ambiguous_columns(
     } else {
         1
     };
-    let fallback = FallbackDependency((misses != *fallback_misses).then_some(fallback_revision));
-    cache
-        .width_cache
-        .insert(key, CachedWidth { columns, fallback });
+    cache.width_cache.insert(key, columns);
     columns
 }
 
@@ -484,8 +425,6 @@ impl FontSystem {
             &mut self.shape_cache,
             self.display.font_size,
             self.display.cell_width,
-            self.discovery.fallback_revision,
-            &mut self.discovery.fallback_misses,
             text,
             attrs,
         )
@@ -546,7 +485,6 @@ impl FontSystem {
             DEFAULT_FONT_SIZE
         };
         let fonts = initial_fonts.unwrap_or_else(|| initial_font_set().clone());
-        let fallback_revision = fonts.system.revision();
         let mut font_system = Self {
             snapshot: FontSnapshot {
                 final_font: embedded_font().clone(),
@@ -554,10 +492,8 @@ impl FontSystem {
             },
             discovery: DiscoveryState {
                 pending_fonts,
-                fallback_revision,
                 #[cfg(feature = "system-fonts")]
                 fonts_config,
-                ..Default::default()
             },
             shape_cache: ShapeCache::default(),
             display: DisplayMetrics {
@@ -586,10 +522,8 @@ impl FontSystem {
             shape_cache: ShapeCache::default(),
             discovery: DiscoveryState {
                 pending_fonts: self.discovery.pending_fonts.clone(),
-                fallback_revision: self.discovery.fallback_revision,
                 #[cfg(feature = "system-fonts")]
                 fonts_config: self.discovery.fonts_config.clone(),
-                ..Default::default()
             },
         }
     }
@@ -601,7 +535,6 @@ impl FontSystem {
             shape_cache: ShapeCache::default(),
             font_size: self.display.font_size,
             cell_width: self.display.cell_width,
-            fallback_revision: self.discovery.fallback_revision,
         }
     }
 
@@ -612,7 +545,6 @@ impl FontSystem {
             snapshot: self.snapshot.clone(),
             font_size: self.display.font_size,
             cell_width: self.display.cell_width,
-            fallback_revision: self.discovery.fallback_revision,
         }
     }
 
@@ -623,13 +555,11 @@ impl FontSystem {
         glyph: &ShapedGlyph,
     ) -> Option<(f32, f32)> {
         let candidate = match glyph.font_id {
-            FontId::Face(_) | FontId::EmbeddedFallback | FontId::System(_) => {
-                loader::load_font_candidate(
-                    glyph.font_id,
-                    &self.snapshot.fonts,
-                    &self.snapshot.final_font,
-                )?
-            }
+            FontId::Face(_) | FontId::EmbeddedFallback => loader::load_font_candidate(
+                glyph.font_id,
+                &self.snapshot.fonts,
+                &self.snapshot.final_font,
+            )?,
             FontId::CellGraphic | FontId::Drcs | FontId::Glossary | FontId::Missing => return None,
         };
         let loaded = candidate.as_loaded();
@@ -680,43 +610,21 @@ impl FontSystem {
         self.recompute_metrics();
     }
 
-    /// Wake the rendering thread for discovery and subsequent fallback results.
+    /// Wake the rendering thread when background font discovery finishes.
     /// Each fork registers its own rendering thread.
     pub fn wake_when_fonts_ready(
         &self,
         thread: std::thread::Thread,
     ) {
         if let Some(pending) = &self.discovery.pending_fonts {
-            pending.wake_when_ready(thread.clone());
+            pending.wake_when_ready(thread);
         }
-        let waiter = Arc::new(thread);
-        self.snapshot
-            .fonts
-            .system
-            .watch(&waiter, self.discovery.fallback_revision);
-        self.discovery.fallback_waiter.store(Some(waiter));
     }
 
-    /// Cache generation for glyph rasters. Publishing additional fallback
-    /// faces preserves every existing font ID and raster.
-    /// Compare generations only within one instance, including after a fork.
+    /// Cache generation for glyph rasters. Compare generations only within one
+    /// instance, including after a fork.
     pub fn font_generation(&self) -> u64 {
         self.display.font_generation
-    }
-
-    /// Capture before shaping a batch of text, then pass to `fallback_since`.
-    pub fn fallback_misses(&self) -> u64 {
-        self.discovery.fallback_misses
-    }
-
-    /// Track provisional output, including emoji temporarily shaped as text.
-    pub fn fallback_since(
-        &self,
-        misses: u64,
-    ) -> FallbackDependency {
-        FallbackDependency(
-            (misses != self.discovery.fallback_misses).then_some(self.discovery.fallback_revision),
-        )
     }
 
     /// Whether the final result of system font discovery still needs to be
@@ -733,25 +641,15 @@ impl FontSystem {
             || !Arc::ptr_eq(&self.snapshot.fonts, initial_font_set())
     }
 
-    /// Install discovered fonts and fallback results at a frame boundary.
-    /// A fallback miss can take multiple frames: the worker publishes coverage
-    /// first, then loads matching faces on demand. On true, retry provisional
-    /// text. Only discard rasters when `font_generation()` also changes.
+    /// Install discovered fonts at a frame boundary. Returns true when a new
+    /// font set was installed, updating metrics and `font_generation()`.
     pub fn sync_loaded_fonts(&mut self) -> bool {
-        let replaced = self.install_pending_fonts();
-        let revision = self.snapshot.fonts.system.revision();
-        if !replaced && revision == self.discovery.fallback_revision {
+        if !self.install_pending_fonts() {
             return false;
         }
-        self.discovery.fallback_revision = revision;
-        if replaced {
-            if let Some(waiter) = self.discovery.fallback_waiter.load().as_ref() {
-                self.snapshot.fonts.system.watch(waiter, revision);
-            }
-            self.recompute_metrics();
-            self.shape_cache.plan_cache.clear();
-            self.display.font_generation = self.display.font_generation.wrapping_add(1);
-        }
+        self.recompute_metrics();
+        self.shape_cache.plan_cache.clear();
+        self.display.font_generation = self.display.font_generation.wrapping_add(1);
         true
     }
 
@@ -825,7 +723,7 @@ impl FontSystem {
         font_id: FontId,
     ) -> bool {
         match font_id {
-            FontId::Face(_) | FontId::System(_) => self
+            FontId::Face(_) => self
                 .snapshot
                 .fonts
                 .face(font_id)
@@ -843,7 +741,7 @@ impl FontSystem {
         font_id: FontId,
     ) -> bool {
         match font_id {
-            FontId::Face(_) | FontId::System(_) => self
+            FontId::Face(_) => self
                 .snapshot
                 .fonts
                 .face(font_id)
@@ -859,7 +757,7 @@ impl FontSystem {
         font_id: FontId,
     ) -> bool {
         match font_id {
-            FontId::Face(_) | FontId::System(_) => self
+            FontId::Face(_) => self
                 .snapshot
                 .fonts
                 .face(font_id)
@@ -875,9 +773,7 @@ impl FontSystem {
         font_id: FontId,
     ) -> bool {
         match font_id {
-            FontId::Face(_) | FontId::EmbeddedFallback | FontId::System(_) => {
-                !self.font_is_bold(font_id)
-            }
+            FontId::Face(_) | FontId::EmbeddedFallback => !self.font_is_bold(font_id),
             FontId::CellGraphic | FontId::Drcs | FontId::Glossary | FontId::Missing => false,
         }
     }
@@ -890,7 +786,7 @@ impl FontSystem {
         rgb: [u8; 3],
     ) -> Option<[u8; 3]> {
         let font = match font_id {
-            FontId::Face(_) | FontId::EmbeddedFallback | FontId::System(_) => {
+            FontId::Face(_) | FontId::EmbeddedFallback => {
                 if !self.font_is_color(font_id) {
                     return None;
                 }
@@ -1009,8 +905,6 @@ impl FontSystem {
             &self.snapshot,
             &mut self.shape_cache,
             self.display.shaping_metrics(),
-            self.discovery.fallback_revision,
-            &mut self.discovery.fallback_misses,
             cells,
             attrs,
             foregrounds,

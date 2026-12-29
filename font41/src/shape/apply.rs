@@ -28,46 +28,17 @@ pub(super) struct ApplyShapedInputs<'a> {
 pub(super) enum ApplyMode {
     Preferred,
     Fallback,
-    SystemColor,
-    SystemText,
-    SystemFit,
 }
 
 pub(super) struct ApplyShapedState<'a> {
     pub(super) has_glyph: &'a mut [bool],
     pub(super) result: &'a mut Vec<ShapedGlyph>,
     pub(super) partial: &'a mut BTreeMap<u16, PartialCluster>,
-    pub(super) rejected_oversized: bool,
 }
 
 pub(super) struct PartialCluster {
     pub(super) last_col: u16,
     pub(super) glyphs: Vec<ShapedGlyph>,
-}
-
-struct ApplyPolicy {
-    retry_overlaps: bool,
-    check_preferred_face: bool,
-    require_color: bool,
-    fit_to_cell: bool,
-    report_oversized_text: bool,
-    allow_oversized_text: bool,
-}
-
-impl From<ApplyMode> for ApplyPolicy {
-    fn from(mode: ApplyMode) -> Self {
-        Self {
-            retry_overlaps: mode == ApplyMode::Fallback,
-            check_preferred_face: mode == ApplyMode::Preferred,
-            require_color: mode == ApplyMode::SystemColor,
-            fit_to_cell: matches!(
-                mode,
-                ApplyMode::SystemText | ApplyMode::SystemColor | ApplyMode::SystemFit
-            ),
-            report_oversized_text: mode == ApplyMode::SystemText,
-            allow_oversized_text: mode == ApplyMode::SystemFit,
-        }
-    }
 }
 
 pub(super) fn apply_shaped_output(
@@ -79,7 +50,7 @@ pub(super) fn apply_shaped_output(
     let positions = inputs.output.glyph_positions();
     let scale = inputs.metrics.font_size / inputs.loaded.units_per_em;
 
-    let policy = ApplyPolicy::from(inputs.mode);
+    let is_preferred = inputs.mode == ApplyMode::Preferred;
     let space_glyph_id = if inputs.loaded.has_truetype_outlines {
         0
     } else {
@@ -93,11 +64,11 @@ pub(super) fn apply_shaped_output(
         let max_col = inputs.col_map[bytes.end - 1];
         let covered = &mut state.has_glyph[usize::from(col)..=usize::from(max_col)];
         if covered.contains(&true) {
-            overlaps_uncovered |= policy.retry_overlaps && covered.contains(&false);
+            overlaps_uncovered |= !is_preferred && covered.contains(&false);
             continue;
         }
 
-        if policy.check_preferred_face {
+        if is_preferred {
             match inputs.preferred[col as usize] {
                 Some(pref_idx) => {
                     if inputs.font_id != pref_idx {
@@ -115,11 +86,8 @@ pub(super) fn apply_shaped_output(
         let output_before = state.result.len();
         let mut pen_x = 0.0;
         let mut missing_glyph = false;
-        let needs_color = policy.require_color
-            || (policy.check_preferred_face && inputs.preferred[col as usize].is_none());
+        let needs_color = is_preferred && inputs.preferred[col as usize].is_none();
         let cells_wide = glyph_cells_wide(inputs.cells, col, max_col);
-        let mut ink_left = f32::INFINITY;
-        let mut ink_right = f32::NEG_INFINITY;
         let mut has_color_glyph = false;
         for (info, pos) in infos[glyphs.clone()].iter().zip(&positions[glyphs]) {
             let glyph_id = info.glyph_id as u16;
@@ -131,7 +99,7 @@ pub(super) fn apply_shaped_output(
                 continue;
             }
             let color_glyph = inputs.loaded.is_color
-                && (needs_color || policy.fit_to_cell || !inputs.loaded.has_truetype_outlines)
+                && (needs_color || !inputs.loaded.has_truetype_outlines)
                 && crate::rasterize::has_standalone_color_glyph(inputs.font_ref, glyph_id);
             has_color_glyph |= color_glyph;
             if !inputs.loaded.has_truetype_outlines
@@ -141,14 +109,6 @@ pub(super) fn apply_shaped_output(
             {
                 missing_glyph = true;
                 continue;
-            }
-            if policy.fit_to_cell
-                && !color_glyph
-                && let Some([left, _, right, _]) =
-                    outline_glyph_bounds(inputs.font_ref, glyph_id, scale)
-            {
-                ink_left = ink_left.min(x_offset + left);
-                ink_right = ink_right.max(x_offset + right);
             }
             let y_offset = pos.y_offset as f32 * scale
                 + inputs
@@ -165,6 +125,12 @@ pub(super) fn apply_shaped_output(
                         )
                     });
 
+            // Non-color faces in `FontSet` (configured families, the default
+            // system monospace fallback, and the Nerd Symbol fallback) are all
+            // included in `font_system_metrics`, so their glyphs render at
+            // native width (`x_scale = 1.0`) without horizontal squeezing.
+            // Cell-width fitting was only needed for unmeasured proportional
+            // system-wide fallback fonts, which are no longer loaded.
             state.result.push(ShapedGlyph {
                 glyph_id,
                 font_id: inputs.font_id,
@@ -176,16 +142,7 @@ pub(super) fn apply_shaped_output(
                 y_offset,
             });
         }
-        let capacity = inputs.metrics.cell_width as f32 * f32::from(cells_wide);
-        let oversized = policy.fit_to_cell && ink_right - ink_left > capacity + 1.0;
-        if policy.report_oversized_text && oversized && !has_color_glyph && !missing_glyph {
-            state.rejected_oversized = true;
-        }
-        let rejected = if policy.allow_oversized_text {
-            has_color_glyph || missing_glyph
-        } else {
-            oversized || (needs_color && !has_color_glyph)
-        };
+        let rejected = needs_color && !has_color_glyph;
         if rejected {
             state.result.truncate(output_before);
         } else if missing_glyph && state.result.len() != output_before {
@@ -195,26 +152,6 @@ pub(super) fn apply_shaped_output(
                 glyphs,
             });
         } else if state.result.len() != output_before {
-            if policy.fit_to_cell
-                && !has_color_glyph
-                && ink_left.is_finite()
-                && ink_right.is_finite()
-            {
-                let (x_scale, shift) = if oversized {
-                    crate::rasterize::fit_outline_x(ink_left, ink_right, capacity)
-                } else {
-                    (
-                        1.0,
-                        (-ink_left)
-                            .max(0.0)
-                            .min((capacity - ink_right).max(-ink_left)),
-                    )
-                };
-                for glyph in &mut state.result[output_before..] {
-                    glyph.x_scale = x_scale;
-                    glyph.x_offset = glyph.x_offset * x_scale + shift;
-                }
-            }
             covered.fill(true);
         }
     }

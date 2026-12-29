@@ -101,7 +101,7 @@ fn rasterize_glyph_bitmap(
                 })
                 .unwrap_or_else(RasterizedGlyph::empty);
         }
-        FontId::Face(_) | FontId::EmbeddedFallback | FontId::System(_) => {
+        FontId::Face(_) | FontId::EmbeddedFallback => {
             load_font_candidate(font_id, &snapshot.fonts, &snapshot.final_font)
         }
     };
@@ -398,18 +398,6 @@ pub(crate) fn outline_raster_x_bounds(
         ((left + inset - darkening) * x_scale).floor(),
         ((right + inset + darkening) * x_scale).ceil(),
     ))
-}
-
-pub(crate) fn fit_outline_x(
-    left: f32,
-    right: f32,
-    capacity: f32,
-) -> (f32, f32) {
-    let inset = OUTLINE_INSET_SS_PX;
-    let darkening = 2.0 * (STEM_DARKEN_SS_PX + SYNTHETIC_BOLD_PX);
-    let margin = if capacity > 1.0 { 1.0 } else { 0.0 };
-    let scale = (capacity - margin) / (right - left + 2.0 * darkening);
-    (scale, margin + (darkening - inset - left) * scale)
 }
 
 fn rasterize_outline(

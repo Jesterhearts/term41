@@ -9,7 +9,7 @@ use crate::attrs::CellAttrs;
 /// the family is dropped from the list outright. The other three variants
 /// are optional; a missing variant means the renderer falls back to the
 /// closest available face and synthesizes the missing style when possible.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FamilyVariants {
     pub(crate) regular: FontId,
     pub(crate) bold: Option<FontId>,
@@ -108,6 +108,6 @@ pub(crate) fn cluster_prefers_color(cell: &str) -> bool {
     }
 }
 
-fn has_default_emoji_presentation(c: char) -> bool {
+pub(crate) fn has_default_emoji_presentation(c: char) -> bool {
     EmojiPresentation::for_char(c)
 }

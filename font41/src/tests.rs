@@ -142,7 +142,6 @@ fn ready_fonts_wait_for_sync_and_do_not_change_other_instances() {
             fontdb::Source::Binary(Arc::new(FAIRFAX_HD)),
             0,
             false,
-            false,
             true,
             false,
         ))],
@@ -479,7 +478,7 @@ fn nerd_symbol_family_priority_prefers_mono_symbol_face() {
     assert_eq!(nerd_symbol_family_priority(&patched), Some(1));
 }
 
-fn remap_fixture(
+pub(crate) fn remap_fixture(
     data: &mut [u8],
     start: u16,
     end: u16,
@@ -538,10 +537,7 @@ fn fixture_system(
     assert!(
         pending
             .fonts
-            .set(Arc::new(loader::load_fonts_from_database(
-                Arc::new(db),
-                configured
-            )))
+            .set(Arc::new(loader::load_fonts_from_database(&db, configured)))
             .is_ok()
     );
     fonts.discovery.pending_fonts = Some(pending);
@@ -549,252 +545,82 @@ fn fixture_system(
     fonts
 }
 
-impl FontSystem {
-    pub(crate) fn shape_settled(
-        &mut self,
-        cells: &[SmolStr],
-        attrs: &[CellAttrs],
-    ) -> Vec<ShapedGlyph> {
-        loop {
-            let glyphs = self.shape_row(cells, attrs);
-            self.snapshot.fonts.system.flush();
-            if !self.sync_loaded_fonts() {
-                return glyphs;
-            }
-        }
-    }
-}
-
 #[test]
-fn fallback_publication_waits_for_each_context_to_sync() {
+fn unconfigured_installed_non_monospace_faces_are_not_loaded() {
     let mut db = fontdb::Database::new();
-    db.push_face_info(fixture_face("Installed", 0x0915, false));
-    let mut fonts = fixture_system(db, None);
-    let mut fork = fonts.fork();
-    let shape = |fonts: &mut FontSystem| {
-        fonts.shape_row(&[SmolStr::new("क")], &[CellAttrs::empty()])[0].font_id
-    };
-    let generation = fonts.font_generation();
-    let before_text = fonts.fallback_misses();
-    fonts.shape_row(&[SmolStr::new("A")], &[CellAttrs::empty()]);
-    let settled = fonts.fallback_since(before_text);
-    let before_scan = fonts.fallback_misses();
-    assert_eq!(shape(&mut fonts), FontId::Missing);
-    let scanning = fonts.fallback_since(before_scan);
-    assert!(scanning.is_current(&fonts));
-    fonts.snapshot.fonts.system.flush();
-    assert!(!fonts.snapshot.fonts.system.faces[0].is_loaded());
-    assert!(fonts.sync_loaded_fonts());
-    assert!(!scanning.is_current(&fonts));
-    assert!(settled.is_current(&fonts));
-    assert_eq!(fonts.font_generation(), generation);
-    let before_load = fonts.fallback_misses();
-    assert_eq!(shape(&mut fonts), FontId::Missing);
-    let loading = fonts.fallback_since(before_load);
-    fonts.snapshot.fonts.system.flush();
-    assert!(fonts.snapshot.fonts.system.faces[0].is_loaded());
-    assert_eq!(shape(&mut fonts), FontId::Missing);
-    assert!(loading.is_current(&fonts));
-    let plans = fonts.shape_cache.plan_cache.len();
-    assert!(plans > 0);
-    assert!(fonts.sync_loaded_fonts());
-    assert_eq!(fonts.shape_cache.plan_cache.len(), plans);
-    assert_eq!(fonts.font_generation(), generation);
-    assert!(settled.is_current(&fonts));
-    assert!(!loading.is_current(&fonts));
-    assert_eq!(shape(&mut fonts), FontId::System(0));
-    assert_eq!(fork.font_generation(), generation);
-    assert_eq!(shape(&mut fork), FontId::Missing);
-    assert!(fork.sync_loaded_fonts());
-    assert_eq!(shape(&mut fork), FontId::System(0));
-    fonts.snapshot.fonts.system.flush();
-    assert!(!fonts.sync_loaded_fonts());
-    assert!(!fork.sync_loaded_fonts());
-}
+    db.push_face_info(fixture_face("UnconfiguredScript", 0x0915, false));
+    let mut fonts = fixture_system(db.clone(), None);
+    assert!(fonts.snapshot.fonts.faces.is_empty());
 
-#[test]
-fn renderer_wakes_for_fallback_work_requested_by_a_fork() {
-    use std::time::Duration;
-    use std::time::Instant;
-
-    let mut db = fontdb::Database::new();
-    db.push_face_info(fixture_face("Installed", 0x0915, false));
-    let mut renderer = fixture_system(db, None);
-    renderer.wake_when_fonts_ready(std::thread::current());
-    let mut fork = renderer.fork();
-    let cells = [SmolStr::new("क")];
-    let attrs = [CellAttrs::empty()];
-    let deadline = Instant::now() + Duration::from_secs(5);
-    for _ in 0..2 {
-        fork.shape_row(&cells, &attrs);
-        while !renderer.sync_loaded_fonts() {
-            std::thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
-            assert!(Instant::now() < deadline, "renderer did not wake");
-        }
-        assert!(fork.sync_loaded_fonts());
-    }
-    assert_eq!(
-        renderer.shape_row(&cells, &attrs)[0].font_id,
-        FontId::System(0)
-    );
-}
-
-#[test]
-fn settled_misses_and_hits_survive_unrelated_fallback_loads() {
-    let mut db = fontdb::Database::new();
-    db.push_face_info(fixture_face("First", 0x0915, false));
-    db.push_face_info(fixture_face("Other", 0x0917, false));
-    let mut fonts = fixture_system(db, None);
-    let cells = ["\u{10fffd}", "\u{0915}", "\u{0378}"].map(SmolStr::new);
-    let attrs = [CellAttrs::empty(); 3];
-    let keys = |fonts: &mut FontSystem| {
-        let mut glyphs = fonts.shape_settled(&cells, &attrs);
-        glyphs.sort_by_key(|g| g.col);
-        glyphs
-            .into_iter()
-            .map(|g| (g.font_id, g.glyph_id))
-            .collect::<Vec<_>>()
-    };
-    let before = keys(&mut fonts);
-    assert_eq!(before.len(), 3);
-    assert_eq!(before[0], (FontId::Missing, 0));
-    assert_eq!(before[1].0, FontId::System(0));
-    assert_eq!(before[2], before[0]);
-    let misses = fonts.fallback_misses();
-    fonts.shape_row(&cells, &attrs);
-    let dependency = fonts.fallback_since(misses);
-    let other = fonts.shape_settled(&[SmolStr::new("\u{0917}")], &[CellAttrs::empty()]);
-    assert_eq!(other[0].font_id, FontId::System(1));
-    assert!(dependency.is_current(&fonts));
-    assert_eq!(keys(&mut fonts), before);
-}
-
-#[test]
-fn fallback_requests_distinct_faces_together_without_skipping_priority() {
-    let mut db = fontdb::Database::new();
-    db.push_face_info(fixture_face("First", 0x0915, false));
-    db.push_face_info(fixture_face("Duplicate", 0x0915, false));
-    db.push_face_info(fixture_face("Other", 0x0917, false));
-    let mut fonts = fixture_system(db, None);
-    let cells = ["क", "ग"].map(SmolStr::new);
-    let attrs = [CellAttrs::empty(); 2];
-    fonts.shape_row(&cells, &attrs);
-    fonts.snapshot.fonts.system.flush();
-    assert!(fonts.sync_loaded_fonts());
-    fonts.shape_row(&cells, &attrs);
-    fonts.snapshot.fonts.system.flush();
-    assert!(fonts.sync_loaded_fonts());
-    let glyphs = fonts.shape_row(&cells, &attrs);
-    assert_eq!(
-        glyphs.iter().map(|g| g.font_id).collect::<Vec<_>>(),
-        [FontId::System(0), FontId::System(2)]
-    );
-    assert!(!fonts.snapshot.fonts.system.faces[1].is_loaded());
-}
-
-#[test]
-fn disappeared_fallback_advances_to_the_next_covering_face() {
-    let mut db = fontdb::Database::new();
-    let mut first = fixture_face("Removed", 0x0915, false);
-    let fontdb::Source::Binary(bytes) = first.source else {
-        unreachable!();
-    };
-    let path = std::env::temp_dir().join(format!("term41-removed-{}.ttc", std::process::id()));
-    std::fs::write(&path, bytes.as_ref().as_ref()).unwrap();
-    first.source = fontdb::Source::File(path.clone());
-    db.push_face_info(first);
-    db.push_face_info(fixture_face("Available", 0x0915, false));
-    let mut fonts = fixture_system(db, None);
-    let cells = [SmolStr::new("क")];
-    let attrs = [CellAttrs::empty()];
-    fonts.shape_row(&cells, &attrs);
-    fonts.snapshot.fonts.system.flush();
-    std::fs::remove_file(path).unwrap();
-    assert!(fonts.sync_loaded_fonts());
-    assert_eq!(
-        fonts.shape_settled(&cells, &attrs)[0].font_id,
-        FontId::System(1)
-    );
-    assert!(!fonts.snapshot.fonts.system.faces[0].is_loaded());
-}
-
-#[test]
-fn installed_unicode_fallback_loads_only_covering_faces_and_keeps_grid_metrics() {
-    let mut db = fontdb::Database::new();
-    db.push_face_info(fixture_face("Irrelevant", 0x0917, false));
-    db.push_face_info(fixture_face("Installed", 0x0915, false));
-    db.push_face_info(fixture_face("Later", 0x0915, false));
-    let mut fonts = fixture_system(db, None);
-    let metrics = (
-        fonts.display.cell_width,
-        fonts.display.cell_height,
-        fonts.baseline_offset(),
-    );
-    let generation = fonts.font_generation();
-    let loaded = |fonts: &FontSystem| {
-        fonts
-            .snapshot
-            .fonts
-            .system
-            .faces
-            .iter()
-            .map(|face| face.is_loaded())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(loaded(&fonts), [false, false, false]);
     let cells = ["A", "█", "क", "\u{0378}"].map(SmolStr::new);
     let attrs = [CellAttrs::empty(); 4];
-    let glyphs = fonts.shape_settled(&cells, &attrs);
+    let glyphs = fonts.shape_row(&cells, &attrs);
     let at = |col| glyphs.iter().find(|glyph| glyph.col == col).unwrap();
     assert_eq!(at(0).font_id, FontId::EmbeddedFallback);
     assert_eq!(at(1).font_id, FontId::CellGraphic);
-    assert_eq!(at(2).font_id, FontId::System(1));
+    assert_eq!(at(2).font_id, FontId::Missing);
     assert_eq!(at(3).font_id, FontId::Missing);
-    assert_eq!(loaded(&fonts), [false, true, false]);
-    let raster = GlyphRasterRequest::unscaled(at(2), [0; 3]).rasterize(&fonts);
+
+    // Explicitly configuring the script font enables it in user order.
+    let mut configured = fixture_system(db, Some("UnconfiguredScript"));
+    let glyphs = configured.shape_row(&cells, &attrs);
+    let at = |col| glyphs.iter().find(|glyph| glyph.col == col).unwrap();
+    assert_eq!(at(2).font_id, FontId::Face(0));
+    let raster = GlyphRasterRequest::unscaled(at(2), [0; 3]).rasterize(&configured);
     assert!(raster.bitmap.iter().any(|&channel| channel != 0));
-    let mut fork = fonts.fork();
-    let reshaped = fork.shape_row(&cells, &attrs);
-    assert_eq!(
-        reshaped
-            .iter()
-            .find(|glyph| glyph.col == 2)
-            .unwrap()
-            .font_id,
-        at(2).font_id
-    );
-    assert_eq!(
-        metrics,
-        (
-            fonts.display.cell_width,
-            fonts.display.cell_height,
-            fonts.baseline_offset()
-        )
-    );
-    assert_eq!(generation, fonts.font_generation());
 }
 
 #[test]
-fn private_use_skips_system_discovery_and_unrelated_installed_faces() {
+fn default_system_monospace_is_used_before_embedded_fallback() {
+    let mut db = fontdb::Database::new();
+    db.push_face_info(fixture_face("Configured", u16::from(b'A'), false));
+    let mut sys_mono = fixture_face("SystemMono", u16::from(b'0'), false);
+    sys_mono.monospaced = true;
+    let fontdb::Source::Binary(bytes) = sys_mono.source else {
+        unreachable!();
+    };
+    let mut data = bytes.as_ref().as_ref().to_vec();
+    remap_fixture(&mut data, u16::from(b'0'), u16::from(b'B'));
+    sys_mono.source = fontdb::Source::Binary(Arc::new(data));
+    db.push_face_info(sys_mono);
+    db.set_monospace_family("SystemMono");
+
+    let mut fonts = fixture_system(db.clone(), Some("Configured"));
+    let cells = ["A", "B", "z"].map(SmolStr::new);
+    let mut glyphs = fonts.shape_row(&cells, &[CellAttrs::empty(); 3]);
+    glyphs.sort_by_key(|glyph| glyph.col);
+    assert_eq!(
+        glyphs.iter().map(|glyph| glyph.font_id).collect::<Vec<_>>(),
+        [
+            FontId::Face(0),          // Configured primary
+            FontId::Face(1),          // Default system monospace
+            FontId::EmbeddedFallback, // Fairfax HD as last resort
+        ]
+    );
+
+    // Without a user config, default system monospace is primary and Fairfax
+    // HD remains last resort.
+    let mut default_fonts = fixture_system(db, None);
+    let mut glyphs = default_fonts.shape_row(&cells, &[CellAttrs::empty(); 3]);
+    glyphs.sort_by_key(|glyph| glyph.col);
+    assert_eq!(
+        glyphs.iter().map(|glyph| glyph.font_id).collect::<Vec<_>>(),
+        [FontId::Face(0), FontId::Face(0), FontId::EmbeddedFallback,]
+    );
+}
+
+#[test]
+fn private_use_skips_unrelated_installed_faces() {
     let mut db = fontdb::Database::new();
     db.push_face_info(fixture_face("Symbols", 0xe03e, false));
-    db.push_face_info(fixture_face("Text", 0x0915, false));
     let mut fonts = fixture_system(db.clone(), None);
     let cells = ["\u{e03e}", "\u{f0001}", "\u{10fffd}"].map(SmolStr::new);
-    let mut glyphs = fonts.shape_settled(&cells, &[CellAttrs::empty(); 3]);
+    let mut glyphs = fonts.shape_row(&cells, &[CellAttrs::empty(); 3]);
     glyphs.sort_by_key(|g| g.col);
     assert_eq!(glyphs.len(), cells.len());
     assert_eq!(glyphs[0].font_id, FontId::Missing);
     assert_eq!(glyphs[1].font_id, FontId::EmbeddedFallback);
     assert_eq!(glyphs[2].font_id, FontId::Missing);
-    assert_eq!(fonts.fallback_misses(), 0);
-
-    let mixed = [cells[0].clone(), SmolStr::new("\u{0915}")];
-    let mut glyphs = fonts.shape_settled(&mixed, &[CellAttrs::empty(); 2]);
-    glyphs.sort_by_key(|g| g.col);
-    assert_eq!(glyphs[0].font_id, FontId::Missing);
-    assert_eq!(glyphs[1].font_id, FontId::System(1));
-    assert!(!fonts.snapshot.fonts.system.faces[0].is_loaded());
 
     let mut configured = fixture_system(db, Some("Symbols"));
     let glyphs = configured.shape_row(&cells[..1], &[CellAttrs::empty()]);
@@ -853,9 +679,8 @@ fn nerd_font_discovery_uses_the_first_usable_regular_face_per_family() {
 }
 
 #[test]
-fn installed_fallback_respects_configured_and_nerd_symbol_priority() {
+fn configured_and_nerd_symbol_priority_precedes_embedded_fallback() {
     let mut db = fontdb::Database::new();
-    db.push_face_info(fixture_face("Installed", 0x0915, false));
     db.push_face_info(fixture_face("Configured", 0x0915, false));
     db.push_face_info(fixture_face("Symbols Nerd Font Mono", 0xe0b0, false));
     let mut fonts = fixture_system(db, Some("Configured"));
@@ -866,160 +691,6 @@ fn installed_fallback_respects_configured_and_nerd_symbol_priority() {
         glyphs.iter().map(|glyph| glyph.font_id).collect::<Vec<_>>(),
         [FontId::Face(0), FontId::Face(1), FontId::EmbeddedFallback]
     );
-    assert!(!fonts.snapshot.fonts.system.faces[0].is_loaded());
-}
-
-#[test]
-fn installed_fallback_uses_the_available_cell_span() {
-    let mut db = fontdb::Database::new();
-    db.push_face_info(fixture_face("Wide", 0x4e01, true));
-    db.push_face_info(fixture_face("Narrow", 0x4e01, false));
-    let mut fonts = fixture_system(db, None);
-    let cells = [SmolStr::new("丁"), SmolStr::default()];
-    let narrow = fonts.shape_settled(&cells[..1], &[CellAttrs::empty()]);
-    assert_eq!(
-        (narrow[0].font_id, narrow[0].cells_wide),
-        (FontId::System(1), 1)
-    );
-    assert_eq!(narrow[0].x_scale, 1.0);
-    let wide = fonts.shape_row(&cells, &[CellAttrs::empty(); 2]);
-    assert_eq!(
-        (wide[0].font_id, wide[0].cells_wide),
-        (FontId::System(0), 2)
-    );
-}
-
-#[test]
-fn oversized_system_outline_rasterizes_within_allocated_cell() {
-    let mut db = fontdb::Database::new();
-    db.push_face_info(fixture_face("Wide", 0x2b56, true));
-    let mut fonts = fixture_system(db, None);
-    let cells = [
-        SmolStr::new("\u{2b56}"),
-        SmolStr::new("A"),
-        SmolStr::new("\u{0378}"),
-    ];
-    let attrs = [CellAttrs::empty(); 3];
-    let glyphs = fonts.shape_settled(&cells, &attrs);
-    let at = |col| glyphs.iter().find(|glyph| glyph.col == col).unwrap();
-    let fitted = at(0);
-    assert_eq!(
-        (fitted.font_id, fitted.glyph_id, fitted.cells_wide),
-        (FontId::System(0), 1, 1)
-    );
-    assert!(fitted.x_scale > 0.0 && fitted.x_scale < 1.0);
-    assert_eq!(at(1).x_scale, 1.0);
-    assert_eq!(at(2).font_id, FontId::Missing);
-
-    let natural = fonts.shape_row(&[cells[0].clone(), SmolStr::default()], &attrs[..2]);
-    let natural = &natural[0];
-    assert_eq!(
-        (natural.font_id, natural.glyph_id, natural.cells_wide),
-        (FontId::System(0), 1, 2)
-    );
-    assert_eq!(natural.x_scale, 1.0);
-    assert_eq!(natural.x_advance, fitted.x_advance);
-    assert_eq!(natural.y_offset, fitted.y_offset);
-    assert_eq!(fonts.grapheme_widths().columns(&cells[0], attrs[0]), 2);
-    let mut narrow_grid = fonts.fork();
-    narrow_grid
-        .set_cell_dimensions(4, narrow_grid.cell_height())
-        .unwrap();
-    let narrow = narrow_grid.shape_row(&[cells[0].clone(), SmolStr::default()], &attrs[..2]);
-    assert!(narrow[0].x_scale < 1.0);
-    assert_eq!(
-        narrow_grid.grapheme_widths().columns(&cells[0], attrs[0]),
-        1
-    );
-
-    for bold in [false, true] {
-        let rasterize = |glyph: &ShapedGlyph| {
-            GlyphRasterRequest {
-                synthetic_bold: bold,
-                ..GlyphRasterRequest::unscaled(glyph, [0; 3])
-            }
-            .rasterize(&fonts)
-        };
-        let raster = rasterize(fitted);
-        let original = rasterize(natural);
-        assert!(raster.width < original.width);
-        assert_eq!(raster.height, original.height);
-        assert_eq!(raster.bearing_y, original.bearing_y);
-        assert_eq!(raster.ink_rows(), original.ink_rows());
-        assert!(raster.ink_rows().is_some());
-        let origin = (fitted.x_offset + raster.bearing_x as f32).floor() as i32;
-        for (i, pixel) in raster.bitmap.as_chunks::<4>().0.iter().enumerate() {
-            if pixel[3] != 0 {
-                let x = origin + (i % raster.width as usize) as i32;
-                assert!(
-                    (0..fonts.display.cell_width as i32).contains(&x),
-                    "ink at {x}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn fitted_system_cluster_keeps_script_glyph_order_and_relative_positions() {
-    use read_fonts::TableProvider;
-    use read_fonts::tables::cmap::CmapSubtable;
-
-    let mut data = include_bytes!("../resources/fonts/fallback-ligature-test.ttc").to_vec();
-    let font = read_fonts::FontRef::from_index(&data, 1).unwrap();
-    let (_, _, CmapSubtable::Format4(cmap)) = font.cmap().unwrap().best_subtable().unwrap() else {
-        panic!("expected format 4 fixture cmap");
-    };
-    let offset = cmap.offset_data().as_bytes().as_ptr() as usize - data.as_ptr() as usize;
-    let fields = [
-        cmap.start_code_byte_range(),
-        cmap.end_code_byte_range(),
-        cmap.id_delta_byte_range(),
-    ];
-    for (index, cp) in [0x0915_u16, 0x093f].into_iter().enumerate() {
-        let values = [cp, cp, (index as u16 + 1).wrapping_sub(cp)];
-        for (field, value) in fields.iter().zip(values) {
-            let pos = offset + field.start + 2 * index;
-            data[pos..pos + 2].copy_from_slice(&value.to_be_bytes());
-        }
-    }
-    let mut db = fontdb::Database::new();
-    db.push_face_info(fontdb::FaceInfo {
-        index: 1,
-        source: fontdb::Source::Binary(Arc::new(data)),
-        ..face_info(
-            &["Installed"],
-            fontdb::Weight::NORMAL,
-            fontdb::Style::Normal,
-        )
-    });
-    let mut fonts = fixture_system(db, None);
-    let text = SmolStr::new("कि");
-    let attrs = [CellAttrs::empty(); 2];
-    let fitted = fonts.shape_settled(std::slice::from_ref(&text), &attrs[..1]);
-    let natural = fonts.shape_row(&[text, SmolStr::default()], &attrs);
-    let ids = |glyphs: &[ShapedGlyph]| glyphs.iter().map(|g| g.glyph_id).collect::<Vec<_>>();
-    assert_eq!(ids(&natural), [1, 2]);
-    assert_eq!(ids(&fitted), ids(&natural));
-    let scale = fitted[0].x_scale;
-    assert!(scale > 0.0 && scale < 1.0);
-    for (fitted, natural) in fitted.iter().zip(&natural) {
-        assert_eq!(
-            (fitted.col, fitted.cells_wide, fitted.font_id),
-            (0, 1, FontId::System(0))
-        );
-        assert_eq!(
-            (natural.col, natural.cells_wide, natural.font_id),
-            (0, 2, FontId::System(0))
-        );
-        assert_eq!(fitted.x_scale, scale);
-        assert_eq!(natural.x_scale, 1.0);
-        assert_eq!(fitted.x_advance, natural.x_advance);
-        assert_eq!(fitted.y_offset, natural.y_offset);
-    }
-    let step = |glyphs: &[ShapedGlyph]| glyphs[1].x_offset - glyphs[0].x_offset;
-    assert!(step(&natural) > 0.0);
-    assert!((step(&fitted) - step(&natural) * scale).abs() < 0.0001);
 }
 
 #[test]
@@ -1060,45 +731,18 @@ fn ambiguous_width_cache_tracks_style_metrics_and_context() {
 }
 
 #[test]
-fn width_resolver_expires_when_fallback_changes_without_new_metrics() {
+fn ambiguous_grapheme_width_measures_the_two_cell_configured_fallback() {
     let mut db = fontdb::Database::new();
     db.push_face_info(fixture_face("Wide", 0x2b56, true));
-    let mut fonts = fixture_system(db, None);
-    let mut widths = fonts.grapheme_widths();
-    let text = "\u{2b56}";
-    let style = CellAttrs::empty();
-    let earlier = fonts.fork();
-    assert_eq!(widths.columns(text, style), 1);
-    assert!(widths.matches(&fonts));
-
-    fonts.shape_settled(&[SmolStr::new(text), SmolStr::default()], &[style; 2]);
-    assert!(!widths.matches(&fonts));
-    widths.refresh(&fonts);
-    assert!(widths.matches(&fonts));
-    assert_eq!(widths.columns(text, style), 2);
-    widths.refresh(&earlier);
-    assert_eq!(widths.columns(text, style), 1);
-}
-
-#[test]
-fn ambiguous_grapheme_width_measures_the_two_cell_fallback() {
-    let mut db = fontdb::Database::new();
-    db.push_face_info(fixture_face("Wide", 0x2b56, true));
-    db.push_face_info(fixture_face("Narrow", 0x2b56, false));
-    let mut fonts = fixture_system(db, None);
+    let mut fonts = fixture_system(db, Some("Wide"));
+    // Match the 1-cell grid width of a regular 18px monospace font so the
+    // wide glyph's advance spans two cells.
+    fonts.set_cell_dimensions(9, fonts.cell_height()).unwrap();
     let cells = [SmolStr::new("\u{2b56}"), SmolStr::default()];
     let attrs = [CellAttrs::empty(); 2];
 
-    let narrow = fonts.shape_settled(&cells[..1], &attrs[..1]);
-    assert_eq!(
-        (narrow[0].font_id, narrow[0].cells_wide),
-        (FontId::System(1), 1)
-    );
     let wide = fonts.shape_row(&cells, &attrs);
-    assert_eq!(
-        (wide[0].font_id, wide[0].cells_wide),
-        (FontId::System(0), 2)
-    );
+    assert_eq!((wide[0].font_id, wide[0].cells_wide), (FontId::Face(0), 2));
 
     let mut widths = fonts.grapheme_widths();
     assert_eq!(widths.columns(&cells[0], attrs[0]), 2);
@@ -1117,58 +761,55 @@ pub(super) fn color_fixture_face(
 }
 
 #[test]
-fn installed_color_emoji_takes_precedence_only_for_emoji_presentation() {
+fn auto_color_emoji_takes_precedence_only_for_emoji_presentation() {
     let mut db = fontdb::Database::new();
-    db.push_face_info(color_fixture_face("Installed Color", 0x2600));
+    db.push_face_info(color_fixture_face("Installed Emoji", 0x2600));
     let mut fonts = fixture_system(db, None);
-    for (text, expected) in [
-        ("☀\u{fe0e}", FontId::EmbeddedFallback),
-        ("☀\u{fe0f}", FontId::System(0)),
-    ] {
-        let glyphs = fonts.shape_settled(&[SmolStr::new(text)], &[CellAttrs::empty()]);
-        assert_eq!(glyphs[0].font_id, expected);
-        let glyph = &glyphs[0];
-        let raster = GlyphRasterRequest::unscaled(glyph, [0; 3]).rasterize(&fonts);
-        assert_eq!(raster.is_color, expected == FontId::System(0));
-    }
+    assert_eq!(fonts.snapshot.fonts.auto_color_emoji, Some(FontId::Face(0)));
+    assert!(fonts.snapshot.fonts.faces[0].load_attempted());
+
+    // Non-emoji coverage queries stay definite (`Some(false)`) when the
+    // auto-detected color emoji face is present.
+    assert_eq!(fonts.glyph_coverage().covers('\u{0378}'), Some(false));
+
+    // Text presentation (VS15) uses Fairfax HD instead of the color emoji font.
+    let text_glyphs = fonts.shape_row(&[SmolStr::new("☀\u{fe0e}")], &[CellAttrs::empty()]);
+    assert_eq!(text_glyphs[0].font_id, FontId::EmbeddedFallback);
+    let text_raster = GlyphRasterRequest::unscaled(&text_glyphs[0], [0; 3]).rasterize(&fonts);
+    assert!(!text_raster.is_color);
+
+    // Emoji presentation (VS16) renders the auto color emoji face.
+    let emoji_glyphs = fonts.shape_row(&[SmolStr::new("☀\u{fe0f}")], &[CellAttrs::empty()]);
+    assert_eq!(emoji_glyphs[0].font_id, FontId::Face(0));
+    let emoji_raster = GlyphRasterRequest::unscaled(&emoji_glyphs[0], [0; 3]).rasterize(&fonts);
+    assert!(emoji_raster.is_color);
 }
 
 #[test]
-fn configured_monochrome_defers_to_installed_color_for_emoji_presentation() {
+fn configured_monochrome_defers_to_auto_color_emoji_for_emoji_presentation() {
     for (cp, emoji, text) in [
         (0x2600, "☀\u{fe0f}", "☀\u{fe0e}"),
         (0x231a, "⌚", "⌚\u{fe0e}"),
     ] {
         let mut db = fontdb::Database::new();
         db.push_face_info(fixture_face("Configured Mono", cp, false));
-        db.push_face_info(fixture_face("Installed Mono", cp, false));
         db.push_face_info(color_fixture_face("Unrelated Color", 0x2615));
         let shape = |fonts: &mut FontSystem, cluster| {
             let cells = [SmolStr::new(cluster), SmolStr::default()];
-            let glyphs = fonts.shape_settled(&cells, &[CellAttrs::empty(); 2]);
+            let glyphs = fonts.shape_row(&cells, &[CellAttrs::empty(); 2]);
             let glyph = &glyphs[0];
             assert_eq!((glyph.col, glyph.cells_wide), (0, 2));
             let raster = GlyphRasterRequest::unscaled(glyph, [0; 3]).rasterize(fonts);
             assert!(raster.bitmap.iter().any(|&channel| channel != 0));
             (glyph.font_id, raster.is_color)
         };
-        let loaded_faces = |fonts: &FontSystem| {
-            fonts
-                .snapshot
-                .fonts
-                .system
-                .faces
-                .iter()
-                .map(|face| face.is_loaded())
-                .collect::<Vec<_>>()
-        };
         let mut fonts = fixture_system(db.clone(), Some("Configured Mono"));
+        assert_eq!(fonts.snapshot.fonts.faces.len(), 1);
         assert_eq!(shape(&mut fonts, emoji), (FontId::Face(0), false));
-        assert_eq!(loaded_faces(&fonts), [false, false]);
 
-        db.push_face_info(color_fixture_face("Installed Color", cp));
-        db.push_face_info(color_fixture_face("Other Color", cp));
+        db.push_face_info(color_fixture_face("Installed Emoji", cp));
         let mut fonts = fixture_system(db.clone(), Some("Configured Mono"));
+        assert_eq!(fonts.snapshot.fonts.faces.len(), 2);
         let metrics = (
             fonts.display.cell_width,
             fonts.display.cell_height,
@@ -1176,9 +817,7 @@ fn configured_monochrome_defers_to_installed_color_for_emoji_presentation() {
         );
         let generation = fonts.font_generation();
         assert_eq!(shape(&mut fonts, text), (FontId::Face(0), false));
-        assert_eq!(loaded_faces(&fonts), [false, false, false, false]);
-        assert_eq!(shape(&mut fonts, emoji), (FontId::System(2), true));
-        assert_eq!(loaded_faces(&fonts), [false, false, true, false]);
+        assert_eq!(shape(&mut fonts, emoji), (FontId::Face(1), true));
         assert_eq!(
             metrics,
             (
@@ -1189,9 +828,130 @@ fn configured_monochrome_defers_to_installed_color_for_emoji_presentation() {
         );
         assert_eq!(generation, fonts.font_generation());
 
-        let mut fonts = fixture_system(db, Some("Configured Mono, Other Color"));
+        // An explicitly configured color font takes precedence for emoji it
+        // covers ahead of the auto-detected emoji fallback.
+        db.push_face_info(color_fixture_face("Other Color", cp));
+        let mut fonts = fixture_system(db.clone(), Some("Configured Mono, Other Color"));
+        assert_eq!(fonts.snapshot.fonts.faces.len(), 3);
         assert_eq!(shape(&mut fonts, emoji), (FontId::Face(1), true));
         assert_eq!(shape(&mut fonts, text), (FontId::Face(0), false));
-        assert_eq!(loaded_faces(&fonts), [false, false, false]);
     }
+
+    // When a configured color font has partial emoji coverage, missing emoji
+    // still fall back to the auto-detected system color emoji font.
+    let mut db = fontdb::Database::new();
+    db.push_face_info(color_fixture_face("Partial Color", 0x2600));
+    db.push_face_info(color_fixture_face("Full Emoji", 0x231a));
+    let mut fonts = fixture_system(db, Some("Partial Color"));
+    assert_eq!(fonts.snapshot.fonts.faces.len(), 2);
+    let sun = fonts.shape_row(&[SmolStr::new("☀\u{fe0f}")], &[CellAttrs::empty()]);
+    assert_eq!(sun[0].font_id, FontId::Face(0));
+    let watch = fonts.shape_row(&[SmolStr::new("⌚")], &[CellAttrs::empty()]);
+    assert_eq!(watch[0].font_id, FontId::Face(1));
+}
+
+#[test]
+fn styled_auto_color_emoji_participates_in_emoji_coverage_checks() {
+    // Find a BMP Emoji_Presentation=Yes codepoint absent from Fairfax HD.
+    let embedded = FontSystem::embedded(18.0, 1).glyph_coverage();
+    let cp = ('\u{2000}'..='\u{ffff}')
+        .find(|&ch| {
+            let mut buf = [0; 4];
+            families::cluster_prefers_color(ch.encode_utf8(&mut buf))
+                && embedded.covers(ch) == Some(false)
+        })
+        .expect("expected a BMP emoji-presentation codepoint absent from Fairfax HD");
+    let mut db = fontdb::Database::new();
+    let mut bold_emoji = color_fixture_face("Noto Color Emoji", cp as u16);
+    bold_emoji.families.extend([
+        (
+            "Apple Color Emoji".into(),
+            fontdb::Language::English_UnitedStates,
+        ),
+        (
+            "Segoe UI Emoji".into(),
+            fontdb::Language::English_UnitedStates,
+        ),
+    ]);
+    bold_emoji.weight = fontdb::Weight::BOLD;
+    db.push_face_info(bold_emoji);
+
+    let mut fonts = fixture_system(db, None);
+    assert_eq!(fonts.snapshot.fonts.auto_color_emoji, Some(FontId::Face(0)));
+    assert!(fonts.snapshot.fonts.faces[0].is_bold);
+
+    // The preloaded styled auto color emoji face reports definite coverage for
+    // its emoji codepoint while keeping non-emoji missing coverage
+    // `Some(false)`.
+    assert_eq!(fonts.glyph_coverage().covers(cp), Some(true));
+    assert_eq!(fonts.glyph_coverage().covers('\u{0378}'), Some(false));
+
+    let glyphs = fonts.shape_row(&[SmolStr::new(cp.to_string())], &[CellAttrs::empty()]);
+    assert_eq!(glyphs[0].font_id, FontId::Face(0));
+}
+
+#[test]
+fn styled_fallback_face_participates_in_glyph_coverage_checks() {
+    let mut db = fontdb::Database::new();
+    let mut regular = fixture_face("SystemMono", u16::from(b'0'), false);
+    let fontdb::Source::Binary(bytes) = regular.source else {
+        unreachable!();
+    };
+    let mut data = bytes.as_ref().as_ref().to_vec();
+    remap_fixture(&mut data, u16::from(b'0'), u16::from(b'A'));
+    regular.source = fontdb::Source::Binary(Arc::new(data));
+    db.push_face_info(regular);
+
+    let mut bold = fixture_face("SystemMono", 0x0915, false);
+    bold.weight = fontdb::Weight::BOLD;
+    db.push_face_info(bold);
+    db.set_monospace_family("SystemMono");
+
+    let mut fonts = fixture_system(db, None);
+    for face in &fonts.snapshot.fonts.faces {
+        face.load();
+    }
+    let glyphs = fonts.shape_row(&[SmolStr::new("क")], &[CellAttrs::empty()]);
+    assert_eq!(glyphs[0].font_id, FontId::Face(1));
+    assert_eq!(fonts.glyph_coverage().covers('क'), Some(true));
+
+    // A non-TrueType mixed CFF/SVG face must not report coverage for a
+    // monochrome CFF glyph that shaping rejects, while still reporting its
+    // standalone SVG color glyph.
+    let mut mixed_data = include_bytes!("../resources/fonts/mixed-cff-svg-test.otf").to_vec();
+    {
+        use read_fonts::TableProvider;
+        use read_fonts::tables::cmap::CmapSubtable;
+
+        let font = read_fonts::FontRef::from_index(&mixed_data, 0).unwrap();
+        let (_, _, CmapSubtable::Format4(cmap)) = font.cmap().unwrap().best_subtable().unwrap()
+        else {
+            panic!("expected format 4 cmap");
+        };
+        let offset = cmap.offset_data().as_bytes().as_ptr() as usize - mixed_data.as_ptr() as usize;
+        // Entry 0 maps 'A' -> gid 2 (monochrome CFF); remap to U+0378 (absent
+        // from Fairfax HD) so coverage depends solely on the mixed face.
+        let start = cmap.start_code_byte_range().start;
+        let end = cmap.end_code_byte_range().start;
+        let delta = cmap.id_delta_byte_range().start;
+        let cp = 0x0378_u16;
+        mixed_data[offset + start..offset + start + 2].copy_from_slice(&cp.to_be_bytes());
+        mixed_data[offset + end..offset + end + 2].copy_from_slice(&cp.to_be_bytes());
+        mixed_data[offset + delta..offset + delta + 2]
+            .copy_from_slice(&2_u16.wrapping_sub(cp).to_be_bytes());
+    }
+    let mut mixed_db = fontdb::Database::new();
+    let mut mixed_bold = fixture_face("MixedBold", 0x0378, false);
+    mixed_bold.weight = fontdb::Weight::BOLD;
+    mixed_bold.source = fontdb::Source::Binary(Arc::new(mixed_data));
+    mixed_db.push_face_info(fixture_face("MixedBold", u16::from(b'A'), false));
+    mixed_db.push_face_info(mixed_bold);
+
+    let mut mixed_fonts = fixture_system(mixed_db, Some("MixedBold"));
+    for face in &mixed_fonts.snapshot.fonts.faces {
+        face.load();
+    }
+    let missing = mixed_fonts.shape_row(&[SmolStr::new("\u{0378}")], &[CellAttrs::empty()]);
+    assert_eq!(missing[0].font_id, FontId::Missing);
+    assert_eq!(mixed_fonts.glyph_coverage().covers('\u{0378}'), Some(false));
 }

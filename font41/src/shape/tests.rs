@@ -180,62 +180,6 @@ fn shaping_runs_split_at_a_script_change_between_cells() {
 
 #[test]
 #[cfg(feature = "system-fonts")]
-fn system_font_coverage_misses_preserve_pending_and_monochrome_fallback() {
-    let mut db = fontdb::Database::new();
-    db.push_face_info(crate::tests::fixture_face("Installed", 0x0915, false));
-    let pending = Arc::new(crate::loader::FontLoad::default());
-    let faces = Arc::new(crate::loader::load_fonts_from_database(Arc::new(db), None));
-    assert!(pending.fonts.set(faces).is_ok());
-    let mut fonts = FontSystem::embedded(18.0, 1);
-    fonts.discovery.pending_fonts = Some(pending);
-    assert!(fonts.sync_loaded_fonts());
-
-    let missed = SmolStr::new("\u{0915}\u{0917}");
-    let text = SmolStr::new("\u{0915}\u{FE0F}");
-    let cells = [
-        missed.clone(),
-        text.clone(),
-        text.clone(),
-        missed.clone(),
-        SmolStr::new(" "),
-        text.clone(),
-        SmolStr::new("a"),
-    ];
-    let attrs = [CellAttrs::empty(); 7];
-    fonts.shape_row(&cells, &attrs);
-    assert!(fonts.shape_cache.missing_system_coverage.is_empty());
-    fonts.snapshot.fonts.system.flush();
-    assert!(fonts.sync_loaded_fonts());
-
-    let misses = fonts.fallback_misses();
-    fonts.shape_row(&cells, &attrs);
-    let pending = fonts.fallback_since(misses);
-    let cached = &fonts.shape_cache.missing_system_coverage;
-    assert!(cached.contains(&missed, false));
-    assert!(cached.contains(&text, true));
-    assert!(!cached.contains(&text, false));
-    fonts.snapshot.fonts.system.flush();
-    assert!(fonts.sync_loaded_fonts());
-    assert!(!pending.is_current(&fonts));
-
-    for _ in 0..2 {
-        let glyphs = fonts.shape_row(&cells, &attrs);
-        for col in [0, 3] {
-            let missing = glyphs.iter().find(|g| g.col == col).unwrap();
-            assert_eq!(missing.font_id, crate::FontId::Missing);
-        }
-        for col in [1, 2, 5] {
-            let shaped = glyphs.iter().find(|g| g.col == col).unwrap();
-            assert_eq!(shaped.font_id, FontId::System(0));
-            assert_eq!(shaped.cells_wide, 1);
-        }
-        let latin = glyphs.iter().find(|g| g.col == 6).unwrap();
-        assert_eq!(latin.font_id, FontId::EmbeddedFallback);
-    }
-}
-
-#[test]
-#[cfg(feature = "system-fonts")]
 fn a_ligature_cannot_take_cells_from_another_face_or_foreground() {
     let mut fonts = FontSystem::new(Some("Noto Serif".into()), 18.0, 1);
     if let Some(pending) = fonts.discovery.pending_fonts.as_ref() {
@@ -278,7 +222,6 @@ fn mixed_color_font_falls_back_for_unsupported_cff_outlines() {
         faces: vec![Arc::new(LazyFontFace::new(
             fontdb::Source::Binary(Arc::new(mixed)),
             0,
-            false,
             false,
             false,
             false,
@@ -330,7 +273,6 @@ fn fallback_retries_uncovered_cells_of_an_overlapping_ligature() {
                     false,
                     false,
                     false,
-                    false,
                 ))
             })
             .collect(),
@@ -371,7 +313,6 @@ fn fallback_family_loads_only_the_matching_bold_italic_face() {
                 fontdb::Source::Binary(Arc::new(crate::FAIRFAX_HD)),
                 0,
                 false,
-                false,
                 bold,
                 italic,
             ))
@@ -379,7 +320,6 @@ fn fallback_family_loads_only_the_matching_bold_italic_face() {
     let absent = Arc::new(LazyFontFace::new(
         fontdb::Source::Binary(Arc::new(Vec::<u8>::new())),
         0,
-        false,
         false,
         false,
         false,
@@ -425,7 +365,6 @@ fn unsupported_cluster_does_not_retry_the_selected_fallback_with_unchanged_cover
             false,
             false,
             false,
-            false,
         ))],
         families: vec![FamilyVariants {
             regular: FontId::Face(0),
@@ -456,7 +395,6 @@ fn unsupported_cluster_does_not_retry_the_selected_fallback_with_unchanged_cover
         has_glyph: &mut [false],
         result: &mut Vec::new(),
         partial: &mut BTreeMap::new(),
-        rejected_oversized: false,
     };
     let runs = script_runs(&row_text, &col_map, inputs.attrs, None);
     let mut full_run_shapes = HashMap::new();
@@ -490,8 +428,6 @@ fn unrestricted_fallback_preserves_the_glyphs_of_the_preferred_shape() {
         let mut covered = [false; 3];
         shape_with_font_fallback(
             &mut fonts.shape_cache,
-            0,
-            &mut 0,
             ShapeFallbackInputs {
                 cells: &cells,
                 row_text: &row_text,

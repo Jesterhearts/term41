@@ -1,5 +1,4 @@
 mod apply;
-mod coverage;
 mod fallback;
 mod runs;
 #[cfg(test)]
@@ -7,7 +6,6 @@ mod tests;
 
 #[cfg(all(test, feature = "system-fonts"))]
 pub(crate) use apply::cell_centering_y_offset;
-pub(crate) use coverage::MissingSystemCoverage;
 use fallback::ShapeFallbackInputs;
 use fallback::ShapeFallbackState;
 use fallback::shape_with_font_fallback;
@@ -51,8 +49,6 @@ pub(crate) fn shape_row(
     snapshot: &FontSnapshot,
     cache: &mut ShapeCache,
     metrics: ShapingMetrics,
-    fallback_revision: usize,
-    fallback_misses: &mut u64,
     cells: &[SmolStr],
     attrs: &[CellAttrs],
     foregrounds: Option<&[u32]>,
@@ -104,11 +100,7 @@ pub(crate) fn shape_row(
     scratch
         .private_use
         .extend(cells.iter().map(|c| families::cluster_has_private_use(c)));
-    let nerd_symbol_font_id = fonts
-        .faces
-        .iter()
-        .position(|font| font.is_nerd_symbol_hint)
-        .map(|index| FontId::Face(u32::try_from(index).expect("too many configured font faces")));
+    let nerd_symbol_font_id = fonts.nerd_symbol;
     scratch.preferred.clear();
     scratch
         .preferred
@@ -125,8 +117,6 @@ pub(crate) fn shape_row(
     result.reserve_exact(cells.len() - result.len());
     shape_with_font_fallback(
         cache,
-        fallback_revision,
-        fallback_misses,
         ShapeFallbackInputs {
             cells,
             row_text: &scratch.text,

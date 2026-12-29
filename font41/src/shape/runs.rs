@@ -2,7 +2,6 @@ use std::ops::Range;
 
 use harfrust::GlyphInfo;
 use icu_properties::props::BinaryProperty;
-use icu_properties::props::DefaultIgnorableCodePoint;
 use icu_properties::props::EmojiComponent;
 use icu_properties::props::EnumeratedProperty;
 use icu_properties::props::GeneralCategory;
@@ -43,26 +42,6 @@ pub(super) fn is_orphaned_emoji_component(ch: char) -> bool {
         GeneralCategory::for_char(ch),
         GeneralCategory::ModifierSymbol | GeneralCategory::ModifierLetter
     ) && EmojiComponent::for_char(ch)
-}
-
-pub(super) fn system_shaping_spans<'a>(
-    col_map: &'a [u16],
-    eligible: &'a [bool],
-) -> impl Iterator<Item = Range<usize>> + 'a {
-    let mut offset = 0;
-    col_map
-        .chunk_by(|&a, &b| eligible[usize::from(a)] == eligible[usize::from(b)])
-        .filter_map(move |bytes| {
-            let start = offset;
-            offset += bytes.len();
-            eligible[usize::from(bytes[0])].then_some(start..offset)
-        })
-}
-
-pub(super) fn system_visible(cell: &str) -> bool {
-    cell.chars().any(|ch| {
-        !ch.is_whitespace() && !ch.is_control() && !DefaultIgnorableCodePoint::for_char(ch)
-    })
 }
 
 pub(super) fn script_runs(

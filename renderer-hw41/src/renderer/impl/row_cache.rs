@@ -252,7 +252,6 @@ pub(super) fn render_terminal_rows(
             && !cached.retry_glyphs
             && cached.key == cache_key
             && cached.deep_image_coverage == coverage
-            && cached.fallback.is_current(font_system)
         {
             continue;
         }
@@ -266,7 +265,6 @@ pub(super) fn render_terminal_rows(
             paint.surface.1,
         );
         let mut row_geometry = geometry.begin_row();
-        let misses = font_system.fallback_misses();
         let was_incomplete = cached.is_some_and(|row| row.retry_glyphs);
         let cell_background_rect = append_row_geometry(
             uploader,
@@ -300,7 +298,6 @@ pub(super) fn render_terminal_rows(
             key: cache_key,
             blink,
             deep_image_coverage: coverage.to_vec(),
-            fallback: font_system.fallback_since(misses),
             retry_glyphs: row_geometry.retry_glyphs,
         });
     }
@@ -338,7 +335,6 @@ pub(super) struct CachedRowKey {
     key: RowRenderKey,
     blink: RowBlinkAttrs,
     deep_image_coverage: Vec<ImageCoverageBand>,
-    fallback: font41::FallbackDependency,
     retry_glyphs: bool,
 }
 

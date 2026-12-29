@@ -1,6 +1,5 @@
 #[cfg(feature = "system-fonts")]
 mod discovery;
-mod fallback;
 mod snapshot;
 
 use std::sync::Arc;
@@ -22,7 +21,6 @@ pub(crate) use discovery::nerd_symbol_family_priority;
 pub(crate) use discovery::start_font_load;
 #[cfg(feature = "system-fonts")]
 pub(crate) use discovery::start_font_rescan;
-use fallback::SystemFonts;
 use harfrust::Font;
 use log::warn;
 use read_fonts::FontRef;
@@ -77,7 +75,6 @@ pub(crate) struct LazyFontFace {
     face_index: u32,
     snapshot: Option<SharedFontData>,
     pub(crate) is_color_hint: bool,
-    pub(crate) is_nerd_symbol_hint: bool,
     pub(crate) is_bold: bool,
     pub(crate) is_italic: bool,
     loaded: OnceLock<Option<Arc<LoadedFont>>>,
@@ -89,7 +86,6 @@ impl LazyFontFace {
         source: fontdb::Source,
         face_index: u32,
         is_color_hint: bool,
-        is_nerd_symbol_hint: bool,
         is_bold: bool,
         is_italic: bool,
     ) -> Self {
@@ -98,7 +94,6 @@ impl LazyFontFace {
             face_index,
             snapshot: None,
             is_color_hint,
-            is_nerd_symbol_hint,
             is_bold,
             is_italic,
             loaded: OnceLock::new(),
@@ -164,7 +159,8 @@ pub(crate) struct FontSet {
     pub(crate) id: FontSetId,
     pub(crate) faces: Vec<Arc<LazyFontFace>>,
     pub(crate) families: Vec<FamilyVariants>,
-    pub(crate) system: SystemFonts,
+    pub(crate) nerd_symbol: Option<FontId>,
+    pub(crate) auto_color_emoji: Option<FontId>,
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -185,27 +181,33 @@ impl FontSet {
         embedded: &LoadedFont,
         ch: char,
     ) -> Option<bool> {
-        let covers = |face: &LoadedFont| {
-            loaded_font_ref(face).is_ok_and(|font| crate::charmap::charmap_lookup(&font, ch) != 0)
+        let covers = |face: &LoadedFont, require_color: bool| {
+            let needs_color = require_color || (!face.has_truetype_outlines && ch != ' ');
+            loaded_font_ref(face).is_ok_and(|font| {
+                let gid = crate::charmap::charmap_lookup(&font, ch);
+                gid != 0
+                    && (!needs_color
+                        || u16::try_from(gid).is_ok_and(|gid| {
+                            crate::rasterize::has_standalone_color_glyph(&font, gid)
+                        }))
+            })
         };
-        if covers(embedded) {
+        if covers(embedded, false) {
             return Some(true);
         }
-        let private = crate::families::is_private_use_codepoint(ch);
-        let mut known = private || self.system.faces.is_empty();
-        if !private && let Some(coverage) = self.system.coverage.get() {
-            if coverage.contains(ch as u32) {
-                return Some(true);
+        let prefers_color = crate::families::has_default_emoji_presentation(ch);
+        let private_use = crate::families::is_private_use_codepoint(ch);
+        let mut known = true;
+        for (index, face) in self.faces.iter().enumerate() {
+            let id = FontId::Face(u32::try_from(index).expect("too many configured font faces"));
+            let is_auto_emoji = Some(id) == self.auto_color_emoji;
+            let is_private_use_nerd = private_use && Some(id) == self.nerd_symbol;
+            if is_auto_emoji && !prefers_color && !is_private_use_nerd {
+                continue;
             }
-            known = true;
-        }
-        for face in self
-            .faces
-            .iter()
-            .filter(|face| !face.is_bold && !face.is_italic)
-        {
+            let require_color = is_auto_emoji && !is_private_use_nerd;
             match face.loaded.get() {
-                Some(Some(font)) if covers(font) => return Some(true),
+                Some(Some(font)) if covers(font, require_color) => return Some(true),
                 None => known = false,
                 _ => {}
             }
@@ -226,11 +228,6 @@ impl FontSet {
     ) -> Option<&LazyFontFace> {
         match id {
             FontId::Face(index) => self.faces.get(index as usize).map(Arc::as_ref),
-            FontId::System(index) => self
-                .system
-                .faces
-                .get(index as usize)
-                .map(|face| face.font.as_ref()),
             FontId::EmbeddedFallback
             | FontId::CellGraphic
             | FontId::Drcs
@@ -300,9 +297,6 @@ pub(crate) fn load_font_candidate<'a>(
 ) -> Option<LoadedFontCandidate<'a>> {
     match font_id {
         FontId::Face(_) => Some(LoadedFontCandidate::Lazy(fonts.face(font_id)?.load()?)),
-        FontId::System(_) => Some(LoadedFontCandidate::Lazy(
-            fonts.face(font_id)?.loaded.get()?.clone()?,
-        )),
         FontId::EmbeddedFallback => Some(LoadedFontCandidate::Final(final_font)),
         FontId::CellGraphic | FontId::Drcs | FontId::Glossary | FontId::Missing => None,
     }
