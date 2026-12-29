@@ -4439,6 +4439,75 @@ mod tests {
         assert_eq!(binding(), None);
     }
 
+    #[test]
+    fn reloading_merge_keybindings_merges_and_unbinds_defaults() {
+        use crate::keybindings::Action;
+        use crate::keybindings::KeyModifiers;
+        use crate::keybindings::KeySpec;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").unwrap();
+        let current = ConfigRuntime::with_snapshot(load_startup_config(&path).config);
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let lookup = |key: char, mods: KeyModifiers| {
+            current
+                .lock()
+                .as_ref()
+                .unwrap()
+                .config
+                .keybindings
+                .lookup_key(&KeySpec::Char(key), mods)
+        };
+
+        std::fs::write(
+            &path,
+            r#"
+merge_keybindings = true
+keybindings = [
+    { keys = "Ctrl+Alt+F", action = "JumpToPreviousFailed" },
+    { keys = "Ctrl+Shift+W", action = "None" },
+]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            publish_config(
+                &current,
+                &path,
+                &mut CompletionCatalogs::default(),
+                load_from(&path),
+                ReloadStatus::Confidence(ConfigReload::Confirmed),
+            ),
+            Some(ConfigChange::SETTINGS)
+        );
+        assert_eq!(lookup('f', ctrl_alt), Some(Action::JumpToPreviousFailed));
+        assert_eq!(lookup('w', ctrl_shift), None);
+        assert_eq!(lookup('c', ctrl_shift), Some(Action::Copy));
+
+        std::fs::write(
+            &path,
+            r#"
+merge_keybindings = false
+keybindings = [{ keys = "Ctrl+Alt+F", action = "JumpToPreviousFailed" }]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            publish_config(
+                &current,
+                &path,
+                &mut CompletionCatalogs::default(),
+                load_from(&path),
+                ReloadStatus::Confidence(ConfigReload::Confirmed),
+            ),
+            Some(ConfigChange::SETTINGS)
+        );
+        assert_eq!(lookup('f', ctrl_alt), Some(Action::JumpToPreviousFailed));
+        assert_eq!(lookup('c', ctrl_shift), None);
+    }
+
     #[cfg(unix)]
     #[test]
     fn reloads_config_after_an_intermediate_symlink_is_replaced() {

@@ -555,13 +555,7 @@ mod tests {
         host.render.event_tx = sender;
         host.input.active_tab = Some(ViewId(1));
         let key = Key::Character("x".into());
-        let binding = config41::keybindings::Keybinding::from_config_entry(
-            config41::keybindings::KeybindingConfig {
-                keys: "x".into(),
-                action: Action::CloseWindow,
-            },
-        )
-        .unwrap();
+        let binding = config41::keybindings::Keybinding::parse("x", Action::CloseWindow).unwrap();
         host.render.input_state.lock().keybindings =
             config41::keybindings::Keybindings::from_config(vec![binding]);
 
@@ -758,7 +752,6 @@ mod tests {
     #[test]
     fn find_dispatches_application_shortcuts_without_editing_the_query() {
         use config41::keybindings::Keybinding;
-        use config41::keybindings::KeybindingConfig;
         use config41::keybindings::Keybindings;
 
         let (mut host, _) = super::super::test_support::headless_host();
@@ -817,11 +810,7 @@ mod tests {
             .lock()
             .update_search(SearchAction::Open);
         host.render.input_state.lock().keybindings = Keybindings::from_config(vec![
-            Keybinding::from_config_entry(KeybindingConfig {
-                keys: "t".into(),
-                action: Action::CloseActiveTab,
-            })
-            .unwrap(),
+            Keybinding::parse("t", Action::CloseActiveTab).unwrap(),
         ]);
         host.keyboard.modifiers = ModifiersState::empty();
         let key = Key::Character("t".into());

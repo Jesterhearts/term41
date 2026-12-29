@@ -1,11 +1,13 @@
 //! User-configurable keybindings.
 //!
 //! A binding maps a `(modifiers, key)` pair to an [`Action`]. The default set
-//! reproduces the previously-hardcoded shortcuts (Shift+PageUp/Down for
-//! scrollback, Ctrl+Shift+C/V for clipboard); a `keybindings` array in
-//! `config.toml` replaces it wholesale, so the user always knows exactly
-//! which bindings are active. Add new actions by extending [`Action`] and
-//! handling them in `App::run_action`.
+//! provides the built-in shortcuts (Shift+PageUp/Down for scrollback,
+//! Ctrl+Shift+C/V for clipboard, and so on). By default, a `keybindings` array
+//! in `config.toml` replaces the built-in shortcuts wholesale. Setting
+//! `merge_keybindings = true` merges configured entries on top of the defaults,
+//! and setting `action = "None"` (or `"Unbind"`) disables an individual
+//! shortcut. Add new actions by extending [`Action`] and handling them in
+//! `App::run_action`.
 
 use std::str::FromStr;
 
@@ -311,16 +313,70 @@ pub enum KeySpec {
     Char(char),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keybinding {
     pub key: KeySpec,
     pub mods: KeyModifiers,
     pub action: Action,
 }
 
+/// Target action configured for a keybinding entry in `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeybindingAction {
+    /// Run a runtime [`Action`].
+    Action(Action),
+    /// Disable any binding for the shortcut (for example, to remove a default
+    /// shortcut when `merge_keybindings = true`).
+    Unbind,
+}
+
+impl KeybindingAction {
+    /// Extract the runtime [`Action`], returning `None` for
+    /// [`KeybindingAction::Unbind`].
+    pub fn into_action(self) -> Option<Action> {
+        match self {
+            Self::Action(action) => Some(action),
+            Self::Unbind => None,
+        }
+    }
+}
+
+impl From<Action> for KeybindingAction {
+    fn from(action: Action) -> Self {
+        Self::Action(action)
+    }
+}
+
+#[derive(Deserialize)]
+enum UnbindMarker {
+    #[serde(alias = "Unbind")]
+    None,
+}
+
+impl<'de> Deserialize<'de> for KeybindingAction {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = toml::Value::deserialize(deserializer)?;
+        if UnbindMarker::deserialize(value.clone()).is_ok() {
+            return Ok(Self::Unbind);
+        }
+        Action::deserialize(value)
+            .map(Self::Action)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated keybinding rule parsed from configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeybindingRule {
+    /// Bind a shortcut to an [`Action`].
+    Bind(Keybinding),
+    /// Remove any binding for a shortcut.
+    Unbind { key: KeySpec, mods: KeyModifiers },
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Keybindings {
-    bindings: Vec<Keybinding>,
+    rules: Vec<KeybindingRule>,
 }
 
 impl Keybindings {
@@ -403,23 +459,45 @@ impl Keybindings {
             (ctrl_shift, Char('p'), Action::OpenCommandPalette),
         ]
         .into_iter()
-        .map(|(mods, key, action)| Keybinding { key, mods, action })
+        .map(|(mods, key, action)| KeybindingRule::Bind(Keybinding { key, mods, action }))
         .collect();
-        Self { bindings }
+        Self { rules: bindings }
     }
 
     /// Use exactly the configured bindings. An empty list disables shortcuts.
     pub fn from_config(parsed: Vec<Keybinding>) -> Self {
-        Self { bindings: parsed }
+        Self {
+            rules: parsed.into_iter().map(KeybindingRule::Bind).collect(),
+        }
     }
 
-    /// Return the first matching binding for a desktop key event.
+    /// Use configured rules without including built-in defaults.
+    ///
+    /// Rules are evaluated in order and the first rule matching a key event
+    /// wins (including [`KeybindingRule::Unbind`]).
+    pub fn from_rules(rules: Vec<KeybindingRule>) -> Self {
+        Self { rules }
+    }
+
+    /// Merge configured rules on top of [`Keybindings::defaults`].
+    ///
+    /// Rules are evaluated in order ahead of the defaults so configured
+    /// entries take precedence over matching defaults.
+    /// [`KeybindingRule::Unbind`] disables a matching default shortcut.
+    pub fn merged_with_defaults(mut rules: Vec<KeybindingRule>) -> Self {
+        rules.extend(Self::defaults().rules);
+        Self { rules }
+    }
+
+    /// Return the first matching rule's configured action for a desktop key
+    /// event. Returns `None` when no rule matched and
+    /// `Some(KeybindingAction::Unbind)` when an explicit unbind matched.
     #[cfg(feature = "winit")]
-    pub fn lookup(
+    pub fn lookup_match(
         &self,
         key: &winit::keyboard::Key,
         mods: winit::keyboard::ModifiersState,
-    ) -> Option<Action> {
+    ) -> Option<KeybindingAction> {
         use winit::keyboard::Key;
 
         let key = match key {
@@ -434,7 +512,32 @@ impl Keybindings {
             }
             _ => return None,
         };
-        self.lookup_key(&key, mods.into())
+        self.lookup_key_match(&key, mods.into())
+    }
+
+    /// Return the first matching binding for a desktop key event.
+    #[cfg(feature = "winit")]
+    pub fn lookup(
+        &self,
+        key: &winit::keyboard::Key,
+        mods: winit::keyboard::ModifiersState,
+    ) -> Option<Action> {
+        self.lookup_match(key, mods)
+            .and_then(KeybindingAction::into_action)
+    }
+
+    /// Return the first matching rule's configured action for a key and
+    /// modifier set. Returns `None` when no rule matched and
+    /// `Some(KeybindingAction::Unbind)` when an explicit unbind matched.
+    pub fn lookup_key_match(
+        &self,
+        key: &KeySpec,
+        mods: KeyModifiers,
+    ) -> Option<KeybindingAction> {
+        self.rules
+            .iter()
+            .find(|rule| combo_matches(rule.mods(), rule.key(), mods, key))
+            .map(KeybindingRule::binding_action)
     }
 
     /// Return the first matching binding for a key and modifier set.
@@ -443,11 +546,18 @@ impl Keybindings {
         key: &KeySpec,
         mods: KeyModifiers,
     ) -> Option<Action> {
-        self.bindings
-            .iter()
-            .find(|binding| binding.mods == mods && keys_match(&binding.key, key))
-            .map(|binding| binding.action)
+        self.lookup_key_match(key, mods)
+            .and_then(KeybindingAction::into_action)
     }
+}
+
+fn combo_matches(
+    left_mods: KeyModifiers,
+    left_key: &KeySpec,
+    right_mods: KeyModifiers,
+    right_key: &KeySpec,
+) -> bool {
+    left_mods == right_mods && keys_match(left_key, right_key)
 }
 
 fn keys_match(
@@ -463,24 +573,61 @@ fn keys_match(
 }
 
 /// Wire format for a single keybinding entry: `keys = "Ctrl+Shift+V"`.
-/// Parsed via [`Keybinding::from_config_entry`] so the toml side stays a
-/// dumb string-bag and all the validation lives in one place.
+/// Parsed via [`KeybindingRule::from_config_entry`] so the TOML side stays a
+/// plain string-bag and all validation lives in one place.
 #[derive(Deserialize)]
 pub struct KeybindingConfig {
     pub keys: String,
-    pub action: Action,
+    pub action: KeybindingAction,
 }
 
 impl Keybinding {
-    /// Convert a parsed config entry into a runtime [`Keybinding`]. Errors
-    /// are descriptive so a typo in `config.toml` shows the offending token.
+    /// Parse a shortcut string such as `"Ctrl+Shift+V"` and bind it to an
+    /// [`Action`].
+    pub fn parse(
+        keys: &str,
+        action: Action,
+    ) -> Result<Self, String> {
+        let (key, mods) = parse_key_combo(keys)?;
+        Ok(Self { key, mods, action })
+    }
+}
+
+impl KeybindingRule {
+    /// Convert a parsed config entry into a validated [`KeybindingRule`].
+    /// Errors are descriptive so a typo in `config.toml` shows the offending
+    /// token.
     pub fn from_config_entry(entry: KeybindingConfig) -> Result<Self, String> {
         let (key, mods) = parse_key_combo(&entry.keys)?;
-        Ok(Self {
-            key,
-            mods,
-            action: entry.action,
+        Ok(match entry.action {
+            KeybindingAction::Action(action) => Self::Bind(Keybinding { key, mods, action }),
+            KeybindingAction::Unbind => Self::Unbind { key, mods },
         })
+    }
+
+    pub fn key(&self) -> &KeySpec {
+        match self {
+            Self::Bind(binding) => &binding.key,
+            Self::Unbind { key, .. } => key,
+        }
+    }
+
+    pub fn mods(&self) -> KeyModifiers {
+        match self {
+            Self::Bind(binding) => binding.mods,
+            Self::Unbind { mods, .. } => *mods,
+        }
+    }
+
+    pub fn binding_action(&self) -> KeybindingAction {
+        match self {
+            Self::Bind(binding) => KeybindingAction::Action(binding.action),
+            Self::Unbind { .. } => KeybindingAction::Unbind,
+        }
+    }
+
+    pub fn action(&self) -> Option<Action> {
+        self.binding_action().into_action()
     }
 }
 
@@ -568,11 +715,18 @@ mod tests {
         keys: &str,
         action: Action,
     ) -> Keybinding {
-        Keybinding::from_config_entry(KeybindingConfig {
+        Keybinding::parse(keys, action).expect("valid keybinding")
+    }
+
+    fn rule(
+        keys: &str,
+        action: KeybindingAction,
+    ) -> KeybindingRule {
+        KeybindingRule::from_config_entry(KeybindingConfig {
             keys: keys.to_owned(),
             action,
         })
-        .expect("valid keybinding")
+        .expect("valid keybinding rule")
     }
 
     #[test]
@@ -658,18 +812,18 @@ mod tests {
 
     #[test]
     fn parse_rejects_empty_token() {
-        let err = Keybinding::from_config_entry(KeybindingConfig {
+        let err = KeybindingRule::from_config_entry(KeybindingConfig {
             keys: "Ctrl++V".into(),
-            action: Action::Paste,
+            action: KeybindingAction::Action(Action::Paste),
         });
         assert!(err.is_err());
     }
 
     #[test]
     fn parse_rejects_unknown_modifier() {
-        let err = Keybinding::from_config_entry(KeybindingConfig {
+        let err = KeybindingRule::from_config_entry(KeybindingConfig {
             keys: "Hyper+a".into(),
-            action: Action::Paste,
+            action: KeybindingAction::Action(Action::Paste),
         });
         assert!(err.is_err());
     }
@@ -747,8 +901,154 @@ mod tests {
         for name in ["OpenWindow", "OpenNewWindow"] {
             let binding: KeybindingConfig =
                 toml::from_str(&format!("keys = 'F8'\naction = '{name}'")).unwrap();
-            assert_eq!(binding.action, Action::OpenWindow);
+            assert_eq!(binding.action, KeybindingAction::Action(Action::OpenWindow));
         }
+    }
+
+    #[test]
+    fn keybinding_action_deserializes_unbind_and_parameterized_actions() {
+        for name in ["None", "Unbind"] {
+            let binding: KeybindingConfig =
+                toml::from_str(&format!("keys = 'Ctrl+Shift+W'\naction = '{name}'")).unwrap();
+            assert_eq!(binding.action, KeybindingAction::Unbind);
+        }
+        for expr in ["{ None = {} }", "{ Unbind = [] }"] {
+            let binding: KeybindingConfig =
+                toml::from_str(&format!("keys = 'Ctrl+Shift+W'\naction = {expr}")).unwrap();
+            assert_eq!(binding.action, KeybindingAction::Unbind);
+        }
+        for expr in ["{ Copy = {} }", "{ Copy = [] }"] {
+            let binding: KeybindingConfig =
+                toml::from_str(&format!("keys = 'Ctrl+Shift+C'\naction = {expr}")).unwrap();
+            assert_eq!(binding.action, KeybindingAction::Action(Action::Copy));
+        }
+        let log_binding: KeybindingConfig =
+            toml::from_str("keys = 'F9'\naction = { SetLogLevel = 'Debug' }").unwrap();
+        assert_eq!(
+            log_binding.action,
+            KeybindingAction::Action(Action::SetLogLevel(log::LevelFilter::Debug))
+        );
+        for invalid in [
+            "123",
+            "'Unknown'",
+            "{ Copy = { extra = 1 } }",
+            "{ None = 'extra' }",
+        ] {
+            assert!(
+                toml::from_str::<KeybindingConfig>(&format!("keys = 'F9'\naction = {invalid}"))
+                    .is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn merged_with_defaults_adds_overrides_and_unbinds_without_dropping_other_defaults() {
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+
+        let merged = Keybindings::merged_with_defaults(vec![
+            rule("Ctrl+Alt+F", Action::JumpToPreviousFailed.into()),
+            rule("Ctrl+Shift+C", Action::OpenRegexSearch.into()),
+            rule("Ctrl+Shift+W", KeybindingAction::Unbind),
+        ]);
+
+        assert_eq!(
+            merged.lookup_key(&KeySpec::Char('f'), ctrl_alt),
+            Some(Action::JumpToPreviousFailed)
+        );
+        assert_eq!(
+            merged.lookup_key(&KeySpec::Char('c'), ctrl_shift),
+            Some(Action::OpenRegexSearch)
+        );
+        assert_eq!(merged.lookup_key(&KeySpec::Char('w'), ctrl_shift), None);
+        assert_eq!(
+            merged.lookup_key_match(&KeySpec::Char('w'), ctrl_shift),
+            Some(KeybindingAction::Unbind)
+        );
+        assert_eq!(
+            merged.lookup_key_match(&KeySpec::Char('q'), ctrl_shift),
+            None
+        );
+        assert_eq!(
+            merged.lookup_key(&KeySpec::Char('v'), ctrl_shift),
+            Some(Action::Paste)
+        );
+        assert_eq!(
+            merged.lookup_key(&KeySpec::Char('p'), ctrl_shift),
+            Some(Action::OpenCommandPalette)
+        );
+    }
+
+    #[test]
+    fn rules_honor_first_match_wins_including_unbind() {
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+
+        let unbind_first = Keybindings::merged_with_defaults(vec![
+            rule("Ctrl+Shift+W", KeybindingAction::Unbind),
+            rule("Ctrl+Shift+w", Action::Copy.into()),
+        ]);
+        assert_eq!(
+            unbind_first.lookup_key(&KeySpec::Char('w'), ctrl_shift),
+            None
+        );
+
+        let bind_first = Keybindings::merged_with_defaults(vec![
+            rule("Ctrl+Shift+W", Action::Copy.into()),
+            rule("Ctrl+Shift+w", KeybindingAction::Unbind),
+        ]);
+        assert_eq!(
+            bind_first.lookup_key(&KeySpec::Char('w'), ctrl_shift),
+            Some(Action::Copy)
+        );
+
+        let replace_unbind_first = Keybindings::from_rules(vec![
+            rule("Ctrl+Shift+W", KeybindingAction::Unbind),
+            rule("Ctrl+Shift+W", Action::Paste.into()),
+        ]);
+        assert_eq!(
+            replace_unbind_first.lookup_key(&KeySpec::Char('w'), ctrl_shift),
+            None
+        );
+    }
+
+    #[test]
+    fn rules_preserve_overlapping_unicode_case_mappings() {
+        // U+03F4 and U+03B8 share lowercase U+03B8, while U+03B8 and U+03D1
+        // share uppercase U+0398; U+03F4 does not match U+03D1.
+        let bindings = Keybindings::from_rules(vec![
+            rule("Shift+\u{03f4}", Action::Copy.into()),
+            rule("Shift+\u{03b8}", Action::Paste.into()),
+        ]);
+        assert_eq!(
+            bindings.lookup_key(&KeySpec::Char('\u{03f4}'), KeyModifiers::SHIFT),
+            Some(Action::Copy)
+        );
+        assert_eq!(
+            bindings.lookup_key(&KeySpec::Char('\u{03b8}'), KeyModifiers::SHIFT),
+            Some(Action::Copy)
+        );
+        assert_eq!(
+            bindings.lookup_key(&KeySpec::Char('\u{03d1}'), KeyModifiers::SHIFT),
+            Some(Action::Paste)
+        );
+
+        let unbound = Keybindings::merged_with_defaults(vec![
+            rule("Shift+\u{03f4}", KeybindingAction::Unbind),
+            rule("Shift+\u{03b8}", Action::Paste.into()),
+        ]);
+        assert_eq!(
+            unbound.lookup_key(&KeySpec::Char('\u{03f4}'), KeyModifiers::SHIFT),
+            None
+        );
+        assert_eq!(
+            unbound.lookup_key(&KeySpec::Char('\u{03b8}'), KeyModifiers::SHIFT),
+            None
+        );
+        assert_eq!(
+            unbound.lookup_key(&KeySpec::Char('\u{03d1}'), KeyModifiers::SHIFT),
+            Some(Action::Paste)
+        );
     }
 
     #[test]
@@ -881,15 +1181,15 @@ mod tests {
             Some(Action::ResizePaneDown)
         );
 
-        for (i, left) in bindings.bindings.iter().enumerate() {
-            for right in &bindings.bindings[i + 1..] {
+        for (i, left) in bindings.rules.iter().enumerate() {
+            for right in &bindings.rules[i + 1..] {
                 assert!(
-                    left.mods != right.mods || !keys_match(&left.key, &right.key),
+                    !combo_matches(left.mods(), left.key(), right.mods(), right.key()),
                     "duplicate default binding for {:?} + {:?}: {:?} vs {:?}",
-                    left.mods,
-                    left.key,
-                    left.action,
-                    right.action
+                    left.mods(),
+                    left.key(),
+                    left.action(),
+                    right.action()
                 );
             }
         }

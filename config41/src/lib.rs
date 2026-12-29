@@ -582,6 +582,179 @@ mod tests {
         );
     }
 
+    #[test]
+    fn configuration_example_merges_keybindings_when_enabled() {
+        use crate::keybindings::KeyModifiers;
+        use crate::keybindings::KeySpec;
+
+        let example = configuration_examples()
+            .find(|example| example.contains("merge_keybindings = true"))
+            .expect("merged keybindings example");
+        let config = parse(example);
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+
+        assert_eq!(
+            config.keybindings.lookup_key(&KeySpec::Char('f'), ctrl_alt),
+            Some(keybindings::Action::JumpToPreviousFailed)
+        );
+        assert_eq!(
+            config
+                .keybindings
+                .lookup_key(&KeySpec::Char('w'), ctrl_shift),
+            None
+        );
+        assert_eq!(
+            config
+                .keybindings
+                .lookup_key(&KeySpec::Char('c'), ctrl_shift),
+            Some(keybindings::Action::Copy)
+        );
+        assert_eq!(
+            config
+                .keybindings
+                .lookup_key(&KeySpec::Char('p'), ctrl_shift),
+            Some(keybindings::Action::OpenCommandPalette)
+        );
+    }
+
+    #[test]
+    fn merge_keybindings_merges_overrides_and_unbinds_defaults() {
+        use crate::keybindings::KeyModifiers;
+        use crate::keybindings::KeySpec;
+
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+
+        let merged = parse(
+            r#"
+merge_keybindings = true
+keybindings = [
+    { keys = "Ctrl+Alt+F", action = "JumpToPreviousFailed" },
+    { keys = "Ctrl+Shift+C", action = "OpenRegexSearch" },
+    { keys = "Ctrl+Shift+W", action = "None" },
+    { keys = "Ctrl+Shift+N", action = "Unbind" },
+]
+"#,
+        );
+        assert_eq!(
+            merged.keybindings.lookup_key(&KeySpec::Char('f'), ctrl_alt),
+            Some(keybindings::Action::JumpToPreviousFailed)
+        );
+        assert_eq!(
+            merged
+                .keybindings
+                .lookup_key(&KeySpec::Char('c'), ctrl_shift),
+            Some(keybindings::Action::OpenRegexSearch)
+        );
+        assert_eq!(
+            merged
+                .keybindings
+                .lookup_key(&KeySpec::Char('w'), ctrl_shift),
+            None
+        );
+        assert_eq!(
+            merged
+                .keybindings
+                .lookup_key(&KeySpec::Char('n'), ctrl_shift),
+            None
+        );
+        assert_eq!(
+            merged
+                .keybindings
+                .lookup_key(&KeySpec::Char('v'), ctrl_shift),
+            Some(keybindings::Action::Paste)
+        );
+    }
+
+    #[test]
+    fn merge_keybindings_handles_empty_missing_invalid_and_array_tables() {
+        use crate::keybindings::KeyModifiers;
+        use crate::keybindings::KeySpec;
+
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+
+        for source in [
+            "merge_keybindings = true",
+            "merge_keybindings = true\nkeybindings = []",
+            "merge_keybindings = true\nkeybindings = false",
+            r#"merge_keybindings = true
+keybindings = [{ keys = "Ctrl+Shift+W", action = "unknown" }]"#,
+        ] {
+            assert_eq!(
+                parse(source)
+                    .keybindings
+                    .lookup_key(&KeySpec::Char('w'), ctrl_shift),
+                Some(keybindings::Action::CloseActiveTab),
+                "{source}"
+            );
+        }
+
+        let array_tables = parse(
+            r#"
+merge_keybindings = true
+
+[[keybindings]]
+keys = "Ctrl+Alt+F"
+action = "JumpToPreviousFailed"
+
+[[keybindings]]
+keys = "Ctrl+Shift+W"
+action = "None"
+"#,
+        );
+        assert_eq!(
+            array_tables
+                .keybindings
+                .lookup_key(&KeySpec::Char('f'), ctrl_alt),
+            Some(keybindings::Action::JumpToPreviousFailed)
+        );
+        assert_eq!(
+            array_tables
+                .keybindings
+                .lookup_key(&KeySpec::Char('w'), ctrl_shift),
+            None
+        );
+        assert_eq!(
+            array_tables
+                .keybindings
+                .lookup_key(&KeySpec::Char('c'), ctrl_shift),
+            Some(keybindings::Action::Copy)
+        );
+
+        let invalid_merge = parse(
+            r#"
+merge_keybindings = "yes"
+keybindings = [{ keys = "Ctrl+Alt+F", action = "JumpToPreviousFailed" }]
+"#,
+        );
+        assert_eq!(
+            invalid_merge
+                .keybindings
+                .lookup_key(&KeySpec::Char('f'), ctrl_alt),
+            Some(keybindings::Action::JumpToPreviousFailed)
+        );
+        assert_eq!(
+            invalid_merge
+                .keybindings
+                .lookup_key(&KeySpec::Char('c'), ctrl_shift),
+            None
+        );
+
+        let extra_field = r#"
+merge_keybindings = true
+keybindings = [{ keys = "Ctrl+Shift+W", action = "None", note = "disable" }]
+"#;
+        assert_eq!(ignored_keys(extra_field), ["keybindings.0.note"]);
+        assert_eq!(
+            parse(extra_field)
+                .keybindings
+                .lookup_key(&KeySpec::Char('w'), ctrl_shift),
+            None
+        );
+    }
+
     fn ignored_keys(s: &str) -> Vec<String> {
         crate::schema::parse_config_file(s)
             .expect("config parses")

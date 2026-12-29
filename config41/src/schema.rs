@@ -38,14 +38,15 @@ use crate::deserialize::fullscreen_opt;
 use crate::deserialize::gutter_opt;
 use crate::deserialize::keybindings_opt;
 use crate::deserialize::log_level_opt;
+use crate::deserialize::merge_keybindings_opt;
 use crate::deserialize::power_preference_opt;
 use crate::deserialize::shaders_opt;
 use crate::deserialize::smolstr_opt;
 use crate::deserialize::status_line_mode_opt;
 use crate::deserialize::u32_opt;
 use crate::deserialize::vsync_opt;
-use crate::keybindings::Keybinding;
 use crate::keybindings::KeybindingConfig;
+use crate::keybindings::KeybindingRule;
 use crate::keybindings::Keybindings;
 use crate::palette::ColorsConfig;
 use crate::palette::build_palette;
@@ -90,8 +91,15 @@ pub(crate) struct ConfigFile {
     #[serde(deserialize_with = "cursor_blink_opt")]
     #[serde(default)]
     cursor_blink: Option<bool>,
-    /// Replace the default keybindings entirely. Setting an empty array
-    /// disables all bindings, which is useful for debugging conflicts.
+    /// When true, `keybindings` merges with the built-in defaults instead of
+    /// replacing them. Defaults to false.
+    #[serde(deserialize_with = "merge_keybindings_opt")]
+    #[serde(default)]
+    merge_keybindings: Option<bool>,
+    /// Keybinding definitions. By default, setting this replaces the default
+    /// keybindings entirely (an empty array disables all bindings). When
+    /// `merge_keybindings = true`, entries override or unbind defaults while
+    /// keeping all other defaults active.
     #[serde(deserialize_with = "keybindings_opt")]
     #[serde(default)]
     keybindings: Option<KeybindingEntries>,
@@ -316,7 +324,12 @@ fn parse_settings(
     }
 
     let cursor_style = build_cursor_style(file.cursor_shape, file.cursor_blink);
-    let keybindings = build_keybindings(file.keybindings.map(|entries| entries.bindings), source);
+    let merge_keybindings = file.merge_keybindings.unwrap_or(false);
+    let keybindings = build_keybindings(
+        file.keybindings.map(|entries| entries.bindings),
+        merge_keybindings,
+        source,
+    );
     let palette = build_palette(file.colors);
     let security = build_security(file.security);
     let compatibility = build_compatibility(file.compatibility);
@@ -435,25 +448,32 @@ fn normalize_ignored_path(path: &str) -> String {
         .join(".")
 }
 
-/// Map the optional `keybindings = [...]` toml field onto a
-/// [`Keybindings`]. Returns [`Keybindings::defaults`] when the key is
-/// absent. A supplied list replaces the defaults, even if it contains no
-/// valid entries.
+/// Map the optional `keybindings = [...]` and `merge_keybindings` TOML fields
+/// onto a [`Keybindings`]. Returns [`Keybindings::defaults`] when
+/// `keybindings` is absent. When `merge_keybindings` is false (the default), a
+/// supplied list replaces the defaults, even if it contains no valid entries.
+/// When `merge_keybindings` is true, valid entries override or unbind matching
+/// defaults while keeping all other defaults active.
 fn build_keybindings(
     raw: Option<Vec<KeybindingConfig>>,
+    merge_keybindings: bool,
     path: &dyn Display,
 ) -> Keybindings {
     let Some(entries) = raw else {
         return Keybindings::defaults();
     };
-    let mut out = Vec::with_capacity(entries.len());
+    let mut rules = Vec::with_capacity(entries.len());
     for entry in entries {
-        match Keybinding::from_config_entry(entry) {
-            Ok(b) => out.push(b),
+        match KeybindingRule::from_config_entry(entry) {
+            Ok(rule) => rules.push(rule),
             Err(e) => warn!("invalid keybinding in {path}: {e}"),
         }
     }
-    Keybindings::from_config(out)
+    if merge_keybindings {
+        Keybindings::merged_with_defaults(rules)
+    } else {
+        Keybindings::from_rules(rules)
+    }
 }
 
 fn build_shaders(
@@ -569,5 +589,58 @@ mod numeric_tests {
 
         let wrong_type = Config::parse_embedded("shaders = 123", Vec::new()).unwrap();
         assert!(wrong_type.shaders.is_empty());
+    }
+
+    #[test]
+    fn embedded_merge_keybindings_supports_merge_override_and_unbind() {
+        use crate::keybindings::Action;
+        use crate::keybindings::KeyModifiers;
+        use crate::keybindings::KeySpec;
+
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+
+        let merged = Config::parse_embedded(
+            r#"
+merge_keybindings = true
+keybindings = [
+    { keys = "Ctrl+Alt+F", action = "JumpToPreviousFailed" },
+    { keys = "Ctrl+Shift+W", action = "None" },
+]
+"#,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            merged.keybindings.lookup_key(&KeySpec::Char('f'), ctrl_alt),
+            Some(Action::JumpToPreviousFailed)
+        );
+        assert_eq!(
+            merged
+                .keybindings
+                .lookup_key(&KeySpec::Char('w'), ctrl_shift),
+            None
+        );
+        assert_eq!(
+            merged
+                .keybindings
+                .lookup_key(&KeySpec::Char('c'), ctrl_shift),
+            Some(Action::Copy)
+        );
+
+        let replaced = Config::parse_embedded(
+            r#"
+merge_keybindings = false
+keybindings = [{ keys = "Ctrl+Alt+F", action = "JumpToPreviousFailed" }]
+"#,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            replaced
+                .keybindings
+                .lookup_key(&KeySpec::Char('c'), ctrl_shift),
+            None
+        );
     }
 }

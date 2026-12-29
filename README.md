@@ -548,8 +548,10 @@ hooks = true
   `[command_editor].max_persistent_history_per_dir` trims existing tabs or saved history only after
   term41 confirms that the save completed. When it cannot confirm a save automatically, you can
   review and apply pending limits with `Apply history limits` in the command palette.
-- **Keybindings:** Setting `keybindings` replaces the default shortcuts instead of merging with
-  them. Unbound actions remain accessible from the command palette (`Ctrl+Shift+P`).
+- **Keybindings:** Setting `keybindings` replaces the default shortcuts by default. Set
+  `merge_keybindings = true` to merge your entries with the defaults, and use `action = "None"` (or
+  `"Unbind"`) to disable individual defaults. Unbound actions remain accessible from the command
+  palette (`Ctrl+Shift+P`).
 - **Lua scripts:** Put `.lua` files in a `scripts` directory next to `config.toml` to customize tab
   titles and the indicator status line with `require("terminal")`. Each window runs its own script
   workers; see [Lua script limits](scripting41/README.md) for resource caps.

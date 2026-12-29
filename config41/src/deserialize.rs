@@ -56,6 +56,7 @@ tolerant_options! {
     usize_opt: usize => "non-negative integer",
     cursor_shape_opt: CursorShape => "cursor shape",
     cursor_blink_opt: bool => "cursor blink",
+    merge_keybindings_opt: bool => "merge_keybindings",
     bell_mode_opt: BellMode => "bell mode",
     gutter_opt: bool => "gutter setting",
     allow_shift_escape_opt: bool => "allow_shift_escape",

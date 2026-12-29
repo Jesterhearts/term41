@@ -415,20 +415,23 @@ fn lookup_binding(
     latin_key: Option<&Key>,
     modifiers: ModifiersState,
 ) -> Option<Action> {
-    bindings.lookup(key, modifiers).or_else(|| {
-        #[cfg(not(target_os = "macos"))]
-        let _ = key_without_modifiers;
-        #[cfg(target_os = "macos")]
-        if modifiers.alt_key() {
-            return bindings.lookup(key_without_modifiers, modifiers);
-        }
-        if modifiers.intersects(ModifiersState::CONTROL | ModifiersState::SUPER)
-            && !modifiers.alt_key()
-        {
-            return bindings.lookup(latin_key?, modifiers);
-        }
-        None
-    })
+    bindings
+        .lookup_match(key, modifiers)
+        .or_else(|| {
+            #[cfg(not(target_os = "macos"))]
+            let _ = key_without_modifiers;
+            #[cfg(target_os = "macos")]
+            if modifiers.alt_key() {
+                return bindings.lookup_match(key_without_modifiers, modifiers);
+            }
+            if modifiers.intersects(ModifiersState::CONTROL | ModifiersState::SUPER)
+                && !modifiers.alt_key()
+            {
+                return bindings.lookup_match(latin_key?, modifiers);
+            }
+            None
+        })
+        .and_then(config41::keybindings::KeybindingAction::into_action)
 }
 
 fn normalized_local_key<'a>(
@@ -2050,6 +2053,89 @@ mod tests {
             PhysicalKey::Code(KeyCode::KeyT),
             ModifiersState::CONTROL,
         ));
+    }
+
+    #[test]
+    fn explicit_unbind_blocks_keyboard_layout_fallback() {
+        use config41::keybindings::KeybindingAction;
+        use config41::keybindings::KeybindingConfig;
+        use config41::keybindings::KeybindingRule;
+
+        let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let cyrillic_tse = Key::Character("\u{0426}".into());
+        let cyrillic_es = Key::Character("\u{0421}".into());
+        let latin_w = Key::Character("w".into());
+        let latin_c = Key::Character("c".into());
+
+        let unbind_cyrillic = Keybindings::merged_with_defaults(vec![
+            KeybindingRule::from_config_entry(KeybindingConfig {
+                keys: "Ctrl+Shift+\u{0426}".into(),
+                action: KeybindingAction::Unbind,
+            })
+            .unwrap(),
+        ]);
+        assert_eq!(
+            lookup_binding(
+                &unbind_cyrillic,
+                &cyrillic_tse,
+                &cyrillic_tse,
+                Some(&latin_w),
+                ctrl_shift,
+            ),
+            None
+        );
+        assert_eq!(
+            lookup_binding(
+                &unbind_cyrillic,
+                &cyrillic_es,
+                &cyrillic_es,
+                Some(&latin_c),
+                ctrl_shift,
+            ),
+            Some(Action::Copy)
+        );
+
+        let unbind_latin = Keybindings::merged_with_defaults(vec![
+            KeybindingRule::from_config_entry(KeybindingConfig {
+                keys: "Ctrl+Shift+W".into(),
+                action: KeybindingAction::Unbind,
+            })
+            .unwrap(),
+        ]);
+        assert_eq!(
+            lookup_binding(
+                &unbind_latin,
+                &cyrillic_tse,
+                &cyrillic_tse,
+                Some(&latin_w),
+                ctrl_shift,
+            ),
+            None
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let alt_shift = ModifiersState::ALT | ModifiersState::SHIFT;
+            let option_shift_l = Key::Character("\u{00d2}".into());
+            let latin_l = Key::Character("l".into());
+            let unbind_option_char = Keybindings::merged_with_defaults(vec![
+                KeybindingRule::from_config_entry(KeybindingConfig {
+                    keys: "Alt+Shift+\u{00d2}".into(),
+                    action: KeybindingAction::Unbind,
+                })
+                .unwrap(),
+            ]);
+            assert_eq!(
+                lookup_binding(
+                    &unbind_option_char,
+                    &option_shift_l,
+                    &latin_l,
+                    None,
+                    alt_shift,
+                ),
+                None
+            );
+        }
     }
 
     #[cfg(unix)]

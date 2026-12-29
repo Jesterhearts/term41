@@ -224,9 +224,9 @@ and `Shift+Alt+click` converts an existing selection into a rectangle.
 
 ## Keyboard shortcuts
 
-**A `keybindings` list replaces all default bindings.** Include every shortcut you want to keep. For
-example, this list keeps copy, paste and the command palette, and assigns `Ctrl+Alt+F` to the
-previous failed command. Put it before the first section.
+**By default, a `keybindings` list replaces all default bindings.** Include every shortcut you want
+to keep. For example, this list keeps copy, paste and the command palette, and assigns `Ctrl+Alt+F`
+to the previous failed command. Put it before the first section.
 
 ```toml
 keybindings = [
@@ -237,11 +237,23 @@ keybindings = [
 ]
 ```
 
+To keep the default shortcuts and change only a few, set `merge_keybindings = true` before the first
+section. Your entries add new shortcuts and replace any default that uses the same key combination.
+Use `action = "None"` (or `"Unbind"`) to disable a default shortcut.
+
+```toml
+merge_keybindings = true
+keybindings = [
+  { keys = "Ctrl+Alt+F", action = "JumpToPreviousFailed" },
+  { keys = "Ctrl+Shift+W", action = "None" },
+]
+```
+
 Join the keys with `+` and put the main key last. If two entries use the same shortcut, the first
 match wins.
 
-Use `keybindings = []` to clear the list. Remove the whole setting to restore the defaults. The
-shortcuts below assume you use the defaults.
+Use `keybindings = []` (with `merge_keybindings = false`, the default) to clear all shortcuts.
+Remove `keybindings` to restore the defaults. The shortcuts below assume you use the defaults.
 
 Unbound actions can still be added to `keybindings` and are available from the command palette.
 Examples include `OpenRegexSearch`, `FocusNextPane`, `FocusPrevPane`, `EqualizePanes`,
