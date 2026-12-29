@@ -6,25 +6,19 @@ use font41::FontSystem;
 use font41::attrs::CellAttrs;
 use renderer41::Overlays;
 use renderer41::ResolvedOverlays;
-use renderer41::TAB_SPARK_INTERVAL;
-use renderer41::compute_gutter_width;
-use renderer41::frame_overlay::FrameOverlayScene;
-use renderer41::frame_overlay::OverlayLayer;
-use renderer41::frame_overlay::OverlayPass;
 use renderer41::frame_state::FrameChrome;
+use renderer41::frame_state::PaneFrame;
 use renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
+use renderer41::frame_state::SplitFrame;
 use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::TerminalFrame;
 use renderer41::frame_state::TerminalFrameMode;
 use renderer41::frame_state::blink_phase_off;
 use renderer41::frame_state::cursor_blink_phase;
 use renderer41::frame_state::cursor_blink_phase_off;
-use renderer41::frame_state::duration_until_next_phase;
 use renderer41::frame_state::next_text_blink_deadline;
-use renderer41::frame_state::terminal_cursor;
 use renderer41::frame_state::terminal_cursor_blinks;
-use renderer41::layout::FrameLayout;
-use renderer41::layout::order_image_layers;
+use renderer41::layout::tab_bar_height;
 use renderer41::layout::terminal_block_y_offset_rows;
 use renderer41::paint::blink_animation_enabled;
 use renderer41::paint::row_blink_attrs;
@@ -35,28 +29,16 @@ use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
 use utils41::Instant;
 use view41::ViewId;
+use view41::ViewRect;
 
 use super::alpha::SurfaceAlpha;
-use super::chrome::paint_gutter_markers;
-use super::chrome::paint_status_line_chrome;
 use super::glyph_cache::GlyphCache;
 use super::images::ImageCache;
-use super::images::{
-    self,
-};
-use super::overlays::OverlayPainter;
 #[cfg(feature = "window")]
 use super::presenter::startup_grid_dimensions;
-use super::raster::fill_rect_rgba;
-use super::raster::rect_i32;
-use super::rows::RowPaint;
-use super::rows::{
-    self,
-};
 use super::shaped_rows::ShapedRows;
-use super::tab_bar::paint_planned_tab_tooltip;
-use super::tab_bar::paint_tab_bar_layer;
 use super::wallpaper::CachedBackground;
+#[cfg(feature = "window")]
 use super::wallpaper::paint_background;
 
 /// Persistent shaping, glyph and image caches for terminal rendering.
@@ -71,7 +53,6 @@ pub struct Painter {
     #[cfg(feature = "window")]
     font_state: Arc<()>,
     pub(super) bell_started: Option<Instant>,
-    pub(super) terminal: TerminalFrameCache,
     pub(super) pane_caches: HashMap<view41::ViewId, TerminalFrameCache>,
     pub(super) pane_scratch: Vec<u32>,
 }
@@ -104,7 +85,6 @@ impl Painter {
             #[cfg(feature = "window")]
             font_state: Arc::default(),
             bell_started: None,
-            terminal: TerminalFrameCache::default(),
             pane_caches: HashMap::new(),
             pane_scratch: Vec::new(),
         }
@@ -137,7 +117,6 @@ impl Painter {
 
     /// Call after a failed presentation or a change of terminal identity.
     pub fn invalidate(&mut self) {
-        self.terminal = TerminalFrameCache::default();
         self.pane_caches.clear();
     }
 
@@ -211,51 +190,24 @@ impl Painter {
         overlays: &ResolvedOverlays<'_>,
         chrome: StartupChrome<'_>,
     ) -> PaintedFrame {
-        self.pane_caches.clear();
-        let frame = self.terminal.prepare_frame(&terminal, self.app_started);
-        let rows = self.terminal.rows.rows();
-        let terminal_deadline = (!terminal.mode.is_frozen())
-            .then(|| {
-                next_startup_redraw_deadline(
-                    &frame,
-                    rows,
-                    &mut self.terminal.row_blinks,
-                    self.app_started,
-                    terminal.blink_sampled_at,
-                )
-            })
-            .flatten();
-        let snap = frame.snap;
-        if !self.drcs_glyphs.as_ref().is_some_and(|glyphs| {
-            Arc::ptr_eq(glyphs, &snap.drcs_glyphs)
-                || (glyphs.is_empty() && snap.drcs_glyphs.is_empty())
-        }) {
-            self.glyph_cache.clear_downloaded();
-            self.terminal.paint.shaped.clear();
-            self.drcs_glyphs = Some(snap.drcs_glyphs.clone());
-        }
-        let mut painted = paint_frame_with_alpha(
-            buffer,
-            size,
-            &mut self.font_system,
-            &mut self.glyph_cache,
-            &mut self.terminal.paint,
-            rows,
-            frame,
-            terminal.mode,
-            self.app_started,
-            self.gutter_enabled,
-            self.surface_alpha,
-            self.background.as_mut(),
-            &mut self.bell_started,
-            overlays,
-            chrome,
-        );
-        painted.next_redraw = terminal_deadline
-            .into_iter()
-            .chain(painted.next_redraw)
-            .min();
-        painted
+        let tab_bar_h = if chrome.frame.tabs.is_empty() {
+            0
+        } else {
+            tab_bar_height(self.font_system.cell_height())
+        };
+        let panes = [PaneFrame {
+            view_id: terminal.view_id,
+            rect: ViewRect::new(0, tab_bar_h, size.0, size.1.saturating_sub(tab_bar_h)),
+            focused: true,
+            terminal,
+            command_editor: chrome.frame.command_editor,
+        }];
+        let split = SplitFrame {
+            panes: &panes,
+            dividers: &[],
+            inactive_dim: 0.0,
+        };
+        self.draw_split(buffer, size, split, overlays, chrome)
     }
 }
 #[cfg(feature = "window")]
@@ -363,6 +315,7 @@ pub(super) struct StartupChrome<'a> {
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_frame(
     buffer: &mut [u32],
     size: (u32, u32),
@@ -379,7 +332,7 @@ pub(super) fn paint_frame(
     overlays: &ResolvedOverlays<'_>,
     chrome: StartupChrome<'_>,
 ) -> PaintedFrame {
-    paint_frame_with_alpha(
+    super::split::paint_prepared_single_pane(
         buffer,
         size,
         font_system,
@@ -396,274 +349,6 @@ pub(super) fn paint_frame(
         overlays,
         chrome,
     )
-}
-
-pub(super) fn paint_frame_with_alpha(
-    buffer: &mut [u32],
-    size: (u32, u32),
-    font_system: &mut FontSystem,
-    glyph_cache: &mut GlyphCache,
-    terminal: &mut TerminalPaintCache,
-    rows: &[Arc<RowSnapshot>],
-    frame: StartupFrame<'_>,
-    mode: TerminalFrameMode,
-    app_started: Instant,
-    gutter_enabled: bool,
-    surface_alpha: SurfaceAlpha,
-    background: Option<&mut CachedBackground>,
-    bell_started: &mut Option<Instant>,
-    overlays: &ResolvedOverlays<'_>,
-    chrome: StartupChrome<'_>,
-) -> PaintedFrame {
-    let StartupChrome {
-        sampled_at,
-        frame: chrome,
-    } = chrome;
-    let gutter = if gutter_enabled {
-        compute_gutter_width(font_system.cell_width())
-    } else {
-        0
-    };
-    let snap = frame.snap;
-    let mut layout =
-        FrameLayout::for_snapshot(font_system, gutter, !chrome.tabs.is_empty(), size.1, snap);
-    layout.block_y_offset = frame.block_y_offset_rows as f32 * layout.cell_h;
-    let mut ordered_images: Vec<_> = frame.visible_images.iter().collect();
-    let images = order_image_layers(&mut ordered_images, &layout);
-
-    let width = size.0.max(1) as usize;
-    let height = size.1.max(1) as usize;
-    let image_clip = layout.terminal_image_clip(snap, width as f32, height as f32);
-    let surface = (width as f32, height as f32);
-
-    let base = renderer41::paint::background_paint(
-        renderer41::paint::terminal_base_paint(snap),
-        surface_alpha.bg_alpha(),
-        false,
-    );
-    let tab_sampled_at = sampled_at.unwrap_or_else(Instant::now);
-    let (has_wallpaper, background_deadline) = paint_background(
-        background,
-        buffer,
-        width,
-        height,
-        surface_alpha.pack_premultiplied(base.color, base.alpha),
-        surface_alpha,
-        tab_sampled_at,
-    );
-    let elapsed = tab_sampled_at.saturating_duration_since(app_started);
-    let mut scene = renderer41::build_frame_overlay_scene(
-        snap,
-        frame.visible_images,
-        mode,
-        rows,
-        chrome,
-        overlays,
-        &layout,
-        gutter,
-        surface,
-        font_system,
-        tab_sampled_at,
-        bell_started,
-    );
-    let mut deep_image_rects = Vec::new();
-    images::paint_images(
-        &mut terminal.images,
-        buffer,
-        width,
-        height,
-        images.behind_background,
-        &layout,
-        image_clip,
-        (!has_wallpaper).then_some(&mut deep_image_rects),
-        surface_alpha,
-    );
-    let deep_image_coverage = renderer41::paint::ImageCoverage::new(deep_image_rects);
-    let cursor = terminal_cursor(snap, scene.command_editor, frame.cursor_blink_off)
-        .map(|cursor| rows::VisibleCursor::new(snap, cursor));
-    let row_paint = RowPaint {
-        snap,
-        rows,
-        layout: &layout,
-        width,
-        height,
-        has_wallpaper,
-        surface_alpha,
-    };
-    rows::paint_backgrounds(buffer, &row_paint, cursor.as_ref(), &deep_image_coverage);
-    if layout.gutter_px > 0.0 {
-        paint_gutter_markers(buffer, width, height, snap, rows, &layout, surface_alpha);
-    }
-    images::paint_images(
-        &mut terminal.images,
-        buffer,
-        width,
-        height,
-        images.between_background_and_text,
-        &layout,
-        image_clip,
-        None,
-        surface_alpha,
-    );
-    rows::paint_content(
-        buffer,
-        &row_paint,
-        cursor.as_ref(),
-        font_system,
-        glyph_cache,
-        &mut terminal.shaped,
-        frame.blink_off,
-        frame.rapid_blink_off,
-    );
-
-    rows::paint_cursor_overlay(buffer, &row_paint, cursor.as_ref());
-    if let Some(plan) = scene.tab_bar.as_ref() {
-        paint_tab_bar_layer(
-            &mut OverlayPainter::with_alpha(
-                font_system,
-                glyph_cache,
-                buffer,
-                (width, height),
-                surface_alpha,
-            ),
-            plan,
-            layout.tab_bar_h,
-            elapsed,
-            false,
-        );
-    }
-    images::paint_images(
-        &mut terminal.images,
-        buffer,
-        width,
-        height,
-        images.above_text,
-        &layout,
-        image_clip,
-        None,
-        surface_alpha,
-    );
-    if snap.status_line_row.is_some() {
-        paint_status_line_chrome(
-            font_system,
-            glyph_cache,
-            snap,
-            buffer,
-            width,
-            height,
-            &layout,
-            surface_alpha,
-        );
-    }
-    let mut painter = OverlayPainter::with_alpha(
-        font_system,
-        glyph_cache,
-        buffer,
-        (width, height),
-        surface_alpha,
-    );
-    paint_overlay_passes(&mut painter, &mut scene, &layout, elapsed);
-    let bell_deadline = scene
-        .bell
-        .map(|_| tab_sampled_at + Duration::from_millis(16));
-    let spark_deadline = scene
-        .tab_spark_animates
-        .then(|| tab_sampled_at + duration_until_next_phase(elapsed, TAB_SPARK_INTERVAL));
-    PaintedFrame {
-        ime_anchor: scene.ime_anchor,
-        #[cfg(feature = "window")]
-        consent_geometry: scene.consent_geometry,
-        #[cfg(any(feature = "window", test))]
-        gutter_px: scene.chrome_layout.gutter_px,
-        #[cfg(any(feature = "window", test))]
-        dialog_painted: true,
-        next_redraw: spark_deadline
-            .into_iter()
-            .chain(background_deadline)
-            .chain(bell_deadline)
-            .min(),
-    }
-}
-
-pub(super) fn paint_overlay_passes(
-    painter: &mut OverlayPainter<'_>,
-    scene: &mut FrameOverlayScene<'_>,
-    layout: &FrameLayout,
-    elapsed: Duration,
-) {
-    let (width, height) = (painter.surface.width, painter.surface.height);
-    let surface_alpha = painter.surface.surface_alpha;
-    for pass in OverlayPass::ORDER {
-        match pass {
-            OverlayPass::Bell => {
-                if let Some(bell) = scene.bell {
-                    fill_rect_rgba(
-                        painter.surface.pixels,
-                        width,
-                        height,
-                        rect_i32(0.0, 0.0, width as f32, height as f32),
-                        bell.color,
-                        bell.alpha,
-                        surface_alpha,
-                    );
-                }
-            }
-            OverlayPass::Layer(OverlayLayer::Terminal) => {
-                painter.paint(std::mem::take(&mut scene.terminal_overlay), layout);
-                for label in scene.terminal_ghost.drain(..) {
-                    painter.paint_label(label, layout, None);
-                }
-            }
-            OverlayPass::DraggedTab => {
-                if let Some(plan) = scene
-                    .tab_bar
-                    .as_ref()
-                    .filter(|plan| plan.dragged_tab.is_some())
-                {
-                    paint_tab_bar_layer(painter, plan, layout.tab_bar_h, elapsed, true);
-                }
-            }
-            OverlayPass::Layer(OverlayLayer::Overlay) => {
-                painter.paint_command_editor(std::mem::take(&mut scene.overlay.completion), layout);
-                if let Some(menu) = scene.overlay.tab_menu.take() {
-                    painter.paint(menu, &scene.chrome_layout);
-                }
-            }
-            OverlayPass::TabTooltip => {
-                if scene.top_overlay.tab_tooltip
-                    && let Some(tooltip) = scene
-                        .tab_bar
-                        .as_ref()
-                        .and_then(|plan| plan.tooltip.as_ref())
-                {
-                    paint_planned_tab_tooltip(
-                        painter,
-                        tooltip,
-                        layout.tab_bar_h,
-                        &scene.card_style,
-                    );
-                }
-            }
-            OverlayPass::Layer(OverlayLayer::Top) => {
-                if let Some(tooltip) = scene.top_overlay.image_tooltip.take() {
-                    painter.paint(tooltip, layout);
-                }
-                if let Some(popup) = scene.top_overlay.gutter_popup.take() {
-                    painter.paint(popup, &scene.chrome_layout);
-                }
-            }
-            OverlayPass::Layer(OverlayLayer::Toast) => {
-                if let Some(toast) = scene.toast.take() {
-                    painter.paint(toast, &scene.chrome_layout);
-                }
-            }
-            OverlayPass::Layer(OverlayLayer::Dialog) => {
-                if let Some(dialog) = scene.dialog.take() {
-                    painter.paint(dialog, &scene.chrome_layout);
-                }
-            }
-        }
-    }
 }
 
 impl TerminalFrameCache {

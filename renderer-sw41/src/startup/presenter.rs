@@ -188,45 +188,18 @@ impl StartupPresenter {
         chrome: FrameChrome<'_>,
         overlays: &Overlays,
     ) -> Result<Option<Instant>, PresentError> {
-        let size = window.inner_size();
-        let width = NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN);
-        let height = NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN);
-
-        let overlays = overlays.resolve();
-        let (painted, presented) = self
-            .surface
-            .present_with(window, width, height, |buffer| {
-                self.painter.draw(
-                    buffer,
-                    (width.get(), height.get()),
-                    terminal,
-                    &overlays,
-                    StartupChrome {
-                        sampled_at: None,
-                        frame: chrome,
-                    },
-                )
-            })
-            .inspect_err(|err| warn!("startup presenter: surface draw failed: {err}"))?;
-        overlays.record_dialog_presentation(
-            match (presented.is_ok(), painted.dialog_painted) {
-                (true, true) => DialogPresentation::Complete,
-                (true, false) => DialogPresentation::Incomplete,
-                (false, _) => DialogPresentation::Failed,
-            },
-            painted.consent_geometry,
-            painted.gutter_px,
-            Instant::now(),
-        );
-        if let Err(err) = presented {
-            warn!("startup presenter: present failed: {err}");
-            self.painter.invalidate();
-            return Err(err);
-        }
-
-        self.ime_cursor.update(window, painted.ime_anchor);
-
-        Ok(painted.next_redraw)
+        self.present_with_draw(window, overlays, |painter, buffer, size, resolved| {
+            painter.draw(
+                buffer,
+                size,
+                terminal,
+                resolved,
+                StartupChrome {
+                    sampled_at: None,
+                    frame: chrome,
+                },
+            )
+        })
     }
 
     pub fn present_split_frame(
@@ -236,6 +209,31 @@ impl StartupPresenter {
         chrome: FrameChrome<'_>,
         overlays: &Overlays,
     ) -> Result<Option<Instant>, PresentError> {
+        self.present_with_draw(window, overlays, |painter, buffer, size, resolved| {
+            painter.draw_split(
+                buffer,
+                size,
+                split,
+                resolved,
+                StartupChrome {
+                    sampled_at: None,
+                    frame: chrome,
+                },
+            )
+        })
+    }
+
+    fn present_with_draw(
+        &mut self,
+        window: &Arc<Window>,
+        overlays: &Overlays,
+        draw: impl FnOnce(
+            &mut Painter,
+            &mut [u32],
+            (u32, u32),
+            &renderer41::ResolvedOverlays<'_>,
+        ) -> super::painter::PaintedFrame,
+    ) -> Result<Option<Instant>, PresentError> {
         let size = window.inner_size();
         let width = NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN);
         let height = NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN);
@@ -244,15 +242,11 @@ impl StartupPresenter {
         let (painted, presented) = self
             .surface
             .present_with(window, width, height, |buffer| {
-                self.painter.draw_split(
+                draw(
+                    &mut self.painter,
                     buffer,
                     (width.get(), height.get()),
-                    split,
                     &overlays,
-                    StartupChrome {
-                        sampled_at: None,
-                        frame: chrome,
-                    },
                 )
             })
             .inspect_err(|err| warn!("startup presenter: surface draw failed: {err}"))?;

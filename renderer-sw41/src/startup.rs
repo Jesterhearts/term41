@@ -120,23 +120,7 @@ mod tests {
         chrome: FrameChrome<'_>,
         overlays: &Overlays,
     ) -> Option<renderer41::overlay::ImeAnchor> {
-        let surface = (painter.surface.width as f32, painter.surface.height as f32);
-        let mut scene = renderer41::build_frame_overlay_scene(
-            snap,
-            &[],
-            TerminalFrameMode::Live,
-            &snap.rows,
-            chrome,
-            &overlays.resolve(),
-            layout,
-            layout.gutter_px as u32,
-            surface,
-            painter.font_system,
-            Instant::now(),
-            &mut None,
-        );
-        super::painter::paint_overlay_passes(painter, &mut scene, layout, Duration::ZERO);
-        scene.ime_anchor
+        super::split::paint_overlay_scene_for_test(painter, snap, layout, chrome, overlays)
     }
 
     fn paint_tab_context_menu(
