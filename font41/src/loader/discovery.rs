@@ -6,8 +6,6 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::Weak;
 use std::thread;
-use std::time::Duration;
-use std::time::Instant;
 
 use log::debug;
 use log::info;
@@ -28,18 +26,43 @@ use crate::charmap::charmap_lookup;
 use crate::color_tables::color_table_score;
 use crate::families::FamilyVariants;
 
-const DATABASE_MAX_AGE: Duration = Duration::from_secs(5);
-
 #[derive(Default)]
-struct DatabaseCache {
-    cached: Option<(Instant, Arc<FontDiscovery>)>,
-    refresh: Option<Arc<OnceLock<Arc<FontDiscovery>>>>,
+enum DatabaseCache {
+    #[default]
+    Empty,
+    Scanning(Arc<OnceLock<Arc<FontDiscovery>>>),
+    Ready(Arc<FontDiscovery>),
+    Rescanning {
+        current: Arc<FontDiscovery>,
+        next: Arc<OnceLock<Arc<FontDiscovery>>>,
+    },
 }
 
-static DATABASE: Mutex<DatabaseCache> = Mutex::new(DatabaseCache {
-    cached: None,
-    refresh: None,
-});
+static DATABASE: Mutex<DatabaseCache> = Mutex::new(DatabaseCache::Empty);
+
+pub(crate) enum FontLoadStart {
+    Ready(Arc<FontSet>),
+    Pending {
+        initial: Option<Arc<FontSet>>,
+        pending: PendingFonts,
+    },
+}
+
+enum FontLoadPlan {
+    Ready(Arc<FontSet>),
+    Prepare {
+        discovery: Arc<FontDiscovery>,
+    },
+    Scan {
+        initial: Option<Arc<FontSet>>,
+        scan: Arc<OnceLock<Arc<FontDiscovery>>>,
+    },
+}
+
+enum BackgroundWork {
+    Prepare(Arc<FontDiscovery>),
+    Scan(Arc<OnceLock<Arc<FontDiscovery>>>),
+}
 
 // Face IDs and fallback coverage belong to one scan. Size, scale and shaping
 // plans belong to the window and do not affect which faces we load.
@@ -54,6 +77,18 @@ enum PreparedSet {
 }
 
 impl FontDiscovery {
+    fn ready_fonts(
+        &self,
+        config: Option<&str>,
+    ) -> Option<Arc<FontSet>> {
+        let key = config.map(str::to_owned);
+        let sets = self.sets.lock().expect("prepared font sets");
+        match sets.get(&key)? {
+            PreparedSet::Loading(loading) => loading.get().cloned(),
+            PreparedSet::Ready(fonts) => fonts.upgrade(),
+        }
+    }
+
     fn prepare_fonts(
         &self,
         config: Option<&str>,
@@ -223,75 +258,156 @@ pub(crate) fn load_fonts_from_database(
     }
 }
 
-fn load_fonts(
-    output: &FontLoad,
+fn plan_font_load(
     cache: &Mutex<DatabaseCache>,
     config: Option<&str>,
     rescan: bool,
-    now: impl Fn() -> Instant,
-    scan: impl FnOnce() -> fontdb::Database,
-) {
-    let (cached, refresh) = {
-        let mut cache = cache.lock().expect("system font database");
-        let cached = cache.cached.as_ref();
-        if !rescan
-            && cache.refresh.is_none()
-            && let Some((loaded_at, db)) = cached
-            && now().duration_since(*loaded_at) < DATABASE_MAX_AGE
-        {
-            let db = db.clone();
-            drop(cache);
-            output.publish(db.prepare_fonts(config));
-            return;
+) -> FontLoadPlan {
+    enum CacheStep {
+        Ready(Arc<FontDiscovery>),
+        Scan {
+            current: Option<Arc<FontDiscovery>>,
+            slot: Arc<OnceLock<Arc<FontDiscovery>>>,
+        },
+    }
+
+    let step = {
+        let mut state = cache.lock().expect("system font database");
+        match std::mem::take(&mut *state) {
+            DatabaseCache::Empty => {
+                let slot = Arc::new(OnceLock::new());
+                *state = DatabaseCache::Scanning(slot.clone());
+                CacheStep::Scan {
+                    current: None,
+                    slot,
+                }
+            }
+            DatabaseCache::Scanning(slot) => {
+                *state = DatabaseCache::Scanning(slot.clone());
+                CacheStep::Scan {
+                    current: None,
+                    slot,
+                }
+            }
+            DatabaseCache::Ready(discovery) if !rescan => {
+                *state = DatabaseCache::Ready(discovery.clone());
+                CacheStep::Ready(discovery)
+            }
+            DatabaseCache::Ready(current) => {
+                let next = Arc::new(OnceLock::new());
+                *state = DatabaseCache::Rescanning {
+                    current,
+                    next: next.clone(),
+                };
+                CacheStep::Scan {
+                    current: None,
+                    slot: next,
+                }
+            }
+            DatabaseCache::Rescanning { current, next } => {
+                let initial = (!rescan).then(|| current.clone());
+                *state = DatabaseCache::Rescanning {
+                    current,
+                    next: next.clone(),
+                };
+                CacheStep::Scan {
+                    current: initial,
+                    slot: next,
+                }
+            }
         }
-        let cached = cached.filter(|_| !rescan).map(|(_, db)| db.clone());
-        let refresh = cache.refresh.get_or_insert_with(Arc::default).clone();
-        (cached, refresh)
     };
 
-    if let Some(db) = cached {
-        output.publish_cached(db.prepare_fonts(config));
+    match step {
+        CacheStep::Ready(discovery) => match discovery.ready_fonts(config) {
+            Some(fonts) => FontLoadPlan::Ready(fonts),
+            None => FontLoadPlan::Prepare { discovery },
+        },
+        CacheStep::Scan { current, slot } => FontLoadPlan::Scan {
+            initial: current.and_then(|discovery| discovery.ready_fonts(config)),
+            scan: slot,
+        },
     }
-    let db = refresh.get_or_init(|| {
-        let db = Arc::new(FontDiscovery {
+}
+
+fn complete_scan(
+    cache: &Mutex<DatabaseCache>,
+    slot: &OnceLock<Arc<FontDiscovery>>,
+    scan: impl FnOnce() -> fontdb::Database,
+) -> Arc<FontDiscovery> {
+    slot.get_or_init(|| {
+        let discovery = Arc::new(FontDiscovery {
             database: Arc::new(scan()),
             sets: Mutex::default(),
         });
-        let mut cache = cache.lock().expect("system font database");
-        cache.cached = Some((now(), db.clone()));
-        cache.refresh = None;
-        db
-    });
-    output.publish(db.prepare_fonts(config));
+        let mut state = cache.lock().expect("system font database");
+        *state = DatabaseCache::Ready(discovery.clone());
+        discovery
+    })
+    .clone()
 }
 
-pub(crate) fn start_background_font_load(
+fn finish_font_load(
+    output: &FontLoad,
+    cache: &Mutex<DatabaseCache>,
+    work: BackgroundWork,
+    config: Option<&str>,
+    scan: impl FnOnce() -> fontdb::Database,
+) {
+    let discovery = match work {
+        BackgroundWork::Prepare(discovery) => discovery,
+        BackgroundWork::Scan(slot) => complete_scan(cache, &slot, scan),
+    };
+    output.publish(discovery.prepare_fonts(config));
+}
+
+fn spawn_font_loader(
+    work: BackgroundWork,
     fonts_config: Option<String>,
-    rescan: bool,
-) -> PendingFonts {
+    initial: Option<Arc<FontSet>>,
+) -> FontLoadStart {
     let pending = Arc::new(FontLoad::default());
     let output = pending.clone();
     let spawn_result = thread::Builder::new()
         .name("font-loader".into())
         .spawn(move || {
-            load_fonts(
-                &output,
-                &DATABASE,
-                fonts_config.as_deref(),
-                rescan,
-                Instant::now,
-                || {
-                    let mut db = fontdb::Database::new();
-                    db.load_system_fonts();
-                    db
-                },
-            );
+            finish_font_load(&output, &DATABASE, work, fonts_config.as_deref(), || {
+                let mut db = fontdb::Database::new();
+                db.load_system_fonts();
+                db
+            });
         });
     if let Err(err) = spawn_result {
         warn!("failed to start font-loader thread: {err}");
+        if let Some(fonts) = initial {
+            return FontLoadStart::Ready(fonts);
+        }
         pending.publish(Arc::new(FontSet::default()));
     }
-    pending
+    FontLoadStart::Pending { initial, pending }
+}
+
+pub(crate) fn start_font_load(fonts_config: Option<String>) -> FontLoadStart {
+    match plan_font_load(&DATABASE, fonts_config.as_deref(), false) {
+        FontLoadPlan::Ready(fonts) => FontLoadStart::Ready(fonts),
+        FontLoadPlan::Prepare { discovery } => {
+            spawn_font_loader(BackgroundWork::Prepare(discovery), fonts_config, None)
+        }
+        FontLoadPlan::Scan { initial, scan } => {
+            spawn_font_loader(BackgroundWork::Scan(scan), fonts_config, initial)
+        }
+    }
+}
+
+pub(crate) fn start_font_rescan(fonts_config: Option<String>) -> PendingFonts {
+    let FontLoadPlan::Scan { scan, .. } = plan_font_load(&DATABASE, fonts_config.as_deref(), true)
+    else {
+        unreachable!("rescan always schedules a database scan");
+    };
+    match spawn_font_loader(BackgroundWork::Scan(scan), fonts_config, None) {
+        FontLoadStart::Pending { pending, .. } => pending,
+        FontLoadStart::Ready(_) => unreachable!("rescan does not return an immediate font set"),
+    }
 }
 
 type FontSnapshots<'a> = HashMap<&'a Path, Option<SharedFontData>>;
@@ -612,7 +728,7 @@ mod tests {
 
         let pending = Arc::new(FontLoad::default());
         pending.publish(prepared.clone());
-        let mut fonts = FontSystem::with_pending_fonts(None, 18.0, 1, pending);
+        let mut fonts = FontSystem::with_fonts(None, 18.0, 1, None, Some(pending));
         assert!(fonts.sync_loaded_fonts());
         let text = fonts.shape_row(&["A".into()], &[CellAttrs::empty()]);
         assert_eq!(text[0].font_id, FontId::Face(0));
@@ -625,80 +741,195 @@ mod tests {
     }
 
     #[test]
-    fn new_system_refreshes_expired_fallbacks_without_waiting_for_the_scan() {
+    fn launches_reuse_cached_fonts_until_explicit_rescan() {
         let cache = Mutex::new(DatabaseCache::default());
-        let start = Instant::now();
         let config = "Primary, Explicit";
         let mut initial = fontdb::Database::new();
         initial.push_face_info(fixture_face("Primary", 'A' as u16, false));
         initial.push_face_info(fixture_face("Explicit", 0x0915, false));
+        initial.push_face_info(fixture_face("Fallback", 0x0916, false));
         let mut installed = initial.clone();
         installed.push_face_info(fixture_face("Installed", 0x0917, false));
         installed.push_face_info(fixture_face("Other", 0x0915, false));
 
-        let launch = || {
-            let pending = Arc::new(FontLoad::default());
-            let fonts =
-                FontSystem::with_pending_fonts(Some(config.into()), 18.0, 1, pending.clone());
-            (fonts, pending)
+        let launch_from_plan = |plan: FontLoadPlan| match plan {
+            FontLoadPlan::Ready(fonts) => {
+                let fonts = FontSystem::with_fonts(Some(config.into()), 18.0, 1, Some(fonts), None);
+                (fonts, None)
+            }
+            FontLoadPlan::Prepare { discovery } => {
+                let pending = Arc::new(FontLoad::default());
+                let fonts = FontSystem::with_fonts(
+                    Some(config.into()),
+                    18.0,
+                    1,
+                    None,
+                    Some(pending.clone()),
+                );
+                (fonts, Some((pending, BackgroundWork::Prepare(discovery))))
+            }
+            FontLoadPlan::Scan { initial, scan } => {
+                let pending = Arc::new(FontLoad::default());
+                let fonts = FontSystem::with_fonts(
+                    Some(config.into()),
+                    18.0,
+                    1,
+                    initial,
+                    Some(pending.clone()),
+                );
+                (fonts, Some((pending, BackgroundWork::Scan(scan))))
+            }
         };
         let indices = |fonts: &mut FontSystem| {
-            ["क", "ग"].map(|text| {
+            ["क", "ख", "ग"].map(|text| {
                 fonts.shape_settled(&[SmolStr::new(text)], &[CellAttrs::empty()])[0].font_id
             })
         };
-        let (mut old, pending) = launch();
-        load_fonts(&pending, &cache, Some(config), false, || start, || initial);
-        assert!(old.sync_loaded_fonts());
-        assert!(!old.font_discovery_pending());
-        assert!(old.has_loaded_fonts());
-        assert_eq!(indices(&mut old), [FontId::Face(1), FontId::Missing]);
 
-        let (mut recent, pending) = launch();
-        load_fonts(
-            &pending,
-            &cache,
-            Some(config),
-            false,
-            || start + DATABASE_MAX_AGE - Duration::from_millis(1),
-            || panic!("fresh database must not be scanned again"),
-        );
-        assert!(recent.sync_loaded_fonts());
-        assert!(!recent.font_discovery_pending());
-        assert!(Arc::ptr_eq(&old.snapshot.fonts, &recent.snapshot.fonts));
-        assert_eq!(indices(&mut recent), [FontId::Face(1), FontId::Missing]);
-
-        let (mut new, pending) = launch();
-        let refresh_time = || start + DATABASE_MAX_AGE;
-        load_fonts(&pending, &cache, Some(config), false, refresh_time, || {
-            assert!(!new.has_loaded_fonts());
-            assert!(new.sync_loaded_fonts());
-            assert!(new.has_loaded_fonts());
-            assert!(new.font_discovery_pending());
-            assert!(Arc::ptr_eq(&old.snapshot.fonts, &new.snapshot.fonts));
-            assert_eq!(indices(&mut new), [FontId::Face(1), FontId::Missing]);
-            assert!(!new.sync_loaded_fonts());
-            installed
-        });
-        let metrics = (new.display.cell_width, new.display.cell_height);
-        assert!(new.sync_loaded_fonts());
-        assert!(!new.font_discovery_pending());
-        assert!(new.has_loaded_fonts());
-        assert!(!Arc::ptr_eq(&old.snapshot.fonts, &new.snapshot.fonts));
-        assert_eq!(indices(&mut new), [FontId::Face(1), FontId::System(0)]);
-        assert_eq!((new.display.cell_width, new.display.cell_height), metrics);
-        assert!(!new.sync_loaded_fonts());
-        assert_eq!(indices(&mut old), [FontId::Face(1), FontId::Missing]);
-
-        let (mut subsequent, pending) = launch();
-        load_fonts(&pending, &cache, Some(config), false, refresh_time, || {
-            panic!("new windows must reuse a completed refresh");
-        });
-        assert!(subsequent.sync_loaded_fonts());
-        assert!(Arc::ptr_eq(&new.snapshot.fonts, &subsequent.snapshot.fonts));
+        // Cold start: Empty -> Scanning -> Ready.
+        let (mut first, work) = launch_from_plan(plan_font_load(&cache, Some(config), false));
+        assert!(!first.has_loaded_fonts());
+        assert!(first.font_discovery_pending());
+        let (pending, work) = work.expect("cold start requires a scan");
+        finish_font_load(&pending, &cache, work, Some(config), || initial);
+        assert!(first.sync_loaded_fonts());
+        assert!(!first.font_discovery_pending());
+        assert!(first.has_loaded_fonts());
         assert_eq!(
-            indices(&mut subsequent),
-            [FontId::Face(1), FontId::System(0)]
+            indices(&mut first),
+            [FontId::Face(1), FontId::System(0), FontId::Missing]
+        );
+        let settled_revision = first.discovery.fallback_revision;
+        assert!(settled_revision > 0);
+
+        // Subsequent launch: Ready hit is synchronous, shares the FontSet, and
+        // inherits already-settled system fallback faces without rescanning.
+        let (mut second, work) = launch_from_plan(plan_font_load(&cache, Some(config), false));
+        assert!(work.is_none());
+        assert!(second.has_loaded_fonts());
+        assert!(!second.font_discovery_pending());
+        assert!(Arc::ptr_eq(&first.snapshot.fonts, &second.snapshot.fonts));
+        assert_eq!(second.discovery.fallback_revision, settled_revision);
+        assert_eq!(
+            second.shape_row(&[SmolStr::new("ख")], &[CellAttrs::empty()])[0].font_id,
+            FontId::System(0)
+        );
+        assert!(!second.sync_loaded_fonts());
+
+        // Different config while Ready reuses the cached database without
+        // rescanning.
+        let other_plan = plan_font_load(&cache, Some("Primary"), false);
+        let FontLoadPlan::Prepare { discovery } = other_plan else {
+            panic!("uncached config on Ready database must prepare without rescanning");
+        };
+        let other_pending = Arc::new(FontLoad::default());
+        finish_font_load(
+            &other_pending,
+            &cache,
+            BackgroundWork::Prepare(discovery),
+            Some("Primary"),
+            || panic!("cached database must not be scanned again"),
+        );
+        let other_fonts = other_pending.fonts.get().unwrap().clone();
+        assert!(!Arc::ptr_eq(&first.snapshot.fonts, &other_fonts));
+        drop(other_fonts);
+
+        // Explicit rescan transitions Ready -> Rescanning. A new window opened
+        // during the rescan starts synchronously with the existing font set
+        // (never falling back to the embedded font) and adopts the rescanned
+        // set once complete.
+        let rescan_plan = plan_font_load(&cache, Some(config), true);
+        let FontLoadPlan::Scan {
+            initial: rescan_initial,
+            scan: rescan_slot,
+        } = rescan_plan
+        else {
+            panic!("explicit rescan must schedule a scan");
+        };
+        assert!(rescan_initial.is_none());
+
+        // A concurrent explicit rescan shares the same scan slot.
+        let FontLoadPlan::Scan {
+            initial: second_rescan_initial,
+            scan: second_rescan_slot,
+        } = plan_font_load(&cache, Some(config), true)
+        else {
+            panic!("concurrent rescan must share the in-flight scan");
+        };
+        assert!(second_rescan_initial.is_none());
+        assert!(Arc::ptr_eq(&rescan_slot, &second_rescan_slot));
+
+        let (mut during_rescan, during_work) =
+            launch_from_plan(plan_font_load(&cache, Some(config), false));
+        assert!(during_rescan.has_loaded_fonts());
+        assert!(during_rescan.font_discovery_pending());
+        assert!(Arc::ptr_eq(
+            &first.snapshot.fonts,
+            &during_rescan.snapshot.fonts
+        ));
+        assert_eq!(
+            during_rescan.shape_row(&[SmolStr::new("क")], &[CellAttrs::empty()])[0].font_id,
+            FontId::Face(1)
+        );
+        let (during_pending, during_work) = during_work.expect("rescanning keeps pending work");
+        let BackgroundWork::Scan(during_slot) = &during_work else {
+            panic!("launch during rescan must await the in-flight scan");
+        };
+        assert!(Arc::ptr_eq(&rescan_slot, during_slot));
+
+        let rescan_pending = Arc::new(FontLoad::default());
+        finish_font_load(
+            &rescan_pending,
+            &cache,
+            BackgroundWork::Scan(rescan_slot),
+            Some(config),
+            || installed,
+        );
+        finish_font_load(&during_pending, &cache, during_work, Some(config), || {
+            panic!("shared rescan must run only once")
+        });
+
+        let metrics = (
+            during_rescan.display.cell_width,
+            during_rescan.display.cell_height,
+        );
+        assert!(during_rescan.sync_loaded_fonts());
+        assert!(!during_rescan.font_discovery_pending());
+        assert!(during_rescan.has_loaded_fonts());
+        assert!(!Arc::ptr_eq(
+            &first.snapshot.fonts,
+            &during_rescan.snapshot.fonts
+        ));
+        assert_eq!(
+            indices(&mut during_rescan),
+            [FontId::Face(1), FontId::System(0), FontId::System(1)]
+        );
+        assert_eq!(
+            (
+                during_rescan.display.cell_width,
+                during_rescan.display.cell_height
+            ),
+            metrics
+        );
+        assert!(!during_rescan.sync_loaded_fonts());
+        assert_eq!(
+            indices(&mut first),
+            [FontId::Face(1), FontId::System(0), FontId::Missing]
+        );
+
+        // Launches after rescan complete synchronously with the refreshed set.
+        let (mut after_rescan, work) =
+            launch_from_plan(plan_font_load(&cache, Some(config), false));
+        assert!(work.is_none());
+        assert!(after_rescan.has_loaded_fonts());
+        assert!(!after_rescan.font_discovery_pending());
+        assert!(Arc::ptr_eq(
+            &during_rescan.snapshot.fonts,
+            &after_rescan.snapshot.fonts
+        ));
+        assert_eq!(
+            indices(&mut after_rescan),
+            [FontId::Face(1), FontId::System(0), FontId::System(1)]
         );
     }
 
@@ -736,12 +967,30 @@ mod tests {
         database.push_face_info(fixture_face("Primary", 'A' as u16, false));
         database.push_face_info(fixture_face("Other", 'B' as u16, false));
         let cache = Mutex::new(DatabaseCache::default());
-        let load = |config| {
-            let output = FontLoad::default();
-            load_fonts(&output, &cache, Some(config), false, Instant::now, || {
-                database.clone()
-            });
-            output.fonts.into_inner().unwrap()
+        let load = |config| match plan_font_load(&cache, Some(config), false) {
+            FontLoadPlan::Ready(fonts) => fonts,
+            FontLoadPlan::Prepare { discovery } => {
+                let output = FontLoad::default();
+                finish_font_load(
+                    &output,
+                    &cache,
+                    BackgroundWork::Prepare(discovery),
+                    Some(config),
+                    || panic!("cached database must not be scanned again"),
+                );
+                output.fonts.into_inner().unwrap()
+            }
+            FontLoadPlan::Scan { scan, .. } => {
+                let output = FontLoad::default();
+                finish_font_load(
+                    &output,
+                    &cache,
+                    BackgroundWork::Scan(scan),
+                    Some(config),
+                    || database.clone(),
+                );
+                output.fonts.into_inner().unwrap()
+            }
         };
         let first = thread::scope(|scope| {
             let worker = scope.spawn(|| load("Primary"));

@@ -8,6 +8,8 @@ use std::sync::OnceLock;
 use std::thread;
 
 use arc_swap::ArcSwap;
+#[cfg(feature = "system-fonts")]
+pub(crate) use discovery::FontLoadStart;
 #[cfg(all(test, feature = "system-fonts"))]
 pub(crate) use discovery::NERD_SYMBOL_FAMILY;
 #[cfg(all(test, feature = "system-fonts"))]
@@ -17,7 +19,9 @@ pub(crate) use discovery::load_fonts_from_database;
 #[cfg(all(test, feature = "system-fonts"))]
 pub(crate) use discovery::nerd_symbol_family_priority;
 #[cfg(feature = "system-fonts")]
-pub(crate) use discovery::start_background_font_load;
+pub(crate) use discovery::start_font_load;
+#[cfg(feature = "system-fonts")]
+pub(crate) use discovery::start_font_rescan;
 use fallback::SystemFonts;
 use harfrust::Font;
 use log::warn;
@@ -239,7 +243,6 @@ impl FontSet {
 #[derive(Default)]
 pub(crate) struct FontLoad {
     pub(crate) fonts: OnceLock<Arc<FontSet>>,
-    pub(crate) cached_fonts: OnceLock<Arc<FontSet>>,
     waiters: ArcSwap<Vec<thread::Thread>>,
 }
 
@@ -257,19 +260,8 @@ impl FontLoad {
         });
         // Register before checking so a concurrent publication cannot be
         // missed.
-        if self.fonts.get().is_some() || self.cached_fonts.get().is_some() {
+        if self.fonts.get().is_some() {
             thread.unpark();
-        }
-    }
-
-    #[cfg(feature = "system-fonts")]
-    pub(super) fn publish_cached(
-        &self,
-        fonts: Arc<FontSet>,
-    ) {
-        let _ = self.cached_fonts.set(fonts);
-        for waiter in self.waiters.load().iter() {
-            waiter.unpark();
         }
     }
 

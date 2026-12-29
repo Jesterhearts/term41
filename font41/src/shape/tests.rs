@@ -238,8 +238,10 @@ fn system_font_coverage_misses_preserve_pending_and_monochrome_fallback() {
 #[cfg(feature = "system-fonts")]
 fn a_ligature_cannot_take_cells_from_another_face_or_foreground() {
     let mut fonts = FontSystem::new(Some("Noto Serif".into()), 18.0, 1);
-    fonts.discovery.pending_fonts.as_ref().unwrap().fonts.wait();
-    assert!(fonts.sync_loaded_fonts());
+    if let Some(pending) = fonts.discovery.pending_fonts.as_ref() {
+        pending.fonts.wait();
+        assert!(fonts.sync_loaded_fonts());
+    }
     let cells = [SmolStr::new("f"), SmolStr::new("i")];
     let plain = [CellAttrs::empty(); 2];
     for (attrs, colors) in [

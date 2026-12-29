@@ -442,6 +442,22 @@ pub struct RasterContext {
     supersample: u32,
 }
 
+fn initial_font_set() -> &'static Arc<loader::FontSet> {
+    // New windows can share rasters before discovery publishes the first set.
+    static INITIAL: LazyLock<Arc<loader::FontSet>> = LazyLock::new(Arc::default);
+    &INITIAL
+}
+
+fn embedded_font() -> &'static Arc<loader::LoadedFont> {
+    static EMBEDDED: LazyLock<Arc<loader::LoadedFont>> = LazyLock::new(|| {
+        Arc::new(
+            loader::load_font(Arc::new(FAIRFAX_HD), 0, false, false)
+                .expect("Failed to load embedded font"),
+        )
+    });
+    &EMBEDDED
+}
+
 impl FontSystem {
     /// Combine with `GlyphCacheKey` and the applicable downloaded glyph
     /// definitions.
@@ -475,7 +491,8 @@ impl FontSystem {
         )
     }
 
-    /// Create a font system and start asynchronous system-font loading.
+    /// Create a font system, reusing a cached font set when available and
+    /// otherwise starting asynchronous system-font loading.
     ///
     /// Until a font set is installed, shaping uses the embedded Fairfax HD
     /// fallback. Invalid sizes use 24 pixels; supersampling is clamped to
@@ -486,8 +503,17 @@ impl FontSystem {
         font_size: f32,
         supersample: u32,
     ) -> Self {
-        let pending_fonts = loader::start_background_font_load(fonts_config.clone(), false);
-        Self::with_pending_fonts(fonts_config, font_size, supersample, pending_fonts)
+        let (initial_fonts, pending_fonts) = match loader::start_font_load(fonts_config.clone()) {
+            loader::FontLoadStart::Ready(fonts) => (Some(fonts), None),
+            loader::FontLoadStart::Pending { initial, pending } => (initial, Some(pending)),
+        };
+        Self::with_fonts(
+            fonts_config,
+            font_size,
+            supersample,
+            initial_fonts,
+            pending_fonts,
+        )
     }
 
     /// Start with Fairfax HD alone. No discovery or worker is started.
@@ -496,44 +522,39 @@ impl FontSystem {
         font_size: f32,
         supersample: u32,
     ) -> Self {
-        Self::with_pending_fonts(
+        Self::with_fonts(
             #[cfg(feature = "system-fonts")]
             None,
             font_size,
             supersample,
-            None::<loader::PendingFonts>,
+            None,
+            None,
         )
     }
 
-    fn with_pending_fonts(
+    fn with_fonts(
         #[cfg(feature = "system-fonts")] fonts_config: Option<String>,
         font_size: f32,
         supersample: u32,
-        pending_fonts: impl Into<Option<loader::PendingFonts>>,
+        initial_fonts: Option<Arc<loader::FontSet>>,
+        pending_fonts: Option<loader::PendingFonts>,
     ) -> Self {
-        // New windows can share rasters before discovery publishes the first
-        // set.
-        static INITIAL: LazyLock<Arc<loader::FontSet>> = LazyLock::new(Arc::default);
-        static EMBEDDED: LazyLock<Arc<loader::LoadedFont>> = LazyLock::new(|| {
-            Arc::new(
-                loader::load_font(Arc::new(FAIRFAX_HD), 0, false, false)
-                    .expect("Failed to load embedded font"),
-            )
-        });
-
         let font_size = if valid_font_size(font_size) {
             font_size
         } else {
             log::warn!("Invalid font size {font_size}; using {DEFAULT_FONT_SIZE}");
             DEFAULT_FONT_SIZE
         };
+        let fonts = initial_fonts.unwrap_or_else(|| initial_font_set().clone());
+        let fallback_revision = fonts.system.revision();
         let mut font_system = Self {
             snapshot: FontSnapshot {
-                final_font: EMBEDDED.clone(),
-                fonts: INITIAL.clone(),
+                final_font: embedded_font().clone(),
+                fonts,
             },
             discovery: DiscoveryState {
-                pending_fonts: pending_fonts.into(),
+                pending_fonts,
+                fallback_revision,
                 #[cfg(feature = "system-fonts")]
                 fonts_config,
                 ..Default::default()
@@ -647,10 +668,7 @@ impl FontSystem {
             return;
         }
         if self.discovery.fonts_config != fonts_config {
-            self.discovery.pending_fonts = Some(loader::start_background_font_load(
-                fonts_config.clone(),
-                true,
-            ));
+            self.discovery.pending_fonts = Some(loader::start_font_rescan(fonts_config.clone()));
             self.discovery.fonts_config = fonts_config;
             self.wake_when_fonts_ready(std::thread::current());
         }
@@ -711,12 +729,8 @@ impl FontSystem {
     /// Whether this context has installed a font set from the loader. A cached
     /// set is enough to begin laying out the window during a background scan.
     pub fn has_loaded_fonts(&self) -> bool {
-        self.discovery.pending_fonts.as_ref().is_none_or(|pending| {
-            pending
-                .cached_fonts
-                .get()
-                .is_some_and(|cached| Arc::ptr_eq(cached, &self.snapshot.fonts))
-        })
+        self.discovery.pending_fonts.is_none()
+            || !Arc::ptr_eq(&self.snapshot.fonts, initial_font_set())
     }
 
     /// Install discovered fonts and fallback results at a frame boundary.
@@ -745,15 +759,10 @@ impl FontSystem {
         let Some(pending) = &self.discovery.pending_fonts else {
             return false;
         };
-        let fonts = if let Some(fonts) = pending.fonts.get() {
-            let fonts = fonts.clone();
-            self.discovery.pending_fonts = None;
-            fonts
-        } else if let Some(fonts) = pending.cached_fonts.get() {
-            fonts.clone()
-        } else {
+        let Some(fonts) = pending.fonts.get().cloned() else {
             return false;
         };
+        self.discovery.pending_fonts = None;
         if Arc::ptr_eq(&self.snapshot.fonts, &fonts) {
             return false;
         }

@@ -122,8 +122,8 @@ fn double_width_outline_has_independent_coverage_at_each_output_pixel() {
 
 #[test]
 fn ready_fonts_wait_for_sync_and_do_not_change_other_instances() {
-    let mut first = FontSystem::new(None, 18.0, 1);
-    let mut second = FontSystem::new(None, 18.0, 1);
+    let mut first = FontSystem::embedded(18.0, 1);
+    let mut second = FontSystem::embedded(18.0, 1);
     let pending = Arc::new(loader::FontLoad::default());
     first.discovery.pending_fonts = Some(pending.clone());
     second.discovery.pending_fonts = None;
@@ -183,8 +183,8 @@ fn ready_fonts_wait_for_sync_and_do_not_change_other_instances() {
 
 #[test]
 fn equal_local_generations_can_have_different_rasters() {
-    let mut first = FontSystem::new(None, 18.0, 1);
-    let mut second = FontSystem::new(None, 18.0, 1);
+    let mut first = FontSystem::embedded(18.0, 1);
+    let mut second = FontSystem::embedded(18.0, 1);
     assert!(first.raster_context() == second.raster_context());
     second.snapshot.fonts = Arc::new(loader::FontSet::default());
     assert_eq!(first.font_generation(), second.font_generation());
@@ -249,7 +249,7 @@ fn invalid_font_sizes_and_dpi_scales_leave_metrics_intact() {
 
 #[test]
 fn fork_shares_font_loading_but_installs_at_independent_boundaries() {
-    let mut first = FontSystem::new(None, 18.0, 1);
+    let mut first = FontSystem::embedded(18.0, 1);
     let pending = Arc::new(loader::FontLoad::default());
     first.discovery.pending_fonts = Some(pending.clone());
     let mut second = first.fork();
@@ -533,7 +533,7 @@ fn fixture_system(
     db: fontdb::Database,
     configured: Option<&str>,
 ) -> FontSystem {
-    let mut fonts = FontSystem::new(None, 18.0, 1);
+    let mut fonts = FontSystem::embedded(18.0, 1);
     let pending = Arc::new(loader::FontLoad::default());
     assert!(
         pending

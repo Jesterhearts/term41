@@ -359,18 +359,40 @@ mod tests {
         configuration.settle_fonts(&mut size, config.clone());
         assert!(!size.can_fit_fonts);
 
-        // A new PTY window can still fit the final metrics after it settles.
+        // A new PTY window with fonts already loaded does not refit later.
         let mut configuration = test_configuration(Instant::now());
         configuration.prepared.start = WindowStart::Shell;
+        configuration.prepared.window.font_system = FontSystem::embedded(config.font_size, 1);
         let mut size = StartupSize::new(dimensions, dimensions);
         configuration.settle_fonts(&mut size, config.clone());
+        assert!(!size.can_fit_fonts);
+
+        // A new PTY window with pending discovery can still fit the final
+        // metrics after it settles.
+        let mut configuration = test_configuration(Instant::now());
+        configuration.prepared.start = WindowStart::Shell;
+        let pending_fonts = Some("term41-pending-discovery-test-font".to_owned());
+        std::sync::Arc::make_mut(&mut configuration.prepared.window.config).fonts =
+            pending_fonts.clone();
+        configuration.prepared.window.font_system =
+            FontSystem::new(pending_fonts.clone(), config.font_size, 1);
+        assert!(
+            configuration
+                .prepared
+                .window
+                .font_system
+                .font_discovery_pending()
+        );
+        let pending_config = configuration.prepared.window.config.clone();
+        let mut size = StartupSize::new(dimensions, dimensions);
+        configuration.settle_fonts(&mut size, pending_config.clone());
         assert!(size.can_fit_fonts);
 
         configuration.settle_fonts(
             &mut size,
             config41::Config {
-                font_size: config.font_size + 1.0,
-                ..(*config).clone()
+                font_size: pending_config.font_size + 1.0,
+                ..(*pending_config).clone()
             }
             .into(),
         );
