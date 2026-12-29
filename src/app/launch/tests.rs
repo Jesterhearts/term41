@@ -761,7 +761,7 @@ pub(super) fn test_configuration(now: Instant) -> WindowConfiguration {
         None,
         wallpaper_test_events(),
     );
-    WindowConfiguration::new(prepared, InitialSizing::Complete, 1.0, now)
+    WindowConfiguration::new(prepared, ConfigureWait::Ready, 1.0, now)
 }
 
 fn wallpaper_test_events() -> WindowEventSender {
@@ -1230,7 +1230,7 @@ fn running_test_shell() -> (
 fn closing_a_configuring_window_releases_the_shell_without_publishing_it() {
     let (_dir, prepared, shell, replies) = running_test_shell();
     let now = Instant::now();
-    let mut config = WindowConfiguration::new(prepared, InitialSizing::Complete, 1.0, now);
+    let mut config = WindowConfiguration::new(prepared, ConfigureWait::Ready, 1.0, now);
     config.shell = Some(shell);
     let phase = WindowLaunchPhase::Configuring(Box::new(config));
     let (events, _) = mpsc::channel();

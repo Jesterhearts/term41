@@ -166,9 +166,9 @@ pub(crate) fn present_startup_frame(
             return finish_software_presentation(&mut host.startup, window, delay);
         }
     };
-    if presenter.painter_mut().sync_loaded_fonts() && host.startup.release_tx.is_none() {
-        host.render.thread_handle.notify();
-    }
+    // Keep the software presenter on its current font fork until RenderHost
+    // installs loaded fonts and sends SoftwareRendererUpdate::Layout, so
+    // startup painting and PTY/input coordinates stay on the same font metrics.
     let Some(tab) = host.input.endpoints.get(&tab_id) else {
         return false;
     };

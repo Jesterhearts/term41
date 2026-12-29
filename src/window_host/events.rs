@@ -309,6 +309,7 @@ impl WindowHost {
                 cell_height,
                 gutter,
             } => {
+                let mut requested_resize = false;
                 if let Some(initial) = self.metrics.initial_size.take()
                     && let Some(window) = &self.window
                     && <(u32, u32)>::from(window.inner_size()) == initial
@@ -321,7 +322,17 @@ impl WindowHost {
                         cell_height,
                         gutter,
                     );
-                    self.request_inner_size((width, height).into());
+                    let target = Self::fit_window_size(
+                        window,
+                        (width, height).into(),
+                        window.scale_factor(),
+                    );
+                    if target != window.inner_size() {
+                        requested_resize = self.request_inner_size(target);
+                    }
+                }
+                if !requested_resize {
+                    super::interaction::send(&self.render, RenderEvent::InitialFontResizeDeclined);
                 }
             }
             WindowMessage::ShowToast(message) => {

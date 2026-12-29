@@ -123,24 +123,40 @@ valid_grid_size() {
 }
 
 check_grid() {
+    dir=$1
+    mode=$2
     attempt=0
-    while [ ! -f "$1/settled-size" ] && [ "$attempt" -lt 50 ]; do
+    while [ ! -f "$dir/settled-size" ] && [ "$attempt" -lt 50 ]; do
         attempt=$((attempt + 1))
         sleep 0.1
     done
-    if [ ! -f "$1/settled-size" ]; then
-        echo "Timed out waiting for a settled PTY size in $1" >&2
+    if [ ! -f "$dir/settled-size" ]; then
+        echo "Timed out waiting for a settled PTY size in $dir" >&2
         cat "$work/term41.log" >&2
         exit 1
     fi
-    if ! valid_grid_size "$1/initial-size" || ! valid_grid_size "$1/settled-size" ||
-        ! cmp "$1/initial-size" "$1/settled-size"; then
-        echo "Invalid or inconsistent PTY sizes in $1" >&2
-        cat "$1/initial-size" "$1/settled-size" "$work/term41.log" >&2
+    if ! valid_grid_size "$dir/initial-size" || ! valid_grid_size "$dir/settled-size"; then
+        echo "Invalid PTY sizes in $dir" >&2
+        cat "$dir/initial-size" "$dir/settled-size" "$work/term41.log" >&2
+        exit 1
+    fi
+    initial=$(cat "$dir/initial-size")
+    settled=$(cat "$dir/settled-size")
+    if [ "$initial" = "24 80" ] || [ "$settled" = "24 80" ]; then
+        echo "Expected tiled Wayland PTY size instead of default 24 80 in $dir" >&2
+        cat "$dir/initial-size" "$dir/settled-size" "$work/term41.log" >&2
+        exit 1
+    fi
+    if [ "$mode" = exact ] && [ "$initial" != "$settled" ]; then
+        echo "Inconsistent PTY sizes in $dir" >&2
+        cat "$dir/initial-size" "$dir/settled-size" "$work/term41.log" >&2
         exit 1
     fi
 }
-check_grid "$work"
+# Cold start does not block shell launch on background system font discovery, so
+# a tiled window can resize once after system fonts load. Both sizes must still
+# reflect Sway's tiled configure rather than the unconfigured 24 80 default.
+check_grid "$work" tiled
 if [ ! -d "$work/state/term41/logs" ]; then
     echo 'Term41 did not create its isolated log directory' >&2
     cat "$work/term41.log" >&2
@@ -148,6 +164,8 @@ if [ ! -d "$work/state/term41/logs" ]; then
 fi
 mkdir "$work/forwarded"
 TERM41_TEST_GRID_DIR="$work/forwarded" timeout 15 "$term41"
-check_grid "$work/forwarded"
+# Forwarded launches reuse the host's cached font discovery, so the tiled grid
+# must already match its settled size when the child starts.
+check_grid "$work/forwarded" exact
 swaymsg -t get_tree -r | jq -e --argjson pid "$terminal" --arg app_id "$expected_app_id" \
     '[.. | objects | select(.pid == $pid and .app_id != null) | .app_id] == [$app_id, $app_id]' >/dev/null

@@ -142,6 +142,7 @@ pub(crate) enum RenderEvent {
         height: u32,
     },
     ReconcileActiveGrid,
+    InitialFontResizeDeclined,
     Action(RenderAction),
     SpawnNewTab {
         launch: session::SessionLaunch,
@@ -300,6 +301,21 @@ pub struct RenderHost {
     window: Option<Arc<Window>>,
 }
 
+const INITIAL_FONT_RESIZE_TIMEOUT: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitialFontFit {
+    /// No startup font fit is pending.
+    Inactive,
+    /// Waiting for initial font discovery to finish so `WindowHost` can resize
+    /// the opening window to the configured grid.
+    PendingDiscovery,
+    /// Sent `WindowMessage::InitialFontMetrics` and deferred the PTY grid sync
+    /// until `WindowHost` confirms the resized window, declines the resize, or
+    /// this fallback deadline expires.
+    WaitingForWindowResize(Instant),
+}
+
 struct SessionState {
     render_updates: Vec<SessionRenderUpdate>,
     event_rx: mpsc::Receiver<RenderEvent>,
@@ -328,7 +344,7 @@ struct SessionState {
     /// Monotonic counter for real window/grid changes. Tabs record the last
     /// epoch they were resized to so activation can reconcile stale tabs.
     window_resize_epoch: u64,
-    initial_font_pitch: Option<(u32, u32)>,
+    initial_font_fit: InitialFontFit,
 
     render_thread_handle: Arc<term41::RenderWake>,
 
@@ -412,7 +428,7 @@ impl RenderHost {
                 script_presentation,
                 window_size: (0, 0),
                 window_resize_epoch: 0,
-                initial_font_pitch: None,
+                initial_font_fit: InitialFontFit::Inactive,
                 render_thread_handle,
                 wallpaper_paste: None,
                 pasted_background_generation: None,
@@ -453,10 +469,11 @@ impl RenderHost {
             .dpi_scale
             .unwrap_or_else(|| window.scale_factor() as f32);
         self.session.font_system.set_scale_factor(scale);
-        self.session.initial_font_pitch = fit_initial_fonts.then_some((
-            self.session.font_system.cell_width(),
-            self.session.font_system.cell_height(),
-        ));
+        self.session.initial_font_fit = if fit_initial_fonts {
+            InitialFontFit::PendingDiscovery
+        } else {
+            InitialFontFit::Inactive
+        };
         self.session.sync_input_state();
 
         let initial_size = window.inner_size();
@@ -517,12 +534,14 @@ impl RenderHost {
         let session = &mut self.session;
         // A notification posted after the event drain belongs to the next tick.
         let redraw_requested = session.render_thread_handle.take_redraw();
+        let font_generation = session.font_system.font_generation();
         let mut target = FrameTarget::Software(&mut self.software);
         if !run_session_tick(session, &mut target) {
             return false;
         }
 
-        let fonts_changed = session.sync_loaded_font_metrics();
+        let fonts_changed = session.sync_loaded_font_metrics()
+            || session.font_system.font_generation() != font_generation;
         apply_render_updates(session, &mut target);
         self.software.finish_background_load(&session.proxy);
         let redraw = redraw_requested || fonts_changed;
@@ -556,6 +575,7 @@ fn wait_for_work(
     match frame_wait
         .into_iter()
         .chain(session.tab_launch_wait())
+        .chain(session.initial_font_fit_wait())
         .min()
     {
         Some(duration) => std::thread::park_timeout(duration),
@@ -954,6 +974,7 @@ impl SessionState {
         }
 
         self.apply_config_change(self.config_reload.take());
+        self.expire_initial_font_fit();
         true
     }
 
@@ -1265,33 +1286,80 @@ impl SessionState {
         self.should_exit
     }
 
+    fn initial_font_fit_wait(&self) -> Option<Duration> {
+        match self.initial_font_fit {
+            InitialFontFit::WaitingForWindowResize(deadline) => {
+                Some(deadline.saturating_duration_since(Instant::now()))
+            }
+            InitialFontFit::Inactive | InitialFontFit::PendingDiscovery => None,
+        }
+    }
+
+    fn waiting_for_initial_font_resize(&self) -> bool {
+        matches!(
+            self.initial_font_fit,
+            InitialFontFit::WaitingForWindowResize(_)
+        )
+    }
+
+    pub(super) fn initial_font_fit_expired(&self) -> bool {
+        matches!(
+            self.initial_font_fit,
+            InitialFontFit::WaitingForWindowResize(deadline) if Instant::now() >= deadline
+        )
+    }
+
+    fn finish_initial_font_fit(&mut self) {
+        self.initial_font_fit = InitialFontFit::Inactive;
+        if !self.sync_loaded_font_metrics() {
+            self.sync_tab_font_dimensions();
+        }
+    }
+
+    fn expire_initial_font_fit(&mut self) {
+        if self.initial_font_fit_expired() {
+            self.finish_initial_font_fit();
+        }
+    }
+
     fn sync_loaded_font_metrics(&mut self) -> bool {
-        let generation = self.font_system.font_generation();
-        let changed = self.font_system.sync_loaded_fonts();
-        let cell_width = self.font_system.cell_width();
-        let cell_height = self.font_system.cell_height();
-        // A cached set can change the pitch before discovery finishes. Compare
-        // the final pitch to the one used to size the window.
-        if !self.font_system.font_discovery_pending()
-            && let Some(initial_pitch) = self.initial_font_pitch.take()
-            && initial_pitch != (cell_width, cell_height)
-        {
+        if self.waiting_for_initial_font_resize() {
+            return false;
+        }
+        if self.initial_font_fit == InitialFontFit::PendingDiscovery {
+            let mut probe = self.font_system.fork();
+            probe.sync_loaded_fonts();
+            if probe.font_discovery_pending() {
+                return false;
+            }
+            let cell_width = probe.cell_width();
+            let cell_height = probe.cell_height();
+            let pitch_changed = (cell_width, cell_height)
+                != (
+                    self.font_system.cell_width(),
+                    self.font_system.cell_height(),
+                );
+            // Once initial discovery finishes, let WindowHost check whether the
+            // opening window still needs to resize for the final font metrics.
             self.proxy.send_event(WindowMessage::InitialFontMetrics {
                 cell_width,
                 cell_height,
                 gutter: self.config.gutter,
             });
-        }
-        if !changed {
-            return false;
-        }
-        if generation == self.font_system.font_generation() {
-            // Fallback only changes text choices. The software presenter
-            // installs the shared results on its next redraw.
-            for tab in &self.tabs {
-                view41::sync::sync_font_coverage(&mut tab.terminal.lock(), &self.font_system);
+            if pitch_changed {
+                // Keep self.font_system on the provisional metrics until
+                // WindowHost confirms or declines the resize (or the fallback
+                // deadline expires) so the window size, PTY grid, glyphs, and
+                // input cell coordinates stay mutually consistent.
+                self.initial_font_fit = InitialFontFit::WaitingForWindowResize(
+                    Instant::now() + INITIAL_FONT_RESIZE_TIMEOUT,
+                );
+                return false;
             }
-            return true;
+            self.initial_font_fit = InitialFontFit::Inactive;
+        }
+        if !self.font_system.sync_loaded_fonts() {
+            return false;
         }
         self.render_updates
             .push(SessionRenderUpdate::ResetGlyphAtlas);
@@ -1318,11 +1386,20 @@ impl SessionState {
                     #[cfg(feature = "hardware-accelerated")]
                     self.render_updates
                         .push(SessionRenderUpdate::Resize(size.0, size.1));
-                    self.notify_window_grid_changed();
+                    if self.waiting_for_initial_font_resize() {
+                        self.finish_initial_font_fit();
+                    } else {
+                        self.notify_window_grid_changed();
+                    }
                 }
             }
             RenderEvent::ReconcileActiveGrid => {
                 self.reconcile_active_tab_grid();
+            }
+            RenderEvent::InitialFontResizeDeclined => {
+                if self.waiting_for_initial_font_resize() {
+                    self.finish_initial_font_fit();
+                }
             }
             RenderEvent::Action(action) => {
                 self.run_action(*action);
@@ -1562,8 +1639,13 @@ impl SessionState {
         if self.config.dpi_scale.is_some() {
             return;
         }
+        let was_waiting = self.waiting_for_initial_font_resize();
         let generation = self.font_system.font_generation();
         self.font_system.set_scale_factor(scale_factor as f32);
+        if was_waiting {
+            self.initial_font_fit = InitialFontFit::Inactive;
+            self.font_system.sync_loaded_fonts();
+        }
         if self.font_system.font_generation() == generation {
             return;
         }
@@ -1890,7 +1972,7 @@ impl SessionState {
         // Resize once with both changes to avoid reflowing through a narrower
         // grid.
         if font_layout_changed {
-            self.initial_font_pitch = None;
+            self.initial_font_fit = InitialFontFit::Inactive;
             self.font_system.reload(
                 self.config.fonts.clone(),
                 self.config.font_size,
@@ -3297,9 +3379,7 @@ fn final_discovery_fits_to_the_window_startup_pitch() {
     }
     let cell_width = renderer.session.font_system.cell_width();
     let cell_height = renderer.session.font_system.cell_height();
-    // The installed pitch can match the last provisional pitch even when it
-    // differs from the pitch that sized the window.
-    renderer.session.initial_font_pitch = Some((cell_width + 1, cell_height));
+    renderer.session.initial_font_fit = InitialFontFit::PendingDiscovery;
     renderer.sync_loaded_font_metrics();
     renderer.sync_loaded_font_metrics();
 
@@ -3328,10 +3408,7 @@ fn final_discovery_fits_to_the_window_startup_pitch() {
 fn font_reload_cancels_a_pending_initial_fit() {
     let (mut window, _) = headless_host();
     let mut renderer = connect_renderer(&mut window, ViewId(1));
-    renderer.session.initial_font_pitch = Some((
-        renderer.session.font_system.cell_width(),
-        renderer.session.font_system.cell_height(),
-    ));
+    renderer.session.initial_font_fit = InitialFontFit::PendingDiscovery;
     let config = renderer.session.config.clone();
     let width = renderer.session.font_system.cell_width();
     renderer.apply_config(
@@ -3343,7 +3420,262 @@ fn font_reload_cancels_a_pending_initial_fit() {
     );
 
     assert!(renderer.session.font_system.cell_width() < width);
-    assert_eq!(renderer.session.initial_font_pitch, None);
+    assert_eq!(renderer.session.initial_font_fit, InitialFontFit::Inactive);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn initial_font_fit_defers_font_install_until_window_resize_or_rejection() {
+    let wait_for_discovery = |font_system: &FontSystem| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        font_system.wake_when_fonts_ready(std::thread::current());
+        loop {
+            let mut probe = font_system.fork();
+            probe.sync_loaded_fonts();
+            if !probe.font_discovery_pending() {
+                return (probe.cell_width(), probe.cell_height());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "font discovery did not finish");
+            std::thread::park_timeout(remaining);
+        }
+    };
+
+    let (mut window, messages) = headless_host();
+    let mut renderer = connect_renderer(&mut window, ViewId(1));
+    let tab_id = ViewId(1);
+    let (tab, _endpoint, _reader) = test_support::test_tab_pty(tab_id, "exec cat");
+    renderer.session.accept_startup_tabs(vec![tab]);
+    renderer.session.config.gutter = false;
+
+    // Prepare a real finished discovery whose loaded cell pitch differs from
+    // the provisional (8, 16) pitch currently backing the 80x24 window.
+    let pending_fonts = FontSystem::new(
+        Some("term41-deferred-install-resize-test-font".to_owned()),
+        24.0,
+        1,
+    );
+    let (loaded_w, loaded_h) = wait_for_discovery(&pending_fonts);
+    assert_ne!((loaded_w, loaded_h), (8, 16));
+    renderer.session.font_system = pending_fonts;
+    renderer
+        .session
+        .font_system
+        .set_cell_dimensions(8, 16)
+        .unwrap();
+    let old_tab_bar_h = renderer41::layout::tab_bar_height(16);
+    renderer.session.window_size = (80 * 8, 24 * 16 + old_tab_bar_h);
+    renderer.session.sync_tab_font_dimensions();
+    assert_eq!(
+        {
+            let term = renderer.session.tabs[0].terminal.lock();
+            (term.viewport().cols, term.viewport().rows)
+        },
+        (80, 24)
+    );
+
+    // Probing finished discovery sends InitialFontMetrics and enters
+    // WaitingForWindowResize without mutating self.font_system or resizing the
+    // PTY.
+    renderer.session.initial_font_fit = InitialFontFit::PendingDiscovery;
+    assert!(!renderer.sync_loaded_font_metrics());
+    assert!(matches!(
+        renderer.session.initial_font_fit,
+        InitialFontFit::WaitingForWindowResize(_)
+    ));
+    assert_eq!(
+        (
+            renderer.session.font_system.cell_width(),
+            renderer.session.font_system.cell_height(),
+        ),
+        (8, 16)
+    );
+    assert!(messages.try_iter().any(|message| matches!(
+        message,
+        AppEvent::Window(
+            _,
+            WindowMessage::InitialFontMetrics {
+                cell_width,
+                cell_height,
+                gutter: false,
+            }
+        ) if (cell_width, cell_height) == (loaded_w, loaded_h)
+    )));
+
+    // Duplicate resizes, tab activations, and unrelated grid reconciliations
+    // during the wait keep the provisional fonts and 80x24 grid intact.
+    renderer.handle_render_event(&RenderEvent::Resized {
+        width: renderer.session.window_size.0,
+        height: renderer.session.window_size.1,
+    });
+    let active_tab_bar_id = renderer
+        .session
+        .splits
+        .tab_id_for_pane(tab_id)
+        .expect("startup tab should belong to a split tab");
+    renderer.handle_render_event(&RenderEvent::SetActiveTab(active_tab_bar_id, 1));
+    renderer.handle_render_event(&RenderEvent::FocusPane(tab_id, 2));
+    renderer.handle_render_event(&RenderEvent::ReconcileActiveGrid);
+    assert!(matches!(
+        renderer.session.initial_font_fit,
+        InitialFontFit::WaitingForWindowResize(_)
+    ));
+    assert_eq!(
+        (
+            renderer.session.font_system.cell_width(),
+            renderer.session.font_system.cell_height(),
+        ),
+        (8, 16)
+    );
+    assert_eq!(
+        {
+            let term = renderer.session.tabs[0].terminal.lock();
+            (term.viewport().cols, term.viewport().rows)
+        },
+        (80, 24)
+    );
+
+    // Confirming the new window size installs the loaded fonts atomically with
+    // the resize and keeps the grid at 80x24 without an intermediate shrink.
+    let new_tab_bar_h = renderer41::layout::tab_bar_height(loaded_h);
+    renderer.handle_render_event(&RenderEvent::Resized {
+        width: 80 * loaded_w,
+        height: 24 * loaded_h + new_tab_bar_h,
+    });
+    assert_eq!(renderer.session.initial_font_fit, InitialFontFit::Inactive);
+    assert_eq!(
+        (
+            renderer.session.font_system.cell_width(),
+            renderer.session.font_system.cell_height(),
+        ),
+        (loaded_w, loaded_h)
+    );
+    assert_eq!(
+        {
+            let term = renderer.session.tabs[0].terminal.lock();
+            (term.viewport().cols, term.viewport().rows)
+        },
+        (80, 24)
+    );
+
+    // Declining the resize via InitialFontResizeDeclined installs the loaded
+    // fonts and reconciles the PTY against the current window size.
+    let decline_fonts = FontSystem::new(
+        Some("term41-deferred-install-decline-test-font".to_owned()),
+        32.0,
+        1,
+    );
+    let (decline_w, decline_h) = wait_for_discovery(&decline_fonts);
+    renderer.session.font_system = decline_fonts;
+    renderer
+        .session
+        .font_system
+        .set_cell_dimensions(loaded_w, loaded_h)
+        .unwrap();
+    renderer.session.initial_font_fit =
+        InitialFontFit::WaitingForWindowResize(Instant::now() + INITIAL_FONT_RESIZE_TIMEOUT);
+    renderer.handle_render_event(&RenderEvent::InitialFontResizeDeclined);
+    assert_eq!(renderer.session.initial_font_fit, InitialFontFit::Inactive);
+    assert_eq!(
+        (
+            renderer.session.font_system.cell_width(),
+            renderer.session.font_system.cell_height(),
+        ),
+        (decline_w, decline_h)
+    );
+    let expected_decline_grid = renderer41::layout::window_grid_dimensions(
+        &renderer.session.font_system,
+        false,
+        renderer.session.window_size,
+    );
+    assert_eq!(
+        {
+            let term = renderer.session.tabs[0].terminal.lock();
+            (term.viewport().cols, term.viewport().rows)
+        },
+        expected_decline_grid
+    );
+
+    // A queued resize confirmation wins over an already-expired deadline when
+    // sync_loaded_font_metrics() runs before session_tick().
+    let queued_fonts = FontSystem::new(
+        Some("term41-deferred-install-queued-test-font".to_owned()),
+        20.0,
+        1,
+    );
+    let (queued_w, queued_h) = wait_for_discovery(&queued_fonts);
+    let tab_bar_h_queued = renderer41::layout::tab_bar_height(queued_h);
+    renderer.session.font_system = queued_fonts;
+    renderer
+        .session
+        .font_system
+        .set_cell_dimensions(decline_w, decline_h)
+        .unwrap();
+    renderer.session.initial_font_fit = InitialFontFit::WaitingForWindowResize(Instant::now());
+    assert!(renderer.session.initial_font_fit_expired());
+    assert!(!renderer.sync_loaded_font_metrics());
+    window
+        .render
+        .event_tx
+        .send(RenderEvent::Resized {
+            width: 80 * queued_w,
+            height: 24 * queued_h + tab_bar_h_queued,
+        })
+        .unwrap();
+    assert!(renderer.session_tick());
+    assert_eq!(renderer.session.initial_font_fit, InitialFontFit::Inactive);
+    assert_eq!(
+        (
+            renderer.session.font_system.cell_width(),
+            renderer.session.font_system.cell_height(),
+        ),
+        (queued_w, queued_h)
+    );
+    assert_eq!(
+        {
+            let term = renderer.session.tabs[0].terminal.lock();
+            (term.viewport().cols, term.viewport().rows)
+        },
+        (80, 24)
+    );
+
+    // An expired fallback deadline with no queued resize installs the loaded
+    // fonts and reconciles in session_tick().
+    let expire_fonts = FontSystem::new(
+        Some("term41-deferred-install-expire-test-font".to_owned()),
+        32.0,
+        1,
+    );
+    let (expire_w, expire_h) = wait_for_discovery(&expire_fonts);
+    renderer.session.font_system = expire_fonts;
+    renderer
+        .session
+        .font_system
+        .set_cell_dimensions(queued_w, queued_h)
+        .unwrap();
+    renderer.session.initial_font_fit = InitialFontFit::WaitingForWindowResize(Instant::now());
+    assert!(renderer.session_tick());
+    assert_eq!(renderer.session.initial_font_fit, InitialFontFit::Inactive);
+    assert_eq!(renderer.session.initial_font_fit_wait(), None);
+    assert_eq!(
+        (
+            renderer.session.font_system.cell_width(),
+            renderer.session.font_system.cell_height(),
+        ),
+        (expire_w, expire_h)
+    );
+    let expected_expire_grid = renderer41::layout::window_grid_dimensions(
+        &renderer.session.font_system,
+        false,
+        renderer.session.window_size,
+    );
+    assert_eq!(
+        {
+            let term = renderer.session.tabs[0].terminal.lock();
+            (term.viewport().cols, term.viewport().rows)
+        },
+        expected_expire_grid
+    );
 }
 
 #[cfg(all(test, unix))]

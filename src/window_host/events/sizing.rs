@@ -55,25 +55,34 @@ pub(crate) fn initial_window_size(
     }
 }
 
+fn whole_logical_units(
+    pixels: u32,
+    scale: f64,
+) -> f64 {
+    // Wayland, XWayland, and AppKit size windows in integer logical units.
+    // Round up if the nearest representable extent would lose a row or column.
+    let logical = (f64::from(pixels) / scale).round();
+    if ((logical * scale).round() as u32) < pixels {
+        logical + 1.0
+    } else {
+        logical
+    }
+}
+
 fn whole_logical_extent(
     pixels: u32,
     scale: f64,
 ) -> u32 {
-    // Wayland uses integer logical dimensions. Round up if the nearest
-    // representable extent would lose a row or column.
-    let logical = (f64::from(pixels) / scale).round();
-    let to_pixels = |logical: f64| (logical * scale).round() as u32;
-    if to_pixels(logical) < pixels {
-        to_pixels(logical + 1.0)
-    } else {
-        to_pixels(logical)
-    }
+    (whole_logical_units(pixels, scale) * scale).round() as u32
 }
 
 fn fit_whole_logical_size(
     size: PhysicalSize<u32>,
     scale: f64,
 ) -> PhysicalSize<u32> {
+    if !scale.is_finite() || scale <= 1.0 {
+        return size;
+    }
     PhysicalSize::new(
         whole_logical_extent(size.width, scale),
         whole_logical_extent(size.height, scale),
@@ -93,16 +102,54 @@ impl WindowHost {
         }
     }
 
+    /// Round physical pixel sizes up to whole logical units on Linux and macOS
+    /// whenever `scale > 1.0`.
+    ///
+    /// Wayland and AppKit size windows in integer logical units, and XWayland
+    /// runs behind winit's X11 backend (even when `WAYLAND_DISPLAY` is unset)
+    /// and quantizes X11 windows to whole logical pixels on HiDPI compositors.
+    /// Rounding up uniformly on Linux/macOS is an intentional design choice:
+    /// it prevents XWayland from rounding an odd physical extent down (losing a
+    /// row or column) and avoids fragile XWayland probing or float-tolerance
+    /// resize matching. The accepted tradeoff on native Xorg at `scale > 1.0`
+    /// is up to one logical step of extra padding (which can widen extreme
+    /// sub-scale fixed-`dpi_scale` cells by at most one cell).
+    pub(crate) fn fit_platform_window_size(
+        size: PhysicalSize<u32>,
+        scale: f64,
+    ) -> PhysicalSize<u32> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            fit_whole_logical_size(size, scale)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = scale;
+            size
+        }
+    }
+
+    pub(crate) fn logical_window_size(
+        size: PhysicalSize<u32>,
+        scale: f64,
+    ) -> winit::dpi::LogicalSize<f64> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if scale.is_finite() && scale > 1.0 {
+            return winit::dpi::LogicalSize::new(
+                whole_logical_units(size.width, scale),
+                whole_logical_units(size.height, scale),
+            );
+        }
+        size.to_logical(scale)
+    }
+
     pub(crate) fn fit_window_size(
         window: &Window,
         size: PhysicalSize<u32>,
         scale: f64,
     ) -> PhysicalSize<u32> {
-        if Self::uses_whole_logical_pixels(window) {
-            fit_whole_logical_size(size, scale)
-        } else {
-            size
-        }
+        let _ = window;
+        Self::fit_platform_window_size(size, scale)
     }
 }
 
@@ -152,18 +199,23 @@ impl WindowHost {
     pub(crate) fn request_inner_size(
         &mut self,
         size: PhysicalSize<u32>,
-    ) {
+    ) -> bool {
         // An explicit size request takes precedence even if the window system
         // applies it later.
         self.metrics.initial_size = None;
-        let Some(window) = &self.window else { return };
+        let Some(window) = &self.window else {
+            return false;
+        };
         let size = Self::fit_window_size(window, size, window.scale_factor());
         // An immediate resize, such as on Wayland, may not emit Resized.
-        if let Some(applied) = window.request_inner_size(size)
-            && (self.metrics.window_size != applied.into() || applied != size)
-        {
-            self.handle_resize(applied);
+        if let Some(applied) = window.request_inner_size(size) {
+            let changed = self.metrics.window_size != applied.into();
+            if changed || applied != size {
+                self.handle_resize(applied);
+            }
+            return changed;
         }
+        true
     }
 
     pub(crate) fn update_monitor_size(
@@ -315,6 +367,12 @@ fn wayland_grid_resize_keeps_the_requested_size_after_backend_rounding() {
         fitted.to_logical::<u32>(scale).to_physical::<u32>(scale),
         fitted
     );
+    assert_eq!(
+        WindowHost::logical_window_size(fitted, scale).to_physical::<u32>(scale),
+        fitted
+    );
+    assert_eq!(fit_whole_logical_size(requested, 1.0), requested);
+    assert_eq!(fit_whole_logical_size(requested, f64::NAN), requested);
 }
 
 #[test]

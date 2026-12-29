@@ -26,11 +26,11 @@ use super::WindowPreparationRequest;
 use super::WindowRequester;
 use super::check_launch_surface;
 use super::expired_launch;
-use super::sizing::InitialSizing;
+use super::sizing::ConfigureWait;
 use super::sizing::StartupSize;
 use super::sizing::WindowConfiguration;
 use super::sizing::fitted_window_size;
-use super::sizing::requested_window_size;
+use super::sizing::initial_window_request;
 use super::start_window_preparation;
 use super::startup_input::StartupInput;
 use super::startup_input::can_replay_startup_input;
@@ -226,7 +226,7 @@ impl PendingWindow {
                     .needs_surface_commit();
                 match &mut self.phase {
                     WindowLaunchPhase::Configuring(config) => {
-                        let target = config.font_resize_target().or(config.scale_resize);
+                        let target = config.expected_resize();
                         if self.surface.size.resize(size, target) {
                             // Keep the existing startup buffer until there is
                             // content to paint at our requested size.
@@ -298,12 +298,10 @@ pub(super) fn create_pending_surface(
     let config = &prepared.window.config;
     let render_settings = RenderRestartSettings::from_config(config);
     prepared.window.font_system.sync_loaded_fonts();
-    let requested = requested_window_size(&prepared, None);
-    let sizing = if !prepared.window.font_system.has_loaded_fonts() && needs_session {
-        InitialSizing::WaitingForFonts
-    } else {
-        InitialSizing::Complete
-    };
+    let primary_scale = event_loop
+        .primary_monitor()
+        .map(|monitor| monitor.scale_factor());
+    let requested = initial_window_request(&prepared, primary_scale);
     let window = create_window(
         event_loop,
         requested,
@@ -375,8 +373,13 @@ pub(super) fn create_pending_surface(
     };
     // A maximization or async size request can still be pending. Wayland can
     // also send the tiled size after the first startup buffer maps the window.
-    let expect_configure =
-        needs_session && (scale_resize.is_some() || config.fullscreen || wayland);
+    let wait = if needs_session && (scale_resize.is_some() || config.fullscreen || wayland) {
+        ConfigureWait::Compositor {
+            expected_resize: scale_resize,
+        }
+    } else {
+        ConfigureWait::Ready
+    };
     #[cfg(target_os = "linux")]
     let x11_watch = if needs_session
         && ready.is_ok()
@@ -405,12 +408,8 @@ pub(super) fn create_pending_surface(
         x11_watch,
     };
     let now = Instant::now();
-    let mut configuration = WindowConfiguration::new(prepared, sizing, native_scale, now);
-    if expect_configure {
-        configuration.extend_settle_time(now);
-    }
+    let mut configuration = WindowConfiguration::new(prepared, wait, native_scale, now);
     configuration.shell = shell;
-    configuration.scale_resize = scale_resize;
     Ok((surface, configuration))
 }
 
@@ -772,12 +771,12 @@ impl LaunchState {
         now: Instant,
     ) -> Vec<WindowId> {
         self.pending_windows
-            .iter_mut()
+            .iter()
             .filter_map(|(&id, pending)| {
-                let WindowLaunchPhase::Configuring(config) = &mut pending.phase else {
+                let WindowLaunchPhase::Configuring(config) = &pending.phase else {
                     return None;
                 };
-                config.ready(&mut pending.surface, now).then_some(id)
+                config.ready(now).then_some(id)
             })
             .collect()
     }

@@ -360,7 +360,9 @@ impl HardwareDriver {
             let request = session.render_thread_handle.take_request();
             let fonts_changed = session.sync_loaded_font_metrics();
             apply_render_updates(session, &mut FrameTarget::Hardware(self));
+            let font_fit_expired = session.initial_font_fit_expired();
             if !fonts_changed
+                && !font_fit_expired
                 && let Some(ready) = self.pending_surface_ready(session, last_frame_time.elapsed())
             {
                 match pending_frame_action(request, deferred_snapshot, ready) {
@@ -383,6 +385,7 @@ impl HardwareDriver {
             last_frame_time = start;
             let wallpaper_only = !redraw
                 && !fonts_changed
+                && !font_fit_expired
                 && self.pending_tab.is_none()
                 && !session.config_reload.is_pending()
                 && !session.tab_launches.has_pending();

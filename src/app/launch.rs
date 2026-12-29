@@ -83,7 +83,7 @@ use winit::platform::wayland::ActiveEventLoopExtWayland;
 use winit::window::WindowId;
 
 #[cfg(test)]
-use self::sizing::InitialSizing;
+use self::sizing::ConfigureWait;
 #[cfg(test)]
 use self::sizing::WindowConfiguration;
 #[cfg(test)]
