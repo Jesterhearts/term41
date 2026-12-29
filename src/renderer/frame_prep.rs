@@ -54,15 +54,6 @@ pub(crate) struct WindowFrameSource<'a> {
     pub startup_grid: Option<(u32, u32)>,
 }
 
-pub(crate) struct PreparedWindowFrame {
-    pub terminal: PreparedTerminalFrame,
-    pub interaction: FramePresentationState,
-    snapshots: Vec<(ViewId, Arc<terminal41::TermSnapshot>)>,
-    id: ViewId,
-    route: Arc<session::SessionRoute>,
-    completion_popup: Option<(ViewId, (f32, f32, f32, f32))>,
-}
-
 pub(crate) struct PendingPaneFrame {
     pub(crate) id: ViewId,
     pub(crate) terminal: PreparedTerminalFrame,
@@ -127,7 +118,7 @@ impl PendingWindowFrame {
     }
 }
 
-pub(crate) struct SplitPaneSource<'a> {
+pub(crate) struct PaneFrameSource<'a> {
     pub(crate) source: WindowFrameSource<'a>,
     pub(crate) output: &'a Mutex<terminal41::TermSnapshotOutput>,
     pub(crate) rect: ViewRect,
@@ -142,7 +133,7 @@ pub(crate) struct PreparedPane {
     pub(crate) command_editor: Option<commands41::CommandLineView>,
 }
 
-pub(crate) struct PreparedSplitWindowFrame {
+pub(crate) struct PreparedWindowFrame {
     pub(crate) active_id: ViewId,
     pub(crate) panes: Vec<PreparedPane>,
     pub(crate) dividers: Vec<PaneDivider>,
@@ -205,80 +196,8 @@ pub(crate) fn collect_window_snapshots<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_window_frame(
-    source: WindowFrameSource<'_>,
-    snapshots: WindowSnapshots,
-    active_output: &Mutex<terminal41::TermSnapshotOutput>,
-    row_pitch: FrameRowPitch,
-    editing_tab: Option<ViewId>,
-    script_status: Option<(&StatusText, u64)>,
-    input: &Mutex<InputState>,
-    fonts: Option<&mut font41::FontSystem>,
-) -> PreparedWindowFrame {
-    // Scripts and startup sizing can take time. Use a newer active snapshot
-    // if it is ready, without waiting for a reader or the parser.
-    let refreshed = active_output
-        .try_lock()
-        .map(|mut output| output.read().clone());
-    let incoming = refreshed.as_ref().unwrap_or(&snapshots.active);
-    let mut terminal = prepare_window_terminal(incoming, &source, row_pitch, script_status);
-    let (mut interaction, hover_ctx, view_metrics, tab_bar_height) = {
-        let mut state = input.lock();
-        let hover = capture_url_hover(&state);
-        let (view_metrics, tab_bar_height) = capture_pane_metrics(&state);
-        let interaction = FramePresentationState::capture(
-            &mut state,
-            editing_tab,
-            terminal.image_tooltips_possible(),
-        );
-        (interaction, hover, view_metrics, tab_bar_height)
-    };
-    terminal.filter_interaction(&mut interaction);
-    let pane_rect = single_pane_rect(tab_bar_height, row_pitch);
-    let completion_popup = pane_rect.and_then(|rect| {
-        let resolved = interaction.overlays.resolve();
-        let chrome = resolved.resolve_chrome(
-            &terminal.scene.snapshot,
-            terminal.mode().is_frozen(),
-            interaction.tab_context_menu.as_ref().map(|_| ()),
-            interaction.gutter_popup.as_ref(),
-            interaction.command_editor.as_ref(),
-        );
-        let editor = chrome.completion_editor?;
-        completion_popup_rect(
-            &terminal.scene.snapshot,
-            terminal.captured_selection.as_deref(),
-            editor,
-            view_metrics,
-            rect,
-            fonts,
-        )
-        .map(|popup_rect| (source.id, popup_rect))
-    });
-    if let Some(ctx) = hover_ctx
-        && let Some(pane_rect) = pane_rect
-    {
-        terminal.hovered_link = resolve_hovered_link_for_pane(
-            &ctx,
-            pane_rect,
-            &terminal,
-            source.terminal,
-            completion_popup.map(|(_, rect)| rect),
-        );
-    }
-    PreparedWindowFrame {
-        terminal,
-        interaction,
-        snapshots: snapshots.tabs,
-        id: source.id,
-        route: source.route.clone(),
-        completion_popup,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn prepare_split_window_frame(
     active_id: ViewId,
-    pane_sources: &[SplitPaneSource<'_>],
+    pane_sources: &[PaneFrameSource<'_>],
     dividers: &[term41::split::Divider],
     snapshots: WindowSnapshots,
     cell_height: u32,
@@ -286,7 +205,7 @@ pub(crate) fn prepare_split_window_frame(
     script_status: Option<(&StatusText, u64)>,
     input: &Mutex<InputState>,
     fonts: Option<&mut font41::FontSystem>,
-) -> PreparedSplitWindowFrame {
+) -> PreparedWindowFrame {
     let mut panes = Vec::with_capacity(pane_sources.len());
     for pane in pane_sources {
         let refreshed = pane
@@ -322,7 +241,7 @@ pub(crate) fn prepare_split_window_frame(
     let (mut interaction, hover_ctx, view_metrics) = {
         let mut state = input.lock();
         let hover = capture_url_hover(&state);
-        let (view_metrics, _) = capture_pane_metrics(&state);
+        let view_metrics = capture_pane_metrics(&state);
         if editing_tab.is_some() {
             for pane in &mut panes {
                 if !pane.terminal.is_suspended_interaction() {
@@ -348,7 +267,7 @@ pub(crate) fn prepare_split_window_frame(
             interaction.overlays.image_hover_pointer = saved_hover;
         }
     }
-    // Split renderers paint completion candidates only for the focused pane,
+    // Renderers paint completion candidates only for the focused pane,
     // so compute and record the popup geometry for the focused pane alone.
     let completion_popup = panes.iter().find(|pane| pane.focused).and_then(|focused| {
         let resolved = interaction.overlays.resolve();
@@ -407,7 +326,7 @@ pub(crate) fn prepare_split_window_frame(
         .iter()
         .map(|divider| PaneDivider { rect: divider.rect })
         .collect();
-    PreparedSplitWindowFrame {
+    PreparedWindowFrame {
         active_id,
         panes,
         dividers,
@@ -485,53 +404,6 @@ impl PreparedWindowFrame {
             &self.interaction,
             splits,
             &self.snapshots,
-            self.id,
-            script_title,
-            surface_width,
-            cell,
-        )
-    }
-
-    pub(crate) fn chrome<'a>(
-        &'a self,
-        tabs: &'a [renderer41::TabBarEntry<'a>],
-        new_tab_text: smol_str::SmolStr,
-        maximized: bool,
-        focused: bool,
-    ) -> FrameChrome<'a> {
-        frame_chrome(&self.interaction, tabs, new_tab_text, maximized, focused)
-    }
-
-    pub(crate) fn into_pending(
-        self,
-        tab_bar: PresentedTabBar,
-    ) -> PendingWindowFrame {
-        PendingWindowFrame {
-            id: self.id,
-            panes: vec![PendingPaneFrame {
-                id: self.id,
-                terminal: self.terminal,
-                route: self.route,
-            }],
-            split_layout: term41::split::SplitLayout::default(),
-            tab_bar,
-            completion_popup: self.completion_popup,
-        }
-    }
-}
-
-impl PreparedSplitWindowFrame {
-    pub(crate) fn tabs<'a>(
-        &'a self,
-        splits: &TabSplits,
-        script_title: Option<&'a str>,
-        surface_width: u32,
-        cell: (u32, u32),
-    ) -> (PresentedTabBar, Vec<renderer41::TabBarEntry<'a>>) {
-        build_tab_bar_entries(
-            &self.interaction,
-            splits,
-            &self.snapshots,
             self.active_id,
             script_title,
             surface_width,
@@ -566,6 +438,13 @@ impl PreparedSplitWindowFrame {
         self,
         tab_bar: PresentedTabBar,
     ) -> PendingWindowFrame {
+        // Keep `SplitLayout::default()` on single-pane frames so mouse hit
+        // testing continues to distinguish single-pane windows from splits.
+        let split_layout = if self.panes.len() > 1 {
+            self.split_layout
+        } else {
+            term41::split::SplitLayout::default()
+        };
         PendingWindowFrame {
             id: self.active_id,
             panes: self
@@ -577,7 +456,7 @@ impl PreparedSplitWindowFrame {
                     route: pane.route,
                 })
                 .collect(),
-            split_layout: self.split_layout,
+            split_layout,
             tab_bar,
             completion_popup: self.completion_popup,
         }
@@ -647,10 +526,6 @@ pub(crate) fn commit_window_frame(
 
 #[derive(Clone, Copy)]
 pub(crate) enum FrameRowPitch {
-    Fit {
-        cell_height: u32,
-        surface_height: u32,
-    },
     FitPane {
         cell_height: u32,
         pane_height: u32,
@@ -667,15 +542,6 @@ impl FrameRowPitch {
         snapshot: &terminal41::TermSnapshot,
     ) -> f32 {
         match self {
-            Self::Fit {
-                cell_height,
-                surface_height,
-            } => renderer41::layout::FrameLayout::snapshot_row_pitch(
-                cell_height,
-                true,
-                surface_height,
-                snapshot,
-            ),
             Self::FitPane {
                 cell_height,
                 pane_height,
@@ -990,20 +856,12 @@ struct UrlHoverContext {
     view_metrics: view41::ViewMetrics,
 }
 
-fn capture_pane_metrics(state: &InputState) -> (view41::ViewMetrics, u32) {
-    let tab_bar_height = if state.tab_count == 0 {
-        0
-    } else {
-        renderer41::layout::tab_bar_height(state.cell_height)
-    };
-    (
-        view41::ViewMetrics {
-            cell_width: state.cell_width,
-            cell_height: state.cell_height,
-            gutter_width: state.gutter_width,
-        },
-        tab_bar_height,
-    )
+fn capture_pane_metrics(state: &InputState) -> view41::ViewMetrics {
+    view41::ViewMetrics {
+        cell_width: state.cell_width,
+        cell_height: state.cell_height,
+        gutter_width: state.gutter_width,
+    }
 }
 
 fn capture_url_hover(state: &InputState) -> Option<UrlHoverContext> {
@@ -1011,31 +869,11 @@ fn capture_url_hover(state: &InputState) -> Option<UrlHoverContext> {
     if state.cell_width == 0 || state.cell_height == 0 {
         return None;
     }
-    let (view_metrics, _) = capture_pane_metrics(state);
     Some(UrlHoverContext {
         pointer,
         modifiers: state.url_hover_modifiers,
-        view_metrics,
+        view_metrics: capture_pane_metrics(state),
     })
-}
-
-fn single_pane_rect(
-    tab_bar_height: u32,
-    row_pitch: FrameRowPitch,
-) -> Option<ViewRect> {
-    match row_pitch {
-        FrameRowPitch::Fit { surface_height, .. } => Some(ViewRect::new(
-            0,
-            tab_bar_height,
-            u32::MAX,
-            surface_height.saturating_sub(tab_bar_height),
-        )),
-        FrameRowPitch::FitPane { pane_height, .. } => {
-            Some(ViewRect::new(0, tab_bar_height, u32::MAX, pane_height))
-        }
-        #[cfg(test)]
-        _ => None,
-    }
 }
 
 fn hover_blocked_by_mouse_tracking(
@@ -1419,27 +1257,29 @@ fn ctrl_hover_underlines_plain_text_url_and_respects_mouse_tracking_and_detect_u
         ..Default::default()
     });
     let make_frame = |input: &Mutex<InputState>, snap: &Arc<terminal41::TermSnapshot>| {
-        let source = WindowFrameSource {
-            id: tab.id,
-            route: &tab.route,
-            terminal: &tab.terminal,
-            worker_failed: false,
-            startup_grid: None,
-        };
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
+        let output = Mutex::new(output);
+        let pane_sources = [PaneFrameSource {
+            source: WindowFrameSource {
+                id: tab.id,
+                route: &tab.route,
+                terminal: &tab.terminal,
+                worker_failed: false,
+                startup_grid: None,
+            },
+            output: &output,
+            rect: ViewRect::new(0, 0, 80 * 10, 24 * 20),
+        }];
         let snapshots = WindowSnapshots {
             tabs: vec![(tab.id, snap.clone())],
             active: snap.clone(),
         };
-        let (_, output) = terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
-        let output = Mutex::new(output);
         prepare_window_frame(
-            source,
+            tab.id,
+            &pane_sources,
+            &[],
             snapshots,
-            &output,
-            FrameRowPitch::Fit {
-                cell_height: 20,
-                surface_height: 24 * 20,
-            },
+            20,
             None,
             None,
             input,
@@ -1449,7 +1289,7 @@ fn ctrl_hover_underlines_plain_text_url_and_respects_mouse_tracking_and_detect_u
 
     // Without Ctrl held, no plain-text URL underline is produced.
     let without_ctrl = make_frame(&input, &snapshot);
-    assert_eq!(without_ctrl.terminal.hovered_link, None);
+    assert_eq!(without_ctrl.panes[0].terminal.hovered_link, None);
 
     // With Ctrl held (and !Alt), the hovered URL's visible span is underlined.
     input.lock().url_hover_modifiers = crate::window_host::UrlHoverModifiers {
@@ -1458,7 +1298,7 @@ fn ctrl_hover_underlines_plain_text_url_and_respects_mouse_tracking_and_detect_u
     };
     let with_ctrl = make_frame(&input, &snapshot);
     assert_eq!(
-        with_ctrl.terminal.hovered_link,
+        with_ctrl.panes[0].terminal.hovered_link,
         Some(vec![terminal41::HoveredUrlRow {
             screen_row: 0,
             start_col: 4,
@@ -1468,7 +1308,10 @@ fn ctrl_hover_underlines_plain_text_url_and_respects_mouse_tracking_and_detect_u
 
     // Disabling `detect_urls` suppresses the hover underline.
     input.lock().set_detect_urls(false);
-    assert_eq!(make_frame(&input, &snapshot).terminal.hovered_link, None);
+    assert_eq!(
+        make_frame(&input, &snapshot).panes[0].terminal.hovered_link,
+        None
+    );
     input.lock().set_detect_urls(true);
 
     // Under mouse tracking, Ctrl alone does not underline; Ctrl+Shift does.
@@ -1478,12 +1321,16 @@ fn ctrl_hover_underlines_plain_text_url_and_respects_mouse_tracking_and_detect_u
         Arc::new(terminal41::snapshot_terminal(&mut terminal))
     };
     assert_eq!(
-        make_frame(&input, &tracked_snapshot).terminal.hovered_link,
+        make_frame(&input, &tracked_snapshot).panes[0]
+            .terminal
+            .hovered_link,
         None
     );
     input.lock().url_hover_modifiers.shift = true;
     assert_eq!(
-        make_frame(&input, &tracked_snapshot).terminal.hovered_link,
+        make_frame(&input, &tracked_snapshot).panes[0]
+            .terminal
+            .hovered_link,
         Some(vec![terminal41::HoveredUrlRow {
             screen_row: 0,
             start_col: 4,
@@ -1495,31 +1342,33 @@ fn ctrl_hover_underlines_plain_text_url_and_respects_mouse_tracking_and_detect_u
     // fallback hover suppresses the underline rather than guessing whether
     // XTSHIFTESCAPE claimed Shift.
     let _busy = endpoint.terminal.lock();
-    let contended_source = WindowFrameSource {
-        id: tab.id,
-        route: &tab.route,
-        terminal: &tab.terminal,
-        worker_failed: false,
-        startup_grid: None,
-    };
+    let contended_sources = [PaneFrameSource {
+        source: WindowFrameSource {
+            id: tab.id,
+            route: &tab.route,
+            terminal: &tab.terminal,
+            worker_failed: false,
+            startup_grid: None,
+        },
+        output: &tab.snapshot_output,
+        rect: ViewRect::new(0, 0, 80 * 10, 24 * 20),
+    }];
     let contended_snapshots = WindowSnapshots {
         tabs: vec![(tab.id, tracked_snapshot.clone())],
         active: tracked_snapshot.clone(),
     };
     let contended = prepare_window_frame(
-        contended_source,
+        tab.id,
+        &contended_sources,
+        &[],
         contended_snapshots,
-        &tab.snapshot_output,
-        FrameRowPitch::Fit {
-            cell_height: 20,
-            surface_height: 24 * 20,
-        },
+        20,
         None,
         None,
         &input,
         None,
     );
-    assert_eq!(contended.terminal.hovered_link, None);
+    assert_eq!(contended.panes[0].terminal.hovered_link, None);
 }
 
 #[cfg(all(test, unix))]
@@ -1553,27 +1402,29 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
             },
             ..Default::default()
         });
-        let source = WindowFrameSource {
-            id: tab.id,
-            route: &tab.route,
-            terminal: &tab.terminal,
-            worker_failed: false,
-            startup_grid: None,
-        };
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
+        let output = Mutex::new(output);
+        let pane_sources = [PaneFrameSource {
+            source: WindowFrameSource {
+                id: tab.id,
+                route: &tab.route,
+                terminal: &tab.terminal,
+                worker_failed: false,
+                startup_grid: None,
+            },
+            output: &output,
+            rect: ViewRect::new(0, 0, 80 * 10, 24 * 20),
+        }];
         let snapshots = WindowSnapshots {
             tabs: vec![(tab.id, snap.clone())],
             active: snap.clone(),
         };
-        let (_, output) = terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
-        let output = Mutex::new(output);
         prepare_window_frame(
-            source,
+            tab.id,
+            &pane_sources,
+            &[],
             snapshots,
-            &output,
-            FrameRowPitch::Fit {
-                cell_height: 20,
-                surface_height: 24 * 20,
-            },
+            20,
             None,
             None,
             &input,
@@ -1584,7 +1435,7 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
     // Row 0 is scrolled into scrollback, so Ctrl-hover underlines it even
     // while mouse tracking is enabled.
     assert_eq!(
-        make_frame((55.0, 10.0), &scrolled_snapshot)
+        make_frame((55.0, 10.0), &scrolled_snapshot).panes[0]
             .terminal
             .hovered_link,
         Some(vec![terminal41::HoveredUrlRow {
@@ -1605,7 +1456,7 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
     );
     let live_row_y = 23.0 * 20.0 + 10.0;
     assert_eq!(
-        make_frame((55.0, live_row_y), &scrolled_snapshot)
+        make_frame((55.0, live_row_y), &scrolled_snapshot).panes[0]
             .terminal
             .hovered_link,
         None
@@ -1640,36 +1491,38 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
         },
         ..Default::default()
     });
-    let sticky_source = WindowFrameSource {
-        id: sticky_tab.id,
-        route: &sticky_tab.route,
-        terminal: &sticky_tab.terminal,
-        worker_failed: false,
-        startup_grid: None,
-    };
+    let (_, sticky_output) =
+        terminal41::terminal_snapshot_buffer(&mut sticky_endpoint.terminal.lock());
+    let sticky_output = Mutex::new(sticky_output);
+    let sticky_sources = [PaneFrameSource {
+        source: WindowFrameSource {
+            id: sticky_tab.id,
+            route: &sticky_tab.route,
+            terminal: &sticky_tab.terminal,
+            worker_failed: false,
+            startup_grid: None,
+        },
+        output: &sticky_output,
+        rect: ViewRect::new(0, 0, 80 * 10, 24 * 20),
+    }];
     let sticky_snapshots = WindowSnapshots {
         tabs: vec![(sticky_tab.id, sticky_snapshot.clone())],
         active: sticky_snapshot.clone(),
     };
-    let (_, sticky_output) =
-        terminal41::terminal_snapshot_buffer(&mut sticky_endpoint.terminal.lock());
-    let sticky_output = Mutex::new(sticky_output);
     let sticky_frame = prepare_window_frame(
-        sticky_source,
+        sticky_tab.id,
+        &sticky_sources,
+        &[],
         sticky_snapshots,
-        &sticky_output,
-        FrameRowPitch::Fit {
-            cell_height: 20,
-            surface_height: 24 * 20,
-        },
+        20,
         None,
         None,
         &sticky_input,
         None,
     );
-    assert!(sticky_frame.terminal.scene.snapshot.rows[0].sticky_prompt);
+    assert!(sticky_frame.panes[0].terminal.scene.snapshot.rows[0].sticky_prompt);
     assert_eq!(
-        sticky_frame.terminal.hovered_link,
+        sticky_frame.panes[0].terminal.hovered_link,
         Some(vec![terminal41::HoveredUrlRow {
             screen_row: 0,
             start_col: 0,
@@ -1684,7 +1537,7 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
     // prompt) and Ctrl-hover keeps the displayed prompt URL underlined.
     sticky_tab
         .route
-        .commit_presentation(sticky_frame.terminal.scene.clone());
+        .commit_presentation(sticky_frame.panes[0].terminal.scene.clone());
     let home_snapshot = {
         let mut terminal = sticky_endpoint.terminal.lock();
         processor.process_bytes(&mut terminal, b"\x1b[?2026h\x1b[3J\x1b[2J\x1b[H");
@@ -1693,33 +1546,35 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
     let (_, home_output) =
         terminal41::terminal_snapshot_buffer(&mut sticky_endpoint.terminal.lock());
     let home_output = Mutex::new(home_output);
-    let frozen_source = WindowFrameSource {
-        id: sticky_tab.id,
-        route: &sticky_tab.route,
-        terminal: &sticky_tab.terminal,
-        worker_failed: false,
-        startup_grid: None,
-    };
+    let frozen_sources = [PaneFrameSource {
+        source: WindowFrameSource {
+            id: sticky_tab.id,
+            route: &sticky_tab.route,
+            terminal: &sticky_tab.terminal,
+            worker_failed: false,
+            startup_grid: None,
+        },
+        output: &home_output,
+        rect: ViewRect::new(0, 0, 80 * 10, 24 * 20),
+    }];
     let frozen_snapshots = WindowSnapshots {
         tabs: vec![(sticky_tab.id, home_snapshot.clone())],
         active: home_snapshot,
     };
     let frozen_frame = prepare_window_frame(
-        frozen_source,
+        sticky_tab.id,
+        &frozen_sources,
+        &[],
         frozen_snapshots,
-        &home_output,
-        FrameRowPitch::Fit {
-            cell_height: 20,
-            surface_height: 24 * 20,
-        },
+        20,
         None,
         None,
         &sticky_input,
         None,
     );
-    assert!(frozen_frame.terminal.scene.snapshot.rows[0].sticky_prompt);
+    assert!(frozen_frame.panes[0].terminal.scene.snapshot.rows[0].sticky_prompt);
     assert_eq!(
-        frozen_frame.terminal.hovered_link,
+        frozen_frame.panes[0].terminal.hovered_link,
         Some(vec![terminal41::HoveredUrlRow {
             screen_row: 0,
             start_col: 0,
@@ -1774,7 +1629,7 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
             ..Default::default()
         });
         let pane_sources = [
-            SplitPaneSource {
+            PaneFrameSource {
                 source: WindowFrameSource {
                     id: left_tab.id,
                     route: &left_tab.route,
@@ -1785,7 +1640,7 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
                 output: &left_out,
                 rect: left_rect,
             },
-            SplitPaneSource {
+            PaneFrameSource {
                 source: WindowFrameSource {
                     id: right_tab.id,
                     route: &right_tab.route,
@@ -1804,7 +1659,7 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
             ],
             active: right_snap.clone(),
         };
-        prepare_split_window_frame(
+        prepare_window_frame(
             right_tab.id,
             &pane_sources,
             &[divider],
@@ -1882,7 +1737,7 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
     let unfocused_rect = ViewRect::new(0, 0, 200, 6 * 20);
     let focused_rect = ViewRect::new(202, 0, 200, 6 * 20);
     let split_sources = [
-        SplitPaneSource {
+        PaneFrameSource {
             source: WindowFrameSource {
                 id: unfocused_tab.id,
                 route: &unfocused_tab.route,
@@ -1893,7 +1748,7 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
             output: &unfocused_out,
             rect: unfocused_rect,
         },
-        SplitPaneSource {
+        PaneFrameSource {
             source: WindowFrameSource {
                 id: right_tab.id,
                 route: &right_tab.route,
@@ -1912,7 +1767,7 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
         ],
         active: right_snap,
     };
-    let unfocused_frame = prepare_split_window_frame(
+    let unfocused_frame = prepare_window_frame(
         right_tab.id,
         &split_sources,
         &[divider],
@@ -1980,29 +1835,31 @@ fn ctrl_hover_uses_presented_snapshot_mouse_row_map_during_synchronized_output()
         },
         ..Default::default()
     });
-    let source = WindowFrameSource {
-        id: tab.id,
-        route: &tab.route,
-        terminal: &tab.terminal,
-        worker_failed: false,
-        startup_grid: None,
-    };
+    let pane_sources = [PaneFrameSource {
+        source: WindowFrameSource {
+            id: tab.id,
+            route: &tab.route,
+            terminal: &tab.terminal,
+            worker_failed: false,
+            startup_grid: None,
+        },
+        output: &output,
+        rect: ViewRect::new(0, 0, 80 * 10, 24 * 20),
+    }];
     let snapshots = WindowSnapshots {
         tabs: vec![(tab.id, frozen_snapshot.clone())],
         active: frozen_snapshot,
     };
     let frame = prepare_window_frame(
-        source,
+        tab.id,
+        &pane_sources,
+        &[],
         snapshots,
-        &output,
-        FrameRowPitch::Fit {
-            cell_height: 20,
-            surface_height: 24 * 20,
-        },
+        20,
         None,
         None,
         &input,
         None,
     );
-    assert_eq!(frame.terminal.hovered_link, None);
+    assert_eq!(frame.panes[0].terminal.hovered_link, None);
 }

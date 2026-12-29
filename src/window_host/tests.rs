@@ -2027,26 +2027,29 @@ fn command_completion_popup_blocks_url_hover_and_ctrl_click() {
             tab,
             &snapshot_output,
         );
-        let frame = crate::renderer::frame_prep::prepare_window_frame(
-            crate::renderer::frame_prep::WindowFrameSource {
+        let pane_sources = [crate::renderer::frame_prep::PaneFrameSource {
+            source: crate::renderer::frame_prep::WindowFrameSource {
                 id: tab,
                 route: &endpoint.route,
                 terminal: &endpoint.terminal,
                 worker_failed: false,
                 startup_grid: None,
             },
+            output: &snapshot_output,
+            rect: view41::ViewRect::new(0, tab_bar, 80 * 8, surface_h.saturating_sub(tab_bar)),
+        }];
+        let frame = crate::renderer::frame_prep::prepare_window_frame(
+            tab,
+            &pane_sources,
+            &[],
             snapshots,
-            &snapshot_output,
-            crate::renderer::frame_prep::FrameRowPitch::Fit {
-                surface_height: surface_h,
-                cell_height: 16,
-            },
+            16,
             Some(tab),
             None,
             &host.render.input_state,
             None,
         );
-        assert_eq!(frame.terminal.hovered_link, None);
+        assert_eq!(frame.panes[0].terminal.hovered_link, None);
     }
 
     // Ctrl+clicking inside the completion popup must not request link open.
@@ -2063,26 +2066,29 @@ fn command_completion_popup_blocks_url_hover_and_ctrl_click() {
             tab,
             &snapshot_output,
         );
-        let frame = crate::renderer::frame_prep::prepare_window_frame(
-            crate::renderer::frame_prep::WindowFrameSource {
+        let pane_sources = [crate::renderer::frame_prep::PaneFrameSource {
+            source: crate::renderer::frame_prep::WindowFrameSource {
                 id: tab,
                 route: &endpoint.route,
                 terminal: &endpoint.terminal,
                 worker_failed: false,
                 startup_grid: None,
             },
+            output: &snapshot_output,
+            rect: view41::ViewRect::new(0, tab_bar, 80 * 8, surface_h.saturating_sub(tab_bar)),
+        }];
+        let frame = crate::renderer::frame_prep::prepare_window_frame(
+            tab,
+            &pane_sources,
+            &[],
             snapshots,
-            &snapshot_output,
-            crate::renderer::frame_prep::FrameRowPitch::Fit {
-                surface_height: surface_h,
-                cell_height: 16,
-            },
+            16,
             Some(tab),
             None,
             &host.render.input_state,
             None,
         );
-        assert!(frame.terminal.hovered_link.is_some());
+        assert!(frame.panes[0].terminal.hovered_link.is_some());
     }
     // Active terminal IME preedit blocks Ctrl+click URL activation even on the
     // uncovered portion of the URL, matching hover suppression.
@@ -2160,26 +2166,29 @@ fn foreground_image_blocks_url_hover_and_ctrl_click() {
             tab,
             &snapshot_output,
         );
-        let frame = crate::renderer::frame_prep::prepare_window_frame(
-            crate::renderer::frame_prep::WindowFrameSource {
+        let pane_sources = [crate::renderer::frame_prep::PaneFrameSource {
+            source: crate::renderer::frame_prep::WindowFrameSource {
                 id: tab,
                 route: &endpoint.route,
                 terminal: &endpoint.terminal,
                 worker_failed: false,
                 startup_grid: None,
             },
+            output: &snapshot_output,
+            rect: view41::ViewRect::new(0, tab_bar, 80 * 8, surface_h.saturating_sub(tab_bar)),
+        }];
+        let frame = crate::renderer::frame_prep::prepare_window_frame(
+            tab,
+            &pane_sources,
+            &[],
             snapshots,
-            &snapshot_output,
-            crate::renderer::frame_prep::FrameRowPitch::Fit {
-                surface_height: surface_h,
-                cell_height: 16,
-            },
+            16,
             None,
             None,
             &host.render.input_state,
             None,
         );
-        assert_eq!(frame.terminal.hovered_link, None);
+        assert_eq!(frame.panes[0].terminal.hovered_link, None);
     }
     handle_mouse_input(&mut host, true, MouseButton::Left, false);
     handle_mouse_input(&mut host, false, MouseButton::Left, false);
@@ -2194,26 +2203,29 @@ fn foreground_image_blocks_url_hover_and_ctrl_click() {
             tab,
             &snapshot_output,
         );
-        let frame = crate::renderer::frame_prep::prepare_window_frame(
-            crate::renderer::frame_prep::WindowFrameSource {
+        let pane_sources = [crate::renderer::frame_prep::PaneFrameSource {
+            source: crate::renderer::frame_prep::WindowFrameSource {
                 id: tab,
                 route: &endpoint.route,
                 terminal: &endpoint.terminal,
                 worker_failed: false,
                 startup_grid: None,
             },
+            output: &snapshot_output,
+            rect: view41::ViewRect::new(0, tab_bar, 80 * 8, surface_h.saturating_sub(tab_bar)),
+        }];
+        let frame = crate::renderer::frame_prep::prepare_window_frame(
+            tab,
+            &pane_sources,
+            &[],
             snapshots,
-            &snapshot_output,
-            crate::renderer::frame_prep::FrameRowPitch::Fit {
-                surface_height: surface_h,
-                cell_height: 16,
-            },
+            16,
             None,
             None,
             &host.render.input_state,
             None,
         );
-        assert!(frame.terminal.hovered_link.is_some());
+        assert!(frame.panes[0].terminal.hovered_link.is_some());
     }
     handle_mouse_input(&mut host, true, MouseButton::Left, false);
     handle_mouse_input(&mut host, false, MouseButton::Left, false);

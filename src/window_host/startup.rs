@@ -22,18 +22,17 @@ use super::WindowHost;
 use super::state::SoftwareRendererUpdate;
 #[cfg(feature = "hardware-accelerated")]
 use super::state::SurfaceMessage;
+#[cfg(all(test, unix))]
 use crate::renderer::frame_prep::FrameRowPitch;
+use crate::renderer::frame_prep::PaneFrameSource;
 #[cfg(all(test, unix))]
 use crate::renderer::frame_prep::PreparedTerminalFrame;
-use crate::renderer::frame_prep::SplitPaneSource;
 use crate::renderer::frame_prep::WindowFrameSource;
 use crate::renderer::frame_prep::collect_window_snapshots;
 use crate::renderer::frame_prep::commit_window_frame;
-use crate::renderer::frame_prep::prepare_split_window_frame;
 use crate::renderer::frame_prep::prepare_window_frame;
 #[cfg(all(test, unix))]
 use crate::renderer::frame_prep::prepare_window_terminal;
-use crate::renderer::grid::fit_startup_tab;
 use crate::renderer::grid::fit_startup_tab_in_rect;
 use crate::split_state::layout_constraints;
 #[cfg(test)]
@@ -222,84 +221,34 @@ pub(crate) fn present_startup_frame(
             .map(|status| (status, output.generation))
     });
 
-    if split_layout.panes.len() > 1 {
-        let mut startup_grids = Vec::with_capacity(split_layout.panes.len());
-        for slot in &split_layout.panes {
-            let pane_id = slot.view_id;
-            let startup_grid = host
-                .startup
-                .tabs
-                .iter_mut()
-                .find(|tab| tab.id == pane_id)
-                .map(|tab| fit_startup_tab_in_rect(tab, presenter, slot.rect));
-            startup_grids.push((pane_id, slot.rect, startup_grid));
-        }
-        let pane_sources: Vec<_> = startup_grids
-            .into_iter()
-            .filter_map(|(pane_id, rect, startup_grid)| {
-                let endpoint = host.input.endpoints.get(&pane_id)?;
-                Some(SplitPaneSource {
-                    source: software_frame_source(pane_id, endpoint, startup_grid),
-                    output: &endpoint.snapshot_output,
-                    rect,
-                })
-            })
-            .collect();
-        let frame = prepare_split_window_frame(
-            tab_id,
-            &pane_sources,
-            &split_layout.dividers,
-            snapshots,
-            cell.1,
-            editing_tab,
-            script_status,
-            &host.render.input_state,
-            Some(presenter.painter_mut().fonts_mut()),
-        );
-        let (tab_bar, tabs) = frame.tabs(
-            &splits,
-            script.and_then(|output| output.title.as_deref()),
-            size.width,
-            cell,
-        );
-        let chrome = frame.chrome(
-            &tabs,
-            host.metrics.new_tab_text.clone(),
-            super::window_is_expanded(window),
-            window.has_focus(),
-        );
-        let pane_frames = frame.pane_frames();
-        let split = SplitFrame {
-            panes: &pane_frames,
-            dividers: &frame.dividers,
-            inactive_dim: inactive_pane_dim,
-        };
-        let delay =
-            presenter.present_split_frame(window, split, chrome, &frame.interaction.overlays);
-        commit_window_frame(
-            frame.into_pending(tab_bar),
-            delay.is_ok(),
-            &host.render.input_state,
-            &mut host.startup.launch_presented,
-            &host.render.event_proxy,
-        );
-        return finish_software_presentation(&mut host.startup, window, delay);
+    let mut startup_grids = Vec::with_capacity(split_layout.panes.len());
+    for slot in &split_layout.panes {
+        let pane_id = slot.view_id;
+        let startup_grid = host
+            .startup
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == pane_id)
+            .map(|tab| fit_startup_tab_in_rect(tab, presenter, slot.rect));
+        startup_grids.push((pane_id, slot.rect, startup_grid));
     }
-
-    let startup_grid = host
-        .startup
-        .tabs
-        .iter_mut()
-        .find(|tab| tab.id == tab_id)
-        .map(|tab| fit_startup_tab(tab, presenter, size));
+    let pane_sources: Vec<_> = startup_grids
+        .into_iter()
+        .filter_map(|(pane_id, rect, startup_grid)| {
+            let endpoint = host.input.endpoints.get(&pane_id)?;
+            Some(PaneFrameSource {
+                source: software_frame_source(pane_id, endpoint, startup_grid),
+                output: &endpoint.snapshot_output,
+                rect,
+            })
+        })
+        .collect();
     let frame = prepare_window_frame(
-        software_frame_source(tab_id, tab, startup_grid),
+        tab_id,
+        &pane_sources,
+        &split_layout.dividers,
         snapshots,
-        &tab.snapshot_output,
-        FrameRowPitch::Fit {
-            cell_height: cell.1,
-            surface_height: size.height,
-        },
+        cell.1,
         editing_tab,
         script_status,
         &host.render.input_state,
@@ -317,12 +266,13 @@ pub(crate) fn present_startup_frame(
         super::window_is_expanded(window),
         window.has_focus(),
     );
-    let delay = presenter.present_frame(
-        window,
-        frame.terminal.render_input(tab_id),
-        chrome,
-        &frame.interaction.overlays,
-    );
+    let pane_frames = frame.pane_frames();
+    let split = SplitFrame {
+        panes: &pane_frames,
+        dividers: &frame.dividers,
+        inactive_dim: inactive_pane_dim,
+    };
+    let delay = presenter.present_split_frame(window, split, chrome, &frame.interaction.overlays);
     commit_window_frame(
         frame.into_pending(tab_bar),
         delay.is_ok(),

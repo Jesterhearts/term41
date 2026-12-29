@@ -14,24 +14,9 @@ use crate::session::pty_geometry;
 use crate::tab_transfer::StartupTabGrid;
 use crate::tab_transfer::Tab;
 
-/// Before handoff the window thread owns the PTY. Use the presenter's
-/// grid and font metrics even if fonts load while the GPU starts.
-pub(crate) fn fit_startup_tab(
-    tab: &mut Tab,
-    presenter: &StartupPresenter,
-    size: winit::dpi::PhysicalSize<u32>,
-) -> (u32, u32) {
-    let grid = presenter.painter().grid_dimensions(size);
-    fit_startup_grid(
-        tab,
-        grid,
-        presenter.painter().fonts(),
-        presenter.painter().font_state(),
-    );
-    grid
-}
-
-/// Fit a startup pane tab to its assigned pixel rectangle inside a split view.
+/// Fit a startup pane tab to its assigned pixel rectangle. Before handoff the
+/// window thread owns the PTY, so use the presenter's grid and font metrics
+/// even if fonts load while the GPU starts.
 pub(crate) fn fit_startup_tab_in_rect(
     tab: &mut Tab,
     presenter: &StartupPresenter,

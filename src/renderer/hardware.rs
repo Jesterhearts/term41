@@ -25,16 +25,16 @@ use super::FrameTarget;
 use super::RenderHost;
 use super::SessionState;
 use super::apply_render_updates;
+#[cfg(all(test, unix))]
 use super::frame_prep::FrameRowPitch;
+use super::frame_prep::PaneFrameSource;
 #[cfg(all(test, unix))]
 use super::frame_prep::PendingPaneFrame;
 use super::frame_prep::PendingWindowFrame;
-use super::frame_prep::SplitPaneSource;
 use super::frame_prep::WindowFrameSource;
 use super::frame_prep::collect_window_snapshots;
 use super::frame_prep::commit_window_frame;
 use super::frame_prep::empty_window_snapshot;
-use super::frame_prep::prepare_split_window_frame;
 #[cfg(all(test, unix))]
 use super::frame_prep::prepare_terminal_frame;
 use super::frame_prep::prepare_window_frame;
@@ -722,98 +722,31 @@ impl HardwareDriver {
             .as_ref()
             .map(|status| (status, session.script_presentation.status_generation()));
 
-        if split_layout.panes.len() > 1 {
-            let pane_sources: Vec<_> = split_layout
-                .panes
-                .iter()
-                .filter_map(|slot| {
-                    let pane_id = slot.view_id;
-                    let pane = session.tabs.iter().find(|t| t.id == pane_id)?;
-                    Some(SplitPaneSource {
-                        source: WindowFrameSource {
-                            id: pane.id,
-                            route: &pane.route,
-                            terminal: &pane.terminal,
-                            worker_failed: pane.terminal_thread.has_failed(),
-                            startup_grid: None,
-                        },
-                        output: &pane.snapshot_output,
-                        rect: slot.rect,
-                    })
+        let pane_sources: Vec<_> = split_layout
+            .panes
+            .iter()
+            .filter_map(|slot| {
+                let pane_id = slot.view_id;
+                let pane = session.tabs.iter().find(|t| t.id == pane_id)?;
+                Some(PaneFrameSource {
+                    source: WindowFrameSource {
+                        id: pane.id,
+                        route: &pane.route,
+                        terminal: &pane.terminal,
+                        worker_failed: pane.terminal_thread.has_failed(),
+                        startup_grid: None,
+                    },
+                    output: &pane.snapshot_output,
+                    rect: slot.rect,
                 })
-                .collect();
-            let mut frame = prepare_split_window_frame(
-                active_tab_id,
-                &pane_sources,
-                &split_layout.dividers,
-                snapshots,
-                cell_height,
-                Some(active_tab_id),
-                script_status,
-                &session.input_state,
-                Some(&mut session.font_system),
-            );
-            drop(prepare);
-            let (acquired, background) = acquire_with_background(renderer)?;
-            let sampled_at = Instant::now();
-            for pane in &mut frame.panes {
-                if !pane.terminal.mode().is_frozen() {
-                    pane.terminal.scene.blink_sampled_at = sampled_at;
-                }
-            }
-            let overlays = std::mem::take(&mut frame.interaction.overlays);
-            let (tab_bar, tabs) = frame.tabs(
-                &session.splits,
-                script_output.title.as_deref(),
-                surface_width,
-                (cell_width, cell_height),
-            );
-            let chrome = frame.chrome(
-                &tabs,
-                session.config.new_tab_text.clone(),
-                window.is_some_and(crate::window_host::window_is_expanded),
-                window.is_none_or(Window::has_focus),
-            );
-            let pane_frames = frame.pane_frames();
-            let split = SplitFrame {
-                panes: &pane_frames,
-                dividers: &frame.dividers,
-                inactive_dim: session.config.panes.inactive_dim,
-            };
-            let presented = renderer.render_split_frame(
-                acquired,
-                &mut session.font_system,
-                split,
-                chrome,
-                overlays,
-            );
-            let presentation = frame.into_pending(tab_bar);
-            if let Some(presented) = presented {
-                self.record_tab_presentation(session, window, presentation, presented);
-            } else {
-                self.last_rendered_tab_id = None;
-                self.last_rendered_is_split = false;
-                if renderer.has_pending_frame() {
-                    self.pending_tab = Some(presentation);
-                }
-            }
-            return Some(background);
-        }
-
+            })
+            .collect();
         let mut frame = prepare_window_frame(
-            WindowFrameSource {
-                id: active_tab_id,
-                route: &tab.route,
-                terminal: &tab.terminal,
-                worker_failed: tab.terminal_thread.has_failed(),
-                startup_grid: None,
-            },
+            active_tab_id,
+            &pane_sources,
+            &split_layout.dividers,
             snapshots,
-            &tab.snapshot_output,
-            FrameRowPitch::Fit {
-                cell_height,
-                surface_height,
-            },
+            cell_height,
             Some(active_tab_id),
             script_status,
             &session.input_state,
@@ -821,9 +754,11 @@ impl HardwareDriver {
         );
         drop(prepare);
         let (acquired, background) = acquire_with_background(renderer)?;
-
-        if !frame.terminal.mode().is_frozen() {
-            frame.terminal.scene.blink_sampled_at = Instant::now();
+        let sampled_at = Instant::now();
+        for pane in &mut frame.panes {
+            if !pane.terminal.mode().is_frozen() {
+                pane.terminal.scene.blink_sampled_at = sampled_at;
+            }
         }
         let overlays = std::mem::take(&mut frame.interaction.overlays);
         let (tab_bar, tabs) = frame.tabs(
@@ -838,13 +773,23 @@ impl HardwareDriver {
             window.is_some_and(crate::window_host::window_is_expanded),
             window.is_none_or(Window::has_focus),
         );
-        let presented = renderer.render_frame(
-            acquired,
-            &mut session.font_system,
-            frame.terminal.render_input(active_tab_id),
-            chrome,
-            overlays,
-        );
+        let presented = if frame.panes.len() > 1 {
+            let pane_frames = frame.pane_frames();
+            let split = SplitFrame {
+                panes: &pane_frames,
+                dividers: &frame.dividers,
+                inactive_dim: session.config.panes.inactive_dim,
+            };
+            renderer.render_split_frame(acquired, &mut session.font_system, split, chrome, overlays)
+        } else {
+            renderer.render_frame(
+                acquired,
+                &mut session.font_system,
+                frame.panes[0].terminal.render_input(active_tab_id),
+                chrome,
+                overlays,
+            )
+        };
         let presentation = frame.into_pending(tab_bar);
         if let Some(presented) = presented {
             self.record_tab_presentation(session, window, presentation, presented);
