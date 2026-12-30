@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use config41::PermissionPolicy;
@@ -42,7 +43,6 @@ use crate::image::PlacementParent;
 use crate::image::RelativePlacement;
 use crate::image::VirtualAnchors;
 use crate::image::screen_images;
-use crate::processing::PARSE_SLICE;
 use crate::processing::TerminalAccess;
 use crate::protocol_state::TerminalImageState;
 
@@ -117,12 +117,28 @@ impl<'a> KittyTransmissionState<'a> {
     }
 }
 
+struct AssembledKitty<'a> {
+    action: KittyAction,
+    reply: KittyReply,
+    payload: Cow<'a, [u8]>,
+}
+
+impl AssembledKitty<'_> {
+    fn from_packet(packet: KittyPacket) -> Option<Self> {
+        Some(Self {
+            action: packet.action.ok()?,
+            reply: packet.reply,
+            payload: Cow::Owned(packet.payload),
+        })
+    }
+}
+
 pub(crate) fn handle_kitty_graphics(
-    data: Vec<u8>,
+    data: &[u8],
     access: &mut TerminalAccess<'_, '_>,
     effects: &mut crate::TerminalEffects,
 ) {
-    let Some(parsed) = parse_apc_frame(data, access) else {
+    let Some((parsed, payload)) = parse_apc_frame(data, access) else {
         return;
     };
     let terminal = access.pane();
@@ -138,12 +154,11 @@ pub(crate) fn handle_kitty_graphics(
         send_kitty_feature_reply(&parsed.reply, query, c1_mode, pending_output, files);
         return;
     }
-    let Some(packet) = assemble_kitty_command(parsed, access, c1_mode, pending_output) else {
+    let Some(packet) = assemble_kitty_command(parsed, payload, access, c1_mode, pending_output)
+    else {
         return;
     };
-    let Ok(action) = packet.action else {
-        return;
-    };
+    let action = packet.action;
     let reply = &packet.reply;
     if reply.image.conflicts()
         || action
@@ -175,10 +190,10 @@ pub(crate) fn handle_kitty_graphics(
     );
 }
 
-fn parse_apc_frame(
-    mut data: Vec<u8>,
+fn parse_apc_frame<'a>(
+    data: &'a [u8],
     access: &mut TerminalAccess<'_, '_>,
-) -> Option<KittyPacket> {
+) -> Option<(KittyPacket, &'a [u8])> {
     let control = data.strip_prefix(b"G")?;
 
     // Limit work on a missing separator. A rejected chunk cannot be
@@ -187,23 +202,9 @@ fn parse_apc_frame(
         access.pane().images.cancel_kitty_upload();
         return None;
     };
-    let mut parsed = image41::kitty::parse_command(control);
-    if let Some(separator) = separator {
-        let start = separator + 2;
-        // Reuse the APC buffer. Large single-part uploads can take longer
-        // than a parser slice just to move the payload to its start.
-        if data.len() - start > PARSE_SLICE {
-            let revision = access.pane().images.kitty_upload.revision;
-            access.without_lock(|| drop(data.drain(..start)));
-            if access.pane().images.kitty_upload.revision != revision {
-                return None;
-            }
-        } else {
-            drop(data.drain(..start));
-        }
-        parsed.payload = data;
-    }
-    Some(parsed)
+    let parsed = image41::kitty::parse_command(control);
+    let payload = separator.map_or(&[][..], |separator| &data[separator + 2..]);
+    Some((parsed, payload))
 }
 
 fn decode_direct_payload(
@@ -505,16 +506,17 @@ pub(crate) fn receiving_kitty_continuation(
         })
 }
 
-fn assemble_kitty_command(
+fn assemble_kitty_command<'a>(
     parsed: KittyPacket,
+    payload: &'a [u8],
     access: &mut TerminalAccess<'_, '_>,
     c1_mode: C1Mode,
     output: &mut Vec<u8>,
-) -> Option<KittyPacket> {
+) -> Option<AssembledKitty<'a>> {
     let terminal = access.pane();
     let limit = terminal.protocol.limits.kitty_graphics_payload_bytes;
     let images = &mut terminal.images;
-    if parsed.action.is_err() {
+    let Ok(action) = parsed.action else {
         images.cancel_kitty_upload();
         send_kitty_response(
             &parsed.reply,
@@ -525,15 +527,19 @@ fn assemble_kitty_command(
             output,
         );
         return None;
-    }
-    if matches!(parsed.action, Ok(KittyAction::Delete(_))) {
+    };
+    if matches!(action, KittyAction::Delete(_)) {
         images.cancel_kitty_upload();
-        return Some(parsed);
+        return Some(AssembledKitty {
+            action,
+            reply: parsed.reply,
+            payload: Cow::Borrowed(payload),
+        });
     }
 
     let chunks = &mut images.kitty_chunked;
     chunks.discard_interrupted_transmission(&parsed);
-    let total = chunks.payload.len().saturating_add(parsed.payload.len());
+    let total = chunks.payload.len().saturating_add(payload.len());
     if total > limit {
         let mut response = chunks.cmd.as_ref().unwrap_or(&parsed).reply;
         if parsed.reply.quiet != QuietMode::Normal {
@@ -552,18 +558,27 @@ fn assemble_kitty_command(
     }
 
     let revision = images.kitty_upload.update(parsed.more);
-    if chunks.cmd.is_none()
-        || !append_needs_unlocked_copy(
-            parsed.payload.len(),
-            chunks.payload.len(),
-            chunks.payload.capacity(),
-        )
-    {
-        return chunks.feed(parsed, limit).ok().flatten();
+    if chunks.cmd.is_none() && !parsed.more {
+        return Some(AssembledKitty {
+            action,
+            reply: parsed.reply,
+            payload: Cow::Borrowed(payload),
+        });
+    }
+    if !append_needs_unlocked_copy(
+        payload.len(),
+        chunks.payload.len(),
+        chunks.payload.capacity(),
+    ) {
+        return chunks
+            .feed_slice(parsed, payload, limit)
+            .ok()
+            .flatten()
+            .and_then(AssembledKitty::from_packet);
     }
 
-    match append_kitty_chunk_unlocked(access, parsed, total, limit, revision) {
-        UploadAppendOutcome::Complete(command) => command,
+    match append_kitty_chunk_unlocked(access, parsed, payload, total, limit, revision) {
+        UploadAppendOutcome::Complete(command) => command.and_then(AssembledKitty::from_packet),
         UploadAppendOutcome::Rejected(response) => {
             send_kitty_response(
                 &response,
@@ -1678,9 +1693,12 @@ mod tests {
         term.process(b"\x1bP7q\"1;1;2;2@\x1b\\");
         for header in [b"\x1bP7q".as_slice(), b"\x1bP7;1q"] {
             let mut parser = vtepp::Parser::new();
-            let Some(vtepp::Action::Hook { params, .. }) = parser.parse(header).next() else {
+            let mut actions = parser.parse(header);
+            let Some(vtepp::Action::Hook { params, .. }) = actions.next_action() else {
                 panic!("expected a sixel hook");
             };
+            let params = *params;
+            drop(actions);
             let raster = image41::sixel::measure_sixel(
                 params,
                 b"\"2;1;2;1@",
@@ -1750,9 +1768,12 @@ mod tests {
     fn transparent_sixel_rechecks_the_base_after_rendering() {
         let mut term = TestTerm::new(10, 8, 0, 1, 1);
         let mut parser = vtepp::Parser::new();
-        let Some(vtepp::Action::Hook { params, .. }) = parser.parse(b"\x1bP7;1q").next() else {
+        let mut actions = parser.parse(b"\x1bP7;1q");
+        let Some(vtepp::Action::Hook { params, .. }) = actions.next_action() else {
             panic!("expected a sixel hook");
         };
+        let params = *params;
+        drop(actions);
         let raster =
             image41::sixel::measure_sixel(params, b"?@", 16, term.pane.colors.palette.bg).unwrap();
         let plan = |term: &TestTerm| super::sixel::sixel_plan(&term.inner.pane, &raster).unwrap();

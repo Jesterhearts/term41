@@ -394,7 +394,8 @@ mod dispatch_tests {
 
     fn parse_csi(input: &[u8]) -> (u8, Params) {
         let mut parser = Parser::new();
-        for action in parser.parse(input) {
+        let mut actions = parser.parse(input);
+        while let Some(action) = actions.next_action() {
             if let Action::CsiDispatch {
                 params,
                 intermediates,
@@ -402,7 +403,7 @@ mod dispatch_tests {
             } = action
             {
                 assert_eq!(action, 'u');
-                return (intermediates.as_slice()[0], params);
+                return (intermediates.as_slice()[0], *params);
             }
         }
         panic!("no CSI dispatch from input {input:?}");

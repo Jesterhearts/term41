@@ -531,10 +531,11 @@ mod tests {
 
     fn sixel_params(header: &[u8]) -> Params {
         let mut parser = vtepp::Parser::new();
-        let Some(vtepp::Action::Hook { params, .. }) = parser.parse(header).next() else {
+        let mut actions = parser.parse(header);
+        let Some(vtepp::Action::Hook { params, .. }) = actions.next_action() else {
             panic!("expected a sixel hook");
         };
-        params
+        *params
     }
 
     #[test]

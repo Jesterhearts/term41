@@ -65,13 +65,16 @@ fn strings(
     });
     let mut events = Vec::new();
     for bytes in data.chunks(chunk) {
-        for (index, action) in parser.parse(bytes).enumerate() {
+        let mut index = 0;
+        let mut actions = parser.parse(bytes);
+        while let Some(action) = actions.next_action() {
             // Allow pending actions and incomplete UTF-8 carried from the
             // previous slice.
             assert!(index < 2 * bytes.len() + 8);
+            index += 1;
             events.push(match action {
-                Action::OscDispatch(payload, end) => Event::Osc(payload, end),
-                Action::ApcDispatch(payload) => Event::Apc(payload),
+                Action::OscDispatch(payload, end) => Event::Osc(payload.to_vec(), end),
+                Action::ApcDispatch(payload) => Event::Apc(payload.to_vec()),
                 Action::CancelOsc { .. } => Event::CancelOsc,
                 Action::CancelApc { .. } => Event::CancelApc,
                 _ => continue,

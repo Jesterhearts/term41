@@ -522,14 +522,15 @@ pub(super) mod test_support {
         f: impl for<'a> FnOnce(ParsedCsiAction<'a>) -> R,
     ) -> R {
         let mut parser = Parser::new();
-        for action in parser.parse(input) {
+        let mut actions = parser.parse(input);
+        while let Some(action) = actions.next_action() {
             if let Action::CsiDispatch {
                 params,
                 intermediates,
                 action,
             } = action
             {
-                return f(csi_parse(modes, &params, intermediates.as_slice(), action));
+                return f(csi_parse(modes, params, intermediates.as_slice(), action));
             }
         }
         panic!("no CSI dispatch from input {input:?}");
@@ -549,7 +550,8 @@ pub(super) mod test_support {
         drcs: &DrcsStore,
     ) -> ParsedEscAction {
         let mut parser = Parser::new();
-        for action in parser.parse(input) {
+        let mut actions = parser.parse(input);
+        while let Some(action) = actions.next_action() {
             if let Action::EscDispatch {
                 intermediates,
                 byte,

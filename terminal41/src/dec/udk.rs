@@ -375,8 +375,9 @@ mod tests {
             }
         }
         bytes.extend_from_slice(b"|17/41\x1b\\");
-        match parser.parse(&bytes).next().expect("hook") {
-            vtepp::Action::Hook { params, .. } => params,
+        let mut actions = parser.parse(&bytes);
+        match actions.next_action().expect("hook") {
+            vtepp::Action::Hook { params, .. } => *params,
             other => panic!("unexpected action {other:?}"),
         }
     }

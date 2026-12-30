@@ -91,7 +91,8 @@ fn bench_corpus(
     group.bench_with_input(BenchmarkId::new(name, data.len()), data, |b, data| {
         b.iter(|| {
             let mut parser = Parser::new();
-            for action in parser.parse(black_box(data)) {
+            let mut actions = parser.parse(black_box(data));
+            while let Some(action) = actions.next_action() {
                 black_box(action);
             }
         });

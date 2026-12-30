@@ -53,7 +53,7 @@ impl HookAccumulator {
                 intermediates,
                 action,
             } => {
-                self.push(params, intermediates, action);
+                self.push(*params, intermediates, action);
                 HookAccumulation::Pending
             }
             vtepp::Action::Put(bytes) => {
@@ -408,7 +408,8 @@ mod tests {
     fn accumulator_returns_non_dcs_actions_to_caller() {
         let mut accumulator = HookAccumulator::default();
         let mut parser = vtepp::Parser::new();
-        let action = parser.parse(b"text").next().expect("print action");
+        let mut actions = parser.parse(b"text");
+        let action = actions.next_action().expect("print action");
         assert!(matches!(
             accumulator.consume(action),
             HookAccumulation::NotDcs(vtepp::Action::PrintAscii(b"text"))
@@ -421,7 +422,8 @@ mod tests {
         let mut parser = vtepp::Parser::new();
         let mut completed = None;
 
-        for action in parser.parse(b"\x1bP$qpayload\x1b\\") {
+        let mut actions = parser.parse(b"\x1bP$qpayload\x1b\\");
+        while let Some(action) = actions.next_action() {
             if let HookAccumulation::Complete(hook) = accumulator.consume(action) {
                 completed = Some(hook);
             }
@@ -442,7 +444,8 @@ mod tests {
         let input = [b"\x1bP{" as &[u8], payload.as_slice(), b"\x1b\\"].concat();
         let mut completed = None;
 
-        for action in parser.parse(&input) {
+        let mut actions = parser.parse(&input);
+        while let Some(action) = actions.next_action() {
             if let HookAccumulation::Complete(hook) = accumulator.consume(action) {
                 completed = Some(hook);
             }
@@ -459,7 +462,8 @@ mod tests {
         let mut accumulator = HookAccumulator::default();
         let mut parser = vtepp::Parser::new();
         for chunk in [b"\x1bP$q".as_slice(), &[b'x'; 256], b"y"] {
-            for action in parser.parse(chunk) {
+            let mut actions = parser.parse(chunk);
+            while let Some(action) = actions.next_action() {
                 assert!(matches!(
                     accumulator.consume(action),
                     HookAccumulation::Pending
@@ -467,7 +471,8 @@ mod tests {
             }
         }
         let mut actions = parser.parse(b"\x1b\\");
-        let HookAccumulation::Complete(hook) = accumulator.consume(actions.next().unwrap()) else {
+        let HookAccumulation::Complete(hook) = accumulator.consume(actions.next_action().unwrap())
+        else {
             panic!("expected a completed DCS hook");
         };
         assert!(hook.truncated);

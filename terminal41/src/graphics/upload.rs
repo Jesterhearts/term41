@@ -23,12 +23,13 @@ pub(super) enum UploadAppendOutcome {
 pub(super) fn append_kitty_chunk_unlocked(
     access: &mut TerminalAccess<'_, '_>,
     packet: KittyPacket,
+    payload: &[u8],
     total: usize,
     limit: usize,
     revision: u64,
 ) -> UploadAppendOutcome {
     let mut chunks = std::mem::take(&mut access.pane().images.kitty_chunked);
-    let Ok(completed) = access.without_lock(|| chunks.feed(packet, limit)) else {
+    let Ok(completed) = access.without_lock(|| chunks.feed_slice(packet, payload, limit)) else {
         return UploadAppendOutcome::Discarded;
     };
     let terminal = access.pane();

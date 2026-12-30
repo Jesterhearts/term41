@@ -574,7 +574,7 @@ fn shared_terminal_composes_an_approved_file_frame() {
     assert_eq!(effects.host_bytes, b"\x1b_Gi=7,r=2;OK\x1b\\");
     let mut effects = crate::TerminalEffects::default();
     super::handle_kitty_graphics(
-        b"Ga=c,i=7,r=2,c=1,C=1".to_vec(),
+        b"Ga=c,i=7,r=2,c=1,C=1",
         &mut crate::processing::TerminalAccess::Shared(&mut guard),
         &mut effects,
     );

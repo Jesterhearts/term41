@@ -301,17 +301,18 @@ mod tests {
     /// first CSI `m` dispatch it produces.
     fn parse_sgr(input: &[u8]) -> Params {
         let mut parser = Parser::new();
-        parser
-            .parse(input)
-            .find_map(|a| match a {
-                Action::CsiDispatch {
-                    params,
-                    action: 'm',
-                    ..
-                } => Some(params),
-                _ => None,
-            })
-            .expect("input did not produce a CSI 'm' dispatch")
+        let mut actions = parser.parse(input);
+        while let Some(action) = actions.next_action() {
+            if let Action::CsiDispatch {
+                params,
+                action: 'm',
+                ..
+            } = action
+            {
+                return *params;
+            }
+        }
+        panic!("input did not produce a CSI 'm' dispatch");
     }
 
     fn apply(input: &[u8]) -> (Srgb<u8>, Srgb<u8>) {

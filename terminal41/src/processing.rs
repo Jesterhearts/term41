@@ -1028,7 +1028,7 @@ fn parse_frame_slice(
             }
         }
         parser.set_accept_c1(access.pane().modes.c1_mode == vte_mode41::C1Mode::EightBit);
-        let Some(action) = parser.next() else {
+        let Some(action) = parser.next_action() else {
             break;
         };
         actions += 1;
@@ -1089,7 +1089,7 @@ fn parse_frame_slice(
                     let pending_osc = frame.pending_osc.take();
                     crate::osc::cancel(
                         access.pane(),
-                        &prefix,
+                        prefix,
                         interrupted,
                         payload_complete,
                         pending_osc.as_ref(),
@@ -1159,7 +1159,7 @@ fn parse_frame_slice(
     // Both print runs borrow ground-state input and leave the parser
     // in ground state. An unapplied tail starts on a character
     // boundary.
-    let consumed = parser.tell() - unapplied_print_bytes;
+    let consumed = parser.finish() - unapplied_print_bytes;
     let pending_string = frame.parser.pending_string();
     if pending_string.is_none() && !frame.dcs.receiving_payload() {
         frame.string_deadline = None;
@@ -2353,10 +2353,10 @@ mod tests {
         // Model a batch that yielded after consuming the last byte.
         let mut parser = processor.frames[0].parser.parse(data);
         assert!(matches!(
-            parser.next(),
+            parser.next_action(),
             Some(vtepp::Action::Print8Bit(0xe1))
         ));
-        assert_eq!(parser.tell(), data.len());
+        assert_eq!(parser.finish(), data.len());
 
         assert!(processor.has_pending_work());
         processor.process_bytes(&mut term.inner, &[]);

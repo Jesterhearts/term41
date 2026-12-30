@@ -56,7 +56,8 @@ fn parse_control_sequences(
     let chunk_size = usize::from(selector >> 4) + 1;
     let mut parser = vtepp::Parser::new();
     for chunk in sequence.chunks(chunk_size) {
-        for action in parser.parse(chunk) {
+        let mut actions = parser.parse(chunk);
+        while let Some(action) = actions.next_action() {
             match action {
                 vtepp::Action::CsiDispatch { params, .. } | vtepp::Action::Hook { params, .. } => {
                     assert!(params.iter().all(|group| !group.is_empty()));
@@ -77,10 +78,11 @@ fn decode_sixel(
 ) -> Option<DecodedImage> {
     let mut parser = vtepp::Parser::new();
     let header: &[u8] = if transparent { b"\x1bP;1q" } else { b"\x1bPq" };
-    let Some(vtepp::Action::Hook { params, .. }) = parser.parse(header).next() else {
+    let mut actions = parser.parse(header);
+    let Some(vtepp::Action::Hook { params, .. }) = actions.next_action() else {
         unreachable!("both headers start a sixel");
     };
-    image41::sixel::parse_sixel(params, payload, DECODED_LIMIT)
+    image41::sixel::parse_sixel(*params, payload, DECODED_LIMIT)
 }
 
 fn assert_decoded_image(image: DecodedImage) {

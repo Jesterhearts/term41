@@ -272,7 +272,7 @@ pub(crate) fn apply(
             }
             dispatch::PendingApplication::None
         }
-        Action::Print(ref text) if text.contains(is_c1) => dispatch::PendingApplication::None,
+        Action::Print(text) if text.contains(is_c1) => dispatch::PendingApplication::None,
         Action::CancelApc { identifier } if identifier != Some(b'G') => {
             dispatch::PendingApplication::None
         }
@@ -282,7 +282,7 @@ pub(crate) fn apply(
 
 fn apply_action(
     access: &mut TerminalAccess<'_, '_>,
-    mut action: Action<'_>,
+    action: Action<'_>,
     effects: &mut TerminalEffects,
     pending_osc: Option<&crate::osc::PendingOscGuard>,
 ) -> dispatch::PendingApplication {
@@ -312,7 +312,7 @@ fn apply_action(
         &pane.modes,
         &pane.protocol.drcs,
         &mut pane.vt52_cursor_addr,
-        &mut action,
+        &action,
     );
     match &action {
         // Placement can release the lock and then capture the reading position.
@@ -954,7 +954,7 @@ fn iterm_graphics_settle_scrollback_before_the_batch_ends() {
     assert!(access.pane().active.grid.total_popped as u64 > prompt);
     assert!(access.pane().metadata.command_metas.get(&prompt).is_some());
 
-    let action = Action::OscDispatch(b"1337;File=:YQ==".to_vec(), vtepp::OscTerminator::Bell);
+    let action = Action::OscDispatch(b"1337;File=:YQ==", vtepp::OscTerminator::Bell);
     let _ = apply(&mut access, action, &mut effects, None);
     assert!(access.pane().metadata.command_metas.get(&prompt).is_none());
     assert_eq!(effects.iterm_downloads[0].bytes, b"a");

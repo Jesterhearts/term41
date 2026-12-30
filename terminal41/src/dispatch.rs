@@ -31,14 +31,14 @@ pub(super) enum TerminalAction<'a> {
     Csi(ParsedCsiAction<'a>),
     Esc(ParsedEscAction),
     Osc(OscAction<'a>),
-    Apc(ApcAction),
+    Apc(ApcAction<'a>),
 }
 
 #[derive(Debug)]
 pub(super) enum BasicAction<'a> {
     PrintAscii(&'a [u8]),
     PrintText(&'a str),
-    Print(SmolStr),
+    Print(&'a str),
     Print8Bit(u8),
     Execute(u8),
 }
@@ -121,9 +121,9 @@ fn debug_clipboard(
 }
 
 #[derive(Debug)]
-pub(super) enum ApcAction {
-    Glyph(Vec<u8>),
-    KittyGraphics(Vec<u8>),
+pub(super) enum ApcAction<'a> {
+    Glyph(&'a [u8]),
+    KittyGraphics(&'a [u8]),
     Cancel,
 }
 
@@ -134,15 +134,12 @@ pub(crate) enum PendingApplication {
     Repeat { status_line: bool, remaining: u16 },
 }
 
-pub(super) fn classify_action<'action, 'data>(
+pub(super) fn classify_action<'a>(
     modes: &TerminalModes,
     drcs: &crate::drcs::DrcsStore,
     vt52_cursor_addr: &mut Vt52CursorAddr,
-    action: &'action mut Action<'data>,
-) -> TerminalAction<'action>
-where
-    'data: 'action,
-{
+    action: &Action<'a>,
+) -> TerminalAction<'a> {
     if let Some(vt52_action) =
         classify_vt52_cursor_action(vt52_cursor_addr, action, modes.grapheme_mode)
     {
@@ -156,7 +153,7 @@ where
     match action {
         Action::PrintAscii(run) => TerminalAction::Basic(BasicAction::PrintAscii(run)),
         Action::PrintText(run) => TerminalAction::Basic(BasicAction::PrintText(run)),
-        Action::Print(text) => TerminalAction::Basic(BasicAction::Print(text.clone())),
+        Action::Print(text) => TerminalAction::Basic(BasicAction::Print(text)),
         Action::Print8Bit(byte) => TerminalAction::Basic(BasicAction::Print8Bit(*byte)),
         Action::Execute(byte @ (0x84 | 0x85 | 0x88 | 0x8D | 0x8E | 0x8F)) if !modes.vt52_mode => {
             TerminalAction::Esc(esc_parse(modes, drcs, &[], *byte - 0x40))
@@ -175,11 +172,9 @@ where
             TerminalAction::Osc(classify_osc_action(data, *terminator))
         }
         Action::ApcDispatch(data) if data.starts_with(b"25a1;") => {
-            TerminalAction::Apc(ApcAction::Glyph(std::mem::take(data)))
+            TerminalAction::Apc(ApcAction::Glyph(data))
         }
-        Action::ApcDispatch(data) => {
-            TerminalAction::Apc(ApcAction::KittyGraphics(std::mem::take(data)))
-        }
+        Action::ApcDispatch(data) => TerminalAction::Apc(ApcAction::KittyGraphics(data)),
         Action::CancelApc {
             identifier: Some(b'G'),
         } => TerminalAction::Apc(ApcAction::Cancel),
@@ -216,7 +211,7 @@ pub(super) fn apply_basic_action(
     match action {
         BasicAction::PrintAscii(run) => put_ascii_run(active, run, context),
         BasicAction::PrintText(run) => put_text_run(active, run, context),
-        BasicAction::Print(text) => put_printable(active, text, context),
+        BasicAction::Print(text) => put_printable(active, SmolStr::new(text), context),
         BasicAction::Print8Bit(byte) => put_8bit_byte(active, byte, context),
         BasicAction::Execute(byte) => {
             active.grapheme_continuation = false;
@@ -395,10 +390,11 @@ mod tests {
     #[test]
     fn classify_standard_csi_as_csi_dispatch() {
         let mut parser = vtepp::Parser::new();
-        let mut action = parser.parse(b"\x1b[31m").next().expect("parsed action");
+        let mut actions = parser.parse(b"\x1b[31m");
+        let action = actions.next_action().expect("parsed action");
         let modes = TerminalModes::new();
         let drcs = crate::drcs::DrcsStore::default();
-        let classified = classify_action(&modes, &drcs, &mut Vt52CursorAddr::Idle, &mut action);
+        let classified = classify_action(&modes, &drcs, &mut Vt52CursorAddr::Idle, &action);
         assert!(matches!(
             classified,
             TerminalAction::Csi(ParsedCsiAction::Screen(
@@ -410,10 +406,11 @@ mod tests {
     #[test]
     fn classify_special_csi_as_special_variant() {
         let mut parser = vtepp::Parser::new();
-        let mut action = parser.parse(b"\x1b[1$u").next().expect("parsed action");
+        let mut actions = parser.parse(b"\x1b[1$u");
+        let action = actions.next_action().expect("parsed action");
         let modes = TerminalModes::new();
         let drcs = crate::drcs::DrcsStore::default();
-        let classified = classify_action(&modes, &drcs, &mut Vt52CursorAddr::Idle, &mut action);
+        let classified = classify_action(&modes, &drcs, &mut Vt52CursorAddr::Idle, &action);
         assert!(matches!(
             classified,
             TerminalAction::Csi(ParsedCsiAction::Query(QueryReport::ReportTerminalState))
@@ -484,13 +481,11 @@ mod tests {
         ] {
             let input = format!("\x1b]1337;{payload}\x07");
             let mut parser = vtepp::Parser::new();
-            let mut action = parser
-                .parse(input.as_bytes())
-                .next()
-                .expect("parsed action");
+            let mut actions = parser.parse(input.as_bytes());
+            let action = actions.next_action().expect("parsed action");
             let modes = TerminalModes::new();
             let drcs = crate::drcs::DrcsStore::default();
-            let classified = classify_action(&modes, &drcs, &mut Vt52CursorAddr::Idle, &mut action);
+            let classified = classify_action(&modes, &drcs, &mut Vt52CursorAddr::Idle, &action);
             let TerminalAction::Osc(OscAction::ItermGraphics(graphics)) = classified else {
                 panic!("unexpected action: {classified:?}");
             };
@@ -503,8 +498,8 @@ mod tests {
         let mut state = Vt52CursorAddr::AwaitingRow;
         let modes = TerminalModes::new();
         let drcs = crate::drcs::DrcsStore::default();
-        let mut action = Action::PrintAscii(b"!\"rest");
-        let classified = classify_action(&modes, &drcs, &mut state, &mut action);
+        let action = Action::PrintAscii(b"!\"rest");
+        let classified = classify_action(&modes, &drcs, &mut state, &action);
         match classified {
             TerminalAction::Vt52(Vt52Action::CursorPosition {
                 row,
@@ -604,10 +599,11 @@ mod tests {
     #[test]
     fn classify_standard_esc_as_parsed_esc_action() {
         let mut parser = vtepp::Parser::new();
-        let mut action = parser.parse(b"\x1bc").next().expect("parsed action");
+        let mut actions = parser.parse(b"\x1bc");
+        let action = actions.next_action().expect("parsed action");
         let modes = TerminalModes::new();
         let drcs = crate::drcs::DrcsStore::default();
-        let classified = classify_action(&modes, &drcs, &mut Vt52CursorAddr::Idle, &mut action);
+        let classified = classify_action(&modes, &drcs, &mut Vt52CursorAddr::Idle, &action);
         assert!(matches!(
             classified,
             TerminalAction::Esc(ParsedEscAction::HardReset)

@@ -1,7 +1,10 @@
 //! Pull-based VTE parser for ANSI/DEC terminal escape sequences.
 //!
-//! Implements the standard VTE state machine as a pull parser. Feed bytes via
-//! [`Parser::parse`] and iterate over the resulting [`Action`] values.
+//! Implements the standard VTE state machine as a lending pull parser. Feed
+//! bytes via [`Parser::parse`] and pull [`Action`] values with
+//! [`ParseStream::next_action`]. Because [`ParseStream`] lends from both the
+//! input slice and the parser's own buffers, actions avoid per-sequence copies
+//! of parameters and small OSC payloads.
 //!
 //! The hot path - scanning a contiguous run of printable ASCII bytes in the
 //! parser's ground state - is dispatched through [`pulp`] so runtime CPU
@@ -10,8 +13,8 @@
 mod utf8_boundary;
 
 use pulp::Simd;
-use smol_str::SmolStr;
 pub use utf8_boundary::Utf8Boundary;
+use vte_mode41::TextMode;
 
 /// The wire spelling that ended an OSC string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,8 +23,6 @@ pub enum OscTerminator {
     Esc,
     C1,
 }
-use smol_str::SmolStrBuilder;
-use vte_mode41::TextMode;
 
 const MAX_PARAMS: usize = 32;
 const MAX_INTERMEDIATES: usize = 4;
@@ -31,6 +32,13 @@ pub const MAX_OSC_LEN: usize = 32 * 1024 * 1024;
 
 /// The prefix available when choosing a tighter limit for a large string.
 pub const STRING_PREFIX_LEN: usize = 16 * 1024;
+
+/// Maximum `string_buf` capacity kept across strings for reuse.
+///
+/// Small OSCs (titles, shell markers, hyperlinks, color queries) reuse one
+/// buffer without reallocating, while large graphics or clipboard payloads
+/// release their allocation once the dispatched action is dropped.
+const STRING_REUSE_CAP: usize = 4 * 1024;
 
 // With leading zeros, 5113; can start at the last byte of the command prefix.
 // Keep the four remaining bytes and the full 16 KiB payload.
@@ -66,6 +74,13 @@ pub struct ParamsIter<'a> {
 }
 
 impl Params {
+    const EMPTY: Self = Self {
+        values: [0; MAX_PARAMS],
+        len: 0,
+        group_starts: [0; MAX_PARAMS],
+        num_groups: 0,
+    };
+
     /// Return the number of semicolon-separated groups.
     pub fn len(&self) -> usize {
         self.num_groups as usize
@@ -138,6 +153,11 @@ pub struct Intermediates {
 }
 
 impl Intermediates {
+    const EMPTY: Self = Self {
+        bytes: [0; MAX_INTERMEDIATES],
+        len: 0,
+    };
+
     /// Return the intermediate bytes in source order.
     pub fn as_slice(&self) -> &[u8] {
         &self.bytes[..self.len as usize]
@@ -150,16 +170,15 @@ impl Intermediates {
 
 /// A single action produced by the parser.
 ///
-/// The lifetime `'d` ties any borrowed slice to the input buffer that was
-/// passed to [`Parser::parse`]; callers typically consume actions immediately
-/// inside the iteration loop so the borrow is trivially respected.
+/// Borrowed payloads live until the next call to [`ParseStream::next_action`]
+/// or until the [`ParseStream`] is dropped.
 #[derive(Debug)]
-pub enum Action<'d> {
+pub enum Action<'a> {
     /// A contiguous run of printable ASCII bytes (0x20..=0x7E), borrowed from
     /// the input buffer. Emitted by the SIMD scanner in the parser's ground
     /// state for the common case of a text run; callers can fast-path this
     /// without grapheme or width reasoning since every byte is width-1.
-    PrintAscii(&'d [u8]),
+    PrintAscii(&'a [u8]),
     /// A contiguous run of validated UTF-8 text that includes at least one
     /// multi-byte codepoint. The payload may contain printable ASCII
     /// (0x20..=0x7E) intermixed with UTF-8 multi-byte sequences; it never
@@ -174,12 +193,12 @@ pub enum Action<'d> {
     ///
     /// Like [`Self::PrintAscii`], this leaves the parser in ground state.
     /// A caller can reparse an unused suffix starting at a character boundary.
-    PrintText(&'d str),
-    /// A single non-ASCII UTF-8 codepoint. The payload is the raw UTF-8 for
-    /// the codepoint reassembled from `utf8_buf`; grapheme-cluster
+    PrintText(&'a str),
+    /// A single UTF-8 scalar reassembled in the parser's scalar buffer (or a
+    /// replacement character for a disallowed C1 byte). Grapheme-cluster
     /// accumulation happens downstream where the previous cell's contents are
     /// known.
-    Print(SmolStr),
+    Print(&'a str),
     /// A raw byte from 0x80 through 0xFF, emitted in 8-bit text mode or as
     /// fallback for invalid or incomplete UTF-8. This can include bytes
     /// 0x80 through 0x9F in eight-bit text mode or when a UTF-8 sequence
@@ -192,8 +211,8 @@ pub enum Action<'d> {
     Execute(u8),
     /// A complete CSI (Control Sequence Introducer) sequence.
     CsiDispatch {
-        /// Parsed parameter groups.
-        params: Params,
+        /// Parsed parameter groups borrowed from the parser.
+        params: &'a Params,
         /// Intermediate bytes between parameters and the final byte.
         intermediates: Intermediates,
         /// Final byte of the CSI sequence.
@@ -211,14 +230,12 @@ pub enum Action<'d> {
     /// The payload contains the raw bytes between the OSC introducer and its
     /// terminator (BEL or ST), with the terminator itself excluded. Unlike
     /// the DEC parser, this retains controls such as CR in the payload.
-    /// Stays owned because OSCs typically span multiple
-    /// `parse()` calls (clipboard/image payloads are large) and are reassembled
-    /// inside the parser.
-    OscDispatch(Vec<u8>, OscTerminator),
+    /// Borrowed from the parser's string buffer until the next action.
+    OscDispatch(&'a [u8], OscTerminator),
     /// An OSC was canceled or exceeded the string size limit.
     CancelOsc {
         /// Up to `2 * STRING_PREFIX_LEN + 4` bytes, possibly ending mid-field.
-        prefix: Box<[u8]>,
+        prefix: &'a [u8],
         /// A control interrupted the string before any size or idle discard.
         interrupted: bool,
         /// The prefix contains the full payload up to the `ESC` of ST.
@@ -228,7 +245,7 @@ pub enum Action<'d> {
     ///
     /// Used by the kitty graphics protocol (`ESC _ G ...`). Payload contains
     /// the raw bytes between the APC introducer and its terminator (ST).
-    ApcDispatch(Vec<u8>),
+    ApcDispatch(&'a [u8]),
     /// An APC was canceled or exceeded the string size limit.
     CancelApc {
         /// First byte of the payload, if one was received.
@@ -237,8 +254,8 @@ pub enum Action<'d> {
     /// Start of a DCS (Device Control String) - parameters and intermediates
     /// are available, mirroring CSI dispatch.
     Hook {
-        /// Parsed DCS parameter groups.
-        params: Params,
+        /// Parsed DCS parameter groups borrowed from the parser.
+        params: &'a Params,
         /// Intermediate bytes between parameters and the final byte.
         intermediates: Intermediates,
         /// Final byte of the DCS introducer.
@@ -247,7 +264,7 @@ pub enum Action<'d> {
     /// A contiguous run of DCS passthrough data, borrowed from the input
     /// buffer. Produced both by the SIMD scanner for printable runs and by
     /// the scalar path for individual kept-control bytes.
-    Put(&'d [u8]),
+    Put(&'a [u8]),
     /// End of a DCS string.
     Unhook,
     /// Drop a DCS payload without dispatching it.
@@ -258,41 +275,36 @@ pub enum Action<'d> {
 // RawAction (internal)
 // ---------------------------------------------------------------------------
 
-/// Scalar-path dispatch result. Kept separate from [`Action`] because the
-/// state handlers produce these before the surrounding iterator has the input
-/// slice lifetime in scope - the iterator attaches `'d` when it converts the
-/// raw result to a public action.
+/// Compact scalar-path dispatch marker. State handlers leave multi-byte data
+/// in `Parser`'s own buffers and return this tag so `ParseStream::next_action`
+/// can lend references with the call lifetime without copying parameters or
+/// string payloads.
+#[derive(Debug, Clone, Copy)]
 enum RawAction {
-    /// A multi-byte UTF-8 codepoint reassembled in `utf8_buf`.
-    Print(SmolStr),
+    /// A validated UTF-8 scalar stored in `utf8_buf[..utf8_len]`.
+    PrintUtf8Buf,
     Print8Bit(u8),
     Execute(u8),
     CsiDispatch {
-        params: Params,
-        intermediates: Intermediates,
         action: char,
     },
     EscDispatch {
-        intermediates: Intermediates,
         byte: u8,
     },
-    OscDispatch(Vec<u8>, OscTerminator),
-    CancelOsc {
-        prefix: Box<[u8]>,
-        interrupted: bool,
+    OscDispatch(OscTerminator),
+    CancelInterruptedOsc {
         payload_complete: bool,
     },
-    ApcDispatch(Vec<u8>),
+    CancelDiscardedOsc,
+    ApcDispatch,
     CancelApc {
         identifier: Option<u8>,
     },
     Hook {
-        params: Params,
-        intermediates: Intermediates,
         action: char,
     },
     /// Scalar dispatch of a single DCS passthrough byte (rare - C0 bytes kept
-    /// inside DCS). The iterator wraps this into a one-byte slice from the
+    /// inside DCS). `ParseStream` wraps this into a one-byte slice from the
     /// input buffer.
     PutByte,
     PutCharsetIntroducer(u8),
@@ -403,22 +415,18 @@ pub struct Parser {
     text_mode: TextMode,
 
     // Parameter builder.
-    param_values: [u16; MAX_PARAMS],
-    param_len: u8,
-    param_group_starts: [u8; MAX_PARAMS],
-    param_num_groups: u8,
+    params: Params,
     param_current: u16,
     param_started: bool,
 
     // Intermediate bytes.
-    intermediates: [u8; MAX_INTERMEDIATES],
-    intermediate_count: u8,
+    intermediates: Intermediates,
 
     // Buffered Execute byte deferred until after an exit action is emitted.
     pending_execute: Option<u8>,
 
     // Buffered byte to be reprocessed after aborting an in-flight UTF-8
-    // sequence. Keeps control flow in the main iterator loop rather than
+    // sequence. Keeps control flow in the main stream loop rather than
     // recursing through `process_byte`.
     pending_byte: Option<u8>,
     string_utf8: Utf8Boundary,
@@ -435,13 +443,27 @@ pub struct Parser {
     command_limit: Option<fn(StringKind, &[u8]) -> usize>,
     escaping_string: Option<State>,
     dcs_charset_restore: bool,
-    discarded_string: Option<DiscardedString>,
+    string_storage: StringStorage,
 }
 
-#[derive(Debug)]
-enum DiscardedString {
-    Osc(Box<[u8]>),
-    Apc(Option<u8>),
+#[derive(Debug, Default)]
+enum StringStorage {
+    /// Idle or actively accumulating bytes into `Parser::string_buf`.
+    #[default]
+    Active,
+    /// Open OSC discarded on overflow or timeout; retains only the cancel
+    /// prefix.
+    DiscardedOsc(Box<[u8]>),
+    /// Open APC discarded on overflow or timeout; retains only the leading
+    /// byte.
+    DiscardedApc(Option<u8>),
+    /// A dispatched OSC, APC, or interrupted OSC cancellation is borrowing
+    /// `Parser::string_buf`. Released on the next pull or when `ParseStream`
+    /// drops.
+    DispatchedBuf,
+    /// A dispatched `CancelOsc` is borrowing a previously discarded prefix.
+    /// Dropped on the next pull or when `ParseStream` drops.
+    DispatchedDiscardedOsc(Box<[u8]>),
 }
 
 impl Default for Parser {
@@ -457,14 +479,10 @@ impl Parser {
             arch: pulp::Arch::new(),
             state: State::Ground,
             text_mode: TextMode::Utf8,
-            param_values: [0; MAX_PARAMS],
-            param_len: 0,
-            param_group_starts: [0; MAX_PARAMS],
-            param_num_groups: 0,
+            params: Params::EMPTY,
             param_current: 0,
             param_started: false,
-            intermediates: [0; MAX_INTERMEDIATES],
-            intermediate_count: 0,
+            intermediates: Intermediates::EMPTY,
             pending_execute: None,
             pending_byte: None,
             string_utf8: Utf8Boundary::default(),
@@ -478,7 +496,7 @@ impl Parser {
             command_limit: None,
             escaping_string: None,
             dcs_charset_restore: false,
-            discarded_string: None,
+            string_storage: StringStorage::Active,
         }
     }
 
@@ -510,12 +528,13 @@ impl Parser {
     /// The parser still needs the following backslash to dispatch the OSC.
     #[inline]
     pub fn osc_payload_complete(&self) -> bool {
-        self.escaping_string == Some(State::OscString) && self.discarded_string.is_none()
+        self.escaping_string == Some(State::OscString)
+            && matches!(self.string_storage, StringStorage::Active)
     }
 
     /// Borrow the bytes received so far for an unfinished OSC or APC.
     pub fn pending_string(&self) -> Option<(StringKind, &[u8])> {
-        if self.discarded_string.is_some() {
+        if !matches!(self.string_storage, StringStorage::Active) {
             return None;
         }
         let kind = match self.escaping_string.unwrap_or(self.state) {
@@ -529,8 +548,8 @@ impl Parser {
     /// Borrow the prefix retained for an open, discarded OSC.
     /// The cancellation action carries this same prefix when the OSC ends.
     pub fn discarded_osc_prefix(&self) -> Option<&[u8]> {
-        match &self.discarded_string {
-            Some(DiscardedString::Osc(prefix)) => Some(prefix),
+        match &self.string_storage {
+            StringStorage::DiscardedOsc(prefix) => Some(prefix),
             _ => None,
         }
     }
@@ -539,11 +558,35 @@ impl Parser {
     /// The usual cancellation action follows at the end of the string.
     pub fn discard_string(&mut self) {
         if let Some((kind, data)) = self.pending_string() {
-            self.discarded_string = Some(match kind {
-                StringKind::Osc => DiscardedString::Osc(cancel_osc_prefix(data).into()),
-                StringKind::Apc => DiscardedString::Apc(data.first().copied()),
-            });
+            self.string_storage = match kind {
+                StringKind::Osc => StringStorage::DiscardedOsc(cancel_osc_prefix(data).into()),
+                StringKind::Apc => StringStorage::DiscardedApc(data.first().copied()),
+            };
             self.string_buf = Vec::new();
+        }
+    }
+
+    fn release_string_buf(&mut self) {
+        if self.string_buf.capacity() > STRING_REUSE_CAP {
+            self.string_buf = Vec::new();
+        } else {
+            self.string_buf.clear();
+        }
+    }
+
+    #[inline]
+    fn cleanup_dispatched_string(&mut self) {
+        match self.string_storage {
+            StringStorage::DispatchedBuf => {
+                self.string_storage = StringStorage::Active;
+                self.release_string_buf();
+            }
+            StringStorage::DispatchedDiscardedOsc(_) => {
+                self.string_storage = StringStorage::Active;
+            }
+            StringStorage::Active
+            | StringStorage::DiscardedOsc(_)
+            | StringStorage::DiscardedApc(_) => {}
         }
     }
 
@@ -551,7 +594,7 @@ impl Parser {
         &mut self,
         bytes: &[u8],
     ) {
-        if self.discarded_string.is_some() {
+        if !matches!(self.string_storage, StringStorage::Active) {
             return;
         }
         let mut bytes = bytes;
@@ -594,15 +637,16 @@ impl Parser {
         self.string_buf.extend_from_slice(bytes);
     }
 
-    /// Parse a chunk of bytes, returning an iterator of actions.
+    /// Parse a chunk of bytes, returning a lending stream of actions.
     ///
     /// The parser retains state between calls so multi-byte sequences that
     /// span buffer boundaries are handled correctly.
     pub fn parse<'a>(
         &'a mut self,
         data: &'a [u8],
-    ) -> ParseIter<'a> {
-        ParseIter {
+    ) -> ParseStream<'a> {
+        self.cleanup_dispatched_string();
+        ParseStream {
             parser: self,
             data,
             pos: 0,
@@ -641,26 +685,13 @@ impl Parser {
         }
     }
 
-    // -- snapshots ----------------------------------------------------------
+    // -- dispatch helpers ---------------------------------------------------
 
-    fn snapshot_params(&self) -> Params {
-        let mut p = Params {
-            values: self.param_values,
-            len: self.param_len,
-            group_starts: self.param_group_starts,
-            num_groups: self.param_num_groups,
-        };
-        if self.param_started && (p.len as usize) < MAX_PARAMS {
-            p.values[p.len as usize] = self.param_current;
-            p.len += 1;
-        }
-        p
-    }
-
-    fn snapshot_intermediates(&self) -> Intermediates {
-        Intermediates {
-            bytes: self.intermediates,
-            len: self.intermediate_count,
+    fn finalize_params(&mut self) {
+        if self.param_started && (self.params.len as usize) < MAX_PARAMS {
+            self.params.values[self.params.len as usize] = self.param_current;
+            self.params.len += 1;
+            self.param_started = false;
         }
     }
 
@@ -668,54 +699,46 @@ impl Parser {
         &mut self,
         byte: u8,
     ) -> RawAction {
-        let intermediates = self.snapshot_intermediates();
-        if intermediates.as_slice() == b"%"
+        let intermediates = self.intermediates.as_slice();
+        if intermediates == b"%"
             && let Some(mode) = TextMode::from_docs_final(byte)
         {
             self.text_mode = mode;
-        } else if intermediates.as_slice().is_empty() && byte == b'c' {
+        } else if intermediates.is_empty() && byte == b'c' {
             self.text_mode = TextMode::Utf8;
         }
-        RawAction::EscDispatch {
-            intermediates,
-            byte,
-        }
+        RawAction::EscDispatch { byte }
     }
 
     fn csi_dispatch(
         &mut self,
         action: char,
     ) -> RawAction {
-        let params = self.snapshot_params();
-        let intermediates = self.snapshot_intermediates();
-        RawAction::CsiDispatch {
-            params,
-            intermediates,
-            action,
-        }
+        self.finalize_params();
+        RawAction::CsiDispatch { action }
     }
 
     // -- builder helpers ----------------------------------------------------
 
     fn clear_params(&mut self) {
-        self.param_len = 0;
-        self.param_num_groups = 0;
+        self.params.len = 0;
+        self.params.num_groups = 0;
         self.param_current = 0;
         self.param_started = false;
-        self.intermediate_count = 0;
+        self.intermediates.len = 0;
     }
 
     fn add_param_digit(
         &mut self,
         digit: u8,
     ) {
-        if (self.param_len as usize) >= MAX_PARAMS {
+        if (self.params.len as usize) >= MAX_PARAMS {
             return;
         }
         if !self.param_started {
             self.param_started = true;
-            self.param_group_starts[0] = 0;
-            self.param_num_groups = 1;
+            self.params.group_starts[0] = 0;
+            self.params.num_groups = 1;
         }
         self.param_current = self
             .param_current
@@ -724,34 +747,34 @@ impl Parser {
     }
 
     fn finish_param_group(&mut self) {
-        if (self.param_len as usize) >= MAX_PARAMS {
+        if (self.params.len as usize) >= MAX_PARAMS {
             return;
         }
         if !self.param_started {
             self.param_started = true;
-            self.param_group_starts[0] = 0;
-            self.param_num_groups = 1;
+            self.params.group_starts[0] = 0;
+            self.params.num_groups = 1;
         }
-        self.param_values[self.param_len as usize] = self.param_current;
-        self.param_len += 1;
+        self.params.values[self.params.len as usize] = self.param_current;
+        self.params.len += 1;
         self.param_current = 0;
-        if (self.param_len as usize) < MAX_PARAMS {
-            self.param_group_starts[self.param_num_groups as usize] = self.param_len;
-            self.param_num_groups += 1;
+        if (self.params.len as usize) < MAX_PARAMS {
+            self.params.group_starts[self.params.num_groups as usize] = self.params.len;
+            self.params.num_groups += 1;
         }
     }
 
     fn finish_subparam(&mut self) {
-        if (self.param_len as usize) >= MAX_PARAMS {
+        if (self.params.len as usize) >= MAX_PARAMS {
             return;
         }
         if !self.param_started {
             self.param_started = true;
-            self.param_group_starts[0] = 0;
-            self.param_num_groups = 1;
+            self.params.group_starts[0] = 0;
+            self.params.num_groups = 1;
         }
-        self.param_values[self.param_len as usize] = self.param_current;
-        self.param_len += 1;
+        self.params.values[self.params.len as usize] = self.param_current;
+        self.params.len += 1;
         self.param_current = 0;
     }
 
@@ -759,9 +782,9 @@ impl Parser {
         &mut self,
         byte: u8,
     ) {
-        if (self.intermediate_count as usize) < MAX_INTERMEDIATES {
-            self.intermediates[self.intermediate_count as usize] = byte;
-            self.intermediate_count += 1;
+        if (self.intermediates.len as usize) < MAX_INTERMEDIATES {
+            self.intermediates.bytes[self.intermediates.len as usize] = byte;
+            self.intermediates.len += 1;
         }
     }
 
@@ -781,42 +804,40 @@ impl Parser {
         if self.command_limit.is_some() {
             self.string_limit = STRING_PREFIX_LEN;
         }
-        match self.discarded_string.take() {
-            Some(DiscardedString::Osc(prefix)) => {
-                return Some(RawAction::CancelOsc {
-                    prefix,
-                    interrupted: false,
-                    payload_complete: false,
-                });
+        match std::mem::take(&mut self.string_storage) {
+            StringStorage::DiscardedOsc(prefix) => {
+                self.string_storage = StringStorage::DispatchedDiscardedOsc(prefix);
+                return Some(RawAction::CancelDiscardedOsc);
             }
-            Some(DiscardedString::Apc(identifier)) => {
+            StringStorage::DiscardedApc(identifier) => {
                 return Some(RawAction::CancelApc { identifier });
             }
-            None => {}
+            StringStorage::Active => {}
+            StringStorage::DispatchedBuf | StringStorage::DispatchedDiscardedOsc(_) => {
+                unreachable!("dispatched string must be cleaned up before processing bytes")
+            }
         }
         match (state, terminator) {
             (State::DcsPassthrough, Some(_)) => Some(RawAction::Unhook),
             (State::DcsPassthrough, None) => Some(RawAction::CancelDcs),
-            (State::OscString, Some(terminator)) => Some(RawAction::OscDispatch(
-                std::mem::take(&mut self.string_buf),
-                terminator,
-            )),
+            (State::OscString, Some(terminator)) => {
+                self.string_storage = StringStorage::DispatchedBuf;
+                Some(RawAction::OscDispatch(terminator))
+            }
             (State::OscString, None) => {
-                let data = std::mem::take(&mut self.string_buf);
-                Some(RawAction::CancelOsc {
-                    prefix: cancel_osc_prefix(&data).into(),
-                    interrupted: true,
-                    payload_complete: escaped.is_some() && data.len() <= CANCEL_OSC_PREFIX_LEN,
-                })
+                let payload_complete =
+                    escaped.is_some() && self.string_buf.len() <= CANCEL_OSC_PREFIX_LEN;
+                self.string_storage = StringStorage::DispatchedBuf;
+                Some(RawAction::CancelInterruptedOsc { payload_complete })
             }
             (State::ApcString, Some(_)) => {
-                Some(RawAction::ApcDispatch(std::mem::take(&mut self.string_buf)))
+                self.string_storage = StringStorage::DispatchedBuf;
+                Some(RawAction::ApcDispatch)
             }
             (State::ApcString, None) => {
-                let data = std::mem::take(&mut self.string_buf);
-                Some(RawAction::CancelApc {
-                    identifier: data.first().copied(),
-                })
+                let identifier = self.string_buf.first().copied();
+                self.release_string_buf();
+                Some(RawAction::CancelApc { identifier })
             }
             _ => None,
         }
@@ -980,17 +1001,14 @@ impl Parser {
     ) -> Option<RawAction> {
         match byte {
             0x00..=0x17 | 0x19 | 0x1C..=0x1F => Some(RawAction::Execute(byte)),
-            // Printable ASCII is handled by the SIMD scanner in ParseIter; if
+            // Printable ASCII is handled by the SIMD scanner in ParseStream; if
             // we somehow reach it on the scalar path (e.g. after a state
-            // transition leaves us on an already-scanned boundary) emit a
-            // one-byte run via the UTF-8 inline path so the branch remains
-            // correct.
+            // transition leaves us on an already-scanned boundary) store it in
+            // `utf8_buf` so the branch remains correct.
             0x20..=0x7E => {
-                let buf = [byte];
-                // SAFETY: this match arm only runs for `byte` in
-                // 0x20..=0x7E, which is valid single-byte UTF-8.
-                let s = unsafe { std::str::from_utf8_unchecked(&buf) };
-                Some(RawAction::Print(SmolStr::new_inline(s)))
+                self.utf8_buf[0] = byte;
+                self.utf8_len = 1;
+                Some(RawAction::PrintUtf8Buf)
             }
             0x80..=0xC1 | 0xF5..=0xFF => Some(RawAction::Print8Bit(byte)),
             0x7F => Some(RawAction::Print8Bit(byte)),
@@ -1036,16 +1054,10 @@ impl Parser {
         self.utf8_len += 1;
         if self.utf8_len == self.utf8_needed {
             self.state = State::Ground;
-            let s = std::str::from_utf8(&self.utf8_buf[..self.utf8_len as usize]);
-            // Up to 4 UTF-8 bytes -> always fits inline in SmolStr (23-byte
-            // cap).
-            match s.ok() {
-                Some(s) => {
-                    let mut builder = SmolStrBuilder::new();
-                    builder.push_str(s);
-                    Some(RawAction::Print(builder.finish()))
-                }
-                None => Some(self.start_utf8_fallback()),
+            if std::str::from_utf8(&self.utf8_buf[..self.utf8_len as usize]).is_ok() {
+                Some(RawAction::PrintUtf8Buf)
+            } else {
+                Some(self.start_utf8_fallback())
             }
         } else {
             None
@@ -1152,7 +1164,7 @@ impl Parser {
             }
             0x40..=0x7E => {
                 // Each separator starts another value, even if empty.
-                let overflow = self.param_len as usize >= MAX_PARAMS;
+                let overflow = self.params.len as usize >= MAX_PARAMS;
                 match kind {
                     HeaderKind::Csi => {
                         self.state = State::Ground;
@@ -1209,17 +1221,14 @@ impl Parser {
         &mut self,
         byte: u8,
     ) -> RawAction {
-        let params = self.snapshot_params();
-        let intermediates = self.snapshot_intermediates();
+        self.finalize_params();
         // DECRSTS carries literal character-set designations. Keep them
         // inside this DCS until it terminates, including across reads.
         self.dcs_charset_restore = byte == b'p'
-            && intermediates.as_slice() == b"$"
-            && params.iter().next().and_then(|group| group.first()) == Some(&1);
+            && self.intermediates.as_slice() == b"$"
+            && self.params.group_first(0) == Some(1);
         self.state = State::DcsPassthrough;
         RawAction::Hook {
-            params,
-            intermediates,
             action: char::from(byte),
         }
     }
@@ -1230,9 +1239,9 @@ impl Parser {
     ) -> Option<RawAction> {
         match byte {
             // Printable ASCII is batched by the SIMD scanner; this arm covers
-            // the scalar boundary case where ParseIter calls into here with a
-            // non-printable-but-kept byte. Emit PutByte so the iterator can
-            // wrap it in a one-byte slice of the input buffer.
+            // the scalar boundary case where ParseStream calls into here with a
+            // non-printable-but-kept byte. Emit PutByte so the stream can wrap
+            // it in a one-byte slice of the input buffer.
             0x00..=0x17 | 0x19 | 0x1C..=0x1F | 0x20..=0x7E | 0x80..=0xFF => {
                 Some(RawAction::PutByte)
             }
@@ -1276,21 +1285,36 @@ impl Parser {
 }
 
 // ---------------------------------------------------------------------------
-// ParseIter
+// ParseStream
 // ---------------------------------------------------------------------------
 
-/// Iterator over actions produced by parsing a byte slice.
-pub struct ParseIter<'a> {
+/// Lending pull stream over actions produced by parsing a byte slice.
+///
+/// Returned by [`Parser::parse`]. Each call to [`next_action`](Self::next_action) yields an
+/// [`Action`] whose borrowed payloads remain valid until the next pull or until
+/// the stream is dropped.
+pub struct ParseStream<'a> {
     parser: &'a mut Parser,
     data: &'a [u8],
     pos: usize,
     text_scan_end: usize,
 }
 
-impl<'a> Iterator for ParseIter<'a> {
-    type Item = Action<'a>;
+impl Drop for ParseStream<'_> {
+    fn drop(&mut self) {
+        self.parser.cleanup_dispatched_string();
+    }
+}
 
-    fn next(&mut self) -> Option<Action<'a>> {
+fn cancel_osc_prefix(data: &[u8]) -> &[u8] {
+    &data[..data.len().min(CANCEL_OSC_PREFIX_LEN)]
+}
+
+impl<'a> ParseStream<'a> {
+    /// Pull the next action from the input slice.
+    pub fn next_action(&mut self) -> Option<Action<'_>> {
+        self.parser.cleanup_dispatched_string();
+
         if let Some(byte) = self.parser.pending_execute.take() {
             return Some(Action::Execute(byte));
         }
@@ -1306,96 +1330,97 @@ impl<'a> Iterator for ParseIter<'a> {
                 continue;
             }
 
-            // Ground fast path: batch a printable-ASCII run to end of buffer
-            // (or to the first non-printable byte, whichever comes first).
-            if self.parser.state == State::Ground && self.pos < self.data.len() {
-                let start = self.pos;
-                let n = self
-                    .parser
-                    .arch
-                    .dispatch(ScanRun::<false>(&self.data[start..]));
-                if n > 0 {
+            if self.pos < self.data.len() {
+                let first = self.data[self.pos];
+
+                // Ground fast path: check the first byte before paying for
+                // SIMD target-feature dispatch so control and ESC bytes skip
+                // directly to the scalar state machine.
+                if self.parser.state == State::Ground && (0x20..=0x7E).contains(&first) {
+                    let start = self.pos;
+                    let n = self
+                        .parser
+                        .arch
+                        .dispatch(ScanRun::<false>(&self.data[start..]));
+                    debug_assert!(n > 0);
                     self.pos += n;
                     return Some(Action::PrintAscii(&self.data[start..start + n]));
                 }
-            }
 
-            // SIMD text fast path: when the current byte in Ground state is a
-            // valid UTF-8 lead (0xC2..=0xF4), find the
-            // extent of the candidate region (everything up to the first
-            // C0 control or DEL), then validate UTF-8 structure with
-            // std::str::from_utf8 (itself SIMD-optimized).  This
-            // disambiguates standalone C1 bytes (0x80..=0x9F, rejected as
-            // invalid UTF-8) from valid continuation bytes for free.
-            if self.parser.state == State::Ground
-                && self.pos < self.data.len()
-                && self.parser.text_mode == TextMode::Utf8
-                && matches!(self.data[self.pos], 0xC2..=0xF4)
-            {
-                // Reuse the scan across validation errors. UTF-8 validation
-                // stops at the first error, so invalid input cannot force
-                // repeated scans of the rest of the chunk.
-                if self.pos >= self.text_scan_end {
-                    self.text_scan_end = self.pos
-                        + self
-                            .parser
-                            .arch
-                            .dispatch(ScanRun::<true>(&self.data[self.pos..]));
-                }
-                if self.pos < self.text_scan_end {
-                    let candidate = &self.data[self.pos..self.text_scan_end];
-                    let valid_len = match std::str::from_utf8(candidate) {
-                        Ok(s) => s.len(),
-                        Err(e) => e.valid_up_to(),
-                    };
-                    if valid_len > 0 {
-                        // SAFETY: `candidate` is exactly
-                        // `data[pos..text_scan_end]`, and
-                        // `str::from_utf8(candidate)` reported
-                        // `valid_len > 0` valid bytes at the start of that
-                        // slice. Therefore `data[pos..pos + valid_len]` is
-                        // valid UTF-8 and remains inside `self.data`.
-                        let s = unsafe {
-                            std::str::from_utf8_unchecked(
-                                &self.data[self.pos..self.pos + valid_len],
-                            )
+                // SIMD text fast path: when the current byte in Ground state is
+                // a valid UTF-8 lead (0xC2..=0xF4), find the extent of the
+                // candidate region (everything up to the first C0 control or
+                // DEL), then validate UTF-8 structure with std::str::from_utf8
+                // (itself SIMD-optimized). This disambiguates standalone C1
+                // bytes (0x80..=0x9F, rejected as invalid UTF-8) from valid
+                // continuation bytes for free.
+                if self.parser.state == State::Ground
+                    && self.parser.text_mode == TextMode::Utf8
+                    && matches!(first, 0xC2..=0xF4)
+                {
+                    // Reuse the scan across validation errors. UTF-8 validation
+                    // stops at the first error, so invalid input cannot force
+                    // repeated scans of the rest of the chunk.
+                    if self.pos >= self.text_scan_end {
+                        self.text_scan_end = self.pos
+                            + self
+                                .parser
+                                .arch
+                                .dispatch(ScanRun::<true>(&self.data[self.pos..]));
+                    }
+                    if self.pos < self.text_scan_end {
+                        let candidate = &self.data[self.pos..self.text_scan_end];
+                        let valid_len = match std::str::from_utf8(candidate) {
+                            Ok(s) => s.len(),
+                            Err(e) => e.valid_up_to(),
                         };
-                        self.pos += valid_len;
-                        return Some(Action::PrintText(s));
+                        if valid_len > 0 {
+                            // SAFETY: `candidate` is exactly
+                            // `data[pos..text_scan_end]`, and
+                            // `str::from_utf8(candidate)` reported
+                            // `valid_len > 0` valid bytes at the start of that
+                            // slice. Therefore `data[pos..pos + valid_len]` is
+                            // valid UTF-8 and remains inside `self.data`.
+                            let s = unsafe {
+                                std::str::from_utf8_unchecked(
+                                    &self.data[self.pos..self.pos + valid_len],
+                                )
+                            };
+                            self.pos += valid_len;
+                            return Some(Action::PrintText(s));
+                        }
                     }
                 }
-            }
 
-            // Inline image payloads in OSC and APC are often printable ASCII.
-            // Leave non-printable bytes to the state machine for termination
-            // and UTF-8 handling.
-            if matches!(self.parser.state, State::OscString | State::ApcString)
-                && self.pos < self.data.len()
-            {
-                let start = self.pos;
-                let n = self
-                    .parser
-                    .arch
-                    .dispatch(ScanRun::<false>(&self.data[start..]));
-                if n > 0 {
+                // Inline image payloads in OSC and APC are often printable
+                // ASCII. Leave non-printable bytes to the state machine for
+                // termination and UTF-8 handling.
+                if matches!(self.parser.state, State::OscString | State::ApcString)
+                    && (0x20..=0x7E).contains(&first)
+                {
+                    let start = self.pos;
+                    let n = self
+                        .parser
+                        .arch
+                        .dispatch(ScanRun::<false>(&self.data[start..]));
+                    debug_assert!(n > 0);
                     let buf = &self.data[start..start + n];
                     self.parser.reset_string_utf8();
                     self.parser.append_string(buf);
                     self.pos += n;
                     continue;
                 }
-            }
 
-            // DCS passthrough fast path: sixel streams are dominantly
-            // 0x3F..=0x7E so the same printable range covers the bulk. The
-            // scalar path handles the kept-C0 bytes that fall outside it.
-            if self.parser.state == State::DcsPassthrough && self.pos < self.data.len() {
-                let start = self.pos;
-                let n = self
-                    .parser
-                    .arch
-                    .dispatch(ScanRun::<false>(&self.data[start..]));
-                if n > 0 {
+                // DCS passthrough fast path: sixel streams are dominantly
+                // 0x3F..=0x7E so the same printable range covers the bulk. The
+                // scalar path handles the kept-C0 bytes that fall outside it.
+                if self.parser.state == State::DcsPassthrough && (0x20..=0x7E).contains(&first) {
+                    let start = self.pos;
+                    let n = self
+                        .parser
+                        .arch
+                        .dispatch(ScanRun::<false>(&self.data[start..]));
+                    debug_assert!(n > 0);
                     self.parser.reset_string_utf8();
                     self.pos += n;
                     return Some(Action::Put(&self.data[start..start + n]));
@@ -1409,19 +1434,13 @@ impl<'a> Iterator for ParseIter<'a> {
             }
         }
     }
-}
 
-fn cancel_osc_prefix(data: &[u8]) -> &[u8] {
-    &data[..data.len().min(CANCEL_OSC_PREFIX_LEN)]
-}
-
-impl<'a> ParseIter<'a> {
     /// Restore UTF-8 when the host applies a terminal reset.
     pub fn reset_text_encoding(&mut self) {
         self.parser.text_mode = TextMode::Utf8;
     }
 
-    /// Choose whether raw C1 bytes are controls on subsequent iterations.
+    /// Choose whether raw C1 bytes are controls on subsequent pulls.
     /// Valid UTF-8 continuation bytes are text regardless of this setting.
     pub fn set_accept_c1(
         &mut self,
@@ -1435,56 +1454,63 @@ impl<'a> ParseIter<'a> {
         self.pos
     }
 
+    /// Finish this stream, releasing any dispatched string buffer, and return
+    /// the number of input bytes consumed.
+    pub fn finish(self) -> usize {
+        self.pos
+    }
+
     fn convert_raw(
         &self,
         raw: RawAction,
-    ) -> Action<'a> {
+    ) -> Action<'_> {
         match raw {
-            RawAction::Print(s) => Action::Print(s),
+            RawAction::PrintUtf8Buf => Action::Print(
+                std::str::from_utf8(&self.parser.utf8_buf[..self.parser.utf8_len as usize])
+                    .expect("validated UTF-8 buffer"),
+            ),
             // A standalone continuation byte is neither text nor a control
             // when the application has selected seven-bit controls.
             RawAction::Print8Bit(0x80..=0x9f)
                 if !self.parser.accept_c1 && self.parser.text_mode == TextMode::Utf8 =>
             {
-                Action::Print(SmolStr::new_inline("\u{fffd}"))
+                Action::Print("\u{fffd}")
             }
             RawAction::Print8Bit(b) => Action::Print8Bit(b),
             RawAction::Execute(b) => Action::Execute(b),
-            RawAction::CsiDispatch {
-                params,
-                intermediates,
-                action,
-            } => Action::CsiDispatch {
-                params,
-                intermediates,
+            RawAction::CsiDispatch { action } => Action::CsiDispatch {
+                params: &self.parser.params,
+                intermediates: self.parser.intermediates,
                 action,
             },
-            RawAction::EscDispatch {
-                intermediates,
-                byte,
-            } => Action::EscDispatch {
-                intermediates,
+            RawAction::EscDispatch { byte } => Action::EscDispatch {
+                intermediates: self.parser.intermediates,
                 byte,
             },
-            RawAction::OscDispatch(data, terminator) => Action::OscDispatch(data, terminator),
-            RawAction::CancelOsc {
-                prefix,
-                interrupted,
-                payload_complete,
-            } => Action::CancelOsc {
-                prefix,
-                interrupted,
+            RawAction::OscDispatch(terminator) => {
+                Action::OscDispatch(&self.parser.string_buf, terminator)
+            }
+            RawAction::CancelInterruptedOsc { payload_complete } => Action::CancelOsc {
+                prefix: cancel_osc_prefix(&self.parser.string_buf),
+                interrupted: true,
                 payload_complete,
             },
-            RawAction::ApcDispatch(data) => Action::ApcDispatch(data),
+            RawAction::CancelDiscardedOsc => {
+                let StringStorage::DispatchedDiscardedOsc(prefix) = &self.parser.string_storage
+                else {
+                    unreachable!("discarded OSC prefix must be retained until cancellation")
+                };
+                Action::CancelOsc {
+                    prefix,
+                    interrupted: false,
+                    payload_complete: false,
+                }
+            }
+            RawAction::ApcDispatch => Action::ApcDispatch(&self.parser.string_buf),
             RawAction::CancelApc { identifier } => Action::CancelApc { identifier },
-            RawAction::Hook {
-                params,
-                intermediates,
-                action,
-            } => Action::Hook {
-                params,
-                intermediates,
+            RawAction::Hook { action } => Action::Hook {
+                params: &self.parser.params,
+                intermediates: self.parser.intermediates,
                 action,
             },
             // The byte that produced this was at self.pos - 1.
@@ -1527,14 +1553,16 @@ mod tests {
         let full = vec!["1"; MAX_PARAMS].join(":");
         let input = format!("\x1b[{full}m");
         let mut parser = Parser::new();
-        let Some(Action::CsiDispatch { params, .. }) = parser.parse(input.as_bytes()).next() else {
+        let mut actions = parser.parse(input.as_bytes());
+        let Some(Action::CsiDispatch { params, .. }) = actions.next_action() else {
             panic!("expected CSI dispatch");
         };
         assert_eq!(params.iter().collect::<Vec<_>>(), [&[1; MAX_PARAMS][..]]);
+        drop(actions);
         for extra in [";", ":2", ";3"] {
             let input = format!("\x1b[{full}{extra}mX");
             assert!(matches!(
-                parser.parse(input.as_bytes()).next(),
+                parser.parse(input.as_bytes()).next_action(),
                 Some(Action::PrintAscii(b"X"))
             ));
         }
@@ -1561,14 +1589,29 @@ mod tests {
         CancelDcs,
     }
 
-    fn collect(input: &[u8]) -> Vec<Owned> {
-        let mut parser = Parser::new();
-        parser
-            .parse(input)
-            .map(|a| match a {
+    fn count_actions(
+        parser: &mut Parser,
+        input: &[u8],
+    ) -> usize {
+        let mut count = 0;
+        let mut actions = parser.parse(input);
+        while actions.next_action().is_some() {
+            count += 1;
+        }
+        count
+    }
+
+    fn collect_from(
+        parser: &mut Parser,
+        input: &[u8],
+    ) -> Vec<Owned> {
+        let mut out = Vec::new();
+        let mut actions = parser.parse(input);
+        while let Some(a) = actions.next_action() {
+            out.push(match a {
                 Action::PrintAscii(b) => Owned::PrintAscii(b.to_vec()),
                 Action::PrintText(s) => Owned::PrintText(s.to_owned()),
-                Action::Print(s) => Owned::Print(s.to_string()),
+                Action::Print(s) => Owned::Print(s.to_owned()),
                 Action::Print8Bit(b) => Owned::Print8Bit(b),
                 Action::Execute(b) => Owned::Execute(b),
                 Action::CsiDispatch {
@@ -1580,16 +1623,65 @@ mod tests {
                     intermediates,
                     byte,
                 } => Owned::Esc(intermediates.as_slice().to_vec(), byte),
-                Action::OscDispatch(data, terminator) => Owned::Osc(data, terminator),
+                Action::OscDispatch(data, terminator) => Owned::Osc(data.to_vec(), terminator),
                 Action::CancelOsc { .. } => Owned::CancelOsc,
-                Action::ApcDispatch(d) => Owned::Apc(d),
+                Action::ApcDispatch(d) => Owned::Apc(d.to_vec()),
                 Action::CancelApc { .. } => Owned::CancelApc,
                 Action::Hook { action, .. } => Owned::Hook(action),
                 Action::Put(b) => Owned::Put(b.to_vec()),
                 Action::Unhook => Owned::Unhook,
                 Action::CancelDcs => Owned::CancelDcs,
-            })
-            .collect()
+            });
+        }
+        out
+    }
+
+    fn collect(input: &[u8]) -> Vec<Owned> {
+        let mut parser = Parser::new();
+        collect_from(&mut parser, input)
+    }
+
+    #[test]
+    fn action_is_compact() {
+        assert!(std::mem::size_of::<Action<'_>>() <= 24);
+        assert!(std::mem::size_of::<Option<Action<'_>>>() <= 24);
+    }
+
+    #[test]
+    fn small_osc_reuses_buffer_and_large_osc_releases_capacity_on_drop() {
+        let mut parser = Parser::new();
+
+        {
+            let mut actions = parser.parse(b"\x1b]0;first\x07\x1b]0;second\x07");
+            assert!(matches!(
+                actions.next_action(),
+                Some(Action::OscDispatch(b"0;first", OscTerminator::Bell))
+            ));
+            assert!(matches!(
+                actions.next_action(),
+                Some(Action::OscDispatch(b"0;second", OscTerminator::Bell))
+            ));
+            assert!(actions.next_action().is_none());
+        }
+        let small_cap = parser.string_buf.capacity();
+        assert!(small_cap > 0 && small_cap <= STRING_REUSE_CAP);
+        assert!(parser.string_buf.is_empty());
+
+        let mut large = b"\x1b]0;".to_vec();
+        large.resize(STRING_REUSE_CAP + 64, b'x');
+        large.push(0x07);
+        {
+            let mut actions = parser.parse(&large);
+            assert!(matches!(
+                actions.next_action(),
+                Some(Action::OscDispatch(payload, OscTerminator::Bell))
+                    if payload.len() == STRING_REUSE_CAP + 62
+            ));
+            // Drop without pulling again; Drop must still release the large
+            // buffer.
+        }
+        assert_eq!(parser.string_buf.capacity(), 0);
+        assert!(parser.string_buf.is_empty());
     }
 
     #[test]
@@ -1610,7 +1702,7 @@ mod tests {
         let packet = b"\x1b]0;title\x1b\\";
         for split in 0..=packet.len() {
             let mut parser = Parser::new();
-            let mut actions = parser.parse(&packet[..split]).count();
+            let mut actions = count_actions(&mut parser, &packet[..split]);
             assert_eq!(parser.osc_payload_complete(), split == packet.len() - 1);
             if parser.osc_payload_complete() {
                 assert_eq!(
@@ -1619,7 +1711,7 @@ mod tests {
                 );
                 assert_eq!(actions, 0);
             }
-            actions += parser.parse(&packet[split..]).count();
+            actions += count_actions(&mut parser, &packet[split..]);
             assert_eq!(actions, 1);
             assert!(!parser.osc_payload_complete());
         }
@@ -1628,15 +1720,15 @@ mod tests {
     #[test]
     fn pending_st_reports_no_complete_osc_payload_for_apc_or_discarded_osc() {
         let mut parser = Parser::new();
-        assert_eq!(parser.parse(b"\x1b_Gdata\x1b").count(), 0);
+        assert_eq!(count_actions(&mut parser, b"\x1b_Gdata\x1b"), 0);
         assert!(!parser.osc_payload_complete());
-        assert_eq!(parser.parse(b"\\\x1b]0;title\x1b").count(), 1);
+        assert_eq!(count_actions(&mut parser, b"\\\x1b]0;title\x1b"), 1);
         assert!(parser.osc_payload_complete());
         parser.discard_string();
         assert!(parser.has_pending_osc());
         assert!(!parser.osc_payload_complete());
         assert!(matches!(
-            parser.parse(b"\\").next(),
+            parser.parse(b"\\").next_action(),
             Some(Action::CancelOsc {
                 payload_complete: false,
                 ..
@@ -1662,16 +1754,16 @@ mod tests {
             ),
         ] {
             for control in [0x18, 0x1a] {
-                assert_eq!(parser.parse(b"\x1b]").count(), 0);
-                assert_eq!(parser.parse(&payload[..len]).count(), 0);
-                assert_eq!(parser.parse(b"\x1b").count(), 0);
+                assert_eq!(count_actions(&mut parser, b"\x1b]"), 0);
+                assert_eq!(count_actions(&mut parser, &payload[..len]), 0);
+                assert_eq!(count_actions(&mut parser, b"\x1b"), 0);
                 let input = [control];
                 let mut actions = parser.parse(&input);
                 let Some(Action::CancelOsc {
                     prefix,
                     interrupted,
                     payload_complete,
-                }) = actions.next()
+                }) = actions.next_action()
                 else {
                     panic!("expected OSC cancellation");
                 };
@@ -1680,11 +1772,13 @@ mod tests {
                 } else {
                     STRING_PREFIX_LEN
                 };
-                assert_eq!(prefix.as_ref(), &payload[..retained_len]);
+                assert_eq!(prefix, &payload[..retained_len]);
                 assert_eq!(interrupted, expected_interrupted);
                 assert_eq!(payload_complete, expected_complete);
-                assert!(matches!(actions.next(), Some(Action::Execute(byte)) if byte == control));
-                assert!(actions.next().is_none());
+                assert!(
+                    matches!(actions.next_action(), Some(Action::Execute(byte)) if byte == control)
+                );
+                assert!(actions.next_action().is_none());
             }
         }
     }
@@ -1694,18 +1788,18 @@ mod tests {
         let input = b"\x1b]0;ascii\xe2\x9c\xb3more\x1b\\\x1b]0;again\x07";
         for chunk_size in 1..=input.len() {
             let mut parser = Parser::new();
-            let dispatches: Vec<_> = input
-                .chunks(chunk_size)
-                .flat_map(|chunk| {
-                    parser
-                        .parse(chunk)
-                        .map(|action| match action {
-                            Action::OscDispatch(payload, terminator) => (payload, terminator),
-                            other => panic!("unexpected OSC action: {other:?}"),
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
+            let mut dispatches = Vec::new();
+            for chunk in input.chunks(chunk_size) {
+                let mut actions = parser.parse(chunk);
+                while let Some(action) = actions.next_action() {
+                    match action {
+                        Action::OscDispatch(payload, terminator) => {
+                            dispatches.push((payload.to_vec(), terminator));
+                        }
+                        other => panic!("unexpected OSC action: {other:?}"),
+                    }
+                }
+            }
             assert_eq!(
                 dispatches,
                 [
@@ -1724,7 +1818,8 @@ mod tests {
             (b"\x1b[m".as_slice(), &[][..]),
             (b"\x1b[12::34;;5m", &[&[12, 0, 34][..], &[0], &[5]]),
         ] {
-            let Some(Action::CsiDispatch { params, .. }) = parser.parse(input).next() else {
+            let mut actions = parser.parse(input);
+            let Some(Action::CsiDispatch { params, .. }) = actions.next_action() else {
                 panic!("expected CSI");
             };
             assert_eq!(params.len(), expected.len());
@@ -1742,13 +1837,13 @@ mod tests {
     fn csi_and_dcs_preserve_private_markers_and_subparameter_groups() {
         for (introducer, is_csi) in [(b"\x1b[".as_slice(), true), (b"\x1bP".as_slice(), false)] {
             let mut parser = Parser::new();
-            assert!(parser.parse(introducer).next().is_none());
-            assert!(parser.parse(b"?12:").next().is_none());
+            assert!(parser.parse(introducer).next_action().is_none());
+            assert!(parser.parse(b"?12:").next_action().is_none());
             let mut actions = parser.parse(b":34;5$ \x7f\x07qX");
             if is_csi {
-                assert!(matches!(actions.next(), Some(Action::Execute(0x07))));
+                assert!(matches!(actions.next_action(), Some(Action::Execute(0x07))));
             }
-            let (params, intermediates) = match (is_csi, actions.next()) {
+            let (params, intermediates) = match (is_csi, actions.next_action()) {
                 (
                     true,
                     Some(Action::CsiDispatch {
@@ -1764,23 +1859,26 @@ mod tests {
                         intermediates,
                         action: 'q',
                     }),
-                ) => (params, intermediates),
+                ) => (*params, intermediates),
                 other => panic!("unexpected header action: {other:?}"),
             };
             assert_eq!(params.iter().collect::<Vec<_>>(), [&[12, 0, 34][..], &[5]]);
             assert_eq!(intermediates.as_slice(), b"?$ ");
             if is_csi {
-                assert!(matches!(actions.next(), Some(Action::PrintAscii(b"X"))));
-            } else {
-                assert!(matches!(actions.next(), Some(Action::Put(b"X"))));
-            }
-            assert!(actions.next().is_none());
-            if !is_csi {
-                let actions: Vec<_> = parser.parse(b"\x1b\\Y").collect();
                 assert!(matches!(
-                    actions.as_slice(),
-                    [Action::Unhook, Action::PrintAscii(b"Y")]
+                    actions.next_action(),
+                    Some(Action::PrintAscii(b"X"))
                 ));
+            } else {
+                assert!(matches!(actions.next_action(), Some(Action::Put(b"X"))));
+            }
+            assert!(actions.next_action().is_none());
+            drop(actions);
+            if !is_csi {
+                assert_eq!(
+                    collect_from(&mut parser, b"\x1b\\Y"),
+                    [Owned::Unhook, Owned::PrintAscii(b"Y".to_vec())]
+                );
             }
         }
     }
@@ -1818,27 +1916,30 @@ mod tests {
     fn discarded_strings_preserve_boundaries_and_release_storage() {
         for start in [b"\x1b]".as_slice(), b"\x1b_"] {
             let mut parser = Parser::new();
-            assert!(parser.parse(start).next().is_none());
-            assert!(parser.parse(b"data\xe2").next().is_none());
+            assert!(parser.parse(start).next_action().is_none());
+            assert!(parser.parse(b"data\xe2").next_action().is_none());
             parser.discard_string();
             assert_eq!(parser.string_buf.capacity(), 0);
             assert!(!parser.receiving_string());
-            assert!(parser.parse(b"\x9c\xb3hidden\x1b").next().is_none());
-            let actions: Vec<_> = parser.parse(b"\\X").collect();
-            assert!(matches!(
-                actions.as_slice(),
+            assert!(parser.parse(b"\x9c\xb3hidden\x1b").next_action().is_none());
+            assert_eq!(
+                collect_from(&mut parser, b"\\X"),
                 [
-                    Action::CancelOsc { .. } | Action::CancelApc { .. },
-                    Action::PrintAscii(b"X")
+                    if start == b"\x1b]" {
+                        Owned::CancelOsc
+                    } else {
+                        Owned::CancelApc
+                    },
+                    Owned::PrintAscii(b"X".to_vec()),
                 ]
-            ));
+            );
 
-            assert!(parser.parse(start).next().is_none());
-            assert!(parser.parse(b"data\x1b").next().is_none());
+            assert!(parser.parse(start).next_action().is_none());
+            assert!(parser.parse(b"data\x1b").next_action().is_none());
             assert!(parser.receiving_string());
             parser.discard_string();
             assert!(matches!(
-                parser.parse(b"\\").next(),
+                parser.parse(b"\\").next_action(),
                 Some(Action::CancelOsc { .. } | Action::CancelApc { .. })
             ));
         }
@@ -1847,24 +1948,21 @@ mod tests {
     #[test]
     fn cancellation_details_belong_to_each_action() {
         let mut parser = Parser::new();
-        let actions: Vec<_> = parser
-            .parse(b"\x1b]8;uri\x18\x1b_Gpayload\x18\x1b_\x18")
-            .collect();
+        let mut actions = parser.parse(b"\x1b]8;uri\x18\x1b_Gpayload\x18\x1b_\x18");
         assert!(matches!(
-            &actions[0],
-            Action::CancelOsc {
-                prefix,
+            actions.next_action(),
+            Some(Action::CancelOsc {
+                prefix: b"8;uri",
                 interrupted: true,
                 payload_complete: false,
-            } if prefix.as_ref() == b"8;uri"
-        ));
-        let identifiers: Vec<_> = actions
-            .iter()
-            .filter_map(|action| match action {
-                Action::CancelApc { identifier } => Some(*identifier),
-                _ => None,
             })
-            .collect();
+        ));
+        let mut identifiers = Vec::new();
+        while let Some(action) = actions.next_action() {
+            if let Action::CancelApc { identifier } = action {
+                identifiers.push(identifier);
+            }
+        }
         assert_eq!(identifiers, [Some(b'G'), None]);
     }
 
@@ -1877,18 +1975,18 @@ mod tests {
         });
         for split in [0, 3, STRING_PREFIX_LEN, STRING_PREFIX_LEN + 1] {
             let input = vec![b'x'; STRING_PREFIX_LEN + 1];
-            assert!(parser.parse(b"\x1b]").next().is_none());
-            assert!(parser.parse(&input[..split]).next().is_none());
-            assert!(parser.parse(&input[split..]).next().is_none());
+            assert!(parser.parse(b"\x1b]").next_action().is_none());
+            assert!(parser.parse(&input[..split]).next_action().is_none());
+            assert!(parser.parse(&input[split..]).next_action().is_none());
             assert!(
-                matches!(parser.parse(b"\x07").next(), Some(Action::OscDispatch(data, _)) if data == input)
+                matches!(parser.parse(b"\x07").next_action(), Some(Action::OscDispatch(data, _)) if data == input.as_slice())
             );
-            assert!(parser.parse(b"\x1b]").next().is_none());
-            assert!(parser.parse(&input).next().is_none());
-            assert!(parser.parse(b"x").next().is_none());
+            assert!(parser.parse(b"\x1b]").next_action().is_none());
+            assert!(parser.parse(&input).next_action().is_none());
+            assert!(parser.parse(b"x").next_action().is_none());
             assert_eq!(parser.string_buf.capacity(), 0);
             assert!(matches!(
-                parser.parse(b"tail\x07").next(),
+                parser.parse(b"tail\x07").next_action(),
                 Some(Action::CancelOsc { .. })
             ));
         }
@@ -1899,18 +1997,18 @@ mod tests {
         let mut parser = Parser::with_command_limit(TextMode::Utf8, |_, _| STRING_PREFIX_LEN);
         let mut payload = b"5113;id=t;ac=data;fid=f;d=".to_vec();
         payload.resize(STRING_PREFIX_LEN, b'A');
-        assert_eq!(parser.parse(b"\x1b]").count(), 0);
-        assert_eq!(parser.parse(&payload).count(), 0);
+        assert_eq!(count_actions(&mut parser, b"\x1b]"), 0);
+        assert_eq!(count_actions(&mut parser, &payload), 0);
         assert!(parser.discarded_osc_prefix().is_none());
-        assert_eq!(parser.parse(b"A").count(), 0);
+        assert_eq!(count_actions(&mut parser, b"A"), 0);
         assert!(parser.pending_string().is_none());
         assert_eq!(parser.discarded_osc_prefix(), Some(payload.as_slice()));
-        assert_eq!(parser.parse(b"\x1b").count(), 0);
+        assert_eq!(count_actions(&mut parser, b"\x1b"), 0);
         assert_eq!(parser.discarded_osc_prefix(), Some(payload.as_slice()));
         assert!(matches!(
-            parser.parse(b"\\").next(),
+            parser.parse(b"\\").next_action(),
             Some(Action::CancelOsc { prefix, interrupted: false, payload_complete: false })
-                if prefix.as_ref() == payload.as_slice()
+                if prefix == payload.as_slice()
         ));
         assert!(parser.discarded_osc_prefix().is_none());
     }
@@ -1920,18 +2018,18 @@ mod tests {
         let mut parser = Parser::new();
         let mut payload = b"5113;id=t;ac=data;fid=f;d=".to_vec();
         payload.resize(CANCEL_OSC_PREFIX_LEN + 1, b'A');
-        assert_eq!(parser.parse(b"\x1b]").count(), 0);
-        assert_eq!(parser.parse(&payload).count(), 0);
-        assert_eq!(parser.parse(b"\x1b").count(), 0);
+        assert_eq!(count_actions(&mut parser, b"\x1b]"), 0);
+        assert_eq!(count_actions(&mut parser, &payload), 0);
+        assert_eq!(count_actions(&mut parser, b"\x1b"), 0);
         assert!(parser.osc_payload_complete());
         parser.discard_string();
 
         let retained = &payload[..CANCEL_OSC_PREFIX_LEN];
         assert_eq!(parser.discarded_osc_prefix(), Some(retained));
         assert!(matches!(
-            parser.parse(b"\\").next(),
+            parser.parse(b"\\").next_action(),
             Some(Action::CancelOsc { prefix, interrupted: false, payload_complete: false })
-                if prefix.as_ref() == retained
+                if prefix == retained
         ));
     }
 
@@ -1951,28 +2049,31 @@ mod tests {
             ] {
                 payload[..identifier.len()].copy_from_slice(identifier);
                 for split in [0, 1, identifier.len(), limit] {
-                    assert!(parser.parse(start).next().is_none());
-                    assert!(parser.parse(&payload[..split]).next().is_none());
-                    assert!(parser.parse(&payload[split..]).next().is_none());
+                    assert!(parser.parse(start).next_action().is_none());
+                    assert!(parser.parse(&payload[..split]).next_action().is_none());
+                    assert!(parser.parse(&payload[split..]).next_action().is_none());
                     assert_eq!(parser.string_buf.capacity(), 0);
-                    assert!(parser.parse(b"\x1b").next().is_none());
+                    assert!(parser.parse(b"\x1b").next_action().is_none());
                     let mut actions = parser.parse(b"\\X");
                     if start == b"\x1b]" {
                         assert!(matches!(
-                            actions.next(),
+                            actions.next_action(),
                             Some(Action::CancelOsc { prefix, interrupted: false, payload_complete: false })
-                                if prefix.as_ref() == &payload[..limit.min(CANCEL_OSC_PREFIX_LEN)]
+                                if prefix == &payload[..limit.min(CANCEL_OSC_PREFIX_LEN)]
                         ));
                     } else {
                         assert!(matches!(
-                            actions.next(),
+                            actions.next_action(),
                             Some(Action::CancelApc {
                                 identifier: Some(b'G')
                             })
                         ));
                     }
-                    assert!(matches!(actions.next(), Some(Action::PrintAscii(b"X"))));
-                    assert!(actions.next().is_none());
+                    assert!(matches!(
+                        actions.next_action(),
+                        Some(Action::PrintAscii(b"X"))
+                    ));
+                    assert!(actions.next_action().is_none());
                 }
             }
         }
@@ -2146,21 +2247,22 @@ mod tests {
     #[test]
     fn print_ascii_run_split_across_two_parse_calls() {
         let mut parser = Parser::new();
-        let first: Vec<Vec<u8>> = parser
-            .parse(b"hello")
-            .filter_map(|a| match a {
-                Action::PrintAscii(b) => Some(b.to_vec()),
-                _ => None,
-            })
-            .collect();
+        let mut first = Vec::new();
+        let mut actions = parser.parse(b"hello");
+        while let Some(a) = actions.next_action() {
+            if let Action::PrintAscii(b) = a {
+                first.push(b.to_vec());
+            }
+        }
+        drop(actions);
         assert_eq!(first, vec![b"hello".to_vec()]);
-        let second: Vec<Vec<u8>> = parser
-            .parse(b"world")
-            .filter_map(|a| match a {
-                Action::PrintAscii(b) => Some(b.to_vec()),
-                _ => None,
-            })
-            .collect();
+        let mut second = Vec::new();
+        let mut actions = parser.parse(b"world");
+        while let Some(a) = actions.next_action() {
+            if let Action::PrintAscii(b) = a {
+                second.push(b.to_vec());
+            }
+        }
         assert_eq!(second, vec![b"world".to_vec()]);
     }
 
@@ -2188,14 +2290,14 @@ mod tests {
                 for chunk in [&input[..split], &input[split..]] {
                     let mut actions = parser.parse(chunk);
                     actions.set_accept_c1(false);
-                    for action in actions {
+                    while let Some(action) = actions.next_action() {
                         match action {
                             Action::Print8Bit(byte) => text.push(char::from(byte)),
                             Action::PrintAscii(bytes) => {
                                 text.push_str(std::str::from_utf8(bytes).unwrap())
                             }
                             Action::PrintText(s) => text.push_str(s),
-                            Action::Print(s) => text.push_str(&s),
+                            Action::Print(s) => text.push_str(s),
                             other => panic!("unexpected action: {other:?}"),
                         }
                     }
@@ -2218,7 +2320,7 @@ mod tests {
         ] {
             let mut parser = Parser::new();
             let rest = if finish {
-                assert!(parser.parse(input).next().is_none());
+                assert!(parser.parse(input).next_action().is_none());
                 assert!(!parser.has_buffered_work());
                 assert!(parser.finish_input());
                 b"".as_slice()
@@ -2228,12 +2330,12 @@ mod tests {
             for (index, &byte) in bytes.iter().enumerate() {
                 let data = if index == 0 { rest } else { b"" };
                 assert!(matches!(
-                    parser.parse(data).next(),
+                    parser.parse(data).next_action(),
                     Some(Action::Print8Bit(actual)) if actual == byte
                 ));
                 assert_eq!(parser.has_buffered_work(), index + 1 < bytes.len());
             }
-            assert!(parser.parse(b"").next().is_none());
+            assert!(parser.parse(b"").next_action().is_none());
         }
     }
 
@@ -2306,28 +2408,37 @@ mod tests {
     #[test]
     fn apc_preserves_bell_across_reads_until_st() {
         let mut parser = Parser::new();
-        assert!(parser.parse(b"\x1b_payload\x07hidden").next().is_none());
-        assert!(parser.parse(b"\x1b").next().is_none());
+        assert!(
+            parser
+                .parse(b"\x1b_payload\x07hidden")
+                .next_action()
+                .is_none()
+        );
+        assert!(parser.parse(b"\x1b").next_action().is_none());
         let mut actions = parser.parse(b"\\X");
         assert!(matches!(
-            actions.next(),
+            actions.next_action(),
             Some(Action::ApcDispatch(payload)) if payload == b"payload\x07hidden"
         ));
-        assert!(matches!(actions.next(), Some(Action::PrintAscii(b"X"))));
-        assert!(actions.next().is_none());
+        assert!(matches!(
+            actions.next_action(),
+            Some(Action::PrintAscii(b"X"))
+        ));
+        assert!(actions.next_action().is_none());
     }
 
     #[test]
     fn utf8_inside_a_string_can_span_parser_chunks() {
         let mut parser = Parser::new();
-        assert!(parser.parse(b"\x1b]0;\xe2").next().is_none());
-        assert!(parser.parse(b"\x9c").next().is_none());
-        let actions: Vec<_> = parser.parse(b"\xb3\x9cX").collect();
-        assert!(matches!(
-            actions.as_slice(),
-            [Action::OscDispatch(payload, OscTerminator::C1), Action::PrintAscii(b"X")]
-                if payload == b"0;\xe2\x9c\xb3"
-        ));
+        assert!(parser.parse(b"\x1b]0;\xe2").next_action().is_none());
+        assert!(parser.parse(b"\x9c").next_action().is_none());
+        assert_eq!(
+            collect_from(&mut parser, b"\xb3\x9cX"),
+            [
+                Owned::Osc(b"0;\xe2\x9c\xb3".to_vec(), OscTerminator::C1),
+                Owned::PrintAscii(b"X".to_vec()),
+            ]
+        );
     }
 
     #[test]
@@ -2420,7 +2531,8 @@ mod tests {
                     let mut unhooked = false;
                     let mut payload = Vec::new();
                     for chunk in [&dcs[..split], &dcs[split..]] {
-                        for action in parser.parse(chunk) {
+                        let mut actions = parser.parse(chunk);
+                        while let Some(action) = actions.next_action() {
                             match action {
                                 Action::Hook {
                                     params,
@@ -2445,7 +2557,7 @@ mod tests {
                     assert_eq!(unhooked, accepted);
                     assert_eq!(payload, if accepted { b"abc".as_slice() } else { b"" });
                     assert!(matches!(
-                        parser.parse(b"X").next(),
+                        parser.parse(b"X").next_action(),
                         Some(Action::PrintAscii(b"X"))
                     ));
                 }
@@ -2483,13 +2595,13 @@ mod tests {
             let mut parser = Parser::new();
             let mut actions = parser.parse(input);
             for &control in controls {
-                let next = actions.next();
+                let next = actions.next_action();
                 assert!(
                     matches!(next, Some(Action::Execute(byte)) if byte == control),
                     "{input:?}: expected Execute({control}), got {next:?}"
                 );
             }
-            let next = actions.next();
+            let next = actions.next_action();
             let Some(Action::CsiDispatch {
                 params,
                 intermediates,
@@ -2501,7 +2613,7 @@ mod tests {
             assert_eq!(action, final_char, "{input:?}");
             assert_eq!(intermediates.as_slice(), b"", "{input:?}");
             assert_eq!(params.iter().collect::<Vec<_>>(), groups, "{input:?}");
-            assert!(actions.next().is_none(), "{input:?}: extra action");
+            assert!(actions.next_action().is_none(), "{input:?}: extra action");
         }
     }
 }

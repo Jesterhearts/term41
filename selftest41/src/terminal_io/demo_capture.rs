@@ -230,7 +230,8 @@ impl DemoInput {
                 _ => false,
             };
             if incomplete_header {
-                self.parser.parse(b"\x18").for_each(drop);
+                let mut actions = self.parser.parse(b"\x18");
+                while actions.next_action().is_some() {}
             }
             // SS3 function and keypad keys use a final byte that can be Q
             // or q. The output parser treats it as ordinary text.
@@ -249,7 +250,8 @@ impl DemoInput {
             };
             // Stop on the byte that completes the quit key, even when the
             // terminal packed the next menu event into the same read.
-            for action in self.parser.parse(&[byte]) {
+            let mut actions = self.parser.parse(&bytes[index..index + 1]);
+            while let Some(action) = actions.next_action() {
                 match action {
                     vtepp::Action::CsiDispatch {
                         params,

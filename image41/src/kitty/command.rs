@@ -849,6 +849,46 @@ impl ChunkedTransmission {
         first.more = false;
         Ok(Some(first))
     }
+
+    /// Feed a command whose payload is borrowed separately from `cmd.payload`.
+    /// Returns `Some(merged_command)` when the final chunk arrives (`m=0`), or
+    /// `None` while accumulating (`m=1`).
+    pub fn feed_slice(
+        &mut self,
+        mut cmd: KittyPacket,
+        payload: &[u8],
+        max_payload_bytes: usize,
+    ) -> Result<Option<KittyPacket>, ChunkedTransmissionError> {
+        self.discard_interrupted_transmission(&cmd);
+        if self.payload.len().saturating_add(payload.len()) > max_payload_bytes {
+            self.clear();
+            return Err(ChunkedTransmissionError::PayloadLimitExceeded);
+        }
+        let Some(mut first) = self.cmd.take() else {
+            if !cmd.more {
+                cmd.payload = payload.to_vec();
+                cmd.more = false;
+                return Ok(Some(cmd));
+            }
+            self.payload = payload.to_vec();
+            self.cmd = Some(cmd);
+            return Ok(None);
+        };
+
+        self.payload.extend_from_slice(payload);
+        if cmd.reply.quiet != QuietMode::Normal {
+            first.reply.quiet = cmd.reply.quiet;
+        }
+
+        if cmd.more {
+            self.cmd = Some(first);
+            return Ok(None);
+        }
+
+        first.payload = std::mem::take(&mut self.payload);
+        first.more = false;
+        Ok(Some(first))
+    }
 }
 
 #[cfg(test)]

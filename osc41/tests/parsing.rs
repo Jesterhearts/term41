@@ -160,7 +160,8 @@ fn oversized_strings_cancel_once_and_recover_with_bounded_heap() {
         let mut count = 0;
         let heap = allocation_counter::measure(|| {
             for bytes in input.as_bytes().chunks(chunk) {
-                for action in parser.parse(bytes) {
+                let mut actions = parser.parse(bytes);
+                while let Some(action) = actions.next_action() {
                     match (count, action) {
                         (0, vtepp::Action::CancelOsc { .. }) => {}
                         (1, vtepp::Action::OscDispatch(payload, _)) => assert_eq!(payload, b"2;ok"),

@@ -34,7 +34,8 @@ fn frame(
         vtepp::StringKind::Apc => vtepp::MAX_OSC_LEN,
     });
     for bytes in input.chunks(chunk) {
-        for action in parser.parse(bytes) {
+        let mut actions = parser.parse(bytes);
+        while let Some(action) = actions.next_action() {
             black_box(action);
         }
     }
