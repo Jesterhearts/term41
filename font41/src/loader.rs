@@ -237,10 +237,38 @@ impl FontSet {
     }
 }
 
+#[derive(Clone)]
+enum FontWaiter {
+    Thread(thread::Thread),
+    Callback(Arc<dyn Fn() + Send + Sync>),
+}
+
+impl FontWaiter {
+    fn matches(
+        &self,
+        other: &Self,
+    ) -> bool {
+        match (self, other) {
+            (Self::Thread(a), Self::Thread(b)) => a.id() == b.id(),
+            (Self::Callback(a), Self::Callback(b)) => {
+                std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+            }
+            _ => false,
+        }
+    }
+
+    fn wake(&self) {
+        match self {
+            Self::Thread(thread) => thread.unpark(),
+            Self::Callback(callback) => callback(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct FontLoad {
     pub(crate) fonts: OnceLock<Arc<FontSet>>,
-    waiters: ArcSwap<Vec<thread::Thread>>,
+    waiters: ArcSwap<Vec<FontWaiter>>,
 }
 
 impl FontLoad {
@@ -248,28 +276,48 @@ impl FontLoad {
         &self,
         thread: thread::Thread,
     ) {
+        self.register_waiter(FontWaiter::Thread(thread));
+    }
+
+    pub(crate) fn wake_when_ready_with(
+        &self,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        self.register_waiter(FontWaiter::Callback(wake));
+    }
+
+    fn register_waiter(
+        &self,
+        waiter: FontWaiter,
+    ) {
+        if self.fonts.get().is_some() {
+            waiter.wake();
+            return;
+        }
         self.waiters.rcu(|current| {
             let mut waiters = current.as_ref().clone();
-            if !waiters.iter().any(|waiter| waiter.id() == thread.id()) {
-                waiters.push(thread.clone());
+            if !waiters.iter().any(|existing| existing.matches(&waiter)) {
+                waiters.push(waiter.clone());
             }
             waiters
         });
         // Register before checking so a concurrent publication cannot be
-        // missed.
+        // missed. Drain waiters on publication so callbacks are not retained.
         if self.fonts.get().is_some() {
-            thread.unpark();
+            for waiter in self.waiters.swap(Arc::default()).iter() {
+                waiter.wake();
+            }
         }
     }
 
-    #[cfg(feature = "system-fonts")]
+    #[cfg(any(test, feature = "system-fonts"))]
     pub(super) fn publish(
         &self,
         fonts: Arc<FontSet>,
     ) {
         let _ = self.fonts.set(fonts);
         for waiter in self.waiters.swap(Arc::default()).iter() {
-            waiter.unpark();
+            waiter.wake();
         }
     }
 }
@@ -362,4 +410,37 @@ pub(crate) fn load_font(
         is_italic,
         svg_cache: Default::default(),
     })
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use super::FontLoad;
+    use super::FontSet;
+
+    #[test]
+    fn callback_waiter_wakes_once_on_publish_and_immediately_after() {
+        let load = FontLoad::default();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = wakes.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+
+        load.wake_when_ready_with(wake.clone());
+        load.wake_when_ready_with(wake.clone());
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+
+        load.publish(Arc::new(FontSet::default()));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+
+        // Registering after publication wakes immediately without retaining the
+        // callback.
+        load.wake_when_ready_with(wake);
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        assert!(load.waiters.load().is_empty());
+    }
 }

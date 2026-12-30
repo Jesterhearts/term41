@@ -622,6 +622,16 @@ impl FontSystem {
         }
     }
 
+    /// Invoke `wake` when background font discovery finishes.
+    pub fn wake_when_fonts_ready_with(
+        &self,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        if let Some(pending) = &self.discovery.pending_fonts {
+            pending.wake_when_ready_with(wake);
+        }
+    }
+
     /// Cache generation for glyph rasters. Compare generations only within one
     /// instance, including after a fork.
     pub fn font_generation(&self) -> u64 {

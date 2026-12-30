@@ -1446,7 +1446,7 @@ mod tests {
                 .launch
                 .umask = Some(0o077);
             let route = moved.route.clone();
-            route.view.lock().renderer = source.render.thread_handle.clone();
+            route.view.lock().host_wake = source.render.thread_handle.clone();
             let moved_index = source_order.iter().position(|&id| id == MOVED).unwrap();
             let mut source_tabs: Vec<_> = source_order
                 .iter()
@@ -1685,7 +1685,7 @@ mod tests {
             let owner = self.app.window_table.get_mut(owner).unwrap();
             assert_eq!(owner.input.active_tab, Some(view_for(expected_active)));
             assert!(Arc::ptr_eq(
-                &self.route.view.lock().renderer,
+                &self.route.view.lock().host_wake,
                 &owner.render.thread_handle
             ));
             let endpoint = owner.input.endpoints.get_mut(&view_for(MOVED)).unwrap();

@@ -8,6 +8,7 @@ use std::thread::Thread;
 use std::time::Duration;
 
 use runtime41::BoundedSlots;
+use runtime41::RenderWake;
 use runtime41::SlotPermit;
 
 use super::BackgroundFrame;
@@ -27,6 +28,7 @@ pub struct BackgroundLoad {
     pub replace: bool,
     state: LoadState,
     canceled: Arc<AtomicBool>,
+    wake: Option<Arc<RenderWake>>,
 }
 
 enum LoadState {
@@ -37,6 +39,7 @@ enum LoadState {
 struct LoadWorker {
     slot: Option<SlotPermit<'static>>,
     waiter: Thread,
+    wake: Option<Arc<RenderWake>>,
     sender: Option<mpsc::SyncSender<io::Result<LoadedBackground>>>,
 }
 
@@ -44,7 +47,11 @@ impl Drop for LoadWorker {
     fn drop(&mut self) {
         drop(self.sender.take());
         drop(self.slot.take());
-        self.waiter.unpark();
+        if let Some(wake) = &self.wake {
+            wake.notify();
+        } else {
+            self.waiter.unpark();
+        }
     }
 }
 
@@ -55,12 +62,35 @@ impl BackgroundLoad {
         replace: bool,
         playback: Option<BackgroundPlayback>,
     ) -> Self {
+        Self::create(path, opacity, replace, playback, None)
+    }
+
+    /// Construct a background load that notifies `wake` instead of unparking
+    /// the polling thread when loading finishes.
+    pub fn new_with_wake(
+        path: PathBuf,
+        opacity: f32,
+        replace: bool,
+        playback: Option<BackgroundPlayback>,
+        wake: Arc<RenderWake>,
+    ) -> Self {
+        Self::create(path, opacity, replace, playback, Some(wake))
+    }
+
+    fn create(
+        path: PathBuf,
+        opacity: f32,
+        replace: bool,
+        playback: Option<BackgroundPlayback>,
+        wake: Option<Arc<RenderWake>>,
+    ) -> Self {
         Self {
             path,
             opacity,
             replace,
             state: LoadState::Waiting(playback),
             canceled: Arc::new(AtomicBool::new(false)),
+            wake,
         }
     }
 
@@ -77,6 +107,7 @@ impl BackgroundLoad {
             let worker = LoadWorker {
                 slot: Some(slot),
                 waiter: std::thread::current(),
+                wake: self.wake.clone(),
                 sender: Some(sender),
             };
             let path = self.path.clone();
@@ -131,4 +162,41 @@ fn open_background(
         .first_frame_until_canceled(canceled)
         .ok_or_else(|| io::Error::other("wallpaper has no decoded frame"))?;
     Ok(LoadedBackground { playback, first })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use runtime41::Redraw;
+    use runtime41::RenderWake;
+
+    use super::BackgroundLoad;
+
+    #[test]
+    fn load_worker_notifies_configured_wake_on_completion() {
+        let (tx, rx) = mpsc::channel();
+        let wake = Arc::new(RenderWake::with_notifier(Arc::new(move || {
+            let _ = tx.send(());
+        })));
+        let mut load = BackgroundLoad::new_with_wake(
+            PathBuf::from("/nonexistent-term41-background.png"),
+            1.0,
+            false,
+            None,
+            wake.clone(),
+        );
+
+        let first = load.poll();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("worker should notify configured wake");
+        assert_eq!(wake.take_request(), Redraw::Immediate);
+        let result = first
+            .or_else(|| load.poll())
+            .expect("completed load should return result");
+        assert!(result.is_err());
+    }
 }

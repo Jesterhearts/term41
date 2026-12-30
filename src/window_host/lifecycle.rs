@@ -101,7 +101,8 @@ impl WindowHost {
     ) {
         // The receiving renderer owns the tab before its first frame.
         *endpoint.route.view.lock() = SessionView {
-            renderer: self.render.thread_handle.clone(),
+            host_wake: self.render.thread_handle.clone(),
+            gpu_wake: None,
             startup_redraw: None,
         };
         self.input.endpoints.insert(id, endpoint);

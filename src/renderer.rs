@@ -2334,7 +2334,7 @@ fn startup_snapshot_redraws_switch_to_the_renderer_at_tab_handoff() {
     let snapshots = tab.snapshot_output.clone();
     {
         let mut view = route.view.lock();
-        view.renderer = host.render.thread_handle.clone();
+        view.host_wake = host.render.thread_handle.clone();
         view.startup_redraw = Some(host.render.event_proxy.clone());
     }
     route.notify_published_snapshot(&snapshots);
@@ -2393,7 +2393,7 @@ fn background_snapshots_wake_for_tab_header_changes_and_resume_on_activation() {
         tab.route.clone(),
         tab.snapshot_output.clone(),
     );
-    route.view.lock().renderer = host.render.thread_handle.clone();
+    route.view.lock().host_wake = host.render.thread_handle.clone();
     renderer.accept_startup_tabs(vec![other_tab, tab]);
     host.render.thread_handle.take_request();
 
@@ -2429,7 +2429,7 @@ fn background_snapshots_wake_for_tab_header_changes_and_resume_on_activation() {
 
     let (detached, _) = renderer.session.take_tab(1, false);
     let target_wake = Arc::new(term41::RenderWake::default());
-    route.view.lock().renderer = target_wake.clone();
+    route.view.lock().host_wake = target_wake.clone();
     assert_eq!(publish(b" during transfer"), Redraw::None);
     assert_eq!(target_wake.take_request(), Redraw::Snapshot);
     assert_eq!(detached.id, second);
@@ -4801,7 +4801,7 @@ fn split_tab_reconciles_each_pane_grid_and_publishes_split_visibility_and_tab_ba
         let (mut tab, endpoint, _reader) = test_tab_pty(id, "exec cat");
         let (publisher, snapshots) = terminal_snapshot_buffer(&mut tab.terminal.lock());
         tab.snapshot_output = Arc::new(Mutex::new(snapshots));
-        tab.route.view.lock().renderer = window.render.thread_handle.clone();
+        tab.route.view.lock().host_wake = window.render.thread_handle.clone();
         (tab, endpoint, publisher)
     };
     let (left_tab, left_ep, mut left_pub) = make_pane(left);

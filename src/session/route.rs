@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
@@ -18,7 +19,7 @@ use crate::window_host::WindowMessage;
 /// The terminal and child watcher outlive changes in render ownership.
 pub(crate) struct SessionRoute {
     pub(crate) view: Mutex<SessionView>,
-    pub(crate) background_header: Mutex<Option<TabHeader>>,
+    snapshot_watch: Mutex<SnapshotWatch>,
     presentation: Mutex<PresentationState>,
     pub(crate) exited: AtomicBool,
     pub(crate) output_end: OnceLock<TerminalOutputEnd>,
@@ -26,6 +27,39 @@ pub(crate) struct SessionRoute {
     pub(crate) exit_status: Mutex<Option<String>>,
     pub(crate) reported_exit: AtomicBool,
     pub(crate) pending_permissions: Mutex<PendingPermissions>,
+}
+
+enum SnapshotWatch {
+    Foreground(ActiveMetadata),
+    Background(TabHeader),
+}
+
+impl Default for SnapshotWatch {
+    fn default() -> Self {
+        Self::Foreground(ActiveMetadata::default())
+    }
+}
+
+#[derive(Default)]
+struct ActiveMetadata {
+    title: Option<String>,
+    current_directory: Option<Arc<Path>>,
+}
+
+impl ActiveMetadata {
+    fn from_snapshot(snapshot: &terminal41::TermSnapshot) -> Self {
+        Self {
+            title: snapshot.current_title.clone(),
+            current_directory: snapshot.current_directory.clone(),
+        }
+    }
+
+    fn matches(
+        &self,
+        snapshot: &terminal41::TermSnapshot,
+    ) -> bool {
+        self.title == snapshot.current_title && self.current_directory == snapshot.current_directory
+    }
 }
 
 #[derive(Default)]
@@ -53,15 +87,16 @@ impl PresentedTerminalScene {
 
 impl SessionRoute {
     pub(crate) fn new(
-        renderer: Arc<term41::RenderWake>,
+        host_wake: Arc<term41::RenderWake>,
         retain_on_exit: bool,
     ) -> Self {
         Self {
             view: Mutex::new(SessionView {
-                renderer,
+                host_wake,
+                gpu_wake: None,
                 startup_redraw: None,
             }),
-            background_header: Mutex::default(),
+            snapshot_watch: Mutex::default(),
             presentation: Mutex::default(),
             exited: AtomicBool::default(),
             output_end: OnceLock::new(),
@@ -138,10 +173,10 @@ impl SessionRoute {
         recorder: &RecorderControl,
         end: TerminalOutputEnd,
     ) {
-        // Close the recording queue before the renderer can handle child exit.
+        // Close the recording queue before the owner can handle child exit.
         recorder.finish_session(end);
         let _ = self.output_end.set(end);
-        self.view.lock().renderer.notify();
+        self.view.lock().host_wake.notify();
     }
 
     pub(crate) fn set_snapshot_foreground(
@@ -149,13 +184,20 @@ impl SessionRoute {
         foreground: bool,
         snapshots: &Mutex<terminal41::TermSnapshotOutput>,
     ) {
-        let mut header = self.background_header.lock();
-        if foreground {
-            *header = None;
-        } else if header.is_none() {
-            // The renderer will read at least this publication on the frame
-            // that switches tabs. Later changes must wake it again.
-            *header = Some(TabHeader::from_snapshot(snapshots.lock().read()));
+        let mut watch = self.snapshot_watch.lock();
+        match (&*watch, foreground) {
+            (SnapshotWatch::Background(_), true) => {
+                *watch = SnapshotWatch::Foreground(ActiveMetadata::from_snapshot(
+                    snapshots.lock().read(),
+                ));
+            }
+            (SnapshotWatch::Foreground(_), false) => {
+                // The presenter will read at least this publication on the
+                // frame that switches tabs. Later changes must wake it again.
+                *watch =
+                    SnapshotWatch::Background(TabHeader::from_snapshot(snapshots.lock().read()));
+            }
+            _ => {}
         }
     }
 
@@ -163,19 +205,40 @@ impl SessionRoute {
         &self,
         snapshots: &Mutex<terminal41::TermSnapshotOutput>,
     ) {
-        let mut header = self.background_header.lock();
+        let mut watch = self.snapshot_watch.lock();
         let view = self.view.lock();
-        if view.startup_redraw.is_none()
-            && let Some(previous) = header.as_mut()
-        {
-            let mut output = snapshots.lock();
-            let snapshot = output.read();
-            if previous.title == snapshot.current_title && previous.activity == snapshot.activity {
-                return;
+        match (&mut *watch, &view.gpu_wake) {
+            (SnapshotWatch::Background(previous), _) if view.startup_redraw.is_none() => {
+                let mut output = snapshots.lock();
+                let snapshot = output.read();
+                if previous.title == snapshot.current_title
+                    && previous.activity == snapshot.activity
+                {
+                    return;
+                }
+                *previous = TabHeader::from_snapshot(snapshot);
+                notify_snapshot_ready(&view);
             }
-            *previous = TabHeader::from_snapshot(snapshot);
+            (SnapshotWatch::Foreground(previous), Some(gpu)) => {
+                let metadata_changed = {
+                    let mut output = snapshots.lock();
+                    let snapshot = output.read();
+                    if previous.matches(snapshot) {
+                        false
+                    } else {
+                        *previous = ActiveMetadata::from_snapshot(snapshot);
+                        true
+                    }
+                };
+                if metadata_changed {
+                    view.host_wake.notify();
+                }
+                gpu.notify_snapshot();
+            }
+            _ => {
+                notify_snapshot_ready(&view);
+            }
         }
-        notify_snapshot_ready(&view);
     }
 
     #[cfg(test)]
@@ -323,7 +386,12 @@ fn a_different_synchronized_capture_is_presented_even_if_rows_are_unchanged() {
 }
 
 pub(crate) struct SessionView {
-    pub(crate) renderer: Arc<term41::RenderWake>,
+    /// Coalesced wake for the session owner (child exit, output end, active-tab
+    /// metadata changes, and software-mode redraws).
+    pub(crate) host_wake: Arc<term41::RenderWake>,
+    /// Direct thread-unpark wake for an active GPU presenter. When `None`,
+    /// snapshot redraws wake `host_wake` instead.
+    pub(crate) gpu_wake: Option<Arc<term41::RenderWake>>,
     pub(crate) startup_redraw: Option<WindowProxy>,
 }
 
@@ -347,5 +415,68 @@ pub(crate) fn notify_snapshot_ready(view: &SessionView) {
             SoftwareRendererUpdate::RequestRedraw,
         ));
     }
-    view.renderer.notify_snapshot();
+    if let Some(gpu) = &view.gpu_wake {
+        gpu.notify_snapshot();
+    } else {
+        view.host_wake.notify_snapshot();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_mode_foreground_snapshots_only_wake_host_on_metadata_changes() {
+    use term41::Redraw;
+    use terminal41::publish_terminal_snapshot;
+    use terminal41::terminal_snapshot_buffer;
+
+    let mut term = terminal41::test_support::TestTerm::new_80x24();
+    let (mut publisher, output) = terminal_snapshot_buffer(&mut term.inner);
+    let output = Mutex::new(output);
+    let host_wake = Arc::new(term41::RenderWake::default());
+    let gpu_wake = Arc::new(term41::RenderWake::default());
+    let route = SessionRoute::new(host_wake.clone(), false);
+    route.view.lock().gpu_wake = Some(gpu_wake.clone());
+
+    let mut publish = |bytes: &[u8]| {
+        term.process(bytes);
+        publish_terminal_snapshot(&mut term.inner, &mut publisher);
+        route.notify_published_snapshot(&output);
+        (host_wake.take_request(), gpu_wake.take_request())
+    };
+
+    // Plain output wakes only the GPU presenter.
+    assert_eq!(publish(b"hello world"), (Redraw::None, Redraw::Snapshot));
+
+    // Title change wakes both host (for title/scripts) and GPU presenter.
+    assert_eq!(
+        publish(b"\x1b]2;Build\x07"),
+        (Redraw::Immediate, Redraw::Snapshot)
+    );
+    assert_eq!(
+        publish(b"\x1b]2;Build\x07more text"),
+        (Redraw::None, Redraw::Snapshot)
+    );
+
+    // Working directory change inside DECSET 2026 still wakes the host
+    // immediately.
+    assert_eq!(
+        publish(b"\x1b[?2026h\x1b]7;file://localhost/tmp\x07hidden"),
+        (Redraw::Immediate, Redraw::Snapshot)
+    );
+    assert_eq!(publish(b"still hidden"), (Redraw::None, Redraw::Snapshot));
+
+    // Background tab suppresses plain output and wakes only GPU on header
+    // changes.
+    route.set_snapshot_foreground(false, &output);
+    assert_eq!(publish(b"background"), (Redraw::None, Redraw::None));
+    assert_eq!(
+        publish(b"\x1b]2;Done\x07"),
+        (Redraw::None, Redraw::Snapshot)
+    );
+    assert_eq!(publish(b"more bg"), (Redraw::None, Redraw::None));
+
+    // Switching back to software mode routes snapshot wakes to host_wake.
+    route.view.lock().gpu_wake = None;
+    route.set_snapshot_foreground(true, &output);
+    assert_eq!(publish(b"software"), (Redraw::Snapshot, Redraw::None));
 }

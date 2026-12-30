@@ -623,7 +623,7 @@ fn spawn_session_inner(
                 notify_launch_command_exit(child_completion.as_ref(), status.as_ref());
                 *child_route.exit_status.lock() = status.map(|status| status.to_string());
                 child_route.exited.store(true, Ordering::Release);
-                child_route.view.lock().renderer.notify();
+                child_route.view.lock().host_wake.notify();
             },
         )
     })?;
