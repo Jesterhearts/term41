@@ -77,9 +77,40 @@ pub fn open(path: &Path) -> Result<HistoryStore, HistoryError> {
     open_with_recovery(path, false)
 }
 
-fn open_store(database: &DatabaseFile) -> Result<(Connection, Connection), HistoryError> {
+struct ExclusiveLiveLock<'a> {
+    lock: &'a HeldLock,
+    released: bool,
+}
+
+impl<'a> ExclusiveLiveLock<'a> {
+    fn try_acquire(lock: &'a HeldLock) -> std::io::Result<Self> {
+        try_lock_result(lock.0.try_lock())?;
+        Ok(Self {
+            lock,
+            released: false,
+        })
+    }
+
+    fn release(mut self) -> std::io::Result<()> {
+        self.released = true;
+        self.lock.0.unlock()
+    }
+}
+
+impl Drop for ExclusiveLiveLock<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            let _ = self.lock.0.unlock();
+        }
+    }
+}
+
+fn open_store(
+    database: &DatabaseFile,
+    live_lock: Option<&HeldLock>,
+) -> Result<(Connection, Connection), HistoryError> {
     let writer = open_connection(database)?;
-    initialize_schema(&writer)?;
+    initialize_schema(&writer, live_lock)?;
     let reader = open_scan_reader(database)?;
     Ok((reader, writer))
 }
@@ -114,8 +145,8 @@ fn prepare_parent(
 /// On Unix, restrict access to the supplied path's parent directory and the
 /// database file. Call this only for a dedicated directory owned by the
 /// application. Returns a `WouldBlock` I/O error if another process is opening
-/// the database, or if recovery is needed while another store is still using
-/// it.
+/// the database, or if recovery or schema migration is needed while another
+/// store is still using it.
 pub fn open_recovering(path: &Path) -> Result<HistoryStore, HistoryError> {
     open_with_recovery(path, true)
 }
@@ -130,7 +161,10 @@ fn open_with_recovery(
 fn open_with(
     path: &Path,
     recover: bool,
-    mut open_store: impl FnMut(&DatabaseFile) -> Result<(Connection, Connection), HistoryError>,
+    mut open_store: impl FnMut(
+        &DatabaseFile,
+        Option<&HeldLock>,
+    ) -> Result<(Connection, Connection), HistoryError>,
 ) -> Result<HistoryStore, HistoryError> {
     prepare_parent(path, recover)?;
     let path = std::path::absolute(path)?;
@@ -146,8 +180,8 @@ fn open_with(
     let live_lock = HeldLock(lock_file(&resolved, ".live.lock")?);
     let mut database = prepare_database(&path, &resolved)?;
     // The open lock prevents another opener from acquiring a shared lock
-    // between quarantine and taking our lifetime lock.
-    let (reader, writer) = match open_store(&database) {
+    // between quarantine or destructive migration and taking our lifetime lock.
+    let (reader, writer) = match open_store(&database, Some(&live_lock)) {
         Err(HistoryError::Database(rusqlite::Error::SqliteFailure(error, _)))
             if recover
                 && matches!(
@@ -155,12 +189,12 @@ fn open_with(
                     ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
                 ) =>
         {
-            try_lock_result(live_lock.0.try_lock())?;
+            let exclusive = ExclusiveLiveLock::try_acquire(&live_lock)?;
             verify_database_file(&database)?;
             quarantine_database(&resolved)?;
             database = prepare_database(&path, &resolved)?;
-            let connections = open_store(&database)?;
-            live_lock.0.unlock()?;
+            let connections = open_store(&database, None)?;
+            exclusive.release()?;
             connections
         }
         result => result?,
@@ -370,8 +404,11 @@ pub(super) fn open_scan_reader(database: &DatabaseFile) -> Result<Connection, Hi
     open_database_connection(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
 }
 
-fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
-    const SCHEMA_VERSION: u32 = 3;
+fn initialize_schema(
+    conn: &Connection,
+    live_lock: Option<&HeldLock>,
+) -> Result<(), HistoryError> {
+    const SCHEMA_VERSION: u32 = 4;
     let version = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(HistoryError::UnsupportedSchema(version));
@@ -384,7 +421,126 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
     if version > SCHEMA_VERSION {
         return Err(HistoryError::UnsupportedSchema(version));
     }
-    transaction.execute_batch(
+    if version == SCHEMA_VERSION && schema_ready(&transaction)? {
+        transaction.commit()?;
+        return Ok(());
+    }
+    let has_legacy_tables = version < SCHEMA_VERSION
+        && (table_exists(&transaction, "commands_by_cwd")?
+            || table_exists(&transaction, "commands_global")?);
+    // Dropping the legacy tables breaks older running stores that still hold a
+    // shared lifetime lock. Defer the migration until no other store is active.
+    let exclusive = if has_legacy_tables {
+        live_lock.map(ExclusiveLiveLock::try_acquire).transpose()?
+    } else {
+        None
+    };
+    if has_legacy_tables {
+        migrate_to_v4(&transaction, version)?;
+    }
+    ensure_commands_schema(&transaction)?;
+    // Recalculate after both migration and v4 schema repair so a recreated
+    // `history_meta` table or row reflects existing global entries.
+    transaction.execute(
+        "UPDATE history_meta
+         SET global_count = (SELECT count(*) FROM commands WHERE in_global = 1)
+         WHERE id = 1",
+        [],
+    )?;
+    if version < SCHEMA_VERSION {
+        // Rewriting the same version changes data_version on other connections.
+        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    transaction.commit()?;
+    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    if let Some(exclusive) = exclusive {
+        exclusive.release()?;
+    }
+    Ok(())
+}
+
+fn ensure_commands_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "\
+        CREATE TABLE IF NOT EXISTS commands (
+            id INTEGER PRIMARY KEY,
+            cwd_key TEXT NOT NULL,
+            display_cwd TEXT NOT NULL,
+            command TEXT NOT NULL,
+            submitted_millis INTEGER NOT NULL,
+            in_cwd INTEGER NOT NULL DEFAULT 1,
+            in_global INTEGER NOT NULL DEFAULT 1
+        );
+
+        CREATE TABLE IF NOT EXISTS history_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            global_count INTEGER NOT NULL
+        );
+
+        INSERT OR IGNORE INTO history_meta (id, global_count) VALUES (1, 0);
+
+        CREATE INDEX IF NOT EXISTS commands_cwd_recent
+            ON commands (cwd_key, id DESC)
+            WHERE in_cwd = 1;
+
+        CREATE INDEX IF NOT EXISTS commands_global_recent
+            ON commands (id DESC)
+            WHERE in_global = 1;
+
+        CREATE INDEX IF NOT EXISTS commands_entry_key
+            ON commands (cwd_key, command, id DESC);
+
+        CREATE INDEX IF NOT EXISTS commands_orphaned
+            ON commands (id)
+            WHERE in_cwd = 0 AND in_global = 0;
+
+        CREATE TRIGGER IF NOT EXISTS commands_global_count_insert
+        AFTER INSERT ON commands
+        WHEN NEW.in_global = 1
+        BEGIN
+            UPDATE history_meta SET global_count = global_count + 1 WHERE id = 1;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS commands_global_count_delete
+        AFTER DELETE ON commands
+        WHEN OLD.in_global = 1
+        BEGIN
+            UPDATE history_meta SET global_count = global_count - 1 WHERE id = 1;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS commands_global_count_update
+        AFTER UPDATE OF in_global ON commands
+        WHEN OLD.in_global != NEW.in_global
+        BEGIN
+            UPDATE history_meta
+            SET global_count = global_count + (NEW.in_global - OLD.in_global)
+            WHERE id = 1;
+        END;
+        ",
+    )
+}
+
+fn table_exists(
+    tx: &Transaction<'_>,
+    name: &str,
+) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [name],
+        |row| row.get(0),
+    )
+}
+
+fn migrate_to_v4(
+    tx: &Transaction<'_>,
+    version: u32,
+) -> rusqlite::Result<()> {
+    let has_cwd = table_exists(tx, "commands_by_cwd")?;
+    let has_global = table_exists(tx, "commands_global")?;
+    if !has_cwd && !has_global {
+        return Ok(());
+    }
+    tx.execute_batch(
         "\
         CREATE TABLE IF NOT EXISTS commands_by_cwd (
             id INTEGER PRIMARY KEY,
@@ -393,10 +549,6 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
             command TEXT NOT NULL,
             submitted_millis INTEGER NOT NULL
         );
-
-        CREATE INDEX IF NOT EXISTS commands_by_cwd_insertion_order
-            ON commands_by_cwd (cwd_key, id DESC);
-
         CREATE TABLE IF NOT EXISTS commands_global (
             id INTEGER PRIMARY KEY,
             cwd_key TEXT NOT NULL,
@@ -410,7 +562,7 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
         // A replacement character may be literal or stand for any invalid
         // byte sequence. Keep these entries available to global history and
         // explicit deletion without attributing them to a live directory.
-        transaction.execute_batch(
+        tx.execute_batch(
             "UPDATE commands_by_cwd SET cwd_key = char(0) || 'legacy:' || cwd_key
                  WHERE instr(cwd_key, char(65533)) > 0 OR instr(cwd_key, char(0)) > 0;
              UPDATE commands_global SET cwd_key = char(0) || 'legacy:' || cwd_key
@@ -418,34 +570,68 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
         )?;
     }
     if version < 3 {
-        transaction.execute_batch(
+        tx.execute_batch(
             "ALTER TABLE commands_by_cwd ADD COLUMN submission_order INTEGER;
              ALTER TABLE commands_global ADD COLUMN submission_order INTEGER;",
         )?;
-        // Rewriting the same version changes data_version on other connections.
-        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
-    // These indexes also apply to existing version 3 databases. Older builds
-    // can still use the same tables and schema version.
-    transaction.execute_batch(
-        "CREATE UNIQUE INDEX IF NOT EXISTS commands_global_submission_order
-             ON commands_global (submission_order) WHERE submission_order IS NOT NULL;
-         DROP INDEX IF EXISTS commands_by_cwd_recent;
-         DROP INDEX IF EXISTS commands_global_recent;
-         CREATE INDEX IF NOT EXISTS commands_by_cwd_entry_listing_order
-             ON commands_by_cwd (cwd_key, command, submission_order DESC, id DESC);
-         CREATE INDEX IF NOT EXISTS commands_global_entry_listing_order
-             ON commands_global (cwd_key, command, submission_order DESC, id DESC);
-         DROP INDEX IF EXISTS commands_by_cwd_entry_key;
-         DROP INDEX IF EXISTS commands_global_entry_key;
-         CREATE INDEX IF NOT EXISTS commands_by_cwd_listing_order
-             ON commands_by_cwd (submission_order DESC, id DESC);
-         CREATE INDEX IF NOT EXISTS commands_global_listing_order
-             ON commands_global (submission_order DESC, id DESC);",
-    )?;
-    transaction.commit()?;
-    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-    Ok(())
+
+    tx.execute_batch(
+        "\
+        CREATE TABLE IF NOT EXISTS commands (
+            id INTEGER PRIMARY KEY,
+            cwd_key TEXT NOT NULL,
+            display_cwd TEXT NOT NULL,
+            command TEXT NOT NULL,
+            submitted_millis INTEGER NOT NULL,
+            in_cwd INTEGER NOT NULL DEFAULT 1,
+            in_global INTEGER NOT NULL DEFAULT 1
+        );
+
+        -- Legacy v1/v2 rows have no shared submission_order and their two
+        -- tables have independent rowids (which can wrap/reuse independently
+        -- after deletions). Keep each legacy scope's exact id order by copying
+        -- directory rows and global rows separately before numbered v3 rows.
+        INSERT INTO commands (cwd_key, display_cwd, command, submitted_millis, in_cwd, in_global)
+        SELECT cwd_key, display_cwd, command, submitted_millis, 1, 0
+        FROM commands_by_cwd
+        WHERE submission_order IS NULL
+        ORDER BY id ASC;
+
+        INSERT INTO commands (cwd_key, display_cwd, command, submitted_millis, in_cwd, in_global)
+        SELECT cwd_key, display_cwd, command, submitted_millis, 0, 1
+        FROM commands_global
+        WHERE submission_order IS NULL
+        ORDER BY id ASC;
+
+        -- Numbered v3 rows share a unique submission_order across both tables.
+        -- Merge them with UNION ALL + GROUP BY for O(N log N) migration.
+        INSERT INTO commands (cwd_key, display_cwd, command, submitted_millis, in_cwd, in_global)
+        SELECT
+            cwd_key,
+            display_cwd,
+            command,
+            submitted_millis,
+            max(in_cwd),
+            max(in_global)
+        FROM (
+            SELECT submission_order, cwd_key, display_cwd, command, submitted_millis,
+                   0 AS in_cwd, 1 AS in_global
+            FROM commands_global
+            WHERE submission_order IS NOT NULL
+            UNION ALL
+            SELECT submission_order, cwd_key, display_cwd, command, submitted_millis,
+                   1 AS in_cwd, 0 AS in_global
+            FROM commands_by_cwd
+            WHERE submission_order IS NOT NULL
+        )
+        GROUP BY submission_order
+        ORDER BY submission_order ASC;
+
+        DROP TABLE commands_by_cwd;
+        DROP TABLE commands_global;
+        ",
+    )
 }
 
 fn schema_ready(conn: &Connection) -> rusqlite::Result<bool> {
@@ -453,15 +639,27 @@ fn schema_ready(conn: &Connection) -> rusqlite::Result<bool> {
     if journal_mode != "wal" {
         return Ok(false);
     }
+    let objects_ready: bool = conn.query_row(
+        "SELECT count(*) FILTER (WHERE type = 'index' AND name IN (
+             'commands_cwd_recent', 'commands_global_recent',
+             'commands_entry_key', 'commands_orphaned'
+         )) = 4
+         AND count(*) FILTER (WHERE type = 'trigger' AND name IN (
+             'commands_global_count_insert', 'commands_global_count_delete',
+             'commands_global_count_update'
+         )) = 3
+         AND count(*) FILTER (WHERE type = 'table' AND name = 'history_meta') = 1
+         AND count(*) FILTER (WHERE type = 'table' AND name IN (
+             'commands_by_cwd', 'commands_global'
+         )) = 0 FROM sqlite_master",
+        [],
+        |row| row.get(0),
+    )?;
+    if !objects_ready {
+        return Ok(false);
+    }
     conn.query_row(
-        "SELECT count(*) FILTER (WHERE name IN (
-             'commands_by_cwd_insertion_order', 'commands_global_submission_order',
-             'commands_by_cwd_entry_listing_order', 'commands_global_entry_listing_order',
-             'commands_by_cwd_listing_order', 'commands_global_listing_order'
-         )) = 6 AND count(*) FILTER (WHERE name IN (
-             'commands_by_cwd_recent', 'commands_global_recent',
-             'commands_by_cwd_entry_key', 'commands_global_entry_key'
-         )) = 0 FROM sqlite_master WHERE type = 'index'",
+        "SELECT EXISTS(SELECT 1 FROM history_meta WHERE id = 1)",
         [],
         |row| row.get(0),
     )
@@ -634,7 +832,7 @@ mod tests {
         drop((store, other));
         let injected_open = || {
             let mut first = true;
-            open_with(&path, true, |database| {
+            open_with(&path, true, |database, live_lock| {
                 if std::mem::take(&mut first) {
                     Err(rusqlite::Error::SqliteFailure(
                         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
@@ -642,7 +840,7 @@ mod tests {
                     )
                     .into())
                 } else {
-                    open_store(database)
+                    open_store(database, live_lock)
                 }
             })
         };
@@ -732,7 +930,7 @@ mod tests {
             ["shared command"]
         );
         drop(other);
-        let result = open_with(&alias, true, |_| {
+        let result = open_with(&alias, true, |_, _| {
             Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
                 None,
@@ -863,24 +1061,36 @@ mod tests {
         fs::create_dir_all(&regular).unwrap();
         fs::create_dir_all(&ambiguous).unwrap();
         let path = root.join("history.sqlite3");
-        let store = open(&path).unwrap();
-        store_at(&store, "ordinary", regular.clone(), 1);
-        store_at(&store, "ambiguous", ambiguous.clone(), 2);
-        store
-            .writer
-            .lock()
-            .execute_batch(
-                "DROP INDEX commands_global_submission_order;
-                 DROP INDEX commands_global_listing_order;
-                 DROP INDEX commands_by_cwd_listing_order;
-                 DROP INDEX commands_global_entry_listing_order;
-                 DROP INDEX commands_by_cwd_entry_listing_order;
-                 ALTER TABLE commands_by_cwd DROP COLUMN submission_order;
-                 ALTER TABLE commands_global DROP COLUMN submission_order;
-                 PRAGMA user_version = 1;",
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE commands_by_cwd (
+                id INTEGER PRIMARY KEY, cwd_key TEXT NOT NULL, display_cwd TEXT NOT NULL,
+                command TEXT NOT NULL, submitted_millis INTEGER NOT NULL
+             );
+             CREATE TABLE commands_global (
+                id INTEGER PRIMARY KEY, cwd_key TEXT NOT NULL, display_cwd TEXT NOT NULL,
+                command TEXT NOT NULL, submitted_millis INTEGER NOT NULL
+             );
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        for (id, cwd, command, millis) in [
+            (1, &regular, "ordinary", 1_000),
+            (2, &ambiguous, "ambiguous", 2_000),
+        ] {
+            let key = path_to_string(cwd);
+            conn.execute(
+                "INSERT INTO commands_by_cwd VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, key, key, command, millis],
             )
             .unwrap();
-        drop(store);
+            conn.execute(
+                "INSERT INTO commands_global VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, key, key, command, millis],
+            )
+            .unwrap();
+        }
+        drop(conn);
 
         let store = open(&path).unwrap();
         let cwd_only = |cwd| HistoryQuery {
@@ -902,8 +1112,12 @@ mod tests {
         assert_eq!(
             delete_entries(&store, &[entries[0].key.clone()])
                 .unwrap()
-                .deleted_rows,
-            2
+                .deleted_entries,
+            1
+        );
+        assert_eq!(
+            stored_commands(&all_commands(&store).unwrap()),
+            ["ordinary"]
         );
         drop(store);
         let _ = fs::remove_dir_all(root);
@@ -952,7 +1166,20 @@ mod tests {
             stored_commands(&all_commands(&store).unwrap()),
             ["new", "old"]
         );
-        store_at(&store, "new", cwd, 1);
+        crate::store_command(
+            &store,
+            crate::StoreCommandRequest {
+                command: "new".into(),
+                cwd,
+                submitted_at: UNIX_EPOCH + Duration::from_secs(1),
+                retention: crate::HistoryRetention {
+                    max_entries_per_cwd: 10,
+                    max_global_entries: 2,
+                },
+                ignore_leading_space: true,
+            },
+        )
+        .unwrap();
         let entries = recent_commands(&store, global).unwrap();
         assert_eq!(entries[0].submitted_at, UNIX_EPOCH + Duration::from_secs(1));
         assert_eq!(commands(entries), ["new", "old"]);
@@ -962,7 +1189,232 @@ mod tests {
             delete_entries(&store, &[listed[0].key.clone()])
                 .unwrap()
                 .deleted_rows,
-            2
+            1
+        );
+        assert_eq!(stored_commands(&all_commands(&store).unwrap()), ["old"]);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repairing_schema_four_rebuilds_the_global_count() {
+        for (name, damage_sql) in [
+            ("missing_table", "DROP TABLE history_meta;"),
+            ("missing_row", "DELETE FROM history_meta;"),
+        ] {
+            let root = temp_root(&format!("repair_v4_global_count_{name}"));
+            let path = root.join("history.sqlite3");
+            let store = open(&path).unwrap();
+            store_at(&store, "first", root.clone(), 1);
+            store_at(&store, "second", root.clone(), 2);
+            store.writer.lock().execute_batch(damage_sql).unwrap();
+            drop(store);
+
+            let store = open(&path).unwrap();
+            crate::store_command(
+                &store,
+                crate::StoreCommandRequest {
+                    command: "third".into(),
+                    cwd: root.clone(),
+                    submitted_at: UNIX_EPOCH + Duration::from_secs(3),
+                    retention: crate::HistoryRetention {
+                        max_entries_per_cwd: 10,
+                        max_global_entries: 2,
+                    },
+                    ignore_leading_space: true,
+                },
+            )
+            .unwrap();
+            let global =
+                recent_commands(&store, HistoryQuery::cwd(root.join("other"), 10)).unwrap();
+            assert_eq!(commands(global), ["third", "second"]);
+            drop(store);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn destructive_migration_defers_while_another_store_holds_the_live_lock() {
+        let root = temp_root("defer_v3_migration");
+        let path = root.join("history.sqlite3");
+        let cwd = root.join("cwd");
+        fs::create_dir_all(&cwd).unwrap();
+        let cwd_key = DirectoryKey::resolve(&cwd).0;
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE commands_by_cwd (
+                id INTEGER PRIMARY KEY, cwd_key TEXT NOT NULL, display_cwd TEXT NOT NULL,
+                command TEXT NOT NULL, submitted_millis INTEGER NOT NULL,
+                submission_order INTEGER
+             );
+             CREATE TABLE commands_global (
+                id INTEGER PRIMARY KEY, cwd_key TEXT NOT NULL, display_cwd TEXT NOT NULL,
+                command TEXT NOT NULL, submitted_millis INTEGER NOT NULL,
+                submission_order INTEGER
+             );
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO commands_by_cwd VALUES (1, ?1, ?2, 'from-v3', 1000, 1)",
+            params![cwd_key, path_to_string(&cwd)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO commands_global VALUES (1, ?1, ?2, 'from-v3', 1000, 1)",
+            params![cwd_key, path_to_string(&cwd)],
+        )
+        .unwrap();
+        drop(conn);
+
+        let resolved = resolve_database_path(&std::path::absolute(&path).unwrap()).unwrap();
+        let older_live_lock = HeldLock(lock_file(&resolved, ".live.lock").unwrap());
+        older_live_lock.0.lock_shared().unwrap();
+
+        for result in [open(&path), open_recovering(&path)] {
+            assert!(matches!(
+                result,
+                Err(HistoryError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock
+            ));
+        }
+        let conn = Connection::open(&path).unwrap();
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+        let legacy_count: i64 = conn
+            .query_row("SELECT count(*) FROM commands_by_cwd", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(legacy_count, 1);
+        drop(conn);
+
+        drop(older_live_lock);
+        let store = open(&path).unwrap();
+        assert_eq!(stored_commands(&all_commands(&store).unwrap()), ["from-v3"]);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_migration_preserves_directory_order_when_global_ids_reused() {
+        let root = temp_root("migrate_legacy_reused_global_id");
+        let path = root.join("history.sqlite3");
+        let cwd = root.join("cwd");
+        fs::create_dir_all(&cwd).unwrap();
+        let cwd_key = DirectoryKey::resolve(&cwd).0;
+        let display = path_to_string(&cwd);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE commands_by_cwd (
+                id INTEGER PRIMARY KEY, cwd_key TEXT NOT NULL, display_cwd TEXT NOT NULL,
+                command TEXT NOT NULL, submitted_millis INTEGER NOT NULL
+             );
+             CREATE TABLE commands_global (
+                id INTEGER PRIMARY KEY, cwd_key TEXT NOT NULL, display_cwd TEXT NOT NULL,
+                command TEXT NOT NULL, submitted_millis INTEGER NOT NULL
+             );
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        // Simulate global retention = 1 reusing rowid 1 for C while C has id 3
+        // in commands_by_cwd.
+        for (id, command, millis) in [(1, "A", 1_000), (2, "B", 2_000), (3, "C", 3_000)] {
+            conn.execute(
+                "INSERT INTO commands_by_cwd VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, cwd_key, display, command, millis],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO commands_global VALUES (1, ?1, ?2, 'C', 3000)",
+            params![cwd_key, display],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = open(&path).unwrap();
+        let local = recent_commands(
+            &store,
+            HistoryQuery {
+                cwd: cwd.clone(),
+                limit: 10,
+                include_global_fallback: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(commands(local), ["C", "B", "A"]);
+        let global = recent_commands(&store, HistoryQuery::cwd(root.join("other"), 10)).unwrap();
+        assert_eq!(commands(global), ["C"]);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn migrating_schema_three_preserves_independent_cwd_and_global_membership() {
+        let root = temp_root("migrate_v3_to_v4");
+        let path = root.join("history.sqlite3");
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let a_key = DirectoryKey::resolve(&a).0;
+        let b_key = DirectoryKey::resolve(&b).0;
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE commands_by_cwd (
+                id INTEGER PRIMARY KEY, cwd_key TEXT NOT NULL, display_cwd TEXT NOT NULL,
+                command TEXT NOT NULL, submitted_millis INTEGER NOT NULL,
+                submission_order INTEGER
+             );
+             CREATE TABLE commands_global (
+                id INTEGER PRIMARY KEY, cwd_key TEXT NOT NULL, display_cwd TEXT NOT NULL,
+                command TEXT NOT NULL, submitted_millis INTEGER NOT NULL,
+                submission_order INTEGER
+             );
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        // order 1: cwd-only (evicted from global)
+        conn.execute(
+            "INSERT INTO commands_by_cwd VALUES (1, ?1, ?2, 'cwd-only', 1000, 1)",
+            params![a_key, path_to_string(&a)],
+        )
+        .unwrap();
+        // order 2: global-only (evicted from cwd)
+        conn.execute(
+            "INSERT INTO commands_global VALUES (1, ?1, ?2, 'global-only', 2000, 2)",
+            params![a_key, path_to_string(&a)],
+        )
+        .unwrap();
+        // order 3: in both tables
+        conn.execute(
+            "INSERT INTO commands_by_cwd VALUES (2, ?1, ?2, 'both', 3000, 3)",
+            params![b_key, path_to_string(&b)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO commands_global VALUES (2, ?1, ?2, 'both', 3000, 3)",
+            params![b_key, path_to_string(&b)],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = open(&path).unwrap();
+        let a_local = recent_commands(
+            &store,
+            HistoryQuery {
+                cwd: a.clone(),
+                limit: 10,
+                include_global_fallback: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(commands(a_local), ["cwd-only"]);
+        let b_with_fallback = recent_commands(&store, HistoryQuery::cwd(&b, 10)).unwrap();
+        assert_eq!(commands(b_with_fallback), ["both", "global-only"]);
+        assert_eq!(
+            stored_commands(&all_commands(&store).unwrap()),
+            ["both", "global-only", "cwd-only"]
         );
         drop(store);
         fs::remove_dir_all(root).unwrap();

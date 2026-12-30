@@ -314,37 +314,29 @@ fn store_command_once(
     // A deferred read transaction can get SQLITE_BUSY when promoted to a
     // write transaction even when a busy timeout is set.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let submission_order = next_submission_order(&tx)?;
     if let Some(previous) = most_recent_cwd_command(&tx, &cwd.key)?
         && previous.command == request.command
     {
-        tx.execute("DELETE FROM commands_by_cwd WHERE id = ?1", [previous.id])?;
-        if let Some(order) = previous.submission_order {
+        tx.execute("DELETE FROM commands WHERE id = ?1", [previous.id])?;
+        if !previous.in_global {
+            // A legacy v1/v2 migration stores directory and global entries as
+            // separate rows. Remove the matching global-only counterpart so
+            // refreshing a repeat does not consume an extra global slot.
             tx.execute(
-                "DELETE FROM commands_global WHERE submission_order = ?1",
-                [order],
-            )?;
-        } else {
-            tx.execute(
-                "DELETE FROM commands_global WHERE id = (
-                    SELECT id FROM commands_global
-                    WHERE cwd_key = ?1 AND command = ?2 AND submitted_millis = ?3
-                      AND submission_order IS NULL
-                    ORDER BY id DESC LIMIT 1
-                )",
+                "DELETE FROM commands WHERE id = (
+                     SELECT id FROM commands
+                     WHERE cwd_key = ?1 AND command = ?2 AND submitted_millis = ?3
+                       AND in_cwd = 0 AND in_global = 1
+                     ORDER BY id DESC LIMIT 1
+                 )",
                 params![cwd.key, request.command, previous.submitted_millis],
             )?;
         }
     }
-    insert_command_records(
-        &tx,
-        cwd,
-        &request.command,
-        submitted_at_sql,
-        submission_order,
-    )?;
-    trim_cwd_table(&tx, &cwd.key, request.retention.max_entries_per_cwd.max(1))?;
-    trim_global_table(&tx, request.retention.max_global_entries.max(1))?;
+    insert_command_record(&tx, cwd, &request.command, submitted_at_sql, true, true)?;
+    trim_cwd_rows(&tx, &cwd.key, request.retention.max_entries_per_cwd.max(1))?;
+    trim_global_rows(&tx, request.retention.max_global_entries.max(1))?;
+    prune_unretained_rows(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -355,21 +347,24 @@ pub fn trim_to_retention(
 ) -> Result<usize, HistoryError> {
     let mut conn = store.writer.lock();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let deleted_from_directories = tx.execute(
+    let trimmed_from_directories = tx.execute(
         "\
-        DELETE FROM commands_by_cwd
+        UPDATE commands
+        SET in_cwd = 0
         WHERE id IN (
             SELECT id FROM (
                 SELECT id, ROW_NUMBER() OVER (PARTITION BY cwd_key ORDER BY id DESC) AS rank
-                FROM commands_by_cwd
+                FROM commands
+                WHERE in_cwd = 1
             ) WHERE rank > ?1
         )
         ",
         [retention_offset(retention.max_entries_per_cwd.max(1))],
     )?;
-    let deleted_from_global = trim_global_table(&tx, retention.max_global_entries.max(1))?;
+    let trimmed_from_global = trim_global_rows(&tx, retention.max_global_entries.max(1))?;
+    prune_unretained_rows(&tx)?;
     tx.commit()?;
-    Ok(deleted_from_directories + deleted_from_global)
+    Ok(trimmed_from_directories + trimmed_from_global)
 }
 
 pub fn recent_commands(
@@ -513,22 +508,11 @@ fn path_to_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn next_submission_order(tx: &Transaction<'_>) -> Result<i64, HistoryError> {
-    Ok(tx.query_row(
-        "SELECT 1 + max(
-            coalesce((SELECT submission_order FROM commands_by_cwd ORDER BY id DESC LIMIT 1), 0),
-            coalesce((SELECT submission_order FROM commands_global ORDER BY id DESC LIMIT 1), 0)
-        )",
-        [],
-        |row| row.get(0),
-    )?)
-}
-
 struct CwdRecord {
     id: i64,
     command: String,
     submitted_millis: i64,
-    submission_order: Option<i64>,
+    in_global: bool,
 }
 
 fn most_recent_cwd_command(
@@ -538,9 +522,9 @@ fn most_recent_cwd_command(
     Ok(tx
         .query_row(
             "\
-            SELECT id, command, submitted_millis, submission_order
-            FROM commands_by_cwd
-            WHERE cwd_key = ?1
+            SELECT id, command, submitted_millis, in_global
+            FROM commands
+            WHERE in_cwd = 1 AND cwd_key = ?1
             ORDER BY id DESC
             LIMIT 1
             ",
@@ -550,42 +534,34 @@ fn most_recent_cwd_command(
                     id: row.get(0)?,
                     command: row.get(1)?,
                     submitted_millis: row.get(2)?,
-                    submission_order: row.get(3)?,
+                    in_global: row.get::<_, i64>(3)? != 0,
                 })
             },
         )
         .optional()?)
 }
 
-fn insert_command_records(
+fn insert_command_record(
     tx: &Transaction<'_>,
     cwd: &ResolvedCwd,
     command: &str,
     submitted_millis: i64,
-    submission_order: i64,
+    in_cwd: bool,
+    in_global: bool,
 ) -> Result<(), HistoryError> {
-    let values = params![
-        cwd.key,
-        cwd.display,
-        command,
-        submitted_millis,
-        submission_order
-    ];
     tx.execute(
         "\
-        INSERT INTO commands_by_cwd (cwd_key, display_cwd, command, submitted_millis, \
-         submission_order)
-        VALUES (?1, ?2, ?3, ?4, ?5)
+        INSERT INTO commands (cwd_key, display_cwd, command, submitted_millis, in_cwd, in_global)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
         ",
-        values,
-    )?;
-    tx.execute(
-        "\
-        INSERT INTO commands_global (cwd_key, display_cwd, command, submitted_millis, \
-         submission_order)
-        VALUES (?1, ?2, ?3, ?4, ?5)
-        ",
-        values,
+        params![
+            cwd.key,
+            cwd.display,
+            command,
+            submitted_millis,
+            i64::from(in_cwd),
+            i64::from(in_global),
+        ],
     )?;
     Ok(())
 }
@@ -598,8 +574,8 @@ fn append_recent_cwd_entries(
     let mut stmt = conn.prepare(
         "\
         SELECT display_cwd, command, submitted_millis
-        FROM commands_by_cwd
-        WHERE cwd_key = ?1
+        FROM commands
+        WHERE in_cwd = 1 AND cwd_key = ?1
         ORDER BY id DESC
         ",
     )?;
@@ -616,7 +592,8 @@ fn append_global_fallback(
     let mut stmt = conn.prepare(
         "\
         SELECT display_cwd, command, submitted_millis
-        FROM commands_global
+        FROM commands
+        WHERE in_global = 1
         ORDER BY id DESC
         ",
     )?;
@@ -670,7 +647,7 @@ fn history_entry_from_row(
     })
 }
 
-fn trim_cwd_table(
+fn trim_cwd_rows(
     tx: &Transaction<'_>,
     cwd_key: &str,
     limit: usize,
@@ -678,11 +655,12 @@ fn trim_cwd_table(
     // Row IDs follow insertion order even if the wall clock runs backward.
     tx.execute(
         "\
-        DELETE FROM commands_by_cwd
+        UPDATE commands
+        SET in_cwd = 0
         WHERE id IN (
             SELECT id
-            FROM commands_by_cwd
-            WHERE cwd_key = ?1
+            FROM commands
+            WHERE in_cwd = 1 AND cwd_key = ?1
             ORDER BY id DESC
             LIMIT -1 OFFSET ?2
         )
@@ -692,23 +670,33 @@ fn trim_cwd_table(
     Ok(())
 }
 
-fn trim_global_table(
+fn trim_global_rows(
     tx: &Transaction<'_>,
     limit: usize,
 ) -> Result<usize, HistoryError> {
-    // A standalone count(*) lets SQLite count B-tree entries without stepping
-    // through every retained row. A negative LIMIT would delete all history.
+    // Triggers maintain `history_meta.global_count` so trimming checks the
+    // count in O(1) instead of scanning the partial index on every write. A
+    // negative LIMIT would clear all global flags.
     Ok(tx.execute(
         "\
-        DELETE FROM commands_global
+        UPDATE commands
+        SET in_global = 0
         WHERE id IN (
             SELECT id
-            FROM commands_global
+            FROM commands
+            WHERE in_global = 1
             ORDER BY id ASC
-            LIMIT max(0, (SELECT count(*) FROM commands_global) - ?1)
+            LIMIT max(0, (SELECT global_count FROM history_meta WHERE id = 1) - ?1)
         )
         ",
         params![retention_offset(limit)],
+    )?)
+}
+
+fn prune_unretained_rows(tx: &Transaction<'_>) -> Result<usize, HistoryError> {
+    Ok(tx.execute(
+        "DELETE FROM commands WHERE in_cwd = 0 AND in_global = 0",
+        [],
     )?)
 }
 
@@ -833,7 +821,7 @@ mod tests {
                 commands(recent_commands(&store, query.clone()).unwrap()),
                 [expected]
             );
-            assert_eq!(clear_cwd(&store, cwd).unwrap().deleted_rows, 2);
+            assert_eq!(clear_cwd(&store, cwd).unwrap().deleted_rows, 1);
             assert!(recent_commands(&store, query).unwrap().is_empty());
         }
         assert!(all_commands(&store).unwrap().is_empty());
@@ -954,13 +942,14 @@ mod tests {
             let mut conn = store.writer.lock();
             let tx = conn.transaction().unwrap();
             tx.execute(
-                "DELETE FROM commands_global WHERE command IN ('b', 'd')",
+                "UPDATE commands SET in_global = 0 WHERE command IN ('b', 'd')",
                 [],
             )
             .unwrap();
-            assert_eq!(trim_global_table(&tx, usize::MAX).unwrap(), 0);
-            assert_eq!(trim_global_table(&tx, 3).unwrap(), 0);
-            assert_eq!(trim_global_table(&tx, 2).unwrap(), 1);
+            assert_eq!(trim_global_rows(&tx, usize::MAX).unwrap(), 0);
+            assert_eq!(trim_global_rows(&tx, 3).unwrap(), 0);
+            assert_eq!(trim_global_rows(&tx, 2).unwrap(), 1);
+            prune_unretained_rows(&tx).unwrap();
             tx.commit().unwrap();
         }
         let global = recent_commands(&store, HistoryQuery::cwd(root.join("unused"), 10)).unwrap();
@@ -1019,7 +1008,7 @@ mod tests {
             .writer
             .lock()
             .execute_batch(
-                "CREATE TRIGGER block_trim BEFORE DELETE ON commands_global
+                "CREATE TRIGGER block_trim BEFORE UPDATE OF in_global ON commands
                  BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
             )
             .unwrap();
@@ -1175,12 +1164,12 @@ mod tests {
         let listed = all_commands(&store).unwrap();
         assert_eq!(stored_commands(&listed), ["alpha", "beta"]);
         assert_eq!(listed[0].submitted_at, UNIX_EPOCH + Duration::from_secs(80));
-        // The two distinct runs of "alpha" each keep one row per table.
+        // The two distinct runs of "alpha" each keep one row.
         assert_eq!(
             delete_entries(&store, &[listed[0].key.clone()])
                 .unwrap()
                 .deleted_rows,
-            4
+            2
         );
         drop(store);
         fs::remove_dir_all(root).unwrap();
@@ -1281,11 +1270,11 @@ mod tests {
             let tx = conn.transaction().unwrap();
             for directory in 0..DIRECTORIES {
                 let cwd = resolve_cwd(&root.join(directory.to_string()));
-                insert_command_records(&tx, &cwd, "pwd", directory, directory * 2 + 1).unwrap();
-                insert_command_records(&tx, &cwd, "pwd", directory, directory * 2 + 2).unwrap();
+                insert_command_record(&tx, &cwd, "pwd", directory, true, true).unwrap();
+                insert_command_record(&tx, &cwd, "pwd", directory, true, true).unwrap();
             }
             tx.execute(
-                "DELETE FROM commands_global WHERE id < ?1",
+                "UPDATE commands SET in_global = 0 WHERE id < ?1",
                 [DIRECTORIES * 2],
             )
             .unwrap();
@@ -1336,7 +1325,7 @@ mod tests {
         });
         assert_eq!(scanned.unwrap(), all);
         let outcome = delete_entries(&store, std::slice::from_ref(&preview[0].key)).unwrap();
-        assert_eq!(outcome.deleted_rows, 3);
+        assert_eq!(outcome.deleted_rows, 2);
         assert_eq!(list_commands(&store, 9).unwrap(), preview[1..]);
         drop(store);
         fs::remove_dir_all(root).unwrap();

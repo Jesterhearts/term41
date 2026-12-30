@@ -39,8 +39,7 @@ pub fn clear_all_with_cleanup_cancel(
 }
 
 fn delete_all_rows(tx: &Transaction<'_>) -> Result<usize, HistoryError> {
-    Ok(tx.execute("DELETE FROM commands_by_cwd", [])?
-        + tx.execute("DELETE FROM commands_global", [])?)
+    Ok(tx.execute("DELETE FROM commands", [])?)
 }
 
 fn delete_with_cleanup(
@@ -105,14 +104,11 @@ pub fn delete_entries(
     let mut outcome = delete_with_cleanup(
         store,
         |tx| {
-            let mut cwd =
-                tx.prepare("DELETE FROM commands_by_cwd WHERE cwd_key = ?1 AND command = ?2")?;
-            let mut global =
-                tx.prepare("DELETE FROM commands_global WHERE cwd_key = ?1 AND command = ?2")?;
+            let mut delete =
+                tx.prepare("DELETE FROM commands WHERE cwd_key = ?1 AND command = ?2")?;
             let mut deleted = 0;
             for key in keys {
-                let params = params![key.cwd_key, key.command];
-                let rows = cwd.execute(params)? + global.execute(params)?;
+                let rows = delete.execute(params![key.cwd_key, key.command])?;
                 deleted += rows;
                 deleted_entries += usize::from(rows != 0);
             }
@@ -128,13 +124,7 @@ fn delete_directory_rows(
     tx: &Transaction<'_>,
     cwd_key: &str,
 ) -> Result<usize, HistoryError> {
-    Ok(tx.execute(
-        "DELETE FROM commands_by_cwd WHERE cwd_key = ?1",
-        params![cwd_key],
-    )? + tx.execute(
-        "DELETE FROM commands_global WHERE cwd_key = ?1",
-        params![cwd_key],
-    )?)
+    Ok(tx.execute("DELETE FROM commands WHERE cwd_key = ?1", params![cwd_key])?)
 }
 
 #[cfg(test)]
@@ -146,7 +136,7 @@ mod tests {
     use super::*;
     use crate::HistoryQuery;
     use crate::all_commands;
-    use crate::insert_command_records;
+    use crate::insert_command_record;
     use crate::open;
     use crate::recent_commands;
     use crate::resolve_cwd;
@@ -166,7 +156,7 @@ mod tests {
         store_at(&store, "second", root.join("b"), 2);
 
         let outcome = clear_all(&store).unwrap();
-        assert_eq!(outcome.deleted_rows, 4);
+        assert_eq!(outcome.deleted_rows, 2);
         assert!(outcome.cleanup_error.is_none());
 
         assert!(all_commands(&store).unwrap().is_empty());
@@ -189,7 +179,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(outcome.deleted_rows, 2);
+        assert_eq!(outcome.deleted_rows, 1);
         assert!(outcome.cleanup_error.is_some());
         assert!(all_commands(&store).unwrap().is_empty());
         drop(store);
@@ -211,7 +201,11 @@ mod tests {
         let mut reader = Connection::open(&db).unwrap();
         let read = reader.transaction().unwrap();
         let count: u32 = read
-            .query_row("SELECT count(*) FROM commands_global", [], |row| row.get(0))
+            .query_row(
+                "SELECT count(*) FROM commands WHERE in_global = 1",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(count, 2);
         for outcome in [
@@ -219,7 +213,7 @@ mod tests {
             delete_entries(&store, &[key]),
         ] {
             let outcome = outcome.unwrap();
-            assert_eq!(outcome.deleted_rows, 2);
+            assert_eq!(outcome.deleted_rows, 1);
             assert!(outcome.cleanup_error.is_some());
         }
         assert!(all_commands(&store).unwrap().is_empty());
@@ -280,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn bulk_delete_uses_exact_keys_on_existing_schema_three() {
+    fn bulk_delete_uses_exact_keys_index() {
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
 
@@ -292,20 +286,15 @@ mod tests {
         let other = resolve_cwd(&root.join("b"));
         {
             let mut conn = store.writer.lock();
-            conn.execute_batch(
-                "DROP INDEX IF EXISTS commands_by_cwd_entry_key;
-                 DROP INDEX IF EXISTS commands_global_entry_key;
-                 DROP INDEX IF EXISTS commands_by_cwd_entry_listing_order;
-                 DROP INDEX IF EXISTS commands_global_entry_listing_order;",
-            )
-            .unwrap();
+            conn.execute_batch("DROP INDEX IF EXISTS commands_entry_key;")
+                .unwrap();
             let tx = conn.transaction().unwrap();
             for i in 0..MATCHES {
                 let command = format!("echo match {i}");
                 let order = i as i64 + 1;
-                insert_command_records(&tx, &cwd, &command, order, order).unwrap();
+                insert_command_record(&tx, &cwd, &command, order, true, true).unwrap();
             }
-            insert_command_records(&tx, &other, "echo match 0", 0, MATCHES as i64 + 1).unwrap();
+            insert_command_record(&tx, &other, "echo match 0", 0, true, true).unwrap();
             tx.commit().unwrap();
         }
         drop(store);
@@ -320,7 +309,7 @@ mod tests {
             let version: u32 = conn
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 3);
+            assert_eq!(version, 4);
             conn.progress_handler(
                 100,
                 Some(move || {
@@ -331,7 +320,7 @@ mod tests {
             .unwrap();
         }
         let outcome = delete_entries(&store, &keys).unwrap();
-        assert_eq!(outcome.deleted_rows, 2 * MATCHES);
+        assert_eq!(outcome.deleted_rows, MATCHES);
         assert_eq!(outcome.deleted_entries, MATCHES);
         assert!(outcome.cleanup_error.is_none());
         assert_eq!(all_commands(&store).unwrap(), entries[..1]);

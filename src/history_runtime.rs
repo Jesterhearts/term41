@@ -312,7 +312,7 @@ fn shutdown_interrupts_compaction_after_committing_the_history_deletion() {
     drop(writer);
     assert!(dropping.elapsed() < HISTORY_SHUTDOWN_GRACE);
     let outcome = result.recv_timeout(HISTORY_TEST_TIMEOUT).unwrap();
-    assert_eq!(outcome.deleted_rows, 2);
+    assert_eq!(outcome.deleted_rows, 1);
     assert!(outcome.cleanup_error.is_some());
     let deadline = Instant::now() + HISTORY_TEST_TIMEOUT;
     let commands = loop {
