@@ -23,26 +23,51 @@ use super::reply::incomplete_reply_recovery;
 use super::reply::string_reply_header;
 use crate::reply_bytes::Utf8Boundary;
 
-#[cfg(not(unix))]
 #[derive(Default)]
 pub(crate) struct Input {
     pending: VecDeque<Event>,
     replies: ConsoleReplyState,
 }
 
-#[cfg(not(unix))]
 impl Input {
+    #[cfg(not(unix))]
     pub(super) fn poll_event(
         &mut self,
         timeout: Duration,
     ) -> io::Result<Option<Event>> {
-        Ok(menu_event(self.poll_input(Instant::now() + timeout, &[])?))
+        Ok(menu_event(self.poll_input_with(
+            Instant::now() + timeout,
+            &[],
+            &mut poll_console,
+        )?))
     }
 
+    #[cfg(not(unix))]
     pub(super) fn read_reply(
         &mut self,
         reply: &Reply,
         deadline: Instant,
+    ) -> io::Result<Vec<u8>> {
+        self.read_reply_with(reply, deadline, &mut poll_console)
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn poll_demo_input(
+        &mut self,
+        dcs_replies: &[&[u8]],
+    ) -> io::Result<Option<ConsoleInput>> {
+        self.poll_input_with(
+            Instant::now() + Duration::from_secs(1),
+            dcs_replies,
+            &mut poll_console,
+        )
+    }
+
+    fn read_reply_with(
+        &mut self,
+        reply: &Reply,
+        deadline: Instant,
+        poll: &mut impl FnMut(Instant) -> io::Result<Option<Event>>,
     ) -> io::Result<Vec<u8>> {
         let Some(mut probe) = ConsoleProbe::start(reply, &mut self.pending, &mut self.replies)
         else {
@@ -52,7 +77,7 @@ impl Input {
             let until = self.replies.tail.wait_until(deadline)?;
             let next = match probe.buffered.next() {
                 Some(event) => Some(event),
-                None => poll_console(until)?,
+                None => poll(until)?,
             };
             let Some(event) = next else { break };
             if let Some(result) =
@@ -64,31 +89,26 @@ impl Input {
         probe.finish(&mut self.pending, &mut self.replies, deadline)
     }
 
-    pub(super) fn poll_demo_input(
-        &mut self,
-        dcs_replies: &[&[u8]],
-    ) -> io::Result<Option<ConsoleInput>> {
-        self.poll_input(Instant::now() + Duration::from_secs(1), dcs_replies)
-    }
-
-    fn poll_input(
+    fn poll_input_with(
         &mut self,
         deadline: Instant,
         dcs_replies: &[&[u8]],
+        poll: &mut impl FnMut(Instant) -> io::Result<Option<Event>>,
     ) -> io::Result<Option<ConsoleInput>> {
         loop {
             let until = self.replies.console_wait_until(deadline)?;
             if let Some(event) = self.pending.pop_front() {
                 return Ok(Some(ConsoleInput::Event(event)));
             }
-            let Some(event) = poll_console(until)? else {
+            let Some(event) = poll(until)? else {
                 return self.replies.finish_poll(&mut self.pending, deadline);
             };
             if let Some(header) =
                 self.replies
                     .push_console_input(event, &mut self.pending, dcs_replies)?
             {
-                let bytes = read_console_dcs(header, &mut self.pending, &mut self.replies.tail)?;
+                let bytes =
+                    read_console_dcs_with(header, &mut self.pending, &mut self.replies.tail, poll)?;
                 return Ok(Some(ConsoleInput::Dcs(bytes)));
             }
         }
@@ -116,17 +136,17 @@ pub(super) enum ConsoleInput {
     Dcs(Vec<u8>),
 }
 
-#[cfg(not(unix))]
-fn read_console_dcs(
+fn read_console_dcs_with(
     header: Vec<u8>,
     pending: &mut VecDeque<Event>,
     tail: &mut ReplyTail,
+    poll: &mut impl FnMut(Instant) -> io::Result<Option<Event>>,
 ) -> io::Result<Vec<u8>> {
     let deadline = Instant::now() + REPLY_RECOVERY_TIMEOUT;
     let mut frame = Some(StringReplyFrame::new(StringReplyKind::Dcs, header));
     let mut bytes = Vec::new();
     while Instant::now() < deadline {
-        let Some(event) = poll_console(deadline)? else {
+        let Some(event) = poll(deadline)? else {
             break;
         };
         if let Some(reply) = push_console_event(tail, &mut frame, event, &mut bytes, pending)? {
@@ -438,6 +458,13 @@ mod tests {
             }
         }
 
+        fn poll(
+            &mut self,
+            until: Instant,
+        ) -> io::Result<Option<Event>> {
+            self.next(until.saturating_duration_since(Instant::now()))
+        }
+
         fn scripted(events: impl IntoIterator<Item = Event>) -> Self {
             Self::Scripted(events.into_iter().collect())
         }
@@ -465,21 +492,14 @@ mod tests {
         replies: &mut ConsoleReplyState,
         events: &mut ConsoleEvents,
     ) -> io::Result<Vec<u8>> {
-        let Some(mut probe) = ConsoleProbe::start(reply, pending, replies) else {
-            return Ok(Vec::new());
+        let mut input = Input {
+            pending: std::mem::take(pending),
+            replies: std::mem::take(replies),
         };
-        while probe.can_read(deadline) {
-            let until = replies.tail.wait_until(deadline)?;
-            let next = match probe.buffered.next() {
-                Some(event) => Some(event),
-                None => events.next(until.saturating_duration_since(Instant::now()))?,
-            };
-            let Some(event) = next else { break };
-            if let Some(result) = probe.push(event, pending, replies, deadline)? {
-                return Ok(result);
-            }
-        }
-        probe.finish(pending, replies, deadline)
+        let result = input.read_reply_with(reply, deadline, &mut |until| events.poll(until));
+        *pending = input.pending;
+        *replies = input.replies;
+        result
     }
 
     fn next_console_input(
@@ -489,42 +509,14 @@ mod tests {
         dcs_replies: &[&[u8]],
         events: &mut ConsoleEvents,
     ) -> io::Result<Option<ConsoleInput>> {
-        loop {
-            let until = replies.console_wait_until(deadline)?;
-            if let Some(event) = pending.pop_front() {
-                return Ok(Some(ConsoleInput::Event(event)));
-            }
-            let event = events.next(until.saturating_duration_since(Instant::now()))?;
-            let Some(event) = event else {
-                return replies.finish_poll(pending, deadline);
-            };
-            if let Some(header) = replies.push_console_input(event, pending, dcs_replies)? {
-                let bytes = read_scripted_dcs(header, pending, &mut replies.tail, events)?;
-                return Ok(Some(ConsoleInput::Dcs(bytes)));
-            }
-        }
-    }
-
-    fn read_scripted_dcs(
-        header: Vec<u8>,
-        pending: &mut VecDeque<Event>,
-        tail: &mut ReplyTail,
-        events: &mut ConsoleEvents,
-    ) -> io::Result<Vec<u8>> {
-        let deadline = Instant::now() + REPLY_RECOVERY_TIMEOUT;
-        let mut frame = Some(StringReplyFrame::new(StringReplyKind::Dcs, header));
-        let mut bytes = Vec::new();
-        while Instant::now() < deadline {
-            let Some(event) = events.next(deadline.saturating_duration_since(Instant::now()))?
-            else {
-                break;
-            };
-            if let Some(reply) = push_console_event(tail, &mut frame, event, &mut bytes, pending)? {
-                return Ok(reply);
-            }
-        }
-        tail.drain_frame(frame.unwrap());
-        Err(incomplete_reply_recovery(StringReplyKind::Dcs))
+        let mut input = Input {
+            pending: std::mem::take(pending),
+            replies: std::mem::take(replies),
+        };
+        let result = input.poll_input_with(deadline, dcs_replies, &mut |until| events.poll(until));
+        *pending = input.pending;
+        *replies = input.replies;
+        result
     }
 
     #[cfg(test)]

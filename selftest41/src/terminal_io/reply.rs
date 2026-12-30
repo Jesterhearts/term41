@@ -98,7 +98,7 @@ const DCS_REPLY_PREFIXES: &[&[u8]] = &[
 ];
 const DCS_INTRODUCERS: &[&[u8]] = &[b"\x1bP", b"\x90"];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StringReplyKind {
     Clipboard,
     Dcs,
@@ -677,23 +677,26 @@ impl Reply {
         }
     }
 
-    fn range(
+    fn csi_range(
         &self,
         bytes: &[u8],
         utf8: Utf8Boundary,
     ) -> Option<Range<usize>> {
-        let (introducer, c1) = match self {
-            Self::Da1 => return capabilities::da1_reply_range(bytes, utf8),
-            Self::CursorPosition | Self::Csi { .. } => (b"\x1b[", 0x9b),
-            Self::Dcs(_) => (b"\x1bP", 0x90),
-            Self::Osc52 => (b"\x1b]", 0x9d),
-        };
-        for (start, body) in utf8.control_starts(bytes, *introducer, c1) {
+        if matches!(self, Self::Da1) {
+            return capabilities::da1_reply_range(bytes, utf8);
+        }
+        if !matches!(self, Self::CursorPosition | Self::Csi { .. }) {
+            return None;
+        }
+        for (start, body) in utf8.control_starts(bytes, *b"\x1b[", 0x9b) {
             let end = match self {
                 Self::CursorPosition => {
                     plain_cursor_report(&bytes[start..]).map(|(_, len)| start + len)
                 }
-                _ => self.payload_len(&bytes[body..]).map(|len| body + len),
+                Self::Csi { prefix, suffix } => {
+                    csi_payload_len(&bytes[body..], prefix.as_ref(), suffix).map(|len| body + len)
+                }
+                Self::Da1 | Self::Dcs(_) | Self::Osc52 => unreachable!(),
             };
             if let Some(end) = end {
                 return Some(start..end);
@@ -710,49 +713,24 @@ impl Reply {
             Self::Dcs(_) | Self::Osc52 => None,
         }
     }
+}
 
-    fn payload_len(
-        &self,
-        payload: &[u8],
-    ) -> Option<usize> {
-        match self {
-            Self::Da1 | Self::CursorPosition => unreachable!(),
-            Self::Csi { prefix, suffix } => {
-                let rest = payload.strip_prefix(prefix.as_ref())?;
-                let params = rest
-                    .iter()
-                    .take_while(|b| b.is_ascii_digit() || **b == b';')
-                    .count();
-                if *suffix == b"R" && !rest[..params].contains(&b';') {
-                    return None;
-                }
-                rest[params..]
-                    .starts_with(suffix)
-                    .then_some(prefix.len() + params + suffix.len())
-            }
-            Self::Osc52 if !payload.starts_with(b"52;") => None,
-            Self::Dcs(prefixes) if !prefixes.iter().any(|prefix| payload.starts_with(prefix)) => {
-                None
-            }
-            Self::Osc52 | Self::Dcs(_) => {
-                let mut end = StringEnd::default();
-                let kind = if matches!(self, Self::Osc52) {
-                    StringReplyKind::Clipboard
-                } else {
-                    StringReplyKind::Dcs
-                };
-                for (i, &byte) in payload.iter().enumerate() {
-                    if matches!(byte, 0x18 | 0x1a) {
-                        return None;
-                    }
-                    if end.push(byte, kind).0 {
-                        return Some(i + 1);
-                    }
-                }
-                None
-            }
-        }
+fn csi_payload_len(
+    payload: &[u8],
+    prefix: &[u8],
+    suffix: &[u8],
+) -> Option<usize> {
+    let rest = payload.strip_prefix(prefix)?;
+    let params = rest
+        .iter()
+        .take_while(|b| b.is_ascii_digit() || **b == b';')
+        .count();
+    if suffix == b"R" && !rest[..params].contains(&b';') {
+        return None;
     }
+    rest[params..]
+        .starts_with(suffix)
+        .then_some(prefix.len() + params + suffix.len())
 }
 
 #[derive(Default)]
@@ -777,7 +755,7 @@ impl CsiReplyScan {
                 if reply.csi_final() == Some(byte) {
                     // Validate only the completed CSI. Earlier input cannot
                     // be part of this reply, even if it contained a CSI.
-                    let range = reply.range(&bytes[start..], Utf8Boundary::default())?;
+                    let range = reply.csi_range(&bytes[start..], Utf8Boundary::default())?;
                     return Some(start + range.start..start + range.end);
                 }
             }
@@ -791,15 +769,10 @@ fn terminal_replies_leave_unrelated_keys_outside_the_matched_range() {
     let utf8 = Utf8Boundary::default();
     let reply = Query::private_mode(1004).reply;
     let data = b"a\x1b[A\x1b[?2004;1$y\x1b[?1004;2$yq";
-    assert_eq!(reply.range(&data[..data.len() - 2], utf8), None);
-    assert_eq!(&data[reply.range(data, utf8).unwrap()], b"\x1b[?1004;2$y");
-
-    let reply = Query::TERMINAL_STATE.reply;
-    let data = b"a\x1bP1$s\x1b)B\x1b(B\x1b\\q";
-    assert_eq!(reply.range(&data[..data.len() - 2], utf8), None);
+    assert_eq!(reply.csi_range(&data[..data.len() - 2], utf8), None);
     assert_eq!(
-        &data[reply.range(data, utf8).unwrap()],
-        b"\x1bP1$s\x1b)B\x1b(B\x1b\\"
+        &data[reply.csi_range(data, utf8).unwrap()],
+        b"\x1b[?1004;2$y"
     );
 }
 
@@ -809,12 +782,19 @@ fn csi_and_dcs_matchers_distinguish_utf8_from_standalone_c1() {
     let csi = b"\x9b?1004;2$y";
     let reply = Query::private_mode(1004).reply;
     let bytes = [&b"\xc3\x9b?1004;1$y"[..], csi].concat();
-    assert_eq!(&bytes[reply.range(&bytes, utf8).unwrap()], csi);
+    assert_eq!(&bytes[reply.csi_range(&bytes, utf8).unwrap()], csi);
 
     let dcs = b"\x901$s\xc3\x9cA\x9c";
-    let reply = Query::TERMINAL_STATE.reply;
-    let bytes = [&b"\xc3\x901$s"[..], dcs].concat();
-    assert_eq!(&bytes[reply.range(&bytes, utf8).unwrap()], dcs);
+    assert_eq!(string_reply_header(b"\xc3\x901$s", utf8), None);
+    let mut tail = ReplyTail::default();
+    let mut frame = Some(StringReplyFrame::new(
+        StringReplyKind::Dcs,
+        b"\x901$s".to_vec(),
+    ));
+    assert_eq!(
+        tail.collect_frame(&mut frame, b"\xc3\x9cA\x9c").unwrap(),
+        Some(dcs.to_vec())
+    );
 }
 
 #[test]
@@ -823,6 +803,9 @@ fn cursor_report_matchers_distinguish_plain_and_private_replies() {
     let plain = Query::CURSOR_POSITION.reply;
     let private = Query::EXTENDED_CURSOR_POSITION.reply;
     let bytes = b"\x1b[1;R\x1b[;2R\x1b[1;2;3R\x1b[?1;2;3R\x1b[1;2R";
-    assert_eq!(&bytes[plain.range(bytes, utf8).unwrap()], b"\x1b[1;2R");
-    assert_eq!(&bytes[private.range(bytes, utf8).unwrap()], b"\x1b[?1;2;3R");
+    assert_eq!(&bytes[plain.csi_range(bytes, utf8).unwrap()], b"\x1b[1;2R");
+    assert_eq!(
+        &bytes[private.csi_range(bytes, utf8).unwrap()],
+        b"\x1b[?1;2;3R"
+    );
 }
