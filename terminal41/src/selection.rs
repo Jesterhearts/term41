@@ -56,13 +56,14 @@ pub use search::open_search;
 pub use search::open_search_with_mode;
 pub use search::search_active;
 pub use search::search_state;
+#[cfg(test)]
 pub(crate) use text::MAX_SELECTION_BASELINE_BYTES;
 #[cfg(test)]
 pub(crate) use text::ROWS_COMPARED;
+pub(crate) use text::RowBaselineStore;
 pub(crate) use text::SelectionTextBaseline;
 pub use text::copy_selection;
 pub(crate) use text::editable_selection_rows;
-pub(crate) use text::reserve_bounded;
 pub use text::selection_text;
 
 #[cfg(test)]

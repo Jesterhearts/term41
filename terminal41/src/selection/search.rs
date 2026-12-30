@@ -2,7 +2,6 @@
 //!
 //! Matches use document row IDs, including completed command blocks.
 
-use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Duration;
@@ -10,7 +9,9 @@ use std::time::Duration;
 use smol_str::SmolStr;
 use utils41::Instant;
 
+#[cfg(test)]
 use super::MAX_SELECTION_BASELINE_BYTES;
+use super::RowBaselineStore;
 use super::editable_selection_rows;
 use super::model::Selection;
 use super::model::SelectionMode;
@@ -18,7 +19,6 @@ use super::model::SelectionPoint;
 use super::regex_scan::CompiledRegex;
 use super::regex_scan::RegexLineScanner;
 use super::regex_scan::RegexLineStep;
-use super::reserve_bounded;
 use crate::Row;
 use crate::Screen;
 use crate::Viewport;
@@ -966,11 +966,7 @@ pub fn close_search(
 /// regex matches stay compact and responsive on close.
 #[derive(Debug, Default)]
 pub(crate) struct SearchSelectionCells {
-    data: Vec<u8>,
-    rows: HashMap<u64, Range<usize>>,
-    /// Editable rows of the search selection that did not fit within the byte
-    /// budget.
-    uncaptured_rows: Option<std::ops::RangeInclusive<u64>>,
+    store: RowBaselineStore,
 }
 
 impl SearchSelectionCells {
@@ -992,20 +988,11 @@ impl SearchSelectionCells {
         for id in editable.rev() {
             let selected = selected_search_row(screen, id, start, end, viewport.cols)?;
             let row_bytes = encoded_search_cells_len(selected);
-            if cells.data.len().saturating_add(row_bytes) > MAX_SELECTION_BASELINE_BYTES {
-                cells.uncaptured_rows = Some(editable_start..=id);
+            if !cells.store.push_row(id, editable_start, row_bytes, |data| {
+                encode_search_cells(selected, data);
+            }) {
                 break;
             }
-            reserve_bounded(
-                cells.data.len(),
-                cells.data.capacity(),
-                row_bytes,
-                MAX_SELECTION_BASELINE_BYTES,
-                |additional| cells.data.reserve_exact(additional),
-            );
-            let offset = cells.data.len();
-            encode_search_cells(selected, &mut cells.data);
-            cells.rows.insert(id, offset..cells.data.len());
         }
         Some(cells)
     }
@@ -1015,40 +1002,18 @@ impl SearchSelectionCells {
         from: u64,
         subtract: u64,
     ) {
-        if subtract != 0 {
-            self.rows = self
-                .rows
-                .drain()
-                .map(|(row, range)| {
-                    let row = if row >= from { row - subtract } else { row };
-                    (row, range)
-                })
-                .collect();
-            if let Some(uncaptured) = self.uncaptured_rows.take() {
-                let start = if *uncaptured.start() >= from {
-                    *uncaptured.start() - subtract
-                } else {
-                    *uncaptured.start()
-                };
-                let end = if *uncaptured.end() >= from {
-                    *uncaptured.end() - subtract
-                } else {
-                    *uncaptured.end()
-                };
-                self.uncaptured_rows = Some(start..=end);
-            }
-        }
+        self.store.rebase_rows(from, subtract);
     }
 
     pub(crate) fn uncaptured_rows(&self) -> Option<&std::ops::RangeInclusive<u64>> {
-        self.uncaptured_rows.as_ref()
+        self.store.uncaptured_rows()
     }
 
     pub(crate) fn contains_row(
         &self,
         row: u64,
     ) -> bool {
-        self.rows.contains_key(&row)
+        self.store.contains_row(row)
     }
 
     pub(crate) fn matches_row(
@@ -1059,7 +1024,7 @@ impl SearchSelectionCells {
         id: u64,
         scratch: &mut Vec<u8>,
     ) -> bool {
-        let Some(range) = self.rows.get(&id) else {
+        let Some(expected) = self.store.row_bytes(id) else {
             return false;
         };
         let (start, end) = selection.ordered();
@@ -1068,12 +1033,12 @@ impl SearchSelectionCells {
         };
         scratch.clear();
         encode_search_cells(selected, scratch);
-        self.data[range.clone()] == scratch[..]
+        expected == scratch.as_slice()
     }
 
     #[cfg(test)]
     pub(crate) fn retained_capacity(&self) -> usize {
-        self.data.capacity()
+        self.store.retained_capacity()
     }
 }
 
