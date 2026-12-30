@@ -51,12 +51,7 @@ impl Write for InputFrame {
 }
 
 pub(super) fn read_source(mut input: impl Read) -> io::Result<String> {
-    let mut length = [0; 4];
-    input.read_exact(&mut length)?;
-    let length = u32::from_le_bytes(length) as usize;
-    validate_source_length(length)?;
-    let mut source = vec![0; length];
-    input.read_exact(&mut source)?;
+    let source = utils41::worker_process::read_frame(&mut input, crate::MAX_SCRIPT_SOURCE_BYTES)?;
     String::from_utf8(source).map_err(io::Error::other)
 }
 

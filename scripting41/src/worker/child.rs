@@ -66,7 +66,7 @@ pub fn run_script_worker(args: &[OsString]) -> Option<std::process::ExitCode> {
         }
     }
     #[cfg(unix)]
-    if watch_owner().is_err() {
+    if utils41::worker_process::watch_owner_pipe("script-owner").is_err() {
         return Some(std::process::ExitCode::FAILURE);
     }
     let source = match read_source(io::stdin().lock()) {
@@ -105,44 +105,6 @@ pub fn run_script_worker(args: &[OsString]) -> Option<std::process::ExitCode> {
             std::process::ExitCode::FAILURE
         },
     )
-}
-
-#[cfg(unix)]
-fn watch_owner() -> io::Result<()> {
-    use rustix::event::PollFd;
-    use rustix::event::PollFlags;
-    use rustix::process::Signal;
-    use rustix::process::getpgrp;
-    use rustix::process::getpid;
-    use rustix::process::kill_process_group;
-
-    let group = getpgrp();
-    if group != getpid() {
-        return Err(io::Error::other("Lua worker must lead its process group"));
-    }
-    // Looking for HUP separately from the message reader works even when
-    // Lua is blocked and the input channel is full.
-    thread::Builder::new()
-        .name("script-owner".into())
-        .spawn(move || {
-            let stdin = io::stdin();
-            let mut fds = [PollFd::new(&stdin, PollFlags::empty())];
-            loop {
-                match rustix::event::poll(&mut fds, None) {
-                    Err(rustix::io::Errno::INTR) => continue,
-                    Ok(_)
-                        if !fds[0]
-                            .revents()
-                            .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) =>
-                    {
-                        continue;
-                    }
-                    _ => break,
-                }
-            }
-            let _ = kill_process_group(group, Signal::KILL);
-        })?;
-    Ok(())
 }
 
 fn run_script(

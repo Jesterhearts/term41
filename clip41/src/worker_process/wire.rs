@@ -102,21 +102,11 @@ fn read_u32(reader: &mut impl Read) -> io::Result<u32> {
 }
 
 fn read_frame_len(reader: &mut impl Read) -> io::Result<usize> {
-    let len = read_u32(reader)? as usize;
-    if len > FRAME_LIMIT {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Clipboard message too large",
-        ));
-    }
-    Ok(len)
+    utils41::worker_process::read_frame_len(reader, FRAME_LIMIT)
 }
 
 pub(super) fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
-    let len = read_frame_len(reader)?;
-    let mut bytes = vec![0; len];
-    reader.read_exact(&mut bytes)?;
-    Ok(bytes)
+    utils41::worker_process::read_frame(reader, FRAME_LIMIT)
 }
 
 pub(super) fn read_reply(
@@ -172,9 +162,7 @@ pub(super) fn write_frame(
     writer: &mut impl Write,
     bytes: &[u8],
 ) -> io::Result<()> {
-    writer.write_all(&(bytes.len() as u32).to_le_bytes())?;
-    writer.write_all(bytes)?;
-    writer.flush()
+    utils41::worker_process::write_frame(writer, bytes)
 }
 
 pub(super) fn encode_selection(kind: ClipboardKind) -> u8 {

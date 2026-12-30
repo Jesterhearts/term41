@@ -4457,7 +4457,6 @@ dependencies = [
  "mlua",
  "parking_lot 0.13.0",
  "runtime41",
- "rustix 1.1.6",
  "serde",
  "serde_json",
  "sysinfo",

@@ -19,8 +19,5 @@ parking_lot.workspace = true
 tempfile.workspace    = true
 tokio                 = { workspace = true, features = ["test-util"] }
 
-[target."cfg(unix)".dependencies]
-rustix = { workspace = true, features = ["event", "process"] }
-
 [lints]
 workspace = true

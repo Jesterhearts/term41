@@ -4,8 +4,11 @@ use std::process::Child;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
+#[cfg(all(test, target_os = "linux"))]
 use std::time::Duration;
 use std::time::Instant;
+
+const REAPER_THREAD: &str = "clipboard-reaper";
 
 pub(super) struct WorkerChildren<T> {
     children: Mutex<Option<Vec<Weak<T>>>>,
@@ -43,60 +46,20 @@ impl<T> WorkerChildren<T> {
     }
 }
 
-fn wait_for_next_poll(deadline: Instant) -> bool {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return false;
-    }
-    std::thread::sleep(Duration::from_millis(5).min(remaining));
-    true
-}
-
 pub(super) fn stop_children(
-    mut platform_children: Vec<Child>,
+    platform_children: Vec<Child>,
     deadline: Instant,
 ) {
-    loop {
-        platform_children.retain_mut(child_still_running);
-        if platform_children.is_empty() {
-            return;
-        }
-        if !wait_for_next_poll(deadline) {
-            break;
-        }
-    }
-    for child in &mut platform_children {
-        kill_child(child);
-    }
-    reap_children(platform_children);
+    utils41::worker_process::stop_children(
+        platform_children,
+        cfg!(target_os = "linux"),
+        deadline,
+        REAPER_THREAD,
+    );
 }
 
-fn reap_children(mut children: Vec<Child>) {
-    children.retain_mut(child_still_running);
-    if !children.is_empty() {
-        // A child can take longer to exit after a kill, for example if it is
-        // waiting in the kernel. The application can exit while we reap it.
-        let _ = std::thread::Builder::new()
-            .name("clipboard-reaper".into())
-            .spawn(move || {
-                for mut child in children {
-                    let _ = child.wait();
-                }
-            });
-    }
-}
-
-fn child_still_running(child: &mut Child) -> bool {
-    !matches!(child.try_wait(), Ok(Some(_)))
-}
-
-fn kill_child(child: &mut Child) {
-    utils41::worker_process::kill_process_tree(child, cfg!(target_os = "linux"));
-}
-
-pub(super) fn kill_and_reap(mut child: Child) {
-    kill_child(&mut child);
-    reap_children(vec![child]);
+pub(super) fn kill_and_reap(child: Child) {
+    utils41::worker_process::kill_and_reap_async(child, cfg!(target_os = "linux"), REAPER_THREAD);
 }
 
 #[cfg(all(test, target_os = "linux"))]
