@@ -1,8 +1,21 @@
-use renderer41::frame_overlay::OverlayLayer;
-
 use super::BgVertex;
 use super::FgQuad;
 use super::push_rect;
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(super) enum WindowOverlayLayer {
+    Overlay,
+    Top,
+    Toast,
+    Dialog,
+}
+
+impl WindowOverlayLayer {
+    pub(super) const COUNT: usize = 4;
+    pub(super) const ORDER: [Self; Self::COUNT] =
+        [Self::Overlay, Self::Top, Self::Toast, Self::Dialog];
+}
 
 #[derive(Clone, Default)]
 pub(super) struct BgGeometry {
@@ -248,7 +261,7 @@ pub(super) struct WindowGeometry {
     pub(super) dragged_tab: PaintLayer,
     pub(super) tab_tooltip: PaintLayer,
     pub(super) dividers: BgGeometry,
-    pub(super) overlays: [PaintLayer; OverlayLayer::COUNT],
+    pub(super) overlays: [PaintLayer; WindowOverlayLayer::COUNT],
 }
 
 impl WindowGeometry {

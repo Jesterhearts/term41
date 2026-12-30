@@ -8,7 +8,6 @@ use font41::FontSystem;
 use renderer41::Overlays;
 use renderer41::card::CardStyle;
 use renderer41::consent::ConsentGeometry;
-use renderer41::frame_overlay::OverlayLayer;
 use renderer41::frame_state::FrameChrome;
 use renderer41::frame_state::PaneFrame;
 use renderer41::frame_state::SplitFrame;
@@ -53,6 +52,7 @@ use super::chrome::render_tab_tooltip;
 use super::dirty_rect_clear_geometry;
 use super::frame;
 use super::geometry::PaintLayer;
+use super::geometry::WindowOverlayLayer;
 use super::pack_color;
 use super::push_rect;
 use super::row_cache;
@@ -525,7 +525,7 @@ impl Renderer {
                     font_system,
                     dialog,
                     &chrome_layout,
-                    &mut self.geometry.overlays[OverlayLayer::Dialog as usize],
+                    &mut self.geometry.overlays[WindowOverlayLayer::Dialog as usize],
                 )
             })
         };
@@ -855,7 +855,7 @@ impl Renderer {
                     font_system,
                     tooltip,
                     &pane_layout,
-                    &mut self.geometry.overlays[OverlayLayer::Top as usize],
+                    &mut self.geometry.overlays[WindowOverlayLayer::Top as usize],
                 );
                 hovered_tooltip_rendered = true;
             }
@@ -946,7 +946,7 @@ impl Renderer {
                     font_system,
                     menu,
                     &chrome_layout,
-                    &mut self.geometry.overlays[OverlayLayer::Overlay as usize],
+                    &mut self.geometry.overlays[WindowOverlayLayer::Overlay as usize],
                 );
             }
             if let Some(popup) = gutter_popup {
@@ -955,7 +955,7 @@ impl Renderer {
                     font_system,
                     popup,
                     &chrome_layout,
-                    &mut self.geometry.overlays[OverlayLayer::Top as usize],
+                    &mut self.geometry.overlays[WindowOverlayLayer::Top as usize],
                 );
             }
             if let Some(toast) = toast {
@@ -964,7 +964,7 @@ impl Renderer {
                     font_system,
                     toast,
                     &chrome_layout,
-                    &mut self.geometry.overlays[OverlayLayer::Toast as usize],
+                    &mut self.geometry.overlays[WindowOverlayLayer::Toast as usize],
                 );
             }
         }
@@ -1187,7 +1187,7 @@ fn upload_window_chrome_geometry(renderer: &mut Renderer) {
         &geometry.dividers.vertices,
         &geometry.dividers.indices,
     );
-    for layer in OverlayLayer::ORDER {
+    for layer in WindowOverlayLayer::ORDER {
         renderer.uploads.overlays[layer as usize].upload(
             device,
             queue,
@@ -1488,11 +1488,11 @@ fn encode_pane_local_overlays(
 fn window_overlay_uploads(uploads: &WindowUploads) -> [&PaintLayerUpload; 6] {
     [
         &uploads.dragged_tab,
-        &uploads.overlays[OverlayLayer::Overlay as usize],
+        &uploads.overlays[WindowOverlayLayer::Overlay as usize],
         &uploads.tab_tooltip,
-        &uploads.overlays[OverlayLayer::Top as usize],
-        &uploads.overlays[OverlayLayer::Toast as usize],
-        &uploads.overlays[OverlayLayer::Dialog as usize],
+        &uploads.overlays[WindowOverlayLayer::Top as usize],
+        &uploads.overlays[WindowOverlayLayer::Toast as usize],
+        &uploads.overlays[WindowOverlayLayer::Dialog as usize],
     ]
 }
 
@@ -1547,11 +1547,11 @@ mod tests {
         let layers = window_overlay_uploads(&uploads);
         let expected = [
             &uploads.dragged_tab,
-            &uploads.overlays[OverlayLayer::Overlay as usize],
+            &uploads.overlays[WindowOverlayLayer::Overlay as usize],
             &uploads.tab_tooltip,
-            &uploads.overlays[OverlayLayer::Top as usize],
-            &uploads.overlays[OverlayLayer::Toast as usize],
-            &uploads.overlays[OverlayLayer::Dialog as usize],
+            &uploads.overlays[WindowOverlayLayer::Top as usize],
+            &uploads.overlays[WindowOverlayLayer::Toast as usize],
+            &uploads.overlays[WindowOverlayLayer::Dialog as usize],
         ];
         assert!(
             layers

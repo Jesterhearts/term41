@@ -1,11 +1,11 @@
 use font41::attrs::CellAttrs;
 use renderer41::GutterPopup;
 use renderer41::TabBarEntry;
-use renderer41::frame_overlay::OverlayLayer;
 use terminal41::VisibleImage;
 #[cfg(target_os = "linux")]
 use terminal41::test_support::TestTerm;
 
+use super::geometry::WindowOverlayLayer;
 use super::*;
 
 #[test]
@@ -1427,11 +1427,13 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
         let local_bg_verts =
             bytemuck::cast_slice::<_, u8>(&pane.local_overlay_geometry.bg.vertices).to_vec();
         let local_bg_indices = pane.local_overlay_geometry.bg.indices.clone();
-        let overlay_fg =
-            foreground(&harness.renderer.geometry.overlays[OverlayLayer::Overlay as usize].fg);
-        let top_fg = foreground(&harness.renderer.geometry.overlays[OverlayLayer::Top as usize].fg);
+        let overlay_fg = foreground(
+            &harness.renderer.geometry.overlays[WindowOverlayLayer::Overlay as usize].fg,
+        );
+        let top_fg =
+            foreground(&harness.renderer.geometry.overlays[WindowOverlayLayer::Top as usize].fg);
         let overlay_bg_verts = bytemuck::cast_slice::<_, u8>(
-            &harness.renderer.geometry.overlays[OverlayLayer::Overlay as usize]
+            &harness.renderer.geometry.overlays[WindowOverlayLayer::Overlay as usize]
                 .bg
                 .vertices,
         )
@@ -1536,7 +1538,7 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
     for retry_expected in [true, true, true, false, false] {
         assert!(!render(&mut harness));
         assert!(
-            harness.renderer.uploads.overlays[OverlayLayer::Dialog as usize]
+            harness.renderer.uploads.overlays[WindowOverlayLayer::Dialog as usize]
                 .fg
                 .is_drawable()
         );

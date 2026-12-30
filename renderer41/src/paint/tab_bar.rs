@@ -52,12 +52,6 @@ impl TabBarPlan {
     }
 }
 
-#[derive(Default)]
-pub struct PaintedTabBar {
-    pub tooltip: Option<TabTooltip>,
-    pub spark_animates: bool,
-}
-
 pub struct TabTooltip {
     pub x: f32,
     pub width: f32,

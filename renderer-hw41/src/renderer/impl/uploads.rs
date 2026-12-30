@@ -1,5 +1,3 @@
-use renderer41::frame_overlay::OverlayLayer;
-
 use super::FgQuad;
 use super::ImageGeometry;
 use super::ImageLayer;
@@ -7,6 +5,7 @@ use super::ImageVertex;
 use super::geometry::FgGeometry;
 use super::geometry::PageGeometry;
 use super::geometry::PaintLayer;
+use super::geometry::WindowOverlayLayer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PageDrawRange {
@@ -314,7 +313,7 @@ pub(super) struct WindowUploads {
     pub(super) dragged_tab: PaintLayerUpload,
     pub(super) tab_tooltip: PaintLayerUpload,
     pub(super) dividers: GeometryUpload,
-    pub(super) overlays: [PaintLayerUpload; OverlayLayer::COUNT],
+    pub(super) overlays: [PaintLayerUpload; WindowOverlayLayer::COUNT],
 }
 
 #[cfg(test)]

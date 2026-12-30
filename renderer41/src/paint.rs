@@ -44,7 +44,6 @@ pub use chrome::paint_tab_tooltip;
 pub use image_coverage::ImageCoverage;
 pub use image_coverage::ImageCoverageBand;
 pub use tab_bar::ChromeRect;
-pub use tab_bar::PaintedTabBar;
 pub use tab_bar::TAB_SPARK_INTERVAL;
 pub use tab_bar::TabBarButtonVisual;
 pub use tab_bar::TabBarLayout;
